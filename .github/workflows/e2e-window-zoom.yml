@@ -35,7 +35,9 @@ jobs:
   route:
     uses: ./.github/workflows/mac-route.yml
     with:
-      want: ${{ inputs.mac_want || vars.MAC_RUNNER_WINDOWS }}
+      # GitHub's Mac only for now: on the Mac's window lane every scenario
+      # failed controlsLevel (2026-12-06), a difference of that screen.
+      want: hosted
       label: lantern-mac-window
 
   macos:
