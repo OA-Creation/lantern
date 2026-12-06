@@ -164,7 +164,8 @@ rules live in the guard on the Mac, in one place for all repositories.
   (jobs at once, 2), `cores=half|all|N` (what one job compiles with),
   `busy=PCT|off` and `typing=PCT|off` (the load, as a percentage of the
   cores, from which one job at a time runs: 67, and 33 while he is at the
-  keyboard). They apply from the next job on. `builds=N` (1 to 4) is how many
+  keyboard), `first=repo,repo|none` (who goes first, above). They apply
+  from the next job on. `builds=N` (1 to 4) is how many
   build-lane runners each repository has, applied by the next `setup.sh
   start`: two windowless jobs of one repository need two runners to run side
   by side. Heat always holds a second job back. Since 2026-12-04 evening the
@@ -172,8 +173,17 @@ rules live in the guard on the Mac, in one place for all repositories.
   typing=67`.
 - The lane is the runner's, written into its guard when it was installed. A
   job declares nothing.
-- **Repositories take turns** within a lane: of the jobs waiting, the one
-  whose repository was served longest ago goes first. A repository has one
+- **Lantern goes first** (since 2026-12-06): while a job of a repository
+  named in `first` (`setup.sh limits first=lantern`, the default; a comma
+  list, best first; `first=none` for plain turns) waits, no other
+  repository's job takes a place it could use, in its own lane or the other.
+  A job already running is never stopped, so a Lantern job can still wait out
+  another repository's long window run, but not the one queued after it.
+  GitHub has no priority between queued jobs on self-hosted runners, so the
+  guard keeps it.
+- **Repositories take turns** within a lane, among those of the same rank:
+  of the jobs waiting, the one whose repository was served longest ago goes
+  first. A repository has one
   runner per lane, so one job per lane waits here and the rest of its queue
   stays on GitHub; fifty queued jobs cannot keep another repository out.
 - A waiting window job keeps one place for itself, so builds that keep
