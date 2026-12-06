@@ -1522,25 +1522,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // briefly stale (last book's) during the load transition. Computed in an
   // effect rather than a memo because it reads `viewRef.current` — a ref
   // read has to happen outside render.
-  // The desktop footer's floating scrubber: up while the pointer rests on the
-  // footer or focus is inside it, down a beat after it leaves — long enough to
-  // cross the gap from the readout to the track without the card dropping.
-  const [footerScrubberOpen, setFooterScrubberOpen] = useState(false);
-  const footerScrubberTimer = useRef(0);
-  const openFooterScrubber = useCallback(() => {
-    window.clearTimeout(footerScrubberTimer.current);
-    setFooterScrubberOpen(true);
-  }, []);
-  const closeFooterScrubberSoon = useCallback(() => {
-    window.clearTimeout(footerScrubberTimer.current);
-    footerScrubberTimer.current = window.setTimeout(() => setFooterScrubberOpen(false), 200);
-  }, []);
-  useEffect(() => () => window.clearTimeout(footerScrubberTimer.current), []);
-  const footerPagesLeft = pagesLeftInSection(pageInfo);
-  const footerScrubberLabel = [
-    currentChapterTitle,
-    footerPagesLeft > 0 ? t("reader.side.pagesLeft", { count: footerPagesLeft }) : null,
-  ].filter(Boolean).join(" · ");
   // Where the lines sit inside the page viewport, so the spine can span the
   // text and nothing else. A paginated EPUB keeps foliate's own top and bottom
   // margin (48px, `--_margin` in `paginator.js`) and caps the text block at
@@ -1552,11 +1533,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     [supportsScrubber, readerSettings.readingMode],
   );
   const [scrubberTicks, setScrubberTicks] = useState<ScrubberTick[]>([]);
-  // Keyed to `supportsScrubber`: both scrubbers (the phone's raised chrome and
-  // the desktop footer's floating card) come up whether or not the resting
-  // readout shows progress, and one with no chapter ticks would be a bare track.
-  // Nothing renders these unless a scrubber is on screen, so computing them for
-  // a reader who turned the readout off costs one map over the TOC.
+  // Keyed to `supportsScrubber`: the phone's raised chrome carries the
+  // scrubber whether or not the resting readout shows progress, and one with no
+  // chapter ticks would be a bare track. The desktop has no scrubber: the left
+  // spine shows where you are and its TOC card is how you move.
   useEffect(() => {
     if (!supportsScrubber || !bookReady) {
       setScrubberTicks([]);
@@ -3791,51 +3771,22 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 {readAloudBarVisible || chromeOpen ? null : progressReadout(true)}
               </div>
             ) : (
-            // No standing track: the spine already shows the whole book, and
-            // a second line across the bottom read as a divider. The footer
-            // rests as one line of small type; resting the pointer on it (or
-            // tabbing into it) floats the scrubber up over that line, the way
-            // Apple Books and Kindle keep theirs out of sight until asked for.
-            <div
-              className="relative"
-              onPointerEnter={(event) => { if (event.pointerType === "mouse") openFooterScrubber(); }}
-              onPointerLeave={closeFooterScrubberSoon}
-              onFocus={openFooterScrubber}
-              onBlur={(event) => {
-                if (!event.currentTarget.contains(event.relatedTarget as Node | null)) closeFooterScrubberSoon();
-              }}
-            >
-              {/* The footer's height is set here, not by its contents, so it
-                  has to be told about the finger: `Button` grows to 44px under
-                  `touch:` and a 32px row would let the PDF zoom controls hang
-                  out over the progress readout. */}
-              <div className="flex items-center justify-between h-8 touch:h-11">
-                <div className={`flex min-w-0 items-center gap-2 text-caption tabular-nums transition-opacity duration-[var(--motion-fast)] ${isStandaloneWindow ? "opacity-60" : "text-text-muted"} ${footerScrubberOpen ? "!opacity-0" : ""}`}>
-                  {progressReadout(false)}
-                </div>
-                {book.format === "pdf" && pdfZoomControls}
-                <span className="w-8 touch:w-11" aria-hidden="true" />
+            // No track at all: the spine already shows the whole book and its
+            // TOC card is how you move through it. A second, horizontal
+            // progress bar here only repeated the spine — and floating it up on
+            // hover covered the very readout the pointer had come to click.
+            // The footer is one line of small type.
+            //
+            // The footer's height is set here, not by its contents, so it has
+            // to be told about the finger: `Button` grows to 44px under
+            // `touch:` and a 32px row would let the PDF zoom controls hang out
+            // over the progress readout.
+            <div className="flex items-center justify-between h-8 touch:h-11">
+              <div className={`flex min-w-0 items-center gap-2 text-caption tabular-nums ${isStandaloneWindow ? "opacity-60" : "text-text-muted"}`}>
+                {progressReadout(false)}
               </div>
-              {supportsScrubber && (
-                <div
-                  className={`glass-bar motion-panel absolute bottom-0 left-1/2 z-30 w-[min(100%,560px)] -translate-x-1/2 rounded-[var(--radius-card)] px-4 pb-2 pt-3 ${
-                    footerScrubberOpen ? "" : "pointer-events-none translate-y-2 opacity-0"
-                  }`}
-                  data-open={footerScrubberOpen}
-                  inert={!footerScrubberOpen}
-                >
-                  <ProgressScrubber
-                    progress={progress}
-                    ticks={scrubberTicks}
-                    onCommit={handleScrubberCommit}
-                    raised
-                  />
-                  <div className="mt-1 flex items-center justify-between gap-3 text-caption tabular-nums text-text-secondary">
-                    <span className="min-w-0 truncate">{footerScrubberLabel}</span>
-                    <span className="shrink-0">{t("reader.bookProgress", { progress })}</span>
-                  </div>
-                </div>
-              )}
+              {book.format === "pdf" && pdfZoomControls}
+              <span className="w-8 touch:w-11" aria-hidden="true" />
             </div>
             )}
           </footer>
@@ -4020,9 +3971,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               className="glass-bar pointer-events-auto rounded-[26px] px-1 pb-1"
               onClick={(event) => event.stopPropagation()}
             >
-              {/* The scrubber is unconditional here, as it is in the desktop
-                  footer's floating card: a reader who has deliberately raised
-                  the controls is asking to move through the book. */}
+              {/* The scrubber is unconditional here: a reader who has
+                  deliberately raised the controls is asking to move through
+                  the book. */}
               {supportsScrubber && (
                 <div className="px-4 pt-3.5">
                   <ProgressScrubber
