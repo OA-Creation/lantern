@@ -13,10 +13,12 @@ Lantern's macOS checks are split by whether they open a window:
   `e2e-backup-restore`): maple's Mac, build lane. Their `route` job passes
   `want: ${{ vars.MAC_RUNNER }}` and `label: lantern-mac-build`, so they run
   beside one window job of any repository, on half the cores.
-- **A window or the simulator** (`e2e-pages`, `e2e-images`, `e2e-dock-morph`,
-  `e2e-pregloss`, `e2e-weave`, `e2e-window-chrome`, `e2e-window-zoom`,
-  `e2e-ios-sim`): maple's Mac, window lane, when `MAC_RUNNER_WINDOWS` is
-  `self`; `label: lantern-mac-window`. They went to GitHub's Macs on
+- **A window or the simulator** (`e2e-images`, `e2e-weave`,
+  `e2e-window-chrome`, `e2e-window-zoom`, `e2e-ios-sim`): maple's Mac, window
+  lane, when `MAC_RUNNER_WINDOWS` is `self`; `label: lantern-mac-window`.
+  `e2e-pages`, `e2e-dock-morph` and `e2e-pregloss`, the three that did not
+  paint on 2026-12-04, stay on GitHub's Macs (`want: hosted`) until they pass
+  on the window lane once. They went to GitHub's Macs on
   2026-12-04 because the window did not paint in the Mac CI account (see
   below); on 2026-12-06 `e2e-window-zoom` and `e2e-window-chrome` passed there.
 - Either lane overflows to GitHub's `macos-latest`: `mac-route.yml` sends a job
