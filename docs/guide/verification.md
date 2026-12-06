@@ -61,11 +61,10 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
   `mac-route.yml` picks the Mac when its switch says `self` (`MAC_RUNNER` for builds,
   `MAC_RUNNER_WINDOWS` for checks that open a window), its health probe passed within the hour,
   and its lane is not backed up (no more than one job per lane slot already queued or running
-  here: window lane 1, build lane 2). Within one queue group, `queue-select.py` keeps at most
-  two window checks and three build checks for the Mac and sends the rest straight to GitHub
-  (`mac_want: hosted`), so a big group does not queue seven deep on one Mac. This is the usual
-  self-hosted-with-fallback pattern (a router job ahead of `runs-on`); GitHub has no built-in
-  fallback.
+  here: window lane 1, build lane 2). `queue-select.py` can cap how many of one queue group's checks go to the Mac
+  (`MAC_LANES`; on 2026-12-06 GitHub's Macs were starved, so for now all of them do) and
+  passes `mac_want: hosted` to the rest. This is the usual self-hosted-with-fallback pattern
+  (a router job ahead of `runs-on`); GitHub has no built-in fallback.
 
 ## Batches
 

@@ -60,9 +60,12 @@ def load_paths(root: Path) -> dict:
 # group with seven window checks does not queue seven deep on one Mac.
 # mac-route.yml still decides for the ones kept (health, other runs' jobs).
 MAC_LANES = {
-    "window": (2, ["e2e-window-chrome", "e2e-window-zoom", "e2e-images", "e2e-weave",
-                   "e2e-ios-sim"]),  # e2e-pages, -dock-morph, -pregloss: GitHub's only for now
-    "build": (3, ["https-tls", "e2e-backup-restore", "cover-decode", "icons-check"]),
+    # 2026-12-06 evening GitHub gave the organisation no Mac for over half an
+    # hour, so every Mac check of a group stays on the Mac for now (keep = all);
+    # lower these to send the overflow to GitHub again.
+    "window": (8, ["e2e-window-chrome", "e2e-window-zoom", "e2e-images", "e2e-weave",
+                   "e2e-ios-sim", "e2e-pages", "e2e-dock-morph", "e2e-pregloss"]),
+    "build": (4, ["https-tls", "e2e-backup-restore", "cover-decode", "icons-check"]),
 }
 
 

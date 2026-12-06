@@ -46,7 +46,7 @@ jobs:
     if: format('{0}', inputs.macos) != 'false'  # unset (PR, dispatch) runs it
     uses: ./.github/workflows/mac-route.yml
     with:
-      want: hosted  # not yet passed on the Mac window lane since 2026-12-04 (docs/guide/mac-runner.md)
+      want: ${{ inputs.mac_want || vars.MAC_RUNNER_WINDOWS }}
       label: lantern-mac-window
 
   windows:
