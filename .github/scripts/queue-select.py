@@ -65,9 +65,13 @@ MAC_LANES = {
     # in a row took over half an hour). e2e-window-zoom stays on GitHub
     # (its workflow says so): on the Mac CI account the traffic lights do not
     # sit on one line (controlsLevel), a difference of that screen, not of code.
-    "window": (2, ["e2e-window-chrome", "e2e-images", "e2e-weave", "e2e-ios-sim",
+    # 2026-12-06 night: maple's Mac kept losing github.com (pdfium download in
+    # build.rs failed) and a window check took 50 minutes there, so for the
+    # 4.0.0 release every Mac check of a group goes to GitHub (keep = 0).
+    # Raise these again once the Mac's network is steady.
+    "window": (0, ["e2e-window-chrome", "e2e-images", "e2e-weave", "e2e-ios-sim",
                    "e2e-pages", "e2e-dock-morph", "e2e-pregloss", "e2e-window-zoom"]),
-    "build": (4, ["https-tls", "e2e-backup-restore", "cover-decode", "icons-check"]),
+    "build": (0, ["https-tls", "e2e-backup-restore", "cover-decode", "icons-check"]),
 }
 
 
