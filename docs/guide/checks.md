@@ -19,6 +19,7 @@ Generated from `scripts/check-*.mjs` (the first line of each one's header) and w
 | --- | --- | --- |
 | `scripts/check-app-icons.mjs` |  | `icon-composer.yml`, `icons-check.yml` |
 | `scripts/check-audit-ignores.mjs` | Every advisory `src-tauri/.cargo/audit.toml` lets through still matches a crate in Cargo.lock. | `dependency-audit.yml` |
+| `scripts/check-ci-paths.mjs` | One list of paths per check, in `.github/ci-paths/<check>.txt`. | `npm run lint` |
 | `scripts/check-color-scheme.mjs` | Every value that changes between the light and the dark sheet lives in a | `npm run lint` |
 | `scripts/check-design.mjs` | New code keeps to the design spec: tokens, shared components, the app's skeleton. | `npm run check:design`, `npm run lint` |
 | `scripts/check-doc-drift.mjs` | Code that a current doc explains does not change without the doc. | `docs-guard.yml` |

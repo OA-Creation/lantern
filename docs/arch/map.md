@@ -260,6 +260,7 @@ Loose files in `scripts/`: `check-*.mjs` are the checks (listed in [../guide/che
 | `actions/` | The shared test-assets action (cached test books) |
 | `scripts/` | Helpers the workflows run (`batch-gate.py`, the system icon renderer) |
 | `workflows/` | Every workflow; the table below says what starts each one |
+| `ci-paths/` | One list of paths per check (`<check>.txt`): the merge queue picks slow checks by them; change when a check should run for more or fewer files |
 <!-- /map -->
 
 <!-- map: docs (dirs) -->
@@ -351,5 +352,5 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 | `npm run preview` | `vite preview` |
 | `npm run tauri` | `tauri` |
 | `npm run package` | `tauri build` |
-| `npm run lint` | `eslint src/ harness/ && node scripts/check-type-scale.mjs && node scripts/check-settings-selection.mjs && node scripts/check-color-scheme.mjs && node scripts/check-platform-cfg.mjs && node scripts/check-workflow-concurrency.mjs && node scripts/check-design.mjs` |
+| `npm run lint` | `eslint src/ harness/ && node scripts/check-ci-paths.mjs && node scripts/check-type-scale.mjs && node scripts/check-settings-selection.mjs && node scripts/check-color-scheme.mjs && node scripts/check-platform-cfg.mjs && node scripts/check-workflow-concurrency.mjs && node scripts/check-design.mjs` |
 <!-- /generated -->
