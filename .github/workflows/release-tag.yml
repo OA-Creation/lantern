@@ -52,6 +52,10 @@ on:
         description: "Publish the release by itself once macOS is notarized and every asset checks out (otherwise it stays a draft)"
         type: boolean
         default: true
+      testflight_public:
+        description: "Hand the iPhone build to the public TestFlight group (off = Internal group only, no Beta App Review)"
+        type: boolean
+        default: true
 
 # The organization's default token is read-only; this run needs exactly these.
 permissions:
@@ -76,6 +80,7 @@ jobs:
       SHA: ${{ inputs.sha }}
       DRY_RUN: ${{ inputs.dry_run }}
       PUBLISH: ${{ inputs.publish }}
+      TF_PUBLIC: ${{ inputs.testflight_public }}
     steps:
       - name: Check the inputs and the commit
         id: inputs
@@ -164,7 +169,7 @@ jobs:
           gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" >/dev/null
           echo "created $TAG -> $SHA"
           if ! gh api -X POST "repos/$GH_REPO/actions/workflows/release.yml/dispatches" \
-               -f ref="$TAG" -f "inputs[tag]=$TAG" -f "inputs[publish]=$PUBLISH"; then
+               -f ref="$TAG" -f "inputs[tag]=$TAG" -f "inputs[publish]=$PUBLISH" -f "inputs[testflight_public]=$TF_PUBLIC"; then
             echo "::error::could not start release.yml on $TAG; deleting the tag again"
             gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$TAG" || true
             exit 1

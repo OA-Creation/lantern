@@ -56,6 +56,10 @@ on:
       upload:
         type: boolean
         default: true
+      public:
+        description: "Hand the build to the Public group and submit it for Beta App Review (off = Internal group only)"
+        type: boolean
+        default: true
     secrets:
       ASC_KEY_ID:
         required: false
@@ -216,7 +220,7 @@ jobs:
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          TESTFLIGHT_GROUP: Public
+          TESTFLIGHT_GROUP: ${{ inputs.public == false && 'none' || 'Public' }}
           WHAT_TO_TEST: ${{ inputs.what_to_test }}
           SKIP_REVIEW: ${{ inputs.submit_for_review && '0' || '1' }}
         run: node scripts/testflight-distribute.mjs "$BUILD_NUMBER"
