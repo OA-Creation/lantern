@@ -122,6 +122,12 @@ jobs:
     needs: batch
     if: needs.batch.outputs.run == 'true'
     uses: ./.github/workflows/e2e-mac-windows.yml
+  # Zoom's paths are narrow in the merge queue (CSS, lib.rs and tauri.conf.json
+  # changes do not trigger it); this is where those get checked.
+  window-zoom:
+    needs: batch
+    if: needs.batch.outputs.run == 'true'
+    uses: ./.github/workflows/e2e-window-zoom.yml
   https-tls:
     needs: batch
     if: needs.batch.outputs.run == 'true'

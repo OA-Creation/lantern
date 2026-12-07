@@ -59,7 +59,7 @@ jobs:
   simulator:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
-    timeout-minutes: 120
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
