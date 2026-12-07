@@ -332,7 +332,7 @@ function QaRow({
                 <button type="button" onClick={onCancelMoveOut} className="h-7 rounded-full border border-transparent px-2.5 text-caption text-text-muted hover:bg-bg-input">
                   {t("common.cancel")}
                 </button>
-                <button type="button" onClick={onConfirmMoveOut} className="h-7 rounded-full border border-border bg-bg-surface px-2.5 text-caption font-medium text-text-primary hover:bg-bg-input">
+                <button type="button" onClick={onConfirmMoveOut} className="h-7 rounded-full border border-border bg-bg-input px-2.5 text-caption font-medium text-text-primary hover:bg-bg-muted">
                   {t("qa.moveOutConfirm.confirm")}
                 </button>
               </div>
@@ -346,7 +346,7 @@ function QaRow({
                 <p className="mt-1 text-caption leading-[1.55] text-danger-text/80">{t("qa.deleteConfirm.body")}</p>
               </div>
               <div className="flex shrink-0 items-center gap-1.5 self-center">
-                <button type="button" onClick={onCancelChatDelete} className="h-7 rounded-full border border-danger-border bg-bg-surface px-2.5 text-caption text-danger-text">
+                <button type="button" onClick={onCancelChatDelete} className="h-7 rounded-full border border-danger-border bg-bg-input px-2.5 text-caption text-danger-text">
                   {t("common.cancel")}
                 </button>
                 <button type="button" onClick={onConfirmChatDelete} className="h-7 rounded-full bg-danger px-2.5 text-caption text-on-danger">
