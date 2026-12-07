@@ -162,6 +162,10 @@ pub async fn stream_chat<R: Runtime>(
     // also why the router treats a 400 as the end of the route rather than a
     // reason to tour the remaining credentials.
     let mut ask_for_usage = true;
+    // Claude served through an OpenAI-compatible gateway refuses sampling
+    // parameters just as it does on Anthropic's own API; a model the rule
+    // does not know gets one retry when a 400 blames the temperature.
+    let mut send_temperature = !crate::ai::rejects_sampling_params(model);
     // A cut-off answer carried on: DeepSeek's own API continues the text
     // itself (prefix completion, a beta address). Anything it refuses about
     // that request is asked again in the prompt form at the usual address,
@@ -180,9 +184,12 @@ pub async fn stream_chat<R: Runtime>(
             effort,
             prefix_endpoint.is_some(),
         );
-        if !ask_for_usage {
-            if let Some(object) = body.as_object_mut() {
+        if let Some(object) = body.as_object_mut() {
+            if !ask_for_usage {
                 object.remove("stream_options");
+            }
+            if !send_temperature {
+                object.remove("temperature");
             }
         }
 
@@ -218,6 +225,10 @@ pub async fn stream_chat<R: Runtime>(
             && String::from_utf8_lossy(&error_body).contains("stream_options")
         {
             ask_for_usage = false;
+            continue;
+        }
+        if send_temperature && crate::ai::body_rejects_field(status, &error_body, "temperature") {
+            send_temperature = false;
             continue;
         }
         if crate::ai::protocol_incompatible(status, &error_body) {
@@ -523,7 +534,9 @@ mod tests {
             ]
         );
         assert!(
-            !serde_json::to_string(prompted).unwrap().contains(ASSISTANT_PREFIX),
+            !serde_json::to_string(prompted)
+                .unwrap()
+                .contains(ASSISTANT_PREFIX),
             "Lantern's own role never reaches a service"
         );
     }

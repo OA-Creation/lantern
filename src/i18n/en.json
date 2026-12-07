@@ -1985,6 +1985,7 @@
   "settings.ai.testError.provider5xx": "The provider is temporarily unavailable",
   "settings.ai.testError.protocol": "The provider returned an invalid stream",
   "settings.ai.testError.request": "The URL, model, or request settings were rejected",
+  "settings.ai.testError.requestField": "The provider refused the {{field}} setting in the request",
   "settings.ai.testError.notConfigured": "No enabled API key is configured",
   "settings.ai.testError.cancelled": "The connection test was canceled",
   "settings.ai.testError.region": "The service isn't offered where you are",

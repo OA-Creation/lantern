@@ -35,6 +35,118 @@ pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 pub(crate) const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_PROVIDER_ERROR_BYTES: usize = 64 * 1024;
 
+/// A Claude model named in a model id, however a gateway spells it:
+/// `claude-sonnet-5-5`, `claude-opus-4-7-20260101`, `anthropic/claude-sonnet-5.5`,
+/// `us.anthropic.claude-opus-4-8`. Old-style ids (`claude-3-5-sonnet-…`) put
+/// the version first and come back with that version and an empty family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClaudeModel {
+    pub family: String,
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl ClaudeModel {
+    fn at_least(&self, major: u32, minor: u32) -> bool {
+        (self.major, self.minor) >= (major, minor)
+    }
+}
+
+pub(crate) fn claude_model(model: &str) -> Option<ClaudeModel> {
+    let model = model.to_ascii_lowercase();
+    let rest = &model[model.find("claude-")? + "claude-".len()..];
+    let mut tokens = rest
+        .split(['-', '.', '@', ':'])
+        .filter(|token| !token.is_empty())
+        .peekable();
+    // A version part is a short number; an eight-digit snapshot date is not.
+    let version = |token: &str| -> Option<u32> {
+        (token.len() <= 2 && token.chars().all(|ch| ch.is_ascii_digit()))
+            .then(|| token.parse().ok())
+            .flatten()
+    };
+    let first = *tokens.peek()?;
+    let family = if version(first).is_some() {
+        String::new()
+    } else {
+        tokens.next();
+        first.to_string()
+    };
+    let major = version(tokens.next()?)?;
+    let minor = tokens.next().and_then(version).unwrap_or(0);
+    Some(ClaudeModel {
+        family,
+        major,
+        minor,
+    })
+}
+
+/// Whether the model refuses a request that sets `temperature` / `top_p` /
+/// `top_k`. Anthropic removed sampling parameters from Opus 4.7 onwards, from
+/// the Claude 5 Sonnet and Haiku lines and from every Fable / Mythos model (a
+/// 400, "`temperature` is deprecated for this model"). Older Claude models
+/// and every other vendor still take Lantern's configured temperature.
+pub(crate) fn rejects_sampling_params(model: &str) -> bool {
+    let Some(claude) = claude_model(model) else {
+        return false;
+    };
+    match claude.family.as_str() {
+        "fable" | "mythos" => true,
+        "opus" => claude.at_least(4, 7),
+        "sonnet" | "haiku" => claude.at_least(5, 0),
+        _ => false,
+    }
+}
+
+/// How a Claude model takes Lantern's `none` effort ("don't think").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeNoThinking {
+    /// `thinking: {type: "disabled"}` — every model before the ones below.
+    Disabled,
+    /// Thinking cannot be turned off; the closest request is the lowest effort
+    /// (Opus 5.5 onwards, Fable / Mythos).
+    LowestEffort,
+    /// Claude Sonnet 5.5 onwards: `thinking: {type: "between_tools"}`.
+    BetweenTools,
+}
+
+pub(crate) fn claude_no_thinking(model: &str) -> ClaudeNoThinking {
+    let Some(claude) = claude_model(model) else {
+        return ClaudeNoThinking::Disabled;
+    };
+    match claude.family.as_str() {
+        "fable" | "mythos" => ClaudeNoThinking::LowestEffort,
+        "opus" if claude.at_least(5, 5) => ClaudeNoThinking::LowestEffort,
+        "sonnet" if claude.at_least(5, 5) => ClaudeNoThinking::BetweenTools,
+        _ => ClaudeNoThinking::Disabled,
+    }
+}
+
+/// Whether a 400 body says the provider will not take the named optional
+/// request field — the reactive half of [`rejects_sampling_params`], for a
+/// model id that no rule above recognises (a gateway's alias, a model newer
+/// than this build). Only the field's name is matched, so the retry is
+/// limited to requests that blamed that very field.
+pub(crate) fn body_rejects_field(status: reqwest::StatusCode, body: &[u8], field: &str) -> bool {
+    if status != reqwest::StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    text.contains(field)
+        && [
+            "deprecated",
+            "not supported",
+            "unsupported",
+            "not permitted",
+            "not allowed",
+            "unknown",
+            "unrecognized",
+            "invalid",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
 /// Keep both parts of application instructions at the same priority. Older
 /// DeepSeek templates gather system messages at the head instead of preserving
 /// their position in the conversation.
@@ -331,7 +443,10 @@ pub(crate) fn http_status_error_from_body(
         .ok()
         .map(|value| {
             // Gemini's OpenAI-compatible endpoint wraps its error in a list.
-            let value = value.as_array().and_then(|list| list.first()).unwrap_or(&value);
+            let value = value
+                .as_array()
+                .and_then(|list| list.first())
+                .unwrap_or(&value);
             let error = value.get("error").unwrap_or(value);
             (
                 sanitized_error_field(error.get("type")),
@@ -352,8 +467,20 @@ pub(crate) fn http_status_error_from_body(
     let reason = reason
         .map(|value| format!(" hint={value}"))
         .unwrap_or_default();
+    let field = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            let value = value
+                .as_array()
+                .and_then(|list| list.first())
+                .unwrap_or(&value)
+                .clone();
+            rejected_field(&value)
+        })
+        .map(|value| format!(" param={value}"))
+        .unwrap_or_default();
     crate::error::AppError::Ai(format!(
-        "AI_PROVIDER_HTTP provider={provider} status={}{}{}{reason}{hint}",
+        "AI_PROVIDER_HTTP provider={provider} status={}{}{}{reason}{field}{hint}",
         status.as_u16(),
         error_type,
         error_code,
@@ -433,9 +560,54 @@ pub(crate) fn stream_event_error(
     let reason = message_hint(error)
         .map(|value| format!(" hint={value}"))
         .unwrap_or_default();
+    let field = rejected_field(error)
+        .map(|value| format!(" param={value}"))
+        .unwrap_or_default();
     crate::error::AppError::Ai(format!(
-        "AI_STREAM_PROVIDER_ERROR provider={provider}{error_type}{error_code}{reason}"
+        "AI_STREAM_PROVIDER_ERROR provider={provider}{error_type}{error_code}{reason}{field}"
     ))
+}
+
+/// The request field a 400 blames, so "the request was refused" can say which
+/// part: OpenAI-style errors name it in `param`, Anthropic's in the message
+/// (`` `temperature` is deprecated for this model ``, `thinking.type: …`).
+/// Only a bare field path comes out — never the prose around it, which can
+/// quote the prompt.
+fn rejected_field(value: &serde_json::Value) -> Option<String> {
+    let error = value.get("error").unwrap_or(value);
+    let is_field = |candidate: &str| {
+        !candidate.is_empty()
+            && candidate.len() <= 60
+            && candidate
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic())
+            && candidate
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
+    };
+    // `model` is told apart already (`hint=model_not_found`); naming it as
+    // the refused field would only blur that.
+    let keep = |candidate: &str| is_field(candidate) && candidate != "model";
+    if let Some(param) = error.get("param").and_then(|param| param.as_str()) {
+        if keep(param) {
+            return Some(param.to_string());
+        }
+    }
+    let message = error
+        .get("message")
+        .or_else(|| value.get("message"))
+        .and_then(|message| message.as_str())?;
+    if let Some(start) = message.find('`') {
+        let rest = &message[start + 1..];
+        if let Some(end) = rest.find('`') {
+            if keep(&rest[..end]) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    let head = message.split(':').next()?.trim();
+    (message.contains(':') && keep(head)).then(|| head.to_string())
 }
 
 fn sanitized_error_field(value: Option<&serde_json::Value>) -> Option<String> {
@@ -465,6 +637,84 @@ mod tests {
             role: role.to_string(),
             content: content.to_string(),
         }
+    }
+
+    #[test]
+    fn claude_model_ids_are_read_however_a_gateway_spells_them() {
+        use super::{claude_model, rejects_sampling_params, ClaudeModel};
+        let model = |family: &str, major, minor| ClaudeModel {
+            family: family.into(),
+            major,
+            minor,
+        };
+        assert_eq!(
+            claude_model("claude-sonnet-5-5"),
+            Some(model("sonnet", 5, 5))
+        );
+        assert_eq!(
+            claude_model("anthropic/claude-sonnet-5.5"),
+            Some(model("sonnet", 5, 5))
+        );
+        assert_eq!(
+            claude_model("us.anthropic.claude-opus-4-8"),
+            Some(model("opus", 4, 8))
+        );
+        assert_eq!(
+            claude_model("claude-opus-4-5-20251101"),
+            Some(model("opus", 4, 5))
+        );
+        assert_eq!(
+            claude_model("claude-opus-4@20250514"),
+            Some(model("opus", 4, 0))
+        );
+        assert_eq!(
+            claude_model("claude-3-5-sonnet-20241022"),
+            Some(model("", 3, 5))
+        );
+        assert_eq!(claude_model("deepseek-chat"), None);
+        assert!(rejects_sampling_params("anthropic/claude-haiku-5.5"));
+        assert!(rejects_sampling_params("claude-mythos-5-2"));
+        assert!(!rejects_sampling_params("claude-opus-4-6"));
+        assert!(!rejects_sampling_params("claude-3-7-sonnet-latest"));
+        assert!(!rejects_sampling_params("gpt-5.5"));
+    }
+
+    #[test]
+    fn a_refused_request_names_the_field_but_never_the_prose() {
+        let anthropic = br#"{"type":"error","error":{"type":"invalid_request_error","message":"`temperature` is deprecated for this model."}}"#;
+        let error = http_status_error_from_body(
+            "Anthropic",
+            reqwest::StatusCode::BAD_REQUEST,
+            None,
+            anthropic,
+        )
+        .to_string();
+        assert!(error.contains("param=temperature"), "{error}");
+        assert!(!error.contains("deprecated"), "{error}");
+        let openai = br#"{"error":{"message":"Unsupported value","type":"invalid_request_error","param":"reasoning_effort","code":"unsupported_value"}}"#;
+        let error = http_status_error_from_body(
+            "OpenAI-compatible",
+            reqwest::StatusCode::BAD_REQUEST,
+            None,
+            openai,
+        )
+        .to_string();
+        assert!(error.contains("param=reasoning_effort"), "{error}");
+        // A message that is prose, not a field, names nothing.
+        let prose = br#"{"error":{"message":"Your prompt: hello world was refused","type":"invalid_request_error"}}"#;
+        let error = http_status_error_from_body("x", reqwest::StatusCode::BAD_REQUEST, None, prose)
+            .to_string();
+        assert!(!error.contains("param="), "{error}");
+        assert!(super::body_rejects_field(
+            reqwest::StatusCode::BAD_REQUEST,
+            anthropic,
+            "temperature"
+        ));
+        assert!(!super::body_rejects_field(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            anthropic,
+            "temperature"
+        ));
     }
 
     #[test]
@@ -832,7 +1082,14 @@ mod tests {
         for (status, body, hint) in cases {
             let message = error_for(status, body);
             assert!(message.contains(hint), "{message}");
-            for prose in ["Not Exist", "llama9", "gemini-9", "65536", "210000", "无可用渠道"] {
+            for prose in [
+                "Not Exist",
+                "llama9",
+                "gemini-9",
+                "65536",
+                "210000",
+                "无可用渠道",
+            ] {
                 assert!(!message.contains(prose), "{message}");
             }
         }
@@ -845,7 +1102,10 @@ mod tests {
             r#"{"error":{"message":"Invalid URL (POST /v1/v1/chat/completions)","type":"invalid_request_error"}}"#,
         );
         assert!(!message.contains("hint="), "{message}");
-        let message = error_for(429, r#"{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}"#);
+        let message = error_for(
+            429,
+            r#"{"error":{"message":"Rate limit reached for requests","type":"requests","code":"rate_limit_exceeded"}}"#,
+        );
         assert!(!message.contains("hint="), "{message}");
     }
 
