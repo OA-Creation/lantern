@@ -458,3 +458,11 @@ test("ci.yaml checks the version files and the notes", () => {
   assert.match(ci, /node scripts\/bump-version\.mjs --check/);
   assert.match(ci, /node scripts\/release-notes\.mjs check/);
 });
+
+test("a stable release points iPhone readers at TestFlight; a rehearsal does not", () => {
+  const stable = renderReleaseBody(SOURCE, { tag: "v4.1.0", repo: "o/r", build: BUILD });
+  assert.match(stable, /\*\*iPhone\*\*（iOS 15 或更高版本）：通过 \[TestFlight 公开测试\]\(https:\/\/testflight\.apple\.com\/join\//);
+  assert.match(stable, /\*\*iPhone\*\* \(iOS 15 or later\): install through the \[TestFlight public link\]/);
+  const rehearsal = renderReleaseBody(SOURCE, { tag: "v4.1.0-rc.1", repo: "o/r", build: BUILD, version: "4.1.0" });
+  assert.doesNotMatch(rehearsal, /\*\*iPhone\*\*/);
+});

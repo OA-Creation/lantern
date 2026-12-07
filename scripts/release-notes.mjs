@@ -237,7 +237,7 @@ const SIGNING = {
  * release body and the Windows one cannot know how macOS was signed, which is
  * how v2.9.0 once claimed notarization with no macOS asset at all.
  */
-export function renderDownload(lang, { version, macos, windows, android = null }) {
+export function renderDownload(lang, { version, macos, windows, android = null, iphone = false }) {
   const zh = lang === "zh";
   const out = [`### ${DOWNLOAD_TITLE[lang]}`, ""];
   if (macos.result === "success") {
@@ -269,6 +269,15 @@ export function renderDownload(lang, { version, macos, windows, android = null }
   }
   // `android` is null for callers from before the APK was part of a release.
   if (android) out.push(...renderAndroidDownload(lang, version, android));
+  // A stable tag uploads the iPhone build to TestFlight (release.yml); iOS has
+  // no installer a reader could download, so the page points at the public link.
+  if (iphone) {
+    out.push(
+      zh
+        ? `- **iPhone**（iOS 15 或更高版本）：通过 [TestFlight 公开测试](${TESTFLIGHT_PUBLIC_LINK}) 安装。苹果只允许从 App Store 或 TestFlight 装 App，所以没有安装包可下载；新版本要等苹果审核通过后才出现在链接里。`
+        : `- **iPhone** (iOS 15 or later): install through the [TestFlight public link](${TESTFLIGHT_PUBLIC_LINK}). Apple only allows apps from the App Store or TestFlight, so there is no installer to download; a new version shows up there once Apple's beta review passes.`,
+    );
+  }
   out.push(
     zh
       ? "- 下载区其余文件供应用内自动更新使用，无需下载。"
@@ -304,6 +313,9 @@ function renderAndroidDownload(lang, version, { result, key = "release" }) {
   ];
 }
 
+// README's download table links the same page.
+export const TESTFLIGHT_PUBLIC_LINK = "https://testflight.apple.com/join/pKFwZ8Zh";
+
 const PRERELEASE_NOTICE = {
   zh: "这是一个预发布版本，只供测试。应用内的更新提示不会推送它——更新检查只读取正式发布。",
   en: "This is a pre-release, published for testing only. The in-app updater will not offer it: update checks read the latest stable release.",
@@ -337,7 +349,7 @@ export function renderReleaseBody(source, { tag, repo, build = null, version = t
     if (block?.preface.length) out.push(...block.preface, "");
     if (block) out.push(...renderChanges(block, lang));
     else out.push(FALLBACK_PREFACE[lang](tag), "");
-    if (build) out.push(...renderDownload(lang, { version, ...build }), "");
+    if (build) out.push(...renderDownload(lang, { version, iphone: !prerelease, ...build }), "");
     if (!block && repo) {
       out.push(
         lang === "zh"
