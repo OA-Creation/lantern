@@ -6,9 +6,14 @@
 // keeps the spans it already rendered, so a unit animates once, when it first
 // appears; the units of one chunk are staggered so the chunk lands as a wave.
 //
-// Delays are remembered by position in `delays`, which the caller keeps across
-// renders: a unit gets its delay the first time it is seen and keeps it, so a
-// re-render while it is still animating never moves its start. Like the other
+// Each unit's delay and the moment it was first seen are remembered by
+// position in `memory`, which the caller keeps across renders: a unit gets its
+// delay the first time it is seen and keeps it, so a re-render while it is
+// still animating never moves its start. Once its reveal has had time to end,
+// the unit renders without the class: if anything ever remounts the element
+// it sits in (a paragraph that becomes a list item as its marker arrives, a
+// component that changes type), the word stays in focus instead of blurring
+// in a second time. Mounting alone must never replay a finished reveal. Like the other
 // plugins this only adds `span` elements around existing text, so it cannot
 // introduce markup. Written against a minimal structural node type for the
 // same reason as `plugins.ts`.
@@ -35,21 +40,47 @@ const SKIP = new Set(["code", "pre", "a"]);
 const CJK = "\\u2E80-\\u9FFF\\uF900-\\uFAFF\\u3000-\\u303F\\uFF00-\\uFFEF";
 const UNIT = new RegExp(`[${CJK}]|[^\\s${CJK}]+\\s*|\\s+`, "g");
 
+/**
+ * How long one unit's reveal runs: `--motion-base` in index.css, which
+ * `.ai-ink` animates over, plus a frame of slack. Past its delay and this, a
+ * unit is settled and is rendered still.
+ */
+export const INK_REVEAL_MS = 360 + 40;
+
+/** What the reveal remembers across the renders of one streaming answer. */
+export interface InkMemory {
+  /** Stagger delay of each unit, by position. */
+  delays: number[];
+  /** When each unit was first rendered (`performance.now()` clock), by position. */
+  seenAt: number[];
+}
+
+export function newInkMemory(): InkMemory {
+  return { delays: [], seenAt: [] };
+}
+
+const clock = (): number =>
+  typeof performance !== "undefined" ? performance.now() : Date.now();
+
 export function inkUnits(text: string): string[] {
   return text.match(UNIT) ?? [];
 }
 
-export function rehypeInkReveal(options: { delays: number[] }) {
-  const { delays } = options;
+export function rehypeInkReveal(options: { memory: InkMemory; now?: () => number }) {
+  const { memory, now = clock } = options;
+  const { delays, seenAt } = memory;
   return (tree: HNode) => {
     const seenBefore = delays.length;
+    const renderedAt = now();
     let index = 0;
 
-    const delayFor = (at: number): number => {
+    /** The unit's delay while its reveal may still be running; null once settled. */
+    const revealFor = (at: number): number | null => {
       if (at >= delays.length) {
         delays.push(Math.min((at - seenBefore) * INK_STAGGER_MS, INK_STAGGER_MAX_MS));
+        seenAt.push(renderedAt);
       }
-      return delays[at];
+      return renderedAt - seenAt[at] >= delays[at] + INK_REVEAL_MS ? null : delays[at];
     };
 
     const walk = (node: HNode) => {
@@ -64,13 +95,17 @@ export function rehypeInkReveal(options: { delays: number[] }) {
               next.push({ type: "text", value: unit });
               continue;
             }
-            const delay = delayFor(index++);
+            const delay = revealFor(index++);
+            // A settled unit keeps its span, so the element in its slot does
+            // not change type, but loses the class that animates it.
             next.push({
               type: "element",
               tagName: "span",
-              properties: delay
-                ? { className: ["ai-ink"], style: `animation-delay:${delay}ms` }
-                : { className: ["ai-ink"] },
+              properties: delay === null
+                ? {}
+                : delay
+                  ? { className: ["ai-ink"], style: `animation-delay:${delay}ms` }
+                  : { className: ["ai-ink"] },
               children: [{ type: "text", value: unit }],
             });
           }

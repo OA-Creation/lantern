@@ -9,7 +9,14 @@ import i18next from "i18next";
 import { initReactI18next } from "react-i18next";
 import AiMarkdown from "../src/components/ai-markdown/AiMarkdown.ts";
 import { settleStreamingTail } from "../src/components/ai-markdown/streaming-tail.ts";
-import { INK_STAGGER_MAX_MS, inkUnits } from "../src/components/ai-markdown/ink-reveal.ts";
+import {
+  INK_REVEAL_MS,
+  INK_STAGGER_MAX_MS,
+  inkUnits,
+  newInkMemory,
+  rehypeInkReveal,
+} from "../src/components/ai-markdown/ink-reveal.ts";
+import { CHAT_COMPONENTS, COMPACT_COMPONENTS } from "../src/components/ai-markdown/AiMarkdown.ts";
 
 // Streaming is where a marker layer falls over: mid-stream the text ends in
 // half a marker, and a naive renderer flashes raw `==` or reshapes a line a
@@ -176,6 +183,42 @@ test("a settled answer carries no ink spans at all", () => {
     createElement(AiMarkdown, { size: "chat", streaming: false, children: "The present perfect." }),
   );
   assert.ok(!html.includes("ai-ink"), html);
+});
+
+// A paragraph of hast text, as react-markdown hands it to the rehype plugins.
+function paragraph(text: string) {
+  return { type: "root", children: [{ type: "element", tagName: "p", children: [{ type: "text", value: text }] }] };
+}
+type Span = { properties?: { className?: string[] } };
+function inked(tree: ReturnType<typeof paragraph>): boolean[] {
+  const spans = (tree.children[0].children as Span[]);
+  return spans.map((span) => (span.properties?.className ?? []).includes("ai-ink"));
+}
+
+test("a unit whose reveal has ended renders still, so a remount never replays it", () => {
+  const memory = newInkMemory();
+  let clock = 1000;
+  const run = (text: string) => {
+    const tree = paragraph(text);
+    rehypeInkReveal({ memory, now: () => clock })(tree);
+    return inked(tree);
+  };
+  assert.deepEqual(run("现在"), [true, true]);
+  clock += 50;
+  // Still inside their reveal: the first two keep animating; the new one starts.
+  assert.deepEqual(run("现在完"), [true, true, true]);
+  clock += INK_STAGGER_MAX_MS + INK_REVEAL_MS;
+  // Every unit seen so far has finished; only the newly arrived one animates.
+  assert.deepEqual(run("现在完成"), [false, false, false, true]);
+});
+
+test("chat overrides keep one identity, so React never remounts a streamed paragraph", () => {
+  // react-markdown uses each override as the element's component type; one
+  // made fresh per render remounts the element and replays its ink reveal on
+  // every chunk (the blurred-answer bug). Module-level objects are the guard.
+  assert.equal(typeof CHAT_COMPONENTS.p, "function");
+  assert.equal(CHAT_COMPONENTS.a, COMPACT_COMPONENTS.a);
+  assert.equal(CHAT_COMPONENTS.blockquote, COMPACT_COMPONENTS.blockquote);
 });
 
 // --- block reveal ----------------------------------------------------------

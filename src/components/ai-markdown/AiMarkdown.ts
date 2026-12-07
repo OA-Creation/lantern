@@ -8,7 +8,7 @@
 // sanitising pipeline — raw HTML is never parsed, URL schemes go through the
 // same transform the chat pipeline already used — and the remark plugins only
 // rearrange mdast nodes, so no marker can smuggle markup in.
-import { createElement as h, useState, type ReactNode } from "react";
+import { createContext, createElement as h, useContext, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Info } from "../icons.ts";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
@@ -30,7 +30,7 @@ import {
   type LanternMarksOptions,
 } from "./plugins.ts";
 import { AI_PROSE_CHAT, AI_PROSE_COMPACT, ANSWER_LEAD_CLASS } from "./prose.ts";
-import { rehypeBlockReveal, rehypeInkReveal } from "./ink-reveal.ts";
+import { newInkMemory, rehypeBlockReveal, rehypeInkReveal } from "./ink-reveal.ts";
 import { settleStreamingTail } from "./streaming-tail.ts";
 
 export type AiProseSize = "chat" | "compact";
@@ -79,6 +79,74 @@ function isLeadParagraph(node: ExtraProps["node"]): boolean {
 // lose their anchor (a card is not a navigation surface).
 const INLINE_ELEMENTS = ["p", "strong", "em", "code", "mark", "del", "br"];
 
+// What the overridden elements need from the call site. It reaches them
+// through context rather than through closures because react-markdown uses
+// each override as the element's component type: a function made fresh on
+// every render is a new type, so React would unmount and remount that element
+// — and everything inside it — on every streamed chunk. Mid-stream that
+// restarted the ink reveal of every word already shown, over and over, so
+// whole paragraphs sat blurred or invisible until the answer ended. The
+// overrides below are made once, at module level, and never change identity.
+interface RenderContext {
+  size: AiProseSize;
+  sources?: CitedSource[];
+  onNavigateToSource?: (source: CitedSource) => void;
+  quotes?: QuotedSource[];
+  onNavigateToQuote?: (quote: QuotedSource) => void;
+  quoteLabel?: (quote: QuotedSource) => string;
+}
+
+const RenderContextValue = createContext<RenderContext>({ size: "chat" });
+const RenderContextProvider = RenderContextValue.Provider;
+
+// `className` is passed through on the blocks so the streaming reveal
+// (`rehypeBlockReveal`, `.ai-block-in`) reaches them.
+const Blockquote: Components["blockquote"] = ({ node, className: cls, children: kids }) => {
+  const tag = node?.properties?.dataAlert as AlertTag | undefined;
+  return tag ? h(AlertStrip, { tag }, kids) : h("blockquote", { className: cls }, kids);
+};
+
+// The answer column is width-capped and table cells will not shrink below
+// their content, so a wide table has to scroll on its own rather than widen
+// the whole surface.
+const Table: Components["table"] = ({ className: cls, children: kids }) => {
+  const { size } = useContext(RenderContextValue);
+  return h(
+    "div",
+    { className: `${size === "chat" ? "my-3 overflow-x-auto" : "my-2 overflow-x-auto"}${cls ? ` ${cls}` : ""}` },
+    h("table", null, kids),
+  );
+};
+
+const Anchor: Components["a"] = ({ href, children: kids }) => {
+  const { sources, onNavigateToSource, quotes, onNavigateToQuote, quoteLabel } = useContext(RenderContextValue);
+  const marker = citationMarkerFromHref(href);
+  const source = marker ? sources?.find((candidate) => candidate.marker === marker) : undefined;
+  if (source) {
+    return h(CitationChip, {
+      source,
+      onClick: onNavigateToSource ? () => onNavigateToSource(source) : undefined,
+    });
+  }
+  const quoteMarker = quoteMarkerFromHref(href);
+  const quote = quoteMarker ? quotes?.find((candidate) => candidate.marker === quoteMarker) : undefined;
+  if (quote) {
+    return h(QuoteChip, {
+      quote,
+      label: quoteLabel?.(quote) ?? quote.bookTitle,
+      onClick: onNavigateToQuote ? () => onNavigateToQuote(quote) : undefined,
+    });
+  }
+  return h("a", { href }, kids);
+};
+
+// Models write section headings as a lone bold line; space it like one.
+const ChatParagraph: Components["p"] = ({ node, className: cls, children: kids }) =>
+  h("p", { className: [isLeadParagraph(node) ? ANSWER_LEAD_CLASS : "", cls ?? ""].filter(Boolean).join(" ") || undefined }, kids);
+
+export const COMPACT_COMPONENTS: Components = { blockquote: Blockquote, table: Table, a: Anchor };
+export const CHAT_COMPONENTS: Components = { ...COMPACT_COMPONENTS, p: ChatParagraph };
+
 export interface AiMarkdownProps {
   children: string;
   size: AiProseSize;
@@ -113,11 +181,11 @@ export default function AiMarkdown({
   quoteLabel,
   className,
 }: AiMarkdownProps) {
-  // Per-unit reveal delays for the answer now streaming; see ink-reveal.ts.
+  // Per-unit reveal timing for the answer now streaming; see ink-reveal.ts.
   // A fresh list each time streaming starts, so the next answer through this
   // surface staggers from its own first word.
-  const [ink, setInk] = useState(() => ({ streaming, delays: [] as number[] }));
-  if (ink.streaming !== streaming) setInk({ streaming, delays: [] });
+  const [ink, setInk] = useState(() => ({ streaming, memory: newInkMemory() }));
+  if (ink.streaming !== streaming) setInk({ streaming, memory: newInkMemory() });
 
   let text = children;
   if (streaming) text = settleStreamingTail(text);
@@ -125,51 +193,7 @@ export default function AiMarkdown({
   if (quotes?.length) text = markdownWithQuoteLinks(text, quotes);
 
   const marksOptions: LanternMarksOptions = { highlightTerm };
-  const components: Components = {
-    // `className` is passed through on the blocks so the streaming reveal
-    // (`rehypeBlockReveal`, `.ai-block-in`) reaches them.
-    blockquote: ({ node, className: cls, children: kids }) => {
-      const tag = node?.properties?.dataAlert as AlertTag | undefined;
-      return tag ? h(AlertStrip, { tag }, kids) : h("blockquote", { className: cls }, kids);
-    },
-    // The answer column is width-capped and table cells will not shrink below
-    // their content, so a wide table has to scroll on its own rather than
-    // widen the whole surface.
-    table: ({ className: cls, children: kids }) => h(
-      "div",
-      { className: `${size === "chat" ? "my-3 overflow-x-auto" : "my-2 overflow-x-auto"}${cls ? ` ${cls}` : ""}` },
-      h("table", null, kids),
-    ),
-    a: ({ href, children: kids }) => {
-      const marker = citationMarkerFromHref(href);
-      const source = marker
-        ? sources?.find((candidate) => candidate.marker === marker)
-        : undefined;
-      if (source) {
-        return h(CitationChip, {
-          source,
-          onClick: onNavigateToSource ? () => onNavigateToSource(source) : undefined,
-        });
-      }
-      const quoteMarker = quoteMarkerFromHref(href);
-      const quote = quoteMarker
-        ? quotes?.find((candidate) => candidate.marker === quoteMarker)
-        : undefined;
-      if (quote) {
-        return h(QuoteChip, {
-          quote,
-          label: quoteLabel?.(quote) ?? quote.bookTitle,
-          onClick: onNavigateToQuote ? () => onNavigateToQuote(quote) : undefined,
-        });
-      }
-      return h("a", { href }, kids);
-    },
-  };
-  if (size === "chat") {
-    // Models write section headings as a lone bold line; space it like one.
-    components.p = ({ node, className: cls, children: kids }) =>
-      h("p", { className: [isLeadParagraph(node) ? ANSWER_LEAD_CLASS : "", cls ?? ""].filter(Boolean).join(" ") || undefined }, kids);
-  }
+  const context: RenderContext = { size, sources, onNavigateToSource, quotes, onNavigateToQuote, quoteLabel };
 
   return h(
     "div",
@@ -178,13 +202,13 @@ export default function AiMarkdown({
         className ? ` ${className}` : ""
       }`,
     },
-    h(Markdown, {
+    h(RenderContextProvider, { value: context }, h(Markdown, {
       remarkPlugins: [remarkGfm, remarkLanternAlerts, [remarkLanternMarks, marksOptions]],
-      rehypePlugins: streaming ? [...(inline ? [] : [rehypeBlockReveal]), [rehypeInkReveal, { delays: ink.delays }]] : [],
+      rehypePlugins: streaming ? [...(inline ? [] : [rehypeBlockReveal]), [rehypeInkReveal, { memory: ink.memory }]] : [],
       urlTransform: citationUrlTransform,
-      components,
+      components: size === "chat" ? CHAT_COMPONENTS : COMPACT_COMPONENTS,
       ...(inline ? { allowedElements: INLINE_ELEMENTS, unwrapDisallowed: true } : {}),
       children: text,
-    }),
+    })),
   );
 }
