@@ -1676,7 +1676,7 @@ export const FIXTURES: Record<string, Fixture> = {
     ratioPercent: 60,
     providers: ["openai"],
   },
-  get_book_difficulty: (a: Args) => promoDifficulty(a.bookId ?? a.book_id) ?? ({
+  get_book_difficulty: (a: Args) => difficultyGapOverride(a.bookId ?? a.book_id) ?? promoDifficulty(a.bookId ?? a.book_id) ?? ({
     bookId: String(a.bookId ?? a.book_id ?? BOOKS[0].id),
     status: "ready",
     totalTokens: 84_000,
@@ -1766,6 +1766,49 @@ export const FIXTURES: Record<string, Fixture> = {
   },
   export_vocab_backup: { version: 1, words: VOCAB.slice(), exported_at: nowMs() },
 };
+
+/**
+ * `?difficulty=<state>`: every book's difficulty row in one of the states that
+ * carry no figure, so the open-book card and the book page can be looked at
+ * in each — `noText` (a count that found no words), `legacyEmpty` (the
+ * "too short, 0 words" row older versions wrote for the same thing), `drm`,
+ * `tooShort`, `unsupported`, `failed`, `running`, `pending`.
+ */
+function difficultyGapOverride(bookId: unknown): Record<string, unknown> | null {
+  let state: string | null = null;
+  try {
+    state = new URLSearchParams(location.search).get("difficulty");
+  } catch {
+    return null;
+  }
+  const rows: Record<string, { status: string; totalTokens: number; error: string | null }> = {
+    noText: { status: "failed", totalTokens: 0, error: "NO_READABLE_TEXT" },
+    legacyEmpty: { status: "too_short", totalTokens: 0, error: null },
+    drm: { status: "failed", totalTokens: 0, error: "EPUB_DRM_PROTECTED" },
+    tooShort: { status: "too_short", totalTokens: 1_840, error: null },
+    unsupported: { status: "unsupported", totalTokens: 0, error: null },
+    failed: { status: "failed", totalTokens: 0, error: "EPUB error: invalid zip archive" },
+    running: { status: "running", totalTokens: 0, error: null },
+    pending: { status: "pending", totalTokens: 0, error: null },
+  };
+  const row = state ? rows[state] : undefined;
+  if (!row) return null;
+  return {
+    bookId: String(bookId ?? ""),
+    distinctWords: 0,
+    band1: 0,
+    band2: 0,
+    band3: 0,
+    band4: 0,
+    band5: 0,
+    bandUnlisted: 0,
+    sourceSha256: null,
+    computedAt: null,
+    override: null,
+    stale: false,
+    ...row,
+  };
+}
 
 /**
  * `get_book_difficulty` on the promo shelf, for the two books the open-book

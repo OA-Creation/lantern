@@ -5,7 +5,7 @@ import { AlertCircle, ChevronDown, ChevronUp, X } from "./icons.ts";
 import Button from "./ui/Button";
 import RidgeChart from "./RidgeChart";
 import type { Book } from "../hooks/useBooks";
-import { useBookDifficulty, getBookDifficulty, type BookDifficulty } from "../hooks/useBookDifficulty";
+import { useBookDifficulty, getBookDifficulty, difficultyGap, type BookDifficulty } from "../hooks/useBookDifficulty";
 import { useBookDifficultySections, useReadingPace, useVocabPassRates } from "../hooks/useOpenCardData";
 import { useOcrPackage } from "../hooks/useOcrPackage";
 import { useOcrJob } from "../hooks/useOcrJob";
@@ -282,7 +282,8 @@ export default function BookOpenCard({ book, onClose, onContinue, onHideForever 
 
   function renderNoConclusion() {
     if (!difficulty) return null;
-    if (difficulty.status === "too_short") {
+    const gap = difficultyGap(difficulty);
+    if (gap === "tooShort") {
       return (
         <>
           <h2 className="m-0 font-serif text-title leading-[1.5] text-text-primary">{t("bookOpenCard.tooShortHeading")}</h2>
@@ -292,7 +293,7 @@ export default function BookOpenCard({ book, onClose, onContinue, onHideForever 
         </>
       );
     }
-    if (difficulty.status === "unsupported") {
+    if (gap === "unsupported") {
       return (
         <>
           <h2 className="m-0 font-serif text-title leading-[1.5] text-text-primary">{t("bookOpenCard.unsupportedHeading")}</h2>
@@ -300,10 +301,28 @@ export default function BookOpenCard({ book, onClose, onContinue, onHideForever 
         </>
       );
     }
+    if (gap === "drm") {
+      return (
+        <>
+          <h2 className="m-0 font-serif text-title leading-[1.5] text-text-primary">{t("bookOpenCard.drmHeading")}</h2>
+          <p className="mt-2 text-body leading-[1.7] text-text-secondary">{t("bookOpenCard.drmBody")}</p>
+        </>
+      );
+    }
+    // A failed reading — no words found, or anything else — can go another
+    // way on a second try (a newer version, a replaced file), so it offers one.
+    const noText = gap === "noText";
     return (
       <>
-        <h2 className="m-0 font-serif text-title leading-[1.5] text-text-primary">{t("bookOpenCard.genericFailedHeading")}</h2>
-        <p className="mt-2 text-body leading-[1.7] text-text-secondary">{t("bookOpenCard.genericFailedBody")}</p>
+        <h2 className="m-0 font-serif text-title leading-[1.5] text-text-primary">
+          {t(noText ? "bookOpenCard.noTextHeading" : "bookOpenCard.genericFailedHeading")}
+        </h2>
+        <p className="mt-2 text-body leading-[1.7] text-text-secondary">
+          {t(noText ? "bookOpenCard.noTextBody" : "bookOpenCard.genericFailedBody")}
+        </p>
+        <div className="mt-4">
+          <Button variant="secondary" onClick={() => void compute()}>{t("bookOpenCard.recompute")}</Button>
+        </div>
       </>
     );
   }
