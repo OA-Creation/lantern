@@ -75,6 +75,13 @@ android {
             optimization {
                enable = true
             }
+            // The APK is downloaded directly, not through Google Play (which
+            // recompresses for delivery). Stored uncompressed, the 57 MB
+            // liblantern_lib.so made the APK 58 MB against a 27 MB dmg;
+            // compressed, Android extracts it once at install instead.
+            packaging {
+                jniLibs.useLegacyPackaging = true
+            }
             proguardFiles(
                 *fileTree(".") {
                   include("**/*.pro")
