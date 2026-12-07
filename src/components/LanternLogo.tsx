@@ -3,7 +3,8 @@ interface LanternLogoProps {
   className?: string;
 }
 
-/** The app icon, in the paper or the night colouring to match the theme.
+/** The app icon (head-only crop of the portrait). The two files are the
+ *  same picture today; the pair stays so a theme can have its own.
  *  Both files come from `scripts/build-app-icons.mjs`. */
 export default function LanternLogo({ size = 32, className = "" }: LanternLogoProps) {
   return (

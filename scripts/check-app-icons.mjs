@@ -14,7 +14,7 @@ const sha = (rel) => createHash("sha256").update(readFileSync(join(root, rel))).
 const manifest = JSON.parse(readFileSync(join(root, "assets/icon-src/manifest.json"), "utf8"));
 const problems = [];
 
-const onDisk = readdirSync(join(root, "assets/icon-src")).filter((f) => f.endsWith(".svg")).sort();
+const onDisk = readdirSync(join(root, "assets/icon-src")).filter((f) => f.endsWith(".png")).sort();
 for (const f of onDisk) {
   if (!(f in manifest.sources)) problems.push(`source ${f} is not in the manifest`);
   else if (sha(`assets/icon-src/${f}`) !== manifest.sources[f]) problems.push(`source ${f} changed since the icons were built`);
@@ -26,7 +26,7 @@ for (const [rel, want] of Object.entries(manifest.outputs)) {
   else if (sha(rel) !== want) problems.push(`${rel} is not the file the sources produced`);
 }
 
-// The Icon Composer document draws the same cat: every layer it names exists.
+// The Icon Composer document draws the same portrait: every layer it names exists.
 const icon = "src-tauri/icons/AppIcon.icon";
 const doc = JSON.parse(readFileSync(join(root, icon, "icon.json"), "utf8"));
 const named = doc.groups.flatMap((g) => g.layers).flatMap((l) => [l["image-name"], ...(l["image-name-specializations"] ?? []).map((s) => s.value)]).filter(Boolean);
