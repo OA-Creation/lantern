@@ -13,7 +13,7 @@ Every release walks these in order; automation does not skip any of them. The nu
 
 0. Health check and patrol (step 0): `npm run patrol` is green and the user has seen `overview.jpg`.
 1. Notes file, version bump, release-candidate table (steps 2–4).
-2. **The user confirms in words** (`确认发布 v{version}`) — only then the tag is pushed (step 5).
+2. **The user confirms in words** (`确认发布 v{version}`) — only then the tag is created (step 5).
 3. Read the `release-notes` job's asset table on the run page (step 6).
 4. **Confirm notarization** in the macOS build log: `Notarizing Finished … Accepted` then `Stapling` (step 7). A pre-release or rehearsal takes the ad-hoc path and never shows these, so a passed rehearsal proves nothing about signing.
 5. Publish the draft (step 8).
@@ -43,12 +43,19 @@ Every release walks these in order; automation does not skip any of them. The nu
 
 4. **Release candidate**: run the `Release candidate` workflow (Actions tab, `release-candidate.yml`) on that commit. It runs every real-window check, the iPhone simulator smoke test and the sync tests, and writes one result table on the run page. Show the user the table; a red row is a decision for them, not something to push past.
 
-5. **Tag — only after the user confirms the release in words** (`确认发布 v{version}`): `git tag -a v{version} -m "v{version}"` and `git push origin v{version}`. Cloud sessions cannot push tags; this runs on the user's Mac.
+5. **Tag — only after the user confirms the release in words** (`确认发布 v{version}`). Either way works; the one-click release is the default because it runs from anywhere:
+   - **One click** (cloud sessions included): run `release-tag.yml` on `main` with the version and the full SHA of the commit the release candidate ran on:
+     ```bash
+     gh api -X POST repos/OA-Creation/lantern/actions/workflows/release-tag.yml/dispatches \
+       -f ref=main -f 'inputs[version]={version}' -f 'inputs[sha]=<full sha>'
+     ```
+     It checks that the commit is on `main` with green `CI ok` and `Queue ok`, that the version files and `docs/releases/v{version}.md` agree, and that the tag and release do not exist; then it creates the annotated tag and dispatches `release.yml` on it (a tag made with the workflow token starts no workflow by itself, a dispatch does). Add `-f 'inputs[dry_run]=true'` to run the checks without tagging. Its run page links the `release.yml` run. By default (`publish`) `release.yml` then publishes the release itself — the user's one confirmation covers it — but only when `build-macos`'s *Confirm notarization* step found the stapled ticket and Gatekeeper's "Notarized Developer ID", Windows and the APK are on the release, the notes reached `latest.json` and the asset check passed; otherwise the release stays a draft and the job warns why. Steps 7 and 8 are then already done by the machine; still check TestFlight (step 6) and `latest.json` (step 10). `-f 'inputs[publish]=false'` keeps the draft for a manual look.
+   - **By hand**, on the user's Mac: `git tag -a v{version} -m "v{version}"` and `git push origin v{version}`.
 
 6. Wait for the release workflow: `gh run list --workflow=release.yml --limit 1 --json status,conclusion,databaseId`. One tag now does everything:
    - `prepare` checks the version files against the tag and renders the notes from `docs/releases/v{version}.md`;
    - the macOS and Windows builds create the draft release with that body (and `latest.json` with the same notes);
-   - `build-android` runs `android-build.yml` (APKs, Kotlin tests, manifest check, emulator launch and import), signing with the release key on a pushed tag; `release-notes` attaches `Lantern_{version}_arm64.apk` only if that whole run passed. The APK goes out as a direct download (no Play Store); the Android app's update prompt links to it by that exact name;
+   - `build-android` runs `android-build.yml` (APKs, Kotlin tests, manifest check, emulator launch and import), signing with the release key on a tag (pushed, or created by `release-tag.yml`); `release-notes` attaches `Lantern_{version}_arm64.apk` only if that whole run passed. The APK goes out as a direct download (no Play Store); the Android app's update prompt links to it by that exact name;
    - `release-notes` adds the download section from the real build results, re-syncs `latest.json`, checks the seven assets by name and size and sets their display names (「macOS 安装包（Apple Silicon）」「Windows 安装包」「Android 安装包」, the rest 「自动更新用，无需下载」) — its run page shows the table;
    - `testflight` builds the iPhone app, uploads it with "What to Test" from the same notes, adds it to the public group and submits it for Beta App Review (stable tags only; a pre-release runs the unsigned build only). It is independent: a failure there does not touch the desktop release, and vice versa. Re-run it alone from the `iOS TestFlight` workflow's button if needed.
    - **Check TestFlight before calling the release done**: the `testflight / Build, upload, distribute` job is green and its log shows the build number it picked and the distribute step's group and review submission. The rehearsal never runs this job (pre-release names skip the upload), so the first stable tag after G2 (v4.0.0) is its first real run through `release.yml`. If it fails there, the desktop release is unaffected: fix the cause, then run the `iOS TestFlight` workflow by hand on `main` with "What to Test" from `node scripts/release-notes.mjs testflight v{version}` — the build number picks itself, so a re-run never collides.
@@ -61,7 +68,7 @@ Every release walks these in order; automation does not skip any of them. The nu
 
     Expect `Notarizing Finished with status Accepted` followed by `Stapling app...`. If instead the log says signing was skipped, the build is ad-hoc and the notes say so: tell the user and let them decide whether to re-cut the release under a new version.
 
-8. **Publish**: `gh release edit v{version} --draft=false`. The installed apps see the update only now.
+8. **Publish** (already done if the one-click release published it): `gh release edit v{version} --draft=false`. The installed apps see the update only now.
 
 9. **Only if the notes were edited after the build** (on GitHub, or by `gh release edit --notes-file`), push them into `latest.json` again — the updater reads its changelog from that asset, not from the release body:
 

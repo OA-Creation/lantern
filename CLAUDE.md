@@ -13,7 +13,7 @@
 - **EPUB rendering:** foliate-js (vendored in `/public/foliate-js/` — edit in place, see its `LANTERN.md`)
 - **i18n:** i18next + react-i18next (`src/i18n/en.json`, `src/i18n/zh.json`)
 - **Icons:** Phosphor, imported only through `src/components/icons.ts` (thin ink lines, one weight; `AiMark` is the assistant's mark, not sparkles)
-- **CI:** GitHub Actions — `ci.yaml` (pushes to `main`, PRs and the merge queue), `queue.yml` (slow checks, merge queue only), `release.yml` (tag-triggered builds)
+- **CI:** GitHub Actions — `ci.yaml` (pushes to `main`, PRs and the merge queue), `queue.yml` (slow checks, merge queue only), `release.yml` (tag-triggered builds), `release-tag.yml` (one-click release: tags on GitHub, then runs `release.yml`)
 
 ## Project Layout
 
@@ -49,7 +49,7 @@ docs/
 - **Commits:** a branch and a PR through the merge queue — see `AGENTS.md`.
 - **Backend tests:** Write unit tests for new backend commands before moving to frontend.
 - **Cargo.lock:** Run `cargo check` after version bumps to sync `Cargo.lock` before committing.
-- **Version bumps & releases:** Tag with `v` prefix, push tag to trigger release CI.
+- **Version bumps & releases:** Tag with `v` prefix — push it from maple's Mac or run `release-tag.yml` — only after maple confirms in words (see `AGENTS.md` → Commits & Releases).
 - **Pre-release health check:** Before every `/release`, run a repo-wide health check (stale branches, outdated docs, dangling references; prune the issue ledger) and report only the conclusions to the user.
 
 ## Skills (slash commands)
