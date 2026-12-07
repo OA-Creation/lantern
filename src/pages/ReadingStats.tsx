@@ -56,10 +56,10 @@ import Spinner from "../components/ui/Spinner";
  * be literal strings either way.
  */
 const OVERVIEW_CELL = [
-  "border-b border-border pr-4 pb-3 md:border-b-0 md:pr-5 md:pb-0",
-  "border-b border-l border-border pl-4 pb-3 md:border-b-0 md:px-5 md:pb-0",
-  "pr-4 pt-3 md:border-l md:border-border md:px-5 md:pt-0",
-  "border-l border-border pl-4 pt-3 md:pl-5 md:pt-0",
+  "border-b border-border-light pr-4 pb-3 md:border-b-0 md:pr-5 md:pb-0",
+  "border-b border-l border-border-light pl-4 pb-3 md:border-b-0 md:px-5 md:pb-0",
+  "pr-4 pt-3 md:border-l md:border-border-light md:px-5 md:pt-0",
+  "border-l border-border-light pl-4 pt-3 md:pl-5 md:pt-0",
 ];
 
 export interface ReadingStatsProps {
@@ -150,7 +150,7 @@ function ReviewPanel({
   const titled = scoped && !review && failure !== null && failure !== "notConfigured";
 
   return (
-    <section className="rounded-xl border border-border bg-bg-surface p-4 md:p-5" aria-labelledby="reading-review-heading" aria-busy={generating}>
+    <section className="content-block p-4 md:p-5" aria-labelledby="reading-review-heading" aria-busy={generating}>
       <div>
         <div className="flex items-center gap-2">
           <AiMark size={16} className="text-accent-text" aria-hidden="true" />
@@ -271,7 +271,7 @@ function BookHistory({
         <h2 id="reading-history-heading" className="text-body font-semibold text-text-primary">{labels.historyHeading}</h2>
         <p className="mt-1 text-caption text-text-muted">{labels.historyDescription}</p>
       </div>
-      <div className="overflow-hidden rounded-xl border border-border bg-bg-surface">
+      <div className="content-block content-block-divided">
         {books.length === 0 ? (
           <p className="px-4 py-6 text-center text-caption text-text-muted">{labels.noHistoryInView}</p>
         ) : null}
@@ -283,7 +283,7 @@ function BookHistory({
             type="button"
             onClick={() => onOpenBook?.(book.bookId)}
             disabled={!onOpenBook}
-            className="grid w-full grid-cols-[42px_minmax(0,1fr)_auto] items-center gap-3 border-b border-border px-4 py-3 text-left last:border-b-0 hover:bg-bg-muted disabled:cursor-default"
+            className="grid w-full grid-cols-[42px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 text-left hover:bg-bg-muted disabled:cursor-default"
           >
             <span className="flex h-14 w-[42px] items-center justify-center overflow-hidden rounded bg-bg-input text-text-muted shadow-sm">
               {book.coverData ? <img src={book.coverData} alt="" className="h-full w-full object-cover" /> : <BookOpen size={16} aria-hidden="true" />}
@@ -374,7 +374,7 @@ function ReadingCalendar({ days, labels }: { days: ReadingStatsCalendarDay[]; la
         <h2 id="reading-calendar-heading" className="text-body font-semibold text-text-primary">{labels.calendarHeading}</h2>
         <p className="mt-1 text-caption text-text-muted">{labels.calendarDescription}</p>
       </div>
-      <div ref={containerRef} className="relative rounded-xl border border-border bg-bg-surface p-4 md:p-5">
+      <div ref={containerRef} className="relative content-block p-4 md:p-5">
         {days.length ? (
           /* The one place on the page where a 44px target is the wrong
              answer: a year of days at 44px is a 16,000px grid, and the
@@ -611,7 +611,7 @@ function LearningView({
           <p className="mx-auto mt-1.5 max-w-sm whitespace-pre-line text-caption leading-5 text-text-muted">{labels.learningEmptyDescription}</p>
         </div>
       ) : (
-        <div className="rounded-xl border border-border bg-bg-surface p-4 md:p-5">
+        <div className="content-block p-4 md:p-5">
           {/* 2×2 on a phone, 1×4 from `md:` up — four columns of 19px serif
               figures do not fit in 390px, and a strip you have to swipe is a
               strip nobody finishes. The rules move with the shape. */}
@@ -704,7 +704,7 @@ function LevelObservationRow({
         </h2>
         <p className="mt-1 text-caption text-text-muted">{labels.levelDescription}</p>
       </div>
-      <div className="rounded-xl border border-border bg-bg-surface p-4 md:p-5">
+      <div className="content-block p-4 md:p-5">
         <div className="flex flex-wrap items-baseline justify-between gap-x-5 gap-y-1">
           <h3 className="text-body font-semibold text-text-primary">
             {labels.levelDeclared(observation.declaredLevel)}
@@ -1014,7 +1014,7 @@ export default function ReadingStats({
       {/* Same 2×2 fold as the learning strip and the book page: four
           columns of 24px serif figures need about 320px more than a phone
           has. */}
-      <section className="grid grid-cols-2 border-y border-border py-4 md:grid-cols-4">
+      <section className="content-block grid grid-cols-2 p-4 md:grid-cols-4">
         {metrics.map(([value, label], index) => (
           <div key={label} className={OVERVIEW_CELL[index]}>
             <strong className="block font-serif text-display font-medium">{value}</strong>

@@ -860,7 +860,7 @@ export default function DictionaryContent({ initialView = "all", focusWord }: Di
             </div>
           </div>
 
-          <div className="flex items-center gap-2 h-9 px-3 rounded-lg bg-bg-input max-w-[448px]">
+          <div className="flex items-center gap-2 h-9 px-3 rounded-lg bg-bg-surface max-w-[448px]">
             <Search size={16} className="text-text-muted shrink-0" />
             <input
               type="search"
@@ -1090,7 +1090,7 @@ export default function DictionaryContent({ initialView = "all", focusWord }: Di
           ) : (
             <div className="max-w-[720px] space-y-2">
               {filteredRecords.map((record) => (
-                <div key={record.id} className="border border-border rounded-lg bg-bg-surface px-4 py-3">
+                <div key={record.id} className="content-block px-4 py-3">
                   <div className="flex items-start justify-between gap-4">
                     <div className="min-w-0">
                       <p className="text-subhead font-semibold text-text-primary">{record.lookup_text}</p>
@@ -1256,7 +1256,7 @@ export default function DictionaryContent({ initialView = "all", focusWord }: Di
                     <span className="text-caption text-text-muted">({group.entries.length})</span>
                   </div>
                 )}
-                <div className={view === "card" ? "space-y-3" : undefined}>
+                <div className={view === "card" ? "space-y-3" : "content-block content-block-divided"}>
                   {shownEntries.map(({ entryKey, entry, sameWordOtherBook }) => {
                     const gloss = glossOf(parseDefinition(entry.primary.definition).definition);
                     const expanded = expandedWordId === entryKey;
@@ -1270,7 +1270,7 @@ export default function DictionaryContent({ initialView = "all", focusWord }: Di
                       return (
                         <div
                           key={entryKey}
-                          className="group relative bg-bg-muted border border-border rounded-[14px] p-[17px] flex flex-col gap-2 w-full text-left cursor-pointer hover:bg-bg-input transition-colors"
+                          className="group relative bg-bg-surface rounded-[14px] p-[17px] flex flex-col gap-2 w-full text-left cursor-pointer hover:bg-bg-input transition-colors"
                         >
                           <button
                             type="button"
