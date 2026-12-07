@@ -91,13 +91,13 @@ jobs:
           FRESH="$RUNNER_TEMP/actool/out/Assets.car"; MINE=src-tauri/icons/Assets.car
           # What is in a catalog, without the fields that record when and with
           # which tool build it was made (rendition names carry a random id).
-          # The vector layers and colours are the document's own content, so
-          # those are compared by digest; the prerendered bitmaps are not,
-          # actool does not draw them the same twice.
-          shape() { xcrun assetutil --info "$1" | jq -S '[.[] | select(.AssetType != null) | {AssetType, Name, Appearance, Idiom, Scale, PixelWidth, PixelHeight, Encoding, Opaque, Content: (if .AssetType == "Vector" or .AssetType == "Color" then {SHA1Digest, "Color components": .["Color components"], Colorspace} else null end), RenditionName: (.RenditionName // "" | sub("_[0-9A-F]{8}-[0-9A-F-]{27}-[0-9]+-[0-9A-F]+"; ""))}] | sort_by(.AssetType, .Name, .RenditionName, .Appearance, .Scale)'; }
+          # The layer images (vector or bitmap) and colours are the document's
+          # own content, so those are compared by digest; the prerendered icon
+          # bitmaps are not, actool does not draw them the same twice.
+          shape() { xcrun assetutil --info "$1" | jq -S '[.[] | select(.AssetType != null) | {AssetType, Name, Appearance, Idiom, Scale, PixelWidth, PixelHeight, Encoding, Opaque, Content: (if .AssetType == "Vector" or .AssetType == "Image" or .AssetType == "Color" then {SHA1Digest, "Color components": .["Color components"], Colorspace} else null end), RenditionName: (.RenditionName // "" | sub("_[0-9A-F]{8}-[0-9A-F-]{27}-[0-9]+-[0-9A-F]+"; ""))}] | sort_by(.AssetType, .Name, .RenditionName, .Appearance, .Scale)'; }
           shape "$FRESH" > "$RUNNER_TEMP/fresh.json"; shape "$MINE" > "$RUNNER_TEMP/mine.json"
-          xcrun assetutil --info "$FRESH" | jq -c '.[] | select(.AssetType == "Vector" or .AssetType == "Color" or .AssetType == "Icon Image")' | head -30
-          test "$(jq '[.[] | select(.AssetType == "Vector") | .Content.SHA1Digest | select(. != null)] | length' "$RUNNER_TEMP/mine.json")" -gt 0
+          xcrun assetutil --info "$FRESH" | jq -c '.[] | select(.AssetType == "Vector" or .AssetType == "Image" or .AssetType == "Color" or .AssetType == "Icon Image")' | head -30
+          test "$(jq '[.[] | select(.AssetType == "Vector" or .AssetType == "Image") | .Content.SHA1Digest | select(. != null)] | length' "$RUNNER_TEMP/mine.json")" -gt 0
           echo "entries: fresh $(jq length "$RUNNER_TEMP/fresh.json"), committed $(jq length "$RUNNER_TEMP/mine.json")"
           test "$(jq length "$RUNNER_TEMP/mine.json")" -gt 0
           if cmp -s "$FRESH" "$MINE"; then echo "byte-identical to a fresh compile"; else echo "::notice::not byte-identical to a fresh compile (actool output varies); comparing contents"; fi
@@ -106,7 +106,8 @@ jobs:
             exit 1
           }
       - name: Print the compiled catalog
-        if: ${{ inputs.print_car }}
+        # Also after the comparison failed: that is when a new catalog is needed.
+        if: ${{ always() && inputs.print_car }}
         run: |
           shasum -a 256 "$RUNNER_TEMP/actool/out/Assets.car"
           echo "BEGIN-CAR"; gzip -9 -c "$RUNNER_TEMP/actool/out/Assets.car" | base64 -b 120; echo "END-CAR"
