@@ -26,7 +26,7 @@ The map an agent reads instead of the whole repository: what each directory owns
 | The MCP server | `src-tauri/src/mcp/` | — | `src-tauri/tests/mcp_binary.rs` |
 | The reader's page, marks or page turns | `src/pages/Reader.tsx`, `src/pages/reader/` | `public/foliate-js/` (vendored, edit in place) | `reader-marks-gate.yml`, `npm run check:reader-compat` |
 | A CI check | `scripts/check-*.mjs`, wired into `package.json` (`lint`) or `.github/workflows/ci.yaml` | `docs/guide/checks.md` | `npm run check:docs` (every check is listed) |
-| A release step or version number | `scripts/bump-version.mjs`, `docs/releases/`, `.github/workflows/release.yml` | `.agents/skills/release/SKILL.md` | `bump-version.mjs --check`, `release-notes.mjs check` |
+| A release step or version number | `scripts/bump-version.mjs`, `docs/releases/`, `.github/workflows/release.yml`, `.github/workflows/release-tag.yml` | `.agents/skills/release/SKILL.md` | `bump-version.mjs --check`, `release-notes.mjs check` |
 | A doc that is now history | `node scripts/archive-doc.mjs <file>` | — | `npm run check:docs` |
 
 ## Directories
@@ -326,6 +326,7 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 | Merge queue | `queue.yml` | PR |
 | Reader marks gate | `reader-marks-gate.yml` | PR (some paths), push to main (some paths), called by others, manual |
 | Release candidate | `release-candidate.yml` | manual |
+| Release (one click) | `release-tag.yml` | manual |
 | Release | `release.yml` | tag push, manual |
 | Sync compat fixtures | `sync-compat-fixtures.yml` | manual, release |
 | Sync on macOS and Windows | `sync-compat-os.yml` | called by others, manual |

@@ -1,9 +1,13 @@
 name: Release
 
-# A pushed `v*` tag is a release. Pushing a stable tag stays maple's call, made
-# from maple's Mac (cloud sessions cannot push tags).
+# A run on a `v*` tag is a release: a pushed tag, or `release-tag.yml` (the
+# one-click release), which creates the tag on GitHub and dispatches this
+# workflow with `ref` = the tag — a tag created with GITHUB_TOKEN starts no
+# workflow by itself. Both are maple's call, confirmed in words first
+# (AGENTS.md → Commits & Releases). `github.ref_type == 'tag'` is what makes a
+# run a release below; release-tag.yml looks for that string before tagging.
 #
-# `workflow_dispatch` is the rehearsal: it runs this whole workflow from any
+# `workflow_dispatch` on a branch is the rehearsal: it runs this whole workflow from any
 # branch under a pre-release tag name (v4.0.1-rc.1) without pushing a tag. The
 # draft release it creates is checked against the expected asset list and
 # deleted at the end, unless `keep_draft` is set. A draft never creates the
@@ -30,10 +34,12 @@ permissions:
   contents: write
 
 env:
-  # The release this run builds. A pushed tag names itself; a rehearsal names
-  # one in its input.
-  TAG: ${{ inputs.tag || github.ref_name }}
-  PRERELEASE: ${{ contains(inputs.tag || github.ref_name, '-') }}
+  # The release this run builds. A run on a tag (pushed, or dispatched on it by
+  # release-tag.yml) names itself; a rehearsal names one in its input.
+  TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+  PRERELEASE: ${{ contains(github.ref_type == 'tag' && github.ref_name || inputs.tag, '-') }}
+  # A real release always takes the notarized path; sign_mac is a rehearsal knob.
+  SIGN_MAC: ${{ github.ref_type != 'tag' && inputs.sign_mac == true }}
 
 jobs:
   # Everything the builds need decided once: is this run allowed, what does
@@ -52,7 +58,8 @@ jobs:
       - name: Check the tag against the version files
         id: version
         env:
-          REHEARSAL: ${{ github.event_name == 'workflow_dispatch' }}
+          REHEARSAL: ${{ github.ref_type != 'tag' }}
+          INPUT_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -60,6 +67,9 @@ jobs:
           node scripts/bump-version.mjs --check
           version=$(node -p 'require("./package.json").version')
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$REHEARSAL" != "true" ] && [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "$TAG" ]; then
+            echo "::error::dispatched on tag $TAG with tag input $INPUT_TAG; they must agree"; exit 1
+          fi
           if [ "$REHEARSAL" = "true" ]; then
             case "$TAG" in
               v*-*) ;;
@@ -130,7 +140,7 @@ jobs:
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          SIGN_REHEARSAL: ${{ inputs.sign_mac == true }}
+          SIGN_REHEARSAL: ${{ env.SIGN_MAC }}
         run: |
           # A pre-release tag -- anything carrying a hyphen, v2.9.0-rc.1 --
           # takes the ad-hoc path deliberately. Notarization is the slowest
@@ -197,7 +207,7 @@ jobs:
 
       - name: Build signed Tauri app
         id: build-signed
-        if: steps.certificate.outputs.identity != '' && !inputs.sign_mac
+        if: steps.certificate.outputs.identity != '' && env.SIGN_MAC != 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           LANTERN_BUILD_COMMIT: ${{ github.sha }}
@@ -227,7 +237,7 @@ jobs:
       # which is why this is a step of its own.
       - name: Build signed Tauri app (rehearsal, not notarized)
         id: build-signed-rehearsal
-        if: steps.certificate.outputs.identity != '' && inputs.sign_mac
+        if: steps.certificate.outputs.identity != '' && env.SIGN_MAC == 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           LANTERN_BUILD_COMMIT: ${{ github.sha }}
@@ -372,7 +382,7 @@ jobs:
     needs: prepare
     uses: ./.github/workflows/android-build.yml
     with:
-      release_key: ${{ github.event_name == 'push' }}
+      release_key: ${{ github.ref_type == 'tag' }}
       check_release_key: true
     secrets: inherit
 
@@ -474,7 +484,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          CLEANUP: ${{ github.event_name == 'workflow_dispatch' && !inputs.keep_draft }}
+          CLEANUP: ${{ github.ref_type != 'tag' && !inputs.keep_draft }}
         run: |
           args=("$TAG" --version "$VERSION" --label --summary "$GITHUB_STEP_SUMMARY")
           if [ "$CLEANUP" = "true" ]; then args+=(--delete-draft); fi
@@ -490,7 +500,7 @@ jobs:
     needs: prepare
     uses: ./.github/workflows/ios-testflight.yml
     with:
-      upload: ${{ !contains(inputs.tag || github.ref_name, '-') }}
+      upload: ${{ !contains(github.ref_type == 'tag' && github.ref_name || inputs.tag, '-') }}
       what_to_test: ${{ needs.prepare.outputs.what_to_test }}
       submit_for_review: true
     secrets: inherit

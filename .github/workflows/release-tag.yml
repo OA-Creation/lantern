@@ -1,0 +1,173 @@
+name: Release (one click)
+
+# Cuts a release from the Actions tab or the API, without anyone pushing a tag
+# from a Mac. It checks the commit and the version, creates the annotated
+# `v<version>` tag on GitHub, then starts `release.yml` on that tag. From there
+# the run is the same as for a pushed tag: notes, signing, notarization,
+# Android release key, TestFlight upload, draft release.
+#
+# Starting it IS releasing. It runs only after maple has confirmed the release
+# in words in the chat (`确认发布 v<version>`) — see AGENTS.md → Commits &
+# Releases and the `release` skill, step 5.
+#
+#   gh api -X POST repos/OA-Creation/lantern/actions/workflows/release-tag.yml/dispatches \
+#     -f ref=main -f 'inputs[version]=4.0.1' -f 'inputs[sha]=<full 40-character sha>'
+#
+# Add `-f 'inputs[dry_run]=true'` to run every check and stop before tagging.
+#
+# Why a dispatch and not a pushed tag: a tag created with this run's
+# GITHUB_TOKEN does not start other workflows (GitHub's rule against loops),
+# but a workflow_dispatch sent with it does. So this run creates the tag and
+# then dispatches `release.yml` with `ref` = the tag; release.yml treats a run
+# on a tag ref exactly like a pushed tag (`github.ref_type == 'tag'`). Every
+# job there checks out `github.sha` — the tagged commit — as before.
+#
+# Checks before the tag exists (any failure leaves nothing behind):
+#   - started from main, so the reviewed copy of this file is what runs;
+#   - the version is a plain semver, its tag does not exist and was never a
+#     GitHub release (AGENTS.md: never reuse a version number);
+#   - the commit is on main, and its "CI ok" and "Queue ok" checks passed;
+#   - at that commit, every version file says this version
+#     (bump-version.mjs --check), docs/releases/v<version>.md passes
+#     release-notes.mjs check, and release.yml knows how to run on a tag ref.
+# If dispatching release.yml fails after the tag was created, the tag is
+# deleted again so the number is not burned by a release that never ran.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 4.0.1 (no v). Must match the version files at the commit."
+        required: true
+      sha:
+        description: "Full 40-character commit SHA on main to release"
+        required: true
+      dry_run:
+        description: "Run every check, then stop without creating the tag"
+        type: boolean
+        default: false
+
+# The organization's default token is read-only; this run needs exactly these.
+permissions:
+  contents: write # create the tag
+  actions: write # dispatch release.yml
+  checks: read # read the commit's CI ok / Queue ok
+
+# Two clicks for the same version must not race to the tag.
+concurrency:
+  group: release-tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Check and tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      VERSION_INPUT: ${{ inputs.version }}
+      SHA: ${{ inputs.sha }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Check the inputs and the commit
+        id: inputs
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::start this workflow from main (it ran from $GITHUB_REF)"; exit 1
+          fi
+          version="${VERSION_INPUT#v}"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::version '$VERSION_INPUT' is not a version like 4.0.1"; exit 1
+          fi
+          if ! printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::sha must be the full 40-character lowercase commit SHA"; exit 1
+          fi
+          tag="v$version"
+
+          # 0 = exists, 1 = 404; any other answer stops the run rather than
+          # passing a guard on a network error.
+          exists() {
+            local out
+            if out=$(gh api "$1" 2>&1); then return 0; fi
+            if printf '%s' "$out" | grep -q "HTTP 404"; then return 1; fi
+            echo "::error::GitHub API $1: $out"; exit 1
+          }
+          if exists "repos/$GH_REPO/git/ref/tags/$tag"; then
+            echo "::error::$tag already exists; never reuse a version number (AGENTS.md)"; exit 1
+          fi
+          if exists "repos/$GH_REPO/releases/tags/$tag"; then
+            echo "::error::a GitHub release named $tag exists; never reuse a version number (AGENTS.md)"; exit 1
+          fi
+
+          status=$(gh api "repos/$GH_REPO/compare/$SHA...main" --jq .status) || {
+            echo "::error::commit $SHA not found"; exit 1; }
+          case "$status" in
+            identical|ahead) ;;
+            *) echo "::error::$SHA is not on main (compare says '$status')"; exit 1 ;;
+          esac
+
+          for check in "CI ok" "Queue ok"; do
+            result=$(gh api "repos/$GH_REPO/commits/$SHA/check-runs?per_page=100" \
+              --jq "[.check_runs[] | select(.name == \"$check\") | .conclusion] | if index(\"success\") then \"success\" else (first // \"missing\") end")
+            if [ "$result" != "success" ]; then
+              echo "::error::'$check' on $SHA is $result, not success; wait for it or pick a green commit"; exit 1
+            fi
+          done
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check the files at that commit
+        env:
+          VERSION: ${{ steps.inputs.outputs.version }}
+          TAG: ${{ steps.inputs.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node scripts/bump-version.mjs --check
+          files=$(node -p 'require("./package.json").version')
+          if [ "$files" != "$VERSION" ]; then
+            echo "::error::the version files at $SHA say $files, not $VERSION (bump with node scripts/bump-version.mjs first)"; exit 1
+          fi
+          node scripts/release-notes.mjs check "$TAG"
+          # release.yml at this commit must run a dispatch on a tag ref as a
+          # release; an older copy would treat it as a rehearsal and refuse.
+          if ! grep -q "github.ref_type == 'tag'" .github/workflows/release.yml; then
+            echo "::error::release.yml at $SHA predates one-click releases; push the tag by hand for this commit"; exit 1
+          fi
+
+      - name: Create the tag and start the release
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG: ${{ steps.inputs.outputs.tag }}
+        run: |
+          set -euo pipefail
+          object=$(gh api -X POST "repos/$GH_REPO/git/tags" \
+            -f tag="$TAG" -f message="$TAG" -f object="$SHA" -f type=commit --jq .sha)
+          gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" >/dev/null
+          echo "created $TAG -> $SHA"
+          if ! gh api -X POST "repos/$GH_REPO/actions/workflows/release.yml/dispatches" \
+               -f ref="$TAG" -f "inputs[tag]=$TAG"; then
+            echo "::error::could not start release.yml on $TAG; deleting the tag again"
+            gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$TAG" || true
+            exit 1
+          fi
+          {
+            echo "### $TAG tagged at \`$SHA\`"
+            echo
+            echo "release.yml is running on the tag: https://github.com/$GH_REPO/actions/workflows/release.yml"
+            echo "Then follow the \`release\` skill from step 6 (assets, notarization, TestFlight, publish)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dry run summary
+        if: ${{ inputs.dry_run }}
+        run: echo "### Dry run passed — ${{ steps.inputs.outputs.tag }} at \`$SHA\` would be released" >> "$GITHUB_STEP_SUMMARY"
