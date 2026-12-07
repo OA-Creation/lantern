@@ -14,7 +14,7 @@ fails when they do and `npm run check:docs -- --fix` rewrites them.
 The look is called 纸灯 (paper lantern): warm paper, ink, and one amber light.
 
 - **Paper, not glass.** Content sits on opaque paper: the page (`bg-bg-page`),
-  cards and dialogs (`bg-bg-surface`). Only what floats over content is
+  blocks and dialogs (`bg-bg-surface`; see Grounds). Only what floats over content is
   translucent: the top-row toolbar (`.toolbar-group`), menus (`.surface-menu`),
   the command palette (`.surface-palette`).
 - **Ink for text, amber for intent.** Text takes the text tokens. The accent is
@@ -70,10 +70,10 @@ mask's `#000` is not a colour (a mask reads only opacity) and is fine.
 <!-- generated: tokens-color -->
 | Token | In a class | Light | Dark |
 | --- | --- | --- | --- |
-| `--color-bg-page` | `bg-bg-page` | `#f5f1e8` | `#151311` |
-| `--color-bg-surface` | `bg-bg-surface` | `#fdfbf7` | `#1d1a17` |
-| `--color-bg-muted` | `bg-bg-muted` | `#f3eee4` | `#100e0c` |
-| `--color-bg-input` | `bg-bg-input` | `#ede7db` | `#2a2521` |
+| `--color-bg-page` | `bg-bg-page` | `#f0eadd` | `#141210` |
+| `--color-bg-surface` | `bg-bg-surface` | `#fdfbf7` | `#221f1b` |
+| `--color-bg-muted` | `bg-bg-muted` | `#e8e1d2` | `#0d0b0a` |
+| `--color-bg-input` | `bg-bg-input` | `#ebe4d6` | `#2e2924` |
 | `--color-text-primary` | `text-text-primary` | `#1f1b16` | `#f1ebe0` |
 | `--color-text-body` | `text-text-body` | `#26211b` | `#e6dfd2` |
 | `--color-text-secondary` | `text-text-secondary` | `#4a433a` | `#cfc6b8` |
@@ -295,6 +295,40 @@ Also: `.toolbar-group` (a page's top-row tools in one glass capsule),
 `.empty-state` (an empty page's note, about two fifths down the free space),
 and the `pressable` utility (the press feedback every button already has).
 
+## Grounds
+
+Four grounds stack under content. Every screen uses the same four names; the
+settings scope turns their values over (maple, 12-07: settings in deep blocks,
+every other screen in light blocks).
+
+| Ground | For | Other screens (light / dark) | In settings (light / dark) |
+| --- | --- | --- | --- |
+| `bg-bg-page` | The bottom layer: holds only titles, small headings and blocks | `#f0eadd` / `#141210` | `#fdfbf7` / `#1e1b18` |
+| `bg-bg-surface` | A block: one group of content | `#fdfbf7` / `#221f1b` | `#f1ebde` / `#131110` |
+| `bg-bg-input` | Inside a block: fields, dropdowns, the segmented track, tags, secondary buttons | `#ebe4d6` / `#2e2924` | `#e8e1d2` / `#2a2521` |
+| `bg-bg-muted` | The desktop nav rail and the settings dialog's sidebar | `#e8e1d2` / `#0d0b0a` | `#f6f2e9` / `#181513` |
+
+1. A row never sits on the page by itself: it is inside a block.
+2. A block (`ui/Block`, or `.settings-block` / grouped `.settings-row`s in
+   settings) is rounded, with **no border and no shadow**. Rows inside are
+   split by a 1px hairline inset from both edges (`divided`).
+3. No block inside a block. A part inside that needs setting apart takes the
+   input ground.
+4. A search field or filter bar sitting straight on the page takes the block
+   ground.
+5. What floats over content (menus, dialogs, the command palette, the phone
+   tab bar, the reader's toolbars and panels) keeps its material and shadow and
+   is not part of this layering. The reader's paper does not change.
+6. Settings (the phone's full screen, the desktop dialog, the onboarding step
+   that borrows its rows) wears `.settings-scope`, which sets the right-hand
+   column. Menus and dialogs opened from it portal out of the scope and take
+   the app's values back.
+7. A workspace screen's bottom layer is `bg-bg-page`, never `bg-bg-surface`;
+   a scroller on it sets `--edge-color` to the page so its fade matches.
+
+The check fails a card in a page that is a surface with both a border and
+`shadow-card` (`layer-card`); the old ones are in the baseline.
+
 ## Shared components
 
 Use these rather than building the same thing again. The check fails a
@@ -303,6 +337,7 @@ hand-made filled button, switch or native `<select>` outside them.
 <!-- map: src/components/ui (*.tsx, *.ts) -->
 | File | What it is |
 | --- | --- |
+| `Block.tsx` | One group of content on a page: the surface ground, rounded, no border, no shadow; `divided` splits its rows with an inset hairline. See Grounds. |
 | `BottomSheet.tsx` | A sheet rising from the bottom edge: the touch form of a dropdown or any desktop popover. |
 | `bottom-sheet-drag.ts` | The drag-to-dismiss maths behind `BottomSheet`. |
 | `Button.tsx` | Every button: `primary`, `danger`, `secondary`, `ghost`, `icon`; 32 / 36 / 40px, 44px on touch; capsule. One `primary` per view. |
@@ -393,6 +428,7 @@ from the tokens and shared pieces), the book's typography inside the reader
 | `color-literal` | A colour written by hand | Use a colour token, or add one to @theme (with its dark value in `.dark, .scheme-dark` and `.scheme-light`) after maple approves it. |
 | `radius` | A radius off the ladder (item 8 · field 10 · menu 14 · card 16 · panel 20 · dialog 24) | Use rounded-item / -field / -menu / -card / -panel / -dialog / -full (or rounded-sm for a 4px mark). Tailwind's rounded-md/lg/xl and pixel values are the old way. |
 | `shadow` | A shadow that is not one of the three | Use shadow-card, shadow-popover or shadow-context, or the surface classes (.surface-menu, .surface-dialog, .surface-panel) that carry their own; a control floating alone over content borrows the toolbar's, shadow-[var(--toolbar-shadow)]. |
+| `layer-card` | A card in a page drawn with a border and a shadow | A group of content on a page is a block: ui/Block (surface ground, rounded, no border, no shadow). Only what floats over content keeps a shadow. |
 | `spacing` | Padding, margin or gap off the 4px grid | Use the Tailwind scale (p-1 = 4px, p-1.5 = 6px, p-2 = 8px, p-3 = 12px …); page and section gaps are p-page / gap-section. |
 | `motion-duration` | A duration written by hand | Use var(--motion-instant / exit / fast / base / travel) in CSS, duration-[var(--motion-fast)] in a class, motionDuration('fast') in JS. |
 | `motion-easing` | A curve written by hand | Use var(--ease-out-soft / in-out-soft / exit) or var(--spring-smooth / bouncy); in JS, motionEasing('spring-bouncy'). linear is fine for spinners, fades of a scrim and progress. |
