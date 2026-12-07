@@ -1,19 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import { ChevronDown, ChevronRight, ExternalLink, XCircle } from "../icons.ts";
+import { ChevronDown, ChevronRight, XCircle } from "../icons.ts";
 import Button from "../ui/Button";
 import Input from "../ui/Input";
 import Select from "../ui/Select";
 import Spinner from "../ui/Spinner";
 import Tag from "../ui/Tag";
-import ApiKeyField from "../settings/ApiKeyField";
-import ModelPickList, { sortForPicking } from "../settings/ModelPickList";
-import type { NewServiceTarget } from "../settings/AddModelDialog";
+import ModelPickList from "../settings/ModelPickList";
+import { KeyField, ListStatus, ServiceKeyFields } from "../settings/ServiceKeyFields";
+import { useModelListing } from "../settings/useModelListing";
+import type { NewServiceTarget } from "../settings/ai-add-target";
 import { useServiceDraft } from "../settings/useServiceDraft";
 import { ROLE_ESTIMATE } from "../settings/ai-roles";
 import { commonModelsFor, estimateYuan, formatYuan, knownModel, modelDisplayName } from "../settings/ai-prices";
-import { AI_PRESETS, presetFor } from "../settings/aiPresets";
+import { AI_PRESETS } from "../settings/aiPresets";
 import { saveSettingsBulk } from "../../hooks/useSettings";
 import { openSettings } from "../settings-open";
 import { platform } from "../../services/platform";
@@ -47,58 +47,33 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
   const [kind, setKind] = useState<StepKind>("custom");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
-  const [models, setModels] = useState<string[] | null>(null);
-  const [listing, setListing] = useState(false);
-  const [listFailed, setListFailed] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
   const [roles, setRoles] = useState<StepAiRoles | null>(null);
   const [manual, setManual] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const [altOpen, setAltOpen] = useState(false);
-  const listRequest = useRef(0);
 
   // A pasted key loses what came with it (quotes, "Bearer ", stray spaces),
   // as on the 模型 page (E3).
   const ready = cleanApiKey(apiKey) !== "" && (kind !== "custom" || cleanText(baseUrl) !== "");
   const target: NewServiceTarget = { kind: "new", service: kind, baseUrl: cleanText(baseUrl), apiKey: cleanApiKey(apiKey), name: "" };
 
-  // Listed as soon as the key is in, as on the 模型 page.
-  useEffect(() => {
-    if (!ready) return;
-    const request = ++listRequest.current;
-    const timer = setTimeout(() => {
-      setListing(true);
-      setListFailed(false);
-      listModels(target)
-        .then((ids) => {
-          if (request !== listRequest.current) return;
-          setModels(sortForPicking(ids));
-        })
-        .catch(() => {
-          if (request !== listRequest.current) return;
-          setListFailed(true);
-          setModels(commonModelsFor(kind));
-        })
-        .finally(() => {
-          if (request === listRequest.current) setListing(false);
-        });
-    }, 400);
-    return () => clearTimeout(timer);
-    // `target` is rebuilt every render; what it depends on is listed instead.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, kind, baseUrl, apiKey]);
+  // Listed as soon as the key is in, and said why not as 接入服务 says it.
+  // A service that gives no list offers the usual names to tick instead.
+  const listing = useModelListing(ready, `${kind}|${cleanText(baseUrl)}|${cleanApiKey(apiKey)}`, () => listModels(target));
+  const listFailed = listing.error?.error_kind === "list_unavailable";
+  const models = listing.models ?? (listFailed ? commonModelsFor(kind) : null);
+  const setModels = (update: (current: string[] | null) => string[]) => listing.setModels(() => update(models));
 
   // Leaving the step without 完成 takes the half-written service back.
   useEffect(() => discard, [discard]);
 
   const chooseKind = (next: StepKind) => {
     if (next === kind) return;
-    listRequest.current += 1;
+    listing.reset();
     discard();
     setKind(next);
-    setModels(null);
-    setListFailed(false);
     setPicked([]);
     setRoles(null);
   };
@@ -162,7 +137,6 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
     };
   });
   const anyPriced = useMemo(() => picked.some((id) => knownModel(id)), [picked]);
-  const keyPage = presetFor(kind)?.keyPage ?? null;
 
   return (
     <div>
@@ -209,45 +183,35 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
               {selected && (
                 <div className="mx-3 mb-3 flex flex-col gap-3 rounded-item bg-bg-surface p-3">
                   {option === "custom" && (
-                    <>
-                      <p className="text-caption leading-5 text-text-secondary">{t("onboarding.step3.relayTrust")}</p>
-                      <StepField label={t("settings.models.address")} hint={t("settings.models.addressHint")}>
-                        <Input
-                          value={baseUrl}
-                          onChange={(event) => setBaseUrl(event.target.value)}
-                          placeholder={t("settings.models.addressPlaceholder")}
-                          inputMode="url"
-                        />
-                      </StepField>
-                    </>
+                    <p className="text-caption leading-5 text-text-secondary">{t("onboarding.step3.relayTrust")}</p>
                   )}
-                  <StepField
-                    label={t("settings.models.apiKey")}
-                    action={keyPage ? (
-                      <button
-                        type="button"
-                        onClick={() => { openUrl(keyPage).catch(() => {}); }}
-                        className="inline-flex items-center gap-1 text-caption text-text-secondary hover:text-text-primary"
-                      >
-                        {t("settings.models.getKey")}
-                        <ExternalLink size={12} />
-                      </button>
-                    ) : undefined}
-                  >
-                    <ApiKeyField value={apiKey} onChange={setApiKey} placeholder={t("settings.models.keyPlaceholder")} />
-                  </StepField>
+                  <ServiceKeyFields
+                    provider={option}
+                    baseUrl={baseUrl}
+                    onBaseUrl={setBaseUrl}
+                    apiKey={apiKey}
+                    onApiKey={setApiKey}
+                    serviceName={t(`onboarding.step3.service.${option}`)}
+                    compact
+                  />
+                  {!models && (
+                    <ListStatus
+                      listing={listing.listing}
+                      models={null}
+                      error={listing.error}
+                      provider={option}
+                      baseUrl={cleanText(baseUrl) || null}
+                      name={t(`onboarding.step3.service.${option}`)}
+                      onRetry={listing.retry}
+                    />
+                  )}
 
-                  {(models || listing) && (
-                    <StepField
+                  {models && (
+                    <KeyField
+                      compact
                       label={t("settings.models.pick")}
                       description={listFailed ? t("onboarding.step3.listFailed") : models ? t("settings.models.pickHint") : undefined}
                     >
-                      {listing && !models ? (
-                        <p className="flex items-center gap-2 py-2 text-caption text-text-muted">
-                          <Spinner size="sm" />
-                          {t("settings.models.listing")}
-                        </p>
-                      ) : null}
                       {models && <ModelPickList models={models} picked={new Set(picked)} onToggle={togglePick} />}
                       {listFailed && (
                         <div className="mt-2 flex items-center gap-2">
@@ -265,7 +229,7 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
                           </Button>
                         </div>
                       )}
-                    </StepField>
+                    </KeyField>
                   )}
 
                   {picked.length === 1 && (
@@ -360,34 +324,6 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
           {t("onboarding.step3.complete")}
         </Button>
       </div>
-    </div>
-  );
-}
-
-function StepField({
-  label,
-  description,
-  hint,
-  action,
-  children,
-}: {
-  label: string;
-  description?: string;
-  hint?: string;
-  action?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="flex flex-col gap-1.5">
-      <div className="flex min-h-6 items-end justify-between gap-3">
-        <span className="flex min-w-0 flex-col">
-          <span className="text-caption font-medium text-text-primary">{label}</span>
-          {description && <span className="text-caption text-text-muted">{description}</span>}
-        </span>
-        {action}
-      </div>
-      {children}
-      {hint && <p className="text-caption text-text-muted">{hint}</p>}
     </div>
   );
 }

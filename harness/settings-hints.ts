@@ -47,9 +47,22 @@ async function checkMenuStaysInDialog(report: SmokeReport): Promise<void> {
   step("menu inside 添加模型");
   open("services", "models");
   await sleep(SETTLE_MS);
-  // 接入服务, the last row of the services list, opens the same dialog.
-  const add = document.querySelector<HTMLButtonElement>(".settings-pane [data-ai-add-service]");
-  if (!add) return fail("the 接入服务 row is not on the 模型 page");
+  // 接入服务, the last row of the services list, opens its own page on step 1.
+  const connect = document.querySelector<HTMLButtonElement>(".settings-pane [data-ai-add-service]");
+  if (!connect) return fail("the 接入服务 row is not on the 模型 page");
+  connect.click();
+  await sleep(SETTLE_MS);
+  if (document.querySelectorAll("[data-connect-step=kind] [data-connect-kind]").length < 4) {
+    return fail("接入服务 did not open on the list of service kinds");
+  }
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await sleep(SETTLE_MS);
+  // 添加模型 is on a service's page.
+  document.querySelector<HTMLButtonElement>(".settings-pane [data-ai-service] button")?.click();
+  await sleep(SETTLE_MS);
+  const add = [...document.querySelectorAll<HTMLButtonElement>(".settings-pane [data-ai-service-detail] button")]
+    .find((button) => button.textContent?.trim() === i18n.t("settings.models.addFromService"));
+  if (!add) return fail("the 添加模型 button is not on the service's page");
   add.click();
   await sleep(SETTLE_MS);
   const trigger = document.querySelector<HTMLButtonElement>("[data-add-model-service] button");

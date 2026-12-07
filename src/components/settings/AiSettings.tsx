@@ -24,7 +24,9 @@ import ConnectionResult from "./ConnectionResult";
 import { checkFailureLine } from "./check-failure";
 import AiServiceDetail from "./AiServiceDetail";
 import AiRoleRows from "./AiRoleRows";
-import AddModelDialog, { type AddModelStart, type AddModelTarget } from "./AddModelDialog";
+import AddModelDialog, { type AddModelStart } from "./AddModelDialog";
+import type { AddModelTarget, NewServiceKind } from "./ai-add-target";
+import ConnectServiceFlow, { type ConnectStep } from "./ConnectServiceFlow";
 import { useServiceDraft } from "./useServiceDraft";
 import { GENERIC_EFFORT_HINTS, type AiConnectionTestResult, type AiCredential, type AiEffortHints, type AiProfile, type OAuthStatus } from "./ai-profile";
 import { flatOrder, groupServices, serviceKeyOf } from "./ai-services";
@@ -144,6 +146,9 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   // Models just added, waiting for their first check.
   const [toCheck, setToCheck] = useState<string[]>([]);
   const [addStart, setAddStart] = useState<AddModelStart | null>(null);
+  // 接入服务 (P2): open, on which step, and where it started.
+  const [connect, setConnect] = useState<{ kind?: NewServiceKind; query?: string; nonce: number } | null>(null);
+  const [connectStep, setConnectStep] = useState<ConnectStep>("kind");
   const [addNonce, setAddNonce] = useState(0);
   const [effortRevision, setEffortRevision] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -291,20 +296,27 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
 
 
   // Up one page: from a model to its service, from a service to the list.
-  const pageDepth = expandedId != null ? 2 : expandedServiceKey != null ? 1 : 0;
+  const pageDepth = connect ? 3 : expandedId != null ? 2 : expandedServiceKey != null ? 1 : 0;
   useEffect(() => {
     if (pageDepth === 0) {
       onSubPageChange?.(null);
       return;
     }
     onSubPageChange?.(() => {
-      if (pageDepth === 2) setExpandedId(null);
+      if (pageDepth === 3) {
+        if (connectStep === "models") setConnectStep(connect?.kind === "ollama" || connect?.kind === "lmstudio" ? "kind" : "key");
+        else if (connectStep === "key") setConnectStep("kind");
+        else {
+          setConnect(null);
+          discardDraft();
+        }
+      } else if (pageDepth === 2) setExpandedId(null);
       else {
         setFocusKeyOf(null);
         setExpandedServiceKey(null);
       }
     });
-  }, [onSubPageChange, pageDepth]);
+  }, [onSubPageChange, pageDepth, connectStep, connect?.kind, discardDraft]);
   useEffect(() => () => onSubPageChange?.(null), [onSubPageChange]);
 
   const markHealthStale = useCallback((ids: string[]) => {
@@ -528,12 +540,20 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     discardDraft();
   }, [discardDraft]);
 
+  const startConnect = useCallback((kind?: NewServiceKind, query?: string) => {
+    discardDraft();
+    setAddStart(null);
+    setConnect({ kind, query, nonce: Date.now() });
+    setConnectStep(!kind ? "kind" : kind === "ollama" || kind === "lmstudio" ? "models" : "key");
+  }, [discardDraft]);
+
   const addModels = useCallback(async (target: AddModelTarget, models: string[]) => {
     if (models.length === 0) return;
     setError(null);
     try {
       const added = await addServiceModels(target, models);
       setAddStart(null);
+      setConnect(null);
       await load();
       showSavedToast(t("settings.models.added", { count: models.length }));
       // Each new model is checked once, one after another, and says how it
@@ -879,9 +899,10 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   }
 
   const busy = saving || busyId != null;
-  const lunaStart = (): AddModelStart => {
+  const addLuna = () => {
     const custom = services.find((service) => service.provider === "custom");
-    return custom ? { serviceKey: custom.key, query: "luna" } : { newKind: "custom", query: "luna" };
+    if (custom) openAdd({ serviceKey: custom.key, query: "luna" });
+    else startConnect("custom", "luna");
   };
 
   // Pages (12-07, 2 号): the services, one service, one of its models. The
@@ -969,7 +990,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       await testProfile(profile);
     }
   };
-  const addService = () => openAdd({});
+  const addService = () => startConnect();
 
   const errorBanner = error ? (
     <div role="alert" className="mb-3 flex items-start gap-2 rounded-item bg-danger-bg px-3 py-2 text-caption leading-5 text-danger-text">
@@ -989,6 +1010,28 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       onAdd={addModels}
     />
   );
+
+  if (connect) {
+    return (
+      <div data-ai-page="connect-wrap">
+        {errorBanner}
+        <ConnectServiceFlow
+          key={connect.nonce}
+          backLabel={t("settings.services.views.models")}
+          initialKind={connect.kind}
+          initialQuery={connect.query}
+          step={connectStep}
+          onStep={setConnectStep}
+          onCancel={() => {
+            setConnect(null);
+            discardDraft();
+          }}
+          listModels={listServiceModels}
+          onAdd={addModels}
+        />
+      </div>
+    );
+  }
 
   if (openModel && openModelService) {
     const service = openModelService;
@@ -1169,7 +1212,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
           usable={usable}
           settings={settings}
           onChoose={(key, value) => void saveSetting(key, value)}
-          onAddLuna={() => openAdd(lunaStart())}
+          onAddLuna={addLuna}
         />
       )}
       {services.length > 0 && <BackgroundStartCard />}
