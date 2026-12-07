@@ -461,7 +461,7 @@ export default function AnnotationsContent() {
                                   if (event.key === "Escape") { event.preventDefault(); stopEditing(); }
                                   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); event.currentTarget.blur(); }
                                 }}
-                                className="field-soft w-full resize-y rounded-lg bg-bg-surface px-3 py-2.5 text-callout leading-[1.7] text-text-primary outline-none"
+                                className="field-soft w-full resize-y rounded-lg bg-bg-input px-3 py-2.5 text-callout leading-[1.7] text-text-primary outline-none"
                               />
                               <p className="mt-1.5 flex items-center gap-1.5 text-caption text-accent-text">
                                 {saving && <Spinner size="sm" />}
@@ -481,7 +481,7 @@ export default function AnnotationsContent() {
                                 </p>
                               </div>
                               <div className="flex shrink-0 items-center gap-1.5 self-center">
-                                <button type="button" onClick={() => setConfirmingId(null)} className="h-7 rounded-full border border-danger-border bg-bg-surface px-2.5 text-caption text-danger-text">
+                                <button type="button" onClick={() => setConfirmingId(null)} className="h-7 rounded-full border border-danger-border bg-bg-input px-2.5 text-caption text-danger-text">
                                   {t("common.cancel")}
                                 </button>
                                 <button type="button" onClick={() => void deleteItem(item)} className="h-7 rounded-full bg-danger px-2.5 text-caption text-on-danger">
