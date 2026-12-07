@@ -73,6 +73,17 @@ export interface OAuthStatus {
   account_id: string | null;
 }
 
+/** The request field the provider refused (`param=` in the backend's error
+ * detail), so "the request was rejected" can name what it rejected. */
+export function refusedField(result: AiConnectionTestResult): string | null {
+  if (result.error_kind !== "request") return null;
+  for (const attempt of [...result.attempts].reverse()) {
+    const match = attempt.error_detail?.match(/\bparam=([A-Za-z][A-Za-z0-9_.]*)/);
+    if (match) return match[1];
+  }
+  return null;
+}
+
 export const BUILT_IN_EFFORTS = ["none", "low", "medium", "high", "x-high", "max"];
 
 /** Levels an endpoint named when it rejected one, plus when it told us. */
@@ -217,8 +228,12 @@ export function profileHealth(
         className: "bg-accent-bg text-accent-text",
       };
     }
+    const field = refusedField(result);
+    const reason = field
+      ? t("settings.ai.testError.requestField", { field })
+      : connectionErrorLabel(result.error_kind, t);
     return {
-      label: `${t("settings.ai.health.unavailable")} · ${connectionErrorLabel(result.error_kind, t)}`,
+      label: `${t("settings.ai.health.unavailable")} · ${reason}`,
       className: "bg-danger-bg text-danger-text",
     };
   }

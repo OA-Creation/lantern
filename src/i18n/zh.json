@@ -1980,6 +1980,7 @@
   "settings.ai.testError.provider5xx": "服务商暂时不可用",
   "settings.ai.testError.protocol": "服务商返回了无效的数据流",
   "settings.ai.testError.request": "URL、模型或请求配置被服务商拒绝",
+  "settings.ai.testError.requestField": "服务商不接受请求里的 {{field}} 参数",
   "settings.ai.testError.notConfigured": "尚未配置已启用的 API 密钥",
   "settings.ai.testError.cancelled": "连接测试已取消",
   "settings.ai.testError.region": "这个服务不在你所在的地区提供",

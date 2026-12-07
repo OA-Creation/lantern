@@ -155,23 +155,35 @@ fn request_body(
             mark_cache_control(&mut api_messages[len - 1]);
         }
     }
-    // The profile form shares OpenAI's 0..=2 range, but the Messages API only
-    // accepts 0..=1 and rejects the whole request otherwise.
-    let temperature = temperature.clamp(0.0, 1.0);
     let mut body = serde_json::json!({
         "model": model,
         "max_tokens": max_tokens.unwrap_or(4096),
         "system": system,
         "messages": api_messages,
-        "temperature": temperature,
         "stream": true,
     });
+    // Newer Claude models refuse any sampling parameter outright (see
+    // `rejects_sampling_params`); everyone else gets the profile's value.
+    if !crate::ai::rejects_sampling_params(model) {
+        // The profile form shares OpenAI's 0..=2 range, but the Messages API
+        // only accepts 0..=1 and rejects the whole request otherwise.
+        body["temperature"] = serde_json::json!(temperature.clamp(0.0, 1.0));
+    }
     match effort {
-        // Anthropic has no `none` effort level; the way to ask for no thinking
-        // is to disable it outright.
-        Some("none") => {
-            body["thinking"] = serde_json::json!({ "type": "disabled" });
-        }
+        // Anthropic has no `none` effort level. Older models turn thinking
+        // off outright; the newest refuse that, so `none` becomes the nearest
+        // request each one accepts.
+        Some("none") => match crate::ai::claude_no_thinking(model) {
+            crate::ai::ClaudeNoThinking::Disabled => {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+            }
+            crate::ai::ClaudeNoThinking::BetweenTools => {
+                body["thinking"] = serde_json::json!({ "type": "between_tools" });
+            }
+            crate::ai::ClaudeNoThinking::LowestEffort => {
+                body["output_config"] = serde_json::json!({ "effort": "low" });
+            }
+        },
         Some(effort) => {
             body["output_config"] = serde_json::json!({ "effort": anthropic_effort(effort) });
         }
@@ -199,7 +211,7 @@ pub async fn stream_chat<R: Runtime>(
     let client = crate::ai::http_client();
     let url = crate::ai::compat_endpoint(base_url, "messages");
 
-    let body = request_body(
+    let mut body = request_body(
         model,
         temperature,
         messages,
@@ -208,26 +220,49 @@ pub async fn stream_chat<R: Runtime>(
         cache_last_message,
     );
 
-    let mut request = client
-        .post(url)
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json");
+    // A model id the rules in `rejects_sampling_params` do not know (a
+    // gateway's alias, a model newer than this build) can still refuse the
+    // temperature. A 400 that blames it is not billed, so one more request
+    // without it beats an AI service that fails on every call.
+    let response = loop {
+        let mut request = client
+            .post(&url)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json");
 
-    if use_bearer_auth {
-        request = request.bearer_auth(api_key);
-    } else {
-        request = request.header("x-api-key", api_key);
-    }
+        if use_bearer_auth {
+            request = request.bearer_auth(api_key);
+        } else {
+            request = request.header("x-api-key", api_key);
+        }
 
-    let response = tokio::time::timeout(crate::ai::FIRST_BYTE_TIMEOUT, request.json(&body).send())
-        .await
-        .map_err(|_| AppError::Ai("AI_FIRST_BYTE_TIMEOUT".to_string()))?
-        .map_err(|e| AppError::Ai(e.to_string()))?;
+        let response =
+            tokio::time::timeout(crate::ai::FIRST_BYTE_TIMEOUT, request.json(&body).send())
+                .await
+                .map_err(|_| AppError::Ai("AI_FIRST_BYTE_TIMEOUT".to_string()))?
+                .map_err(|e| AppError::Ai(e.to_string()))?;
 
-    crate::ai::rate_limit::observe_headers(response.headers());
-    if !response.status().is_success() {
-        return Err(crate::ai::http_status_error("Anthropic", response).await);
-    }
+        if response.status().is_success() {
+            crate::ai::rate_limit::observe_headers(response.headers());
+            break response;
+        }
+        let (status, retry_after, error_body) = crate::ai::read_error_response(response).await;
+        if body.get("temperature").is_some()
+            && crate::ai::body_rejects_field(status, &error_body, "temperature")
+        {
+            log::warn!("ai: Anthropic refused the temperature for {model}, sending without it");
+            if let Some(object) = body.as_object_mut() {
+                object.remove("temperature");
+            }
+            continue;
+        }
+        return Err(crate::ai::http_status_error_from_body(
+            "Anthropic",
+            status,
+            retry_after,
+            &error_body,
+        ));
+    };
 
     let mut stream = response.bytes_stream();
     let mut decoder = crate::ai::sse::SseDecoder::new();
@@ -413,7 +448,10 @@ mod tests {
         assert_eq!(messages[1]["role"], "assistant");
         // Marked as the prefix the next continuation shares.
         assert_eq!(messages[1]["content"][0]["text"], "The answer so fa");
-        assert_eq!(messages[1]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            messages[1]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
         assert!(messages[1].get("prefix").is_none());
         assert_eq!(messages[2]["role"], "user");
         let instruction = serde_json::to_string(&messages[2]["content"]).unwrap();
@@ -835,6 +873,213 @@ mod tests {
             false,
         );
         assert_eq!(body["temperature"], 0.3);
+    }
+
+    #[test]
+    fn newer_claude_models_get_no_temperature_and_older_ones_keep_it() {
+        // Claude Sonnet 5.5 answers a request carrying `temperature` with a
+        // 400 ("`temperature` is deprecated for this model"), which made the
+        // connection test and every feature fail on that model.
+        for model in [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-opus-4-7",
+            "claude-sonnet-5",
+        ] {
+            let body = request_body(
+                model,
+                0.3,
+                &[system("s".into(), "system")],
+                None,
+                None,
+                false,
+            );
+            assert!(
+                body.get("temperature").is_none(),
+                "{model} must not get a temperature"
+            );
+        }
+        for model in [
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+            "claude-3-5-sonnet-20241022",
+            "deepseek-chat",
+        ] {
+            let body = request_body(
+                model,
+                0.3,
+                &[system("s".into(), "system")],
+                None,
+                None,
+                false,
+            );
+            assert_eq!(body["temperature"], 0.3, "{model} keeps its temperature");
+        }
+    }
+
+    #[test]
+    fn no_thinking_becomes_the_nearest_request_each_model_accepts() {
+        let none = |model: &str| {
+            request_body(
+                model,
+                0.3,
+                &[system("s".into(), "system")],
+                None,
+                Some("none"),
+                false,
+            )
+        };
+        // Older models: thinking off outright.
+        assert_eq!(none("claude-sonnet-4-6")["thinking"]["type"], "disabled");
+        assert_eq!(none("claude-opus-5")["thinking"]["type"], "disabled");
+        // Sonnet 5.5 refuses `disabled`; `between_tools` is its off switch.
+        let body = none("claude-sonnet-5-5");
+        assert_eq!(body["thinking"]["type"], "between_tools");
+        assert!(body.get("output_config").is_none());
+        // Opus 5.5 and Fable cannot stop thinking: lowest effort instead.
+        for model in ["claude-opus-5-5", "claude-fable-5-2"] {
+            let body = none(model);
+            assert!(body.get("thinking").is_none(), "{model}");
+            assert_eq!(body["output_config"]["effort"], "low", "{model}");
+        }
+    }
+
+    /// Serves `responses` in order and hands back each request's body.
+    async fn body_capturing_server(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 8192];
+                let (head_end, length) = loop {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..at]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (at + 4, length);
+                    }
+                };
+                while request.len() < head_end + length {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&request[head_end..head_end + length]).unwrap());
+                let content_type = if status.starts_with("200") {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{address}"), bodies)
+    }
+
+    fn sse_text_answer(text: &str) -> String {
+        [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":3}}}"#.to_string(),
+            format!(r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":{text:?}}}}}"#),
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#.to_string(),
+            r#"{"type":"message_stop"}"#.to_string(),
+        ]
+        .iter()
+        .map(|data| format!("data: {data}\n\n"))
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn an_unknown_model_that_refuses_the_temperature_is_asked_again_without_it() {
+        let refusal = r#"{"type":"error","error":{"type":"invalid_request_error","message":"`temperature` is deprecated for this model."}}"#;
+        let (base_url, bodies) = body_capturing_server(vec![
+            ("400 Bad Request", refusal.to_string()),
+            ("200 OK", sse_text_answer("OK")),
+        ])
+        .await;
+        let app = tauri::test::mock_app();
+        let result = stream_chat(
+            app.handle(),
+            &base_url,
+            "test-key",
+            "gateway-alias-for-a-new-claude",
+            0.3,
+            &[ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            false,
+            "test-event",
+            Some(16),
+            None,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["temperature"], 0.3);
+        assert!(bodies[1].get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    async fn another_refusal_is_not_retried_and_names_the_refused_field() {
+        let refusal = r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking.type: Input tag 'disabled' found using 'type' does not match any of the expected tags"}}"#;
+        let (base_url, bodies) =
+            body_capturing_server(vec![("400 Bad Request", refusal.to_string())]).await;
+        let app = tauri::test::mock_app();
+        let error = stream_chat(
+            app.handle(),
+            &base_url,
+            "test-key",
+            "claude-opus-4-6",
+            0.3,
+            &[ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            false,
+            "test-event",
+            Some(16),
+            None,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+        assert!(error.contains("status=400"), "{error}");
+        assert!(error.contains("param=thinking.type"), "{error}");
+        assert!(
+            !error.contains("Input tag"),
+            "provider prose must not leak: {error}"
+        );
     }
 
     #[test]
