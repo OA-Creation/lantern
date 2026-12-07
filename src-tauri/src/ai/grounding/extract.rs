@@ -48,13 +48,288 @@ fn find_toc_title(toc: &[NavPoint], href: &str) -> Option<String> {
     None
 }
 
+/// The block-level elements whose text becomes one indexed block each.
+const BLOCK_SELECTOR: &str =
+    "p, h1, h2, h3, h4, h5, h6, li, blockquote, dd, dt, td, th, figcaption, pre";
+
+/// Elements that carry no text of their own and may legitimately be written
+/// `<br/>` — everything else written self-closing has to be expanded before an
+/// HTML parser sees it (see [`expand_self_closing_tags`]).
+const VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+/// Inline elements: text inside them belongs to the nearest enclosing
+/// element that is *not* one of these, when [`fallback_blocks`] groups a
+/// chapter's loose text into blocks.
+const INLINE_ELEMENTS: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "del", "dfn", "em", "font", "i", "ins",
+    "kbd", "mark", "q", "rb", "rp", "rt", "ruby", "s", "samp", "small", "span", "strike",
+    "strong", "sub", "sup", "time", "tt", "u", "var",
+];
+
+/// Turn `<title/>` into `<title></title>` (and likewise for every other
+/// non-void element written self-closing).
+///
+/// EPUB chapters are XHTML, where `<title/>` is an ordinary empty element,
+/// but `scraper` parses them with an HTML5 parser, where the slash means
+/// nothing: `<title/>` opens a raw-text element that swallows the rest of the
+/// file, and `<div/>` opens a div that never closes. A whole commercial novel
+/// can come out of extraction with zero words because of one empty `<title/>`
+/// in each chapter's head — while the reader, which parses XHTML as XML,
+/// shows every page normally.
+pub(crate) fn expand_self_closing_tags(markup: &str) -> String {
+    let bytes = markup.as_bytes();
+    let mut out = String::with_capacity(markup.len() + 64);
+    let mut copied = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'<' || !bytes.get(index + 1).is_some_and(u8::is_ascii_alphabetic) {
+            index += 1;
+            continue;
+        }
+        let name_start = index + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && !bytes[name_end].is_ascii_whitespace()
+            && bytes[name_end] != b'/'
+            && bytes[name_end] != b'>'
+        {
+            name_end += 1;
+        }
+        // Find the tag's closing `>`, stepping over quoted attribute values.
+        let mut end = name_end;
+        let mut quote: Option<u8> = None;
+        while end < bytes.len() {
+            match (quote, bytes[end]) {
+                (Some(q), byte) if byte == q => quote = None,
+                (None, b'"' | b'\'') => quote = Some(bytes[end]),
+                (None, b'>') => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            break;
+        }
+        let mut before = end;
+        while before > name_end && bytes[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        let self_closing = before > name_start && bytes[before - 1] == b'/';
+        let name = &markup[name_start..name_end];
+        let local = name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase();
+        if self_closing && !VOID_ELEMENTS.contains(&local.as_str()) {
+            out.push_str(&markup[copied..before - 1]);
+            out.push('>');
+            out.push_str("</");
+            out.push_str(name);
+            out.push('>');
+            copied = end + 1;
+        }
+        index = end + 1;
+    }
+    out.push_str(&markup[copied..]);
+    out
+}
+
+/// Decode a chapter's bytes. EPUB requires UTF-8 or UTF-16, but files in the
+/// wild also arrive in whatever legacy encoding their XML declaration or meta
+/// tag names — and, failing that, in Windows-1252. Strict UTF-8 here used to
+/// mean such a chapter was silently dropped from the count.
+pub(crate) fn decode_markup(bytes: &[u8]) -> String {
+    if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding
+            .decode_without_bom_handling(&bytes[bom_len..])
+            .0
+            .into_owned();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+    let declared = ["encoding=", "charset="].iter().find_map(|marker| {
+        let start = head.find(marker)? + marker.len();
+        let label: String = head[start..]
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+            .collect();
+        encoding_rs::Encoding::for_label(label.as_bytes())
+    });
+    declared
+        .unwrap_or(encoding_rs::WINDOWS_1252)
+        .decode_without_bom_handling(bytes)
+        .0
+        .into_owned()
+}
+
+/// Resolve `.` and `..` in a path inside the archive. The `epub` crate joins
+/// a manifest href onto the package directory as-is, so `../Text/ch1.xhtml`
+/// never matches a zip entry and the chapter used to be skipped.
+fn normalize_archive_path(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for component in path.to_string_lossy().replace('\\', "/").split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part.to_string()),
+        }
+    }
+    parts.join("/")
+}
+
+/// The current spine item's raw bytes, trying the normalized path first and
+/// the crate's own lookup (which also tries percent-decoding) second.
+fn current_chapter_bytes<R: std::io::Read + std::io::Seek>(doc: &mut EpubDoc<R>) -> Option<Vec<u8>> {
+    if let Some(path) = doc.get_current_path() {
+        if let Some(bytes) = doc.get_resource_by_path(normalize_archive_path(&path)) {
+            return Some(bytes);
+        }
+    }
+    doc.get_current().map(|(bytes, _mime)| bytes)
+}
+
+fn element_text(element: scraper::ElementRef<'_>) -> String {
+    normalize_whitespace(&element.text().collect::<Vec<_>>().join(" "))
+}
+
+/// The chapter's text grouped by its nearest non-inline element, for the
+/// chapters whose paragraphs are not marked up as paragraphs — `<div>` per
+/// paragraph, or bare text in `<body>`. Only used when the block selector
+/// found nothing at all, so well-formed books are indexed exactly as before.
+fn fallback_blocks(html: &Html) -> Vec<String> {
+    let body_selector = Selector::parse("body").expect("valid static selector");
+    let Some(body) = html.select(&body_selector).next() else {
+        return Vec::new();
+    };
+    let mut order: Vec<ego_tree::NodeId> = Vec::new();
+    let mut texts: std::collections::HashMap<ego_tree::NodeId, String> =
+        std::collections::HashMap::new();
+    for node in body.descendants() {
+        let Some(text) = node.value().as_text() else {
+            continue;
+        };
+        let mut owner = None;
+        let mut skip = false;
+        for ancestor in node.ancestors() {
+            let Some(element) = ancestor.value().as_element() else {
+                continue;
+            };
+            let name = element.name();
+            if matches!(name, "script" | "style" | "template" | "noscript") {
+                skip = true;
+                break;
+            }
+            if !INLINE_ELEMENTS.contains(&name) {
+                owner = Some(ancestor.id());
+                break;
+            }
+        }
+        let Some(owner) = owner.filter(|_| !skip) else {
+            continue;
+        };
+        let entry = texts.entry(owner).or_insert_with(|| {
+            order.push(owner);
+            String::new()
+        });
+        entry.push(' ');
+        entry.push_str(text);
+    }
+    order
+        .into_iter()
+        .filter_map(|id| texts.remove(&id))
+        .map(|text| normalize_whitespace(&text))
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// One chapter's markup to indexed blocks.
+pub(crate) fn chapter_blocks(markup: &str) -> (Vec<BlockText>, Option<String>) {
+    let selector = Selector::parse(BLOCK_SELECTOR).expect("valid static selector");
+    let heading_selector = Selector::parse("h1, h2, h3").expect("valid static selector");
+    let html = Html::parse_document(&expand_self_closing_tags(markup));
+    let mut texts = html
+        .select(&selector)
+        // A `p` inside a `blockquote`/`li`/`td` matches the selector as
+        // its container does, and an element's text already includes its
+        // descendants — indexing both levels stores the paragraph twice.
+        .filter(|element| {
+            !element
+                .ancestors()
+                .filter_map(scraper::ElementRef::wrap)
+                .any(|ancestor| selector.matches(&ancestor))
+        })
+        .map(element_text)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>();
+    if texts.is_empty() {
+        texts = fallback_blocks(&html);
+    }
+    let heading = html
+        .select(&heading_selector)
+        .map(element_text)
+        .find(|text| !text.is_empty());
+    let blocks = texts
+        .into_iter()
+        .map(|text| BlockText {
+            text,
+            char_start: None,
+            char_end: None,
+        })
+        .collect();
+    (blocks, heading)
+}
+
+/// Is any spine document listed in `META-INF/encryption.xml` under a real
+/// cipher? Font obfuscation (IDPF and Adobe) is not DRM and is ignored.
+fn has_encrypted_content<R: std::io::Read + std::io::Seek>(doc: &mut EpubDoc<R>) -> bool {
+    let Some(bytes) = doc.get_resource_by_path("META-INF/encryption.xml") else {
+        return false;
+    };
+    let xml = String::from_utf8_lossy(&bytes);
+    let mut encrypted_uris = Vec::new();
+    for data in xml.split("EncryptedData").skip(1) {
+        let font_obfuscation = data.contains("http://www.idpf.org/2008/embedding")
+            || data.contains("http://ns.adobe.com/pdf/enc#RC");
+        if font_obfuscation {
+            continue;
+        }
+        if let Some(start) = data.find("URI=\"") {
+            let rest = &data[start + 5..];
+            if let Some(end) = rest.find('"') {
+                encrypted_uris.push(rest[..end].to_string());
+            }
+        }
+    }
+    if encrypted_uris.is_empty() {
+        return false;
+    }
+    let spine_paths: Vec<String> = (0..doc.spine.len())
+        .filter_map(|index| {
+            doc.set_current_chapter(index);
+            doc.get_current_path().map(|path| normalize_archive_path(&path))
+        })
+        .collect();
+    doc.set_current_chapter(0);
+    encrypted_uris.iter().any(|uri| {
+        let uri = percent_encoding::percent_decode_str(uri).decode_utf8_lossy();
+        spine_paths.iter().any(|path| path == uri.trim_start_matches('/'))
+    })
+}
+
+/// The error an EPUB whose chapters are encrypted (store DRM) yields. Such a
+/// file opens and has a cover, and every chapter is ciphertext.
+pub const EPUB_DRM_PROTECTED: &str = "EPUB_DRM_PROTECTED";
+
 pub fn extract_epub(path: &Path) -> AppResult<Vec<SectionText>> {
     let mut doc = EpubDoc::new(path).map_err(|error| AppError::Epub(error.to_string()))?;
-    let selector = Selector::parse(
-        "p, h1, h2, h3, h4, h5, h6, li, blockquote, dd, dt, td, th, figcaption, pre",
-    )
-    .expect("valid static selector");
-    let heading_selector = Selector::parse("h1, h2, h3").expect("valid static selector");
+    if has_encrypted_content(&mut doc) {
+        return Err(AppError::Other(EPUB_DRM_PROTECTED.to_string()));
+    }
     let mut sections = Vec::new();
 
     for section_index in 0..doc.spine.len() {
@@ -64,36 +339,14 @@ pub fn extract_epub(path: &Path) -> AppResult<Vec<SectionText>> {
         let href = doc
             .get_current_path()
             .map(|path| path.to_string_lossy().to_string());
-        let Some((body, _mime)) = doc.get_current_str() else {
+        let Some(bytes) = current_chapter_bytes(&mut doc) else {
+            log::warn!("epub extract: spine item {section_index} ({href:?}) is not in the archive");
             continue;
         };
-        let html = Html::parse_document(&body);
-        let blocks = html
-            .select(&selector)
-            // A `p` inside a `blockquote`/`li`/`td` matches the selector as
-            // its container does, and an element's text already includes its
-            // descendants — indexing both levels stores the paragraph twice.
-            .filter(|element| {
-                !element
-                    .ancestors()
-                    .filter_map(scraper::ElementRef::wrap)
-                    .any(|ancestor| selector.matches(&ancestor))
-            })
-            .map(|element| normalize_whitespace(&element.text().collect::<Vec<_>>().join(" ")))
-            .filter(|text| !text.is_empty())
-            .map(|text| BlockText {
-                text,
-                char_start: None,
-                char_end: None,
-            })
-            .collect::<Vec<_>>();
+        let (blocks, heading) = chapter_blocks(&decode_markup(&bytes));
         if blocks.is_empty() {
             continue;
         }
-        let heading = html
-            .select(&heading_selector)
-            .map(|element| normalize_whitespace(&element.text().collect::<Vec<_>>().join(" ")))
-            .find(|text| !text.is_empty());
         let section_title = href
             .as_deref()
             .and_then(|value| find_toc_title(&doc.toc, value))
@@ -274,6 +527,118 @@ mod tests {
         });
         document.trailer.set("Root", catalog_id);
         document.save(path).unwrap();
+    }
+
+
+    /// One-chapter EPUB with the OPF at `opf_path` and the chapter stored at
+    /// `chapter_zip_path`, referenced from the manifest as `chapter_href`.
+    fn write_epub_with(
+        path: &Path,
+        opf_path: &str,
+        chapter_href: &str,
+        chapter_zip_path: &str,
+        chapter: &[u8],
+        extra: &[(&str, &[u8])],
+    ) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        let container = format!("<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"{opf_path}\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>");
+        let opf = format!("<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"2.0\" unique-identifier=\"id\"><metadata><dc:identifier id=\"id\">test</dc:identifier><dc:title>Test</dc:title></metadata><manifest><item id=\"c1\" href=\"{chapter_href}\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>");
+        let mut files: Vec<(&str, Vec<u8>)> = vec![
+            ("mimetype", b"application/epub+zip".to_vec()),
+            ("META-INF/container.xml", container.into_bytes()),
+            (opf_path, opf.into_bytes()),
+            (chapter_zip_path, chapter.to_vec()),
+        ];
+        for (name, bytes) in extra {
+            files.push((name, bytes.to_vec()));
+        }
+        for (name, contents) in files {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(&contents).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn words_in(sections: &[SectionText]) -> usize {
+        sections
+            .iter()
+            .flat_map(|section| section.blocks.iter())
+            .map(|block| block.text.split_whitespace().count())
+            .sum()
+    }
+
+    fn extract_one(opf: &str, href: &str, zip_path: &str, chapter: &[u8]) -> usize {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("book.epub");
+        write_epub_with(&path, opf, href, zip_path, chapter, &[]);
+        words_in(&extract_epub(&path).unwrap())
+    }
+
+    const BODY: &str = "<p>It was a bright cold day in April and the clocks were striking.</p>";
+
+    #[test]
+    fn a_self_closing_title_does_not_swallow_the_chapter() {
+        let xhtml = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title/><link rel=\"stylesheet\" href=\"a.css\"/></head><body>{BODY}</body></html>");
+        assert!(extract_one("OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", xhtml.as_bytes()) > 5);
+    }
+    #[test]
+    fn a_self_closing_script_does_not_swallow_the_chapter() {
+        let xhtml = format!("<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>x</title><script src=\"a.js\"/></head><body>{BODY}</body></html>");
+        assert!(extract_one("OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", xhtml.as_bytes()) > 5);
+    }
+    #[test]
+    fn paragraphs_marked_up_as_divs_are_still_read() {
+        let xhtml = "<html><body><div class=\"para\">It was a bright cold day in April.</div><div>And the clocks were striking thirteen.</div></body></html>";
+        assert!(extract_one("OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", xhtml.as_bytes()) > 5);
+    }
+    #[test]
+    fn a_parent_directory_href_finds_its_chapter() {
+        let xhtml = format!("<html><body>{BODY}</body></html>");
+        assert!(extract_one("OEBPS/opf/content.opf", "../Text/one.xhtml", "OEBPS/Text/one.xhtml", xhtml.as_bytes()) > 5);
+    }
+    #[test]
+    fn a_windows_1252_chapter_is_read() {
+        let mut bytes = b"<html><body><p>It was a bright cold day \x96 in April, the clocks were striking.</p></body></html>".to_vec();
+        bytes.push(b' ');
+        assert!(extract_one("OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", &bytes) > 5);
+    }
+    #[test]
+    fn a_utf16_chapter_is_read() {
+        let text = format!("<html><body>{BODY}</body></html>");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() { bytes.extend_from_slice(&unit.to_le_bytes()); }
+        assert!(extract_one("OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", &bytes) > 5);
+    }
+    #[test]
+    fn a_package_at_the_archive_root_is_read() {
+        let xhtml = format!("<html><body>{BODY}</body></html>");
+        assert!(extract_one("content.opf", "Text/one.xhtml", "Text/one.xhtml", xhtml.as_bytes()) > 5);
+    }
+
+    #[test]
+    fn encrypted_chapters_are_reported_as_drm_and_obfuscated_fonts_are_not() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let xhtml = format!("<html><body>{BODY}</body></html>");
+        let drm = dir.path().join("drm.epub");
+        let encryption = b"<encryption xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" xmlns:enc=\"http://www.w3.org/2001/04/xmlenc#\"><enc:EncryptedData><enc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes128-cbc\"/><enc:CipherData><enc:CipherReference URI=\"OEBPS/one.xhtml\"/></enc:CipherData></enc:EncryptedData></encryption>";
+        write_epub_with(&drm, "OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", xhtml.as_bytes(), &[("META-INF/encryption.xml", encryption)]);
+        let error = extract_epub(&drm).unwrap_err().to_string();
+        assert_eq!(error, EPUB_DRM_PROTECTED);
+
+        let fonts = dir.path().join("fonts.epub");
+        let obfuscation = b"<encryption xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" xmlns:enc=\"http://www.w3.org/2001/04/xmlenc#\"><enc:EncryptedData><enc:EncryptionMethod Algorithm=\"http://www.idpf.org/2008/embedding\"/><enc:CipherData><enc:CipherReference URI=\"OEBPS/font.otf\"/></enc:CipherData></enc:EncryptedData></encryption>";
+        write_epub_with(&fonts, "OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", xhtml.as_bytes(), &[("META-INF/encryption.xml", obfuscation)]);
+        assert!(words_in(&extract_epub(&fonts).unwrap()) > 5);
+    }
+
+    #[test]
+    fn expanding_self_closing_tags_leaves_void_elements_and_quoted_slashes_alone() {
+        assert_eq!(
+            expand_self_closing_tags("<head><title/><link href=\"a/b.css\"/></head><br/><a id=\"x\" />"),
+            "<head><title></title><link href=\"a/b.css\"/></head><br/><a id=\"x\" ></a>"
+        );
     }
 
     #[test]
