@@ -319,7 +319,7 @@ export default function BookDetails() {
             but it reads as one that refuses to go the last centimetre. On a
             phone it also clears the floating reading button. */}
         <div className="mx-auto w-full max-w-[1000px] px-4 pt-1 pb-[calc(var(--spacing-safe-bottom)+6rem)] md:px-7 md:pt-6 md:pb-6">
-          <section className="grid grid-cols-[96px_1fr] gap-4 border-b border-border pb-5 md:grid-cols-[120px_1fr] md:gap-[22px] md:pb-[22px]">
+          <section className="grid grid-cols-[96px_1fr] gap-4 pb-5 md:grid-cols-[120px_1fr] md:gap-[22px] md:pb-[22px]">
             <div className="aspect-[3/4] w-full overflow-hidden rounded-md bg-bg-muted shadow-card md:w-[120px]">
               {bookCoverSrc(book) ? (
                 <img src={bookCoverSrc(book) ?? undefined} alt="" className="size-full object-cover" />
@@ -356,7 +356,7 @@ export default function BookDetails() {
               you have to swipe to finish is a row nobody finishes. The rules
               follow the shape: vertical between the pair, horizontal under the
               first row, and the wide layout gets its single strip back. */}
-          <section className="grid grid-cols-2 border-b border-border py-2 md:grid-cols-4 md:py-4">
+          <section className="content-block grid grid-cols-2 px-4 py-2 md:grid-cols-4 md:py-4">
             {metrics.map(([value, label], index) => (
               <div key={label} className={metricCellClass(index)}>
                 <strong className="block font-serif text-headline font-medium leading-[1.2]">{value}</strong>
@@ -379,7 +379,7 @@ export default function BookDetails() {
             {/* 40px of side padding is affordable on a desktop card and is 11%
                 of a phone's width, taken off the one section that has a table in
                 it. The card keeps its inset on wide screens. */}
-            <div className="rounded-[13px] border border-border px-3.5 py-[18px] md:px-5">
+            <div className="content-block px-3.5 py-[18px] md:px-5">
               <DifficultySection
                 difficulty={difficulty}
                 loading={loading}
@@ -395,7 +395,7 @@ export default function BookDetails() {
 
           <section className="mt-6" aria-labelledby="book-file-heading">
             <h2 id="book-file-heading" className="mb-3 text-body font-semibold">{t("bookDetails.fileHeading")}</h2>
-            <div className="border-t border-border-light">
+            <div className="content-block content-block-divided px-4">
               <FileRow label={t("bookDetails.fileFormat")} hint={t("bookDetails.fileFormatHint")} value={(book.source_format ?? book.format).toUpperCase()} />
               <FileRow label={t("bookDetails.fileAdded")} value={addedAt} />
               <FileRow label={t("bookDetails.fileName")} value={fileNameOf(book.file_path)} />
@@ -446,7 +446,7 @@ export default function BookDetails() {
 
 function FileRow({ label, hint, value }: { label: string; hint?: string; value: string }) {
   return (
-    <div className="flex min-h-[56px] items-center justify-between gap-4 border-b border-border-light py-2 md:gap-5">
+    <div className="flex min-h-[56px] items-center justify-between gap-4 py-2 md:gap-5">
       <span className="shrink-0 text-body">
         {label}
         {hint ? <small className="mt-0.5 block text-caption text-text-muted">{hint}</small> : null}
@@ -684,7 +684,7 @@ function DifficultySection({
           readable — they were true of the file they were computed from — and
           nothing recomputes on its own. */}
       {offerStaleRecompute ? (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-bg-muted px-3.5 py-3">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-bg-input px-3.5 py-3">
           <p className="m-0 max-w-[560px] text-caption leading-[1.7] text-text-secondary">{t("bookDifficulty.stale.body")}</p>
           <button
             type="button"
@@ -832,7 +832,7 @@ function OverridePanel({
   const choices: BookDifficultyOverride[] = ["easier", "matched", "harder", "hidden"];
 
   return (
-    <div className="mt-4 rounded-[11px] border border-border bg-bg-muted px-4 py-[15px]">
+    <div className="mt-4 rounded-[11px] bg-bg-input px-4 py-[15px]">
       <h4 className="m-0 text-caption font-semibold">{t("bookDifficulty.override.open")}</h4>
       <p className="mt-1.5 text-caption leading-[1.75] text-text-muted">{t("bookDifficulty.override.body")}</p>
       <div className="mt-3 flex flex-wrap gap-2">
