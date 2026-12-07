@@ -49,7 +49,7 @@ Every release walks these in order; automation does not skip any of them. The nu
      gh api -X POST repos/OA-Creation/lantern/actions/workflows/release-tag.yml/dispatches \
        -f ref=main -f 'inputs[version]={version}' -f 'inputs[sha]=<full sha>'
      ```
-     It checks that the commit is on `main` with green `CI ok` and `Queue ok`, that the version files and `docs/releases/v{version}.md` agree, and that the tag and release do not exist; then it creates the annotated tag and dispatches `release.yml` on it (a tag made with the workflow token starts no workflow by itself, a dispatch does). Add `-f 'inputs[dry_run]=true'` to run the checks without tagging. Its run page links the `release.yml` run.
+     It checks that the commit is on `main` with green `CI ok` and `Queue ok`, that the version files and `docs/releases/v{version}.md` agree, and that the tag and release do not exist; then it creates the annotated tag and dispatches `release.yml` on it (a tag made with the workflow token starts no workflow by itself, a dispatch does). Add `-f 'inputs[dry_run]=true'` to run the checks without tagging. Its run page links the `release.yml` run. By default (`publish`) `release.yml` then publishes the release itself — the user's one confirmation covers it — but only when `build-macos`'s *Confirm notarization* step found the stapled ticket and Gatekeeper's "Notarized Developer ID", Windows and the APK are on the release, the notes reached `latest.json` and the asset check passed; otherwise the release stays a draft and the job warns why. Steps 7 and 8 are then already done by the machine; still check TestFlight (step 6) and `latest.json` (step 10). `-f 'inputs[publish]=false'` keeps the draft for a manual look.
    - **By hand**, on the user's Mac: `git tag -a v{version} -m "v{version}"` and `git push origin v{version}`.
 
 6. Wait for the release workflow: `gh run list --workflow=release.yml --limit 1 --json status,conclusion,databaseId`. One tag now does everything:
@@ -68,7 +68,7 @@ Every release walks these in order; automation does not skip any of them. The nu
 
     Expect `Notarizing Finished with status Accepted` followed by `Stapling app...`. If instead the log says signing was skipped, the build is ad-hoc and the notes say so: tell the user and let them decide whether to re-cut the release under a new version.
 
-8. **Publish**: `gh release edit v{version} --draft=false`. The installed apps see the update only now.
+8. **Publish** (already done if the one-click release published it): `gh release edit v{version} --draft=false`. The installed apps see the update only now.
 
 9. **Only if the notes were edited after the build** (on GitHub, or by `gh release edit --notes-file`), push them into `latest.json` again — the updater reads its changelog from that asset, not from the release body:
 

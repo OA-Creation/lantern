@@ -26,6 +26,10 @@ on:
         description: "Developer ID sign the macOS build (not notarized), to rehearse what a stable release signs"
         type: boolean
         default: false
+      publish:
+        description: "On a tag only (release-tag.yml sets it): publish the draft once macOS is notarized and every asset checks out"
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -110,6 +114,9 @@ jobs:
     # certificate is in a keychain and `find-identity` has named it.
     outputs:
       signed: ${{ steps.certificate.outputs.identity != '' }}
+      # 'true' only when the notarized build's ticket is stapled and Gatekeeper
+      # accepts it as a notarized Developer ID app; the auto-publish needs it.
+      notarized: ${{ steps.notarized.outputs.notarized }}
 
     steps:
       - uses: actions/checkout@v4
@@ -327,6 +334,22 @@ jobs:
 
           "$APP_EXECUTABLE" pdfium-smoke
 
+      # Read-only evidence for the auto-publish in release-notes (the release
+      # skill's step 7, done by the machine): the stapled ticket validates and
+      # Gatekeeper says "Notarized Developer ID". It signs nothing; if it fails
+      # the build stays as it is and the release is simply left as a draft.
+      - name: Confirm notarization
+        id: notarized
+        if: success() && steps.build-signed.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Lantern.app"
+          xcrun stapler validate "$APP_PATH"
+          spctl --assess --type execute -vv "$APP_PATH" 2>&1 | tee "$RUNNER_TEMP/spctl.txt"
+          grep -q "source=Notarized Developer ID" "$RUNNER_TEMP/spctl.txt"
+          echo "notarized=true" >> "$GITHUB_OUTPUT"
+
   build-windows:
     needs: prepare
     runs-on: windows-latest
@@ -467,6 +490,7 @@ jobs:
       # Non-fatal: a release with stale `notes` is the status quo, and failing
       # here would fail a release whose installers are already built and good.
       - name: Put the release notes into latest.json
+        id: latest-notes
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -489,6 +513,31 @@ jobs:
           args=("$TAG" --version "$VERSION" --label --summary "$GITHUB_STEP_SUMMARY")
           if [ "$CLEANUP" = "true" ]; then args+=(--delete-draft); fi
           node scripts/release-assets.mjs "${args[@]}"
+
+      # The one-click release (release-tag.yml, `publish` on) ends here instead
+      # of waiting for someone to flip the draft: only on a stable tag, only
+      # when macOS was notarized and stapled, Windows and Android built, the
+      # notes reached latest.json and the asset check above passed. Anything
+      # less leaves the draft for a person to look at. TestFlight is its own
+      # job and never holds this up.
+      - name: Publish the release
+        id: publish
+        if: >-
+          success() && github.ref_type == 'tag' && inputs.publish && env.PRERELEASE != 'true' &&
+          needs.build-macos.result == 'success' && needs.build-macos.outputs.notarized == 'true' &&
+          needs.build-windows.result == 'success' && steps.android.outcome == 'success' &&
+          steps.latest-notes.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=false
+          echo "### Published $TAG (notarized, all assets present)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Say why the release stays a draft
+        if: >-
+          always() && github.ref_type == 'tag' && inputs.publish && steps.publish.outcome != 'success'
+        run: echo "::warning::$TAG stays a draft (notarized=${{ needs.build-macos.outputs.notarized }}, macOS=${{ needs.build-macos.result }}, Windows=${{ needs.build-windows.result }}, APK=${{ steps.android.outcome }}, latest.json=${{ steps.latest-notes.outcome }}); publish it by hand after checking (release skill, step 8)"
 
   # The iPhone build goes to TestFlight from the same tag, with "What to Test"
   # taken from the same notes. Its own job, so a failure here never cancels or

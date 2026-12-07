@@ -404,6 +404,23 @@ test("release-tag.yml checks everything before it tags, then runs release.yml on
   assert.match(release, /REHEARSAL: \$\{\{ github\.ref_type != 'tag' \}\}/);
   assert.match(release, /SIGN_MAC: \$\{\{ github\.ref_type != 'tag' && inputs\.sign_mac == true \}\}/);
   assert.doesNotMatch(release, /github\.event_name/);
+  // Auto-publish: release-tag.yml asks for it by default; release.yml
+  // publishes only a notarized, complete stable release on a tag.
+  assert.match(workflow, /inputs\[publish\]=\$PUBLISH/);
+  assert.match(release, /xcrun stapler validate/);
+  assert.match(release, /source=Notarized Developer ID/);
+  const publish = release.slice(release.indexOf("- name: Publish the release"));
+  for (const gate of [
+    "github.ref_type == 'tag'",
+    "inputs.publish",
+    "env.PRERELEASE != 'true'",
+    "needs.build-macos.outputs.notarized == 'true'",
+    "needs.build-windows.result == 'success'",
+    "steps.android.outcome == 'success'",
+    "steps.latest-notes.outcome == 'success'",
+  ]) assert.ok(publish.slice(0, 600).includes(gate), `publish waits for ${gate}`);
+  // It comes after the asset check, so a failed check stops it.
+  assert.ok(release.indexOf("- name: Publish the release") > release.indexOf("node scripts/release-assets.mjs"));
 });
 
 test("android-build.yml signs with the release key only when release.yml asks", () => {

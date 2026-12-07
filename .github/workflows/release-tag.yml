@@ -4,7 +4,10 @@ name: Release (one click)
 # from a Mac. It checks the commit and the version, creates the annotated
 # `v<version>` tag on GitHub, then starts `release.yml` on that tag. From there
 # the run is the same as for a pushed tag: notes, signing, notarization,
-# Android release key, TestFlight upload, draft release.
+# Android release key, TestFlight upload, draft release — and then, with
+# `publish` (on by default), release.yml publishes the draft itself once the
+# macOS build is confirmed notarized and stapled and every asset checks out.
+# So one confirmation in the chat is the whole release.
 #
 # Starting it IS releasing. It runs only after maple has confirmed the release
 # in words in the chat (`确认发布 v<version>`) — see AGENTS.md → Commits &
@@ -45,6 +48,10 @@ on:
         description: "Run every check, then stop without creating the tag"
         type: boolean
         default: false
+      publish:
+        description: "Publish the release by itself once macOS is notarized and every asset checks out (otherwise it stays a draft)"
+        type: boolean
+        default: true
 
 # The organization's default token is read-only; this run needs exactly these.
 permissions:
@@ -68,6 +75,7 @@ jobs:
       VERSION_INPUT: ${{ inputs.version }}
       SHA: ${{ inputs.sha }}
       DRY_RUN: ${{ inputs.dry_run }}
+      PUBLISH: ${{ inputs.publish }}
     steps:
       - name: Check the inputs and the commit
         id: inputs
@@ -156,7 +164,7 @@ jobs:
           gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" >/dev/null
           echo "created $TAG -> $SHA"
           if ! gh api -X POST "repos/$GH_REPO/actions/workflows/release.yml/dispatches" \
-               -f ref="$TAG" -f "inputs[tag]=$TAG"; then
+               -f ref="$TAG" -f "inputs[tag]=$TAG" -f "inputs[publish]=$PUBLISH"; then
             echo "::error::could not start release.yml on $TAG; deleting the tag again"
             gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$TAG" || true
             exit 1
@@ -165,7 +173,11 @@ jobs:
             echo "### $TAG tagged at \`$SHA\`"
             echo
             echo "release.yml is running on the tag: https://github.com/$GH_REPO/actions/workflows/release.yml"
-            echo "Then follow the \`release\` skill from step 6 (assets, notarization, TestFlight, publish)."
+            if [ "$PUBLISH" = "true" ]; then
+              echo "It publishes the release by itself once macOS is notarized and every asset checks out; otherwise the draft waits (release skill, step 8). Check TestFlight either way."
+            else
+              echo "Then follow the \`release\` skill from step 6 (assets, notarization, TestFlight, publish)."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Dry run summary
