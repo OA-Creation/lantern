@@ -37,7 +37,7 @@ jobs:
     with:
       # GitHub's Mac only for now: on the Mac's window lane every scenario
       # failed controlsLevel (2026-12-06), a difference of that screen.
-      want: ${{ inputs.mac_want || 'self' }}
+      want: hosted
       label: lantern-mac-window
 
   macos:
