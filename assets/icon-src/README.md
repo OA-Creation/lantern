@@ -1,6 +1,6 @@
 # App icon sources
 
-The Lantern icon is the portrait from the 3.3.0 icon (a blue-haired girl reading, chin on her hand), cleaned up: the original line work, eyes and colours kept, the bookshelf, glass glare and stray marks on the clothes removed, on a flat mist-blue ground `#CFD6E2`. maple chose it (option B) on 2026-12-07. It is a bitmap, not a vector drawing: do not redraw the figure, every redrawn version lost the original's look.
+The Lantern icon is the portrait from the 3.3.0 icon (a blue-haired girl reading, chin on her hand), cleaned up: the original line work, eyes and colours kept, the bookshelf, glass glare and stray marks on the clothes removed, on a flat blue ground `#B9C8E3`. maple chose it (option B2, the bluer ground) on 2026-12-07. It is a bitmap, not a vector drawing: do not redraw the figure, every redrawn version lost the original's look.
 
 Two bitmaps are the source for every icon file in the repo. After changing one, rebuild them all:
 

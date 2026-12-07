@@ -41,7 +41,7 @@ const FULL = uri("icon.png");
 const SMALL = uri("icon-small.png");
 const art = (px) => (px <= 40 ? SMALL : FULL);
 
-const GROUND = "#CFD6E2"; // the portrait's own mist-blue ground
+const GROUND = "#B9C8E3"; // the portrait's own blue ground
 const HAIRLINE = "rgba(31,27,22,.10)"; // keeps the tile's edge visible on a white ground
 
 // Android adaptive layers are 108 dp, of which a launcher shows about the
