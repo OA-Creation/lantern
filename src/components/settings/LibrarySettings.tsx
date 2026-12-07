@@ -4,6 +4,7 @@ import LibrarySyncSettings from "./LibrarySyncSettings";
 import CloudDriveSyncSettings from "./CloudDriveSyncSettings";
 import LibraryBackupSection from "./LibraryBackupSection";
 import TransferSection from "./TransferSection";
+import AiConfigSyncSection from "./AiConfigSyncSection";
 import { platform } from "../../services/platform";
 import type { SettingsProps } from "./types";
 
@@ -37,6 +38,9 @@ export default function LibrarySettings(props: SettingsProps) {
           <CloudDriveSyncSettings switchRow={platform.syncChannels.length > 1} />
         </div>
       )}
+      {/* AI services and their keys between devices: a sync setting, kept
+          with the others rather than under the models it carries. */}
+      <AiConfigSyncSection />
 
       {/* Export / import: merges between devices that share no sync. Desktop
           for now, like backup, since it saves and opens files with the native

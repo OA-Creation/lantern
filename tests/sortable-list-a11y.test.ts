@@ -21,7 +21,7 @@ test("the grip handle props carry the attributes and keyboard listener", () => {
 });
 
 test("grips do not override the handle's role or tabIndex", () => {
-  for (const f of ["AiModelList", "CardModuleRow", "SelectionMenuSettings"]) {
+  for (const f of ["AiServiceRows", "AiModelRows", "CardModuleRow", "SelectionMenuSettings"]) {
     const s = readFileSync(new URL(`../src/components/settings/${f}.tsx`, import.meta.url), "utf8");
     assert.doesNotMatch(s, /tabIndex=\{-1\}/, f);
   }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -6,10 +6,10 @@ import { AlertCircle, Plus } from "../icons.ts";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
 import Spinner from "../ui/Spinner";
-import { SettingsGroup } from "./SettingsRow";
-import AiRequestCountsSection from "./AiRequestCountsSection";
-import AiConfigSyncSection from "./AiConfigSyncSection";
-import AiModelList from "./AiModelList";
+import { SettingsGroup, SettingsSubPageHeader } from "./SettingsRow";
+import AiServiceRows, { type ServiceStatus } from "./AiServiceRows";
+import AiModelRows from "./AiModelRows";
+import { modelDisplayName } from "./ai-prices";
 import {
   modelToRecheck,
   serviceDefaultName,
@@ -51,6 +51,14 @@ import { AUTO_ANALYSIS_INTRO_KEY, shouldIntroduceAutoAnalysis } from "../onboard
 interface AiSettingsProps extends SettingsProps {
   onSaveRef?: (save: (() => void) | null) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  /** A service's or a model's page reports its way back, so Escape and the edge swipe go up one. */
+  onSubPageChange?: (back: (() => void) | null) => void;
+}
+
+/** What a render function gives, in its own spaced block, or nothing. */
+function Shown({ render, resultOf }: { render: () => ReactNode; resultOf?: string }) {
+  const node = render();
+  return node ? <div className="mb-3" data-ai-model-result={resultOf}>{node}</div> : null;
 }
 
 /** As much of `sync_status` as the missing-key notice reads. */
@@ -115,7 +123,7 @@ function rechargePageInput(value: string): string | null {
  * which one each of the three jobs uses; then what syncs and how often each
  * job ran. How the assistant answers lives on the 讨论 tab.
  */
-export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }: AiSettingsProps) {
+export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, onSubPageChange }: AiSettingsProps) {
   const { t } = useTranslation();
   const { settings, save: saveSetting, saveBulk: saveSettings, refresh: refreshSettings } = useSettings();
   const settingsRef = useRef(settings);
@@ -281,6 +289,23 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the endpoint identity, not the profile object
   }, [openProfile?.id, openProfileKey, effortRevision]);
 
+
+  // Up one page: from a model to its service, from a service to the list.
+  const pageDepth = expandedId != null ? 2 : expandedServiceKey != null ? 1 : 0;
+  useEffect(() => {
+    if (pageDepth === 0) {
+      onSubPageChange?.(null);
+      return;
+    }
+    onSubPageChange?.(() => {
+      if (pageDepth === 2) setExpandedId(null);
+      else {
+        setFocusKeyOf(null);
+        setExpandedServiceKey(null);
+      }
+    });
+  }, [onSubPageChange, pageDepth]);
+  useEffect(() => () => onSubPageChange?.(null), [onSubPageChange]);
 
   const markHealthStale = useCallback((ids: string[]) => {
     setStaleHealthIds((current) => {
@@ -859,172 +884,284 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
     return custom ? { serviceKey: custom.key, query: "luna" } : { newKind: "custom", query: "luna" };
   };
 
+  // Pages (12-07, 2 号): the services, one service, one of its models. The
+  // open service and model are the page; back goes up one.
+  const openService = services.find((service) => service.key === expandedServiceKey) ?? null;
+  const openModel = expandedId ? shownProfiles.find((profile) => profile.id === expandedId) ?? null : null;
+  const openModelService = openModel ? serviceOfProfile.get(openModel.id) ?? null : null;
+
+  const checkFact = (profile: AiProfile): string | null => {
+    if (testingId === profile.id) return t("settings.models.check.checking");
+    const result = staleHealthIds.has(profile.id) ? undefined : testResults[profile.id];
+    if (!result?.success) return null;
+    return t("settings.models.check.ok", { seconds: (result.total_ms / 1000).toFixed(1) });
+  };
+  const failedCheck = (profile: AiProfile) => {
+    const result = staleHealthIds.has(profile.id) || testingId === profile.id ? undefined : testResults[profile.id];
+    return result && !result.success && result.error_kind ? result : null;
+  };
+  const renderResult = (profile: AiProfile, service: AiService) => {
+    const result = failedCheck(profile);
+    if (!result?.error_kind) return null;
+    const line = checkFailureLine(
+      result.error_kind,
+      result,
+      { profileId: profile.id, label: profile.label, provider: profile.provider, model: profile.model, site: serviceSite(service) },
+      serviceName(service, t),
+      settings,
+    );
+    return (
+      <ConnectionResult
+        kind={result.error_kind}
+        sentence={t(line.key, line.values)}
+        report={result}
+        action={line.action}
+        onAction={(action) => {
+          if (action.type === "recharge") topUp(service, action.url);
+          else if (action.type === "settings") {
+            // The key lives on the service's page.
+            setExpandedId(null);
+            setExpandedServiceKey(service.key);
+            setFocusKeyOf(service.key);
+          } else if (action.type === "model") {
+            setExpandedServiceKey(service.key);
+            setExpandedId(profile.id);
+          }
+        }}
+        onRetry={() => void testProfile(profile)}
+        retrying={testingId != null}
+      />
+    );
+  };
+  const renderNotice = (profile: AiProfile) => {
+    // A model with an edit not yet saved is about to change name.
+    const notice = dirtyIds.has(profile.id) ? null : modelNoticeFor(profile, modelChecks[profile.id]);
+    return notice ? (
+      <ModelCheckNotice
+        notice={notice}
+        disabled={busy}
+        onSwitch={(model) => void switchModel(profile, model)}
+        className="!my-0"
+      />
+    ) : null;
+  };
+  const statusOf = (service: AiService): ServiceStatus => {
+    const problem = serviceProblem(service);
+    if (problem) {
+      return {
+        tone: problem === "noKey" || problem === "keyNotHere" ? "warn" : "danger",
+        text: t(`settings.models.problem.${problem}`),
+      };
+    }
+    const count = service.profiles.length;
+    if (service.profiles.some((profile) => failedCheck(profile) != null)) {
+      return { tone: "danger", text: t("settings.models.status.someFailed") };
+    }
+    const checked = service.profiles.some((profile) => (
+      testResults[profile.id]?.success || profile.last_used_at != null || profile.last_latency_ms != null
+    ));
+    return checked
+      ? { tone: "ok", text: t("settings.models.status.ok", { count }) }
+      : { tone: "neutral", text: t("settings.models.status.unchecked", { count }) };
+  };
+  const checkAll = async (service: AiService) => {
+    for (const profile of service.profiles.filter((each) => each.enabled && each.model.trim())) {
+      await testProfile(profile);
+    }
+  };
+  const addService = () => openAdd({});
+
+  const errorBanner = error ? (
+    <div role="alert" className="mb-3 flex items-start gap-2 rounded-item bg-danger-bg px-3 py-2 text-caption leading-5 text-danger-text">
+      <AlertCircle size={14} className="mt-0.5 shrink-0" />
+      <span className="min-w-0 break-words">{error}</span>
+    </div>
+  ) : null;
+
+  const addDialog = (
+    <AddModelDialog
+      key={addNonce}
+      open={addStart != null}
+      onClose={closeAdd}
+      services={services}
+      initial={addStart ?? undefined}
+      listModels={listServiceModels}
+      onAdd={addModels}
+    />
+  );
+
+  if (openModel && openModelService) {
+    const service = openModelService;
+    const profile = openModel;
+    return (
+      <div className="pb-6 pt-2" data-ai-page="model">
+        <SettingsSubPageHeader
+          backLabel={serviceName(service, t)}
+          title={profile.model ? modelDisplayName(profile.model) : t("settings.ai.modelNotSet")}
+          onBack={() => setExpandedId(null)}
+        />
+        {errorBanner}
+        <Shown render={() => renderNotice(profile)} />
+        <Shown render={() => renderResult(profile, service)} resultOf={profile.id} />
+        <div className="settings-block px-4 py-3">
+          <AiModelDetail
+            profile={profile}
+            connected={
+              isLocalModelServerProvider(profile.provider)
+                || (profile.auth_mode === "oauth" ? oauthStatus.connected : service.credentials.length > 0)
+            }
+            learnedEfforts={effortHints[profile.id] ?? GENERIC_EFFORT_HINTS}
+            testResult={testResults[profile.id]}
+            healthStale={staleHealthIds.has(profile.id)}
+            hasFallback={usable.some((other) => other.id !== profile.id)}
+            testing={testingId === profile.id}
+            busy={busy}
+            onChange={(patch) => updateProfile(profile.id, patch)}
+            onToggleEnabled={(enabled) => void toggleProfile(profile.id, enabled)}
+            onTest={() => void testProfile(profile)}
+            onDelete={() => void deleteProfile(profile.id)}
+          />
+        </div>
+        {addDialog}
+      </div>
+    );
+  }
+
+  if (openService) {
+    const service = openService;
+    const checkable = service.profiles.some((profile) => profile.enabled && profile.model.trim());
+    return (
+      <div className="pb-6 pt-2" data-ai-page="service">
+        <SettingsSubPageHeader
+          backLabel={t("settings.services.views.models")}
+          title={serviceName(service, t)}
+          onBack={() => {
+            setFocusKeyOf(null);
+            setExpandedServiceKey(null);
+          }}
+        />
+        {errorBanner}
+        <div className="settings-block px-4 py-3">
+          <AiServiceDetail
+            key={service.key}
+            service={service}
+            name={serviceName(service, t)}
+            defaultName={serviceDefaultName(service, t)}
+            busy={busy}
+            oauthStatus={oauthStatus}
+            oauthLoading={oauthLoading}
+            topUpUrl={topUpUrlOf(service)}
+            rechargePage={rechargePageOf(service)}
+            onRename={(label) => renameService(service, label)}
+            onChange={(patch) => changeService(service, patch)}
+            onSetKey={async (value) => {
+              await setServiceKey(service, value);
+              // Whether the key works is the next thing to know (E3): one
+              // of its models answers for the service.
+              const model = service.profiles.find((profile) => profile.enabled && profile.model.trim());
+              if (model) void testProfile(model);
+            }}
+            onAddModel={() => openAdd({ serviceKey: service.key })}
+            onDelete={async () => {
+              await deleteService(service);
+              setExpandedServiceKey(null);
+            }}
+            onOAuthLogin={() => void loginWithOpenAi()}
+            onOAuthLogout={() => void logoutFromOpenAi()}
+            onTopUp={(url) => topUp(service, url)}
+            focusKey={focusKeyOf === service.key}
+          />
+        </div>
+        <SettingsGroup
+          label={t("settings.models.groupModels")}
+          action={checkable ? (
+            <Button variant="ghost" size="sm" onClick={() => void checkAll(service)} disabled={busy || testingId != null}>
+              {testingId != null && <Spinner size="md" />}
+              {t("settings.models.checkAll")}
+            </Button>
+          ) : undefined}
+          footnote={service.profiles.length > 1 ? t("settings.models.modelsFootnote") : undefined}
+        >
+          <AiModelRows
+            profiles={service.profiles}
+            rolesOf={rolesOf}
+            onOpen={(id) => setExpandedId(id)}
+            checkFact={checkFact}
+            renderResult={(profile) => renderResult(profile, service)}
+            renderNotice={renderNotice}
+            onReorder={(next) => void reorder(services.map((each) => (each.key === service.key ? { ...each, profiles: next } : each)))}
+            dragDisabled={busy}
+          />
+        </SettingsGroup>
+        {addDialog}
+      </div>
+    );
+  }
+
   return (
-    <div className="pb-6 pt-2">
+    <div className="pb-6 pt-2" data-ai-page="services">
       {introduceAuto ? (
         <div className="mb-5 rounded-field border border-accent-bg bg-accent-bg px-4 py-4">
           <AutoAnalysisIntro onDone={dismissAutoIntro} />
         </div>
       ) : null}
       <SettingsGroup
-        label={t("settings.models.groupMine")}
-        action={(
-          <Button variant="ghost" size="sm" onClick={() => openAdd({})} disabled={busy}>
-            <Plus size={14} />
-            {t("settings.models.add")}
-          </Button>
-        )}
-        footnote={services.length > 0 ? t("settings.models.mineFootnote") : undefined}
+        label={t("settings.models.groupServices")}
+        footnote={services.length > 1 ? t("settings.models.modelsFootnote") : undefined}
       >
-        {error && (
-          <div role="alert" className="mb-3 flex items-start gap-2 rounded-item bg-danger-bg px-3 py-2 text-caption leading-5 text-danger-text">
-            <AlertCircle size={14} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">{error}</span>
-          </div>
-        )}
+        {errorBanner}
         {services.length === 0 ? (
-          <div className="settings-row flex min-h-32 flex-col items-center justify-center px-4 text-center">
-            <p className="text-body font-medium text-text-primary">{t("settings.ai.noServices")}</p>
-            <p className="mt-1 text-caption text-text-muted">{t("settings.ai.noServicesHint")}</p>
+          <div className="settings-block flex min-h-36 flex-col items-center justify-center gap-3 px-4 py-6 text-center">
+            <div>
+              <p className="text-body font-medium text-text-primary">{t("settings.ai.noServices")}</p>
+              <p className="mt-1 text-caption text-text-muted">{t("settings.ai.noServicesHint")}</p>
+            </div>
+            <Button variant="primary" size="sm" onClick={addService} disabled={busy}>
+              <Plus size={14} />
+              {t("settings.models.addService")}
+            </Button>
           </div>
         ) : (
-          <AiModelList
+          <AiServiceRows
             services={services}
-            rolesOf={rolesOf}
-            expandedServiceKey={expandedServiceKey}
-            expandedModelId={expandedId}
-            onToggleService={(key) => {
+            statusOf={statusOf}
+            onOpen={(key) => {
               setFocusKeyOf(null);
-              setExpandedServiceKey((current) => (current === key ? null : key));
+              setExpandedServiceKey(key);
             }}
-            onToggleModel={(id) => setExpandedId((current) => (current === id ? null : id))}
+            onAdd={addService}
             topUpUrl={topUpUrlOf}
             onTopUp={topUp}
             onRecheck={(service) => void retestService(service)}
             recheckingKey={retestingKey}
             onReorder={(next) => void reorder(next)}
             dragDisabled={busy}
-            renderServiceDetail={(service) => (
-              <AiServiceDetail
-                key={service.key}
-                service={service}
-                name={serviceName(service, t)}
-                defaultName={serviceDefaultName(service, t)}
-                busy={busy}
-                oauthStatus={oauthStatus}
-                oauthLoading={oauthLoading}
-                topUpUrl={topUpUrlOf(service)}
-                rechargePage={rechargePageOf(service)}
-                onRename={(label) => renameService(service, label)}
-                onChange={(patch) => changeService(service, patch)}
-                onSetKey={async (value) => {
-                  await setServiceKey(service, value);
-                  // Whether the key works is the next thing to know (E3): one
-                  // of its models answers for the service.
-                  const model = service.profiles.find((profile) => profile.enabled && profile.model.trim());
-                  if (model) void testProfile(model);
-                }}
-                onAddModel={() => openAdd({ serviceKey: service.key })}
-                onDelete={() => deleteService(service)}
-                onOAuthLogin={() => void loginWithOpenAi()}
-                onOAuthLogout={() => void logoutFromOpenAi()}
-                onTopUp={(url) => topUp(service, url)}
-                focusKey={focusKeyOf === service.key}
-              />
-            )}
-            modelCheckFact={(profile) => {
-              if (testingId === profile.id) return t("settings.models.check.checking");
-              const result = staleHealthIds.has(profile.id) ? undefined : testResults[profile.id];
-              if (!result?.success) return null;
-              return t("settings.models.check.ok", { seconds: (result.total_ms / 1000).toFixed(1) });
-            }}
-            renderModelResult={(profile, service) => {
-              const result = staleHealthIds.has(profile.id) || testingId === profile.id ? undefined : testResults[profile.id];
-              if (!result || result.success || !result.error_kind) return null;
-              const name = serviceName(service, t);
-              const line = checkFailureLine(
-                result.error_kind,
-                result,
-                { profileId: profile.id, label: profile.label, provider: profile.provider, model: profile.model, site: serviceSite(service) },
-                name,
-                settings,
-              );
-              return (
-                <ConnectionResult
-                  kind={result.error_kind}
-                  sentence={t(line.key, line.values)}
-                  report={result}
-                  action={line.action}
-                  onAction={(action) => {
-                    if (action.type === "recharge") topUp(service, action.url);
-                    else if (action.type === "settings") {
-                      setExpandedServiceKey(service.key);
-                      setFocusKeyOf(service.key);
-                    } else if (action.type === "model") setExpandedId(profile.id);
-                  }}
-                  onRetry={() => void testProfile(profile)}
-                  retrying={testingId != null}
-                />
-              );
-            }}
-            renderModelNotice={(profile) => {
-              // A model with an edit not yet saved is about to change name.
-              const notice = dirtyIds.has(profile.id) ? null : modelNoticeFor(profile, modelChecks[profile.id]);
-              return notice ? (
-                <ModelCheckNotice
-                  notice={notice}
-                  disabled={busy}
-                  onSwitch={(model) => void switchModel(profile, model)}
-                  className="!my-0"
-                />
-              ) : null;
-            }}
-            renderModelDetail={(profile, service) => (
-              <AiModelDetail
-                profile={profile}
-                connected={
-                  isLocalModelServerProvider(profile.provider)
-                    || (profile.auth_mode === "oauth" ? oauthStatus.connected : service.credentials.length > 0)
-                }
-                learnedEfforts={effortHints[profile.id] ?? GENERIC_EFFORT_HINTS}
-                testResult={testResults[profile.id]}
-                healthStale={staleHealthIds.has(profile.id)}
-                hasFallback={usable.some((other) => other.id !== profile.id)}
-                testing={testingId === profile.id}
-                busy={busy}
-                onChange={(patch) => updateProfile(profile.id, patch)}
-                onToggleEnabled={(enabled) => void toggleProfile(profile.id, enabled)}
-                onTest={() => void testProfile(profile)}
-                onDelete={() => void deleteProfile(profile.id)}
-              />
-            )}
           />
         )}
       </SettingsGroup>
 
-      {/* Below the list rather than inside a model: the model says it is not
-          connected, and this says why the key it was configured with is not
-          here. An open service already shows the key field. */}
-      {missingKeyServices
-        .filter((service) => service.key !== expandedServiceKey)
-        .map((service) => (
-          <MissingKeyNotice
-            key={service.key}
-            name={serviceName(service, t)}
-            state={missingKeyState({
-              missing: true,
-              pairedSync: platform.syncMethod === "icloud",
-              peers,
-              observedSince: firstSeenMissing[service.key] ?? graceNow,
-              now: graceNow,
-            })}
-            rechecking={recheckingId === service.key}
-            onEnterKey={() => setExpandedServiceKey(service.key)}
-            onRecheck={() => void recheckService(service)}
-          />
-        ))}
+      {/* Why a key a service was set up with is not on this device; its page
+          has the key field. */}
+      {missingKeyServices.map((service) => (
+        <MissingKeyNotice
+          key={service.key}
+          name={serviceName(service, t)}
+          state={missingKeyState({
+            missing: true,
+            pairedSync: platform.syncMethod === "icloud",
+            peers,
+            observedSince: firstSeenMissing[service.key] ?? graceNow,
+            now: graceNow,
+          })}
+          rechecking={recheckingId === service.key}
+          onEnterKey={() => {
+            setExpandedServiceKey(service.key);
+            setFocusKeyOf(service.key);
+          }}
+          onRecheck={() => void recheckService(service)}
+        />
+      ))}
 
-      {services.length > 0 && <BackgroundStartCard />}
       {services.length > 0 && (
         <AiRoleRows
           services={services}
@@ -1035,21 +1172,9 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
           onAddLuna={() => openAdd(lunaStart())}
         />
       )}
+      {services.length > 0 && <BackgroundStartCard />}
 
-      <AddModelDialog
-        key={addNonce}
-        open={addStart != null}
-        onClose={closeAdd}
-        services={services}
-        initial={addStart ?? undefined}
-        listModels={listServiceModels}
-        onAdd={addModels}
-      />
-
-      <AiConfigSyncSection />
-
-      <AiRequestCountsSection />
+      {addDialog}
     </div>
   );
 }
-

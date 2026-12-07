@@ -54,6 +54,7 @@ test("where every old page went", () => {
       "tools/markers",
       "services/embedding",
       "services/ocr",
+      "services/requestCounts",
       "mcp",
     ],
     about: ["about"],
@@ -97,7 +98,7 @@ test("a pane the platform lacks drops out, and its home only when nothing is lef
   const phone = availableHomes(availableOnPhone);
   assert.deepEqual(ids(phone), ids(SETTINGS_HOMES));
   const advanced = phone.find((home) => home.id === "advanced");
-  assert.deepEqual(advanced?.panes.map(paneKey), ["autoAnalysis", "tools/menu", "tools/cards", "tools/bindings", "tools/markers"]);
+  assert.deepEqual(advanced?.panes.map(paneKey), ["autoAnalysis", "tools/menu", "tools/cards", "tools/bindings", "tools/markers", "services/requestCounts"]);
   assert.equal(availableHomes(() => false).length, 0);
 });
 

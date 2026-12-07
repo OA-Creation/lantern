@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import AiSettings from "./AiSettings";
+import AiRequestCountsSection from "./AiRequestCountsSection";
 import DiscussionSettings from "./DiscussionSettings";
 import EmbeddingSettings from "./EmbeddingSettings";
 import OcrSettings from "./OcrSettings";
@@ -49,12 +50,13 @@ export default function ServicesSettings({
   return (
     <div className="w-full min-w-0 pb-10">
       {view === "models" && (
-        <AiSettings {...settingsProps} onDirtyChange={onDirtyChange} onSaveRef={onSaveRef} />
+        <AiSettings {...settingsProps} onDirtyChange={onDirtyChange} onSaveRef={onSaveRef} onSubPageChange={onSubPageChange} />
       )}
       {view === "discussion" && <DiscussionSettings />}
       {view === "embedding" && <EmbeddingSettings />}
       {view === "speech" && <SpeechSettings showSavedToast={settingsProps.showSavedToast} onSubPageChange={onSubPageChange} />}
       {view === "ocr" && <OcrSettings />}
+      {view === "requestCounts" && <AiRequestCountsSection />}
     </div>
   );
 }

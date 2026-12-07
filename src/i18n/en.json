@@ -1122,9 +1122,16 @@
   "settings.services.views.speech": "Speech",
   "settings.services.views.ocr": "Scanned PDF OCR",
   "settings.services.views.discussion": "Discussions",
-  "settings.models.groupMine": "My models",
-  "settings.models.add": "Add models",
-  "settings.models.mineFootnote": "Falls back top to bottom. Relays often cost less; your bill is final",
+  "settings.models.addService": "Connect a service",
+  "settings.models.groupServices": "AI services",
+  "settings.models.groupModels": "Models",
+  "settings.models.checkAll": "Check all again",
+  "settings.models.modelsFootnote": "When one fails, the next one down takes over",
+  "settings.models.status.someFailed": "A model failed its check",
+  "settings.models.status.ok_one": "Working · {{count}} model",
+  "settings.models.status.ok_other": "Working · {{count}} models",
+  "settings.models.status.unchecked_one": "Not checked yet · {{count}} model",
+  "settings.models.status.unchecked_other": "Not checked yet · {{count}} models",
   "settings.models.serviceUnnamed": "Service without an address",
   "settings.models.compatible": "OpenAI-compatible",
   "settings.models.keyless": "Runs on this computer, no key needed",
@@ -3645,5 +3652,7 @@
   "settings.models.thinkingDepth": "Thinking depth",
   "settings.models.thinkingDepthHint": "More thinking is slower and costs more",
   "settings.models.thinkingDepthScope": "Use thinking depth for",
-  "settings.models.thinkingDepthScopeHint": "Lookups, translations and explanations skip it to stay fast"
+  "settings.models.thinkingDepthScopeHint": "Lookups, translations and explanations skip it to stay fast",
+  "settings.services.views.requestCounts": "AI requests",
+  "settings.advanced.requestCountsSubtitle": "How often each feature asked this month"
 }

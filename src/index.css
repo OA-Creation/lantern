@@ -186,6 +186,8 @@
   --radius-card: 16px;
   --radius-panel: 20px;
   --radius-dialog: 24px;
+  /* A settings block's corners: a group of rows, or the AI pages' lists. */
+  --settings-block-radius: 12px;
 
   /* ── Shadows ── */
   /* Warm brown at low alpha, never neutral black: a grey shadow on cream
@@ -738,7 +740,7 @@
   padding-right: 16px;
   border-top-width: 0;
   border-bottom-width: 0;
-  border-radius: 12px;
+  border-radius: var(--settings-block-radius);
   margin-top: 10px;
   margin-bottom: 10px;
   background-color: var(--settings-group-fill);
@@ -932,6 +934,36 @@
   background-color: var(--color-bg-input);
   --settings-notice-dot: var(--color-text-muted);
 }
+/* A block of custom rows (the AI pages' service and model lists): the same
+   fill and corners as a group of `.settings-row`s, on desktop and phone alike,
+   so a group reads as one block against the page by tone alone. */
+.settings-block {
+  margin: 10px 0;
+  overflow: hidden;
+  border-radius: var(--settings-block-radius);
+  background-color: var(--settings-group-bg, var(--color-bg-muted));
+}
+.settings-group-label + .settings-block {
+  margin-top: 0;
+}
+/* A service's light: the notice dots' colours, one per state. */
+.settings-status-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 9999px;
+  background-color: var(--color-text-placeholder);
+}
+.settings-status-dot[data-tone="ok"] {
+  background-color: var(--color-success);
+}
+.settings-status-dot[data-tone="warn"] {
+  background-color: var(--color-warning);
+}
+.settings-status-dot[data-tone="danger"] {
+  background-color: var(--color-danger);
+}
+
 .settings-notice-dot {
   width: 6px;
   height: 6px;

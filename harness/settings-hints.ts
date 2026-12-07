@@ -47,9 +47,9 @@ async function checkMenuStaysInDialog(report: SmokeReport): Promise<void> {
   step("menu inside 添加模型");
   open("services", "models");
   await sleep(SETTLE_MS);
-  const add = [...document.querySelectorAll<HTMLButtonElement>(".settings-pane button")]
-    .find((button) => button.textContent?.trim() === i18n.t("settings.models.add"));
-  if (!add) return fail("the 添加模型 button is not on the 模型 page");
+  // 接入服务, the last row of the services list, opens the same dialog.
+  const add = document.querySelector<HTMLButtonElement>(".settings-pane [data-ai-add-service]");
+  if (!add) return fail("the 接入服务 row is not on the 模型 page");
   add.click();
   await sleep(SETTLE_MS);
   const trigger = document.querySelector<HTMLButtonElement>("[data-add-model-service] button");

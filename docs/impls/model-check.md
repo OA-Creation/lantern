@@ -51,7 +51,7 @@
 
 ## 模型下面的提示
 
-`src/utils/modelCheck.ts` 的 `modelNoticeFor(model, check, now)` 是唯一的判断，纯函数；`ModelCheckNotice.tsx` 画出来，放在「我的模型」里这个模型那一行下面（`AiModelList` 的 `renderModelNotice`），展开收起都显示，和模型名左对齐。顺序：ChatGPT 登录已下架 → 改名 → 下线日期（31 天内或已过）→ 列表没有。一句话、一个动作，用 `SettingsNotice`（警告色，已下线用危险色）：
+`src/utils/modelCheck.ts` 的 `modelNoticeFor(model, check, now)` 是唯一的判断，纯函数；`ModelCheckNotice.tsx` 画出来，放在服务页这个模型那一行下面（`AiModelRows` 的 `renderNotice`）和模型页顶上，和模型名左对齐。顺序：ChatGPT 登录已下架 → 改名 → 下线日期（31 天内或已过）→ 列表没有。一句话、一个动作，用 `SettingsNotice`（警告色，已下线用危险色）：
 
 - 列表没有：右边是一个「换一个模型」选择框，推荐的在最前（服务商点名的替代模型，中转站也按名字认；其次预设默认模型；都要在这个服务的列表里才推荐），其余按列表；手机上选择框换到句子下一行。
 - 下线 / 改名：一个按钮，换成表里的替代名字。
