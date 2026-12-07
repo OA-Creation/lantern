@@ -71,7 +71,7 @@ export default function CoverageSection({
       {/* Narrower side padding on a phone, for the same reason as the
           difficulty card: 40px of inset is 11% of the width, and there are
           tables under here that need every pixel of it. */}
-      <div className="rounded-[13px] border border-border px-3.5 py-[18px] md:px-5">
+      <div className="content-block px-3.5 py-[18px] md:px-5">
         <CoverageBody
           bookId={bookId}
           bookTitle={bookTitle}
@@ -157,7 +157,7 @@ function CoverageBody({
             ? t("bookCoverage.stale.profileLine", { date: dateOnly.format(new Date(coverage.profileAt)) })
             : t("bookCoverage.stale.profileLineUndated")}
         </p>
-        <div className="mt-3.5 flex flex-wrap items-center gap-3.5 rounded-lg border border-border bg-bg-muted px-3.5 py-[11px]">
+        <div className="mt-3.5 flex flex-wrap items-center gap-3.5 rounded-lg bg-bg-input px-3.5 py-[11px]">
           <ScanBar className="min-w-[160px] flex-1" label={t("bookCoverage.running.heading")} />
           <span className="text-caption text-text-secondary">
             {progress && progress.totalTokens > 0
@@ -793,7 +793,7 @@ function UnknownWordsPanel({
   }, [frequent, collecting, bookId]);
 
   return (
-    <div className="mt-5 rounded-[13px] border border-border px-3.5 py-[18px] md:px-5">
+    <div className="content-block mt-5 px-3.5 py-[18px] md:px-5">
       <div className="mb-3 flex items-start justify-between gap-5">
         <div className="min-w-0">
           <h3 className="text-body font-semibold">{t("bookCoverage.words.heading", { title: bookTitle })}</h3>

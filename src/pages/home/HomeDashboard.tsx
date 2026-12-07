@@ -229,7 +229,7 @@ function ContinueCard({ book, now }: { book: Book; now: Date }) {
   return (
     <section
       aria-label={t("home.continue.label")}
-      className="flex overflow-hidden rounded-2xl border border-border-light bg-bg-surface shadow-card"
+      className="content-block flex"
     >
       <div className="flex min-w-0 flex-1 items-center gap-4 px-4 py-4 md:gap-5 md:px-6 md:py-5">
         <button
@@ -283,7 +283,7 @@ function ContinueCard({ book, now }: { book: Book; now: Date }) {
       {chapterWords && chapterWords.words.length > 0 && (
         <aside
           aria-label={t("home.continue.chapterLabel")}
-          className="hidden w-[320px] shrink-0 flex-col gap-2 border-l border-border-light bg-bg-page px-5 py-5 md:flex"
+          className="hidden w-[320px] shrink-0 flex-col gap-2 bg-bg-input px-5 py-5 md:flex"
         >
           <div className="flex items-center gap-1.5 text-caption font-semibold tracking-[0.06em] text-text-muted">
             <AiMark size={12} className="text-accent-text" />
@@ -292,7 +292,7 @@ function ContinueCard({ book, now }: { book: Book; now: Date }) {
           <p className="line-clamp-2 font-serif text-callout leading-snug text-text-primary">{chapterWords.chapter}</p>
           <div className="mt-auto flex flex-wrap gap-1.5">
             {chapterWords.words.map((word) => (
-              <span key={word} className="rounded-full border border-border bg-bg-surface px-2 py-0.5 font-serif text-caption text-text-secondary">
+              <span key={word} className="rounded-full bg-bg-surface px-2 py-0.5 font-serif text-caption text-text-secondary">
                 {word}
               </span>
             ))}
@@ -314,9 +314,9 @@ function TodayTile({ icon, title, detail, onClick, accent = false }: {
     <button
       type="button"
       onClick={onClick}
-      className="flex min-w-0 cursor-pointer flex-col items-start gap-2 rounded-xl border border-border-light bg-bg-surface px-3 py-3 text-left md:flex-row md:items-center md:gap-3 md:px-4 md:py-3.5 transition-colors duration-[var(--motion-instant)] hover:border-border"
+      className="flex min-w-0 cursor-pointer flex-col items-start gap-2 content-block rounded-xl px-3 py-3 text-left md:flex-row md:items-center md:gap-3 md:px-4 md:py-3.5 transition-colors duration-[var(--motion-instant)] hover:bg-bg-input"
     >
-      <span className={`flex size-8 shrink-0 items-center justify-center rounded-lg ${accent ? "bg-accent-bg text-accent-text" : "bg-bg-muted text-text-muted"}`}>
+      <span className={`flex size-8 shrink-0 items-center justify-center rounded-lg ${accent ? "bg-accent-bg text-accent-text" : "bg-bg-input text-text-muted"}`}>
         {icon}
       </span>
       <span className="flex w-full min-w-0 flex-1 flex-col gap-1">
