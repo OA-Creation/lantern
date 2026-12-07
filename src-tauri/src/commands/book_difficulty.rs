@@ -44,6 +44,10 @@ use crate::word_frequency::{lookup_with, FormIndex};
 /// rather than inviting the reader to check back later.
 pub const MIN_TOKENS: i64 = 5_000;
 
+/// The failure recorded for a readable file that yielded no words at all.
+/// The frontend keys its wording on this exact string.
+pub const NO_READABLE_TEXT: &str = "NO_READABLE_TEXT";
+
 /// The four judgments the reader can record over the automatic one. They
 /// never replace the computed distribution — the UI shows both — and
 /// `Hidden` only suppresses the conclusion line for this book.
@@ -652,6 +656,14 @@ pub(crate) fn compute_and_store(db: &Db, book_id: &str) -> AppResult<BookDifficu
         .map(|(word, tally)| (word.clone(), tally.tokens))
         .collect();
     let tally = accumulate(db, &counts)?;
+    if tally.total_tokens == 0 {
+        // Not a short book: a file that reads in the reader and yields no
+        // words here is one this pass failed to read (or one that is all
+        // pictures). Calling that "too short" is a permanent verdict the
+        // file never earned — the card would tell the reader a whole novel
+        // has 0 words and will never change.
+        return Ok(record_failure(db, book_id, NO_READABLE_TEXT));
+    }
     store(
         db,
         book_id,
@@ -770,7 +782,44 @@ pub(crate) fn interrupted_book_ids(db: &Db) -> AppResult<Vec<String>> {
     Ok(ids)
 }
 
-/// At launch: queue again every computation the last run left behind.
+/// Books stored as "too short" with no words counted at all. Earlier versions
+/// wrote exactly that when extraction read nothing (a self-closing `<title/>`,
+/// a `../` href, a non-UTF-8 chapter…), so every such row is a misreading
+/// rather than a short file: a real sample has words in it.
+pub(crate) fn misread_empty_book_ids(db: &Db) -> AppResult<Vec<String>> {
+    let conn = db.reader();
+    let mut statement = conn.prepare(
+        "SELECT d.book_id FROM book_difficulty d JOIN books b ON b.id = d.book_id
+         WHERE d.status = 'too_short' AND d.total_tokens = 0 ORDER BY d.book_id",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(ids)
+}
+
+/// Drop what the same empty reading left on the book elsewhere: a coverage
+/// row that inherited the "too short" verdict, and a grounding index that
+/// was built, as "ready", with no passages in it. Both rebuild on their own
+/// once their row is gone.
+fn forget_empty_reading(db: &Db, book_id: &str) -> AppResult<()> {
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    conn.execute(
+        "DELETE FROM book_reader_coverage WHERE book_id = ?1 AND status = 'too_short'",
+        params![book_id],
+    )?;
+    conn.execute(
+        "DELETE FROM book_index_state WHERE book_id = ?1 AND chunk_count = 0 AND status = 'ready'",
+        params![book_id],
+    )?;
+    Ok(())
+}
+
+/// At launch: queue again every computation the last run left behind, and
+/// every book an earlier version misread as having no words.
 pub fn resume_interrupted_book_difficulty(app: AppHandle) {
     let db = app.state::<Db>().inner().clone();
     match interrupted_book_ids(&db) {
@@ -780,6 +829,22 @@ pub fn resume_interrupted_book_difficulty(app: AppHandle) {
             }
         }
         Err(error) => log::warn!("book difficulty: startup scan failed: {error}"),
+    }
+    match misread_empty_book_ids(&db) {
+        Ok(book_ids) => {
+            for book_id in book_ids {
+                if let Err(error) = forget_empty_reading(&db, &book_id) {
+                    log::warn!("book difficulty: could not reset {book_id}: {error}");
+                }
+                crate::ai::grounding::index::schedule_index(
+                    app.clone(),
+                    book_id.clone(),
+                    Priority::Batch,
+                );
+                schedule_book_difficulty(app.clone(), book_id);
+            }
+        }
+        Err(error) => log::warn!("book difficulty: misread scan failed: {error}"),
     }
 }
 
@@ -1446,6 +1511,91 @@ mod tests {
         assert!(row.computed_at.is_some());
         assert!(!row.stale);
         assert_eq!(row.error, None);
+    }
+
+    /// A whole novel whose chapters all open with an empty `<title/>` — the
+    /// shape that used to come out of extraction with zero words and land on
+    /// "too short, 0 words, this file will never get longer".
+    #[test]
+    fn a_novel_with_self_closing_titles_is_counted_in_full() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let (directory, db) = test_db();
+        let books_dir = directory.path().join("books");
+        std::fs::create_dir_all(&books_dir).unwrap();
+        let file = std::fs::File::create(books_dir.join("book.epub")).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        let paragraph = "<p>The ambassador walked slowly through the city of gardens and poems, \
+            listening to the voices of the court and wondering whom she could trust.</p>";
+        let chapter = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title/></head><body>{}</body></html>",
+            paragraph.repeat(300)
+        );
+        let files = [
+            ("mimetype", "application/epub+zip".to_string()),
+            ("META-INF/container.xml", "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>".to_string()),
+            ("OEBPS/content.opf", "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"2.0\" unique-identifier=\"id\"><metadata><dc:identifier id=\"id\">t</dc:identifier><dc:title>T</dc:title></metadata><manifest><item id=\"c1\" href=\"one.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>".to_string()),
+            ("OEBPS/one.xhtml", chapter),
+        ];
+        for (name, contents) in files {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        insert_book(&db, "");
+
+        let row = compute_and_store(&db, "book").unwrap();
+        assert_eq!(row.status, DifficultyStatus::Done);
+        assert!(row.total_tokens >= MIN_TOKENS, "got {}", row.total_tokens);
+    }
+
+    /// A readable file that yields no words is a failed reading, not a short
+    /// book: "too short" is permanent and would never be looked at again.
+    #[test]
+    fn a_file_with_no_words_is_a_failure_not_too_short() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let (directory, db) = test_db();
+        let books_dir = directory.path().join("books");
+        std::fs::create_dir_all(&books_dir).unwrap();
+        let file = std::fs::File::create(books_dir.join("book.epub")).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        let files = [
+            ("mimetype", "application/epub+zip"),
+            ("META-INF/container.xml", "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"),
+            ("OEBPS/content.opf", "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"2.0\" unique-identifier=\"id\"><metadata><dc:identifier id=\"id\">t</dc:identifier><dc:title>T</dc:title></metadata><manifest><item id=\"c1\" href=\"one.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>"),
+            ("OEBPS/one.xhtml", "<html><body><img src=\"page1.jpg\"/><img src=\"page2.jpg\"/></body></html>"),
+        ];
+        for (name, contents) in files {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        insert_book(&db, "");
+
+        let row = compute_and_store(&db, "book").unwrap();
+        assert_eq!(row.status, DifficultyStatus::Failed);
+        assert_eq!(row.error.as_deref(), Some(NO_READABLE_TEXT));
+        assert_eq!(load(&db, "book").unwrap().status, DifficultyStatus::Failed);
+    }
+
+    /// Rows an earlier version wrote as "too short, 0 words" are found at
+    /// launch for a recount; a genuinely short file is left alone.
+    #[test]
+    fn launch_finds_rows_misread_as_empty_and_nothing_else() {
+        let (_directory, db) = test_db();
+        insert_book(&db, "");
+        let mut empty = BandTally::default();
+        store(&db, "book", DifficultyStatus::TooShort, &empty, None, None).unwrap();
+        assert_eq!(misread_empty_book_ids(&db).unwrap(), vec!["book".to_string()]);
+
+        empty.total_tokens = 1_200;
+        store(&db, "book", DifficultyStatus::TooShort, &empty, None, None).unwrap();
+        assert!(misread_empty_book_ids(&db).unwrap().is_empty());
     }
 
     #[test]

@@ -76,10 +76,26 @@ env:
   LC_ALL: en_US.UTF-8
 
 jobs:
-  check:
+  # The unsigned check opens no window, so it goes to the Mac's build lane
+  # (`lantern-mac-build`) when that Mac is healthy and the lane is free, and to
+  # GitHub's macos-latest otherwise (always for fork PRs): GitHub's Macs take five
+  # jobs at a time for the whole account and this check once blocked the merge
+  # queue waiting for one. See mac-route.yml and docs/guide/mac-runner.md.
+  # The signed upload below stays on GitHub's runner.
+  route:
+    if: github.event_name == 'pull_request' || !inputs.upload
+    uses: ./.github/workflows/mac-route.yml
+    with:
+      want: ${{ vars.MAC_RUNNER }}
+      label: lantern-mac-build
+
+  # `shared-` in the id: no window, may run beside other shared jobs on the Mac
+  # (scripts/mac-runner/guard.sh).
+  shared-check:
     if: github.event_name == 'pull_request' || !inputs.upload
     name: Release build (unsigned)
-    runs-on: macos-latest
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4

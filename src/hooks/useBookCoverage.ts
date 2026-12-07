@@ -185,30 +185,22 @@ export function useBookCoverage(bookId: string | undefined): UseBookCoverage {
     setLoading(true);
     setCallError(null);
 
-    Promise.all([getBookCoverage(bookId), getVocabProfile()])
-      .then(([row, summary]) => {
-        if (!alive) return;
-        setCoverage(row);
-        setProfile(summary);
-      })
-      .catch((error) => {
-        if (alive) setCallError(String(error));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-
     const stops: UnlistenFn[] = [];
     const track = (unlisten: UnlistenFn) => {
       if (alive) stops.push(unlisten);
       else unlisten();
     };
 
-    listen<BookReaderCoverage>(bookCoverageEvent(bookId), (event) => {
+    // Subscribe before reading (as `useBookDifficulty` does): a scan that
+    // finishes between a `running` read and a late subscription would leave
+    // the section saying "counting" until the page is reopened.
+    let heard = false;
+    const subscribed = listen<BookReaderCoverage>(bookCoverageEvent(bookId), (event) => {
       // A late event for a book already navigated away from must not write
       // into state: `alive` covers teardown, the id check covers a payload
       // that simply is not about this book.
       if (!alive || event.payload.bookId !== bookId) return;
+      heard = true;
       setCoverage(event.payload);
       setProgress(null);
       // The scan just finished against whatever the profile is now; the
@@ -221,6 +213,20 @@ export function useBookCoverage(bookId: string | undefined): UseBookCoverage {
     })
       .then(track)
       .catch(() => {});
+
+    subscribed
+      .then(() => Promise.all([getBookCoverage(bookId), getVocabProfile()]))
+      .then(([row, summary]) => {
+        if (!alive) return;
+        if (!heard) setCoverage(row);
+        setProfile(summary);
+      })
+      .catch((error) => {
+        if (alive) setCallError(String(error));
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
 
     listen<CoverageProgress>(bookCoverageProgressEvent(bookId), (event) => {
       if (!alive) return;

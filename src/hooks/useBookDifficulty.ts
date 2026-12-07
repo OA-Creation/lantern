@@ -44,6 +44,47 @@ export interface BookDifficulty {
   stale: boolean;
 }
 
+/**
+ * Why a book has no difficulty figure, in the words the reader is owed.
+ *
+ * - `noText`: the file opens but the count found no words in it. The backend
+ *   records this as `failed` with `NO_READABLE_TEXT`; a `too_short` row with
+ *   zero words is the same thing written by an older version (it is recounted
+ *   at the next launch), never a genuinely short file.
+ * - `drm`: the chapters are encrypted by a store's copy protection.
+ * - `tooShort`: a real count that is under the floor.
+ * - `unsupported`: a format nothing can read text from.
+ * - `other`: any other failure.
+ *
+ * `null` when the book is not in a no-conclusion state at all.
+ */
+export type DifficultyGap = "noText" | "drm" | "tooShort" | "unsupported" | "other";
+
+export function difficultyGap(difficulty: Pick<BookDifficulty, "status" | "totalTokens" | "error">): DifficultyGap | null {
+  switch (difficulty.status) {
+    case "too_short":
+      return difficulty.totalTokens > 0 ? "tooShort" : "noText";
+    case "unsupported":
+      return "unsupported";
+    case "failed":
+      if (difficulty.error?.includes("NO_READABLE_TEXT")) return "noText";
+      if (difficulty.error?.includes("EPUB_DRM_PROTECTED")) return "drm";
+      return "other";
+    default:
+      return null;
+  }
+}
+
+/** The i18n key that explains a stored failure code in plain words, or
+ *  `null` for a message that is already prose. Shared by the difficulty and
+ *  coverage sections, which both store the same codes. */
+export function failureCopyKey(error: string | null | undefined): string | null {
+  if (!error) return null;
+  if (error.includes("NO_READABLE_TEXT")) return "bookDifficulty.failed.noText";
+  if (error.includes("EPUB_DRM_PROTECTED")) return "bookDifficulty.failed.drm";
+  return null;
+}
+
 /** The backend emits the finished row on this channel, one channel per book. */
 export function bookDifficultyEvent(bookId: string): string {
   return `book-difficulty-${bookId}`;
@@ -96,23 +137,18 @@ export function useBookDifficulty(bookId: string | undefined): UseBookDifficulty
     setLoading(true);
     setCallError(null);
 
-    getBookDifficulty(bookId)
-      .then((row) => {
-        if (alive) setDifficulty(row);
-      })
-      .catch((error) => {
-        if (alive) setCallError(String(error));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-
+    // Subscribe first, then read. Reading first leaves a gap: a count that
+    // finishes between the read (which said `running`) and the subscription
+    // emits into nothing, and the card says "counting" until it is reopened.
+    // An event that beats the read wins over it, since it is the newer row.
     let stop: UnlistenFn | undefined;
-    listen<BookDifficulty>(bookDifficultyEvent(bookId), (event) => {
+    let heard = false;
+    const subscribed = listen<BookDifficulty>(bookDifficultyEvent(bookId), (event) => {
       // A late event for a book the reader has already navigated away from
       // must not write into state: `alive` covers the teardown, and the id
       // check covers a payload that simply is not about this book.
       if (!alive || event.payload.bookId !== bookId) return;
+      heard = true;
       setDifficulty(event.payload);
     })
       .then((unlisten) => {
@@ -120,6 +156,18 @@ export function useBookDifficulty(bookId: string | undefined): UseBookDifficulty
         else unlisten();
       })
       .catch(() => {});
+
+    subscribed
+      .then(() => getBookDifficulty(bookId))
+      .then((row) => {
+        if (alive && !heard) setDifficulty(row);
+      })
+      .catch((error) => {
+        if (alive) setCallError(String(error));
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
 
     return () => {
       alive = false;
