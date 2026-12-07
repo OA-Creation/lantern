@@ -136,9 +136,13 @@ if (whatToTest) {
   log(`What to Test set (${locale})`);
 }
 
-// 3. The external group with a public link.
+// 3. The external group with a public link (TESTFLIGHT_GROUP=none: internal testers only,
+// no external group, no Beta App Review).
+const internalOnly = groupName === "none";
+let group = null;
+if (!internalOnly) {
 const groups = await api("GET", `/betaGroups?filter[app]=${app.id}&filter[name]=${encodeURIComponent(groupName)}`);
-let group = groups.data.find((g) => g.attributes.name === groupName && !g.attributes.isInternalGroup);
+group = groups.data.find((g) => g.attributes.name === groupName && !g.attributes.isInternalGroup);
 if (!group) {
   group = (
     await api("POST", `/betaGroups`, {
@@ -162,6 +166,7 @@ if (!group) {
 // 4. Adding a build that is already in the group is a no-op on Apple's side.
 await api("POST", `/betaGroups/${group.id}/relationships/builds`, { data: [{ type: "builds", id: build.id }] });
 log(`build added to "${groupName}"`);
+}
 
 // 4b. The internal group (App Store Connect users, no review). Internal groups
 // cannot be changed after creation, so one without "all builds" access needs
@@ -186,7 +191,7 @@ if (internalGroupName && internalGroupName !== "none") {
 
 // 5. Beta App Review. One submission per build; a 409 means it exists already.
 let review = "skipped";
-if (!skipReview) {
+if (!skipReview && !internalOnly) {
   try {
     const sub = await api("POST", `/betaAppReviewSubmissions`, {
       data: { type: "betaAppReviewSubmissions", relationships: { build: { data: { type: "builds", id: build.id } } } },
@@ -200,11 +205,11 @@ if (!skipReview) {
   log(`Beta App Review: ${review}`);
 }
 
-const link = (await api("GET", `/betaGroups/${group.id}`)).data.attributes.publicLink;
-log(`public link: ${link ?? "(appears after the first build passes Beta App Review)"}`);
+const link = internalOnly ? null : (await api("GET", `/betaGroups/${group.id}`)).data.attributes.publicLink;
+log(internalOnly ? "internal group only; no public link, no Beta App Review" : `public link: ${link ?? "(appears after the first build passes Beta App Review)"}`);
 if (process.env.GITHUB_STEP_SUMMARY) {
   appendFileSync(
     process.env.GITHUB_STEP_SUMMARY,
-    `### TestFlight\n\n- Build: ${buildNumber}\n- Group: ${groupName}\n- Beta App Review: ${review}\n- Public link: ${link ?? "after the first review passes"}\n`,
+    `### TestFlight\n\n- Build: ${buildNumber}\n- Group: ${internalOnly ? "Internal only" : groupName}\n- Beta App Review: ${review}\n- Public link: ${link ?? "after the first review passes"}\n`,
   );
 }

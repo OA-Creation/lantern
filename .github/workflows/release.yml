@@ -30,6 +30,10 @@ on:
         description: "On a tag only (release-tag.yml sets it): publish the draft once macOS is notarized and every asset checks out"
         type: boolean
         default: false
+      testflight_public:
+        description: "Hand the iPhone build to the public TestFlight group (off = Internal group only, no Beta App Review)"
+        type: boolean
+        default: true
   push:
     tags:
       - "v*"
@@ -552,4 +556,5 @@ jobs:
       upload: ${{ !contains(github.ref_type == 'tag' && github.ref_name || inputs.tag, '-') }}
       what_to_test: ${{ needs.prepare.outputs.what_to_test }}
       submit_for_review: true
+      public: ${{ inputs.testflight_public != false }}
     secrets: inherit
