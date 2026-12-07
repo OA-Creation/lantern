@@ -522,7 +522,7 @@ export default function SpeechSettings({
           onClick={() => setCustomOpen(true)}
           className={`${SETTINGS_ROW} group w-full cursor-pointer text-left`}
         >
-          <span className="settings-title max-md:flex-[1_1_12rem]">{t("settings.speech.custom.section")}</span>
+          <span className="settings-title max-md:flex-[1_1_10rem]">{t("settings.speech.custom.section")}</span>
           <span
             className={`flex shrink-0 items-center gap-1 text-body group-hover:text-text-primary ${
               !customConfigured && settings.source === "custom" ? "text-warning" : "text-text-muted"

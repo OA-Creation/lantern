@@ -181,7 +181,7 @@ export default function BookDetails() {
 
   if (missing) {
     return (
-      <main className="grid h-screen place-items-center bg-bg-surface px-6 text-center">
+      <main className="grid h-screen place-items-center bg-bg-page [--edge-color:var(--color-bg-page)] px-6 text-center">
         <div>
           <p className="text-caption text-text-muted">{t("bookDetails.missing")}</p>
           <button
@@ -237,7 +237,7 @@ export default function BookDetails() {
       {isNarrow && <div aria-hidden="true" className="pointer-events-none fixed inset-0 -z-10 bg-bg-page" />}
       <main
         ref={swipeBackRef}
-        className={`h-screen overflow-y-auto bg-bg-surface text-text-primary ${isNarrow ? "touch-pan-y" : ""}`}
+        className={`h-screen overflow-y-auto bg-bg-page [--edge-color:var(--color-bg-page)] text-text-primary ${isNarrow ? "touch-pan-y" : ""}`}
         {...(isNarrow ? swipeBackPointerHandlers : null)}
       >
         {isNarrow ? (

@@ -37,6 +37,12 @@ test("radius, shadow, spacing: the ladder passes, the old steps and pixels do no
   assert.deepEqual(rulesHit("src/x.tsx", `<div className="p-[13px]" />`), ["spacing"]);
 });
 
+test("grounds: a page card with a border and a shadow is a hit, a block is not", () => {
+  assert.deepEqual(rulesHit("src/x.tsx", `<div className="rounded-card border border-border bg-bg-surface shadow-card" />`), ["layer-card"]);
+  assert.deepEqual(rulesHit("src/x.tsx", `<div className="rounded-card bg-bg-surface" />`), []);
+  assert.deepEqual(rulesHit("src/x.tsx", `<div className="border border-border bg-bg-surface shadow-popover" />`), []);
+});
+
 test("motion: literal durations and curves are hits, tokens are not", () => {
   assert.deepEqual(rulesHit("src/x.tsx", `<div className="transition duration-300" />`), ["motion-duration"]);
   assert.deepEqual(rulesHit("src/x.css", `.a { transition: opacity 200ms ease-in-out; }`), ["motion-duration", "motion-easing"]);

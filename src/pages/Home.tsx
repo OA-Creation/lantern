@@ -887,7 +887,7 @@ export default function Home() {
   return (
     // `h-dvh`, not `h-screen`: `100vh` on iOS measures the *largest* viewport,
     // which runs the bottom of the layout underneath the home indicator.
-    <div className="relative flex h-dvh bg-bg-surface">
+    <div className="relative flex h-dvh bg-bg-page [--edge-color:var(--color-bg-page)]">
       {isNarrow ? (
         <TabBar activeFilter={activeFilter} onFilterChange={handleFilterChange} dueForReviewCount={dueForReviewCount} />
       ) : (

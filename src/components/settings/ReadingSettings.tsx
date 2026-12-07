@@ -824,7 +824,7 @@ export default function ReadingSettings({
               onClick={() => setSubPage("passiveVocab")}
               className={`${SETTINGS_ROW} group w-full cursor-pointer text-left`}
             >
-              <span className="settings-title max-md:flex-[1_1_12rem]">{t("settings.passiveVocab.title")}</span>
+              <span className="settings-title max-md:flex-[1_1_10rem]">{t("settings.passiveVocab.title")}</span>
               <span className="flex shrink-0 items-center gap-1 text-body text-text-muted group-hover:text-text-primary">
                 {t(parsePassiveVocabSettings(settings).enabled ? "settings.passiveVocab.summaryOn" : "settings.passiveVocab.summaryOff")}
                 <ChevronRight size={16} />
