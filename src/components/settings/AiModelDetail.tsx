@@ -61,7 +61,7 @@ export default function AiModelDetail({
   const health = profileHealth(profile, connected, null, testing, testResult, healthStale, remaining, hasFallback, t);
   const latency = healthStale ? null : (testResult?.total_ms ?? profile.last_latency_ms);
   const effortGroups = useMemo(() => {
-    const learned = learnedEfforts.options;
+    const learned = learnedEfforts.source === "generic" ? [] : learnedEfforts.options;
     return [
       ...(learned.length > 0 ? [{ label: t("settings.ai.reasoningEffortGroupReported"), options: learned }] : []),
       {
@@ -72,7 +72,7 @@ export default function AiModelDetail({
         ),
       },
     ];
-  }, [learnedEfforts.options, t]);
+  }, [learnedEfforts.options, learnedEfforts.source, t]);
 
   return (
     <div className="flex flex-col gap-3" data-ai-model-detail={profile.id}>

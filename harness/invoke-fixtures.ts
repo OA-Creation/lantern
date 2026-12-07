@@ -1027,7 +1027,7 @@ export const FIXTURES: Record<string, Fixture> = {
     for (const profile of added) store.credentials[profile.id] = (store.credentials[source.id] ?? []).map((credential) => ({ ...credential, id: `cred-${profile.id}`, profile_id: profile.id }));
     return added;
   },
-  ai_list_models: (a: Args) => demoModels() ? demoModelList(String(a.provider ?? "")) : ["harness-model-large", "harness-model-small"],
+  ai_list_models: (a: Args) => ({ models: demoModels() ? demoModelList(String(a.provider ?? "")) : ["harness-model-large", "harness-model-small"] }),
   // Model-list checks (`utils/modelCheck.ts`): nothing read yet, nothing to say.
   ai_model_checks: [],
   // Background work that waited for a busy service lately (R3): none.
@@ -1037,7 +1037,7 @@ export const FIXTURES: Record<string, Fixture> = {
   // A desktop with Calibre installed, so the converted-books switch in
   // Settings › Advanced › Search model is on screen to look at.
   book_conversion_available: true,
-  ai_reasoning_effort_options: { supported: false, options: [] },
+  ai_reasoning_effort_options: { options: ["low", "medium", "high"], updated_at: null, source: "generic", supported: true },
   // The alias shots show a taught description alias (matched by meaning), which
   // only works with an embedding model behind it — so the promo shelf has one.
   ai_vector_retrieval_status: isShooting()

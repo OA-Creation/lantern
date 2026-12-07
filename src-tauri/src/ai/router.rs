@@ -88,7 +88,65 @@ pub struct AiConnectionTestResult {
     pub attempt_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<String>,
+    /// What the service said, for the settings row to show beside its own
+    /// sentence. Only on a failure the service answered.
+    #[serde(flatten)]
+    pub report: ProviderReport,
     pub attempts: Vec<AiConnectionTestAttempt>,
+}
+
+/// The service's side of a failed settings action: its HTTP status, its own
+/// message (see `provider_words`), and, for a `request` failure, which part
+/// of the request it refused. Shown in settings; never stored or synced.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ProviderReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_message: Option<String>,
+    /// `parameter` (a request field it refused, named in
+    /// `rejected_parameter` when it said which) or `endpoint` (nothing
+    /// answers at that address: a 404 that is not about the model).
+    /// A wrong model name is its own kind, `model_not_found`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_parameter: Option<String>,
+}
+
+impl ProviderReport {
+    fn from_words(
+        words: Option<crate::ai::provider_words::ProviderWords>,
+        kind: Option<&str>,
+        secret: Option<&str>,
+    ) -> Self {
+        let Some(words) = words else {
+            return Self::default();
+        };
+        let message = words
+            .message
+            .map(|message| match secret.filter(|value| !value.is_empty()) {
+                Some(secret) => message.replace(secret, "[…]"),
+                None => message,
+            });
+        let (request_reason, rejected_parameter) = if kind == Some("request") {
+            if words.parameter.is_some() {
+                (Some("parameter"), words.parameter)
+            } else if words.status == 404 {
+                (Some("endpoint"), None)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        Self {
+            http_status: Some(words.status),
+            provider_message: message,
+            request_reason,
+            rejected_parameter,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1265,6 +1323,12 @@ fn endpoint_may_accept(db: &Db, profile: &AiProfile, effort: &str) -> bool {
     if is_reader_choice(profile, effort) {
         return true;
     }
+    // The Anthropic adapter turns `none` into the least thinking each model
+    // allows (`claude_no_thinking`), whether or not the model lists
+    // "disabled", so it is always worth sending there.
+    if effort == "none" && profile.view.provider == "anthropic" {
+        return true;
+    }
     let known = reasoning_effort_options(
         db,
         &profile.view.provider,
@@ -1272,7 +1336,7 @@ fn endpoint_may_accept(db: &Db, profile: &AiProfile, effort: &str) -> bool {
         &profile.view.model,
     )
     .unwrap_or_default();
-    known.options.is_empty() || known.options.iter().any(|option| option == effort)
+    known.source == EffortSource::Generic || known.options.iter().any(|option| option == effort)
 }
 
 fn normalize_reasoning_effort(value: Option<String>) -> AppResult<Option<String>> {
@@ -1346,11 +1410,76 @@ pub(crate) fn parse_supported_values(message: &str) -> Vec<String> {
     options
 }
 
-fn store_effort_hints(db: &Db, base_url: &str, model: &str, options: &[String]) {
-    let Ok(payload) = serde_json::to_string(options) else {
+/// Where a model's thinking-depth levels came from, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortSource {
+    /// The service's model list named them (`effort_reports`).
+    Service,
+    /// A refused request named them (`handle_effort_rejection`).
+    Rejection,
+    /// Nothing is known: the plain levels most services take. A refusal of
+    /// one of them teaches the real list.
+    Generic,
+}
+
+impl EffortSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Service => "service",
+            Self::Rejection => "rejection",
+            Self::Generic => "generic",
+        }
+    }
+}
+
+/// What to offer when nothing is known. OpenAI's model list carries no levels
+/// and neither do the relays that copy it, so this is the common ground.
+const GENERIC_EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
+fn store_effort_hints(
+    db: &Db,
+    base_url: &str,
+    model: &str,
+    options: &[String],
+    source: EffortSource,
+    supported: bool,
+) {
+    let Ok(conn) = db.conn.lock() else {
         return;
     };
-    let Ok(conn) = db.conn.lock() else {
+    store_effort_hints_with(&conn, base_url, model, options, source, supported);
+}
+
+/// The stored row. A refusal's row (from before the service could state
+/// levels) is a bare JSON list of levels; a service's row is this object.
+/// Kept in the one `options` column rather than new ones: it is a cache of
+/// facts about this device's endpoints, never synced, and an older Lantern
+/// reading the object simply finds no list.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredEfforts {
+    source: String,
+    supported: bool,
+    options: Vec<String>,
+}
+
+fn store_effort_hints_with(
+    conn: &rusqlite::Connection,
+    base_url: &str,
+    model: &str,
+    options: &[String],
+    source: EffortSource,
+    supported: bool,
+) {
+    let payload = match source {
+        EffortSource::Service => serde_json::to_string(&StoredEfforts {
+            source: source.as_str().to_string(),
+            supported,
+            options: options.to_vec(),
+        }),
+        _ => serde_json::to_string(options),
+    };
+    let Ok(payload) = payload else {
         return;
     };
     let _ = conn.execute(
@@ -1359,12 +1488,32 @@ fn store_effort_hints(db: &Db, base_url: &str, model: &str, options: &[String]) 
     );
 }
 
-/// What a rejection taught us about one endpoint, and when. The timestamp is
-/// half the answer to "where did these come from?", so it travels with them.
-#[derive(Debug, Default, Clone, serde::Serialize)]
+/// The thinking-depth levels one model takes, and where that came from.
+///
+/// `options` are Lantern's spellings (`x-high`, not `xhigh`). `none` is in
+/// them only when the service says thinking can be turned off. The settings
+/// page lists `options` and nothing else; with `supported` false it shows no
+/// thinking-depth row at all.
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct EffortHints {
     pub options: Vec<String>,
     pub updated_at: Option<i64>,
+    pub source: EffortSource,
+    pub supported: bool,
+}
+
+impl Default for EffortHints {
+    fn default() -> Self {
+        Self {
+            options: GENERIC_EFFORTS
+                .iter()
+                .map(|level| level.to_string())
+                .collect(),
+            updated_at: None,
+            source: EffortSource::Generic,
+            supported: true,
+        }
+    }
 }
 
 pub fn reasoning_effort_options(
@@ -1387,10 +1536,143 @@ pub fn reasoning_effort_options(
     let Some((payload, updated_at)) = stored else {
         return Ok(EffortHints::default());
     };
+    let (options, source, supported) =
+        match serde_json::from_str::<StoredEfforts>(&payload) {
+            Ok(stored) if stored.source == "service" => {
+                (stored.options, EffortSource::Service, stored.supported)
+            }
+            _ => (
+                serde_json::from_str::<Vec<String>>(&payload).unwrap_or_default(),
+                EffortSource::Rejection,
+                true,
+            ),
+        };
+    if options.is_empty() && supported {
+        return Ok(EffortHints::default());
+    }
     Ok(EffortHints {
-        options: serde_json::from_str::<Vec<String>>(&payload).unwrap_or_default(),
+        options,
         updated_at: Some(updated_at),
+        source,
+        supported,
     })
+}
+
+/// Lantern's spelling of a level a service names.
+fn lantern_effort(level: &str) -> String {
+    match level {
+        "xhigh" => "x-high".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Thinking-depth levels per model, as a service's model list states them.
+/// Models the list says nothing about are left out, so what was learned for
+/// them stays.
+///
+/// - Anthropic: `capabilities.effort` (`supported`, and `low` … `max` each
+///   with its own `supported`); `none` when `capabilities.thinking.types.
+///   disabled` is supported. https://platform.claude.com/docs/en/api/models/list
+/// - OpenRouter (an OpenAI-shaped list): `reasoning.supported_efforts`, in
+///   OpenRouter's level names; `null` means no allowlist, so nothing is
+///   stored. https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties
+///
+/// OpenAI, DeepSeek, Ollama and LM Studio list no levels (checked 12-07).
+fn effort_reports(provider: &str, value: &serde_json::Value) -> Vec<(String, Vec<String>, bool)> {
+    if provider == "ollama" {
+        return Vec::new();
+    }
+    let Some(items) = value.get("data").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut reports = Vec::new();
+    for item in items.iter().take(2_000) {
+        let Some(id) = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+        else {
+            continue;
+        };
+        let supported_flag =
+            |value: &serde_json::Value| value.get("supported").and_then(serde_json::Value::as_bool);
+        if let Some(effort) = item.pointer("/capabilities/effort") {
+            let Some(supported) = supported_flag(effort) else {
+                continue;
+            };
+            let mut options = Vec::new();
+            if item
+                .pointer("/capabilities/thinking/types/disabled/supported")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                options.push("none".to_string());
+            }
+            if supported {
+                for level in ["low", "medium", "high", "xhigh", "max"] {
+                    if effort.get(level).and_then(supported_flag) == Some(true) {
+                        options.push(lantern_effort(level));
+                    }
+                }
+            }
+            reports.push((id.to_string(), options, supported));
+        } else if let Some(reasoning) = item.get("reasoning").filter(|value| value.is_object()) {
+            let Some(levels) = reasoning
+                .get("supported_efforts")
+                .and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            // Listed highest first; offered lowest first like everywhere else.
+            let mut options: Vec<String> = levels
+                .iter()
+                .rev()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|level| {
+                    level.len() <= 32
+                        && level
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                })
+                .map(lantern_effort)
+                .collect();
+            options.dedup();
+            if options.is_empty() {
+                continue;
+            }
+            reports.push((id.to_string(), options, true));
+        }
+    }
+    reports
+}
+
+/// Keep what a model list said about levels. One transaction: a gateway's
+/// list can hold hundreds of models.
+fn store_effort_reports(db: &Db, profile: &AiProfileView, value: &serde_json::Value) {
+    let reports = effort_reports(&profile.provider, value);
+    if reports.is_empty() {
+        return;
+    }
+    let Ok(mut conn) = db.conn.lock() else {
+        return;
+    };
+    let Ok(tx) = conn.transaction() else {
+        return;
+    };
+    for (model, options, supported) in &reports {
+        let (base_url, model) =
+            effort_hint_key(&profile.provider, profile.base_url.as_deref(), model);
+        store_effort_hints_with(
+            &tx,
+            &base_url,
+            &model,
+            options,
+            EffortSource::Service,
+            *supported,
+        );
+    }
+    let _ = tx.commit();
 }
 
 /// Forgets what one endpoint reported. A gateway can start serving a different
@@ -1468,6 +1750,7 @@ fn handle_effort_rejection<R: Runtime>(
     profile: &AiProfile,
     effort: &str,
     error: &AppError,
+    provider_message: Option<&str>,
     persist_clear: bool,
 ) -> bool {
     if !matches!(classify_error(error), AiErrorKind::Request) {
@@ -1478,9 +1761,16 @@ fn handle_effort_rejection<R: Runtime>(
         profile.view.base_url.as_deref(),
         &profile.view.model,
     );
-    let options = parse_supported_values(&error.to_string());
+    let options = parse_supported_values(provider_message.unwrap_or(&error.to_string()));
     if !options.is_empty() {
-        store_effort_hints(db, &base_url, &model, &options);
+        store_effort_hints(
+            db,
+            &base_url,
+            &model,
+            &options,
+            EffortSource::Rejection,
+            true,
+        );
     }
     // Lantern's own `none` was never the reader's decision, so an endpoint that
     // refuses it costs them nothing beyond the silent retry below: no setting of
@@ -2438,7 +2728,10 @@ async fn stream_once_with_effort_fallback_inner<R: Runtime>(
     cancel: &mut watch::Receiver<bool>,
 ) -> AppResult<()> {
     let effort = effort.filter(|effort| endpoint_may_accept(db, profile, effort));
-    let result = stream_once(
+    // The levels a refusal names are in the service's own words, which the
+    // error itself never carries; caught on the side, read for the level names
+    // only, and dropped.
+    let (result, words) = crate::ai::provider_words::capture(stream_once(
         app,
         profile,
         api_key,
@@ -2451,7 +2744,7 @@ async fn stream_once_with_effort_fallback_inner<R: Runtime>(
         Arc::clone(&emitted),
         Arc::clone(&usage),
         cancel,
-    )
+    ))
     .await;
     let Some(effort) = effort else {
         return result;
@@ -2459,8 +2752,17 @@ async fn stream_once_with_effort_fallback_inner<R: Runtime>(
     let Err(error) = &result else {
         return result;
     };
+    let said = words.and_then(|words| words.message);
     if emitted.load(Ordering::Relaxed)
-        || !handle_effort_rejection(app, db, profile, effort, error, persist_clear)
+        || !handle_effort_rejection(
+            app,
+            db,
+            profile,
+            effort,
+            error,
+            said.as_deref(),
+            persist_clear,
+        )
     {
         return result;
     }
@@ -2848,6 +3150,7 @@ pub async fn list_openai_models(base_url: &str, api_key: &str) -> AppResult<Vec<
 }
 
 async fn list_models_once(
+    db: &Db,
     profile: &AiProfile,
     endpoint: &str,
     api_key: Option<&str>,
@@ -2870,7 +3173,9 @@ async fn list_models_once(
         return Err(crate::ai::http_status_error("model-list", response).await);
     }
     let value = read_json_limited(response).await?;
-    parse_model_ids(&profile.view.provider, &value)
+    let models = parse_model_ids(&profile.view.provider, &value)?;
+    store_effort_reports(db, &profile.view, &value);
+    Ok(models)
 }
 
 pub async fn list_models(
@@ -2906,7 +3211,7 @@ pub async fn list_models(
     // works, and this request may be probing an unsaved URL/provider draft.
     let endpoint = models_endpoint(&profile.view)?;
     if is_keyless_local_provider(&profile.view.provider) {
-        return list_models_once(&profile, &endpoint, None).await;
+        return list_models_once(db, &profile, &endpoint, None).await;
     }
 
     let candidates: Vec<_> = all_credentials_for(db, profile_id)?
@@ -2927,7 +3232,7 @@ pub async fn list_models(
             continue;
         };
 
-        match list_models_once(&profile, &endpoint, Some(&key)).await {
+        match list_models_once(db, &profile, &endpoint, Some(&key)).await {
             Ok(models) => return Ok(models),
             Err(error) => {
                 let kind = classify_error(&error);
@@ -2945,6 +3250,73 @@ pub async fn list_models(
         }
     }
     Err(last_error.unwrap_or_else(|| AppError::Other("AI_NO_USABLE_KEYS".to_string())))
+}
+
+/// A model list for the settings page: the models, or why there are none in
+/// terms the page can act on, with the service's own words beside it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AiModelList {
+    pub models: Vec<String>,
+    /// `None` when the list came back. `list_unavailable` when the service
+    /// gives no list here (no `/models`, an empty or unreadable one, sign-in
+    /// that cannot list): the one case where typing the model name is the
+    /// way on. Otherwise the connection test's kinds (`auth`, `network`, …).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    #[serde(flatten)]
+    pub report: ProviderReport,
+}
+
+fn list_unavailable(error: &AppError, status: Option<u16>) -> bool {
+    let message = error.to_string();
+    [
+        "AI_MODEL_LIST_UNSUPPORTED",
+        "AI_MODEL_LIST_INVALID",
+        "AI_MODEL_LIST_EMPTY",
+        "AI_MODEL_LIST_TOO_LARGE",
+    ]
+    .iter()
+    .any(|code| message.contains(code))
+        || matches!(status, Some(404 | 405 | 501))
+}
+
+/// `list_models`, reported for the settings page instead of failed.
+pub async fn list_models_reported(
+    db: &Db,
+    secrets: &Secrets,
+    profile_id: &str,
+    provider: String,
+    auth_mode: String,
+    base_url: Option<String>,
+) -> AppResult<AiModelList> {
+    let (result, words) = crate::ai::provider_words::capture(list_models(
+        db, secrets, profile_id, provider, auth_mode, base_url,
+    ))
+    .await;
+    let error = match result {
+        Ok(models) => {
+            return Ok(AiModelList {
+                models,
+                error_kind: None,
+                report: ProviderReport::default(),
+            })
+        }
+        Err(error) => error,
+    };
+    let status = words.as_ref().map(|words| words.status);
+    let kind = if list_unavailable(&error, status) {
+        "list_unavailable"
+    } else {
+        classify_error(&error).as_str()
+    };
+    let mut report = ProviderReport::from_words(words, Some(kind), None);
+    report.request_reason = None;
+    report.rejected_parameter = None;
+    Ok(AiModelList {
+        models: Vec::new(),
+        error_kind: Some(kind.to_string()),
+        report,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4745,6 +5117,7 @@ async fn timed_stream_once<R: Runtime>(
     (result, first_response_ms, total_ms)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connection_test_result(
     profile: &AiProfile,
     success: bool,
@@ -4752,6 +5125,7 @@ fn connection_test_result(
     first_response_ms: Option<u64>,
     total_ms: u64,
     error_kind: Option<&str>,
+    provider_report: ProviderReport,
     attempts: Vec<AiConnectionTestAttempt>,
 ) -> AiConnectionTestResult {
     let attempt_count = attempts.len();
@@ -4766,6 +5140,11 @@ fn connection_test_result(
         tested_at: now_ms(),
         attempt_count,
         error_kind: error_kind.map(str::to_string),
+        report: if success {
+            ProviderReport::default()
+        } else {
+            provider_report
+        },
         attempts,
     }
 }
@@ -4877,6 +5256,7 @@ async fn test_profile_inner<R: Runtime>(
             None,
             overall_started.elapsed().as_millis() as u64,
             Some("not_configured"),
+            ProviderReport::default(),
             Vec::new(),
         ));
     }
@@ -4897,6 +5277,7 @@ async fn test_profile_inner<R: Runtime>(
                     None,
                     total_ms,
                     Some(kind.as_str()),
+                    ProviderReport::default(),
                     vec![connection_test_attempt(
                         None,
                         Some(&error),
@@ -4909,18 +5290,19 @@ async fn test_profile_inner<R: Runtime>(
             }
         };
         let event_name = format!("ai-profile-test-{}", uuid::Uuid::new_v4());
-        let (result, first_response_ms, _) = timed_stream_once(
-            app,
-            db,
-            &profile,
-            &token,
-            account_id.as_deref(),
-            &messages,
-            &event_name,
-            connection_test_token_limit(&profile),
-            record_health,
-        )
-        .await;
+        let ((result, first_response_ms, _), words) =
+            crate::ai::provider_words::capture(timed_stream_once(
+                app,
+                db,
+                &profile,
+                &token,
+                account_id.as_deref(),
+                &messages,
+                &event_name,
+                connection_test_token_limit(&profile),
+                record_health,
+            ))
+            .await;
         let total_ms = overall_started.elapsed().as_millis() as u64;
         let kind = result.as_ref().err().map(classify_error);
         let attempt = connection_test_attempt(
@@ -4947,24 +5329,26 @@ async fn test_profile_inner<R: Runtime>(
             first_response_ms,
             total_ms,
             kind.map(AiErrorKind::as_str),
+            ProviderReport::from_words(words, kind.map(AiErrorKind::as_str), Some(&token)),
             vec![attempt],
         ));
     }
 
     if is_keyless_local_provider(&profile.view.provider) {
         let event_name = format!("ai-profile-test-{}", uuid::Uuid::new_v4());
-        let (result, first_response_ms, _) = timed_stream_once(
-            app,
-            db,
-            &profile,
-            "",
-            None,
-            &messages,
-            &event_name,
-            connection_test_token_limit(&profile),
-            record_health,
-        )
-        .await;
+        let ((result, first_response_ms, _), words) =
+            crate::ai::provider_words::capture(timed_stream_once(
+                app,
+                db,
+                &profile,
+                "",
+                None,
+                &messages,
+                &event_name,
+                connection_test_token_limit(&profile),
+                record_health,
+            ))
+            .await;
         let total_ms = overall_started.elapsed().as_millis() as u64;
         let kind = result.as_ref().err().map(classify_error);
         let attempt =
@@ -4985,6 +5369,7 @@ async fn test_profile_inner<R: Runtime>(
             first_response_ms,
             total_ms,
             kind.map(AiErrorKind::as_str),
+            ProviderReport::from_words(words, kind.map(AiErrorKind::as_str), None),
             vec![attempt],
         ));
     }
@@ -5004,6 +5389,7 @@ async fn test_profile_inner<R: Runtime>(
             None,
             overall_started.elapsed().as_millis() as u64,
             Some("not_configured"),
+            ProviderReport::default(),
             Vec::new(),
         ));
     }
@@ -5013,6 +5399,7 @@ async fn test_profile_inner<R: Runtime>(
     let mut last_first_response_ms = None;
     let mut last_error_kind = Some(AiErrorKind::CredentialInvalid);
     let mut last_retry_after = None;
+    let mut last_report = ProviderReport::default();
     for credential in candidates {
         let attempt_started = Instant::now();
         last_credential_id = Some(credential.view.id.clone());
@@ -5042,22 +5429,24 @@ async fn test_profile_inner<R: Runtime>(
                 ));
                 last_error_kind = Some(AiErrorKind::CredentialInvalid);
                 last_retry_after = None;
+                last_report = ProviderReport::default();
                 continue;
             }
         };
         let event_name = format!("ai-profile-test-{}", uuid::Uuid::new_v4());
-        let (result, first_response_ms, attempt_ms) = timed_stream_once(
-            app,
-            db,
-            &profile,
-            &key,
-            None,
-            &messages,
-            &event_name,
-            connection_test_token_limit(&profile),
-            record_health,
-        )
-        .await;
+        let ((result, first_response_ms, attempt_ms), words) =
+            crate::ai::provider_words::capture(timed_stream_once(
+                app,
+                db,
+                &profile,
+                &key,
+                None,
+                &messages,
+                &event_name,
+                connection_test_token_limit(&profile),
+                record_health,
+            ))
+            .await;
         last_first_response_ms = first_response_ms;
         match result {
             Ok(()) => {
@@ -5082,6 +5471,7 @@ async fn test_profile_inner<R: Runtime>(
                     first_response_ms,
                     total_ms,
                     None,
+                    ProviderReport::default(),
                     attempts,
                 ));
             }
@@ -5101,6 +5491,7 @@ async fn test_profile_inner<R: Runtime>(
                 ));
                 last_error_kind = Some(kind);
                 last_retry_after = retry_after;
+                last_report = ProviderReport::from_words(words, Some(kind.as_str()), Some(&key));
                 if !kind.retryable() {
                     break;
                 }
@@ -5120,6 +5511,7 @@ async fn test_profile_inner<R: Runtime>(
         last_first_response_ms,
         total_ms,
         last_error_kind.map(AiErrorKind::as_str),
+        last_report,
         attempts,
     ))
 }
@@ -5527,7 +5919,14 @@ mod tests {
 
         let (base_url, model) =
             effort_hint_key("custom", Some("https://gateway.example/v1"), "model-a");
-        store_effort_hints(&db, &base_url, &model, &["low".into(), "high".into()]);
+        store_effort_hints(
+            &db,
+            &base_url,
+            &model,
+            &["low".into(), "high".into()],
+            EffortSource::Rejection,
+            true,
+        );
         // This gateway named its levels and `none` was not among them. Sending
         // it anyway would cost a rejection and a retry on every single lookup.
         assert!(!endpoint_may_accept(&db, &profile, NO_REASONING));
@@ -5583,7 +5982,14 @@ mod tests {
 
         let (base_url, model) =
             effort_hint_key("custom", Some("https://gateway.example/v1/"), "model-a");
-        store_effort_hints(&db, &base_url, &model, &["low".into(), "high".into()]);
+        store_effort_hints(
+            &db,
+            &base_url,
+            &model,
+            &["low".into(), "high".into()],
+            EffortSource::Rejection,
+            true,
+        );
 
         let hints =
             reasoning_effort_options(&db, "custom", Some("https://gateway.example/v1"), "model-a")
@@ -5591,16 +5997,13 @@ mod tests {
         assert_eq!(hints.options, vec!["low".to_string(), "high".to_string()]);
         // The UI dates the hint, so a stored row always carries a timestamp.
         assert!(hints.updated_at.is_some());
-        // A sibling model on the same gateway must not inherit them.
-        assert!(reasoning_effort_options(
-            &db,
-            "custom",
-            Some("https://gateway.example/v1"),
-            "model-b"
-        )
-        .unwrap()
-        .options
-        .is_empty());
+        // A sibling model on the same gateway must not inherit them: it gets
+        // the plain levels, marked as a guess.
+        let sibling =
+            reasoning_effort_options(&db, "custom", Some("https://gateway.example/v1"), "model-b")
+                .unwrap();
+        assert_eq!(sibling.source, EffortSource::Generic);
+        assert_eq!(sibling.options, vec!["low", "medium", "high"]);
 
         forget_reasoning_effort_options(
             &db,
@@ -5609,15 +6012,159 @@ mod tests {
             "model-a",
         )
         .unwrap();
-        assert!(reasoning_effort_options(
+        assert_eq!(
+            reasoning_effort_options(&db, "custom", Some("https://gateway.example/v1"), "model-a")
+                .unwrap()
+                .source,
+            EffortSource::Generic
+        );
+    }
+
+    #[test]
+    fn anthropic_model_list_states_each_models_levels() {
+        let list = serde_json::json!({"data": [
+            {"id": "claude-opus-5-5", "capabilities": {
+                "effort": {"supported": true, "low": {"supported": true}, "medium": {"supported": true},
+                           "high": {"supported": true}, "xhigh": {"supported": true}, "max": {"supported": true}},
+                "thinking": {"supported": true, "types": {"disabled": {"supported": true}}}}},
+            {"id": "claude-haiku-4-5", "capabilities": {
+                "effort": {"supported": false, "low": {"supported": false}},
+                "thinking": {"supported": true, "types": {"disabled": {"supported": true}}}}},
+            {"id": "claude-sonnet-5-5", "capabilities": {
+                "effort": {"supported": true, "low": {"supported": true}, "medium": {"supported": true},
+                           "high": {"supported": true}, "xhigh": {"supported": false}, "max": {"supported": true}},
+                "thinking": {"supported": true, "types": {"disabled": {"supported": false}}}}},
+            {"id": "claude-older"}
+        ]});
+        let reports = effort_reports("anthropic", &list);
+        assert_eq!(
+            reports,
+            vec![
+                (
+                    "claude-opus-5-5".to_string(),
+                    vec![
+                        "none".to_string(),
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "x-high".into(),
+                        "max".into()
+                    ],
+                    true
+                ),
+                (
+                    "claude-haiku-4-5".to_string(),
+                    vec!["none".to_string()],
+                    false
+                ),
+                (
+                    "claude-sonnet-5-5".to_string(),
+                    vec![
+                        "low".to_string(),
+                        "medium".into(),
+                        "high".into(),
+                        "max".into()
+                    ],
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn openrouter_model_list_states_levels_and_openai_lists_none() {
+        let list = serde_json::json!({"data": [
+            {"id": "openai/gpt-5", "reasoning": {"mandatory": true, "supported_efforts": ["high", "medium", "low", "minimal"]}},
+            {"id": "deepseek/r1", "reasoning": {"mandatory": false, "supported_efforts": null}},
+            {"id": "meta/llama"}
+        ]});
+        assert_eq!(
+            effort_reports("custom", &list),
+            vec![(
+                "openai/gpt-5".to_string(),
+                vec![
+                    "minimal".to_string(),
+                    "low".into(),
+                    "medium".into(),
+                    "high".into()
+                ],
+                true
+            )]
+        );
+        let openai = serde_json::json!({"data": [{"id": "gpt-5", "object": "model", "created": 1, "owned_by": "openai"}]});
+        assert!(effort_reports("openai", &openai).is_empty());
+    }
+
+    #[test]
+    fn what_the_service_states_decides_which_levels_are_sent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let view = view("relay", "OpenRouter", Some("https://openrouter.ai/api"));
+        let list = serde_json::json!({"data": [
+            {"id": "openai/gpt-5", "reasoning": {"mandatory": true, "supported_efforts": ["high", "low"]}},
+            {"id": "x/no-think", "capabilities": {"effort": {"supported": false}}}
+        ]});
+        store_effort_reports(&db, &view, &list);
+
+        let hints = reasoning_effort_options(
             &db,
             "custom",
-            Some("https://gateway.example/v1"),
-            "model-a"
+            Some("https://openrouter.ai/api"),
+            "openai/gpt-5",
         )
-        .unwrap()
-        .options
-        .is_empty());
+        .unwrap();
+        assert_eq!(hints.source, EffortSource::Service);
+        assert_eq!(hints.options, vec!["low", "high"]);
+        let off = reasoning_effort_options(
+            &db,
+            "custom",
+            Some("https://openrouter.ai/api"),
+            "x/no-think",
+        )
+        .unwrap();
+        assert!(!off.supported);
+
+        // Lantern's own `none` is not sent where the service did not list it.
+        let mut profile = AiProfile {
+            view: AiProfileView {
+                model: "openai/gpt-5".into(),
+                ..view.clone()
+            },
+        };
+        assert!(!endpoint_may_accept(&db, &profile, "none"));
+        assert!(endpoint_may_accept(&db, &profile, "low"));
+        // Nothing known: anything goes, and a refusal teaches.
+        profile.view.model = "unknown/model".into();
+        assert!(endpoint_may_accept(&db, &profile, "none"));
+    }
+
+    #[test]
+    fn a_request_failure_names_what_was_refused() {
+        use crate::ai::provider_words::ProviderWords;
+        let words = |status: u16, parameter: Option<&str>| ProviderWords {
+            status,
+            message: Some("`temperature` is deprecated for this model. key sk-secret-1".into()),
+            parameter: parameter.map(str::to_string),
+        };
+        let report = ProviderReport::from_words(
+            Some(words(400, Some("temperature"))),
+            Some("request"),
+            Some("sk-secret-1"),
+        );
+        assert_eq!(report.http_status, Some(400));
+        assert_eq!(report.request_reason, Some("parameter"));
+        assert_eq!(report.rejected_parameter.as_deref(), Some("temperature"));
+        assert!(!report.provider_message.unwrap().contains("sk-secret-1"));
+
+        let report = ProviderReport::from_words(Some(words(404, None)), Some("request"), None);
+        assert_eq!(report.request_reason, Some("endpoint"));
+        // Only a `request` failure is broken down further.
+        let report = ProviderReport::from_words(Some(words(401, Some("x"))), Some("auth"), None);
+        assert_eq!(report.request_reason, None);
+        assert_eq!(
+            ProviderReport::from_words(None, Some("network"), None),
+            ProviderReport::default()
+        );
     }
 
     #[test]
@@ -7513,6 +8060,55 @@ mod tests {
         assert_eq!(credentials[1].id, second.id);
         assert_eq!(credentials[1].state, "active");
         assert!(credentials[1].last_used_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn model_list_reports_the_reason_and_the_services_words() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let (base_url, server) = model_list_server(vec![
+            (
+                "401 Unauthorized",
+                r#"{"error":{"message":"Incorrect API key provided: sk-abcd1234efgh5678.","code":"invalid_api_key"}}"#,
+            ),
+            ("404 Not Found", "<html>Not Found</html>"),
+        ])
+        .await;
+        let profile = model_list_test_profile(&db, base_url);
+        add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".into(),
+            "sk-abcd1234efgh5678".into(),
+        )
+        .unwrap();
+        let ask = || {
+            list_models_reported(
+                &db,
+                &secrets,
+                &profile.id,
+                profile.provider.clone(),
+                profile.auth_mode.clone(),
+                profile.base_url.clone(),
+            )
+        };
+
+        let wrong_key = ask().await.unwrap();
+        assert!(wrong_key.models.is_empty());
+        assert_eq!(wrong_key.error_kind.as_deref(), Some("credential_invalid"));
+        assert_eq!(wrong_key.report.http_status, Some(401));
+        let said = wrong_key.report.provider_message.unwrap();
+        assert!(said.starts_with("Incorrect API key provided"), "{said}");
+        assert!(!said.contains("sk-abcd1234efgh5678"), "{said}");
+
+        // No list at this address: the one case where typing the name is the way on.
+        let no_list = ask().await.unwrap();
+        assert_eq!(no_list.error_kind.as_deref(), Some("list_unavailable"));
+        assert_eq!(no_list.report.http_status, Some(404));
+        assert_eq!(no_list.report.provider_message, None);
+        server.await.unwrap();
     }
 
     #[tokio::test]
