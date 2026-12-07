@@ -1,7 +1,7 @@
 /**
  * What a configured AI model looks like to the interface, and the one word its
  * health comes down to. Shared by the 模型 page and the first-run AI step;
- * the rows themselves live in `AiModelList.tsx` and `AiModelDetail.tsx`.
+ * the rows themselves live in `AiServiceRows.tsx`, `AiModelRows.tsx` and `AiModelDetail.tsx`.
  */
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
