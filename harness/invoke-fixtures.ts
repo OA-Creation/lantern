@@ -1027,17 +1027,18 @@ export const FIXTURES: Record<string, Fixture> = {
     for (const profile of added) store.credentials[profile.id] = (store.credentials[source.id] ?? []).map((credential) => ({ ...credential, id: `cred-${profile.id}`, profile_id: profile.id }));
     return added;
   },
-  ai_list_models: (a: Args) => ({ models: demoModels() ? demoModelList(String(a.provider ?? "")) : ["harness-model-large", "harness-model-small"] }),
+  ai_list_models: (a: Args) => harnessListFailure() ?? ({ models: demoModels() ? demoModelList(String(a.provider ?? "")) : ["harness-model-large", "harness-model-small"] }),
   // Model-list checks (`utils/modelCheck.ts`): nothing read yet, nothing to say.
   ai_model_checks: [],
   // Background work that waited for a busy service lately (R3): none.
   ai_slowed_at: null,
   ai_check_model: null,
+  ai_test_profile: (a: Args) => harnessTestResult(a),
   ai_check_models_due: [],
   // A desktop with Calibre installed, so the converted-books switch in
   // Settings › Advanced › Search model is on screen to look at.
   book_conversion_available: true,
-  ai_reasoning_effort_options: { options: ["low", "medium", "high"], updated_at: null, source: "generic", supported: true },
+  ai_reasoning_effort_options: () => harnessEffortHints(),
   // The alias shots show a taught description alias (matched by meaning), which
   // only works with an embedding model behind it — so the promo shelf has one.
   ai_vector_retrieval_status: isShooting()
@@ -1989,6 +1990,63 @@ function harnessProfile(): AiProfile {
   };
 }
 
+function harnessParam(name: string): string {
+  try {
+    return new URLSearchParams(location.search).get(name) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * What a service said, for the settings checks (`?aitest=`, `?ailist=`): the
+ * failures a reader most often meets, each with the words the real service
+ * sends (the Anthropic and OpenAI error bodies, cut the same way).
+ */
+const HARNESS_CHECK_FAILURES: Record<string, Record<string, unknown>> = {
+  parameter: { error_kind: "request", http_status: 400, provider_message: "`temperature` is deprecated for this model.", request_reason: "parameter", rejected_parameter: "temperature" },
+  endpoint: { error_kind: "request", http_status: 404, request_reason: "endpoint" },
+  auth: { error_kind: "credential_invalid", http_status: 401, provider_message: "invalid x-api-key" },
+  quota: { error_kind: "quota", http_status: 400, provider_message: "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." },
+  network: { error_kind: "network" },
+  model: { error_kind: "model_not_found", http_status: 404, provider_message: "model: claude-nope" },
+};
+
+function harnessTestResult(a: Args): Record<string, unknown> {
+  const kind = harnessParam("aitest");
+  const base = {
+    profile_id: String(a.id ?? ""),
+    provider: String(a.provider ?? ""),
+    model: String(a.model ?? ""),
+    total_ms: 820,
+    tested_at: nowMs(),
+    attempt_count: 1,
+    attempts: [],
+  };
+  if (kind === "ok") return { ...base, success: true };
+  return { ...base, success: false, ...(HARNESS_CHECK_FAILURES[kind] ?? HARNESS_CHECK_FAILURES.parameter) };
+}
+
+/** `?ailist=<kind>`: the model list fails that way (`list_unavailable` too). */
+function harnessListFailure(): Record<string, unknown> | null {
+  const kind = harnessParam("ailist");
+  if (!kind) return null;
+  if (kind === "list_unavailable") return { models: [], error_kind: "list_unavailable", http_status: 404 };
+  return { models: [], ...(HARNESS_CHECK_FAILURES[kind] ?? HARNESS_CHECK_FAILURES.auth) };
+}
+
+/** `?aieffort=service`: an Anthropic model's own levels; `off`: a model with none. */
+function harnessEffortHints(): Record<string, unknown> {
+  switch (harnessParam("aieffort")) {
+    case "service":
+      return { options: ["none", "low", "medium", "high", "x-high", "max"], updated_at: nowMs(), source: "service", supported: true };
+    case "off":
+      return { options: ["none"], updated_at: nowMs(), source: "service", supported: false };
+    default:
+      return { options: ["low", "medium", "high"], updated_at: null, source: "generic", supported: true };
+  }
+}
+
 /**
  * Commands the harness answers with a rejection on purpose, because the real
  * ones need a network or a native dialog. Rejections from this list are tagged
@@ -2007,7 +2065,8 @@ export const DELIBERATE_REJECTIONS: Record<string, string> = {
   ai_custom_action: "harness: no AI backend",
   ai_generate_title: "harness: no AI backend",
   ai_optimize_prompt: "harness: no AI backend",
-  ai_test_profile: "harness: no AI backend",
+  // `?aitest=` answers the connection test with a fixed result instead.
+  ...(harnessParam("aitest") ? {} : { ai_test_profile: "harness: no AI backend" }),
   dictionary_gloss: "harness: no dictionary backend",
   speech_edge_audio: "harness: no speech backend",
   speech_custom_audio: "harness: no speech backend",

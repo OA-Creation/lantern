@@ -6,7 +6,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { formatDuration } from "./aiDuration";
-import { connectionErrorLabel } from "./ai-connection-errors";
 
 export interface AiProfile {
   id: string;
@@ -110,19 +109,7 @@ export interface OAuthStatus {
   account_id: string | null;
 }
 
-/** The request field the provider refused (`param=` in the backend's error
- * detail), so "the request was rejected" can name what it rejected. */
-export function refusedField(result: AiConnectionTestResult): string | null {
-  if (result.error_kind !== "request") return null;
-  if (result.rejected_parameter) return result.rejected_parameter;
-  for (const attempt of [...result.attempts].reverse()) {
-    const match = attempt.error_detail?.match(/\bparam=([A-Za-z][A-Za-z0-9_.]*)/);
-    if (match) return match[1];
-  }
-  return null;
-}
 
-export const BUILT_IN_EFFORTS = ["none", "low", "medium", "high", "x-high", "max"];
 
 /**
  * The thinking-depth levels one model takes (`ai_reasoning_effort_options`):
@@ -158,12 +145,6 @@ export function testSavedProfile(profile: AiProfile): Promise<AiConnectionTestRe
     reasoningEffort: profile.reasoning_effort?.trim() || null,
     keepAlive: profile.keep_alive?.trim() || null,
   });
-}
-
-/** Date only — the hour a request happened to fail says nothing useful. */
-export function formatHintDate(updatedAt: number | null): string {
-  if (!updatedAt) return "";
-  return new Date(updatedAt).toLocaleDateString();
 }
 
 /**
@@ -275,12 +256,9 @@ export function profileHealth(
         className: "bg-accent-bg text-accent-text",
       };
     }
-    const field = refusedField(result);
-    const reason = field
-      ? t("settings.ai.testError.requestField", { field })
-      : connectionErrorLabel(result.error_kind, t);
+    // What went wrong is said in full on the model's row (`ConnectionResult`).
     return {
-      label: `${t("settings.ai.health.unavailable")} · ${reason}`,
+      label: t("settings.ai.health.unavailable"),
       className: "bg-danger-bg text-danger-text",
     };
   }

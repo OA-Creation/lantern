@@ -50,6 +50,13 @@ export interface AiServiceFailure {
   status: number | null;
   /** When the route will try this service again by itself. */
   retryAt: number | null;
+  /**
+   * Settings only (a connection test, a model list): for a `request` failure,
+   * a field the service refused (`parameter`, named in `rejectedParameter`)
+   * or no API at that address (`endpoint`). A routed request never has them.
+   */
+  requestReason?: "parameter" | "endpoint";
+  rejectedParameter?: string;
 }
 
 export interface AiFailure {
@@ -327,6 +334,12 @@ function lineFor(
     case "protocol":
       return { key: "ai.failure.protocol", values, action: { type: "settings" } };
     case "request":
+      if (service.requestReason === "parameter" && service.rejectedParameter) {
+        return { key: "ai.failure.requestParameter", values: { ...values, field: service.rejectedParameter }, action: { type: "settings" } };
+      }
+      if (service.requestReason === "endpoint") {
+        return { key: "ai.failure.requestEndpoint", values, action: { type: "settings" } };
+      }
       return service.status
         ? { key: "ai.failure.requestStatus", values: { ...values, status: service.status }, action: { type: "settings" } }
         : { key: "ai.failure.request", values, action: { type: "settings" } };

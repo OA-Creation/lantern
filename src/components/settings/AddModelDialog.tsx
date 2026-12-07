@@ -8,6 +8,11 @@ import Input from "../ui/Input";
 import Select from "../ui/Select";
 import Spinner from "../ui/Spinner";
 import ApiKeyField from "./ApiKeyField";
+import KeyFormatNotice from "./KeyFormatNotice";
+import ConnectionResult from "./ConnectionResult";
+import { checkFailureLine } from "./check-failure";
+import { ModelListError, type AiModelList } from "./ai-profile";
+import { serviceSiteOf } from "../../utils/aiFailure";
 import { serviceName, type AiService } from "./ai-service-view";
 import { defaultServiceName } from "./ai-names";
 import { modelDisplayName } from "./ai-prices";
@@ -83,13 +88,15 @@ export default function AddModelDialog({ open, onClose, services, initial, listM
   const [name, setName] = useState("");
   const [models, setModels] = useState<string[] | null>(null);
   const [listing, setListing] = useState(false);
-  const [listError, setListError] = useState<string | null>(null);
+  const [listError, setListError] = useState<AiModelList | null>(null);
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const [query, setQuery] = useState(initial?.query ?? "");
   const [manualOpen, setManualOpen] = useState(false);
   const [manual, setManual] = useState("");
   const [adding, setAdding] = useState(false);
   const listRequest = useRef(0);
+  // 「再试一次」 under a list that failed for a passing reason.
+  const [relist, setRelist] = useState(0);
 
   const existing = choice.startsWith("existing:") ? services.find((service) => `existing:${service.key}` === choice) : undefined;
   const newKind = choice.startsWith("new:") ? (choice.slice(4) as NewServiceKind) : null;
@@ -120,8 +127,14 @@ export default function AddModelDialog({ open, onClose, services, initial, listM
         .catch((error) => {
           if (request !== listRequest.current) return;
           setModels(null);
-          setListError(error instanceof Error ? error.message : String(error));
-          setManualOpen(true);
+          const list: AiModelList = error instanceof ModelListError
+            ? error.list
+            : { models: [], error_kind: "network" };
+          setListError(list);
+          // Typing the name is the way on only when the service gives no
+          // list; a wrong key or an address that does not answer is fixed
+          // above, not by guessing a model name.
+          setManualOpen(list.error_kind === "list_unavailable");
         })
         .finally(() => {
           if (request === listRequest.current) setListing(false);
@@ -130,7 +143,7 @@ export default function AddModelDialog({ open, onClose, services, initial, listM
     return () => clearTimeout(timer);
     // `target` is rebuilt every render; what it depends on is listed instead.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, ready, choice, baseUrl, apiKey]);
+  }, [open, ready, choice, baseUrl, apiKey, relist]);
 
   const serviceOptions = [
     ...services.map((service) => ({
@@ -167,6 +180,7 @@ export default function AddModelDialog({ open, onClose, services, initial, listM
   };
   const count = picked.size;
   const keyPage = newKind ? presetFor(newKind)?.keyPage : null;
+  const serviceTitle = existing ? serviceName(existing, t) : newKind ? (cleanText(name) || namePlaceholder) : "";
 
   return (
     <Dialog
@@ -234,6 +248,7 @@ export default function AddModelDialog({ open, onClose, services, initial, listM
             ) : undefined}
           >
             <ApiKeyField value={apiKey} onChange={setApiKey} placeholder={t("settings.models.keyPlaceholder")} />
+            <KeyFormatNotice provider={newKind} value={apiKey} serviceName={t(`settings.models.newService.${newKind}`)} offerKeyPage={false} />
           </Field>
         )}
 
@@ -264,7 +279,11 @@ export default function AddModelDialog({ open, onClose, services, initial, listM
               </p>
             ) : null}
             {listError && !models ? (
-              <p className="py-1 text-caption text-text-muted">{t("settings.models.listFailed")}</p>
+              listError.error_kind === "list_unavailable" ? (
+                <p data-list-failed="list_unavailable" className="py-1 text-caption text-text-muted">{t("settings.models.listFailed")}</p>
+              ) : (
+                <ListFailure list={listError} target={target} name={serviceTitle} onRetry={() => setRelist((value) => value + 1)} />
+              )
             ) : null}
             {models && (
               <ModelPickList models={shown} picked={picked} already={already} onToggle={toggle} />
@@ -297,6 +316,39 @@ export default function AddModelDialog({ open, onClose, services, initial, listM
         )}
       </div>
     </Dialog>
+  );
+}
+
+/**
+ * Why there is no list, when the reason is the key or the address rather than
+ * the service: the same sentence a failed test gives, the service's own
+ * words, and nothing about typing a model name.
+ */
+function ListFailure({ list, target, name, onRetry }: { list: AiModelList; target: AddModelTarget | null; name: string; onRetry: () => void }) {
+  const { t } = useTranslation();
+  const provider = target?.kind === "existing" ? target.service.provider : target?.service ?? "custom";
+  const baseUrl = target?.kind === "existing" ? target.service.baseUrl : target?.baseUrl || null;
+  const kind = list.error_kind ?? "network";
+  const line = checkFailureLine(
+    kind,
+    list,
+    { profileId: "", label: name, provider, model: "", site: serviceSiteOf(provider, baseUrl) },
+    name,
+    {},
+  );
+  return (
+    <div data-list-failed={kind}>
+      <ConnectionResult
+        kind={kind}
+        sentence={t(line.key, line.values)}
+        report={list}
+        action={line.action?.type === "recharge" ? line.action : null}
+        onAction={(action) => {
+          if (action.type === "recharge") openUrl(action.url).catch(() => {});
+        }}
+        onRetry={line.action?.type === "retry" || line.action?.type === "recharge" ? onRetry : undefined}
+      />
+    </div>
   );
 }
 

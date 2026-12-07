@@ -69,6 +69,7 @@ file.
 | 划线 | Highlight | marking a passage in the book (the menu action and the list) | — |
 | 书签 | Bookmark | a saved place in the book | 记住这里、记住这个位置 |
 | 讨论 | Discuss | talking the book over with the assistant: the nav item and page (en: Discussions), the reader button, the word menu's 讨论这句 / Discuss this, the panel's 新的讨论 / New discussion | 问 AI、问AI、问答、AI 助手、AI助手、Ask AI、Q&A、AI Assistant |
+| 思考深度 | Thinking depth | how hard a model thinks before answering (默认 / 少 / 中 / 多, and whatever more the service lists); stored values stay low / medium / high | 推理强度、Reasoning effort |
 | 解释 | Explain | the one-tap explanation of a word or sentence, separate from 讨论 | — |
 | 不提前透露后文 | No spoilers | answering only from what the reader has already read (per book, and in the composer's + menu) | 阅读思考保护、Reading thought protection |
 | 离线词典 | Offline dictionary | the downloadable ECDICT dictionary; a reader's own .mdx is 导入的词典 | — |

@@ -313,8 +313,6 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
   }, [overlayPreviewOpen]);
 
   // AI save state (must be before early return)
-  const [aiDirty, setAiDirty] = useState(false);
-  const aiSaveRef = useRef<(() => void) | null>(null);
 
   // The two root-list values that are not in `settings`: whether a model is
   // set up, and whether iCloud sync is on. Asked each time the list shows, so
@@ -485,8 +483,6 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
       case "services": return (
         <ServicesSettings
           {...settingsProps}
-          onDirtyChange={setAiDirty}
-          onSaveRef={(fn) => { aiSaveRef.current = fn; }}
           initialView={activeView}
           onSubPageChange={setSubPageBack}
         />
@@ -507,19 +503,6 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
     }
   };
 
-  const saveAction = (
-    <button
-      onClick={() => aiSaveRef.current?.()}
-      disabled={!aiDirty}
-      className={`text-body font-medium px-3 py-1 rounded-lg cursor-pointer transition-colors ${
-        aiDirty
-          ? "text-accent-text hover:bg-accent-bg"
-          : "text-text-muted/40 cursor-default"
-      }`}
-    >
-      {t("common.save")}
-    </button>
-  );
 
   if (isNarrow) {
     const rootGroups = SETTINGS_HOME_GROUPS
@@ -588,7 +571,6 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
                 <h2 className="min-w-0 flex-1 truncate pl-1 text-title font-semibold tracking-[-0.3px] text-text-primary touch:text-headline">
                   {title}
                 </h2>
-                {activeSection === "services" && saveAction}
                 <button
                   type="button"
                   onClick={requestClose}
@@ -765,7 +747,6 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
             <div className="flex min-w-0 flex-1 flex-col">
               {/* Header actions */}
               <div className="flex items-center justify-end gap-2 pr-3 pt-3">
-                {desktopSection === "services" && saveAction}
                 <button
                   onClick={requestClose}
                   aria-label={t("common.close")}
