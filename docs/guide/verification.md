@@ -72,6 +72,12 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
 latency before/after, and the Linux perf probes on both ends of the batch. Only the
 after side's perf budgets gate the batch: the before side (`baseline: true`) is the
 last batch's commit, which may have been red, and its misses only warn.
+
+The window zoom check (`e2e-window-zoom.yml`) is narrow in the merge queue: it runs there only
+when the zoom, traffic-light or top-row files change. Edits to `src/index.css`, `lib.rs` and
+`tauri.conf.json` do not trigger it, since almost every UI change touches them and it waits
+20 to 40 minutes for a GitHub Mac; the batch runs it for them. Mac jobs carry short
+`timeout-minutes` (window zoom 25, window chrome 30, iOS Simulator 45) so a hung one fails fast.
 The macOS halves of the six real-window checks (dock-morph, images, pages, pregloss, weave,
 window chrome) run together in `e2e-mac-windows.yml`: one build that carries all three
 in-page drivers, one GitHub Mac, the checks one after another; each check's own workflow
