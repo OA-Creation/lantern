@@ -24,8 +24,8 @@ export default function LearnTodayRow({ dueCount, dueBookCount }: LearnTodayRowP
   return (
     <section aria-label={t("learn.today.label")} className="mb-6 hidden md:block">
       <div
-        className={`flex min-w-0 items-center gap-4 rounded-[14px] border px-5 py-4 ${
-          due ? "border-accent/25 bg-accent-bg/45" : "border-border-light bg-bg-surface"
+        className={`flex min-w-0 items-center gap-4 rounded-[14px] px-5 py-4 ${
+          due ? "border border-accent/25 bg-accent-bg/45" : "bg-bg-surface"
         }`}
       >
         <span
