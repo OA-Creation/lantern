@@ -94,6 +94,7 @@ for engines without `linear()` (macOS 12). Both are below.
 | Streaming AI text | `.ai-ink` | Each word or character comes out of a short blur; no movement. |
 | A new block of a streaming answer | `.ai-block-in` (from `rehypeBlockReveal`) | Each paragraph, heading or list item fades up the last 4px as it starts, once; a finished answer or one from history does not move. |
 | The page behind a work sheet | `.motion-recede` on the screen, driven by `BottomSheet` with `detents` (`sheet-recede.ts`) | Scales to 0.94 and rounds its corners by how far the sheet has risen, on the sheet's own travel and spring; follows the finger while the grabber is held. Not under reduced motion or Android's solid glass. The sheet must render outside the receding box (`SheetHostContext`). |
+| A settings page pushed on a phone, and back | `runStackTransition` in `settings/settings-stack.ts` | The new page comes in from the right on `--motion-travel` / `--spring-smooth`; the one it covers moves 28 % left and dims a little. Back is the reverse on `--motion-base`. A swipe from the left edge drags the page and shows the one underneath following. Nothing moves under reduced motion. |
 | Selection moving between options | `SlidingIndicator` | Used by `Segmented`, `PanelTabs`, the rail. |
 | Page turns in the reader | the reader's page-turn classes and `--page-turn*` | Chosen by the reader in settings. |
 

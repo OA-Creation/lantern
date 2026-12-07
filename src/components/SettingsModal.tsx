@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useRef, useCallback, type ReactNode } from "react";
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, type ReactNode } from "react";
 import { motionEasing, prefersReducedMotion } from "./motion";
 import SlidingIndicator from "./ui/SlidingIndicator";
 import Segmented from "./ui/Segmented";
@@ -26,12 +26,29 @@ import {
   availableHomes,
   defaultViewOf,
   homeEntry,
+  hasPaneList,
   homeOf,
   paneOf,
   SETTINGS_HOME_GROUPS,
+  SETTINGS_SIDEBAR_BREAKS,
   type SettingsHome,
+  type SettingsHomeId,
   type SettingsPane,
 } from "./settings/settings-sections";
+import {
+  nextHistory,
+  runStackTransition,
+  showSnapshot,
+  SettingsStackContext,
+  STACK_SCROLLER_ATTR,
+  takeSnapshot,
+  underlayFrame,
+  type ScreenSnapshot,
+  type SettingsStackApi,
+  type SettingsSubPageEntry,
+  type StackEntry,
+} from "./settings/settings-stack";
+import { EDGE_BACK_SETTLE_MS } from "../hooks/edge-back-gesture";
 import { isServicesViewAvailable, type ServicesView } from "./settings/services-views";
 import type { ToolsView } from "./settings/ToolsSettings";
 import { useSettings } from "../hooks/useSettings";
@@ -101,15 +118,61 @@ const ROOT_ROW_CLASS =
 const ROOT_CARD_CLASS =
   "mb-4 overflow-hidden rounded-[var(--radius-field)] border border-border bg-bg-surface touch:mb-[22px] touch:rounded-[14px]";
 
-/** 44px under a finger, and the 28px the same button is on a narrow window. */
+/**
+ * The nav bar's round buttons: 44px under a finger, 28px on a narrow window
+ * under a mouse. Block-coloured circles, the same shape as the glass circles
+ * on the book and home pages but solid, since the bar is not over content.
+ */
 const NAV_BUTTON_CLASS =
-  "size-7 shrink-0 items-center justify-center rounded-[7px] text-text-secondary hover:bg-bg-input cursor-pointer touch:size-11 touch:rounded-[11px]";
+  "pressable size-7 shrink-0 items-center justify-center rounded-full bg-bg-surface text-text-primary hover:bg-bg-input cursor-pointer touch:size-11";
+
+/**
+ * The phone's level, as a key for the stack's history, and the levels above it
+ * by structure: 设置 › a home's list (when the home has several panes) › the
+ * pane › a page inside it. A deep link to a pane lands with its list and 设置
+ * already under it, so back walks up one level at a time.
+ */
+function narrowLevelOf(
+  section: SettingsSection | null,
+  view: SettingsView | undefined,
+  listHome: SettingsHomeId | null,
+  subPage: SettingsSubPageEntry | null,
+): { key: string; ancestors: string[] } {
+  const root = "root";
+  if (section === null) {
+    return listHome ? { key: `list:${listHome}`, ancestors: [root] } : { key: root, ancestors: [] };
+  }
+  if (section === "advanced") return { key: "list:advanced", ancestors: [root] };
+  const home = homeOf(section, view);
+  const available = availableHomes(isPaneAvailable).find((candidate) => candidate.id === home.id);
+  const pane = paneOf(section, view);
+  const paneKey = `pane:${pane ? `${pane.section}:${pane.view ?? ""}` : `${section}:${view ?? ""}`}`;
+  const above = available && hasPaneList(available) ? [root, `list:${home.id}`] : [root];
+  if (subPage) return { key: `${paneKey}/${subPage.id}`, ancestors: [...above, paneKey] };
+  return { key: paneKey, ancestors: above };
+}
 
 export default function SettingsModal({ open, onClose, initialSection, initialView }: SettingsModalProps) {
   const { t, i18n } = useTranslation();
   const isNarrow = useIsNarrow();
   const [activeSection, setActiveSection] = useState<SettingsSection | null>(() => initialLevel(initialSection));
   const [activeView, setActiveView] = useState<SettingsView | undefined>(initialView);
+  // Phone only: the home whose list of panes is on screen, while no pane is.
+  const [listHome, setListHome] = useState<SettingsHomeId | null>(null);
+  // Phone only: a page inside a pane (a service, a model, 生词辅助), as its
+  // `SettingsSubPageHeader` reported it.
+  const [subPage, setSubPageEntry] = useState<SettingsSubPageEntry | null>(null);
+  const stackApi = useMemo<SettingsStackApi>(() => ({ setSubPage: setSubPageEntry }), []);
+  const screenRef = useRef<HTMLDivElement | null>(null);
+  const underlayRef = useRef<HTMLDivElement>(null);
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  // The stack's history and the picture of the screen taken just before the
+  // tap (or Escape, or back key) that changes the level; see settings-stack.ts.
+  const historyRef = useRef<StackEntry[]>([]);
+  const pendingSnapshotRef = useRef<{ snapshot: ScreenSnapshot; at: number } | null>(null);
+  const swipedBackRef = useRef(false);
+  const dragUnderRef = useRef<HTMLElement | null>(null);
+  const openedWithRef = useRef<string | null>(null);
   const [toolsPreview, setToolsPreview] = useState<ToolsPreviewState | null>(null);
   const [passiveVocabPreview, setPassiveVocabPreview] = useState<PassiveVocabPreviewState | null>(null);
   const { settings, loading, refresh, save, saveBulk } = useSettings();
@@ -130,12 +193,14 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
   // overlay below that.
   const previewOpen = toolsPreview !== null || passiveVocabPreview !== null;
   const dismissPreview = toolsPreview?.onDismiss ?? passiveVocabPreview?.onDismiss ?? null;
-  const overlayPreviewOpen = previewOpen && !isXlViewport;
+  // The phone's settings draw no preview pane (each page shows its own), so
+  // there is no overlay there for Escape or back to close first.
+  const overlayPreviewOpen = previewOpen && !isXlViewport && !isNarrow;
   // Which preview, if any, Escape belongs to. Below xl the pane covers the page
   // and is a genuine overlay, so it always goes first. Docked at xl it is page
   // content: the card designer's preview is opt-in and still claims Escape, but
   // a preview a sub-page opened by itself must not swallow the way out.
-  const escapePreviewDismiss = overlayPreviewOpen ? dismissPreview : toolsPreview?.onDismiss ?? null;
+  const escapePreviewDismiss = isNarrow ? null : overlayPreviewOpen ? dismissPreview : toolsPreview?.onDismiss ?? null;
   const setSubPageBack = useCallback((back: (() => void) | null) => {
     subPageBackRef.current = back;
   }, []);
@@ -158,6 +223,38 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
   const requestClose = useCallback(() => {
     guarded(() => onCloseRef.current());
   }, [guarded]);
+  /**
+   * One level back, the same from every way of asking — the nav bar's round
+   * button, Escape, the left-edge swipe and Android's back key (which replays
+   * Escape): an overlay preview first, then a page inside a pane, then the
+   * stack's own levels (page › list › 设置), then the modal itself. Every step
+   * past the first goes through the unsaved-changes guard.
+   */
+  const subPageRef = useRef<SettingsSubPageEntry | null>(null);
+  useEffect(() => {
+    subPageRef.current = subPage;
+  }, [subPage]);
+  const stepBack = useCallback(() => {
+    const dismiss = previewDismissRef.current;
+    const back = subPageBackRef.current ?? subPageRef.current?.onBack ?? null;
+    const popLevel = levelBackRef.current;
+    if (dismiss) {
+      dismiss();
+    } else if (back) {
+      back();
+    } else if (popLevel) {
+      popLevel();
+    } else {
+      requestClose();
+    }
+  }, [requestClose]);
+  /** Remember the screen as it is, so the level change a moment from now can slide it away. */
+  const noteScreen = useCallback(() => {
+    const screen = screenRef.current;
+    if (!screen || !isNarrowNow()) return;
+    pendingSnapshotRef.current = { snapshot: takeSnapshot(screen), at: performance.now() };
+  }, []);
+
   // Left-edge swipe on the narrow modal — the touch spelling of the nav bar's
   // ⟨, walking the same layers Escape does below: a settings sub-page first,
   // then a pushed section, then the modal itself. Off while an overlay
@@ -166,32 +263,67 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
   const { ref: modalSwipeRef, pointerHandlers: modalSwipeHandlers } = useEdgeSwipeBack<HTMLDivElement>({
     enabled: open && isNarrow && !overlayPreviewOpen,
     onBack: () => {
-      const dismiss = previewDismissRef.current;
-      const back = subPageBackRef.current;
-      const popLevel = levelBackRef.current;
-      if (dismiss) {
-        dismiss();
-      } else if (back) {
-        back();
-      } else if (popLevel) {
-        popLevel();
-      } else {
-        requestClose();
+      // The page already slid off under the finger: the level change that
+      // follows must not animate it a second time.
+      swipedBackRef.current = true;
+      stepBack();
+    },
+    // Show the level underneath, moving in from its parked spot as the top
+    // page is dragged off it (the picture taken when the top page was pushed).
+    onFrame: (fraction, dragging) => {
+      const layer = underlayRef.current;
+      if (!layer) return;
+      if (fraction <= 0 && !dragging) {
+        dragUnderRef.current = null;
+        layer.replaceChildren();
+        return;
       }
+      if (!dragUnderRef.current) {
+        const history = historyRef.current;
+        const below = history.length > 1 ? history[history.length - 2].snapshot : null;
+        if (!below) return;
+        layer.dataset.place = "under";
+        dragUnderRef.current = showSnapshot(layer, below);
+      }
+      const frame = underlayFrame(fraction);
+      const node = dragUnderRef.current;
+      const settle = `${EDGE_BACK_SETTLE_MS}ms ${motionEasing("out-soft")}`;
+      node.style.transition = dragging ? "none" : `transform ${settle}, filter ${settle}`;
+      node.style.transform = frame.transform;
+      node.style.filter = frame.filter;
     },
   });
+  const screenSwipeRef = useCallback((node: HTMLDivElement | null) => {
+    screenRef.current = node;
+    modalSwipeRef(node);
+  }, [modalSwipeRef]);
   /** Open a pane — a home's entry, a tab, a row of 高级. Guarded like any other navigation. */
   const requestPane = (target: { section: SettingsSection; view?: SettingsView }) => {
     if (target.section === activeSection && (target.view ?? defaultViewOf(target.section)) === (activeView ?? defaultViewOf(target.section))) return;
     guarded(() => {
       setActiveSection(target.section);
       setActiveView(target.view);
+      setListHome(null);
     });
   };
   /** Pop back to the root list — the same guard the close button goes through. */
   const requestRoot = useCallback(() => {
     guarded(() => {
       setActiveSection(null);
+      setActiveView(undefined);
+      setListHome(null);
+    });
+  }, [guarded]);
+
+  /** Phone: a home's list of panes (阅读, 学习, AI). 高级's list is its own section, as on the desktop. */
+  const requestList = useCallback((home: SettingsHomeId) => {
+    guarded(() => {
+      if (home === "advanced") {
+        setActiveSection("advanced");
+      } else {
+        setActiveSection(null);
+        setListHome(home);
+      }
       setActiveView(undefined);
     });
   }, [guarded]);
@@ -216,7 +348,9 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
   };
 
   useEffect(() => {
-    if (open) setActiveSection(initialLevel(initialSection));
+    if (!open) return;
+    setActiveSection(initialLevel(initialSection));
+    setListHome(null);
   }, [open, initialSection]);
 
   useEffect(() => {
@@ -250,14 +384,18 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
 
   useEffect(() => {
     // A pane opened from 高级's list steps back to that list first, on either
-    // layout; after that the narrow layout pops to the root list.
-    const inAdvancedPane = activeSection !== null
-      && activeSection !== "advanced"
-      && homeOf(activeSection, activeView).layout === "list";
-    levelBackRef.current = inAdvancedPane
-      ? requestAdvanced
-      : isNarrow && activeSection !== null ? requestRoot : null;
-  }, [isNarrow, activeSection, activeView, requestRoot, requestAdvanced]);
+    // layout. On a phone every home with several panes works the same way
+    // (page › its home's list › 设置); a one-pane home and a list go to 设置.
+    const home = activeSection !== null && activeSection !== "advanced" ? homeOf(activeSection, activeView) : null;
+    if (!isNarrow) {
+      levelBackRef.current = home?.layout === "list" ? requestAdvanced : null;
+      return;
+    }
+    const available = home ? availableHomes(isPaneAvailable).find((candidate) => candidate.id === home.id) : undefined;
+    levelBackRef.current = available && hasPaneList(available)
+      ? () => requestList(available.id)
+      : activeSection !== null || listHome !== null ? requestRoot : null;
+  }, [isNarrow, activeSection, activeView, listHome, requestRoot, requestAdvanced, requestList]);
 
   useEffect(() => {
     if (!open) return;
@@ -273,18 +411,8 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
         // sub-page, then a pushed section on the narrow layout, then the
         // modal itself. Every step past the first goes through the
         // unsaved-changes guard, which is why none of them call setState here.
-        const dismiss = previewDismissRef.current;
-        const back = subPageBackRef.current;
-        const popLevel = levelBackRef.current;
-        if (dismiss) {
-          dismiss();
-        } else if (back) {
-          back();
-        } else if (popLevel) {
-          popLevel();
-        } else {
-          requestClose();
-        }
+        if (!previewDismissRef.current) noteScreen();
+        stepBack();
         return;
       }
       if (e.key !== "Tab" || !modal) return;
@@ -298,7 +426,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
       previousFocusRef.current?.focus();
       previousFocusRef.current = null;
     };
-  }, [open, requestClose]);
+  }, [open, stepBack, noteScreen]);
 
   useEffect(() => {
     if (!overlayPreviewOpen) return;
@@ -350,6 +478,46 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
     );
   }, [paneIndex]);
 
+  // The phone's stack: which level is on screen, named so that the history
+  // can tell a step forward from a step back (settings-stack.ts).
+  const narrowLevel = narrowLevelOf(activeSection, activeView, listHome, subPage);
+  const narrowKey = narrowLevel.key;
+  const narrowAncestors = narrowLevel.ancestors;
+  useLayoutEffect(() => {
+    if (!open || !isNarrow) {
+      openedWithRef.current = null;
+      return;
+    }
+    const pending = pendingSnapshotRef.current;
+    pendingSnapshotRef.current = null;
+    const swiped = swipedBackRef.current;
+    swipedBackRef.current = false;
+    const fresh = pending !== null && performance.now() - pending.at < 1500;
+    // A new way in (opening, or a link while open): the stack starts again
+    // from where it lands.
+    const way = `${initialSection ?? ""}|${initialView ?? ""}`;
+    if (openedWithRef.current !== way) {
+      openedWithRef.current = way;
+      historyRef.current = [];
+    }
+    const before = historyRef.current;
+    const { history, direction } = nextHistory(before, narrowKey, narrowAncestors, fresh || swiped);
+    // The level being covered keeps its picture, for a drag back later.
+    if (direction === "push" && pending) history[history.length - 2].snapshot = pending.snapshot;
+    historyRef.current = history;
+    // A page pushed starts at its top; a page come back to is where it was left.
+    const top = history[history.length - 1];
+    const cameBack = before.some((entry) => entry.key === top.key);
+    const scroller = scrollerRef.current;
+    if (scroller) scroller.scrollTop = cameBack ? top.snapshot?.scrollTop ?? 0 : 0;
+    const screen = screenRef.current;
+    const layer = underlayRef.current;
+    if (direction && !swiped && fresh && screen && layer) {
+      runStackTransition(direction, screen, layer, pending.snapshot, () => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the level; the ancestors follow from it
+  }, [narrowKey, open, isNarrow, initialSection, initialView]);
+
   const presence = usePresence(open);
   if (!presence.mounted) return null;
 
@@ -372,11 +540,11 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
   // A home's panes are tabs, and tabs are a segmented control (S1/S5): tone
   // alone marks the one on screen, the same as every other single choice.
   const paneKey = (pane: SettingsPane) => `${pane.section}:${pane.view ?? ""}`;
-  const paneTabs = currentHome?.layout === "tabs" && currentHome.panes.length > 1 ? (
+  // Desktop only: on a phone each pane is a row of its home's list instead.
+  const paneTabs = !isNarrow && currentHome?.layout === "tabs" && currentHome.panes.length > 1 ? (
     <Segmented
       label={t(currentHome.labelKey)}
-      fill={isNarrow}
-      className={isNarrow ? "mb-1" : "mb-4"}
+      className="mb-4"
       value={currentPane ? paneKey(currentPane) : ""}
       onChange={(key) => {
         const pane = currentHome.panes.find((candidate) => paneKey(candidate) === key);
@@ -386,17 +554,22 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
     />
   ) : null;
 
-  const advancedHome = homes.find((home) => home.id === "advanced");
-  const advancedList = advancedHome ? (
+  /**
+   * A home's panes as a list, one row each: a name, the line under it, and a
+   * chevron. 高级's page on both layouts; on a phone also 阅读, 学习 and AI,
+   * whose panes are tabs on the desktop.
+   */
+  const paneList = (home: SettingsHome): ReactNode => (
     // A group block like every other pane's rows (S4), not a white outlined card.
-    <div className="mt-3 overflow-hidden rounded-xl bg-bg-muted px-1">
-      {advancedHome.panes.map((pane) => {
+    <div className={isNarrow ? `${ROOT_CARD_CLASS} px-1` : "mt-3 overflow-hidden rounded-xl bg-bg-muted px-1"}>
+      {home.panes.map((pane) => {
         const Icon = pane.icon;
         return (
           <button
             key={`${pane.section}:${pane.view ?? ""}`}
             type="button"
             onClick={() => requestPane(pane)}
+            data-settings-pane={`${pane.section}:${pane.view ?? ""}`}
             data-haptic="light"
             data-press="none"
             className="flex w-full cursor-pointer items-center gap-3 rounded-lg border-b border-border-light px-3 py-2.5 text-left last:border-b-0 hover:bg-bg-input active:bg-bg-input touch:py-3"
@@ -413,7 +586,9 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
         );
       })}
     </div>
-  ) : null;
+  );
+  const advancedHome = homes.find((home) => home.id === "advanced");
+  const advancedList = advancedHome ? paneList(advancedHome) : null;
 
   const settingsProps = { settings, loading, refresh, save, saveBulk, showSavedToast };
 
@@ -515,6 +690,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
         const language = settings.language || i18n.language;
         return LANGUAGE_OPTIONS.find((option) => option.value === language)?.label;
       }
+      if (home.id === "learning") return settings.cefr_level || undefined;
       if (home.id === "ai" && modelsReady !== null) {
         return t(modelsReady ? "settings.rootValue.modelsConnected" : "settings.rootValue.modelsNone");
       }
@@ -524,13 +700,68 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
       return undefined;
     };
 
-    const atRoot = activeSection === null;
-    // A row of 高级 is titled with its own name; everything else with its home's.
-    const title = atRoot || !currentHome
-      ? t("settings.title")
-      : inListPane && currentPane
-        ? t(currentPane.labelKey)
-        : t(currentHome.labelKey);
+    // The level on screen: 设置, a home's list of panes, a pane, or a page inside one.
+    const listOf: SettingsHome | null = activeSection === "advanced"
+      ? homes.find((home) => home.id === "advanced") ?? null
+      : activeSection === null && listHome
+        ? homes.find((home) => home.id === listHome) ?? null
+        : null;
+    const atRoot = activeSection === null && listOf === null;
+    const paneHome = activeSection !== null && activeSection !== "advanced" ? currentHome : null;
+    // Each level is titled with its own name: a pane reached through its
+    // home's list with the pane's, a one-pane home with the home's.
+    const title = subPage
+      ? subPage.title
+      : listOf
+        ? t(listOf.labelKey)
+        : paneHome
+          ? hasPaneList(paneHome) && currentPane ? t(currentPane.labelKey) : t(paneHome.labelKey)
+          : t("settings.title");
+    // 设置 and the lists are cards on the page colour; a pane is its own page.
+    const screenTone = atRoot || listOf ? "bg-bg-page" : "bg-bg-surface";
+
+    const homeRow = (home: SettingsHome) => {
+      // The skeleton is the finished layout with the words
+      // taken out, so nothing moves when SQLite answers.
+      if (loading) {
+        return (
+          <div key={home.id} className={ROOT_ROW_CLASS} aria-hidden="true">
+            <span
+              className="h-3 rounded-md bg-bg-input"
+              style={{ width: home.skeletonWidth }}
+            />
+          </div>
+        );
+      }
+      const Icon = home.icon;
+      const value = rowValue(home);
+      return (
+        <button
+          key={home.id}
+          type="button"
+          onClick={() => (hasPaneList(home) ? requestList(home.id) : requestPane(homeEntry(home)))}
+          data-haptic="light"
+          data-press="none"
+          data-settings-home={home.id}
+          className={`${ROOT_ROW_CLASS} cursor-pointer hover:bg-bg-input active:bg-bg-input`}
+        >
+          {/* Exception to the shape scale: a coloured icon tile, cornered like
+              the app-icon squares in System Settings, not like a control. */}
+          <span
+            aria-hidden="true"
+            className="flex size-6 shrink-0 items-center justify-center rounded-[6px] text-white touch:size-[30px] touch:rounded-[8px]"
+            style={{ backgroundColor: home.tile }}
+          >
+            <Icon className="size-3.5 touch:size-[18px]" strokeWidth={2.1} />
+          </span>
+          <span className="truncate">{t(home.labelKey)}</span>
+          <span className="ml-auto max-w-[150px] truncate pl-2 text-body font-normal text-text-muted touch:text-callout">
+            {value}
+          </span>
+          <ChevronRight className="size-3.5 shrink-0 text-text-muted/55 touch:size-4" />
+        </button>
+      );
+    };
 
     return (
       <PresenceLayer presence={presence}>
@@ -540,116 +771,92 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
           aria-modal="true"
           aria-label={t("settings.title")}
           tabIndex={-1}
-          className={`motion-scrim fixed inset-0 z-(--layer-screen) flex flex-col pl-safe-left pr-safe-right ${
-            atRoot ? "bg-bg-page" : "bg-bg-surface"
-          }`}
+          onClickCapture={noteScreen}
+          className={`motion-scrim fixed inset-0 z-(--layer-screen) flex flex-col overflow-hidden pl-safe-left pr-safe-right ${screenTone}`}
         >
-          {/* The swipe slides this wrapper, not the fixed root: the root keeps
-              painting the modal's background behind the drag, so a level pop
-              reveals settings surface rather than the page under the modal. */}
-          <div className="flex min-h-0 flex-1 flex-col" ref={modalSwipeRef} {...modalSwipeHandlers}>
-            {/* Nav bar. The root list carries its own grey page colour up to the
-                top edge under a finger; a narrow window keeps the ruled bar it
-                shares with every other level. */}
+          {/* The screen: nav bar and page, one level of the stack. The swipe
+              slides it, not the fixed root, so the level underneath can show
+              through as it goes. It paints its own ground to cover that level. */}
+          <SettingsStackContext.Provider value={stackApi}>
             <div
-              className={`shrink-0 pt-safe-top ${
-                atRoot
-                  ? "border-b border-border bg-bg-surface touch:border-b-0 touch:bg-transparent"
-                  : "border-b border-border bg-bg-surface"
-              }`}
+              className={`relative z-10 flex min-h-0 flex-1 touch-pan-y flex-col ${screenTone}`}
+              ref={screenSwipeRef}
+              {...modalSwipeHandlers}
             >
-              <div className="flex items-center gap-1 px-3 pb-2.5">
-                <button
-                  type="button"
-                  onClick={atRoot ? requestClose : inListPane ? requestAdvanced : requestRoot}
-                  aria-label={atRoot ? t("common.close") : t("common.back")}
-                  title={atRoot ? t("common.close") : t("common.back")}
-                  className={`${NAV_BUTTON_CLASS} ${atRoot ? "hidden touch:flex" : "flex"}`}
-                >
-                  <ChevronLeft className="size-4 touch:size-[22px]" />
-                </button>
-                <h2 className="min-w-0 flex-1 truncate pl-1 text-title font-semibold tracking-[-0.3px] text-text-primary touch:text-headline">
-                  {title}
-                </h2>
-                <button
-                  type="button"
-                  onClick={requestClose}
-                  aria-label={t("common.close")}
-                  title={t("common.close")}
-                  className={`${NAV_BUTTON_CLASS} flex touch:hidden`}
-                >
-                  <X className="size-4" />
-                </button>
+              {/* Nav bar: the round back button, then this level's title on the left. */}
+              <div className="shrink-0 pt-safe-top">
+                <div className="flex items-center gap-2 px-3 pb-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={atRoot ? requestClose : stepBack}
+                    aria-label={atRoot ? t("common.close") : t("common.back")}
+                    title={atRoot ? t("common.close") : t("common.back")}
+                    data-settings-back=""
+                    className={`${NAV_BUTTON_CLASS} ${atRoot ? "hidden touch:flex" : "flex"}`}
+                  >
+                    <ChevronLeft className="size-4 touch:size-[22px]" />
+                  </button>
+                  <h2 className="min-w-0 flex-1 truncate pl-1 text-title font-semibold tracking-[-0.3px] text-text-primary touch:text-headline">
+                    {title}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={requestClose}
+                    aria-label={t("common.close")}
+                    title={t("common.close")}
+                    className={`${NAV_BUTTON_CLASS} flex touch:hidden`}
+                  >
+                    <X className="size-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* `touch-pan-y` (here and on the screen) leaves sideways drags to
+                  the edge swipe: left to the browser, a drag that starts with a
+                  little vertical wobble is taken as a pan and the swipe is
+                  cancelled under the finger (the book page does the same). */}
+              {/* `overflow-x-hidden` is not decoration: a scroller that only asks
+                  for vertical scrolling still computes `overflow-x: auto`, so any
+                  panel that misjudges the shell's padding by a few pixels turns
+                  the whole settings page into a sideways-scrolling web page. */}
+              {/* The inset alone leaves the last row of every page ending exactly
+                  on the home-indicator strip — legible, but it reads as a page that
+                  got cut off rather than one that finished. A gutter past the inset
+                  is what makes "this is the end" visible. */}
+              <div
+                ref={scrollerRef}
+                {...{ [STACK_SCROLLER_ATTR]: "" }}
+                className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden pb-[calc(var(--spacing-safe-bottom)+1.5rem)]"
+              >
+                {atRoot ? (
+                  <div className="px-4 pt-3.5">
+                    {rootGroups.map((group) => (
+                      <div key={group[0].id} className={ROOT_CARD_CLASS}>
+                        {group.map(homeRow)}
+                      </div>
+                    ))}
+                  </div>
+                ) : listOf ? (
+                  <div className="px-4 pt-3.5">{paneList(listOf)}</div>
+                ) : (
+                  <div className="px-4">
+                    {activeSection && renderContent(activeSection)}
+                  </div>
+                )}
               </div>
             </div>
+          </SettingsStackContext.Provider>
 
-            {/* `overflow-x-hidden` is not decoration: a scroller that only asks
-                for vertical scrolling still computes `overflow-x: auto`, so any
-                panel that misjudges the shell's padding by a few pixels turns
-                the whole settings page into a sideways-scrolling web page. */}
-            {/* The inset alone leaves the last row of every page ending exactly
-                on the home-indicator strip — legible, but it reads as a page that
-                got cut off rather than one that finished. A gutter past the inset
-                is what makes "this is the end" visible. */}
-            <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-[calc(var(--spacing-safe-bottom)+1.5rem)]">
-              {activeSection === null ? (
-                <div className="px-4 pt-3.5">
-                  {rootGroups.map((group) => (
-                    <div key={group[0].id}>
-                      <div className={ROOT_CARD_CLASS}>
-                        {group.map((home) => {
-                          // The skeleton is the finished layout with the words
-                          // taken out, so nothing moves when SQLite answers.
-                          if (loading) {
-                            return (
-                              <div key={home.id} className={ROOT_ROW_CLASS} aria-hidden="true">
-                                <span
-                                  className="h-3 rounded-md bg-bg-input"
-                                  style={{ width: home.skeletonWidth }}
-                                />
-                              </div>
-                            );
-                          }
-                          const Icon = home.icon;
-                          const value = rowValue(home);
-                          return (
-                            <button
-                              key={home.id}
-                              type="button"
-                              onClick={() => requestPane(homeEntry(home))}
-                              data-haptic="light"
-                              data-press="none"
-                              className={`${ROOT_ROW_CLASS} cursor-pointer hover:bg-bg-input active:bg-bg-input`}
-                            >
-                              {/* Exception to the shape scale: a coloured icon tile, cornered like
-                                  the app-icon squares in System Settings, not like a control. */}
-                              <span
-                                aria-hidden="true"
-                                className="flex size-6 shrink-0 items-center justify-center rounded-[6px] text-white touch:size-[30px] touch:rounded-[8px]"
-                                style={{ backgroundColor: home.tile }}
-                              >
-                                <Icon className="size-3.5 touch:size-[18px]" strokeWidth={2.1} />
-                              </span>
-                              <span className="truncate">{t(home.labelKey)}</span>
-                              <span className="ml-auto max-w-[150px] truncate pl-2 text-body font-normal text-text-muted touch:text-callout">
-                                {value}
-                              </span>
-                              <ChevronRight className="size-3.5 shrink-0 text-text-muted/55 touch:size-4" />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="px-4">
-                  {paneTabs && <div className="pt-3">{paneTabs}</div>}
-                  {renderContent(activeSection)}
-                </div>
-              )}
-            </div>
-          </div>
+          {/* The level underneath, or the one leaving: a still picture of it
+              (settings-stack.ts), under the screen for a push and a drag back,
+              over it for a pop. After the screen in the DOM, so nothing finds
+              the copy first. */}
+          <div
+            ref={underlayRef}
+            aria-hidden="true"
+            inert
+            className="pointer-events-none absolute inset-0 z-0 flex flex-col overflow-hidden pl-safe-left pr-safe-right data-[place=over]:z-20"
+          />
 
           <Presence>{showToast && <Toast>{toastMessage}</Toast>}</Presence>
           {formGuardDialog}
@@ -702,8 +909,8 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
                 {homes.map((home) => {
                   const Icon = home.icon;
                   const isActive = currentHome?.id === home.id;
-                  // Same two groups as the phone's root list: a rule above 高级.
-                  const startsGroup = SETTINGS_HOME_GROUPS.some((ids, index) => index > 0 && ids[0] === home.id);
+                  // A rule above 高级, as on the desktop since 12-01 (the phone list has three blocks).
+                  const startsGroup = SETTINGS_SIDEBAR_BREAKS.includes(home.id);
                   return (
                     <div key={home.id} className="contents">
                       {startsGroup && (

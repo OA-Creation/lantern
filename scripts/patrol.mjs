@@ -77,6 +77,10 @@ export const VIEWS = [
     id: `settings-${section}`, name: `设置 · ${name}`, path: "/", steps: [["settings", section]],
     covers: ["SettingsModal"], expect: "[role=dialog]",
   })),
+  // 手机设置一层层推入（12-07）：首页三组、阅读和 AI 的短列表、列表里推进的一页。电脑上点到的是侧栏同名项。
+  { id: "settings-root", name: "设置 · 首页", path: "/", steps: [["settings", "root"]], covers: ["SettingsModal"], expect: "[role=dialog]" },
+  { id: "settings-list-reading", name: "设置 · 阅读列表", path: "/", steps: [["settings", "root"], ["click", "t:settings.reading.title", "[role=dialog]"]], covers: ["SettingsModal"], expect: "[role=dialog]" },
+  { id: "settings-list-ai", name: "设置 · AI 列表", path: "/", steps: [["settings", "root"], ["click", "t:settings.services.shortTitle", "[role=dialog]"]], covers: ["SettingsModal"], expect: "[role=dialog]" },
   // 模型页（审查第二批 H1b）：两个服务、三个模型，一个余额不足。
   { id: "settings-models", name: "设置 · AI · 模型", path: "/", query: "&aimodels=demo", steps: [["settings", { section: "services", view: "models" }]], covers: ["SettingsModal"], expect: "[data-ai-service]" },
   { id: "add-model", name: "添加模型", path: "/", query: "&aimodels=demo", steps: [["settings", { section: "services", view: "models" }], ["click", "BookRelay"], ["click", "t:settings.models.addFromService"]], covers: ["AddModelDialog"], expect: "[role=dialog] [role=dialog],[data-dialog-size=md]" },

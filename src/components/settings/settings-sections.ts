@@ -49,7 +49,7 @@ export interface SettingsPane {
   /** The pane's name inside its home (tab label, or 高级 row title). */
   readonly labelKey: string;
   readonly icon: IconComponent;
-  /** 高级's list shows one line under each title. */
+  /** The one line under the title in a home's list (高级, and every home with several panes on a phone). */
   readonly subtitleKey?: string;
 }
 
@@ -95,9 +95,9 @@ export const SETTINGS_HOMES: readonly SettingsHome[] = [
     layout: "tabs",
     // Split in three on 12-03 (S5: one page was 31 rows, three and a half screens).
     panes: [
-      { section: "reading", view: "typography", labelKey: "settings.reading.tabs.typography", icon: Type },
-      { section: "reading", view: "paging", labelKey: "settings.reading.tabs.paging", icon: BookOpen },
-      { section: "reading", view: "aids", labelKey: "settings.reading.tabs.aids", icon: Lightbulb },
+      { section: "reading", view: "typography", labelKey: "settings.reading.tabs.typography", subtitleKey: "settings.paneSubtitle.typography", icon: Type },
+      { section: "reading", view: "paging", labelKey: "settings.reading.tabs.paging", subtitleKey: "settings.paneSubtitle.paging", icon: BookOpen },
+      { section: "reading", view: "aids", labelKey: "settings.reading.tabs.aids", subtitleKey: "settings.paneSubtitle.aids", icon: Lightbulb },
     ],
     skeletonWidth: 40,
   },
@@ -109,9 +109,9 @@ export const SETTINGS_HOMES: readonly SettingsHome[] = [
     subtitleKey: "settings.learning.subtitle",
     layout: "tabs",
     panes: [
-      { section: "learning", labelKey: "settings.learning.levelTab", icon: GraduationCap },
+      { section: "learning", labelKey: "settings.learning.levelTab", subtitleKey: "settings.paneSubtitle.level", icon: GraduationCap },
       // 单击查词, 离线词典, 双击 and 三击: what happens when you touch a word.
-      { section: "tools", view: "interaction", labelKey: "settings.tools.views.interaction", icon: Highlighter },
+      { section: "tools", view: "interaction", labelKey: "settings.tools.views.interaction", subtitleKey: "settings.paneSubtitle.lookup", icon: Highlighter },
     ],
     skeletonWidth: 40,
   },
@@ -123,13 +123,13 @@ export const SETTINGS_HOMES: readonly SettingsHome[] = [
     subtitleKey: "settings.services.shortSubtitle",
     layout: "tabs",
     panes: [
-      { section: "services", view: "models", labelKey: "settings.services.views.models", icon: AiMark },
+      { section: "services", view: "models", labelKey: "settings.services.views.models", subtitleKey: "settings.paneSubtitle.models", icon: AiMark },
       // How the assistant answers while you read; the models page is only
       // about which models there are and what each one does.
-      { section: "services", view: "discussion", labelKey: "settings.services.views.discussion", icon: MessagesSquare },
-      { section: "services", view: "speech", labelKey: "settings.services.views.speech", icon: Volume2 },
+      { section: "services", view: "discussion", labelKey: "settings.services.views.discussion", subtitleKey: "settings.paneSubtitle.discussion", icon: MessagesSquare },
+      { section: "services", view: "speech", labelKey: "settings.services.views.speech", subtitleKey: "settings.paneSubtitle.speech", icon: Volume2 },
       // AI reads it before every answer, so it lives with the AI settings.
-      { section: "personal", labelKey: "settings.personal.title", icon: UserRound },
+      { section: "personal", labelKey: "settings.personal.title", subtitleKey: "settings.paneSubtitle.personal", icon: UserRound },
     ],
     skeletonWidth: 24,
   },
@@ -226,11 +226,27 @@ export const SETTINGS_HOMES: readonly SettingsHome[] = [
   },
 ];
 
-/** The first two groups of the phone's root list: the five everyday homes, then 高级 and 关于. */
+/**
+ * The phone's root list, in three blocks (N1, maple 12-07): how the app and the
+ * book look and behave, then what it connects to, then the rest.
+ */
 export const SETTINGS_HOME_GROUPS: readonly (readonly SettingsHomeId[])[] = [
-  ["general", "reading", "learning", "ai", "library"],
+  ["general", "reading", "learning"],
+  ["ai", "library"],
   ["advanced", "about"],
 ];
+
+/** The desktop sidebar keeps its one rule, above 高级. */
+export const SETTINGS_SIDEBAR_BREAKS: readonly SettingsHomeId[] = ["advanced"];
+
+/**
+ * On a phone a home with several panes opens on a short list of them (a name
+ * and one line each), and each row pushes its page; there is no tab strip.
+ * A home with one pane opens on that pane.
+ */
+export function hasPaneList(home: SettingsHome): boolean {
+  return home.layout === "list" || (home.layout === "tabs" && home.panes.length > 1);
+}
 
 /** The view a section opens on when a link names the section alone. */
 const DEFAULT_VIEW: Partial<Record<SettingsSection, SettingsView>> = {

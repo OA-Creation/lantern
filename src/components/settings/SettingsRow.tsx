@@ -1,5 +1,6 @@
-import type { ReactNode } from "react";
+import { useContext, useId, useLayoutEffect, useRef, type ReactNode } from "react";
 import { ChevronLeft } from "../icons.ts";
+import { SettingsStackContext } from "./settings-stack";
 import { SETTINGS_ROW, SETTINGS_ROW_STACKED } from "./types";
 
 interface SettingsRowProps {
@@ -123,6 +124,22 @@ export function SettingsSubPageHeader({
   title: string;
   onBack: () => void;
 }) {
+  // On a phone the page is a level of the settings stack: its title goes up
+  // into the nav bar beside the round back button, and nothing is drawn here.
+  const stack = useContext(SettingsStackContext);
+  // Which page this is, apart from its title: a model's page keeps its place
+  // in the stack when the model it shows is changed.
+  const id = useId();
+  const onBackRef = useRef(onBack);
+  useLayoutEffect(() => {
+    onBackRef.current = onBack;
+  }, [onBack]);
+  useLayoutEffect(() => {
+    if (!stack) return;
+    stack.setSubPage({ id, title, onBack: () => onBackRef.current() });
+    return () => stack.setSubPage(null);
+  }, [stack, id, title]);
+  if (stack) return null;
   return (
     <div className="mb-3 flex flex-col gap-1">
       <button
