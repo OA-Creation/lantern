@@ -136,6 +136,23 @@ export const RULES = [
     pattern: new RegExp(`(?<![\\w-])${V}shadow(?:-(?:sm|md|lg|xl|2xl|inner)|-\\[(?!var\\(--toolbar-shadow\\)\\])[^\\]]+\\])?(?![\\w-])`, "g"),
   },
   {
+    id: "layer-card",
+    title: "A card in a page drawn with a border and a shadow",
+    spec: "docs/design/ui.md#grounds",
+    fix: "A group of content on a page is a block: ui/Block (surface ground, rounded, no border, no shadow). Only what floats over content keeps a shadow.",
+    where: (f) => /\.tsx$/.test(f) && !f.startsWith("src/components/ui/"),
+    scan(text) {
+      const hits = [];
+      for (const m of text.matchAll(/(["'`])((?:(?!\1)[^\n])*)\1/g)) {
+        const cls = m[2];
+        if (/(?<![\w:-])bg-bg-surface(?![\w-])/.test(cls) && /(?<![\w:-])shadow-card(?![\w-])/.test(cls) && /(?<![\w:-])border(?:-(?:border|border-light|[xytblr]))?(?![\w-])/.test(cls)) {
+          hits.push({ index: m.index, text: cls.slice(0, 60) });
+        }
+      }
+      return hits;
+    },
+  },
+  {
     id: "spacing",
     title: "Padding, margin or gap off the 4px grid",
     spec: "docs/design/ui.md#spacing",

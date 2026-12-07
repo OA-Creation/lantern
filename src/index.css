@@ -91,10 +91,10 @@
      segmented controls). Text is ink, warm rather than blue-black, so it sits
      on the paper instead of floating over it. docs/impls/archive/ui-redesign-paper-lantern.md
      has the rationale; design/lantern-desktop.pen predates this palette. */
-  --color-bg-page: #f5f1e8;
+  --color-bg-page: #f0eadd;
   --color-bg-surface: #fdfbf7;
-  --color-bg-muted: #f3eee4;
-  --color-bg-input: #ede7db;
+  --color-bg-muted: #e8e1d2;
+  --color-bg-input: #ebe4d6;
 
   --color-text-primary: #1f1b16;
   --color-text-body: #26211b;
@@ -715,12 +715,59 @@
 }
 
 /*
- * Settings rows, grouped — the desktop settings pane only (`.settings-pane`;
- * the phone keeps its ruled list). Consecutive `.settings-row`s form one
- * rounded block, 10px from the next, with a hairline inset 16px from both
- * edges between neighbours. A `.settings-divider` (the phone's rule between
- * rows) is hidden and does not break a run; anything else between two rows —
- * a group heading, a note — ends it, so a block is exactly the rows that sit
+ * A block (`ui/Block`, docs/design/ui.md#grounds): one group of content on a
+ * page — the surface ground on the darker page, rounded, no border, no shadow.
+ * `-divided` splits its rows with a hairline inset 16px from both edges,
+ * drawn as a background so a row's own hover fill still covers it.
+ */
+@layer components {
+  .content-block {
+    overflow: hidden;
+    border-radius: var(--radius-card);
+    background-color: var(--color-bg-surface);
+    @variant touch {
+      border-radius: var(--radius-menu);
+    }
+  }
+  .content-block-divided > * + * {
+    background-image: linear-gradient(var(--color-border-light), var(--color-border-light));
+    background-size: calc(100% - 32px) 1px;
+    background-position: 16px 0;
+    background-repeat: no-repeat;
+  }
+}
+
+/*
+ * The settings scope (docs/design/ui.md#grounds). Settings — the phone's full
+ * screen and the desktop dialog — is one scope that turns the grounds over:
+ * the page is the light paper and the blocks sit a step darker on it, as the
+ * Claude apps' settings do, while every other screen keeps light blocks on a
+ * darker page. Only the four grounds change; text, accent and lines do not.
+ * Menus and dialogs opened from inside portal out of the scope and take the
+ * app's own values back.
+ */
+.settings-scope {
+  --color-bg-page: #fdfbf7;
+  --color-bg-surface: #f1ebde;
+  --color-bg-input: #e8e1d2;
+  --color-bg-muted: #f6f2e9;
+  @variant dark {
+    --color-bg-page: #1e1b18;
+    --color-bg-surface: #131110;
+    --color-bg-input: #2a2521;
+    --color-bg-muted: #181513;
+  }
+  @variant touch {
+    --settings-block-radius: 14px;
+  }
+}
+
+/*
+ * Settings rows, grouped — wherever rows sit in a `.settings-pane` (the
+ * desktop pane, the phone's pages, onboarding's reading aids). Consecutive
+ * `.settings-row`s form one rounded block, 10px from the next, with a hairline
+ * inset 16px from both edges between neighbours. Anything else between two
+ * rows — a group heading, a note — ends it, so a block is exactly the rows that sit
  * together in the markup. A custom row (a swatch strip, a stepper block) joins
  * by carrying the class.
  *
@@ -735,7 +782,7 @@
  * the blocks, and here the block draws the rules and the inset instead.
  */
 .settings-pane .settings-row {
-  --settings-group-fill: var(--settings-group-bg, var(--color-bg-muted));
+  --settings-group-fill: var(--color-bg-surface);
   padding-left: 16px;
   padding-right: 16px;
   border-top-width: 0;
@@ -745,7 +792,7 @@
   margin-bottom: 10px;
   background-color: var(--settings-group-fill);
 }
-.settings-pane :is(.settings-row + .settings-row, .settings-row + .settings-divider + .settings-row) {
+.settings-pane .settings-row + .settings-row {
   margin-top: -10px;
   box-shadow: 0 -12px 0 0 var(--settings-group-fill);
   border-top-left-radius: 0;
@@ -754,21 +801,6 @@
   background-size: calc(100% - 32px) 1px;
   background-position: 16px 0;
   background-repeat: no-repeat;
-}
-/* Dark: a block sits a step lighter than the pane, as System Settings' do,
-   rather than sinking into it, and the fields on it a step lighter again. */
-.settings-pane {
-  @variant dark {
-    --settings-group-bg: #262220;
-  }
-}
-.settings-pane .settings-row {
-  @variant dark {
-    --color-bg-input: #36302b;
-  }
-}
-.settings-pane .settings-divider {
-  display: none;
 }
 
 /*
@@ -941,7 +973,7 @@
   margin: 10px 0;
   overflow: hidden;
   border-radius: var(--settings-block-radius);
-  background-color: var(--settings-group-bg, var(--color-bg-muted));
+  background-color: var(--color-bg-surface);
 }
 .settings-group-label + .settings-block {
   margin-top: 0;
@@ -998,10 +1030,10 @@
   /* Dark is a second sheet of paper, not the light sheet inverted: the same
      warm cast, the same four-step layering, with `muted` now the darkest so
      the sidebar recedes and the content pane comes forward. */
-  --color-bg-page: #151311;
-  --color-bg-surface: #1d1a17;
-  --color-bg-muted: #100e0c;
-  --color-bg-input: #2a2521;
+  --color-bg-page: #141210;
+  --color-bg-surface: #221f1b;
+  --color-bg-muted: #0d0b0a;
+  --color-bg-input: #2e2924;
 
   --color-text-primary: #f1ebe0;
   --color-text-body: #e6dfd2;
@@ -1098,10 +1130,10 @@
   --color-mastery-learning: #8b5cf6;
   --color-mastery-familiar: #6021c0;
   --color-mastery-mastered: #2e1065;
-  --color-bg-page: #f5f1e8;
+  --color-bg-page: #f0eadd;
   --color-bg-surface: #fdfbf7;
-  --color-bg-muted: #f3eee4;
-  --color-bg-input: #ede7db;
+  --color-bg-muted: #e8e1d2;
+  --color-bg-input: #ebe4d6;
   --color-text-primary: #1f1b16;
   --color-text-body: #26211b;
   --color-text-secondary: #4a433a;

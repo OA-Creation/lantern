@@ -150,9 +150,21 @@ for (const [name, value] of light) {
 const TEXTS = ["--color-text-primary", "--color-text-body", "--color-text-secondary", "--color-text-muted", "--color-accent-text", "--color-danger-text", "--color-success-text", "--color-link"];
 const GROUNDS = ["--color-bg-page", "--color-bg-surface", "--color-bg-muted", "--color-bg-input", "--color-accent-bg"];
 const FILLS = [["--color-on-accent", "--color-accent"], ["--color-on-danger", "--color-danger"], ["--color-on-danger", "--color-danger-hover"]];
-// Grounds a component sets for the dark sheet only (`@variant dark { --x: #… }`,
-// the settings blocks and the fields on them): the dark tones must read there too.
-const VARIANT_GROUNDS = [...css.matchAll(/@variant dark\s*\{\s*(--(?:settings-group-bg|color-bg-[\w-]+))\s*:\s*(#[0-9a-f]{6})/gi)].map((m) => [m[1], m[2]]);
+// Grounds a scope sets on its own (`.settings-scope`: settings turns the grounds
+// over, docs/design/ui.md#grounds), each sheet's values from its own block, and
+// grounds a component sets for the dark sheet only (`@variant dark { --x: #… }`).
+// The text tones must read on these too.
+const SCOPED_GROUNDS = { light: [], dark: [] };
+for (const m of css.matchAll(/^\.settings-scope\s*\{([\s\S]*?)^\}/gm)) {
+  const body = m[1];
+  const nested = /@variant dark\s*\{([^}]*)\}/.exec(body);
+  const own = body.replace(/@[\w-]+[^{]*\{[^}]*\}/g, "");
+  for (const d of own.matchAll(/(--color-bg-[\w-]+)\s*:\s*(#[0-9a-f]{6})/gi)) SCOPED_GROUNDS.light.push([`.settings-scope ${d[1]}`, d[2]]);
+  for (const d of (nested?.[1] ?? "").matchAll(/(--color-bg-[\w-]+)\s*:\s*(#[0-9a-f]{6})/gi)) SCOPED_GROUNDS.dark.push([`.settings-scope ${d[1]}`, d[2]]);
+}
+for (const m of css.matchAll(/^(?!\.settings-scope)[^\n{]*\{\s*@variant dark\s*\{([^}]*)\}/gm)) {
+  for (const d of m[1].matchAll(/(--color-bg-[\w-]+)\s*:\s*(#[0-9a-f]{6})/gi)) SCOPED_GROUNDS.dark.push([d[1], d[2]]);
+}
 const hexRgb = (hex) => (/^#[0-9a-f]{6}$/i.test(hex) ? [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)) : null);
 const lum = (c) => {
   const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
@@ -160,15 +172,14 @@ const lum = (c) => {
 };
 const ratio = (a, b) => { const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
 for (const [sheet, value] of [["light", (n) => light.get(n)], ["dark", (n) => dark.get(n) ?? light.get(n)]]) {
-  const extra = sheet === "dark" ? VARIANT_GROUNDS : [];
-  const pairs = [...TEXTS.flatMap((t) => [...GROUNDS, ...extra.map(([name]) => name)].map((g) => [t, g])), ...FILLS];
-  const resolve = (name) => extra.find(([n]) => n === name)?.[1] ?? value(name);
-  for (const [fg, bg] of pairs) {
-    const a = hexRgb(value(fg) ?? "");
-    const b = hexRgb(resolve(bg) ?? "");
+  const grounds = [...GROUNDS.map((g) => [g, value(g)]), ...SCOPED_GROUNDS[sheet]];
+  const pairs = [...TEXTS.flatMap((t) => grounds.map(([label, hex]) => [t, value(t), label, hex])), ...FILLS.map(([fg, bg]) => [fg, value(fg), bg, value(bg)])];
+  for (const [fg, fgHex, bg, bgHex] of pairs) {
+    const a = hexRgb(fgHex ?? "");
+    const b = hexRgb(bgHex ?? "");
     if (!a || !b) { findings.push(`${sheet}: ${fg} on ${bg} is not a #rrggbb pair, so its contrast cannot be checked`); continue; }
     const r = ratio(a, b);
-    if (r < 4.5) findings.push(`${sheet}: ${fg} ${value(fg)} on ${bg} ${resolve(bg)} is ${r.toFixed(2)}:1, under AA 4.5:1`);
+    if (r < 4.5) findings.push(`${sheet}: ${fg} ${fgHex} on ${bg} ${bgHex} is ${r.toFixed(2)}:1, under AA 4.5:1`);
   }
 }
 

@@ -213,7 +213,7 @@ export default function ProfileContent({ embedded = false }: ProfileContentProps
 
   if (loading || (loadError && !state)) {
     return (
-      <main className="flex min-w-0 flex-1 flex-col bg-bg-surface">
+      <main className="flex min-w-0 flex-1 flex-col bg-bg-page [--edge-color:var(--color-bg-page)]">
         <div className="flex flex-1 flex-col items-center justify-center gap-3">
           {loading ? (
             <p className="text-body text-text-muted">{t("home.loading")}</p>
@@ -473,7 +473,7 @@ export default function ProfileContent({ embedded = false }: ProfileContentProps
   const moveDelta = pendingMove ? draftText.length - pendingMove.preText.length : 0;
 
   return (
-    <main className="flex min-w-0 flex-1 flex-col bg-bg-surface">
+    <main className="flex min-w-0 flex-1 flex-col bg-bg-page [--edge-color:var(--color-bg-page)]">
       {embedded || isNarrow ? (
         <header className={`relative shrink-0 border-b border-border px-page pb-4 ${embedded ? "pt-4" : TOP_INSET}`}>
           {!embedded && platform.hasTitleBarInset && <div data-tauri-drag-region className="absolute inset-x-0 top-0 h-titlebar" />}

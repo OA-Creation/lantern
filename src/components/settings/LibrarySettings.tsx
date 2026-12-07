@@ -50,7 +50,6 @@ export default function LibrarySettings(props: SettingsProps) {
           <div className="mt-8 mb-2 text-caption font-medium uppercase tracking-[0.5px] text-text-muted">
             {t("settings.library.transferGroupHeader")}
           </div>
-          <div className="settings-divider h-px bg-border-light" />
           <TransferSection />
         </>
       )}

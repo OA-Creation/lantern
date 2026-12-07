@@ -137,7 +137,6 @@ export default function AboutSettings() {
           )}
         </div>
       </div>
-      <div className="settings-divider h-px bg-border-light mb-4" />
 
       {/* Check for Updates — sits right under the version badge above, since
           that's the number it's answering. The Mac menu bar carries the same
@@ -257,7 +256,6 @@ export default function AboutSettings() {
         <ExternalLink size={14} className="text-text-muted" />
       </button>
 
-      <div className="settings-divider h-px bg-border-light my-3" />
       <p className="text-caption font-semibold text-text-muted tracking-[0.6px] mb-1">
         {t("settings.about.upstreamProject").toUpperCase()}
       </p>
@@ -279,7 +277,6 @@ export default function AboutSettings() {
         <span className="text-caption text-text-muted">MIT · yicheng47/quill</span>
       </div>
 
-      <div className="settings-divider h-px bg-border-light my-3" />
       <p className="text-caption font-semibold text-text-muted tracking-[0.6px] mb-1">
         {t("settings.about.dataSources").toUpperCase()}
       </p>
