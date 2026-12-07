@@ -6,6 +6,7 @@ pub mod model_check;
 pub mod oauth;
 pub mod openai_compat;
 pub mod openai_responses;
+pub mod provider_words;
 pub(crate) mod rate_limit;
 pub mod request_counts;
 pub mod router;
@@ -439,6 +440,8 @@ pub(crate) fn http_status_error_from_body(
     retry_after: Option<i64>,
     body: &[u8],
 ) -> crate::error::AppError {
+    // The words themselves go only to a settings action that asked for them.
+    provider_words::note(status.as_u16(), body);
     let (error_type, error_code, reason) = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .map(|value| {
@@ -573,7 +576,7 @@ pub(crate) fn stream_event_error(
 /// (`` `temperature` is deprecated for this model ``, `thinking.type: …`).
 /// Only a bare field path comes out — never the prose around it, which can
 /// quote the prompt.
-fn rejected_field(value: &serde_json::Value) -> Option<String> {
+pub(crate) fn rejected_field(value: &serde_json::Value) -> Option<String> {
     let error = value.get("error").unwrap_or(value);
     let is_field = |candidate: &str| {
         !candidate.is_empty()

@@ -2,7 +2,7 @@ import { useCallback, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import type { AddModelTarget, NewServiceTarget } from "./AddModelDialog";
-import type { AiProfile } from "./ai-profile";
+import { listModelsOf, type AiProfile } from "./ai-profile";
 import { defaultServiceName } from "./ai-names";
 import { isLocalModelServerProvider, presetFor } from "./aiPresets";
 
@@ -92,11 +92,11 @@ export function useServiceDraft() {
     return draft;
   }, [discard, t]);
 
-  /** What a service offers. Rejects when it cannot be reached or does not list. */
+  /** What a service offers. Rejects with a `ModelListError` saying why when there is no list. */
   const listModels = useCallback(async (target: AddModelTarget): Promise<string[]> => {
     if (target.kind === "existing") {
       const first = target.service.profiles[0];
-      return invoke<string[]>("ai_list_models", {
+      return listModelsOf({
         profileId: first.id,
         provider: first.provider,
         authMode: first.auth_mode,
@@ -104,7 +104,7 @@ export function useServiceDraft() {
       });
     }
     const draft = await ensure(target);
-    return invoke<string[]>("ai_list_models", {
+    return listModelsOf({
       profileId: draft.id,
       provider: draft.provider,
       authMode: "api_key",

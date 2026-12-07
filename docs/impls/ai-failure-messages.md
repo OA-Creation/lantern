@@ -114,3 +114,12 @@ AI_ROUTE_FAILED {"kind":"quota","services":[{"profileId":"…","label":"中转�
 ### 去充值的页面可以改
 
 服务详情「更多设置」里有「充值页」，留空用默认的（上面「去充值去哪」的规则）。按服务地址存在这台设备的设置里（`ai_recharge_page:<协议和主机>`，`rechargePageKey`），不同步。失败卡片、换服务那一行、服务行和自动分析页的「去充值」都先用它（`rechargeUrlFor` 的 `pages`）。没写协议的补 `https://`，别的协议不收。本机和局域网的服务、ChatGPT 登录没有这一项。
+
+## 设置页里带上服务的原话（12-07，AI 配置页改版 P0-a）
+
+上面「整段里没有服务商的原话」只管读者的请求（原话可能引用书里的句子）。设置页的两个动作例外：测试连接发的是「Reply with OK.」，拉模型列表什么都不发，原话里没有读者的东西，又最能说清哪里不对。
+
+- `src-tauri/src/ai/provider_words.rs`：`capture(future)` 开一个只在这次动作里有效的槽，`http_status_error_from_body` 往里放状态码、原话（截到 300 字，像密钥的串换成「[…]」）和被拒的字段名（`rejected_field`，同 `param=`）。槽外什么都不记；不进 `lantern.db`、日志、同步。
+- `ai_test_profile` 的结果多了 `http_status`、`provider_message`；`error_kind` 为 `request` 时再带 `request_reason`：`parameter`（`rejected_parameter` 是字段名）或 `endpoint`（404，这个地址没有这套接口）。模型名不对仍是 `model_not_found`。
+- `ai_list_models` 不再报错，回 `{ models, error_kind?, http_status?, provider_message? }`；`list_unavailable`（没有 `/models`、列表空或读不懂、OAuth 登录不给列表）是唯一该引导手填模型名的情况，其余照测试连接的类别说。
+- 思考深度档位（`ai_reasoning_effort_options`）带 `source`：`service`（拉列表时服务自己报的：Anthropic `capabilities.effort` 与 `thinking.types.disabled`，OpenRouter `reasoning.supported_efforts`）→ `rejection`（被拒时原话里列出的）→ `generic`（都没有：low / medium / high）。`supported: false` 时设置页不显示这一行。

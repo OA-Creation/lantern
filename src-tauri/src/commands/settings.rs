@@ -543,8 +543,8 @@ pub async fn ai_list_models(
     base_url: Option<String>,
     db: State<'_, Db>,
     secrets: State<'_, Secrets>,
-) -> AppResult<Vec<String>> {
-    router::list_models(&db, &secrets, &profile_id, provider, auth_mode, base_url).await
+) -> AppResult<router::AiModelList> {
+    router::list_models_reported(&db, &secrets, &profile_id, provider, auth_mode, base_url).await
 }
 
 /// Read the service's model list now and say whether the profile's model is

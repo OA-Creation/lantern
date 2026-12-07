@@ -24,7 +24,7 @@ import AiServiceDetail from "./AiServiceDetail";
 import AiRoleRows from "./AiRoleRows";
 import AddModelDialog, { type AddModelStart, type AddModelTarget } from "./AddModelDialog";
 import { useServiceDraft } from "./useServiceDraft";
-import type { AiConnectionTestResult, AiCredential, AiEffortHints, AiProfile, OAuthStatus } from "./ai-profile";
+import { GENERIC_EFFORT_HINTS, type AiConnectionTestResult, type AiCredential, type AiEffortHints, type AiProfile, type OAuthStatus } from "./ai-profile";
 import { flatOrder, groupServices, serviceKeyOf } from "./ai-services";
 import { isUsableHere, roleRoute } from "./role-route";
 import { AI_ROLES } from "./ai-roles";
@@ -57,7 +57,6 @@ interface SyncStatusPeers {
 }
 
 /** Shared so an unopened model does not remount its field on every render. */
-const NO_EFFORT_HINTS: AiEffortHints = { options: [], updated_at: null };
 
 /** The settings that point at a model; a deleted model is cleared from each. */
 const PROFILE_CHOICE_KEYS = [
@@ -283,7 +282,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
         baseUrl: profile.base_url?.trim() || null,
         model: profile.model,
       });
-      setEffortHints((current) => ({ ...current, [profile.id]: NO_EFFORT_HINTS }));
+      setEffortHints((current) => ({ ...current, [profile.id]: GENERIC_EFFORT_HINTS }));
     } catch (nextError) {
       setError(errorText(nextError));
     }
@@ -939,7 +938,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
                   isLocalModelServerProvider(profile.provider)
                     || (profile.auth_mode === "oauth" ? oauthStatus.connected : service.credentials.length > 0)
                 }
-                learnedEfforts={effortHints[profile.id] ?? NO_EFFORT_HINTS}
+                learnedEfforts={effortHints[profile.id] ?? GENERIC_EFFORT_HINTS}
                 testResult={testResults[profile.id]}
                 healthStale={staleHealthIds.has(profile.id)}
                 hasFallback={usable.some((other) => other.id !== profile.id)}

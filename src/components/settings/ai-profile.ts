@@ -45,7 +45,7 @@ export interface AiCredential {
   on_this_device?: boolean;
 }
 
-export interface AiConnectionTestResult {
+export interface AiConnectionTestResult extends AiProviderReport {
   success: boolean;
   profile_id: string;
   provider: string;
@@ -57,6 +57,43 @@ export interface AiConnectionTestResult {
   attempt_count: number;
   error_kind?: string;
   attempts: AiConnectionTestAttempt[];
+}
+
+/**
+ * The service's side of a failed connection test or model list (backend
+ * `ProviderReport`): its HTTP status and its own message, already cut to 300
+ * characters with anything key-shaped taken out. Shown in settings only;
+ * never stored.
+ */
+export interface AiProviderReport {
+  http_status?: number;
+  provider_message?: string;
+  /** For `error_kind: "request"`: a refused field, or no API at that address. */
+  request_reason?: "parameter" | "endpoint";
+  rejected_parameter?: string;
+}
+
+/** `ai_list_models`: the models, or why there are none. `list_unavailable`
+ * means the service gives no list here, the one case where typing the model
+ * name is the way on. */
+export interface AiModelList extends AiProviderReport {
+  models: string[];
+  error_kind?: string;
+}
+
+/** A failed model list, thrown so callers that only want the names can keep
+ * a plain `catch`; the reason travels with it. */
+export class ModelListError extends Error {
+  constructor(readonly list: AiModelList) {
+    super(list.error_kind ?? "list_unavailable");
+    this.name = "ModelListError";
+  }
+}
+
+export async function listModelsOf(args: { profileId: string; provider: string; authMode: string; baseUrl: string | null }): Promise<string[]> {
+  const list = await invoke<AiModelList>("ai_list_models", args);
+  if (list.error_kind || list.models.length === 0) throw new ModelListError(list);
+  return list.models;
 }
 
 export interface AiConnectionTestAttempt {
@@ -77,6 +114,7 @@ export interface OAuthStatus {
  * detail), so "the request was rejected" can name what it rejected. */
 export function refusedField(result: AiConnectionTestResult): string | null {
   if (result.error_kind !== "request") return null;
+  if (result.rejected_parameter) return result.rejected_parameter;
   for (const attempt of [...result.attempts].reverse()) {
     const match = attempt.error_detail?.match(/\bparam=([A-Za-z][A-Za-z0-9_.]*)/);
     if (match) return match[1];
@@ -86,12 +124,21 @@ export function refusedField(result: AiConnectionTestResult): string | null {
 
 export const BUILT_IN_EFFORTS = ["none", "low", "medium", "high", "x-high", "max"];
 
-/** Levels an endpoint named when it rejected one, plus when it told us. */
+/**
+ * The thinking-depth levels one model takes (`ai_reasoning_effort_options`):
+ * stated by the service's model list (`service`), learned from a refusal
+ * (`rejection`), or the plain low / medium / high when nothing is known
+ * (`generic`). `supported: false` is the service saying the model has none.
+ */
 export interface AiEffortHints {
   options: string[];
-  /** Epoch milliseconds; `null` only when nothing was ever learned. */
+  /** Epoch milliseconds; `null` when nothing was ever learned. */
   updated_at: number | null;
+  source: "service" | "rejection" | "generic";
+  supported: boolean;
 }
+
+export const GENERIC_EFFORT_HINTS: AiEffortHints = { options: ["low", "medium", "high"], updated_at: null, source: "generic", supported: true };
 
 
 /**
