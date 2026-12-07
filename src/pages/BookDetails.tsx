@@ -12,6 +12,8 @@ import {
 } from "../hooks/useBooks";
 import { useBookOpenGate } from "../components/BookOpenGateProvider";
 import {
+  difficultyGap,
+  failureCopyKey,
   getBookDifficulty,
   useBookDifficulty,
   type BookDifficulty,
@@ -547,12 +549,16 @@ function DifficultySection({
     );
   }
 
-  if (difficulty.status === "failed") {
+  const gap = difficultyGap(difficulty);
+  if (difficulty.status === "failed" || gap === "noText") {
+    // A stored code reads as words; an older "too short, 0 words" row is the
+    // same no-text failure (see `difficultyGap`) and says so.
+    const copyKey = gap === "noText" ? "bookDifficulty.failed.noText" : failureCopyKey(difficulty.error);
     return (
       <StateNote
         tone="bad"
-        heading={t("bookDifficulty.failed.heading")}
-        body={difficulty.error ?? t("bookDifficulty.failed.body")}
+        heading={t(gap === "drm" ? "bookDifficulty.failed.drmHeading" : "bookDifficulty.failed.heading")}
+        body={copyKey ? t(copyKey) : difficulty.error ?? t("bookDifficulty.failed.body")}
       >
         <div className="mt-3">
           <button
