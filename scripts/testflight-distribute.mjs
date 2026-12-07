@@ -11,7 +11,7 @@
 //
 // Env: ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH (the .p8), and optionally
 // BUNDLE_ID (default com.klaragraff.lantern), TESTFLIGHT_GROUP (default
-// "Public"), WHAT_TO_TEST, SKIP_REVIEW=1 (add to the group, don't submit).
+// "Public"), INTERNAL_GROUP (default "Internal"; "none" skips it), WHAT_TO_TEST, SKIP_REVIEW=1 (add to the group, don't submit).
 //
 // Steps, all through the App Store Connect API and idempotent, so a rerun of
 // the same build picks up where a previous run stopped:
@@ -19,6 +19,7 @@
 //   2. write "What to Test" for it in the app's primary locale;
 //   3. find the external group, or create it with a public link;
 //   4. add the build to the group;
+//   4b. add it to the internal group too (no review needed; warns only);
 //   5. submit it for Beta App Review, unless a submission already exists.
 // The public link starts working once the first build passes that review.
 // No dependencies: the JWT is signed with node:crypto.
@@ -41,6 +42,7 @@ const issuer = env("ASC_ISSUER_ID");
 const key = createPrivateKey(readFileSync(env("ASC_KEY_PATH")));
 const bundleId = env("BUNDLE_ID", "com.klaragraff.lantern");
 const groupName = env("TESTFLIGHT_GROUP", "Public");
+const internalGroupName = process.env.INTERNAL_GROUP ?? "Internal";
 const whatToTest = process.env.WHAT_TO_TEST || "";
 const skipReview = process.env.SKIP_REVIEW === "1";
 
@@ -160,6 +162,27 @@ if (!group) {
 // 4. Adding a build that is already in the group is a no-op on Apple's side.
 await api("POST", `/betaGroups/${group.id}/relationships/builds`, { data: [{ type: "builds", id: build.id }] });
 log(`build added to "${groupName}"`);
+
+// 4b. The internal group (App Store Connect users, no review). Internal groups
+// cannot be changed after creation, so one without "all builds" access needs
+// each build added by hand. Never fails the run: a missing group or a refusal
+// only warns.
+if (internalGroupName && internalGroupName !== "none") {
+  try {
+    const internal = await api("GET", `/betaGroups?filter[app]=${app.id}&filter[name]=${encodeURIComponent(internalGroupName)}`);
+    const ig = internal.data.find((g) => g.attributes.name === internalGroupName && g.attributes.isInternalGroup);
+    if (!ig) {
+      log(`WARNING: no internal group "${internalGroupName}"; skipped`);
+    } else if (ig.attributes.hasAccessToAllBuilds) {
+      log(`internal group "${internalGroupName}" gets every build automatically`);
+    } else {
+      await api("POST", `/betaGroups/${ig.id}/relationships/builds`, { data: [{ type: "builds", id: build.id }] });
+      log(`build added to internal group "${internalGroupName}"`);
+    }
+  } catch (e) {
+    log(`WARNING: could not add build to internal group "${internalGroupName}": ${e.message}`);
+  }
+}
 
 // 5. Beta App Review. One submission per build; a 409 means it exists already.
 let review = "skipped";

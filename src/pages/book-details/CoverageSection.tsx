@@ -4,6 +4,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 
 import { useSettings } from "../../hooks/useSettings";
+import { failureCopyKey } from "../../hooks/useBookDifficulty";
 import { saveVocabWord } from "../../components/vocab/collect";
 import {
   useBookCoverage,
@@ -192,11 +193,12 @@ function CoverageBody({
   }
 
   if (coverage.status === "failed") {
+    const failedCopyKey = failureCopyKey(coverage.error);
     return (
       <StateNote
         tone="bad"
         heading={t("bookCoverage.failed.heading")}
-        body={coverage.error ?? t("bookCoverage.failed.body")}
+        body={failedCopyKey ? t(failedCopyKey) : coverage.error ?? t("bookCoverage.failed.body")}
       >
         <div className="mt-3">
           <QuietButton onClick={onCompute}>{t("bookCoverage.retry")}</QuietButton>
