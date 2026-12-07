@@ -13,7 +13,7 @@ NODE_PATH="$(npm root -g)" node scripts/build-app-icons.mjs
 | `icon.png` | The 1024 px master, full-bleed square. Every size above 40 px; iOS light, dark (the same picture) and tinted (its greyscale); the Icon Composer layer; Android adaptive layers; the README. |
 | `icon-small.png` | The head alone, `(150, 0)–(850, 700)` of the master. 40 px and below, and the in-app logo (`public/app-icon*.png`, shown at about 28 px). The whole portrait at 16 px is a smudge with no face. |
 
-The master was made by `cel.py` from the original 3.3.0 bitmap (kept outside the repo, in the project files under `icon-redraw-2026-12-07/定稿/`).
+The master (`B2-更蓝-1024.png`) and the crop were made by `cel.py` from the original 3.3.0 bitmap, with `bg=#B9C8E3`; script and original are kept outside the repo, in the project files under `icon-redraw-2026-12-07/定稿/`.
 
 Shapes per platform: iOS and Android get a full-bleed square that the system masks. The macOS `.icns` and the PNGs Tauri bundles carry the rounded tile themselves, with the margin macOS expects (824 of 1024). The Windows `.ico` is a rounded tile with no margin. Tiles have a faint hairline so the ground does not vanish on a white background.
 
