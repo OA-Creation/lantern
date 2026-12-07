@@ -3,11 +3,9 @@
 .github/workflows/e2e-window-zoom.yml
 scripts/e2e-window-zoom*
 src-tauri/src/commands/traffic_lights.rs
-src-tauri/src/lib.rs
-src/index.css
-src-tauri/tauri.conf.json
 src/services/window-chrome.ts
 src/services/app-zoom-window.ts
 src/services/app-zoom.ts
 src/hooks/useAppZoom.ts
 src/components/TitlebarActions.tsx
+# Not here on purpose: src/index.css, src-tauri/src/lib.rs, src-tauri/tauri.conf.json. They change in almost every UI PR and this check waits 20-40 min for a GitHub Mac; the batch (batch-verify.yml) runs it for them.

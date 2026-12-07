@@ -43,7 +43,7 @@ jobs:
   macos:
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
