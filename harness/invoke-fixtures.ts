@@ -1775,7 +1775,7 @@ export const FIXTURES: Record<string, Fixture> = {
  * `tooShort`, `unsupported`, `failed`, `running`, `pending`.
  */
 function difficultyGapOverride(bookId: unknown): Record<string, unknown> | null {
-  let state: string | null = null;
+  let state: string | null;
   try {
     state = new URLSearchParams(location.search).get("difficulty");
   } catch {
