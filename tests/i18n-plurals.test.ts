@@ -37,7 +37,6 @@ test("English singulars name the one thing rather than pointing at a 1", () => {
     "readerSettings.scope.confirmHint": "This setting becomes the new default. This book will follow it without keeping a hidden copy.",
     "readerSettings.scope.impactSelected": "Books without overrides adopt the defaults; the selected book also follows these new values.",
     "settings.speech.custom.voiceSource": "This voice comes from what the endpoint reported when it rejected a voice for m (d).",
-    "settings.ai.reasoningEffortSource": "This level comes from what the endpoint reported when it rejected a request for m (d).",
     "indexManager.aliases.clearConfirmBody": "Including the one you taught yourself — it doesn't come back on a rebuild. A rebuild only ever re-finds the ones it can see in the book's own text.",
     "profile.evidence.exampleSource.summary": "Your most-read book over the last 90 days, by actual reading time:",
   };

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ExternalLink, LogIn, LogOut, Plus, Trash2 } from "../icons.ts";
 import Button from "../ui/Button";
@@ -7,6 +7,7 @@ import Input from "../ui/Input";
 import Select from "../ui/Select";
 import Spinner from "../ui/Spinner";
 import ApiKeyField from "./ApiKeyField";
+import KeyFormatNotice from "./KeyFormatNotice";
 import type { AiService } from "./ai-service-view";
 import type { AiProfile, OAuthStatus } from "./ai-profile";
 import { isLocalModelServerProvider, presetFor } from "./aiPresets";
@@ -38,6 +39,8 @@ interface AiServiceDetailProps {
   onOAuthLogout: () => void;
   /** 「去充值」: open `url`, and check the service again on the way back if it had a problem. */
   onTopUp: (url: string) => void;
+  /** Put the cursor in the key field: a check said the key is the problem. */
+  focusKey?: boolean;
 }
 
 /**
@@ -62,13 +65,18 @@ export default function AiServiceDetail({
   onOAuthLogin,
   onOAuthLogout,
   onTopUp,
+  focusKey = false,
 }: AiServiceDetailProps) {
   const { t } = useTranslation();
   const first = service.profiles[0];
   const [draftName, setDraftName] = useState(name === defaultName ? "" : name);
   const [baseUrl, setBaseUrl] = useState(service.baseUrl ?? "");
   const [key, setKey] = useState("");
+  // The last key saved here: the field empties once it is in, and the format
+  // hint is about the key that went in (`KeyFormatNotice`).
+  const [savedKey, setSavedKey] = useState("");
   const [savingKey, setSavingKey] = useState(false);
+  const keyRef = useRef<HTMLInputElement>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [draftRechargePage, setDraftRechargePage] = useState(rechargePage?.value ?? "");
   const [rechargePageRefused, setRechargePageRefused] = useState(false);
@@ -77,6 +85,12 @@ export default function AiServiceDetail({
   const preset = presetFor(service.provider);
 
   useEffect(() => setBaseUrl(service.baseUrl ?? ""), [service.baseUrl]);
+  // 「换一把密钥」 on a model's check result opens the service here.
+  useEffect(() => {
+    if (!focusKey) return;
+    keyRef.current?.focus();
+    keyRef.current?.scrollIntoView({ block: "center" });
+  }, [focusKey]);
   useEffect(() => setDraftRechargePage(rechargePage?.value ?? ""), [rechargePage?.value]);
 
   // The key is saved the moment it is pasted, or when a typed one is left or
@@ -85,6 +99,7 @@ export default function AiServiceDetail({
   // can be tried again.
   const saveKey = (value: string) => {
     setSavingKey(true);
+    setSavedKey(value);
     return onSetKey(value)
       .then(() => setKey(""))
       .finally(() => setSavingKey(false));
@@ -168,6 +183,7 @@ export default function AiServiceDetail({
             </span>
           </span>
           <ApiKeyField
+            ref={keyRef}
             value={key}
             onChange={setKey}
             onCommit={saveKey}
@@ -180,13 +196,14 @@ export default function AiServiceDetail({
                 : t("settings.models.keyPlaceholder")}
           />
           <span className="mt-1 block text-caption text-text-muted">{t("settings.models.serviceKeyHint")}</span>
+          <KeyFormatNotice provider={service.provider} value={key || savedKey} serviceName={name} className="mt-2" />
         </div>
       ) : null}
 
       {first && !oauth && (first.provider !== "anthropic" || rechargePage) && (
         <details className="group">
           <DisclosureSummary className="text-caption text-text-secondary hover:text-text-primary">
-            {t("settings.models.moreServiceSettings")}
+            {t("settings.models.advanced")}
           </DisclosureSummary>
           <div className="mt-2 flex flex-col gap-3">
             {rechargePage && (

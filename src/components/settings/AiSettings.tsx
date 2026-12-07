@@ -20,6 +20,8 @@ import {
   type AiService,
 } from "./ai-service-view";
 import AiModelDetail from "./AiModelDetail";
+import ConnectionResult from "./ConnectionResult";
+import { checkFailureLine } from "./check-failure";
 import AiServiceDetail from "./AiServiceDetail";
 import AiRoleRows from "./AiRoleRows";
 import AddModelDialog, { type AddModelStart, type AddModelTarget } from "./AddModelDialog";
@@ -129,6 +131,10 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
   const [staleHealthIds, setStaleHealthIds] = useState<Set<string>>(() => new Set());
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [expandedServiceKey, setExpandedServiceKey] = useState<string | null>(null);
+  // 「换一把密钥」 on a check result: the service whose key field gets the cursor.
+  const [focusKeyOf, setFocusKeyOf] = useState<string | null>(null);
+  // Models just added, waiting for their first check.
+  const [toCheck, setToCheck] = useState<string[]>([]);
   const [addStart, setAddStart] = useState<AddModelStart | null>(null);
   const [addNonce, setAddNonce] = useState(0);
   const [effortRevision, setEffortRevision] = useState(0);
@@ -275,18 +281,6 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the endpoint identity, not the profile object
   }, [openProfile?.id, openProfileKey, effortRevision]);
 
-  const forgetEffortOptions = async (profile: AiProfile) => {
-    try {
-      await invoke("ai_forget_reasoning_effort_options", {
-        provider: profile.provider,
-        baseUrl: profile.base_url?.trim() || null,
-        model: profile.model,
-      });
-      setEffortHints((current) => ({ ...current, [profile.id]: GENERIC_EFFORT_HINTS }));
-    } catch (nextError) {
-      setError(errorText(nextError));
-    }
-  };
 
   const markHealthStale = useCallback((ids: string[]) => {
     setStaleHealthIds((current) => {
@@ -513,10 +507,13 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
     if (models.length === 0) return;
     setError(null);
     try {
-      await addServiceModels(target, models);
+      const added = await addServiceModels(target, models);
       setAddStart(null);
       await load();
       showSavedToast(t("settings.models.added", { count: models.length }));
+      // Each new model is checked once, one after another, and says how it
+      // went on its own row: nobody has to go and find 测试连接.
+      setToCheck(added);
     } catch (nextError) {
       setError(errorText(nextError));
       throw nextError;
@@ -739,7 +736,8 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
       } catch (refreshError) {
         setError(errorText(refreshError));
       }
-      showSavedToast(result.success ? t("settings.ai.connectionAvailable") : t("settings.ai.connectionUnavailable"));
+      // The result is written on the model's row (`ConnectionResult`), not
+      // in a toast that says 测试失败 beside a tick.
       // A working service can be asked for its model list, which is free; the
       // one read answers for every model the service serves.
       if (result.success) void recheckModel(tested.id);
@@ -751,6 +749,17 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
       setTestingId(null);
     }
   };
+
+  // One check at a time, in the order they were added; each result lands on
+  // its own row.
+  useEffect(() => {
+    if (toCheck.length === 0 || testingId != null) return;
+    const [next, ...rest] = toCheck;
+    setToCheck(rest);
+    const profile = profilesRef.current.find((item) => item.id === next);
+    if (profile) void testProfile(profile);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs when the queue or the running check changes
+  }, [toCheck, testingId]);
 
   /** 「重新检测」: one of the service's models asks again; its answer speaks for the service. */
   const retestService = async (service: AiService) => {
@@ -884,7 +893,10 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
             rolesOf={rolesOf}
             expandedServiceKey={expandedServiceKey}
             expandedModelId={expandedId}
-            onToggleService={(key) => setExpandedServiceKey((current) => (current === key ? null : key))}
+            onToggleService={(key) => {
+              setFocusKeyOf(null);
+              setExpandedServiceKey((current) => (current === key ? null : key));
+            }}
             onToggleModel={(id) => setExpandedId((current) => (current === id ? null : id))}
             topUpUrl={topUpUrlOf}
             onTopUp={topUp}
@@ -917,8 +929,44 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
                 onOAuthLogin={() => void loginWithOpenAi()}
                 onOAuthLogout={() => void logoutFromOpenAi()}
                 onTopUp={(url) => topUp(service, url)}
+                focusKey={focusKeyOf === service.key}
               />
             )}
+            modelCheckFact={(profile) => {
+              if (testingId === profile.id) return t("settings.models.check.checking");
+              const result = staleHealthIds.has(profile.id) ? undefined : testResults[profile.id];
+              if (!result?.success) return null;
+              return t("settings.models.check.ok", { seconds: (result.total_ms / 1000).toFixed(1) });
+            }}
+            renderModelResult={(profile, service) => {
+              const result = staleHealthIds.has(profile.id) || testingId === profile.id ? undefined : testResults[profile.id];
+              if (!result || result.success || !result.error_kind) return null;
+              const name = serviceName(service, t);
+              const line = checkFailureLine(
+                result.error_kind,
+                result,
+                { profileId: profile.id, label: profile.label, provider: profile.provider, model: profile.model, site: serviceSite(service) },
+                name,
+                settings,
+              );
+              return (
+                <ConnectionResult
+                  kind={result.error_kind}
+                  sentence={t(line.key, line.values)}
+                  report={result}
+                  action={line.action}
+                  onAction={(action) => {
+                    if (action.type === "recharge") topUp(service, action.url);
+                    else if (action.type === "settings") {
+                      setExpandedServiceKey(service.key);
+                      setFocusKeyOf(service.key);
+                    } else if (action.type === "model") setExpandedId(profile.id);
+                  }}
+                  onRetry={() => void testProfile(profile)}
+                  retrying={testingId != null}
+                />
+              );
+            }}
             renderModelNotice={(profile) => {
               // A model with an edit not yet saved is about to change name.
               const notice = dirtyIds.has(profile.id) ? null : modelNoticeFor(profile, modelChecks[profile.id]);
@@ -948,7 +996,6 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange }:
                 onToggleEnabled={(enabled) => void toggleProfile(profile.id, enabled)}
                 onTest={() => void testProfile(profile)}
                 onDelete={() => void deleteProfile(profile.id)}
-                onForgetEffortOptions={() => void forgetEffortOptions(profile)}
               />
             )}
           />

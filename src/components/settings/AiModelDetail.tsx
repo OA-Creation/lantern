@@ -2,15 +2,14 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Activity, Trash2 } from "../icons.ts";
 import Button from "../ui/Button";
-import ComboField from "../ui/ComboField";
 import DisclosureSummary from "../ui/Disclosure";
 import Segmented from "../ui/Segmented";
+import Select from "../ui/Select";
 import Slider from "../ui/Slider";
 import Spinner from "../ui/Spinner";
 import Toggle from "../ui/Toggle";
+import { modelDisplayName } from "./ai-prices";
 import {
-  BUILT_IN_EFFORTS,
-  formatHintDate,
   profileHealth,
   useCountdown,
   type AiConnectionTestResult,
@@ -32,7 +31,6 @@ interface AiModelDetailProps {
   onToggleEnabled: (enabled: boolean) => void;
   onTest: () => void;
   onDelete: () => void;
-  onForgetEffortOptions: () => void;
 }
 
 /**
@@ -53,26 +51,28 @@ export default function AiModelDetail({
   onToggleEnabled,
   onTest,
   onDelete,
-  onForgetEffortOptions,
 }: AiModelDetailProps) {
   const { t } = useTranslation();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const remaining = useCountdown(profile.cooldown_until);
   const health = profileHealth(profile, connected, null, testing, testResult, healthStale, remaining, hasFallback, t);
   const latency = healthStale ? null : (testResult?.total_ms ?? profile.last_latency_ms);
-  const effortGroups = useMemo(() => {
-    const learned = learnedEfforts.source === "generic" ? [] : learnedEfforts.options;
+  // Only the levels this model takes (`ai_reasoning_effort_options`): what
+  // its service states, what a refusal named, or the plain three. A level
+  // saved before and no longer listed stays shown, so nothing changes under
+  // the reader without their saying so.
+  const effortOptions = useMemo(() => {
+    const levels = learnedEfforts.options.filter((level) => level !== "");
+    const current = profile.reasoning_effort?.trim();
+    if (current && !levels.includes(current)) levels.push(current);
+    const label = (level: string) => t(`settings.models.effortLevel.${level}`, { defaultValue: level });
     return [
-      ...(learned.length > 0 ? [{ label: t("settings.ai.reasoningEffortGroupReported"), options: learned }] : []),
-      {
-        label: t("settings.ai.reasoningEffortGroupBuiltIn"),
-        options: BUILT_IN_EFFORTS.filter((level) => !learned.includes(level)),
-        descriptions: Object.fromEntries(
-          BUILT_IN_EFFORTS.map((level) => [level, t(`settings.ai.reasoningEffortDesc.${level}`)]),
-        ),
-      },
+      { value: "", label: t("settings.models.effortLevel.default") },
+      ...levels.map((level) => ({ value: level, label: label(level) })),
     ];
-  }, [learnedEfforts.options, learnedEfforts.source, t]);
+  }, [learnedEfforts.options, profile.reasoning_effort, t]);
+  const showEffort = learnedEfforts.supported || Boolean(profile.reasoning_effort);
+  const setEffort = (value: string) => onChange({ reasoning_effort: value || null });
 
   return (
     <div className="flex flex-col gap-3" data-ai-model-detail={profile.id}>
@@ -81,47 +81,34 @@ export default function AiModelDetail({
           {health.label}
           {latency != null && ` · ${latency} ms`}
         </span>
-        <span className="min-w-0 truncate text-caption text-text-muted">{profile.model}</span>
-      </div>
-
-      <div>
-        <span className="mb-1.5 block text-caption font-medium text-text-primary">{t("settings.ai.reasoningEffort")}</span>
-        <ComboField
-          label={t("settings.ai.reasoningEffort")}
-          value={profile.reasoning_effort ?? ""}
-          disabled={busy}
-          maxLength={32}
-          placeholder={t("settings.ai.reasoningEffortDefault")}
-          emptyLabel={t("settings.ai.reasoningEffortDefaultOption")}
-          emptyDescription={t("settings.ai.reasoningEffortDesc.default")}
-          groups={effortGroups}
-          onChange={(value) => onChange({ reasoning_effort: value.trim() || null })}
-        />
-        <div className="mt-2 flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-          <span className="min-w-0 text-caption text-text-secondary">{t("settings.ai.reasoningEffortScope")}</span>
-          <Segmented
-            label={t("settings.ai.reasoningEffortScope")}
-            value={profile.reasoning_effort_all_features ? "all" : "chat"}
-            onChange={(value) => onChange({ reasoning_effort_all_features: value === "all" })}
-            options={[
-              { value: "chat", label: t("settings.ai.reasoningEffortScopeChat") },
-              { value: "all", label: t("settings.ai.reasoningEffortScopeAll") },
-            ]}
-          />
-        </div>
-        {learnedEfforts.options.length > 0 && (
-          <span className="mt-1 flex flex-wrap items-baseline gap-x-1.5 text-caption leading-4 text-text-muted">
-            {t("settings.ai.reasoningEffortSource", {
-              count: learnedEfforts.options.length,
-              model: profile.model,
-              date: formatHintDate(learnedEfforts.updated_at),
-            })}
-            <button type="button" className="cursor-pointer text-accent-text hover:underline" onClick={onForgetEffortOptions}>
-              {t("settings.ai.reasoningEffortForget")}
-            </button>
-          </span>
+        {modelDisplayName(profile.model) !== profile.model && (
+          <span className="min-w-0 truncate text-caption text-text-muted">{profile.model}</span>
         )}
       </div>
+
+      {showEffort && (
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2" data-ai-effort={learnedEfforts.source}>
+          <span className="min-w-0">
+            <span className="block text-caption font-medium text-text-primary">{t("settings.models.thinkingDepth")}</span>
+            <span className="block text-caption text-text-muted">{t("settings.models.thinkingDepthHint")}</span>
+          </span>
+          {effortOptions.length <= 5 ? (
+            <Segmented
+              label={t("settings.models.thinkingDepth")}
+              value={profile.reasoning_effort ?? ""}
+              onChange={setEffort}
+              options={effortOptions}
+            />
+          ) : (
+            <Select
+              className="w-[180px] shrink-0"
+              value={profile.reasoning_effort ?? ""}
+              onChange={setEffort}
+              options={effortOptions}
+            />
+          )}
+        </div>
+      )}
 
       <div className="flex items-center justify-between gap-3">
         <span className="min-w-0">
@@ -138,9 +125,26 @@ export default function AiModelDetail({
 
       <details className="group">
         <DisclosureSummary className="text-caption text-text-secondary hover:text-text-primary">
-          {t("settings.models.moreModelSettings")}
+          {t("settings.models.advanced")}
         </DisclosureSummary>
-        <div className="mt-2">
+        <div className="mt-2 flex flex-col gap-3">
+          {showEffort && (
+            <div className="flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+              <span className="min-w-0">
+                <span className="block text-caption text-text-secondary">{t("settings.models.thinkingDepthScope")}</span>
+                <span className="block text-caption text-text-muted">{t("settings.models.thinkingDepthScopeHint")}</span>
+              </span>
+              <Segmented
+                label={t("settings.models.thinkingDepthScope")}
+                value={profile.reasoning_effort_all_features ? "all" : "chat"}
+                onChange={(value) => onChange({ reasoning_effort_all_features: value === "all" })}
+                options={[
+                  { value: "chat", label: t("settings.ai.reasoningEffortScopeChat") },
+                  { value: "all", label: t("settings.ai.reasoningEffortScopeAll") },
+                ]}
+              />
+            </div>
+          )}
           <Slider
             label={t("settings.ai.temperature")}
             min={0}

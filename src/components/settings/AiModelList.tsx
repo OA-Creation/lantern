@@ -60,6 +60,13 @@ interface AiModelListProps {
    */
   renderModelNotice?: (profile: AiProfile, service: AiService) => ReactNode;
   /**
+   * How the model's last check went, in a few words for its row (可用 · 0.8
+   * 秒, 正在检查…), and a failed check's full result under it, open or
+   * closed: the result is written where the model is, not in a toast.
+   */
+  modelCheckFact?: (profile: AiProfile) => string | null;
+  renderModelResult?: (profile: AiProfile, service: AiService) => ReactNode;
+  /**
    * The list in its new calling order, after a service or a model inside one
    * was dragged. Absent, nothing can be dragged.
    */
@@ -86,6 +93,8 @@ export default function AiModelList({
   renderServiceDetail,
   renderModelDetail,
   renderModelNotice,
+  modelCheckFact,
+  renderModelResult,
   onReorder,
   dragDisabled = false,
 }: AiModelListProps) {
@@ -217,6 +226,8 @@ export default function AiModelList({
                     handle={canDrag && service.profiles.length > 1 ? model.handleProps : undefined}
                     detail={expandedModelId === profile.id ? renderModelDetail?.(profile, service) : null}
                     notice={renderModelNotice?.(profile, service) ?? null}
+                    checkFact={modelCheckFact?.(profile) ?? null}
+                    result={renderModelResult?.(profile, service) ?? null}
                   />
                 )}
               />
@@ -260,6 +271,8 @@ function ModelRow({
   handle,
   detail,
   notice,
+  checkFact,
+  result,
 }: {
   profile: AiProfile;
   roles: AiRole[];
@@ -268,6 +281,8 @@ function ModelRow({
   handle?: SortableHandleProps;
   detail: ReactNode;
   notice: ReactNode;
+  checkFact: string | null;
+  result: ReactNode;
 }) {
   const { t } = useTranslation();
   const known = knownModel(profile.model);
@@ -275,7 +290,9 @@ function ModelRow({
   const yuan = estimateYuan(profile.model, ROLE_ESTIMATE.discussion.use, ROLE_ESTIMATE.discussion.times);
   const facts = [
     !profile.enabled ? t("settings.models.modelOff") : null,
-    yuan != null ? t("settings.models.priceDiscussion", { yuan: formatYuan(yuan) }) : known ? null : profile.model,
+    checkFact,
+    // The id only where the name shown is not already it.
+    yuan != null ? t("settings.models.priceDiscussion", { yuan: formatYuan(yuan) }) : known || name === profile.model ? null : profile.model,
     profile.reasoning_effort ? t("settings.models.effort", { level: t(`settings.models.effortLevel.${profile.reasoning_effort}`, { defaultValue: profile.reasoning_effort }) }) : null,
   ].filter(Boolean);
   return (
@@ -306,6 +323,7 @@ function ModelRow({
         </button>
       </div>
       {notice && <div className="px-4 pb-3 pl-11 touch:pl-4">{notice}</div>}
+      {result && <div className="px-4 pb-3 pl-11 touch:pl-4" data-ai-model-result={profile.id}>{result}</div>}
       {open && detail && <div className="px-4 pb-3 pl-11 touch:pl-4">{detail}</div>}
     </div>
   );
