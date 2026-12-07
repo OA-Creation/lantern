@@ -43,7 +43,7 @@ export default function SettingsRow({ title, hint, control, stacked = false, cla
   }
   return (
     <div id={id} className={`${SETTINGS_ROW} ${className}`}>
-      <p className="settings-title max-md:flex-[1_1_12rem]">{title}</p>
+      <p className="settings-title max-md:flex-[1_1_10rem]">{title}</p>
       {control}
       {hint && <p className="settings-hint">{hint}</p>}
       {children}

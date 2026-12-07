@@ -42,6 +42,7 @@ import { focusFirstElement, trapTabKey } from "./focus-trap";
 import ConfirmDialog from "./settings/ConfirmDialog";
 import { UnsavedFormsContext, waitingForm, type UnsavedForm } from "./settings/unsaved-forms";
 import type { SettingsSection, SettingsView } from "./settings-destination";
+import Block from "./ui/Block";
 
 export type { SettingsSection } from "./settings-destination";
 
@@ -97,9 +98,6 @@ function initialLevel(section: SettingsSection | undefined): SettingsSection | n
  */
 const ROOT_ROW_CLASS =
   "flex w-full items-center gap-2.5 border-b border-border-light px-3 text-left text-callout font-medium tracking-[-0.15px] text-text-primary last:border-b-0 h-10 touch:h-14 touch:gap-3 touch:px-3.5 touch:text-subhead";
-
-const ROOT_CARD_CLASS =
-  "mb-4 overflow-hidden rounded-[var(--radius-field)] border border-border bg-bg-surface touch:mb-[22px] touch:rounded-[14px]";
 
 /** 44px under a finger, and the 28px the same button is on a narrow window. */
 const NAV_BUTTON_CLASS =
@@ -389,7 +387,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
   const advancedHome = homes.find((home) => home.id === "advanced");
   const advancedList = advancedHome ? (
     // A group block like every other pane's rows (S4), not a white outlined card.
-    <div className="mt-3 overflow-hidden rounded-xl bg-bg-muted px-1">
+    <Block className="mt-3 px-1">
       {advancedHome.panes.map((pane) => {
         const Icon = pane.icon;
         return (
@@ -412,7 +410,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
           </button>
         );
       })}
-    </div>
+    </Block>
   ) : null;
 
   const settingsProps = { settings, loading, refresh, save, saveBulk, showSavedToast };
@@ -540,9 +538,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
           aria-modal="true"
           aria-label={t("settings.title")}
           tabIndex={-1}
-          className={`motion-scrim fixed inset-0 z-(--layer-screen) flex flex-col pl-safe-left pr-safe-right ${
-            atRoot ? "bg-bg-page" : "bg-bg-surface"
-          }`}
+          className="settings-scope motion-scrim fixed inset-0 z-(--layer-screen) flex flex-col bg-bg-page pl-safe-left pr-safe-right"
         >
           {/* The swipe slides this wrapper, not the fixed root: the root keeps
               painting the modal's background behind the drag, so a level pop
@@ -554,8 +550,8 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
             <div
               className={`shrink-0 pt-safe-top ${
                 atRoot
-                  ? "border-b border-border bg-bg-surface touch:border-b-0 touch:bg-transparent"
-                  : "border-b border-border bg-bg-surface"
+                  ? "border-b border-border bg-bg-page touch:border-b-0 touch:bg-transparent"
+                  : "border-b border-border bg-bg-page"
               }`}
             >
               <div className="flex items-center gap-1 px-3 pb-2.5">
@@ -596,7 +592,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
                 <div className="px-4 pt-3.5">
                   {rootGroups.map((group) => (
                     <div key={group[0].id}>
-                      <div className={ROOT_CARD_CLASS}>
+                      <Block className="mb-4 touch:mb-[22px]">
                         {group.map((home) => {
                           // The skeleton is the finished layout with the words
                           // taken out, so nothing moves when SQLite answers.
@@ -638,12 +634,12 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
                             </button>
                           );
                         })}
-                      </div>
+                      </Block>
                     </div>
                   ))}
                 </div>
               ) : (
-                <div className="px-4">
+                <div className="settings-pane px-4">
                   {paneTabs && <div className="pt-3">{paneTabs}</div>}
                   {renderContent(activeSection)}
                 </div>
@@ -672,7 +668,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
           aria-modal="true"
           aria-label={t("settings.title")}
           tabIndex={-1}
-          className={`motion-dialog surface-dialog relative flex max-h-[760px] overflow-hidden ${
+          className={`settings-scope motion-dialog surface-dialog relative flex bg-bg-page max-h-[760px] overflow-hidden ${
             previewOpen
               ? "w-[min(780px,calc(100vw_-_32px))] xl:w-[min(1400px,calc(100vw_-_32px))]"
               : "w-[min(780px,calc(100vw_-_32px))]"
@@ -801,7 +797,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
               aria-modal={overlayPreviewOpen ? true : undefined}
               aria-label={toolsPreview ? t("settings.tools.preview") : t("settings.passiveVocab.preview")}
               tabIndex={overlayPreviewOpen ? -1 : undefined}
-              className="absolute inset-y-0 left-0 right-0 z-20 flex min-h-0 flex-col overflow-hidden border-l border-border bg-bg-surface p-4 shadow-[-12px_0_30px_rgba(60,45,20,0.12)] md:left-auto md:w-[min(680px,calc(100vw_-_260px))] xl:static xl:z-auto xl:min-w-[420px] xl:flex-1 xl:shadow-none"
+              className="absolute inset-y-0 left-0 right-0 z-20 flex min-h-0 flex-col overflow-hidden border-l border-border bg-bg-page p-4 shadow-[-12px_0_30px_rgba(60,45,20,0.12)] md:left-auto md:w-[min(680px,calc(100vw_-_260px))] xl:static xl:z-auto xl:min-w-[420px] xl:flex-1 xl:shadow-none"
               style={{ scrollbarGutter: "stable" }}
             >
               <div className="mb-2 flex shrink-0 justify-end">

@@ -23,13 +23,14 @@ export interface SettingsProps {
  * (`.settings-pane .settings-row`).
  *
  * Below `md` (the phone layout) the row is a wrapping flex line. The title keeps
- * a 12rem basis, so a switch or a stepper still fits beside it, while a wide
+ * a 10rem basis, so a switch or a stepper still fits beside it (inside the
+ * block's 16px padding), while a wide
  * control — anything sized with `ROW_CONTROL_WIDTH` — drops onto its own line
  * at full width. A lone control that wraps keeps to the right edge.
  */
 export const SETTINGS_ROW =
   "settings-row settings-grid settings-row-wrap flex items-center justify-between gap-x-4 gap-y-2.5 min-h-[73px] py-3 md:min-h-[44px] md:gap-y-0 md:py-1.5 max-md:flex-wrap max-md:[&>*:last-child:not(:first-child):not(.settings-hint):not(.settings-row-extra)]:ml-auto";
-export const SETTINGS_ROW_TEXT = "settings-row-text min-w-0 max-md:flex-[1_1_12rem]";
+export const SETTINGS_ROW_TEXT = "settings-row-text min-w-0 max-md:flex-[1_1_10rem]";
 /**
  * A row whose control cannot sit beside its title — a segmented control of four
  * or more, a chip group, a slider, a swatch strip — stacks it underneath, full

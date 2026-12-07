@@ -139,8 +139,9 @@ export default function ReadingAidsStep({
       <h2 id={titleId} className="text-title font-semibold text-text-primary">{t("onboarding.readingAids.title")}</h2>
       <p className="mt-1.5 text-body leading-5 text-text-secondary">{t("onboarding.readingAids.why")}</p>
 
-      {/* `settings-pane` lends the rows the same blocks they have in Settings. */}
-      <div className="settings-pane mt-2">
+      {/* `settings-pane settings-scope` lends the rows the same blocks, in the
+          same grounds, they have in Settings. */}
+      <div className="settings-pane settings-scope mt-2">
         <SettingsGroup>
           <Row
             title={t("settings.passiveVocab.title")}

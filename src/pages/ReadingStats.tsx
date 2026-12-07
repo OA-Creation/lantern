@@ -967,7 +967,7 @@ export default function ReadingStats({
 
   if (loading && !dashboard) {
     return (
-      <div className="relative grid h-full place-items-center bg-bg-surface text-caption text-text-muted" role="status">
+      <div className="relative grid h-full place-items-center bg-bg-page [--edge-color:var(--color-bg-page)] text-caption text-text-muted" role="status">
         {labels.loading}
       </div>
     );
@@ -975,7 +975,7 @@ export default function ReadingStats({
 
   if (loadError && !dashboard) {
     return (
-      <div className="relative empty-state h-full bg-bg-surface">
+      <div className="relative empty-state h-full bg-bg-page [--edge-color:var(--color-bg-page)]">
         <div role="alert">
           <AlertCircle size={24} className="mx-auto text-danger-text" aria-hidden="true" />
           <p className="mt-3 text-caption text-text-secondary">{labels.loadFailed}</p>
@@ -987,7 +987,7 @@ export default function ReadingStats({
 
   if (!dashboard || firstUse) {
     return (
-      <div className="relative empty-state h-full bg-bg-surface px-6">
+      <div className="relative empty-state h-full bg-bg-page [--edge-color:var(--color-bg-page)] px-6">
         <div className="max-w-md">
           <span className="mx-auto grid size-16 place-items-center rounded-2xl bg-accent-bg text-accent-text"><BookOpen size={24} aria-hidden="true" /></span>
           <h1 className="mt-5 font-serif text-headline font-semibold text-text-primary">{labels.emptyTitle}</h1>
@@ -1073,7 +1073,7 @@ export default function ReadingStats({
 
   if (isNarrow) {
     return (
-      <main className="h-full overflow-y-auto bg-bg-surface text-text-primary">
+      <main className="h-full overflow-y-auto bg-bg-page [--edge-color:var(--color-bg-page)] text-text-primary">
         {/* Title above controls on a phone: the five controls alone are wider
             than 390px and already wrap, and leaving the heading to fight them
             for the same line just squeezed it into three lines of its own. */}
@@ -1114,7 +1114,7 @@ export default function ReadingStats({
   }
 
   return (
-    <main className="flex h-full flex-col bg-bg-surface text-text-primary">
+    <main className="flex h-full flex-col bg-bg-page [--edge-color:var(--color-bg-page)] text-text-primary">
       <PageHeader
         title={labels.title}
         subtitle={view === "history" ? labels.subtitleHistory : view === "calendar" ? labels.subtitleCalendar : labels.subtitleLearning}

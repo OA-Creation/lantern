@@ -149,7 +149,7 @@ export default function QaContent() {
   }
 
   return (
-    <main className="flex min-w-0 flex-1 flex-col bg-bg-surface">
+    <main className="flex min-w-0 flex-1 flex-col bg-bg-page [--edge-color:var(--color-bg-page)]">
       {isNarrow ? (
         <header className={`relative shrink-0 px-page pb-5 ${TOP_INSET}`}>
   {/* macOS only: it is the traffic-light drag strip, and on a phone it

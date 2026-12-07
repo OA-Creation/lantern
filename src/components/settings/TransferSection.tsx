@@ -124,7 +124,6 @@ export default function TransferSection() {
           {t("settings.transfer.exportButton")}
         </Button>
       </div>
-      <div className="settings-divider h-px bg-border-light" />
       <div className={SETTINGS_ROW}>
         <div className="min-w-0 flex-1">
           <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
@@ -139,7 +138,6 @@ export default function TransferSection() {
           disabled={exporting}
         />
       </div>
-      <div className="settings-divider h-px bg-border-light" />
       <div className={SETTINGS_ROW}>
         <div className="min-w-0 flex-1">
           <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
