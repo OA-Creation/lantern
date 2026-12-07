@@ -62,7 +62,7 @@ test("finishing a book is news even with little reading time", () => {
 });
 
 test("the window key separates range and book", () => {
-  assert.notEqual(reviewKey({ range: "year", bookId: null }), reviewKey({ range: "allTime", bookId: null }));
+  assert.notEqual(reviewKey({ range: "year", bookId: null }), reviewKey({ range: "all", bookId: null }));
   assert.notEqual(reviewKey({ range: "year", bookId: null }), reviewKey({ range: "year", bookId: "b1" }));
 });
 
