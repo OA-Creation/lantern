@@ -156,6 +156,7 @@ type JobView = {
   recommendAuto: boolean;
   typicalTokens: number | null;
   manualRuns: number;
+  enabled?: boolean;
 };
 
 function offerOf(view: JobView): AutoReviewOffer {
@@ -163,6 +164,7 @@ function offerOf(view: JobView): AutoReviewOffer {
     recommend: view.recommendAuto,
     typicalTokens: view.typicalTokens,
     manualRuns: view.manualRuns,
+    autoEnabled: Boolean(view.enabled),
   };
 }
 

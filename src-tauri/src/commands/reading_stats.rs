@@ -1011,6 +1011,12 @@ fn row_to_cached_review(row: &rusqlite::Row) -> rusqlite::Result<CachedReadingRe
 /// "first session on this book .. now", not for "this year" or "all time".
 /// A whole-library lookup (`scope_book_id: None`) still matches the exact
 /// period, since a library review has no identity apart from its window.
+/// A whole-library window's end is "tomorrow at midnight", so it moves every
+/// day. The lookup takes the newest review of the same window that ended no
+/// later than this one: yesterday's "this year" is still this year's review,
+/// and the page decides from its facts whether it is worth rewriting. A
+/// different window ("all time" vs "this year") never matches — its start
+/// differs.
 pub fn cached_review(
     db: &Db,
     period_start: i64,
@@ -1034,7 +1040,9 @@ pub fn cached_review(
             .query_row(
                 &format!(
                     "SELECT {CACHED_REVIEW_COLUMNS}
-                   FROM ai_reading_reviews WHERE period_start = ?1 AND period_end = ?2 AND scope_book_id IS NULL"
+                   FROM ai_reading_reviews
+                  WHERE period_start = ?1 AND period_end <= ?2 AND scope_book_id IS NULL
+                  ORDER BY period_end DESC LIMIT 1"
                 ),
                 params![period_start, period_end],
                 row_to_cached_review,
@@ -1612,6 +1620,37 @@ mod tests {
         assert!(cached_review(&db, 0, 9_999_999_999_999, None)
             .unwrap()
             .is_none());
+    }
+
+    /// The window's end moves to the next midnight every day; yesterday's
+    /// review of the same window is still the one to show, never a later one.
+    #[test]
+    fn a_library_review_carries_over_when_the_window_end_moves_on() {
+        let (_dir, db) = test_db();
+        for (end, text) in [(1_700_000_100_000, "Day one."), (1_700_086_500_000, "Day two.")] {
+            save_cached_review_inner(
+                &db,
+                &ReviewFacts {
+                    period_start: 1_700_000_000_000,
+                    period_end: end,
+                    ..Default::default()
+                },
+                None,
+                text,
+                "profile",
+                "anthropic",
+                "model",
+            )
+            .unwrap();
+        }
+        let later = cached_review(&db, 1_700_000_000_000, 1_700_172_900_000, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(later.narrative, "Day two.");
+        let earlier = cached_review(&db, 1_700_000_000_000, 1_700_086_400_000, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(earlier.narrative, "Day one.");
     }
 
     #[test]

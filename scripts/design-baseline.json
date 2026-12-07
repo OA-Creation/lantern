@@ -236,7 +236,7 @@
       "src/pages/book-details/CoverageSection.tsx": 1,
       "src/pages/BookDetails.tsx": 2,
       "src/pages/home/HomeDashboard.tsx": 1,
-      "src/pages/ReadingStats.tsx": 3
+      "src/pages/ReadingStats.tsx": 2
     },
     "component-switch": {},
     "component-select": {
