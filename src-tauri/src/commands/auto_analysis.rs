@@ -166,7 +166,10 @@ pub const JOBS: &[AutoAnalysisJob] = &[
     },
     AutoAnalysisJob {
         id: crate::commands::pregloss::JOB_ID,
-        trigger: AutoAnalysisTrigger::ChapterOpened,
+        // Imported books are worked through whole in the background
+        // (`commands::shelf_auto_status`, user decision 2026-12-07); opening
+        // a chapter before its turn still does that chapter first.
+        trigger: AutoAnalysisTrigger::BookImported,
         // Makes reading itself easier, the same way for everyone; the
         // filtering to this reader's level happens locally and costs nothing.
         layer: AutoAnalysisLayer::Feature,
@@ -179,9 +182,9 @@ pub const JOBS: &[AutoAnalysisJob] = &[
     },
     AutoAnalysisJob {
         id: crate::commands::sentence_gloss::JOB_ID,
-        // Same cadence and cache as pregloss: the chapter being read and the
-        // next one, each paid for once.
-        trigger: AutoAnalysisTrigger::ChapterOpened,
+        // Same cadence and cache as pregloss: the whole book after import,
+        // and the chapter being read first; each paid for once.
+        trigger: AutoAnalysisTrigger::BookImported,
         layer: AutoAnalysisLayer::Feature,
         // Ships on, with its own switch (user decision 2026-12-03, reversing
         // 2026-11-30's "off"; see pregloss above).
@@ -191,7 +194,7 @@ pub const JOBS: &[AutoAnalysisJob] = &[
         id: crate::commands::weave::JOB_ID,
         // Pregloss's twin for Chinese books: same cadence, same reasons, and
         // on by default since 2026-12-03 like it.
-        trigger: AutoAnalysisTrigger::ChapterOpened,
+        trigger: AutoAnalysisTrigger::BookImported,
         layer: AutoAnalysisLayer::Feature,
         default_enabled: true,
     },

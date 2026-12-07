@@ -28,6 +28,9 @@ Detailed implementation plans for features and bug fixes. Numbers match the corr
 - [AI failure messages](ai-failure-messages.md) — the `AI_ROUTE_FAILED` contract and the
   one-sentence, one-button line each kind of failure becomes (E1, 2026-12-06). Still owes
   E2 on top of it: the switch notice, the all-failed card and per-service status in Settings.
+- [Shelf status line for background work](home-ai-status.md) — the line under a new book's title
+  (整理中 3/5 · 等待整理 · 整理好了 · 整理停下了), the per-book runner that makes import jobs and the
+  reading aids actually run on import, and the ledger behind it. In progress (2026-12-07).
 - [Model checks](model-check.md) — each service's model list read after a passing test and
   once a day, the announced-retirement table for the preset services, and the one-line
   notice on a service's card (E4, 2026-12-06). Still owes two decisions it left open: the

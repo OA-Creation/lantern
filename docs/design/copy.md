@@ -73,6 +73,7 @@ file.
 | 解释 | Explain | the one-tap explanation of a word or sentence, separate from 讨论 | — |
 | 不提前透露后文 | No spoilers | answering only from what the reader has already read (per book, and in the composer's + menu) | 阅读思考保护、Reading thought protection |
 | 离线词典 | Offline dictionary | the downloadable ECDICT dictionary; a reader's own .mdx is 导入的词典 | — |
+| 后台整理 | Background work | the automatic jobs that get a book ready on their own (自动分析), and the shelf line under a new book's title that says how far they are (整理中 / 等待整理 / 整理好了 / 整理停下了) | — |
 | 阅读记录 | Reading history | the reading stats workspace; one sitting is 一次阅读 / 阅读次数 | 历程、有效会话、Journey |
 <!-- /generated -->
 

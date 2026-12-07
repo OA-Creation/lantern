@@ -1,0 +1,274 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { Check } from "./icons";
+import Spinner from "./ui/Spinner";
+import Button from "./ui/Button";
+import BottomSheet from "./ui/BottomSheet";
+import { pushKeyLayer } from "./layer-stack";
+import { Presence, presencePortal } from "./presence";
+import { openSettings } from "./settings-open";
+import { useCoarsePointer } from "../hooks/useCoarsePointer";
+import type { ShelfAutoItem, ShelfAutoView } from "../hooks/useShelfAutoStatus";
+import { aiFailureOf, aiFailureSentence } from "../utils/aiFailure";
+
+/** The wait mark: the progress ring's track, dashed. Same 12px slot as the small spinner. */
+function WaitRing() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 12 12" className="size-3 shrink-0 text-text-muted">
+      <circle cx="6" cy="6" r="4.75" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="2 2.2" />
+    </svg>
+  );
+}
+
+/**
+ * The line under a book's title while background work gets it ready: 整理中
+ * 3/5 · 等待整理 · 整理好了 · 整理停下了 · 查看. A button of its own (the
+ * cover still opens the book) that opens the per-job list.
+ *
+ * `compact` is the phone's three-across shelf, where 「整理中 3/5」 becomes
+ * 「3/5」 and the stop 「停下了」.
+ */
+export default function ShelfAutoStatusLine({
+  view,
+  title,
+  compact = false,
+  onRetry,
+  className = "",
+}: {
+  view: ShelfAutoView;
+  title: string;
+  compact?: boolean;
+  onRetry: () => void;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const total = view.items.length;
+
+  let content: React.ReactNode;
+  if (view.state === "running") {
+    content = (
+      <>
+        <Spinner size="sm" className="text-accent-text" fallback={<WaitRing />} />
+        <span className="truncate tabular-nums">
+          {compact
+            ? t("shelfAuto.countOnly", { done: view.finished, total })
+            : t("shelfAuto.running", { done: view.finished, total })}
+        </span>
+      </>
+    );
+  } else if (view.state === "queued") {
+    content = (
+      <>
+        <WaitRing />
+        <span className="truncate">{compact ? t("shelfAuto.queuedShort") : t("shelfAuto.queued")}</span>
+      </>
+    );
+  } else if (view.state === "done") {
+    content = (
+      <span className="flex min-w-0 items-center gap-1 text-success-text">
+        <Check size={12} className="shrink-0" />
+        <span className="truncate">{t("shelfAuto.done")}</span>
+      </span>
+    );
+  } else {
+    content = (
+      <span className="truncate text-danger-text">
+        {compact ? t("shelfAuto.stoppedShort") : (
+          <>
+            {t("shelfAuto.stopped")}
+            {" · "}
+            <span className="underline underline-offset-2">{t("shelfAuto.look")}</span>
+          </>
+        )}
+      </span>
+    );
+  }
+
+  return (
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        data-shelf-auto={view.state}
+        aria-haspopup="dialog"
+        aria-label={`${t("shelfAuto.heading")}: ${t(`shelfAuto.state.${view.state}`)}`}
+        onClick={(event) => {
+          event.stopPropagation();
+          setAnchor(event.currentTarget.getBoundingClientRect());
+        }}
+        onContextMenu={(event) => event.stopPropagation()}
+        className={`flex h-5 min-w-0 max-w-full cursor-pointer items-center gap-1.5 text-caption text-text-secondary hover:text-text-primary ${className}`}
+      >
+        {content}
+      </button>
+      <Presence>{anchor && (
+        <ShelfAutoDetails
+          view={view}
+          title={title}
+          anchor={anchor}
+          onClose={() => {
+            setAnchor(null);
+            buttonRef.current?.focus();
+          }}
+          onRetry={() => {
+            setAnchor(null);
+            onRetry();
+          }}
+        />
+      )}</Presence>
+    </>
+  );
+}
+
+function itemValue(item: ShelfAutoItem, t: (key: string, values?: Record<string, unknown>) => string) {
+  if (item.state === "done") return <span className="text-success-text">{t("shelfAuto.item.done")}</span>;
+  if (item.state === "failed") return <span className="text-danger-text">{t("shelfAuto.item.stopped")}</span>;
+  if (item.total) {
+    const key = item.job === "grounding_context" ? "shelfAuto.item.passages" : "shelfAuto.item.chapters";
+    return <span className="tabular-nums">{t(key, { done: item.done ?? 0, total: item.total })}</span>;
+  }
+  return <span>{t(item.state === "running" ? "shelfAuto.item.running" : "shelfAuto.item.queued")}</span>;
+}
+
+function jobTitleKey(job: string): string {
+  return job === "difficulty" ? "shelfAuto.job.difficulty" : `settings.autoAnalysis.job.${job}.title`;
+}
+
+/**
+ * The per-job list: what is done, how far, what is waiting, and why it
+ * stopped. A popover beside the line on a desktop, a bottom sheet on a phone.
+ */
+function ShelfAutoDetails({
+  view,
+  title,
+  anchor,
+  onClose,
+  onRetry,
+}: {
+  view: ShelfAutoView;
+  title: string;
+  anchor: DOMRect;
+  onClose: () => void;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+  const coarse = useCoarsePointer();
+  const total = view.items.length;
+  const stoppedOn = view.items.find((item) => item.state === "failed" && item.error);
+  const reason = view.hold
+    ? aiFailureSentence({ kind: view.hold.kind as never, code: null, services: [view.hold] }, t)
+    : stoppedOn
+      ? aiFailureSentence(aiFailureOf(stoppedOn.error), t)
+      : null;
+
+  const body = (
+    <div className="flex flex-col">
+      <p className="text-caption text-text-secondary">
+        {t("shelfAuto.summary", { done: view.finished, total })}
+      </p>
+      <ul className="mt-2">
+        {view.items.map((item) => (
+          <li key={item.job} className="flex items-center justify-between gap-3 border-t border-border py-2 text-callout">
+            <span className="min-w-0 truncate text-text-primary">{t(jobTitleKey(item.job))}</span>
+            <span className="shrink-0 text-text-secondary">{itemValue(item, t)}</span>
+          </li>
+        ))}
+      </ul>
+      {view.state === "failed" && (
+        <>
+          {reason && <p className="mt-2 text-caption text-danger-text">{reason}</p>}
+          <div className="mt-3 flex justify-end gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                onClose();
+                openSettings(view.hold ? { section: "services", view: "models" } : "autoAnalysis");
+              }}
+            >
+              {t("ai.failure.action.settings")}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={onRetry}>
+              {t("common.retry")}
+            </Button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+
+  if (coarse) {
+    return (
+      <BottomSheet open onClose={onClose} title={title} description={t("shelfAuto.heading")}>
+        <div className="px-4 pb-4">{body}</div>
+      </BottomSheet>
+    );
+  }
+  return <DetailsPopover anchor={anchor} title={title} onClose={onClose}>{body}</DetailsPopover>;
+}
+
+const POPOVER_WIDTH = 300;
+const EDGE = 8;
+
+function DetailsPopover({
+  anchor,
+  title,
+  onClose,
+  children,
+}: {
+  anchor: DOMRect;
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  const { t } = useTranslation();
+  const ref = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  useEffect(() => {
+    closeRef.current = onClose;
+  }, [onClose]);
+  const [top, setTop] = useState(anchor.bottom + 6);
+  const left = Math.max(EDGE, Math.min(anchor.left, window.innerWidth - POPOVER_WIDTH - EDGE));
+
+  // Below the line, or above it when there is no room underneath.
+  useLayoutEffect(() => {
+    const height = ref.current?.offsetHeight ?? 0;
+    if (anchor.bottom + 6 + height > window.innerHeight - EDGE) {
+      setTop(Math.max(EDGE, anchor.top - 6 - height));
+    }
+  }, [anchor]);
+
+  useEffect(() => {
+    const onClose = () => closeRef.current();
+    const popLayer = pushKeyLayer({ onEscape: onClose });
+    // `pointerdown`, as the shelf's context menu does: a touch's synthetic
+    // mouse burst must not read as a press outside.
+    const outside = (event: PointerEvent) => {
+      if (!ref.current?.contains(event.target as Node)) onClose();
+    };
+    document.addEventListener("pointerdown", outside);
+    ref.current?.focus();
+    return () => {
+      popLayer();
+      document.removeEventListener("pointerdown", outside);
+    };
+  }, []);
+
+  return presencePortal(
+    <div
+      ref={ref}
+      role="dialog"
+      aria-label={`${title} · ${t("shelfAuto.heading")}`}
+      tabIndex={-1}
+      className="motion-pop surface-menu fixed z-(--layer-popover) p-4 outline-none"
+      style={{ left, top, width: POPOVER_WIDTH }}
+    >
+      <h3 className="truncate font-serif text-subhead font-semibold text-text-primary">{title}</h3>
+      {children}
+    </div>,
+    document.body,
+  );
+}

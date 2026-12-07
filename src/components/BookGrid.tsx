@@ -14,6 +14,8 @@ import DeleteBookDialog, { type DeleteBookNotePolicy } from "./DeleteBookDialog"
 import IndexManagerModal from "./IndexManagerModal";
 import LoadMoreSentinel from "./ui/LoadMoreSentinel";
 import { useShelfCoverage } from "../hooks/useShelfCoverage";
+import { showsShelfAutoLine, useShelfAutoStatus } from "../hooks/useShelfAutoStatus";
+import ShelfAutoStatusLine from "./ShelfAutoStatusLine";
 import { useLongPress } from "../hooks/useLongPress";
 import { SortableBookItem } from "./BookSort";
 import { platform } from "../services/platform";
@@ -98,6 +100,7 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
   const requestOpen = useBookOpenGate();
   const navigate = useNavigate();
   const coverageOf = useShelfCoverage();
+  const autoStatus = useShelfAutoStatus();
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -184,7 +187,12 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
   return (
     <>
       <div className={gridClass}>
-        {books.map((book, index) => (
+        {books.map((book, index) => {
+          // Background work getting a new book ready takes the progress
+          // line's place until it is done and the book has been opened.
+          const auto = autoStatus.statusOf(book.id);
+          const autoLine = showsShelfAutoLine(auto, book.progress > 0 || book.status !== "unread") ? auto : null;
+          return (
           <SortableBookItem key={book.id} id={book.id} enabled={sortable} list={false}>
           <button
             onClick={(event) => clickBook(event, book)}
@@ -249,7 +257,7 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
               {book.title}
             </h3>
             <p className={authorClass}>{book.author}</p>
-            {book.status === "finished" ? (
+            {autoLine ? null : book.status === "finished" ? (
               <p className="mt-1 text-caption font-medium text-success-text">{t("bookGrid.finished")}</p>
             ) : book.progress > 0 ? (
               <div className="mt-1.5 flex items-center gap-1.5">
@@ -260,8 +268,18 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
               </div>
             ) : null}
           </button>
+          {autoLine && (
+            <ShelfAutoStatusLine
+              view={autoLine}
+              title={book.title}
+              compact={columns === 3}
+              onRetry={() => autoStatus.retry(book.id)}
+              className="mt-1"
+            />
+          )}
           </SortableBookItem>
-        ))}
+          );
+        })}
         {trailing}
       </div>
 
