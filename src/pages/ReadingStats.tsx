@@ -27,6 +27,7 @@ import type {
 } from "./reading-stats/types";
 import { ReadingReviewError } from "./reading-stats/types";
 import { ALL_TIME_QUERY, readingStatsEmptyState } from "./reading-stats/empty-state";
+import { reviewKey, reviewNeedsRefresh, reviewRunner } from "./reading-stats/auto-review";
 import { TOP_INSET } from "../utils/top-inset";
 import type { LevelObservation } from "./reading-stats/level-observation";
 import { splitEmphasis } from "../i18n/emphasis";
@@ -67,6 +68,13 @@ export interface ReadingStatsProps {
   provider: ReadingReviewProvider;
   aiReviewDisclosureAcknowledged: boolean;
   onAcknowledgeAiReviewDisclosure(): Promise<void> | void;
+  /**
+   * Whether `provider` and the acknowledgement above have finished loading.
+   * The review is written on its own when the page opens, and deciding that
+   * from placeholder values would either ask for consent the reader already
+   * gave or report an AI service as missing for a frame.
+   */
+  aiReady?: boolean;
   onOpenBook?(bookId: string): void;
   /** Where the level actually lives. This page only ever points at it. */
   onOpenLevelSettings?(): void;
@@ -84,14 +92,25 @@ function reviewErrorCode(error: unknown): ReadingReviewErrorCode {
   return "failed";
 }
 
+type ReviewStatus =
+  /** Nothing to do: a review is on screen and still current, or there is no
+   *  record to write about, or no AI service. */
+  | "idle"
+  /** The reader has not yet agreed to send these facts. Asked once, inline —
+   *  never a dialog that jumps up on its own. */
+  | "needsConsent"
+  | "generating";
+
 function ReviewPanel({
   review,
   pendingReason,
   provider,
   labels,
-  generating,
+  status,
+  scoped,
   error,
-  onGenerate,
+  onRetry,
+  onConsent,
   autoOffer,
   onAcceptAuto,
   onDeclineAuto,
@@ -100,15 +119,17 @@ function ReviewPanel({
   /**
    * Set only when the page is scoped to one book and that book's automatic
    * review attempt failed. Persisted server-side, so it is already here on
-   * the very first render — the reader never has to press "generate" once
-   * just to discover a summary was owed.
+   * the very first render.
    */
   pendingReason: ReadingReviewErrorCode | null;
   provider: ReadingReviewProvider;
   labels: ReadingStatsLabels;
-  generating: boolean;
+  status: ReviewStatus;
+  /** The page is narrowed to one book — the placeholder can name it so. */
+  scoped: boolean;
   error: ReadingReviewErrorCode | null;
-  onGenerate(): void;
+  onRetry(): void;
+  onConsent(): void;
   autoOffer: AutoReviewOffer | null;
   onAcceptAuto(): void;
   onDeclineAuto(): void;
@@ -120,36 +141,27 @@ function ReviewPanel({
       : code === "offline"
         ? labels.aiOffline
         : labels.aiFailed;
-  const errorText = error ? reasonText(error) : null;
-  // The persisted placeholder only has something to say while there is
-  // nothing more current already on screen: a review that arrived since, or
-  // a live error from a just-pressed retry (same information, fresher).
-  const showPending = !review && !error && !generating && pendingReason !== null;
+  const generating = status === "generating";
+  // A failure is a state of the panel, not an alarm: the page wrote this on
+  // its own, so it says calmly what happened and offers to try again. The
+  // persisted placeholder only speaks while nothing fresher is on screen.
+  const failure = generating ? null : error ?? (!review && provider.configured ? pendingReason : null);
+  const canRetry = failure !== null && failure !== "notConfigured" && provider.configured;
+  const titled = scoped && !review && failure !== null && failure !== "notConfigured";
 
   return (
-    <section className="rounded-xl border border-border bg-bg-surface p-4 md:p-5" aria-labelledby="reading-review-heading">
-      <div className="flex flex-col items-start gap-3 md:flex-row md:justify-between md:gap-5">
-        <div>
-          <div className="flex items-center gap-2">
-            <AiMark size={16} className="text-accent-text" aria-hidden="true" />
-            <h2 id="reading-review-heading" className="text-body font-semibold text-text-primary">
-              {labels.aiReviewHeading}
-            </h2>
-            <span className="rounded-full bg-accent-bg px-2 py-0.5 text-micro font-semibold text-accent-text">
-              {labels.aiBadge}
-            </span>
-          </div>
-          <p className="mt-1.5 text-caption leading-5 text-text-muted">{labels.aiReviewDescription}</p>
+    <section className="rounded-xl border border-border bg-bg-surface p-4 md:p-5" aria-labelledby="reading-review-heading" aria-busy={generating}>
+      <div>
+        <div className="flex items-center gap-2">
+          <AiMark size={16} className="text-accent-text" aria-hidden="true" />
+          <h2 id="reading-review-heading" className="text-body font-semibold text-text-primary">
+            {labels.aiReviewHeading}
+          </h2>
+          <span className="rounded-full bg-accent-bg px-2 py-0.5 text-micro font-semibold text-accent-text">
+            {labels.aiBadge}
+          </span>
         </div>
-        <button
-          type="button"
-          onClick={onGenerate}
-          disabled={generating}
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-accent px-3 text-caption font-medium text-on-accent disabled:cursor-wait disabled:opacity-60 touch:h-11 touch:px-4"
-        >
-          {generating ? <Spinner size="sm" fallback={<RefreshCw size={14} aria-hidden="true" />} /> : <RefreshCw size={14} aria-hidden="true" />}
-          {generating ? labels.aiGenerating : review || pendingReason ? labels.aiRefresh : labels.aiGenerate}
-        </button>
+        <p className="mt-1.5 text-caption leading-5 text-text-muted">{labels.aiReviewDescription}</p>
       </div>
 
       {review ? (
@@ -166,26 +178,48 @@ function ReviewPanel({
         </div>
       ) : null}
 
-      {/* Static, not a notification: nothing here is a dialog, a badge, or a
-          dot. It sits exactly where the review itself would sit, and it
-          stays until a generation succeeds — it does not need to be
-          re-discovered on a later visit. */}
-      {showPending ? (
-        <div className="mt-4 rounded-lg border border-dashed border-border bg-bg-input px-4 py-3">
-          <p className="text-caption font-medium text-text-primary">{labels.aiPendingTitle}</p>
-          <p className="mt-1 text-caption leading-5 text-text-muted">{reasonText(pendingReason)}</p>
+      {generating ? (
+        <div role="status" className={`flex items-center gap-2 text-caption text-text-muted ${review ? "mt-3" : "mt-4 rounded-lg bg-bg-input px-4 py-3"}`}>
+          <Spinner size="sm" fallback={<RefreshCw size={14} aria-hidden="true" />} />
+          <span>{review ? labels.aiUpdating : labels.aiWriting}</span>
         </div>
       ) : null}
 
-      {errorText ? (
-        <div role="alert" className="mt-3 flex items-start gap-2 rounded-lg border border-danger-border bg-danger-bg px-3 py-2.5 text-caption text-danger-text">
-          <AlertCircle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
-          <span>{errorText}</span>
-          {review ? <span className="ml-auto shrink-0 text-text-muted">{labels.aiCachedNotice}</span> : null}
+      {status === "needsConsent" && !generating ? (
+        <div className="mt-4 rounded-lg bg-bg-input px-4 py-3 text-caption leading-5">
+          <p className="font-semibold text-text-primary">{labels.aiDisclosureTitle}</p>
+          <p className="mt-1 text-text-muted">{labels.aiDisclosureDescription}</p>
+          <dl className="mt-3 space-y-2">
+            <div><dt className="font-semibold text-text-primary">{labels.aiDisclosureProvider}</dt><dd className="text-text-muted">{provider.model ? `${provider.name} · ${provider.model}` : provider.name}</dd></div>
+            <div><dt className="font-semibold text-text-primary">{labels.aiDisclosureData}</dt><dd className="text-text-muted">{labels.aiDisclosureDataValue}</dd></div>
+            <div><dt className="font-semibold text-text-primary">{labels.aiDisclosureExcludes}</dt><dd className="text-text-muted">{labels.aiDisclosureExcludesValue}</dd></div>
+            <div><dt className="font-semibold text-text-primary">{labels.aiDisclosureBilling}</dt><dd className="text-text-muted">{provider.billingNotice}</dd></div>
+          </dl>
+          <div className="mt-3 flex justify-end">
+            <Button size="sm" onClick={onConsent}>{labels.aiDisclosureConfirm}</Button>
+          </div>
         </div>
       ) : null}
 
-      {!provider.configured && !errorText ? (
+      {failure ? (
+        <div role="status" className={`flex items-start gap-2 text-caption ${review ? "mt-3" : "mt-4 rounded-lg border border-dashed border-border bg-bg-input px-4 py-3"}`}>
+          <div className="min-w-0 flex-1">
+            {titled ? <p className="font-medium text-text-primary">{labels.aiPendingTitle}</p> : null}
+            <p className={`leading-5 text-text-muted ${titled ? "mt-1" : ""}`}>
+              {reasonText(failure)}
+              {review && failure !== "notConfigured" ? <span> · {labels.aiCachedNotice}</span> : null}
+            </p>
+          </div>
+          {canRetry ? (
+            <Button variant="secondary" size="sm" onClick={onRetry} className="shrink-0">
+              <RefreshCw size={14} aria-hidden="true" />
+              {labels.retry}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {!provider.configured && !failure ? (
         <p className="mt-3 text-caption text-text-muted">{labels.aiNotConfigured}</p>
       ) : null}
 
@@ -745,6 +779,7 @@ export default function ReadingStats({
   provider,
   aiReviewDisclosureAcknowledged,
   onAcknowledgeAiReviewDisclosure,
+  aiReady = true,
   onOpenBook,
   onOpenLevelSettings,
   onOpenReview,
@@ -754,6 +789,9 @@ export default function ReadingStats({
   const isNarrow = useIsNarrow();
   const [bookId, setBookId] = useState<string | null>(null);
   const [dashboard, setDashboard] = useState<ReadingStatsDashboard | null>(null);
+  /** Which window `dashboard` answers (it stays on screen while the next
+   *  loads), and when it was read, in seconds. */
+  const [dashboardFor, setDashboardFor] = useState<{ key: string; at: number } | null>(null);
   const [firstUse, setFirstUse] = useState(false);
   const [knownBooks, setKnownBooks] = useState<ReadingStatsBook[]>([]);
   const [loading, setLoading] = useState(true);
@@ -763,11 +801,14 @@ export default function ReadingStats({
   const [reviewError, setReviewError] = useState<ReadingReviewErrorCode | null>(null);
   const [autoOffer, setAutoOffer] = useState<AutoReviewOffer | null>(null);
   const [privacyOpen, setPrivacyOpen] = useState(false);
-  const [disclosureOpen, setDisclosureOpen] = useState(false);
   const [acknowledgedLocally, setAcknowledgedLocally] = useState(aiReviewDisclosureAcknowledged);
   const [levelObservation, setLevelObservation] = useState<LevelObservation | null>(null);
   const loadGeneration = useRef(0);
   const query = useMemo<ReadingStatsQuery>(() => ({ range, bookId }), [range, bookId]);
+  const currentKey = useRef(reviewKey(query));
+  useEffect(() => {
+    currentKey.current = reviewKey(query);
+  }, [query]);
 
   useEffect(() => {
     setAcknowledgedLocally(aiReviewDisclosureAcknowledged);
@@ -777,6 +818,11 @@ export default function ReadingStats({
     const generation = ++loadGeneration.current;
     setLoading(true);
     setLoadError(false);
+    // The review state belongs to the window it was about. A request still
+    // running for the old window carries on and is rejoined if the reader
+    // comes back to it.
+    setReviewError(null);
+    setGenerating(false);
     adapter.loadDashboard(query).then(async (next) => {
       if (generation !== loadGeneration.current) return;
       let emptyState = readingStatsEmptyState(query, next);
@@ -787,6 +833,7 @@ export default function ReadingStats({
       }
       setFirstUse(emptyState === "firstUse");
       setDashboard(next);
+      setDashboardFor({ key: reviewKey(query), at: Date.now() / 1000 });
       setKnownBooks((current) => {
         const merged = new Map(current.map((book) => [book.bookId, book]));
         for (const book of next.books) merged.set(book.bookId, book);
@@ -840,27 +887,29 @@ export default function ReadingStats({
     setLevelObservation(null);
   }, [adapter]);
 
-  const generateReview = useCallback(async () => {
-    if (!provider.configured) {
-      setReviewError("notConfigured");
-      return;
-    }
+  // Writes (or joins the request already writing) the review for `forQuery`.
+  // The result lands only if the reader is still looking at that window —
+  // switching range mid-request must not paint last window's prose here.
+  const runReview = useCallback(async (forQuery: ReadingStatsQuery, byHand: boolean) => {
+    const key = reviewKey(forQuery);
     setGenerating(true);
     setReviewError(null);
     try {
-      const review = await adapter.generateReview(query);
+      const review = await reviewRunner.run(key, () => adapter.generateReview(forQuery), reviewErrorCode);
+      if (currentKey.current !== key) return;
       setDashboard((current) => current ? { ...current, cachedReview: review } : current);
-      // Only a run that succeeded counts. A failed one spent nothing and
-      // proved nothing, and the offer's whole argument is that the reader
-      // has kept coming back to something that works.
-      const offer = await adapter.noteManualReview?.();
-      if (offer) setAutoOffer(offer);
+      // Only a run the reader asked for counts toward the "make it
+      // automatic" offer; the page's own runs are already automatic.
+      if (byHand) {
+        const offer = await adapter.noteManualReview?.();
+        if (offer) setAutoOffer(offer);
+      }
     } catch (error) {
-      setReviewError(reviewErrorCode(error));
+      if (currentKey.current === key) setReviewError(reviewErrorCode(error));
     } finally {
-      setGenerating(false);
+      if (currentKey.current === key) setGenerating(false);
     }
-  }, [adapter, provider.configured, query]);
+  }, [adapter]);
 
   const acceptAuto = useCallback(async () => {
     setAutoOffer(await adapter.acceptAutoReview?.() ?? null);
@@ -870,17 +919,51 @@ export default function ReadingStats({
     setAutoOffer(await adapter.declineAutoReview?.() ?? null);
   }, [adapter]);
 
-  const requestGenerate = useCallback(() => {
-    if (!acknowledgedLocally) setDisclosureOpen(true);
-    else void generateReview();
-  }, [acknowledgedLocally, generateReview]);
+  const consented = acknowledgedLocally || Boolean(autoOffer?.autoEnabled);
+  const dashboardKey = dashboard !== null && dashboardFor?.key === reviewKey(query) ? dashboardFor.key : null;
+  const needsRefresh = dashboardKey !== null && dashboard !== null
+    && dashboard.overview.sessionCount > 0
+    && dashboardFor !== null
+    && reviewNeedsRefresh(dashboard.cachedReview, dashboard.facts, dashboardFor.at);
 
-  const confirmDisclosure = useCallback(async () => {
+  // The page writes its own review. Every brake is here, in order: wait for
+  // the AI settings, write nothing without an AI service or a record, keep a
+  // review that is still current (see `auto-review.ts` for the thresholds),
+  // ask once before the first send, join a request already in flight, and
+  // show a recent failure again rather than re-sending it.
+  useEffect(() => {
+    if (!aiReady || !dashboardKey) return;
+    const running = reviewRunner.running(dashboardKey);
+    if (running) {
+      void runReview(query, false);
+      return;
+    }
+    if (!provider.configured || !needsRefresh || !consented) return;
+    const failure = reviewRunner.recentFailure(dashboardKey);
+    if (failure) {
+      setReviewError(failure);
+      return;
+    }
+    void runReview(query, false);
+    // `query` is folded into `dashboardKey`; re-running on its identity alone
+    // would fire again for the same window.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aiReady, dashboardKey, provider.configured, needsRefresh, consented, runReview]);
+
+  const reviewStatus: ReviewStatus = generating
+    ? "generating"
+    : aiReady && provider.configured && !consented && needsRefresh && reviewError === null
+      ? "needsConsent"
+      : "idle";
+
+  const retryReview = useCallback(() => {
+    void runReview(query, true);
+  }, [query, runReview]);
+
+  const consent = useCallback(async () => {
     await onAcknowledgeAiReviewDisclosure();
     setAcknowledgedLocally(true);
-    setDisclosureOpen(false);
-    await generateReview();
-  }, [generateReview, onAcknowledgeAiReviewDisclosure]);
+  }, [onAcknowledgeAiReviewDisclosure]);
 
   if (loading && !dashboard) {
     return (
@@ -940,7 +1023,7 @@ export default function ReadingStats({
         ))}
       </section>
 
-      <ReviewPanel review={dashboard.cachedReview} pendingReason={dashboard.reviewPendingReason} provider={provider} labels={labels} generating={generating} error={reviewError} onGenerate={requestGenerate} autoOffer={autoOffer} onAcceptAuto={() => void acceptAuto()} onDeclineAuto={() => void declineAuto()} />
+      <ReviewPanel review={dashboard.cachedReview} pendingReason={dashboard.reviewPendingReason} provider={provider} labels={labels} status={reviewStatus} scoped={bookId !== null} error={reviewError} onRetry={retryReview} onConsent={() => void consent()} autoOffer={autoOffer} onAcceptAuto={() => void acceptAuto()} onDeclineAuto={() => void declineAuto()} />
 
       {view === "history"
         ? <BookHistory books={dashboard.books} labels={labels} onOpenBook={onOpenBook} />
@@ -985,26 +1068,6 @@ export default function ReadingStats({
       </Modal>
     ) : null}</Presence>
 
-    <Presence>{disclosureOpen ? (
-      <Modal
-        title={labels.aiDisclosureTitle}
-        description={labels.aiDisclosureDescription}
-        onClose={() => setDisclosureOpen(false)}
-        footer={(
-          <>
-            <Button variant="secondary" size="sm" onClick={() => setDisclosureOpen(false)}>{labels.close}</Button>
-            <Button size="sm" onClick={() => void confirmDisclosure()}>{labels.aiDisclosureConfirm}</Button>
-          </>
-        )}
-      >
-        <dl className="space-y-3 rounded-lg bg-bg-input p-4 text-caption leading-5">
-          <div><dt className="font-semibold text-text-primary">{labels.aiDisclosureProvider}</dt><dd className="text-text-muted">{provider.name} · {provider.model}</dd></div>
-          <div><dt className="font-semibold text-text-primary">{labels.aiDisclosureData}</dt><dd className="text-text-muted">{labels.aiDisclosureDataValue}</dd></div>
-          <div><dt className="font-semibold text-text-primary">{labels.aiDisclosureExcludes}</dt><dd className="text-text-muted">{labels.aiDisclosureExcludesValue}</dd></div>
-          <div><dt className="font-semibold text-text-primary">{labels.aiDisclosureBilling}</dt><dd className="text-text-muted">{provider.billingNotice}</dd></div>
-        </dl>
-      </Modal>
-    ) : null}</Presence>
     </>
   );
 

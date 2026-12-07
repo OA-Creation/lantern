@@ -160,6 +160,12 @@ export interface AutoReviewOffer {
    * is a script, not an observation.
    */
   manualRuns: number;
+  /**
+   * The reader has the automatic review job switched on — they have already
+   * agreed to these facts going to their AI service on their behalf, so the
+   * page does not ask a second time before writing its own review.
+   */
+  autoEnabled?: boolean;
 }
 
 export interface ReadingStatsAdapter {
@@ -252,9 +258,8 @@ export interface ReadingStatsLabels {
   aiBadge: string;
   aiReviewHeading: string;
   aiReviewDescription: string;
-  aiGenerate: string;
-  aiRefresh: string;
-  aiGenerating: string;
+  aiWriting: string;
+  aiUpdating: string;
   aiGeneratedBy: string;
   aiDisclosureTitle: string;
   aiDisclosureDescription: string;

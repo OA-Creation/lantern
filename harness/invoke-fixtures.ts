@@ -935,7 +935,30 @@ export const FIXTURES: Record<string, Fixture> = {
   record_reading_session: { recorded: true },
   checkpoint_reading_session: { recorded: true },
   record_reading_behavior_batch: { recorded: 0 },
-  generate_reading_review: null,
+  // The page writes its review on its own when it opens. `?review=` holds
+  // it in one state for a look: `slow` stays writing, `offline` / `quota` /
+  // `failed` fail that way, `consent` turns the automatic job off so the
+  // one-time consent shows.
+  generate_reading_review: ({ query }: Args) => {
+    const mode = harnessParam("review");
+    if (mode === "offline" || mode === "quota" || mode === "failed") {
+      return Promise.reject(new Error(mode === "quota" ? "quota exceeded" : mode === "offline" ? "network offline" : "provider error"));
+    }
+    const facts = resolveFixture("get_reading_stats_dashboard", { query }) as { facts: unknown };
+    const review = {
+      narrative: harnessParam("lang") === "zh"
+        ? "这段时间你读得很稳：二十天里有十五天翻开了书，大多在晚上九点前后。《傲慢与偏见》占了七成时间，已经读完一本。"
+        : "A steady stretch: you opened a book on fifteen of twenty days, mostly around nine in the evening. Pride and Prejudice took about seventy percent of the time, and one book is finished.",
+      facts: facts.facts,
+      providerProfileId: "harness",
+      provider: "OpenAI",
+      model: "gpt-5-mini",
+      updatedAt: Date.now(),
+    };
+    return new Promise((resolve) => {
+      if (mode !== "slow") setTimeout(() => resolve(review), 1_200);
+    });
+  },
 
   /* ---------------------------------------------------------------- *
    * AI
@@ -1659,7 +1682,7 @@ export const FIXTURES: Record<string, Fixture> = {
     jobs: [
       ["grounding_context", "book_imported", true, 412, 1_160_000],
       ["person_aliases", "book_imported", true, 2, 1_800],
-      ["reading_review", "book_finished", true, 3, 18_400],
+      ["reading_review", "book_finished", harnessParam("review") !== "consent", 3, 18_400],
       ["review_pile_curation", "daily", false, 0, 0],
       ["followup_difficulty", "batch", true, 11, 5_900],
       ["user_profile", "batch", true, 2, 7_300],
