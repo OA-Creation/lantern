@@ -13,6 +13,7 @@ import { MoreHorizontal } from "../icons.ts";
 import { useLongPress } from "../../hooks/useLongPress";
 import { anchorTransformOrigin } from "../motion";
 import { useBookMeta } from "./useBookMeta";
+import Block from "../ui/Block";
 
 /**
  * The 「书页」 list the 笔记 and 讨论 pages share, on the phone and the desktop
@@ -42,16 +43,21 @@ export function BookPageGroup({ bookId, title: carried, untitled, countLabel, ch
   const meta = useBookMeta(bookId);
   const title = (bookId && (carried || meta?.title)) || untitled;
   const byline = [meta?.author, countLabel].filter(Boolean).join(" · ");
+  const header = (
+    <header className="mb-3 flex items-center gap-3.5 px-1">
+      <BookTile title={title} cover={meta?.cover ?? null} outside={!bookId} />
+      <div className="min-w-0">
+        <h2 className="truncate font-serif text-title leading-snug text-text-primary">{title}</h2>
+        <p className="mt-0.5 truncate text-caption text-text-muted">{byline}</p>
+      </div>
+    </header>
+  );
   return (
-    <section data-book-page-group className="mt-12 first:mt-2">
-      <header className="mb-6 flex items-center gap-3.5">
-        <BookTile title={title} cover={meta?.cover ?? null} outside={!bookId} />
-        <div className="min-w-0">
-          <h2 className="truncate font-serif text-title leading-snug text-text-primary">{title}</h2>
-          <p className="mt-0.5 truncate text-caption text-text-muted">{byline}</p>
-        </div>
-      </header>
-      <div className="flex flex-col gap-8">{children}</div>
+    <section data-book-page-group className="mt-8 first:mt-2">
+      {header}
+      <Block divided>
+        {children}
+      </Block>
     </section>
   );
 }
@@ -109,7 +115,7 @@ export function BookPageEntry({ onOpen, label, actions, children, after }: BookP
   };
 
   return (
-    <article data-book-page-entry className="group/entry">
+    <article data-book-page-entry className="group/entry px-4 py-3.5">
       <div className="flex items-start gap-2">
         {/* Not a <button>: an answer can render block elements, which HTML
             forbids inside one. */}
