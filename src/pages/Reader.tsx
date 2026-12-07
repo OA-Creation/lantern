@@ -179,6 +179,7 @@ import { supportsContinuousReadAloud } from "../components/continuous-read-aloud
 import { platform } from "../services/platform";
 import { TOP_INSET_SLIM as TOP_INSET } from "../utils/top-inset";
 import Spinner from "../components/ui/Spinner";
+import { markShelfAutoStatusSeen } from "../hooks/useShelfAutoStatus";
 
 // The reader header reserves room for whatever the OS puts above it. On macOS
 // that is the traffic lights, and the reserve doubles as the drag region. On a
@@ -256,6 +257,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     });
   }, []);
   const [book, setBook] = useState<Book | null>(null);
+  // The shelf's 「整理好了」 has done its job once the book is open.
+  const openedBookId = book?.id;
+  useEffect(() => {
+    if (openedBookId) markShelfAutoStatusSeen(openedBookId).catch(() => {});
+  }, [openedBookId]);
   // The trip that brought the reader into this book from another one's chat,
   // and the two things that can go wrong with it: the sentence not being
   // findable in the chapter, and the quoted book no longer being on the shelf.

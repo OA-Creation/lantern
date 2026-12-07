@@ -254,24 +254,43 @@ pub(crate) fn get_setting_value(db: &Db, key: &str) -> AppResult<Option<String>>
 }
 
 #[tauri::command]
-pub fn set_setting(
+pub fn set_setting<R: tauri::Runtime>(
     key: String,
     value: String,
+    app: tauri::AppHandle<R>,
     db: State<'_, Db>,
     sync: State<'_, SyncWriter>,
 ) -> AppResult<()> {
     let mut settings = HashMap::new();
     settings.insert(key, value);
-    set_settings_bulk_inner(&settings, &db, &sync)
+    set_settings_bulk(settings, app, db, sync)
 }
 
 #[tauri::command]
-pub fn set_settings_bulk(
+pub fn set_settings_bulk<R: tauri::Runtime>(
     settings: HashMap<String, String>,
+    app: tauri::AppHandle<R>,
     db: State<'_, Db>,
     sync: State<'_, SyncWriter>,
 ) -> AppResult<()> {
-    set_settings_bulk_inner(&settings, &db, &sync)
+    let newly_chosen = background_newly_chosen(&settings, &db);
+    set_settings_bulk_inner(&settings, &db, &sync)?;
+    if newly_chosen {
+        crate::commands::shelf_auto_status::queue_shelf(&app);
+    }
+    Ok(())
+}
+
+/// Whether this write picks a background model where there was none: the
+/// moment background work may start, so the shelf's books are queued.
+fn background_newly_chosen(settings: &HashMap<String, String>, db: &Db) -> bool {
+    settings
+        .get(router::BACKGROUND_PROFILE_KEY)
+        .is_some_and(|value| !value.trim().is_empty())
+        && get_setting_value(db, router::BACKGROUND_PROFILE_KEY)
+            .ok()
+            .flatten()
+            .is_none_or(|value| value.trim().is_empty())
 }
 
 /// Write global settings, publishing only the whitelisted keys.

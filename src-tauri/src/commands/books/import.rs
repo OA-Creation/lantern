@@ -611,6 +611,8 @@ fn import_user_selected_path(
         // which is the first moment their text exists.
         crate::commands::book_difficulty::schedule_book_difficulty(app.clone(), book.id.clone());
     }
+    // The `BookImported` AI jobs, once the index above is ready.
+    crate::commands::shelf_auto_status::on_book_imported(app, &book.id);
     resolve_book_paths(&mut book, db, Some(app))?;
     Ok(Imported::New(book))
 }

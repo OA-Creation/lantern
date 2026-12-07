@@ -1,0 +1,511 @@
+use rusqlite::params;
+use tempfile::TempDir;
+
+use super::*;
+
+fn test_db() -> (TempDir, Db) {
+    let directory = TempDir::new().unwrap();
+    let db = Db::init(directory.path()).unwrap();
+    (directory, db)
+}
+
+fn insert_book(db: &Db, id: &str) {
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO books (
+                 id, title, author, file_path, source_format, render_format,
+                 status, progress, created_at, updated_at
+             ) VALUES (?1, 'Title', 'Author', 'books/b.epub', 'epub', 'epub', 'unread', 0, 1, 1)",
+            params![id],
+        )
+        .unwrap();
+}
+
+fn set(db: &Db, key: &str, value: &str) {
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )
+        .unwrap();
+}
+
+fn choose_background(db: &Db) {
+    set(db, crate::ai::router::BACKGROUND_PROFILE_KEY, "profile-1");
+}
+
+fn follow(db: &Db, book_id: &str, entry: Entry) {
+    update_ledger(db, |ledger| {
+        ledger.insert(book_id.to_string(), entry);
+    })
+    .unwrap();
+}
+
+fn chunks(db: &Db, book_id: &str, lines: &[Option<&str>]) {
+    let conn = db.conn.lock().unwrap();
+    for (index, line) in lines.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO book_chunks (id, book_id, chunk_index, section_index, section_title,
+                 text, snippet, token_estimate, created_at, context_line)
+             VALUES (?1, ?2, ?3, 0, 'One', 'text', 'text', 10, 1, ?4)",
+            params![format!("{book_id}-{index}"), book_id, index as i64, line],
+        )
+        .unwrap();
+    }
+}
+
+fn difficulty(db: &Db, book_id: &str, status: &str) {
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO book_difficulty (book_id, status) VALUES (?1, ?2)",
+            params![book_id, status],
+        )
+        .unwrap();
+}
+
+fn statuses(db: &Db) -> Vec<ShelfAutoStatus> {
+    load_statuses(db, None, &RunnerView::default()).unwrap()
+}
+
+fn states(status: &ShelfAutoStatus) -> Vec<(String, AutoState)> {
+    status
+        .items
+        .iter()
+        .map(|item| (item.job.clone(), item.state))
+        .collect()
+}
+
+#[test]
+fn nothing_is_said_without_a_background_model() {
+    let (_dir, db) = test_db();
+    insert_book(&db, "book");
+    follow(&db, "book", Entry::default());
+    assert!(statuses(&db).is_empty());
+}
+
+#[test]
+fn a_new_book_waits_with_every_import_job_counted() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    follow(&db, "book", Entry::default());
+    let list = statuses(&db);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].state, AutoState::Queued);
+    assert_eq!(
+        states(&list[0]),
+        vec![
+            (DIFFICULTY.to_string(), AutoState::Queued),
+            (context::JOB_ID.to_string(), AutoState::Queued),
+            (aliases::JOB_ID.to_string(), AutoState::Queued),
+            ("pregloss".to_string(), AutoState::Queued),
+            ("sentence_gloss".to_string(), AutoState::Queued),
+        ]
+    );
+}
+
+#[test]
+fn a_chinese_book_counts_weave_instead_of_the_english_aids() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    db.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE books SET language = 'zh-CN' WHERE id = 'book'", [])
+        .unwrap();
+    follow(&db, "book", Entry::default());
+    let jobs: Vec<String> = statuses(&db)[0]
+        .items
+        .iter()
+        .map(|item| item.job.clone())
+        .collect();
+    assert_eq!(
+        jobs,
+        vec![DIFFICULTY, context::JOB_ID, aliases::JOB_ID, "weave"]
+    );
+}
+
+#[test]
+fn a_reading_aid_under_way_shows_its_sections() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    let mut entry = Entry::default();
+    entry.progress.insert("pregloss".to_string(), [12, 30]);
+    follow(&db, "book", entry);
+    let runner = RunnerView {
+        current: Some("book".to_string()),
+        job: Some("pregloss".to_string()),
+    };
+    let list = load_statuses(&db, None, &runner).unwrap();
+    let pregloss = list[0]
+        .items
+        .iter()
+        .find(|item| item.job == "pregloss")
+        .unwrap();
+    assert_eq!(pregloss.state, AutoState::Running);
+    assert_eq!((pregloss.done, pregloss.total), (Some(12), Some(30)));
+}
+
+#[test]
+fn the_book_the_runner_is_on_reads_as_running_with_its_chunk_count() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    difficulty(&db, "book", "done");
+    chunks(&db, "book", &[Some("a"), Some(""), None, None]);
+    follow(&db, "book", Entry::default());
+    let runner = RunnerView {
+        current: Some("book".to_string()),
+        job: None,
+    };
+    let list = load_statuses(&db, None, &runner).unwrap();
+    assert_eq!(list[0].state, AutoState::Running);
+    let context = &list[0].items[1];
+    // The `''` sentinel was asked and is never asked again: done.
+    assert_eq!((context.done, context.total), (Some(2), Some(4)));
+}
+
+#[test]
+fn a_switched_off_job_is_left_out_and_all_off_says_nothing() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    follow(&db, "book", Entry::default());
+    crate::commands::auto_analysis::set_enabled_inner(&db, aliases::JOB_ID, false).unwrap();
+    let list = statuses(&db);
+    assert_eq!(list[0].items.len(), 4);
+    for job in ALL_JOBS {
+        crate::commands::auto_analysis::set_enabled_inner(&db, job, false).unwrap();
+    }
+    assert!(statuses(&db).is_empty());
+}
+
+#[test]
+fn a_stop_names_its_error_and_outranks_waiting() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    difficulty(&db, "book", "done");
+    let mut entry = Entry::default();
+    entry
+        .failed
+        .insert(context::JOB_ID.to_string(), "AI error: quota".to_string());
+    follow(&db, "book", entry);
+    let list = statuses(&db);
+    assert_eq!(list[0].state, AutoState::Failed);
+    assert_eq!(list[0].items[1].error.as_deref(), Some("AI error: quota"));
+}
+
+#[test]
+fn a_too_short_count_and_an_unindexable_book_drop_out_of_the_total() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "short");
+    difficulty(&db, "short", "too_short");
+    follow(&db, "short", Entry::default());
+    insert_book(&db, "scan");
+    follow(
+        &db,
+        "scan",
+        Entry {
+            skipped: ALL_JOBS.iter().map(|job| job.to_string()).collect(),
+            ..Entry::default()
+        },
+    );
+    let list = statuses(&db);
+    assert_eq!(
+        list.len(),
+        1,
+        "a book with nothing that applies says nothing"
+    );
+    assert_eq!(list[0].book_id, "short");
+    assert_eq!(
+        list[0].items.len(),
+        4,
+        "difficulty is left out, the four AI jobs stay"
+    );
+}
+
+#[test]
+fn done_shows_until_opened_then_the_book_leaves_the_ledger() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    difficulty(&db, "book", "done");
+    chunks(&db, "book", &[Some("a")]);
+    follow(
+        &db,
+        "book",
+        Entry {
+            done: ALL_JOBS.iter().map(|job| job.to_string()).collect(),
+            ..Entry::default()
+        },
+    );
+    assert_eq!(statuses(&db)[0].state, AutoState::Done);
+    assert!(mark_seen(&db, "book").unwrap());
+    assert!(statuses(&db).is_empty());
+    assert!(read_ledger(&db.reader()).is_empty());
+}
+
+#[test]
+fn a_book_opened_while_running_leaves_as_soon_as_it_finishes() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    difficulty(&db, "book", "done");
+    follow(&db, "book", Entry::default());
+    mark_seen(&db, "book").unwrap();
+    assert_eq!(statuses(&db)[0].state, AutoState::Queued);
+    update_ledger(&db, |ledger| {
+        ledger.get_mut("book").unwrap().done = ALL_JOBS.iter().map(|job| job.to_string()).collect();
+    })
+    .unwrap();
+    assert!(statuses(&db).is_empty());
+}
+
+#[test]
+fn a_deleted_book_is_forgotten() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    follow(&db, "gone", Entry::default());
+    assert!(statuses(&db).is_empty());
+    assert!(read_ledger(&db.reader()).is_empty());
+}
+
+#[test]
+fn asking_for_some_books_answers_only_for_those() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    for id in ["a", "b"] {
+        insert_book(&db, id);
+        follow(&db, id, Entry::default());
+    }
+    let list = load_statuses(&db, Some(&["b".to_string()]), &RunnerView::default()).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].book_id, "b");
+}
+
+#[test]
+fn the_ledger_stays_off_the_sync_whitelist() {
+    assert!(!crate::sync::events::is_syncable_setting(false, LEDGER_KEY));
+}
+
+/// The real runner against a fake OpenAI-shaped model: a refused key stops
+/// the book with the error the shelf shows, and after 「重试」 the same book
+/// runs through. Chat answers one fixed line, so the alias pass may reject
+/// it; the locators and the reading aids still finish.
+mod flow {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use tauri::Manager;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::secrets::Secrets;
+    use crate::sync::writer::SyncWriter;
+
+    async fn fake_model(refuse: Arc<AtomicBool>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let refuse = Arc::clone(&refuse);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 8192];
+                    loop {
+                        let read = stream.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map(|value| value.trim().parse::<usize>().unwrap())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    let response = if refuse.load(Ordering::SeqCst) {
+                        let body = r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Mr. Bennet at Longbourn\"}}]}\n\ndata: [DONE]\n\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    fn write_book(directory: &std::path::Path) {
+        let paragraph = |chapter: usize, n: usize| {
+            format!("<p>Chapter {chapter}, paragraph {n}: it is a truth universally acknowledged that a single man in possession of a good fortune must be in want of a wife, however little known the feelings or views of such a man may be.</p>")
+        };
+        let chapter = |number: usize| {
+            format!(
+                "<html><body>{}</body></html>",
+                (0..30).map(|n| paragraph(number, n)).collect::<String>()
+            )
+        };
+        std::fs::create_dir_all(directory.join("books")).unwrap();
+        let file = std::fs::File::create(directory.join("books/book.epub")).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        let (one, two) = (chapter(1), chapter(2));
+        for (name, contents) in [
+            ("mimetype", "application/epub+zip"),
+            ("META-INF/container.xml", "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"),
+            ("OEBPS/content.opf", "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"2.0\" unique-identifier=\"id\"><metadata><dc:identifier id=\"id\">test</dc:identifier><dc:title>Test</dc:title><dc:language>en</dc:language></metadata><manifest><item id=\"c1\" href=\"one.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"c2\" href=\"two.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>"),
+            ("OEBPS/one.xhtml", one.as_str()),
+            ("OEBPS/two.xhtml", two.as_str()),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    async fn run_until_finished(app: &tauri::AppHandle<tauri::test::MockRuntime>, book_id: &str) {
+        for _ in 0..600 {
+            match run_book(app, book_id).await.unwrap() {
+                Ran::Finished => return,
+                Ran::NotReady => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+        panic!("the book never got its turn");
+    }
+
+    fn state_of(db: &Db, job: &str) -> AutoItem {
+        let list = load_statuses(db, None, &RunnerView::default()).unwrap();
+        list[0]
+            .items
+            .iter()
+            .find(|item| item.job == job)
+            .unwrap()
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_stops_the_book_and_a_retry_runs_it_through() {
+        let directory = TempDir::new().unwrap();
+        write_book(directory.path());
+        let db = Db::init(directory.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let refuse = Arc::new(AtomicBool::new(true));
+        let base = fake_model(Arc::clone(&refuse)).await;
+        let profile = crate::ai::router::create_profile_with_api_mode(
+            &db,
+            "Fake".into(),
+            "custom".into(),
+            "api_key".into(),
+            Some(base),
+            "chat_completions".into(),
+            "model-a".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        crate::ai::router::add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".into(),
+            "secret".into(),
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO books (id, title, author, language, file_path, source_format, render_format,
+                     source_file_path, status, progress, created_at, updated_at)
+                 VALUES ('flow-book', 'Test', 'Author', 'en', 'books/book.epub', 'epub', 'epub',
+                     'books/book.epub', 'unread', 0, 1, 1);
+                 INSERT INTO settings (key, value) VALUES ('ai_background_profile_id', '{}');",
+                profile.id
+            ))
+            .unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(secrets);
+        app.manage(SyncWriter::new("dev-A".to_string()));
+        follow(&db, "flow-book", Entry::default());
+
+        // Waiting before its turn.
+        assert_eq!(statuses(&db)[0].state, AutoState::Queued);
+
+        run_until_finished(app.handle(), "flow-book").await;
+        let list = statuses(&db);
+        assert_eq!(list[0].state, AutoState::Failed, "{list:?}");
+        let context = state_of(&db, context::JOB_ID);
+        assert_eq!(context.state, AutoState::Failed);
+        assert!(context.error.is_some());
+
+        // 「重试」 with a working key.
+        refuse.store(false, Ordering::SeqCst);
+        // The reader puts in a working key: the stored one is usable again.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE ai_credentials SET state = 'active', cooldown_until = NULL;
+                 UPDATE ai_profiles SET state = 'active', cooldown_until = NULL;",
+            )
+            .unwrap();
+        update_ledger(&db, |ledger| {
+            ledger.get_mut("flow-book").unwrap().failed.clear()
+        })
+        .unwrap();
+        run_until_finished(app.handle(), "flow-book").await;
+        let context = state_of(&db, context::JOB_ID);
+        assert_eq!(context.state, AutoState::Done, "{context:?}");
+        assert_eq!(context.done, context.total);
+        for job in ["pregloss", "sentence_gloss"] {
+            let item = state_of(&db, job);
+            assert!(
+                item.state == AutoState::Done,
+                "{job} ran through the whole book: {item:?}"
+            );
+            assert_eq!(item.done, item.total);
+        }
+        assert!(
+            statuses(&db)[0]
+                .items
+                .iter()
+                .all(|item| item.job != "weave"),
+            "an English book does not count the Chinese aid"
+        );
+    }
+}

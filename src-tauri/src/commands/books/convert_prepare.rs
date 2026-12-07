@@ -923,6 +923,7 @@ mod tests {
         crate::commands::settings::set_setting(
             key.to_string(),
             value.to_string(),
+            app.handle().clone(),
             app.state::<Db>(),
             app.state::<SyncWriter>(),
         )

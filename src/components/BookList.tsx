@@ -13,6 +13,8 @@ import DeleteBookDialog, { type DeleteBookNotePolicy } from "./DeleteBookDialog"
 import IndexManagerModal from "./IndexManagerModal";
 import LoadMoreSentinel from "./ui/LoadMoreSentinel";
 import { useShelfCoverage } from "../hooks/useShelfCoverage";
+import { showsShelfAutoLine, useShelfAutoStatus } from "../hooks/useShelfAutoStatus";
+import ShelfAutoStatusLine from "./ShelfAutoStatusLine";
 import { useLongPress } from "../hooks/useLongPress";
 import { toPlainText } from "../utils/plain-text";
 import { SortableBookItem } from "./BookSort";
@@ -65,6 +67,7 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
   const requestOpen = useBookOpenGate();
   const navigate = useNavigate();
   const coverageOf = useShelfCoverage();
+  const autoStatus = useShelfAutoStatus();
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -112,8 +115,12 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
   return (
     <>
       <div className="flex flex-col gap-4 p-page">
-        {books.map((book) => (
+        {books.map((book) => {
+          const auto = autoStatus.statusOf(book.id);
+          const autoLine = showsShelfAutoLine(auto, book.progress > 0 || book.status !== "unread") ? auto : null;
+          return (
           <SortableBookItem key={book.id} id={book.id} enabled={sortable} list>
+          <div className="relative">
           <button
             onClick={(event) => clickBook(event, book)}
             onContextMenu={(e) => handleContextMenu(e, book)}
@@ -146,7 +153,7 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
 
             {/* Info */}
             <div className="flex-1 min-w-0 h-[144px] flex flex-col">
-              <h3 className="text-title font-semibold text-text-primary tracking-[-0.44px] leading-[27px]">
+              <h3 className={`text-title font-semibold text-text-primary tracking-[-0.44px] leading-[27px] ${autoLine ? "pr-36" : ""}`}>
                 {book.title}
               </h3>
               <p className="text-callout text-text-secondary tracking-[-0.15px] leading-5">
@@ -212,8 +219,20 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
               </div>
             </div>
           </button>
+          {/* Beside the title, at the row's right: outside the row's button,
+              which opens the book. */}
+          {autoLine && (
+            <ShelfAutoStatusLine
+              view={autoLine}
+              title={book.title}
+              onRetry={() => autoStatus.retry(book.id)}
+              className="absolute right-4 top-4 max-w-36 justify-end"
+            />
+          )}
+          </div>
           </SortableBookItem>
-        ))}
+          );
+        })}
       </div>
 
       <Presence>{contextMenu && (

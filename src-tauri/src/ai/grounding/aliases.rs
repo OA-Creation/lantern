@@ -1356,6 +1356,14 @@ fn commit_auto_aliases(
 /// books build at once without either one waiting on the other for no reason.
 static RUNNING_BOOKS: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
 
+/// Whether a build pass is running for `book_id` right now.
+pub(crate) fn is_building(book_id: &str) -> bool {
+    RUNNING_BOOKS
+        .lock()
+        .ok()
+        .is_some_and(|running| running.as_ref().is_some_and(|set| set.contains(book_id)))
+}
+
 struct RunGuard {
     book_id: String,
 }

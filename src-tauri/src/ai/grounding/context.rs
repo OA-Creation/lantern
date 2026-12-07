@@ -554,7 +554,8 @@ impl Drop for RunGuard {
     }
 }
 
-fn running_book() -> Option<String> {
+/// The book identity sentences are being written for right now, if any.
+pub(crate) fn running_book() -> Option<String> {
     RUNNING_BOOK.lock().ok().and_then(|book| book.clone())
 }
 

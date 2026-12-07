@@ -166,7 +166,10 @@ pub const JOBS: &[AutoAnalysisJob] = &[
     },
     AutoAnalysisJob {
         id: crate::commands::pregloss::JOB_ID,
-        trigger: AutoAnalysisTrigger::ChapterOpened,
+        // Imported books are worked through whole in the background
+        // (`commands::shelf_auto_status`, user decision 2026-12-07); opening
+        // a chapter before its turn still does that chapter first.
+        trigger: AutoAnalysisTrigger::BookImported,
         // Makes reading itself easier, the same way for everyone; the
         // filtering to this reader's level happens locally and costs nothing.
         layer: AutoAnalysisLayer::Feature,
@@ -179,9 +182,9 @@ pub const JOBS: &[AutoAnalysisJob] = &[
     },
     AutoAnalysisJob {
         id: crate::commands::sentence_gloss::JOB_ID,
-        // Same cadence and cache as pregloss: the chapter being read and the
-        // next one, each paid for once.
-        trigger: AutoAnalysisTrigger::ChapterOpened,
+        // Same cadence and cache as pregloss: the whole book after import,
+        // and the chapter being read first; each paid for once.
+        trigger: AutoAnalysisTrigger::BookImported,
         layer: AutoAnalysisLayer::Feature,
         // Ships on, with its own switch (user decision 2026-12-03, reversing
         // 2026-11-30's "off"; see pregloss above).
@@ -191,7 +194,7 @@ pub const JOBS: &[AutoAnalysisJob] = &[
         id: crate::commands::weave::JOB_ID,
         // Pregloss's twin for Chinese books: same cadence, same reasons, and
         // on by default since 2026-12-03 like it.
-        trigger: AutoAnalysisTrigger::ChapterOpened,
+        trigger: AutoAnalysisTrigger::BookImported,
         layer: AutoAnalysisLayer::Feature,
         default_enabled: true,
     },
@@ -519,12 +522,18 @@ pub(crate) fn set_enabled_for_test(db: &Db, job_id: &str, enabled: bool) {
 /// upgrade prompt with "yes" should not leave behind a stored "no" that
 /// suppresses the prompt forever if they later switch it off again.
 #[tauri::command]
-pub fn set_auto_analysis_enabled(
+pub fn set_auto_analysis_enabled<R: tauri::Runtime>(
     job_id: String,
     enabled: bool,
+    app: tauri::AppHandle<R>,
     db: State<'_, Db>,
 ) -> AppResult<AutoAnalysisJobView> {
-    set_enabled_inner(&db, &job_id, enabled)
+    let view = set_enabled_inner(&db, &job_id, enabled)?;
+    // A book-wide job turned on works through the shelf's unfinished books.
+    if enabled && crate::commands::shelf_auto_status::ALL_JOBS.contains(&job_id.as_str()) {
+        crate::commands::shelf_auto_status::queue_shelf(&app);
+    }
+    Ok(view)
 }
 
 /// Flip every job's switch at once: the checklist's 「全部关闭」, and the
@@ -534,11 +543,16 @@ pub fn set_auto_analysis_enabled(
 /// want, on the screen that lists it). An existing reader's switches are
 /// never touched by an upgrade; only this explicit call changes them all.
 #[tauri::command]
-pub fn set_all_auto_analysis_enabled(
+pub fn set_all_auto_analysis_enabled<R: tauri::Runtime>(
     enabled: bool,
+    app: tauri::AppHandle<R>,
     db: State<'_, Db>,
 ) -> AppResult<AutoAnalysisConsole> {
-    set_all_enabled_inner(&db, enabled)
+    let console = set_all_enabled_inner(&db, enabled)?;
+    if enabled {
+        crate::commands::shelf_auto_status::queue_shelf(&app);
+    }
+    Ok(console)
 }
 
 pub(crate) fn set_all_enabled_inner(db: &Db, enabled: bool) -> AppResult<AutoAnalysisConsole> {

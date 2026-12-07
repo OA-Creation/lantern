@@ -323,7 +323,7 @@ where
 }
 
 /// The reader's vocabulary words still being learned, most recent first.
-fn vocab_hint(conn: &Connection) -> AppResult<Vec<String>> {
+pub(crate) fn vocab_hint(conn: &Connection) -> AppResult<Vec<String>> {
     let mut statement = conn.prepare(
         "SELECT lower(trim(word)) FROM vocab_words
          WHERE mastery != 'mastered'
@@ -380,44 +380,53 @@ pub async fn weave_section<R: Runtime>(
         from_char,
         to_char,
     );
-    if !mostly_han(&chunks) {
-        return visible_for(&db, &book_id, section_index);
+    fill_chunks(&app, &db, &secrets, &book_id, section_index, &chunks, &hint).await?;
+    visible_for(&db, &book_id, section_index)
+}
+
+/// Generates and caches whatever these chunks of one section are missing.
+/// `false` when the section is not in this job's language and nothing was
+/// asked. Shared by the command and the whole-book run
+/// (`commands::shelf_auto_status`); the caller checks the switch.
+pub(crate) async fn fill_chunks<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    section_index: i64,
+    chunks: &[PreglossChunk],
+    hint: &[String],
+) -> AppResult<bool> {
+    if !mostly_han(chunks) {
+        return Ok(false);
     }
-    let db_ref: &Db = &db;
-    let secrets_ref: &Secrets = &secrets;
-    ensure_chunks(
-        db_ref,
-        &book_id,
-        section_index,
-        &chunks,
-        &hint,
-        |messages| {
-            let app = app.clone();
-            async move {
-                crate::ai::router::complete_with_failover_cached(
-                    &app,
-                    db_ref,
-                    secrets_ref,
-                    &messages,
-                    Some(MAX_OUTPUT_TOKENS),
-                    crate::ai::router::AiRequestPurpose::BackgroundUtility,
-                    crate::ai::router::AiRetryMode::Automatic,
-                    None,
-                    None,
-                    "weave",
-                    // Must stay exactly `JOB_ID`: the auto-analysis console
-                    // totals spend by this tag.
-                    JOB_ID,
-                    true,
-                    None,
-                )
-                .await
-                .map(|completion| completion.text)
-            }
-        },
-    )
+    let (db_ref, secrets_ref) = (db, secrets);
+    ensure_chunks(db_ref, book_id, section_index, chunks, hint, |messages| {
+        let app = app.clone();
+        async move {
+            crate::ai::router::complete_with_failover_cached(
+                &app,
+                db_ref,
+                secrets_ref,
+                &messages,
+                Some(MAX_OUTPUT_TOKENS),
+                crate::ai::router::AiRequestPurpose::BackgroundUtility,
+                crate::ai::router::AiRetryMode::Automatic,
+                None,
+                None,
+                "weave",
+                // Must stay exactly `JOB_ID`: the auto-analysis console
+                // totals spend by this tag.
+                JOB_ID,
+                true,
+                None,
+            )
+            .await
+            .map(|completion| completion.text)
+        }
+    })
     .await?;
-    visible_for(db_ref, &book_id, section_index)
+    Ok(true)
 }
 
 #[cfg(test)]
