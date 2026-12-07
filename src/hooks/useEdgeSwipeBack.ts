@@ -29,6 +29,13 @@ export interface UseEdgeSwipeBackOptions {
    * mid-slide would read as a jump cut instead of a dismissal.
    */
   onBack: () => void;
+  /**
+   * Every painted frame of the drag and its settle: how far the page is off
+   * (0–1) and whether a finger still holds it. For a surface that shows what
+   * lies underneath as the page moves (the phone's settings stack), painted
+   * the same way as the page itself: straight to `style`, no re-render.
+   */
+  onFrame?: (fraction: number, dragging: boolean) => void;
 }
 
 export interface UseEdgeSwipeBackResult<T extends HTMLElement> {
@@ -69,6 +76,7 @@ const DRAG_SHADOW = "-12px 0 30px rgba(60,45,20,0.12)";
 export function useEdgeSwipeBack<T extends HTMLElement>({
   enabled,
   onBack,
+  onFrame,
 }: UseEdgeSwipeBackOptions): UseEdgeSwipeBackResult<T> {
   // The page element is tracked twice on purpose. Its arrival must re-run the
   // wiring effect below — BookDetails renders a placeholder until the book has
@@ -84,6 +92,7 @@ export function useEdgeSwipeBack<T extends HTMLElement>({
   // synchronous layout on every frame of the drag.
   const travelRef = useRef(1);
   const onBackRef = useRef(onBack);
+  const onFrameRef = useRef(onFrame);
   const settleTimerRef = useRef<number | null>(null);
   // Set by the wiring effect; lets the pointerdown handler (a stable memo
   // that cannot see the effect's `node`) force a pending back to finish
@@ -92,7 +101,8 @@ export function useEdgeSwipeBack<T extends HTMLElement>({
 
   useEffect(() => {
     onBackRef.current = onBack;
-  }, [onBack]);
+    onFrameRef.current = onFrame;
+  }, [onBack, onFrame]);
 
   // The constructor gets a placeholder — anything reading `travelRef.current`
   // here, even through a named closure, is a ref read reachable from render
@@ -126,6 +136,7 @@ export function useEdgeSwipeBack<T extends HTMLElement>({
       // on a page flush against the viewport edge means unwanted horizontal
       // overflow rather than an invisible shadow.
       node.style.boxShadow = offset > 0 ? DRAG_SHADOW : "";
+      onFrameRef.current?.(state.fraction, state.dragging);
     };
 
     measure();
@@ -149,6 +160,7 @@ export function useEdgeSwipeBack<T extends HTMLElement>({
       node.style.transition = "";
       node.style.transform = "";
       node.style.boxShadow = "";
+      onFrameRef.current?.(0, false);
     };
     const unsubscribeSettled = controller.subscribeSettled((outcome) => {
       if (outcome !== "back") return;
@@ -183,6 +195,7 @@ export function useEdgeSwipeBack<T extends HTMLElement>({
       node.style.transition = "";
       node.style.transform = "";
       node.style.boxShadow = "";
+      onFrameRef.current?.(0, false);
     };
   }, [enabled, controller, pageNode]);
 

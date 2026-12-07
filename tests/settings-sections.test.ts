@@ -4,6 +4,7 @@ import { build } from "esbuild";
 import { runInNewContext } from "node:vm";
 
 import {
+  hasPaneList,
   SETTINGS_HOME_GROUPS,
   SETTINGS_HOMES,
   SETTINGS_SECTION_ORDER,
@@ -29,10 +30,11 @@ const paneKey = (pane: SettingsPane) => (pane.view ? `${pane.section}/${pane.vie
 const availableOnPhone = (pane: SettingsPane) =>
   pane.section !== "mcp" && pane.view !== "ocr" && pane.view !== "embedding";
 
-test("seven entries: the five everyday ones, then 高级 and 关于", () => {
+test("seven entries, in three blocks on a phone (N1, 12-07)", () => {
   assert.deepEqual(ids(SETTINGS_HOMES), ["general", "reading", "learning", "ai", "library", "advanced", "about"]);
   assert.deepEqual(SETTINGS_HOME_GROUPS, [
-    ["general", "reading", "learning", "ai", "library"],
+    ["general", "reading", "learning"],
+    ["ai", "library"],
     ["advanced", "about"],
   ]);
   assert.deepEqual(SETTINGS_HOME_GROUPS.flat().sort(), ids(SETTINGS_HOMES).sort());
@@ -137,4 +139,15 @@ test("library navigation and pane copy match the platform's actual sync capabili
     assert.equal(library.labelKey, hasSync ? "settings.library.title" : "settings.library.titleNoSync");
     assert.equal(library.subtitleKey, hasSync ? "settings.library.subtitle" : "settings.library.subtitleNoSync");
   }
+});
+
+test("a phone opens 阅读, 学习, AI and 高级 on a list of their panes, each with a line under it", () => {
+  const listed = SETTINGS_HOMES.filter(hasPaneList).map((home) => home.id);
+  assert.deepEqual(listed, ["reading", "learning", "ai", "advanced"]);
+  for (const home of SETTINGS_HOMES.filter(hasPaneList)) {
+    for (const pane of home.panes) assert.ok(pane.subtitleKey, `${home.id}: ${pane.labelKey} has no line`);
+  }
+  // A home left with one pane on some platform opens on it.
+  const reading = SETTINGS_HOMES.find((home) => home.id === "reading")!;
+  assert.equal(hasPaneList({ ...reading, panes: reading.panes.slice(0, 1) }), false);
 });

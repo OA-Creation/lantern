@@ -484,7 +484,10 @@ export default function ProfileContent({ embedded = false }: ProfileContentProps
               at the full width, so it stays within two lines (12-03). On a
               phone the buttons wrap under the title. */}
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-            <h1 className={`${embedded ? "text-title" : "text-display"} min-w-0 font-semibold text-text-primary`}>{t("profile.title")}</h1>
+            {/* In the phone's settings the nav bar already carries the title. */}
+            {!(embedded && isNarrow) && (
+              <h1 className={`${embedded ? "text-title" : "text-display"} min-w-0 font-semibold text-text-primary`}>{t("profile.title")}</h1>
+            )}
             <div className="flex shrink-0 flex-wrap items-center gap-2">
               {/* Off means the summariser is not running; offering to run it once
                   anyway would contradict the line right above. */}

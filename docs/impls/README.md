@@ -6,6 +6,9 @@ Detailed implementation plans for features and bug fixes. Numbers match the corr
 
 ## Active — still owes work
 
+- [Phone settings: pages pushed one over another](settings-push-layers.md) — PR2 of the
+  12-07 layers plan (N1). Owes PR3 (other pages' content in blocks) and a feel on a real
+  phone: the push, the drag back and Android's back key.
 - [Built-in AI model catalog and automatic routing](built-in-ai-model-catalog-and-routing.md) —
   Phases 1–3 shipped, and the DeepSeek connect path passed a manual run on 2026-08-03.
   Seven acceptance items are still open because that run could not reach them (clean
