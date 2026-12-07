@@ -130,15 +130,15 @@ jobs:
         os: [macos-26, macos-15]
     steps:
       - uses: actions/checkout@v4
-      - name: Two bare .apps, one with the catalog and one with only the .icns
+      - name: Bare .apps with and without the catalog
         run: |
           set -euo pipefail
           sw_vers
           NAME="$(xcrun assetutil --info src-tauri/icons/Assets.car | jq -r '[.[] | select(.AssetType == "Icon Image")][0].Name')"
           echo "icon name in the catalog: $NAME"; test -n "$NAME" && test "$NAME" != null
-          make() { # <dir> <extra Info.plist keys>
+          make() { # <dir> <extra Info.plist keys> [<icns>]
             mkdir -p "$1/Contents/MacOS" "$1/Contents/Resources"
-            cp src-tauri/icons/icon.icns "$1/Contents/Resources/"
+            cp "${3:-src-tauri/icons/icon.icns}" "$1/Contents/Resources/icon.icns"
             printf '#!/bin/sh\nexit 0\n' > "$1/Contents/MacOS/probe"; chmod +x "$1/Contents/MacOS/probe"
             printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>' \
               '<key>CFBundleExecutable</key><string>probe</string>' \
@@ -154,12 +154,21 @@ jobs:
           make "$BOTH" "<key>CFBundleIconName</key><string>$NAME</string>"
           cp src-tauri/icons/Assets.car "$BOTH/Contents/Resources/"
           make "$ICNS" ""
-          echo "BOTH=$BOTH" >> "$GITHUB_ENV"; echo "ICNS=$ICNS" >> "$GITHUB_ENV"
+          # The catalog beside a stranger's .icns (the system's generic app
+          # icon): if this bundle still shows our picture, the system drew it
+          # from the catalog. Comparing the catalog bundle with the .icns-only
+          # one cannot tell, now that both carry the same flat portrait and
+          # differ only by the system's edge highlight.
+          GENERIC=/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns; test -f "$GENERIC"
+          PROBE="$RUNNER_TEMP/Probe $RANDOM.app"
+          make "$PROBE" "<key>CFBundleIconName</key><string>$NAME</string>" "$GENERIC"
+          cp src-tauri/icons/Assets.car "$PROBE/Contents/Resources/"
+          echo "BOTH=$BOTH" >> "$GITHUB_ENV"; echo "ICNS=$ICNS" >> "$GITHUB_ENV"; echo "PROBE=$PROBE" >> "$GITHUB_ENV"
       - name: Ask the system to draw them
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/system-icon"; mkdir -p "$OUT"
-          SOURCES=("both=$BOTH" "icns=$ICNS")
+          SOURCES=("both=$BOTH" "icns=$ICNS" "probe=$PROBE")
           if [ "${{ matrix.os }}" = macos-26 ]; then
             # What Icon Composer itself draws for the document.
             ICTOOL="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
@@ -167,7 +176,7 @@ jobs:
             SOURCES+=("ictool=$OUT/ictool.png")
           fi
           swift .github/scripts/system-icon.swift "$OUT" "${SOURCES[@]}" | tee "$OUT/diff.txt"
-          for n in both icns; do
+          for n in both icns probe; do
             sips -Z 256 "$OUT/$n-512.png" --out "$OUT/small-$n.png" >/dev/null
             echo "BEGIN-PNG ${{ matrix.os }}-$n.png"; base64 -b 120 -i "$OUT/small-$n.png"; echo "END-PNG ${{ matrix.os }}-$n.png"
           done
@@ -177,14 +186,12 @@ jobs:
           # "application" icon is nowhere near the .icns one.
           le "$(d both icns)" 20 || { echo "::error::the system does not show our icon for the bundle with the catalog"; exit 1; }
           if [ "${{ matrix.os }}" = macos-26 ]; then
-            # macOS 26 must draw from the catalog, not the .icns: the two
-            # bundles look different, and the one with the catalog is the
-            # closer one to Icon Composer's own picture of the document.
-            le 1 "$(d both icns)" || { echo "::error::macOS 26 shows the same picture with and without the catalog: it is not using Assets.car"; exit 1; }
-            le "$(d both ictool)" "$(d icns ictool)" || { echo "::error::the bundle with the catalog is no closer to Icon Composer's render than the .icns one"; exit 1; }
+            # macOS 26 must draw from the catalog: next to a generic .icns the
+            # bundle still shows our picture.
+            le "$(d probe icns)" 20 || { echo "::error::macOS 26 shows the .icns, not Assets.car, for a bundle carrying both"; exit 1; }
             echo "macOS 26 draws the icon from Assets.car"
           else
-            echo "on this older system the bundle with the catalog differs from the .icns-only one by $(d both icns)"
+            echo "on this older system: catalog vs .icns-only $(d both icns); catalog beside a generic .icns vs ours $(d probe icns) (small = drawn from the catalog)"
           fi
       - uses: actions/upload-artifact@v4
         if: always()
