@@ -47,6 +47,7 @@ pub mod review_piles;
 pub mod ocr;
 pub mod sentence_gloss;
 pub mod settings;
+pub mod shelf_auto_status;
 pub mod speech;
 pub mod remote_sync;
 pub mod sync;

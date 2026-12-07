@@ -423,14 +423,27 @@ pub async fn pregloss_section<R: Runtime>(
         from_char,
         to_char,
     );
-    // English books only for now; a Chinese chapter would spend tokens and
-    // come back empty.
-    if !mostly_latin(&chunks) {
-        return visible_for(&db, &book_id, section_index);
+    fill_chunks(&app, &db, &secrets, &book_id, section_index, &chunks).await?;
+    visible_for(&db, &book_id, section_index)
+}
+
+/// Generates and caches whatever these chunks of one section are missing.
+/// `false` when the section is not in this job's language and nothing was
+/// asked. Shared by the command and the whole-book run
+/// (`commands::shelf_auto_status`); the caller checks the switch.
+pub(crate) async fn fill_chunks<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    section_index: i64,
+    chunks: &[PreglossChunk],
+) -> AppResult<bool> {
+    if !mostly_latin(chunks) {
+        return Ok(false);
     }
-    let db_ref: &Db = &db;
-    let secrets_ref: &Secrets = &secrets;
-    ensure_chunks(db_ref, &book_id, section_index, &chunks, |messages| {
+    let (db_ref, secrets_ref) = (db, secrets);
+    ensure_chunks(db_ref, book_id, section_index, chunks, |messages| {
         let app = app.clone();
         async move {
             crate::ai::router::complete_with_failover_cached(
@@ -455,7 +468,7 @@ pub async fn pregloss_section<R: Runtime>(
         }
     })
     .await?;
-    visible_for(db_ref, &book_id, section_index)
+    Ok(true)
 }
 
 #[cfg(test)]

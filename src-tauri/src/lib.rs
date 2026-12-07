@@ -739,6 +739,7 @@ pub fn run() {
             commands::offline_dictionary::resume_pending(app.handle());
             commands::books::resume_interrupted_book_conversions(app.handle().clone());
             commands::book_difficulty::resume_interrupted_book_difficulty(app.handle().clone());
+            commands::shelf_auto_status::resume(app.handle().clone());
             // A discussion answer the app quit in the middle of keeps what it
             // wrote, marked 上次没写完. Before the webview can ask a new
             // question in that discussion, so the kept text stays above it.
@@ -899,6 +900,9 @@ pub fn run() {
             commands::coverage::get_vocab_profile,
             commands::coverage::get_book_unknown_words,
             commands::coverage::list_shelf_coverage,
+            commands::shelf_auto_status::list_shelf_auto_status,
+            commands::shelf_auto_status::mark_shelf_auto_status_seen,
+            commands::shelf_auto_status::retry_shelf_auto_status,
             commands::coverage::preview_vocab_profile_clear,
             commands::coverage::clear_vocab_profile,
             // Local reading history and optional AI prose (never synced)
