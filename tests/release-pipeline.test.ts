@@ -357,16 +357,53 @@ test("release.yml reads the notes file and no longer carries placeholder bodies"
   assert.match(workflow, /node scripts\/release-assets\.mjs/);
   // TestFlight rides the same tag, uploads only for a stable one.
   assert.match(workflow, /uses: \.\/\.github\/workflows\/ios-testflight\.yml/);
-  assert.match(workflow, /upload: \$\{\{ !contains\(inputs\.tag \|\| github\.ref_name, '-'\) \}\}/);
+  assert.match(workflow, /upload: \$\{\{ !contains\(github\.ref_type == 'tag' && github\.ref_name \|\| inputs\.tag, '-'\) \}\}/);
   // A rehearsal may never be a stable release.
   assert.match(workflow, /a rehearsal needs a pre-release tag name/);
-  // Android: the whole android-build.yml run, the release key only for a
-  // pushed tag, and the APK attached only when that run passed.
+  // Android: the whole android-build.yml run, the release key only on a tag
+  // (pushed, or dispatched on by release-tag.yml), and the APK attached only
+  // when that run passed.
   assert.match(workflow, /uses: \.\/\.github\/workflows\/android-build\.yml/);
-  assert.match(workflow, /release_key: \$\{\{ github\.event_name == 'push' \}\}/);
+  assert.match(workflow, /release_key: \$\{\{ github\.ref_type == 'tag' \}\}/);
   assert.match(workflow, /needs: \[prepare, build-macos, build-windows, build-android\]/);
   assert.match(workflow, /if: needs\.build-android\.result == 'success'/);
   assert.match(workflow, /--android-result "\$ANDROID_RESULT"/);
+});
+
+test("release-tag.yml checks everything before it tags, then runs release.yml on the tag", () => {
+  const workflow = repoFile(".github/workflows/release-tag.yml");
+  const release = repoFile(".github/workflows/release.yml");
+  assert.match(workflow, /^  workflow_dispatch:$/m);
+  assert.doesNotMatch(workflow, /^  (push|schedule|workflow_run|pull_request):/m);
+  // Only main's reviewed copy runs; the token gets exactly what it needs.
+  assert.match(workflow, /GITHUB_REF" != "refs\/heads\/main"/);
+  assert.match(workflow, /contents: write/);
+  assert.match(workflow, /actions: write/);
+  // Guards, in the step before the tag is created.
+  const tagStep = workflow.indexOf("git/tags");
+  for (const guard of [
+    /git\/ref\/tags\/\$tag/, // tag exists
+    /releases\/tags\/\$tag/, // release exists
+    /compare\/\$SHA\.\.\.main/, // on main
+    /"CI ok" "Queue ok"/,
+    /node scripts\/bump-version\.mjs --check/,
+    /node scripts\/release-notes\.mjs check "\$TAG"/,
+  ]) {
+    const at = workflow.search(guard);
+    assert.ok(at > 0 && at < tagStep, `${guard} runs before the tag is created`);
+  }
+  assert.match(workflow, /if: \$\{\{ !inputs\.dry_run \}\}/);
+  // The dispatch on the tag, and the tag removed again if it fails.
+  assert.match(workflow, /actions\/workflows\/release\.yml\/dispatches/);
+  assert.match(workflow, /-f ref="\$TAG"/);
+  assert.match(workflow, /-X DELETE "repos\/\$GH_REPO\/git\/refs\/tags\/\$TAG"/);
+  // release.yml runs a dispatch on a tag as a release, and carries the marker
+  // release-tag.yml looks for.
+  assert.ok(release.includes("github.ref_type == 'tag'"));
+  assert.match(release, /TAG: \$\{\{ github\.ref_type == 'tag' && github\.ref_name \|\| inputs\.tag \}\}/);
+  assert.match(release, /REHEARSAL: \$\{\{ github\.ref_type != 'tag' \}\}/);
+  assert.match(release, /SIGN_MAC: \$\{\{ github\.ref_type != 'tag' && inputs\.sign_mac == true \}\}/);
+  assert.doesNotMatch(release, /github\.event_name/);
 });
 
 test("android-build.yml signs with the release key only when release.yml asks", () => {
