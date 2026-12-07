@@ -644,7 +644,8 @@ async fn work<R: Runtime>(app: AppHandle<R>) {
 
 enum Ran {
     Finished,
-    /// The book's text is not indexed yet (a conversion still running).
+    /// The book's text is not indexed yet (a conversion still running), or
+    /// another run holds the job's slot: try again shortly.
     NotReady,
 }
 
@@ -693,6 +694,18 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         }
         if !crate::commands::auto_analysis::is_enabled(&db.reader(), job) {
             continue;
+        }
+        // Another run (the index manager, the whole-library batch, a
+        // discussion's backfill) holds the passage locators' one slot or this
+        // book's alias pass: theirs would return at once having done nothing
+        // here, so wait a turn instead of recording that as done.
+        let busy = if job == context::JOB_ID {
+            context::running_book().is_some()
+        } else {
+            aliases::is_building(book_id)
+        };
+        if busy {
+            return Ok(Ran::NotReady);
         }
         let outcome = if job == context::JOB_ID {
             let last = Mutex::new(Instant::now() - PROGRESS_EVENT_GAP);

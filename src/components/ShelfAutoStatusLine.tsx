@@ -202,7 +202,7 @@ function ShelfAutoDetails({
 
   if (coarse) {
     return (
-      <BottomSheet open onClose={onClose} title={title} description={t("shelfAuto.heading")}>
+      <BottomSheet open onClose={onClose} title={title}>
         <div className="px-4 pb-4">{body}</div>
       </BottomSheet>
     );

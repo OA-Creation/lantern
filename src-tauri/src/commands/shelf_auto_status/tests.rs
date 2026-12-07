@@ -298,3 +298,214 @@ fn asking_for_some_books_answers_only_for_those() {
 fn the_ledger_stays_off_the_sync_whitelist() {
     assert!(!crate::sync::events::is_syncable_setting(false, LEDGER_KEY));
 }
+
+/// The real runner against a fake OpenAI-shaped model: a refused key stops
+/// the book with the error the shelf shows, and after 「重试」 the same book
+/// runs through. Chat answers one fixed line, so the alias pass may reject
+/// it; the locators and the reading aids still finish.
+mod flow {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use tauri::Manager;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::secrets::Secrets;
+    use crate::sync::writer::SyncWriter;
+
+    async fn fake_model(refuse: Arc<AtomicBool>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let refuse = Arc::clone(&refuse);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 8192];
+                    loop {
+                        let read = stream.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map(|value| value.trim().parse::<usize>().unwrap())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    let response = if refuse.load(Ordering::SeqCst) {
+                        let body = r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Mr. Bennet at Longbourn\"}}]}\n\ndata: [DONE]\n\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    fn write_book(directory: &std::path::Path) {
+        let paragraph = |chapter: usize, n: usize| {
+            format!("<p>Chapter {chapter}, paragraph {n}: it is a truth universally acknowledged that a single man in possession of a good fortune must be in want of a wife, however little known the feelings or views of such a man may be.</p>")
+        };
+        let chapter = |number: usize| {
+            format!(
+                "<html><body>{}</body></html>",
+                (0..30).map(|n| paragraph(number, n)).collect::<String>()
+            )
+        };
+        std::fs::create_dir_all(directory.join("books")).unwrap();
+        let file = std::fs::File::create(directory.join("books/book.epub")).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        let (one, two) = (chapter(1), chapter(2));
+        for (name, contents) in [
+            ("mimetype", "application/epub+zip"),
+            ("META-INF/container.xml", "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"),
+            ("OEBPS/content.opf", "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"2.0\" unique-identifier=\"id\"><metadata><dc:identifier id=\"id\">test</dc:identifier><dc:title>Test</dc:title><dc:language>en</dc:language></metadata><manifest><item id=\"c1\" href=\"one.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"c2\" href=\"two.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>"),
+            ("OEBPS/one.xhtml", one.as_str()),
+            ("OEBPS/two.xhtml", two.as_str()),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    async fn run_until_finished(app: &tauri::AppHandle<tauri::test::MockRuntime>, book_id: &str) {
+        for _ in 0..600 {
+            match run_book(app, book_id).await.unwrap() {
+                Ran::Finished => return,
+                Ran::NotReady => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
+        }
+        panic!("the book never got its turn");
+    }
+
+    fn state_of(db: &Db, job: &str) -> AutoItem {
+        let list = load_statuses(db, None, &RunnerView::default()).unwrap();
+        list[0]
+            .items
+            .iter()
+            .find(|item| item.job == job)
+            .unwrap()
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_stops_the_book_and_a_retry_runs_it_through() {
+        let directory = TempDir::new().unwrap();
+        write_book(directory.path());
+        let db = Db::init(directory.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let refuse = Arc::new(AtomicBool::new(true));
+        let base = fake_model(Arc::clone(&refuse)).await;
+        let profile = crate::ai::router::create_profile_with_api_mode(
+            &db,
+            "Fake".into(),
+            "custom".into(),
+            "api_key".into(),
+            Some(base),
+            "chat_completions".into(),
+            "model-a".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        crate::ai::router::add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".into(),
+            "secret".into(),
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO books (id, title, author, language, file_path, source_format, render_format,
+                     source_file_path, status, progress, created_at, updated_at)
+                 VALUES ('flow-book', 'Test', 'Author', 'en', 'books/book.epub', 'epub', 'epub',
+                     'books/book.epub', 'unread', 0, 1, 1);
+                 INSERT INTO settings (key, value) VALUES ('ai_background_profile_id', '{}');",
+                profile.id
+            ))
+            .unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(secrets);
+        app.manage(SyncWriter::new("dev-A".to_string()));
+        follow(&db, "flow-book", Entry::default());
+
+        // Waiting before its turn.
+        assert_eq!(statuses(&db)[0].state, AutoState::Queued);
+
+        run_until_finished(app.handle(), "flow-book").await;
+        let list = statuses(&db);
+        assert_eq!(list[0].state, AutoState::Failed, "{list:?}");
+        let context = state_of(&db, context::JOB_ID);
+        assert_eq!(context.state, AutoState::Failed);
+        assert!(context.error.is_some());
+
+        // 「重试」 with a working key.
+        refuse.store(false, Ordering::SeqCst);
+        // The reader puts in a working key: the stored one is usable again.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE ai_credentials SET state = 'active', cooldown_until = NULL;
+                 UPDATE ai_profiles SET state = 'active', cooldown_until = NULL;",
+            )
+            .unwrap();
+        update_ledger(&db, |ledger| {
+            ledger.get_mut("flow-book").unwrap().failed.clear()
+        })
+        .unwrap();
+        run_until_finished(app.handle(), "flow-book").await;
+        let context = state_of(&db, context::JOB_ID);
+        assert_eq!(context.state, AutoState::Done, "{context:?}");
+        assert_eq!(context.done, context.total);
+        for job in ["pregloss", "sentence_gloss"] {
+            let item = state_of(&db, job);
+            assert!(
+                item.state == AutoState::Done,
+                "{job} ran through the whole book: {item:?}"
+            );
+            assert_eq!(item.done, item.total);
+        }
+        assert!(
+            statuses(&db)[0]
+                .items
+                .iter()
+                .all(|item| item.job != "weave"),
+            "an English book does not count the Chinese aid"
+        );
+    }
+}

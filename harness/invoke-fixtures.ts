@@ -1773,6 +1773,44 @@ export const FIXTURES: Record<string, Fixture> = {
     { word: "scrimshaw", tokens: 18, gloss: null, encounters: 4, lookups: 0, familiar: true },
     { word: "davit", tokens: 7, gloss: null, encounters: 0, lookups: 0, familiar: false },
   ],
+  // `?shelfauto=demo` (with `&bgmodel=…`): the shelf's background-work lines —
+  // the unread book getting ready, the text book waiting, the book being read
+  // stopped on its quota; `?shelfauto=done`: the unread book ready.
+  list_shelf_auto_status: (a: Args) => {
+    const mode = new URLSearchParams(window.location.search).get("shelfauto");
+    if (!mode) return [];
+    const items = (states: string[], extra: Record<number, Record<string, unknown>> = {}) =>
+      ["difficulty", "grounding_context", "person_aliases", "pregloss", "sentence_gloss"].map((job, index) => ({
+        job,
+        state: states[index],
+        ...extra[index],
+      }));
+    const rows = mode === "done"
+      ? [{ bookId: "book-pdf-unread", state: "done", items: items(["done", "done", "done", "done", "done"]) }]
+      : [
+        {
+          bookId: "book-pdf-unread",
+          state: "running",
+          items: items(["done", "done", "done", "running", "queued"], {
+            1: { done: 642, total: 642 },
+            3: { done: 12, total: 30 },
+          }),
+        },
+        { bookId: "book-text-reading", state: "queued", items: items(["done", "queued", "queued", "queued", "queued"]) },
+        {
+          bookId: "book-epub-reading",
+          state: "failed",
+          items: items(["done", "done", "done", "failed", "queued"], {
+            1: { done: 410, total: 410 },
+            3: { done: 4, total: 24, error: "AI error: AI_ROUTE_FAILED" },
+          }),
+        },
+      ];
+    const ids = a.bookIds as string[] | null | undefined;
+    return ids ? rows.filter((row) => ids.includes(row.bookId)) : rows;
+  },
+  retry_shelf_auto_status: null,
+  mark_shelf_auto_status_seen: null,
   list_shelf_coverage: isShooting() ? promoShelfCoverage() : BOOKS.map((book, index) => ({
     bookId: book.id,
     totalTokens: 84_000,
