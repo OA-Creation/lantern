@@ -8,7 +8,12 @@ import type { PanelSelectionSource } from "../../hooks/usePanelTextSelection";
 import { COPIED_FEEDBACK_MS } from "../../utils/clipboard";
 import { createUuid } from "../../utils/randomUuid";
 import { aiFailureSentence, type AiFailure } from "../../utils/aiFailure";
-import type { ReaderInteraction, SerializableRect } from "../reader-interaction";
+import {
+  selectionSentenceContextOf,
+  type ReaderInteraction,
+  type SelectionSentenceContext,
+  type SerializableRect,
+} from "../reader-interaction";
 import BottomSheet from "../ui/BottomSheet";
 import { saveVocabWord } from "../vocab/collect";
 import { serializeCardSnapshot } from "../vocab/cardSnapshot";
@@ -97,7 +102,13 @@ interface LearningCardControllerProps {
    * as the card moving into the right card. Absent on a bottom sheet, which
    * has no place of its own to move from.
    */
-  onAskAi: (quote: string, location?: string, analysis?: string, source?: HTMLElement | null) => void;
+  onAskAi: (
+    quote: string,
+    location?: string,
+    analysis?: string,
+    source?: HTMLElement | null,
+    sentenceContext?: SelectionSentenceContext,
+  ) => void;
   onViewAllNotes?: () => void;
   onLookupSuccess?: (interaction: ReaderInteraction) => void;
   /** Passed through to a save from this card: `"quiz"` for the quiz paper. */
@@ -606,6 +617,7 @@ export default function LearningCardController({
         interaction.location,
         JSON.stringify(result),
         coarsePointer ? null : wrapperRef.current,
+        selectionSentenceContextOf(interaction),
       );
       return;
     }

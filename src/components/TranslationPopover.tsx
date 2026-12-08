@@ -24,6 +24,7 @@ import { createUuid } from "../utils/randomUuid";
 import { notifyReaders } from "../utils/notifyReaders";
 import { saveVocabWord } from "./vocab/collect";
 import { focusWordFor } from "./focus-word";
+import { extractSentenceContext, type SelectionSentenceContext } from "./reader-interaction";
 import BottomSheet from "./ui/BottomSheet";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { COPIED_FEEDBACK_MS, copyToClipboard } from "../utils/clipboard";
@@ -34,6 +35,7 @@ interface TranslationPopoverProps {
   y: number;
   text: string;
   context?: string;
+  sentenceContext?: SelectionSentenceContext;
   /**
    * Omitted when the passage is not in a book — the quiz paper. The translation
    * itself never needed one (the backend ignores the argument), so what stands
@@ -46,7 +48,12 @@ interface TranslationPopoverProps {
   chapter?: string;
   cfi?: string;
   onClose: () => void;
-  onAskFollowUp?: (quote: string, cfi?: string, focusWord?: string) => void;
+  onAskFollowUp?: (
+    quote: string,
+    cfi?: string,
+    focusWord?: string,
+    extra?: { analysis?: string; sentenceContext?: SelectionSentenceContext },
+  ) => void;
 }
 
 interface AiStreamChunk {
@@ -194,6 +201,7 @@ export default function TranslationPopover({
   y,
   text,
   context,
+  sentenceContext,
   bookId,
   bookTitle,
   bookAuthor,
@@ -380,12 +388,12 @@ export default function TranslationPopover({
         {onAskFollowUp && (
           <button
             onClick={() => {
-              const quote = [
-                `Text: ${text}`,
-                context ? `Context: ${context}` : "",
-                `Translation: ${contentRef.current}`,
-              ].filter(Boolean).join("\n\n");
-              onAskFollowUp(quote, cfi, focusWordFor(text));
+              const resolvedSentenceContext = sentenceContext ?? extractSentenceContext(text, context);
+              const analysis = contentRef.current ? `Translation: ${contentRef.current}` : undefined;
+              onAskFollowUp(text, cfi, focusWordFor(text), {
+                analysis,
+                sentenceContext: resolvedSentenceContext,
+              });
               onClose();
             }}
             className="flex items-center gap-1.5 text-body font-medium cursor-pointer text-text-secondary hover:text-accent-text touch:min-h-11 touch:text-callout"

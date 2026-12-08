@@ -18,6 +18,7 @@ import {
   syncWordMarks,
   classifySelection,
   contextForRange,
+  sentenceContextForRange,
   normalizeInteractionText,
   textRangeWithinRange,
   viewportRectForRange,
@@ -950,12 +951,14 @@ export function useFoliateAnnotations({
           const text = word.word;
           const anchorRange = doc.createRange();
           anchorRange.selectNode(chipElement);
+          const context = contextForRange(range, text);
           const interaction: ReaderInteraction = {
             trigger: "word-quick-lookup",
             kind: classifySelection(text, locale),
             text,
             normalizedText: normalizeInteractionText(text),
-            context: contextForRange(range, text),
+            context,
+            sentenceContext: sentenceContextForRange(range, context, locale),
             location: word.cfi ?? "",
             anchorRect: viewportRectForRange(anchorRange),
             source: "foliate",

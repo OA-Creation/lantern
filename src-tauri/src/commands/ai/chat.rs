@@ -303,6 +303,163 @@ enum SelectionState {
 /// follow-up question losing its referent.
 const HISTORY_IS_NOT_EVIDENCE: &str = "\n\nEarlier turns of this conversation are included in full. They are there so you can resolve what the user is referring to — \"this word\", \"that passage\", \"your second point\" — and they are not source evidence. A passage the reader attached to an earlier turn and has since moved on from appears between [Earlier passage] markers; your own earlier replies are your wording, not the book's. Every claim about what the book says must rest on this turn's supplied source material, never on the conversation. Resolve references from the conversation freely; never present it as source text.";
 
+/// Explains the labeled selection block the frontend attaches when the reader
+/// highlighted a word or short phrase inside a sentence, so asking "what does
+/// this sentence mean?" / "这句话什么意思" resolves directly to
+/// `Sentence containing selection` instead of claiming no sentence was given.
+const SELECTED_PASSAGE_STRUCTURE_GUIDE: &str = " When the passage block labels `Selected text` alongside `Sentence containing selection` (and any `Previous sentence` / `Next sentence`), the user highlighted that word or phrase inside that sentence: treat `Sentence containing selection` as \"this sentence\" when they ask what the sentence means, use `Previous sentence` and `Next sentence` only to resolve context or references, and focus on `Selected text` when they ask about that word or phrase.";
+
+/// Split a visible reading excerpt into trimmed sentences so a bare-word
+/// `[Selected passage]` (for instance, from an older persisted turn or a
+/// fragment DOM node) can still recover its containing sentence from the
+/// viewport text.
+fn split_viewport_sentences(text: &str) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' || ch == '\r' {
+            let trimmed = current.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !trimmed.is_empty() {
+                raw.push(trimmed);
+            }
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+        if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？') {
+            while let Some(&next) = chars.peek() {
+                if matches!(next, '"' | '\'' | '”' | '’' | ')' | ']' | '」' | '』' | '》') {
+                    chars.next();
+                    current.push(next);
+                } else {
+                    break;
+                }
+            }
+            let next_breaks = match chars.peek() {
+                None => true,
+                Some(&next) => {
+                    next.is_whitespace() || matches!(ch, '。' | '！' | '？')
+                }
+            };
+            if next_breaks {
+                let trimmed = current.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !trimmed.is_empty() {
+                    raw.push(trimmed);
+                }
+                current.clear();
+            }
+        }
+    }
+    let tail = current.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !tail.is_empty() {
+        raw.push(tail);
+    }
+
+    const ABBREVIATIONS: &[&str] = &["mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "jr.", "sr."];
+    let mut merged: Vec<String> = Vec::new();
+    for piece in raw {
+        let should_merge = merged.last().is_some_and(|prev| {
+            prev.split_whitespace()
+                .last()
+                .is_some_and(|word| ABBREVIATIONS.contains(&word.to_ascii_lowercase().as_str()))
+        });
+        if should_merge {
+            if let Some(prev) = merged.last_mut() {
+                prev.push(' ');
+                prev.push_str(&piece);
+            }
+        } else {
+            merged.push(piece);
+        }
+    }
+    merged
+}
+
+fn contains_selection_match(sentence: &str, selected: &str) -> bool {
+    let needle = selected.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack = sentence.to_lowercase();
+    let is_ascii_word_char = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let starts_ascii = needle.as_bytes().first().copied().is_some_and(is_ascii_word_char);
+    let ends_ascii = needle.as_bytes().last().copied().is_some_and(is_ascii_word_char);
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(&needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok = !starts_ascii
+            || abs == 0
+            || !is_ascii_word_char(haystack.as_bytes()[abs - 1]);
+        let after_ok = !ends_ascii
+            || end == haystack.len()
+            || !is_ascii_word_char(haystack.as_bytes()[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + needle.chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    false
+}
+
+/// Defense in depth: if the latest user turn carries a bare-word or short-phrase
+/// `[Selected passage]` without `Sentence containing selection:`, recover its
+/// sentence (and immediate neighbors) from `viewport_text` when available.
+fn enrich_bare_selection_from_viewport(history: &mut [ChatMessage], viewport_text: Option<&str>) {
+    let Some(viewport) = viewport_text.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let Some(latest_user) = history.iter_mut().rev().find(|message| message.role == "user") else {
+        return;
+    };
+    let Some(open_pos) = latest_user.content.find(SELECTED_PASSAGE_OPEN) else {
+        return;
+    };
+    let body_start = open_pos + SELECTED_PASSAGE_OPEN.len();
+    let Some(close_rel) = latest_user.content[body_start..].find(SELECTED_PASSAGE_CLOSE) else {
+        return;
+    };
+    let body_end = body_start + close_rel;
+    let body = latest_user.content[body_start..body_end].trim();
+    if body.is_empty()
+        || body.contains("Sentence containing selection:")
+        || body.contains("Selected text:")
+        || body.contains('\n')
+        || body.chars().count() > 120
+        || body.chars().any(|ch| matches!(ch, '.' | '!' | '?' | '。' | '！' | '？'))
+    {
+        return;
+    }
+
+    let sentences = split_viewport_sentences(viewport);
+    let Some(index) = sentences
+        .iter()
+        .position(|sentence| contains_selection_match(sentence, body))
+    else {
+        return;
+    };
+    let containing = &sentences[index];
+    if containing.eq_ignore_ascii_case(body) {
+        return;
+    }
+
+    let mut lines = vec![
+        format!("Selected text: {body}"),
+        format!("Sentence containing selection: {containing}"),
+    ];
+    if index > 0 {
+        lines.push(format!("Previous sentence: {}", sentences[index - 1]));
+    }
+    if index + 1 < sentences.len() {
+        lines.push(format!("Next sentence: {}", sentences[index + 1]));
+    }
+    let replacement = format!("\n{}\n", lines.join("\n"));
+    latest_user
+        .content
+        .replace_range(body_start..body_end, &replacement);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_chat_route_instructions(
     system_content: &mut SystemContent,
@@ -367,15 +524,25 @@ fn append_chat_route_instructions(
         ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
     ) {
         match selection {
-            SelectionState::Attached => system_content.variable.push_str(
-                "\n\nThe user's selected passage is the primary source for this request. Do not broaden the answer to unrelated book sections unless the user explicitly asks for that.",
-            ),
+            SelectionState::Attached => {
+                system_content.variable.push_str(
+                    "\n\nThe user's selected passage is the primary source for this request. Do not broaden the answer to unrelated book sections unless the user explicitly asks for that.",
+                );
+                system_content
+                    .variable
+                    .push_str(SELECTED_PASSAGE_STRUCTURE_GUIDE);
+            }
             // Without this the prompt named a selected passage that no message
             // in the request contained, and the model — correctly — answered
             // that it could not see what the user meant.
-            SelectionState::Carried => system_content.variable.push_str(
-                "\n\nThe user asked a follow-up without attaching a new selection, so the passage between [Carried passage] markers in the conversation is still the passage under discussion. Treat it as the selected passage for this request, and do not broaden the answer to unrelated book sections unless the user explicitly asks for that.",
-            ),
+            SelectionState::Carried => {
+                system_content.variable.push_str(
+                    "\n\nThe user asked a follow-up without attaching a new selection, so the passage between [Carried passage] markers in the conversation is still the passage under discussion. Treat it as the selected passage for this request, and do not broaden the answer to unrelated book sections unless the user explicitly asks for that.",
+                );
+                system_content
+                    .variable
+                    .push_str(SELECTED_PASSAGE_STRUCTURE_GUIDE);
+            }
             // Nothing was ever selected. Fall back to what the reader can see
             // rather than insisting on a source that does not exist.
             SelectionState::Missing => {
@@ -1416,11 +1583,18 @@ pub async fn ai_chat(
     // turn reads as the assistant forgetting, losing a trailing excerpt only
     // costs detail — and the source budget is whatever the reader's own
     // full-text threshold already permits.
-    let (history, history_omitted) = labeled_chat_history(
+    let (mut history, history_omitted) = labeled_chat_history(
         messages,
         CHAT_MAX_TOTAL_BYTES,
         selection == SelectionState::Carried,
     );
+    if matches!(
+        route,
+        ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
+    ) && selection == SelectionState::Attached
+    {
+        enrich_bare_selection_from_viewport(&mut history, viewport_text.as_deref());
+    }
     let excerpts_omitted =
         trim_excerpts_to_budget(&mut excerpts, chat_source_budget_bytes(full_text_threshold));
     if excerpts_omitted > 0 {
@@ -2523,5 +2697,57 @@ mod tests {
         assert!(json.get("default_canonical").is_none());
         assert!(json.get("expanded_query").is_none());
         assert!(json.get("expandedQuery").is_none());
+    }
+
+    #[test]
+    fn selected_context_prompt_explains_selected_text_and_containing_sentence() {
+        for state in [SelectionState::Attached, SelectionState::Carried] {
+            let (mut content, _) =
+                build_chat_system_content(None, None, None, "zh", None, &[], false, false, None);
+            append_chat_route_instructions(
+                &mut content,
+                ChatRoute::SelectedContext,
+                None,
+                None,
+                false,
+                false,
+                state,
+                state == SelectionState::Carried,
+            );
+            assert!(content.variable.contains("Selected text"));
+            assert!(content.variable.contains("Sentence containing selection"));
+            assert!(content.variable.contains("\"this sentence\""));
+            let guide = content
+                .variable
+                .find("Sentence containing selection")
+                .expect("selection structure guide");
+            let discipline = content
+                .variable
+                .find(ANSWER_DISCIPLINE)
+                .expect("answer discipline");
+            assert!(guide < discipline);
+        }
+    }
+
+    #[test]
+    fn bare_word_selection_is_enriched_with_containing_sentence_from_viewport() {
+        let mut history = vec![ChatMessage {
+            role: "user".into(),
+            content: "这句话什么意思？\n\n[Selected passage]\nneed\n[/Selected passage]".into(),
+        }];
+        let viewport = "She practiced needlework every afternoon. The crew had an urgent need for fresh water. Dawn was still hours away.";
+        enrich_bare_selection_from_viewport(&mut history, Some(viewport));
+        let enriched = &history[0].content;
+        assert!(enriched.contains("Selected text: need"));
+        assert!(enriched.contains(
+            "Sentence containing selection: The crew had an urgent need for fresh water."
+        ));
+        assert!(enriched.contains("Previous sentence: She practiced needlework every afternoon."));
+        assert!(enriched.contains("Next sentence: Dawn was still hours away."));
+
+        // Already-structured selection blocks must not be double-wrapped.
+        let snapshot = enriched.clone();
+        enrich_bare_selection_from_viewport(&mut history, Some(viewport));
+        assert_eq!(history[0].content, snapshot);
     }
 }

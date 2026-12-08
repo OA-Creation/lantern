@@ -61,12 +61,16 @@ import {
   isInteractiveReaderTarget,
   normalizeInteractionText,
   selectedRange,
+  selectionSentenceContextOf,
+  sentenceContextForRange,
   serializableRect,
   withInheritedContext,
   wordRangeAtPoint,
   type ReaderInteraction,
+  type SelectionSentenceContext,
   type SerializableRect,
 } from "../components/reader-interaction";
+import { focusWordFor } from "../components/focus-word";
 import { type HighlightMutationPlan } from "../components/highlight-ranges";
 import { useReadingAssistanceSettings } from "./reader/useReadingAssistanceSettings";
 import { useContextMarkState } from "./reader/useContextMarkState";
@@ -485,7 +489,15 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const [diagnosticsPanelOpen, setDiagnosticsPanelOpen] = useState(false);
   const [showStuckHint, setShowStuckHint] = useState(false);
   const [readerRect, setReaderRect] = useState<SerializableRect | null>(null);
-  const [aiContext, setAiContext] = useState<{ text: string; cfi?: string; analysis?: string; focusWord?: string } | undefined>();
+  const [aiContext, setAiContext] = useState<{
+    text: string;
+    cfi?: string;
+    analysis?: string;
+    focusWord?: string;
+    sentence?: string;
+    previousSentence?: string;
+    nextSentence?: string;
+  } | undefined>();
   const [initialChatId, setInitialChatId] = useState<string | undefined>();
   const [aiStreaming, setAiStreaming] = useState(false);
   const [activeVocabCfi, setActiveVocabCfi] = useState<string | null>(null);
@@ -494,6 +506,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     y: number;
     text: string;
     context?: string;
+    sentenceContext?: SelectionSentenceContext;
     cfi?: string;
   } | null>(null);
   const [customAction, setCustomAction] = useState<{
@@ -691,8 +704,22 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // What the selection said just before a finger's selection had to be dropped
   // (see `clearReaderSelection`). The quote survives the highlight so the AI
   // composer can still offer it.
-  const stashedSelectionRef = useRef<{ text: string; cfi?: string } | undefined>(undefined);
-  const getSelectionQuote = useCallback((): { text: string; cfi?: string } | undefined => {
+  const stashedSelectionRef = useRef<{
+    text: string;
+    cfi?: string;
+    sentence?: string;
+    previousSentence?: string;
+    nextSentence?: string;
+    focusWord?: string;
+  } | undefined>(undefined);
+  const getSelectionQuote = useCallback((): {
+    text: string;
+    cfi?: string;
+    sentence?: string;
+    previousSentence?: string;
+    nextSentence?: string;
+    focusWord?: string;
+  } | undefined => {
     try {
       const view = viewRef.current;
       for (const content of view?.renderer?.getContents?.() ?? []) {
@@ -700,7 +727,30 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         const range = doc ? selectedRange(doc) : null;
         const text = range?.toString().trim();
         if (!range || !text) continue;
-        return { text, cfi: view?.getCFI(content.index, range) || undefined };
+        const locale = doc?.documentElement.lang || undefined;
+        const sentenceContext = sentenceContextForRange(range, text, locale);
+        return {
+          text,
+          cfi: view?.getCFI(content.index, range) || undefined,
+          focusWord: focusWordFor(text),
+          ...sentenceContext,
+        };
+      }
+      // Text books render directly inside the main document rather than a
+      // foliate iframe, so pick up any active selection inside `.text-book-reader`.
+      const textBookRoot = document.querySelector(".text-book-reader");
+      const textRange = textBookRoot ? selectedRange(document) : null;
+      const textSelection = textRange && textBookRoot?.contains(textRange.commonAncestorContainer)
+        ? textRange.toString().trim()
+        : "";
+      if (textRange && textSelection) {
+        const locale = document.documentElement.lang || undefined;
+        const sentenceContext = sentenceContextForRange(textRange, textSelection, locale);
+        return {
+          text: textSelection,
+          focusWord: focusWordFor(textSelection),
+          ...sentenceContext,
+        };
       }
     } catch {
       // A torn-down frame simply yields no selection.
@@ -1976,6 +2026,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         y: interaction.anchorRect.top,
         text: interaction.text,
         context: interaction.context,
+        sentenceContext: selectionSentenceContextOf(interaction),
         cfi: interaction.location,
       });
     } else if (actionId === "speak") {
@@ -1983,7 +2034,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     } else if (actionId === "copy") {
       void copyToClipboard(interaction.text);
     } else if (actionId === "ask_ai") {
-      setAiContext({ text: interaction.text, cfi: interaction.location });
+      setAiContext({
+        text: interaction.text,
+        cfi: interaction.location || undefined,
+        focusWord: focusWordFor(interaction.text),
+        ...selectionSentenceContextOf(interaction),
+      });
       setSidePanel("ai");
     } else if (actionId === "collect" && bookId) {
       void collectWord({
@@ -4098,6 +4154,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             setAiContext({
               text: contextMenu.text,
               cfi: contextMenu.location || undefined,
+              focusWord: focusWordFor(contextMenu.text),
+              ...selectionSentenceContextOf(contextMenu),
             });
             openAiChat();
             setContextMenu(null);
@@ -4130,6 +4188,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               y: contextMenu.anchorRect.top,
               text: contextMenu.text,
               context: contextMenu.context,
+              sentenceContext: selectionSentenceContextOf(contextMenu),
               cfi: contextMenu.location || undefined,
             });
             setContextMenu(null);
@@ -4267,12 +4326,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           onSelectText={(event) => openPanelSelectionMenu(event, card.interaction)}
           onClose={() => closeLearningCard(card.id)}
           onFocus={() => setTopLearningCardId(card.id)}
-          onAskAi={(quote, cfi, analysis, source) => {
+          onAskAi={(quote, cfi, analysis, source, sentenceContext) => {
             // The card becomes the right card, so it goes as the right card
             // comes: read where it stands first, then let it go.
             prepareDockMorph(source, sidePanel !== null);
             closeLearningCard(card.id);
-            setAiContext({ text: quote, cfi, analysis });
+            setAiContext({
+              text: quote,
+              cfi,
+              analysis,
+              focusWord: focusWordFor(quote),
+              ...(sentenceContext ?? selectionSentenceContextOf(card.interaction)),
+            });
             openAiChat();
           }}
           onViewAllNotes={() => {
@@ -4322,6 +4387,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             y={customAction.interaction.anchorRect.top}
             text={customAction.interaction.text}
             sentence={customAction.interaction.context}
+            sentenceContext={selectionSentenceContextOf(customAction.interaction)}
             bookTitle={book?.title}
             chapter={currentChapterIndex >= 0 && currentChapterIndex < chapters.length
               ? chapters[currentChapterIndex].title
@@ -4330,8 +4396,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             cfi={customAction.interaction.location}
             customAction={customAction.action}
             onClose={() => setCustomAction(null)}
-            onAskFollowUp={(quote, cfi, focusWord) => {
-              setAiContext({ text: quote, cfi, focusWord });
+            onAskFollowUp={(quote, cfi, focusWord, extra) => {
+              setAiContext({
+                text: quote,
+                cfi,
+                focusWord,
+                analysis: extra?.analysis,
+                ...extra?.sentenceContext,
+              });
               openAiChat();
             }}
           />
@@ -4344,6 +4416,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           y={translation.y}
           text={translation.text}
           context={translation.context}
+          sentenceContext={translation.sentenceContext}
           bookId={bookId!}
           bookTitle={book?.title}
           bookAuthor={book?.author}
@@ -4352,8 +4425,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             : undefined}
           cfi={translation.cfi}
           onClose={() => setTranslation(null)}
-          onAskFollowUp={(quote, cfi, focusWord) => {
-            setAiContext({ text: quote, cfi, focusWord });
+          onAskFollowUp={(quote, cfi, focusWord, extra) => {
+            setAiContext({
+              text: quote,
+              cfi,
+              focusWord,
+              analysis: extra?.analysis,
+              ...extra?.sentenceContext,
+            });
             openAiChat();
           }}
         />
