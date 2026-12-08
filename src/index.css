@@ -2126,22 +2126,24 @@ html[data-reader-page-animation="vertical"][data-reader-page-direction="previous
 /*
  * Streaming text, inked in rather than typed.
  *
- * Each character (Han) or word (Latin) of a streaming answer arrives out of a
- * short blur and comes into focus, and the ones that arrived in the same chunk
- * start a few tens of milliseconds apart, so a chunk lands as one soft wave
- * instead of a block of glyphs snapping on. The spans and their delays come
- * from `rehypeInkReveal`; this only says what one span does.
+ * Each character (Han) or word (Latin) of a streaming answer fades in, and the
+ * ones that arrived in the same chunk start a few tens of milliseconds apart,
+ * so a chunk lands as one soft wave instead of a block of glyphs snapping on.
+ * The spans and their delays come from `rehypeInkReveal`; this only says what
+ * one span does.
  *
- * Opacity and filter only: no movement, so the line never jitters while the
- * next word is still sharpening beside it.
+ * Opacity only. No movement, so the line never jitters while the next word is
+ * still arriving beside it; and no `filter`: a blur on hundreds of inline
+ * spans gives each its own compositing layer, and in WebKit (the app's view on
+ * Apple platforms) the answer kept shimmering and looked out of focus while it
+ * streamed. The duration must match `INK_REVEAL_MS` in ink-reveal.ts.
  */
 .ai-ink {
-  animation: ai-ink var(--motion-base) var(--ease-out-soft) backwards;
+  animation: ai-ink var(--motion-fast) var(--ease-out-soft) backwards;
 }
 
 @keyframes ai-ink {
-  from { opacity: 0; filter: blur(4px); }
-  to { opacity: 1; filter: blur(0); }
+  from { opacity: 0; }
 }
 
 /*

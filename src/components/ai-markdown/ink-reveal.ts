@@ -2,7 +2,7 @@
 //
 // While an answer streams, every text run is cut into the units a reader
 // sees arrive — one Han character, or one Latin word with its trailing space —
-// and each unit is wrapped in a span that blurs into focus on mount. React
+// and each unit is wrapped in a span that fades in on mount. React
 // keeps the spans it already rendered, so a unit animates once, when it first
 // appears; the units of one chunk are staggered so the chunk lands as a wave.
 //
@@ -12,7 +12,7 @@
 // still animating never moves its start. Once its reveal has had time to end,
 // the unit renders without the class: if anything ever remounts the element
 // it sits in (a paragraph that becomes a list item as its marker arrives, a
-// component that changes type), the word stays in focus instead of blurring
+// component that changes type), the word stays shown instead of fading
 // in a second time. Mounting alone must never replay a finished reveal. Like the other
 // plugins this only adds `span` elements around existing text, so it cannot
 // introduce markup. Written against a minimal structural node type for the
@@ -41,11 +41,11 @@ const CJK = "\\u2E80-\\u9FFF\\uF900-\\uFAFF\\u3000-\\u303F\\uFF00-\\uFFEF";
 const UNIT = new RegExp(`[${CJK}]|[^\\s${CJK}]+\\s*|\\s+`, "g");
 
 /**
- * How long one unit's reveal runs: `--motion-base` in index.css, which
+ * How long one unit's reveal runs: `--motion-fast` in index.css, which
  * `.ai-ink` animates over, plus a frame of slack. Past its delay and this, a
  * unit is settled and is rendered still.
  */
-export const INK_REVEAL_MS = 360 + 40;
+export const INK_REVEAL_MS = 280 + 40;
 
 /** What the reveal remembers across the renders of one streaming answer. */
 export interface InkMemory {
