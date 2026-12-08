@@ -22,6 +22,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import NavRail from "../components/NavRail";
 import TabBar from "../components/TabBar";
+import PhoneDrawer from "../components/PhoneDrawer";
 import ShelfChips from "../components/ShelfChips";
 import HomeDashboard from "./home/HomeDashboard";
 import Toast from "../components/ui/Toast";
@@ -889,7 +890,18 @@ export default function Home() {
     // which runs the bottom of the layout underneath the home indicator.
     <div className="relative flex h-dvh bg-bg-page [--edge-color:var(--color-bg-page)]">
       {isNarrow ? (
-        <TabBar activeFilter={activeFilter} onFilterChange={handleFilterChange} dueForReviewCount={dueForReviewCount} />
+        <>
+          <TabBar activeFilter={activeFilter} onFilterChange={handleFilterChange} dueForReviewCount={dueForReviewCount} />
+          <PhoneDrawer
+            activeFilter={activeFilter}
+            onFilterChange={handleFilterChange}
+            bookCounts={bookCounts}
+            collections={collections.collections}
+            dueForReviewCount={dueForReviewCount}
+            userName={userName}
+            onOpenSettings={() => openSettings()}
+          />
+        </>
       ) : (
         <NavRail
           activeFilter={activeFilter}
