@@ -43,6 +43,7 @@ test("font-loading failure cannot enable auto-save when its own stored setting i
     getAllSettings: async () => settings,
     customFontsLoaded: async () => { throw new Error("font load failure"); },
     getBookSettings: async () => ({}),
+    getBook: async () => ({format: "epub"}),
     setSettingsSettledBookId() {},
   });
   await new Promise<void>((resolve) => setImmediate(resolve));

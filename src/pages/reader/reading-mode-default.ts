@@ -31,3 +31,18 @@ export function readingModeDefaultRows(
     ? { reading_mode: "paginated", [READING_MODE_DEFAULT_MARKER]: "1" }
     : { [READING_MODE_DEFAULT_MARKER]: "1" };
 }
+
+/**
+ * A PDF reads in continuous scroll unless the reader chose otherwise for that
+ * book (maple, 2026-12-08): a PDF page is a fixed sheet, usually taller than a
+ * landscape window at fit-width, and Preview and Acrobat both open PDFs
+ * scrolling. Applied as the global layer under a PDF's own per-book row, so a
+ * choice made in that book's panel is still kept — and so that choosing
+ * 「翻页」 there is a difference from this default and gets stored.
+ */
+export function globalsForFormat(
+  globals: Record<string, string>,
+  format: string | null | undefined,
+): Record<string, string> {
+  return format === "pdf" ? { ...globals, reading_mode: "scrolling" } : globals;
+}
