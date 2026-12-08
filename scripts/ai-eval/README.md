@@ -1,0 +1,33 @@
+# Lantern AI Context & Linkage Regression Eval (`scripts/ai-eval/`)
+
+用于对 Lantern 各 AI 入口的**上下文组装质量**、**跨入口联动**和**防剧透边界**做可重复回归评测。所有场景均基于仓库内 `tests/fixtures/` 中的公开测试书（`weave-lamp.txt/.epub`、`pregloss-usher.txt/.epub`、`real-mixed.txt/.epub`、`minimal-text.pdf`），零外部依赖。
+
+## 快速运行
+
+```bash
+# 1. Dry-run（无需 API key，不联网，打印组装提示词并执行 promptChecks 静态断言）
+node scripts/ai-eval/run-eval.mjs --dry-run
+
+# 2. 查看单个场景的完整组装提示词
+node scripts/ai-eval/run-eval.mjs --dry-run --scenario S04 --full-prompt
+
+# 3. 机器可读 JSON 输出 / CI 严格模式（任何断言失败返回非零退出码）
+node scripts/ai-eval/run-eval.mjs --dry-run --json
+node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect
+
+# 4. 真模型评测（仅本地/夜间攒批，不写入任何密钥文件）
+LANTERN_EVAL_KEY="<your-key>" \
+LANTERN_EVAL_MODEL="deepseek-chat" \
+LANTERN_EVAL_BASE_URL="https://api.deepseek.com/v1" \
+node scripts/ai-eval/run-eval.mjs --live --fail-on-defect
+```
+
+## 与 App 真实上下文组装的对齐与差距
+
+- **已精确镜像**：
+  - 前端引用打包：`useAiChat.ts::messageContentForApi`、`Reader.tsx::onQuote`、`LearningCardController.tsx::onAction("ask_ai")`、`ExplainPopover.tsx`、`ChatDetailView.tsx`、`focus-word.ts`
+  - 后端路由与提示词：`routing.rs::classify_chat_route` / `is_single_word_lookup` / `is_vocabulary_request`、`chat.rs::build_chat_system_content` / `append_chat_route_instructions`、`prompt.rs::book_reference_block`、`learning_card.rs`、`translation.rs`、`xray.rs`、`pregloss.rs`、`weave.rs`、`sentence_gloss.rs`
+- **当前差距（后续通过方案 1 统一上下文层 + Rust CLI 桥接消除）**：
+  1. Rust `#[tauri::command]` 强耦合 `tauri::AppHandle` 与 `State<Db>/<Secrets>`，Node 侧无法直接 FFI 调用；当前通过 `prompt-builder.mjs` 按行镜像。
+  2. SQLite FTS5 BM25 与向量混合检索在脚本中以按章节+关键词过滤模拟，不测真实 embedding 召回排序（该部分由 `src-tauri/src/ai/grounding/context.rs` 的 `#[ignore]` 基准测试覆盖）。
+  3. 跨书例句 `quotes` 与查词记忆 `lookupMemory` 来自 `scenarios.json` 固定夹具，不读取本地 `lantern.db`。
