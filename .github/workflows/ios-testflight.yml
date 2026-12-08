@@ -45,6 +45,14 @@ on:
         description: "Upload to App Store Connect (off = only the unsigned release build)"
         type: boolean
         default: true
+      public:
+        description: "Hand the build to the Public group and submit it for Beta App Review (off = Internal group only)"
+        type: boolean
+        default: true
+      build_number:
+        description: "Only hand this already-uploaded build number to the groups (no build, no upload)"
+        required: false
+        default: ""
   workflow_call:
     inputs:
       what_to_test:
@@ -149,7 +157,7 @@ jobs:
           du -sh "$app"
 
   upload:
-    if: github.event_name != 'pull_request' && inputs.upload
+    if: github.event_name != 'pull_request' && inputs.upload && !inputs.build_number
     name: Build, upload, distribute
     runs-on: macos-latest
     timeout-minutes: 150
@@ -223,6 +231,42 @@ jobs:
           TESTFLIGHT_GROUP: ${{ inputs.public == false && 'none' || 'Public' }}
           WHAT_TO_TEST: ${{ inputs.what_to_test }}
           SKIP_REVIEW: ${{ inputs.submit_for_review && '0' || '1' }}
+        run: node scripts/testflight-distribute.mjs "$BUILD_NUMBER"
+      - if: always()
+        run: rm -rf "$HOME/.appstoreconnect"
+
+  # A build that uploaded but did not reach its groups (for example App Store
+  # Connect answered 404 right after processing): hand it over again without
+  # building a new one. The script is idempotent.
+  distribute:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_number
+    name: Distribute an uploaded build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the App Store Connect key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_KEY_P8" ] || { echo "::error::ASC_KEY_ID / ASC_ISSUER_ID / ASC_KEY_P8 secrets are not set"; exit 1; }
+          dir="$HOME/.appstoreconnect/private_keys"
+          mkdir -p "$dir"
+          printf '%s\n' "$ASC_KEY_P8" > "$dir/AuthKey_$ASC_KEY_ID.p8"
+          chmod 600 "$dir/AuthKey_$ASC_KEY_ID.p8"
+          echo "ASC_KEY_PATH=$dir/AuthKey_$ASC_KEY_ID.p8" >> "$GITHUB_ENV"
+      - name: Hand the build to the TestFlight groups
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TESTFLIGHT_GROUP: ${{ inputs.public == false && 'none' || 'Public' }}
+          WHAT_TO_TEST: ${{ inputs.what_to_test }}
+          SKIP_REVIEW: ${{ inputs.submit_for_review && '0' || '1' }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
         run: node scripts/testflight-distribute.mjs "$BUILD_NUMBER"
       - if: always()
         run: rm -rf "$HOME/.appstoreconnect"

@@ -164,7 +164,19 @@ if (!group) {
 }
 
 // 4. Adding a build that is already in the group is a no-op on Apple's side.
-await api("POST", `/betaGroups/${group.id}/relationships/builds`, { data: [{ type: "builds", id: build.id }] });
+// Right after processing, App Store Connect can still answer 404 "no resource
+// of type builds" for a build it just listed as VALID (v4.0.2, 2026-12-08).
+// Retry for a few minutes before giving up.
+for (let attempt = 1; ; attempt++) {
+  try {
+    await api("POST", `/betaGroups/${group.id}/relationships/builds`, { data: [{ type: "builds", id: build.id }] });
+    break;
+  } catch (e) {
+    if (e.status !== 404 || attempt >= 10) throw e;
+    log(`adding to "${groupName}" got 404 (attempt ${attempt}); retrying in 30s`);
+    await new Promise((r) => setTimeout(r, 30_000));
+  }
+}
 log(`build added to "${groupName}"`);
 }
 
