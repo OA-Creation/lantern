@@ -93,6 +93,8 @@ import {
 import {
   WEAVE_CHANGED_EVENT,
   WEAVE_DEFAULT_PERCENT,
+  DEFAULT_WEAVE_STYLE,
+  type WeaveStyle,
   installWeave,
   withClaimedAnchors,
   type VisibleWeave,
@@ -419,6 +421,8 @@ interface UseFoliateAnnotationsOptions {
   weaveEnabled?: boolean;
   /** Weave's ceiling, in percent of a section's words. */
   weavePercent?: number;
+  /** 「整句换成英文」 and 「新词中文提示」. */
+  weaveStyle?: WeaveStyle;
   readerSettingsRef: MutableRefObject<ReaderSettingsState>;
   viewRef: MutableRefObject<FoliateView | null>;
   markerStyle: MarkerStyleConfig;
@@ -455,6 +459,7 @@ export function useFoliateAnnotations({
   sentenceGlossEnabled = false,
   weaveEnabled = false,
   weavePercent = WEAVE_DEFAULT_PERCENT,
+  weaveStyle = DEFAULT_WEAVE_STYLE,
   readerSettingsRef,
   viewRef,
   markerStyle,
@@ -864,6 +869,7 @@ export function useFoliateAnnotations({
       const anchors = installWeave(doc, withClaimedAnchors(weaveRef.current.get(index) ?? [], claimed), {
         uniformLineHeight: isAutoLineSpacing(lineSpacing) ? AUTO_LINE_SPACING_CJK : Number(lineSpacing),
         percent: weavePercent,
+        style: weaveStyle,
       });
       if (anchors.length === 0) return;
       anchors.forEach((anchor) => claimed.set(anchor.quote, anchor.ordinal));
@@ -1045,6 +1051,7 @@ export function useFoliateAnnotations({
         sentenceGlossEnabled,
         weaveEnabled,
         weavePercent,
+        `${weaveStyle.sentences}:${weaveStyle.hint}`,
         preglossItems,
         // Pregloss leaves a word that is in the vocabulary book to the saved-word gloss.
         preglossItems?.length ? vocab.map((word) => word.word).join("\n") : "",
@@ -1215,6 +1222,7 @@ export function useFoliateAnnotations({
     viewRef,
     weaveEnabled,
     weavePercent,
+    weaveStyle,
     wordRangeIn,
   ]);
 
@@ -1701,7 +1709,7 @@ export function useFoliateAnnotations({
     readerSettings.showNewVocabMarkers,
     readerSettings.showLearningMarkers,
   ].join(":");
-  const passiveVocabSignature = `${passiveVocab.enabled}:${passiveVocab.style}:${passiveVocab.limit}:${preglossEnabled}:${weaveEnabled}:${weavePercent}:${preglossEnabled || weaveEnabled ? readerSettings.lineSpacing : ""}:${sentenceGlossEnabled}`;
+  const passiveVocabSignature = `${passiveVocab.enabled}:${passiveVocab.style}:${passiveVocab.limit}:${preglossEnabled}:${weaveEnabled}:${weavePercent}:${weaveStyle.sentences}:${weaveStyle.hint}:${preglossEnabled || weaveEnabled ? readerSettings.lineSpacing : ""}:${sentenceGlossEnabled}`;
   // Theme is in here too, not just the toggle: the chapter-end line's colour is
   // baked into inline styles at install time (the iframe cannot see the host's
   // CSS variables), so a theme switch has to force a reinstall to repaint it,

@@ -29,9 +29,21 @@ import {
   PREGLOSS_ENABLED_SETTING_KEY,
   WEAVE_ENABLED_SETTING_KEY,
   WEAVE_MAX_PERCENT_SETTING_KEY,
+  PREGLOSS_DENSITY_SETTING_KEY,
+  WEAVE_HINT_SETTING_KEY,
+  WEAVE_MODE_SETTING_KEY,
+  WEAVE_SENTENCES_SETTING_KEY,
   readingAidEnabled,
 } from "../../components/reading-assistance-events";
-import { WEAVE_DEFAULT_PERCENT, parseWeavePercent } from "../../components/weave";
+import {
+  DEFAULT_WEAVE_STYLE,
+  WEAVE_CHANGED_EVENT,
+  WEAVE_DEFAULT_PERCENT,
+  parseWeavePercent,
+  parseWeaveStyle,
+  type WeaveStyle,
+} from "../../components/weave";
+import { PREGLOSS_CHANGED_EVENT } from "../../components/pregloss";
 import { SENTENCE_GLOSS_ENABLED_SETTING_KEY } from "../../components/sentence-gloss";
 
 /**
@@ -73,12 +85,25 @@ export function useReadingAssistanceSettings() {
   const [sentenceGlossEnabled, setSentenceGlossEnabled] = useState(false);
   const [weaveEnabled, setWeaveEnabled] = useState(false);
   const [weavePercent, setWeavePercent] = useState(WEAVE_DEFAULT_PERCENT);
+  const [weaveStyle, setWeaveStyle] = useState<WeaveStyle>(DEFAULT_WEAVE_STYLE);
+  // The backend reads these two itself; a change means asking it again.
+  const backendChoicesRef = useRef<{ mode?: string; density?: string } | null>(null);
 
   const applyReadingAssistanceSettings = useCallback((settings: Record<string, string>) => {
     setPreglossEnabled(readingAidEnabled(settings[PREGLOSS_ENABLED_SETTING_KEY]));
     setSentenceGlossEnabled(readingAidEnabled(settings[SENTENCE_GLOSS_ENABLED_SETTING_KEY]));
     setWeaveEnabled(readingAidEnabled(settings[WEAVE_ENABLED_SETTING_KEY]));
     setWeavePercent(parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
+    setWeaveStyle((current) => {
+      const next = parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]);
+      return next.sentences === current.sentences && next.hint === current.hint ? current : next;
+    });
+    const previous = backendChoicesRef.current;
+    const mode = settings[WEAVE_MODE_SETTING_KEY];
+    const density = settings[PREGLOSS_DENSITY_SETTING_KEY];
+    backendChoicesRef.current = { mode, density };
+    if (previous && previous.mode !== mode) window.dispatchEvent(new CustomEvent(WEAVE_CHANGED_EVENT));
+    if (previous && previous.density !== density) window.dispatchEvent(new CustomEvent(PREGLOSS_CHANGED_EVENT));
     const doubleClick = settings.double_click_quick_lookup !== "false";
     const nextMarkerStyle = parseMarkerStyleConfig(settings[MARKER_STYLE_SETTING_KEY]);
     doubleClickQuickLookupRef.current = doubleClick;
@@ -168,5 +193,6 @@ export function useReadingAssistanceSettings() {
     tripleClickScopeRef,
     weaveEnabled,
     weavePercent,
+    weaveStyle,
   };
 }

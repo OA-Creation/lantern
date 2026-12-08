@@ -169,12 +169,62 @@ pub struct VisiblePregloss {
     pub chunk_char_start: Option<i64>,
 }
 
-/// Decides, for already-generated candidates, which to draw.
+/// The `pregloss_density` setting: how unsure of a word the reader must be
+/// for it to be glossed. 「适中」 is the one-half the design started with.
+pub const PREGLOSS_DENSITY_KEY: &str = "pregloss_density";
+
+pub fn density_threshold(value: Option<&str>) -> f64 {
+    match value {
+        Some("fewer") => 0.35,
+        Some("more") => 0.65,
+        _ => 0.5,
+    }
+}
+
+pub(crate) fn load_density_threshold(conn: &Connection) -> f64 {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![PREGLOSS_DENSITY_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    density_threshold(value.as_deref())
+}
+
+/// The CEFR level nearest to θ, for telling a model who it writes for.
+pub fn level_for(theta: f64) -> &'static str {
+    ["A1", "A2", "B1", "B2", "C1", "C2"]
+        .into_iter()
+        .min_by(|a, b| {
+            let da = (level_rank(a).ln() - theta).abs();
+            let db = (level_rank(b).ln() - theta).abs();
+            da.total_cmp(&db)
+        })
+        .unwrap_or("B1")
+}
+
+/// Decides, for already-generated candidates, which to draw, at 「适中」.
+#[cfg(test)]
 pub fn select(
     items: impl IntoIterator<Item = (Option<i64>, PreglossItem)>,
     estimate: &Estimate,
     overrides: &HashMap<(String, String), bool>,
     rank_of: impl Fn(&str) -> Option<u32>,
+) -> Vec<VisiblePregloss> {
+    select_with_threshold(items, estimate, overrides, rank_of, 0.5)
+}
+
+/// `select`, glossing words the reader knows with less than `threshold`
+/// probability (`pregloss_density`).
+pub fn select_with_threshold(
+    items: impl IntoIterator<Item = (Option<i64>, PreglossItem)>,
+    estimate: &Estimate,
+    overrides: &HashMap<(String, String), bool>,
+    rank_of: impl Fn(&str) -> Option<u32>,
+    threshold: f64,
 ) -> Vec<VisiblePregloss> {
     let theta = estimate.effective();
     items
@@ -185,7 +235,8 @@ pub fn select(
             let show = match overrides.get(&key) {
                 Some(known) => !known,
                 None => {
-                    probability_known(theta, item_difficulty(&item, rank_of(&item.lemma))) < 0.5
+                    probability_known(theta, item_difficulty(&item, rank_of(&item.lemma)))
+                        < threshold
                 }
             };
             show.then_some(VisiblePregloss {
@@ -229,21 +280,28 @@ pub(crate) fn visible_for(
     book_id: &str,
     section_index: i64,
 ) -> AppResult<Vec<VisiblePregloss>> {
-    let (items, estimate, overrides) = {
+    let (items, estimate, overrides, threshold) = {
         let conn = db.reader();
         (
             cached_items(&conn, book_id, section_index)?,
             load_estimate(&conn)?,
             overrides(&conn)?,
+            load_density_threshold(&conn),
         )
     };
     let forms = FormIndex::new(db);
-    Ok(select(items, &estimate, &overrides, |lemma| {
-        lookup_with(&forms, lemma)
-            .ok()
-            .flatten()
-            .map(|entry| entry.rank)
-    }))
+    Ok(select_with_threshold(
+        items,
+        &estimate,
+        &overrides,
+        |lemma| {
+            lookup_with(&forms, lemma)
+                .ok()
+                .flatten()
+                .map(|entry| entry.rank)
+        },
+        threshold,
+    ))
 }
 
 /// The glosses to draw for one section, from the local cache only — never
@@ -356,6 +414,22 @@ pub fn pregloss_feedback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn density_moves_the_line_a_word_is_glossed_below() {
+        assert_eq!(density_threshold(None), 0.5);
+        assert_eq!(density_threshold(Some("standard")), 0.5);
+        assert_eq!(density_threshold(Some("fewer")), 0.35);
+        assert_eq!(density_threshold(Some("more")), 0.65);
+    }
+
+    #[test]
+    fn the_level_named_to_a_model_is_the_nearest_to_theta() {
+        assert_eq!(level_for(Estimate::seeded("B1").theta), "B1");
+        assert_eq!(level_for(Estimate::seeded("C1").theta), "C1");
+        assert_eq!(level_for(1.0), "A1");
+        assert_eq!(level_for(20.0), "C2");
+    }
     use tempfile::TempDir;
 
     fn item(lemma: &str, kind: PreglossKind, level: &str) -> PreglossItem {

@@ -528,6 +528,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     preglossEnabled,
     weaveEnabled,
     weavePercent,
+    weaveStyle,
     readerBindings,
     readerBindingsRef,
     sentenceGlossEnabled,
@@ -1296,7 +1297,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       if (item && typeof item.lemma === "string" && typeof item.english === "string" && typeof item.quote === "string") {
         setContextMenu(null);
         setWeaveCard({ interaction, item });
-        void weaveFeedback(item, false, "lookup").catch(() => {});
+        // A sentence is not a word the reader can know or not.
+        if (!item.sentence) void weaveFeedback(item, false, "lookup").catch(() => {});
       }
     } catch {
       // A wrapper whose payload does not parse is just a word.
@@ -1666,6 +1668,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     sentenceGlossEnabled,
     weaveEnabled,
     weavePercent,
+    weaveStyle,
     readerSettingsRef,
     viewRef,
     markerStyle,
@@ -3558,6 +3561,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 onSentenceGlossTap={openSentenceGlossCard}
                 weaveEnabled={weaveEnabled}
                 weavePercent={weavePercent}
+                weaveStyle={weaveStyle}
                 onWeaveTap={openWeaveCard}
               />
             ) : (

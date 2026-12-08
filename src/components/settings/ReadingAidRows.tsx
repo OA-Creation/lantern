@@ -20,8 +20,10 @@ interface ReadingAidRowsProps {
    * first-run card shows a plain switch. Everything else is the same rows.
    */
   vocabRow: ReactNode;
-  /** Shown under 中文书换英文词 while it is on (its ceiling). */
+  /** Shown under 中文书换英文词 while it is on (学法, 比例, 整句, 提示). */
   weaveExtra?: ReactNode;
+  /** Shown under 英文书难词预注 while it is on (标注多少). */
+  preglossExtra?: ReactNode;
   /**
    * `false` greys the three AI rows out and says why; `null` (not known yet,
    * or the check failed) leaves them usable rather than guess.
@@ -43,6 +45,7 @@ export default function ReadingAidRows({
   onChange,
   vocabRow,
   weaveExtra,
+  preglossExtra,
   aiConfigured,
   onConfigureAi,
 }: ReadingAidRowsProps) {
@@ -63,6 +66,19 @@ export default function ReadingAidRows({
       )}
     />
   );
+  const footnote = (fallback: string | null) => (aiMissing ? (
+    <span>
+      {t("settings.readingAids.aiMissing")}
+      {onConfigureAi && (
+        <>
+          {" "}
+          <button type="button" onClick={onConfigureAi} className="font-medium text-accent-text hover:underline">
+            {t("settings.readingAids.configureAi")}
+          </button>
+        </>
+      )}
+    </span>
+  ) : fallback);
   return (
     <>
       <SettingsGroup>
@@ -79,24 +95,12 @@ export default function ReadingAidRows({
           )}
         />
       </SettingsGroup>
-      <SettingsGroup
-        label={t("settings.readingAids.groupAi")}
-        footnote={aiMissing ? (
-          <span>
-            {t("settings.readingAids.aiMissing")}
-            {onConfigureAi && (
-              <>
-                {" "}
-                <button type="button" onClick={onConfigureAi} className="font-medium text-accent-text hover:underline">
-                  {t("settings.readingAids.configureAi")}
-                </button>
-              </>
-            )}
-          </span>
-        ) : t("settings.readingAids.aiFootnote")}
-      >
+      <SettingsGroup label={t("settings.readingAids.groupEnglish")} footnote={footnote(null)}>
         {aiRow("pregloss", t("settings.reading.pregloss.title"), t("settings.reading.pregloss.short"))}
+        {values.pregloss && !aiMissing && preglossExtra}
         {aiRow("sentenceGloss", t("settings.reading.sentenceGloss.title"), t("settings.reading.sentenceGloss.short"))}
+      </SettingsGroup>
+      <SettingsGroup label={t("settings.readingAids.groupChinese")} footnote={footnote(t("settings.readingAids.aiFootnote"))}>
         {aiRow("weave", t("settings.reading.weave.title"), t("settings.reading.weave.short"))}
         {values.weave && !aiMissing && weaveExtra}
       </SettingsGroup>
