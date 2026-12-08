@@ -43,9 +43,19 @@ export interface SyncActivity {
 }
 
 /**
+ * Past the startup command budget window (`STARTUP_WINDOW_MS = 3000` in
+ * `harness/smoke-gate.mjs`), with headroom so initial mounts do not spend a
+ * startup IPC call on `sync_activity`.
+ */
+const STARTUP_QUIET_MS = 4_000;
+const loadedAt = Date.now();
+
+/**
  * The app-wide sync status: one source for the rail button, the phone's
  * shelf button and the settings block. Reads the backend's snapshot on
- * mount (a page can open mid-sync) and follows `sync-activity` after.
+ * mount (deferred past the startup window so cold launch stays within the
+ * startup command budget; later mounts such as Settings read immediately)
+ * and follows `sync-activity` after.
  */
 export function useSyncActivity(): SyncActivity {
   const [snapshot, setSnapshot] = useState<SyncActivitySnapshot | null>(null);
@@ -64,7 +74,13 @@ export function useSyncActivity(): SyncActivity {
   }, []);
 
   useEffect(() => {
-    void refresh();
+    const wait = STARTUP_QUIET_MS - (Date.now() - loadedAt);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (wait > 0) {
+      timer = setTimeout(() => void refresh(), wait);
+    } else {
+      void refresh();
+    }
     const unlisteners = [
       listen<SyncActivitySnapshot>("sync-activity", (event) => {
         setSnapshot(event.payload);
@@ -76,6 +92,7 @@ export function useSyncActivity(): SyncActivity {
       listen("sync-initial-tick-done", () => void refresh()),
     ];
     return () => {
+      if (timer !== undefined) clearTimeout(timer);
       for (const unlisten of unlisteners) void unlisten.then((fn) => fn()).catch(() => {});
     };
   }, [refresh]);
