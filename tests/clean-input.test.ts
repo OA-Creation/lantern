@@ -19,7 +19,31 @@ test("a pasted key drops what came along with it", () => {
 test("only a prefix that is a prefix comes off", () => {
   assert.equal(cleanApiKey("sk-bearer-123"), "sk-bearer-123");
   assert.equal(cleanApiKey("bearerish-123"), "bearerish-123");
+  assert.equal(cleanApiKey("bearer-123"), "bearer-123");
   assert.equal(cleanApiKey("sk-'quoted"), "sk-'quoted");
+  assert.equal(cleanApiKey("Authorization: \"sk-abc"), "\"sk-abc");
+  assert.equal(cleanApiKey("\""), "\"");
+});
+
+test("prefixes and quotes come off in any order, and bare prefixes empty out", () => {
+  assert.equal(cleanApiKey("Authorization: \"sk-abc\""), "sk-abc");
+  assert.equal(cleanApiKey("Authorization: 'sk-abc'"), "sk-abc");
+  assert.equal(cleanApiKey("Authorization: `sk-abc`"), "sk-abc");
+  assert.equal(cleanApiKey("Authorization: Bearer \"sk-abc\""), "sk-abc");
+  assert.equal(cleanApiKey("Bearer \"sk-abc\""), "sk-abc");
+  assert.equal(cleanApiKey("Authorization: \"Bearer sk-abc\""), "sk-abc");
+  assert.equal(cleanApiKey("'Authorization: Bearer \"sk-abc\"'"), "sk-abc");
+  assert.equal(cleanApiKey("Authorization : Bearer sk-abc"), "sk-abc");
+  assert.equal(cleanApiKey("Bearer"), "");
+  assert.equal(cleanApiKey("\"Bearer\""), "");
+  assert.equal(cleanApiKey("'Bearer'"), "");
+  assert.equal(cleanApiKey("Authorization: Bearer"), "");
+  assert.equal(cleanApiKey("\"Authorization: Bearer\""), "");
+  assert.equal(cleanApiKey("Authorization: \"Bearer\""), "");
+  assert.equal(cleanApiKey("Authorization:"), "");
+  assert.equal(cleanApiKey("\"Authorization:\""), "");
+  assert.equal(cleanApiKey("Authorization: Bearer \"\""), "");
+  assert.equal(cleanApiKey("\"\""), "");
 });
 
 test("an address or name keeps its inside and loses its edges", () => {
