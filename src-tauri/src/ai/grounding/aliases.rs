@@ -986,6 +986,17 @@ enum AttemptResult {
     Unreadable,
 }
 
+/// Whether `alias` is written in a different script family from the book's own
+/// language (e.g. a Chinese translation for an English book, or a Latin name
+/// for a Chinese book). Returns `false` when either side cannot be classified,
+/// falling back to the literal occurrence check rather than guessing.
+fn is_cross_script_alias(alias: &str, main_script: Option<Script>) -> bool {
+    matches!(
+        (query_script(alias), main_script),
+        (Some(alias_script), Some(expected)) if alias_script != expected
+    )
+}
+
 /// Pure past the reads `resolve_group_canonical` and changes A/B/C need
 /// (`count_mentions`, `alias_occurs_in_book`, `word_frequency::lookup_with`,
 /// `name_runs_for_alias`) — no writes, no network — so a test can reach the
@@ -1003,10 +1014,11 @@ enum AttemptResult {
 ///    ("Young"), the whole group is worthless — every ordinary use of that
 ///    word would become a false match — so this is checked before any
 ///    per-alias work at all, and a hit skips straight to the next group.
-/// 2. **A per surviving alias.** Drop it if it never actually occurs in the
-///    book, word-boundary checked. `resolve_group_canonical`'s own mentions
-///    check only proves *something* in the group is real; it says nothing
-///    about any one alias.
+/// 2. **A per surviving alias.** For same-script aliases (or when the book's
+///    script is unknown), drop it if it never actually occurs in the book,
+///    word-boundary checked. Cross-script aliases (e.g. a Chinese translation
+///    for an English book) skip this literal check once `resolve_group_canonical`
+///    has verified that the person's canonical name actually occurs in the book.
 /// 3. **B per alias that survived A.** Drop it if it is itself one common
 ///    word. A before B here is a cost ordering, not a correctness one — the
 ///    two are independent predicates on the same row, so either order keeps
@@ -1014,8 +1026,10 @@ enum AttemptResult {
 ///    change C below, while B's frequency lookup is a database round trip on
 ///    a miss (`FormIndex`'s lemma fallback); running the free check first
 ///    means a fabricated alias never reaches the paid one.
-/// 4. **C, over only the aliases that survived 2 and 3.** A fabricated alias
-///    has no real occurrences to expand from, and a common-word alias is
+/// 4. **C, over only the same-script aliases that survived 2 and 3.** A
+///    fabricated alias has no real occurrences to expand from, a cross-script
+///    translation is not expected to appear in the book's text, and a
+///    common-word alias is
 ///    exactly the kind of string whose neighborhood in an ordinary sentence
 ///    would manufacture a false "new person" — so C only ever expands from
 ///    names this pass already trusts. Each name run C discovers is run back
@@ -1048,6 +1062,15 @@ fn evaluate_attempt(
     // mcp` subprocess is the only user of those constructors and exposes no
     // index-building tool.
     let forms = word_frequency::FormIndex::new(db);
+    let book_language: Option<String> = conn
+        .query_row(
+            "SELECT language FROM books WHERE id = ?1",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    let main_script = book_script(book_language.as_deref());
     let mut rows: Vec<(String, String, i64)> = Vec::new();
     for group in raw {
         // The hallucination defense the doc requires, now judged on the whole
@@ -1064,15 +1087,16 @@ fn evaluate_attempt(
             continue;
         }
 
-        let mut survivors: Vec<String> = Vec::new();
+        let mut survivors: Vec<(String, bool)> = Vec::new();
         for loser in losers {
-            if !alias_occurs_in_book(conn, book_id, &loser)? {
+            let cross_script = is_cross_script_alias(&loser, main_script);
+            if !cross_script && !alias_occurs_in_book(conn, book_id, &loser)? {
                 continue;
             }
             if is_common_single_word(&forms, &loser)? {
                 continue;
             }
-            survivors.push(loser);
+            survivors.push((loser, cross_script));
         }
 
         // Change C. `known_forms` starts as the winner plus every surviving
@@ -1080,12 +1104,16 @@ fn evaluate_attempt(
         // and grows as new canonicals are discovered, so the same missed
         // person found via two different aliases (e.g. both "Vesely" and
         // "Vesely-Frankl" leading to "Franz Vesely-Frankl") is registered
-        // once, not twice.
+        // once, not twice. Cross-script aliases are skipped here because they
+        // are translations that are not expected to occur in the book's text.
         let mut known_forms: HashSet<String> = std::iter::once(winner.to_lowercase())
-            .chain(survivors.iter().map(|alias| alias.to_lowercase()))
+            .chain(survivors.iter().map(|(alias, _)| alias.to_lowercase()))
             .collect();
         let mut new_canonicals: Vec<(String, Vec<String>)> = Vec::new();
-        for alias in &survivors {
+        for (alias, cross_script) in &survivors {
+            if *cross_script {
+                continue;
+            }
             for run in name_runs_for_alias(conn, book_id, alias)? {
                 let key = run.to_lowercase();
                 if let Some((_, aliases)) = new_canonicals
@@ -1107,7 +1135,7 @@ fn evaluate_attempt(
         // (see `list_person_aliases`'s row shape): `mentions` is a fact
         // about the canonical, the same across every alias row that shares
         // it, not a count of that one alias's own occurrences.
-        for alias in survivors {
+        for (alias, _) in survivors {
             rows.push((winner.clone(), alias, winner_mentions));
         }
         for (new_canonical, aliases) in new_canonicals {
@@ -2622,11 +2650,11 @@ mod tests {
         insert_chunk(&db, "b1", 0, "Mr. Darcy spoke quietly to Mr. Collins.");
         let raw = vec![RawAliasGroup {
             canonical: "Mr. Darcy".to_string(),
-            // "达西" never appears anywhere in the book — a fabricated alias
-            // the group-level check in `resolve_group_canonical` cannot see,
-            // because "Mr. Darcy" itself already has mentions and lets the
-            // whole group past that check.
-            aliases: vec!["Darcy".to_string(), "达西".to_string()],
+            // "Fitzwilliam D." never appears anywhere in the book — a
+            // fabricated same-script alias the group-level check in
+            // `resolve_group_canonical` cannot see, because "Mr. Darcy" itself
+            // already has mentions and lets the whole group past that check.
+            aliases: vec!["Darcy".to_string(), "Fitzwilliam D.".to_string()],
         }];
         let conn = db.conn.lock().unwrap();
         let outcome = evaluate_attempt(&conn, &db, "b1", &raw).unwrap();
@@ -2648,7 +2676,7 @@ mod tests {
         insert_chunk(&db, "b1", 0, "Mr. Darcy spoke quietly to Mr. Collins.");
         let raw = vec![RawAliasGroup {
             canonical: "Mr. Darcy".to_string(),
-            aliases: vec!["达西".to_string()],
+            aliases: vec!["Fitzwilliam D.".to_string()],
         }];
         let conn = db.conn.lock().unwrap();
         assert_eq!(
@@ -2656,6 +2684,98 @@ mod tests {
             AttemptOutcome::Unusable,
             "the winner survives resolve_group_canonical but contributes zero rows once its \
              only alias is dropped, which must retry rather than silently commit an empty table"
+        );
+    }
+
+    #[test]
+    fn cross_script_cjk_alias_is_kept_alongside_same_script_alias_in_english_book() {
+        let (_dir, db) = setup();
+        insert_chunk(&db, "b1", 0, "Mr. Darcy spoke quietly to Mr. Collins.");
+        let raw = vec![RawAliasGroup {
+            canonical: "Mr. Darcy".to_string(),
+            aliases: vec!["达西".to_string(), "Darcy".to_string()],
+        }];
+        let conn = db.conn.lock().unwrap();
+        let outcome = evaluate_attempt(&conn, &db, "b1", &raw).unwrap();
+        assert_eq!(
+            outcome,
+            AttemptOutcome::Commit(vec![
+                ("Mr. Darcy".to_string(), "达西".to_string(), 1),
+                ("Mr. Darcy".to_string(), "Darcy".to_string(), 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn same_script_english_alias_absent_from_book_is_still_dropped() {
+        let (_dir, db) = setup();
+        insert_chunk(&db, "b1", 0, "Mr. Darcy spoke quietly to Mr. Collins.");
+        let raw = vec![RawAliasGroup {
+            canonical: "Mr. Darcy".to_string(),
+            aliases: vec!["Fitzwilliam D.".to_string(), "Darcy".to_string()],
+        }];
+        let conn = db.conn.lock().unwrap();
+        let outcome = evaluate_attempt(&conn, &db, "b1", &raw).unwrap();
+        assert_eq!(
+            outcome,
+            AttemptOutcome::Commit(vec![("Mr. Darcy".to_string(), "Darcy".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn cross_script_alias_is_dropped_when_canonical_is_not_in_book() {
+        let (_dir, db) = setup();
+        insert_chunk(&db, "b1", 0, "Mr. Collins spoke quietly in the parlor.");
+        let raw = vec![RawAliasGroup {
+            canonical: "Mr. Darcy".to_string(),
+            aliases: vec!["达西".to_string()],
+        }];
+        let conn = db.conn.lock().unwrap();
+        assert_eq!(
+            evaluate_attempt(&conn, &db, "b1", &raw).unwrap(),
+            AttemptOutcome::Unusable
+        );
+    }
+
+    #[test]
+    fn cross_script_latin_alias_is_kept_in_chinese_book() {
+        let (_dir, db) = setup();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET language = 'zh' WHERE id = 'b1'", [])
+            .unwrap();
+        insert_chunk(&db, "b1", 0, "林舟推开门走了进来，屋里一片安静。");
+        let raw = vec![RawAliasGroup {
+            canonical: "林舟".to_string(),
+            aliases: vec!["Lin Zhou".to_string()],
+        }];
+        let conn = db.conn.lock().unwrap();
+        let outcome = evaluate_attempt(&conn, &db, "b1", &raw).unwrap();
+        assert_eq!(
+            outcome,
+            AttemptOutcome::Commit(vec![("林舟".to_string(), "Lin Zhou".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn unknown_book_language_falls_back_to_checking_alias_occurrence() {
+        let (_dir, db) = setup();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET language = NULL WHERE id = 'b1'", [])
+            .unwrap();
+        insert_chunk(&db, "b1", 0, "Mr. Darcy spoke quietly to Mr. Collins.");
+        let raw = vec![RawAliasGroup {
+            canonical: "Mr. Darcy".to_string(),
+            aliases: vec!["达西".to_string(), "Darcy".to_string()],
+        }];
+        let conn = db.conn.lock().unwrap();
+        let outcome = evaluate_attempt(&conn, &db, "b1", &raw).unwrap();
+        assert_eq!(
+            outcome,
+            AttemptOutcome::Commit(vec![("Mr. Darcy".to_string(), "Darcy".to_string(), 1)])
         );
     }
 
