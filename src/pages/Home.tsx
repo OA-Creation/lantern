@@ -177,6 +177,8 @@ export default function Home() {
   const locateAskedAt = useRef<number | null>(null);
   const [syncProgress, setSyncProgress] = useState<{ applied: number; total: number } | null>(null);
   const [userName, setUserName] = useState("");
+  const drawerRootRef = useRef<HTMLDivElement>(null);
+  const drawerStageRef = useRef<HTMLDivElement>(null);
   const collections = useCollections();
 
   const isNarrow = useIsNarrow();
@@ -888,31 +890,27 @@ export default function Home() {
   return (
     // `h-dvh`, not `h-screen`: `100vh` on iOS measures the *largest* viewport,
     // which runs the bottom of the layout underneath the home indicator.
-    <div className="relative flex h-dvh bg-bg-page [--edge-color:var(--color-bg-page)]">
+    <div ref={drawerRootRef} className="phone-drawer-root relative flex h-dvh bg-bg-page [--edge-color:var(--color-bg-page)]">
       {isNarrow ? (
         <>
-          <TabBar activeFilter={activeFilter} onFilterChange={handleFilterChange} dueForReviewCount={dueForReviewCount} />
-          <PhoneDrawer
+          <PhoneDrawer rootRef={drawerRootRef} stageRef={drawerStageRef} userName={userName} />
+          <div ref={drawerStageRef} className="relative flex min-w-0 flex-1 bg-bg-page">
+            <TabBar activeFilter={activeFilter} onFilterChange={handleFilterChange} dueForReviewCount={dueForReviewCount} />
+            {content}
+          </div>
+        </>
+      ) : (
+        <>
+          <NavRail
             activeFilter={activeFilter}
             onFilterChange={handleFilterChange}
-            bookCounts={bookCounts}
-            collections={collections.collections}
             dueForReviewCount={dueForReviewCount}
             userName={userName}
             onOpenSettings={() => openSettings()}
           />
+          {content}
         </>
-      ) : (
-        <NavRail
-          activeFilter={activeFilter}
-          onFilterChange={handleFilterChange}
-          dueForReviewCount={dueForReviewCount}
-          userName={userName}
-          onOpenSettings={() => openSettings()}
-        />
       )}
-
-      {content}
 
       {isDragging && (
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-overlay backdrop-blur-sm">
