@@ -12,6 +12,13 @@ import {
   mouseEventMatchesBinding,
 } from "../../components/reader-bindings";
 import { appZoomCommandFor } from "../../services/app-zoom";
+import { platform } from "../../services/platform";
+import {
+  canScrollFixedLayout,
+  LINE_SCROLL_PX,
+  overflowingFixedLayout,
+  VERTICAL_SCROLL_KEYS,
+} from "./fixed-layout-scroll";
 import { createKeyboardPageTurnRepeater } from "../../components/keyboard-page-turn";
 import type { KeyboardPageTurnRepeater } from "../../components/keyboard-page-turn";
 import { createPageTurnDispatcher } from "../../components/page-turn-dispatcher";
@@ -107,8 +114,20 @@ export function usePageTurnInput({
     if (!direction) return;
     event.preventDefault();
     event.stopPropagation();
+    // Up/down keys move through a page taller than the window before they
+    // leave it, as in Preview: a line for an arrow, a screen for the rest.
+    const verticalStep = VERTICAL_SCROLL_KEYS[event.key];
+    if (verticalStep && settings.readingMode === "paginated") {
+      const renderer = overflowingFixedLayout(readerViewportRef.current);
+      const sign = direction === "next" ? 1 : -1;
+      if (renderer && canScrollFixedLayout(renderer, "y", sign)) {
+        const amount = verticalStep === "line" ? LINE_SCROLL_PX : renderer.clientHeight * 0.85;
+        renderer.scrollBy({ top: sign * amount, behavior: event.repeat ? "auto" : "smooth" });
+        return;
+      }
+    }
     keyboardRepeater.handle(direction, event.repeat);
-  }, [bookFormat, keyboardRepeater, onPdfZoom, onPdfZoomFit, panelRef, settingsRef]);
+  }, [bookFormat, keyboardRepeater, onPdfZoom, onPdfZoomFit, panelRef, readerViewportRef, settingsRef]);
 
   const handlePageTurnMouseDown = useCallback((event: MouseEvent) => {
     keyboardBlockedRef.current = false;
@@ -138,13 +157,21 @@ export function usePageTurnInput({
         !overlayOpenRef.current
         && settingsRef.current.readingMode === "paginated"
       ),
+      // A macOS trackpad flick can report round 100px deltas; elsewhere a
+      // pixel-mode notch of that size is a mouse wheel.
+      pixelNotches: platform.id !== "macos" && platform.id !== "ios",
+      canScroll: (axis, sign) => canScrollFixedLayout(
+        overflowingFixedLayout(readerViewportRef.current),
+        axis,
+        sign,
+      ),
     });
     wheelGestureRef.current = gesture;
     return () => {
       gesture.reset();
       if (wheelGestureRef.current === gesture) wheelGestureRef.current = null;
     };
-  }, [pageTurnDispatcher, settingsRef]);
+  }, [pageTurnDispatcher, readerViewportRef, settingsRef]);
 
   const handlePageTurnWheel = useCallback((event: WheelEvent) => {
     wheelGestureRef.current?.handleWheel(event);

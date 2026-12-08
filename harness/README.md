@@ -27,6 +27,7 @@ npm run smoke:ci                   # what CI runs: boots the harness, sweeps, ga
 npm run smoke:ci -- --reader-only  # foreground EPUB proof only
 npm run smoke:ci -- --keep         # same, but leave the dev server up afterwards
 HARNESS_EPUB=book.epub npm run smoke  # serve another EPUB as the reading book
+HARNESS_PDF=book.pdf npm run smoke    # serve another PDF as the PDF book
 ```
 
 The sweep writes its report to `window.__SMOKE__` and flips

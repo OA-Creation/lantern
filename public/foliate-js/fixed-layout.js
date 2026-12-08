@@ -68,7 +68,12 @@ export class FixedLayout extends HTMLElement {
             width: 100%;
             height: 100%;
             display: flex;
-            justify-content: center;
+            /* Centred by the pages' auto margins rather than
+             * justify-content: a centred flex row that overflows spills off
+             * both edges, and the left spill can never be scrolled to. Auto
+             * margins collapse to zero instead, so a page zoomed past the
+             * window overflows only to the right. */
+            justify-content: flex-start;
             align-items: center;
             overflow: auto;
         }
@@ -203,6 +208,8 @@ export class FixedLayout extends HTMLElement {
                 transformOrigin: 'top left',
                 display: blank ? 'none' : 'block',
             })
+            const shown = portrait || this.#center ? [target]
+                : [left, right].filter(f => f.element)
             Object.assign(element.style, {
                 width: `${(width ?? blankWidth) * scale}px`,
                 height: `${(height ?? blankHeight) * scale}px`,
@@ -210,6 +217,8 @@ export class FixedLayout extends HTMLElement {
                 display: 'block',
                 flexShrink: '0',
                 marginBlock: 'auto',
+                marginInlineStart: frame === shown[0] ? 'auto' : '0',
+                marginInlineEnd: frame === shown[shown.length - 1] ? 'auto' : '0',
             })
             if (portrait && frame !== target) {
                 element.style.display = 'none'
@@ -239,11 +248,18 @@ export class FixedLayout extends HTMLElement {
             this.#render()
         }
     }
+    // Where a new page opens when it is taller or wider than the window: at its
+    // top, except when the reader paged backwards — then at its bottom, so the
+    // text continues from where they were, as in Preview and PDF.js page mode.
+    #land(atEnd) {
+        this.scrollTop = atEnd ? this.scrollHeight : 0
+    }
     #goLeft() {
         if (this.#center || this.#left?.blank) return
         if (this.#portrait && this.#left?.element?.style?.display === 'none') {
             this.#side = 'left'
             this.#render()
+            this.#land(!this.rtl)
             this.#reportLocation('page')
             return true
         }
@@ -253,6 +269,7 @@ export class FixedLayout extends HTMLElement {
         if (this.#portrait && this.#right?.element?.style?.display === 'none') {
             this.#side = 'right'
             this.#render()
+            this.#land(this.rtl)
             this.#reportLocation('page')
             return true
         }
@@ -321,7 +338,7 @@ export class FixedLayout extends HTMLElement {
             if (center === section) return { index, side: 'center' }
         }
     }
-    async goToSpread(index, side, reason) {
+    async goToSpread(index, side, reason, atEnd = false) {
         if (index < 0 || index > this.#spreads.length - 1) return
         if (index === this.#index) {
             this.#render(side)
@@ -349,6 +366,7 @@ export class FixedLayout extends HTMLElement {
         }
         this.#retention.trim(new Set([this.#left, this.#right, this.#center]
             .map(frame => frame?.index).filter(index => index >= 0)))
+        this.#land(atEnd)
         this.#reportLocation(reason)
     }
     async select(target) {
@@ -369,7 +387,7 @@ export class FixedLayout extends HTMLElement {
     }
     async prev() {
         const s = this.rtl ? this.#goRight() : this.#goLeft()
-        if (!s) return this.goToSpread(this.#index - 1, this.rtl ? 'left' : 'right', 'page')
+        if (!s) return this.goToSpread(this.#index - 1, this.rtl ? 'left' : 'right', 'page', true)
     }
     #setupOverlayer(frame) {
         // Only set up if this frame is still displayed

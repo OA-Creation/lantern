@@ -113,6 +113,18 @@ section is not in the file at all never reaches the renderer (its `goTo` would
 do nothing and leave the page blank): the reader drops it before `init`
 (`src/pages/reader/restorable-location.ts`). Both are tested in `tests/`.
 
+## Fixed-layout pages bigger than the window
+
+A PDF at its default fit-width zoom is usually taller than a landscape window.
+Upstream centred the pages with `justify-content: center`, so a page zoomed
+past the window spilled off both edges and its left part could never be
+scrolled to; `fixed-layout.js` now centres them with auto inline margins on the
+first and last shown page, which collapse to zero when the page overflows. A
+page turn also sets where the new page opens (`#land`): at its top, or at its
+bottom when the reader paged backwards, as in Preview and PDF.js page mode. The
+reader scrolls through such a page before it turns
+(`src/pages/reader/fixed-layout-scroll.ts`, `src/components/wheel-page-turn.ts`).
+
 ## KF8 resources keep their MIME type
 
 `mobi.js` made every KF8 resource Blob with `{ newType }`, which is not a Blob
