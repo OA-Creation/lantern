@@ -13,6 +13,7 @@ import {
 } from "./icons.ts";
 import Toggle from "./ui/Toggle";
 import { useIsNarrow } from "../hooks/useIsNarrow";
+import { isPhoneFormFactor } from "../services/platform";
 import BottomSheet from "./ui/BottomSheet";
 import type { PassiveVocabSettings } from "./passive-vocab";
 import Select from "./ui/Select";
@@ -26,7 +27,10 @@ import {
 import {
   FONT_SIZE_MAX,
   FONT_SIZE_MIN,
+  fontSizeStepFor,
+  getEffectivePageColumns,
   getReaderFontOptions,
+  isSinglePageForFontSize,
   getReaderThemes,
   type ReaderCapabilities,
   type ReaderFont,
@@ -554,6 +558,19 @@ function ReaderSettings({
     }
     return String(value);
   };
+  const isPhone = isPhoneFormFactor();
+  const fontSizeStep = fontSizeStepFor(isPhone);
+  // 单页/双页 sits under 翻页 only where a second page can actually show:
+  // page turning, a renderer that spreads, and a window wide enough (the same
+  // rule the reader lays out by). A phone is always one page.
+  const viewportWidth = typeof window === "undefined" ? 0 : window.innerWidth;
+  const viewportHeight = typeof window === "undefined" ? 0 : window.innerHeight;
+  const showPageColumns = !isPhone
+    && settings.readingMode === "paginated"
+    && capabilities.supportsSpread
+    && getEffectivePageColumns({ readingMode: "paginated", pageColumns: 2 }, viewportWidth, viewportHeight) === 2;
+  const singlePageForFontSize = capabilities.supportsReflowSettings
+    && isSinglePageForFontSize(settings, viewportWidth, viewportHeight);
   const overrideNote = (key: PerBookOverrideKey) => (
     bookOverrides[perBookSettingKeys[key]] !== undefined ? (
       <div className="mt-1.5 flex items-center gap-1 text-caption text-accent-text">
@@ -842,6 +859,21 @@ function ReaderSettings({
               { value: "scrolling", label: t("readerSettings.scrolling") },
             ]}
           />
+          {showPageColumns && (
+            <Segmented
+              fill
+              label={t("readerSettings.pageLayout")}
+              value={String(settings.pageColumns) as "1" | "2"}
+              onChange={(value) => update({ pageColumns: value === "2" ? 2 : 1 })}
+              options={[
+                { value: "1", label: t("readerSettings.singlePage") },
+                { value: "2", label: t("readerSettings.twoPages") },
+              ]}
+            />
+          )}
+          {showPageColumns && singlePageForFontSize && (
+            <p className="text-caption text-text-muted">{t("readerSettings.singlePageForFontSize")}</p>
+          )}
           {settings.readingMode === "paginated" ? (
             <Select
               label={t("readerSettings.pageTurnAnimation")}
@@ -858,6 +890,7 @@ function ReaderSettings({
             />
           )}
           {overrideNote("readingMode")}
+          {showPageColumns && overrideNote("pageColumns")}
         </div>
       )}
 
@@ -865,7 +898,7 @@ function ReaderSettings({
       {capabilities.supportsReflowSettings && (<div className="border-b border-border-light px-4 py-2">
         <div className="flex h-[44px] items-center">
         <button
-          onClick={() => update({ fontSize: Math.max(FONT_SIZE_MIN, settings.fontSize - 2) })}
+          onClick={() => update({ fontSize: Math.max(FONT_SIZE_MIN, settings.fontSize - fontSizeStep) })}
           className="flex-1 flex items-center justify-center h-7 border-r border-border cursor-pointer text-text-primary hover:bg-bg-input"
         >
           <span className="text-callout font-medium">A-</span>
@@ -874,7 +907,7 @@ function ReaderSettings({
           {settings.fontSize}px
         </span>
         <button
-          onClick={() => update({ fontSize: Math.min(FONT_SIZE_MAX, settings.fontSize + 2) })}
+          onClick={() => update({ fontSize: Math.min(FONT_SIZE_MAX, settings.fontSize + fontSizeStep) })}
           className="flex-1 flex items-center justify-center h-9 border-l border-border cursor-pointer text-text-primary hover:bg-bg-input"
         >
           <span className="text-headline font-medium tracking-[-0.45px]">A+</span>

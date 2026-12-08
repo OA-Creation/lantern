@@ -1,7 +1,8 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import { isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactElement, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  fitPageColumnsToFontSize,
   getEffectivePageColumns,
   getFontFamily,
   getTextReaderMeasure,
@@ -59,8 +60,11 @@ import {
   type BlockPregloss,
   type VisiblePregloss,
 } from "./pregloss";
+import type { PreglossTap } from "./pregloss";
 import {
   PASSIVE_VOCAB_CFI_TRANSPARENT_ATTRIBUTE,
+  PASSIVE_VOCAB_NOWRAP_ATTRIBUTE,
+  boundPunctuation,
   passiveVocabRubyCss,
   spreadGlosses,
   uniformGlossLineHeight,
@@ -126,7 +130,7 @@ interface TextBookReaderProps {
   /** English-book pregloss (an auto-analysis job, default on). */
   preglossEnabled?: boolean;
   /** A tap on a pregloss gloss; `data` is the wrapper's `data-pregloss` JSON. */
-  onPreglossTap?: (interaction: ReaderInteraction, data: string) => void;
+  onPreglossTap?: (interaction: ReaderInteraction, data: string, tap?: PreglossTap) => void;
   /** English-book sentence translations (an auto-analysis job, default on). */
   sentenceGlossEnabled?: boolean;
   /** A tap on a translation line; `data` is the line's `data-sentence-gloss` JSON. */
@@ -661,7 +665,51 @@ function renderHighlightedBlock(
       next,
     );
   }
-  return nodes;
+  return bindRubyPunctuation(nodes);
+}
+
+/**
+ * Keep a glossed word and the punctuation touching it on one line — the same
+ * fix the EPUB install applies (`bindPunctuationToRuby` in passive-vocab.ts):
+ * WebKit breaks after an inline-block ruby even before a full stop. Only plain
+ * text neighbours are split; the extra text nodes do not change offsets, which
+ * are counted over text nodes.
+ */
+function bindRubyPunctuation(nodes: ReactNode[]): ReactNode[] {
+  const isRuby = (node: ReactNode): node is ReactElement => (
+    isValidElement(node) && node.type === "ruby"
+  );
+  if (!nodes.some(isRuby)) return nodes;
+  const out: ReactNode[] = [];
+  for (let index = 0; index < nodes.length; index += 1) {
+    const node = nodes[index];
+    if (!isRuby(node)) {
+      out.push(node);
+      continue;
+    }
+    const previous = out[out.length - 1];
+    const next = nodes[index + 1];
+    const before = typeof previous === "string" ? previous : "";
+    const after = typeof next === "string" ? next : "";
+    const { lead, trail } = boundPunctuation(before, after);
+    if (!lead && !trail) {
+      out.push(node);
+      continue;
+    }
+    if (lead) out[out.length - 1] = before.slice(0, before.length - lead);
+    out.push(
+      <span key={`nowrap:${String(node.key)}`} {...{ [PASSIVE_VOCAB_NOWRAP_ATTRIBUTE]: "", [PASSIVE_VOCAB_CFI_TRANSPARENT_ATTRIBUTE]: "" }} style={{ whiteSpace: "nowrap" }}>
+        {lead ? before.slice(before.length - lead) : null}
+        {node}
+        {trail ? after.slice(0, trail) : null}
+      </span>,
+    );
+    if (trail) {
+      index += 1;
+      if (trail < after.length) out.push(after.slice(trail));
+    }
+  }
+  return out;
 }
 
 interface LexicalSegment {
@@ -1194,14 +1242,18 @@ function TextBookReader({
   const updateEffectivePageColumns = useCallback(() => {
     const container = containerRef.current;
     if (!container) return;
-    const next = getEffectivePageColumns(
-      { readingMode: settings.readingMode, pageColumns: settings.pageColumns },
-      container.clientWidth,
-      container.clientHeight,
+    const next = fitPageColumnsToFontSize(
+      getEffectivePageColumns(
+        { readingMode: settings.readingMode, pageColumns: settings.pageColumns },
+        container.clientWidth,
+        container.clientHeight,
+      ),
+      settings.fontSize,
+      container.clientWidth * (1 - Math.min(30, Math.max(0, settings.margins)) / 100),
     );
     setEffectivePageColumns((current) => current === next ? current : next);
     setContainerWidth((current) => current === container.clientWidth ? current : container.clientWidth);
-  }, [settings.pageColumns, settings.readingMode]);
+  }, [settings.fontSize, settings.margins, settings.pageColumns, settings.readingMode]);
 
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -1811,7 +1863,10 @@ function TextBookReader({
       const interaction = interactionFromRange(range, "word-menu");
       if (interaction) {
         doubleClickSelectionRef.current = null;
-        onPreglossTap(interaction, preglossData);
+        onPreglossTap(interaction, preglossData, {
+          saved: preglossTarget.getAttribute("data-passive-vocab-kind") === "saved",
+          tappedWord: wordRangeAtPoint(window.document, event.clientX, event.clientY)?.toString() || undefined,
+        });
         return;
       }
     }

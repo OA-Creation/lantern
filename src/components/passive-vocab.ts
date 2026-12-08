@@ -414,7 +414,60 @@ function installRuby(doc: Document, range: Range, label: string, kind: PassiveVo
   ruby.className = "lantern-passive-vocab-ruby";
   ruby.setAttribute(PASSIVE_VOCAB_RUBY_TEXT_ATTRIBUTE, label);
   ruby.setAttribute(PASSIVE_VOCAB_KIND_ATTRIBUTE, kind);
+  bindPunctuationToRuby(doc, ruby);
   return ruby;
+}
+
+/** Marks the span that keeps a glossed word and its touching punctuation on one line. */
+export const PASSIVE_VOCAB_NOWRAP_ATTRIBUTE = "data-passive-vocab-nowrap";
+
+// Punctuation that belongs to the word it touches: closing marks after it,
+// opening marks before it. Runs of them ("word.”") travel together.
+const TRAILING_PUNCTUATION = /^[.,;:!?…”’)\]»"'—–]+/;
+const LEADING_PUNCTUATION = /[“‘([«"']+$/;
+
+/** How much of `after` must stay on the glossed word's line, and of `before`. */
+export function boundPunctuation(before: string, after: string): { lead: number; trail: number } {
+  return {
+    lead: LEADING_PUNCTUATION.exec(before)?.[0].length ?? 0,
+    trail: TRAILING_PUNCTUATION.exec(after)?.[0].length ?? 0,
+  };
+}
+
+/**
+ * A ruby is an inline-block, and WebKit allows a line break right after an
+ * inline-block even when a full stop follows — the period then opens the next
+ * line (Chromium does not break there). Wrap the ruby and the punctuation
+ * touching it in one `white-space: nowrap` span. The span is CFI-transparent
+ * and the split text nodes are merged back by the CFI walker, so no location
+ * moves; cleanup unwraps it like every other wrapper.
+ */
+function bindPunctuationToRuby(doc: Document, ruby: HTMLElement) {
+  const previous = ruby.previousSibling;
+  const next = ruby.nextSibling;
+  const before = previous?.nodeType === 3 ? (previous as Text).data : "";
+  const after = next?.nodeType === 3 ? (next as Text).data : "";
+  const { lead, trail } = boundPunctuation(before, after);
+  if (!lead && !trail) return;
+  const span = doc.createElement("span");
+  span.setAttribute(PASSIVE_VOCAB_NOWRAP_ATTRIBUTE, "");
+  span.setAttribute(PASSIVE_VOCAB_CFI_TRANSPARENT_ATTRIBUTE, "");
+  span.style.whiteSpace = "nowrap";
+  ruby.before(span);
+  if (lead) span.append((previous as Text).splitText(before.length - lead));
+  span.append(ruby);
+  if (trail) {
+    const text = next as Text;
+    if (trail < text.data.length) text.splitText(trail);
+    span.append(text);
+  }
+}
+
+/** Undo `bindPunctuationToRuby` around one ruby that is about to be unwrapped. */
+function unbindPunctuation(ruby: HTMLElement) {
+  const span = ruby.parentElement;
+  if (!span?.hasAttribute(PASSIVE_VOCAB_NOWRAP_ATTRIBUTE)) return;
+  span.replaceWith(...span.childNodes);
 }
 
 /** The gloss's font size in px for a given body size, floor included. */
@@ -494,6 +547,9 @@ export function passiveVocabRubyCss() {
       pointer-events: none;
       -webkit-user-select: none;
       user-select: none;
+    }
+    [${PASSIVE_VOCAB_NOWRAP_ATTRIBUTE}] > ruby[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}] {
+      white-space: normal;
     }
     ruby[${PASSIVE_VOCAB_KIND_ATTRIBUTE}="saved"] {
       border-bottom: 1px dotted currentColor;
@@ -992,6 +1048,7 @@ export function updatePassiveVocabAnnotations(options: PassiveVocabDomInstallOpt
   }
   if (gone.length > 0) closeMarkerPopover(doc);
   for (const wrapper of gone) {
+    unbindPunctuation(wrapper);
     const content = doc.createDocumentFragment();
     content.append(...wrapper.childNodes);
     wrapper.replaceWith(content);
@@ -1060,6 +1117,9 @@ function uniformLineHeightSheet(doc: Document, baseLineHeight: number) {
 export function cleanupPassiveVocabAnnotations(doc: Document) {
   installedAnnotations.delete(doc);
   markerTeardowns.get(doc)?.();
+  doc.querySelectorAll<HTMLElement>(`[${PASSIVE_VOCAB_NOWRAP_ATTRIBUTE}]`).forEach((span) => {
+    span.replaceWith(...span.childNodes);
+  });
   doc.querySelectorAll<HTMLElement>(`[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}]`).forEach((wrapper) => {
     // Every wrapper holds nothing but the book's own nodes — the ruby gloss is
     // a pseudo-element and the margin note lives on a rail — so unwrapping is
