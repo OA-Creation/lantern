@@ -825,6 +825,30 @@ pub(crate) fn do_delete_book_settings(
     })
 }
 
+/// Drop one device-local reader key from every book, so each book falls back
+/// to the global value. Used once on phones when the font-size default moved
+/// (2026-12-08): before, a phone rendered every size above ~15px at 15px, so
+/// a per-book `font_size` there never took effect and is not a real choice.
+/// Only keys that never sync are allowed — a synced key would need tombstones.
+#[tauri::command]
+pub fn clear_local_book_setting(
+    key: String,
+    db: State<'_, Db>,
+    sync: State<'_, SyncWriter>,
+) -> AppResult<usize> {
+    do_clear_local_book_setting(&key, &db, &sync)
+}
+
+pub(crate) fn do_clear_local_book_setting(key: &str, db: &Db, sync: &SyncWriter) -> AppResult<usize> {
+    validate_reader_book_keys(&[key.to_string()])?;
+    if is_syncable_setting(true, key) {
+        return Err(AppError::Other(format!("SYNCED_BOOK_SETTING:{key}")));
+    }
+    sync.with_tx_now(db, |tx, _now, _events| {
+        Ok(tx.execute("DELETE FROM book_settings WHERE key = ?1", params![key])?)
+    })
+}
+
 #[tauri::command(async)]
 pub fn list_reader_setting_conflicts(
     source_book_id: String,
@@ -1265,6 +1289,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn clear_local_book_setting_drops_only_that_key_on_every_book() {
+        let (_dir, db) = setup();
+        for book in ["book1", "book2"] {
+            let mut settings = HashMap::new();
+            settings.insert("font_size".to_string(), "22".to_string());
+            settings.insert("margins".to_string(), "6".to_string());
+            set_book_settings_bulk(&db, book, settings);
+        }
+        let sync = SyncWriter::new("dev-A".into());
+        assert_eq!(super::do_clear_local_book_setting("font_size", &db, &sync).unwrap(), 2);
+        for book in ["book1", "book2"] {
+            let left = get_book_settings(&db, book);
+            assert!(!left.contains_key("font_size"));
+            assert_eq!(left.get("margins").map(String::as_str), Some("6"));
+        }
+        // A synced key would need tombstones; refuse it.
+        assert!(super::do_clear_local_book_setting("font", &db, &sync).is_err());
     }
 
     #[test]

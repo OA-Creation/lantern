@@ -20,7 +20,7 @@ import { reconcileLanguage } from "./i18n";
 import { useAppZoom } from "./hooks/useAppZoom";
 import { useRemoteSyncLifecycle } from "./hooks/useRemoteSyncLifecycle";
 import { useDailyModelCheck } from "./hooks/useModelChecks";
-import { platform } from "./services/platform";
+import { isPhoneFormFactor, platform } from "./services/platform";
 import { useIsNarrow } from "./hooks/useIsNarrow";
 import { useOpenBook } from "./hooks/useOpenBook";
 import LargeTitleBar from "./components/LargeTitleBar";
@@ -32,7 +32,8 @@ import { onShelfWorkspace, requestLibraryAction } from "./components/library-act
 import { useCoarsePointer } from "./hooks/useCoarsePointer";
 import { BOOK_TRANSITION_TARGET } from "./utils/book-transition";
 import { getAllSettings, saveSettingsBulk } from "./hooks/useSettings";
-import { readingModeDefaultRows } from "./pages/reader/reading-mode-default";
+import { phoneFontSizeRows, readingModeDefaultRows } from "./pages/reader/reading-mode-default";
+import { defaultFontSizeFor } from "./components/reader-settings";
 import {
   installCustomFontFaces,
   loadCustomFonts,
@@ -153,6 +154,15 @@ export default function App() {
         // reader applies the same rule until it is written), so it waits for
         // a quiet moment instead of adding to the startup burst.
         const readingModeRows = isMainWindow ? readingModeDefaultRows(settings) : null;
+        const fontRows = isMainWindow
+          ? phoneFontSizeRows(settings, isPhoneFormFactor(), defaultFontSizeFor(true))
+          : null;
+        if (fontRows) {
+          // Before the first book opens, so the reader starts at the new size.
+          invoke("clear_local_book_setting", { key: "font_size" })
+            .then(() => saveSettingsBulk(fontRows))
+            .catch(() => {});
+        }
         if (readingModeRows) {
           whenIdle(() => {
             window.setTimeout(() => {

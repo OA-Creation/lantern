@@ -19,7 +19,8 @@
 //   text  glosses in the main document, inside `.text-book-reader`.
 // A gloss is `ruby[data-passive-vocab-root][data-passive-vocab-kind="pregloss"]`
 // with its meaning in `data-passive-vocab-ruby-text`, drawn by `::before`; a
-// tap on it opens a dialog labelled `learningCard.pregloss.title`.
+// tap on it opens the word menu (`[role="menu"]`) with the dictionary and,
+// under it, the in-sentence meaning (`[data-menu-gloss]`).
 //
 // Sentence translations (英文书难句译文), the same two places: an empty
 // `[data-sentence-gloss]` (its card JSON) with the Chinese line in
@@ -36,8 +37,8 @@
 // and the waits are longer.
 //
 // Last, the interface goes English (setting `language` and the
-// `lantern-language` cache, then a reload) and a pregloss card's footer
-// buttons must sit on one line.
+// `lantern-language` cache, then a reload) and the word menu's quick bar
+// must sit on one line.
 (() => {
   if (window.__lanternPreglossE2E) return;
   const config = window.__LANTERN_PREGLOSS_E2E ?? {};
@@ -63,12 +64,15 @@
   }
 
   const GLOSS = 'ruby[data-passive-vocab-root][data-passive-vocab-kind="pregloss"]';
-  const CARD_TITLES = ["预注", "Pregloss"];
+  // Matched against a button's label or, for the icon-only quick bar, its
+  // aria-label (prefix match: a row may carry a shortcut hint after it).
   const BUTTONS = [
-    ["这个我会", "I know this"],
+    ["我会了", "I know it"],
     ["加入生词本", "Add to vocabulary"],
-    ["详细讲讲", "Explain more"],
+    ["解释", "Explain"],
   ];
+  const buttonLabel = (button) => (button.getAttribute("aria-label") || button.innerText).trim();
+  const matches = (label, names) => names.some((name) => label.startsWith(name));
   const SENTENCE = "[data-sentence-gloss]";
   const SENTENCE_CARD = "[data-sentence-gloss-card]";
   const SENTENCE_KNOW = ["这句我懂", "I get this one"];
@@ -357,20 +361,20 @@
     return steps.target({ kind });
   };
 
-  const card = () => [...document.querySelectorAll('[role="dialog"]')]
-    .find((element) => CARD_TITLES.includes(element.getAttribute("aria-label")));
+  const card = () => [...document.querySelectorAll('[role="menu"]')]
+    .find((element) => element.querySelector("[data-menu-gloss]"));
 
   /** Waits for the pregloss card and checks it shows the word, its gloss and the three buttons. */
   steps.waitForCard = async ({ word, gloss }) => {
     const element = await waitFor(card, "the pregloss card", 15_000);
     await sleep(600);
     const text = element.innerText;
-    const labels = [...element.querySelectorAll("button")].map((button) => button.innerText.trim()).filter(Boolean);
+    const labels = [...element.querySelectorAll("button")].map(buttonLabel).filter(Boolean);
     const { left, top, width, height } = element.getBoundingClientRect();
     const checks = {
       word: text.includes(word.trim()),
       gloss: text.includes(gloss),
-      buttons: BUTTONS.every((names) => labels.some((label) => names.includes(label))),
+      buttons: BUTTONS.every((names) => labels.some((label) => matches(label, names))),
       onScreen: onScreen({ left, top, width, height }),
     };
     checks.pass = Object.values(checks).every(Boolean);
@@ -553,18 +557,19 @@
     return { stored: await invoke("get_setting", { key: "language" }), lang: document.documentElement.lang };
   };
 
-  /** The open pregloss card's footer: English labels, all on one line. */
+  /** The open word menu's quick bar: English labels, all on one line, inside the card. */
   steps.cardFooter = () => {
     const element = card();
     if (!element) throw new Error("no pregloss card open");
-    const buttons = [...element.querySelectorAll("button")]
-      .filter((button) => BUTTONS.some((names) => names.includes(button.innerText.trim())));
-    const labels = buttons.map((button) => button.innerText.trim());
+    const buttons = [...element.querySelectorAll("[data-quick-bar] button")];
+    const labels = buttons.map(buttonLabel);
     const offsetTops = buttons.map((button) => button.offsetTop);
     const { left, top, width, height } = element.getBoundingClientRect();
+    const bar = element.querySelector("[data-quick-bar]");
     const checks = {
-      buttons: buttons.length === BUTTONS.length,
-      english: BUTTONS.every(([, english]) => labels.includes(english)),
+      buttons: buttons.length > 0,
+      english: labels.some((label) => matches(label, ["Add to vocabulary"])),
+      fits: !bar || bar.scrollWidth <= bar.clientWidth + 1,
       oneLine: offsetTops.length > 0 && Math.max(...offsetTops) - Math.min(...offsetTops) <= 2,
     };
     checks.pass = Object.values(checks).every(Boolean);
