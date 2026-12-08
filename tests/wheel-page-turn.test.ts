@@ -26,19 +26,82 @@ function wheelEvent(init: FakeWheelEventInit): WheelEvent {
   } as unknown as WheelEvent;
 }
 
+/**
+ * A fake clock with timers. `advance` lets due timers run on time, the way an
+ * idle main thread would; `stall` moves the clock without running them, the
+ * way a long PDF render does — the timers then run late, after the input
+ * queued behind the stall.
+ */
+function fakeTime() {
+  let clock = 0;
+  let nextId = 1;
+  const timers = new Map<number, { at: number; callback: () => void }>();
+  const runDue = (until: number) => {
+    for (;;) {
+      let dueId = -1;
+      let dueAt = Infinity;
+      for (const [id, timer] of timers) {
+        if (timer.at <= until && timer.at < dueAt) {
+          dueAt = timer.at;
+          dueId = id;
+        }
+      }
+      if (dueId < 0) break;
+      const timer = timers.get(dueId)!;
+      timers.delete(dueId);
+      clock = Math.max(clock, timer.at);
+      timer.callback();
+    }
+    clock = until;
+  };
+  return {
+    now: () => clock,
+    setTimer: (callback: () => void, ms: number) => {
+      const id = nextId++;
+      timers.set(id, { at: clock + ms, callback });
+      return id;
+    },
+    clearTimer: (handle: unknown) => {
+      timers.delete(handle as number);
+    },
+    advance(ms: number) {
+      runDue(clock + ms);
+    },
+    stall(ms: number) {
+      clock += ms;
+    },
+    flushLate() {
+      // Timers that were due during a stall fire now, late.
+      for (const timer of timers.values()) timer.at = Math.max(timer.at, clock);
+      runDue(clock);
+    },
+  };
+}
+
 function harness(options: Partial<WheelPageTurnOptions> = {}) {
   const turns: WheelTurnDirection[] = [];
-  let clock = 0;
+  const time = fakeTime();
   const handler = createWheelPageTurnHandler({
     turn: (direction) => turns.push(direction),
-    now: () => clock,
+    now: time.now,
+    setTimer: time.setTimer,
+    clearTimer: time.clearTimer,
+    pixelNotches: false,
     ...options,
   });
   return {
     turns,
+    time,
+    handler,
     send(deltaY: number, advanceMs = 16, init: FakeWheelEventInit = {}) {
-      clock += advanceMs;
+      time.advance(advanceMs);
       handler.handleWheel(wheelEvent({ deltaY, ...init }));
+    },
+    /** An event that was queued behind a main-thread stall of `stallMs`. */
+    sendAfterStall(deltaY: number, stallMs: number) {
+      time.stall(stallMs);
+      handler.handleWheel(wheelEvent({ deltaY }));
+      time.flushLate();
     },
   };
 }
@@ -67,7 +130,7 @@ test("Windows-style line-wheel notches are not held by the touchpad cooldown", (
 });
 
 test("Windows WebView2 pixel-mode wheel notches each turn immediately", () => {
-  const { turns, send } = harness();
+  const { turns, send } = harness({ pixelNotches: true });
   // Chromium/WebView2 can normalize a physical Windows wheel notch to a
   // 100px DOM_DELTA_PIXEL event instead of preserving DOM_DELTA_LINE.
   for (let index = 0; index < 6; index += 1) send(100, 16, { deltaMode: 0 });
@@ -179,16 +242,7 @@ test("a sign flip before the trigger distance retargets the same gesture", () =>
 });
 
 test("reset drops the latch so the next event starts a fresh gesture", () => {
-  const turns: WheelTurnDirection[] = [];
-  let clock = 0;
-  const handler = createWheelPageTurnHandler({
-    turn: (direction) => turns.push(direction),
-    now: () => clock,
-  });
-  const send = (deltaY: number) => {
-    clock += 16;
-    handler.handleWheel(wheelEvent({ deltaY, timeStamp: clock }));
-  };
+  const { turns, handler, send } = harness();
   send(60);
   send(60);
   assert.deepEqual(turns, ["next"]);
@@ -213,4 +267,99 @@ test("disabled handler ignores events", () => {
   const { turns, send } = harness({ isEnabled: () => false });
   send(400, 16);
   assert.deepEqual(turns, []);
+});
+
+test("on macOS a fast flick with round 100px deltas stays one gesture", () => {
+  // A hard trackpad flick in WebKit can report integer deltas like 100 or 120.
+  // Off Windows they are not mouse notches, so the latch still holds them.
+  const { turns, send } = harness({ pixelNotches: false });
+  for (const delta of [40, 100, 120, 120, 100, 80, 60, 40, 20]) send(delta, 16);
+  assert.deepEqual(turns, ["next"]);
+});
+
+test("a main-thread stall in the momentum tail does not turn another page", () => {
+  // Regression for "one swipe turns several PDF pages": the PDF page renders
+  // on the main thread ~200ms after it turns, the tail's events queue behind
+  // it, and the gap they arrive after used to read as a new gesture.
+  const { turns, send, sendAfterStall } = harness();
+  for (const delta of [10, 30, 40]) send(delta, 16); // turns
+  for (let delta = 40; delta >= 26; delta -= 2) send(delta, 16);
+  sendAfterStall(24, 250); // render blocks the thread for 250ms
+  for (let delta = 22; delta >= 10; delta -= 2) send(delta, 16);
+  sendAfterStall(9, 400); // and again
+  for (let delta = 8; delta >= 2; delta -= 1) send(delta, 16);
+  assert.deepEqual(turns, ["next"]);
+});
+
+test("real silence after a stall still ends the gesture", () => {
+  const { turns, send, sendAfterStall } = harness();
+  for (const delta of [20, 40]) send(delta, 16);
+  sendAfterStall(30, 200);
+  send(20, 16);
+  send(20, 300); // the hand was idle and the heartbeat saw it
+  send(40, 16);
+  assert.deepEqual(turns, ["next", "next"]);
+});
+
+test("a gap too long to be a stall ends the gesture even unconfirmed", () => {
+  const { turns, send, sendAfterStall } = harness();
+  for (const delta of [20, 40]) send(delta, 16);
+  sendAfterStall(30, 800);
+  send(40, 16);
+  assert.deepEqual(turns, ["next", "next"]);
+});
+
+function scrollableHarness(room: { down: number; up: number }) {
+  const prevented: boolean[] = [];
+  const base = harness({
+    canScroll: (axis, sign) => axis === "y" && (sign > 0 ? room.down > 0 : room.up > 0),
+  });
+  return {
+    ...base,
+    prevented,
+    sendTracked(deltaY: number, advanceMs = 16) {
+      base.time.advance(advanceMs);
+      let didPrevent = false;
+      const event = { ...wheelEvent({ deltaY }), preventDefault() { didPrevent = true; } };
+      base.handler.handleWheel(event as unknown as WheelEvent);
+      prevented.push(didPrevent);
+    },
+  };
+}
+
+test("a page taller than the window scrolls first, then a new gesture at the edge turns", () => {
+  const room = { down: 600, up: 0 };
+  const { turns, prevented, sendTracked } = scrollableHarness(room);
+  for (const delta of [20, 40, 60]) sendTracked(delta);
+  assert.deepEqual(turns, []);
+  assert.deepEqual(prevented, [false, false, false]); // native scroll
+  // The momentum carries the page to its bottom edge, still the same gesture.
+  room.down = 0;
+  for (let delta = 50; delta >= 2; delta -= 4) sendTracked(delta);
+  assert.deepEqual(turns, []);
+  // A new flick from the bottom edge turns the page.
+  sendTracked(20, 200);
+  sendTracked(40);
+  assert.deepEqual(turns, ["next"]);
+});
+
+test("scrolling up at the top of a tall page turns back", () => {
+  const { turns, sendTracked } = scrollableHarness({ down: 600, up: 0 });
+  sendTracked(-30);
+  sendTracked(-40);
+  assert.deepEqual(turns, ["previous"]);
+});
+
+test("a mouse-wheel notch scrolls a tall page before it turns", () => {
+  const room = { down: 300, up: 0 };
+  const { turns, handler, time } = scrollableHarness(room);
+  const notch = () => {
+    time.advance(80);
+    handler.handleWheel(wheelEvent({ deltaY: 3, deltaMode: 1 }));
+  };
+  notch();
+  assert.deepEqual(turns, []);
+  room.down = 0;
+  notch();
+  assert.deepEqual(turns, ["next"]);
 });

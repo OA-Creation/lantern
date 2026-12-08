@@ -134,7 +134,8 @@ function harnessPlugin(): Plugin {
           "application/epub+zip",
         ],
         "/__harness/book.pdf": [
-          resolvePath(here, "tests/fixtures/reader-compat/minimal-text.pdf"),
+          // HARNESS_PDF: open another PDF (a multi-page one, for paging) instead.
+          process.env.HARNESS_PDF || resolvePath(here, "tests/fixtures/reader-compat/minimal-text.pdf"),
           "application/pdf",
         ],
       };
