@@ -78,6 +78,9 @@ jobs:
           hosted='"macos-latest"'
           self="[\"self-hosted\",\"macOS\",\"ARM64\",\"$LABEL\"]"
           pick() { echo "runs-on=$1" >>"$GITHUB_OUTPUT"; echo "$2"; echo "$2" >>"$GITHUB_STEP_SUMMARY"; exit 0; }
+          # 2026-12-08: power cut at maple's, every Mac job goes to GitHub's until
+          # maple says the Mac is back. Delete this line to restore the routing.
+          pick "$hosted" "GitHub's Mac: the local Mac is switched off for now (power cut)."
           [ "$WANT" = self ] || pick "$hosted" "GitHub's Mac: the switch is '${WANT:-unset}', not 'self'."
           [ "$FORK" = true ] && pick "$hosted" "GitHub's Mac: pull request from a fork."
           url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/mac-health.yml/runs?branch=main&status=completed&per_page=10"
