@@ -121,7 +121,7 @@ past the window spilled off both edges and its left part could never be
 scrolled to; `fixed-layout.js` now centres them with auto inline margins on the
 first and last shown page, which collapse to zero when the page overflows. A
 page turn also sets where the new page opens (`#land`): at its top, or at its
-bottom when the reader paged backwards, as in Preview and PDF.js page mode. The
+bottom when the reader paged backwards, as in Acrobat and Evince. The
 reader scrolls through such a page before it turns
 (`src/pages/reader/fixed-layout-scroll.ts`, `src/components/wheel-page-turn.ts`).
 
