@@ -345,6 +345,7 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 | `npm run build` | `tsc && vite build && npm run build:reader-assets && npm run check:reader-compat` |
 | `npm run build:reader-assets` | `node scripts/build-reader-assets.mjs` |
 | `npm run check:reader-compat` | `node scripts/check-reader-compat.mjs` |
+| `npm run check:agy` | `node scripts/agy-redflags.mjs` |
 | `npm run check:docs` | `node scripts/check-docs.mjs` |
 | `npm run check:design` | `node scripts/check-design.mjs` |
 | `npm run test:unit` | `node --experimental-strip-types --test tests/*.test.ts` |
