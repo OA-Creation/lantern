@@ -24,6 +24,7 @@ import { createUuid } from "../utils/randomUuid";
 import { notifyReaders } from "../utils/notifyReaders";
 import { saveVocabWord } from "./vocab/collect";
 import { focusWordFor } from "./focus-word";
+import { extractSentenceContext, type SelectionSentenceContext } from "./reader-interaction";
 import { timeAgo } from "../utils/timeAgo";
 import BottomSheet from "./ui/BottomSheet";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
@@ -35,6 +36,7 @@ interface ExplainPopoverProps {
   y: number;
   text: string;
   sentence: string;
+  sentenceContext?: SelectionSentenceContext;
   bookTitle?: string;
   bookAuthor?: string;
   chapter?: string;
@@ -42,7 +44,12 @@ interface ExplainPopoverProps {
   cfi?: string;
   onClose: () => void;
   customAction?: { name: string; prompt: string };
-  onAskFollowUp?: (quote: string, cfi?: string, focusWord?: string) => void;
+  onAskFollowUp?: (
+    quote: string,
+    cfi?: string,
+    focusWord?: string,
+    extra?: { analysis?: string; sentenceContext?: SelectionSentenceContext },
+  ) => void;
 }
 
 interface AiStreamChunk {
@@ -249,6 +256,7 @@ export default function ExplainPopover({
   y,
   text,
   sentence,
+  sentenceContext,
   bookTitle,
   bookAuthor,
   chapter,
@@ -513,12 +521,12 @@ export default function ExplainPopover({
         {onAskFollowUp && (
           <button
             onClick={() => {
-              const quote = [
-                `Text: ${text}`,
-                sentence ? `Context: ${sentence}` : "",
-                `Explanation: ${contentRef.current}`,
-              ].filter(Boolean).join("\n\n");
-              onAskFollowUp(quote, cfi, focusWordFor(text));
+              const resolvedSentenceContext = sentenceContext ?? extractSentenceContext(text, sentence);
+              const analysis = contentRef.current ? `Explanation: ${contentRef.current}` : undefined;
+              onAskFollowUp(text, cfi, focusWordFor(text), {
+                analysis,
+                sentenceContext: resolvedSentenceContext,
+              });
               onClose();
             }}
             className="flex items-center gap-1.5 text-body font-medium cursor-pointer text-text-secondary hover:text-accent-text touch:min-h-11 touch:text-callout"

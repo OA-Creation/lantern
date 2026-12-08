@@ -26,6 +26,7 @@ import type { Highlight } from "../hooks/useBookmarks";
 import {
   classifySelection,
   contextForRange,
+  sentenceContextForRange,
   expandRangeToWordBoundaries,
   isInteractiveReaderTarget,
   normalizeInteractionText,
@@ -1794,6 +1795,7 @@ function TextBookReader({
         "end",
       );
       const locale = window.document.documentElement.lang || undefined;
+      const context = contextForRange(range, startBlock.textContent || text);
       return {
         trigger,
         kind: trigger === "word-menu"
@@ -1801,7 +1803,8 @@ function TextBookReader({
           : classifySelection(text, locale),
         text,
         normalizedText,
-        context: contextForRange(range, startBlock.textContent || text),
+        context,
+        sentenceContext: sentenceContextForRange(range, context, locale),
         location: textLocation(start, end),
         anchorRect: viewportRectForRange(range),
         source: "text",
