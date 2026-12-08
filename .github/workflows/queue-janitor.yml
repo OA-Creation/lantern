@@ -1,0 +1,69 @@
+# Cancels merge-queue runs nobody waits for any more, so they stop holding
+# runners (2026-12-07: a superseded group sat on a GitHub Mac for over an hour
+# while the groups behind it waited).
+#
+# A merge-queue group is a branch `gh-readonly-queue/main/pr-<n>-<sha>`. When
+# a group is rebuilt (a pull request ahead left the queue, or it was queued
+# again) the older group of the same pull request is dead: only its newest
+# group can still merge. Runs of a group whose pull request is no longer open
+# are dead too. The newest group of an open pull request is never touched:
+# cancelling it would take the pull request out of the queue.
+#
+# GitHub runs schedules when it has room, so the schedule is backed by a run
+# whenever CI starts (as mac-health-kick.yml does for the probe).
+name: Queue janitor
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
+  workflow_dispatch:
+
+permissions:
+  actions: write # to cancel runs
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: queue-janitor
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: Cancel dead queue runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cancel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Unfinished merge-queue runs: id, group branch, creation time.
+          runs=$(for st in queued in_progress waiting; do
+            gh api "repos/$REPO/actions/runs?event=merge_group&status=$st&per_page=100" \
+              --jq '.workflow_runs[] | [.id, .head_branch, .created_at] | @tsv'
+          done)
+          [ -n "$runs" ] || { echo "No unfinished queue runs."; exit 0; }
+          # Newest group per pull request.
+          newest=$(echo "$runs" | awk -F'\t' '{
+            n = $2; sub(/^gh-readonly-queue\/main\/pr-/, "", n); sub(/-.*/, "", n)
+            if ($3 > t[n]) { t[n] = $3; b[n] = $2 } }
+            END { for (n in b) print n "\t" b[n] }')
+          while IFS=$'\t' read -r id branch created; do
+            n=${branch#gh-readonly-queue/main/pr-}; n=${n%%-*}
+            why=
+            state=$(gh api "repos/$REPO/pulls/$n" --jq .state)
+            if [ "$state" != open ]; then
+              why="pull request #$n is $state"
+            elif [ "$(echo "$newest" | awk -F'\t' -v n="$n" '$1 == n { print $2 }')" != "$branch" ]; then
+              why="a newer group of #$n exists"
+            fi
+            [ -n "$why" ] || continue
+            echo "Cancelling run $id ($branch): $why"
+            gh api -X POST "repos/$REPO/actions/runs/$id/cancel" >/dev/null || echo "  (could not cancel; already finished?)"
+          done <<< "$runs"

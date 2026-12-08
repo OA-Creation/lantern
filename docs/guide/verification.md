@@ -57,6 +57,16 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
   and the PRs ahead of it, so merging main into a PR only re-runs its checks. Merge main only
   to resolve a real conflict. A PR that only merged main or only changed docs picks no slow
   check in the queue (its changed files match none of the lists).
+- **Window checks run after the merge.** `e2e-window-chrome`, `e2e-window-zoom`, `e2e-ios-sim`,
+  `e2e-pages`, `e2e-dock-morph`, `e2e-pregloss`, `e2e-weave` and `e2e-images` wait for a Mac
+  (20 to 60 minutes on GitHub's shared ones, 2026-12-07) and one stuck job held every pull
+  request behind it, so `queue-select.py` leaves them out of a group (`AFTER_MERGE`) and the
+  batch runs them on `main`. Their path lists stay, so a hand start on a branch still works,
+  and the high-risk changes below still run the one that covers them before merging.
+- **Dead queue runs are cancelled by `queue-janitor.yml`** (every 10 minutes and whenever CI
+  starts): a group superseded by a newer group of the same pull request, and the runs of a pull
+  request that is no longer open. The newest group of an open pull request is never touched,
+  since cancelling it would take the pull request out of the queue.
 - **Where the Mac checks run:** maple's Mac first, GitHub's Macs when it can't take them soon.
   `mac-route.yml` picks the Mac when its switch says `self` (`MAC_RUNNER` for builds,
   `MAC_RUNNER_WINDOWS` for checks that open a window), its health probe passed within the hour,
@@ -73,10 +83,8 @@ latency before/after, and the Linux perf probes on both ends of the batch. Only 
 after side's perf budgets gate the batch: the before side (`baseline: true`) is the
 last batch's commit, which may have been red, and its misses only warn.
 
-The window zoom check (`e2e-window-zoom.yml`) is narrow in the merge queue: it runs there only
-when the zoom, traffic-light or top-row files change. Edits to `src/index.css`, `lib.rs` and
-`tauri.conf.json` do not trigger it, since almost every UI change touches them and it waits
-20 to 40 minutes for a GitHub Mac; the batch runs it for them. Mac jobs carry short
+The window checks (window zoom, window chrome, iOS Simulator, pages, dock morph, pregloss,
+weave, images) run here, not in the merge queue (see Merge queue). Mac jobs carry short
 `timeout-minutes` (window zoom 25, window chrome 30, iOS Simulator 45) so a hung one fails fast.
 The macOS halves of the six real-window checks (dock-morph, images, pages, pregloss, weave,
 window chrome) run together in `e2e-mac-windows.yml`: one build that carries all three
