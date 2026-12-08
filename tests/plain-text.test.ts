@@ -22,8 +22,12 @@ test("decodes the entities that show up in real metadata", () => {
   assert.equal(toPlainText("Bill &amp; Ben &#8212; a study&hellip;"), "Bill & Ben — a study…");
 });
 
-test("decodes an escaped entity exactly once", () => {
-  assert.equal(toPlainText("&amp;lt;"), "&lt;");
+test("decodes a doubly escaped entity", () => {
+  assert.equal(toPlainText("&amp;lt;"), "<");
+});
+
+test("drops script and style bodies", () => {
+  assert.equal(toPlainText("<style>p{color:red}</style>A blurb"), "A blurb");
 });
 
 test("leaves an unknown entity alone", () => {

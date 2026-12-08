@@ -2881,6 +2881,8 @@
   "time.minutesAgo": "{{count}}m ago",
   "time.hoursAgo": "{{count}}h ago",
   "time.daysAgo": "{{count}}d ago",
+  "time.monthsAgo": "{{count}}mo ago",
+  "time.weeksAgo": "{{count}}w ago",
   "sidebar.readingStats": "Reading history",
   "readingStats.title": "Reading history",
   "readingStats.loading": "Loading reading history…",

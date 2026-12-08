@@ -35,19 +35,31 @@ function codePoint(value: number): string | null {
   return String.fromCodePoint(value);
 }
 
-export function toPlainText(input: string): string {
-  return input
-    // A block boundary is a word boundary: without this, `</p><p>` welds the
-    // last word of one paragraph to the first of the next.
-    .replace(/<\/?(?:p|br|div|li|h[1-6]|tr)\b[^>]*>/gi, " ")
-    .replace(/<[^>]*>/g, "")
-    // One pass over every entity form, so a literal `&amp;lt;` decodes to
-    // `&lt;` and stops there rather than unwinding into a `<` nobody wrote.
-    .replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (match, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
+/** Decode entity forms until nothing changes, so a doubly escaped blurb
+ *  (`&amp;amp;` from a converter that escaped twice) still reads cleanly. */
+function decodeEntities(text: string): string {
+  let previous = "";
+  let current = text;
+  while (current !== previous) {
+    previous = current;
+    current = current.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (match, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
       if (dec !== undefined) return codePoint(Number(dec)) ?? match;
       if (hex !== undefined) return codePoint(parseInt(hex, 16)) ?? match;
       return ENTITIES[name!.toLowerCase()] ?? match;
-    })
+    });
+  }
+  return current;
+}
+
+export function toPlainText(input: string): string {
+  const text = input
+    // Script and style bodies are not prose; drop them with their tags.
+    .replace(/<(script|style)\b[^>]*>.*<\/\1>/gi, " ")
+    // A block boundary is a word boundary: without this, `</p><p>` welds the
+    // last word of one paragraph to the first of the next.
+    .replace(/<\/?(?:p|br|div|li|h[1-6]|tr)\b[^>]*>/gi, " ")
+    .replace(/<[^>]*>/g, "");
+  return decodeEntities(text)
     .replace(/\s+/g, " ")
     .trim();
 }
