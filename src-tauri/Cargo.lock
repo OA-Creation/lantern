@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "lantern"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "ammonia",
  "aws-lc-rs",
