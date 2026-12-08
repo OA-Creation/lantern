@@ -79,7 +79,7 @@ CREATE INDEX idx_book_person_aliases_book ON book_person_aliases(book_id, alias)
 |---|---|---|
 | 高 | 至少命中一个 alias，且每个命中的 alias 都只对应 1 个 canonical | 什么都不显示 |
 | 中 | 有 alias 对应 >1 个 canonical | 回答**上面**一行「我按 X 找的」+ 换成别的 |
-| 低 | 一个 alias 和 canonical 都没命中，**且**查询的文字系统和 `books.language` 不同 | 回答**上面**一行「没认出是谁」+ 回答**下面**一对确认按钮 |
+| 低 | 一个 alias 和 canonical 都没命中，**且**查询的文字系统和 `books.language` 不同，**且**问题点到了某个人（音译人名、「那个牧师」这类指称；`names_someone`） | 回答**上面**一行「没认出是谁」+ 回答**下面**一对确认按钮 |
 
 低档那个「文字系统不同」的条件是刻意的：它精确圈住这个功能存在的理由（跨语言提问），而不会在「这本书讲什么」这种问题上冒出来添乱。判断用现成的 `grounding::language`。
 

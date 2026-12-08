@@ -1766,6 +1766,79 @@ fn query_script(query: &str) -> Option<Script> {
     }
 }
 
+/// Characters Chinese uses almost only to spell out foreign names — the
+/// Xinhua transliteration table's core (阿/克/斯/姆/维…), minus the handful
+/// that also build everyday words (本 in 基本, 通 in 普通, 思 in 思维). Two or
+/// more of them in a row (薇克姆, 达西, 伊丽莎白) is what an untranslated name
+/// looks like in a Chinese question; a sentence about the book in general
+/// ("为我讲解一下这本书的主要内容") never has such a run.
+const TRANSLITERATION_CHARS: &str = "阿埃艾安昂奥澳巴拜班邦鲍贝比彼宾波伯勃博布查达黛戴丹道德登迪蒂丁东杜敦多厄恩尔法范菲芬费丰弗福盖甘冈戈哥格根古圭哈海汉豪赫亨胡怀惠霍基吉加贾杰金卡凯坎康考柯科克肯库奎拉莱赖兰朗劳勒蕾雷里利莉丽林琳伦罗洛吕玛马迈曼芒梅蒙米敏明莫姆穆纳娜奈南瑙内尼妮宁纽努诺欧帕潘庞佩彭皮珀普齐奇恰乔切钦丘让茹瑞萨塞赛桑瑟森沙莎尚舍史施舒斯苏索塔泰坦汤特滕提汀图托瓦万旺威韦维薇温沃乌西希锡茜夏谢辛休雅亚娅扬耶伊因英尤约泽扎詹兹佐";
+
+/// Characters that make "那个 X" a person rather than a thing ("那个牧师",
+/// "这个女孩" but not "这个词", "这个句子"). Looked for in the few characters
+/// right after the demonstrative; kept to ones that almost never close a
+/// non-person noun, which is why 子/长/生 are not here.
+const PERSON_NOUN_ENDINGS: &str =
+    "人者师女男孩兄弟姐妹哥嫂父母爸妈叔姨婶伯爷奶夫妻官客士徒鬼佬妇匠";
+
+/// Does the question name, or point at, someone in particular? `Low` means
+/// "couldn't tell who X is", which only makes sense when there is an X: a
+/// name the table doesn't know, or a "那个牧师"-style description. A
+/// cross-language question about the book as a whole ("为我讲解一下这本书的
+/// 主要内容") or about a word has no X, and flagging it as an unrecognised
+/// person puts a confusing line above a perfectly fine answer. Zero model
+/// calls like the rest of `resolve`, so it is a shape check, not NER:
+///   - CJK: a run of two or more transliteration characters, or a
+///     demonstrative + person classifier ("那位/这名/那家伙"), or "那个/这个"
+///     followed within a few characters by a person noun.
+///   - Latin/Cyrillic: a capitalised word that isn't the sentence's first
+///     word (or the pronoun "I") — "Is Wickham a liar?".
+fn names_someone(query: &str, script: Script) -> bool {
+    match script {
+        Script::Cjk => {
+            let chars: Vec<char> = query.chars().collect();
+            let mut run = 0;
+            for character in &chars {
+                if TRANSLITERATION_CHARS.contains(*character) {
+                    run += 1;
+                    if run >= 2 {
+                        return true;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+            for (index, window) in chars.windows(2).enumerate() {
+                if !matches!(window[0], '那' | '这') {
+                    continue;
+                }
+                match window[1] {
+                    '位' | '名' => return true,
+                    '家' if chars.get(index + 2) == Some(&'伙') => return true,
+                    '个' => {
+                        let tail = chars.iter().skip(index + 2).take(4);
+                        for character in tail {
+                            if PERSON_NOUN_ENDINGS.contains(*character) {
+                                return true;
+                            }
+                            if !is_cjk(*character) {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        Script::Latin | Script::Cyrillic => query
+            .split(|character: char| !character.is_alphabetic() && character != '\'')
+            .filter(|word| !word.is_empty())
+            .skip(1)
+            .any(|word| word != "I" && word.chars().next().is_some_and(char::is_uppercase)),
+    }
+}
+
 /// Resolve a chat query against this book's alias table. Zero model calls —
 /// see the module doc for why that's the point of this half of the feature.
 pub fn resolve(conn: &Connection, book_id: &str, query: &str) -> AppResult<AliasResolution> {
@@ -1885,7 +1958,12 @@ pub fn resolve(conn: &Connection, book_id: &str, query: &str) -> AppResult<Alias
             // Either side is unclassifiable — refuse to guess "different".
             _ => false,
         };
-        if cross_script {
+        // Cross-script alone is not enough: "为我讲解一下这本书的主要内容"
+        // against an English book is cross-script and names nobody. Only a
+        // question that points at someone earns "couldn't tell who".
+        let points_at_someone =
+            cross_script && query_script(query).is_some_and(|script| names_someone(query, script));
+        if points_at_someone {
             AliasConfidence::Low
         } else {
             AliasConfidence::None
@@ -2950,6 +3028,47 @@ mod tests {
         // must not be flagged as "couldn't tell who".
         let resolution = resolve(&db.reader(), "b1", "What is this book about?").unwrap();
         assert_eq!(resolution.confidence, AliasConfidence::None);
+    }
+
+    #[test]
+    fn cross_script_question_that_names_nobody_is_not_judged_low() {
+        let (_dir, db) = setup();
+        insert_alias(&db, "b1", "Mr. Darcy", "达西", "auto", 40);
+        // Chinese against an English book, zero hits — but nobody is named,
+        // so "couldn't tell who" would be nonsense above the answer.
+        for query in [
+            "为我讲解一下这本书的主要内容",
+            "这本书讲了什么",
+            "这个词是什么意思",
+            "这个句子怎么理解",
+            "谁是凶手",
+            "总结一下这一章",
+        ] {
+            let resolution = resolve(&db.reader(), "b1", query).unwrap();
+            assert_eq!(resolution.confidence, AliasConfidence::None, "{query}");
+        }
+    }
+
+    #[test]
+    fn cross_script_question_that_points_at_someone_is_judged_low() {
+        let (_dir, db) = setup();
+        insert_alias(&db, "b1", "Mr. Darcy", "达西", "auto", 40);
+        for query in [
+            "伊丽莎白为什么拒绝他",
+            "那个牧师后来娶了谁",
+            "这位太太是什么来头",
+            "那个女孩是谁",
+        ] {
+            let resolution = resolve(&db.reader(), "b1", query).unwrap();
+            assert_eq!(resolution.confidence, AliasConfidence::Low, "{query}");
+        }
+    }
+
+    #[test]
+    fn names_someone_reads_latin_capitalised_words_after_the_first() {
+        assert!(names_someone("Is Wickham a liar?", Script::Latin));
+        assert!(!names_someone("What is this book about?", Script::Latin));
+        assert!(!names_someone("Can I get a summary?", Script::Latin));
     }
 
     #[test]
