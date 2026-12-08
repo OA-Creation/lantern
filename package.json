@@ -11,6 +11,7 @@
     "check:agy": "node scripts/agy-redflags.mjs",
     "check:docs": "node scripts/check-docs.mjs",
     "check:design": "node scripts/check-design.mjs",
+    "eval:ai": "node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect",
     "test:unit": "node --experimental-strip-types --test tests/*.test.ts",
     "typecheck:tests": "tsc --noEmit -p tsconfig.tests.json",
     "smoke": "vite --config vite.config.harness.ts",

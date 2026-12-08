@@ -40,6 +40,9 @@ jobs:
       - run: npm run typecheck:tests
       - run: npm run lint
       - run: npm run test:unit
+      # AI context regression scenarios (dry-run: no network, no key, a few
+      # seconds). Known defects carry expectedDefect; a fixed one must drop it.
+      - run: npm run eval:ai
       - name: Build and check Reader Safari 15 compatibility
         run: npm run build
       - name: Upload Reader compatibility size report
