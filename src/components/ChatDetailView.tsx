@@ -173,7 +173,7 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
       {pendingQuotes.map((quote) => (
         <div
           key={quoteIdentity(quote)}
-          className="flex items-start gap-2 px-2.5 py-2 rounded-lg bg-accent-bg border-l-2 border-accent"
+          className="flex items-start gap-2 px-2.5 py-2 rounded-item bg-accent-bg border-l-2 border-accent"
         >
           <div className="flex-1 min-w-0">
             {quote.kind === "reply" && (
@@ -190,7 +190,7 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
             onClick={() => dismissQuote(quote)}
             title={t("aiPanel.quoteChip.dismiss")}
             aria-label={t("aiPanel.quoteChip.dismiss")}
-            className="shrink-0 size-[18px] flex items-center justify-center rounded hover:bg-bg-input cursor-pointer"
+            className="shrink-0 size-[18px] flex items-center justify-center rounded-sm hover:bg-bg-input cursor-pointer"
           >
             <X size={14} className="text-text-muted" />
           </button>
