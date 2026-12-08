@@ -700,6 +700,7 @@ pub fn run() {
             app.manage(commands::transfer::PendingImport::default());
             app.manage(commands::books::OpenRequest::default());
             app.manage(commands::remote_sync::RemoteSyncState::default());
+            app.manage(sync::activity::SyncActivity::default());
             // iOS: the cloud-drive runner hears of going to the back and
             // coming back from UIKit itself; the last pass then starts before
             // the page is frozen.
@@ -1228,7 +1229,9 @@ pub fn run() {
             commands::sync::sync_disable,
             commands::app::reset_data_summary,
             commands::app::reset_all_data,
+            commands::sync::sync_activity,
             commands::sync::sync_now,
+            commands::sync::sync_now_all,
             commands::sync::sync_cancel,
             commands::sync::sync_compact,
             commands::sync::sync_remove_peer,

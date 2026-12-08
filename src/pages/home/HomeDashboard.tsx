@@ -11,6 +11,7 @@ import { useBookDifficulty } from "../../hooks/useBookDifficulty";
 import { openCommandPalette } from "../../components/library-actions";
 import TitlebarActions from "../../components/TitlebarActions";
 import GlassCircleButton from "../../components/ui/GlassCircleButton";
+import { SyncStatusCircleButton } from "../../components/SyncStatus";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import { platform } from "../../services/platform";
 import { openSettings } from "../../components/settings-open";
@@ -127,6 +128,7 @@ export default function HomeDashboard({ userName, dueForReviewCount, refreshKey,
           </button>
           {isNarrow ? (
             <>
+              <SyncStatusCircleButton />
               <GlassCircleButton
                 data-haptic="light"
                 onClick={onImport}

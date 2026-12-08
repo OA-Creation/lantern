@@ -10,6 +10,7 @@
 //! compacts a device's log and bootstraps a new device from a peer's. `docs/arch/overview.md` gives the wider picture.
 
 pub(crate) mod book_fields;
+pub mod activity;
 pub mod compat;
 #[cfg(test)]
 mod compat_tests;
