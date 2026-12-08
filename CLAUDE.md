@@ -3,7 +3,7 @@
 > Shared conventions live in [`AGENTS.md`](AGENTS.md) — read it first. It is the repo-wide guide for every assistant (Claude Code, Codex, others). This file only holds Claude-specific extras.
 >
 > Two things in `AGENTS.md` matter most and are easy to get wrong:
-> - **One clone.** Work in `/Users/OA/Creation/Lantern`. Other clones of this repo exist on this machine; they are stale. Do not work in them.
+> - **One clone per machine.** On maple's Mac work in `/Users/OA/Creation/lantern`; other clones there are stale. Cloud sessions work in their own container clone and land by branch + PR.
 > - **Land through the merge queue.** `main` refuses direct pushes: open a PR, then enable auto-merge once its fast checks pass; the queue runs the slow checks and merges.
 
 ## Stack
@@ -44,7 +44,7 @@ docs/
 
 ## Workflow
 
-- **Planning:** For non-trivial features, write a detailed implementation plan to `docs/impls/<feature-name>.md` before coding. Include Figma design prompts (text-based) in the same file. Figma prompts should be high-level — describe intent, structure, and states, not pixel values. Let the design tool handle the details.
+- **Planning:** For non-trivial features, the planning thread writes its handoff (order, dependencies, what can run in parallel) to the project folder `/mnt/project-files/<topic>/`; the implementation PR leaves a short `docs/impls/<feature-name>.md` only when the design needs explaining later. Figma prompts only when maple asks for them.
 - **Feature specs** live in `docs/features/` — these are product-level; don't modify them during implementation.
 - **Commits:** a branch and a PR through the merge queue — see `AGENTS.md`.
 - **Backend tests:** Write unit tests for new backend commands before moving to frontend.
@@ -57,7 +57,7 @@ docs/
 - `/release` — Bump version, tag, push, wait for CI, publish GitHub release with notes
 - `/feature` — Create, list, or manage feature specs (`docs/features/`) and GitHub issues
 - `/bug` — Report, list, or manage bug reports as GitHub issues
-- `/ship` — Commit, open a PR, wait for CI, squash-merge (only for the rare change that needs a PR — see `AGENTS.md`)
+- `/ship` — Commit, open a PR, wait for the fast checks, hand it to the merge queue (every change goes this way — see `AGENTS.md`)
 
 ## Conventions
 

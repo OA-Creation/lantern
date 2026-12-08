@@ -21,8 +21,8 @@ Merge when these are green:
 | `dependency-audit.yml` (when a lock file changes): `cargo audit --deny warnings` and the full `npm audit`, exceptions only from `src-tauri/.cargo/audit.toml`; also weekly and on `main`, where a red run opens an issue | Linux |
 | Reader marks gate (count budgets, when `src/pages/reader/**` etc. change) | Linux |
 | Android compile check (where its paths apply) | Linux |
-| Code review by the author thread; an independent review for sync changes | — |
-| UI changes: a Playwright screenshot of the result (no before/after comparison) | thread container |
+| Local checks by the author thread (typecheck, lint, unit tests); no independent review except the three kinds under High-risk | — |
+| UI changes: the check thread samples the 2–3 most changed screens (phone and desktop, one image each, after only). A new style that needs maple's call gets numbered before/after pictures instead | thread container |
 
 The end-to-end workflows no longer run on the pull request: they run once in the merge queue
 (next section). To see one early, dispatch it on the branch (`workflow_dispatch`).
@@ -67,7 +67,7 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
   starts): a group superseded by a newer group of the same pull request, and the runs of a pull
   request that is no longer open. The newest group of an open pull request is never touched,
   since cancelling it would take the pull request out of the queue.
-- **Where the Mac checks run:** maple's Mac first, GitHub's Macs when it can't take them soon.
+- **Where the Mac checks run:** the source of truth is `mac-route.yml` and `docs/guide/mac-runner.md`; this paragraph is the usual shape: maple's Mac first, GitHub's Macs when it can't take them soon (all GitHub while the Mac is switched off).
   `mac-route.yml` picks the Mac when its switch says `self` (`MAC_RUNNER` for builds,
   `MAC_RUNNER_WINDOWS` for checks that open a window), its health probe passed within the hour,
   and its lane is not backed up (no more than one job per lane slot already queued or running
@@ -127,6 +127,7 @@ only they could read. So:
   copies never matched again). A pull request reads `main`'s copy. A workflow that never runs
   on `main` reads a cache another workflow saves there (`warm-caches.yml`, ci.yaml's
   `backend`, android-build.yml) instead of keeping its own.
+- Repeated downloads are cached (key = OS + lock-file hash, with `restore-keys`). Changing a cache setup: run the workflow twice and put the second run's cache-hit line and timing in the PR (the queue or batch run can be the second one).
 - Cache only what the job reuses and cannot fetch quickly: no host test binary in the iOS
   cache, crates only for the batch's release perf build, the Android AVD and snapshot but not
   the system image Google serves.
@@ -161,7 +162,7 @@ per 30 minutes). A red night is read like a red batch, below.
 
 ## High-risk changes: verify before merging
 
-Get an independent review. The merge queue runs the end-to-end workflows whose paths the
+Independent review (one round, Opus) only for sync, data structure (migrations, backup/restore, import/export) and credentials/privacy; the rest of the table is covered by the end-to-end run. The merge queue runs the end-to-end workflows whose paths the
 change touches before it lands; their `paths:` lists include the high-risk paths. Where none
 does, dispatch the one or two workflows that cover the change on the branch before enabling
 auto-merge, not `batch-verify.yml`, which runs on `main` only.
