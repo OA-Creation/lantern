@@ -202,6 +202,7 @@ The router's pages, generated from `src/App.tsx`:
 | `validation.rs` | Checks on incoming events |
 | `watcher.rs` | Watching the shared folder and triggering replay |
 | `writer.rs` | `SyncWriter`: the chokepoint every mutating command goes through |
+| `activity.rs` | The app-wide sync status in memory (the `sync-activity` event, `sync_activity` / `sync_now_all` read it); touches neither the sync folder nor the event format. Change it to change what the sync status shows |
 <!-- /map -->
 
 <!-- map: src-tauri/src/platform (dirs, *.rs) -->

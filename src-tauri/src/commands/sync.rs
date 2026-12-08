@@ -19,6 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+use crate::sync::activity::{self, Channel, Phase, SyncActivity};
 use crate::sync::device::DeviceIdentity;
 use crate::sync::log::EventLog;
 use crate::sync::peers;
@@ -813,6 +814,9 @@ pub fn sync_cancel(app: tauri::AppHandle, sync_state: State<'_, SyncState>) -> A
     if let Some(engine) = sync_state.engine_snapshot()? {
         engine.cancel();
     }
+    if let Some(snapshot) = app.state::<SyncActivity>().cancel() {
+        activity::emit(&app, &snapshot);
+    }
     let _ = tauri::Emitter::emit(&app, "sync-initial-tick-done", ());
     Ok(())
 }
@@ -833,6 +837,129 @@ pub fn sync_now(
     let result = engine.tick_with_progress(&db, Some(&app));
     let _ = tauri::Emitter::emit(&app, "sync-initial-tick-done", ());
     Ok(result?.into())
+}
+
+/// The app-wide sync status, for a page that opens after the last
+/// `sync-activity` event.
+#[tauri::command]
+pub fn sync_activity(activity: State<'_, SyncActivity>, local: State<'_, LocalDir>) -> SyncActivityView {
+    let on = sync::migration::is_sync_enabled(&local.0);
+    SyncActivityView {
+        snapshot: activity.snapshot(),
+        icloud_on: on && !sync::migration::is_webdav(&local.0),
+        drive_on: super::remote_sync::drive_mode(&local.0).is_some(),
+    }
+}
+
+/// [`sync_activity`]'s answer: the status and which channels are on.
+#[derive(Debug, Serialize)]
+pub struct SyncActivityView {
+    #[serde(flatten)]
+    pub snapshot: activity::Snapshot,
+    pub icloud_on: bool,
+    pub drive_on: bool,
+}
+
+/// "Sync now" for every channel on, waiting until it is done: write this
+/// device's changes into the folder and apply what has arrived, then (with
+/// a cloud drive) one full pass to and from the drive, then apply what it
+/// brought down. Progress goes out as `sync-activity` (and the tick's own
+/// `sync-progress`). One run at a time: a second press while one runs
+/// returns the current status. The tick keeps its own lock against the
+/// watcher's ticks, and the drive pass runs inside the transfer's task, so
+/// neither runs twice at once.
+#[tauri::command]
+pub async fn sync_now_all(app: AppHandle) -> AppResult<activity::Snapshot> {
+    let engine = app.state::<SyncState>().engine_snapshot()?;
+    let drive = app
+        .state::<super::remote_sync::RemoteSyncState>()
+        .client();
+    if engine.is_none() && drive.is_none() {
+        return Err(AppError::Other("SYNC_NOT_ENABLED".into()));
+    }
+    let mut phases = Vec::new();
+    if engine.is_some() {
+        phases.push(Phase::Collect);
+    }
+    if drive.is_some() {
+        phases.push(Phase::Drive);
+    }
+    if engine.is_some() {
+        phases.push(Phase::Merge);
+    }
+    let state = app.state::<SyncActivity>();
+    let Some((generation, snapshot)) = state.begin(phases, crate::time::now_ms()) else {
+        return Ok(state.snapshot());
+    };
+    activity::emit(&app, &snapshot);
+
+    // Each step: stop quietly when the run was stopped meanwhile.
+    macro_rules! step {
+        ($f:expr) => {
+            match state.update(generation, $f) {
+                Some(snapshot) => activity::emit(&app, &snapshot),
+                None => return Ok(state.snapshot()),
+            }
+        };
+    }
+    macro_rules! fail {
+        ($channel:expr, $code:expr) => {{
+            if let Some(snapshot) = state.finish(generation, Err(($channel, $code)), crate::time::now_ms()) {
+                activity::emit(&app, &snapshot);
+            }
+            return Ok(state.snapshot());
+        }};
+    }
+
+    let tick = |engine: Arc<ReplayEngine>| {
+        let app = app.clone();
+        let db = app.state::<Db>().inner().clone();
+        async move {
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let result = engine.tick_with_progress(&db, Some(&app));
+                let _ = tauri::Emitter::emit(&app, "sync-initial-tick-done", ());
+                result
+            })
+            .await
+            .map_err(|e| AppError::Other(format!("sync tick task: {e}")))?;
+            result
+        }
+    };
+
+    if let Some(engine) = engine.clone() {
+        match tick(engine).await {
+            Ok(report) => step!(|s| {
+                s.sent = report.outbox_flushed;
+                s.received += report.events_applied + report.snapshots_applied;
+                s.phase = if drive.is_some() { Some(Phase::Drive) } else { Some(Phase::Merge) };
+            }),
+            Err(e) => fail!(Channel::Folder, activity::folder_error_code(&e)),
+        }
+    }
+    if let Some(drive) = drive {
+        match drive.sync_now_wait().await {
+            Ok(pass) => step!(|s| {
+                s.files_up = pass.uploaded;
+                s.files_down = pass.downloaded;
+                s.bytes_up = pass.bytes_up;
+                s.bytes_down = pass.bytes_down;
+                s.phase = Some(Phase::Merge);
+            }),
+            Err(code) => fail!(Channel::Drive, code),
+        }
+        if let Some(engine) = engine {
+            match tick(engine).await {
+                Ok(report) => step!(|s| {
+                    s.received += report.events_applied + report.snapshots_applied;
+                }),
+                Err(e) => fail!(Channel::Folder, activity::folder_error_code(&e)),
+            }
+        }
+    }
+    if let Some(snapshot) = state.finish(generation, Ok(()), crate::time::now_ms()) {
+        activity::emit(&app, &snapshot);
+    }
+    Ok(state.snapshot())
 }
 
 /// Manually trigger a compaction of the device's own log. Folds the

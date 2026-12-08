@@ -153,6 +153,7 @@ const COUNT_WITHOUT_PLURAL = new Set([
   "profile.yourText.countBlocked",
   "profile.evidence.lookup.bandCount",
   "profile.move.delta",
+  "syncActivity.count",
 ]);
 
 test("English {{count}} strings are plural pairs unless exempted", () => {
