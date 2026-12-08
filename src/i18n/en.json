@@ -185,6 +185,8 @@
   "home.columnsList": "List",
   "home.dropOverlay": "Drop to put it on your shelf",
   "home.importing": "Adding the book…",
+  "drawer.label": "Sidebar",
+  "drawer.shelves": "Shelves",
   "home.importingSlow": "Still working—this file is taking longer than usual",
   "home.importError": "Couldn't add this book",
   "book.preparing": "Preparing for reading",
