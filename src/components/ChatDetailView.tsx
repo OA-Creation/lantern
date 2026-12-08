@@ -1,12 +1,29 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowLeft, ArrowRight, Pencil, Trash2, AiMark } from "./icons.ts";
+import { useNavigate } from "react-router";
+import { ArrowLeft, ArrowRight, Pencil, Trash2, AiMark, X } from "./icons.ts";
 import ChatComposer from "./composer/ChatComposer";
 import { useJumpToLatest } from "./composer/useJumpToLatest";
-import { useAiChat } from "../hooks/useAiChat";
+import { useAiChat, type CitedSource, type QuotedSource } from "../hooks/useAiChat";
 import { usePinnedQuestionScroll } from "../hooks/usePinnedQuestionScroll";
 import { useOpenBook } from "../hooks/useOpenBook";
-import { textLocation } from "./text-book-location";
+import { getBook } from "../hooks/useBooks";
+import { useBookMeta } from "./book-page-list/useBookMeta";
+import {
+  appendComposerQuote,
+  buildQuoteCrossBookJump,
+  cfiReaderTarget,
+  deriveBookIdentity,
+  extractLastSectionContext,
+  isOverviewReady,
+  quoteIdentity,
+  quoteTextReaderTarget,
+  removeComposerQuote,
+  sameSectionContext,
+  sourceReaderTarget,
+  type ChatSectionContext,
+  type ComposerQuote,
+} from "./chat-detail-helpers";
 import type { ChatSummary } from "../hooks/useChats";
 import Button from "./ui/Button";
 import Dialog from "./ui/Dialog";
@@ -26,18 +43,34 @@ interface ChatDetailViewProps {
 
 export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDetailViewProps) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const openInReader = useOpenBook();
   const coarsePointer = useCoarsePointer();
+  const bookMeta = useBookMeta(chat.book_id);
+  const [historySection, setHistorySection] = useState<ChatSectionContext>(
+    () => extractLastSectionContext([], chat.metadata),
+  );
+  const bookIdentity = useMemo(
+    () => deriveBookIdentity(chat.book_title, bookMeta),
+    [chat.book_title, bookMeta],
+  );
+  const bookContext = useMemo(
+    () => ({ ...bookIdentity, ...historySection }),
+    [bookIdentity, historySection],
+  );
   const {
-    messages, streaming, send, cancel, continueAnswer, initialize, swapAlias,
+    messages, streaming, send, retryWithWholeBook, retryFailed, reanswerWithOverview,
+    cancel, continueAnswer, initialize, swapAlias, bookAiState,
     chatId, chats, titling, initializing, loadChat, deleteChat, renameChat,
-  } = useAiChat(chat.book_id, { title: chat.book_title ?? undefined });
+  } = useAiChat(chat.book_id, bookContext);
 
   const [input, setInput] = useState("");
+  const [pendingQuotes, setPendingQuotes] = useState<ComposerQuote[]>([]);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
   const {
     scrollerRef, listRef, questionAnchorRef, tailSpacerRef, lastQuestionIndex, pinLatestQuestion,
   } = usePinnedQuestionScroll(chatId, messages);
@@ -50,28 +83,87 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
   }, [chat.id, chats.length, loadChat]);
 
   useEffect(() => {
+    const next = extractLastSectionContext(messages, chat.metadata);
+    setHistorySection((current) => (sameSectionContext(current, next) ? current : next));
+  }, [messages, chat.metadata]);
+
+  useEffect(() => {
+    setPendingQuotes([]);
+  }, [chat.id]);
+
+  useEffect(() => {
     if (editingTitle) {
       titleInputRef.current?.focus();
       titleInputRef.current?.select();
     }
   }, [editingTitle]);
 
+  const quoteReply = useCallback((text: string) => {
+    setPendingQuotes((current) => appendComposerQuote(current, { text, kind: "reply" }));
+    composerRef.current?.focus();
+  }, []);
+
+  const dismissQuote = useCallback((quote: ComposerQuote) => {
+    setPendingQuotes((current) => removeComposerQuote(current, quote));
+  }, []);
+
+  const handleNavigateToCfi = useCallback((cfi: string) => {
+    openInReader(chat.book_id, cfiReaderTarget(cfi, chat.id));
+  }, [chat.book_id, chat.id, openInReader]);
+
+  const handleNavigateToSource = useCallback((source: CitedSource) => {
+    openInReader(chat.book_id, sourceReaderTarget(source, chat.id));
+  }, [chat.book_id, chat.id, openInReader]);
+
+  const handleNavigateToQuote = useCallback((quote: QuotedSource) => {
+    void (async () => {
+      try {
+        await getBook(quote.bookId);
+      } catch {
+        return;
+      }
+      const textTarget = quoteTextReaderTarget(quote);
+      if (textTarget) {
+        openInReader(quote.bookId, textTarget);
+        return;
+      }
+      navigate(`/reader/${quote.bookId}`, {
+        state: {
+          crossBookJump: buildQuoteCrossBookJump(quote, chat.book_id, bookIdentity.title ?? ""),
+        },
+      });
+    })();
+  }, [bookIdentity.title, chat.book_id, navigate, openInReader]);
+
   const handleSend = () => {
     if (!input.trim() || streaming || initializing) return;
     pinLatestQuestion();
     const question = input;
-    void send(input.trim()).then((taken) => {
+    const quotes = pendingQuotes;
+    void send(input.trim(), quotes[0]?.text, quotes[0]?.cfi, quotes[0]?.analysis, {
+      contextKind: quotes[0]?.kind,
+      contexts: quotes.length > 0 ? quotes : undefined,
+    }).then((taken) => {
       // Not taken: the discussion is still writing an answer another view
-      // started. The question waits in the composer.
-      if (!taken) setInput((current) => current || question);
+      // started. The question waits in the composer, with its quotes.
+      if (taken) return;
+      setInput((current) => current || question);
+      if (quotes.length > 0) {
+        setPendingQuotes((current) => (current.length > 0 ? current : quotes));
+      }
     });
+    setPendingQuotes([]);
     setInput("");
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (!isSendKey(e, coarsePointer, platform.id)) return;
-    e.preventDefault();
-    handleSend();
+    if (isSendKey(e, coarsePointer, platform.id)) {
+      e.preventDefault();
+      handleSend();
+    } else if (e.key === "Escape" && pendingQuotes.length > 0) {
+      e.preventDefault();
+      dismissQuote(pendingQuotes[pendingQuotes.length - 1]);
+    }
   };
 
   const handleTitleSubmit = () => {
@@ -87,6 +179,37 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
   };
 
   const currentTitle = chats.find((c) => c.id === chatId)?.title || chat.title;
+  const overviewReady = isOverviewReady(bookAiState);
+  const quoteChipList = pendingQuotes.length > 0 ? (
+    <>
+      {pendingQuotes.map((quote) => (
+        <div
+          key={quoteIdentity(quote)}
+          className="flex items-start gap-2 px-2.5 py-2 rounded-lg bg-accent-bg border-l-2 border-accent"
+        >
+          <div className="flex-1 min-w-0">
+            {quote.kind === "reply" && (
+              <p className="text-caption font-medium text-text-muted tracking-[-0.08px]">
+                {t("aiPanel.quoteChip.replyLabel")}
+              </p>
+            )}
+            <p className="text-caption italic text-text-muted line-clamp-2 tracking-[-0.08px]">
+              {quote.text}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => dismissQuote(quote)}
+            title={t("aiPanel.quoteChip.dismiss")}
+            aria-label={t("aiPanel.quoteChip.dismiss")}
+            className="shrink-0 size-[18px] flex items-center justify-center rounded hover:bg-bg-input cursor-pointer"
+          >
+            <X size={14} className="text-text-muted" />
+          </button>
+        </div>
+      ))}
+    </>
+  ) : undefined;
 
   return (
     <div className="flex-1 flex flex-col min-w-0 bg-bg-muted">
@@ -197,19 +320,16 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
                     msg={msg}
                     messages={messages}
                     streaming={streaming}
+                    onNavigateToCfi={handleNavigateToCfi}
+                    onNavigateToSource={handleNavigateToSource}
+                    onNavigateToQuote={handleNavigateToQuote}
+                    onRetryWithWholeBook={retryWithWholeBook}
+                    onRetry={retryFailed}
+                    overviewReady={overviewReady}
+                    onReanswerWithOverview={reanswerWithOverview}
                     onSwapAlias={swapAlias}
                     onContinue={continueAnswer}
-                    onNavigateToSource={(source) => {
-                      const cfi = source.charStart != null
-                        ? textLocation(source.charStart, source.charEnd ?? source.charStart)
-                        : source.sectionHref ?? null;
-                      openInReader(chat.book_id, {
-                        openChat: true,
-                        chatId: chat.id,
-                        cfi,
-                        page: source.sectionHref ? undefined : source.sectionIndex,
-                      });
-                    }}
+                    onQuoteReply={quoteReply}
                   />
                 </div>
               ))}
@@ -234,6 +354,8 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
         streaming={streaming}
         onSend={handleSend}
         onStop={cancel}
+        textareaRef={composerRef}
+        above={quoteChipList}
         jumpToLatest={{ visible: farFromLatest, onJump: jumpToLatest }}
       />
 
