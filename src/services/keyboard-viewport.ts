@@ -120,7 +120,11 @@ export function installKeyboardViewport(): void {
 
     // Half the fix. See the note at the top: WebKit scrolled to reveal the
     // field and never clamps it back once the shell no longer overflows.
-    if (typing && window.scrollY !== 0) window.scrollTo(0, 0);
+    // Also recover any stray horizontal offset when not pinch-zoomed so a
+    // shifted root viewport cannot persist across books.
+    if (window.scrollX !== 0 || (typing && window.scrollY !== 0)) {
+      window.scrollTo(0, typing ? 0 : window.scrollY);
+    }
 
     // The other half — put the field back in view from its own scroller. Run
     // on every pass while it holds focus rather than once: the keyboard

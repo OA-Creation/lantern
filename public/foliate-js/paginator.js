@@ -3,6 +3,29 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 export const isTargetFrameDocument = (doc, src) =>
     Boolean(doc) && doc.URL === src
 
+// LANTERN: `visualViewport.scale` is a float that can drift slightly around 1
+// (e.g. 0.99999 on WebKit). Both drag gating and snap settling must agree on
+// the same epsilon instead of testing `> 1` on move and `=== 1` on end — that
+// asymmetry let a sub-1.0 float drag scrollLeft off-center and then skip snap()
+// permanently until process restart.
+export const VIEWPORT_SCALE_EPSILON = 0.01
+export const isViewportZoomed = scale =>
+    typeof scale === 'number' && Number.isFinite(scale) && scale > 1 + VIEWPORT_SCALE_EPSILON
+
+// LANTERN: pure page-snap resolution shared by `Paginator#snap` and tests.
+// Accounts for any compositor drag offset (`dragOffset`, positive = forward),
+// ignores non-finite velocity (e.g. identical touchmove timestamps with dt=0),
+// and clamps one swipe to at most one page from `startPage`.
+export const resolveSnapPage = ({ start, end, size, min, max, dragOffset = 0, velocity = 0, rtl = false, startPage = null }) => {
+    if (!(size > 0)) return Number.isFinite(startPage) ? startPage : 0
+    const v = Number.isFinite(velocity) ? velocity : 0
+    const d = v * (rtl ? -size : size)
+    const shiftedCenter = (start + end) / 2 + (rtl ? -dragOffset : dragOffset) + d
+    let page = Math.floor(Math.max(min, Math.min(max, shiftedCenter)) / size)
+    if (Number.isFinite(startPage)) page = Math.max(startPage - 1, Math.min(startPage + 1, page))
+    return page
+}
+
 // LANTERN: how far the reader has pushed past either end of a section in
 // scrolled flow. Only a sustained push counts: the tail of a fling that lands
 // on the end adds little, and a pause of 400ms or a turn back starts over, so
@@ -561,6 +584,7 @@ export class Paginator extends HTMLElement {
     #root = this.attachShadow({ mode: 'closed' })
     #resizeTimeout = 0
     #settleScrollAnim = null
+    #dragOffset = 0
     #observer = new ResizeObserver(() => {
         // During panel drag resize, skip intermediate renders entirely;
         // we'll get one final render when the drag ends via attributeChangedCallback.
@@ -734,10 +758,12 @@ export class Paginator extends HTMLElement {
         this.addEventListener('touchstart', this.#onTouchStart.bind(this), opts)
         this.addEventListener('touchmove', this.#onTouchMove.bind(this), opts)
         this.addEventListener('touchend', this.#onTouchEnd.bind(this))
+        this.addEventListener('touchcancel', this.#onTouchCancel.bind(this))
         this.addEventListener('load', ({ detail: { doc } }) => {
             doc.addEventListener('touchstart', this.#onTouchStart.bind(this), opts)
             doc.addEventListener('touchmove', this.#onTouchMove.bind(this), opts)
             doc.addEventListener('touchend', this.#onTouchEnd.bind(this))
+            doc.addEventListener('touchcancel', this.#onTouchCancel.bind(this))
         })
 
         this.addEventListener('relocate', ({ detail }) => {
@@ -926,6 +952,8 @@ export class Paginator extends HTMLElement {
     }
     render() {
         if (!this.#view) return
+        this.#settleScrollAnim?.()
+        this.#clearDragTransform()
         this.#view.render(this.#beforeRender({
             vertical: this.#vertical,
             rtl: this.#rtl,
@@ -974,37 +1002,75 @@ export class Paginator extends HTMLElement {
     get pages() {
         return Math.round(this.viewSize / this.size)
     }
+    #clearDragTransform() {
+        this.#dragOffset = 0
+        const moved = this.#view?.element
+        if (moved) {
+            moved.style.transform = ''
+            moved.style.willChange = ''
+        }
+    }
+    #applyDragOffset(nextOffset) {
+        this.#dragOffset = nextOffset
+        const moved = this.#view?.element
+        if (!moved) return
+        if (!nextOffset) {
+            moved.style.transform = ''
+            moved.style.willChange = ''
+            return
+        }
+        moved.style.willChange = 'transform'
+        moved.style.transform = this.scrollProp === 'scrollTop'
+            ? `translate3d(0, ${-nextOffset}px, 0)`
+            : `translate3d(${-nextOffset}px, 0, 0)`
+    }
     scrollBy(dx, dy) {
         // LANTERN: a drag landing inside the 260ms turn animation must first
         // settle it — its forwards-fill transform is still displacing the view,
-        // and writing scrollLeft under it would move the content twice.
+        // and adding a drag transform under it would move the content twice.
         this.#settleScrollAnim?.()
         const delta = this.#vertical ? dy : dx
         const element = this.#container
-        const { scrollProp } = this
-        const [offset, a, b] = this.#scrollBounds
+        const { scrollProp, size } = this
+        const [offset, a, b] = this.#scrollBounds ?? [element[scrollProp], this.atStart ? 0 : size, this.atEnd ? 0 : size]
         const rtl = this.#rtl
         const min = rtl ? offset - b : offset - a
         const max = rtl ? offset + a : offset + b
-        element[scrollProp] = Math.max(min, Math.min(max,
-            element[scrollProp] + delta))
+        // LANTERN: drag the view element on the compositor via translate3d
+        // instead of writing `scrollLeft` on every touchmove (which repaints
+        // the whole CSS multi-column layer per frame and leaves `scrollLeft`
+        // misaligned if a gesture is interrupted). `scrollProp` is written once
+        // on settle (`#animateScrollTo` → `land()`).
+        const cur = element[scrollProp] + this.#dragOffset
+        const clamped = Math.max(min, Math.min(max, cur + delta))
+        this.#applyDragOffset(clamped - element[scrollProp])
+    }
+    #cancelTouchDrag() {
+        const hadDrag = this.#touchScrolled || this.#dragOffset !== 0
+        this.#touchScrolled = false
+        if (!hadDrag) return
+        const targetPage = Number.isFinite(this.#touchState?.startPage)
+            ? this.#touchState.startPage
+            : this.page
+        void this.#scrollToPage(targetPage, 'snap')
     }
     snap(vx, vy) {
         const velocity = this.#vertical ? vy : vx
-        const [offset, a, b] = this.#scrollBounds
+        const [offset, a, b] = this.#scrollBounds ?? [this.#container[this.scrollProp], this.atStart ? 0 : this.size, this.atEnd ? 0 : this.size]
         const { start, end, pages, size } = this
         const min = Math.abs(offset) - a
         const max = Math.abs(offset) + b
-        const d = velocity * (this.#rtl ? -size : size)
-        let page = Math.floor(
-            Math.max(min, Math.min(max, (start + end) / 2
-                + (isNaN(d) ? 0 : d))) / size)
-        // Lantern: one swipe turns at most one page. The drag already carries
-        // the view most of a page, and the fling velocity is added on top, so
-        // an ordinary quick flick landed two pages on (seen on the Android
-        // emulator smoke run: a swipe skipped a page an edge tap did not).
-        const from = this.#touchState?.startPage
-        if (Number.isFinite(from)) page = Math.max(from - 1, Math.min(from + 1, page))
+        const page = resolveSnapPage({
+            start,
+            end,
+            size,
+            min,
+            max,
+            dragOffset: this.#dragOffset,
+            velocity,
+            rtl: this.#rtl,
+            startPage: this.#touchState?.startPage,
+        })
 
         this.#scrollToPage(page, 'snap').then(() => {
             const dir = page <= 0 ? -1 : page >= pages - 1 ? 1 : null
@@ -1032,20 +1098,31 @@ export class Paginator extends HTMLElement {
         else if (dir < 0) this.prev()
     }
     #onTouchStart(e) {
+        if (e.touches.length > 1) {
+            if (this.#touchState) this.#touchState.pinched = true
+            if (!this.scrolled) this.#cancelTouchDrag()
+            return
+        }
         const touch = e.changedTouches[0]
+        if (!touch) return
         this.#touchState = {
-            x: touch?.screenX, y: touch?.screenY,
+            id: touch.identifier,
+            x: touch.screenX, y: touch.screenY,
             t: e.timeStamp,
-            vx: 0, xy: 0,
+            vx: 0, vy: 0,
+            pinched: isViewportZoomed(globalThis.visualViewport?.scale),
             // Lantern: the page the swipe starts from (see snap()).
             startPage: this.scrolled ? null : this.page,
         }
     }
     #onTouchMove(e) {
         const state = this.#touchState
-        if (state.pinched) return
-        state.pinched = globalThis.visualViewport.scale > 1
-        if (state.pinched) return
+        if (!state || state.pinched) return
+        if (isViewportZoomed(globalThis.visualViewport?.scale)) {
+            state.pinched = true
+            if (!this.scrolled) this.#cancelTouchDrag()
+            return
+        }
         if (this.scrolled) {
             // LANTERN: the container scrolls natively; only watch for a push
             // past either end of the section.
@@ -1057,34 +1134,66 @@ export class Paginator extends HTMLElement {
             }
             return
         }
+        // LANTERN: non-slide animations (cover/book/vertical/fade/none) are
+        // driven by `useReaderInteractions`'s swipe tracker + `page-turn-transition`;
+        // running paginator drag on top of them causes double turns and fighting
+        // snapshots.
+        if (!this.hasAttribute('animated')) return
         if (e.touches.length > 1) {
-            if (this.#touchScrolled) e.preventDefault()
+            state.pinched = true
+            if (this.#touchScrolled) {
+                e.preventDefault()
+                this.#cancelTouchDrag()
+            }
             return
         }
+        const touch = Array.from(e.changedTouches).find(t => t.identifier === state.id) ?? e.changedTouches[0]
+        if (!touch) return
         e.preventDefault()
-        const touch = e.changedTouches[0]
         const x = touch.screenX, y = touch.screenY
         const dx = state.x - x, dy = state.y - y
         const dt = e.timeStamp - state.t
         state.x = x
         state.y = y
         state.t = e.timeStamp
-        state.vx = dx / dt
-        state.vy = dy / dt
+        if (dt > 0) {
+            state.vx = dx / dt
+            state.vy = dy / dt
+        }
         this.#touchScrolled = true
         this.scrollBy(dx, dy)
     }
-    #onTouchEnd() {
+    #onTouchEnd(e) {
+        if (this.scrolled) {
+            this.#touchScrolled = false
+            return
+        }
+        // Wait until the primary dragged finger lifts (or no fingers remain).
+        const state = this.#touchState
+        if (e?.touches?.length > 0 && state && Array.from(e.touches).some(t => t.identifier === state.id)) return
+        const hadDrag = this.#touchScrolled || this.#dragOffset !== 0
         this.#touchScrolled = false
-        if (this.scrolled) return
-
-        // XXX: Firefox seems to report scale as 1... sometimes...?
-        // at this point I'm basically throwing `requestAnimationFrame` at
-        // anything that doesn't work
-        requestAnimationFrame(() => {
-            if (globalThis.visualViewport.scale === 1)
-                this.snap(this.#touchState.vx, this.#touchState.vy)
-        })
+        // LANTERN: a plain tap (no drag) must NOT call snap(0, 0) — that used
+        // to trigger getVisibleRange() + relocate on every tap and cancel
+        // in-flight turn animations.
+        if (!hadDrag) return
+        // Always settle a started drag back to an aligned page, even if
+        // visualViewport.scale drifted slightly during the gesture.
+        if (state?.pinched || isViewportZoomed(globalThis.visualViewport?.scale)) {
+            const targetPage = Number.isFinite(state?.startPage) ? state.startPage : this.page
+            void this.#scrollToPage(targetPage, 'snap')
+            return
+        }
+        const vx = state?.vx ?? 0
+        const vy = state?.vy ?? 0
+        requestAnimationFrame(() => this.snap(vx, vy))
+    }
+    #onTouchCancel() {
+        if (this.scrolled) {
+            this.#touchScrolled = false
+            return
+        }
+        this.#cancelTouchDrag()
     }
     // allows one to process rects as if they were LTR and horizontal
     #getRectMapper() {
@@ -1115,7 +1224,7 @@ export class Paginator extends HTMLElement {
     async #scrollTo(offset, reason, smooth) {
         const element = this.#container
         const { scrollProp, size } = this
-        if (element[scrollProp] === offset) {
+        if (element[scrollProp] === offset && !this.#dragOffset) {
             this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             this.#afterScroll(reason)
             return
@@ -1129,6 +1238,7 @@ export class Paginator extends HTMLElement {
             // before the direct write, or the leftover transform displaces
             // the freshly scrolled content until its fill is removed.
             this.#settleScrollAnim?.()
+            this.#clearDragTransform()
             element[scrollProp] = offset
             this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             this.#afterScroll(reason)
@@ -1150,21 +1260,27 @@ export class Paginator extends HTMLElement {
         // A turn arriving mid-flight settles the previous one at its target,
         // bookkeeping included, so two turns never fight over the same frame.
         this.#settleScrollAnim?.()
+        const startDrag = this.#dragOffset
         const land = () => {
+            this.#clearDragTransform()
             element[scrollProp] = offset
             this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             this.#afterScroll(reason)
         }
         const delta = offset - element[scrollProp]
-        if (!delta || !moved || document.hidden || typeof moved.animate !== 'function') {
+        if ((delta === startDrag) || !moved || document.hidden || typeof moved.animate !== 'function') {
             land()
             return Promise.resolve()
         }
         const translate = scrollProp === 'scrollTop'
             ? d => `translate3d(0, ${d}px, 0)`
             : d => `translate3d(${d}px, 0, 0)`
+        // Hand the current drag offset smoothly to the Web Animation without a
+        // duplicate inline transform underneath it.
+        this.#dragOffset = 0
+        moved.style.transform = ''
         const anim = moved.animate(
-            [{ transform: translate(0) }, { transform: translate(-delta) }],
+            [{ transform: translate(-startDrag) }, { transform: translate(-delta) }],
             // easeOutQuad, near enough. The forwards fill holds the last
             // frame until `land()` swaps it for the real scroll write.
             { duration: 260, easing: 'cubic-bezier(.25, .46, .45, .94)', fill: 'forwards' },
@@ -1173,12 +1289,15 @@ export class Paginator extends HTMLElement {
             const settle = () => {
                 if (this.#settleScrollAnim !== settle) return
                 this.#settleScrollAnim = null
+                anim.onfinish = null
+                anim.oncancel = null
                 anim.cancel()
                 land()
                 resolve()
             }
             this.#settleScrollAnim = settle
             anim.onfinish = settle
+            anim.oncancel = settle
         })
     }
     async #scrollToPage(page, reason, smooth) {
@@ -1370,7 +1489,11 @@ export class Paginator extends HTMLElement {
                     index: this.#adjacentIndex(dir),
                     anchor: prev ? () => 1 : () => 0,
                 })
-                if (shouldGo || !this.hasAttribute('animated')) await wait(100)
+                // LANTERN: only wait after a chapter-boundary load, not on every
+                // non-animated turn — cover/book/vertical/fade run inside
+                // `document.startViewTransition`'s update callback, where an
+                // unconditional 100ms sleep froze the screen for ~6 frames per turn.
+                if (shouldGo) await wait(100)
             } finally {
                 this.#locked = false
             }
@@ -1427,6 +1550,8 @@ export class Paginator extends HTMLElement {
         this.#view.document.defaultView.focus()
     }
     destroy() {
+        this.#settleScrollAnim?.()
+        this.#clearDragTransform()
         this.#observer.unobserve(this)
         this.#view?.destroy()
         this.#view = null

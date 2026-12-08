@@ -1,6 +1,5 @@
 import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo, lazy, Suspense } from "react";
 import { Presence, PresenceGroup } from "../components/presence";
-import { BOOK_TRANSITION_TARGET } from "../utils/book-transition";
 import type { ComponentProps, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import type DictionaryPanel from "../components/DictionaryPanel";
 import type ReaderNotesPanel from "../components/ReaderNotesPanel";
@@ -2500,7 +2499,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
 
   if (isAwaitingRoutedBook(loading, bookId, book?.id, failedBookId)) {
     return (
-      <div className="flex flex-col items-center justify-center h-screen gap-3" style={BOOK_TRANSITION_TARGET}>
+      <div className="flex flex-col items-center justify-center h-screen gap-3">
         <Spinner size="lg" className="text-text-muted" />
         <p className="text-text-muted text-callout">{t("reader.loading")}</p>
       </div>

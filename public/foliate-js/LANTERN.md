@@ -134,3 +134,16 @@ Standard Ebooks imprint logo (both SVG) as broken images. The Blob now gets
 `{ type: newType }`, so CSS and fonts carry their declared types too. `KF8` is
 exported only so `tests/foliate-kf8-resource-type.test.ts` can reach
 `loadResourceBlob`.
+
+## Touch drag, alignment, and non-animated page turns
+
+In paginated `slide` (`animated`) mode, `paginator.js` now drags `#view.element`
+with compositor `translate3d` instead of mutating `scrollLeft` on every
+`touchmove`, writing `scrollLeft` once when `#animateScrollTo` lands. Both
+`touchcancel` and `anim.oncancel` settle cleanly back to an aligned page, plain
+taps without drag no longer call `snap(0, 0)`, and `isViewportZoomed` replaces
+the asymmetric `scale > 1` / `scale === 1` checks so WebKit float drift around
+`1.0` cannot strand a page off-center across book reopens. Non-`animated` modes
+(`cover`/`book`/`vertical`/`fade`/`none`) no longer run paginator's touch drag
+or sleep 100ms inside `#turnPage` (which stalled View Transition updates).
+Tested in `tests/paginator-touch-align.test.ts`.
