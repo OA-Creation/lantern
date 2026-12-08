@@ -63,7 +63,7 @@ export default function WeaveCard({ interaction, item, onAction, onClose }: Weav
     >
       <div className="flex items-center gap-2 border-b border-border/60 bg-accent-bg px-4 py-2">
         <h2 className="min-w-0 flex-1 text-body font-semibold leading-5 text-accent-text">
-          {t("learningCard.weave.title")}
+          {t(item.sentence ? "learningCard.weave.sentenceTitle" : "learningCard.weave.title")}
         </h2>
         <button
           type="button"
@@ -75,13 +75,13 @@ export default function WeaveCard({ interaction, item, onAction, onClose }: Weav
         </button>
       </div>
       <div className="px-4 py-3">
-        <p className="font-serif text-title font-semibold text-text-primary">{item.english}</p>
+        <p className={item.sentence ? "font-serif text-subhead leading-6 text-text-primary" : "font-serif text-title font-semibold text-text-primary"}>{item.english}</p>
         <p className="mt-1 text-callout leading-5 text-text-primary">{item.quote}</p>
         {item.inVocab && (
           <p className="mt-2 text-caption leading-4 text-text-muted">{t("learningCard.weave.inVocab")}</p>
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 border-t border-border/70 px-3 py-2">
+      {!item.sentence && <div className="flex flex-wrap items-center gap-1.5 border-t border-border/70 px-3 py-2">
         <button type="button" disabled={busy !== null} onClick={() => void run("know")} className={`${button} text-text-secondary hover:bg-bg-input`}>
           {t("learningCard.weave.know")}
         </button>
@@ -90,7 +90,7 @@ export default function WeaveCard({ interaction, item, onAction, onClose }: Weav
             {t("learningCard.weave.collect")}
           </button>
         )}
-      </div>
+      </div>}
     </div>
   );
 }
