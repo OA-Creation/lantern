@@ -461,6 +461,31 @@ fn append_chat_route_instructions(
     system_content.variable.push_str(MARKUP_GUIDE);
 }
 
+/// What the model is told when the reader asks about the whole book while its
+/// overview is still being written: say *that* in the opening line, so the
+/// reader knows the answer is provisional and why, rather than reading a bare
+/// "not based on the book's text" with a progress line ticking underneath.
+fn overview_pending_instruction(done: usize, total: usize) -> String {
+    let progress = if total > 0 {
+        format!(" ({done} of {total} parts written so far)")
+    } else {
+        String::new()
+    };
+    format!(
+        "\n\nThis book's overview is being written right now{progress} and is not ready for this answer. In your opening sentence say briefly that the book's overview is still being prepared, so this answer is provisional and the reader can ask again once it is ready. Keep that to one sentence; it replaces, rather than adds to, any other opening disclosure you were asked to make."
+    )
+}
+
+/// Puts the overview-pending note in with the route rules: before
+/// `ANSWER_DISCIPLINE`, which `append_chat_route_instructions` keeps last.
+fn insert_overview_pending(system_content: &mut SystemContent, done: usize, total: usize) {
+    let note = overview_pending_instruction(done, total);
+    match system_content.variable.rfind(ANSWER_DISCIPLINE) {
+        Some(at) => system_content.variable.insert_str(at, &note),
+        None => system_content.variable.push_str(&note),
+    }
+}
+
 fn should_inject_full_text(total_tokens: usize, threshold: usize) -> bool {
     total_tokens <= threshold
 }
@@ -490,6 +515,11 @@ pub struct AiChatResult {
     /// may inherit a scope only when its snapshot matches this hash.
     pub source_hash: Option<String>,
     pub context_budget: ContextBudgetMetadata,
+    /// The reader asked about the whole book while its overview was still
+    /// being written, so this answer went without it. The panel offers to
+    /// answer again once the overview is ready.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub overview_pending: bool,
 }
 
 /// What the request budget had to leave out. Reported rather than applied
@@ -1474,6 +1504,17 @@ pub async fn ai_chat(
         selection,
         history.len() > 1,
     );
+    // Asked about the whole book while its overview is being written: the
+    // answer goes without it, says why, and is marked so it can be re-asked.
+    let overview_pending = match book_id.as_deref() {
+        Some(book_id) if whole_book_intent && overview.is_none() && !full_text => {
+            grounding::summarize::overview_in_progress(book_id)
+        }
+        _ => None,
+    };
+    if let Some((done, total)) = overview_pending {
+        insert_overview_pending(&mut system_content, done, total);
+    }
 
     // Capture before `history` is moved into `api_messages`.
     let has_chat_history = history.len() > 1;
@@ -1507,6 +1548,7 @@ pub async fn ai_chat(
             history_omitted,
             excerpts_omitted,
         },
+        overview_pending: overview_pending.is_some(),
     };
 
     ensure_stream_credentials_ready(&db, &secrets)?;
@@ -1594,6 +1636,7 @@ fn continuation_result() -> AiChatResult {
         section_context: None,
         source_hash: None,
         context_budget: ContextBudgetMetadata::default(),
+        overview_pending: false,
     }
 }
 
@@ -1648,10 +1691,7 @@ fn answer_metadata(
             .as_ref()
             .and_then(|context| to_value(context).ok()),
     );
-    put(
-        "sourceHash",
-        result.source_hash.clone().map(Value::String),
-    );
+    put("sourceHash", result.source_hash.clone().map(Value::String));
     let budget = result.context_budget;
     put(
         "contextBudget",
@@ -1663,12 +1703,52 @@ fn answer_metadata(
         "aliasResolution",
         alias.and_then(|alias| to_value(alias).ok()),
     );
+    put(
+        "overviewPending",
+        result.overview_pending.then_some(Value::Bool(true)),
+    );
     metadata
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overview_pending_note_sits_before_answer_discipline_and_names_progress() {
+        let mut system_content = SystemContent {
+            stable: String::new(),
+            variable: String::new(),
+        };
+        append_chat_route_instructions(
+            &mut system_content,
+            ChatRoute::WholeBookUnavailable,
+            None,
+            None,
+            false,
+            false,
+            SelectionState::Missing,
+            false,
+        );
+        insert_overview_pending(&mut system_content, 38, 58);
+        let note = system_content
+            .variable
+            .find("overview is being written right now (38 of 58")
+            .expect("progress named");
+        let discipline = system_content
+            .variable
+            .find(ANSWER_DISCIPLINE)
+            .expect("discipline kept");
+        assert!(note < discipline);
+        assert!(
+            system_content
+                .variable
+                .find("not based on the book's actual text")
+                .unwrap()
+                < note,
+            "after the route rule it qualifies"
+        );
+    }
 
     #[test]
     fn chat_history_discards_untrusted_roles_and_bounds_newest_context() {

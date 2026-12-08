@@ -37,6 +37,10 @@ export interface ChatMessage {
   sourceHash?: string;
   contextBudget?: ContextBudgetMetadata;
   aliasResolution?: AliasResolutionMetadata;
+  /** Asked about the whole book while its overview was still being written,
+   *  so the answer went without it. Once the overview is ready the bubble
+   *  offers to answer again with it. */
+  overviewPending?: boolean;
   /** Another model wrote this answer because the first needs the reader:
    *  the line under it says why. For this session only, never stored. */
   routeSwitch?: AiRouteSwitch;
@@ -167,6 +171,7 @@ interface AiChatResult {
   sectionContext?: SectionContextMetadata;
   sourceHash?: string;
   contextBudget?: ContextBudgetMetadata;
+  overviewPending?: boolean;
 }
 
 export interface CitedSource {
@@ -317,6 +322,7 @@ interface ChatMessageMetadata {
   sourceHash?: string;
   contextBudget?: ContextBudgetMetadata;
   aliasResolution?: AliasResolutionMetadata;
+  overviewPending?: boolean;
   incomplete?: AnswerIncomplete;
 }
 
@@ -550,6 +556,7 @@ function parseMessageMetadata(metadata: string | null): ChatMessageMetadata {
       sourceHash: typeof value.sourceHash === "string" ? value.sourceHash : undefined,
       contextBudget: parseContextBudget(value.contextBudget),
       aliasResolution: parseAliasResolution(value.aliasResolution),
+      overviewPending: value.overviewPending === true ? true : undefined,
       incomplete: parseIncomplete(value.incomplete),
     };
   } catch {
@@ -576,6 +583,7 @@ export function serializeMessageMetadata(metadata: ChatMessageMetadata): string 
   if (metadata.sourceHash) compact.sourceHash = metadata.sourceHash;
   if (metadata.contextBudget) compact.contextBudget = metadata.contextBudget;
   if (metadata.aliasResolution) compact.aliasResolution = metadata.aliasResolution;
+  if (metadata.overviewPending) compact.overviewPending = true;
   if (metadata.incomplete) compact.incomplete = metadata.incomplete;
   return Object.keys(compact).length > 0 ? JSON.stringify(compact) : null;
 }
@@ -596,6 +604,7 @@ export function serializeAnswerMetadata(message: ChatMessage): string | null {
     sourceHash: message.sourceHash,
     contextBudget: message.contextBudget,
     aliasResolution: message.aliasResolution,
+    overviewPending: message.overviewPending,
     incomplete: message.incomplete,
   });
 }
@@ -617,6 +626,7 @@ function withAnswerMetadata(message: ChatMessage, content: string, metadata: str
     sourceHash: parsed.sourceHash,
     contextBudget: parsed.contextBudget,
     aliasResolution: parsed.aliasResolution,
+    overviewPending: parsed.overviewPending,
     incomplete: parsed.incomplete,
   };
 }
@@ -643,6 +653,7 @@ function messageFromRecord(record: ChatMsgRecord, bookId: string | undefined): C
     sourceHash: metadata.sourceHash,
     contextBudget: metadata.contextBudget,
     aliasResolution: metadata.aliasResolution,
+    overviewPending: metadata.overviewPending,
     incomplete: metadata.incomplete,
     bookId,
     dbId: record.id,
@@ -1738,6 +1749,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
                   sectionContext: result.sectionContext,
                   sourceHash: result.sourceHash,
                   contextBudget: result.contextBudget,
+                  overviewPending: result.overviewPending,
                 }
               : message
           )));
@@ -1832,6 +1844,27 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
         contextKind: userMessage.contextKind,
         contexts: userMessage.contexts,
         retry: true,
+      },
+    );
+  }, [send]);
+
+  /**
+   * The book's overview finished after this answer was written without it:
+   * asks the same question again, in place, now that the overview is there.
+   */
+  const reanswerWithOverview = useCallback((assistantId: string) => {
+    const assistantIndex = messagesRef.current.findIndex((message) => message.id === assistantId);
+    const userMessage = assistantIndex > 0 ? messagesRef.current[assistantIndex - 1] : undefined;
+    if (!userMessage || userMessage.role !== "user") return;
+    void send(
+      userMessage.content,
+      userMessage.context,
+      userMessage.contextCfi,
+      userMessage.contextAnalysis,
+      {
+        replaceAssistantId: assistantId,
+        contextKind: userMessage.contextKind,
+        contexts: userMessage.contexts,
       },
     );
   }, [send]);
@@ -1974,6 +2007,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
     send,
     retryWithWholeBook,
     retryFailed,
+    reanswerWithOverview,
     continueAnswer,
     swapAlias,
     reset,

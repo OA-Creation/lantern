@@ -52,6 +52,7 @@ URL knobs, all optional and additive:
 | `?longchat=1` | every discussion is several screens long (the composer's "jump to latest") |
 | `?cutoff=dropped` | the discussion ends on a cut-off answer and its 接着写 row (also `stopped`, `interrupted`) |
 | `?cutoff=waiting` | the discussion's answer is half written and waits for its service (the row under it; emulate offline for 「网断了」) |
+| `?overview=ready` | the discussion ends on a whole-book answer written before the overview was ready, now offering 「按概览重新回答」 |
 | `?aimodels=demo` | the 模型 page with a relay serving two models and DeepSeek out of balance |
 | `?aitest=parameter` | 测试连接 fails as the service would say (also `endpoint`, `auth`, `quota`, `network`, `model`; `ok` passes) |
 | `?ailist=auth` | the model list in 添加模型 fails that way (also `list_unavailable` and the kinds above) |

@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -64,6 +65,41 @@ struct SummaryProgress {
     phase: &'static str,
 }
 
+/// Books whose overview is being written right now, with how far along it
+/// is (`done`, `total`, the same numbers the panel shows). In memory only:
+/// a chat turn asked mid-run reads it to tell the reader *why* the overview
+/// isn't there yet, and to mark the answer so it can be re-asked once it is.
+fn in_flight() -> &'static Mutex<HashMap<String, (usize, usize)>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, (usize, usize)>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `Some((done, total))` while this book's overview is being written.
+pub fn overview_in_progress(book_id: &str) -> Option<(usize, usize)> {
+    in_flight().lock().ok()?.get(book_id).copied()
+}
+
+/// Holds a book's in-flight entry for one `generate_book_summaries` run and
+/// drops it however the run ends — finished, failed or cancelled mid-await.
+struct InFlightGuard(String);
+
+impl InFlightGuard {
+    fn start(book_id: &str) -> Self {
+        if let Ok(mut map) = in_flight().lock() {
+            map.insert(book_id.to_string(), (0, 0));
+        }
+        Self(book_id.to_string())
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = in_flight().lock() {
+            map.remove(&self.0);
+        }
+    }
+}
+
 fn emit_progress<R: Runtime>(
     app: &AppHandle<R>,
     book_id: &str,
@@ -71,6 +107,13 @@ fn emit_progress<R: Runtime>(
     total: usize,
     phase: &'static str,
 ) {
+    if phase != "done" {
+        if let Ok(mut map) = in_flight().lock() {
+            if let Some(entry) = map.get_mut(book_id) {
+                *entry = (done, total);
+            }
+        }
+    }
     let event_name = format!("ai-summary-progress-{book_id}");
     let _ = app.emit(&event_name, SummaryProgress { done, total, phase });
 }
@@ -466,6 +509,7 @@ pub async fn generate_book_summaries<R: Runtime>(
     if index_status(db, book_id)? != IndexStatus::Ready {
         return Err(AppError::Other("AI_INDEX_NOT_READY".to_string()));
     }
+    let _in_flight = InFlightGuard::start(book_id);
     let state = get_book_ai_state(db, book_id)?;
     let mut reuse = SummaryReuse {
         keyer: paid::keyer(db, paid::Kind::Summary, summary_profile_id(db).as_deref()),
@@ -779,6 +823,21 @@ fn filter_section_overviews(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overview_in_progress_lasts_exactly_as_long_as_the_run() {
+        let book = "in-flight-test-book";
+        assert_eq!(overview_in_progress(book), None);
+        {
+            let _guard = InFlightGuard::start(book);
+            assert_eq!(overview_in_progress(book), Some((0, 0)));
+            if let Ok(mut map) = in_flight().lock() {
+                map.insert(book.to_string(), (38, 58));
+            }
+            assert_eq!(overview_in_progress(book), Some((38, 58)));
+        }
+        assert_eq!(overview_in_progress(book), None);
+    }
+
     use super::*;
 
     fn chunk(section: i64, tokens: usize, text: &str) -> SummaryChunk {
