@@ -1872,7 +1872,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       // them must not abort the load, so a book with unreadable rows simply
       // follows the global settings.
       getBookSettings(bookId).catch(() => ({} as Record<string, string>)),
-    ]).then(([globalSettings, , perBookSettings]) => {
+      // The format shifts a default or two (a PDF scrolls; see
+      // `globalsForFormat`), so the settings read it with the rest rather than
+      // resolve once without it and flip the reader after it opened. Only the
+      // format is taken from this read; the position comes from the one above,
+      // after the progress flush.
+      getBook(bookId).then((b) => b?.format ?? null, () => null),
+    ]).then(([globalSettings, , perBookSettings, bookFormat]) => {
       if (cancelled) return;
       const g = globalSettings;
       skipFrontMatterRef.current = g.skip_front_matter !== "false";
@@ -1881,7 +1887,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       setEdgePeek(g.reader_edge_peek !== "false");
       setZoneGuideShownFlag(g[ZONE_GUIDE_SHOWN_KEY]);
       adoptReadingAssistanceSettings(g);
-      loadReaderSettingsSources(g, perBookSettings);
+      loadReaderSettingsSources(g, perBookSettings, bookFormat);
       setTocSavedState(parseTocSavedState(perBookSettings));
       restoreProgressReadout(perBookSettings);
       restoreSavedZoom();

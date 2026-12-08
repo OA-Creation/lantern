@@ -28,7 +28,7 @@ import {
   parseReaderCustomTheme,
   serializeReaderBackground,
 } from "../../components/reader-settings.ts";
-import { defaultReadingModeFor, readingModeDefaultRows } from "./reading-mode-default.ts";
+import { defaultReadingModeFor, globalsForFormat, readingModeDefaultRows } from "./reading-mode-default.ts";
 import { isPhoneFormFactor } from "../../services/platform.ts";
 import { parseLineSpacing } from "../../components/reader-paragraph-settings.ts";
 import {
@@ -419,6 +419,7 @@ interface ReaderSettingsController {
   loadReaderSettingsSources(
     globalSettings: Record<string, string>,
     perBookSettings: PerBookReaderSettings,
+    bookFormat?: string | null,
   ): void;
   handleReaderSettingsChange(next: ReaderSettingsState): void;
   restoreBookOverrides(keys: string[]): Promise<Record<string, string>>;
@@ -439,6 +440,8 @@ interface ReaderSettingsController {
 export function useReaderSettingsSync(bookId: string | undefined): ReaderSettingsController {
   const [readerSettings, setReaderSettings] = useState<ReaderSettingsState>(createDefaultReaderSettings);
   const [globalReaderSettings, setGlobalReaderSettings] = useState<ReaderSettingsState>(createDefaultReaderSettings);
+  // The open book's format, which shifts some defaults (`globalsForFormat`).
+  const formatRef = useRef<string | null>(null);
   const [bookOverrides, setBookOverrides] = useState<PerBookReaderSettings>({});
   const bookOverridesRef = useRef<PerBookReaderSettings>({});
   const globalSettingsRef = useRef<Record<string, string>>({});
@@ -571,13 +574,15 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
   const loadReaderSettingsSources = useCallback((
     globalSettings: Record<string, string>,
     perBookSettings: PerBookReaderSettings,
+    bookFormat?: string | null,
   ) => {
+    formatRef.current = bookFormat ?? null;
     globalSettingsRef.current = globalSettings;
-    setGlobalReaderSettings(resolveReaderSettings(createDefaultReaderSettings(), globalSettings));
+    setGlobalReaderSettings(resolveReaderSettings(createDefaultReaderSettings(), globalsForFormat(globalSettings, formatRef.current)));
     bookOverridesRef.current = perBookSettings;
     setBookOverrides(perBookSettings);
     setReaderSettings((previous) => {
-      const next = resolveReaderSettings(previous, globalSettings, perBookSettings);
+      const next = resolveReaderSettings(previous, globalsForFormat(globalSettings, formatRef.current), perBookSettings);
       readerSettingsRef.current = next;
       return next;
     });
@@ -602,7 +607,10 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
       // rather than store an identical row (see `diffBookOverrides`) — that
       // identical row was what left the scope panel reporting a book-specific
       // override that had nothing left to be specific about.
-      const globalResolved = resolveReaderSettings(createDefaultReaderSettings(), globalSettingsRef.current);
+      const globalResolved = resolveReaderSettings(
+        createDefaultReaderSettings(),
+        globalsForFormat(globalSettingsRef.current, formatRef.current),
+      );
       const { toWrite, toDelete } = diffBookOverrides(previous, next, globalResolved, bookOverridesRef.current);
       if (Object.keys(toWrite).length > 0 || toDelete.length > 0) {
         setBookOverrides((current) => {
@@ -643,11 +651,11 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
     overrides: PerBookReaderSettings,
   ) => {
     globalSettingsRef.current = globals;
-    setGlobalReaderSettings(resolveReaderSettings(createDefaultReaderSettings(), globals));
+    setGlobalReaderSettings(resolveReaderSettings(createDefaultReaderSettings(), globalsForFormat(globals, formatRef.current)));
     bookOverridesRef.current = overrides;
     setBookOverrides(overrides);
     setReaderSettings((previous) => {
-      const next = resolveReaderSettings(previous, globals, overrides);
+      const next = resolveReaderSettings(previous, globalsForFormat(globals, formatRef.current), overrides);
       readerSettingsRef.current = next;
       return next;
     });
@@ -733,12 +741,12 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
       globalSettingsRef.current = applySettingsChange(globalSettingsRef.current, values);
       setGlobalReaderSettings(resolveReaderSettings(
         createDefaultReaderSettings(),
-        globalSettingsRef.current,
+        globalsForFormat(globalSettingsRef.current, formatRef.current),
       ));
       setReaderSettings((current) => {
         const next = resolveReaderSettings(
           current,
-          globalSettingsRef.current,
+          globalsForFormat(globalSettingsRef.current, formatRef.current),
           bookOverridesRef.current,
         );
         readerSettingsRef.current = next;
