@@ -48,7 +48,7 @@ import { setAutoAnalysisJobEnabled } from "./auto-analysis-switch";
 import Chip from "../ui/Chip";
 import Segmented from "../ui/Segmented";
 import { useAiConfigured } from "../onboarding/ai-configured";
-import { platform } from "../../services/platform";
+import { isPhoneFormFactor, platform } from "../../services/platform";
 import {
   PageTurnBindingButton,
   type BindingDirection,
@@ -1079,7 +1079,8 @@ export default function ReadingSettings({
           title={t("settings.layout.fontSize")}
           control={<Stepper label={t("settings.layout.fontSize")} value={fontSize} onChange={setFontSize} {...numberRow("font_size", fontSize)} suffix="px" min={FONT_SIZE_MIN} max={FONT_SIZE_MAX} />}
         />
-        <Row
+        {/* A phone never shrinks (useReaderSettingsSync), so the switch would do nothing there. */}
+        {!isPhoneFormFactor() && <Row
           title={t("settings.layout.narrowFontShrink")}
           control={(
             <Toggle
@@ -1091,7 +1092,7 @@ export default function ReadingSettings({
               }}
             />
           )}
-        />
+        />}
         {/* Line Spacing —— 默认「自动」，按脚本分（中文 1.8 / 西文 1.6）。数字
             框没法表达「自动」，所以自动态下它显示两个默认值之间的落点，提示行说
             明；一旦手输数字就接管成具体值，再想回自动点提示行里的链接。 */}

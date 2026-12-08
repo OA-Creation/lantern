@@ -1008,6 +1008,7 @@ pub fn run() {
             commands::settings::set_settings_bulk,
             commands::settings::get_book_settings,
             commands::settings::set_book_settings_bulk,
+            commands::settings::clear_local_book_setting,
             commands::settings::delete_book_settings,
             commands::settings::list_reader_setting_conflicts,
             commands::settings::promote_book_settings_to_global,

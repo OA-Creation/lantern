@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   BookmarkPlus,
   Check,
-  ChevronDown,
   CircleHelp,
   Copy,
   Highlighter,
@@ -11,6 +10,7 @@ import {
   MessageCircleQuestion,
   AiMark,
   StickyNote,
+  MoreHorizontal,
 } from "./icons.ts";
 import { useTranslation } from "react-i18next";
 import {
@@ -103,6 +103,14 @@ interface ReaderContextMenuProps {
   onGlance?: (definition: string) => void;
   customActions?: Array<{ id: `custom_${string}`; name: string }>;
   onCustomAction?: (id: `custom_${string}`) => void;
+  /**
+   * A tapped pregloss word: its in-sentence meaning, shown as one line under
+   * the dictionary. `saved` is a vocabulary-list word, labelled 生词本 and
+   * with no 「我会了」. `onKnow` says the reader knows it.
+   */
+  gloss?: { text: string; saved: boolean; onKnow?: () => void };
+  /** Looked up when `text` (an idiom) is not in the dictionary: the tapped word. */
+  dictionaryFallback?: string;
 }
 
 export default function ReaderContextMenu({
@@ -131,6 +139,8 @@ export default function ReaderContextMenu({
   onGlance,
   customActions = [],
   onCustomAction,
+  gloss,
+  dictionaryFallback,
 }: ReaderContextMenuProps) {
   const { t, i18n } = useTranslation();
   const menuRef = useRef<HTMLDivElement>(null);
@@ -159,13 +169,39 @@ export default function ReaderContextMenu({
     setMoreFor(text);
     setMoreOpen(false);
   }
+  // The quick bar keeps its one-word labels while they fit. When they do not
+  // (a narrow phone, a large text size, a longer language) it drops to icons
+  // only — names stay in title/aria-label — rather than widen the card or
+  // spill past it. Measured, not keyed to a device. The width the labels need
+  // is remembered, so showing icons only does not flip straight back.
+  const quickBarRef = useRef<HTMLDivElement>(null);
+  const labeledWidthRef = useRef(0);
+  const [quickIconsOnly, setQuickIconsOnly] = useState(false);
+  useLayoutEffect(() => {
+    const bar = quickBarRef.current;
+    if (!bar) return;
+    const check = () => {
+      if (!quickIconsOnly) labeledWidthRef.current = bar.scrollWidth;
+      const next = labeledWidthRef.current > bar.clientWidth + 1;
+      setQuickIconsOnly((current) => current === next ? current : next);
+    };
+    check();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(check);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  });
   const offlinePromptDismissed =
     dictionarySettings[OFFLINE_PROMPT_DISMISSED_KEY] === "true";
   // Single click already opens this menu after the double-click grace period
   // (`cancelPendingWordClick` in useReaderInteractions.ts) has passed, so no
   // new gesture is introduced — this is one more row on a toolbar that was
   // already going to appear.
-  const dictionaryQuery = kind === "word" && dictionaryEnabled ? text : null;
+  const dictionaryQuery = (kind === "word" || gloss) && dictionaryEnabled ? text : null;
+  const fallbackQuery = dictionaryQuery && dictionaryFallback
+    && dictionaryFallback.toLowerCase() !== dictionaryQuery.toLowerCase()
+    ? dictionaryFallback
+    : null;
 
   useEffect(() => {
     setDictionaryEntry(null);
@@ -174,7 +210,12 @@ export default function ReaderContextMenu({
     setDictionaryLoading(Boolean(dictionaryQuery));
     if (!dictionaryQuery) return;
     let cancelled = false;
+    // An idiom is tried whole first, then as the word under the finger.
     invoke<DictionaryEntry>("dictionary_lookup_word", { word: dictionaryQuery })
+      .catch((error: unknown) => {
+        if (!fallbackQuery) throw error;
+        return invoke<DictionaryEntry>("dictionary_lookup_word", { word: fallbackQuery });
+      })
       .then((entry) => {
         if (!cancelled) setDictionaryEntry(entry);
       })
@@ -192,7 +233,7 @@ export default function ReaderContextMenu({
     return () => {
       cancelled = true;
     };
-  }, [dictionaryQuery]);
+  }, [dictionaryQuery, fallbackQuery]);
 
   // The running account for the word currently on the card. Mutated by the
   // three effects below rather than held in state: nothing here is rendered,
@@ -385,6 +426,7 @@ export default function ReaderContextMenu({
   // The bar has room for a word each, not a phrase: 加入生词本 says 生词本.
   const quickLabel = (action: ReaderMenuAction, full: string) => {
     if (action === "save") return saved ? t("contextMenu.quick.saved") : t("contextMenu.quick.save");
+    if (action === "ask-ai") return t("contextMenu.quick.discuss");
     return full;
   };
   const rowDisabled = (action: ReaderMenuAction) =>
@@ -518,11 +560,30 @@ export default function ReaderContextMenu({
           }
         />
       ) : null}
+      {gloss ? (
+        <div data-menu-gloss="" className="mx-2 mb-1 flex items-start gap-2 rounded-[var(--radius-item)] bg-bg-input px-2.5 py-1.5">
+          <span className="shrink-0 pt-px text-caption text-text-muted">
+            {gloss.saved ? t("contextMenu.gloss.saved") : t("contextMenu.gloss.inSentence")}
+          </span>
+          <span className="min-w-0 flex-1 text-callout leading-5 text-text-primary">{gloss.text}</span>
+          {!gloss.saved && gloss.onKnow ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={gloss.onKnow}
+              className="flex shrink-0 items-center gap-1 rounded-sm px-1.5 text-caption font-medium text-text-muted hover:bg-accent-bg hover:text-accent-text"
+            >
+              <Check size={14} className="shrink-0" />
+              {t("contextMenu.gloss.know")}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       {layout ? (
         <>
           {layout.lead ? renderRow(layout.lead, { isDefault: true }) : null}
           {layout.quick.length > 0 || hasMore ? (
-            <div className="mx-1 flex items-center gap-0.5 px-1 pt-0.5">
+            <div ref={quickBarRef} data-quick-bar="" className="mx-1 flex items-center gap-0.5 px-1 pt-0.5">
               {layout.quick.map((action) => {
                 const definition = definitions[action];
                 const Icon = definition.icon;
@@ -541,7 +602,7 @@ export default function ReaderContextMenu({
                     className={QUICK_ICON_CLASS}
                   >
                     <Icon size={16} className="shrink-0" />
-                    <span>{quickLabel(action, definition.label)}</span>
+                    {quickIconsOnly ? null : <span>{quickLabel(action, definition.label)}</span>}
                   </button>
                 );
               })}
@@ -556,8 +617,7 @@ export default function ReaderContextMenu({
                   {...{ [GLANCE_SAFE_ATTR]: "" }}
                   className={`${QUICK_ICON_CLASS} ml-auto`}
                 >
-                  <span>{t("contextMenu.more")}</span>
-                  <ChevronDown size={14} className={`transition-transform ${moreOpen ? "rotate-180" : ""}`} />
+                  <MoreHorizontal size={16} className="shrink-0" />
                 </button>
               ) : null}
             </div>

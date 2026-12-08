@@ -301,3 +301,22 @@ export function placePreglossInBlocks(
   }
   return placed;
 }
+
+/**
+ * What a tap on a pregloss word carries besides its payload: whether it is a
+ * vocabulary-list word (shown with its saved meaning, no 「我会了」), and the
+ * single word under the finger — the dictionary's fallback when an idiom as a
+ * whole is not in it.
+ */
+export interface PreglossTap {
+  saved: boolean;
+  tappedWord?: string;
+}
+
+/** The `data-pregloss` JSON a pregloss wrapper carries (see `preglossPayload`). */
+export interface PreglossItemPayload {
+  lemma: string;
+  kind: PreglossKind;
+  level: string;
+  gloss: string;
+}
