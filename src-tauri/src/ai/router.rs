@@ -977,6 +977,42 @@ pub(crate) fn without_invisible(text: &str) -> String {
         .collect()
 }
 
+fn strip_wrapping_quotes(value: &str) -> &str {
+    for quote in ['"', '\'', '`'] {
+        if let Some(inner) = value
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+        {
+            return inner.trim();
+        }
+    }
+    value
+}
+
+fn strip_authorization_prefix(value: &str) -> Option<&str> {
+    const PREFIX: &str = "authorization";
+    let head = value.get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let rest = value[PREFIX.len()..].trim_start();
+    rest.strip_prefix(':').map(str::trim_start)
+}
+
+fn strip_bearer_prefix(value: &str) -> Option<&str> {
+    const PREFIX: &str = "bearer";
+    let head = value.get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let rest = &value[PREFIX.len()..];
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
 /// A key as the service expects it, whatever came along when it was copied:
 /// zero-width characters, surrounding quotes, the `Authorization:` /
 /// `Bearer ` of the header it was copied out of, and any whitespace (a key
@@ -984,20 +1020,12 @@ pub(crate) fn without_invisible(text: &str) -> String {
 /// `cleanApiKey` in `src/utils/cleanInput.ts`.
 pub fn clean_api_key(raw: &str) -> String {
     let visible = without_invisible(raw);
-    let mut value = visible.trim();
-    for quote in ['"', '\'', '`'] {
-        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
-            value = value[1..value.len() - 1].trim();
-            break;
-        }
+    let mut value = strip_wrapping_quotes(visible.trim());
+    if let Some(rest) = strip_authorization_prefix(value) {
+        value = strip_wrapping_quotes(rest);
     }
-    // `Authorization:` then anything; `Bearer` only when a space follows it.
-    for (prefix, needs_space) in [("authorization:", false), ("bearer", true)] {
-        let Some(head) = value.get(..prefix.len()) else { continue };
-        let rest = &value[prefix.len()..];
-        if head.eq_ignore_ascii_case(prefix) && (!needs_space || rest.starts_with(char::is_whitespace)) {
-            value = rest.trim_start();
-        }
+    if let Some(rest) = strip_bearer_prefix(value) {
+        value = strip_wrapping_quotes(rest);
     }
     value.chars().filter(|character| !character.is_whitespace()).collect()
 }
@@ -5749,6 +5777,49 @@ mod tests {
         // Only a prefix that is a prefix: a key that merely contains the word stays.
         assert_eq!(clean_api_key("sk-bearer-123"), "sk-bearer-123");
         assert_eq!(clean_api_key("bearerish-123"), "bearerish-123");
+        assert_eq!(clean_api_key("bearer-123"), "bearer-123");
+        assert_eq!(clean_api_key("sk-'quoted"), "sk-'quoted");
+    }
+
+    #[test]
+    fn clean_api_key_strips_quotes_and_bare_prefixes() {
+        assert_eq!(clean_api_key("  sk-abc123\n"), "sk-abc123");
+        assert_eq!(clean_api_key("\u{200B}sk-abc\u{FEFF}123\u{00AD}"), "sk-abc123");
+        assert_eq!(clean_api_key("Bearer sk-abc123"), "sk-abc123");
+        assert_eq!(clean_api_key("bearer\tsk-abc123"), "sk-abc123");
+        assert_eq!(clean_api_key("Authorization: Bearer sk-abc123"), "sk-abc123");
+        assert_eq!(clean_api_key("\"sk-abc123\""), "sk-abc123");
+        assert_eq!(clean_api_key("'Bearer sk-abc123'"), "sk-abc123");
+        assert_eq!(clean_api_key("sk-abc\r\n123"), "sk-abc123");
+        assert_eq!(clean_api_key(" \n\t\u{200B} "), "");
+
+        assert_eq!(clean_api_key("Authorization: \"sk-abc\""), "sk-abc");
+        assert_eq!(clean_api_key("Authorization: 'sk-abc'"), "sk-abc");
+        assert_eq!(clean_api_key("Authorization: `sk-abc`"), "sk-abc");
+        assert_eq!(clean_api_key("Authorization: Bearer \"sk-abc\""), "sk-abc");
+        assert_eq!(clean_api_key("Bearer \"sk-abc\""), "sk-abc");
+        assert_eq!(clean_api_key("Authorization: \"Bearer sk-abc\""), "sk-abc");
+        assert_eq!(clean_api_key("'Authorization: Bearer \"sk-abc\"'"), "sk-abc");
+        assert_eq!(clean_api_key("Authorization : Bearer sk-abc"), "sk-abc");
+
+        assert_eq!(clean_api_key("Bearer"), "");
+        assert_eq!(clean_api_key("\"Bearer\""), "");
+        assert_eq!(clean_api_key("'Bearer'"), "");
+        assert_eq!(clean_api_key("Authorization: Bearer"), "");
+        assert_eq!(clean_api_key("\"Authorization: Bearer\""), "");
+        assert_eq!(clean_api_key("Authorization: \"Bearer\""), "");
+        assert_eq!(clean_api_key("Authorization:"), "");
+        assert_eq!(clean_api_key("\"Authorization:\""), "");
+        assert_eq!(clean_api_key("Authorization: Bearer \"\""), "");
+        assert_eq!(clean_api_key("\"\""), "");
+
+        assert_eq!(clean_api_key("sk-bearer-123"), "sk-bearer-123");
+        assert_eq!(clean_api_key("bearerish-123"), "bearerish-123");
+        assert_eq!(clean_api_key("bearer-123"), "bearer-123");
+        assert_eq!(clean_api_key("sk-'quoted"), "sk-'quoted");
+        assert_eq!(clean_api_key("Authorization: \"sk-abc"), "\"sk-abc");
+        assert_eq!(clean_api_key("\""), "\"");
+        assert_eq!(clean_api_key("\"\"sk-abc123\"\""), "\"sk-abc123\"");
     }
 
     #[test]

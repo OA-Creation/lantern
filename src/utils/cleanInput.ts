@@ -14,15 +14,21 @@
 /** Zero-width spaces and joiners, the word joiner, the BOM, the soft hyphen. */
 const INVISIBLE = /[\u200B-\u200D\u2060\uFEFF\u00AD]/g;
 
+function stripWrappingQuotes(value: string): string {
+  const quoted = /^(["'`])([\s\S]*)\1$/.exec(value);
+  return quoted ? quoted[2].trim() : value;
+}
+
 /**
  * A key as the service expects it. A key never contains whitespace, so a
  * line break inside one is where it was wrapped when copied, not part of it.
  */
 export function cleanApiKey(raw: string): string {
-  let value = raw.replace(INVISIBLE, "").trim();
-  const quoted = /^(["'`])([\s\S]*)\1$/.exec(value);
-  if (quoted) value = quoted[2].trim();
-  value = value.replace(/^authorization\s*:\s*/i, "").replace(/^bearer\s+/i, "");
+  let value = stripWrappingQuotes(raw.replace(INVISIBLE, "").trim());
+  const afterAuth = value.replace(/^authorization\s*:\s*/i, "");
+  if (afterAuth !== value) value = stripWrappingQuotes(afterAuth);
+  const afterBearer = value.replace(/^bearer(?:\s+|$)/i, "");
+  if (afterBearer !== value) value = stripWrappingQuotes(afterBearer);
   return value.replace(/\s+/g, "");
 }
 
