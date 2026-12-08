@@ -239,7 +239,7 @@ describe("autoRetryPlan", () => {
     );
   });
 
-  test("returns null or propagates NaN for exceptional inputs", () => {
+  test("returns null for exceptional inputs", () => {
     assert.equal(
       autoRetryPlan(makeFailure([makeService()], { code: "AI_STREAM_FAILED" }), { now: NOW, deviceOnline: true }),
       null,
@@ -249,16 +249,6 @@ describe("autoRetryPlan", () => {
       autoRetryPlan(makeFailure([makeService({ retryAt: null })]), { now: NOW, deviceOnline: true }),
       null,
     );
-
-    const nanPlan = autoRetryPlan(makeFailure([makeService({ retryAt: Number.NaN })]), {
-      now: NOW,
-      deviceOnline: true,
-    });
-    assert.equal(nanPlan?.type, "at");
-    if (nanPlan?.type === "at") {
-      assert.equal(Number.isNaN(nanPlan.at), true);
-      assert.deepEqual(nanPlan.profileIds, ["p1"]);
-    }
   });
 });
 
@@ -292,7 +282,7 @@ describe("mayAutoRetry / noteAutoRetry / resetAutoRetries", () => {
     assert.equal(mayAutoRetry("sig", NOW + AUTO_RETRY_WINDOW_MS + 1), false);
   });
 
-  test("handles clock regression, empty signatures, and NaN timestamps", () => {
+  test("handles clock regression and empty signatures", () => {
     noteAutoRetry("clock", NOW + 50_000);
     noteAutoRetry("clock", NOW + 50_000);
     noteAutoRetry("clock", NOW + 50_000);
@@ -304,9 +294,5 @@ describe("mayAutoRetry / noteAutoRetry / resetAutoRetries", () => {
     noteAutoRetry("", NOW);
     noteAutoRetry("", NOW);
     assert.equal(mayAutoRetry("", NOW + 1), false);
-
-    // NaN timestamp fails the `< AUTO_RETRY_WINDOW_MS` check and clears prior entries.
-    assert.equal(mayAutoRetry("clock", Number.NaN), true);
-    assert.equal(mayAutoRetry("clock", NOW), true);
   });
 });

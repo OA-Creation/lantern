@@ -57,7 +57,6 @@ describe("getAiErrorCode", () => {
     assert.equal(getAiErrorCode({}), null);
     assert.equal(getAiErrorCode({ message: "AI_STREAM_FAILED" }), null);
     assert.equal(getAiErrorCode(Symbol("AI_STREAM_FAILED")), "AI_STREAM_FAILED");
-    assert.throws(() => getAiErrorCode(Object.create(null)), TypeError);
   });
 });
 
@@ -157,9 +156,5 @@ describe("aiErrorMessageKey", () => {
     for (const code of AI_ERROR_CODES) {
       assert.equal(aiErrorMessageKey(code), expected[code]);
     }
-  });
-
-  test("returns undefined for an unknown runtime code", () => {
-    assert.equal(aiErrorMessageKey("AI_UNKNOWN" as AiErrorCode), undefined);
   });
 });

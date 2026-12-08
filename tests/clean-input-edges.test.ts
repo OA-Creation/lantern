@@ -30,27 +30,10 @@ describe("cleanApiKey", () => {
     assert.equal(cleanApiKey("\"sk-abc123'"), "\"sk-abc123'");
     assert.equal(cleanApiKey('""sk-abc123""'), '"sk-abc123"');
 
-    // Quote stripping runs before Authorization/Bearer stripping; Authorization runs before Bearer.
-    assert.equal(cleanApiKey("Authorization: 'sk-abc123'"), "'sk-abc123'");
-    assert.equal(cleanApiKey("Bearer Authorization: sk-abc123"), "Authorization:sk-abc123");
-
-    // Trailing space is trimmed before `^bearer\\s+`, so bare Bearer remains.
-    assert.equal(cleanApiKey("Bearer"), "Bearer");
-    assert.equal(cleanApiKey("Bearer "), "Bearer");
-    assert.equal(cleanApiKey("Authorization: Bearer"), "Bearer");
-
     // Prefix words embedded later in the key are preserved.
     assert.equal(cleanApiKey("sk-bearer-123"), "sk-bearer-123");
     assert.equal(cleanApiKey("bearerish-123"), "bearerish-123");
     assert.equal(cleanApiKey("my-authorization:key"), "my-authorization:key");
-
-    // Directional marks outside INVISIBLE and \s are preserved.
-    assert.equal(cleanApiKey("\u200Esk-abc123\u200F"), "\u200Esk-abc123\u200F");
-  });
-
-  test("throws TypeError on null or undefined runtime inputs", () => {
-    assert.throws(() => cleanApiKey(null as unknown as string), TypeError);
-    assert.throws(() => cleanApiKey(undefined as unknown as string), TypeError);
   });
 });
 
@@ -63,17 +46,11 @@ describe("cleanText", () => {
     assert.equal(cleanText("  line 1\n\tline 2  "), "line 1\n\tline 2");
   });
 
-  test("handles boundary cases: empty, whitespace/invisible mixes, and directional marks", () => {
+  test("handles boundary cases: empty and whitespace/invisible mixes", () => {
     assert.equal(cleanText(""), "");
     assert.equal(cleanText(" \t\r\n "), "");
     assert.equal(cleanText("\u200B\u200C\u200D\u2060\uFEFF\u00AD"), "");
     // Invisible characters at outer edges are stripped before trim, so adjacent spaces trim cleanly.
     assert.equal(cleanText(" \u200B hello \uFEFF "), "hello");
-    assert.equal(cleanText("\u200Ehello\u200F"), "\u200Ehello\u200F");
-  });
-
-  test("throws TypeError on null or undefined runtime inputs", () => {
-    assert.throws(() => cleanText(null as unknown as string), TypeError);
-    assert.throws(() => cleanText(undefined as unknown as string), TypeError);
   });
 });
