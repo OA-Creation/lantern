@@ -6,6 +6,7 @@ import {
   planWeaveInBlocks,
   clampWeavePercent,
   parseWeavePercent,
+  stepWeavePercent,
   weaveBudget,
   weaveOccurrences,
   withClaimedAnchors,
@@ -37,35 +38,81 @@ test("occurrences are plain, non-overlapping substring matches", () => {
   assert.deepEqual(weaveOccurrences("abc", ""), []);
 });
 
-test("budget is about 3% of the section's words, at least one", () => {
+test("budget is about 20% of the section's words, at least one", () => {
   assert.equal(weaveBudget("abc"), 1);
-  assert.equal(weaveBudget("天".repeat(1600)), 30);
+  assert.equal(weaveBudget("天".repeat(1600)), 200);
 });
 
-test("the budget follows the reader's ceiling, kept within 1% to 10%", () => {
+test("the budget follows the reader's ceiling, kept within 5% to 50%", () => {
   const text = "天".repeat(1600);
-  assert.equal(weaveBudget(text, 1), 10);
+  assert.equal(weaveBudget(text, 1), 50);
   assert.equal(weaveBudget(text, 5), 50);
-  assert.equal(weaveBudget(text, 10), 100);
-  assert.equal(weaveBudget(text, 25), 100);
-  assert.equal(weaveBudget(text, 0), 10);
-  assert.equal(clampWeavePercent(Number.NaN), 3);
-  assert.equal(clampWeavePercent(4.4), 4);
-  assert.equal(parseWeavePercent(undefined), 3);
-  assert.equal(parseWeavePercent(""), 3);
+  assert.equal(weaveBudget(text, 30), 300);
+  assert.equal(weaveBudget(text, 80), 500);
+  assert.equal(weaveBudget(text, 0), 50);
+  assert.equal(clampWeavePercent(Number.NaN), 20);
+  assert.equal(clampWeavePercent(4.4), 5);
+  assert.equal(parseWeavePercent(undefined), 20);
+  assert.equal(parseWeavePercent(""), 20);
   assert.equal(parseWeavePercent("7"), 7);
-  assert.equal(parseWeavePercent("abc"), 3);
+  assert.equal(parseWeavePercent("abc"), 20);
+  assert.equal(stepWeavePercent(7, 1), 10);
+  assert.equal(stepWeavePercent(7, -1), 5);
+  assert.equal(stepWeavePercent(50, 1), 50);
+  assert.equal(stepWeavePercent(20, -1), 15);
 });
 
-test("a higher ceiling swaps more where there are words to swap", () => {
+test("a higher ceiling swaps more known words where there are words to swap", () => {
   // 400 one-clause sentences, each with one candidate: 1000 words in all.
   const text = "他犹豫了。".repeat(400);
-  const count = (percent?: number) => planWeave(text, [item("犹豫", "hesitate")], { percent }).placements.length;
-  assert.equal(count(), 30);
-  assert.equal(count(1), 10);
+  const known = item("犹豫", "hesitate", { priority: 4, isNew: false });
+  const count = (percent?: number) => planWeave(text, [known], { percent }).placements.length;
+  assert.equal(count(), 200);
+  assert.equal(count(5), 50);
   assert.equal(count(10), 100);
   const blocks = [{ start: 0, text }];
-  assert.equal(planWeaveInBlocks(blocks, [item("犹豫", "hesitate")], 5).placed.length, 50);
+  assert.equal(planWeaveInBlocks(blocks, [known], 5).placed.length, 50);
+});
+
+test("new words stay at 2% of the text and a quarter of the swaps, whatever the ceiling", () => {
+  const text = "他犹豫了。".repeat(400);
+  const fresh = item("犹豫", "hesitate", { priority: 3, isNew: true });
+  assert.equal(planWeave(text, [fresh], { percent: 50 }).placements.length, 20);
+  // With known words around, new ones get a quarter of a 5% budget: 13 of 50.
+  const mixed = "他犹豫了。她安静了。".repeat(200);
+  const plan = planWeave(mixed, [fresh, item("安静", "quiet", { priority: 4, isNew: false })], { percent: 5 });
+  assert.equal(plan.placements.filter((entry) => entry.item.quote === "犹豫").length, 13);
+  assert.equal(plan.placements.length, 50);
+});
+
+test("whole sentences take about half the budget, spread out, and keep words out of them", () => {
+  const line = "屋里很安静。";
+  const text = `${line}他犹豫了一下。`.repeat(100);
+  const sentence = item(line, "It was quiet in the room.", { sentence: true, priority: 5, isNew: false });
+  const known = item("安静", "quiet", { priority: 4, isNew: false });
+  const plan = planWeave(text, [sentence, known], { percent: 30 });
+  const sentences = plan.placements.filter((entry) => entry.item.sentence);
+  assert.ok(sentences.length > 10);
+  // Never two sentences in a row below 30%, and no word inside a swapped sentence.
+  const low = planWeave(text, [sentence, known], { percent: 20 }).placements.filter((entry) => entry.item.sentence);
+  low.slice(1).forEach((entry, index) => assert.ok(entry.start - low[index].start > line.length + 7));
+  for (const entry of plan.placements.filter((entry) => !entry.item.sentence)) {
+    assert.ok(!sentences.some((s) => entry.start >= s.start && entry.end <= s.end));
+  }
+  assert.ok(sentences.every((entry) => !entry.gloss));
+  // Switched off: none.
+  assert.equal(planWeave(text, [sentence], { percent: 30, style: { sentences: false, hint: "first" } }).placements.length, 0);
+});
+
+test("the hint setting: first time in the book, first time per chapter, or never", () => {
+  const text = `你好。你好。再见。再见。${FILLER}`;
+  const items = [item("你好", "hello", { needsAnchor: true, isNew: true }), item("再见", "goodbye", { glossOrdinal: 1, isNew: true })];
+  const chapter = planWeave(text, items, { style: { sentences: true, hint: "chapter" } });
+  assert.deepEqual(chapter.placements.filter((entry) => entry.gloss).map((entry) => [entry.item.quote, entry.ordinal]), [["你好", 0], ["再见", 0]]);
+  assert.deepEqual(chapter.anchors, []);
+  const never = planWeave(text, items, { style: { sentences: true, hint: "never" } });
+  assert.ok(never.placements.every((entry) => !entry.gloss));
+  assert.deepEqual(never.anchors, []);
 });
 
 test("the ceiling is never a quota: too few candidates means fewer swaps", () => {

@@ -41,6 +41,13 @@ export interface PlacedPregloss {
 /** Fired when pregloss feedback changes what should be drawn. */
 export const PREGLOSS_CHANGED_EVENT = "pregloss-changed";
 
+/** 英文书「标注多少」, read by the backend (`pregloss_select::density_threshold`). */
+export type PreglossDensity = "fewer" | "standard" | "more";
+
+export function parsePreglossDensity(value: string | undefined): PreglossDensity {
+  return value === "fewer" || value === "more" ? value : "standard";
+}
+
 /** Attribute on a pregloss wrapper carrying what its card shows. */
 export const PREGLOSS_DATA_ATTRIBUTE = "data-pregloss";
 
