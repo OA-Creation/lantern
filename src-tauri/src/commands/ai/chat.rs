@@ -619,6 +619,13 @@ fn append_chat_route_instructions(
         if let Some(viewport_text) = viewport_text {
             append_viewport_evidence(system_content, viewport_text);
         }
+    } else if route == ChatRoute::Generic {
+        if let Some(viewport_text) = viewport_text {
+            system_content.variable.push_str(
+                "\n\nThe visible reading area below shows the page currently open in the user's reader as location context; use it if the question refers to what is on screen, while relying on the retrieved book excerpts and read-section summaries for broader book facts.",
+            );
+            append_viewport_evidence(system_content, viewport_text);
+        }
     }
     // ANSWER_DISCIPLINE and MARKUP_GUIDE must follow the route scope rules so
     // the model sees them last. Route rules live in `variable`, so these go
@@ -862,6 +869,126 @@ fn format_book_overview(overview: &grounding::summarize::BookOverview) -> String
     rendered
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnInheritance {
+    inherited_route: Option<ChatRoute>,
+    effective_section_index: Option<i64>,
+    effective_section_end_index: Option<i64>,
+    latest_has_explicit_scope: bool,
+    live_scope_ambiguous: bool,
+    allow_carried_selection: bool,
+}
+
+fn has_section_changed(
+    previous_section_index: Option<i64>,
+    previous_section_end_index: Option<i64>,
+    current_section_index: Option<i64>,
+) -> bool {
+    let (Some(prev_start), Some(curr)) = (previous_section_index, current_section_index) else {
+        return false;
+    };
+    let prev_end = previous_section_end_index
+        .unwrap_or(prev_start)
+        .max(prev_start);
+    !(prev_start..=prev_end).contains(&curr)
+}
+
+/// Decide whether this turn inherits the previous turn's route, section range,
+/// and carried selection. Moving to a different chapter drops prior section and
+/// selection inheritance unless the reader explicitly points back ("刚才那句",
+/// "刚才那个词", "上面那段").
+#[allow(clippy::too_many_arguments)]
+fn resolve_turn_inheritance(
+    previous_route: Option<&str>,
+    previous_section_index: Option<i64>,
+    previous_section_end_index: Option<i64>,
+    scope_snapshot_matches: bool,
+    messages: &[ChatMessage],
+    latest_user_index: Option<usize>,
+    latest_question: &str,
+    latest_instruction: &str,
+    manual_scope: Option<ScopeOverride>,
+    current_scope_start_index: Option<i64>,
+    current_scope_end_index: Option<i64>,
+    current_scope_ambiguous: bool,
+) -> TurnInheritance {
+    let previous_section_index = previous_section_index.filter(|value| *value >= 0);
+    let previous_section_end_index = previous_section_end_index.filter(|value| *value >= 0);
+    let section_changed = has_section_changed(
+        previous_section_index,
+        previous_section_end_index,
+        current_scope_start_index,
+    );
+    let explicit_back_ref = references_earlier_turn(latest_instruction);
+    let drop_stale_inheritance = section_changed && !explicit_back_ref;
+
+    let (structured_previous_route, inherited_route) = if drop_stale_inheritance {
+        (None, None)
+    } else {
+        resolve_inherited_route(
+            previous_route,
+            scope_snapshot_matches,
+            messages,
+            latest_user_index,
+            current_scope_start_index,
+        )
+    };
+
+    let inherits_section_range = |route: &ChatRoute| {
+        matches!(
+            route,
+            ChatRoute::CurrentSection
+                | ChatRoute::CurrentSectionVocabulary
+                | ChatRoute::CurrentSectionUnavailable
+        ) || (explicit_back_ref
+            && matches!(
+                route,
+                ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
+            ))
+    };
+    let inherited_section_route = if explicit_back_ref {
+        structured_previous_route.or(inherited_route)
+    } else {
+        structured_previous_route
+    };
+    let inherited_section_index = inherited_section_route
+        .filter(inherits_section_range)
+        .and(previous_section_index);
+    let inherited_section_end_index = inherited_section_route
+        .filter(inherits_section_range)
+        .and(previous_section_end_index);
+
+    // A manual scope chip is an explicit scope: it pins the request to the
+    // live reader position and ignores inherited section indexes.
+    let latest_has_explicit_scope = manual_scope.is_some() || has_explicit_scope(latest_question);
+    let effective_section_index = if !latest_has_explicit_scope {
+        inherited_section_index.or(current_scope_start_index)
+    } else {
+        current_scope_start_index
+    };
+    let effective_section_end_index =
+        if !latest_has_explicit_scope && inherited_section_index.is_some() {
+            inherited_section_end_index
+        } else {
+            current_scope_end_index
+        };
+    // A vague follow-up may intentionally inherit the previous, already
+    // resolved section even after the viewport moves into an ambiguous TOC
+    // fragment. Apply the live ambiguity guard only when this request uses the
+    // current reader scope.
+    let live_scope_ambiguous =
+        current_scope_ambiguous && (latest_has_explicit_scope || inherited_section_index.is_none());
+
+    TurnInheritance {
+        inherited_route,
+        effective_section_index,
+        effective_section_end_index,
+        latest_has_explicit_scope,
+        live_scope_ambiguous,
+        allow_carried_selection: !drop_stale_inheritance,
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ai_chat(
@@ -990,53 +1117,25 @@ pub async fn ai_chat(
         .filter(|value| *value >= 0)
         .filter(|value| current_scope_start_index.is_some_and(|start| *value >= start));
     let current_scope_ambiguous = current_scope_ambiguous.unwrap_or(false);
-    let (structured_previous_route, inherited_route) = resolve_inherited_route(
+    let inheritance = resolve_turn_inheritance(
         previous_route.as_deref(),
+        previous_section_index,
+        previous_section_end_index,
         scope_snapshot_matches,
         &messages,
         latest_user_index,
+        latest_question,
+        &latest_instruction,
+        manual_scope,
         current_scope_start_index,
+        current_scope_end_index,
+        current_scope_ambiguous,
     );
-    let inherited_section_index = structured_previous_route
-        .filter(|route| {
-            matches!(
-                route,
-                ChatRoute::CurrentSection
-                    | ChatRoute::CurrentSectionVocabulary
-                    | ChatRoute::CurrentSectionUnavailable
-            )
-        })
-        .and(previous_section_index.filter(|value| *value >= 0));
-    let inherited_section_end_index = structured_previous_route
-        .filter(|route| {
-            matches!(
-                route,
-                ChatRoute::CurrentSection
-                    | ChatRoute::CurrentSectionVocabulary
-                    | ChatRoute::CurrentSectionUnavailable
-            )
-        })
-        .and(previous_section_end_index.filter(|value| *value >= 0));
-    // A manual scope chip is an explicit scope: it pins the request to the
-    // live reader position and ignores inherited section indexes.
-    let latest_has_explicit_scope = manual_scope.is_some() || has_explicit_scope(latest_question);
-    let effective_section_index = if !latest_has_explicit_scope {
-        inherited_section_index.or(current_scope_start_index)
-    } else {
-        current_scope_start_index
-    };
-    let effective_section_end_index =
-        if !latest_has_explicit_scope && inherited_section_index.is_some() {
-            inherited_section_end_index
-        } else {
-            current_scope_end_index
-        };
-    // A vague follow-up may intentionally inherit the previous, already
-    // resolved section even after the viewport moves into an ambiguous TOC
-    // fragment. Apply the live ambiguity guard only when this request uses the
-    // current reader scope.
-    let live_scope_ambiguous =
-        current_scope_ambiguous && (latest_has_explicit_scope || inherited_section_index.is_none());
+    let inherited_route = inheritance.inherited_route;
+    let effective_section_index = inheritance.effective_section_index;
+    let effective_section_end_index = inheritance.effective_section_end_index;
+    let latest_has_explicit_scope = inheritance.latest_has_explicit_scope;
+    let live_scope_ambiguous = inheritance.live_scope_ambiguous;
     let mut route = manual_scope
         .and_then(|scope| {
             route_for_override(
@@ -1070,7 +1169,7 @@ pub async fn ai_chat(
                 if effective_section_index.is_some() {
                     ChatRoute::CurrentSection
                 } else {
-                    ChatRoute::CurrentSectionUnavailable
+                    ChatRoute::Generic
                 }
             }
             Some(intent::IntentScope::Book) => ChatRoute::WholeBook,
@@ -1567,10 +1666,12 @@ pub async fn ai_chat(
     // route reassignment above has settled.
     let selection = if is_selected_context(latest_question) {
         SelectionState::Attached
-    } else if matches!(
-        route,
-        ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
-    ) && has_earlier_selection(&messages, latest_user_index)
+    } else if inheritance.allow_carried_selection
+        && matches!(
+            route,
+            ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
+        )
+        && has_earlier_selection(&messages, latest_user_index)
     {
         SelectionState::Carried
     } else {
@@ -2749,5 +2850,182 @@ mod tests {
         let snapshot = enriched.clone();
         enrich_bare_selection_from_viewport(&mut history, Some(viewport));
         assert_eq!(history[0].content, snapshot);
+    }
+
+    #[test]
+    fn generic_route_includes_viewport_text_when_available() {
+        let mut with_viewport = SystemContent {
+            stable: String::new(),
+            variable: String::new(),
+        };
+        append_chat_route_instructions(
+            &mut with_viewport,
+            ChatRoute::Generic,
+            None,
+            Some("Currently open page excerpt."),
+            false,
+            false,
+            SelectionState::Missing,
+            false,
+        );
+        assert!(with_viewport.stable.is_empty());
+        let viewport_pos = with_viewport
+            .variable
+            .find("[Visible reading area]")
+            .expect("viewport block present for generic route");
+        assert!(with_viewport
+            .variable
+            .contains("Currently open page excerpt."));
+        let discipline_pos = with_viewport
+            .variable
+            .find(ANSWER_DISCIPLINE)
+            .expect("answer discipline kept");
+        assert!(viewport_pos < discipline_pos);
+
+        let mut without_viewport = SystemContent {
+            stable: String::new(),
+            variable: String::new(),
+        };
+        append_chat_route_instructions(
+            &mut without_viewport,
+            ChatRoute::Generic,
+            None,
+            None,
+            false,
+            false,
+            SelectionState::Missing,
+            false,
+        );
+        assert!(!without_viewport.variable.contains("[Visible reading area]"));
+    }
+
+    #[test]
+    fn changing_section_drops_previous_selection_and_section_inheritance() {
+        let messages = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "[Selected passage]\nChapter 1 quote\n[/Selected passage]\n解释这句"
+                    .into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "第 1 章的解释".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "这里讲了什么".into(),
+            },
+        ];
+        let inheritance = resolve_turn_inheritance(
+            Some("selected_context"),
+            Some(1),
+            Some(1),
+            true,
+            &messages,
+            Some(2),
+            "这里讲了什么",
+            "这里讲了什么",
+            None,
+            Some(5),
+            Some(5),
+            false,
+        );
+        assert_eq!(inheritance.inherited_route, None);
+        assert_eq!(inheritance.effective_section_index, Some(5));
+        assert_eq!(inheritance.effective_section_end_index, Some(5));
+        assert!(!inheritance.allow_carried_selection);
+        assert_eq!(
+            classify_chat_route(
+                "这里讲了什么",
+                inheritance.effective_section_index,
+                inheritance.inherited_route,
+                false,
+            ),
+            ChatRoute::CurrentSection
+        );
+
+        let (history, _) = labeled_chat_history(
+            messages,
+            CHAT_MAX_TOTAL_BYTES,
+            inheritance.allow_carried_selection,
+        );
+        assert!(history[0].content.contains(EARLIER_PASSAGE_OPEN));
+        assert!(!history[0].content.contains(CARRIED_PASSAGE_OPEN));
+    }
+
+    #[test]
+    fn changing_section_keeps_inheritance_when_user_references_earlier_turn() {
+        let messages = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "[Selected passage]\nChapter 1 quote\n[/Selected passage]\n解释这句"
+                    .into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "第 1 章的解释".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "刚才那句什么意思".into(),
+            },
+        ];
+        let inheritance = resolve_turn_inheritance(
+            Some("selected_context"),
+            Some(1),
+            Some(1),
+            true,
+            &messages,
+            Some(2),
+            "刚才那句什么意思",
+            "刚才那句什么意思",
+            None,
+            Some(5),
+            Some(5),
+            false,
+        );
+        assert_eq!(
+            inheritance.inherited_route,
+            Some(ChatRoute::SelectedContext)
+        );
+        assert_eq!(inheritance.effective_section_index, Some(1));
+        assert!(inheritance.allow_carried_selection);
+        assert_eq!(
+            classify_chat_route(
+                "刚才那句什么意思",
+                inheritance.effective_section_index,
+                inheritance.inherited_route,
+                false,
+            ),
+            ChatRoute::SelectedContext
+        );
+
+        let (history, _) = labeled_chat_history(
+            messages.clone(),
+            CHAT_MAX_TOTAL_BYTES,
+            inheritance.allow_carried_selection,
+        );
+        assert!(history[0].content.contains(CARRIED_PASSAGE_OPEN));
+
+        let section_inheritance = resolve_turn_inheritance(
+            Some("current_section"),
+            Some(1),
+            Some(1),
+            true,
+            &messages,
+            Some(2),
+            "上面那段什么意思",
+            "上面那段什么意思",
+            None,
+            Some(5),
+            Some(5),
+            false,
+        );
+        assert_eq!(
+            section_inheritance.inherited_route,
+            Some(ChatRoute::CurrentSection)
+        );
+        assert_eq!(section_inheritance.effective_section_index, Some(1));
+        assert!(section_inheritance.allow_carried_selection);
     }
 }
