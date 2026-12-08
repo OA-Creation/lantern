@@ -8,6 +8,7 @@ import { openCommandPalette } from "./library-actions";
 import { WORKSPACES } from "./workspaces";
 import FitLabel from "./ui/FitLabel";
 import SlidingIndicator from "./ui/SlidingIndicator";
+import { SyncStatusRailButton } from "./SyncStatus";
 
 interface NavRailProps {
   activeFilter: string;
@@ -93,6 +94,8 @@ export default function NavRail({ activeFilter, onFilterChange, dueForReviewCoun
       })}
 
       <div className="flex-1" />
+
+      <SyncStatusRailButton />
 
       <button
         type="button"

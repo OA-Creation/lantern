@@ -59,13 +59,6 @@ interface MovedPeer {
   moved_at: number;
 }
 
-interface SyncNowResult {
-  outbox_flushed: number;
-  snapshots_applied: number;
-  events_applied: number;
-  peers_seen: number;
-}
-
 interface SyncCompactResult {
   events_folded: number;
   snapshot_written: boolean;
@@ -145,7 +138,6 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
   // Tick once a minute so "Last seen 2m ago" stays fresh while the modal
   // is open. Cheap; the component re-renders are bounded.
   const [now, setNow] = useState(0);
-  const [syncing, setSyncing] = useState(false);
   const [disableProgress, setDisableProgress] = useState<SyncDisableProgress | null>(null);
 
   const refresh = useCallback(async () => {
@@ -161,11 +153,7 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
   }, []);
 
   useEffect(() => {
-    const unProgress = listen<{ applied: number; total: number }>("sync-progress", () => setSyncing(true));
-    const unDone = listen("sync-initial-tick-done", () => {
-      setSyncing(false);
-      refresh();
-    });
+    const unDone = listen("sync-initial-tick-done", () => refresh());
     const unStatusChanged = listen("sync-status-changed", () => refresh());
     // The cloud-drive block below can move this device off iCloud.
     const unRemoteStatus = listen("remote-sync-status", () => refresh());
@@ -173,7 +161,6 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
       setDisableProgress(e.payload);
     });
     return () => {
-      unProgress.then((fn) => fn());
       unDone.then((fn) => fn());
       unStatusChanged.then((fn) => fn());
       unRemoteStatus.then((fn) => fn());
@@ -268,19 +255,6 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
       // status so the user can decide what to do next.
       setError(null);
       await refresh();
-    }
-  };
-
-  const onSyncNow = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await invoke<SyncNowResult>("sync_now");
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -570,15 +544,8 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
                 dragged narrow has the same problem. */}
             <div className="flex flex-col items-start gap-1 md:flex-row md:items-center md:justify-between md:gap-4 pt-4 pb-2">
               <div className="flex items-center gap-4">
-                <button
-                  type="button"
-                  onClick={syncing ? () => invoke("sync_cancel") : onSyncNow}
-                  disabled={(!syncing && busy) || !engineRunning}
-                  title={!engineRunning ? t("settings.librarySync.paused") : undefined}
-                  className="inline-flex items-center touch:min-h-11 text-body font-medium text-accent-text hover:underline disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  {syncing ? t("settings.librarySync.cancelSync") : t("settings.librarySync.syncNow")}
-                </button>
+                {/* 立即同步 moved to the 同步状态 block below both channels
+                    (SyncStatusSettingsBlock): one button for every channel. */}
                 <button
                   type="button"
                   onClick={onCompact}

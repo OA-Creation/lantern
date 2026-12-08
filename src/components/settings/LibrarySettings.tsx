@@ -5,6 +5,7 @@ import CloudDriveSyncSettings from "./CloudDriveSyncSettings";
 import LibraryBackupSection from "./LibraryBackupSection";
 import TransferSection from "./TransferSection";
 import AiConfigSyncSection from "./AiConfigSyncSection";
+import { SyncStatusSettingsBlock } from "../SyncStatus";
 import { platform } from "../../services/platform";
 import type { SettingsProps } from "./types";
 
@@ -38,6 +39,8 @@ export default function LibrarySettings(props: SettingsProps) {
           <CloudDriveSyncSettings switchRow={platform.syncChannels.length > 1} />
         </div>
       )}
+      {/* One 立即同步 for every channel, and how the last sync went. */}
+      <SyncStatusSettingsBlock />
       {/* AI services and their keys between devices: a sync setting, kept
           with the others rather than under the models it carries. */}
       <AiConfigSyncSection />

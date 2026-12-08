@@ -1042,8 +1042,15 @@ async fn the_runner_paces_passes_and_backs_off_after_failures() {
     wait_for(2).await;
     assert_eq!(server.file(&remote(&log_rel)).unwrap(), b"1\n2\n");
 
+    // "Sync now" from the app waits for its pass and hears what it moved.
+    let client = handle.clone_sender();
+    fs::write(data.join(&log_rel), b"1\n2\n").unwrap();
+    let summary = client.sync_now_wait().await.unwrap();
+    assert_eq!(summary.downloaded, 0, "{summary:?}");
+
     // Offline: failures are counted and retried on the backoff.
     server.set_offline(true);
+    assert_eq!(client.sync_now_wait().await, Err("offline".to_string()));
     handle.sync_now();
     for _ in 0..100 {
         if handle.status().failures_in_a_row >= 2 {
