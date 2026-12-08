@@ -29,6 +29,7 @@ import { createSwipeTracker } from "./swipe-page-turn";
 import { classifyReaderTapInBox, frameClientXToHost, type TapZone } from "./tap-zones";
 import { isNarrowNow } from "../../hooks/useIsNarrow";
 import { SENTENCE_GLOSS_ATTRIBUTE, sentenceRangeAfter, type SentenceGlossCardItem } from "../../components/sentence-gloss";
+import type { PreglossTap } from "../../components/pregloss";
 
 /**
  * How close to the edge a drag has to get before the page turns. Wide enough to
@@ -95,7 +96,7 @@ interface ReaderInteractionsOptions {
   cancelPendingWordClick(): void;
   openLearningInteraction(interaction: ReaderInteraction): void;
   /** A tap on a pregloss gloss; `data` is the wrapper's `data-pregloss` JSON. */
-  openPreglossCard?(interaction: ReaderInteraction, data: string): void;
+  openPreglossCard?(interaction: ReaderInteraction, data: string, tap?: PreglossTap): void;
   /** A tap on a sentence translation line; `data` is its `data-sentence-gloss` JSON. */
   openSentenceGlossCard?(interaction: ReaderInteraction, data: string): void;
   /** A tap on a swapped word; `data` is the wrapper's `data-weave` JSON. */
@@ -709,7 +710,11 @@ export function useReaderInteractions({
         const interaction = interactionForRange(range, false);
         if (interaction) {
           event.preventDefault();
-          openPreglossCard(interaction, preglossData);
+          openPreglossCard(interaction, preglossData, {
+            saved: preglossTarget.getAttribute("data-passive-vocab-kind") === "saved",
+            tappedWord: wordRangeAtPoint(doc, event.clientX, event.clientY, doc.documentElement.lang || undefined)
+              ?.toString() || undefined,
+          });
           return;
         }
       }

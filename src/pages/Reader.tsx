@@ -99,8 +99,7 @@ import { READING_ACTIVITY_EVENT, useReadingSessionTracker } from "../hooks/useRe
 import { useReadingBehaviorTracking } from "./reader/useReadingBehaviorTracking";
 import type { FinalizedScreen } from "./reader/reading-behavior";
 import { collectWord, saveVocabWord } from "../components/vocab/collect";
-import PreglossCard, { type PreglossCardAction, type PreglossCardItem } from "../components/learning-card/PreglossCard";
-import { PREGLOSS_CHANGED_EVENT } from "../components/pregloss";
+import { PREGLOSS_CHANGED_EVENT, type PreglossItemPayload, type PreglossTap } from "../components/pregloss";
 import SentenceGlossCard, { type SentenceGlossCardAction } from "../components/learning-card/SentenceGlossCard";
 import {
   SENTENCE_GLOSS_CHANGED_EVENT,
@@ -1201,49 +1200,31 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     selectionMenuRowCount,
   ]);
 
-  // A tap on a pregloss gloss. The card is local and instant; only its
-  // 详细讲讲 reaches AI, by handing the word on to the ordinary lookup card.
-  const [preglossCard, setPreglossCard] = useState<{ interaction: ReaderInteraction; item: PreglossCardItem } | null>(null);
-  const openPreglossCard = useCallback((interaction: ReaderInteraction, data: string) => {
+  // A tap on a pregloss word opens the ordinary word menu — dictionary,
+  // pronunciation, quick actions — with the in-sentence meaning as one line
+  // under the dictionary (maple, 2026-12-08, 1B). Tied to the interaction it
+  // came with, so any other menu shows without it.
+  const [menuGloss, setMenuGloss] = useState<{ interaction: ReaderInteraction; item: PreglossItemPayload; saved: boolean; tappedWord?: string } | null>(null);
+  const openPreglossCard = useCallback((interaction: ReaderInteraction, data: string, tap?: PreglossTap) => {
     try {
-      const item = JSON.parse(data) as PreglossCardItem;
+      const item = JSON.parse(data) as PreglossItemPayload;
       if (item && typeof item.lemma === "string" && typeof item.gloss === "string") {
-        setContextMenu(null);
-        setPreglossCard({ interaction, item });
+        cancelPendingWordClick();
+        cancelPendingSelectionMenu();
+        setMenuGloss({ interaction, item, saved: Boolean(tap?.saved), tappedWord: tap?.tappedWord });
+        loadMarkState(interaction);
+        setContextMenu(interaction);
       }
     } catch {
       // A wrapper whose payload does not parse is just a word.
     }
-  }, []);
-  const closePreglossCard = useCallback(() => setPreglossCard(null), []);
-  const handlePreglossAction = useCallback(async (action: PreglossCardAction) => {
-    if (!preglossCard) return;
-    const { interaction, item } = preglossCard;
-    const feedback = (known: boolean, source: "know_button" | "lookup") => invoke("pregloss_feedback", {
+  }, [cancelPendingSelectionMenu, cancelPendingWordClick, loadMarkState]);
+  const activeGloss = menuGloss && menuGloss.interaction === contextMenu ? menuGloss : null;
+  const sendPreglossFeedback = useCallback((item: PreglossItemPayload, known: boolean, source: "know_button" | "lookup") => (
+    invoke("pregloss_feedback", {
       input: { lemma: item.lemma, kind: item.kind, level: item.level, known, source, bookId: bookId ?? null },
-    }).then(() => window.dispatchEvent(new Event(PREGLOSS_CHANGED_EVENT)));
-    try {
-      if (action === "know") {
-        await feedback(true, "know_button");
-      } else if (action === "collect") {
-        await saveVocabWord({
-          bookId: bookId ?? null,
-          word: interaction.text,
-          gloss: item.gloss,
-          contextSentence: interaction.context || null,
-          cfi: interaction.location || null,
-        });
-        window.dispatchEvent(new CustomEvent("vocab-changed", { detail: { bookId, cfi: interaction.location, word: interaction.text } }));
-      } else {
-        void feedback(false, "lookup").catch(() => {});
-        openLearningCard({ ...interaction, trigger: "word-quick-lookup" });
-      }
-      setPreglossCard(null);
-    } catch (error) {
-      console.error("Pregloss card action failed:", error);
-      setReaderToast(t("learningCard.pregloss.failed"));
-    }
-  }, [bookId, openLearningCard, preglossCard, t]);
+    }).then(() => window.dispatchEvent(new Event(PREGLOSS_CHANGED_EVENT)))
+  ), [bookId]);
 
   // A tap on a sentence's translation line. Like the pregloss card, local
   // and instant; 详细讲讲 hands the sentence to the ordinary lookup card.
@@ -4094,7 +4075,21 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             void copyToClipboard(contextMenu.text);
             setContextMenu(null);
           }}
+          gloss={activeGloss ? {
+            text: activeGloss.item.gloss,
+            saved: activeGloss.saved,
+            onKnow: activeGloss.saved ? undefined : () => {
+              const item = activeGloss.item;
+              setContextMenu(null);
+              sendPreglossFeedback(item, true, "know_button").catch((error) => {
+                console.error("Pregloss feedback failed:", error);
+                setReaderToast(t("learningCard.pregloss.failed"));
+              });
+            },
+          } : undefined}
+          dictionaryFallback={activeGloss?.tappedWord}
           onExplain={() => {
+            if (activeGloss && !activeGloss.saved) void sendPreglossFeedback(activeGloss.item, false, "lookup").catch(() => {});
             openLearningCard({ ...contextMenu, trigger: "word-quick-lookup" });
             setContextMenu(null);
           }}
@@ -4115,6 +4110,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             ? (definition) => handleDictionaryGlance(contextMenu, definition)
             : undefined}
           onLookup={() => {
+            if (activeGloss && !activeGloss.saved) void sendPreglossFeedback(activeGloss.item, false, "lookup").catch(() => {});
             openLearningCard({ ...contextMenu, trigger: "word-quick-lookup" });
             setContextMenu(null);
           }}
@@ -4140,6 +4136,24 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           }}
           onSave={() => {
             if (!bookId) return;
+            if (activeGloss) {
+              // Saved with the meaning it had in this sentence, as the old
+              // pregloss card did.
+              saveVocabWord({
+                bookId,
+                word: contextMenu.text,
+                gloss: activeGloss.item.gloss,
+                contextSentence: contextMenu.context || null,
+                cfi: contextMenu.location || null,
+              }).then(() => {
+                window.dispatchEvent(new CustomEvent("vocab-changed", { detail: { bookId, cfi: contextMenu.location, word: contextMenu.text } }));
+              }).catch((error) => {
+                console.error("Failed to save pregloss word:", error);
+                setReaderToast(t("learningCard.pregloss.failed"));
+              });
+              setContextMenu(null);
+              return;
+            }
             collectWord({
               bookId,
               word: contextMenu.text,
@@ -4288,16 +4302,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           onLookupSuccess={handleLookupSuccess}
         />
       ))}</PresenceGroup>
-
-      {preglossCard && bookId && (
-        <PreglossCard
-          key={`${preglossCard.interaction.location}:${preglossCard.item.lemma}`}
-          interaction={preglossCard.interaction}
-          item={preglossCard.item}
-          onAction={handlePreglossAction}
-          onClose={closePreglossCard}
-        />
-      )}
 
       {sentenceGlossCard && bookId && (
         <SentenceGlossCard
