@@ -92,11 +92,11 @@ describe("isAiSettingsError", () => {
     "AI_BACKGROUND_NOT_CONFIGURED",
     "AI_KEYS_DISABLED",
     "AI_ALL_KEYS_INVALID",
-    "AI_KEYS_COOLING_DOWN",
     "AI_NO_USABLE_KEYS",
     "AI_PROFILE_NOT_AVAILABLE",
   ];
   const nonSettingsCodes: AiErrorCode[] = [
+    "AI_KEYS_COOLING_DOWN",
     "AI_STREAM_FAILED",
     "AI_CHAT_ANSWER_BUSY",
     "AI_CHAT_NOT_FOUND",
@@ -126,9 +126,18 @@ describe("isAiRetryableError", () => {
     for (const code of AI_ERROR_CODES) {
       assert.equal(isAiRetryableError(code), retryableCodes.has(code), code);
     }
-    // AI_KEYS_COOLING_DOWN belongs to both settings and retryable sets.
-    assert.equal(isAiSettingsError("AI_KEYS_COOLING_DOWN"), true);
+  });
+
+  test("treats AI_KEYS_COOLING_DOWN as retryable only and keeps settings/retryable disjoint", () => {
     assert.equal(isAiRetryableError("AI_KEYS_COOLING_DOWN"), true);
+    assert.equal(isAiSettingsError("AI_KEYS_COOLING_DOWN"), false);
+    for (const code of AI_ERROR_CODES) {
+      assert.equal(
+        isAiSettingsError(code) && isAiRetryableError(code),
+        false,
+        `${code} should not be both a settings error and retryable`,
+      );
+    }
   });
 
   test("returns false for null and invalid runtime values", () => {
