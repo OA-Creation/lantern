@@ -148,6 +148,7 @@ import ReaderLeftSide from "./reader/ReaderLeftSide";
 import { pagesLeftInSection } from "./reader/progress-readout";
 import ReaderBookmarkEar from "./reader/ReaderBookmarkEar";
 import { canFoldWithPage, foldedEar, isAnchorOffPage } from "./reader/answer-fold";
+import { clearStashedSelection, type StashedSelectionQuote } from "./reader/stashed-selection";
 import { placeOnPage } from "./reader/foliate-continuous-source";
 import { confirmsLeave, escapeStep } from "./reader/reader-escape";
 import { isSystemBack } from "../services/android-shell";
@@ -607,9 +608,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setReaderViewportEl(node);
   }, []);
   const viewRef = useRef<FoliateView | null>(null);
+  // What the selection said just before a finger's selection had to be dropped
+  // (see `clearReaderSelection`). The quote survives the highlight so the AI
+  // composer can still offer it, until the reader turns a page or changes chapter.
+  const stashedSelectionRef = useRef<StashedSelectionQuote | undefined>(undefined);
   // Every relocate: the jump pill's fade count, and the bookmark ear collecting
   // a learning card whose sentence the page turn took away (`answer-fold.ts`).
   const handleLocationChanged = useCallback(() => {
+    clearStashedSelection(stashedSelectionRef);
     notifyLocationChanged();
     const view = viewRef.current;
     if (!view) return;
@@ -701,25 +707,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // Without this a selected sentence reached the model only if the reader
   // explicitly quoted it; a plain selection fell through to the whole viewport,
   // and the answer could not tell which sentence was being asked about.
-  // What the selection said just before a finger's selection had to be dropped
-  // (see `clearReaderSelection`). The quote survives the highlight so the AI
-  // composer can still offer it.
-  const stashedSelectionRef = useRef<{
-    text: string;
-    cfi?: string;
-    sentence?: string;
-    previousSentence?: string;
-    nextSentence?: string;
-    focusWord?: string;
-  } | undefined>(undefined);
-  const getSelectionQuote = useCallback((): {
-    text: string;
-    cfi?: string;
-    sentence?: string;
-    previousSentence?: string;
-    nextSentence?: string;
-    focusWord?: string;
-  } | undefined => {
+  const getSelectionQuote = useCallback((): StashedSelectionQuote | undefined => {
     try {
       const view = viewRef.current;
       for (const content of view?.renderer?.getContents?.() ?? []) {
@@ -779,10 +767,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const menuWasOpenRef = useRef(false);
   useEffect(() => {
     const open = contextMenu !== null;
-    if (open) stashedSelectionRef.current = undefined;
+    if (open) clearStashedSelection(stashedSelectionRef);
     else if (menuWasOpenRef.current) clearReaderSelection();
     menuWasOpenRef.current = open;
   }, [contextMenu, clearReaderSelection]);
+  useEffect(() => {
+    clearStashedSelection(stashedSelectionRef);
+  }, [bookId, currentSectionIndex, currentChapterIndex]);
   const rightSlotRef = useRef<HTMLDivElement>(null);
   const { handlePanelResizePointerDown, panelRef, panelWidth } = useSidePanelResize(viewRef, viewerRef, !isNarrow, rightSlotRef);
   // 「停靠」: an answer card moving into the right card (`dock-morph.ts`).
@@ -1012,6 +1003,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setCurrentSectionIndex(chapterIndex);
     if (bookId) queueReadingProgress(bookId, nextProgress, textLocationValue);
     // The text-book equivalent of foliate's `relocate` — same fade-counter feed (P1.3).
+    clearStashedSelection(stashedSelectionRef);
     notifyLocationChanged();
   }, [bookId, notifyLocationChanged, queueReadingProgress]);
 
@@ -4344,7 +4336,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           onSelectText={(event) => openPanelSelectionMenu(event, card.interaction)}
           onClose={() => closeLearningCard(card.id)}
           onFocus={() => setTopLearningCardId(card.id)}
-          onAskAi={(quote, cfi, analysis, source, sentenceContext) => {
+          onAskAi={(quote, cfi, analysis, source, sentenceContext, focusWord) => {
             // The card becomes the right card, so it goes as the right card
             // comes: read where it stands first, then let it go.
             prepareDockMorph(source, sidePanel !== null);
@@ -4353,7 +4345,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               text: quote,
               cfi,
               analysis,
-              focusWord: focusWordFor(quote),
+              focusWord: focusWord ?? focusWordFor(quote),
               ...(sentenceContext ?? selectionSentenceContextOf(card.interaction)),
             });
             openAiChat();

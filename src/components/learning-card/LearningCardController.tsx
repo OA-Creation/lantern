@@ -28,6 +28,8 @@ import { cardPosition, clampCardPoint, type CardPoint } from "./placement";
 import { NO_INSETS } from "../anchored-placement";
 import { readWindowInsets } from "../viewport-bounds";
 import { cardVocabFields, moduleText, projection } from "./projection.ts";
+import { formatLearningCardAnalysis } from "./ai-summary.ts";
+import { focusWordFor } from "../focus-word";
 import type {
   CardDesignConfigV1,
   LearningCardActionId,
@@ -108,6 +110,7 @@ interface LearningCardControllerProps {
     analysis?: string,
     source?: HTMLElement | null,
     sentenceContext?: SelectionSentenceContext,
+    focusWord?: string,
   ) => void;
   onViewAllNotes?: () => void;
   onLookupSuccess?: (interaction: ReaderInteraction) => void;
@@ -615,9 +618,10 @@ export default function LearningCardController({
       onAskAi(
         interaction.text,
         interaction.location,
-        JSON.stringify(result),
+        formatLearningCardAnalysis(result),
         coarsePointer ? null : wrapperRef.current,
         selectionSentenceContextOf(interaction),
+        focusWordFor(result.sourceText || interaction.text),
       );
       return;
     }

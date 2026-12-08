@@ -398,6 +398,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     loadChat(id);
     setPickerOpen(false);
     setScope("auto");
+    clearQuotes();
     turnPrompt();
   };
 
