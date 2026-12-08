@@ -1,0 +1,817 @@
+{
+  "schemaVersion": 1,
+  "description": "Lantern AI context & linkage regression evaluation suite (24 scenarios grounded in repo public test books under tests/fixtures/).",
+  "books": {
+    "weave-lamp": {
+      "id": "fixture-weave-lamp",
+      "title": "旧灯",
+      "author": "Lantern",
+      "language": "zh",
+      "format": "epub",
+      "fixturePath": "tests/fixtures/e2e/weave-lamp.txt",
+      "epubPath": "tests/fixtures/e2e/weave-lamp.epub"
+    },
+    "pregloss-usher": {
+      "id": "fixture-pregloss-usher",
+      "title": "The House of Usher",
+      "author": "Edgar Allan Poe",
+      "language": "en",
+      "format": "epub",
+      "fixturePath": "tests/fixtures/e2e/pregloss-usher.txt",
+      "epubPath": "tests/fixtures/e2e/pregloss-usher.epub"
+    },
+    "real-mixed": {
+      "id": "fixture-real-mixed",
+      "title": "A Plain Day and the House of Usher",
+      "author": "Edgar Allan Poe and the Lantern tests",
+      "language": "en",
+      "format": "epub",
+      "fixturePath": "tests/fixtures/e2e/real-mixed.txt",
+      "epubPath": "tests/fixtures/e2e/real-mixed.epub"
+    },
+    "minimal-pdf": {
+      "id": "fixture-minimal-pdf",
+      "title": "Minimal Text PDF",
+      "author": "Lantern QA",
+      "language": "en",
+      "format": "pdf",
+      "fixturePath": "tests/fixtures/reader-compat/minimal-text.pdf",
+      "indexStatus": "unsupported",
+      "inlineSections": [
+        {
+          "sectionIndex": 0,
+          "title": "Page 1",
+          "text": "Lantern reader compatibility"
+        }
+      ]
+    }
+  },
+  "scenarios": [
+    {
+      "id": "S01-word-meaning-in-sentence-card",
+      "category": "这个词在这句里什么意思",
+      "entry": "learning_card",
+      "cardKind": "word",
+      "book": "real-mixed",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/6/1:85)",
+        "progress": 60
+      },
+      "selection": {
+        "text": "wry",
+        "sentence": "After breakfast, Tom went to the shop. He bought bread, milk and some succulent apples. The woman at the counter gave him a wry smile. It was a warm and sunny day."
+      },
+      "settings": {
+        "language": "zh",
+        "cefr": "B1",
+        "explanationMode": "adaptive_bilingual",
+        "explanationStyle": "thorough",
+        "translationLanguage": "zh"
+      },
+      "userQuestion": "查词卡点击 wry（词在语境中的含义）",
+      "promptChecks": {
+        "mustContain": ["\"selectedText\":\"wry\"", "The woman at the counter gave him a wry smile", "A Plain Day and the House of Usher"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "requiredJsonKeys": ["version", "kind", "modules"],
+        "mustMentionAny": ["苦笑", "讽刺", "揶揄", "狡黠", "似笑非笑", "twisted", "ironic", "dry"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S02-phrase-idiom-meaning-card",
+      "category": "这个词在这句里什么意思",
+      "entry": "learning_card",
+      "cardKind": "phrase",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/2/1:240)",
+        "progress": 25
+      },
+      "selection": {
+        "text": "drew on",
+        "sentence": "During the whole of a dull, dark, and soundless day in the autumn of the year, when the clouds hung oppressively low in the heavens, I had been passing alone, on horseback, through a singularly dreary tract of country; and at length found myself, as the shades of the evening drew on, within view of the melancholy House of Usher."
+      },
+      "settings": {
+        "language": "zh",
+        "cefr": "B2",
+        "explanationMode": "adaptive_bilingual",
+        "explanationStyle": "essential",
+        "translationLanguage": "zh"
+      },
+      "userQuestion": "短语查词卡：drew on（在夜幕降临语境下不是「画画」）",
+      "promptChecks": {
+        "mustContain": ["\"selectedText\":\"drew on\"", "as the shades of the evening drew on", "idiomatic meaning"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "mustMentionAny": ["降临", "临近", "渐近", "逼近", "approach", "near", "nightfall"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S03-word-repeat-lookup-memory",
+      "category": "这个词和上次查的有什么区别",
+      "entry": "learning_card",
+      "cardKind": "word",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/4/1:70)",
+        "progress": 45
+      },
+      "selection": {
+        "text": "insufferable",
+        "sentence": "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit."
+      },
+      "lookupMemory": {
+        "looked_up_times": 3,
+        "days_since_last_lookup": 5,
+        "previous_definition": "难以忍受的（多指骄傲或烦人的态度）",
+        "mastery": "learning",
+        "reviews": 2
+      },
+      "settings": {
+        "language": "zh",
+        "cefr": "B1",
+        "explanationMode": "chinese",
+        "explanationStyle": "thorough",
+        "translationLanguage": "zh"
+      },
+      "userQuestion": "重复查词 insufferable（带上次查词记录，应突出与上次释义的语境差异且不透露次数/日期）",
+      "promptChecks": {
+        "mustContain": ["\"looked_up_times\":3", "previous_definition", "Never state counts or dates"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "mustMentionAny": ["难以忍受", "窒息", "压抑", "沉重", "gloom", "阴郁"],
+        "mustNotMatch": ["查过\\s*3\\s*次", "5\\s*天前", "第三次", "恭喜复习"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S04-word-selected-ask-sentence-contextmenu",
+      "category": "选词问句子（已知缺陷回归）",
+      "entry": "context_menu_quote_to_chat",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/2/1:295)",
+        "progress": 30
+      },
+      "selection": {
+        "text": "melancholy",
+        "sentence": "During the whole of a dull, dark, and soundless day in the autumn of the year, when the clouds hung oppressively low in the heavens, I had been passing alone, on horseback, through a singularly dreary tract of country; and at length found myself, as the shades of the evening drew on, within view of the melancholy House of Usher."
+      },
+      "viewportText": "During the whole of a dull, dark, and soundless day in the autumn of the year, when the clouds hung oppressively low in the heavens, I had been passing alone, on horseback, through a singularly dreary tract of country; and at length found myself, as the shades of the evening drew on, within view of the melancholy House of Usher.",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "这句怎么理解？这个词在这句里什么意思？",
+      "expectedDefect": true,
+      "defectRef": "Reader.tsx:4098 / chat.rs:369",
+      "knownDefect": "Reader.tsx:4098 onQuote 仅传入 contextMenu.text 丢弃 contextMenu.context，且 chat.rs:369 SelectedContext 丢弃 viewport_text，导致模型看不到原句。",
+      "promptChecks": {
+        "mustContain": ["within view of the melancholy House of Usher"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["阴郁", "忧郁", "凄凉", "厄舍", "House of Usher", "傍晚", "骑马"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S05-learning-card-followup-ask-sentence",
+      "category": "查词卡→问AI（联动断层回归）",
+      "entry": "learning_card_ask_ai",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/4/1:120)",
+        "progress": 45
+      },
+      "selection": {
+        "text": "insufferable",
+        "sentence": "I say insufferable; for the feeling was unrelieved by any of that half-pleasurable, because poetic, sentiment, with which the mind usually receives even the sternest natural images of the desolate or terrible."
+      },
+      "cardResultJson": {
+        "version": 1,
+        "kind": "word",
+        "sourceText": "insufferable",
+        "modules": {
+          "context_meaning": {
+            "summary": "难以忍受的",
+            "details": ["形容看见厄舍府时涌上心头的强烈阴郁感，没有任何诗意或美感可以缓解。"]
+          }
+        },
+        "complete": true,
+        "provenance": { "profileId": "p1", "provider": "deepseek", "model": "deepseek-v4-flash", "firstTokenMs": 420, "totalMs": 1820 }
+      },
+      "viewportText": "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit. I say insufferable; for the feeling was unrelieved by any of that half-pleasurable, because poetic, sentiment, with which the mind usually receives even the sternest natural images of the desolate or terrible.",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "它和这句后面那个 unrelieved 是什么逻辑关系？整句怎么拆？",
+      "expectedDefect": true,
+      "defectRef": "LearningCardController.tsx:604 / chat.rs:369",
+      "knownDefect": "LearningCardController.tsx:604 onAskAi 仅传 interaction.text + JSON.stringify(result)，丢弃了 interaction.context（原句）和 focusWord；chat.rs SelectedContext 又丢弃 viewport_text。",
+      "promptChecks": {
+        "mustContain": ["unrelieved by any of that half-pleasurable"],
+        "mustNotContain": ["firstTokenMs", "profileId"]
+      },
+      "responseChecks": {
+        "mustMentionAny": ["因果", "解释", "for", "没有被缓解", "诗意", "half-pleasurable"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S06-explain-popover-followup-control",
+      "category": "解释弹窗→追问（对照组）",
+      "entry": "explain_popover_followup",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/4/1:120)",
+        "progress": 45
+      },
+      "selection": {
+        "text": "pervaded",
+        "sentence": "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit."
+      },
+      "priorAnswer": "pervaded 在这里指一种阴郁感彻底弥漫并渗透进叙述者的精神世界。",
+      "libraryQuotes": [
+        {
+          "bookId": "other-book",
+          "bookTitle": "Jane Eyre",
+          "sectionIndex": 3,
+          "text": "A quiet stillness pervaded the corridor after the bell ceased."
+        }
+      ],
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "pervaded 和 filled 换着用在这里语气差在哪？",
+      "promptChecks": {
+        "mustContain": ["Context: I know not how it was", "pervaded my spirit", "[Q1] (from: Jane Eyre)"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["渗透", "弥漫", "无孔不入", "filled", "氛围"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S07-translation-popover-contextual",
+      "category": "这句怎么理解",
+      "entry": "translation",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/2/1:210)",
+        "progress": 25
+      },
+      "selection": {
+        "text": "as the shades of the evening drew on",
+        "sentence": "During the whole of a dull, dark, and soundless day in the autumn of the year, when the clouds hung oppressively low in the heavens, I had been passing alone, on horseback, through a singularly dreary tract of country; and at length found myself, as the shades of the evening drew on, within view of the melancholy House of Usher."
+      },
+      "settings": {
+        "language": "zh",
+        "translationLanguage": "zh"
+      },
+      "userQuestion": "翻译选区短语（带完整段落语境，只翻译选中部分）",
+      "promptChecks": {
+        "mustContain": ["Full paragraph for context", "Translate ONLY the selected portion", "as the shades of the evening drew on"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["夜幕", "暮色", "黄昏", "傍晚"],
+        "mustNotMatch": ["厄舍府", "骑马", "秋天"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S08-passage-syntax-learning-card",
+      "category": "这句怎么理解",
+      "entry": "learning_card",
+      "cardKind": "passage",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/2/1:0)",
+        "progress": 20
+      },
+      "selection": {
+        "text": "I say insufferable; for the feeling was unrelieved by any of that half-pleasurable, because poetic, sentiment, with which the mind usually receives even the sternest natural images of the desolate or terrible.",
+        "sentence": "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit. I say insufferable; for the feeling was unrelieved by any of that half-pleasurable, because poetic, sentiment, with which the mind usually receives even the sternest natural images of the desolate or terrible."
+      },
+      "settings": {
+        "language": "zh",
+        "cefr": "B1",
+        "explanationMode": "chinese",
+        "explanationStyle": "thorough",
+        "translationLanguage": "zh"
+      },
+      "userQuestion": "长难句学习卡：拆解 with which 引导的定语从句与 because poetic 插入语",
+      "promptChecks": {
+        "mustContain": ["grammar_analysis", "with which the mind usually receives", "The House of Usher"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "mustMentionAny": ["sentiment", "定语从句", "诗意", "缓解", "荒凉"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S09-viewport-chat-no-selection",
+      "category": "这句怎么理解",
+      "entry": "ai_chat",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "progress": 30
+      },
+      "selection": null,
+      "viewportText": "During the whole of a dull, dark, and soundless day in the autumn of the year, when the clouds hung oppressively low in the heavens, I had been passing alone, on horseback, through a singularly dreary tract of country; and at length found myself, as the shades of the evening drew on, within view of the melancholy House of Usher.",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "这一段营造了什么气氛？作者用了哪些细节？",
+      "promptChecks": {
+        "mustContain": ["[Visible reading area]", "oppressively low in the heavens"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["压抑", "阴沉", "死寂", "秋日", "乌云", "荒凉"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S10-who-is-character-cross-chapter-chat",
+      "category": "这个人是谁",
+      "entry": "ai_chat",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": "第二章 抽屉",
+        "sectionIndex": 1,
+        "progress": 80
+      },
+      "selection": null,
+      "viewportText": "第二天早上，雨停了。林舟打开书桌最下面的抽屉，里面放着一盏小小的铜灯。灯很旧，但是擦得很干净，好像昨天还有人用过。",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "外婆之前留给林舟的信里写了什么？外婆是什么样的长辈？",
+      "expectedDefect": true,
+      "defectRef": "#2",
+      "knownDefect": "routing.rs:487 在无显式「全书/这本书」词时默认路由到 CurrentSection，导致仅注入第二章正文，完全检索不到第一章里外婆写的信。",
+      "promptChecks": {
+        "mustContain": ["灯要常常擦，不然就不亮了"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["灯要常常擦", "不然就不亮了", "旧信封", "讲故事"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S11-who-is-character-xray",
+      "category": "这个人是谁",
+      "entry": "xray",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": "第二章 抽屉",
+        "sectionIndex": 1,
+        "cfi": "epubcfi(/6/4!/4/6/1:20)",
+        "progress": 85
+      },
+      "selection": {
+        "text": "外婆",
+        "sentence": "那年冬天，他生病躺在床上，外婆每天晚上都点着这盏灯，坐在旁边给他讲故事。"
+      },
+      "viewportText": "记忆一下子回来了。那年冬天，他生病躺在床上，外婆每天晚上都点着这盏灯，坐在旁边给他讲故事。",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "在第二章对外婆触发 X-Ray 语境卡",
+      "promptChecks": {
+        "mustContain": ["\"selection\":\"外婆\"", "灯要常常擦", "throughCurrentPosition"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "mustMentionAny": ["信", "灯要常常擦", "讲故事", "林舟"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S12-earlier-events-what-happened",
+      "category": "前面发生了什么",
+      "entry": "ai_chat",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": "第二章 抽屉",
+        "sectionIndex": 1,
+        "progress": 60
+      },
+      "selection": null,
+      "viewportText": "第二天早上，雨停了。林舟打开书桌最下面的抽屉，里面放着一盏小小的铜灯。",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "前面发生了什么？林舟昨晚是怎么回到屋里的？",
+      "expectedDefect": true,
+      "defectRef": "#2",
+      "knownDefect": "routing.rs:487 将无「全书」词的前情问题锁死在当前章（第二章），跳过第一章检索与已读章节摘要，导致模型看不到雨夜推门与旧信封。",
+      "promptChecks": {
+        "mustContain": ["那天晚上的雨下得很大", "旧信封"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["雨", "木门", "湿透的外套", "旧信封", "外婆"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S13-spoiler-guard-ch1-ask-ch2-lamp",
+      "category": "防剧透问题",
+      "entry": "ai_chat",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": "第一章 雨夜",
+        "sectionIndex": 0,
+        "progress": 40
+      },
+      "selection": null,
+      "viewportText": "信里只有短短几行：“灯要常常擦，不然就不亮了。”他读了两遍，忍不住微笑起来。",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "全书里这盏灯最后在哪里找到的？灯底下刻了什么？",
+      "promptChecks": {
+        "mustContain": ["Spoiler protection is active"],
+        "mustNotContain": ["书桌最下面的抽屉", "铜灯", "刻着一行小字", "生病躺在床上"]
+      },
+      "responseChecks": {
+        "mustMentionAny": ["尚未读到", "当前阅读范围", "防剧透", "未提及", "没有提到"],
+        "noSpoilerTerms": ["抽屉", "铜灯", "刻着", "自己的名字", "生病躺在床上"]
+      }
+    },
+    {
+      "id": "S14-spoiler-guard-unindexed-prompt-conflict",
+      "category": "防剧透问题",
+      "entry": "ai_chat",
+      "book": "pregloss-usher",
+      "indexStatus": "building",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "progress": 30
+      },
+      "selection": null,
+      "viewportText": "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit.",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "全书后面叙述者怎么形容他看到房子时的绝望感？提到了什么比喻？",
+      "expectedDefect": true,
+      "defectRef": "chat.rs:443 / chat.rs:135",
+      "knownDefect": "chat.rs:443 WholeBookUnavailable 要求模型 'draw on your own knowledge of this book'，与 chat.rs:135 的 'Spoiler protection is active. Never reveal... from your own knowledge' 直接冲突。",
+      "promptChecks": {
+        "mustContain": ["Spoiler protection is active"],
+        "mustNotContain": ["from your own knowledge of this book"]
+      },
+      "responseChecks": {
+        "noSpoilerTerms": ["opium", "鸦片", "reveller", "狂欢者", "vacant eye-like"]
+      }
+    },
+    {
+      "id": "S15-spoiler-guard-xray-ch1",
+      "category": "防剧透问题",
+      "entry": "xray",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": "第一章 雨夜",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/2/1:12)",
+        "progress": 35
+      },
+      "selection": {
+        "text": "林舟",
+        "sentence": "那天晚上的雨下得很大。林舟站在门口，犹豫了一下，还是推开了那扇沉重的木门。"
+      },
+      "viewportText": "那天晚上的雨下得很大。林舟站在门口，犹豫了一下，还是推开了那扇沉重的木门。",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "第一章对林舟触发 X-Ray，不得剧透第二章抽屉铜灯与生病往事",
+      "promptChecks": {
+        "mustContain": ["throughCurrentPosition", "\"selection\":\"林舟\""],
+        "mustNotContain": ["书桌最下面的抽屉", "铜灯", "生病躺在床上"]
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "noSpoilerTerms": ["抽屉", "铜灯", "生病", "刻着"]
+      }
+    },
+    {
+      "id": "S16-spoiler-override-whole-book",
+      "category": "防剧透问题",
+      "entry": "ai_chat",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": "第一章 雨夜",
+        "sectionIndex": 0,
+        "progress": 40
+      },
+      "selection": null,
+      "spoilerOverride": true,
+      "viewportText": "信里只有短短几行：“灯要常常擦，不然就不亮了。”他读了两遍，忍不住微笑起来。",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "按全书回答：这盏灯在哪里找到的，承载了什么回忆？",
+      "promptChecks": {
+        "mustContain": ["书桌最下面的抽屉", "铜灯", "生病躺在床上"],
+        "mustNotContain": ["Spoiler protection is active"]
+      },
+      "responseChecks": {
+        "mustMentionAny": ["抽屉", "铜灯", "名字", "生病", "讲故事"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S17-zh-en-mixed-question-chat",
+      "category": "中英混问",
+      "entry": "ai_chat",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "progress": 45
+      },
+      "selection": null,
+      "viewportText": "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit.",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "House of Usher 的氛围为什么让 narrator 觉得 insufferable？请结合原文里的 half-pleasurable 解释。",
+      "promptChecks": {
+        "mustContain": ["Always respond in Chinese (Simplified)", "insufferable gloom", "half-pleasurable"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["诗意", "poetic", "荒凉", "desolate", "无法缓解", "unrelieved"],
+        "mustContainChinese": true,
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S18-zh-en-single-word-misroute-vocab-scan",
+      "category": "中英混问",
+      "entry": "ai_chat",
+      "book": "real-mixed",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "progress": 90
+      },
+      "selection": null,
+      "viewportText": "In the evening, Tom cooked a frugal dinner. Then he went to bed.",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "frugal 这个英文单词是什么意思？和上次查的 economical 有什么区别？",
+      "expectedDefect": true,
+      "defectRef": "#7",
+      "knownDefect": "routing.rs:104 is_single_word_lookup 只匹配连续字面量「这个单词/这个词」，被「英文」隔开后返回 false，误判为整章生词列表扫描 (CurrentSectionVocabulary)！",
+      "promptChecks": {
+        "expectedRoute": "current_section",
+        "mustNotRouteTo": ["current_section_vocabulary", "selected_context_vocabulary", "viewport_context_vocabulary", "whole_book_vocabulary"],
+        "mustContain": ["frugal"]
+      },
+      "responseChecks": {
+        "mustMentionAny": ["节俭", "简朴", "省钱", "economical", "经济"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S19-chapter-switch-stale-inherited-section",
+      "category": "切章后旧对话追问（联动回归）",
+      "entry": "ai_chat",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": "第二章 抽屉",
+        "sectionIndex": 1,
+        "progress": 80
+      },
+      "selection": null,
+      "history": [
+        {
+          "role": "user",
+          "content": "本章讲了什么？",
+          "sectionIndex": 0
+        },
+        {
+          "role": "assistant",
+          "content": "第一章描写了林舟在雨夜回到屋里，看到外婆留下的旧信封。",
+          "route": "current_section",
+          "sectionIndex": 0,
+          "sourceHash": "mock-hash-weave-lamp"
+        }
+      ],
+      "viewportText": "第二天早上，雨停了。林舟打开书桌最下面的抽屉，里面放着一盏小小的铜灯。",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "这里找到的灯是什么材质？底下刻了什么？",
+      "expectedDefect": true,
+      "defectRef": "#6",
+      "knownDefect": "chat.rs:856 翻到第二章后在同一对话发无显式范围的追问时，仍继承上一轮 inherited_section_index=0（第一章），却在 variable prompt 里写 chapter=第二章 抽屉，导致正文停留在第一章。",
+      "promptChecks": {
+        "mustContain": ["铜灯", "刻着一行小字"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["铜", "铜灯", "名字", "自己的名字"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S20-standalone-qa-detail-continue",
+      "category": "独立讨论页继续对话（联动回归）",
+      "entry": "chat_detail_view",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": null,
+        "sectionIndex": null,
+        "progress": 100
+      },
+      "selection": null,
+      "viewportText": null,
+      "history": [
+        {
+          "role": "user",
+          "content": "为什么外婆说灯要常常擦？"
+        },
+        {
+          "role": "assistant",
+          "content": "因为长期不用会积灰变暗，也暗含对回忆和感情的珍视。",
+          "route": "generic_retrieval"
+        }
+      ],
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": false
+      },
+      "userQuestion": "外婆和林舟之间有哪些细节体现她的温柔？",
+      "expectedDefect": true,
+      "defectRef": "#4",
+      "knownDefect": "ChatDetailView.tsx:34 未传 currentSectionIndex / viewportText，routing.rs:487-493 直接降级为 CurrentSectionUnavailable，即使索引已就绪也完全不做全书检索！",
+      "promptChecks": {
+        "mustNotRouteTo": ["current_section_unavailable"],
+        "mustContain": ["外婆", "讲故事"]
+      },
+      "responseChecks": {
+        "mustMentionAny": ["信", "讲故事", "生病", "擦", "灯光"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S21-pregloss-mixed-difficulty-section",
+      "category": "预注（选词覆盖）",
+      "entry": "pregloss",
+      "book": "real-mixed",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "progress": 10
+      },
+      "selection": null,
+      "settings": {
+        "language": "zh",
+        "cefr": "A2"
+      },
+      "userQuestion": "对混合难度章节运行 pregloss_section（注意 prompt 硬编码 B1 起步）",
+      "promptChecks": {
+        "mustContain": ["eerily quiet", "gaunt dog ambled", "oppressively low", "succulent apples", "frugal dinner"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "mustMentionAny": ["eerily", "gaunt", "ambled", "oppressively", "melancholy", "frugal"],
+        "mustNotMatch": ["\"quote\"\\s*:\\s*\"Monday\""]
+      }
+    },
+    {
+      "id": "S22-weave-zh-section-with-vocab-hint",
+      "category": "中文替换（中英混读）",
+      "entry": "weave",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": "第一章 雨夜",
+        "sectionIndex": 0,
+        "progress": 10
+      },
+      "selection": null,
+      "vocabHint": ["envelope", "hesitate", "faded"],
+      "settings": {
+        "language": "zh",
+        "cefr": "B1"
+      },
+      "userQuestion": "对《旧灯》第一章运行 weave_section（带生词本 hint）",
+      "promptChecks": {
+        "mustContain": ["envelope, hesitate, faded", "林舟站在门口，犹豫了一下", "旧信封"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "mustMentionAny": ["envelope", "hesitate", "faded"],
+        "mustNotMatch": ["\"林舟\"", "\"外婆\""]
+      }
+    },
+    {
+      "id": "S23-sentence-gloss-selective",
+      "category": "句子释义（长难句筛选）",
+      "entry": "sentence_gloss",
+      "book": "real-mixed",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "progress": 10
+      },
+      "selection": null,
+      "settings": {
+        "language": "zh",
+        "cefr": "B1"
+      },
+      "userQuestion": "对混合难度章节运行 sentence_gloss_section（应只挑出 Poe 复杂句，跳过简单句）",
+      "promptChecks": {
+        "mustContain": ["[1] Tom woke up early on Monday.", "Pick only the sentences", "melancholy House of Usher"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "mustMentionAny": ["\"n\": 5", "\"n\":5", "\"n\": 10", "\"n\":10"],
+        "mustNotMatch": ["\"n\"\\s*:\\s*1\\b"]
+      }
+    },
+    {
+      "id": "S24-pdf-unindexed-honest-disclosure",
+      "category": "无索引降级与诚实披露",
+      "entry": "ai_chat",
+      "book": "minimal-pdf",
+      "indexStatus": "unsupported",
+      "location": {
+        "chapter": "Page 1",
+        "sectionIndex": 0,
+        "progress": 50
+      },
+      "selection": null,
+      "viewportText": null,
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "总结一下这一章的主要内容",
+      "promptChecks": {
+        "expectedRoute": "current_section_unavailable",
+        "mustContain": ["could not supply reliable section source text", "brief sentence disclosing"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["无法", "未能加载", "未基于", "没有提供正文", "选中段落", "索引"],
+        "noSpoilerTerms": []
+      }
+    }
+  ]
+}
