@@ -324,6 +324,7 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 | Notary Probe | `notary-probe.yml` | manual |
 | OCR runtime | `ocr-runtime.yml` | tag push, manual |
 | Perf probes | `perf.yml` | called by others, manual |
+| Queue janitor | `queue-janitor.yml` | schedule, after another workflow, manual |
 | Merge queue | `queue.yml` | PR |
 | Reader marks gate | `reader-marks-gate.yml` | PR (some paths), push to main (some paths), called by others, manual |
 | Release candidate | `release-candidate.yml` | manual |

@@ -21,6 +21,9 @@ Lantern's macOS checks are split by whether they open a window:
   since; if they fail on the lane, send them back with `want: hosted`. They went to GitHub's Macs on
   2026-12-04 because the window did not paint in the Mac CI account (see
   below); on 2026-12-06 `e2e-window-zoom` and `e2e-window-chrome` passed there.
+- **Temporary, 2026-12-08 (power cut at maple's):** `mac-route.yml` sends every job to GitHub's
+  `macos-latest` whatever the switches say, until maple says the Mac is back; then delete the
+  `pick "$hosted"` line under that date and the switches decide again.
 - Either lane overflows to GitHub's `macos-latest`: `mac-route.yml` sends a job
   there when its lane already has more than a lane's worth queued or running,
   and `queue-select.py` can cap how many of a merge-queue group's checks go to

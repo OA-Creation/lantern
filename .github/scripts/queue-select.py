@@ -71,6 +71,17 @@ MAC_LANES = {
 }
 
 
+# Checks that open a window or the iOS Simulator: they wait for a Mac (the window
+# lane runs one at a time, GitHub's Macs are shared across the organisation:
+# 20 to 60 minutes of queueing for 5 of running, 2026-12-07) and one stuck job holds
+# every pull request behind it. They run after the merge, in the batch
+# (batch-verify.yml, on main), and before the merge only for the high-risk
+# changes docs/guide/verification.md lists, started by hand on the branch.
+# Their path lists stay: check-ci-paths.mjs keeps them equal to the workflows'.
+AFTER_MERGE = {"e2e-window-chrome", "e2e-window-zoom", "e2e-ios-sim", "e2e-pages",
+               "e2e-dock-morph", "e2e-pregloss", "e2e-weave", "e2e-images"}
+
+
 def overflow(picked: list) -> list:
     """The picked Mac checks beyond what each lane takes, in MAC_LANES order."""
     out = []
@@ -88,7 +99,7 @@ def main() -> None:
     ).stdout.split()
     root = Path(__file__).resolve().parents[2]
     paths = load_paths(root)
-    picked = select(paths, changed)
+    picked = [c for c in select(paths, changed) if c not in AFTER_MERGE]
     extra = overflow(picked)
     line = f"run={json.dumps(picked)}\noverflow={json.dumps(extra)}"
     out = os.environ.get("GITHUB_OUTPUT")
