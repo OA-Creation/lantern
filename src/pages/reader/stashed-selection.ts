@@ -3,9 +3,9 @@
  *
  * On coarse pointers the live DOM selection is dropped when the selection menu
  * closes so iOS system handles do not float above the AI sheet. That stashed
- * quote is only valid while the reader stays on the same page/chapter; turning
- * a page or changing chapters must retire it so opening AI later never brings
- * back an old word.
+ * quote is only valid while the reader stays in the same chapter; changing
+ * chapters retires it so opening AI later never brings back an old word.
+ * (Not every relocate: docking the AI panel reflows the page and fires one.)
  */
 export interface StashedSelectionQuote {
   text: string;

@@ -462,7 +462,7 @@ test("AiPanel clears pendingQuotes when switching to another conversation via ha
   assert.equal(options.contexts?.length, 0);
 });
 
-test("Reader clears stashed selection on location change and chapter switch", async () => {
+test("Reader clears stashed selection on chapter switch, not on a reflow", async () => {
   const { clearStashedSelection } = await import("../src/pages/reader/stashed-selection.ts") as {
     clearStashedSelection: (ref: { current: { text: string; cfi?: string; focusWord?: string } | undefined }) => void;
   };
@@ -475,15 +475,11 @@ test("Reader clears stashed selection on location change and chapter switch", as
   assert.equal(ref.current, undefined, "stashed selection must be undefined after clearing on location change");
 
   const readerSource = await readRepo("src/pages/Reader.tsx");
-  // Foliate relocate handler must clear stashedSelectionRef before returning early.
-  assert.match(
+  // Not on every relocate: docking the AI panel on a wide touch screen reflows
+  // the page, and the quote must survive into the composer it opens.
+  assert.doesNotMatch(
     readerSource,
     /const handleLocationChanged = useCallback\(\(\) => \{\s*clearStashedSelection\(stashedSelectionRef\);/,
-  );
-  // Text-book progress/page-turn handler must also clear stashedSelectionRef.
-  assert.match(
-    readerSource,
-    /const handleTextBookProgress = useCallback\([\s\S]*?clearStashedSelection\(stashedSelectionRef\);[\s\S]*?notifyLocationChanged\(\);/,
   );
   // Chapter / section / book changes must clear stashedSelectionRef.
   assert.match(

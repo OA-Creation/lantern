@@ -610,12 +610,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const viewRef = useRef<FoliateView | null>(null);
   // What the selection said just before a finger's selection had to be dropped
   // (see `clearReaderSelection`). The quote survives the highlight so the AI
-  // composer can still offer it, until the reader turns a page or changes chapter.
+  // composer can still offer it, until the reader changes chapter. Not on every
+  // relocate: docking the AI panel on a wide touch screen reflows the page and
+  // fires one, which would drop the quote the moment the composer opens.
   const stashedSelectionRef = useRef<StashedSelectionQuote | undefined>(undefined);
   // Every relocate: the jump pill's fade count, and the bookmark ear collecting
   // a learning card whose sentence the page turn took away (`answer-fold.ts`).
   const handleLocationChanged = useCallback(() => {
-    clearStashedSelection(stashedSelectionRef);
     notifyLocationChanged();
     const view = viewRef.current;
     if (!view) return;
@@ -1003,7 +1004,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setCurrentSectionIndex(chapterIndex);
     if (bookId) queueReadingProgress(bookId, nextProgress, textLocationValue);
     // The text-book equivalent of foliate's `relocate` — same fade-counter feed (P1.3).
-    clearStashedSelection(stashedSelectionRef);
     notifyLocationChanged();
   }, [bookId, notifyLocationChanged, queueReadingProgress]);
 
