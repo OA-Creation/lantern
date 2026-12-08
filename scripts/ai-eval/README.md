@@ -45,3 +45,7 @@ node scripts/ai-eval/run-eval.mjs --live --fail-on-defect
   1. Rust `#[tauri::command]` 强耦合 `tauri::AppHandle` 与 `State<Db>/<Secrets>`，Node 侧无法直接 FFI 调用；当前通过 `prompt-builder.mjs` 按行镜像。
   2. SQLite FTS5 BM25 与向量混合检索在脚本中以按章节+关键词过滤模拟，不测真实 embedding 召回排序（该部分由 `src-tauri/src/ai/grounding/context.rs` 的 `#[ignore]` 基准测试覆盖）。
   3. 跨书例句 `quotes` 与查词记忆 `lookupMemory` 来自 `scenarios.json` 固定夹具，不读取本地 `lantern.db`。
+
+## 修 AI 上下文的 PR 要同步改镜像
+
+`prompt-builder.mjs` 是按行镜像 Rust/前端的提示词组装，不调用真代码。所以改了 `routing.rs`、`chat.rs`、引用打包等逻辑的 PR，要在同一个 PR 里把对应镜像一起改掉，并删掉修好场景的 `expectedDefect`；否则 `npm run eval:ai` 会一直把它当已知缺陷。等统一上下文组装层提供 `assemble_for_eval` 后，评测改为直接调用 Rust 输出，镜像删除。
