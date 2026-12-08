@@ -21,9 +21,6 @@ Lantern's macOS checks are split by whether they open a window:
   since; if they fail on the lane, send them back with `want: hosted`. They went to GitHub's Macs on
   2026-12-04 because the window did not paint in the Mac CI account (see
   below); on 2026-12-06 `e2e-window-zoom` and `e2e-window-chrome` passed there.
-- **Temporary, 2026-12-08 (power cut at maple's):** `mac-route.yml` sends every job to GitHub's
-  `macos-latest` whatever the switches say, until maple says the Mac is back; then delete the
-  `pick "$hosted"` line under that date and the switches decide again.
 - Either lane overflows to GitHub's `macos-latest`: `mac-route.yml` sends a job
   there when its lane already has more than a lane's worth queued or running,
   and `queue-select.py` can cap how many of a merge-queue group's checks go to
@@ -50,7 +47,9 @@ GitHub's `macos-latest` otherwise:
 
 - the repository variable `MAC_RUNNER` is `self` (the manual switch);
 - the run is not a pull request from a fork;
-- the Mac's last **health probe** passed, no more than an hour ago;
+- the Mac's last **health probe** passed, no more than 45 minutes ago, and no
+  probe has been waiting over 15 minutes for a runner (a probe nobody picks up
+  means the Mac is off, asleep or logged out);
 - the job's lane is not backed up: no more than `lane_size` (window 1, build 2)
   of this repository's jobs on the label are already queued or running. A job
   beyond that would wait a whole check on the Mac, which is longer than a
@@ -220,6 +219,15 @@ rules live in the guard on the Mac, in one place for all repositories.
   without a prompt.
 - `setup.sh start` also keeps the Mac from sleeping on mains power (a
   LaunchAgent holding `caffeinate -s`). Closing the lid still sleeps it.
+- **Runners come back by themselves.** A second agent in `macci`'s session
+  (`dev.maple.macci.watch`, every two minutes, no password) reopens the
+  launcher when a registered runner has no process, at most once in ten
+  minutes; `setup.sh stop` silences it until the next `start`. After a
+  reboot FileVault allows no automatic login, so `macci` must be logged in
+  once by hand (fast user switching); until then the probe waits, and within
+  15 minutes every job goes to GitHub's Macs instead of queueing on this one
+  (2026-12-08: a power cut ended every runner at 08:19 and none came back
+  for eight hours).
 
 A place records the job's `Runner.Worker`. Any waiting job clears a place whose
 worker is gone (cancelled, killed, runner restarted) within seconds; a place
