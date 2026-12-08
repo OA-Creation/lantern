@@ -28,7 +28,7 @@ export interface WheelPageTurnOptions {
    * Whether the content under the wheel can still scroll natively in this
    * direction. A PDF page zoomed past the window is taller than the viewport:
    * the wheel scrolls through it first, and only a fresh gesture made at the
-   * edge turns the page — the way Preview and PDF.js page mode do it.
+   * edge turns the page — the way Acrobat and Evince do it.
    */
   canScroll?(axis: "x" | "y", sign: 1 | -1): boolean;
   /**

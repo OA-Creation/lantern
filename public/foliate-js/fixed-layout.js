@@ -250,7 +250,7 @@ export class FixedLayout extends HTMLElement {
     }
     // Where a new page opens when it is taller or wider than the window: at its
     // top, except when the reader paged backwards — then at its bottom, so the
-    // text continues from where they were, as in Preview and PDF.js page mode.
+    // text continues from where they were, as in Acrobat and Evince.
     #land(atEnd) {
         this.scrollTop = atEnd ? this.scrollHeight : 0
     }
