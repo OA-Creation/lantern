@@ -452,6 +452,8 @@
   "ai.sectionContext.truncated": "Only {{selected}}/{{visible}} passages fit; the answer may be incomplete.",
   "ai.sectionContext.details": "Analyzed about {{selectedTokens}} of {{visibleTokens}} visible tokens ({{totalTokens}} indexed in total).",
   "ai.contextBudget.historyOmitted": "This discussion is long, so the {{messages}} oldest messages were left out of this answer.",
+  "ai.overviewReady.notice": "This book's overview is ready",
+  "ai.overviewReady.reanswer": "Answer again with it",
   "ai.spoilerGuard.badge": "No spoilers",
   "ai.spoilerGuard.badgeHint": "Only uses the text and chapter summaries up to where you are.",
   "ai.spoilerGuard.notice": "Answered up to where you are ({{progress}}%).",

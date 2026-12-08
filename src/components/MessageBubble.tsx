@@ -60,6 +60,10 @@ interface MessageBubbleProps {
   onRetryWithWholeBook?: (assistantId: string) => void;
   /** Ask the same question again, looking past any cooldown. */
   onRetry?: (assistantId: string) => void;
+  /** The book's overview is written and current. With `onReanswerWithOverview`,
+   *  an answer marked `overviewPending` offers to be asked again with it. */
+  overviewReady?: boolean;
+  onReanswerWithOverview?: (assistantId: string) => void;
   /** 接着写: carry a cut-off answer on from where it stops. */
   onContinue?: (assistantId: string) => void;
   onQuoteReply?: (text: string) => void;
@@ -160,7 +164,7 @@ function SectionContextNotice({
   );
 }
 
-function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateToSource, onNavigateToQuote, onRetryWithWholeBook, onRetry, onContinue, onQuoteReply, onSwapAlias }: MessageBubbleProps) {
+function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateToSource, onNavigateToQuote, onRetryWithWholeBook, onRetry, overviewReady, onReanswerWithOverview, onContinue, onQuoteReply, onSwapAlias }: MessageBubbleProps) {
   const { t } = useTranslation();
   const isLast = msg === messages[messages.length - 1];
   const [reasoningExpanded, setReasoningExpanded] = useState<boolean | null>(null);
@@ -415,6 +419,20 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
               {t("ai.spoilerGuard.badge")}
             </span>
           )
+        )}
+        {/* Written while the overview was still being prepared; the answer's
+            own first line said so. Once it is ready, offer the better answer. */}
+        {msg.overviewPending && overviewReady && onReanswerWithOverview && msg.dbId && isLast && !streaming && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-caption text-text-muted">
+            <span>{t("ai.overviewReady.notice")}</span>
+            <button
+              type="button"
+              onClick={() => onReanswerWithOverview(msg.id)}
+              className="font-medium text-accent-text hover:opacity-75"
+            >
+              {t("ai.overviewReady.reanswer")}
+            </button>
+          </div>
         )}
         {/* Another model wrote this because the first needs the reader. */}
         {msg.routeSwitch && !(streaming && isLast) && <AiSwitchNote change={msg.routeSwitch} />}

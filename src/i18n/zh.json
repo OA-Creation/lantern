@@ -452,6 +452,8 @@
   "ai.sectionContext.truncated": "篇幅有限，只看了 {{selected}}/{{visible}} 段，回答可能不完整。",
   "ai.sectionContext.details": "约分析了 {{selectedTokens}}/{{visibleTokens}} 个已读 token（索引总量 {{totalTokens}}）。",
   "ai.contextBudget.historyOmitted": "讨论太长了，这次回答没有带上最早的 {{messages}} 条消息。",
+  "ai.overviewReady.notice": "这本书的概览写好了",
+  "ai.overviewReady.reanswer": "按概览重新回答",
   "ai.spoilerGuard.badge": "不提前透露后文",
   "ai.spoilerGuard.badgeHint": "只参考你读到的位置之前的原文和章节摘要。",
   "ai.spoilerGuard.notice": "按你读到的位置回答（前 {{progress}}%）。",

@@ -1104,7 +1104,11 @@ export const FIXTURES: Record<string, Fixture> = {
       { index: 1, sectionTitle: "The Open Road", snippet: "'Onward!' cried the Toad…" },
     ],
   },
-  get_book_ai_state: { indexStatus: "missing", hasSummaries: false, summariesStale: false },
+  // `?overview=ready`: the overview finished after the last answer was written
+  // without it, so that answer offers to be asked again (see below).
+  get_book_ai_state: () => OVERVIEW_READY
+    ? { indexStatus: "ready", hasSummaries: true, summariesStale: false }
+    : { indexStatus: "missing", hasSummaries: false, summariesStale: false },
   ai_embedding_probe: { available: false, reason: "harness" },
   openai_oauth_status: { connected: false, account_id: null },
   list_all_chats: () => SHELF_CHATS.slice(),
@@ -1122,6 +1126,7 @@ export const FIXTURES: Record<string, Fixture> = {
     // The discussion ends on an answer that was cut off (`dropped`, `stopped`
     // or `interrupted`): the row that says so and offers 接着写. `waiting`: the
     // question only, its answer still being written (the snapshot below).
+    if (OVERVIEW_READY) return [...messages, ...overviewPendingTurn()];
     const cutoff = params.get("cutoff");
     if (cutoff === "waiting") return [...messages, cutOffTurn(cutoff)[0]];
     return cutoff ? [...messages, ...cutOffTurn(cutoff)] : messages;
@@ -2154,6 +2159,37 @@ function cutOffTurn(reason: string) {
       content: "Spring is in the air, and the whitewash suddenly seems like a prison. He throws down the brush, says \"Bother!\" and \"O blow!\" and scrapes his way up the tunnel until his snout comes out into the sunlight of the meadow, where",
       context: null,
       metadata: JSON.stringify({ incomplete: reason }),
+      created_at: Date.now() - 50_000,
+      updated_at: Date.now() - 50_000,
+    },
+  ];
+}
+
+/** Read once at boot: arriving with `openChat` rewrites the URL without its
+ *  query, and this knob has to outlive that. */
+const OVERVIEW_READY = new URLSearchParams(window.location.search).get("overview") === "ready";
+
+/** A whole-book question answered while the book's overview was still being
+ *  written: the answer says so in its first line and carries `overviewPending`. */
+function overviewPendingTurn() {
+  return [
+    {
+      id: "msg-overview-q",
+      chat_id: "chat-1",
+      role: "user",
+      content: "为我讲解一下这本书的主要内容",
+      context: null,
+      metadata: null,
+      created_at: Date.now() - 60_000,
+      updated_at: Date.now() - 60_000,
+    },
+    {
+      id: "msg-overview-a",
+      chat_id: "chat-1",
+      role: "assistant",
+      content: "这本书的概览还在整理中（38/58），以下先凭我对这本书的了解回答，概览写好后可以再问一次。\n\n**全书概览**\n\n《柳林风声》写鼹鼠、河鼠、蟾蜍和獾在河岸与野林边的四季生活……",
+      context: null,
+      metadata: JSON.stringify({ route: "whole_book_unavailable", overviewPending: true }),
       created_at: Date.now() - 50_000,
       updated_at: Date.now() - 50_000,
     },
