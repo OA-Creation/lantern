@@ -1,19 +1,122 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import { normalizeSettingsDestination, type SettingsDestination } from "./settings-destination";
+import type { SettingsHomeId } from "./settings/settings-sections";
 
 /**
- * Asking for the settings modal, from anywhere.
+ * Asking for the settings modal (or the phone's settings drawer), from anywhere.
  *
- * The modal is mounted once, above the router (`SettingsHost`). Every other
- * surface — the sidebar button, a reader window, the native menu — says "open
- * settings" and holds none of the open/closed state itself.
+ * The modal is mounted once, above the router (`SettingsHost`). On a phone Home
+ * screen, the push-page settings drawer (`PhoneDrawer`) registers itself as the
+ * `"root"` target so tapping the Home avatar button opens the same drawer as a
+ * left-edge swipe, while every deep link (`openSettings("library")`, Reader
+ * links, command palette) still opens the requested sub-page directly.
  */
 export const OPEN_SETTINGS_EVENT = "open-settings";
 
-/** Open the modal in this window, optionally on a particular destination. */
+export interface SettingsOpenMeta {
+  /** Phone drawer -> open a multi-pane home's list (阅读 / 学习 / AI). */
+  readonly listHome?: SettingsHomeId;
+  /** Opened from the phone settings drawer: play full-screen push relay and return to drawer on back. */
+  readonly fromDrawer?: boolean;
+  /** Focus the Display Name input after landing on General. */
+  readonly focusDisplayName?: boolean;
+}
+
+export type DrawerRelayState =
+  | { readonly mode: "idle" }
+  | { readonly mode: "pushed"; readonly animate: boolean }
+  | { readonly mode: "returning"; readonly animate: boolean }
+  | { readonly mode: "dragging"; readonly fraction: number };
+
+export interface SettingsDrawerApi {
+  readonly open: () => void;
+  readonly closeImmediate: () => void;
+  readonly setRelay: (state: DrawerRelayState) => void;
+  readonly notifySubPageClosed: () => void;
+}
+
+interface RichOpenDetail extends SettingsOpenMeta {
+  readonly destination?: unknown;
+}
+
+let activeDrawer: SettingsDrawerApi | null = null;
+const preloadListeners = new Set<() => void>();
+
+/**
+ * Register the narrow Home settings drawer while it is mounted. Returns the
+ * teardown cleanup; only clears if this exact registration is still active.
+ */
+export function registerSettingsDrawer(api: SettingsDrawerApi): () => void {
+  activeDrawer = api;
+  return () => {
+    if (activeDrawer === api) activeDrawer = null;
+  };
+}
+
+/** The currently mounted narrow Home settings drawer, or null outside narrow Home. */
+export function getSettingsDrawer(): SettingsDrawerApi | null {
+  return activeDrawer;
+}
+
+/** Ask `SettingsHost` to warm the lazy `SettingsModal` chunk while the drawer opens. */
+export function preloadSettingsModal(): void {
+  for (const listener of preloadListeners) listener();
+}
+
+export function onPreloadSettingsModal(listener: () => void): () => void {
+  preloadListeners.add(listener);
+  return () => {
+    preloadListeners.delete(listener);
+  };
+}
+
+/**
+ * Parse either a bare `SettingsDestination` payload (legacy / Tauri events) or
+ * a rich drawer-handoff payload into `{ destination, meta }`.
+ */
+export function parseOpenSettingsPayload(
+  payload: unknown,
+): { destination: SettingsDestination; meta: SettingsOpenMeta } {
+  if (payload && typeof payload === "object" && "fromDrawer" in payload) {
+    const rich = payload as RichOpenDetail;
+    return {
+      destination: normalizeSettingsDestination(rich.destination),
+      meta: {
+        listHome: rich.listHome,
+        fromDrawer: Boolean(rich.fromDrawer),
+        focusDisplayName: Boolean(rich.focusDisplayName),
+      },
+    };
+  }
+  return { destination: normalizeSettingsDestination(payload), meta: {} };
+}
+
+/**
+ * Open settings in this window, optionally on a particular destination.
+ * A bare `"root"` call on a narrow Home screen opens the settings drawer.
+ */
 export function openSettings(destination: SettingsDestination = "root") {
+  if (destination === "root" && activeDrawer) {
+    activeDrawer.open();
+    return;
+  }
   window.dispatchEvent(new CustomEvent(OPEN_SETTINGS_EVENT, { detail: destination }));
+}
+
+/** Open a settings sub-page (or home list) handed off from the phone settings drawer. */
+export function openSettingsFromDrawer(options: {
+  destination?: SettingsDestination;
+  listHome?: SettingsHomeId;
+  focusDisplayName?: boolean;
+}) {
+  const detail: RichOpenDetail = {
+    destination: options.destination ?? "root",
+    listHome: options.listHome,
+    fromDrawer: true,
+    focusDisplayName: options.focusDisplayName,
+  };
+  window.dispatchEvent(new CustomEvent(OPEN_SETTINGS_EVENT, { detail }));
 }
 
 /**
@@ -25,15 +128,17 @@ export function openSettings(destination: SettingsDestination = "root") {
  * Returns a synchronous teardown so a `useEffect` can return it directly.
  */
 export function listenForOpenSettings(
-  handler: (destination: SettingsDestination) => void,
+  handler: (destination: SettingsDestination, meta: SettingsOpenMeta) => void,
 ): () => void {
   const onDomEvent = (event: Event) => {
-    handler(normalizeSettingsDestination((event as CustomEvent).detail));
+    const parsed = parseOpenSettingsPayload((event as CustomEvent).detail);
+    handler(parsed.destination, parsed.meta);
   };
   window.addEventListener(OPEN_SETTINGS_EVENT, onDomEvent);
 
   const unlisten = getCurrentWebview().listen<unknown>(OPEN_SETTINGS_EVENT, (event) => {
-    handler(normalizeSettingsDestination(event.payload));
+    const parsed = parseOpenSettingsPayload(event.payload);
+    handler(parsed.destination, parsed.meta);
   });
 
   return () => {

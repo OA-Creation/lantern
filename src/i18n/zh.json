@@ -216,6 +216,8 @@
   "home.importing": "正在添书…",
   "drawer.label": "侧边栏",
   "drawer.shelves": "书架",
+  "drawer.editDisplayName": "修改显示名称",
+  "drawer.returnHome": "返回首页",
   "home.importingSlow": "仍在处理，这个文件比平常慢一些",
   "home.importError": "这本书没能添进来",
   "book.preparing": "正在准备阅读内容",

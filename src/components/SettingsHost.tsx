@@ -5,11 +5,17 @@ import {
   settingsDestinationView,
   type SettingsDestination,
 } from "./settings-destination";
-import { listenForOpenSettings } from "./settings-open";
+import {
+  getSettingsDrawer,
+  listenForOpenSettings,
+  onPreloadSettingsModal,
+} from "./settings-open";
+import type { SettingsHomeId } from "./settings/settings-sections";
 
 // Every settings section ships in this chunk. It is fetched on the first open
-// rather than at startup, and stays mounted after that.
-const SettingsModal = lazy(() => import("./SettingsModal"));
+// (or preloaded when the phone settings drawer opens) and stays mounted after that.
+const loadSettingsModal = () => import("./SettingsModal");
+const SettingsModal = lazy(loadSettingsModal);
 
 /**
  * The settings modal, mounted once for the whole window.
@@ -27,9 +33,22 @@ export default function SettingsHost() {
   const [open, setOpen] = useState(false);
   const [opened, setOpened] = useState(false);
   const [destination, setDestination] = useState<SettingsDestination>("root");
+  const [listHome, setListHome] = useState<SettingsHomeId | undefined>(undefined);
+  const [fromDrawer, setFromDrawer] = useState(false);
+  const [focusDisplayNameNonce, setFocusDisplayNameNonce] = useState(0);
 
-  useEffect(() => listenForOpenSettings((next) => {
+  useEffect(() => onPreloadSettingsModal(() => {
+    void loadSettingsModal();
+  }), []);
+
+  useEffect(() => listenForOpenSettings((next, meta) => {
+    if (!meta.fromDrawer) {
+      getSettingsDrawer()?.closeImmediate();
+    }
     setDestination(next);
+    setListHome(meta.listHome);
+    setFromDrawer(Boolean(meta.fromDrawer));
+    if (meta.focusDisplayName) setFocusDisplayNameNonce((n) => n + 1);
     setOpen(true);
     setOpened(true);
   }), []);
@@ -41,6 +60,8 @@ export default function SettingsHost() {
         // A keyboard shortcut is a desktop gesture and it keeps its desktop
         // landing spot, rather than following the gear button to the root list.
         setDestination("general");
+        setListHome(undefined);
+        setFromDrawer(false);
         setOpen(true);
         setOpened(true);
       }
@@ -55,12 +76,22 @@ export default function SettingsHost() {
     <Suspense fallback={null}>
       <SettingsModal
         open={open}
-        onClose={() => {
+        onClose={(reason) => {
+          const wasFromDrawer = fromDrawer;
           setOpen(false);
           setDestination("root");
+          setListHome(undefined);
+          setFromDrawer(false);
+          if (wasFromDrawer) {
+            if (reason === "closeToHome") getSettingsDrawer()?.closeImmediate();
+            else getSettingsDrawer()?.notifySubPageClosed();
+          }
         }}
         initialSection={settingsDestinationSection(destination)}
         initialView={settingsDestinationView(destination)}
+        initialListHome={listHome}
+        fromDrawer={fromDrawer}
+        focusDisplayNameNonce={focusDisplayNameNonce}
       />
     </Suspense>
   );

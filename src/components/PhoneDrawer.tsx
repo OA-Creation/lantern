@@ -1,14 +1,37 @@
-import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
-import { BookOpen, CheckCircle2, FolderOpen, type IconComponent } from "./icons.ts";
+import { invoke } from "@tauri-apps/api/core";
+import { ChevronRight } from "./icons.ts";
 import Block from "./ui/Block";
-import LanternLogo from "./LanternLogo";
-import { WORKSPACES } from "./workspaces";
-import { memoRowBadgeCount } from "./sidebar-badges";
 import { pushKeyLayer } from "./layer-stack";
 import { focusFirstElement, trapTabKey } from "./focus-trap";
 import { avatarInitials } from "../utils/avatar-initials";
-import type { Collection } from "../hooks/useCollections";
+import { motionDuration, prefersReducedMotion } from "./motion";
+import { LANGUAGE_OPTIONS } from "./settings/languageOptions";
+import { isServicesViewAvailable, type ServicesView } from "./settings/services-views";
+import {
+  availableHomes,
+  hasPaneList,
+  homeEntry,
+  SETTINGS_HOME_GROUPS,
+  type SettingsHome,
+  type SettingsPane,
+} from "./settings/settings-sections";
+import { platform } from "../services/platform";
+import { getAllSettings } from "../hooks/useSettings";
+import { applySettingsChange, listenForSettingsChanged } from "./settings-events";
+import {
+  openSettingsFromDrawer,
+  preloadSettingsModal,
+  registerSettingsDrawer,
+  type DrawerRelayState,
+} from "./settings-open";
+import {
+  drawerDeskFrame,
+  drawerDeskRightPadding,
+  drawerStageFrame,
+  drawerTravelWidth,
+} from "./phone-drawer-motion";
 import {
   useDrawerGesture,
   DRAWER_EDGE_ZONE_PX,
@@ -17,106 +40,364 @@ import {
 } from "../hooks/useDrawerGesture";
 
 interface PhoneDrawerProps {
-  activeFilter: string;
-  onFilterChange: (filter: string) => void;
-  bookCounts: { reading: number; finished: number };
-  collections: readonly Collection[];
-  dueForReviewCount: number;
+  rootRef: RefObject<HTMLDivElement | null>;
+  stageRef: RefObject<HTMLDivElement | null>;
   userName: string;
-  onOpenSettings: () => void;
 }
 
-/** Only the fallback for a panel that has not been measured yet. */
-const DRAWER_WIDTH_PX = 300;
-
-/**
- * Set once from JSX and never written again, so React's diff never fights the
- * imperative writes below. The drawer starts closed, one panel-width to the left.
- */
-const CLOSED_PANEL_STYLE = { transform: "translate3d(-100%, 0, 0)" } as const;
-const CLOSED_SCRIM_STYLE = { opacity: 0, pointerEvents: "none" } as const;
 const EDGE_ZONE_STYLE = { width: DRAWER_EDGE_ZONE_PX } as const;
 
+function isPaneAvailable(pane: SettingsPane): boolean {
+  if (pane.section === "mcp") return platform.hasMcpIntegration;
+  if (pane.section === "services" && pane.view) return isServicesViewAvailable(pane.view as ServicesView);
+  return true;
+}
+
 /**
- * The phone's side drawer on the home screen: pulled out from the left edge
- * (or by nothing else — the tab bar stays the everyday way around), it lists
- * the five workspaces, the shelf's filters and collections, and settings. The
- * gesture is the one the drawer had before #158 (`useDrawerGesture`): opening
- * starts only in the 20px edge strip, closing from anywhere on the drawer or
- * its scrim; the direction lock gives vertical scrolls back to the page.
+ * Scheme 1 「推页桌面 · 满屏接力」 — the phone's left-edge settings drawer on Home.
  *
- * Only pointers that start on the edge strip, the scrim or the panel are the
- * drawer's: a full-screen layer over the home screen (settings, with its own
- * edge swipe back) sits above the strip and never reaches it.
+ * Swiping right from the 20px left edge on any of Home's five bottom tabs (or
+ * tapping the Home avatar button) pushes the Home stage to the right as a
+ * rounded 0.92× paper card, revealing the `.settings-scope` Settings Desk
+ * underneath. Tapping any settings home (or the top reader chip) hands off to
+ * `SettingsModal` at full width while the Home card glides off the right edge;
+ * swiping or tapping back from level 1 relays smoothly back to this desk.
+ *
+ * Under `prefers-reduced-motion: reduce`, the Home stage stays still (no scale
+ * or translate) and the Settings Desk fades in over `--motion-instant`.
  */
-export default function PhoneDrawer({
-  activeFilter,
-  onFilterChange,
-  bookCounts,
-  collections,
-  dueForReviewCount,
-  userName,
-  onOpenSettings,
-}: PhoneDrawerProps) {
-  const { t } = useTranslation();
-  const panelRef = useRef<HTMLDivElement>(null);
-  const scrimRef = useRef<HTMLDivElement>(null);
+export default function PhoneDrawer({ rootRef, stageRef, userName }: PhoneDrawerProps) {
+  const { t, i18n } = useTranslation();
+  const deskRef = useRef<HTMLDivElement>(null);
+  const deskInnerRef = useRef<HTMLDivElement>(null);
   const edgeRef = useRef<HTMLDivElement>(null);
-  // The gesture never measures the DOM; reading `offsetWidth` inside a
-  // pointermove would force a layout on every frame of the drag.
-  const travelRef = useRef(DRAWER_WIDTH_PX);
+  const closeAreaRef = useRef<HTMLButtonElement>(null);
+
+  const [subPageOpen, setSubPageOpen] = useState(false);
+  const subPageOpenRef = useRef(false);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  // Settings Desk values (loaded on first open and refreshed when returning from a sub-page).
+  const [settings, setSettings] = useState<Record<string, string>>({});
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [modelsReady, setModelsReady] = useState<boolean | null>(null);
+  const [syncOn, setSyncOn] = useState<boolean | null>(null);
+
+  const initialViewportWidth = typeof window !== "undefined" ? window.innerWidth : 393;
+  const viewportWidthRef = useRef(initialViewportWidth);
+  const travelRef = useRef(drawerTravelWidth(initialViewportWidth));
+  const relayRef = useRef<DrawerRelayState>({ mode: "idle" });
+  const wasActiveRef = useRef(false);
+  const closeCleanupTimerRef = useRef<number | null>(null);
+
   const drawer = useDrawerGesture({ width: () => travelRef.current });
   const { open, setOpen } = drawer;
 
-  // Every frame of a drag is written straight to the panel's and the scrim's
-  // style; React only hears when the drawer settles open or closed.
+  const clearCloseTimer = useCallback(() => {
+    if (closeCleanupTimerRef.current !== null) {
+      window.clearTimeout(closeCleanupTimerRef.current);
+      closeCleanupTimerRef.current = null;
+    }
+  }, []);
+
+  const resetDomToRest = useCallback(() => {
+    clearCloseTimer();
+    wasActiveRef.current = false;
+    relayRef.current = { mode: "idle" };
+    const root = rootRef.current;
+    const stage = stageRef.current;
+    const desk = deskRef.current;
+    const closeArea = closeAreaRef.current;
+    if (root) delete root.dataset.drawerActive;
+    if (stage) {
+      stage.classList.remove("phone-drawer-stage-elevated");
+      stage.style.transition = "";
+      stage.style.transform = "";
+      stage.style.transformOrigin = "";
+      stage.style.borderRadius = "";
+      stage.style.overflow = "";
+      stage.style.zIndex = "";
+      stage.inert = false;
+    }
+    if (desk) {
+      desk.style.visibility = "hidden";
+      desk.style.transition = "";
+      desk.style.opacity = "";
+      desk.style.transform = "";
+      desk.style.filter = "";
+      desk.style.zIndex = "";
+      desk.style.width = "";
+    }
+    if (closeArea) {
+      closeArea.style.pointerEvents = "none";
+      closeArea.style.opacity = "0";
+    }
+  }, [clearCloseTimer, rootRef, stageRef]);
+
+  const paintAll = useCallback((state: DrawerGestureState, relay: DrawerRelayState) => {
+    const root = rootRef.current;
+    const stage = stageRef.current;
+    const desk = deskRef.current;
+    const deskInner = deskInnerRef.current;
+    const closeArea = closeAreaRef.current;
+    if (!root || !stage || !desk) return;
+
+    const reduced = prefersReducedMotion();
+    const vw = viewportWidthRef.current;
+    const travel = travelRef.current;
+
+    const relayProgress =
+      relay.mode === "pushed"
+        ? 1
+        : relay.mode === "dragging"
+          ? 1 - relay.fraction
+          : 0;
+
+    if (deskInner) {
+      deskInner.style.paddingRight = reduced ? "16px" : `${drawerDeskRightPadding(vw)}px`;
+    }
+    if (closeArea) {
+      closeArea.style.left = `${travel}px`;
+      closeArea.dataset.reduced = reduced ? "true" : "false";
+    }
+
+    // Closing back to Home from an active state: let the close transition finish
+    // before stripping `transform` / `data-drawer-active` / hiding the desk.
+    if (state.fraction <= 0 && !state.dragging) {
+      if (!wasActiveRef.current) {
+        resetDomToRest();
+        return;
+      }
+      clearCloseTimer();
+      stage.inert = false;
+      if (closeArea) {
+        closeArea.style.pointerEvents = "none";
+        closeArea.style.transition = `opacity var(--motion-instant) linear`;
+        closeArea.style.opacity = "0";
+      }
+      if (reduced) {
+        desk.style.transition = "opacity var(--motion-instant) linear";
+        desk.style.opacity = "0";
+        closeCleanupTimerRef.current = window.setTimeout(() => {
+          if (drawer.getState().fraction <= 0 && !drawer.getState().dragging) resetDomToRest();
+        }, motionDuration("instant") + 20);
+      } else {
+        const closeCurve = `${DRAWER_SETTLE_MS}ms var(--ease-out-soft)`;
+        stage.style.transition = `transform ${closeCurve}, border-radius ${closeCurve}, box-shadow ${closeCurve}`;
+        stage.style.transform = "translate3d(0px, 0, 0) scale(1)";
+        stage.style.borderRadius = "0px";
+        stage.classList.remove("phone-drawer-stage-elevated");
+        closeCleanupTimerRef.current = window.setTimeout(() => {
+          if (drawer.getState().fraction <= 0 && !drawer.getState().dragging) resetDomToRest();
+        }, DRAWER_SETTLE_MS + 20);
+      }
+      return;
+    }
+
+    // Active (dragging, settled open, or relaying a sub-page).
+    clearCloseTimer();
+    wasActiveRef.current = true;
+    root.dataset.drawerActive = "true";
+    desk.style.visibility = "visible";
+
+    const stageFrame = drawerStageFrame(state.fraction, relayProgress, vw, reduced);
+    const deskFrame = drawerDeskFrame(state.fraction, relayProgress, reduced);
+
+    if (reduced) {
+      // Reduced motion: Home never scales or moves; Settings Desk fades in on top.
+      stage.classList.remove("phone-drawer-stage-elevated");
+      stage.style.transition = "";
+      stage.style.transform = "";
+      stage.style.transformOrigin = "";
+      stage.style.borderRadius = "";
+      stage.style.overflow = "";
+      stage.style.zIndex = "";
+      stage.inert = state.open && !subPageOpenRef.current;
+
+      desk.style.zIndex = "30";
+      desk.style.width = `${travel}px`;
+      desk.style.transform = "";
+      desk.style.filter = "";
+      desk.style.transition = state.dragging ? "none" : "opacity var(--motion-instant) linear";
+      desk.style.opacity = String(deskFrame.opacity);
+
+      if (closeArea) {
+        const showClose = state.open && !state.dragging && !subPageOpenRef.current;
+        closeArea.style.pointerEvents = showClose ? "auto" : "none";
+        closeArea.style.transition = state.dragging ? "none" : "opacity var(--motion-instant) linear";
+        closeArea.style.opacity = String(state.fraction);
+      }
+      return;
+    }
+
+    // Normal motion: Settings Desk sits underneath (`z-0`), Home card sits above (`z-20`).
+    desk.style.zIndex = "0";
+    desk.style.width = "";
+    desk.style.opacity = "1";
+
+    let stageTransition = "none";
+    let deskTransition = "none";
+    if (!state.dragging) {
+      if (relay.mode === "pushed" && relay.animate) {
+        stageTransition = "transform var(--motion-travel) var(--spring-smooth)";
+        deskTransition =
+          "transform var(--motion-travel) var(--spring-smooth), filter var(--motion-travel) var(--spring-smooth)";
+      } else if (relay.mode === "returning" && relay.animate) {
+        stageTransition = "transform var(--motion-base) var(--spring-smooth)";
+        deskTransition =
+          "transform var(--motion-base) var(--spring-smooth), filter var(--motion-base) var(--spring-smooth)";
+      } else if (relay.mode === "idle") {
+        stageTransition =
+          "transform var(--motion-base) var(--spring-smooth), border-radius var(--motion-base) var(--spring-smooth), box-shadow var(--motion-base) var(--spring-smooth)";
+        deskTransition = "none";
+      }
+    }
+
+    desk.style.transition = deskTransition;
+    desk.style.transform = deskFrame.transform;
+    desk.style.filter = deskFrame.filter;
+
+    stage.style.zIndex = "20";
+    stage.style.transformOrigin = "left center";
+    stage.style.overflow = "hidden";
+    stage.style.transition = stageTransition;
+    stage.style.transform = stageFrame.transform;
+    stage.style.borderRadius = stageFrame.borderRadius;
+    stage.classList.toggle("phone-drawer-stage-elevated", stageFrame.elevated);
+    stage.inert = state.open && !subPageOpenRef.current;
+
+    if (closeArea) {
+      const showClose = state.open && !state.dragging && !subPageOpenRef.current && relay.mode === "idle";
+      closeArea.style.pointerEvents = showClose ? "auto" : "none";
+      closeArea.style.transition = "none";
+      closeArea.style.opacity = "0";
+    }
+  }, [clearCloseTimer, drawer, resetDomToRest, rootRef, stageRef]);
+
+  // Wire gesture frames and window resize directly to inline styles (60fps, zero React re-render).
   useLayoutEffect(() => {
-    const panel = panelRef.current;
-    const scrim = scrimRef.current;
-    if (!panel || !scrim) return;
     const measure = () => {
-      travelRef.current = panel.offsetWidth || DRAWER_WIDTH_PX;
-    };
-    const paint = (state: DrawerGestureState) => {
-      const settle = state.dragging ? "none" : `${DRAWER_SETTLE_MS}ms var(--ease-out-soft)`;
-      panel.style.transition = state.dragging ? "none" : `transform ${settle}`;
-      panel.style.transform = `translate3d(${(state.fraction - 1) * travelRef.current}px, 0, 0)`;
-      scrim.style.transition = state.dragging ? "none" : `opacity ${settle}`;
-      scrim.style.opacity = String(state.fraction);
-      // A transparent scrim would still swallow every tap on the page.
-      scrim.style.pointerEvents = state.fraction > 0 ? "auto" : "none";
+      viewportWidthRef.current = window.innerWidth || 393;
+      travelRef.current = drawerTravelWidth(viewportWidthRef.current);
+      paintAll(drawer.getState(), relayRef.current);
     };
     measure();
-    paint(drawer.getState());
-    const unsubscribe = drawer.subscribe(paint);
+    const unsubscribe = drawer.subscribe((state) => {
+      if (state.dragging && relayRef.current.mode !== "idle") {
+        relayRef.current = { mode: "idle" };
+      }
+      paintAll(state, relayRef.current);
+    });
     window.addEventListener("resize", measure);
     return () => {
       unsubscribe();
       window.removeEventListener("resize", measure);
+      resetDomToRest();
     };
-  }, [drawer]);
+  }, [drawer, paintAll, resetDomToRest]);
 
-  // Pointers are followed on the window, because a drag that starts at the edge
-  // crosses the whole page. Nothing is captured or prevented until the
-  // controller claims one; a claimed drag swallows the click that ends it, so
-  // releasing over a row does not also pick that row.
+  // Register this drawer as the narrow Home `"root"` settings surface + relay receiver.
+  useEffect(() => {
+    return registerSettingsDrawer({
+      open: () => {
+        relayRef.current = { mode: "idle" };
+        subPageOpenRef.current = false;
+        setSubPageOpen(false);
+        setOpen(true);
+      },
+      closeImmediate: () => {
+        subPageOpenRef.current = false;
+        setSubPageOpen(false);
+        relayRef.current = { mode: "idle" };
+        setOpen(false);
+        resetDomToRest();
+      },
+      setRelay: (next) => {
+        relayRef.current = next;
+        paintAll(drawer.getState(), next);
+      },
+      notifySubPageClosed: () => {
+        subPageOpenRef.current = false;
+        setSubPageOpen(false);
+        relayRef.current = { mode: "idle" };
+        paintAll(drawer.getState(), { mode: "idle" });
+        setRefreshTick((n) => n + 1);
+      },
+    });
+  }, [drawer, paintAll, resetDomToRest, setOpen]);
+
+  // Preload the lazy SettingsModal chunk as soon as the drawer opens so tapping
+  // any row relays immediately without a Suspense pause.
+  useEffect(() => {
+    if (open) preloadSettingsModal();
+  }, [open]);
+
+  // Refresh settings summaries whenever the desk opens or returns from a sub-page.
+  useEffect(() => {
+    if (!open || subPageOpen) return;
+    let live = true;
+    getAllSettings()
+      .then((all) => {
+        if (!live) return;
+        setSettings(all);
+        setSettingsLoaded(true);
+      })
+      .catch(() => {
+        if (live) setSettingsLoaded(true);
+      });
+    invoke<{ enabled: boolean }[]>("ai_list_profiles")
+      .then((profiles) => {
+        if (live) setModelsReady(profiles.some((profile) => profile.enabled));
+      })
+      .catch(() => {});
+    if (platform.syncMethod !== "none") {
+      invoke<{ sync_enabled: boolean }>("sync_status")
+        .then((status) => {
+          if (live) setSyncOn(status.sync_enabled);
+        })
+        .catch(() => {});
+    }
+    const unlisten = listenForSettingsChanged((values) => {
+      if (live) setSettings((prev) => applySettingsChange(prev, values));
+    });
+    return () => {
+      live = false;
+      void unlisten.then((stop) => stop()).catch(() => {});
+    };
+  }, [open, subPageOpen, refreshTick]);
+
+  // Window pointer tracking: left-edge strip opens the drawer from any of the
+  // five Home tabs; when open (and no sub-page is on top), dragging left on
+  // either the desk or the peeking Home card closes it smoothly.
   useEffect(() => {
     let swallowClick = false;
     const ours = (target: EventTarget | null) =>
       target instanceof Node &&
-      [edgeRef.current, scrimRef.current, panelRef.current].some((el) => el?.contains(target));
-    const input = (event: PointerEvent) => ({ pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY });
+      [edgeRef.current, deskRef.current, closeAreaRef.current].some((el) => el?.contains(target));
+    const input = (event: PointerEvent) => ({
+      pointerId: event.pointerId,
+      clientX: event.clientX,
+      clientY: event.clientY,
+    });
     const down = (event: PointerEvent) => {
       swallowClick = false;
+      if (subPageOpenRef.current) return;
       if (!ours(event.target)) return;
       drawer.onPointerDown(input(event));
     };
     const move = (event: PointerEvent) => {
+      if (subPageOpenRef.current) return;
       drawer.onPointerMove(input(event));
       if (drawer.getState().dragging) swallowClick = true;
     };
-    const up = (event: PointerEvent) => drawer.onPointerUp(input(event));
-    const cancel = (event: PointerEvent) => drawer.onPointerCancel(input(event));
+    const up = (event: PointerEvent) => {
+      if (subPageOpenRef.current) return;
+      drawer.onPointerUp(input(event));
+    };
+    const cancel = (event: PointerEvent) => {
+      if (subPageOpenRef.current) return;
+      drawer.onPointerCancel(input(event));
+    };
     const click = (event: MouseEvent) => {
       if (!swallowClick) return;
       swallowClick = false;
@@ -137,148 +418,185 @@ export default function PhoneDrawer({
     };
   }, [drawer]);
 
-  // Open, the drawer is a layer: Escape closes it, Tab stays inside, focus goes
-  // in and comes back to where it was.
+  // Keyboard layer when the Settings Desk itself is on top (suspended while a
+  // SettingsModal sub-page sits above it so Escape steps back inside the modal).
   useEffect(() => {
-    if (!open) return;
-    const panel = panelRef.current;
+    if (!open || subPageOpen) return;
+    const desk = deskRef.current;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    focusFirstElement(panel);
+    focusFirstElement(desk);
     const pop = pushKeyLayer({
       onEscape: () => setOpen(false),
-      onTab: (event) => trapTabKey(event, panel),
+      onTab: (event) => trapTabKey(event, desk),
     });
     return () => {
       pop();
-      if (panel?.contains(document.activeElement)) opener?.focus({ preventScroll: true });
+      if (!subPageOpenRef.current && desk?.contains(document.activeElement)) {
+        opener?.focus({ preventScroll: true });
+      }
     };
-  }, [open, setOpen]);
+  }, [open, subPageOpen, setOpen]);
 
-  const pick = (filter: string) => {
-    setOpen(false);
-    onFilterChange(filter);
+  const homes = useMemo(() => availableHomes(isPaneAvailable), []);
+  const rootGroups = useMemo(
+    () =>
+      SETTINGS_HOME_GROUPS
+        .map((ids) => homes.filter((home) => ids.includes(home.id)))
+        .filter((group) => group.length > 0),
+    [homes],
+  );
+
+  const displayName = userName || settings.user_name || t("settings.general.displayNameDefault");
+
+  const rowValue = (home: SettingsHome): string | undefined => {
+    if (home.id === "general") {
+      const language = settings.language || i18n.language;
+      return LANGUAGE_OPTIONS.find((option) => option.value === language)?.label;
+    }
+    if (home.id === "learning") return settings.cefr_level || undefined;
+    if (home.id === "ai" && modelsReady !== null) {
+      return t(modelsReady ? "settings.rootValue.modelsConnected" : "settings.rootValue.modelsNone");
+    }
+    if (home.id === "library" && syncOn !== null) {
+      return t(syncOn ? "settings.rootValue.syncOn" : "settings.rootValue.syncOff");
+    }
+    return undefined;
   };
 
-  // 全部 is the first workspace row already; the shelf list starts after it.
-  const shelves: { id: string; label: string; icon: IconComponent; count: number }[] = [
-    { id: "reading", label: t("shelf.reading"), icon: BookOpen, count: bookCounts.reading },
-    { id: "finished", label: t("shelf.finished"), icon: CheckCircle2, count: bookCounts.finished },
-    ...collections.map((c) => ({ id: `collection:${c.id}`, label: c.name, icon: FolderOpen, count: c.book_count })),
-  ];
-  const name = userName || t("settings.general.displayNameDefault");
+  const openHomeEntry = (home: SettingsHome) => {
+    subPageOpenRef.current = true;
+    setSubPageOpen(true);
+    if (hasPaneList(home)) {
+      if (home.id === "advanced") {
+        openSettingsFromDrawer({ destination: "advanced" });
+      } else {
+        openSettingsFromDrawer({ listHome: home.id });
+      }
+      return;
+    }
+    const entry = homeEntry(home);
+    openSettingsFromDrawer({
+      destination: entry.view ? { section: entry.section, view: entry.view } : entry.section,
+    });
+  };
+
+  const openDisplayName = () => {
+    subPageOpenRef.current = true;
+    setSubPageOpen(true);
+    openSettingsFromDrawer({ destination: "general", focusDisplayName: true });
+  };
 
   return (
     <>
-      {/* The only place a closed drawer is pulled from. `pan-y` leaves vertical
-          scrolling to the browser and keeps the sideways drag for the drawer. */}
-      <div ref={edgeRef} aria-hidden="true" style={EDGE_ZONE_STYLE} className="fixed inset-y-0 left-0 z-40 touch-pan-y" />
+      {/* Left-edge drag strip, active across all five Home tabs when the drawer is closed. */}
       <div
-        ref={scrimRef}
+        ref={edgeRef}
         aria-hidden="true"
-        onClick={() => setOpen(false)}
-        style={CLOSED_SCRIM_STYLE}
-        // design-exempt: the drawer's scrim follows the finger; not a dialog
-        className="fixed inset-0 z-(--layer-screen) touch-none bg-overlay"
+        style={EDGE_ZONE_STYLE}
+        className="fixed inset-y-0 left-0 z-40 touch-pan-y"
       />
+
+      {/* Settings Desk underneath the pushed Home card (or fading in under reduced motion). */}
       <div
-        ref={panelRef}
+        ref={deskRef}
         role="dialog"
         aria-modal="true"
-        aria-label={t("drawer.label")}
-        // Closed, it is off-screen rather than gone; `inert` keeps it out of the
-        // tab order and the accessibility tree meanwhile.
-        inert={!open}
-        style={CLOSED_PANEL_STYLE}
-        className="fixed inset-y-0 left-0 z-(--layer-screen) flex w-[300px] max-w-[85%] touch-pan-y flex-col overflow-y-auto overscroll-contain bg-bg-page pl-[max(12px,var(--spacing-safe-left))] pr-3 pt-[calc(var(--spacing-safe-top)+12px)] pb-[calc(var(--spacing-safe-bottom)+12px)] shadow-popover outline-none"
+        aria-label={t("settings.title")}
+        inert={!open || subPageOpen}
+        style={{ visibility: "hidden" }}
+        className="settings-scope fixed inset-0 z-0 flex flex-col overflow-hidden bg-bg-page outline-none"
       >
-        <div className="mb-4 flex items-center gap-2.5 px-2">
-          <div className="size-7 shrink-0 overflow-hidden rounded-item">
-            {/* design-exempt: the app's logo, not an icon */}
-            <LanternLogo size={28} className="block object-cover" />
+        <div
+          ref={deskInnerRef}
+          className="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain pl-[max(16px,var(--spacing-safe-left))] pt-[calc(var(--spacing-safe-top)+12px)] pb-[calc(var(--spacing-safe-bottom)+24px)]"
+        >
+          <div className="mb-4 flex items-center justify-between gap-2 px-0.5">
+            <h2 className="text-headline font-semibold tracking-[-0.3px] text-text-primary">
+              {t("settings.title")}
+            </h2>
+            <button
+              type="button"
+              data-haptic="light"
+              data-settings-profile=""
+              onClick={openDisplayName}
+              aria-label={t("drawer.editDisplayName")}
+              className="pressable flex min-h-10 max-w-[160px] cursor-pointer items-center gap-2 rounded-full bg-bg-surface py-1.5 pl-1.5 pr-3 text-left hover:bg-bg-input active:bg-bg-input"
+            >
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-text-primary font-serif text-caption font-semibold text-bg-page">
+                {avatarInitials(displayName)}
+              </span>
+              <span className="min-w-0 truncate text-body font-medium text-text-primary">
+                {displayName}
+              </span>
+            </button>
           </div>
-          {/* design-exempt: the app's name, the same in every language */}
-          <span className="font-serif text-title font-semibold text-text-primary">Lantern</span>
-        </div>
 
-        <Block as="ul" divided>
-          {WORKSPACES.map(({ filter, labelKey, icon, owns }) => {
-            const badge = filter === "vocab" ? memoRowBadgeCount("vocab", dueForReviewCount) : null;
-            const current = filter === "all" ? activeFilter === "all" : owns(activeFilter);
-            return (
-              <li key={filter}>
-                <DrawerRow icon={icon} current={current} onClick={() => pick(filter)} label={t(labelKey)}>
-                  {badge !== null && (
-                    <span className="ml-auto text-caption text-accent-text">{t("sidebar.dueForReviewBadge", { count: badge })}</span>
-                  )}
-                </DrawerRow>
-              </li>
-            );
-          })}
-        </Block>
-
-        <h2 className="mb-1.5 mt-5 px-4 text-caption font-semibold text-text-muted">{t("drawer.shelves")}</h2>
-        <Block as="ul" divided>
-          {shelves.map(({ id, label, icon, count }) => (
-            <li key={id}>
-              <DrawerRow icon={icon} current={activeFilter === id} onClick={() => pick(id)} label={label}>
-                <span className="ml-auto shrink-0 text-caption tabular-nums text-text-muted">{count}</span>
-              </DrawerRow>
-            </li>
+          {rootGroups.map((group) => (
+            <Block key={group[0].id} divided className="mb-3.5 last:mb-0">
+              {group.map((home) => {
+                if (!settingsLoaded && open) {
+                  return (
+                    <div
+                      key={home.id}
+                      aria-hidden="true"
+                      className="flex min-h-12 items-center gap-3 px-3.5 py-2.5"
+                    >
+                      <span className="h-3 rounded-item bg-bg-input" style={{ width: home.skeletonWidth }} />
+                    </div>
+                  );
+                }
+                const Icon = home.icon;
+                const value = rowValue(home);
+                return (
+                  <button
+                    key={home.id}
+                    type="button"
+                    data-haptic="light"
+                    data-press="none"
+                    data-settings-home={home.id}
+                    onClick={() => openHomeEntry(home)}
+                    className="flex min-h-12 w-full cursor-pointer items-center gap-3 px-3.5 py-2.5 text-left text-callout font-medium text-text-primary hover:bg-bg-input active:bg-bg-input touch:text-subhead"
+                  >
+                    <span
+                      aria-hidden="true"
+                      // design-exempt: white glyph on fixed earth-tone settings icon tile in both light and dark
+                      className="flex size-7 shrink-0 items-center justify-center rounded-item text-white"
+                      style={{ backgroundColor: home.tile }}
+                    >
+                      <Icon size={16} strokeWidth={2} />
+                    </span>
+                    <span className="min-w-0 truncate">{t(home.labelKey)}</span>
+                    {value && (
+                      <span className="ml-auto max-w-[120px] shrink-0 truncate pl-2 text-body font-normal text-text-muted">
+                        {value}
+                      </span>
+                    )}
+                    <ChevronRight
+                      size={16}
+                      aria-hidden="true"
+                      className={`${value ? "" : "ml-auto "}shrink-0 text-text-muted/55`}
+                    />
+                  </button>
+                );
+              })}
+            </Block>
           ))}
-        </Block>
-
-        <div className="flex-1" />
-
-        <Block className="mt-5">
-          <button
-            type="button"
-            data-haptic="select"
-            onClick={() => {
-              setOpen(false);
-              onOpenSettings();
-            }}
-            className="flex h-14 w-full cursor-pointer items-center gap-3 px-4 text-left"
-          >
-            <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-text-primary font-serif text-caption font-semibold text-bg-page">
-              {avatarInitials(name)}
-            </span>
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-callout font-medium text-text-primary">{name}</span>
-              <span className="block text-caption text-text-muted">{t("settings.title")}</span>
-            </span>
-          </button>
-        </Block>
+        </div>
       </div>
-    </>
-  );
-}
 
-function DrawerRow({
-  icon: Icon,
-  label,
-  current,
-  onClick,
-  children,
-}: {
-  icon: IconComponent;
-  label: string;
-  current: boolean;
-  onClick: () => void;
-  children?: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      data-haptic="select"
-      aria-current={current ? "page" : undefined}
-      onClick={onClick}
-      className={`flex h-11 w-full cursor-pointer items-center gap-3 px-4 text-left text-callout transition-colors duration-[var(--motion-instant)] ${
-        current ? "bg-text-primary/[0.07] font-semibold text-accent-text" : "text-text-primary"
-      }`}
-    >
-      <Icon size={20} aria-hidden="true" />
-      <span className="min-w-0 truncate">{label}</span>
-      {children}
-    </button>
+      {/* Tap/drag hit area over the peeking Home card (and warm scrim under reduced motion). */}
+      <button
+        ref={closeAreaRef}
+        type="button"
+        data-haptic="select"
+        data-press="none"
+        tabIndex={open && !subPageOpen ? 0 : -1}
+        aria-hidden={!open || subPageOpen}
+        aria-label={t("drawer.returnHome")}
+        onClick={() => setOpen(false)}
+        style={{ pointerEvents: "none", opacity: 0 }}
+        className="phone-drawer-close-area fixed inset-y-0 right-0 z-30 cursor-pointer touch-pan-y"
+      />
+    </>
   );
 }
