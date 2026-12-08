@@ -305,6 +305,24 @@ impl ReplayEngine {
         db: &Db,
         app_handle: Option<&tauri::AppHandle>,
     ) -> AppResult<ReplayReport> {
+        let result = self.tick_inner(db, app_handle);
+        // The app-wide sync status hears how every tick ended (watcher
+        // ticks too). Recorded after the tick lock is released.
+        if let Some(app) = app_handle.or(self.app_handle.as_ref()) {
+            let note = match &result {
+                Ok(_) => Ok(()),
+                Err(e) => Err(super::activity::folder_error_code(e)),
+            };
+            super::activity::note_folder_tick(app, note);
+        }
+        result
+    }
+
+    fn tick_inner(
+        &self,
+        db: &Db,
+        app_handle: Option<&tauri::AppHandle>,
+    ) -> AppResult<ReplayReport> {
         let _guard = TICK_MUTEX
             .lock()
             .map_err(|e| AppError::Other(format!("replay tick mutex poisoned: {e}")))?;

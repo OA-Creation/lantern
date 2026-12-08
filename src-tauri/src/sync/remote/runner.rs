@@ -94,9 +94,34 @@ pub struct RelayStatus {
 /// failed.
 pub type AfterPass = Arc<dyn Fn(Option<&PassReport>) + Send + Sync>;
 
+/// What one pass moved, for a caller waiting on it (`sync_now_all`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PassSummary {
+    pub uploaded: usize,
+    pub downloaded: usize,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+}
+
+impl PassSummary {
+    fn of(report: &PassReport) -> Self {
+        Self {
+            uploaded: report.uploaded.len(),
+            downloaded: report.downloaded.len(),
+            bytes_up: report.bytes_up,
+            bytes_down: report.bytes_down,
+        }
+    }
+}
+
+/// How a waited-for pass ended: its summary, or the error code.
+pub type PassOutcome = Result<PassSummary, String>;
+
 enum Command {
     LocalChanged,
     SyncNow,
+    /// Like `SyncNow`, and answer when that pass has ended.
+    SyncNowWait(oneshot::Sender<PassOutcome>),
     Foreground(bool),
     UploadBooks(bool),
     TakeOverOwnFiles,
@@ -127,6 +152,17 @@ pub struct RemoteSyncClient {
 }
 
 impl RemoteSyncClient {
+    /// Run a full pass now (everything listed again) and wait for it to
+    /// end. A pass already under way finishes first; this waits for the
+    /// next one, which starts right after.
+    pub async fn sync_now_wait(&self) -> PassOutcome {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Command::SyncNowWait(reply))
+            .map_err(|_| "REMOTE_NOT_RUNNING".to_string())?;
+        answer.await.map_err(|_| "REMOTE_NOT_RUNNING".to_string())?
+    }
+
     pub async fn queue_remote_delete(&self, rels: Vec<String>) -> RemoteResult<()> {
         let (reply, answer) = oneshot::channel();
         self.tx
@@ -283,6 +319,8 @@ async fn run<S: RemoteStore>(
     let mut not_before: Option<Instant> = None;
     let mut foreground = true;
     let mut failures: u32 = 0;
+    // Callers waiting for the next pass to end (`SyncNowWait`).
+    let mut waiters: Vec<oneshot::Sender<PassOutcome>> = Vec::new();
     let update = |f: &mut dyn FnMut(&mut RemoteStatus)| {
         let mut guard = status.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
@@ -304,6 +342,11 @@ async fn run<S: RemoteStore>(
                     }
                     Some(Command::SyncNow) => {
                         transfer.list_everything_next_pass();
+                        due = Some(now);
+                    }
+                    Some(Command::SyncNowWait(reply)) => {
+                        transfer.list_everything_next_pass();
+                        waiters.push(reply);
                         due = Some(now);
                     }
                     Some(Command::Foreground(front)) => {
@@ -386,6 +429,10 @@ async fn run<S: RemoteStore>(
                         if let Some(callback) = &after_pass {
                             callback(Some(&report));
                         }
+                        let summary = PassSummary::of(&report);
+                        for waiter in waiters.drain(..) {
+                            let _ = waiter.send(Ok(summary.clone()));
+                        }
                         if foreground {
                             due = Some(now + config.foreground_poll);
                         } else if let Some(poll) = config.background_poll {
@@ -414,6 +461,9 @@ async fn run<S: RemoteStore>(
                         due = not_before;
                         if let Some(callback) = &after_pass {
                             callback(None);
+                        }
+                        for waiter in waiters.drain(..) {
+                            let _ = waiter.send(Err(error.code().to_string()));
                         }
                     }
                 }

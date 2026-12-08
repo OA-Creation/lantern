@@ -351,24 +351,6 @@ export default function CloudDriveSyncSettings({ switchRow = false }: Props) {
         >
           {confirmSignOut && <p className="settings-hint">{t("settings.cloudSync.signOutHint")}</p>}
         </SettingsRow>
-        <SettingsRow
-          title={t("settings.cloudSync.syncNow")}
-          hint={
-            status?.last_success_ms
-              ? t("settings.cloudSync.lastSync", { time: relative(status.last_success_ms, now, t) })
-              : t("settings.cloudSync.neverSynced")
-          }
-          control={
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={busy || !view.running}
-              onClick={() => run(() => invoke("remote_sync_now"))}
-            >
-              {t("settings.cloudSync.syncNowButton")}
-            </Button>
-          }
-        />
       </SettingsGroup>
 
       {/* A phone (package 10): books wait for Wi-Fi unless the reader says
