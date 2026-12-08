@@ -1,4 +1,4 @@
-import type { ChatMessage, CitedSource, ContextKind, QuotedSource } from "../hooks/useAiChat.ts";
+import type { CitedSource, ContextKind, QuotedSource } from "../hooks/useAiChat.ts";
 import type { CrossBookJump } from "../pages/reader/crossBookJump.ts";
 import type { ReaderTarget } from "../utils/openReaderWindow.ts";
 import { textLocation } from "./text-book-location.ts";
@@ -10,13 +10,6 @@ export interface ComposerQuote {
   cfi?: string;
   analysis?: string;
   focusWord?: string;
-}
-
-export interface ChatSectionContext {
-  chapter?: string;
-  sectionIndex?: number;
-  scopeStartIndex?: number;
-  scopeEndIndex?: number;
 }
 
 export interface ChatBookIdentity {
@@ -49,34 +42,6 @@ function nonEmpty(value: string | null | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-function parseNonNegativeInteger(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-    ? value
-    : undefined;
-}
-
-function parseChatMetadataSection(metadata: string | null | undefined): ChatSectionContext {
-  if (!metadata) return {};
-  try {
-    const parsed: unknown = JSON.parse(metadata);
-    if (!parsed || typeof parsed !== "object") return {};
-    const record = parsed as Record<string, unknown>;
-    const sectionIndex = parseNonNegativeInteger(record.sectionIndex);
-    const rawEnd = parseNonNegativeInteger(record.sectionEndIndex);
-    const scopeEndIndex = sectionIndex !== undefined && rawEnd !== undefined && rawEnd >= sectionIndex
-      ? rawEnd
-      : undefined;
-    const chapter = typeof record.chapter === "string" ? nonEmpty(record.chapter) : undefined;
-    return {
-      ...(chapter ? { chapter } : {}),
-      ...(sectionIndex !== undefined ? { sectionIndex, scopeStartIndex: sectionIndex } : {}),
-      ...(scopeEndIndex !== undefined ? { scopeEndIndex } : {}),
-    };
-  } catch {
-    return {};
-  }
-}
-
 export function deriveBookIdentity(
   chatBookTitle: string | null | undefined,
   bookMeta: { title?: string | null; author?: string | null } | null | undefined,
@@ -87,43 +52,6 @@ export function deriveBookIdentity(
     ...(title ? { title } : {}),
     ...(author ? { author } : {}),
   };
-}
-
-/**
- * Extracts the most recent section context recorded on a conversation's
- * messages (or chat metadata), returning an empty object when the thread has
- * no recorded section position.
- */
-export function extractLastSectionContext(
-  messages: readonly ChatMessage[],
-  chatMetadata?: string | null,
-): ChatSectionContext {
-  const metaFallback = parseChatMetadataSection(chatMetadata);
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    const sectionIndex = parseNonNegativeInteger(message.sectionIndex);
-    if (sectionIndex === undefined) continue;
-    const rawEnd = parseNonNegativeInteger(message.sectionEndIndex);
-    const scopeEndIndex = rawEnd !== undefined && rawEnd >= sectionIndex ? rawEnd : undefined;
-    const matchedTitle = message.sources
-      ?.find((source) => source.sectionIndex === sectionIndex && nonEmpty(source.sectionTitle))
-      ?.sectionTitle;
-    const chapter = nonEmpty(matchedTitle) ?? metaFallback.chapter;
-    return {
-      ...(chapter ? { chapter } : {}),
-      sectionIndex,
-      scopeStartIndex: sectionIndex,
-      ...(scopeEndIndex !== undefined ? { scopeEndIndex } : {}),
-    };
-  }
-  return metaFallback;
-}
-
-export function sameSectionContext(a: ChatSectionContext, b: ChatSectionContext): boolean {
-  return a.chapter === b.chapter
-    && a.sectionIndex === b.sectionIndex
-    && a.scopeStartIndex === b.scopeStartIndex
-    && a.scopeEndIndex === b.scopeEndIndex;
 }
 
 export function cfiReaderTarget(cfi: string, chatId: string): ReaderTarget {

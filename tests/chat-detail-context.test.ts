@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import {
   appendComposerQuote,
   deriveBookIdentity,
-  extractLastSectionContext,
   isOverviewReady,
   quoteTextReaderTarget,
   sourceReaderTarget,
@@ -391,7 +390,7 @@ async function createHarness(options: HarnessOptions = {}) {
   };
 }
 
-test("ChatDetailView passes author and previous conversation section context to useAiChat", async () => {
+test("ChatDetailView passes the book and author, not the chapter the chat was last in, to useAiChat", async () => {
   const h = await createHarness();
   h.render();
 
@@ -400,8 +399,8 @@ test("ChatDetailView passes author and previous conversation section context to 
   assert.equal(latestCall.bookId, "book-1");
   assert.equal(latestCall.bookContext?.title, "Pride and Prejudice");
   assert.equal(latestCall.bookContext?.author, "Jane Austen");
-  assert.equal(latestCall.bookContext?.sectionIndex, 5);
-  assert.equal(latestCall.bookContext?.chapter, "Chapter 5");
+  assert.equal(latestCall.bookContext?.sectionIndex, undefined);
+  assert.equal(latestCall.bookContext?.chapter, undefined);
 });
 
 test("ChatDetailView omits sectionIndex when conversation history has none", async () => {
@@ -557,15 +556,10 @@ test("ChatDetailView skips navigation when a cross-book quote targets a deleted 
   assert.equal(h.navigateCalls.length, 0);
 });
 
-test("chat-detail-helpers derives identity, section context, quote dedup, and reader targets", () => {
+test("chat-detail-helpers derives identity, quote dedup, and reader targets", () => {
   assert.deepEqual(
     deriveBookIdentity(null, { title: "  Dune  ", author: "  Frank Herbert " }),
     { title: "Dune", author: "Frank Herbert" },
-  );
-
-  assert.deepEqual(
-    extractLastSectionContext([], JSON.stringify({ sectionIndex: 4, sectionEndIndex: 6, chapter: "Ch 4" })),
-    { chapter: "Ch 4", sectionIndex: 4, scopeStartIndex: 4, scopeEndIndex: 6 },
   );
 
   assert.equal(isOverviewReady({ hasSummaries: true, summariesStale: false }), true);

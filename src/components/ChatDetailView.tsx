@@ -14,14 +14,11 @@ import {
   buildQuoteCrossBookJump,
   cfiReaderTarget,
   deriveBookIdentity,
-  extractLastSectionContext,
   isOverviewReady,
   quoteIdentity,
   quoteTextReaderTarget,
   removeComposerQuote,
-  sameSectionContext,
   sourceReaderTarget,
-  type ChatSectionContext,
   type ComposerQuote,
 } from "./chat-detail-helpers";
 import type { ChatSummary } from "../hooks/useChats";
@@ -47,16 +44,12 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
   const openInReader = useOpenBook();
   const coarsePointer = useCoarsePointer();
   const bookMeta = useBookMeta(chat.book_id);
-  const [historySection, setHistorySection] = useState<ChatSectionContext>(
-    () => extractLastSectionContext([], chat.metadata),
-  );
-  const bookIdentity = useMemo(
+  // Only the book, never the chapter the chat was last in: the reader is not on
+  // that page now, so the question goes to the whole book (spoiler-capped at
+  // their progress) instead of being pinned to an old chapter.
+  const bookContext = useMemo(
     () => deriveBookIdentity(chat.book_title, bookMeta),
     [chat.book_title, bookMeta],
-  );
-  const bookContext = useMemo(
-    () => ({ ...bookIdentity, ...historySection }),
-    [bookIdentity, historySection],
   );
   const {
     messages, streaming, send, retryWithWholeBook, retryFailed, reanswerWithOverview,
@@ -81,11 +74,6 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
   useEffect(() => {
     if (chat.id && chats.length > 0) loadChat(chat.id);
   }, [chat.id, chats.length, loadChat]);
-
-  useEffect(() => {
-    const next = extractLastSectionContext(messages, chat.metadata);
-    setHistorySection((current) => (sameSectionContext(current, next) ? current : next));
-  }, [messages, chat.metadata]);
 
   useEffect(() => {
     setPendingQuotes([]);
@@ -129,11 +117,11 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
       }
       navigate(`/reader/${quote.bookId}`, {
         state: {
-          crossBookJump: buildQuoteCrossBookJump(quote, chat.book_id, bookIdentity.title ?? ""),
+          crossBookJump: buildQuoteCrossBookJump(quote, chat.book_id, bookContext.title ?? ""),
         },
       });
     })();
-  }, [bookIdentity.title, chat.book_id, navigate, openInReader]);
+  }, [bookContext.title, chat.book_id, navigate, openInReader]);
 
   const handleSend = () => {
     if (!input.trim() || streaming || initializing) return;
