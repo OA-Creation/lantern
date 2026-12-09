@@ -235,11 +235,40 @@ pub fn select(
         .collect()
 }
 
+fn person_names(conn: &Connection, book_id: &str) -> AppResult<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT canonical, alias FROM book_person_aliases
+         WHERE book_id = ?1 AND kind = 'name'",
+    )?;
+    let rows = statement.query_map(params![book_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    for row in rows {
+        let (canonical, alias) = row?;
+        for raw in [canonical, alias] {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                names.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn matches_person_name(quote: &str, names: &[String]) -> bool {
+    names
+        .iter()
+        .any(|name| name.contains(quote) || quote.contains(name.as_str()))
+}
+
 /// Every cached item of the book, in reading order, tagged with its section
 /// and its chunk's start. A chunk not yet asked at the current prompt version
 /// shows its newest older answer meanwhile, so upgrading the prompt never
 /// blanks a page that had words on it.
 fn book_items(conn: &Connection, book_id: &str) -> AppResult<Vec<(i64, Option<i64>, WeaveItem)>> {
+    let names = person_names(conn, book_id)?;
     let mut statement = conn.prepare(
         "SELECT section_index, chunk_char_start, chunk_hash, prompt_version, items_json
          FROM weave_cache
@@ -262,7 +291,12 @@ fn book_items(conn: &Connection, book_id: &str) -> AppResult<Vec<(i64, Option<i6
             continue;
         }
         let parsed: Vec<WeaveItem> = serde_json::from_str(&json).unwrap_or_default();
-        items.extend(parsed.into_iter().map(|item| (section, start, item)));
+        items.extend(parsed.into_iter().filter_map(|item| {
+            if !item.sentence && !names.is_empty() && matches_person_name(&item.quote, &names) {
+                return None;
+            }
+            Some((section, start, item))
+        }));
     }
     Ok(items)
 }
@@ -687,5 +721,133 @@ mod tests {
                 ordinal: 2
             })
         );
+    }
+
+    fn setup_book_db() -> (TempDir, Db) {
+        let dir = TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        for id in ["book1", "book2"] {
+            conn.execute(
+                "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES (?1, '测试', '作者', 'books/test.epub', 'reading', 0, 0, 0)",
+                params![id],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        (dir, db)
+    }
+
+    fn seed_weave_cache(
+        conn: &Connection,
+        book_id: &str,
+        section_index: i64,
+        chunk_hash: &str,
+        prompt_version: i64,
+        items: &[WeaveItem],
+    ) {
+        let json = serde_json::to_string(items).unwrap();
+        conn.execute(
+            "INSERT INTO weave_cache
+               (book_id, section_index, chunk_hash, prompt_version, chunk_char_start, items_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, 0)",
+            params![book_id, section_index, chunk_hash, prompt_version, json],
+        )
+        .unwrap();
+    }
+
+    fn seed_person_alias(
+        conn: &Connection,
+        id: &str,
+        book_id: &str,
+        canonical: &str,
+        alias: &str,
+        kind: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO book_person_aliases
+               (id, book_id, canonical, alias, source, mentions, created_at, kind)
+             VALUES (?1, ?2, ?3, ?4, 'auto', 1, 0, ?5)",
+            params![id, book_id, canonical, alias, kind],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn person_names_and_aliases_are_dropped_for_words_but_kept_for_sentences() {
+        let (_dir, db) = setup_book_db();
+        {
+            let conn = db.conn.lock().unwrap();
+            seed_person_alias(&conn, "a1", "book1", "林安静", "小安", "name");
+            seed_person_alias(&conn, "a2", "book1", "张三", "三哥", "name");
+            seed_person_alias(&conn, "a3", "book1", "林安静", "沉重", "description");
+            seed_person_alias(&conn, "a4", "book2", "犹豫", "迟疑", "name");
+            seed_weave_cache(
+                &conn,
+                "book1",
+                0,
+                "c1",
+                1,
+                &[
+                    item("林安静", "quiet", "A2", 1),
+                    item("安静", "quiet", "A2", 1),
+                    item("小安", "peace", "A2", 1),
+                    item("老三哥", "brother", "A2", 1),
+                    item("沉重", "heavy", "A2", 1),
+                    item("犹豫", "hesitate", "B1", 1),
+                    sentence(
+                        "林安静和小安推开了门。",
+                        "Lin Anjing and Xiao An opened the door.",
+                    ),
+                ],
+            );
+        }
+        let items = book_items(&db.reader(), "book1").unwrap();
+        let quotes: Vec<_> = items
+            .iter()
+            .map(|(_, _, item)| item.quote.as_str())
+            .collect();
+        assert_eq!(quotes, vec!["沉重", "犹豫", "林安静和小安推开了门。"]);
+
+        let visible = visible_for(&db, "book1", 0).unwrap();
+        let visible_quotes: Vec<_> = visible.iter().map(|item| item.quote.as_str()).collect();
+        assert!(visible_quotes.contains(&"沉重"));
+        assert!(visible_quotes.contains(&"犹豫"));
+        assert!(visible_quotes.contains(&"林安静和小安推开了门。"));
+        assert!(!visible_quotes.contains(&"林安静"));
+        assert!(!visible_quotes.contains(&"安静"));
+        assert!(!visible_quotes.contains(&"小安"));
+        assert!(!visible_quotes.contains(&"老三哥"));
+    }
+
+    #[test]
+    fn empty_person_aliases_table_leaves_items_unchanged() {
+        let (_dir, db) = setup_book_db();
+        {
+            let conn = db.conn.lock().unwrap();
+            seed_weave_cache(
+                &conn,
+                "book1",
+                0,
+                "c1",
+                PROMPT_VERSION,
+                &[
+                    item("安静", "quiet", "A2", 1),
+                    item("沉重", "heavy", "A2", 1),
+                    sentence("屋里很安静。", "It was quiet in the room."),
+                ],
+            );
+        }
+        let items = book_items(&db.reader(), "book1").unwrap();
+        let quotes: Vec<_> = items
+            .iter()
+            .map(|(_, _, item)| item.quote.as_str())
+            .collect();
+        assert_eq!(quotes, vec!["安静", "沉重", "屋里很安静。"]);
+
+        let visible = visible_for(&db, "book1", 0).unwrap();
+        let visible_quotes: Vec<_> = visible.iter().map(|item| item.quote.as_str()).collect();
+        assert_eq!(visible_quotes, vec!["安静", "沉重", "屋里很安静。"]);
     }
 }
