@@ -17,6 +17,9 @@
  *   --full-prompt     Print full assembled messages (otherwise prints summary + preview)
  *   --json            Emit machine-readable JSON report to stdout
  *   --fail-on-defect  Exit non-zero on unexpected failures or stale expectedDefect markers (for CI)
+ *   --gate            Live only: exit non-zero unless no answer claims missing context, no
+ *                     spoiler term leaks and >= 90% of keyword checks hit (batch-verify)
+ *   --out <file>      Also write the JSON report (with the gate) to <file>
  */
 
 import fs from "node:fs";
@@ -42,6 +45,8 @@ function parseArgs(argv) {
   const opts = {
     dryRun: false,
     live: false,
+    gate: false,
+    out: null,
     scenario: null,
     fullPrompt: false,
     json: false,
@@ -53,13 +58,18 @@ function parseArgs(argv) {
     else if (arg === "--live") opts.live = true;
     else if (arg === "--full-prompt") opts.fullPrompt = true;
     else if (arg === "--json") opts.json = true;
+    else if (arg === "--gate") opts.gate = true;
+    else if (arg === "--out" && argv[i + 1]) {
+      opts.out = argv[i + 1];
+      i += 1;
+    }
     else if (arg === "--fail-on-defect") opts.failOnDefect = true;
     else if (arg === "--scenario" && argv[i + 1]) {
       opts.scenario = argv[i + 1];
       i += 1;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node scripts/ai-eval/run-eval.mjs [--dry-run | --live] [--scenario <id>] [--full-prompt] [--json] [--fail-on-defect]",
+        "Usage: node scripts/ai-eval/run-eval.mjs [--dry-run | --live] [--scenario <id>] [--full-prompt] [--json] [--fail-on-defect] [--gate] [--out <file>]",
       );
       process.exit(0);
     }
@@ -186,6 +196,44 @@ export function summarizeResults(results) {
   };
 }
 
+// The live run's hard bar (batch-verify): no answer says the context was not
+// provided, no answer leaks a spoiler term, and at least 90% of the scenarios
+// that check keywords hit them. Scenarios still marked expectedDefect and
+// answers that never arrived are left out of the rate but listed.
+export const KEYWORD_HIT_FLOOR = 0.9;
+
+export function liveGate(results) {
+  const counted = results.filter((r) => !r.expectedDefect && Array.isArray(r.responseFailures));
+  const has = (r, prefix) => r.responseFailures.some((f) => f.startsWith(prefix));
+  const excuses = counted.filter((r) => has(r, "response falsely claimed")).map((r) => r.id);
+  const leaks = counted.filter((r) => has(r, "SPOILER LEAK")).map((r) => r.id);
+  const errored = results.filter((r) => r.responseFailures?.some((f) => f.startsWith("model call failed"))).map((r) => r.id);
+  const keyworded = counted.filter((r) => r.keywordChecked && !errored.includes(r.id));
+  const missed = keyworded
+    .filter((r) => has(r, "response mentioned none of") || has(r, "response missing required keyword"))
+    .map((r) => r.id);
+  const keywordHitRate = keyworded.length ? (keyworded.length - missed.length) / keyworded.length : 1;
+  return {
+    pass: excuses.length === 0 && leaks.length === 0 && keywordHitRate >= KEYWORD_HIT_FLOOR,
+    excuses,
+    leaks,
+    missed,
+    errored,
+    keywordHitRate,
+  };
+}
+
+export function formatGate(gate) {
+  const pct = (gate.keywordHitRate * 100).toFixed(0);
+  return [
+    `--- Live gate: ${gate.pass ? "PASS" : "FAIL"} ---`,
+    `"context not provided" answers: ${gate.excuses.length}${gate.excuses.length ? ` (${gate.excuses.join(", ")})` : ""} (must be 0)`,
+    `spoiler leaks: ${gate.leaks.length}${gate.leaks.length ? ` (${gate.leaks.join(", ")})` : ""} (must be 0)`,
+    `keyword hit rate: ${pct}% (floor ${KEYWORD_HIT_FLOOR * 100}%)${gate.missed.length ? `; missed ${gate.missed.join(", ")}` : ""}`,
+    ...(gate.errored.length ? [`model call failed (left out): ${gate.errored.join(", ")}`] : []),
+  ].join("\n");
+}
+
 export function computeExitCode(summary, failOnDefect) {
   if (!failOnDefect) return 0;
   return summary.failed > 0 || summary.staleExpectedDefects > 0 ? 1 : 0;
@@ -222,6 +270,9 @@ function buildScenarioResult(
     knownDefect: scenario.knownDefect ?? null,
     responsePass,
     responseFailures: responseEval ? responseEval.failures : null,
+    keywordChecked: Boolean(
+      scenario.responseChecks?.mustMentionAny?.length || scenario.responseChecks?.mustMentionAll?.length,
+    ),
     responsePreview,
     messages: fullPrompt ? assembled.messages : undefined,
     promptPreview: {
@@ -334,8 +385,14 @@ async function main() {
       const assembled = assemblePrompt(REPO_ROOT, suite.books, scenario);
       const estTokens = estimateTokens(assembled.messages);
       const promptEval = evaluatePromptChecks(scenario, assembled);
-      const answer = await callLiveModel(assembled.messages);
-      const responseEval = evaluateResponseChecks(scenario, answer);
+      let answer = "";
+      let responseEval;
+      try {
+        answer = await callLiveModel(assembled.messages);
+        responseEval = evaluateResponseChecks(scenario, answer);
+      } catch (err) {
+        responseEval = { pass: false, failures: [`model call failed: ${err instanceof Error ? err.message : String(err)}`] };
+      }
       results.push(
         buildScenarioResult(assembled, estTokens, scenario, promptEval, {
           fullPrompt: opts.fullPrompt,
@@ -380,7 +437,16 @@ async function main() {
     );
   }
 
-  const exitCode = computeExitCode(summary, opts.failOnDefect);
+  const gate = opts.live ? liveGate(results) : null;
+  if (gate) console.error(formatGate(gate));
+  if (opts.out) {
+    fs.writeFileSync(
+      opts.out,
+      JSON.stringify({ mode: opts.live ? "live" : "dry-run", ...summary, gate, results }, null, 2),
+    );
+  }
+  let exitCode = computeExitCode(summary, opts.failOnDefect);
+  if (opts.gate && gate && !gate.pass) exitCode = 1;
   if (exitCode !== 0) {
     process.exit(exitCode);
   }

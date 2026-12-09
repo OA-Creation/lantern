@@ -227,11 +227,59 @@ fn plain_sentence(value: &str) -> bool {
                         | ';'
                         | ':'
                         | '"'
+                        | '\u{2018}'
                         | '\u{2019}'
                         | '\u{201c}'
                         | '\u{201d}'
+                        | '\u{2014}'
+                        | '\u{2026}'
                 )
         })
+}
+
+const QUOTE_OUTER_PAIRS: &[(char, char)] = &[
+    ('\u{201c}', '\u{201d}'),
+    ('\u{300c}', '\u{300d}'),
+    ('\u{300e}', '\u{300f}'),
+];
+const ENGLISH_OUTER_PAIRS: &[(char, char)] = &[('"', '"'), ('\u{201c}', '\u{201d}')];
+
+/// Strips one outer matching pair of quotation marks when the opening mark at
+/// the start closes at the very end (not earlier in the middle of the line).
+fn strip_outer_pair<'a>(text: &'a str, pairs: &[(char, char)]) -> &'a str {
+    let Some(first) = text.chars().next() else {
+        return text;
+    };
+    let Some(&(_, close)) = pairs.iter().find(|&&(open, _)| open == first) else {
+        return text;
+    };
+    let Some(inner) = text
+        .strip_prefix(first)
+        .and_then(|rest| rest.strip_suffix(close))
+    else {
+        return text;
+    };
+    if first == close {
+        if inner.contains(first) {
+            return text;
+        }
+    } else {
+        let mut depth = 1usize;
+        for ch in inner.chars() {
+            if ch == first {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    return text;
+                }
+            }
+        }
+        if depth != 1 {
+            return text;
+        }
+    }
+    inner
 }
 
 fn sentence_item(value: serde_json::Value, chunk_text: &str) -> Option<WeaveItem> {
@@ -252,13 +300,20 @@ fn sentence_item(value: serde_json::Value, chunk_text: &str) -> Option<WeaveItem
         _ => return None,
     };
     let quote = clean(quote)?;
-    if quote.chars().count() > MAX_SENTENCE_CHARS
+    let quote = strip_outer_pair(&quote, QUOTE_OUTER_PAIRS)
+        .trim()
+        .to_string();
+    if quote.is_empty()
+        || quote.chars().count() > MAX_SENTENCE_CHARS
         || quote.chars().filter(|ch| is_han(*ch)).count() < 2
         || !chunk_text.contains(&quote)
     {
         return None;
     }
     let english = clean(english)?;
+    let english = strip_outer_pair(&english, ENGLISH_OUTER_PAIRS)
+        .trim()
+        .to_string();
     if !plain_sentence(&english) {
         return None;
     }
@@ -928,5 +983,105 @@ mod tests {
         )
         .unwrap();
         println!("e2e: seeded {} and {} with weave on", epub.id, text.id);
+    }
+
+    #[test]
+    fn sentence_strips_outer_chinese_quote_pairs_only_one_layer() {
+        let passage = "“屋里很安静。”「外头下着雨。」『别急着走。』“「双层嵌套。」”";
+        let response = serde_json::json!({
+            "sentences": [
+                ["“屋里很安静。”", "It was quiet in the room.", "A2"],
+                ["「外头下着雨。」", "It was raining outside.", "A2"],
+                ["『别急着走。』", "Do not rush off.", "A2"],
+                ["“「双层嵌套。」”", "Double nested line.", "A2"]
+            ]
+        })
+        .to_string();
+        let items = parse_items(&response, passage);
+        let quotes: Vec<_> = items.iter().map(|item| item.quote.as_str()).collect();
+        assert_eq!(
+            quotes,
+            vec![
+                "屋里很安静。",
+                "外头下着雨。",
+                "别急着走。",
+                "「双层嵌套。」",
+            ]
+        );
+    }
+
+    #[test]
+    fn sentence_strips_outer_english_quote_pairs() {
+        let passage = "“屋里很安静。”「外头下着雨。」";
+        let response = serde_json::json!({
+            "sentences": [
+                ["“屋里很安静。”", "\"It was quiet in the room.\"", "A2"],
+                ["「外头下着雨。」", "“It was raining outside.”", "A2"]
+            ]
+        })
+        .to_string();
+        let items = parse_items(&response, passage);
+        let english: Vec<_> = items.iter().map(|item| item.english.as_str()).collect();
+        assert_eq!(
+            english,
+            vec!["It was quiet in the room.", "It was raining outside."]
+        );
+    }
+
+    #[test]
+    fn sentence_drops_items_invalid_after_stripping_outer_quotes() {
+        let passage = "“门”「」“屋里很安静。”";
+        let response = serde_json::json!({
+            "sentences": [
+                ["“门”", "Door.", "A1"],
+                ["「」", "Empty.", "A1"],
+                ["“不在原文里。”", "Not in passage.", "A1"],
+                ["“屋里很安静。”", "\"\"", "A1"],
+                ["“屋里很安静。”", "“a”", "A1"]
+            ]
+        })
+        .to_string();
+        assert!(parse_items(&response, passage).is_empty());
+    }
+
+    #[test]
+    fn sentence_preserves_inner_quotes_and_split_dialogue() {
+        let passage = "她说：“屋里很安静。”“他说‘别去’。”“你走吧。”她说，“我留着。”";
+        let response = serde_json::json!({
+            "sentences": [
+                ["她说：“屋里很安静。”", "She said, \"It was quiet.\"", "A2"],
+                ["“他说‘别去’。”", "\"He said, 'Do not go.'\"", "A2"],
+                ["“你走吧。”她说，“我留着。”", "\"Go,\" she said, \"I will stay.\"", "A2"]
+            ]
+        })
+        .to_string();
+        let items = parse_items(&response, passage);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].quote, "她说：“屋里很安静。”");
+        assert_eq!(items[0].english, "She said, \"It was quiet.\"");
+        assert_eq!(items[1].quote, "他说‘别去’。");
+        assert_eq!(items[1].english, "He said, 'Do not go.'");
+        assert_eq!(items[2].quote, "“你走吧。”她说，“我留着。”");
+        assert_eq!(items[2].english, "\"Go,\" she said, \"I will stay.\"");
+    }
+
+    #[test]
+    fn plain_sentence_accepts_left_single_quote_em_dash_and_ellipsis() {
+        assert!(plain_sentence(
+            "He whispered, \u{2018}Wait\u{2014}no\u{2026}\u{2019}"
+        ));
+        let passage = "他轻声说别走。";
+        let response = serde_json::json!({
+            "sentences": [
+                ["他轻声说别走。", "He whispered, \u{2018}Wait\u{2014}don\u{2019}t go\u{2026}\u{2019}", "A2"]
+            ]
+        })
+        .to_string();
+        let items = parse_items(&response, passage);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].english,
+            "He whispered, \u{2018}Wait\u{2014}don\u{2019}t go\u{2026}\u{2019}"
+        );
     }
 }

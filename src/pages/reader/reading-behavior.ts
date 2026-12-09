@@ -14,6 +14,19 @@
 const WORD_TOKEN_RE = /[\p{L}\p{N}']+/gu;
 const EDGE_TRIM_RE = /^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu;
 const HAS_LETTER_RE = /\p{L}/u;
+const HAS_ALNUM_RE = /[\p{L}\p{N}]/u;
+
+// Roughly 1.6 Chinese characters correspond to 1 English word (中文约 1.6 字折 1 个英文词);
+// scaling spaceless CJK scripts (Han/Hiragana/Katakana) keeps per-screen
+// wordCount comparable to English screens for the reader's median WPM baseline.
+const CJK_CHARS_PER_WORD = 1.6;
+// Script_Extensions (applied only inside WORD_TOKEN_RE matches, so punctuation
+// is already excluded) covers Han/Hiragana/Katakana plus Japanese marks like
+// "ー" and "々" that match \p{L} and would otherwise leak into contentWords.
+const CJK_CHAR_RE =
+  /[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}]/u;
+const CJK_RUN_RE =
+  /[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}]+/gu;
 
 const MAX_WORD_LEN = 64;
 const MAX_WORDS_PER_SCREEN = 800;
@@ -60,18 +73,44 @@ export interface TokenizedScreen {
   contentWords: string[];
 }
 
+function pushContentWord(raw: string, seen: Set<string>): void {
+  if (seen.size >= MAX_WORDS_PER_SCREEN) return;
+  const normalized = normalizeWord(raw);
+  if (!normalized || normalized.length > MAX_WORD_LEN) return;
+  if (!HAS_LETTER_RE.test(normalized)) return; // drop page numbers etc.
+  if (STOPWORDS.has(normalized)) return;
+  seen.add(normalized);
+}
+
 export function tokenizeVisibleText(text: string): TokenizedScreen {
   const matches = text.match(WORD_TOKEN_RE) ?? [];
   const seen = new Set<string>();
+  let nonCjkTokenCount = 0;
+  let cjkCharCount = 0;
+
   for (const raw of matches) {
-    const normalized = normalizeWord(raw);
-    if (!normalized || normalized.length > MAX_WORD_LEN) continue;
-    if (!HAS_LETTER_RE.test(normalized)) continue; // drop page numbers etc.
-    if (STOPWORDS.has(normalized)) continue;
-    seen.add(normalized);
-    if (seen.size >= MAX_WORDS_PER_SCREEN) break;
+    if (!CJK_CHAR_RE.test(raw)) {
+      nonCjkTokenCount += 1;
+      pushContentWord(raw, seen);
+      continue;
+    }
+
+    for (const run of raw.matchAll(CJK_RUN_RE)) {
+      // Count Unicode code points so CJK Extension B+ surrogate pairs count as 1 char.
+      cjkCharCount += Array.from(run[0]).length;
+    }
+
+    for (const part of raw.split(CJK_RUN_RE)) {
+      if (!part || !HAS_ALNUM_RE.test(part)) continue;
+      nonCjkTokenCount += 1;
+      pushContentWord(part, seen);
+    }
   }
-  return { rawTokenCount: matches.length, contentWords: Array.from(seen) };
+
+  return {
+    rawTokenCount: nonCjkTokenCount + Math.round(cjkCharCount / CJK_CHARS_PER_WORD),
+    contentWords: Array.from(seen),
+  };
 }
 
 export type ReadingOperationKind = "selection" | "lookup" | "annotation" | "bookmark";

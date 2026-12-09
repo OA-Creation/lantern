@@ -1,0 +1,56 @@
+name: AI eval (real model)
+
+# The AI context scenarios of scripts/ai-eval/ answered by a real model, once
+# per batch (batch-verify.yml) and by hand. The fast checks run the same
+# scenarios without a model (`npm run eval:ai`). Hard bar (`--gate`): no
+# answer says the book context was not provided, no answer leaks a spoiler
+# term, and at least 90% of the keyword checks hit. The key is the repository
+# secret LANTERN_EVAL_KEY (a test-only key); LANTERN_EVAL_BASE_URL and
+# LANTERN_EVAL_MODEL pick the OpenAI-compatible endpoint and model. Without
+# the key the job says so and passes, so a fork or a fresh clone stays green.
+# The JSON report goes up as the `ai-eval-live` artifact.
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      LANTERN_EVAL_KEY:
+        required: false
+      LANTERN_EVAL_BASE_URL:
+        required: false
+      LANTERN_EVAL_MODEL:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-eval-live-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live:
+    name: AI eval (real model)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Answer the scenarios with a real model
+        env:
+          LANTERN_EVAL_KEY: ${{ secrets.LANTERN_EVAL_KEY }}
+          LANTERN_EVAL_BASE_URL: ${{ secrets.LANTERN_EVAL_BASE_URL }}
+          LANTERN_EVAL_MODEL: ${{ secrets.LANTERN_EVAL_MODEL }}
+        run: |
+          if [ -z "$LANTERN_EVAL_KEY" ]; then
+            echo "::notice::LANTERN_EVAL_KEY is not set; skipping the real-model eval."
+            exit 0
+          fi
+          node scripts/ai-eval/run-eval.mjs --live --gate --out ai-eval-live.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-eval-live
+          path: ai-eval-live.json
+          if-no-files-found: ignore

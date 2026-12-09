@@ -230,7 +230,9 @@ fn write_then_read_roundtrip() {
         },
     );
     let snap = Snapshot {
-        v: SNAPSHOT_SCHEMA_VERSION,
+        // Stamped on write with what the sections ask (`compat`), not this
+        // build's version: nothing here asks more than the baseline.
+        v: crate::sync::compat::SNAPSHOT_BASELINE,
         device: "dev-A".into(),
         id: "01HYZX0000000000000000FFFF".into(),
         generated_at: 1_714_770_000_000,

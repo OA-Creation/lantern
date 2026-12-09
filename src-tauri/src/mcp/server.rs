@@ -1299,8 +1299,10 @@ mod tests {
         );
         let summaries: serde_json::Value = serde_json::from_str(&summary_body).unwrap();
         assert!(summaries["overview"].is_null());
-        assert_eq!(summaries["sections"].as_array().unwrap().len(), 1);
-        assert_eq!(summaries["sections"][0]["section_index"], 0);
+        // The reader stands at the start of chapter 0 (a chapter-level cutoff):
+        // that chapter's own summary would tell them how it ends, so it stays
+        // hidden, as in the chat.
+        assert_eq!(summaries["sections"].as_array().unwrap().len(), 0);
         assert_eq!(summaries["embeddings"]["indexed_chunks"], 3);
         assert_eq!(summaries["embeddings"]["embedded_chunks"], 0);
 

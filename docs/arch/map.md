@@ -36,7 +36,7 @@ The map an agent reads instead of the whole repository: what each directory owns
 <!-- map: . (dirs) -->
 | Path | What it owns |
 | --- | --- |
-| `.agents/` | Workflow skills shared by every assistant (`/release`, `/ship`, `/bug`, `/feature`); `.claude/skills` mirrors them |
+| `.agents/` | Coordinator rules (`.agents/rules/`) and workflow skills shared by every assistant (`/release`, `/ship`, `/bug`, `/feature`); `.claude/skills` mirrors the skills |
 | `.cargo/` | Cargo settings for the workspace root |
 | `.claude/` | Claude Code settings, launch config and the skill mirror |
 | `.github/` | CI: workflows, their helper scripts, the shared test-assets action, issue templates |
@@ -290,6 +290,7 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 <!-- generated: workflows -->
 | Workflow | File | Starts on |
 | --- | --- | --- |
+| AI eval (real model) | `ai-eval-live.yml` | called by others, manual |
 | Android build | `android-build.yml` | push to main (some paths), schedule, called by others, manual |
 | Android compile check | `android-check.yml` | PR (some paths), called by others, manual |
 | Android smoke | `android-smoke.yml` | push to main (some paths), schedule, called by others, manual |

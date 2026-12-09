@@ -28,9 +28,9 @@
 // Two books, the same contract for both:
 //   epub  swaps inside the chapter's foliate frame;
 //   text  swaps in the main document, inside `.text-book-reader`.
-// A swap is `span[data-weave]` with the English in `data-weave-text`, drawn
-// by `::before`; the Chinese stays inside it in `span[data-weave-hidden]`,
-// shrunk to nothing; a first-time hint is `data-weave-gloss`, drawn by
+// A swap is `span[data-weave]` with the English in `data-weave-text` and as
+// real text in its `span[data-weave-en]` (outside CFIs: `data-cfi-ignore`);
+// the Chinese stays beside it in `span[data-weave-hidden]`, shrunk to nothing; a first-time hint is `data-weave-gloss`, drawn by
 // `::after`. A tap opens a dialog labelled `learningCard.weave.title`.
 (() => {
   if (window.__lanternWeaveE2E) return;
@@ -111,20 +111,34 @@
     }
   }
 
+  /** The book's own Chinese under a swap: the hidden anchor's text. */
+  function chineseOf(element) {
+    return element.querySelector("[data-weave-hidden]")?.textContent ?? element.textContent;
+  }
+
+  /** A node's text without the English Lantern drew in: the book's own text. */
+  function bookText(node) {
+    const copy = node.cloneNode(true);
+    copy.querySelectorAll?.("[data-weave-en],[data-cfi-ignore]").forEach((child) => child.remove());
+    return copy.textContent;
+  }
+
   function describe({ element, frame }) {
     const view = element.ownerDocument.defaultView;
-    const before = view.getComputedStyle(element, "::before");
+    const en = element.querySelector("[data-weave-en]");
+    const enRect = en?.getBoundingClientRect();
     const after = view.getComputedStyle(element, "::after");
     const hidden = element.querySelector("[data-weave-hidden]");
     const rect = pageRect(element, frame);
     const data = payload(element);
     return {
-      chinese: element.textContent,
+      chinese: chineseOf(element),
       english: element.getAttribute("data-weave-text"),
       gloss: element.getAttribute("data-weave-gloss"),
       lemma: data?.lemma ?? null,
       inVocab: Boolean(data?.inVocab),
-      drawn: before.content,
+      // The English as real text that takes up room on the page.
+      drawn: en && enRect && enRect.width > 0 ? en.textContent : "",
       hintDrawn: after.content,
       hintOpacity: Number(after.opacity),
       chineseSize: hidden ? parseFloat(view.getComputedStyle(hidden).fontSize) : null,
@@ -228,7 +242,7 @@
       hints: hints.length,
       unknown: swaps.filter((swap) => expected.get(swap.chinese)?.english !== swap.english).map((swap) => `${swap.chinese}=${swap.english}`),
       // WebView2 resolves `attr()` in the computed `content`, WKWebView may not.
-      notDrawn: swaps.filter((swap) => !swap.english || empty(swap.drawn)).map((swap) => swap.chinese),
+      notDrawn: swaps.filter((swap) => !swap.english || empty(swap.drawn) || swap.drawn.trim() !== swap.english.trim()).map((swap) => swap.chinese),
       chineseShowing: swaps.filter((swap) => swap.chineseSize !== 0).map((swap) => `${swap.chinese}:${swap.chineseSize}`),
       hintNotChinese: hints.filter((swap) => swap.gloss !== swap.chinese).map((swap) => `${swap.english}=${swap.gloss}`),
       hintNotDrawn: hints.filter((swap) => empty(swap.hintDrawn)).map((swap) => swap.english),
@@ -252,18 +266,20 @@
   };
 
   /**
-   * What copying the first paragraph that holds a swap gives: the page's own
-   * text, which must be the original Chinese with no English in it.
+   * The book's own text in the first paragraph that holds a swap (the page
+   * without the English drawn in): still the original Chinese, so CFIs and
+   * ordinals are unchanged. What the copy menu gives is the reader's
+   * business and checked with it.
    */
   steps.copiedText = ({ kind }) => {
     const entry = swapElements(kind)[0];
     if (!entry) return null;
     const block = entry.element.closest("p") ?? entry.element.parentElement;
-    const text = block.textContent;
+    const text = bookText(block);
     const english = swapElements(kind).map(({ element }) => element.getAttribute("data-weave-text"));
     return {
       text: text.slice(0, 120),
-      original: !english.some((word) => text.includes(word)) && text.includes(entry.element.textContent),
+      original: !english.some((word) => text.includes(word)) && text.includes(chineseOf(entry.element)),
     };
   };
 
@@ -274,7 +290,7 @@
     if (!entry) return null;
     const rect = pageRect(entry.element, entry.frame);
     return {
-      chinese: entry.element.textContent,
+      chinese: chineseOf(entry.element),
       english: entry.element.getAttribute("data-weave-text"),
       inVocab: Boolean(payload(entry.element)?.inVocab),
       point: { x: r1(rect.left + rect.width / 2), y: r1(rect.top + rect.height / 2) },
@@ -285,7 +301,7 @@
   /** The tap as a click event on the swap (macOS has no input path). */
   steps.tap = ({ kind }) => {
     const target = steps.target({ kind });
-    const entry = swapElements(kind).find(({ element }) => element.textContent === target.chinese
+    const entry = swapElements(kind).find(({ element }) => chineseOf(element) === target.chinese
       && element.getAttribute("data-weave-text") === target.english);
     const { element } = entry;
     const view = element.ownerDocument.defaultView;

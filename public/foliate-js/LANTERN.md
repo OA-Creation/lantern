@@ -71,6 +71,14 @@ both right:
 two SVG appends made each measurement lay the page out again, one layout per
 annotation.
 
+Dual-track weave keeps the original Chinese inside `[data-weave-hidden]` and
+adds a sibling `[data-weave-en][data-cfi-ignore]` with real English text:
+`epubcfi.js` `skipTransparent` returns `NodeFilter.FILTER_REJECT` for
+`data-cfi-ignore` subtrees so CFIs never shift, and `overlayer.js`
+`visibleRects` redirects rects intersecting `[data-weave-hidden]` to the
+sibling `[data-weave-en]` so highlights, underlines, search boxes and hit tests
+cover the visible English.
+
 ## Relocation after a relayout
 
 A relayout of the open section (a font, a gloss) makes the paginator scroll

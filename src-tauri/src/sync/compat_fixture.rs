@@ -39,7 +39,7 @@ pub(super) const FIXTURE_DEVICE: &str = "5a3c0000-0000-4000-8000-00000000f1f1";
 const FIXTURE_EPOCH_MS: i64 = 1_767_225_600_000;
 
 /// Events before this index go into the snapshot, the rest stay in the log.
-const SNAPSHOT_COVERS: usize = 30;
+const SNAPSHOT_COVERS: usize = 31;
 
 fn ts(i: usize) -> i64 {
     FIXTURE_EPOCH_MS + (i as i64) * 1_000
@@ -344,6 +344,8 @@ fn fixture_bodies() -> Vec<EventBody> {
         EventBody::ChatMessageAdd(chat_message("m2", "Hi.", "assistant")),
         font("font-1"),
         setting(None, "font_family", "serif"),
+        // Event 17 / snapshot 13: a reader at 16 / 12 may skip it.
+        setting(None, "weave_mode", "stretch"),
         setting(Some("b1"), "font", "Georgia"),
         // Log part.
         highlight("h2"),
@@ -423,6 +425,7 @@ fn fixture_bodies() -> Vec<EventBody> {
             "book_sources",
             r#"[{"id":"s1","name":"Sample","url":"https://example.org/?q={query}","kind":"search"}]"#,
         ),
+        setting(None, "weave_max_percent", "30"),
         review("rev-2", "again"),
         EventBody::BookDelete { id: "b2".into() },
     ];
