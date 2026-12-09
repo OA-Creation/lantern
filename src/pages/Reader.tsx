@@ -259,8 +259,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       console.error("Failed to open the main library:", error);
     });
   }, []);
-  const initialCachedBook = getCachedBook(bookId);
-  const [book, setBook] = useState<Book | null>(() => initialCachedBook);
+  const [book, setBook] = useState<Book | null>(() => getCachedBook(bookId));
   // The shelf's 「整理好了」 has done its job once the book is open.
   const openedBookId = book?.id;
   useEffect(() => {
@@ -303,8 +302,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     capabilities.supportsReflowSettings,
   );
   const supportsCfiNavigation = capabilities.supportsCfiNavigation;
-  const [loading, setLoading] = useState(() => !initialCachedBook);
-  const [bookSettledBookId, setBookSettledBookId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   // The routed book whose metadata lookup failed (or found nothing), so the
   // reader stops waiting for it and says it can't be found.
   const [failedBookId, setFailedBookId] = useState<string | null>(null);
@@ -1838,9 +1836,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     dbSettingsLoadedRef.current = null;
     skipFrontMatterRef.current = true;
     setSettingsSettledBookId(null);
-    setBookSettledBookId(null);
     const cachedBook = getCachedBook(bookId);
-    setLoading(!cachedBook);
+    setLoading(true);
     setFailedBookId(null);
     setReaderError(null);
     setBook(cachedBook);
@@ -1880,10 +1877,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         setFailedBookId(bookId);
       })
       .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-          setBookSettledBookId(bookId);
-        }
+        if (!cancelled) setLoading(false);
       });
 
     const autoSaveRevision = autoSaveRevisionRef.current;
@@ -2146,7 +2140,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     settingsReady:
       settingsSettledBookId !== null
       && settingsSettledBookId === bookId
-      && bookSettledBookId === bookId,
+      && !loading,
     skipFrontMatterRef,
     readerSettings,
     readerSettingsRef,
@@ -2539,7 +2533,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     onExport: openExport,
   }), [bookId, closeNarrowPanels, navigateToCfi, openExport, resolveExportChapter, selectedNoteAnchor]);
 
-  if (isAwaitingRoutedBook(loading, bookId, book?.id, failedBookId)) {
+  if (isAwaitingRoutedBook(loading && book?.id !== bookId, bookId, book?.id, failedBookId)) {
     return (
       <div className="flex flex-col items-center justify-center h-screen gap-3">
         <Spinner size="lg" className="text-text-muted" />

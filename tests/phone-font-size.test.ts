@@ -49,7 +49,7 @@ test("phone defaults start at 18px with narrow shrink off and render at 18px on 
       const defaults = createDefaultReaderSettings();
       assert.equal(defaults.fontSize, 18);
       assert.equal(defaults.narrowFontShrink, false);
-      assert.equal(defaults.readingMode, "scrolling");
+      assert.equal(defaults.readingMode, "paginated");
 
       const measure = getReaderMeasure(defaults, PHONE_WIDTH, PHONE_HEIGHT);
       assert.equal(measure.columns, 1);
