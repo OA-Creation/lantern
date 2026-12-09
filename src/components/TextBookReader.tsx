@@ -85,9 +85,15 @@ import {
 } from "./sentence-gloss";
 import {
   WEAVE_CHANGED_EVENT,
+  WEAVE_CFI_IGNORE_ATTRIBUTE,
+  WEAVE_DATA_ATTRIBUTE,
   WEAVE_DEFAULT_PERCENT,
+  WEAVE_EN_ATTRIBUTE,
+  WEAVE_HIDDEN_ATTRIBUTE,
   DEFAULT_WEAVE_STYLE,
   type WeaveStyle,
+  clampWeaveGlossShift,
+  isMostlyHan,
   planWeaveInBlocks,
   weaveCss,
   weaveWrapperAttributes,
@@ -229,16 +235,99 @@ interface ResolvedLookupMark {
   faded: boolean;
 }
 
-function textOffsetInBlock(element: HTMLElement, node: Node, offset: number): number {
-  if (node !== element && !element.contains(node)) return 0;
-  const range = document.createRange();
-  range.selectNodeContents(element);
-  try {
-    range.setEnd(node, offset);
-    return range.toString().length;
-  } catch {
-    return 0;
+const WEAVE_IGNORED_SELECTOR = `[${WEAVE_EN_ATTRIBUTE}],[${WEAVE_CFI_IGNORE_ATTRIBUTE}]`;
+
+function isWeaveIgnoredNode(node: Node): boolean {
+  if (node.nodeType !== 1) return false;
+  const el = node as Element;
+  return el.hasAttribute(WEAVE_EN_ATTRIBUTE) || el.hasAttribute(WEAVE_CFI_IGNORE_ATTRIBUTE);
+}
+
+function sumSourceText(node: Node): number {
+  if (isWeaveIgnoredNode(node)) return 0;
+  if (node.nodeType === 3) return (node as Text).data.length;
+  let total = 0;
+  for (let index = 0; index < node.childNodes.length; index += 1) {
+    total += sumSourceText(node.childNodes[index]);
   }
+  return total;
+}
+
+function sumSourceTextBefore(
+  root: Node,
+  targetNode: Node,
+  targetOffset: number,
+): { count: number; reached: boolean } {
+  if (isWeaveIgnoredNode(root)) return { count: 0, reached: false };
+  if (root === targetNode) {
+    if (root.nodeType === 3) {
+      return {
+        count: Math.min(Math.max(0, targetOffset), (root as Text).data.length),
+        reached: true,
+      };
+    }
+    let count = 0;
+    const limit = Math.min(Math.max(0, targetOffset), root.childNodes.length);
+    for (let index = 0; index < limit; index += 1) {
+      count += sumSourceText(root.childNodes[index]);
+    }
+    return { count, reached: true };
+  }
+  if (root.nodeType === 3) return { count: (root as Text).data.length, reached: false };
+  let count = 0;
+  for (let index = 0; index < root.childNodes.length; index += 1) {
+    const result = sumSourceTextBefore(root.childNodes[index], targetNode, targetOffset);
+    count += result.count;
+    if (result.reached) return { count, reached: true };
+  }
+  return { count, reached: false };
+}
+
+function visibleTextOfNode(node: Node): string {
+  if (node.nodeType === 1 && (node as Element).hasAttribute(WEAVE_HIDDEN_ATTRIBUTE)) return "";
+  if (node.nodeType === 3) return (node as Text).data;
+  let out = "";
+  for (let index = 0; index < node.childNodes.length; index += 1) {
+    out += visibleTextOfNode(node.childNodes[index]);
+  }
+  return out;
+}
+
+function visibleTextOfRange(range: Range): string {
+  try {
+    const fragment = range.cloneContents();
+    const visible = visibleTextOfNode(fragment).trim();
+    if (visible) return visible;
+  } catch {
+    // Fall back to raw range text when cloning fails.
+  }
+  return range.toString().trim();
+}
+
+function textOffsetInBlock(
+  element: HTMLElement,
+  node: Node,
+  offset: number,
+  boundary: "start" | "end" = "start",
+): number {
+  if (node !== element && !element.contains(node)) return 0;
+  let targetNode: Node = node;
+  let targetOffset = offset;
+  const nodeEl = node.nodeType === 1 ? node as Element : node.parentElement;
+  const ignored = nodeEl?.closest(WEAVE_IGNORED_SELECTOR);
+  if (ignored && element.contains(ignored)) {
+    const hidden = ignored.closest(`[${WEAVE_DATA_ATTRIBUTE}]`)?.querySelector(`[${WEAVE_HIDDEN_ATTRIBUTE}]`);
+    if (hidden) {
+      targetNode = hidden;
+      targetOffset = boundary === "end" ? hidden.childNodes.length : 0;
+    } else if (ignored.parentNode) {
+      const parent = ignored.parentNode;
+      const childIndex = Array.prototype.indexOf.call(parent.childNodes, ignored);
+      targetNode = parent;
+      targetOffset = childIndex >= 0 ? childIndex : 0;
+    }
+  }
+  return sumSourceTextBefore(element, targetNode, targetOffset).count;
 }
 
 interface DomTextPosition {
@@ -247,8 +336,15 @@ interface DomTextPosition {
 }
 
 function domPositionAtRenderedOffset(element: HTMLElement, renderedOffset: number): DomTextPosition {
-  const targetOffset = Math.min(Math.max(0, renderedOffset), element.textContent?.length ?? 0);
-  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  const targetOffset = Math.min(Math.max(0, renderedOffset), sumSourceText(element));
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT, {
+    acceptNode(current) {
+      const parent = current.parentElement;
+      return parent?.closest(WEAVE_IGNORED_SELECTOR)
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_ACCEPT;
+    },
+  });
   let remaining = targetOffset;
   let lastTextNode: Node | null = null;
   let current = walker.nextNode();
@@ -271,8 +367,20 @@ function usableRangeRect(range: Range, last = false): DOMRect | null {
   return (last ? rects[rects.length - 1] : rects[0]) ?? null;
 }
 
+function weaveVisibleRectForNode(node: Node, last = false): DOMRect | null {
+  const el = node.nodeType === 1 ? node as Element : node.parentElement;
+  const hidden = el?.closest(`[${WEAVE_HIDDEN_ATTRIBUTE}]`);
+  if (!hidden) return null;
+  const en = hidden.closest(`[${WEAVE_DATA_ATTRIBUTE}]`)?.querySelector(`[${WEAVE_EN_ATTRIBUTE}]`);
+  if (!en) return null;
+  const rects = Array.from(en.getClientRects()).filter((rect) => (
+    Number.isFinite(rect.top) && Number.isFinite(rect.bottom) && rect.height > 0 && rect.width > 0
+  ));
+  return (last ? rects[rects.length - 1] : rects[0]) ?? null;
+}
+
 function rectAtRenderedOffset(element: HTMLElement, renderedOffset: number): DOMRect | null {
-  const length = element.textContent?.length ?? 0;
+  const length = sumSourceText(element);
   const offset = Math.min(Math.max(0, renderedOffset), length);
   const range = document.createRange();
 
@@ -280,6 +388,8 @@ function rectAtRenderedOffset(element: HTMLElement, renderedOffset: number): DOM
   // boundaries, where a collapsed range can resolve to the preceding line.
   for (let candidate = offset; candidate < Math.min(length, offset + 8); candidate += 1) {
     const start = domPositionAtRenderedOffset(element, candidate);
+    const weaveRect = weaveVisibleRectForNode(start.node);
+    if (weaveRect) return weaveRect;
     const end = domPositionAtRenderedOffset(element, candidate + 1);
     range.setStart(start.node, start.offset);
     range.setEnd(end.node, end.offset);
@@ -289,6 +399,8 @@ function rectAtRenderedOffset(element: HTMLElement, renderedOffset: number): DOM
 
   for (let candidate = offset; candidate > Math.max(0, offset - 8); candidate -= 1) {
     const start = domPositionAtRenderedOffset(element, candidate - 1);
+    const weaveRect = weaveVisibleRectForNode(start.node, true);
+    if (weaveRect) return weaveRect;
     const end = domPositionAtRenderedOffset(element, candidate);
     range.setStart(start.node, start.offset);
     range.setEnd(end.node, end.offset);
@@ -297,6 +409,8 @@ function rectAtRenderedOffset(element: HTMLElement, renderedOffset: number): DOM
   }
 
   const position = domPositionAtRenderedOffset(element, offset);
+  const weaveRect = weaveVisibleRectForNode(position.node);
+  if (weaveRect) return weaveRect;
   range.setStart(position.node, position.offset);
   range.collapse(true);
   return usableRangeRect(range);
@@ -328,7 +442,7 @@ function renderedOffsetFromCaretPoint(element: HTMLElement, x: number, y: number
 
 function renderedOffsetNearPoint(element: HTMLElement, x: number, y: number): number {
   const caretOffset = renderedOffsetFromCaretPoint(element, x, y);
-  const length = element.textContent?.length ?? 0;
+  const length = sumSourceText(element);
   if (caretOffset !== null) return Math.min(Math.max(0, caretOffset), length);
   if (length === 0) return 0;
 
@@ -428,6 +542,47 @@ function formatError(error: unknown) {
   return String(error);
 }
 
+function renderWeaveEnglishContent(
+  english: string,
+  entry: BlockWeave,
+  block: TextBookBlock,
+  automaticWords: Set<string>,
+  automaticExceptions: Set<string>,
+  markerStyle: MarkerStyleConfig,
+  readerFontFamily: string,
+): ReactNode {
+  if (automaticWords.size === 0) return english;
+  const segments = wordSegmenter
+    ? Array.from(wordSegmenter.segment(english)).filter((segment) => segment.isWordLike)
+    : Array.from(english.matchAll(/[\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*/gu))
+      .map((match) => ({ segment: match[0], index: match.index ?? 0 }));
+  const location = textLocation(
+    renderedOffsetToSourceOffset(block, entry.start, "start"),
+    renderedOffsetToSourceOffset(block, entry.end, "end"),
+  );
+  const matches = segments.filter((segment) => {
+    const normalized = normalizeInteractionText(segment.segment);
+    return automaticWords.has(normalized) && !automaticExceptions.has(`${normalized}\0${location}`);
+  });
+  if (matches.length === 0) return english;
+  const automaticStyle = effectiveAutomaticMarkerStyle(markerStyle);
+  const style = markerStyleCss(automaticStyle, markerFontFamily(automaticStyle.font, readerFontFamily), 1);
+  const out: ReactNode[] = [];
+  let cursor = 0;
+  for (const match of matches) {
+    if (match.index > cursor) out.push(english.slice(cursor, match.index));
+    const end = match.index + match.segment.length;
+    out.push(
+      <span key={`weave-auto:${entry.block}:${entry.start}:${match.index}`} style={style}>
+        {english.slice(match.index, end)}
+      </span>,
+    );
+    cursor = end;
+  }
+  if (cursor < english.length) out.push(english.slice(cursor));
+  return out;
+}
+
 function renderHighlightedBlock(
   block: TextBookBlock,
   highlights: Highlight[],
@@ -442,9 +597,13 @@ function renderHighlightedBlock(
   sentences: BlockSentence[] = NO_SENTENCES,
   weave: BlockWeave[] = NO_WEAVE,
 ): ReactNode[] {
-  // Swapped words wrap their segments exactly as glosses do; the two never
-  // overlap (one is English text, the other Chinese).
-  const pregloss: Array<BlockPregloss | BlockWeave> = weave.length === 0 ? preglossOnly : [...preglossOnly, ...weave];
+  // Never place passive/pregloss ruby over a weave span.
+  const filteredPregloss = weave.length === 0
+    ? preglossOnly
+    : preglossOnly.filter((entry) => !weave.some((w) => entry.start < w.end && entry.end > w.start));
+  const pregloss: Array<BlockPregloss | BlockWeave> = weave.length === 0
+    ? filteredPregloss
+    : [...filteredPregloss, ...weave];
   const manualRanges = highlights
     .flatMap((highlight, priority) => {
       const location = parseTextLocation(highlight.cfi_range);
@@ -555,28 +714,24 @@ function renderHighlightedBlock(
   }, []);
 
   const nodes: ReactNode[] = [];
-  // While a gloss's segments are being rendered they collect here, and the
+  // While a pregloss's segments are being rendered they collect here, and the
   // gloss wraps them once its last one is in.
   let glossChildren: ReactNode[] = [];
+  // For a weave entry, manual highlights (<mark>) and occurrence marks wrap
+  // the outer dual-track weave span rather than the zero-size hidden Chinese.
+  let weaveHighlight: Highlight | null = null;
+  let weaveAutoKind: "automatic" | "automaticFaded" | null = null;
   const pushNode = (node: ReactNode, gloss: number | undefined, next: number | undefined) => {
     const entry = gloss === undefined || gloss < 0 ? undefined : pregloss[gloss];
     if (!entry) {
       nodes.push(node);
       return;
     }
+    if ("placement" in entry) return;
     glossChildren.push(node);
     if (next === gloss) return;
     const children = glossChildren;
     glossChildren = [];
-    if ("placement" in entry) {
-      const { outer, inner } = weaveWrapperAttributes(entry.placement);
-      nodes.push(
-        <span key={`weave:${entry.block}:${entry.start}`} {...outer}>
-          <span {...inner}>{children}</span>
-        </span>,
-      );
-      return;
-    }
     const key = preglossKey(entry);
     const payload = preglossPayload(entry.item);
     // Over the per-screen cap: kept as a measurable plain span (the cap is
@@ -617,6 +772,78 @@ function renderHighlightedBlock(
           }}
         />,
       );
+    }
+    const activeEntry = segment.gloss === undefined || segment.gloss < 0 ? undefined : pregloss[segment.gloss];
+    if (activeEntry && "placement" in activeEntry) {
+      if (!weaveHighlight && segment.highlight) weaveHighlight = segment.highlight;
+      if (segment.kind === "automatic") weaveAutoKind = "automatic";
+      else if (segment.kind === "automaticFaded" && !weaveAutoKind) weaveAutoKind = "automaticFaded";
+      if (next !== segment.gloss) {
+        const { outer, inner, en } = weaveWrapperAttributes(activeEntry.placement);
+        const weaveNode = (
+          <span key={`weave:${activeEntry.block}:${activeEntry.start}`} {...outer}>
+            <span {...inner}>{block.text.slice(activeEntry.start, activeEntry.end)}</span>
+            <span {...en}>
+              {renderWeaveEnglishContent(
+                activeEntry.placement.item.english,
+                activeEntry,
+                block,
+                automaticWords,
+                automaticExceptions,
+                markerStyle,
+                readerFontFamily,
+              )}
+            </span>
+          </span>
+        );
+        const highlight = weaveHighlight;
+        const autoKind = weaveAutoKind;
+        weaveHighlight = null;
+        weaveAutoKind = null;
+        if (highlight) {
+          nodes.push(
+            <mark
+              key={`${highlight.id}:weave:${activeEntry.block}:${activeEntry.start}:${activeEntry.end}`}
+              className="cursor-pointer"
+              style={{
+                ...markerStyleCss(
+                  markerStyle.manual,
+                  markerFontFamily(markerStyle.manual.font, readerFontFamily),
+                ),
+              }}
+              onClick={(event) => {
+                event.stopPropagation();
+                onHighlightClick(
+                  highlight,
+                  event.currentTarget.getBoundingClientRect(),
+                  activeEntry.placement.item.english,
+                );
+              }}
+            >
+              {weaveNode}
+            </mark>,
+          );
+        } else if (autoKind) {
+          const faded = autoKind === "automaticFaded";
+          const configured = effectiveAutomaticMarkerStyle(markerStyle);
+          const automaticStyle = faded ? fadedLookupMarkStyle(configured) : configured;
+          nodes.push(
+            <span
+              key={`${autoKind}:weave:${activeEntry.block}:${activeEntry.start}:${activeEntry.end}`}
+              style={markerStyleCss(
+                automaticStyle,
+                markerFontFamily(automaticStyle.font, readerFontFamily),
+                faded ? FADED_LOOKUP_STRENGTH : 1,
+              )}
+            >
+              {weaveNode}
+            </span>,
+          );
+        } else {
+          nodes.push(weaveNode);
+        }
+      }
+      continue;
     }
     if (segment.kind === "automatic" || segment.kind === "automaticFaded") {
       const faded = segment.kind === "automaticFaded";
@@ -823,6 +1050,22 @@ function visibleBlockIndex(entries: RenderedBlockEntry[], targetTop: number) {
   return result;
 }
 
+function sectionIsMostlyHan(
+  document: TextBookDocument,
+  documentBlocks: TextBookBlock[],
+  sourceOffset: number,
+): boolean | null {
+  const section = tocIndexAtOffset(document, sourceOffset);
+  let sample = "";
+  for (const block of documentBlocks) {
+    if (tocIndexAtOffset(document, block.source_start) !== section) continue;
+    sample += block.text;
+    if (sample.length >= 4000) break;
+  }
+  if (!sample.trim()) return null;
+  return isMostlyHan(sample);
+}
+
 /**
  * One auto-analysis job's results for a text book, per section: pregloss
  * words and sentence translations share the backend's sections and windows.
@@ -907,15 +1150,17 @@ function useSectionGlosses<T>(
   // title line or a short chapter leaves the next ones in view too.
   const requestAt = useCallback((sourceOffset: number) => {
     if (!document || !enabled) return;
+    if (sectionIsMostlyHan(document, documentBlocks, sourceOffset) !== false) return;
     const first = tocIndexAtOffset(document, sourceOffset);
     const screenEnd = sourceOffset + PREGLOSS_SCREEN_CHARS;
     requestWindow(first, sourceOffset);
     for (let section = first + 1; section < document.toc.length; section += 1) {
       const { start } = sectionBounds(section);
       if (start >= screenEnd) break;
+      if (sectionIsMostlyHan(document, documentBlocks, start) !== false) continue;
       requestWindow(section, start);
     }
-  }, [document, enabled, sectionBounds, requestWindow]);
+  }, [document, documentBlocks, enabled, sectionBounds, requestWindow]);
 
   useEffect(() => {
     requestAtRef.current = requestAt;
@@ -983,6 +1228,8 @@ function TextBookReader({
   const weaveClaimedRef = useRef(new Map<number, Map<string, number>>());
   const weaveGenerationRef = useRef(0);
   const requestWeaveAtRef = useRef<((sourceOffset: number) => void) | null>(null);
+  const prevWeavePlanRef = useRef<{ byBlock: Map<number, BlockWeave[]>; anchors: Array<{ section: number; anchors: WeaveAnchor[] }> } | null>(null);
+  const weaveReanchoringRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const articleRef = useRef<HTMLElement>(null);
   const renderedBlocksRef = useRef<RenderedBlockEntry[]>([]);
@@ -1149,6 +1396,7 @@ function TextBookReader({
   }, [document]);
   const requestWeaveAt = useCallback((sourceOffset: number) => {
     if (!document || !weaveEnabled) return;
+    if (sectionIsMostlyHan(document, documentBlocks, sourceOffset) !== true) return;
     const generation = weaveGenerationRef.current;
     const section = tocIndexAtOffset(document, sourceOffset);
     const bounds = weaveSectionBounds(section);
@@ -1578,6 +1826,65 @@ function TextBookReader({
     };
   }, [document, isPaginated, navigateToLocation]);
 
+  // When weave placements appear, disappear, or change density in paginated
+  // mode, English text changes column counts before the reader's current
+  // offset. Re-anchor synchronously before paint so the reader stays on the
+  // same source location instead of drifting pages.
+  useLayoutEffect(() => {
+    const previous = prevWeavePlanRef.current;
+    prevWeavePlanRef.current = weavePlan;
+    if (!previous || previous === weavePlan) return;
+    if (previous.byBlock.size === 0 && weavePlan.byBlock.size === 0) return;
+    if (!document || !isPaginated || !progressReadyRef.current) return;
+    const anchor = initialLocationRef.current;
+    if (!anchor) return;
+    if (scrollFrameRef.current !== null) {
+      cancelAnimationFrame(scrollFrameRef.current);
+      scrollFrameRef.current = null;
+    }
+    if (paginationSettleTimerRef.current !== null) {
+      window.clearTimeout(paginationSettleTimerRef.current);
+      paginationSettleTimerRef.current = null;
+    }
+    weaveReanchoringRef.current = true;
+    updateRenderedBlockCache();
+    const restored = navigateToLocation(anchor, false, "auto");
+    let cancelled = false;
+    const frame = requestAnimationFrame(() => {
+      if (cancelled) return;
+      weaveReanchoringRef.current = false;
+      if (!restored) return;
+      const sourceEnd = documentBlocks[documentBlocks.length - 1]?.source_end ?? 0;
+      const sourceOffset = Math.min(Math.max(0, restored.start), sourceEnd);
+      const normalizedLocation = textLocation(sourceOffset);
+      initialLocationRef.current = normalizedLocation;
+      const tocIndex = tocIndexAtOffset(document, sourceOffset);
+      onProgress(
+        Math.min(100, Math.max(0, Math.round((sourceOffset / Math.max(1, sourceEnd)) * 100))),
+        normalizedLocation,
+        tocIndex,
+        {
+          chapterProgress: chapterProgressAtOffset(document, tocIndex, sourceOffset, sourceEnd),
+          page: paginationInfo(),
+        },
+      );
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      weaveReanchoringRef.current = false;
+    };
+  }, [
+    document,
+    documentBlocks,
+    isPaginated,
+    navigateToLocation,
+    onProgress,
+    paginationInfo,
+    updateRenderedBlockCache,
+    weavePlan,
+  ]);
+
   useEffect(() => {
     // `navigateToLocation` already returns null for every failure (no document,
     // unresolvable location, block not rendered); narrow it to the boolean the
@@ -1637,7 +1944,7 @@ function TextBookReader({
 
   const reportScrollProgress = useCallback(() => {
     const container = containerRef.current;
-    if (!container || !document || !progressReadyRef.current) return;
+    if (!container || !document || !progressReadyRef.current || weaveReanchoringRef.current) return;
     const containerRect = container.getBoundingClientRect();
     let sourceOffset: number | null = null;
 
@@ -1768,7 +2075,7 @@ function TextBookReader({
     range: Range,
     trigger: ReaderInteraction["trigger"],
   ): ReaderInteraction | null => {
-      const text = range.toString().trim();
+      const text = visibleTextOfRange(range);
       const normalizedText = normalizeInteractionText(text);
       if (!text || !normalizedText) return null;
       const startBlock = blockFromNode(range.startContainer);
@@ -1786,16 +2093,16 @@ function TextBookReader({
       if (!startBlockData || !endBlockData) return null;
       const start = renderedOffsetToSourceOffset(
         startBlockData,
-        textOffsetInBlock(startBlock, range.startContainer, range.startOffset),
+        textOffsetInBlock(startBlock, range.startContainer, range.startOffset, "start"),
         "start",
       );
       const end = renderedOffsetToSourceOffset(
         endBlockData,
-        textOffsetInBlock(endBlock, range.endContainer, range.endOffset),
+        textOffsetInBlock(endBlock, range.endContainer, range.endOffset, "end"),
         "end",
       );
       const locale = window.document.documentElement.lang || undefined;
-      const context = contextForRange(range, startBlock.textContent || text);
+      const context = contextForRange(range, visibleTextOfNode(startBlock) || text);
       return {
         trigger,
         kind: trigger === "word-menu"
@@ -1851,11 +2158,12 @@ function TextBookReader({
         return;
       }
     }
-    const weaveTarget = tapped("[data-weave]");
-    const weaveData = weaveTarget?.getAttribute("data-weave");
+    const weaveTarget = tapped(`[${WEAVE_DATA_ATTRIBUTE}]`);
+    const weaveData = weaveTarget?.getAttribute(WEAVE_DATA_ATTRIBUTE);
     if (weaveTarget && weaveData && onWeaveTap) {
       const range = window.document.createRange();
-      range.selectNodeContents(weaveTarget);
+      const enTarget = weaveTarget.querySelector(`[${WEAVE_EN_ATTRIBUTE}]`);
+      range.selectNodeContents(enTarget ?? weaveTarget);
       const interaction = interactionFromRange(range, "word-menu");
       if (interaction) {
         doubleClickSelectionRef.current = null;
@@ -2256,7 +2564,8 @@ function TextBookReader({
     const container = containerRef.current;
     const article = articleRef.current;
     if (!container || !article) return;
-    const nodes = Array.from(article.querySelectorAll<HTMLElement>("[data-pregloss-key]"));
+    const nodes = Array.from(article.querySelectorAll<HTMLElement>("[data-pregloss-key]"))
+      .filter((node) => !node.closest(`[${WEAVE_DATA_ATTRIBUTE}],[${WEAVE_EN_ATTRIBUTE}]`));
     if (nodes.length === 0) {
       setHiddenPregloss((current) => (current.size === 0 ? current : new Set()));
       return;
@@ -2312,6 +2621,35 @@ function TextBookReader({
       if (frame !== null) cancelAnimationFrame(frame);
     };
   }, [hasPregloss, layoutPregloss]);
+
+  useLayoutEffect(() => {
+    if (!hasWeave) return;
+    const article = articleRef.current;
+    if (!article) return;
+    const wrappers = Array.from(article.querySelectorAll<HTMLElement>("[data-weave-gloss]"));
+    if (wrappers.length === 0) return;
+    const shifts: Array<{ wrapper: HTMLElement; shift: number }> = [];
+    for (const wrapper of wrappers) {
+      const en = wrapper.querySelector<HTMLElement>(`[${WEAVE_EN_ATTRIBUTE}]`) ?? wrapper;
+      const rect = en.getBoundingClientRect();
+      if (!rect || (rect.width <= 0 && rect.height <= 0)) continue;
+      const glossWidth = parseFloat(window.getComputedStyle(wrapper, "::after").width);
+      if (!Number.isFinite(glossWidth) || glossWidth <= 0) continue;
+      const block = wrapper.closest<HTMLElement>("[data-text-source-start]") ?? article;
+      const midX = (rect.left + rect.right) / 2;
+      const midY = (rect.top + rect.bottom) / 2;
+      const containing = Array.from(block.getClientRects()).find((box) => (
+        box.left <= midX && midX <= box.right && box.top <= midY && midY <= box.bottom
+      )) ?? block.getBoundingClientRect();
+      const shift = clampWeaveGlossShift(rect.left, rect.right, glossWidth, containing.left, containing.right);
+      shifts.push({ wrapper, shift });
+    }
+    for (const { wrapper, shift } of shifts) {
+      const value = Math.abs(shift) >= 0.5 ? `${Math.round(shift)}px` : "";
+      if (value) wrapper.style.setProperty("--lantern-weave-gloss-shift", value);
+      else wrapper.style.removeProperty("--lantern-weave-gloss-shift");
+    }
+  }, [effectivePageColumns, hasWeave, renderedDocument]);
 
   return (
     <div

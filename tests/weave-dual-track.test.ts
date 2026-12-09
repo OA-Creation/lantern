@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import {
   WEAVE_CFI_IGNORE_ATTRIBUTE,
@@ -10,11 +12,13 @@ import {
   indexWeaveText,
   installWeave,
   planWeave,
+  planWeaveInBlocks,
   weaveCss,
   weaveWrapperAttributes,
   type VisibleWeave,
   type WeavePlacement,
 } from "../src/components/weave.ts";
+import { parseTextLocation, textLocation } from "../src/components/text-book-location.ts";
 
 // epubcfi.js reads NodeFilter off the global, the way it does inside the reader.
 (globalThis as { NodeFilter?: unknown }).NodeFilter = {
@@ -635,4 +639,171 @@ test("Overlayer visibleRects maps [data-weave-hidden] intersections to sibling [
     return r;
   };
   assert.deepEqual(visibleRects(afterOnlyRange), [afterRect]);
+});
+
+// Pure mirror of TextBookReader.tsx's source-offset calculation over a block DOM
+// tree that skips `[data-weave-en]` / `[data-cfi-ignore]` and snaps endpoints
+// inside `[data-weave-en]` back to sibling `[data-weave-hidden]`.
+function txtSumSourceText(node: FakeElement | FakeText): number {
+  if (node instanceof FakeElement && (node.hasAttribute(WEAVE_EN_ATTRIBUTE) || node.hasAttribute(WEAVE_CFI_IGNORE_ATTRIBUTE))) {
+    return 0;
+  }
+  if (node instanceof FakeText) return node.data.length;
+  return node.childNodes.reduce((sum, child) => sum + txtSumSourceText(child), 0);
+}
+
+function txtSumSourceTextBefore(
+  root: FakeElement | FakeText,
+  targetNode: FakeNode,
+  targetOffset: number,
+): { count: number; reached: boolean } {
+  if (root instanceof FakeElement && (root.hasAttribute(WEAVE_EN_ATTRIBUTE) || root.hasAttribute(WEAVE_CFI_IGNORE_ATTRIBUTE))) {
+    return { count: 0, reached: false };
+  }
+  if (root === targetNode) {
+    if (root instanceof FakeText) {
+      return { count: Math.min(Math.max(0, targetOffset), root.data.length), reached: true };
+    }
+    let count = 0;
+    const limit = Math.min(Math.max(0, targetOffset), root.childNodes.length);
+    for (let i = 0; i < limit; i += 1) count += txtSumSourceText(root.childNodes[i]);
+    return { count, reached: true };
+  }
+  if (root instanceof FakeText) return { count: root.data.length, reached: false };
+  let count = 0;
+  for (const child of root.childNodes) {
+    const result = txtSumSourceTextBefore(child, targetNode, targetOffset);
+    count += result.count;
+    if (result.reached) return { count, reached: true };
+  }
+  return { count, reached: false };
+}
+
+function txtOffsetInBlock(
+  blockEl: FakeElement,
+  node: FakeNode,
+  offset: number,
+  boundary: "start" | "end" = "start",
+): number {
+  let targetNode = node;
+  let targetOffset = offset;
+  const nodeEl = node instanceof FakeElement ? node : node.parentElement;
+  const ignored = nodeEl?.closest(`[${WEAVE_EN_ATTRIBUTE}],[${WEAVE_CFI_IGNORE_ATTRIBUTE}]`);
+  if (ignored && blockEl.contains(ignored)) {
+    const hidden = ignored.closest(`[${WEAVE_DATA_ATTRIBUTE}]`)?.querySelector(`[${WEAVE_HIDDEN_ATTRIBUTE}]`);
+    if (hidden) {
+      targetNode = hidden;
+      targetOffset = boundary === "end" ? hidden.childNodes.length : 0;
+    }
+  }
+  return txtSumSourceTextBefore(blockEl, targetNode, targetOffset).count;
+}
+
+test("TXT dual-track weave keeps textloc: identical whether weave is on or off (including <mark> outer wrap)", () => {
+  const blockStart = 1000;
+  const text = `他犹豫了很久，终于推开了那扇门。${FILLER}`;
+  const { placed } = planWeaveInBlocks([{ start: blockStart, text }], [makeItem("犹豫", "hesitate", { needsAnchor: true })]);
+  assert.equal(placed.length, 1);
+  const entry = placed[0];
+  const { outer, inner, en } = weaveWrapperAttributes(entry.placement);
+
+  // Plain TXT block (weave off).
+  const plainSetup = createFakeDocument([text]);
+  const plainP = plainSetup.body.childNodes[0] as FakeElement;
+  const plainText = plainSetup.texts[0];
+
+  // Dual-track TXT block (weave on) with <mark> wrapping the ENTIRE outer weave span.
+  const weaveSetup = createFakeDocument([""]);
+  const weaveP = weaveSetup.body.childNodes[0] as FakeElement;
+  weaveP.childNodes = [];
+  const head = weaveSetup.rawDoc.createTextNode(text.slice(0, entry.start));
+  const mark = weaveSetup.rawDoc.createElement("mark");
+  const outerSpan = weaveSetup.rawDoc.createElement("span");
+  Object.entries(outer).forEach(([k, v]) => outerSpan.setAttribute(k, v));
+  const innerSpan = weaveSetup.rawDoc.createElement("span");
+  Object.entries(inner).forEach(([k, v]) => innerSpan.setAttribute(k, v));
+  const hiddenText = weaveSetup.rawDoc.createTextNode(text.slice(entry.start, entry.end));
+  innerSpan.append(hiddenText);
+  const enSpan = weaveSetup.rawDoc.createElement("span");
+  Object.entries(en).forEach(([k, v]) => enSpan.setAttribute(k, v));
+  const enText = weaveSetup.rawDoc.createTextNode(entry.placement.item.english);
+  enSpan.append(enText);
+  outerSpan.append(innerSpan, enSpan);
+  mark.append(outerSpan);
+  const tail = weaveSetup.rawDoc.createTextNode(text.slice(entry.end));
+  weaveP.append(head, mark, tail);
+
+  // Source text length ignores [data-weave-en].
+  assert.equal(txtSumSourceText(weaveP), txtSumSourceText(plainP));
+  assert.equal(indexWeaveText(weaveSetup.doc).text, text);
+
+  const locOf = (
+    p: FakeElement,
+    sNode: FakeNode,
+    sOff: number,
+    eNode: FakeNode,
+    eOff: number,
+  ) => textLocation(
+    blockStart + txtOffsetInBlock(p, sNode, sOff, "start"),
+    blockStart + txtOffsetInBlock(p, eNode, eOff, "end"),
+  );
+
+  const tailWordStart = text.indexOf("推开");
+  const tailWordEnd = tailWordStart + 2;
+  const tailLocalStart = tail.data.indexOf("推开");
+  const tailLocalEnd = tailLocalStart + 2;
+
+  // 1. Before weave span.
+  assert.equal(
+    locOf(weaveP, head, 0, head, 1),
+    locOf(plainP, plainText, 0, plainText, 1),
+  );
+  // 2. Selecting inside [data-weave-en] snaps to the exact same textloc: as the original Chinese word.
+  assert.equal(
+    locOf(weaveP, enText, 0, enText, enText.data.length),
+    locOf(plainP, plainText, entry.start, plainText, entry.end),
+  );
+  // 3. Spanning across the highlighted dual-track weave span.
+  assert.equal(
+    locOf(weaveP, head, 0, tail, tailLocalEnd),
+    locOf(plainP, plainText, 0, plainText, tailWordEnd),
+  );
+  // 4. After the weave span: English length does not shift downstream textloc:.
+  const afterLoc = locOf(weaveP, tail, tailLocalStart, tail, tailLocalEnd);
+  assert.equal(afterLoc, locOf(plainP, plainText, tailWordStart, plainText, tailWordEnd));
+  assert.deepEqual(parseTextLocation(afterLoc), {
+    version: 2,
+    start: blockStart + tailWordStart,
+    end: blockStart + tailWordEnd,
+  });
+});
+
+test("TextBookReader.tsx implements dual-track weave, outer <mark>, [data-weave-en] exclusion, and weavePlan pagination re-anchoring", () => {
+  const source = readFileSync(
+    path.join(import.meta.dirname, "../src/components/TextBookReader.tsx"),
+    "utf8",
+  );
+
+  // B.6: dual-track weave rendering uses { outer, inner, en } and skips [data-weave-en] in offsets.
+  assert.match(source, /const \{ outer, inner, en \} = weaveWrapperAttributes\(activeEntry\.placement\);/);
+  assert.match(source, /<span \{\.\.\.inner\}>\{block\.text\.slice\(activeEntry\.start, activeEntry\.end\)\}<\/span>/);
+  assert.match(source, /<span \{\.\.\.en\}>/);
+  assert.match(source, /function sumSourceText\(node: Node\)/);
+  assert.match(source, /isWeaveIgnoredNode\(root\)/);
+  assert.match(source, /parent\?\.closest\(WEAVE_IGNORED_SELECTOR\)/);
+
+  // B.7: manual highlight <mark> wraps weaveNode on the outside, never buried inside [data-weave-hidden].
+  assert.match(source, /<mark[\s\S]*?>\s*\{weaveNode\}\s*<\/mark>/);
+
+  // B.8: pregloss/passive layout excludes weave spans and requests are gated by sectionIsMostlyHan.
+  assert.match(source, /const filteredPregloss = weave\.length === 0[\s\S]*?!weave\.some/);
+  assert.match(source, /!node\.closest\(`\[\$\{WEAVE_DATA_ATTRIBUTE\}\],\[\$\{WEAVE_EN_ATTRIBUTE\}\]`\)/);
+  assert.match(source, /sectionIsMostlyHan\(document, documentBlocks, sourceOffset\) !== false/);
+  assert.match(source, /sectionIsMostlyHan\(document, documentBlocks, sourceOffset\) !== true/);
+
+  // B.9: weavePlan change triggers synchronous useLayoutEffect pagination re-anchoring without losing anchor.
+  assert.match(source, /prevWeavePlanRef\.current = weavePlan;/);
+  assert.match(source, /weaveReanchoringRef\.current = true;/);
+  assert.match(source, /navigateToLocation\(anchor, false, "auto"\)/);
+  assert.match(source, /if \(!container \|\| !document \|\| !progressReadyRef\.current \|\| weaveReanchoringRef\.current\) return;/);
 });
