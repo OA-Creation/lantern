@@ -434,10 +434,15 @@ function referencesEarlierTurn(instruction) {
 
 /** Mirror `src-tauri/src/commands/ai/routing.rs:522-566` (`is_open_book_question`) */
 function isOpenBookQuestion(value) {
-  if (isLocalDeicticReference(value) || isCurrentPassageRequest(value) || referencesEarlierTurn(value)) {
+  const lower = value.toLowerCase();
+  if (
+    isLocalDeicticReference(value) ||
+    isCurrentPassageRequest(value) ||
+    referencesEarlierTurn(value) ||
+    isSingleWordLookup(lower)
+  ) {
     return false;
   }
-  const lower = value.toLowerCase();
   const compact = lower.replace(/\s+/g, "");
   return (
     [
@@ -915,18 +920,15 @@ function buildChatAssembly(scenario, bookSpec, sections) {
       : null;
     focusWord = focusWordFor(scenario.cardResultJson?.sourceText || scenario.selection?.text);
   } else if (scenario.entry === "explain_popover_followup") {
-    // Legacy ExplainPopover packing kept for S06 control assertion (`Context: ...`);
-    // note ExplainPopover.tsx:523-530 + Reader.tsx:4399-4408 migrated to structured
-    // sentenceContext + analysis in #410 (tracked in RESULT.md).
-    attachedQuote = {
-      text: [
-        `Text: ${scenario.selection?.text ?? ""}`,
-        scenario.selection?.sentence ? `Context: ${scenario.selection.sentence}` : "",
-        scenario.priorAnswer ? `Explanation: ${scenario.priorAnswer}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n\n"),
-    };
+    // Mirrors ExplainPopover.tsx:521-530 + Reader.tsx:4399-4407 (since #410):
+    // text, focusWord, `Explanation: ...` as analysis, and the sentence context.
+    if (scenario.selection?.text) {
+      attachedQuote = {
+        text: scenario.selection.text,
+        ...selectionSentenceContextOf(scenario.selection),
+      };
+    }
+    attachedAnalysis = scenario.priorAnswer ? `Explanation: ${scenario.priorAnswer}` : null;
     focusWord = focusWordFor(scenario.selection?.text);
   } else if (scenario.entry === "chat_detail_view") {
     // Mirrors ChatDetailView.tsx:46-58 & chat-detail-helpers.ts:45-55 (`deriveBookIdentity`):

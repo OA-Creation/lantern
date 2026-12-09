@@ -520,13 +520,16 @@ pub(super) fn references_earlier_turn(instruction: &str) -> bool {
 /// events ("前面发生了什么") — route to `ChatRoute::Generic` so book-wide
 /// retrieval (under spoiler protection) and `classify_ambiguous_intent` can run.
 fn is_open_book_question(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    // A word question stays a word question even when it says 「上次查的」:
+    // asking what a word means is not asking what happened earlier in the book.
     if is_local_deictic_reference(value)
         || is_current_passage_request(value)
         || references_earlier_turn(value)
+        || is_single_word_lookup(&lower)
     {
         return false;
     }
-    let lower = value.to_lowercase();
     let compact: String = lower
         .chars()
         .filter(|character| !character.is_whitespace())
@@ -1853,6 +1856,16 @@ mod tests {
                 "{list_question}"
             );
         }
+    }
+
+    #[test]
+    fn a_word_question_mentioning_an_earlier_lookup_is_not_an_open_book_question() {
+        let question = "frugal 这个英文单词是什么意思？和上次查的 economical 有什么区别？";
+        assert!(!is_open_book_question(question));
+        assert_eq!(
+            classify_chat_route(question, Some(3), None, false),
+            ChatRoute::CurrentSection
+        );
     }
 
     #[test]

@@ -263,7 +263,7 @@
       },
       "userQuestion": "pervaded 和 filled 换着用在这里语气差在哪？",
       "promptChecks": {
-        "mustContain": ["Context: I know not how it was", "pervaded my spirit", "[Q1] (from: Jane Eyre)"],
+        "mustContain": ["Sentence containing selection: I know not how it was", "pervaded my spirit", "[Q1] (from: Jane Eyre)"],
         "mustNotContain": []
       },
       "responseChecks": {
@@ -602,8 +602,6 @@
         "spoilerGuard": true
       },
       "userQuestion": "frugal 这个英文单词是什么意思？和上次查的 economical 有什么区别？",
-      "expectedDefect": true,
-      "defectRef": "#7",
       "knownDefect": "routing.rs:104 is_single_word_lookup 只匹配连续字面量「这个单词/这个词」，被「英文」隔开后返回 false，误判为整章生词列表扫描 (CurrentSectionVocabulary)！",
       "promptChecks": {
         "expectedRoute": "current_section",
