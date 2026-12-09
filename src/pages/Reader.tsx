@@ -61,6 +61,9 @@ import {
   normalizeInteractionText,
   selectedRange,
   selectionSentenceContextOf,
+  visibleTextOfRange,
+  cfiRangeOf,
+  rangeLocale,
   sentenceContextForRange,
   serializableRect,
   withInheritedContext,
@@ -109,7 +112,6 @@ import {
   isSentenceLookup,
   type SentenceGlossCardItem,
 } from "../components/sentence-gloss";
-import WeaveCard, { type WeaveCardAction } from "../components/learning-card/WeaveCard";
 import { WEAVE_CHANGED_EVENT, type WeaveCardItem } from "../components/weave";
 import { useReaderOcr } from "./reader/useReaderOcr";
 import {
@@ -223,6 +225,27 @@ const isStandaloneWindow = appWindow.label.startsWith("reader-");
 interface TextReaderProgressDetails {
   chapterProgress: number;
   page?: ReaderPageInfo;
+}
+
+/**
+ * The one line a word menu shows under the dictionary for a word the page
+ * already explained: a pregloss meaning, or the Chinese a swap replaced.
+ */
+interface MenuGloss {
+  interaction: ReaderInteraction;
+  text: string;
+  /** A vocabulary-list word: labelled 生词本, no 「我会了」. */
+  saved: boolean;
+  /** The line is a swap's original Chinese (labelled 原文). */
+  original?: boolean;
+  /** The word under the pointer, looked up when the whole phrase is not in the dictionary. */
+  tappedWord?: string;
+  /** The meaning 收词 saves with; null saves the way an ordinary word does. */
+  saveGloss: string | null;
+  /** Save with the sentence the word sits in, not the whole paragraph. */
+  saveSentence?: boolean;
+  /** Tells the backend whether the reader knows it; null when there is no word to know (a swapped sentence). */
+  feedback: ((known: boolean, source: "know_button" | "lookup") => Promise<unknown>) | null;
 }
 
 export default function Reader() {
@@ -691,7 +714,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const getViewportText = useCallback((): string | undefined => {
     try {
       const range = viewRef.current?.lastLocation?.range as Range | undefined;
-      const text = range?.toString().trim();
+      const text = range ? visibleTextOfRange(range).trim() : "";
       return text || undefined;
     } catch {
       return undefined;
@@ -713,13 +736,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       for (const content of view?.renderer?.getContents?.() ?? []) {
         const doc = content?.doc as Document | undefined;
         const range = doc ? selectedRange(doc) : null;
-        const text = range?.toString().trim();
+        const text = range ? visibleTextOfRange(range).trim() : "";
         if (!range || !text) continue;
-        const locale = doc?.documentElement.lang || undefined;
+        const locale = rangeLocale(range, doc?.documentElement.lang || undefined);
         const sentenceContext = sentenceContextForRange(range, text, locale);
         return {
           text,
-          cfi: view?.getCFI(content.index, range) || undefined,
+          cfi: view?.getCFI(content.index, cfiRangeOf(range)) || undefined,
           focusWord: focusWordFor(text),
           ...sentenceContext,
         };
@@ -729,7 +752,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       const textBookRoot = document.querySelector(".text-book-reader");
       const textRange = textBookRoot ? selectedRange(document) : null;
       const textSelection = textRange && textBookRoot?.contains(textRange.commonAncestorContainer)
-        ? textRange.toString().trim()
+        ? visibleTextOfRange(textRange).trim()
         : "";
       if (textRange && textSelection) {
         const locale = document.documentElement.lang || undefined;
@@ -1245,27 +1268,71 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // pronunciation, quick actions — with the in-sentence meaning as one line
   // under the dictionary (maple, 2026-12-08, 1B). Tied to the interaction it
   // came with, so any other menu shows without it.
-  const [menuGloss, setMenuGloss] = useState<{ interaction: ReaderInteraction; item: PreglossItemPayload; saved: boolean; tappedWord?: string } | null>(null);
-  const openPreglossCard = useCallback((interaction: ReaderInteraction, data: string, tap?: PreglossTap) => {
-    try {
-      const item = JSON.parse(data) as PreglossItemPayload;
-      if (item && typeof item.lemma === "string" && typeof item.gloss === "string") {
-        cancelPendingWordClick();
-        cancelPendingSelectionMenu();
-        setMenuGloss({ interaction, item, saved: Boolean(tap?.saved), tappedWord: tap?.tappedWord });
-        loadMarkState(interaction);
-        setContextMenu(interaction);
-      }
-    } catch {
-      // A wrapper whose payload does not parse is just a word.
-    }
-  }, [cancelPendingSelectionMenu, cancelPendingWordClick, loadMarkState]);
-  const activeGloss = menuGloss && menuGloss.interaction === contextMenu ? menuGloss : null;
+  //
+  // A tap on a swap's English (中文替换) opens the same menu, with the Chinese
+  // it replaced as that line (maple, 2026-12-09, PR-4).
+  const [menuGloss, setMenuGloss] = useState<MenuGloss | null>(null);
   const sendPreglossFeedback = useCallback((item: PreglossItemPayload, known: boolean, source: "know_button" | "lookup") => (
     invoke("pregloss_feedback", {
       input: { lemma: item.lemma, kind: item.kind, level: item.level, known, source, bookId: bookId ?? null },
     }).then(() => window.dispatchEvent(new Event(PREGLOSS_CHANGED_EVENT)))
   ), [bookId]);
+  const sendWeaveFeedback = useCallback((item: WeaveCardItem, known: boolean, source: "know_button" | "lookup") => (
+    invoke("pregloss_feedback", {
+      input: { lemma: item.lemma, kind: "new_word", level: item.level, known, source, bookId: bookId ?? null },
+    }).then(() => {
+      // Knowing it takes the swap off the page; not knowing it changes nothing there.
+      if (known) window.dispatchEvent(new Event(WEAVE_CHANGED_EVENT));
+    })
+  ), [bookId]);
+  const showMenuGloss = useCallback((gloss: MenuGloss) => {
+    cancelPendingWordClick();
+    cancelPendingSelectionMenu();
+    setMenuGloss(gloss);
+    loadMarkState(gloss.interaction);
+    setContextMenu(gloss.interaction);
+  }, [cancelPendingSelectionMenu, cancelPendingWordClick, loadMarkState]);
+  const openPreglossCard = useCallback((interaction: ReaderInteraction, data: string, tap?: PreglossTap) => {
+    try {
+      const item = JSON.parse(data) as PreglossItemPayload;
+      if (item && typeof item.lemma === "string" && typeof item.gloss === "string") {
+        showMenuGloss({
+          interaction,
+          text: item.gloss,
+          saved: Boolean(tap?.saved),
+          tappedWord: tap?.tappedWord,
+          saveGloss: item.gloss,
+          feedback: (known, source) => sendPreglossFeedback(item, known, source),
+        });
+      }
+    } catch {
+      // A wrapper whose payload does not parse is just a word.
+    }
+  }, [sendPreglossFeedback, showMenuGloss]);
+  // Opening the menu is not itself a "don't know": a dictionary glance counts
+  // as one (handleDictionaryGlance), and 解释 / 收词 / 我会了 say the rest.
+  const openWeaveCard = useCallback((interaction: ReaderInteraction, data: string, tappedWord?: string) => {
+    try {
+      const item = JSON.parse(data) as WeaveCardItem;
+      if (item && typeof item.lemma === "string" && typeof item.english === "string" && typeof item.quote === "string") {
+        // In a swapped sentence the menu is about the tapped word, so the
+        // sentence's Chinese is context, not that word's meaning.
+        showMenuGloss({
+          interaction: { ...interaction, weaveQuote: item.quote },
+          text: item.quote,
+          saved: !item.sentence && item.inVocab,
+          original: true,
+          tappedWord,
+          saveGloss: item.sentence ? null : item.quote,
+          saveSentence: true,
+          feedback: item.sentence ? null : (known, source) => sendWeaveFeedback(item, known, source),
+        });
+      }
+    } catch {
+      // A wrapper whose payload does not parse is just a word.
+    }
+  }, [sendWeaveFeedback, showMenuGloss]);
+  const activeGloss = menuGloss && menuGloss.interaction === contextMenu ? menuGloss : null;
 
   // A tap on a sentence's translation line. Like the pregloss card, local
   // and instant; 详细讲讲 hands the sentence to the ordinary lookup card.
@@ -1307,50 +1374,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     if (!translation || !sentenceGlossEnabled || !isSentenceLookup(translation.text)) return;
     void sentenceGlossFeedback(translation.text, null, false, "lookup").catch(() => {});
   }, [sentenceGlossEnabled, sentenceGlossFeedback, translation]);
-  // A tap on a swapped word. Opening the card is itself the "don't know"
-  // signal; the page is only redrawn once the reader answers.
-  const [weaveCard, setWeaveCard] = useState<{ interaction: ReaderInteraction; item: WeaveCardItem } | null>(null);
-  const weaveFeedback = useCallback((item: WeaveCardItem, known: boolean, source: "know_button" | "lookup") => invoke("pregloss_feedback", {
-    input: { lemma: item.lemma, kind: "new_word", level: item.level, known, source, bookId: bookId ?? null },
-  }), [bookId]);
-  const openWeaveCard = useCallback((interaction: ReaderInteraction, data: string) => {
-    try {
-      const item = JSON.parse(data) as WeaveCardItem;
-      if (item && typeof item.lemma === "string" && typeof item.english === "string" && typeof item.quote === "string") {
-        setContextMenu(null);
-        setWeaveCard({ interaction, item });
-        // A sentence is not a word the reader can know or not.
-        if (!item.sentence) void weaveFeedback(item, false, "lookup").catch(() => {});
-      }
-    } catch {
-      // A wrapper whose payload does not parse is just a word.
-    }
-  }, [weaveFeedback]);
-  const closeWeaveCard = useCallback(() => setWeaveCard(null), []);
-  const handleWeaveAction = useCallback(async (action: WeaveCardAction) => {
-    if (!weaveCard) return;
-    const { interaction, item } = weaveCard;
-    try {
-      if (action === "know") {
-        await weaveFeedback(item, true, "know_button");
-      } else {
-        await saveVocabWord({
-          bookId: bookId ?? null,
-          word: item.english,
-          gloss: item.quote,
-          contextSentence: interaction.context || null,
-          cfi: interaction.location || null,
-        });
-        window.dispatchEvent(new CustomEvent("vocab-changed", { detail: { bookId, cfi: interaction.location, word: item.english } }));
-      }
-      window.dispatchEvent(new Event(WEAVE_CHANGED_EVENT));
-      setWeaveCard(null);
-    } catch (error) {
-      console.error("Weave card action failed:", error);
-      setReaderToast(t("learningCard.weave.failed"));
-    }
-  }, [bookId, t, weaveCard, weaveFeedback]);
-
   const handleLookupSuccess = useCallback((interaction: ReaderInteraction) => {
     // A completed lookup is the strongest engagement signal, and also the
     // §2.1/§2.4 trigger that upweights the OTHER words on this screen — see
@@ -4124,12 +4147,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             setContextMenu(null);
           }}
           gloss={activeGloss ? {
-            text: activeGloss.item.gloss,
+            text: activeGloss.text,
             saved: activeGloss.saved,
-            onKnow: activeGloss.saved ? undefined : () => {
-              const item = activeGloss.item;
+            original: activeGloss.original,
+            onKnow: activeGloss.saved || !activeGloss.feedback ? undefined : () => {
+              const feedback = activeGloss.feedback!;
               setContextMenu(null);
-              sendPreglossFeedback(item, true, "know_button").catch((error) => {
+              feedback(true, "know_button").catch((error) => {
                 console.error("Pregloss feedback failed:", error);
                 setReaderToast(t("learningCard.pregloss.failed"));
               });
@@ -4137,7 +4161,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           } : undefined}
           dictionaryFallback={activeGloss?.tappedWord}
           onExplain={() => {
-            if (activeGloss && !activeGloss.saved) void sendPreglossFeedback(activeGloss.item, false, "lookup").catch(() => {});
+            if (activeGloss?.feedback && !activeGloss.saved) void activeGloss.feedback(false, "lookup").catch(() => {});
             openLearningCard({ ...contextMenu, trigger: "word-quick-lookup" });
             setContextMenu(null);
           }}
@@ -4160,7 +4184,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             ? (definition) => handleDictionaryGlance(contextMenu, definition)
             : undefined}
           onLookup={() => {
-            if (activeGloss && !activeGloss.saved) void sendPreglossFeedback(activeGloss.item, false, "lookup").catch(() => {});
+            if (activeGloss?.feedback && !activeGloss.saved) void activeGloss.feedback(false, "lookup").catch(() => {});
             openLearningCard({ ...contextMenu, trigger: "word-quick-lookup" });
             setContextMenu(null);
           }}
@@ -4187,17 +4211,28 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           }}
           onSave={() => {
             if (!bookId) return;
-            if (activeGloss) {
+            // A swap's word is saved with the sentence as the page shows it
+            // (English, or Chinese with the English in it).
+            const contextSentence = activeGloss?.saveSentence
+              ? selectionSentenceContextOf(contextMenu)?.sentence ?? contextMenu.context
+              : contextMenu.context;
+            // Saving a swapped word says the reader did not know it.
+            if (activeGloss?.original && activeGloss.feedback && !activeGloss.saved) {
+              void activeGloss.feedback(false, "lookup").catch(() => {});
+            }
+            if (activeGloss?.saveGloss) {
               // Saved with the meaning it had in this sentence, as the old
               // pregloss card did.
+              const original = activeGloss.original;
               saveVocabWord({
                 bookId,
                 word: contextMenu.text,
-                gloss: activeGloss.item.gloss,
-                contextSentence: contextMenu.context || null,
+                gloss: activeGloss.saveGloss,
+                contextSentence: contextSentence || null,
                 cfi: contextMenu.location || null,
               }).then(() => {
                 window.dispatchEvent(new CustomEvent("vocab-changed", { detail: { bookId, cfi: contextMenu.location, word: contextMenu.text } }));
+                if (original) window.dispatchEvent(new Event(WEAVE_CHANGED_EVENT));
               }).catch((error) => {
                 console.error("Failed to save pregloss word:", error);
                 setReaderToast(t("learningCard.pregloss.failed"));
@@ -4208,7 +4243,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             collectWord({
               bookId,
               word: contextMenu.text,
-              contextSentence: contextMenu.context,
+              contextSentence,
               cfi: contextMenu.location,
             }).then(() => {
               window.dispatchEvent(new CustomEvent("vocab-changed", { detail: { bookId, cfi: contextMenu.location, word: contextMenu.text } }));
@@ -4369,16 +4404,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           onClose={closeSentenceGlossCard}
         />
       )}
-      {weaveCard && bookId && (
-        <WeaveCard
-          key={`${weaveCard.interaction.location}:${weaveCard.item.lemma}`}
-          interaction={weaveCard.interaction}
-          item={weaveCard.item}
-          onAction={handleWeaveAction}
-          onClose={closeWeaveCard}
-        />
-      )}
-
       <Presence>{customAction && bookId && (
         <Suspense fallback={null}>
           <ExplainPopover

@@ -3,6 +3,7 @@ import {
   type MutableRefObject,
 } from "react";
 import {
+  cfiRangeOf,
   classifySelection,
   contextForRange,
   expandRangeToWordBoundaries,
@@ -10,12 +11,15 @@ import {
   isInteractiveReaderTarget,
   normalizeInteractionText,
   rangeFromSelectionSnapshotAtPoint,
+  rangeLocale,
   replaceDocumentSelection,
   selectedRange,
   sentenceContextForRange,
   snapshotSelectionRange,
   tripleClickRangeAtPoint,
   viewportRectForRange,
+  visibleTextOfRange,
+  weaveQuoteOfRange,
   wordRangeAtPoint,
   type ReaderInteraction,
   type ReaderSelectionSnapshot,
@@ -102,8 +106,11 @@ interface ReaderInteractionsOptions {
   openPreglossCard?(interaction: ReaderInteraction, data: string, tap?: PreglossTap): void;
   /** A tap on a sentence translation line; `data` is its `data-sentence-gloss` JSON. */
   openSentenceGlossCard?(interaction: ReaderInteraction, data: string): void;
-  /** A tap on a swapped word; `data` is the wrapper's `data-weave` JSON. */
-  openWeaveCard?(interaction: ReaderInteraction, data: string): void;
+  /**
+   * A tap on a swap's English; `data` is the wrapper's `data-weave` JSON and
+   * `tappedWord` the English word under the pointer.
+   */
+  openWeaveCard?(interaction: ReaderInteraction, data: string, tappedWord?: string): void;
   setContextMenu(value: ReaderInteraction | null): void;
   onMissingPdfTextIntent(pageIndex: number): void;
   handleZoom(delta: number): void;
@@ -240,11 +247,11 @@ export function useReaderInteractions({
       if (!supportsSelection) return null;
       const range = selectedRange(doc);
       if (!range) return null;
-      const text = range.toString().trim();
+      const text = visibleTextOfRange(range).trim();
       const normalizedText = normalizeInteractionText(text);
-      const location = view.getCFI(index, range);
+      const location = view.getCFI(index, cfiRangeOf(range));
       if (!text || !normalizedText || !location) return null;
-      const locale = doc.documentElement.lang || undefined;
+      const locale = rangeLocale(range, doc.documentElement.lang || undefined);
       const context = contextForRange(range, text);
       return {
         trigger,
@@ -258,6 +265,7 @@ export function useReaderInteractions({
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
         locale,
+        weaveQuote: weaveQuoteOfRange(range),
       };
     };
 
@@ -277,11 +285,11 @@ export function useReaderInteractions({
       range: Range,
       viaSelection: boolean,
     ): ReaderInteraction | null => {
-      const text = range.toString().trim();
+      const text = visibleTextOfRange(range).trim();
       const normalizedText = normalizeInteractionText(text);
-      const location = view.getCFI(index, range);
+      const location = view.getCFI(index, cfiRangeOf(range));
       if (!text || !normalizedText || !location) return null;
-      const locale = doc.documentElement.lang || undefined;
+      const locale = rangeLocale(range, doc.documentElement.lang || undefined);
       const context = contextForRange(range, text);
       return {
         trigger: viaSelection ? "selection-menu" : "word-menu",
@@ -295,6 +303,7 @@ export function useReaderInteractions({
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
         locale,
+        weaveQuote: weaveQuoteOfRange(range),
       };
     };
 
@@ -667,6 +676,16 @@ export function useReaderInteractions({
       handlePageTurnMouseDown(event);
     }, true);
     doc.addEventListener("contextmenu", handlePageTurnContextMenu, true);
+    // Copy gives what the page shows: a swap's English, not the hidden
+    // Chinese kept beside it as the position anchor.
+    doc.addEventListener("copy", (event: ClipboardEvent) => {
+      const range = selectedRange(doc);
+      if (!range || !event.clipboardData) return;
+      const visible = visibleTextOfRange(range);
+      if (visible === range.toString()) return;
+      event.clipboardData.setData("text/plain", visible);
+      event.preventDefault();
+    });
     doc.addEventListener("wheel", handlePageTurnWheel, { passive: false });
 
     doc.addEventListener("click", (event: MouseEvent) => {
@@ -703,15 +722,25 @@ export function useReaderInteractions({
       // the meaning is already on hand, and the card is where the reader says
       // "这个我会". Same on every width — it is a direct tap on a word either way.
       // A swapped word opens its card the same way.
+      // A swap's English is real text: a tap opens the ordinary word menu on
+      // it, with the Chinese it replaced as the menu's gloss line. A swapped
+      // word or phrase is looked up whole (the tapped word is the fallback);
+      // in a swapped sentence the tapped word is the lookup.
       const weaveTarget = (event.target as Element | null)?.closest?.("[data-weave]");
       const weaveData = weaveTarget?.getAttribute("data-weave");
-      if (weaveTarget && weaveData && openWeaveCard) {
-        const range = doc.createRange();
-        range.selectNodeContents(weaveTarget);
-        const interaction = interactionForRange(range, false);
+      const weaveEnglish = weaveTarget?.querySelector("[data-weave-en]");
+      if (weaveTarget && weaveData && weaveEnglish && openWeaveCard) {
+        const tapped = wordRangeAtPoint(doc, event.clientX, event.clientY, "en");
+        const tappedWord = tapped && weaveEnglish.contains(tapped.commonAncestorContainer) ? tapped : null;
+        let range: Range | null = tappedWord;
+        if (!weaveTarget.hasAttribute("data-weave-sentence")) {
+          range = doc.createRange();
+          range.selectNodeContents(weaveEnglish);
+        }
+        const interaction = range ? interactionForRange(range, false) : null;
         if (interaction) {
           event.preventDefault();
-          openWeaveCard(interaction, weaveData);
+          openWeaveCard(interaction, weaveData, tappedWord?.toString().trim() || undefined);
           return;
         }
       }
@@ -872,11 +901,11 @@ export function useReaderInteractions({
         doc.documentElement.lang || undefined,
       );
       if (!range) return;
-      const text = range.toString().trim();
-      const location = view.getCFI(index, range);
+      const text = visibleTextOfRange(range).trim();
+      const location = view.getCFI(index, cfiRangeOf(range));
       const normalizedText = normalizeInteractionText(text);
       if (!text || !normalizedText || !location) return;
-      const locale = doc.documentElement.lang || undefined;
+      const locale = rangeLocale(range, doc.documentElement.lang || undefined);
       const context = contextForRange(range, text);
       const interaction: ReaderInteraction = {
         trigger: "word-quick-lookup",
@@ -890,6 +919,7 @@ export function useReaderInteractions({
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
         locale,
+        weaveQuote: weaveQuoteOfRange(range),
       };
       if (!doubleClickQuickLookupRef.current) {
         if (handleReaderBinding("mouse:double", interaction)) event.preventDefault();
@@ -952,9 +982,9 @@ export function useReaderInteractions({
         // Turned off, the gesture is free to carry a bound action instead. The
         // range still says what that action applies to, even though the reader
         // never sees it selected.
-        const text = range.toString().trim();
+        const text = visibleTextOfRange(range).trim();
         const normalizedText = normalizeInteractionText(text);
-        const location = view.getCFI(index, range);
+        const location = view.getCFI(index, cfiRangeOf(range));
         const context = contextForRange(range, text);
         const interaction: ReaderInteraction | null = normalizedText && location ? {
           trigger: "selection-menu",
@@ -968,6 +998,7 @@ export function useReaderInteractions({
           source: "foliate",
           format: bookFormat === "pdf" ? "pdf" : "epub",
           locale,
+          weaveQuote: weaveQuoteOfRange(range),
         } : null;
         if (handleReaderBinding("mouse:triple", interaction)) event.preventDefault();
         return;

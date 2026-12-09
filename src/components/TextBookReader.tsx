@@ -31,11 +31,13 @@ import {
   isInteractiveReaderTarget,
   normalizeInteractionText,
   rangeFromSelectionSnapshotAtPoint,
+  rangeLocale,
   replaceDocumentSelection,
   selectedRange,
   serializableRect,
   snapshotSelectionRange,
   viewportRectForRange,
+  weaveQuoteOfRange,
   wordRangeAtPoint,
   type ReaderInteraction,
   type ReaderSelectionSnapshot,
@@ -90,6 +92,7 @@ import {
   WEAVE_DEFAULT_PERCENT,
   WEAVE_EN_ATTRIBUTE,
   WEAVE_HIDDEN_ATTRIBUTE,
+  WEAVE_SENTENCE_ATTRIBUTE,
   DEFAULT_WEAVE_STYLE,
   type WeaveStyle,
   clampWeaveGlossShift,
@@ -150,8 +153,8 @@ interface TextBookReaderProps {
   weavePercent?: number;
   /** 「整句换成英文」 and 「新词中文提示」. */
   weaveStyle?: WeaveStyle;
-  /** A tap on a swapped word; `data` is the wrapper's `data-weave` JSON. */
-  onWeaveTap?: (interaction: ReaderInteraction, data: string) => void;
+  /** A tap on a swap's English; `data` is the wrapper's `data-weave` JSON, `tappedWord` the word under the pointer. */
+  onWeaveTap?: (interaction: ReaderInteraction, data: string, tappedWord?: string) => void;
 }
 
 /**
@@ -1632,6 +1635,21 @@ function TextBookReader({
     };
   }, [bookId, loadDocument, onError, refreshHighlights, refreshWordMarks]);
 
+  // Copy gives what the page shows: a swap's English, not the hidden Chinese
+  // kept beside it as the position anchor.
+  useEffect(() => {
+    const onCopy = (event: ClipboardEvent) => {
+      const article = articleRef.current;
+      const range = selectedRange(window.document);
+      if (!article || !range || !event.clipboardData || !article.contains(range.commonAncestorContainer)) return;
+      if (!article.querySelector(`[${WEAVE_DATA_ATTRIBUTE}]`)) return;
+      event.clipboardData.setData("text/plain", visibleTextOfRange(range));
+      event.preventDefault();
+    };
+    window.document.addEventListener("copy", onCopy);
+    return () => window.document.removeEventListener("copy", onCopy);
+  }, []);
+
   const updateRenderedBlockCache = useCallback(() => {
     const container = containerRef.current;
     const article = articleRef.current;
@@ -2101,7 +2119,7 @@ function TextBookReader({
         textOffsetInBlock(endBlock, range.endContainer, range.endOffset, "end"),
         "end",
       );
-      const locale = window.document.documentElement.lang || undefined;
+      const locale = rangeLocale(range, window.document.documentElement.lang || undefined);
       const context = contextForRange(range, visibleTextOfNode(startBlock) || text);
       return {
         trigger,
@@ -2117,6 +2135,7 @@ function TextBookReader({
         source: "text",
         format: "text",
         locale,
+        weaveQuote: weaveQuoteOfRange(range),
       };
   }, [documentBlocks]);
 
@@ -2160,14 +2179,21 @@ function TextBookReader({
     }
     const weaveTarget = tapped(`[${WEAVE_DATA_ATTRIBUTE}]`);
     const weaveData = weaveTarget?.getAttribute(WEAVE_DATA_ATTRIBUTE);
-    if (weaveTarget && weaveData && onWeaveTap) {
-      const range = window.document.createRange();
-      const enTarget = weaveTarget.querySelector(`[${WEAVE_EN_ATTRIBUTE}]`);
-      range.selectNodeContents(enTarget ?? weaveTarget);
-      const interaction = interactionFromRange(range, "word-menu");
+    const weaveEnglish = weaveTarget?.querySelector(`[${WEAVE_EN_ATTRIBUTE}]`);
+    if (weaveTarget && weaveData && weaveEnglish && onWeaveTap) {
+      // Same as the EPUB reader: a swapped word or phrase is looked up whole,
+      // in a swapped sentence the tapped word is.
+      const tapped = wordRangeAtPoint(window.document, event.clientX, event.clientY, "en");
+      const tappedWord = tapped && weaveEnglish.contains(tapped.commonAncestorContainer) ? tapped : null;
+      let range: Range | null = tappedWord;
+      if (!weaveTarget.hasAttribute(WEAVE_SENTENCE_ATTRIBUTE)) {
+        range = window.document.createRange();
+        range.selectNodeContents(weaveEnglish);
+      }
+      const interaction = range ? interactionFromRange(range, "word-menu") : null;
       if (interaction) {
         doubleClickSelectionRef.current = null;
-        onWeaveTap(interaction, weaveData);
+        onWeaveTap(interaction, weaveData, tappedWord?.toString().trim() || undefined);
         return;
       }
     }

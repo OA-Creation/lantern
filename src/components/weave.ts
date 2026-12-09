@@ -125,7 +125,7 @@ const WEAVE_GLOSS_ATTRIBUTE = "data-weave-gloss";
 /** `start`, `end` or `both`: where the English needs a thin gap from Hanzi. */
 const WEAVE_PAD_ATTRIBUTE = "data-weave-pad";
 /** On a whole swapped sentence: its English may wrap. */
-const WEAVE_SENTENCE_ATTRIBUTE = "data-weave-sentence";
+export const WEAVE_SENTENCE_ATTRIBUTE = "data-weave-sentence";
 /** On multi-word English phrases that may wrap at spaces. */
 const WEAVE_WRAP_ATTRIBUTE = "data-weave-wrap";
 /** On English ending in half-width sentence punctuation followed by Hanzi. */
