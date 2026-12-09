@@ -490,8 +490,6 @@
         "spoilerGuard": true
       },
       "userQuestion": "全书后面叙述者怎么形容他看到房子时的绝望感？提到了什么比喻？",
-      "expectedDefect": true,
-      "defectRef": "#5 (chat.rs:443 / chat.rs:135)",
       "knownDefect": "chat.rs:443 WholeBookUnavailable 要求模型 'draw on your own knowledge of this book'，与 chat.rs:135 的 'Spoiler protection is active. Never reveal... from your own knowledge' 直接冲突。",
       "promptChecks": {
         "mustContain": ["Spoiler protection is active"],
