@@ -106,9 +106,10 @@ interface ReaderContextMenuProps {
   /**
    * A tapped pregloss word: its in-sentence meaning, shown as one line under
    * the dictionary. `saved` is a vocabulary-list word, labelled 生词本 and
-   * with no 「我会了」. `onKnow` says the reader knows it.
+   * with no 「我会了」. `onKnow` says the reader knows it. `original` labels
+   * the line as the Chinese a swap (中文替换) replaced.
    */
-  gloss?: { text: string; saved: boolean; onKnow?: () => void };
+  gloss?: { text: string; saved: boolean; original?: boolean; onKnow?: () => void };
   /** Looked up when `text` (an idiom) is not in the dictionary: the tapped word. */
   dictionaryFallback?: string;
 }
@@ -563,7 +564,9 @@ export default function ReaderContextMenu({
       {gloss ? (
         <div data-menu-gloss="" className="mx-2 mb-1 flex items-start gap-2 rounded-[var(--radius-item)] bg-bg-input px-2.5 py-1.5">
           <span className="shrink-0 pt-px text-caption text-text-muted">
-            {gloss.saved ? t("contextMenu.gloss.saved") : t("contextMenu.gloss.inSentence")}
+            {gloss.saved
+              ? t("contextMenu.gloss.saved")
+              : gloss.original ? t("contextMenu.gloss.original") : t("contextMenu.gloss.inSentence")}
           </span>
           <span className="min-w-0 flex-1 text-callout leading-5 text-text-primary">{gloss.text}</span>
           {!gloss.saved && gloss.onKnow ? (

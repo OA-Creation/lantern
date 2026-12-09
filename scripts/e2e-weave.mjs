@@ -197,7 +197,7 @@ try {
       console.log(`e2e: ${kind} card ${JSON.stringify(result.card)}`);
       await shot(`windows-${kind}-card`);
       if (!swaps.checks.pass) throw new Error(`${kind} swaps: ${JSON.stringify(swaps.checks)}`);
-      if (!result.copied?.original) throw new Error(`${kind} copy: ${JSON.stringify(result.copied)}`);
+      if (!result.copied?.original || !result.copied?.visible) throw new Error(`${kind} copy: ${JSON.stringify(result.copied)}`);
       if (!result.card.checks.pass) throw new Error(`${kind} card: ${JSON.stringify(result.card.checks)}`);
       await step("closeCard");
       result.status = "pass";

@@ -1,0 +1,909 @@
+//! The chat half of the context layer: everything `ai_chat` decides before it
+//! talks to a provider — route, reading-protection cutoff, sources, history,
+//! system content — as one function over the database and a small [`ChatEnv`].
+//!
+//! `ai_chat` supplies the real environment (intent classifier, embeddings,
+//! UI events); `context::eval` supplies one with no network so the AI eval
+//! reads the prompt the app would really send.
+
+use std::future::Future;
+
+use tauri::{AppHandle, Emitter};
+
+use super::super::chat::*;
+use super::super::intent::{self, IntentScope};
+use super::super::prompt::truncate_utf8;
+use super::super::routing::*;
+use super::super::vocabulary::{vocabulary_context_metadata, VocabularyScanPlan};
+use super::super::ChatMessage;
+use super::language::normalize_language;
+use crate::ai::grounding::{self, IndexStatus, RetrievedChunk, RETRIEVAL_BUDGET_TOKENS};
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
+use crate::secrets::Secrets;
+
+/// What the reader's side sends for one chat turn: `ai_chat`'s arguments,
+/// minus the ones about saving and streaming the answer.
+#[derive(Debug, Default, Clone)]
+pub(in crate::commands::ai) struct ChatEnvelope {
+    pub messages: Vec<ChatMessage>,
+    pub book_id: Option<String>,
+    pub book_title: Option<String>,
+    pub book_author: Option<String>,
+    pub current_chapter: Option<String>,
+    pub current_section_index: Option<i64>,
+    pub current_scope_start_index: Option<i64>,
+    pub current_scope_end_index: Option<i64>,
+    pub current_scope_ambiguous: Option<bool>,
+    pub previous_route: Option<String>,
+    pub previous_section_index: Option<i64>,
+    pub previous_section_end_index: Option<i64>,
+    pub previous_source_hash: Option<String>,
+    pub spoiler_override: Option<bool>,
+    pub scope_override: Option<String>,
+    pub current_cfi: Option<String>,
+    pub viewport_text: Option<String>,
+    pub focus_word: Option<String>,
+}
+
+/// The parts of assembling a turn that reach outside the database.
+pub(in crate::commands::ai) trait ChatEnv: Sync {
+    /// The provider's tie-break for an in-book question keyword routing
+    /// could not place. `None` keeps the keyword route.
+    fn classify_intent(
+        &self,
+        instruction: &str,
+    ) -> impl Future<Output = Option<IntentScope>> + Send;
+    /// The query vector for hybrid retrieval, when this book has one.
+    fn query_embedding(
+        &self,
+        book_id: &str,
+        query: String,
+    ) -> impl Future<Output = Option<Vec<f32>>> + Send;
+    /// Tell the reader who an uncertain name was taken to be.
+    fn alias_disclosed(&self, payload: &AliasDisclosurePayload);
+    /// Tell the reader the index is "building" or "unavailable".
+    fn grounding_status(&self, status: &str);
+    /// The index is missing: start building it.
+    fn schedule_index(&self, book_id: &str);
+}
+
+/// One assembled turn: the provider messages and what the reader is told.
+pub(in crate::commands::ai) struct ChatAssembly {
+    pub api_messages: Vec<ChatMessage>,
+    pub result: AiChatResult,
+    pub alias_disclosure: Option<AliasDisclosurePayload>,
+    pub vocabulary_scan_plan: Option<VocabularyScanPlan>,
+    pub language: String,
+    pub latest_instruction: String,
+    pub has_chat_history: bool,
+}
+
+pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
+    db: &Db,
+    env: &E,
+    envelope: ChatEnvelope,
+) -> AppResult<ChatAssembly> {
+    // What the reader was told about an uncertain name, kept for the
+    // answer's metadata (the webview may not be listening any more).
+    let ChatEnvelope {
+        messages,
+        book_id,
+        book_title,
+        book_author,
+        current_chapter,
+        current_section_index,
+        current_scope_start_index,
+        current_scope_end_index,
+        current_scope_ambiguous,
+        previous_route,
+        previous_section_index,
+        previous_section_end_index,
+        previous_source_hash,
+        spoiler_override,
+        scope_override,
+        current_cfi,
+        viewport_text,
+        focus_word,
+    } = envelope;
+    let mut alias_disclosure: Option<AliasDisclosurePayload> = None;
+    // The visible reading area, captured by the reader at send time. Used as
+    // the implicit passage for viewport routes and as partial evidence for
+    // ungrounded answers. Never persisted with the message.
+    let viewport_text = viewport_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| truncate_utf8(value, VIEWPORT_MAX_BYTES).to_string());
+    let has_viewport = viewport_text.is_some();
+    let manual_scope = scope_override.as_deref().and_then(parse_scope_override);
+    let current_index_status = book_id
+        .as_deref()
+        .map(|book_id| grounding::index::index_status(db, book_id))
+        .transpose()?
+        .unwrap_or(IndexStatus::Missing);
+    let current_index_ready = current_index_status == IndexStatus::Ready;
+    let current_source_hash = match book_id.as_deref() {
+        Some(book_id) => match ready_index_source_hash(db, book_id) {
+            Ok(hash) => hash,
+            Err(error) => {
+                log::warn!("AI scope snapshot unavailable for {book_id}: {error}");
+                None
+            }
+        },
+        None => None,
+    };
+    let scope_snapshot_matches = current_index_ready
+        && previous_source_hash
+            .as_deref()
+            .zip(current_source_hash.as_deref())
+            .is_some_and(|(previous, current)| previous == current);
+    let latest_user_index = messages.iter().rposition(|message| message.role == "user");
+    let latest_question = latest_user_index
+        .and_then(|index| messages.get(index))
+        .map(|message| message.content.as_str())
+        .unwrap_or_default();
+    let latest_instruction = routing_instruction(latest_question);
+    let current_section_index = current_section_index.filter(|value| *value >= 0);
+    let current_scope_start_index = current_scope_start_index
+        .filter(|value| *value >= 0)
+        .or(current_section_index);
+    let current_scope_end_index = current_scope_end_index
+        .filter(|value| *value >= 0)
+        .filter(|value| current_scope_start_index.is_some_and(|start| *value >= start));
+    let current_scope_ambiguous = current_scope_ambiguous.unwrap_or(false);
+    let inheritance = resolve_turn_inheritance(
+        previous_route.as_deref(),
+        previous_section_index,
+        previous_section_end_index,
+        scope_snapshot_matches,
+        &messages,
+        latest_user_index,
+        latest_question,
+        &latest_instruction,
+        manual_scope,
+        current_scope_start_index,
+        current_scope_end_index,
+        current_scope_ambiguous,
+    );
+    let inherited_route = inheritance.inherited_route;
+    let effective_section_index = inheritance.effective_section_index;
+    let effective_section_end_index = inheritance.effective_section_end_index;
+    let latest_has_explicit_scope = inheritance.latest_has_explicit_scope;
+    let live_scope_ambiguous = inheritance.live_scope_ambiguous;
+    let mut route = manual_scope
+        .and_then(|scope| {
+            route_for_override(
+                scope,
+                latest_question,
+                effective_section_index,
+                has_viewport,
+            )
+        })
+        .unwrap_or_else(|| {
+            classify_chat_route(
+                latest_question,
+                effective_section_index,
+                inherited_route,
+                has_viewport,
+            )
+        });
+    // Keyword routing came up empty-handed on an in-book question: let the
+    // provider break the tie. Any classifier failure keeps the keyword route.
+    if route == ChatRoute::Generic
+        && manual_scope.is_none()
+        && !latest_has_explicit_scope
+        && inherited_route.is_none()
+        && book_id.is_some()
+    {
+        route = match env.classify_intent(&latest_instruction).await {
+            Some(intent::IntentScope::Passage) if has_viewport => ChatRoute::ViewportContext,
+            Some(intent::IntentScope::Section) => {
+                if effective_section_index.is_some() {
+                    ChatRoute::CurrentSection
+                } else {
+                    ChatRoute::Generic
+                }
+            }
+            Some(intent::IntentScope::Book) => ChatRoute::WholeBook,
+            _ => ChatRoute::Generic,
+        };
+    }
+    let whole_book_intent = has_whole_book_intent(&latest_instruction)
+        || matches!(
+            route,
+            ChatRoute::WholeBook
+                | ChatRoute::WholeBookUnavailable
+                | ChatRoute::WholeBookVocabulary
+                | ChatRoute::WholeBookVocabularyUnavailable
+        );
+    let requested_section_route = matches!(
+        route,
+        ChatRoute::CurrentSection | ChatRoute::CurrentSectionVocabulary
+    );
+    let (language, grounding_enabled, full_text_threshold, vector_retrieval_enabled) = {
+        let conn = db.reader();
+        let get = |key: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                rusqlite::params![key],
+                |row| row.get(0),
+            )
+            .ok()
+        };
+        (
+            normalize_language(&get("language").unwrap_or_default()).to_string(),
+            get("ai_grounding_enabled")
+                .map(|value| value != "false")
+                .unwrap_or(true),
+            get("ai_full_text_threshold")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(30_000),
+            get("ai_vector_retrieval")
+                .map(|value| value == "true")
+                .unwrap_or(false),
+        )
+    };
+
+    // A section route is only valid when the application can provide indexed
+    // source text. Keep the effective route explicit if grounding or the book
+    // identity is unavailable; this prevents a generic answer from being
+    // presented as a chapter-grounded one.
+    if requested_section_route && (!grounding_enabled || book_id.is_none()) {
+        route = ChatRoute::CurrentSectionUnavailable;
+    }
+    if live_scope_ambiguous
+        && matches!(
+            route,
+            ChatRoute::CurrentSection | ChatRoute::CurrentSectionVocabulary
+        )
+    {
+        route = ChatRoute::CurrentSectionUnavailable;
+    }
+    if route == ChatRoute::WholeBook && (!grounding_enabled || book_id.is_none()) {
+        route = ChatRoute::WholeBookUnavailable;
+    }
+    if route == ChatRoute::WholeBookVocabulary && (!grounding_enabled || book_id.is_none()) {
+        // An exhaustive vocabulary task has no safe fallback. Do not let the
+        // provider manufacture a list from the book title, summaries, or chat
+        // history when the original-text index is unavailable.
+        route = ChatRoute::WholeBookVocabularyUnavailable;
+    }
+
+    let (spoiler_guard_active, spoiler_cutoff, reading_progress) =
+        if let Some(book_id) = book_id.as_deref() {
+            // Chunk-precise for EPUB when the reader's live viewport text can
+            // be located in the current section; falls back to the same
+            // whole-section `Section` cutoff `resolve_cutoff` gives every
+            // other caller (MCP tools included) when it can't be. See
+            // `resolve_chat_cutoff`'s doc comment.
+            let resolution = grounding::spoiler::resolve_chat_cutoff_with_cfi(
+                db,
+                book_id,
+                current_cfi.as_deref(),
+                viewport_text.as_deref(),
+            )?;
+            if spoiler_override.unwrap_or(false) {
+                (false, None, resolution.progress)
+            } else {
+                (resolution.active, resolution.cutoff, resolution.progress)
+            }
+        } else {
+            (false, None, 0)
+        };
+
+    let mut excerpts = Vec::new();
+    let mut overview = None;
+    let mut full_text = false;
+    let mut scoped_text = false;
+    let mut section_context = None;
+    let mut vocabulary_scan_plan = None;
+    if grounding_enabled {
+        if let Some(book_id) = book_id.as_deref() {
+            // A ready row with a different source snapshot is not usable. Let
+            // the normal missing/building path schedule a rebuild instead of
+            // sending stale chunks to the provider.
+            let index_status = if current_index_ready && current_source_hash.is_none() {
+                IndexStatus::Missing
+            } else {
+                current_index_status
+            };
+            match index_status {
+                IndexStatus::Ready => {
+                    if requested_section_route && route != ChatRoute::CurrentSectionUnavailable {
+                        if let Some(section_index) = effective_section_index {
+                            let db = db.clone();
+                            let book_id = book_id.to_string();
+                            let retrieval_book_id = book_id.clone();
+                            let retrieval_budget = if route == ChatRoute::CurrentSectionVocabulary {
+                                usize::MAX
+                            } else {
+                                SECTION_CONTEXT_BUDGET_TOKENS
+                            };
+                            let retrieval = tauri::async_runtime::spawn_blocking(move || {
+                                let conn = db.reader();
+                                grounding::retrieve::retrieve_section_range_with_budget(
+                                    &conn,
+                                    &retrieval_book_id,
+                                    section_index,
+                                    effective_section_end_index,
+                                    retrieval_budget,
+                                    spoiler_cutoff,
+                                )
+                            })
+                            .await
+                            .map_err(|error| AppError::Other(error.to_string()))??;
+                            section_context =
+                                Some(SectionContextMetadata::from_retrieval(&retrieval));
+                            if retrieval.total_chunks == 0 || retrieval.visible_chunks == 0 {
+                                route = ChatRoute::CurrentSectionUnavailable;
+                            } else if route == ChatRoute::CurrentSectionVocabulary {
+                                let all_batches = grounding::vocabulary::batches(
+                                    &retrieval.chunks,
+                                    grounding::vocabulary::BATCH_TOKEN_BUDGET,
+                                );
+                                let total_batches = all_batches.len();
+                                let partial = total_batches
+                                    > grounding::vocabulary::MAX_MAP_BATCHES
+                                    || retrieval.spoiler_limited;
+                                let batches = all_batches
+                                    .into_iter()
+                                    .take(grounding::vocabulary::MAX_MAP_BATCHES)
+                                    .collect::<Vec<_>>();
+                                let source_chunks = batches
+                                    .iter()
+                                    .flat_map(|batch| batch.chunks.iter().cloned())
+                                    .collect::<Vec<_>>();
+                                let selected_tokens =
+                                    source_chunks.iter().fold(0usize, |sum, chunk| {
+                                        sum.saturating_add(chunk.token_estimate)
+                                    });
+                                section_context = Some(vocabulary_context_metadata(
+                                    &retrieval,
+                                    source_chunks.len(),
+                                    selected_tokens,
+                                ));
+                                vocabulary_scan_plan = Some(VocabularyScanPlan {
+                                    book_id: book_id.to_string(),
+                                    source_hash: current_source_hash.clone(),
+                                    batches,
+                                    source_chunks,
+                                    total_batches,
+                                    partial,
+                                });
+                            } else {
+                                excerpts = retrieval.chunks;
+                                scoped_text = true;
+                            }
+                        }
+                    } else if route == ChatRoute::WholeBookVocabulary {
+                        let total_tokens = {
+                            let conn = db.reader();
+                            grounding::retrieve::total_book_tokens(&conn, book_id)?
+                        };
+                        if spoiler_cutoff.is_some()
+                            || !should_inject_full_text(total_tokens, full_text_threshold)
+                        {
+                            route = ChatRoute::WholeBookVocabularyUnavailable;
+                        } else {
+                            let db = db.clone();
+                            let book_id = book_id.to_string();
+                            let (next_excerpts, next_full_text) =
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    let conn = db.reader();
+                                    Ok::<(Vec<RetrievedChunk>, bool), AppError>((
+                                        grounding::retrieve::retrieve_all(&conn, &book_id, None)?,
+                                        true,
+                                    ))
+                                })
+                                .await
+                                .map_err(|error| AppError::Other(error.to_string()))??;
+                            excerpts = next_excerpts;
+                            full_text = next_full_text;
+                        }
+                    } else if !matches!(
+                        route,
+                        ChatRoute::SelectedContext
+                            | ChatRoute::SelectedContextVocabulary
+                            | ChatRoute::ViewportContext
+                            | ChatRoute::ViewportContextVocabulary
+                            | ChatRoute::CurrentSectionUnavailable
+                    ) {
+                        if let Some(question) =
+                            messages.iter().rev().find(|message| message.role == "user")
+                        {
+                            let db = db.clone();
+                            let book_id = book_id.to_string();
+                            let query =
+                                truncate_utf8(&routing_instruction(&question.content), 2_000)
+                                    .to_string();
+                            // Zero-model-call, so there is no reason to gate this on
+                            // `use_full_text` below — it costs one indexed lookup either
+                            // way, and computing it unconditionally means the reader gets
+                            // the same "who did you mean" disclosure regardless of which
+                            // retrieval strategy this turn ends up using it for (only the
+                            // lexical arm, chosen a few lines down, ever consults it).
+                            let mut alias_resolution = {
+                                let conn = db.reader();
+                                grounding::aliases::resolve_with_cutoff(
+                                    &conn,
+                                    &book_id,
+                                    &query,
+                                    spoiler_cutoff,
+                                )?
+                            };
+                            if let Some(payload) = alias_disclosure_payload(&alias_resolution) {
+                                env.alias_disclosed(&payload);
+                                alias_disclosure = Some(payload);
+                            }
+                            let (vector_query, mut lexical_query) =
+                                retrieval_queries(&query, &alias_resolution);
+                            let use_full_text = {
+                                let conn = db.reader();
+                                should_inject_full_text(
+                                    grounding::retrieve::total_book_tokens(&conn, &book_id)?,
+                                    full_text_threshold,
+                                )
+                            };
+                            let query_vector = if vector_retrieval_enabled && !use_full_text {
+                                env.query_embedding(&book_id, vector_query.clone()).await
+                            } else {
+                                None
+                            };
+                            // Pass two. `kind = 'description'` rows ("那个爱占小便宜的牧师")
+                            // cannot be found by the substring scan `resolve` ran above, so
+                            // they are matched by cosine similarity — which means they can
+                            // only be resolved *here*, after the query embedding exists.
+                            // Hence two passes over one turn rather than one smarter pass:
+                            // pass one has no vector, and giving it one would mean issuing
+                            // an embedding request for alias resolution alone, on every
+                            // turn, including the ones that never retrieve. This reuses the
+                            // vector the hybrid retrieval below already needed; when there
+                            // is no vector — full-text injection, vector retrieval off, an
+                            // unembedded book, a failed embedding call — description
+                            // matching simply does not happen this turn, and the pass-one
+                            // answer stands. It is never worth a second network call.
+                            let matched_descriptions = match query_vector.as_deref() {
+                                Some(vector) => {
+                                    let conn = db.reader();
+                                    grounding::aliases::resolve_descriptions_with_cutoff(
+                                        &conn,
+                                        &book_id,
+                                        vector,
+                                        &mut alias_resolution,
+                                        spoiler_cutoff,
+                                    )
+                                    .unwrap_or_else(|error| {
+                                        log::warn!("description alias resolution failed: {error}");
+                                        false
+                                    })
+                                }
+                                None => false,
+                            };
+                            if matched_descriptions {
+                                // Pass two can only *add* canonicals, so the lexical query
+                                // is recomputed rather than patched — same function, same
+                                // rule, now reading a resolution that knows about the
+                                // description hits. `vector_query` is deliberately not
+                                // recomputed: the embedding is already made, and by
+                                // `retrieval_queries`' contract it was never the expanded
+                                // string anyway.
+                                lexical_query = retrieval_queries(&query, &alias_resolution).1;
+                                // A second disclosure on the same event name, superseding
+                                // the first. The frontend replaces the whole resolution
+                                // object per event, so "supersede" needs no new event name,
+                                // no sequence number, and no way for the two to interleave:
+                                // both emits happen in order on this one task. Emitting
+                                // only when something was actually added is what keeps a
+                                // turn with no description hit from paying a redundant
+                                // round trip to the UI.
+                                if let Some(payload) = alias_disclosure_payload(&alias_resolution) {
+                                    env.alias_disclosed(&payload);
+                                    alias_disclosure = Some(payload);
+                                }
+                            }
+                            // `vector_query` fed the embedding call above; `lexical_query`
+                            // feeds every retrieve call below. Both came out of
+                            // `retrieval_queries` right after `alias_resolution` was
+                            // computed — see that function's doc comment for why they are
+                            // deliberately not the same string.
+                            let (next_excerpts, next_full_text) = tauri::async_runtime::spawn_blocking(
+                                move || {
+                                    let conn = db.reader();
+                                    if use_full_text {
+                                        Ok::<(Vec<RetrievedChunk>, bool), AppError>((
+                                            grounding::retrieve::retrieve_all(
+                                                &conn,
+                                                &book_id,
+                                                spoiler_cutoff,
+                                            )?,
+                                            true,
+                                        ))
+                                    } else {
+                                        let excerpts = if let Some(query_vector) = query_vector {
+                                            match grounding::vector::hybrid_retrieve(
+                                                &conn,
+                                                &book_id,
+                                                &lexical_query,
+                                                &query_vector,
+                                                RETRIEVAL_BUDGET_TOKENS,
+                                                spoiler_cutoff,
+                                            ) {
+                                                Ok(excerpts) => excerpts,
+                                                Err(error) => {
+                                                    log::warn!("grounding hybrid retrieval failed, using BM25: {error}");
+                                                    grounding::retrieve(
+                                                        &conn,
+                                                        &book_id,
+                                                        &lexical_query,
+                                                        RETRIEVAL_BUDGET_TOKENS,
+                                                        spoiler_cutoff,
+                                                    )?
+                                                }
+                                            }
+                                        } else {
+                                            grounding::retrieve(
+                                                &conn,
+                                                &book_id,
+                                                &lexical_query,
+                                                RETRIEVAL_BUDGET_TOKENS,
+                                                spoiler_cutoff,
+                                            )?
+                                        };
+                                        Ok::<(Vec<RetrievedChunk>, bool), AppError>((
+                                            excerpts,
+                                            false,
+                                        ))
+                                    }
+                                },
+                            )
+                            .await
+                            .map_err(|error| AppError::Other(error.to_string()))??;
+                            excerpts = next_excerpts;
+                            full_text = next_full_text;
+                        }
+                    }
+                    if !full_text
+                        && !scoped_text
+                        && !matches!(
+                            route,
+                            ChatRoute::SelectedContext
+                                | ChatRoute::SelectedContextVocabulary
+                                | ChatRoute::ViewportContext
+                                | ChatRoute::ViewportContextVocabulary
+                                | ChatRoute::CurrentSectionVocabulary
+                                | ChatRoute::WholeBookVocabulary
+                                | ChatRoute::WholeBookVocabularyUnavailable
+                                | ChatRoute::CurrentSectionUnavailable
+                        )
+                    {
+                        overview = match spoiler_cutoff {
+                            Some(cutoff) => {
+                                grounding::summarize::load_section_overview_before_current(
+                                    db, book_id, cutoff,
+                                )
+                                .unwrap_or(None)
+                            }
+                            None => grounding::summarize::load_book_overview(db, book_id)
+                                .unwrap_or(None),
+                        };
+                    }
+                    if route == ChatRoute::WholeBook && excerpts.is_empty() && overview.is_none() {
+                        route = ChatRoute::WholeBookUnavailable;
+                    }
+                }
+                IndexStatus::Unsupported | IndexStatus::Failed => {
+                    if requested_section_route {
+                        route = ChatRoute::CurrentSectionUnavailable;
+                    }
+                    if route == ChatRoute::WholeBook {
+                        route = ChatRoute::WholeBookUnavailable;
+                    }
+                    if route == ChatRoute::WholeBookVocabulary {
+                        route = ChatRoute::WholeBookVocabularyUnavailable;
+                    }
+                    env.grounding_status("unavailable");
+                }
+                IndexStatus::Missing | IndexStatus::Building => {
+                    if requested_section_route {
+                        route = ChatRoute::CurrentSectionUnavailable;
+                    }
+                    if route == ChatRoute::WholeBook {
+                        route = ChatRoute::WholeBookUnavailable;
+                    }
+                    if route == ChatRoute::WholeBookVocabulary {
+                        route = ChatRoute::WholeBookVocabularyUnavailable;
+                    }
+                    env.schedule_index(book_id);
+                    env.grounding_status("building");
+                }
+            }
+        }
+    }
+    // A passage-scoped route with nothing attached to this turn keeps the last
+    // one in effect; that is what a follow-up means. Decided here, after every
+    // route reassignment above has settled.
+    let selection = if is_selected_context(latest_question) {
+        SelectionState::Attached
+    } else if inheritance.allow_carried_selection
+        && matches!(
+            route,
+            ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
+        )
+        && has_earlier_selection(&messages, latest_user_index)
+    {
+        SelectionState::Carried
+    } else {
+        SelectionState::Missing
+    };
+    let quoted_reply = has_quoted_reply(latest_question);
+
+    // Two independent budgets rather than one pool the conversation has to
+    // compete for. History is never traded away for excerpt depth — losing a
+    // turn reads as the assistant forgetting, losing a trailing excerpt only
+    // costs detail — and the source budget is whatever the reader's own
+    // full-text threshold already permits.
+    let (mut history, history_omitted) = labeled_chat_history(
+        messages,
+        CHAT_MAX_TOTAL_BYTES,
+        selection == SelectionState::Carried,
+    );
+    if matches!(
+        route,
+        ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
+    ) && selection == SelectionState::Attached
+    {
+        enrich_bare_selection_from_viewport(&mut history, viewport_text.as_deref());
+    }
+    let excerpts_omitted =
+        trim_excerpts_to_budget(&mut excerpts, chat_source_budget_bytes(full_text_threshold));
+    if excerpts_omitted > 0 {
+        if let Some(context) = section_context.as_mut() {
+            context.selected_chunks = context.selected_chunks.saturating_sub(excerpts_omitted);
+            context.truncated = true;
+            context.coverage = if context.spoiler_limited {
+                "partial_budget_and_reading_protection".to_string()
+            } else {
+                "partial_budget".to_string()
+            };
+        }
+    }
+
+    // Appendix A's first downstream stop for the reader profile: a follow-up on
+    // an attached passage — the turn that starts from a card. A plain question
+    // with nothing attached is left alone, so the profile never quietly becomes
+    // a preamble on every answer in the app.
+    let profile_block = if matches!(
+        selection,
+        SelectionState::Attached | SelectionState::Carried
+    ) {
+        crate::commands::profile::injection_block(db, &language).unwrap_or(None)
+    } else {
+        None
+    };
+
+    let (mut system_content, mut sources) = build_chat_system_content(
+        book_title.as_deref(),
+        book_author.as_deref(),
+        current_chapter.as_deref(),
+        &language,
+        overview.as_ref(),
+        &excerpts,
+        (full_text && spoiler_cutoff.is_none()) || scoped_text,
+        spoiler_guard_active,
+        profile_block.as_deref(),
+    );
+    if vocabulary_scan_plan.is_some() {
+        sources.clear();
+    }
+
+    // Real sentences for a word-sense follow-up. Retrieval reads the reader's
+    // whole library, so a failure here must not take the answer down with it —
+    // the worst case is an answer with no examples, which is also the normal
+    // case for a word that appears nowhere else.
+    let (quote_block, quotes) = match focus_word
+        .as_deref()
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+    {
+        Some(word) => {
+            let candidates = grounding::quotes::find_quotes(
+                db,
+                word,
+                book_id.as_deref().unwrap_or_default(),
+                current_cfi.as_deref(),
+            )
+            .unwrap_or_default();
+            build_quote_block(&candidates)
+        }
+        None => (String::new(), Vec::new()),
+    };
+    // Always the variable half: the block is keyed to one word and changes on
+    // every follow-up, so putting it in the cacheable prefix would invalidate
+    // that prefix each turn — the exact cost caching exists to avoid.
+    system_content.variable.push_str(&quote_block);
+
+    append_chat_route_instructions_with_spoiler(
+        &mut system_content,
+        route,
+        section_context.as_ref(),
+        viewport_text.as_deref(),
+        live_scope_ambiguous,
+        quoted_reply,
+        selection,
+        history.len() > 1,
+        spoiler_guard_active,
+    );
+    // Asked about the whole book while its overview is being written: the
+    // answer goes without it, says why, and is marked so it can be re-asked.
+    let overview_pending = match book_id.as_deref() {
+        Some(book_id) if whole_book_intent && overview.is_none() && !full_text => {
+            grounding::summarize::overview_in_progress(book_id)
+        }
+        _ => None,
+    };
+    if let Some((done, total)) = overview_pending {
+        insert_overview_pending(&mut system_content, done, total);
+    }
+
+    // Capture before `history` is moved into `api_messages`.
+    let has_chat_history = history.len() > 1;
+    let mut api_messages = Vec::new();
+    api_messages.push(ChatMessage {
+        role: "system".to_string(),
+        content: system_content.stable,
+    });
+    if !system_content.variable.is_empty() {
+        api_messages.push(ChatMessage {
+            role: "system_cache_variable".to_string(),
+            content: system_content.variable,
+        });
+    }
+    api_messages.extend(history);
+
+    let result = AiChatResult {
+        sources,
+        quotes,
+        spoiler_guard: SpoilerGuardMetadata {
+            active: spoiler_guard_active,
+            whole_book_intent,
+            progress: reading_progress,
+        },
+        route: route_name(route).to_string(),
+        section_index: effective_section_index,
+        section_end_index: effective_section_end_index,
+        section_context,
+        source_hash: current_source_hash,
+        context_budget: ContextBudgetMetadata {
+            history_omitted,
+            excerpts_omitted,
+        },
+        overview_pending: overview_pending.is_some(),
+    };
+
+    Ok(ChatAssembly {
+        api_messages,
+        result,
+        alias_disclosure,
+        vocabulary_scan_plan,
+        language,
+        latest_instruction,
+        has_chat_history,
+    })
+}
+
+/// The app's environment: the real classifier, embeddings and UI events.
+pub(in crate::commands::ai) struct TauriChatEnv<'a> {
+    pub app: &'a AppHandle,
+    pub db: &'a Db,
+    pub secrets: &'a Secrets,
+    pub request_id: &'a str,
+}
+
+impl ChatEnv for TauriChatEnv<'_> {
+    fn classify_intent(
+        &self,
+        instruction: &str,
+    ) -> impl Future<Output = Option<IntentScope>> + Send {
+        super::super::intent::classify_ambiguous_intent(
+            self.app,
+            self.db,
+            self.secrets,
+            instruction,
+        )
+    }
+
+    fn query_embedding(
+        &self,
+        book_id: &str,
+        query: String,
+    ) -> impl Future<Output = Option<Vec<f32>>> + Send {
+        let book_id = book_id.to_string();
+        async move {
+            match grounding::vector::source(self.db, self.secrets) {
+                Ok(Some(source)) => {
+                    match grounding::vector::has_complete_embeddings(self.db, &book_id, &source) {
+                        Ok(true) => {
+                            match grounding::vector::query_embedding(&source, query).await {
+                                Ok(embedding) => Some(embedding),
+                                Err(error) => {
+                                    log::warn!("grounding vector query embedding failed: {error}");
+                                    None
+                                }
+                            }
+                        }
+                        Ok(false) => {
+                            let index_app = self.app.clone();
+                            let index_db = self.db.clone();
+                            let index_secrets = self.secrets.clone();
+                            let index_book_id = book_id.clone();
+                            tauri::async_runtime::spawn(async move {
+                                // Stage ② before stage ③, same as the
+                                // manual reindex path — but its failure
+                                // must not skip the embedding backfill:
+                                // this book still needs to become
+                                // searchable even with no identity
+                                // sentences.
+                                if let Err(error) = grounding::context::ensure_context_lines(
+                                    &index_app,
+                                    &index_db,
+                                    &index_secrets,
+                                    &index_book_id,
+                                    // Nothing is watching: this backfill
+                                    // is a side effect of asking a
+                                    // question, not a job the reader
+                                    // started and is waiting on.
+                                    None,
+                                )
+                                .await
+                                {
+                                    log::warn!("grounding context line backfill failed: {error}");
+                                }
+                                if let Err(error) = grounding::vector::ensure_embeddings(
+                                    &index_db,
+                                    &index_book_id,
+                                    &source,
+                                    None,
+                                )
+                                .await
+                                {
+                                    log::warn!("grounding vector backfill failed: {error}");
+                                }
+                            });
+                            None
+                        }
+                        Err(error) => {
+                            log::warn!("grounding vector state check failed: {error}");
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    log::warn!("grounding vector source unavailable: {error}");
+                    None
+                }
+            }
+        }
+    }
+
+    fn alias_disclosed(&self, payload: &AliasDisclosurePayload) {
+        let event_name = format!("ai-alias-resolution-{}", self.request_id);
+        let _ = self.app.emit(&event_name, payload);
+    }
+
+    fn grounding_status(&self, status: &str) {
+        let event_name = format!("ai-grounding-status-{}", self.request_id);
+        let _ = self
+            .app
+            .emit(&event_name, serde_json::json!({ "status": status }));
+    }
+
+    fn schedule_index(&self, book_id: &str) {
+        grounding::index::schedule_index(
+            self.app.clone(),
+            book_id.to_string(),
+            crate::background_jobs::Priority::Waiting,
+        );
+    }
+}
