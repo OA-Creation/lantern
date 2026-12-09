@@ -93,6 +93,7 @@ pub fn mostly_han(chunks: &[PreglossChunk]) -> bool {
 }
 
 /// The prompt as a reader who gets Chinese explanations sees it.
+#[cfg(test)]
 pub fn prompt(chunk: &PreglossChunk, vocab_hint: &[String], level: &str) -> Vec<ChatMessage> {
     prompt_for(chunk, vocab_hint, level, &LearnerSettings::default())
 }

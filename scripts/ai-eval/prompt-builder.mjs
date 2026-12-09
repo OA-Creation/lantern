@@ -24,8 +24,7 @@
  *       `classify_chat_route` L568-704, `resolve_inherited_route` L712-749,
  *       `has_whole_book_intent` L828-985, `labeled_chat_history` L1015-1046),
  *       `prompt.rs`, `learning_card.rs`, `explain.rs`, `xray.rs`,
- *       `src-tauri/src/commands/translation.rs`, `pregloss.rs`, `weave.rs`,
- *       `sentence_gloss.rs`, `lookup.rs`
+ *       `src-tauri/src/commands/translation.rs`, `lookup.rs`
  * - Cannot invoke Rust `#[tauri::command]` functions directly from Node without
  *   building a dedicated Rust CLI/test harness (they require `tauri::AppHandle`,
  *   `State<Db>`, `State<Secrets>`, and SQLite FTS5/vector indexes).

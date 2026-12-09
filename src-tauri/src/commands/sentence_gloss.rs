@@ -196,6 +196,7 @@ pub fn sentence_key(sentence: &str) -> String {
 }
 
 /// The prompt as a reader with default settings (Chinese) gets it.
+#[cfg(test)]
 pub fn prompt(sentences: &[String]) -> Vec<ChatMessage> {
     prompt_for(sentences, &LearnerSettings::default())
 }
@@ -304,6 +305,7 @@ fn has_han(text: &str) -> bool {
 /// a number outside the list, a level below B2 (not a hard sentence), an
 /// unknown reason, or a translation that is empty, not Chinese, or far
 /// longer than any sentence needs. A repeated number keeps the first.
+#[cfg(test)]
 pub fn parse_items(response: &str, sentences: &[String]) -> Vec<SentenceItem> {
     parse_items_for(response, sentences, false)
 }

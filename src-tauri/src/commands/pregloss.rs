@@ -135,6 +135,7 @@ pub fn chunk_section(blocks: &[BlockText], budget: usize) -> Vec<PreglossChunk> 
 }
 
 /// The prompt as a reader with default settings (Chinese, B1) gets it.
+#[cfg(test)]
 pub fn prompt(chunk: &PreglossChunk) -> Vec<ChatMessage> {
     prompt_for(chunk, &LearnerSettings::default())
 }
@@ -275,6 +276,7 @@ pub(crate) fn parse_level(value: &str) -> Option<String> {
 /// response; an item whose quote is not literally in the chunk is dropped
 /// because it could not be placed on the page anyway and is a sign the model
 /// made it up. Duplicate quotes keep the first.
+#[cfg(test)]
 pub fn parse_items(response: &str, chunk_text: &str) -> Vec<PreglossItem> {
     parse_items_for(response, chunk_text, false)
 }

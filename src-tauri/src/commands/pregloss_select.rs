@@ -107,15 +107,7 @@ pub fn item_difficulty(item: &PreglossItem, rank: Option<u32>) -> f64 {
 }
 
 pub(crate) fn declared_level(conn: &Connection) -> String {
-    conn.query_row(
-        "SELECT value FROM settings WHERE key = 'cefr_level'",
-        [],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| "B1".to_string())
+    LearnerSettings::load(conn).cefr.to_string()
 }
 
 /// θ is not stored. It is the declared level's seed with every verdict that
