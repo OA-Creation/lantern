@@ -1451,7 +1451,7 @@ body {
   background: rgba(224, 138, 78, 0.38);
 }
 
-.reader-page-viewport {
+html[data-reader-page-animation] .reader-page-viewport {
   view-transition-name: reader-page;
 }
 
@@ -2527,8 +2527,13 @@ html[data-route-motion="pop"]::view-transition-new(root) {
   from { opacity: 0; transform: translateX(-14%); }
 }
 
-/* book-open — the cover named `book` grows into the reader's first frame; the
-   rest of the page cross-fades under it. */
+/* book-open — the cover named `book` grows into the reader route's stable outer
+   wrapper; scoping the name to `book-open` keeps loading → ready swaps on the
+   same DOM node (so the 460ms animation never aborts) and leaves no permanent
+   compositing layer behind once the transition ends. */
+html[data-route-motion="book-open"] [data-reader-transition-target] {
+  view-transition-name: book;
+}
 html[data-route-motion="book-open"]::view-transition-group(book),
 html[data-route-motion="book-open"]::view-transition-old(book),
 html[data-route-motion="book-open"]::view-transition-new(book),

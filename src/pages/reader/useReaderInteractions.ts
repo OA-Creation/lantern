@@ -56,6 +56,8 @@ interface InteractionView {
    */
   getBoundingClientRect(): { left: number; right: number; width: number };
   renderer?: {
+    localName?: string;
+    hasAttribute?(name: string): boolean;
     getContents?(): Array<{ doc?: Document }>;
   };
 }
@@ -461,8 +463,13 @@ export function useReaderInteractions({
       // Not while text is selected: the finger is most likely on a selection
       // handle, and dragging one across the page is how a reader extends a
       // selection — the one horizontal touch gesture that must never page.
+      // Also stand down when foliate's paginator owns native slide dragging
+      // (`animated`), so one finger drag never fires both paginator's follow
+      // animation and a second `view.next()` mid-drag.
       swipe.cancel();
-      if (!selectedRange(doc)) {
+      const nativeSlideDrag = view.renderer?.localName === "foliate-paginator"
+        && Boolean(view.renderer.hasAttribute?.("animated"));
+      if (!selectedRange(doc) && !nativeSlideDrag) {
         swipe.begin({
           pointerId: event.pointerId,
           pointerType: event.pointerType,

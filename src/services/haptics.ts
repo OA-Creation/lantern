@@ -6,12 +6,14 @@ import { listenForSettingsChanged } from "../components/settings-events.ts";
  * Taptic feedback, driven by markup rather than by calls.
  *
  * An element opts in with `data-haptic="light" | "medium" | "select"`; one
- * document-level listener fires the matching feedback when it is clicked. Pages
+ * document-level listener fires the matching feedback on `pointerdown` so the
+ * Taptic pulse lands on press rather than after lift + synthetic `click`. Pages
  * never import this module — they only carry the attribute, which is inert
  * where nothing is listening (desktop, a browser, a build without the plugin).
  *
- * Click rather than pointerdown: a touch that turns into a scroll never becomes
- * a click, so a swipe across a row of buttons does not buzz.
+ * Note: `tauri-plugin-haptics` 2.4.2 does not expose a `prepare` command, so
+ * firing at `pointerdown` (instead of `click`) is the lowest-latency hook the
+ * frontend can reach without a custom native plugin.
  */
 
 export type HapticKind = "light" | "medium" | "select";
@@ -37,7 +39,15 @@ export function hapticCommand(kind: string | null | undefined): { cmd: string; a
   }
 }
 
-/** The opted-in element a click landed on, unless it is disabled. */
+/** Only a primary-button, primary-pointer press should fire a haptic pulse. */
+export function shouldFireHapticPointerDown(event: {
+  isPrimary?: boolean;
+  button?: number;
+}): boolean {
+  return event.isPrimary !== false && (event.button === undefined || event.button === 0);
+}
+
+/** The opted-in element a press landed on, unless it is disabled. */
 function hapticTarget(event: Event): HTMLElement | null {
   const start = event.target instanceof Element ? event.target : null;
   const el = start?.closest<HTMLElement>("[data-haptic]") ?? null;
@@ -66,9 +76,9 @@ export function installHaptics(): void {
   }).catch(() => {});
 
   document.addEventListener(
-    "click",
+    "pointerdown",
     (event) => {
-      if (!enabled) return;
+      if (!enabled || !shouldFireHapticPointerDown(event)) return;
       const command = hapticCommand(hapticTarget(event)?.dataset.haptic);
       // Feedback is garnish: a failed call must never surface or block the tap.
       if (command) invoke(command.cmd, command.args).catch(() => {});

@@ -60,11 +60,12 @@ export function createTransitionHistory({ standalone }: { standalone: boolean })
   return history;
 }
 
-/** Look for the cover for up to ~150ms, a few frames, while the transition holds the old page on screen. */
+/** Look for the cover for up to a few frames while the transition holds the old page on screen. */
 async function coverAppears(bookId: string): Promise<boolean> {
-  for (let tries = 0; tries < 10; tries += 1) {
+  if (nameCoverOf(bookId)) return true;
+  for (let tries = 0; tries < 6; tries += 1) {
+    await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
     if (nameCoverOf(bookId)) return true;
-    await new Promise((resolve) => window.setTimeout(resolve, 16));
   }
   return false;
 }

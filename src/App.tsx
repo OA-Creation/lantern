@@ -30,7 +30,6 @@ import { createTransitionHistory } from "./utils/route-history";
 import { installAndroidShell } from "./services/android-shell";
 import { onShelfWorkspace, requestLibraryAction } from "./components/library-actions";
 import { useCoarsePointer } from "./hooks/useCoarsePointer";
-import { BOOK_TRANSITION_TARGET } from "./utils/book-transition";
 import { getAllSettings, saveSettingsBulk } from "./hooks/useSettings";
 import { phoneFontSizeRows, readingModeDefaultRows } from "./pages/reader/reading-mode-default";
 import { defaultFontSizeFor } from "./components/reader-settings";
@@ -112,7 +111,7 @@ function whenIdle(task: () => void): () => void {
 // The reader's one is also where the cover lands when it is the first thing
 // the route paints (`utils/book-transition.ts`).
 function ReaderFallback() {
-  return <div className="h-screen bg-bg-page" style={BOOK_TRANSITION_TARGET} />;
+  return <div className="h-screen bg-bg-page" />;
 }
 const BookDetailsFallback = () => <div className="h-screen bg-bg-page" />;
 const StudyPageFallback = () => <div className="h-screen bg-bg-page" />;
@@ -280,7 +279,11 @@ function AppContent() {
             <Route path="/" element={<Home />} />
             <Route
               path="/reader/:bookId"
-              element={<Suspense fallback={<ReaderFallback />}><Reader /></Suspense>}
+              element={(
+                <div data-reader-transition-target className="h-screen bg-bg-page">
+                  <Suspense fallback={<ReaderFallback />}><Reader /></Suspense>
+                </div>
+              )}
             />
             <Route
               path="/book/:id"

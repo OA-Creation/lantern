@@ -29,7 +29,10 @@ export function nameBookCover(cover: HTMLElement | null): void {
  * cover. The reader's shell carries `data-reader-shell`.
  */
 export function nameReaderPage(): void {
-  nameBookCover(document.querySelector<HTMLElement>("[data-reader-shell]"));
+  nameBookCover(
+    document.querySelector<HTMLElement>("[data-reader-transition-target]")
+      ?? document.querySelector<HTMLElement>("[data-reader-shell]"),
+  );
 }
 
 /**

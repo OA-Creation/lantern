@@ -40,10 +40,14 @@ test("every book-open path goes through useOpenBook, not straight to a window", 
   }
 });
 
-test("every route commit is reported to the page transition, and the reader's first frame is where the cover lands", () => {
+test("every route commit is reported to the page transition, and the reader route keeps one stable book-open target across loading and ready states", () => {
   const reader = readFileSync("src/pages/Reader.tsx", "utf8");
   const app = readFileSync("src/App.tsx", "utf8");
+  const css = readFileSync("src/index.css", "utf8");
   assert.match(app, /routeCommitted\(\);/);
-  assert.match(app, /style=\{BOOK_TRANSITION_TARGET\}/);
-  assert.match(reader, /style=\{BOOK_TRANSITION_TARGET\}/);
+  assert.match(app, /data-reader-transition-target/);
+  assert.match(css, /html\[data-route-motion="book-open"\]\s*\[data-reader-transition-target\]\s*\{\s*view-transition-name:\s*book;/);
+  // Transient loading screens must not wear `BOOK_TRANSITION_TARGET`, or
+  // unmounting them when the book loads aborts the 460ms view transition.
+  assert.doesNotMatch(reader, /style=\{BOOK_TRANSITION_TARGET\}/);
 });

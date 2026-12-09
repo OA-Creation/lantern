@@ -63,26 +63,32 @@ interface BookPage {
 }
 
 export function useBooks(filter?: string, search?: string, collectionId?: string, sort?: "recent" | "manual") {
-  const [books, setBooks] = useState<Book[]>([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
+  // Stale-while-revalidate cache attached to the hook itself (so single-window
+  // returns from `/reader/:id` render the shelf and target cover on the very
+  // first commit instead of freezing `book-close` behind an async `list_books`
+  // round-trip, while keeping VM-isolated unit tests self-contained).
+  const queryKey = JSON.stringify([filter || null, search || null, collectionId || null, sort || "recent"]);
+  const cached = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache ??= new Map()).get(queryKey);
+  const [books, setBooks] = useState<Book[]>(cached?.books ?? []);
+  const [total, setTotal] = useState(cached?.total ?? 0);
+  const [loading, setLoading] = useState(!cached);
   // The first page could not be read. Without it an unreadable library and an
   // empty one look the same, and the shelf invites the reader to import a book.
   const [failed, setFailed] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [hasMore, setHasMore] = useState(false);
+  const [cursor, setCursor] = useState<string | null>(cached?.next_cursor ?? null);
+  const [hasMore, setHasMore] = useState(cached ? cached.next_cursor !== null : false);
   const generationRef = useRef(0);
   const loadingCursorRef = useRef<string | null>(null);
-  const cursorQueryRef = useRef<string | null>(null);
-  const queryKey = JSON.stringify([filter || null, search || null, collectionId || null, sort || "recent"]);
+  const cursorQueryRef = useRef<string | null>(cached ? queryKey : null);
 
   const refresh = useCallback(async () => {
     const generation = ++generationRef.current;
     loadingCursorRef.current = null;
     cursorQueryRef.current = null;
     setLoadingMore(false);
-    setLoading(true);
+    const cache = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache ??= new Map());
+    if (!cache.has(queryKey)) setLoading(true);
     try {
       const page = await invoke<BookPage>("list_books", {
         filter: filter || null,
@@ -93,6 +99,7 @@ export function useBooks(filter?: string, search?: string, collectionId?: string
         sort: sort || "recent",
       });
       if (generation !== generationRef.current) return;
+      cache.set(queryKey, page);
       cursorQueryRef.current = queryKey;
       setBooks(page.books);
       setTotal(page.total);
@@ -140,15 +147,24 @@ export function useBooks(filter?: string, search?: string, collectionId?: string
     setBooks((current) => {
       const next = [...current];
       next.splice(to, 0, next.splice(from, 1)[0]);
+      const cache = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache ??= new Map());
+      const entry = cache.get(queryKey);
+      if (entry) cache.set(queryKey, { ...entry, books: next });
       return next;
     });
-  }, []);
+  }, [queryKey]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  useCoverThumbsReady((ready) => setBooks((current) => withCoverThumbs(current, ready)));
+  useCoverThumbsReady((ready) => setBooks((current) => {
+    const next = withCoverThumbs(current, ready);
+    const cache = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache ??= new Map());
+    const entry = cache.get(queryKey);
+    if (entry && next !== current) cache.set(queryKey, { ...entry, books: next });
+    return next;
+  }));
 
   useLayoutEffect(() => () => {
     generationRef.current += 1;
