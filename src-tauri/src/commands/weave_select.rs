@@ -257,10 +257,13 @@ fn person_names(conn: &Connection, book_id: &str) -> AppResult<Vec<String>> {
     Ok(names)
 }
 
+/// A word quote is part of a person's name, or holds one. A one-character
+/// alias (a surname such as 林) only blocks a quote equal to it: as a
+/// substring it would knock out every ordinary word sharing the character.
 fn matches_person_name(quote: &str, names: &[String]) -> bool {
-    names
-        .iter()
-        .any(|name| name.contains(quote) || quote.contains(name.as_str()))
+    names.iter().any(|name| {
+        name.contains(quote) || (name.chars().count() >= 2 && quote.contains(name.as_str()))
+    })
 }
 
 /// Every cached item of the book, in reading order, tagged with its section
@@ -721,6 +724,14 @@ mod tests {
                 ordinal: 2
             })
         );
+    }
+
+    #[test]
+    fn a_one_character_alias_only_blocks_itself() {
+        let names = vec!["林".to_string(), "林安静".to_string()];
+        assert!(matches_person_name("林", &names));
+        assert!(matches_person_name("安静", &names));
+        assert!(!matches_person_name("树林", &names));
     }
 
     fn setup_book_db() -> (TempDir, Db) {
