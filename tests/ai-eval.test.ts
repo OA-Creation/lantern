@@ -12,6 +12,7 @@ import {
   formatTextReport,
   liveGate,
   summarizeResults,
+  useRustPrompts,
 } from "../scripts/ai-eval/run-eval.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -19,6 +20,15 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const SCENARIOS_PATH = path.join(REPO_ROOT, "scripts", "ai-eval", "scenarios.json");
 const RUN_EVAL_PATH = path.join(REPO_ROOT, "scripts", "ai-eval", "run-eval.mjs");
 const PACKAGE_JSON_PATH = path.join(REPO_ROOT, "package.json");
+
+function loadRustPrompts(): Record<string, unknown> {
+  const promptsPath = process.env.LANTERN_EVAL_PROMPTS;
+  assert.ok(
+    promptsPath && fs.existsSync(promptsPath),
+    "LANTERN_EVAL_PROMPTS must point to real Rust-assembled prompts JSON (run via `npm run test:ai-eval`)",
+  );
+  return JSON.parse(fs.readFileSync(promptsPath, "utf8"));
+}
 
 test("buildLiveRequestBody omits temperature for Claude-compatible models", () => {
   const messages = [
@@ -128,9 +138,11 @@ test("formatTextReport prints 已知缺陷 for expected defects and deletion pro
 
 test("dry-run suite exits 0 under --fail-on-defect and matches expectedDefect markers", () => {
   const suite = JSON.parse(fs.readFileSync(SCENARIOS_PATH, "utf8"));
+  useRustPrompts(loadRustPrompts());
   const { results, summary } = evaluateDryRunScenarios(REPO_ROOT, suite);
 
   const marked = suite.scenarios.filter((s: { expectedDefect?: boolean }) => s.expectedDefect === true);
+  assert.equal(summary.passed + summary.expectedDefects, suite.scenarios.length);
   assert.equal(summary.failed, 0);
   assert.equal(summary.staleExpectedDefects, 0);
   assert.equal(summary.expectedDefects, marked.length);
@@ -150,6 +162,7 @@ test("dry-run suite exits 0 under --fail-on-defect and matches expectedDefect ma
 
 test("marking a passing scenario as expectedDefect exits 1 under --fail-on-defect", () => {
   const suite = JSON.parse(fs.readFileSync(SCENARIOS_PATH, "utf8"));
+  useRustPrompts(loadRustPrompts());
   const mutatedSuite = {
     ...suite,
     scenarios: suite.scenarios.map((s: Record<string, unknown>) =>
@@ -172,7 +185,11 @@ test("package.json exposes eval:ai script", () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8"));
   assert.equal(
     pkg.scripts?.["eval:ai"],
-    "node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect",
+    "node scripts/ai-eval/run-eval.mjs --rust --dry-run --fail-on-defect",
+  );
+  assert.equal(
+    pkg.scripts?.["test:ai-eval"],
+    "node scripts/ai-eval/run-eval.mjs --rust --test",
   );
 });
 

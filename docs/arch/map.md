@@ -236,7 +236,7 @@ The router's pages, generated from `src/App.tsx`:
 | `ocr-runtime/` | Building the OCR runtime package |
 | `perf/` | Performance probes and their budgets (`perf/README.md`) |
 | `codemods/` | One-off rewrites kept for the next drift (`icon-ladder.mjs`: icon sizes onto the six steps) |
-| `ai-eval/` | AI context regression scenarios (`npm run eval:ai`; JS mirror of the prompt assembly until `assemble_for_eval`, README) |
+| `ai-eval/` | AI context regression scenarios (`npm run eval:ai`, `npm run test:ai-eval`; real Rust prompts via `src-tauri/src/commands/ai/context/eval.rs` and `src/services/aiHandoff.ts` request builder, README) |
 | `motion/` | Phone motion probes run against the harness: frame timing for book open/close and page turns (`measure.cjs`), before/after frame captures (`shots.cjs`), and the page-misalignment repro (`repro-misalign.cjs`) |
 <!-- /map -->
 
@@ -352,8 +352,9 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 | `npm run check:agy` | `node scripts/agy-redflags.mjs` |
 | `npm run check:docs` | `node scripts/check-docs.mjs` |
 | `npm run check:design` | `node scripts/check-design.mjs` |
-| `npm run eval:ai` | `node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect` |
-| `npm run test:unit` | `node --experimental-strip-types --test tests/*.test.ts` |
+| `npm run eval:ai` | `node scripts/ai-eval/run-eval.mjs --rust --dry-run --fail-on-defect` |
+| `npm run test:ai-eval` | `node scripts/ai-eval/run-eval.mjs --rust --test` |
+| `npm run test:unit` | `node scripts/run-unit-tests.mjs` |
 | `npm run typecheck:tests` | `tsc --noEmit -p tsconfig.tests.json` |
 | `npm run smoke` | `vite --config vite.config.harness.ts` |
 | `npm run smoke:ci` | `node scripts/smoke-ci.mjs` |

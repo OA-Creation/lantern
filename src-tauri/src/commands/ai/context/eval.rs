@@ -4,8 +4,8 @@
 //! reader's side would send; [`dump_eval_prompts`] imports the scenario's
 //! fixture book into a fresh library, indexes it the way the app does, runs
 //! the same [`assemble_chat`] `ai_chat` runs, and writes the messages it
-//! would send. `run-eval.mjs --rust-prompts` then checks those instead of its
-//! JavaScript mirror. No network: the intent tie-break and the query
+//! would send. `run-eval.mjs --rust-prompts` (or `--rust`) then checks those
+//! real prompts. No network: the intent tie-break and the query
 //! embedding answer "none", which is also what the app does when they fail.
 //!
 //! A request's `entry` picks the assembler: `learning_card` and `explain`
