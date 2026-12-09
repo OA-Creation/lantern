@@ -60,8 +60,12 @@ interface WeekNumbers {
 export default function HomeDashboard({ userName, dueForReviewCount, refreshKey, onImport, onReview, onOpenFilter }: HomeDashboardProps) {
   const { t, i18n } = useTranslation();
   const [now] = useState(() => new Date());
-  const [book, setBook] = useState<Book | null>(null);
-  const [week, setWeek] = useState<WeekNumbers | null>(null);
+  const [book, setBook] = useState<Book | null>(
+    () => (HomeDashboard as unknown as { _bookCache?: Book | null })._bookCache ?? null,
+  );
+  const [week, setWeek] = useState<WeekNumbers | null>(
+    () => (HomeDashboard as unknown as { _weekCache?: WeekNumbers | null })._weekCache ?? null,
+  );
 
   useEffect(() => {
     let alive = true;
@@ -73,11 +77,20 @@ export default function HomeDashboard({ userName, dueForReviewCount, refreshKey,
       limit: 1,
       sort: "recent",
     })
-      .then((page) => { if (alive) setBook(page.books[0] ?? null); })
+      .then((page) => {
+        if (!alive) return;
+        const next = page.books[0] ?? null;
+        (HomeDashboard as unknown as { _bookCache?: Book | null })._bookCache = next;
+        setBook(next);
+      })
       .catch(() => { if (alive) setBook(null); });
     return () => { alive = false; };
   }, [refreshKey]);
-  useCoverThumbsReady((ready) => setBook((current) => (current ? withCoverThumbs([current], ready)[0] : current)));
+  useCoverThumbsReady((ready) => setBook((current) => {
+    const next = current ? withCoverThumbs([current], ready)[0] : current;
+    if (next) (HomeDashboard as unknown as { _bookCache?: Book | null })._bookCache = next;
+    return next;
+  }));
 
   useEffect(() => {
     let alive = true;
@@ -90,12 +103,14 @@ export default function HomeDashboard({ userName, dueForReviewCount, refreshKey,
       .then(([reading, learning]) => {
         if (!alive) return;
         const perDay = secondsPerDay(reading.calendar ?? [], days);
-        setWeek({
+        const nextWeek = {
           perDay,
           totalSeconds: perDay.reduce((sum, s) => sum + s, 0),
           newWords: learning?.newWordsCount ?? 0,
           lookups: learning?.lookupCount ?? 0,
-        });
+        };
+        (HomeDashboard as unknown as { _weekCache?: WeekNumbers | null })._weekCache = nextWeek;
+        setWeek(nextWeek);
       })
       .catch(() => { if (alive) setWeek(null); });
     return () => { alive = false; };
@@ -243,6 +258,8 @@ function ContinueCard({ book, now }: { book: Book; now: Date }) {
           type="button"
           ref={coverRef}
           data-book-cover={book.id}
+          data-cover-source="continue"
+          data-haptic="light"
           onClick={resume}
           aria-label={t("home.continue.resumeBook", { title: book.title })}
           className="book-cover relative h-[106px] w-[76px] shrink-0 md:h-[134px] md:w-[96px] cursor-pointer overflow-hidden rounded-[3px_8px_8px_3px] bg-bg-muted shadow-card"
@@ -272,6 +289,7 @@ function ContinueCard({ book, now }: { book: Book; now: Date }) {
           <div className="mt-1.5 flex gap-2">
             <button
               type="button"
+              data-haptic="light"
               onClick={resume}
               className="h-[34px] cursor-pointer rounded-[9px] bg-text-primary px-4 text-body font-semibold text-bg-page transition-opacity duration-[var(--motion-instant)] hover:opacity-90"
             >

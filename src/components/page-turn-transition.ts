@@ -1,35 +1,37 @@
 import type { PageTurnAnimation } from "./ReaderSettings";
 
-interface ViewTransitionHandle {
-  finished: Promise<void>;
-}
-
-type TransitionDocument = Document & {
-  startViewTransition?: (update: () => void | Promise<void>) => ViewTransitionHandle;
-};
+export type PageTurnTransitionAnimation = PageTurnAnimation | "none";
 
 const pageTurnQueues = new WeakMap<HTMLElement, Promise<void>>();
 
-type NativeSlideKind = "text" | "foliate" | null;
+type NativeTurnKind = "text" | "foliate" | null;
 
-function nativeSlideKind(viewport: HTMLElement): NativeSlideKind {
-  if (viewport.querySelector(".text-book-reader")) return "text";
+function nativeTurnKind(viewport: HTMLElement, animation: PageTurnAnimation): NativeTurnKind {
+  if (viewport.querySelector(".text-book-reader")) {
+    return animation === "slide" ? "text" : null;
+  }
   const view = viewport.querySelector("foliate-view") as (Element & {
     renderer?: Element | null;
   }) | null;
+  // Reflowable EPUB (`foliate-paginator`) runs P2 cover, P1 slide, and P3 light
+  // natively on the GPU compositor without full-screen View Transition snapshots.
   return view?.renderer?.localName === "foliate-paginator" ? "foliate" : null;
 }
 
 export function supportsDocumentViewTransitions(doc: Document = document): boolean {
-  return typeof (doc as TransitionDocument).startViewTransition === "function";
+  return typeof (doc as Document & { startViewTransition?: unknown }).startViewTransition === "function";
 }
 
 export function prefersReducedMotion(view: Window | null = window): boolean {
   return view?.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 }
 
-/** A page-turn token (`--page-turn`, `--page-turn-fade` in index.css) in milliseconds. */
-function turnMs(viewport: HTMLElement, name: "--page-turn" | "--page-turn-fade" | "--page-turn-book", fallback: number): number {
+/** A page-turn token (`--page-turn`, `--page-turn-cover`, `--page-turn-light` in index.css) in milliseconds. */
+function turnMs(
+  viewport: HTMLElement,
+  name: "--page-turn" | "--page-turn-cover" | "--page-turn-light",
+  fallback: number,
+): number {
   const view = viewport.ownerDocument.defaultView;
   const raw = view?.getComputedStyle(viewport.ownerDocument.documentElement).getPropertyValue(name).trim() ?? "";
   const value = Number.parseFloat(raw);
@@ -44,12 +46,13 @@ async function runManualSlide(
   viewport: HTMLElement,
   direction: "previous" | "next",
   turn: () => void | Promise<void>,
-  axis: "slide" | "vertical" = "slide",
+  style: "slide" | "light" = "slide",
 ): Promise<void> {
-  const outClass = `reader-page-${axis}-out-${direction}`;
-  const inClass = `reader-page-${axis}-in-${direction}`;
-  // The out half is a third of `--page-turn`, the in half the rest (index.css).
-  const total = turnMs(viewport, "--page-turn", 340);
+  const outClass = `reader-page-${style}-out-${direction}`;
+  const inClass = `reader-page-${style}-in-${direction}`;
+  const total = style === "light"
+    ? turnMs(viewport, "--page-turn-light", 180)
+    : turnMs(viewport, "--page-turn", 300);
   viewport.classList.add(outClass);
   await wait(total / 3);
   await turn();
@@ -64,7 +67,7 @@ async function performPageTurnTransition({
   viewport,
   turn,
 }: {
-  animation: PageTurnAnimation;
+  animation: PageTurnTransitionAnimation;
   direction: "previous" | "next";
   viewport: HTMLElement | null;
   turn: () => void | Promise<void>;
@@ -75,100 +78,56 @@ async function performPageTurnTransition({
     return;
   }
 
-  // TXT smooth scrolling and Foliate's reflow paginator already animate slide
-  // turns, including direct trackpad gestures that bypass this function. Keep
-  // exactly one native animation; fixed-layout PDF uses the shared fallback.
-  const nativeSlide = animation === "slide" ? nativeSlideKind(viewport) : null;
-  if (nativeSlide) {
+  const nativeTurn = nativeTurnKind(viewport, animation);
+  if (nativeTurn) {
     await turn();
-    if (nativeSlide === "text") {
+    if (nativeTurn === "text") {
       // Text scrollTo() is synchronous, so wait for smooth scrolling before a
       // queued rapid press computes its next spread.
-      await wait(320);
+      await wait(turnMs(viewport, "--page-turn", 300));
     }
     return;
   }
 
+  // Fixed-layout PDF and TXT non-slide modes use lightweight CSS transitions
+  // without calling `document.startViewTransition` (avoiding 3× full-screen snapshots).
   viewport.dataset.pageTurnActive = "true";
-  const root = viewport.ownerDocument.documentElement;
-  root.dataset.readerPageAnimation = animation;
-  root.dataset.readerPageDirection = direction;
   const clear = () => {
     delete viewport.dataset.pageTurnActive;
-    delete root.dataset.readerPageAnimation;
-    delete root.dataset.readerPageDirection;
     viewport.classList.remove(
-      "reader-page-fade-out",
-      "reader-page-fade-in",
       "reader-page-cover-next",
       "reader-page-cover-previous",
       "reader-page-slide-out-next",
       "reader-page-slide-out-previous",
       "reader-page-slide-in-next",
       "reader-page-slide-in-previous",
-      "reader-page-vertical-out-next",
-      "reader-page-vertical-out-previous",
-      "reader-page-vertical-in-next",
-      "reader-page-vertical-in-previous",
-      "reader-page-book-out-next",
-      "reader-page-book-in-previous",
+      "reader-page-light-out-next",
+      "reader-page-light-out-previous",
+      "reader-page-light-in-next",
+      "reader-page-light-in-previous",
     );
   };
 
   try {
-    const transitionDocument = viewport.ownerDocument as TransitionDocument;
-    if (transitionDocument.startViewTransition) {
-      let updateRan = false;
-      try {
-        const transition = transitionDocument.startViewTransition(async () => {
-          updateRan = true;
-          await turn();
-        });
-        await transition.finished.catch(() => {});
-      } catch {
-        if (!updateRan) await turn();
-      }
-      return;
-    }
-    if (animation === "fade") {
-      const half = turnMs(viewport, "--page-turn-fade", 200) / 2;
-      viewport.classList.add("reader-page-fade-out");
-      await wait(half);
+    if (animation === "cover") {
       await turn();
-      viewport.classList.remove("reader-page-fade-out");
-      viewport.classList.add("reader-page-fade-in");
-      await wait(half);
+      const cls = direction === "next" ? "reader-page-cover-next" : "reader-page-cover-previous";
+      viewport.classList.add(cls);
+      await wait(turnMs(viewport, "--page-turn-cover", 280));
       return;
     }
-    if (animation === "book") {
-      // The leaf swings away and the next page is simply there; turning back,
-      // the previous page swings in over this one.
-      const half = turnMs(viewport, "--page-turn-book", 560) / 2;
-      if (direction === "next") {
-        viewport.classList.add("reader-page-book-out-next");
-        await wait(half);
-        await turn();
-      } else {
-        await turn();
-        viewport.classList.add("reader-page-book-in-previous");
-        await wait(half);
-      }
+    if (animation === "light") {
+      await runManualSlide(viewport, direction, turn, "light");
       return;
     }
-    if (animation === "vertical") {
-      await runManualSlide(viewport, direction, turn, "vertical");
-      return;
-    }
-    // Without View Transitions, cover deliberately shares the slide fallback
-    // so EPUB, fixed-layout PDF, and TXT all retain visible movement.
-    await runManualSlide(viewport, direction, turn);
+    await runManualSlide(viewport, direction, turn, "slide");
   } finally {
     clear();
   }
 }
 
 export function runPageTurnTransition(options: {
-  animation: PageTurnAnimation;
+  animation: PageTurnTransitionAnimation;
   direction: "previous" | "next";
   viewport: HTMLElement | null;
   turn: () => void | Promise<void>;

@@ -865,6 +865,7 @@
   "readerSettings.animationSlide": "滑动",
   "readerSettings.animationFade": "渐隐",
   "readerSettings.animationCover": "覆盖",
+  "readerSettings.animationLight": "轻滑",
   "readerSettings.animationNone": "无动画",
   "readerSettings.animationBook": "翻书",
   "readerSettings.animationVertical": "上下翻页",

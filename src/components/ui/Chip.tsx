@@ -17,6 +17,7 @@ export default function Chip({ label, selected, onChange, disabled = false, clas
   return (
     <button
       type="button"
+      data-haptic="select"
       aria-pressed={selected}
       disabled={disabled}
       onClick={() => onChange(!selected)}

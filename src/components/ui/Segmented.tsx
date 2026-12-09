@@ -45,6 +45,7 @@ export default function Segmented<T extends string>({
         <button
           key={option.value}
           type="button"
+          data-haptic="select"
           aria-pressed={option.value === value}
           aria-label={iconOnly ? option.label : undefined}
           title={iconOnly ? option.label : undefined}

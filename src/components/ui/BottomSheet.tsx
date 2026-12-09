@@ -4,7 +4,8 @@ import { pushKeyLayer } from "../layer-stack";
 import { focusFirstElement, trapTabKey } from "../focus-trap";
 import { motionDuration } from "../motion";
 import { presencePortal } from "../presence";
-import { HALF_FRACTION, resolveSheetRelease, sheetRecedeProgress, type SheetDetent } from "./bottom-sheet-drag";
+import { HALF_FRACTION, resolveSheetRelease, sheetDetentZone, sheetRecedeProgress, type SheetDetent } from "./bottom-sheet-drag";
+import { triggerHaptic } from "../../services/haptics";
 import { setSheetRecede, SheetHostContext } from "./sheet-recede";
 
 interface BottomSheetProps {
@@ -105,6 +106,7 @@ export default function BottomSheet({
   // The live drag: where the finger started and how far it has come (px, down
   // positive), plus the sheet's height when it started so a drag never jumps.
   const [drag, setDrag] = useState<{ startY: number; startHeight: number; container: number; dy: number; lastY: number; lastT: number; velocity: number } | null>(null);
+  const dragDetentZoneRef = useRef<SheetDetent | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -177,14 +179,24 @@ export default function BottomSheet({
       // A pointer the browser no longer tracks; the drag still works while
       // the finger stays on the handle.
     }
+    dragDetentZoneRef.current = detents ? sheetDetentZone(height, container) : null;
     setDrag({ startY: event.clientY, startHeight: height, container, dy: 0, lastY: event.clientY, lastT: event.timeStamp, velocity: 0 });
   };
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!drag) return;
     const dt = Math.max(1, event.timeStamp - drag.lastT);
+    const nextDy = event.clientY - drag.startY;
+    if (detents) {
+      const nextGeom = sheetDragGeometry({ startHeight: drag.startHeight, container: drag.container, dy: nextDy }, true);
+      const nextZone = sheetDetentZone(nextGeom.height - nextGeom.shift, drag.container);
+      if (dragDetentZoneRef.current !== null && nextZone !== dragDetentZoneRef.current) {
+        dragDetentZoneRef.current = nextZone;
+        triggerHaptic("select");
+      }
+    }
     setDrag({
       ...drag,
-      dy: event.clientY - drag.startY,
+      dy: nextDy,
       lastY: event.clientY,
       lastT: event.timeStamp,
       velocity: (event.clientY - drag.lastY) / dt,
@@ -200,9 +212,14 @@ export default function BottomSheet({
       velocity: drag.velocity,
       containerHeight: drag.container,
     });
+    const lastZone = dragDetentZoneRef.current;
+    dragDetentZoneRef.current = null;
     setDrag(null);
     if (outcome === "close") onClose();
-    else setDetent(outcome);
+    else {
+      if (detents && outcome !== detent && lastZone === detent) triggerHaptic("select");
+      setDetent(outcome);
+    }
   };
 
   // While dragging, the sheet follows the finger: upward grows it (detented
@@ -257,7 +274,6 @@ export default function BottomSheet({
             instead of scrolling the page behind the sheet. */}
         <div
           data-sheet-handle
-          data-haptic={detents ? "select" : undefined}
           className="shrink-0 cursor-grab touch-none select-none pt-2 active:cursor-grabbing"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
