@@ -7,6 +7,10 @@ use std::collections::HashMap;
 use tauri::{AppHandle, State};
 
 use super::chat::{ready_index_source_hash, SectionContextMetadata};
+/// Re-exported for the vocabulary-adjacent commands outside `commands::ai`
+/// (the review-pile curation), which cannot reach the private context layer.
+pub(crate) use super::context::language::response_language;
+use super::context::language::{language_setting, normalize_language};
 use super::prompt::language_name;
 use super::stream::{emit_stream_failure, ensure_stream_credentials_ready, AiStreamChunk};
 use super::ChatMessage;
@@ -753,22 +757,26 @@ pub(crate) fn gloss_locale(db: &Db, requested: Option<&str>) -> String {
         .map(str::trim)
         .filter(|value| !value.is_empty() && value.chars().count() <= 32)
     {
-        return locale.to_string();
+        // A Chinese tag (`zh-CN`, `zh_Hans`) is the one `lang_display_name`
+        // knows as `zh`; any other language the caller names stays as given.
+        return match normalize_language(locale) {
+            "zh" => "zh".to_string(),
+            _ => locale.to_string(),
+        };
     }
     let conn = db.reader();
-    let get = |key: &str| -> Option<String> {
-        conn.query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            rusqlite::params![key],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    };
-    get("language")
-        .or_else(|| get("translation_language"))
-        .unwrap_or_else(|| "en".to_string())
+    if let Some(language) = language_setting(&conn) {
+        return language.to_string();
+    }
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = 'translation_language'",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty())
+    .unwrap_or_else(|| "en".to_string())
 }
 
 /// The one place a short contextual gloss is produced. `ai_vocab_gloss` is the
@@ -798,12 +806,24 @@ pub(crate) async fn generate_vocab_gloss<R: tauri::Runtime>(
         return Err(AppError::Other("VOCAB_GLOSS_REQUEST_INVALID".to_string()));
     }
 
+    let messages = vocab_gloss_messages(db, &word, context, locale);
+    complete_vocab_gloss(app, db, secrets, &messages, request_id, origin, feature).await
+}
+
+/// The gloss request: one system instruction in the gloss language, then the
+/// word and, when there is one, its sentence.
+pub(crate) fn vocab_gloss_messages(
+    db: &Db,
+    word: &str,
+    context: Option<&str>,
+    locale: Option<&str>,
+) -> Vec<ChatMessage> {
     let locale = gloss_locale(db, locale);
     let context = context
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty() && value.chars().count() <= 1_000);
 
-    let messages = vec![
+    vec![
         ChatMessage {
             role: "system".to_string(),
             content: format!(
@@ -822,14 +842,25 @@ pub(crate) async fn generate_vocab_gloss<R: tauri::Runtime>(
                 None => format!("Word: {word}"),
             },
         },
-    ];
+    ]
+}
 
+/// Sends a gloss request built by `vocab_gloss_messages` and cleans the answer.
+pub(crate) async fn complete_vocab_gloss<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    messages: &[ChatMessage],
+    request_id: &str,
+    origin: &str,
+    feature: &str,
+) -> AppResult<String> {
     ensure_stream_credentials_ready(db, secrets)?;
     let completion = crate::ai::router::complete_with_failover(
         app,
         db,
         secrets,
-        &messages,
+        messages,
         Some(128),
         crate::ai::router::AiRequestPurpose::Utility,
         crate::ai::router::AiRetryMode::Automatic,
@@ -938,6 +969,27 @@ mod tests {
         // model as the target language.
         assert_eq!(gloss_locale(&db, Some("   ")), "zh");
         assert_eq!(gloss_locale(&db, Some(&"x".repeat(64))), "zh");
+    }
+
+    // `zh-CN` used to reach the model verbatim as the target language, with
+    // no display name; it is the same Chinese as `zh`.
+    #[test]
+    fn a_zh_cn_setting_gets_a_chinese_gloss_instruction() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = crate::db::Db::init(dir.path()).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('language', 'zh-CN')",
+                [],
+            )
+            .unwrap();
+        let messages = vocab_gloss_messages(&db, "thither", Some("She went thither."), None);
+        assert!(messages[0].content.contains("in Chinese (Simplified),"));
+        assert!(messages[0].content.contains("about 8 characters"));
+        let messages = vocab_gloss_messages(&db, "thither", None, Some("zh_Hans"));
+        assert!(messages[0].content.contains("in Chinese (Simplified),"));
     }
 
     #[test]
