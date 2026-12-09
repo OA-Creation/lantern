@@ -62,6 +62,14 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [deleteConfirm, setDeleteConfirm] = useState(false);
+  // A cross-book example whose book has since been removed: say so instead of
+  // a tap that does nothing.
+  const [bookGone, setBookGone] = useState(false);
+  useEffect(() => {
+    if (!bookGone) return;
+    const timer = window.setTimeout(() => setBookGone(false), 3500);
+    return () => window.clearTimeout(timer);
+  }, [bookGone]);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const {
@@ -108,6 +116,7 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
       try {
         await getBook(quote.bookId);
       } catch {
+        setBookGone(true);
         return;
       }
       const textTarget = quoteTextReaderTarget(quote);
@@ -366,6 +375,18 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
           </>
         )}
       />
+      {/* Drawn like the app's toast, without its portal: this view is
+          rendered alone in tests and on the phone's push stack. */}
+      {bookGone && (
+        <div
+          role="status"
+          className="pointer-events-none fixed top-[calc(var(--spacing-safe-top)+1.25rem)] left-1/2 z-(--layer-toast) max-w-[calc(100vw-2rem)] -translate-x-1/2"
+        >
+          <div className="motion-drop-in surface-menu rounded-[18px] px-4 py-2.5 text-body text-text-secondary">
+            {t("chats.quoteBookGone")}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

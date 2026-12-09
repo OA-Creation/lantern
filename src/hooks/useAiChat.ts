@@ -7,6 +7,7 @@ import { createUuid } from "../utils/randomUuid";
 import { useSettings } from "./useSettings";
 import { bookSummaryAutoEnabled } from "../components/settings/book-summary-auto";
 import { previousAssistantBeforeLatestUser } from "./aiChatRouting";
+import { quotedContextBlock, type QuotedContext } from "../services/aiHandoff";
 
 /** How long an answer keeps its claim on a switch line after it ends. */
 const SWITCH_LINE_GRACE_MS = 30_000;
@@ -76,14 +77,7 @@ export type ContextKind = "passage" | "reply";
 
 export type AnswerIncomplete = "dropped" | "stopped" | "interrupted" | "too_long";
 
-export interface QuotedContext {
-  text: string;
-  kind?: ContextKind;
-  cfi?: string;
-  sentence?: string;
-  previousSentence?: string;
-  nextSentence?: string;
-}
+export type { QuotedContext };
 
 export interface SpoilerGuardMetadata {
   active: boolean;
@@ -543,6 +537,7 @@ function parseQuotedContexts(value: unknown): QuotedContext[] | undefined {
       sentence: typeof quote.sentence === "string" && quote.sentence.trim() ? quote.sentence : undefined,
       previousSentence: typeof quote.previousSentence === "string" && quote.previousSentence.trim() ? quote.previousSentence : undefined,
       nextSentence: typeof quote.nextSentence === "string" && quote.nextSentence.trim() ? quote.nextSentence : undefined,
+      weaveQuote: typeof quote.weaveQuote === "string" && quote.weaveQuote.trim() ? quote.weaveQuote : undefined,
     }];
   });
   return quotes.length > 0 ? quotes : undefined;
@@ -589,8 +584,9 @@ export function serializeMessageMetadata(metadata: ChatMessageMetadata): string 
   if (metadata.sentence?.trim()) compact.sentence = metadata.sentence.trim();
   if (metadata.previousSentence?.trim()) compact.previousSentence = metadata.previousSentence.trim();
   if (metadata.nextSentence?.trim()) compact.nextSentence = metadata.nextSentence.trim();
-  // A lone quote is fully described by context/contextKind/cfi/sentence already.
-  if ((metadata.contexts?.length ?? 0) > 1) compact.contexts = metadata.contexts;
+  // A lone quote is fully described by context/contextKind/cfi/sentence
+  // already — unless it carries the Chinese behind a swapped passage.
+  if (needsQuoteList(metadata.contexts)) compact.contexts = metadata.contexts;
   if (metadata.analysis) compact.analysis = metadata.analysis;
   if (metadata.reasoning) compact.reasoning = metadata.reasoning;
   if (metadata.sources?.length) compact.sources = metadata.sources;
@@ -683,24 +679,13 @@ function messageFromRecord(record: ChatMsgRecord, bookId: string | undefined): C
   };
 }
 
-// A quoted reply must not carry the passage marker: the backend routes on
-// that literal string, and the selected-context route would present the
-// assistant's own earlier words as the book's source text for this turn.
-export function quotedContextBlock(quote: QuotedContext): string {
-  if (quote.kind === "reply") {
-    return `[Quoted from your earlier reply]\n${quote.text}\n[/Quoted from your earlier reply]`;
-  }
-  const sentence = quote.sentence?.trim();
-  const previousSentence = quote.previousSentence?.trim();
-  const nextSentence = quote.nextSentence?.trim();
-  if (!sentence && !previousSentence && !nextSentence) {
-    return `[Selected passage]\n${quote.text}\n[/Selected passage]`;
-  }
-  const lines = [`Selected text: ${quote.text}`];
-  if (sentence) lines.push(`Sentence containing selection: ${sentence}`);
-  if (previousSentence) lines.push(`Previous sentence: ${previousSentence}`);
-  if (nextSentence) lines.push(`Next sentence: ${nextSentence}`);
-  return `[Selected passage]\n${lines.join("\n")}\n[/Selected passage]`;
+export { quotedContextBlock };
+
+/** Whether a turn's quotes need the full list rather than the flat
+ *  context/sentence fields: more than one, or one with fields those lack. */
+function needsQuoteList(contexts: QuotedContext[] | undefined): boolean {
+  if (!contexts?.length) return false;
+  return contexts.length > 1 || contexts.some((quote) => Boolean(quote.weaveQuote?.trim()));
 }
 
 function messageQuotes(message: ChatMessage): QuotedContext[] {
@@ -1569,7 +1554,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
         contextSentence,
         contextPreviousSentence,
         contextNextSentence,
-        contexts: (options?.contexts?.length ?? 0) > 1 ? options?.contexts : undefined,
+        contexts: needsQuoteList(options?.contexts) ? options?.contexts : undefined,
         contextAnalysis,
         sectionIndex: bookContext?.scopeStartIndex ?? bookContext?.sectionIndex,
         sectionEndIndex: bookContext?.scopeEndIndex,

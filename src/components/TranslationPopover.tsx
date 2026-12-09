@@ -23,8 +23,8 @@ import { useRouteSwitch } from "../hooks/useRouteSwitch";
 import { createUuid } from "../utils/randomUuid";
 import { notifyReaders } from "../utils/notifyReaders";
 import { saveVocabWord } from "./vocab/collect";
-import { focusWordFor } from "./focus-word";
-import { extractSentenceContext, type SelectionSentenceContext } from "./reader-interaction";
+import { type SelectionSentenceContext } from "./reader-interaction";
+import { handoffFromStashedSelection, type AiHandoffPayload } from "../services/aiHandoff";
 import BottomSheet from "./ui/BottomSheet";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { COPIED_FEEDBACK_MS, copyToClipboard } from "../utils/clipboard";
@@ -48,12 +48,10 @@ interface TranslationPopoverProps {
   chapter?: string;
   cfi?: string;
   onClose: () => void;
-  onAskFollowUp?: (
-    quote: string,
-    cfi?: string,
-    focusWord?: string,
-    extra?: { analysis?: string; sentenceContext?: SelectionSentenceContext },
-  ) => void;
+  /** The original Chinese behind a swapped (中文替换) passage, for the follow-up. */
+  weaveQuote?: string;
+  /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
+  onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
 
 interface AiStreamChunk {
@@ -208,6 +206,7 @@ export default function TranslationPopover({
   chapter,
   cfi,
   onClose,
+  weaveQuote,
   onAskFollowUp,
 }: TranslationPopoverProps) {
   const { t } = useTranslation();
@@ -388,12 +387,11 @@ export default function TranslationPopover({
         {onAskFollowUp && (
           <button
             onClick={() => {
-              const resolvedSentenceContext = sentenceContext ?? extractSentenceContext(text, context);
-              const analysis = contentRef.current ? `Translation: ${contentRef.current}` : undefined;
-              onAskFollowUp(text, cfi, focusWordFor(text), {
-                analysis,
-                sentenceContext: resolvedSentenceContext,
-              });
+              onAskFollowUp(handoffFromStashedSelection(
+                { text, cfi, context, weaveQuote },
+                "translation",
+                { sentenceContext, priorAnalysis: { kind: "translation", text: contentRef.current } },
+              ));
               onClose();
             }}
             className="flex items-center gap-1.5 text-body font-medium cursor-pointer text-text-secondary hover:text-accent-text touch:min-h-11 touch:text-callout"

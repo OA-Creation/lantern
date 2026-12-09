@@ -23,8 +23,8 @@ import { useRouteSwitch } from "../hooks/useRouteSwitch";
 import { createUuid } from "../utils/randomUuid";
 import { notifyReaders } from "../utils/notifyReaders";
 import { saveVocabWord } from "./vocab/collect";
-import { focusWordFor } from "./focus-word";
-import { extractSentenceContext, type SelectionSentenceContext } from "./reader-interaction";
+import { type SelectionSentenceContext } from "./reader-interaction";
+import { handoffFromStashedSelection, type AiHandoffPayload } from "../services/aiHandoff";
 import { timeAgo } from "../utils/timeAgo";
 import BottomSheet from "./ui/BottomSheet";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
@@ -44,12 +44,10 @@ interface ExplainPopoverProps {
   cfi?: string;
   onClose: () => void;
   customAction?: { name: string; prompt: string };
-  onAskFollowUp?: (
-    quote: string,
-    cfi?: string,
-    focusWord?: string,
-    extra?: { analysis?: string; sentenceContext?: SelectionSentenceContext },
-  ) => void;
+  /** The original Chinese behind a swapped (中文替换) passage, for the follow-up. */
+  weaveQuote?: string;
+  /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
+  onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
 
 interface AiStreamChunk {
@@ -264,6 +262,7 @@ export default function ExplainPopover({
   cfi,
   onClose,
   customAction,
+  weaveQuote,
   onAskFollowUp,
 }: ExplainPopoverProps) {
   const { t } = useTranslation();
@@ -521,12 +520,11 @@ export default function ExplainPopover({
         {onAskFollowUp && (
           <button
             onClick={() => {
-              const resolvedSentenceContext = sentenceContext ?? extractSentenceContext(text, sentence);
-              const analysis = contentRef.current ? `Explanation: ${contentRef.current}` : undefined;
-              onAskFollowUp(text, cfi, focusWordFor(text), {
-                analysis,
-                sentenceContext: resolvedSentenceContext,
-              });
+              onAskFollowUp(handoffFromStashedSelection(
+                { text, cfi, context: sentence, weaveQuote },
+                customAction ? "custom_action" : "explain",
+                { sentenceContext, priorAnalysis: { kind: "explanation", text: contentRef.current } },
+              ));
               onClose();
             }}
             className="flex items-center gap-1.5 text-body font-medium cursor-pointer text-text-secondary hover:text-accent-text touch:min-h-11 touch:text-callout"

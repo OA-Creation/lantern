@@ -1,0 +1,248 @@
+/**
+ * One package for everything the reader hands to the AI panel.
+ *
+ * Six surfaces send a passage to the discussion — the reader's context menu
+ * (引用), the learning card's 问 AI, the explain and translation popovers'
+ * follow-ups, a custom action's follow-up, and the selection the composer picks
+ * up on its own. Each used to build its own little object, and each drifted:
+ * one forgot the sentence, one computed the focus word from the wrong text, one
+ * sent the card's JSON. Every one of them now goes through the factories here,
+ * so the fields mean the same thing whoever sent them.
+ *
+ * Imports are spelled with `.ts` so the unit tests and the AI eval
+ * (`scripts/ai-eval/prompt-builder.mjs`) can load this file under Node's type
+ * stripping.
+ */
+import { focusWordFor } from "../components/focus-word.ts";
+import {
+  extractSentenceContext,
+  type ReaderInteraction,
+  type SelectionSentenceContext,
+} from "../components/reader-interaction.ts";
+import { formatLearningCardAnalysis } from "../components/learning-card/ai-summary.ts";
+import type { LearningCardResult } from "../components/learning-card/types.ts";
+
+export type AiHandoffSource =
+  | "context_menu"
+  | "learning_card"
+  | "explain"
+  | "translation"
+  | "custom_action"
+  | "auto_selection"
+  | "chat_detail";
+
+export interface AiHandoffPayload {
+  source: AiHandoffSource;
+  /** What the reader selected, as the page shows it. The only part the chip shows. */
+  selectedText: string;
+  /** The sentence containing the selection, when it is not the selection itself. */
+  sentence?: string;
+  previousSentence?: string;
+  nextSentence?: string;
+  cfi?: string;
+  chapter?: string;
+  sectionIndex?: number;
+  /** The one word to fetch library examples for — see `focus-word.ts`. */
+  focusWord?: string;
+  /** What the surface already told the reader, as plain text (never JSON). */
+  priorAnalysis?: string;
+  /** The original Chinese behind a swapped (中文替换) English passage. */
+  weaveQuote?: string;
+}
+
+/** What the surface already showed the reader before they asked a follow-up. */
+export type PriorAnalysis =
+  /** The card itself, or the summary the card already made of itself with
+   *  `formatLearningCardAnalysis` (what its 问 AI button hands over). */
+  | { kind: "learning_card"; result?: LearningCardResult; summary?: string }
+  | { kind: "explanation"; text: string }
+  | { kind: "translation"; text: string };
+
+export interface AiHandoffExtra {
+  cfi?: string;
+  chapter?: string;
+  sectionIndex?: number;
+  /** Text to take the focus word from, when it is not the selection — the
+   *  learning card's own `sourceText`, which has the lemma the card is about. */
+  focusWordFrom?: string;
+  priorAnalysis?: PriorAnalysis;
+  /** Sentence context already worked out by the surface (from the live Range). */
+  sentenceContext?: SelectionSentenceContext;
+  weaveQuote?: string;
+}
+
+/** A reader selection that no longer has its `ReaderInteraction`: the one the
+ *  composer reads off the page, or the one stashed when a finger dropped it. */
+export interface StashedSelection {
+  text: string;
+  cfi?: string;
+  /** The paragraph or snippet around `text`, to find its sentence in. */
+  context?: string;
+  locale?: string;
+  sentence?: string;
+  previousSentence?: string;
+  nextSentence?: string;
+  weaveQuote?: string;
+}
+
+/** A chip in the composer. `kind: "reply"` quotes the assistant's own words. */
+export interface ComposerQuote {
+  text: string;
+  kind?: "passage" | "reply";
+  cfi?: string;
+  analysis?: string;
+  sentence?: string;
+  previousSentence?: string;
+  nextSentence?: string;
+  focusWord?: string;
+  weaveQuote?: string;
+}
+
+function clean(value: string | undefined): string | undefined {
+  const trimmed = value?.replace(/\s+/g, " ").trim();
+  return trimmed ? trimmed : undefined;
+}
+
+/** Plain text only: a JSON object or array is never a summary a model should
+ *  read back as the reader's context. */
+function plainText(value: string | undefined): string | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (/^[[{]/.test(text)) {
+    try {
+      JSON.parse(text);
+      return undefined;
+    } catch {
+      // Prose that happens to start with a bracket.
+    }
+  }
+  return text;
+}
+
+export function priorAnalysisText(prior: PriorAnalysis | undefined): string | undefined {
+  if (!prior) return undefined;
+  if (prior.kind === "learning_card") {
+    return prior.result ? formatLearningCardAnalysis(prior.result) : plainText(prior.summary);
+  }
+  const text = plainText(prior.text);
+  if (!text) return undefined;
+  return prior.kind === "explanation" ? `Explanation: ${text}` : `Translation: ${text}`;
+}
+
+/** Drops the sentence when it only repeats the selection, as the reader menu does. */
+function sentenceFields(
+  selectedText: string,
+  context: SelectionSentenceContext | undefined,
+): SelectionSentenceContext {
+  const out: SelectionSentenceContext = {};
+  const sentence = clean(context?.sentence);
+  if (sentence && sentence !== clean(selectedText)) out.sentence = sentence;
+  const previousSentence = clean(context?.previousSentence);
+  if (previousSentence) out.previousSentence = previousSentence;
+  const nextSentence = clean(context?.nextSentence);
+  if (nextSentence) out.nextSentence = nextSentence;
+  return out;
+}
+
+function build(
+  source: AiHandoffSource,
+  selectedText: string,
+  sentenceContext: SelectionSentenceContext | undefined,
+  base: { cfi?: string; weaveQuote?: string },
+  extra: AiHandoffExtra,
+): AiHandoffPayload {
+  const text = selectedText.trim();
+  const payload: AiHandoffPayload = {
+    source,
+    selectedText: text,
+    ...sentenceFields(text, extra.sentenceContext ?? sentenceContext),
+  };
+  const cfi = extra.cfi ?? base.cfi;
+  if (cfi) payload.cfi = cfi;
+  const chapter = clean(extra.chapter);
+  if (chapter) payload.chapter = chapter;
+  if (extra.sectionIndex !== undefined && extra.sectionIndex >= 0) payload.sectionIndex = extra.sectionIndex;
+  const focusWord = focusWordFor(extra.focusWordFrom || text);
+  if (focusWord) payload.focusWord = focusWord;
+  const priorAnalysis = priorAnalysisText(extra.priorAnalysis);
+  if (priorAnalysis) payload.priorAnalysis = priorAnalysis;
+  const weaveQuote = clean(extra.weaveQuote ?? base.weaveQuote);
+  if (weaveQuote) payload.weaveQuote = weaveQuote;
+  return payload;
+}
+
+export function handoffFromInteraction(
+  interaction: Pick<ReaderInteraction, "text" | "context" | "locale" | "sentenceContext" | "location" | "weaveQuote">,
+  source: AiHandoffSource,
+  extra: AiHandoffExtra = {},
+): AiHandoffPayload {
+  const sentenceContext = interaction.sentenceContext
+    ?? extractSentenceContext(interaction.text, interaction.context, interaction.locale);
+  return build(source, interaction.text, sentenceContext, {
+    cfi: interaction.location || undefined,
+    weaveQuote: interaction.weaveQuote,
+  }, extra);
+}
+
+export function handoffFromStashedSelection(
+  selection: StashedSelection,
+  source: AiHandoffSource,
+  extra: AiHandoffExtra = {},
+): AiHandoffPayload {
+  const given = selection.sentence || selection.previousSentence || selection.nextSentence
+    ? { sentence: selection.sentence, previousSentence: selection.previousSentence, nextSentence: selection.nextSentence }
+    : extractSentenceContext(selection.text, selection.context, selection.locale);
+  return build(source, selection.text, given, {
+    cfi: selection.cfi,
+    weaveQuote: selection.weaveQuote,
+  }, extra);
+}
+
+/** The composer's chip for a payload. The chip shows `text`; the rest rides along. */
+export function composerQuoteFromHandoff(payload: AiHandoffPayload): ComposerQuote {
+  const quote: ComposerQuote = { text: payload.selectedText };
+  if (payload.cfi) quote.cfi = payload.cfi;
+  if (payload.priorAnalysis) quote.analysis = payload.priorAnalysis;
+  if (payload.sentence) quote.sentence = payload.sentence;
+  if (payload.previousSentence) quote.previousSentence = payload.previousSentence;
+  if (payload.nextSentence) quote.nextSentence = payload.nextSentence;
+  if (payload.focusWord) quote.focusWord = payload.focusWord;
+  if (payload.weaveQuote) quote.weaveQuote = payload.weaveQuote;
+  return quote;
+}
+
+/** A quote as it travels with a turn: a book passage, or the assistant's own
+ *  earlier words (`kind: "reply"`). */
+export interface QuotedContext {
+  text: string;
+  kind?: "passage" | "reply";
+  cfi?: string;
+  sentence?: string;
+  previousSentence?: string;
+  nextSentence?: string;
+  weaveQuote?: string;
+}
+
+// A quoted reply must not carry the passage marker: the backend routes on
+// that literal string, and the selected-context route would present the
+// assistant's own earlier words as the book's source text for this turn.
+export function quotedContextBlock(quote: QuotedContext): string {
+  if (quote.kind === "reply") {
+    return `[Quoted from your earlier reply]\n${quote.text}\n[/Quoted from your earlier reply]`;
+  }
+  const sentence = quote.sentence?.trim();
+  const previousSentence = quote.previousSentence?.trim();
+  const nextSentence = quote.nextSentence?.trim();
+  const weaveQuote = quote.weaveQuote?.trim();
+  if (!sentence && !previousSentence && !nextSentence && !weaveQuote) {
+    return `[Selected passage]\n${quote.text}\n[/Selected passage]`;
+  }
+  const lines = [`Selected text: ${quote.text}`];
+  if (sentence) lines.push(`Sentence containing selection: ${sentence}`);
+  if (previousSentence) lines.push(`Previous sentence: ${previousSentence}`);
+  if (nextSentence) lines.push(`Next sentence: ${nextSentence}`);
+  // The page shows English the reader swapped in for the book's Chinese; the
+  // model compares the two only if it sees what was there.
+  if (weaveQuote) lines.push(`Original Chinese: ${weaveQuote}`);
+  return `[Selected passage]\n${lines.join("\n")}\n[/Selected passage]`;
+}
