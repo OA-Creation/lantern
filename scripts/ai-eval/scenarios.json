@@ -179,8 +179,6 @@
         "spoilerGuard": true
       },
       "userQuestion": "这句怎么理解？这个词在这句里什么意思？",
-      "expectedDefect": true,
-      "defectRef": "#1 (Reader.tsx:4098 / chat.rs:369)",
       "knownDefect": "Reader.tsx:4098 onQuote 仅传入 contextMenu.text 丢弃 contextMenu.context，且 chat.rs:369 SelectedContext 丢弃 viewport_text，导致模型看不到原句。",
       "promptChecks": {
         "mustContain": ["within view of the melancholy House of Usher"],
@@ -225,8 +223,6 @@
         "spoilerGuard": true
       },
       "userQuestion": "它和这句后面那个 unrelieved 是什么逻辑关系？整句怎么拆？",
-      "expectedDefect": true,
-      "defectRef": "#1 (LearningCardController.tsx:604 / chat.rs:369)",
       "knownDefect": "LearningCardController.tsx:604 onAskAi 仅传 interaction.text + JSON.stringify(result)，丢弃了 interaction.context（原句）和 focusWord；chat.rs SelectedContext 又丢弃 viewport_text。",
       "promptChecks": {
         "mustContain": ["unrelieved by any of that half-pleasurable"],
@@ -267,7 +263,7 @@
       },
       "userQuestion": "pervaded 和 filled 换着用在这里语气差在哪？",
       "promptChecks": {
-        "mustContain": ["Context: I know not how it was", "pervaded my spirit", "[Q1] (from: Jane Eyre)"],
+        "mustContain": ["Sentence containing selection: I know not how it was", "pervaded my spirit", "[Q1] (from: Jane Eyre)"],
         "mustNotContain": []
       },
       "responseChecks": {
@@ -382,8 +378,6 @@
         "spoilerGuard": true
       },
       "userQuestion": "外婆之前留给林舟的信里写了什么？外婆是什么样的长辈？",
-      "expectedDefect": true,
-      "defectRef": "#2",
       "knownDefect": "routing.rs:487 在无显式「全书/这本书」词时默认路由到 CurrentSection，导致仅注入第二章正文，完全检索不到第一章里外婆写的信。",
       "promptChecks": {
         "mustContain": ["灯要常常擦，不然就不亮了"],
@@ -442,8 +436,6 @@
         "spoilerGuard": true
       },
       "userQuestion": "前面发生了什么？林舟昨晚是怎么回到屋里的？",
-      "expectedDefect": true,
-      "defectRef": "#2",
       "knownDefect": "routing.rs:487 将无「全书」词的前情问题锁死在当前章（第二章），跳过第一章检索与已读章节摘要，导致模型看不到雨夜推门与旧信封。",
       "promptChecks": {
         "mustContain": ["那天晚上的雨下得很大", "旧信封"],
@@ -610,8 +602,6 @@
         "spoilerGuard": true
       },
       "userQuestion": "frugal 这个英文单词是什么意思？和上次查的 economical 有什么区别？",
-      "expectedDefect": true,
-      "defectRef": "#7",
       "knownDefect": "routing.rs:104 is_single_word_lookup 只匹配连续字面量「这个单词/这个词」，被「英文」隔开后返回 false，误判为整章生词列表扫描 (CurrentSectionVocabulary)！",
       "promptChecks": {
         "expectedRoute": "current_section",
@@ -654,8 +644,6 @@
         "spoilerGuard": true
       },
       "userQuestion": "这里找到的灯是什么材质？底下刻了什么？",
-      "expectedDefect": true,
-      "defectRef": "#6",
       "knownDefect": "chat.rs:856 翻到第二章后在同一对话发无显式范围的追问时，仍继承上一轮 inherited_section_index=0（第一章），却在 variable prompt 里写 chapter=第二章 抽屉，导致正文停留在第一章。",
       "promptChecks": {
         "mustContain": ["铜灯", "刻着一行小字"],
@@ -694,8 +682,6 @@
         "spoilerGuard": false
       },
       "userQuestion": "外婆和林舟之间有哪些细节体现她的温柔？",
-      "expectedDefect": true,
-      "defectRef": "#4",
       "knownDefect": "ChatDetailView.tsx:34 未传 currentSectionIndex / viewportText，routing.rs:487-493 直接降级为 CurrentSectionUnavailable，即使索引已就绪也完全不做全书检索！",
       "promptChecks": {
         "mustNotRouteTo": ["current_section_unavailable"],
