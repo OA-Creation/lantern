@@ -289,6 +289,7 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 <!-- generated: workflows -->
 | Workflow | File | Starts on |
 | --- | --- | --- |
+| AI eval (real model) | `ai-eval-live.yml` | called by others, manual |
 | Android build | `android-build.yml` | push to main (some paths), schedule, called by others, manual |
 | Android compile check | `android-check.yml` | PR (some paths), called by others, manual |
 | Android smoke | `android-smoke.yml` | push to main (some paths), schedule, called by others, manual |

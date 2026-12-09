@@ -138,6 +138,16 @@ jobs:
     uses: ./.github/workflows/e2e-ui-latency.yml
     with:
       base: ${{ needs.batch.outputs.base }}
+  # The AI context scenarios answered by a real model (needs the
+  # LANTERN_EVAL_KEY secret; passes with a notice without it).
+  ai-eval-live:
+    needs: batch
+    if: needs.batch.outputs.run == 'true'
+    uses: ./.github/workflows/ai-eval-live.yml
+    secrets:
+      LANTERN_EVAL_KEY: ${{ secrets.LANTERN_EVAL_KEY }}
+      LANTERN_EVAL_BASE_URL: ${{ secrets.LANTERN_EVAL_BASE_URL }}
+      LANTERN_EVAL_MODEL: ${{ secrets.LANTERN_EVAL_MODEL }}
   perf-before:
     needs: batch
     if: needs.batch.outputs.run == 'true'
