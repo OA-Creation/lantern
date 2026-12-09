@@ -10,6 +10,7 @@ mod answer;
 mod book_index;
 mod chat;
 mod complete_text;
+mod context;
 mod custom_action;
 mod explain;
 mod intent;

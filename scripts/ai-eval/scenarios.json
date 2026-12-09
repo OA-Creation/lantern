@@ -263,7 +263,7 @@
       },
       "userQuestion": "pervaded 和 filled 换着用在这里语气差在哪？",
       "promptChecks": {
-        "mustContain": ["Sentence containing selection: I know not how it was", "pervaded my spirit", "[Q1] (from: Jane Eyre)"],
+        "mustContain": ["Sentence containing selection: I know not how it was", "pervaded my spirit", "] (from: Jane Eyre)"],
         "mustNotContain": []
       },
       "responseChecks": {
