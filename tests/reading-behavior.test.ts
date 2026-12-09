@@ -216,3 +216,49 @@ test("a failing flush is swallowed and never blocks a later batch", async () => 
   assert.equal(flushed.length, 1);
   assert.equal(flushed[0][0].cfi, "b");
 });
+
+test("tokenizeVisibleText scales rawTokenCount for a ~400-char Chinese screen and excludes Han from contentWords", () => {
+  const sentence = "春风吹过静谧的林间小路，灯光照亮古老的书页。";
+  const text = sentence.repeat(20);
+  const hanCount = (text.match(/\p{Script=Han}/gu) ?? []).length;
+  assert.equal(hanCount, 400);
+
+  const { rawTokenCount, contentWords } = tokenizeVisibleText(text);
+  assert.equal(rawTokenCount, Math.round(hanCount / 1.6));
+  assert.deepEqual(contentWords, []);
+});
+
+test("tokenizeVisibleText excludes Japanese kanji and kana from contentWords and scales rawTokenCount", () => {
+  const text = "静かな部屋でコーヒーを飲みながら人々の物語を読んだ。";
+  const { rawTokenCount, contentWords } = tokenizeVisibleText(text);
+  // 25 CJK chars (including ー and 々), 0 non-CJK tokens => round(25 / 1.6) = 16
+  assert.equal(rawTokenCount, 16);
+  assert.deepEqual(contentWords, []);
+});
+
+test("tokenizeVisibleText keeps only English content words on mixed CJK-English screens", () => {
+  const text = "我用TypeScript和React构建了the lantern app，她说'你好'，共读了3章don't停。";
+  const { rawTokenCount, contentWords } = tokenizeVisibleText(text);
+  // 7 non-CJK tokens (TypeScript, React, the, lantern, app, 3, don't) + round(15 / 1.6) = 7 + 9 = 16
+  assert.equal(rawTokenCount, 16);
+  assert.deepEqual(
+    [...contentWords].sort(),
+    ["app", "don't", "lantern", "react", "typescript"]
+  );
+});
+
+test("tokenizeVisibleText preserves pure-English behavior and does not truncate rawTokenCount past 800 content words", () => {
+  const english = tokenizeVisibleText(
+    "Don't forget the 2024 café's naïve 'twas lantern—quietly."
+  );
+  assert.equal(english.rawTokenCount, 9);
+  assert.deepEqual(
+    [...english.contentWords].sort(),
+    ["'twas", "café's", "don't", "forget", "lantern", "naïve", "quietly"]
+  );
+
+  const manyWords = Array.from({ length: 810 }, (_, i) => `word${i}`).join(" ");
+  const dense = tokenizeVisibleText(`${manyWords} 一二三四五六七八一二三四五六七八`);
+  assert.equal(dense.contentWords.length, 800);
+  assert.equal(dense.rawTokenCount, 810 + Math.round(16 / 1.6));
+});
