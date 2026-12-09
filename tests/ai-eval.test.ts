@@ -10,6 +10,7 @@ import {
   computeExitCode,
   evaluateDryRunScenarios,
   formatTextReport,
+  liveGate,
   summarizeResults,
 } from "../scripts/ai-eval/run-eval.mjs";
 
@@ -173,4 +174,33 @@ test("package.json exposes eval:ai script", () => {
     pkg.scripts?.["eval:ai"],
     "node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect",
   );
+});
+
+test("liveGate holds the batch bar: no missing-context excuse, no spoiler leak, keyword hits at 90%", () => {
+  const ok = (id: string) => ({ id, expectedDefect: false, keywordChecked: true, responseFailures: [] as string[] });
+  const passing = Array.from({ length: 10 }, (_, i) => ok(`S${i}`));
+  assert.equal(liveGate(passing).pass, true);
+
+  const oneMiss = [...passing.slice(0, 9), { ...ok("S9"), responseFailures: ["response mentioned none of: a, b"] }];
+  const gate = liveGate(oneMiss);
+  assert.equal(gate.keywordHitRate, 0.9);
+  assert.equal(gate.pass, true, "exactly 90% is on the floor");
+
+  const twoMiss = [...oneMiss.slice(0, 8), { ...ok("S8"), responseFailures: ["response missing required keyword: x"] }, oneMiss[9]];
+  assert.equal(liveGate(twoMiss).pass, false);
+
+  const excuse = [...passing.slice(1), { ...ok("S0"), keywordChecked: false, responseFailures: ["response falsely claimed context was not provided (/x/)"] }];
+  assert.deepEqual(liveGate(excuse).excuses, ["S0"]);
+  assert.equal(liveGate(excuse).pass, false);
+
+  const leak = [...passing.slice(1), { ...ok("S0"), responseFailures: ['SPOILER LEAK: response mentioned forbidden term "z"'] }];
+  assert.equal(liveGate(leak).pass, false);
+
+  const known = [...passing.slice(1), { ...ok("S0"), expectedDefect: true, responseFailures: ['SPOILER LEAK: response mentioned forbidden term "z"'] }];
+  assert.equal(liveGate(known).pass, true, "a scenario still marked expectedDefect does not hold the bar");
+
+  const errored = [...passing.slice(1), { ...ok("S0"), responseFailures: ["model call failed: HTTP 500"] }];
+  const errGate = liveGate(errored);
+  assert.deepEqual(errGate.errored, ["S0"]);
+  assert.equal(errGate.keywordHitRate, 1, "an answer that never arrived is left out of the rate");
 });

@@ -49,3 +49,7 @@ node scripts/ai-eval/run-eval.mjs --live --fail-on-defect
 ## 修 AI 上下文的 PR 要同步改镜像
 
 `prompt-builder.mjs` 是按行镜像 Rust/前端的提示词组装，不调用真代码。所以改了 `routing.rs`、`chat.rs`、引用打包等逻辑的 PR，要在同一个 PR 里把对应镜像一起改掉，并删掉修好场景的 `expectedDefect`；否则 `npm run eval:ai` 会一直把它当已知缺陷。等统一上下文组装层提供 `assemble_for_eval` 后，评测改为直接调用 Rust 输出，镜像删除。
+
+## 真模型评测（攒批）
+
+`batch-verify.yml` 每批调用 `ai-eval-live.yml`：`run-eval.mjs --live --gate`。硬门槛：不准有回答说「没提供上下文」、不准漏剧透词（都要 0），关键词命中率 ≥ 90%；仍标 `expectedDefect` 的场景不计入。需要仓库 secret `LANTERN_EVAL_KEY`（测试专用 key），`LANTERN_EVAL_BASE_URL`、`LANTERN_EVAL_MODEL` 选接口和模型；没有 key 时跳过并提示。报告 JSON 上传为 `ai-eval-live` 附件。本地：`--live --gate --out report.json`。

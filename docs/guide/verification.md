@@ -79,7 +79,9 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
 ## Batches
 
 `batch-verify.yml` runs every macOS, Windows and iOS Simulator end-to-end workflow, the UI
-latency before/after, and the Linux perf probes on both ends of the batch. Only the
+latency before/after, the AI context scenarios answered by a real model (`ai-eval-live.yml`:
+no "context not provided" answer, no spoiler leak, keyword hits ≥ 90%; skipped with a notice
+without the `LANTERN_EVAL_KEY` secret), and the Linux perf probes on both ends of the batch. Only the
 after side's perf budgets gate the batch: the before side (`baseline: true`) is the
 last batch's commit, which may have been red, and its misses only warn.
 
