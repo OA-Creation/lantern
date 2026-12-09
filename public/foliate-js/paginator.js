@@ -73,6 +73,17 @@ export const computeSettleDuration = ({ turnStyle = 'cover', remainFraction = 1,
     return Math.round(Math.max(profile.minDurationMs, Math.min(profile.maxDurationMs, scaled * speedBoost)))
 }
 
+// LANTERN: isolates only the single underlying page inside `#view.element`
+// during P2 cover turns so the -5% horizontal parallax never pulls the
+// following page (page N+2) into the right margin of the viewport.
+export const computeCoverUnderlayClip = ({ curScroll, size, viewSize, dir }) => {
+    if (!(size > 0) || !(viewSize > 0)) return ''
+    const pageStart = dir > 0 ? curScroll + size : curScroll
+    const left = Math.max(0, pageStart)
+    const right = Math.max(0, viewSize - (pageStart + size))
+    return `inset(0 ${right}px 0 ${left}px)`
+}
+
 // LANTERN: pure page-snap resolution shared by `Paginator#snap` and tests.
 // Accounts for any compositor drag offset (`dragOffset`, positive = forward),
 // honors the active turn profile's distance threshold & flick velocity,
@@ -1336,7 +1347,13 @@ export class Paginator extends HTMLElement {
         if (moved) {
             moved.style.transform = ''
             moved.style.filter = ''
+            moved.style.clipPath = ''
             moved.style.willChange = ''
+        }
+        if (this.#container) {
+            this.#container.style.filter = ''
+            this.#container.style.background = ''
+            this.#container.style.willChange = ''
         }
         if (this.#coverLayer) {
             this.#coverLayer.style.visibility = 'hidden'
@@ -1376,15 +1393,20 @@ export class Paginator extends HTMLElement {
             const topX = dir > 0 ? -p * size : (-1 + p) * size
             this.#coverLayer.style.transform = `translate3d(${topX}px, 0, 0)`
             this.#coverShadow.style.opacity = p > 0.01 && p < 0.99 ? '1' : '0'
-            moved.style.willChange = 'transform, filter'
+            const viewWidth = Number.parseFloat(moved.style.width) || this.#container.scrollWidth
+            moved.style.willChange = 'transform'
+            moved.style.filter = ''
+            moved.style.clipPath = computeCoverUnderlayClip({ curScroll, size, viewSize: viewWidth, dir })
+            this.#container.style.background = this.#coverClip.style.background || this.#background.style.background
+            this.#container.style.willChange = 'filter'
             if (dir > 0) {
                 const underX = -size - 0.05 * size * (1 - p)
                 moved.style.transform = `translate3d(${underX}px, 0, 0)`
-                moved.style.filter = `brightness(${(0.92 + 0.08 * p).toFixed(4)})`
+                this.#container.style.filter = `brightness(${(0.92 + 0.08 * p).toFixed(4)})`
             } else {
                 const underX = -0.05 * size * p
                 moved.style.transform = `translate3d(${underX}px, 0, 0)`
-                moved.style.filter = `brightness(${(1 - 0.08 * p).toFixed(4)})`
+                this.#container.style.filter = `brightness(${(1 - 0.08 * p).toFixed(4)})`
             }
             return
         }
@@ -1526,7 +1548,7 @@ export class Paginator extends HTMLElement {
         // driven by `useReaderInteractions`'s swipe tracker + `page-turn-transition`;
         // running paginator drag on top of them causes double turns and fighting
         // snapshots.
-        if (!this.hasAttribute('animated')) return
+        if (!this.hasAttribute('animated') || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return
         if (e.touches.length > 1) {
             state.pinched = true
             if (this.#touchScrolled) {
@@ -1658,7 +1680,8 @@ export class Paginator extends HTMLElement {
             if (deferAfterScroll) this.#scheduleAfterScroll(reason)
             else this.#afterScroll(reason)
         }
-        if ((delta === startDrag) || !moved || document.hidden || typeof moved.animate !== 'function') {
+        const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false
+        if ((delta === startDrag) || !moved || document.hidden || reducedMotion || typeof moved.animate !== 'function') {
             land()
             return Promise.resolve()
         }
@@ -1681,8 +1704,12 @@ export class Paginator extends HTMLElement {
             this.#coverTrack.style.transform = `translate3d(${-topPageOffset}px, 0, 0)`
             this.#coverLayer.style.visibility = 'visible'
             this.#coverLayer.style.transform = ''
+            const viewWidth = Number.parseFloat(moved.style.width) || this.#container.scrollWidth
+            moved.style.clipPath = computeCoverUnderlayClip({ curScroll, size: pageSize, viewSize: viewWidth, dir })
             moved.style.transform = ''
             moved.style.filter = ''
+            this.#container.style.background = this.#coverClip.style.background || this.#background.style.background
+            this.#container.style.filter = ''
 
             const topFrom = dir > 0 ? -startP * pageSize : (-1 + startP) * pageSize
             const topTo = dir > 0 ? -endP * pageSize : (-1 + endP) * pageSize
@@ -1702,8 +1729,15 @@ export class Paginator extends HTMLElement {
             ))
             anims.push(moved.animate(
                 [
-                    { transform: `translate3d(${underFromX}px, 0, 0)`, filter: `brightness(${underFromBri.toFixed(4)})` },
-                    { transform: `translate3d(${underToX}px, 0, 0)`, filter: `brightness(${underToBri.toFixed(4)})` },
+                    { transform: `translate3d(${underFromX}px, 0, 0)` },
+                    { transform: `translate3d(${underToX}px, 0, 0)` },
+                ],
+                timing,
+            ))
+            anims.push(this.#container.animate(
+                [
+                    { filter: `brightness(${underFromBri.toFixed(4)})` },
+                    { filter: `brightness(${underToBri.toFixed(4)})` },
                 ],
                 timing,
             ))

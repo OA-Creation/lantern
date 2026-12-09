@@ -20,6 +20,16 @@ import { prefersReducedMotion } from "./motion.ts";
 
 export type RouteMotion = "peer" | "push" | "pop" | "book-open" | "book-close" | "book-close-fallback";
 
+/** Whether `kind` is a book-open/close transition that cuts instantly under reduced motion. */
+export function isBookRouteMotion(kind: RouteMotion): boolean {
+  return kind === "book-open" || kind === "book-close" || kind === "book-close-fallback";
+}
+
+/** Whether a route transition should skip View Transitions and cut immediately. */
+export function shouldSkipRouteTransition(kind: RouteMotion, reducedMotion = prefersReducedMotion()): boolean {
+  return reducedMotion && isBookRouteMotion(kind);
+}
+
 const isReader = (path: string) => path.startsWith("/reader");
 
 export function routeMotion(
@@ -110,9 +120,8 @@ export function runRouteTransition(
   { onFinish }: { onFinish?: () => void } = {},
 ): boolean {
   const doc = document as TransitionDocument;
-  if (!viewTransitionsAvailable() || !doc.startViewTransition) {
-    void update();
-    onFinish?.();
+  if (!viewTransitionsAvailable() || !doc.startViewTransition || shouldSkipRouteTransition(kind)) {
+    Promise.resolve(update()).finally(() => onFinish?.());
     return false;
   }
   active?.skipTransition();

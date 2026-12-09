@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { isRectInViewport, pickCloseCoverTarget } from "../src/utils/book-transition.ts";
+import { shouldSkipRouteTransition } from "../src/components/route-motion.ts";
 
 // DOM-free harness matching tests/paginator-touch-align.test.ts.
 Object.assign(globalThis, {
@@ -33,6 +34,7 @@ const {
   PAGE_TURN_PROFILES,
   getPageTurnProfile,
   computeSettleDuration,
+  computeCoverUnderlayClip,
   resolveSnapPage,
 } = await import("../public/foliate-js/paginator.js") as {
   PAGE_TURN_PROFILES: Record<"cover" | "slide" | "light", PageTurnProfile>;
@@ -42,6 +44,12 @@ const {
     remainFraction?: number;
     velocity?: number;
   }) => number;
+  computeCoverUnderlayClip: (input: {
+    curScroll: number;
+    size: number;
+    viewSize: number;
+    dir: number;
+  }) => string;
   resolveSnapPage: (input: {
     start: number;
     end: number;
@@ -200,4 +208,41 @@ test("O3 book-open and C1 book-close CSS & shell wiring match confirmed specs", 
   assert.match(tabBar, /tab-bar-vt/);
   assert.doesNotMatch(tabBar, /viewTransitionName:\s*"tab-bar"/);
   assert.match(home, /useLayoutEffect/);
+});
+
+test("computeCoverUnderlayClip isolates only the target underlying page so page N+2 never bleeds", () => {
+  // Forward turn from page 1 (curScroll=370) to page 2 ([740, 1110]) in a 20-page (7400px) chapter.
+  assert.equal(
+    computeCoverUnderlayClip({ curScroll: 370, size: 370, viewSize: 7400, dir: 1 }),
+    "inset(0 6290px 0 740px)",
+  );
+  // Backward turn from page 2 (curScroll=740) to page 1 keeps page 2 ([740, 1110]) clipped underneath.
+  assert.equal(
+    computeCoverUnderlayClip({ curScroll: 740, size: 370, viewSize: 7400, dir: -1 }),
+    "inset(0 6290px 0 740px)",
+  );
+  // Boundary clamping never produces negative insets.
+  assert.equal(
+    computeCoverUnderlayClip({ curScroll: 7030, size: 370, viewSize: 7400, dir: 1 }),
+    "inset(0 0px 0 7400px)",
+  );
+  assert.equal(
+    computeCoverUnderlayClip({ curScroll: 0, size: 0, viewSize: 7400, dir: 1 }),
+    "",
+  );
+});
+
+test("reduced motion cuts book-open/close and paginated turns immediately with zero animation", () => {
+  assert.equal(shouldSkipRouteTransition("book-open", true), true);
+  assert.equal(shouldSkipRouteTransition("book-close", true), true);
+  assert.equal(shouldSkipRouteTransition("book-close-fallback", true), true);
+  assert.equal(shouldSkipRouteTransition("book-open", false), false);
+  assert.equal(shouldSkipRouteTransition("book-close", false), false);
+  assert.equal(shouldSkipRouteTransition("push", true), false);
+  assert.equal(shouldSkipRouteTransition("pop", true), false);
+
+  const paginator = readFileSync("public/foliate-js/paginator.js", "utf8");
+  const routeHistory = readFileSync("src/utils/route-history.ts", "utf8");
+  assert.match(paginator, /prefers-reduced-motion:\s*reduce/);
+  assert.match(routeHistory, /shouldSkipRouteTransition\(kind\)/);
 });

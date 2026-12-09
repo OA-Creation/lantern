@@ -152,8 +152,9 @@ In paginated mode (`animated` + `turn-style="cover" | "slide" | "light"`),
 - **P2 `cover` (default)**: 280ms critically-damped (`cubic-bezier(0.16, 1, 0.3, 1)`)
   dual-layer sheet using an inert mirrored `#cover-layer` (zero live Ranges,
   zero event listeners) sliding 1:1 with a warm-brown right-edge shadow while
-  the live page underneath eases from `-5%` / `brightness(0.92)` to `0%` / `1`;
-  threshold 32% or flick > 0.35 px/ms.
+  the live page underneath (isolated via `computeCoverUnderlayClip` so page N+2
+  never bleeds into the right margin) eases from `-5%` / `brightness(0.92)` to
+  `0%` / `1`; threshold 32% or flick > 0.35 px/ms.
 - **P1 `slide`**: 1:1 GPU `translate3d` with a subtle `#seam-shadow`, 35%
   threshold or flick > 0.35 px/ms, velocity-matched 240–340ms release settle,
   and a single continuous 300ms curve for tap/keyboard turns (zero mid-turn pause).

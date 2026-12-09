@@ -1,5 +1,5 @@
 import { UNSAFE_createBrowserHistory as createBrowserHistory } from "react-router";
-import { routeMotion, runRouteTransition, setRouteMotion, viewTransitionsAvailable, waitForRouteCommit } from "../components/route-motion";
+import { routeMotion, runRouteTransition, setRouteMotion, shouldSkipRouteTransition, viewTransitionsAvailable, waitForRouteCommit } from "../components/route-motion";
 import { nameBookCover, nameCoverOf, nameReaderPage } from "./book-transition";
 
 type BrowserHistory = ReturnType<typeof createBrowserHistory>;
@@ -34,9 +34,9 @@ export function createTransitionHistory({ standalone }: { standalone: boolean })
       listener(update);
       return;
     }
-    // No view transitions (macOS 12): the page changes at once, and `App`
-    // gives a pushed or popped page its entrance.
-    if (!viewTransitionsAvailable()) {
+    // No view transitions (macOS 12), or book open/close under reduced motion:
+    // cut immediately with zero animation.
+    if (!viewTransitionsAvailable() || shouldSkipRouteTransition(kind)) {
       nameBookCover(null);
       listener(update);
       return;

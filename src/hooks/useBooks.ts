@@ -238,7 +238,8 @@ export async function getBook(id: string): Promise<Book> {
 }
 
 export async function deleteBook(id: string, preserveNotes = false): Promise<void> {
-  return invoke("delete_book", { id, preserveNotes });
+  await invoke("delete_book", { id, preserveNotes });
+  (getBook as unknown as { _cache?: Map<string, Book> })._cache?.delete(id);
 }
 
 /**
