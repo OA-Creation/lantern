@@ -48,7 +48,8 @@ node scripts/ai-eval/run-eval.mjs --live --fail-on-defect
 
 ## 讨论类场景读 App 真代码（Rust 组装层）
 
-`ai_chat`、右键引用、查词卡问 AI、解释追问、讨论页这五类场景，以及翻译（`translation`）与 X-Ray（`xray`），后端那一半由 App 自己的组装层
+`ai_chat`、右键引用、查词卡问 AI、解释追问、讨论页这五类场景，以及查词卡（`learning_card`）、解释
+（`explain`）、翻译（`translation`）与 X-Ray（`xray`），后端那一半由 App 自己的组装层
 `src-tauri/src/commands/ai/context/` 产出提示词（请求里的 `entry` 字段选组装函数）：
 
 ```bash
@@ -62,9 +63,9 @@ CI 的 Backend 作业每个 PR 都跑这一套；真模型评测（`ai-eval-live
 没有网络：意图消歧和向量检索按「没有结果」走（App 里它们失败时也这样退回）。
 
 前端打包（引用块、查词卡摘要、focusWord、中文替换的原中文）由 `aiHandoff.ts` 的工厂产出，
-`prompt-builder.mjs` 直接 import（Node 22.18+ 默认去类型运行 `.ts`）。翻译和 X-Ray 的 JS 镜像已删除，
-不带 `--rust-prompts` 时标记为「需 `--rust-prompts`」；其余入口（查词卡、预注、中文替换、难句）
-仍在 `prompt-builder.mjs` 镜像里；这些入口迁进组装层时，同一个 PR 把它们的场景改走 Rust、删掉对应镜像。
+`prompt-builder.mjs` 直接 import（Node 22.18+ 默认去类型运行 `.ts`）。解释、翻译和 X-Ray 没有 JS 镜像，
+不带 `--rust-prompts` 时标记为「需 `--rust-prompts`」；查词卡的镜像只留给没有 cargo 的 `npm run eval:ai`；
+其余入口（预注、中文替换、难句）仍在 `prompt-builder.mjs` 镜像里；这些入口迁进组装层时，同一个 PR 把它们的场景改走 Rust、删掉对应镜像。
 在那之前，改了这些入口的提示词，PR 里要同步改镜像。
 
 ## 真模型评测（攒批）

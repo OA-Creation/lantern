@@ -802,15 +802,59 @@ function chatFrontend(scenario, bookSpec) {
   return { indexStatus, language, spoilerGuardSetting, spoilerOverride, spoilerGuardActive, currentSectionIndex, currentChapter, viewportText, bookAuthor, focusWord, latestUserContent, allMessages };
 }
 
+// The reader's settings as `context/eval.rs` stages them for an entry that
+// reads them (`LearnerSettings`).
+function learnerFor(scenario) {
+  const s = scenario.settings ?? {};
+  return {
+    language: s.language ?? null,
+    cefr: s.cefr ?? null,
+    explanationMode: s.explanationMode ?? null,
+    explanationStyle: s.explanationStyle ?? null,
+    translationLanguage: s.translationLanguage ?? null,
+    profile: s.profile ?? null,
+  };
+}
+
 // Entries with no JS mirror here: only the real Rust assembler (`context/eval.rs`)
 // writes their prompts, so the eval checks them under `--rust-prompts` only.
-export const RUST_ONLY_ENTRIES = new Set(["translation", "xray"]);
+export const RUST_ONLY_ENTRIES = new Set(["explain", "translation", "xray"]);
 
 // The request `context/eval.rs` hands to the real Rust assembler
-// (`--emit-requests`), built from the same frontend half as the mirror.
+// (`--emit-requests`), by entry: what the reader's side sends that command.
 export function chatRequestFor(books, scenario) {
   const bookSpec = books[scenario.book];
   if (!bookSpec) throw new Error(`Unknown book key: ${scenario.book}`);
+  if (scenario.entry === "learning_card") {
+    // Mirrors LearningCardController's `ai_learning_card` call; an empty
+    // cardConfig is the default card.
+    return {
+      id: scenario.id,
+      entry: "learning_card",
+      learner: learnerFor(scenario),
+      lookupMemory: scenario.lookupMemory ?? null,
+      text: scenario.selection?.text ?? "",
+      context: scenario.selection?.sentence ?? null,
+      kind: scenario.cardKind ?? "word",
+      bookTitle: bookSpec.title,
+      bookAuthor: bookSpec.author ?? null,
+      chapter: scenario.location?.chapter ?? null,
+      cardConfig: "",
+    };
+  }
+  if (scenario.entry === "explain") {
+    // Mirrors ExplainPopover's `ai_explain` call.
+    return {
+      id: scenario.id,
+      entry: "explain",
+      learner: learnerFor(scenario),
+      passage: scenario.selection?.text ?? "",
+      surrounding: scenario.selection?.sentence ?? null,
+      bookTitle: bookSpec.title,
+      bookAuthor: bookSpec.author ?? null,
+      chapter: scenario.location?.chapter ?? null,
+    };
+  }
   const settings = scenario.settings ?? {};
   const indexStatus = scenario.indexStatus ?? bookSpec.indexStatus ?? "ready";
   const language = settings.language ?? "zh";

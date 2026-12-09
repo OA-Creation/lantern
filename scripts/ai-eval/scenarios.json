@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Lantern AI context & linkage regression evaluation suite (24 scenarios grounded in repo public test books under tests/fixtures/).",
+  "description": "Lantern AI context & linkage regression evaluation suite (26 scenarios grounded in repo public test books under tests/fixtures/).",
   "books": {
     "weave-lamp": {
       "id": "fixture-weave-lamp",
@@ -825,6 +825,39 @@
       },
       "responseChecks": {
         "mustMentionAny": ["铜灯", "铜"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S26-explain-passage-prose",
+      "category": "这句话什么意思（解释）",
+      "entry": "explain",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/4/1:70)",
+        "progress": 45
+      },
+      "selection": {
+        "text": "a sense of insufferable gloom pervaded my spirit",
+        "sentence": "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit."
+      },
+      "settings": {
+        "language": "zh",
+        "cefr": "B1",
+        "explanationMode": "adaptive_bilingual",
+        "explanationStyle": "thorough",
+        "translationLanguage": "zh",
+        "profile": "我读英文小说主要为了体会气氛和语气。"
+      },
+      "userQuestion": "解释弹窗：这句话在这里什么意思（散文回答，不该出现查词卡的 JSON 字段；带读者画像）",
+      "promptChecks": {
+        "mustContain": ["Passage: \"a sense of insufferable gloom pervaded my spirit\"", "Surrounding text: \"I know not how it was", "Edgar Allan Poe", "我读英文小说主要为了体会气氛和语气。", "One point per sentence."],
+        "mustNotContain": ["details", "target_translation"]
+      },
+      "responseChecks": {
+        "mustMentionAny": ["阴郁", "压抑", "忧郁", "沉重", "难以忍受", "gloom", "弥漫"],
         "noMissingContextExcuse": true
       }
     }

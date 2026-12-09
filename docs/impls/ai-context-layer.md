@@ -14,8 +14,15 @@ stayed broken in the others.
   command itself only claims the answer slot and streams.
 - `context/language.rs` — `normalize_language`: any `zh*` locale tag is Chinese. Every
   entry reads the `language` setting through it.
+- `context/learner.rs` — `LearnerSettings::load`: explanation mode, CEFR level, style,
+  translation language and app language, normalized once. The learning card, explain and a
+  custom action read the reader through it. Explain and a custom action also carry the reader
+  profile (`profile::injection_block`), as a discussion turn with a passage attached does.
+- Each entry keeps its own `assemble_<entry>` next to its command (`learning_card.rs`,
+  `explain.rs`, `custom_action.rs`); the command validates, assembles and streams.
 - `context/eval.rs` — the AI eval's bridge (test-only): imports a scenario's fixture book into
-  a fresh library, indexes it, and runs `assemble_chat` with an offline `ChatEnv`. See
+  a fresh library, indexes it, and runs `assemble_chat` with an offline `ChatEnv`; a request's
+  `entry` (`learning_card`, `explain`) picks another entry's assembler instead. See
   `scripts/ai-eval/README.md`.
 
 ## Rules
