@@ -48,8 +48,9 @@ node scripts/ai-eval/run-eval.mjs --live --fail-on-defect
 
 ## 讨论类场景读 App 真代码（Rust 组装层）
 
-`ai_chat`、右键引用、查词卡问 AI、解释追问、讨论页这五类场景，后端那一半由 App 自己的组装层
-`src-tauri/src/commands/ai/context/` 产出提示词：
+`ai_chat`、右键引用、查词卡问 AI、解释追问、讨论页这五类场景，以及查词卡（`learning_card`）和解释
+（`explain`），后端那一半由 App 自己的组装层 `src-tauri/src/commands/ai/context/` 产出提示词（请求里的
+`entry` 字段选组装函数）：
 
 ```bash
 node scripts/ai-eval/run-eval.mjs --emit-requests /tmp/req.json   # 前端打包后的请求
@@ -61,8 +62,9 @@ cd .. && node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect --rust-pro
 CI 的 Backend 作业每个 PR 都跑这一套；真模型评测（`ai-eval-live.yml`）也用 Rust 产出的提示词。
 没有网络：意图消歧和向量检索按「没有结果」走（App 里它们失败时也这样退回）。
 
-前端打包（引用块、查词卡摘要、focusWord）和其余入口（查词卡、翻译、X-Ray、预注、中文替换、难句）
-仍在 `prompt-builder.mjs` 镜像里；这些入口迁进组装层时，同一个 PR 把它们的场景改走 Rust、删掉对应镜像。
+前端打包（引用块、查词卡摘要、focusWord）和其余入口（翻译、X-Ray、预注、中文替换、难句）
+仍在 `prompt-builder.mjs` 镜像里。查词卡的镜像只留给没有 cargo 的 `npm run eval:ai`；解释没有镜像，
+不带 `--rust-prompts` 时跳过（会打印跳过了哪些）。这些入口迁进组装层时，同一个 PR 把它们的场景改走 Rust、删掉对应镜像。
 在那之前，改了这些入口的提示词，PR 里要同步改镜像。
 
 ## 真模型评测（攒批）

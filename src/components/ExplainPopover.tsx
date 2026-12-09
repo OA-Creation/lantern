@@ -200,6 +200,7 @@ function useExplainStream(
           text: passage,
           context: surrounding || null,
           bookTitle: bookTitle || null,
+          bookAuthor: bookAuthor || null,
           chapter: chapter || null,
           requestId,
           retry: attempt > 0,

@@ -960,17 +960,66 @@ function chatFrontend(scenario, bookSpec) {
   return { indexStatus, language, spoilerGuardSetting, spoilerOverride, spoilerGuardActive, currentSectionIndex, currentChapter, viewportText, bookAuthor, focusWord, latestUserContent, allMessages };
 }
 
+// The reader's settings as `context/eval.rs` stages them for an entry that
+// reads them (`LearnerSettings`).
+function learnerFor(scenario) {
+  const s = scenario.settings ?? {};
+  return {
+    language: s.language ?? null,
+    cefr: s.cefr ?? null,
+    explanationMode: s.explanationMode ?? null,
+    explanationStyle: s.explanationStyle ?? null,
+    translationLanguage: s.translationLanguage ?? null,
+    profile: s.profile ?? null,
+  };
+}
+
+// Entries this mirror no longer copies: only the Rust assembler
+// (`--rust-prompts`) produces their prompts, so a plain dry-run skips them.
+export const RUST_ONLY_ENTRIES = new Set(["explain"]);
+
 // The request `context/eval.rs` hands to the real Rust assembler
-// (`--emit-requests`), built from the same frontend half as the mirror.
+// (`--emit-requests`), by entry: what the reader's side sends that command.
 export function chatRequestFor(books, scenario) {
-  if (!CHAT_ENTRIES.has(scenario.entry)) return null;
   const bookSpec = books[scenario.book];
   if (!bookSpec) throw new Error(`Unknown book key: ${scenario.book}`);
+  if (scenario.entry === "learning_card") {
+    // Mirrors LearningCardController's `ai_learning_card` call; an empty
+    // cardConfig is the default card.
+    return {
+      id: scenario.id,
+      entry: "learning_card",
+      learner: learnerFor(scenario),
+      lookupMemory: scenario.lookupMemory ?? null,
+      text: scenario.selection?.text ?? "",
+      context: scenario.selection?.sentence ?? null,
+      kind: scenario.cardKind ?? "word",
+      bookTitle: bookSpec.title,
+      bookAuthor: bookSpec.author ?? null,
+      chapter: scenario.location?.chapter ?? null,
+      cardConfig: "",
+    };
+  }
+  if (scenario.entry === "explain") {
+    // Mirrors ExplainPopover's `ai_explain` call.
+    return {
+      id: scenario.id,
+      entry: "explain",
+      learner: learnerFor(scenario),
+      passage: scenario.selection?.text ?? "",
+      surrounding: scenario.selection?.sentence ?? null,
+      bookTitle: bookSpec.title,
+      bookAuthor: bookSpec.author ?? null,
+      chapter: scenario.location?.chapter ?? null,
+    };
+  }
+  if (!CHAT_ENTRIES.has(scenario.entry)) return null;
   const f = chatFrontend(scenario, bookSpec);
   const rawPrev = scenario.history?.length ? scenario.history[scenario.history.length - 1] : null;
   const prevAssistant = rawPrev?.role === "assistant" ? rawPrev : null;
   return {
     id: scenario.id,
+    entry: "chat",
     book: bookSpec,
     indexStatus: f.indexStatus,
     language: f.language,
@@ -1336,6 +1385,7 @@ function buildSentenceGlossAssembly(scenario, sections) {
   };
 }
 
+// `null` for an entry in RUST_ONLY_ENTRIES.
 export function assemblePrompt(repoRoot, books, scenario) {
   const bookSpec = books[scenario.book];
   if (!bookSpec) throw new Error(`Unknown book key: ${scenario.book}`);
@@ -1349,6 +1399,8 @@ export function assemblePrompt(repoRoot, books, scenario) {
       return buildChatAssembly(scenario, bookSpec, sections);
     case "learning_card":
       return buildLearningCardAssembly(scenario, bookSpec);
+    case "explain":
+      return null;
     case "translation":
       return buildTranslationAssembly(scenario, bookSpec);
     case "xray":

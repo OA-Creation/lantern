@@ -51,7 +51,14 @@ function assemblePrompt(repoRoot, books, scenario) {
   if (rustPrompts && chatRequestFor(books, scenario)) {
     throw new Error(`${scenario.id}: no Rust prompt in --rust-prompts; re-run --emit-requests`);
   }
-  return { ...assembleMirror(repoRoot, books, scenario), source: "mirror" };
+  const mirrored = assembleMirror(repoRoot, books, scenario);
+  return mirrored ? { ...mirrored, source: "mirror" } : null;
+}
+
+// Scenarios only the Rust assembler can produce, left out of a run without
+// --rust-prompts (the frontend job's `npm run eval:ai` has no cargo).
+function rustOnlySkipped(books, selected) {
+  return selected.filter((s) => !rustPrompts?.[s.id] && assembleMirror(REPO_ROOT, books, s) === null);
 }
 
 const MISSING_CONTEXT_EXCUSES = [
@@ -318,11 +325,12 @@ export function evaluateDryRunScenarios(repoRoot, suite, { scenario = null, full
   const selected = scenario
     ? suite.scenarios.filter((s) => s.id === scenario || s.id.startsWith(scenario))
     : suite.scenarios;
-  const results = selected.map((item) => {
+  const results = selected.flatMap((item) => {
     const assembled = assemblePrompt(repoRoot, suite.books, item);
+    if (!assembled) return [];
     const estTokens = estimateTokens(assembled.messages);
     const promptEval = evaluatePromptChecks(item, assembled);
-    return buildScenarioResult(assembled, estTokens, item, promptEval, { fullPrompt });
+    return [buildScenarioResult(assembled, estTokens, item, promptEval, { fullPrompt })];
   });
   return { results, summary: summarizeResults(results) };
 }
@@ -402,7 +410,7 @@ async function main() {
   if (opts.emitRequests) {
     const requests = suite.scenarios.map((s) => chatRequestFor(suite.books, s)).filter(Boolean);
     fs.writeFileSync(opts.emitRequests, JSON.stringify(requests, null, 2));
-    console.log(`Wrote ${requests.length} chat requests to ${opts.emitRequests}`);
+    console.log(`Wrote ${requests.length} requests to ${opts.emitRequests}`);
     return;
   }
   if (opts.rustPrompts) {
@@ -424,6 +432,7 @@ async function main() {
     results = [];
     for (const scenario of selected) {
       const assembled = assemblePrompt(REPO_ROOT, suite.books, scenario);
+      if (!assembled) continue;
       const estTokens = estimateTokens(assembled.messages);
       const promptEval = evaluatePromptChecks(scenario, assembled);
       let answer = "";
@@ -452,6 +461,18 @@ async function main() {
       console.error(`No scenarios matched "${opts.scenario}".`);
       process.exit(2);
     }
+  }
+
+  const skipped = rustOnlySkipped(
+    suite.books,
+    opts.scenario
+      ? suite.scenarios.filter((s) => s.id === opts.scenario || s.id.startsWith(opts.scenario))
+      : suite.scenarios,
+  );
+  if (skipped.length) {
+    console.error(
+      `Skipped ${skipped.length} scenario(s) only the Rust assembler produces (run with --rust-prompts): ${skipped.map((s) => s.id).join(", ")}`,
+    );
   }
 
   if (opts.json) {
