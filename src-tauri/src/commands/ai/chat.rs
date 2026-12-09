@@ -107,6 +107,22 @@ impl SystemContent {
 /// it the rule invites agreement with readings that do not parse at all.
 const ANSWER_DISCIPLINE: &str = "\n\nWhen the user proposes a reading of their own, including a translation they call odd, do not treat it as a mistake to correct until you have tested it. Say in your first sentence whether their reading is grammatically possible — a different question from whether it is the right one here — and only then give the reading the context supports, with the reason. Never offer a fixed phrase, a collocation, or \"this is a common expression\" as proof that a competing parse is impossible: an idiom tells the user what is usual, not what the grammar permits. Before citing a missing word as proof against their reading, check whether the reading you favor leaves the same word missing. Treat \"I don't understand this sentence\" the same way whenever the sentence admits more than one reading. When their reading genuinely does not work, say so just as plainly: what is required is a verdict, not agreement.\n\nAnswer the specific gap the user names, not the general topic around it.\n\nWhen the user pushes back or asks again, treat your previous answer as having failed. Do not restate it in new wording or with more examples. Name the step they are challenging and address that step in your first sentence. If they ask why it is X and not Y, supply the evidence that rules Y out — citing a fixed phrase or a convention is not evidence.\n\nHold positions on evidence, not on pressure. Never invent a rule to defend an answer. If you cannot rule out the user's reading, say so plainly and separate what is structurally possible from what is the natural reading here and why. If they are right, say which sentence of yours was wrong, once — no repeated apologies, no re-running your whole earlier answer, and never concede merely because they are insistent. If they are wrong, say so directly and show what settles it. An argument that would apply just as well to your own reading is not an argument — drop it instead of hedging it into a tendency.\n\nMatch length to the question. Do not re-translate, re-quote, or re-explain what the user has already shown they understand, do not translate a sentence you already translated earlier in this conversation, and do not add example lists, tables, or alternative phrasings nobody asked for.";
 
+/// The spoiler guard's standing rule. Besides "don't reveal", it tells the
+/// model what to say when the question reaches past where the reader is:
+/// "you haven't read that far yet", not "the book doesn't mention it" — the
+/// second is false for a later chapter and sends the reader looking for
+/// something that is there.
+fn spoiler_guard_instruction(language: &str) -> String {
+    let phrase = if language == "zh" {
+        "「这部分你还没读到」"
+    } else {
+        "\"you haven't read that far yet\""
+    };
+    format!(
+        " Spoiler protection is active. Only discuss events supported by the provided excerpts and read-section summaries. Never reveal, infer, or complete later events from your own knowledge of the book or from the user's request. When the question is about something the reader has not reached yet (a later chapter, the ending, where something is found, what becomes of someone), say plainly that they haven't read that far yet, in words like {phrase}, and offer to talk about it once they get there. Do not say the book does not mention it, and do not hint at the answer.",
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_chat_system_content(
     book_title: Option<&str>,
@@ -131,9 +147,7 @@ fn build_chat_system_content(
         stable.push_str(" Always respond in Chinese (Simplified).");
     }
     if spoiler_guard_active {
-        stable.push_str(
-            " Spoiler protection is active. Only discuss events supported by the provided excerpts and read-section summaries. Never reveal, infer, or complete later events from your own knowledge of the book or from the user's request. State that the protected reading range does not contain the answer when necessary.",
-        );
+        stable.push_str(&spoiler_guard_instruction(language));
     }
 
     // Ahead of the excerpts, because the excerpts are the evidence and this is
@@ -2042,6 +2056,23 @@ fn answer_metadata(
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn spoiler_guard_says_not_read_yet_in_the_readers_language() {
+        let zh = spoiler_guard_instruction("zh");
+        assert!(zh.contains("Spoiler protection is active"));
+        assert!(zh.contains("这部分你还没读到"));
+        assert!(zh.contains("Do not say the book does not mention it"));
+        let en = spoiler_guard_instruction("en");
+        assert!(en.contains("you haven't read that far yet"));
+        assert!(!en.contains("还没读到"));
+        let (content, _) =
+            build_chat_system_content(None, None, None, "zh", None, &[], false, true, None);
+        assert!(content.stable.contains("这部分你还没读到"));
+        let (off, _) =
+            build_chat_system_content(None, None, None, "zh", None, &[], false, false, None);
+        assert!(!off.stable.contains("还没读到"));
+    }
     #[test]
     fn overview_pending_note_sits_before_answer_discipline_and_names_progress() {
         let mut system_content = SystemContent {
