@@ -14,6 +14,72 @@
       "icons/icon.icns",
       "icons/icon.ico",
       "icons/Assets.car"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["epub"],
+        "name": "com.klaragraff.lantern.epub",
+        "mimeType": "application/epub+zip",
+        "description": "EPUB Ebook",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["pdf"],
+        "name": "com.klaragraff.lantern.pdf",
+        "mimeType": "application/pdf",
+        "description": "PDF Document",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["txt"],
+        "name": "com.klaragraff.lantern.txt",
+        "mimeType": "text/plain",
+        "description": "Plain Text Document",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["md", "markdown"],
+        "name": "com.klaragraff.lantern.markdown",
+        "mimeType": "text/markdown",
+        "description": "Markdown Document",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["html", "htm"],
+        "name": "com.klaragraff.lantern.html",
+        "mimeType": "text/html",
+        "description": "HTML Document",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["mobi", "azw", "azw3"],
+        "name": "com.klaragraff.lantern.mobi",
+        "mimeType": "application/x-mobipocket-ebook",
+        "description": "MOBI Ebook",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["fb2", "fbz"],
+        "name": "com.klaragraff.lantern.fb2",
+        "mimeType": "application/x-fictionbook+xml",
+        "description": "FictionBook Ebook",
+        "role": "Viewer",
+        "rank": "Alternate"
+      },
+      {
+        "ext": ["cbz"],
+        "name": "com.klaragraff.lantern.cbz",
+        "mimeType": "application/vnd.comicbook+zip",
+        "description": "Comic Book Archive",
+        "role": "Viewer",
+        "rank": "Alternate"
+      }
     ]
   }
 }

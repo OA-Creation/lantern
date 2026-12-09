@@ -134,6 +134,7 @@ The router's pages, generated from `src/App.tsx`:
 | `src/` | The Rust crate |
 | `tests/` | Integration tests and fixtures (the MCP binary, recorded sync files) |
 | `vendor/` | Patched copies of crates.io crates, wired in by `[patch.crates-io]`; each one's `LANTERN.md` says what changed and when to drop it |
+| `windows/` | Windows NSIS installer hooks (Open With registration without overwriting user defaults) |
 <!-- /map -->
 
 <!-- map: src-tauri/src (dirs, *.rs) -->
