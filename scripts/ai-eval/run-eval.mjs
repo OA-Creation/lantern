@@ -2,17 +2,28 @@
 /**
  * Lantern AI Context & Linkage Regression Evaluation Runner.
  *
- * Modes:
- *   node scripts/ai-eval/run-eval.mjs --dry-run
- *     Assembles prompts from real repo fixtures (`tests/fixtures/`), prints
- *     assembled prompts/metadata, and evaluates deterministic prompt-context
- *     assertions (`promptChecks`). Requires NO API key and makes NO network calls.
+ * Every scenario's prompt is assembled by the app's real Rust code
+ * (`src-tauri/src/commands/ai/context/eval.rs`).
  *
- *   LANTERN_EVAL_KEY=... node scripts/ai-eval/run-eval.mjs --live
- *     Sends assembled prompts to an OpenAI-compatible chat completions endpoint
- *     and grades model responses against machine-checkable `responseChecks`.
+ * Modes:
+ *   node scripts/ai-eval/run-eval.mjs --rust --dry-run --fail-on-defect
+ *     Emits requests, runs Rust `commands::ai::context::eval`, and checks
+ *     deterministic `promptChecks` against the real assembled prompts.
+ *
+ *   node scripts/ai-eval/run-eval.mjs --rust --test
+ *     Runs Rust `commands::ai::context::eval` into a temp file and runs
+ *     `tests/ai-eval.test.ts` against those real prompts (`LANTERN_EVAL_PROMPTS`).
+ *
+ *   node scripts/ai-eval/run-eval.mjs --dry-run --rust-prompts <file>
+ *     Checks prompts already written by `commands::ai::context::eval`.
+ *
+ *   LANTERN_EVAL_KEY=... node scripts/ai-eval/run-eval.mjs --live --rust-prompts <file>
+ *     Sends Rust-assembled prompts to an OpenAI-compatible chat completions
+ *     endpoint and grades responses against `responseChecks`.
  *
  * Optional flags:
+ *   --rust            Run Rust `commands::ai::context::eval` automatically to produce prompts
+ *   --test            With --rust, run `tests/ai-eval.test.ts` against the produced prompts
  *   --scenario <id>   Run a single scenario by ID (or prefix)
  *   --full-prompt     Print full assembled messages (otherwise prints summary + preview)
  *   --json            Emit machine-readable JSON report to stdout
@@ -21,43 +32,85 @@
  *                     spoiler term leaks and >= 90% of keyword checks hit (batch-verify)
  *   --out <file>      Also write the JSON report (with the gate) to <file>
  *   --emit-requests <file>
- *                     Write the chat scenarios as requests for the real Rust assembler
+ *                     Write all scenarios as requests for the real Rust assembler
  *                     (src-tauri/src/commands/ai/context/eval.rs) and exit
  *   --rust-prompts <file>
  *                     Check the prompts the Rust assembler wrote for those requests
- *                     instead of this script's JavaScript mirror (see README)
  */
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-  APP_PARITY_GAPS,
-  assemblePrompt as assembleMirror,
-  chatRequestFor,
-  estimateTokens,
-} from "./prompt-builder.mjs";
+import { chatRequestFor, estimateTokens } from "./request-builder.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const SCENARIOS_PATH = path.join(__dirname, "scenarios.json");
 
-// Prompts the real Rust assembler wrote (`--rust-prompts`), by scenario id.
-// A scenario it covers is checked against them; the rest still use the mirror.
+// Prompts the real Rust assembler wrote (`--rust-prompts` or `--rust`), by scenario id.
 let rustPrompts = null;
 
 export function useRustPrompts(prompts) {
   rustPrompts = prompts;
 }
 
-function assemblePrompt(repoRoot, books, scenario) {
-  const rust = rustPrompts?.[scenario.id];
-  if (rust) return { ...rust, source: "rust" };
-  if (rustPrompts && chatRequestFor(books, scenario)) {
+function assemblePrompt(scenario) {
+  if (!rustPrompts) {
+    throw new Error(
+      `${scenario.id}: no Rust prompts loaded; pass --rust-prompts <file> or --rust`,
+    );
+  }
+  const rust = rustPrompts[scenario.id];
+  if (!rust) {
     throw new Error(`${scenario.id}: no Rust prompt in --rust-prompts; re-run --emit-requests`);
   }
-  const mirrored = assembleMirror(repoRoot, books, scenario);
-  return mirrored ? { ...mirrored, source: "mirror" } : null;
+  return { ...rust, source: "rust" };
+}
+
+function generateRustPromptsFile(suite, dir) {
+  const requestsPath = path.join(dir, "ai-eval-requests.json");
+  const promptsPath = path.join(dir, "ai-eval-prompts.json");
+  const requests = suite.scenarios.map((s) => {
+    const req = chatRequestFor(suite.books, s);
+    if (!req) throw new Error(`${s.id}: unsupported entry "${s.entry}"`);
+    return req;
+  });
+  fs.writeFileSync(requestsPath, JSON.stringify(requests, null, 2));
+
+  const cargoArgs = ["test"];
+  if (process.env.LANTERN_EVAL_CARGO_ALL_FEATURES === "1") {
+    cargoArgs.push("--all-features");
+  }
+  cargoArgs.push("--lib", "commands::ai::context::eval", "--", "--ignored");
+
+  const extraBins = [
+    path.join(os.homedir(), ".cargo", "bin"),
+    "/opt/homebrew/opt/rustup/bin",
+  ].filter((p) => fs.existsSync(p));
+  const currentPath = process.env.PATH ?? "";
+  const pathEntries = currentPath.split(path.delimiter);
+  const missingBins = extraBins.filter((p) => !pathEntries.includes(p));
+  const cargoPath = missingBins.length > 0 ? [...missingBins, currentPath].join(path.delimiter) : currentPath;
+
+  const run = spawnSync("cargo", cargoArgs, {
+    cwd: path.join(REPO_ROOT, "src-tauri"),
+    env: {
+      ...process.env,
+      PATH: cargoPath,
+      LANTERN_EVAL_REQUESTS: requestsPath,
+      LANTERN_EVAL_OUT: promptsPath,
+    },
+    stdio: "inherit",
+  });
+  if (run.error) {
+    throw new Error(`failed to spawn cargo: ${run.error.message}`);
+  }
+  if (run.status !== 0) {
+    throw new Error(`cargo test commands::ai::context::eval exited with code ${run.status}`);
+  }
+  return promptsPath;
 }
 
 const MISSING_CONTEXT_EXCUSES = [
@@ -74,6 +127,8 @@ function parseArgs(argv) {
   const opts = {
     dryRun: false,
     live: false,
+    rust: false,
+    test: false,
     gate: false,
     out: null,
     scenario: null,
@@ -87,36 +142,40 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--live") opts.live = true;
+    else if (arg === "--rust") opts.rust = true;
+    else if (arg === "--test") opts.test = true;
     else if (arg === "--full-prompt") opts.fullPrompt = true;
     else if (arg === "--json") opts.json = true;
     else if (arg === "--gate") opts.gate = true;
     else if (arg === "--out" && argv[i + 1]) {
       opts.out = argv[i + 1];
       i += 1;
-    }
-    else if (arg === "--fail-on-defect") opts.failOnDefect = true;
+    } else if (arg === "--fail-on-defect") opts.failOnDefect = true;
     else if (arg === "--emit-requests" && argv[i + 1]) {
       opts.emitRequests = argv[i + 1];
       i += 1;
     } else if (arg === "--rust-prompts" && argv[i + 1]) {
       opts.rustPrompts = argv[i + 1];
       i += 1;
-    }
-    else if (arg === "--scenario" && argv[i + 1]) {
+    } else if (arg === "--scenario" && argv[i + 1]) {
       opts.scenario = argv[i + 1];
       i += 1;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node scripts/ai-eval/run-eval.mjs [--dry-run | --live] [--scenario <id>] [--full-prompt] [--json] [--fail-on-defect] [--gate] [--out <file>]",
+        "Usage: node scripts/ai-eval/run-eval.mjs [--rust | --rust-prompts <file>] [--dry-run | --live | --test] [--scenario <id>] [--full-prompt] [--json] [--fail-on-defect] [--gate] [--out <file>]",
       );
       process.exit(0);
     }
   }
-  if (!opts.dryRun && !opts.live) {
+  if (!opts.dryRun && !opts.live && !opts.test) {
     opts.dryRun = true;
   }
   if (opts.dryRun && opts.live) {
     console.error("Error: --dry-run and --live are mutually exclusive.");
+    process.exit(2);
+  }
+  if (opts.rust && opts.rustPrompts) {
+    console.error("Error: --rust and --rust-prompts are mutually exclusive.");
     process.exit(2);
   }
   return opts;
@@ -223,15 +282,12 @@ export function summarizeResults(results) {
   const staleExpectedDefects = results.filter((r) => r.status === "stale_expected_defect").length;
   const promptPassed = results.filter((r) => r.promptPass).length;
   const promptFailed = results.filter((r) => !r.promptPass && !r.expectedDefect).length;
-  const rustOnly = results.filter((r) => r.status === "rust_only").length;
   return {
-    rustOnly,
     total: results.length,
     passed,
     failed,
     expectedDefects,
     staleExpectedDefects,
-    rustOnly,
     promptPassed,
     promptFailed,
   };
@@ -323,37 +379,12 @@ function buildScenarioResult(
   };
 }
 
-// A scenario whose JS mirror was removed: only `--rust-prompts` evaluates it.
-function rustOnlyResult(scenario) {
-  return {
-    id: scenario.id,
-    category: scenario.category,
-    entry: scenario.entry,
-    book: scenario.book,
-    route: null,
-    spoilerGuardActive: false,
-    estTokens: 0,
-    status: "rust_only",
-    expectedDefect: false,
-    defectRef: null,
-    promptPass: true,
-    promptFailures: [],
-    knownDefect: null,
-    responsePass: null,
-    responseFailures: null,
-    keywordChecked: false,
-    responsePreview: null,
-    promptPreview: { systemHead: "", userHead: "" },
-  };
-}
-
-export function evaluateDryRunScenarios(repoRoot, suite, { scenario = null, fullPrompt = false } = {}) {
+export function evaluateDryRunScenarios(_repoRoot, suite, { scenario = null, fullPrompt = false } = {}) {
   const selected = scenario
     ? suite.scenarios.filter((s) => s.id === scenario || s.id.startsWith(scenario))
     : suite.scenarios;
   const results = selected.map((item) => {
-    const assembled = assemblePrompt(repoRoot, suite.books, item);
-    if (!assembled) return rustOnlyResult(item);
+    const assembled = assemblePrompt(item);
     const estTokens = estimateTokens(assembled.messages);
     const promptEval = evaluatePromptChecks(item, assembled);
     return buildScenarioResult(assembled, estTokens, item, promptEval, { fullPrompt });
@@ -367,10 +398,8 @@ export function formatTextReport({ live, results, summary, fullPrompt }) {
   lines.push(`Mode: ${live ? "LIVE" : "DRY-RUN (no network, no model calls)"}`);
   const staleSuffix =
     summary.staleExpectedDefects > 0 ? ` | 已修好待删标记: ${summary.staleExpectedDefects}` : "";
-  const rustOnlySuffix =
-    summary.rustOnly > 0 ? ` | 需 --rust-prompts: ${summary.rustOnly}` : "";
   lines.push(
-    `Scenarios: ${summary.total} | PASS: ${summary.passed} | FAIL: ${summary.failed} | 已知缺陷: ${summary.expectedDefects}${staleSuffix}${rustOnlySuffix}`,
+    `Scenarios: ${summary.total} | PASS: ${summary.passed} | FAIL: ${summary.failed} | 已知缺陷: ${summary.expectedDefects}${staleSuffix}`,
   );
   lines.push("");
   for (const r of results) {
@@ -378,7 +407,6 @@ export function formatTextReport({ live, results, summary, fullPrompt }) {
     if (r.status === "fail") badge = "FAIL";
     else if (r.status === "expected_defect") badge = r.defectRef ? `已知缺陷 ${r.defectRef}` : "已知缺陷";
     else if (r.status === "stale_expected_defect") badge = "已修好";
-    else if (r.status === "rust_only") badge = "需 --rust-prompts";
     lines.push(
       `[${badge}] ${r.id} (${r.entry} -> route=${r.route}, spoiler=${r.spoilerGuardActive}, ~${r.estTokens} tok)`,
     );
@@ -406,8 +434,6 @@ export function formatTextReport({ live, results, summary, fullPrompt }) {
       for (const f of r.responseFailures) lines.push(`${prefix} ${f}`);
     }
   }
-  lines.push("\n--- App Parity Gaps ---");
-  for (const gap of APP_PARITY_GAPS) lines.push(`- ${gap}`);
   return lines.join("\n");
 }
 
@@ -437,98 +463,140 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const suite = JSON.parse(fs.readFileSync(SCENARIOS_PATH, "utf8"));
   if (opts.emitRequests) {
-    const requests = suite.scenarios.map((s) => chatRequestFor(suite.books, s)).filter(Boolean);
+    const requests = suite.scenarios.map((s) => {
+      const req = chatRequestFor(suite.books, s);
+      if (!req) throw new Error(`${s.id}: unsupported entry "${s.entry}"`);
+      return req;
+    });
     fs.writeFileSync(opts.emitRequests, JSON.stringify(requests, null, 2));
     console.log(`Wrote ${requests.length} requests to ${opts.emitRequests}`);
     return;
   }
-  if (opts.rustPrompts) {
-    useRustPrompts(JSON.parse(fs.readFileSync(opts.rustPrompts, "utf8")));
+
+  if (!opts.rust && !opts.rustPrompts) {
+    console.error("Error: pass --rust or --rust-prompts <file> (the JS prompt mirror has been removed).");
+    process.exit(2);
   }
-  let results;
-  let summary;
 
-  if (opts.live) {
-    const selected = opts.scenario
-      ? suite.scenarios.filter((s) => s.id === opts.scenario || s.id.startsWith(opts.scenario))
-      : suite.scenarios;
+  let tempDir = null;
+  let exitCode = 0;
+  try {
+    const promptsPath = opts.rust
+      ? ((tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "lantern-ai-eval-"))),
+        generateRustPromptsFile(suite, tempDir))
+      : opts.rustPrompts;
 
-    if (selected.length === 0) {
-      console.error(`No scenarios matched "${opts.scenario}".`);
-      process.exit(2);
+    if (opts.test) {
+      const testRun = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", "--test", path.join(REPO_ROOT, "tests", "ai-eval.test.ts")],
+        {
+          cwd: REPO_ROOT,
+          env: {
+            ...process.env,
+            LANTERN_EVAL_PROMPTS: promptsPath,
+          },
+          stdio: "inherit",
+        },
+      );
+      if (testRun.error) {
+        throw new Error(`failed to spawn node tests: ${testRun.error.message}`);
+      }
+      exitCode = testRun.status ?? 1;
+      return;
     }
 
-    results = [];
-    for (const scenario of selected) {
-      const assembled = assemblePrompt(REPO_ROOT, suite.books, scenario);
-      if (!assembled) {
-        results.push(rustOnlyResult(scenario));
-        continue;
+    useRustPrompts(JSON.parse(fs.readFileSync(promptsPath, "utf8")));
+
+    let results;
+    let summary;
+
+    if (opts.live) {
+      const selected = opts.scenario
+        ? suite.scenarios.filter((s) => s.id === opts.scenario || s.id.startsWith(opts.scenario))
+        : suite.scenarios;
+
+      if (selected.length === 0) {
+        console.error(`No scenarios matched "${opts.scenario}".`);
+        exitCode = 2;
+        return;
       }
-      const estTokens = estimateTokens(assembled.messages);
-      const promptEval = evaluatePromptChecks(scenario, assembled);
-      let answer = "";
-      let responseEval;
-      try {
-        answer = await callLiveModel(assembled.messages);
-        responseEval = evaluateResponseChecks(scenario, answer);
-      } catch (err) {
-        responseEval = { pass: false, failures: [`model call failed: ${err instanceof Error ? err.message : String(err)}`] };
+
+      results = [];
+      for (const scenario of selected) {
+        const assembled = assemblePrompt(scenario);
+        const estTokens = estimateTokens(assembled.messages);
+        const promptEval = evaluatePromptChecks(scenario, assembled);
+        let answer = "";
+        let responseEval;
+        try {
+          answer = await callLiveModel(assembled.messages);
+          responseEval = evaluateResponseChecks(scenario, answer);
+        } catch (err) {
+          responseEval = {
+            pass: false,
+            failures: [`model call failed: ${err instanceof Error ? err.message : String(err)}`],
+          };
+        }
+        results.push(
+          buildScenarioResult(assembled, estTokens, scenario, promptEval, {
+            fullPrompt: opts.fullPrompt,
+            responseEval,
+            responsePreview: answer.slice(0, 400),
+          }),
+        );
       }
-      results.push(
-        buildScenarioResult(assembled, estTokens, scenario, promptEval, {
+      summary = summarizeResults(results);
+    } else {
+      ({ results, summary } = evaluateDryRunScenarios(REPO_ROOT, suite, {
+        scenario: opts.scenario,
+        fullPrompt: opts.fullPrompt,
+      }));
+      if (results.length === 0) {
+        console.error(`No scenarios matched "${opts.scenario}".`);
+        exitCode = 2;
+        return;
+      }
+    }
+
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            mode: opts.live ? "live" : "dry-run",
+            ...summary,
+            results,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.log(
+        formatTextReport({
+          live: opts.live,
+          results,
+          summary,
           fullPrompt: opts.fullPrompt,
-          responseEval,
-          responsePreview: answer.slice(0, 400),
         }),
       );
     }
-    summary = summarizeResults(results);
-  } else {
-    ({ results, summary } = evaluateDryRunScenarios(REPO_ROOT, suite, {
-      scenario: opts.scenario,
-      fullPrompt: opts.fullPrompt,
-    }));
-    if (results.length === 0) {
-      console.error(`No scenarios matched "${opts.scenario}".`);
-      process.exit(2);
+
+    const gate = opts.live ? liveGate(results) : null;
+    if (gate) console.error(formatGate(gate));
+    if (opts.out) {
+      fs.writeFileSync(
+        opts.out,
+        JSON.stringify({ mode: opts.live ? "live" : "dry-run", ...summary, gate, results }, null, 2),
+      );
+    }
+    exitCode = computeExitCode(summary, opts.failOnDefect);
+    if (opts.gate && gate && !gate.pass) exitCode = 1;
+  } finally {
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
     }
   }
-
-  if (opts.json) {
-    console.log(
-      JSON.stringify(
-        {
-          mode: opts.live ? "live" : "dry-run",
-          ...summary,
-          parityGaps: APP_PARITY_GAPS,
-          results,
-        },
-        null,
-        2,
-      ),
-    );
-  } else {
-    console.log(
-      formatTextReport({
-        live: opts.live,
-        results,
-        summary,
-        fullPrompt: opts.fullPrompt,
-      }),
-    );
-  }
-
-  const gate = opts.live ? liveGate(results) : null;
-  if (gate) console.error(formatGate(gate));
-  if (opts.out) {
-    fs.writeFileSync(
-      opts.out,
-      JSON.stringify({ mode: opts.live ? "live" : "dry-run", ...summary, gate, results }, null, 2),
-    );
-  }
-  let exitCode = computeExitCode(summary, opts.failOnDefect);
-  if (opts.gate && gate && !gate.pass) exitCode = 1;
   if (exitCode !== 0) {
     process.exit(exitCode);
   }

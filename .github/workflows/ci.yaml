@@ -40,9 +40,6 @@ jobs:
       - run: npm run typecheck:tests
       - run: npm run lint
       - run: npm run test:unit
-      # AI context regression scenarios (dry-run: no network, no key, a few
-      # seconds). Known defects carry expectedDefect; a fixed one must drop it.
-      - run: npm run eval:ai
       - name: Build and check Reader Safari 15 compatibility
         run: npm run build
       - name: Upload Reader compatibility size report
@@ -110,6 +107,9 @@ jobs:
         working-directory: src-tauri
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -145,16 +145,15 @@ jobs:
       # type-checks, so there is no separate `cargo check`.
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
-      # The AI eval's chat scenarios assembled by the app's own code
-      # (commands/ai/context/eval.rs) rather than the JavaScript mirror the
-      # frontend job's `npm run eval:ai` checks. Same scenarios, same checks.
+      # All AI eval scenarios assemble prompts through the app's own Rust code
+      # (`commands/ai/context/eval.rs`); there is no JS prompt mirror.
       - name: AI eval on the real assembler
+        working-directory: .
+        env:
+          LANTERN_EVAL_CARGO_ALL_FEATURES: "1"
         run: |
-          node ../scripts/ai-eval/run-eval.mjs --emit-requests "$RUNNER_TEMP/ai-eval-requests.json"
-          LANTERN_EVAL_REQUESTS="$RUNNER_TEMP/ai-eval-requests.json" \
-          LANTERN_EVAL_OUT="$RUNNER_TEMP/ai-eval-prompts.json" \
-            cargo test --all-features --lib commands::ai::context::eval -- --ignored
-          node ../scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect --rust-prompts "$RUNNER_TEMP/ai-eval-prompts.json"
+          npm run eval:ai
+          npm run test:ai-eval
       # Package-10 sync tests over 150,000-event logs. They hold the
       # process-wide sync tick and flush locks for seconds, which breaks the
       # timed watcher tests when both share a process, so they run here, alone.

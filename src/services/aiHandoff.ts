@@ -10,7 +10,7 @@
  * so the fields mean the same thing whoever sent them.
  *
  * Imports are spelled with `.ts` so the unit tests and the AI eval
- * (`scripts/ai-eval/prompt-builder.mjs`) can load this file under Node's type
+ * (`scripts/ai-eval/request-builder.mjs`) can load this file under Node's type
  * stripping.
  */
 import { focusWordFor } from "../components/focus-word.ts";
