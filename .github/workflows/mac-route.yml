@@ -1,5 +1,10 @@
 # Picks where a macOS job runs: maple's Mac or GitHub's macos-latest.
 #
+# When the repository variable `MAC_CI_ENABLED` is not `true`, GitHub Mac CI
+# (both self-hosted and GitHub-hosted macOS runners) is paused: the `pick` job
+# is skipped cleanly so callers with `needs: route` skip without starting a
+# macOS runner. Set `MAC_CI_ENABLED=true` to resume.
+#
 # Called by every workflow with a macOS check. Each repository that shares the
 # Mac (lantern, moments-photo-memory, XL_Translator) keeps its own copy of this
 # file, so none of them waits on another's merges; only the health result below
@@ -54,6 +59,9 @@ on:
         required: false
         default: ""
     outputs:
+      enabled:
+        description: "`true` when GitHub Mac CI is enabled (`vars.MAC_CI_ENABLED == 'true'`), empty while paused"
+        value: ${{ jobs.pick.outputs.enabled }}
       runs-on:
         description: "JSON for `runs-on`, to pass through fromJSON()"
         value: ${{ jobs.pick.outputs.runs-on }}
@@ -61,9 +69,11 @@ on:
 jobs:
   pick:
     name: pick
+    if: vars.MAC_CI_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
+      enabled: ${{ steps.pick.outputs.enabled }}
       runs-on: ${{ steps.pick.outputs.runs-on }}
     steps:
       - id: pick
@@ -78,7 +88,7 @@ jobs:
         run: |
           hosted='"macos-latest"'
           self="[\"self-hosted\",\"macOS\",\"ARM64\",\"$LABEL\"]"
-          pick() { echo "runs-on=$1" >>"$GITHUB_OUTPUT"; echo "$2"; echo "$2" >>"$GITHUB_STEP_SUMMARY"; exit 0; }
+          pick() { echo "enabled=true" >>"$GITHUB_OUTPUT"; echo "runs-on=$1" >>"$GITHUB_OUTPUT"; echo "$2"; echo "$2" >>"$GITHUB_STEP_SUMMARY"; exit 0; }
           [ "$WANT" = self ] || pick "$hosted" "GitHub's Mac: the switch is '${WANT:-unset}', not 'self'."
           [ "$FORK" = true ] && pick "$hosted" "GitHub's Mac: pull request from a fork."
           url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/mac-health.yml/runs?branch=main&status=completed&per_page=10"

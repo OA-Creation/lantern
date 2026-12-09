@@ -21,6 +21,7 @@ concurrency:
 
 jobs:
   measure:
+    if: vars.MAC_CI_ENABLED == 'true'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:

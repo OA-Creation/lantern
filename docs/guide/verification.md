@@ -67,7 +67,14 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
   starts): a group superseded by a newer group of the same pull request, and the runs of a pull
   request that is no longer open. The newest group of an open pull request is never touched,
   since cancelling it would take the pull request out of the queue.
-- **Where the Mac checks run:** the source of truth is `mac-route.yml` and `docs/guide/mac-runner.md`; this paragraph is the usual shape: maple's Mac first, GitHub's Macs when it can't take them soon (all GitHub while the Mac is switched off).
+- **Where the Mac checks run:** GitHub Actions macOS and iOS CI jobs (both
+  self-hosted and GitHub-hosted `macos-*` runners) are currently **paused**
+  unless the repository variable `MAC_CI_ENABLED` is `true` (unset/false skips
+  every macOS/iOS job cleanly in `queue.yml`, `batch-verify.yml`,
+  `release-candidate.yml`, `warm-caches.yml`, `e2e-sync-interop.yml`, and each
+  mixed workflow while keeping Windows, Linux, and Android jobs running; local
+  macOS checks run in isolated worktrees via `mac-ci-turn`). When
+  `MAC_CI_ENABLED=true`, the source of truth is `mac-route.yml` and `docs/guide/mac-runner.md`; this paragraph is the usual shape: maple's Mac first, GitHub's Macs when it can't take them soon (all GitHub while the Mac is switched off).
   `mac-route.yml` picks the Mac when its switch says `self` (`MAC_RUNNER` for builds,
   `MAC_RUNNER_WINDOWS` for checks that open a window), its health probe passed within the hour,
   and its lane is not backed up (no more than one job per lane slot already queued or running

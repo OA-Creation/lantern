@@ -88,7 +88,7 @@ jobs:
       macos: false
   ios-sim:
     needs: batch
-    if: needs.batch.outputs.run == 'true'
+    if: needs.batch.outputs.run == 'true' && vars.MAC_CI_ENABLED == 'true'
     uses: ./.github/workflows/e2e-ios-sim.yml
   open-with:
     needs: batch
@@ -120,13 +120,13 @@ jobs:
   # Mac (window chrome is macOS-only, so it runs only here).
   mac-windows:
     needs: batch
-    if: needs.batch.outputs.run == 'true'
+    if: needs.batch.outputs.run == 'true' && vars.MAC_CI_ENABLED == 'true'
     uses: ./.github/workflows/e2e-mac-windows.yml
   # Zoom's paths are narrow in the merge queue (CSS, lib.rs and tauri.conf.json
   # changes do not trigger it); this is where those get checked.
   window-zoom:
     needs: batch
-    if: needs.batch.outputs.run == 'true'
+    if: needs.batch.outputs.run == 'true' && vars.MAC_CI_ENABLED == 'true'
     uses: ./.github/workflows/e2e-window-zoom.yml
   https-tls:
     needs: batch

@@ -43,12 +43,14 @@ jobs:
   weave:
     uses: ./.github/workflows/e2e-weave.yml
   window-chrome:
+    if: vars.MAC_CI_ENABLED == 'true'
     uses: ./.github/workflows/e2e-window-chrome.yml
   updater-windows:
     uses: ./.github/workflows/e2e-updater-windows.yml
   open-with:
     uses: ./.github/workflows/e2e-open-with.yml
   ios-simulator:
+    if: vars.MAC_CI_ENABLED == 'true'
     uses: ./.github/workflows/e2e-ios-sim.yml
 
   sync:
@@ -141,21 +143,25 @@ jobs:
       - name: Write the table
         env:
           NEEDS: ${{ toJSON(needs) }}
+          MAC_CI_ENABLED: ${{ vars.MAC_CI_ENABLED }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           node - <<'EOF'
           const needs = JSON.parse(process.env.NEEDS);
+          const macEnabled = process.env.MAC_CI_ENABLED === "true";
+          const macOnlyIds = new Set(["window-chrome", "ios-simulator"]);
+          const dualOs = macEnabled ? "macOS, Windows" : "Windows（macOS 暂停，改走本机）";
           const rows = [
-            ["backup-restore", "备份与恢复（真窗口）", "macOS, Windows"],
-            ["dock-morph", "答案卡「停靠」动画（真窗口）", "macOS, Windows"],
-            ["images", "封面和书内图片（真窗口）", "macOS, Windows"],
-            ["pages", "各页顶栏和标题栏（真窗口）", "macOS, Windows"],
-            ["pregloss", "英文书难词预注（真窗口）", "macOS, Windows"],
-            ["weave", "中文书里换英文词（真窗口）", "macOS, Windows"],
-            ["window-chrome", "红绿灯位置（真窗口）", "macOS"],
+            ["backup-restore", "备份与恢复（真窗口）", dualOs],
+            ["dock-morph", "答案卡「停靠」动画（真窗口）", dualOs],
+            ["images", "封面和书内图片（真窗口）", dualOs],
+            ["pages", "各页顶栏和标题栏（真窗口）", dualOs],
+            ["pregloss", "英文书难词预注（真窗口）", dualOs],
+            ["weave", "中文书里换英文词（真窗口）", dualOs],
+            ["window-chrome", "红绿灯位置（真窗口）", macEnabled ? "macOS" : "macOS（暂停，改走本机）"],
             ["updater-windows", "自动更新（真窗口）", "Windows"],
-            ["open-with", "双击书、打开方式开书（真窗口）", "macOS, Windows"],
-            ["ios-simulator", "iPhone 模拟器冒烟", "iOS"],
+            ["open-with", "双击书、打开方式开书（真窗口）", dualOs],
+            ["ios-simulator", "iPhone 模拟器冒烟", macEnabled ? "iOS" : "iOS（暂停，改走本机）"],
             ["sync", "同步测试（含样本兼容）", "Linux"],
           ];
           const mark = { success: "✅ 通过", failure: "❌ 失败", cancelled: "⏹ 取消", skipped: "⏭ 跳过" };
@@ -173,13 +179,18 @@ jobs:
           const lines = [
             "## 发版候选检查",
             "",
+            ...(macEnabled ? [] : ["> GitHub Mac CI 当前已暂停（`MAC_CI_ENABLED != true`）；macOS / iOS 项改走本机隔离 worktree + `mac-ci-turn` 验证。", ""]),
             "| 检查 | 平台 | 结果 |",
             "|---|---|---|",
             ...rows.map(([id, name, os]) => `| ${name} | ${os} | ${mark[needs[id]?.result] ?? needs[id]?.result ?? "?"} |`),
             ...pending,
             "",
           ];
-          const failed = rows.filter(([id]) => needs[id]?.result !== "success");
+          const failed = rows.filter(([id]) => {
+            const res = needs[id]?.result;
+            if (!macEnabled && macOnlyIds.has(id) && res === "skipped") return false;
+            return res !== "success";
+          });
           lines.push(failed.length ? `**${failed.length} 项未通过**，详情见 ${process.env.RUN_URL}` : "**全部通过。**", "");
           require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"));
           console.log(lines.join("\n"));

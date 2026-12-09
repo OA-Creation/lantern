@@ -95,7 +95,7 @@ jobs:
   # queue waiting for one. See mac-route.yml and docs/guide/mac-runner.md.
   # The signed upload below stays on GitHub's runner.
   route:
-    if: github.event_name == 'pull_request' || !inputs.upload
+    if: vars.MAC_CI_ENABLED == 'true' && (github.event_name == 'pull_request' || !inputs.upload)
     uses: ./.github/workflows/mac-route.yml
     with:
       want: ${{ vars.MAC_RUNNER }}
@@ -104,7 +104,7 @@ jobs:
   # `shared-` in the id: no window, may run beside other shared jobs on the Mac
   # (scripts/mac-runner/guard.sh).
   shared-check:
-    if: github.event_name == 'pull_request' || !inputs.upload
+    if: vars.MAC_CI_ENABLED == 'true' && (github.event_name == 'pull_request' || !inputs.upload)
     name: Release build (unsigned)
     needs: route
     runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}

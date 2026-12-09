@@ -42,6 +42,7 @@ jobs:
   # hours there (maple's call, 2026-12-04 18:55; docs/guide/mac-runner.md).
   # `want: hosted` sends it back to GitHub's.
   route:
+    if: vars.MAC_CI_ENABLED == 'true'
     uses: ./.github/workflows/mac-route.yml
     with:
       want: ${{ inputs.mac_want || vars.MAC_RUNNER }}
@@ -50,6 +51,7 @@ jobs:
   macos:
     name: macOS reads icon.icns
     needs: route
+    if: vars.MAC_CI_ENABLED == 'true'
     runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     # The wait for the Mac's turn (scripts/mac-runner/guard.sh) counts against this.
     timeout-minutes: 60
@@ -108,6 +110,7 @@ jobs:
     # health probe passes, GitHub's Mac when it is offline, never a wait on a
     # Mac that is not there.
     needs: route
+    if: vars.MAC_CI_ENABLED == 'true'
     runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 60
     steps:

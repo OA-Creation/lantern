@@ -5,7 +5,24 @@ so they no longer wait in the queue for GitHub's own Macs (p75 31 minutes,
 some never started). It is not shared: nothing outside this repository can
 send it work, and pull requests from forks never reach it.
 
-## Status: both lanes on the Mac first, GitHub's Macs as overflow (2026-12-06)
+## Status: GitHub Mac CI paused behind `MAC_CI_ENABLED` (2026-12-09)
+
+All GitHub Actions macOS and iOS CI jobs — both the self-hosted Mac runners and
+GitHub's `macos-*` runners — are currently **paused** across PRs, the merge
+queue, pushes to `main`, schedules, and reusable workflows unless the repository
+variable `MAC_CI_ENABLED` is set to `true` (unset or any other value skips them
+cleanly while Windows, Linux, and Android jobs continue running).
+
+- **Local macOS verification while paused:** run heavy builds/tests in an
+  isolated worktree through `mac-ci-turn` on maple's Mac.
+- **How to resume (e.g., once the VM runner is ready):** set the repository
+  variable `gh variable set MAC_CI_ENABLED --repo OA-Creation/lantern --body true`
+  (and restore `MAC_RUNNER` / `MAC_RUNNER_WINDOWS` as needed). Manual release /
+  diagnostic workflows (`release.yml`, `ios-testflight.yml` signed upload,
+  `notary-check.yml`, `notary-probe.yml`, `ocr-runtime.yml`) remain manual /
+  tag-only and are not triggered by daily PRs or schedules.
+
+### Previous active routing (when `MAC_CI_ENABLED=true`)
 
 Lantern's macOS checks are split by whether they open a window:
 

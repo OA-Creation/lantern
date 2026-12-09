@@ -27,7 +27,7 @@ concurrency:
 jobs:
   selftest:
     name: selftest
-    if: vars.MAC_RUNNER == 'self' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: vars.MAC_CI_ENABLED == 'true' && vars.MAC_RUNNER == 'self' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, macOS, ARM64, lantern-mac-build]
     # The wait for the Mac's turn counts against this.
     timeout-minutes: 60
@@ -40,7 +40,7 @@ jobs:
 
   selftest-window:
     name: selftest (window lane)
-    if: vars.MAC_RUNNER == 'self' && github.event_name == 'workflow_dispatch'
+    if: vars.MAC_CI_ENABLED == 'true' && vars.MAC_RUNNER == 'self' && github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, macOS, ARM64, lantern-mac-window]
     timeout-minutes: 90
     steps:

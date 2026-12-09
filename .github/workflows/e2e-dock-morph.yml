@@ -45,7 +45,7 @@ jobs:
   # e2e-window-chrome passed on it). mac-route sends it to GitHub's Mac when
   # the lane already has a job waiting, or the Mac is unhealthy.
   route:
-    if: format('{0}', inputs.macos) != 'false'  # unset (PR, dispatch) runs it
+    if: vars.MAC_CI_ENABLED == 'true' && format('{0}', inputs.macos) != 'false'  # unset (PR, dispatch) runs it
     uses: ./.github/workflows/mac-route.yml
     with:
       want: ${{ inputs.mac_want || vars.MAC_RUNNER_WINDOWS }}
@@ -120,7 +120,7 @@ jobs:
 
   macos:
     needs: route
-    if: format('{0}', inputs.macos) != 'false'  # unset (PR, dispatch) runs it
+    if: vars.MAC_CI_ENABLED == 'true' && format('{0}', inputs.macos) != 'false'  # unset (PR, dispatch) runs it
     runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 90
     steps:

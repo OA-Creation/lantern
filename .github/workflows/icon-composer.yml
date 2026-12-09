@@ -28,6 +28,7 @@ concurrency:
 jobs:
   render:
     name: Render with ictool and compile with actool
+    if: vars.MAC_CI_ENABLED == 'true'
     runs-on: macos-26
     timeout-minutes: 10
     steps:
@@ -122,6 +123,7 @@ jobs:
 
   bundle:
     name: ${{ matrix.os }} shows the icon of a bundle with both files
+    if: vars.MAC_CI_ENABLED == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:

@@ -107,6 +107,7 @@ jobs:
   macos:
     # GitHub's Mac (maple, 2026-12-04): Lantern is public, so hosted Macs are
     # free, and each one has a real display for the window to draw on.
+    if: vars.MAC_CI_ENABLED == 'true'
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
