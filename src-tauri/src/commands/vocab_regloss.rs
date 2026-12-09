@@ -57,7 +57,10 @@
 use rusqlite::{params, OptionalExtension};
 use tauri::{AppHandle, Runtime, State};
 
-use crate::commands::ai::vocabulary::{generate_vocab_gloss, gloss_display_width, MAX_GLOSS_WIDTH};
+use crate::commands::ai::vocabulary::{
+    complete_vocab_gloss, gloss_display_width, vocab_gloss_messages, MAX_GLOSS_WIDTH,
+};
+use crate::commands::ai::ChatMessage;
 use crate::commands::vocab::{row_to_vocab, set_definition, VocabWord, SELECT_COLS};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -153,24 +156,14 @@ pub(crate) async fn regenerate_vocab_definition_inner<R: Runtime>(
     id: &str,
     locale: Option<&str>,
 ) -> AppResult<VocabWord> {
-    let (word, context_sentence) = read_row(db, id)?;
+    let messages = regenerate_messages(db, id, locale)?;
 
     // No cancel surface for this call — the button is one round trip and the
     // reader's recourse is to press it again — so the id exists only to satisfy
     // the router's per-request bookkeeping.
     let request_id = uuid::Uuid::new_v4().to_string();
-    let gloss = generate_vocab_gloss(
-        app,
-        db,
-        secrets,
-        &word,
-        context_sentence.as_deref(),
-        locale,
-        &request_id,
-        "user",
-        FEATURE,
-    )
-    .await?;
+    let gloss =
+        complete_vocab_gloss(app, db, secrets, &messages, &request_id, "user", FEATURE).await?;
     let gloss = gloss.trim();
     if gloss.is_empty() {
         // A blank reply is a failed gloss, not a gloss of nothing. Writing it
@@ -184,6 +177,22 @@ pub(crate) async fn regenerate_vocab_definition_inner<R: Runtime>(
         return Err(AppError::Other("VOCAB_WORD_NOT_FOUND".to_string()));
     }
     read_word(db, id)
+}
+
+/// The same gloss request a fresh save makes, for the word and sentence this
+/// row already holds.
+fn regenerate_messages(db: &Db, id: &str, locale: Option<&str>) -> AppResult<Vec<ChatMessage>> {
+    let (word, context_sentence) = read_row(db, id)?;
+    let word = word.trim();
+    if word.is_empty() || word.chars().count() > 128 {
+        return Err(AppError::Other("VOCAB_GLOSS_REQUEST_INVALID".to_string()));
+    }
+    Ok(vocab_gloss_messages(
+        db,
+        word,
+        context_sentence.as_deref(),
+        locale,
+    ))
 }
 
 fn read_row(db: &Db, id: &str) -> AppResult<(String, Option<String>)> {
@@ -625,5 +634,27 @@ mod tests {
         let (definition, explanation, _, _) = row(&db, "w1");
         assert_eq!(definition, "到那里");
         assert_eq!(explanation, None);
+    }
+
+    // Regenerating asks in the same language a fresh save would: a `zh-CN`
+    // setting is Chinese.
+    #[test]
+    fn a_zh_cn_setting_regenerates_a_chinese_gloss() {
+        let (_dir, db) = setup();
+        insert_word(&db, "w1", "old", None);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('language', 'zh-CN')",
+                [],
+            )
+            .unwrap();
+        let messages = regenerate_messages(&db, "w1", None).unwrap();
+        assert!(messages[0].content.contains("in Chinese (Simplified),"));
+        assert_eq!(
+            messages[1].content,
+            "Word: thither\nSentence: She went thither at once."
+        );
     }
 }
