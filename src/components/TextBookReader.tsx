@@ -1180,7 +1180,7 @@ function useSectionGlosses<T>(
       signaturesRef.current = new Map();
       setBySection((current) => (current.size === 0 ? current : new Map()));
       const location = parseTextLocation(initialLocationRef.current);
-      if (location && progressReadyRef.current) requestAtRef.current?.(location.start);
+      if (progressReadyRef.current) requestAtRef.current?.(location?.start ?? 0);
     };
     reset();
     window.addEventListener(job.changed, reset);
@@ -1450,7 +1450,7 @@ function TextBookReader({
       weaveGenerationRef.current += 1;
       weaveVisitedRef.current = new Set();
       const location = parseTextLocation(initialLocationRef.current);
-      if (location && progressReadyRef.current) requestWeaveAtRef.current?.(location.start);
+      if (progressReadyRef.current) requestWeaveAtRef.current?.(location?.start ?? 0);
     };
     weaveFilledRef.current = new Set();
     weaveClaimedRef.current = new Map();
