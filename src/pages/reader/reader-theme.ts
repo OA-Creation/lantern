@@ -455,16 +455,15 @@ export function applyReflowLayout(
     // always leaves exactly one relayout behind it, finished on return.
     renderer.render?.();
   }
-  // Reflowable books retain Foliate's native slide so direct trackpad gestures
-  // animate too. The shared transition layer detects this paginator and does
-  // not add a second animation; fixed-layout PDF uses the container fallback.
-  // Scrolled flow only: how hard to push at a chapter's end (paginator.js).
+  // Reflowable books run all three page-turn styles (P2 cover, P1 slide, P3
+  // light) natively on the GPU compositor inside `foliate-paginator` so both
+  // finger drags and tap/keyboard turns stay 60/120fps with zero View
+  // Transition screenshots. Reduced motion clears `animated` for instant cuts.
   view.renderer.setAttribute("chapter-join", settings.scrollChapterJoin);
+  view.renderer.setAttribute("turn-style", settings.pageTurnAnimation);
   view.renderer.toggleAttribute(
     "animated",
-    isPaginated
-      && settings.pageTurnAnimation === "slide"
-      && !prefersReducedMotion(),
+    isPaginated && !prefersReducedMotion(),
   );
   return measure;
 }

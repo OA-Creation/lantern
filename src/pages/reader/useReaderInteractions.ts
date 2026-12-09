@@ -28,6 +28,7 @@ import { createLongPressTracker, LONG_PRESS } from "../../utils/long-press";
 import { createSwipeTracker } from "./swipe-page-turn";
 import { classifyReaderTapInBox, frameClientXToHost, type TapZone } from "./tap-zones";
 import { isNarrowNow } from "../../hooks/useIsNarrow";
+import { triggerHaptic } from "../../services/haptics";
 import { SENTENCE_GLOSS_ATTRIBUTE, sentenceRangeAfter, type SentenceGlossCardItem } from "../../components/sentence-gloss";
 
 /**
@@ -436,6 +437,7 @@ export function useReaderInteractions({
       replaceDocumentSelection(doc, range);
       selectionSnapshot = snapshotSelectionRange(range);
       longPress.suppressClick(Date.now());
+      triggerHaptic("light");
       openLearningInteraction(interaction);
     };
 

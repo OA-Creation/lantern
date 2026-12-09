@@ -73,6 +73,7 @@ import {
   stampPublisherTypography,
 } from "./reader-typography";
 import type { SidePanel, TracesTab } from "./side-panel";
+import { triggerHaptic } from "../../services/haptics";
 
 function getPdfStartCfi(
   progress: number,
@@ -429,6 +430,7 @@ export function useFoliateView({
     const fetchAbort = new AbortController();
     let activeView: FoliateView | null = null;
     let firstSectionLogged = false;
+    let lastRelocatedSection = -1;
     let footnoteStagingHost: HTMLDivElement | null = null;
     let openedCapabilities = initialCapabilities;
 
@@ -734,7 +736,16 @@ export function useFoliateView({
         const nextProgress = Math.round((fraction ?? 0) * 100);
         setProgress(nextProgress);
         const sectionIndex = typeof section?.current === "number" ? section.current : -1;
-        if (sectionIndex >= 0) setCurrentSectionIndex(sectionIndex);
+        if (sectionIndex >= 0) {
+          // H1: ordinary in-chapter page turns stay silent; crossing into an
+          // adjacent chapter (paginated cross-chapter or scrolled edge-pull)
+          // gives one crisp light tap.
+          if (lastRelocatedSection >= 0 && Math.abs(sectionIndex - lastRelocatedSection) === 1) {
+            triggerHaptic("light");
+          }
+          lastRelocatedSection = sectionIndex;
+          setCurrentSectionIndex(sectionIndex);
+        }
         const sectionFractions = view.getSectionFractions?.() ?? [];
         const sectionStart = sectionFractions[sectionIndex];
         const sectionEnd = sectionFractions[sectionIndex + 1];

@@ -72,7 +72,7 @@ import { useContextMarkState } from "./reader/useContextMarkState";
 import { highlightMutationPlan, highlightRemovalPlan } from "./reader/highlight-plans";
 import { useLearningCards } from "./reader/useLearningCards";
 import { readerMenuAction } from "./reader/menu-actions";
-import { getBook, markFinished, needsPreparation, retryPreparation, type Book } from "../hooks/useBooks";
+import { getBook, getCachedBook, markFinished, needsPreparation, retryPreparation, type Book } from "../hooks/useBooks";
 import { getAllSettings, getBookSettings } from "../hooks/useSettings";
 import type { Highlight } from "../hooks/useBookmarks";
 import { LearningCardController } from "../components/learning-card";
@@ -255,7 +255,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       console.error("Failed to open the main library:", error);
     });
   }, []);
-  const [book, setBook] = useState<Book | null>(null);
+  const initialCachedBook = getCachedBook(bookId);
+  const [book, setBook] = useState<Book | null>(() => initialCachedBook);
   // The shelf's 「整理好了」 has done its job once the book is open.
   const openedBookId = book?.id;
   useEffect(() => {
@@ -298,7 +299,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     capabilities.supportsReflowSettings,
   );
   const supportsCfiNavigation = capabilities.supportsCfiNavigation;
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !initialCachedBook);
+  const [bookSettledBookId, setBookSettledBookId] = useState<string | null>(null);
   // The routed book whose metadata lookup failed (or found nothing), so the
   // reader stops waiting for it and says it can't be found.
   const [failedBookId, setFailedBookId] = useState<string | null>(null);
@@ -1810,10 +1812,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     dbSettingsLoadedRef.current = null;
     skipFrontMatterRef.current = true;
     setSettingsSettledBookId(null);
-    setLoading(true);
+    setBookSettledBookId(null);
+    const cachedBook = getCachedBook(bookId);
+    setLoading(!cachedBook);
     setFailedBookId(null);
     setReaderError(null);
-    setBook(null);
+    setBook(cachedBook);
     resetAnnotationState();
     currentCfiRef.current = null;
     chaptersRef.current = [];
@@ -1850,7 +1854,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         setFailedBookId(bookId);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+          setBookSettledBookId(bookId);
+        }
       });
 
     const autoSaveRevision = autoSaveRevisionRef.current;
@@ -2104,7 +2111,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     bookReady,
     isTextBook,
     readerRetry,
-    settingsReady: settingsSettledBookId !== null && settingsSettledBookId === bookId,
+    settingsReady:
+      settingsSettledBookId !== null
+      && settingsSettledBookId === bookId
+      && bookSettledBookId === bookId,
     skipFrontMatterRef,
     readerSettings,
     readerSettingsRef,
@@ -3934,7 +3944,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 the main window without replacing this reader window. */}
             <button
               type="button"
-              data-haptic="light"
               onClick={(event) => {
                 event.stopPropagation();
                 if (isStandaloneWindow) openMainLibrary();

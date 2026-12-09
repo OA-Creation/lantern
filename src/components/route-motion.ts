@@ -18,7 +18,7 @@
  */
 import { prefersReducedMotion } from "./motion.ts";
 
-export type RouteMotion = "peer" | "push" | "pop" | "book-open" | "book-close";
+export type RouteMotion = "peer" | "push" | "pop" | "book-open" | "book-close" | "book-close-fallback";
 
 const isReader = (path: string) => path.startsWith("/reader");
 

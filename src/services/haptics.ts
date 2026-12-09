@@ -3,20 +3,16 @@ import { platform } from "./platform.ts";
 import { listenForSettingsChanged } from "../components/settings-events.ts";
 
 /**
- * Taptic feedback, driven by markup rather than by calls.
- *
- * An element opts in with `data-haptic="light" | "medium" | "select"`; one
- * document-level listener fires the matching feedback on `pointerdown` so the
- * Taptic pulse lands on press rather than after lift + synthetic `click`. Pages
- * never import this module — they only carry the attribute, which is inert
- * where nothing is listening (desktop, a browser, a build without the plugin).
- *
- * Note: `tauri-plugin-haptics` 2.4.2 does not expose a `prepare` command, so
- * firing at `pointerdown` (instead of `click`) is the lowest-latency hook the
- * frontend can reach without a custom native plugin.
+ * Taptic feedback (H1 「克制纸感 · 关键节点轻触」):
+ * - Markup opt-in via `data-haptic="light" | "medium" | "select" | "success" | "warning" | "error"`
+ *   fires on primary `pointerdown` so feedback lands without waiting for lift + `click`.
+ * - Programmatic state crossings (sheet detent crossing, scrubber chapter ticks,
+ *   500 ms long-press menu, chapter-boundary turns, vocab save & highlight toggle)
+ *   call `triggerHaptic(kind)` directly.
+ * - Inert off mobile platforms or when 通用 → 触感反馈 is turned off.
  */
 
-export type HapticKind = "light" | "medium" | "select";
+export type HapticKind = "light" | "medium" | "select" | "success" | "warning" | "error";
 
 /** The settings key behind 通用 → 触感反馈. Unset means on. */
 export const HAPTIC_FEEDBACK_SETTING_KEY = "haptic_feedback";
@@ -34,6 +30,12 @@ export function hapticCommand(kind: string | null | undefined): { cmd: string; a
       return { cmd: "plugin:haptics|impact_feedback", args: { style: "medium" } };
     case "select":
       return { cmd: "plugin:haptics|selection_feedback" };
+    case "success":
+      return { cmd: "plugin:haptics|notification_feedback", args: { type: "success" } };
+    case "warning":
+      return { cmd: "plugin:haptics|notification_feedback", args: { type: "warning" } };
+    case "error":
+      return { cmd: "plugin:haptics|notification_feedback", args: { type: "error" } };
     default:
       return null;
   }
@@ -57,28 +59,35 @@ function hapticTarget(event: Event): HTMLElement | null {
 }
 
 let installed = false;
+let hapticsEnabled = true;
+
+/** Fire a haptic pulse programmatically (no-op off mobile or when disabled). */
+export function triggerHaptic(kind: HapticKind): void {
+  if (!platform.hasHaptics || !hapticsEnabled) return;
+  const command = hapticCommand(kind);
+  if (command) invoke(command.cmd, command.args).catch(() => {});
+}
 
 /** Call once at startup. A no-op where the platform has no Taptic engine. */
 export function installHaptics(): void {
   if (installed || !platform.hasHaptics || typeof document === "undefined") return;
   installed = true;
 
-  let enabled = true;
   invoke<Record<string, string>>("get_all_settings")
     .then((settings) => {
-      enabled = hapticsEnabledFrom(settings[HAPTIC_FEEDBACK_SETTING_KEY]);
+      hapticsEnabled = hapticsEnabledFrom(settings[HAPTIC_FEEDBACK_SETTING_KEY]);
     })
     .catch(() => {});
   listenForSettingsChanged((values) => {
     if (HAPTIC_FEEDBACK_SETTING_KEY in values) {
-      enabled = hapticsEnabledFrom(values[HAPTIC_FEEDBACK_SETTING_KEY]);
+      hapticsEnabled = hapticsEnabledFrom(values[HAPTIC_FEEDBACK_SETTING_KEY]);
     }
   }).catch(() => {});
 
   document.addEventListener(
     "pointerdown",
     (event) => {
-      if (!enabled || !shouldFireHapticPointerDown(event)) return;
+      if (!hapticsEnabled || !shouldFireHapticPointerDown(event)) return;
       const command = hapticCommand(hapticTarget(event)?.dataset.haptic);
       // Feedback is garnish: a failed call must never surface or block the tap.
       if (command) invoke(command.cmd, command.args).catch(() => {});

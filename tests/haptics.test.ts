@@ -3,15 +3,29 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { hapticCommand, hapticsEnabledFrom, shouldFireHapticPointerDown } from "../src/services/haptics.ts";
+import { sheetDetentZone } from "../src/components/ui/bottom-sheet-drag.ts";
+import { chapterTickIndexAtFraction } from "../src/pages/reader/progress-scrubber-math.ts";
 
 test("each data-haptic kind maps to one plugin command", () => {
   assert.deepEqual(hapticCommand("light"), { cmd: "plugin:haptics|impact_feedback", args: { style: "light" } });
   assert.deepEqual(hapticCommand("medium"), { cmd: "plugin:haptics|impact_feedback", args: { style: "medium" } });
   assert.deepEqual(hapticCommand("select"), { cmd: "plugin:haptics|selection_feedback" });
+  assert.deepEqual(hapticCommand("success"), { cmd: "plugin:haptics|notification_feedback", args: { type: "success" } });
+  assert.deepEqual(hapticCommand("warning"), { cmd: "plugin:haptics|notification_feedback", args: { type: "warning" } });
+  assert.deepEqual(hapticCommand("error"), { cmd: "plugin:haptics|notification_feedback", args: { type: "error" } });
+});
+
+test("mobile capability grants notification_feedback for H1 vocab save feedback", () => {
+  const capability = JSON.parse(readFileSync("src-tauri/capabilities/mobile.json", "utf8")) as {
+    permissions: string[];
+  };
+  assert.ok(capability.permissions.includes("haptics:allow-impact-feedback"));
+  assert.ok(capability.permissions.includes("haptics:allow-selection-feedback"));
+  assert.ok(capability.permissions.includes("haptics:allow-notification-feedback"));
 });
 
 test("an unknown or missing kind does nothing", () => {
-  for (const kind of [undefined, null, "", "heavy", "LIGHT"]) {
+  for (const kind of [undefined, null, "", "heavy", "LIGHT", "SUCCESS"]) {
     assert.equal(hapticCommand(kind), null);
   }
 });
@@ -29,4 +43,45 @@ test("haptics trigger on primary pointerdown rather than waiting for click", () 
   assert.equal(shouldFireHapticPointerDown({ isPrimary: true, button: 2 }), false);
   const source = readFileSync("src/services/haptics.ts", "utf8");
   assert.match(source, /addEventListener\(\s*"pointerdown"/);
+});
+
+test("sheetDetentZone tracks half/full crossing for H1 bottom-sheet detent haptic", () => {
+  // For containerHeight=800, half=440, midpoint=(440+800)/2=620.
+  assert.equal(sheetDetentZone(440, 800), "half");
+  assert.equal(sheetDetentZone(610, 800), "half");
+  assert.equal(sheetDetentZone(630, 800), "full");
+  assert.equal(sheetDetentZone(740, 800), "full");
+});
+
+test("chapterTickIndexAtFraction identifies chapter tick crossings for scrubber haptic", () => {
+  const ticks = [
+    { fraction: 0.1, label: "Ch 1" },
+    { fraction: 0.45, label: "Ch 2" },
+    { fraction: 0.8, label: "Ch 3" },
+  ];
+  assert.equal(chapterTickIndexAtFraction([], 0.5), -1);
+  assert.equal(chapterTickIndexAtFraction(ticks, 0.02), 0);
+  assert.equal(chapterTickIndexAtFraction(ticks, 0.44), 0);
+  assert.equal(chapterTickIndexAtFraction(ticks, 0.45), 1);
+  assert.equal(chapterTickIndexAtFraction(ticks, 0.79), 1);
+  assert.equal(chapterTickIndexAtFraction(ticks, 0.8), 2);
+});
+
+test("H1 matrix keeps chrome silent and wires key milestones", () => {
+  const bottomSheet = readFileSync("src/components/ui/BottomSheet.tsx", "utf8");
+  const scrubber = readFileSync("src/components/ProgressScrubber.tsx", "utf8");
+  const collect = readFileSync("src/components/vocab/collect.ts", "utf8");
+  const bookmarks = readFileSync("src/hooks/useBookmarks.ts", "utf8");
+  const foliateView = readFileSync("src/pages/reader/useFoliateView.ts", "utf8");
+  const interactions = readFileSync("src/pages/reader/useReaderInteractions.ts", "utf8");
+
+  assert.doesNotMatch(bottomSheet, /data-haptic="light"/);
+  assert.match(bottomSheet, /triggerHaptic\("select"\)/);
+  assert.match(scrubber, /triggerHaptic\("select"\)/);
+  assert.match(collect, /triggerHaptic\("success"\)/);
+  assert.match(collect, /triggerHaptic\("error"\)/);
+  assert.match(bookmarks, /triggerHaptic\("light"\)/);
+  assert.match(foliateView, /Math\.abs\(sectionIndex - lastRelocatedSection\) === 1/);
+  assert.match(foliateView, /triggerHaptic\("light"\)/);
+  assert.match(interactions, /triggerHaptic\("light"\)/);
 });

@@ -20,7 +20,7 @@ import { reconcileLanguage } from "./i18n";
 import { useAppZoom } from "./hooks/useAppZoom";
 import { useRemoteSyncLifecycle } from "./hooks/useRemoteSyncLifecycle";
 import { useDailyModelCheck } from "./hooks/useModelChecks";
-import { platform } from "./services/platform";
+import { isPhoneFormFactor, platform } from "./services/platform";
 import { useIsNarrow } from "./hooks/useIsNarrow";
 import { useOpenBook } from "./hooks/useOpenBook";
 import LargeTitleBar from "./components/LargeTitleBar";
@@ -147,11 +147,9 @@ export default function App() {
         const theme = settings.theme ?? "system";
         applyTheme(theme);
         localStorage.setItem("lantern-theme", theme);
-        // Phones now default to scrolling; keep a reader who never chose on
-        // the page turning they have been reading with. Not urgent (the
-        // reader applies the same rule until it is written), so it waits for
-        // a quiet moment instead of adding to the startup burst.
-        const readingModeRows = isMainWindow ? readingModeDefaultRows(settings) : null;
+        // Phones now default to paginated · cover (P2); keep a v1 phone reader
+        // who never chose a mode on the scrolling they were reading with.
+        const readingModeRows = isMainWindow ? readingModeDefaultRows(settings, isPhoneFormFactor()) : null;
         if (readingModeRows) {
           whenIdle(() => {
             window.setTimeout(() => {

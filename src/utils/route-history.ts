@@ -49,10 +49,10 @@ export function createTransitionHistory({ standalone }: { standalone: boolean })
         const committed = waitForRouteCommit();
         listener(update);
         await committed;
-        // Landing on the cover the reader came from. The shelf may still be
-        // reading its books for a frame or two; with no cover on screen by
-        // then the page leaves the way any page does.
-        if (kind === "book-close" && !(await coverAppears(bookId))) setRouteMotion("pop");
+        // Landing on the cover the reader came from. If the origin cover is
+        // off-screen (or not mounted on this route), fall back to an in-place
+        // centered shrink-and-fade instead of flying to a wrong spot.
+        if (kind === "book-close" && !(await coverAppears(bookId))) setRouteMotion("book-close-fallback");
       },
       { onFinish: () => nameBookCover(null) },
     );

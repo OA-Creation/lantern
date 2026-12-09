@@ -63,3 +63,17 @@ export function chapterAtFraction(
   }
   return current ?? ticks[0];
 }
+
+/** Index of the chapter tick at or immediately before `fraction` (-1 when no ticks exist). */
+export function chapterTickIndexAtFraction(
+  ticks: readonly ScrubberTick[],
+  fraction: number,
+): number {
+  if (ticks.length === 0) return -1;
+  let index = 0;
+  for (let i = 0; i < ticks.length; i += 1) {
+    if (ticks[i].fraction > fraction) break;
+    index = i;
+  }
+  return index;
+}

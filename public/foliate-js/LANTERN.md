@@ -135,15 +135,29 @@ Standard Ebooks imprint logo (both SVG) as broken images. The Blob now gets
 exported only so `tests/foliate-kf8-resource-type.test.ts` can reach
 `loadResourceBlob`.
 
-## Touch drag, alignment, and non-animated page turns
+## Touch drag, alignment, and page-turn profiles (P1 / P2 / P3)
 
-In paginated `slide` (`animated`) mode, `paginator.js` now drags `#view.element`
-with compositor `translate3d` instead of mutating `scrollLeft` on every
-`touchmove`, writing `scrollLeft` once when `#animateScrollTo` lands. Both
-`touchcancel` and `anim.oncancel` settle cleanly back to an aligned page, plain
-taps without drag no longer call `snap(0, 0)`, and `isViewportZoomed` replaces
-the asymmetric `scale > 1` / `scale === 1` checks so WebKit float drift around
-`1.0` cannot strand a page off-center across book reopens. Non-`animated` modes
-(`cover`/`book`/`vertical`/`fade`/`none`) no longer run paginator's touch drag
-or sleep 100ms inside `#turnPage` (which stalled View Transition updates).
-Tested in `tests/paginator-touch-align.test.ts`.
+In paginated mode (`animated` + `turn-style="cover" | "slide" | "light"`),
+`paginator.js` drives all three page-turn styles on the GPU compositor with zero
+`document.startViewTransition` screenshots:
+
+- **P2 `cover` (default)**: 280ms critically-damped (`cubic-bezier(0.16, 1, 0.3, 1)`)
+  dual-layer sheet using an inert mirrored `#cover-layer` (zero live Ranges,
+  zero event listeners) sliding 1:1 with a warm-brown right-edge shadow while
+  the live page underneath eases from `-5%` / `brightness(0.92)` to `0%` / `1`;
+  threshold 32% or flick > 0.35 px/ms.
+- **P1 `slide`**: 1:1 GPU `translate3d` with a subtle `#seam-shadow`, 35%
+  threshold or flick > 0.35 px/ms, velocity-matched 240–340ms release settle,
+  and a single continuous 300ms curve for tap/keyboard turns (zero mid-turn pause).
+- **P3 `light`**: 1:1 GPU `translate3d` without shadow or dim, 22% threshold or
+  flick > 0.25 px/ms, 180ms fast settle.
+
+In every mode, `scrollLeft` is written once in `land()`, `#afterScroll`
+(`relocate` + progress persistence) is deferred to the next animation frame so
+the landing frame drops no frames, `touchcancel` and `anim.oncancel` settle
+cleanly back to an aligned page, plain taps without drag never call `snap(0, 0)`,
+and `isViewportZoomed` replaces the asymmetric `scale > 1` / `scale === 1` checks.
+In scrolled mode, `touchstart`/`touchmove` bind `{ passive: true }`, the edge-fade
+mask lives on the non-scrolling `#container-wrap`, and `#pullAtEdge` reads
+`scrollTop`/`clientHeight`/`scrollHeight` without forcing `getBoundingClientRect()`
+reflows. Tested in `tests/paginator-touch-align.test.ts`.

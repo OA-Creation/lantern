@@ -177,11 +177,12 @@ test("each per-book row overrides its global counterpart on its own", () => {
 test("book layout rows override global layout without capturing page-turn animation", () => {
   const merged = merge(
     { page_columns: "2", reading_mode: "scrolling", page_turn_animation: "fade" },
-    { page_columns: "1", reading_mode: "paginated", page_turn_animation: "none" },
+    { page_columns: "1", reading_mode: "paginated", page_turn_animation: "cover" },
   );
   assert.equal(merged.pageColumns, 1);
   assert.equal(merged.readingMode, "paginated");
-  assert.equal(merged.pageTurnAnimation, "fade");
+  // Retired global `fade` migrates to `light` and per-book `cover` does not override it.
+  assert.equal(merged.pageTurnAnimation, "light");
 });
 
 test("a per-book row cannot freeze the progress toggles", () => {

@@ -48,7 +48,7 @@ import { setAutoAnalysisJobEnabled } from "./auto-analysis-switch";
 import Chip from "../ui/Chip";
 import Segmented from "../ui/Segmented";
 import { useAiConfigured } from "../onboarding/ai-configured";
-import { platform } from "../../services/platform";
+import { isPhoneFormFactor, platform } from "../../services/platform";
 import {
   PageTurnBindingButton,
   type BindingDirection,
@@ -57,7 +57,8 @@ import {
   type ReadingMode,
   type ScrollChapterJoin,
 } from "../ReaderSettings";
-import { PAGE_TURN_ANIMATIONS } from "../../pages/reader/useReaderSettingsSync";
+import { migratePageTurnAnimation } from "../../pages/reader/useReaderSettingsSync";
+import { readingModeDefaultRows } from "../../pages/reader/reading-mode-default";
 import { pageTurnAnimationOptions, scrollChapterJoinOptions } from "../reading-mode-options";
 import { DEFAULT_NEXT_PAGE_BINDING, DEFAULT_PREVIOUS_PAGE_BINDING } from "../reader-bindings";
 import { useCoarsePointer } from "../../hooks/useCoarsePointer";
@@ -239,7 +240,9 @@ export default function ReadingSettings({
   const [margins, setMargins] = useState(() => createDefaultReaderSettings().margins);
   const [readingMode, setReadingMode] = useState<ReadingMode>(() => createDefaultReaderSettings().readingMode);
   const [pageLayout, setPageLayout] = useState<"1" | "2">("2");
-  const [pageTurnAnimation, setPageTurnAnimation] = useState<PageTurnAnimation>("slide");
+  const [pageTurnAnimation, setPageTurnAnimation] = useState<PageTurnAnimation>(
+    () => createDefaultReaderSettings().pageTurnAnimation,
+  );
   const [scrollChapterJoin, setScrollChapterJoin] = useState<ScrollChapterJoin>("continuous");
   const [oneHandMode, setOneHandMode] = useState(false);
   const [edgePeek, setEdgePeek] = useState(true);
@@ -339,12 +342,17 @@ export default function ReadingSettings({
         case "pageFlow":
           if (values.reading_mode === "paginated" || values.reading_mode === "scrolling") {
             setReadingMode(values.reading_mode);
+          } else {
+            const migratedMode = readingModeDefaultRows(values, isPhoneFormFactor())?.reading_mode;
+            if (migratedMode === "paginated" || migratedMode === "scrolling") {
+              setReadingMode(migratedMode);
+            }
           }
           if (values.page_columns === "1" || values.page_columns === "2") {
             setPageLayout(values.page_columns);
           }
-          if ((PAGE_TURN_ANIMATIONS as readonly string[]).includes(values.page_turn_animation)) {
-            setPageTurnAnimation(values.page_turn_animation as PageTurnAnimation);
+          if (values.page_turn_animation !== undefined) {
+            setPageTurnAnimation(migratePageTurnAnimation(values.page_turn_animation));
           }
           if (values.scroll_chapter_join === "continuous" || values.scroll_chapter_join === "pause") {
             setScrollChapterJoin(values.scroll_chapter_join);

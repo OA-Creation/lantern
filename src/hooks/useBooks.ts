@@ -216,8 +216,25 @@ export const importBookDialog = { importFiles };
  * file. Shared so every "still working" hint agrees on the threshold. */
 export const IMPORT_SLOW_HINT_MS = 5000;
 
+/** Synchronous lookup in the shelf SWR cache so opening a book skips the loading flash. */
+export function getCachedBook(bookId: string | undefined): Book | null {
+  if (!bookId) return null;
+  const byId = (getBook as unknown as { _cache?: Map<string, Book> })._cache;
+  const direct = byId?.get(bookId);
+  if (direct) return direct;
+  const pages = (useBooks as unknown as { _cache?: Map<string, BookPage> })._cache;
+  if (!pages) return null;
+  for (const page of pages.values()) {
+    const match = page.books.find((item) => item.id === bookId);
+    if (match) return match;
+  }
+  return null;
+}
+
 export async function getBook(id: string): Promise<Book> {
-  return invoke<Book>("get_book", { id });
+  const book = await invoke<Book>("get_book", { id });
+  ((getBook as unknown as { _cache?: Map<string, Book> })._cache ??= new Map()).set(id, book);
+  return book;
 }
 
 export async function deleteBook(id: string, preserveNotes = false): Promise<void> {

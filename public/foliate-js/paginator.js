@@ -12,16 +12,92 @@ export const VIEWPORT_SCALE_EPSILON = 0.01
 export const isViewportZoomed = scale =>
     typeof scale === 'number' && Number.isFinite(scale) && scale > 1 + VIEWPORT_SCALE_EPSILON
 
+// LANTERN: page-turn motion profiles chosen with maple (2026-12-08):
+//   cover (P2, default): 280ms critical-damping dual-layer cover + warm paper shadow + 5% parallax/dim, 32% threshold
+//   slide (P1): 240–340ms velocity-matched smooth GPU slide (300ms single-segment for tap/key) + seam shadow, 35% threshold
+//   light (P3): 180ms crisp flat GPU slide without shadow or dim, 22% threshold
+export const PAGE_TURN_PROFILES = {
+    cover: {
+        threshold: 0.32,
+        flickVelocity: 0.35,
+        durationMs: 280,
+        minDurationMs: 160,
+        maxDurationMs: 280,
+        easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+        shadow: true,
+        parallax: true,
+    },
+    slide: {
+        threshold: 0.35,
+        flickVelocity: 0.35,
+        durationMs: 300,
+        minDurationMs: 240,
+        maxDurationMs: 340,
+        easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+        shadow: true,
+        parallax: false,
+    },
+    light: {
+        threshold: 0.22,
+        flickVelocity: 0.25,
+        durationMs: 180,
+        minDurationMs: 120,
+        maxDurationMs: 180,
+        easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+        shadow: false,
+        parallax: false,
+    },
+}
+
+export const getPageTurnProfile = turnStyle =>
+    PAGE_TURN_PROFILES[turnStyle] ?? PAGE_TURN_PROFILES.cover
+
+// LANTERN: computes a single continuous settle duration (ms) with zero
+// two-stage pause. Programmatic tap/keyboard turns (`remainFraction >= 0.99`
+// and `velocity === 0`) always take the profile's canonical single-segment
+// `durationMs`; manual drag releases scale smoothly by release speed and
+// remaining travel.
+export const computeSettleDuration = ({ turnStyle = 'cover', remainFraction = 1, velocity = 0 }) => {
+    const profile = getPageTurnProfile(turnStyle)
+    const remain = Math.max(0.05, Math.min(1, Number.isFinite(remainFraction) ? remainFraction : 1))
+    const speed = Number.isFinite(velocity) ? Math.abs(velocity) : 0
+    if (remain >= 0.99 && speed === 0) return profile.durationMs
+    if (turnStyle === 'slide') {
+        // P1 drag release: faster flick lands closer to 240ms, slow drag settles softly up to 340ms
+        const speedT = Math.min(1, speed / 1.4)
+        const base = profile.maxDurationMs - (profile.maxDurationMs - profile.minDurationMs) * speedT
+        return Math.round(Math.max(profile.minDurationMs, Math.min(profile.maxDurationMs, base * (0.72 + 0.28 * remain))))
+    }
+    const scaled = profile.durationMs * (0.55 + 0.45 * remain)
+    const speedBoost = 1 - Math.min(0.25, speed * 0.18)
+    return Math.round(Math.max(profile.minDurationMs, Math.min(profile.maxDurationMs, scaled * speedBoost)))
+}
+
 // LANTERN: pure page-snap resolution shared by `Paginator#snap` and tests.
 // Accounts for any compositor drag offset (`dragOffset`, positive = forward),
+// honors the active turn profile's distance threshold & flick velocity,
 // ignores non-finite velocity (e.g. identical touchmove timestamps with dt=0),
 // and clamps one swipe to at most one page from `startPage`.
-export const resolveSnapPage = ({ start, end, size, min, max, dragOffset = 0, velocity = 0, rtl = false, startPage = null }) => {
+export const resolveSnapPage = ({ start, end, size, min, max, dragOffset = 0, velocity = 0, rtl = false, startPage = null, turnStyle = 'slide' }) => {
     if (!(size > 0)) return Number.isFinite(startPage) ? startPage : 0
+    const profile = getPageTurnProfile(turnStyle)
     const v = Number.isFinite(velocity) ? velocity : 0
-    const d = v * (rtl ? -size : size)
-    const shiftedCenter = (start + end) / 2 + (rtl ? -dragOffset : dragOffset) + d
-    let page = Math.floor(Math.max(min, Math.min(max, shiftedCenter)) / size)
+    const basePage = Number.isFinite(startPage)
+        ? startPage
+        : Math.floor(((start + end) / 2) / size)
+    const minPage = Math.floor(min / size)
+    const maxPage = Math.floor(max / size)
+    const signedDrag = rtl ? -dragOffset : dragOffset
+    const signedVelocity = rtl ? -v : v
+    const fraction = signedDrag / size
+    let step = 0
+    if (Math.abs(fraction) >= profile.threshold) {
+        step = Math.sign(fraction)
+    } else if (Math.abs(signedVelocity) >= profile.flickVelocity) {
+        step = Math.sign(signedVelocity)
+    }
+    let page = basePage + step
+    page = Math.max(minPage, Math.min(maxPage, page))
     if (Number.isFinite(startPage)) page = Math.max(startPage - 1, Math.min(startPage + 1, page))
     return page
 }
@@ -579,12 +655,29 @@ export class Paginator extends HTMLElement {
     static observedAttributes = [
         'flow', 'gap', 'margin',
         'max-inline-size', 'max-block-size', 'max-column-count',
-        'resize-dragging',
+        'resize-dragging', 'turn-style',
     ]
     #root = this.attachShadow({ mode: 'closed' })
     #resizeTimeout = 0
     #settleScrollAnim = null
     #dragOffset = 0
+    #pendingAfterScrollRaf = 0
+    #pendingAfterScrollReason = null
+    #sectionSrc = null
+    #lastLayout = null
+    #coverLayer
+    #coverClip
+    #coverTrack
+    #coverShadow
+    #seamShadow
+    #coverIframe = null
+    #coverIframeSrc = null
+    #coverReady = false
+    #coverSyncToken = 0
+    #coverSyncRaf = 0
+    #boundTouchMove = null
+    #touchMovePassive = false
+    #touchMoveDocs = new Set()
     #observer = new ResizeObserver(() => {
         // During panel drag resize, skip intermediate renders entirely;
         // we'll get one final render when the drag ends via attributeChangedCallback.
@@ -679,20 +772,73 @@ export class Paginator extends HTMLElement {
             grid-column: 1 / -1;
             grid-row: 1 / -1;
         }
-        #container {
+        #container-wrap {
             grid-column: 2 / 5;
             grid-row: 2;
+            position: relative;
             overflow: hidden;
         }
-        :host([flow="scrolled"]) #container {
+        #container {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+        }
+        :host([flow="scrolled"]) #container-wrap {
             grid-column: 1 / -1;
             grid-row: 1 / -1;
-            overflow: auto;
-            /* LANTERN: lines fade out at the top and bottom edges instead of
-               being cut mid-glyph. Fixed to the viewport, not the text. */
+            /* LANTERN: apply the edge fade mask on the non-scrolling wrapper
+               instead of the scrollport itself so iOS WebKit keeps native
+               hardware momentum scrolling. */
             --_edge-fade: var(--lantern-scroll-edge-fade, 20px);
             -webkit-mask-image: linear-gradient(transparent, #000 var(--_edge-fade), #000 calc(100% - var(--_edge-fade)), transparent);
             mask-image: linear-gradient(transparent, #000 var(--_edge-fade), #000 calc(100% - var(--_edge-fade)), transparent);
+        }
+        :host([flow="scrolled"]) #container {
+            overflow: auto;
+            -webkit-overflow-scrolling: touch;
+        }
+        #seam-shadow {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            left: 0;
+            width: 20px;
+            pointer-events: none;
+            opacity: 0;
+            z-index: 2;
+            will-change: transform, opacity;
+            background: linear-gradient(to right, rgba(45, 32, 14, 0.14), transparent);
+        }
+        #cover-layer {
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+            visibility: hidden;
+            overflow: visible;
+            z-index: 3;
+            will-change: transform;
+        }
+        #cover-clip {
+            position: absolute;
+            inset: 0;
+            overflow: hidden;
+            background: transparent;
+        }
+        #cover-track {
+            position: relative;
+            height: 100%;
+            will-change: transform;
+        }
+        #cover-shadow {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            right: -24px;
+            width: 24px;
+            pointer-events: none;
+            opacity: 0;
+            will-change: opacity;
+            background: linear-gradient(to right, rgba(45, 32, 14, 0.18), transparent);
         }
         ::-webkit-scrollbar { width: 12px; height: 12px; }
         ::-webkit-scrollbar-track { background: transparent; }
@@ -729,7 +875,16 @@ export class Paginator extends HTMLElement {
         <div id="top">
             <div id="background" part="filter"></div>
             <div id="header"></div>
-            <div id="container"></div>
+            <div id="container-wrap">
+                <div id="container"></div>
+                <div id="seam-shadow" aria-hidden="true"></div>
+                <div id="cover-layer" aria-hidden="true">
+                    <div id="cover-clip">
+                        <div id="cover-track"></div>
+                    </div>
+                    <div id="cover-shadow"></div>
+                </div>
+            </div>
             <div id="footer"></div>
         </div>
         `
@@ -737,6 +892,11 @@ export class Paginator extends HTMLElement {
         this.#top = this.#root.getElementById('top')
         this.#background = this.#root.getElementById('background')
         this.#container = this.#root.getElementById('container')
+        this.#coverLayer = this.#root.getElementById('cover-layer')
+        this.#coverClip = this.#root.getElementById('cover-clip')
+        this.#coverTrack = this.#root.getElementById('cover-track')
+        this.#coverShadow = this.#root.getElementById('cover-shadow')
+        this.#seamShadow = this.#root.getElementById('seam-shadow')
         this.#header = this.#root.getElementById('header')
         this.#footer = this.#root.getElementById('footer')
 
@@ -750,20 +910,26 @@ export class Paginator extends HTMLElement {
             }
         }, 250))
 
-        const opts = { passive: false }
         const onWheel = e => this.#pullAtEdge(e.deltaY * (e.deltaMode === 1 ? 16 : 1), 'wheel')
         this.#container.addEventListener('wheel', onWheel, { passive: true })
         this.addEventListener('load', ({ detail: { doc } }) =>
             doc.addEventListener('wheel', onWheel, { passive: true }))
-        this.addEventListener('touchstart', this.#onTouchStart.bind(this), opts)
-        this.addEventListener('touchmove', this.#onTouchMove.bind(this), opts)
-        this.addEventListener('touchend', this.#onTouchEnd.bind(this))
-        this.addEventListener('touchcancel', this.#onTouchCancel.bind(this))
+        const onTouchStart = this.#onTouchStart.bind(this)
+        const onTouchEnd = this.#onTouchEnd.bind(this)
+        const onTouchCancel = this.#onTouchCancel.bind(this)
+        this.#boundTouchMove = this.#onTouchMove.bind(this)
+        this.#touchMovePassive = this.scrolled
+        this.addEventListener('touchstart', onTouchStart, { passive: true })
+        this.addEventListener('touchmove', this.#boundTouchMove, { passive: this.#touchMovePassive })
+        this.addEventListener('touchend', onTouchEnd)
+        this.addEventListener('touchcancel', onTouchCancel)
         this.addEventListener('load', ({ detail: { doc } }) => {
-            doc.addEventListener('touchstart', this.#onTouchStart.bind(this), opts)
-            doc.addEventListener('touchmove', this.#onTouchMove.bind(this), opts)
-            doc.addEventListener('touchend', this.#onTouchEnd.bind(this))
-            doc.addEventListener('touchcancel', this.#onTouchCancel.bind(this))
+            this.#touchMoveDocs.clear()
+            this.#touchMoveDocs.add(doc)
+            doc.addEventListener('touchstart', onTouchStart, { passive: true })
+            doc.addEventListener('touchmove', this.#boundTouchMove, { passive: this.#touchMovePassive })
+            doc.addEventListener('touchend', onTouchEnd)
+            doc.addEventListener('touchcancel', onTouchCancel)
         })
 
         this.addEventListener('relocate', ({ detail }) => {
@@ -813,14 +979,149 @@ export class Paginator extends HTMLElement {
 
         this.#mediaQueryListener = () => {
             if (!this.#view) return
-            this.#background.style.background = getBackground(this.#view.document)
+            const bg = getBackground(this.#view.document)
+            this.#background.style.background = bg
+            this.#coverClip.style.background = bg
         }
         this.#mediaQuery.addEventListener('change', this.#mediaQueryListener)
+    }
+    get #turnStyle() {
+        const raw = this.getAttribute('turn-style')
+        return raw && raw in PAGE_TURN_PROFILES ? raw : 'cover'
+    }
+    #syncTouchMovePassive() {
+        const wantPassive = this.scrolled
+        if (wantPassive === this.#touchMovePassive || !this.#boundTouchMove) return
+        this.#touchMovePassive = wantPassive
+        this.removeEventListener('touchmove', this.#boundTouchMove)
+        this.addEventListener('touchmove', this.#boundTouchMove, { passive: wantPassive })
+        for (const doc of this.#touchMoveDocs) {
+            doc.removeEventListener('touchmove', this.#boundTouchMove)
+            doc.addEventListener('touchmove', this.#boundTouchMove, { passive: wantPassive })
+        }
+    }
+    #teardownCoverMirror() {
+        this.#coverSyncToken += 1
+        if (this.#coverSyncRaf) {
+            cancelAnimationFrame(this.#coverSyncRaf)
+            this.#coverSyncRaf = 0
+        }
+        this.#coverReady = false
+        this.#coverIframeSrc = null
+        if (this.#coverIframe) {
+            this.#coverIframe.remove()
+            this.#coverIframe = null
+        }
+        if (this.#coverLayer) {
+            this.#coverLayer.style.visibility = 'hidden'
+            this.#coverLayer.style.transform = ''
+        }
+        if (this.#coverShadow) this.#coverShadow.style.opacity = '0'
+    }
+    #applyCoverMirrorLayout() {
+        const iframe = this.#coverIframe
+        const doc = iframe?.contentDocument
+        const liveDoc = this.#view?.document
+        const layout = this.#lastLayout
+        if (!iframe || !doc?.body || !liveDoc?.body || !layout || layout.flow === 'scrolled') {
+            this.#coverReady = false
+            return
+        }
+        // Mirror head <style> nodes (theme, custom fonts, CJK faces, chapter breaks)
+        // without installing any interaction listeners or live Ranges.
+        if (doc.head && liveDoc.head) {
+            for (const old of Array.from(doc.head.querySelectorAll('style[data-lantern-cover-mirror]'))) old.remove()
+            for (const styleEl of Array.from(liveDoc.head.querySelectorAll('style'))) {
+                const clone = doc.createElement('style')
+                clone.setAttribute('data-lantern-cover-mirror', '1')
+                clone.textContent = styleEl.textContent
+                doc.head.appendChild(clone)
+            }
+        }
+        const { width, height, gap, columnWidth } = layout
+        const size = this.#vertical ? height : width
+        setStylesImportant(doc.documentElement, {
+            'box-sizing': 'border-box',
+            'column-width': `${Math.trunc(columnWidth)}px`,
+            'column-gap': `${gap}px`,
+            'column-fill': 'auto',
+            ...(this.#vertical ? { width: `${width}px` } : { height: `${height}px` }),
+            'padding': this.#vertical ? `${gap / 2}px 0` : `0 ${gap / 2}px`,
+            'overflow': 'hidden',
+            'overflow-wrap': 'break-word',
+            'position': 'static', 'border': '0', 'margin': '0',
+            'max-height': 'none', 'max-width': 'none',
+            'min-height': 'none', 'min-width': 'none',
+            '-webkit-line-box-contain': 'block glyphs replaced',
+        })
+        setStylesImportant(doc.body, {
+            'max-height': 'none',
+            'max-width': 'none',
+            'margin': '0',
+        })
+        const expandedSize = Math.max(size, (this.pages - 2) * size)
+        const side = this.#vertical ? 'height' : 'width'
+        const otherSide = this.#vertical ? 'width' : 'height'
+        iframe.style[side] = `${expandedSize}px`
+        iframe.style[otherSide] = '100%'
+        iframe.style.position = 'absolute'
+        iframe.style.top = '0'
+        iframe.style.left = `${size}px`
+        iframe.style.border = '0'
+        iframe.style.overflow = 'hidden'
+        iframe.style.pointerEvents = 'none'
+        doc.documentElement.style[side] = `${size}px`
+        this.#coverTrack.style[side] = `${expandedSize + size * 2}px`
+        this.#coverTrack.style[otherSide] = '100%'
+        this.#coverReady = true
+    }
+    #scheduleCoverSync() {
+        if (this.scrolled || this.#turnStyle !== 'cover' || !this.#sectionSrc || !this.#lastLayout || this.#vertical || this.#rtl) {
+            this.#teardownCoverMirror()
+            return
+        }
+        const token = ++this.#coverSyncToken
+        if (this.#coverSyncRaf) cancelAnimationFrame(this.#coverSyncRaf)
+        this.#coverSyncRaf = requestAnimationFrame(() => {
+            this.#coverSyncRaf = 0
+            if (token !== this.#coverSyncToken) return
+            if (this.scrolled || this.#turnStyle !== 'cover' || !this.#sectionSrc || !this.#view?.document?.body) {
+                this.#teardownCoverMirror()
+                return
+            }
+            if (this.#coverIframe && this.#coverIframeSrc === this.#sectionSrc && this.#coverIframe.contentDocument?.body) {
+                this.#applyCoverMirrorLayout()
+                return
+            }
+            this.#coverReady = false
+            if (this.#coverIframe) this.#coverIframe.remove()
+            const iframe = document.createElement('iframe')
+            iframe.setAttribute('sandbox', 'allow-same-origin')
+            iframe.setAttribute('scrolling', 'no')
+            iframe.setAttribute('tabindex', '-1')
+            iframe.setAttribute('aria-hidden', 'true')
+            this.#coverIframe = iframe
+            this.#coverIframeSrc = this.#sectionSrc
+            const onLoad = () => {
+                if (token !== this.#coverSyncToken || this.#coverIframe !== iframe) return
+                if (!isTargetFrameDocument(iframe.contentDocument, iframe.src)) return
+                iframe.removeEventListener('load', onLoad)
+                this.#applyCoverMirrorLayout()
+            }
+            iframe.addEventListener('load', onLoad)
+            this.#coverTrack.replaceChildren(iframe)
+            iframe.src = this.#sectionSrc
+        })
     }
     attributeChangedCallback(name, _, value) {
         switch (name) {
             case 'flow':
+                this.#syncTouchMovePassive()
                 this.render()
+                break
+            case 'turn-style':
+                if (this.#turnStyle === 'cover') this.#scheduleCoverSync()
+                else this.#teardownCoverMirror()
                 break
             case 'gap':
             case 'margin':
@@ -881,7 +1182,10 @@ export class Paginator extends HTMLElement {
 
         // set background to `doc` background
         // this is needed because the iframe does not fill the whole element
-        this.#background.style.background = background
+        if (background) {
+            this.#background.style.background = background
+            this.#coverClip.style.background = background
+        }
 
         const { width, height } = this.#container.getBoundingClientRect()
         const size = vertical ? height : width
@@ -948,17 +1252,22 @@ export class Paginator extends HTMLElement {
         this.#header.replaceChildren(...heads)
         this.#footer.replaceChildren(...feet)
 
-        return { height, width, margin, gap, columnWidth }
+        const layout = { height, width, margin, gap, columnWidth }
+        this.#lastLayout = layout
+        return layout
     }
     render() {
         if (!this.#view) return
         this.#settleScrollAnim?.()
         this.#clearDragTransform()
-        this.#view.render(this.#beforeRender({
+        const layout = this.#beforeRender({
             vertical: this.#vertical,
             rtl: this.#rtl,
-        }))
+        })
+        this.#lastLayout = layout
+        this.#view.render(layout)
         this.#scrollToAnchor(this.#anchor)
+        this.#scheduleCoverSync()
     }
     get scrolled() {
         return this.getAttribute('flow') === 'scrolled'
@@ -1002,27 +1311,96 @@ export class Paginator extends HTMLElement {
     get pages() {
         return Math.round(this.viewSize / this.size)
     }
+    #flushPendingAfterScroll() {
+        if (this.#pendingAfterScrollRaf) {
+            cancelAnimationFrame(this.#pendingAfterScrollRaf)
+            this.#pendingAfterScrollRaf = 0
+        }
+        const reason = this.#pendingAfterScrollReason
+        this.#pendingAfterScrollReason = null
+        if (reason != null) this.#afterScroll(reason)
+    }
+    #scheduleAfterScroll(reason) {
+        if (this.#pendingAfterScrollRaf) cancelAnimationFrame(this.#pendingAfterScrollRaf)
+        this.#pendingAfterScrollReason = reason
+        this.#pendingAfterScrollRaf = requestAnimationFrame(() => {
+            this.#pendingAfterScrollRaf = 0
+            const r = this.#pendingAfterScrollReason
+            this.#pendingAfterScrollReason = null
+            if (r != null) this.#afterScroll(r)
+        })
+    }
     #clearDragTransform() {
         this.#dragOffset = 0
         const moved = this.#view?.element
         if (moved) {
             moved.style.transform = ''
+            moved.style.filter = ''
             moved.style.willChange = ''
         }
+        if (this.#coverLayer) {
+            this.#coverLayer.style.visibility = 'hidden'
+            this.#coverLayer.style.transform = ''
+        }
+        if (this.#coverShadow) this.#coverShadow.style.opacity = '0'
+        if (this.#seamShadow) {
+            this.#seamShadow.style.opacity = '0'
+            this.#seamShadow.style.transform = ''
+        }
+    }
+    #canUseCoverLayer() {
+        return (
+            this.#turnStyle === 'cover'
+            && this.#coverReady
+            && !this.#vertical
+            && !this.#rtl
+            && this.scrollProp === 'scrollLeft'
+        )
     }
     #applyDragOffset(nextOffset) {
         this.#dragOffset = nextOffset
         const moved = this.#view?.element
         if (!moved) return
         if (!nextOffset) {
-            moved.style.transform = ''
-            moved.style.willChange = ''
+            this.#clearDragTransform()
+            return
+        }
+        const size = Math.max(1, this.size)
+        if (this.#canUseCoverLayer()) {
+            const curScroll = this.#container.scrollLeft
+            const dir = nextOffset > 0 ? 1 : -1
+            const p = Math.min(1, Math.abs(nextOffset) / size)
+            const topPageOffset = dir > 0 ? curScroll : curScroll - size
+            this.#coverTrack.style.transform = `translate3d(${-topPageOffset}px, 0, 0)`
+            this.#coverLayer.style.visibility = 'visible'
+            const topX = dir > 0 ? -p * size : (-1 + p) * size
+            this.#coverLayer.style.transform = `translate3d(${topX}px, 0, 0)`
+            this.#coverShadow.style.opacity = p > 0.01 && p < 0.99 ? '1' : '0'
+            moved.style.willChange = 'transform, filter'
+            if (dir > 0) {
+                const underX = -size - 0.05 * size * (1 - p)
+                moved.style.transform = `translate3d(${underX}px, 0, 0)`
+                moved.style.filter = `brightness(${(0.92 + 0.08 * p).toFixed(4)})`
+            } else {
+                const underX = -0.05 * size * p
+                moved.style.transform = `translate3d(${underX}px, 0, 0)`
+                moved.style.filter = `brightness(${(1 - 0.08 * p).toFixed(4)})`
+            }
             return
         }
         moved.style.willChange = 'transform'
         moved.style.transform = this.scrollProp === 'scrollTop'
             ? `translate3d(0, ${-nextOffset}px, 0)`
             : `translate3d(${-nextOffset}px, 0, 0)`
+        const profile = getPageTurnProfile(this.#turnStyle)
+        if (profile.shadow && this.scrollProp === 'scrollLeft') {
+            const p = Math.min(1, Math.abs(nextOffset) / size)
+            const seamX = nextOffset > 0 ? size - nextOffset : -nextOffset
+            this.#seamShadow.style.transform = `translate3d(${seamX}px, 0, 0)`
+            this.#seamShadow.style.opacity = String((Math.sin(p * Math.PI) * 0.55).toFixed(3))
+        } else {
+            this.#seamShadow.style.opacity = '0'
+        }
     }
     scrollBy(dx, dy) {
         // LANTERN: a drag landing inside the 260ms turn animation must first
@@ -1070,9 +1448,10 @@ export class Paginator extends HTMLElement {
             velocity,
             rtl: this.#rtl,
             startPage: this.#touchState?.startPage,
+            turnStyle: this.#turnStyle,
         })
 
-        this.#scrollToPage(page, 'snap').then(() => {
+        this.#scrollToPage(page, 'snap', false, velocity).then(() => {
             const dir = page <= 0 ? -1 : page >= pages - 1 ? 1 : null
             if (dir) return this.#goTo({
                 index: this.#adjacentIndex(dir),
@@ -1080,12 +1459,21 @@ export class Paginator extends HTMLElement {
             })
         })
     }
-    // LANTERN: see #edgePull / EdgePull.
+    // LANTERN: see #edgePull / EdgePull. Reads scroll metrics directly on
+    // `#container` instead of `this.viewSize`/`this.end` (`getBoundingClientRect`)
+    // so scrolled-mode touchmove never forces synchronous layout per frame.
     #pullAtEdge(delta, source) {
         if (!this.scrolled || this.#locked || !this.#view || !delta) return
+        const el = this.#container
+        const atStart = this.#vertical
+            ? Math.abs(el.scrollLeft) <= 0
+            : el.scrollTop <= 0
+        const atEnd = this.#vertical
+            ? el.scrollWidth - (Math.abs(el.scrollLeft) + el.clientWidth) <= 2
+            : el.scrollHeight - (el.scrollTop + el.clientHeight) <= 2
         const dir = this.#edgePull.push(delta, {
-            atStart: this.start <= 0,
-            atEnd: this.viewSize - this.end <= 2,
+            atStart,
+            atEnd,
             hasPrev: this.#adjacentIndex(-1) != null,
             hasNext: this.#adjacentIndex(1) != null,
             // `chapter-join="pause"`: the reader asked to stop at a chapter's
@@ -1186,7 +1574,7 @@ export class Paginator extends HTMLElement {
         }
         const vx = state?.vx ?? 0
         const vy = state?.vy ?? 0
-        requestAnimationFrame(() => this.snap(vx, vy))
+        this.snap(vx, vy)
     }
     #onTouchCancel() {
         if (this.scrolled) {
@@ -1221,7 +1609,8 @@ export class Paginator extends HTMLElement {
         const offset = this.#getRectMapper()(rect).left
         return this.#scrollToPage(Math.floor(offset / this.size) + (this.#rtl ? -1 : 1), reason)
     }
-    async #scrollTo(offset, reason, smooth) {
+    async #scrollTo(offset, reason, smooth, velocity = 0) {
+        this.#flushPendingAfterScroll()
         const element = this.#container
         const { scrollProp, size } = this
         if (element[scrollProp] === offset && !this.#dragOffset) {
@@ -1232,7 +1621,7 @@ export class Paginator extends HTMLElement {
         // FIXME: vertical-rl only, not -lr
         if (this.scrolled && this.#vertical) offset = -offset
         if ((reason === 'snap' || smooth) && this.hasAttribute('animated'))
-            return this.#animateScrollTo(offset, reason)
+            return this.#animateScrollTo(offset, reason, velocity)
         else {
             // LANTERN: same as scrollBy — land any in-flight turn animation
             // before the direct write, or the leftover transform displaces
@@ -1244,16 +1633,14 @@ export class Paginator extends HTMLElement {
             this.#afterScroll(reason)
         }
     }
-    // LANTERN: the slide used to be an rAF loop writing scrollLeft every
-    // frame, which makes the main thread re-resolve scroll layout per frame
-    // and drops frames whenever React work lands mid-turn (the relocate
-    // handler's state updates always do). The turn now plays as a compositor
-    // transform on the view element — the overlayer rides along since it
-    // lives inside it — and the real scroll position is written once, in the
-    // same frame the fill comes off, so everything that reads `scrollProp`
-    // keeps its existing mid-animation semantics (the old page, until
-    // `#afterScroll`).
-    #animateScrollTo(offset, reason) {
+    // LANTERN: GPU-composited page turns for P2 (cover), P1 (slide), and P3
+    // (light). Always a single continuous Web Animation from the live drag
+    // position (or 0 on tap/keyboard) to the target page, with zero two-stage
+    // mid-turn stall and zero View Transition screenshots. `scrollProp` is
+    // written once on `land()`, and `#afterScroll` (page readout & progress
+    // persistence) is deferred to the next frame so the landing frame stays
+    // drop-free.
+    #animateScrollTo(offset, reason, velocity = 0) {
         const element = this.#container
         const moved = this.#view?.element
         const { scrollProp, size } = this
@@ -1261,37 +1648,109 @@ export class Paginator extends HTMLElement {
         // bookkeeping included, so two turns never fight over the same frame.
         this.#settleScrollAnim?.()
         const startDrag = this.#dragOffset
+        const curScroll = element[scrollProp]
+        const delta = offset - curScroll
+        const deferAfterScroll = reason === 'page' || reason === 'snap'
         const land = () => {
             this.#clearDragTransform()
             element[scrollProp] = offset
             this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
-            this.#afterScroll(reason)
+            if (deferAfterScroll) this.#scheduleAfterScroll(reason)
+            else this.#afterScroll(reason)
         }
-        const delta = offset - element[scrollProp]
         if ((delta === startDrag) || !moved || document.hidden || typeof moved.animate !== 'function') {
             land()
             return Promise.resolve()
         }
-        const translate = scrollProp === 'scrollTop'
-            ? d => `translate3d(0, ${d}px, 0)`
-            : d => `translate3d(${d}px, 0, 0)`
-        // Hand the current drag offset smoothly to the Web Animation without a
+        const turnStyle = this.#turnStyle
+        const profile = getPageTurnProfile(turnStyle)
+        const pageSize = Math.max(1, size)
+        const remainFraction = Math.min(1, Math.abs(delta - startDrag) / pageSize)
+        const duration = computeSettleDuration({ turnStyle, remainFraction, velocity })
+
+        // Hand the current drag offset smoothly to Web Animations without a
         // duplicate inline transform underneath it.
         this.#dragOffset = 0
-        moved.style.transform = ''
-        const anim = moved.animate(
-            [{ transform: translate(-startDrag) }, { transform: translate(-delta) }],
-            // easeOutQuad, near enough. The forwards fill holds the last
-            // frame until `land()` swaps it for the real scroll write.
-            { duration: 260, easing: 'cubic-bezier(.25, .46, .45, .94)', fill: 'forwards' },
-        )
+        const anims = []
+
+        if (this.#canUseCoverLayer() && Math.abs(delta) <= pageSize + 2) {
+            const dir = delta !== 0 ? Math.sign(delta) : (startDrag !== 0 ? Math.sign(startDrag) : 1)
+            const startP = Math.max(0, Math.min(1, (startDrag * dir) / pageSize))
+            const endP = Math.max(0, Math.min(1, (delta * dir) / pageSize))
+            const topPageOffset = dir > 0 ? curScroll : curScroll - pageSize
+            this.#coverTrack.style.transform = `translate3d(${-topPageOffset}px, 0, 0)`
+            this.#coverLayer.style.visibility = 'visible'
+            this.#coverLayer.style.transform = ''
+            moved.style.transform = ''
+            moved.style.filter = ''
+
+            const topFrom = dir > 0 ? -startP * pageSize : (-1 + startP) * pageSize
+            const topTo = dir > 0 ? -endP * pageSize : (-1 + endP) * pageSize
+            const underFromX = dir > 0
+                ? -pageSize - 0.05 * pageSize * (1 - startP)
+                : -0.05 * pageSize * startP
+            const underToX = dir > 0
+                ? -pageSize - 0.05 * pageSize * (1 - endP)
+                : -0.05 * pageSize * endP
+            const underFromBri = dir > 0 ? 0.92 + 0.08 * startP : 1 - 0.08 * startP
+            const underToBri = dir > 0 ? 0.92 + 0.08 * endP : 1 - 0.08 * endP
+
+            const timing = { duration, easing: profile.easing, fill: 'forwards' }
+            anims.push(this.#coverLayer.animate(
+                [{ transform: `translate3d(${topFrom}px, 0, 0)` }, { transform: `translate3d(${topTo}px, 0, 0)` }],
+                timing,
+            ))
+            anims.push(moved.animate(
+                [
+                    { transform: `translate3d(${underFromX}px, 0, 0)`, filter: `brightness(${underFromBri.toFixed(4)})` },
+                    { transform: `translate3d(${underToX}px, 0, 0)`, filter: `brightness(${underToBri.toFixed(4)})` },
+                ],
+                timing,
+            ))
+            anims.push(this.#coverShadow.animate(
+                [
+                    { opacity: startP > 0.01 && startP < 0.99 ? 1 : 0.7 },
+                    { opacity: 1, offset: 0.45 },
+                    { opacity: 0 },
+                ],
+                { duration, easing: 'linear', fill: 'forwards' },
+            ))
+        } else {
+            const translate = scrollProp === 'scrollTop'
+                ? d => `translate3d(0, ${d}px, 0)`
+                : d => `translate3d(${d}px, 0, 0)`
+            moved.style.transform = ''
+            moved.style.filter = ''
+            const timing = { duration, easing: profile.easing, fill: 'forwards' }
+            anims.push(moved.animate(
+                [{ transform: translate(-startDrag) }, { transform: translate(-delta) }],
+                timing,
+            ))
+            if (profile.shadow && scrollProp === 'scrollLeft') {
+                const startSeam = (delta !== 0 ? delta : startDrag) > 0 ? pageSize - startDrag : -startDrag
+                const endSeam = (delta !== 0 ? delta : startDrag) > 0 ? pageSize - delta : -delta
+                anims.push(this.#seamShadow.animate(
+                    [
+                        { transform: `translate3d(${startSeam}px, 0, 0)`, opacity: 0.45 },
+                        { transform: `translate3d(${endSeam}px, 0, 0)`, opacity: 0 },
+                    ],
+                    timing,
+                ))
+            }
+        }
+
+        const anim = anims[0]
         return new Promise(resolve => {
             const settle = () => {
                 if (this.#settleScrollAnim !== settle) return
                 this.#settleScrollAnim = null
                 anim.onfinish = null
                 anim.oncancel = null
-                anim.cancel()
+                for (const a of anims) {
+                    a.onfinish = null
+                    a.oncancel = null
+                    a.cancel()
+                }
                 land()
                 resolve()
             }
@@ -1300,9 +1759,9 @@ export class Paginator extends HTMLElement {
             anim.oncancel = settle
         })
     }
-    async #scrollToPage(page, reason, smooth) {
+    async #scrollToPage(page, reason, smooth, velocity = 0) {
         const offset = this.size * (this.#rtl ? -page : page)
-        return this.#scrollTo(offset, reason, smooth)
+        return this.#scrollTo(offset, reason, smooth, velocity)
     }
     async scrollToAnchor(anchor, select) {
         return this.#scrollToAnchor(anchor, select ? 'selection' : 'navigation')
@@ -1392,6 +1851,8 @@ export class Paginator extends HTMLElement {
         const { index, src, anchor, onLoad, select } = await promise
         const hasFocus = this.#view?.document?.hasFocus()
         if (src) {
+            this.#sectionSrc = src
+            this.#coverReady = false
             const view = this.#createView()
             const afterLoad = doc => {
                 if (doc.head) {
@@ -1422,6 +1883,7 @@ export class Paginator extends HTMLElement {
         const target = anchorTarget(anchor, this.#view.document, error =>
             this.dispatchEvent(new CustomEvent('stale-anchor', { detail: { index, error } })))
         await this.scrollToAnchor(target, select)
+        this.#scheduleCoverSync()
         if (hasFocus) this.focusView()
     }
     #canGoToIndex(index) {
@@ -1540,8 +2002,13 @@ export class Paginator extends HTMLElement {
         } else $style.textContent = styles
 
         // NOTE: needs `requestAnimationFrame` in Chromium
-        requestAnimationFrame(() =>
-            this.#background.style.background = getBackground(this.#view.document))
+        requestAnimationFrame(() => {
+            if (!this.#view?.document) return
+            const bg = getBackground(this.#view.document)
+            this.#background.style.background = bg
+            this.#coverClip.style.background = bg
+            this.#scheduleCoverSync()
+        })
 
         // needed because the resize observer doesn't work in Firefox
         this.#view?.document?.fonts?.ready?.then(() => this.#view.expand())
@@ -1551,7 +2018,10 @@ export class Paginator extends HTMLElement {
     }
     destroy() {
         this.#settleScrollAnim?.()
+        this.#flushPendingAfterScroll()
         this.#clearDragTransform()
+        this.#teardownCoverMirror()
+        this.#touchMoveDocs.clear()
         this.#observer.unobserve(this)
         this.#view?.destroy()
         this.#view = null

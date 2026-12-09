@@ -1,35 +1,44 @@
 import type { ReadingMode } from "../../components/ReaderSettings";
 
 /**
- * A phone reads in continuous scroll by default; a computer or a tablet turns
- * pages (maple, 2026-12-05, direction 2 of the reading-mode study). Phone vs
- * tablet is `isPhoneFormFactor()` in `services/platform.ts`.
+ * Fresh installs default to paginated reading everywhere — including phones
+ * (with P2 cover turn animation, maple 2026-12-08). Existing installs keep
+ * whatever mode they were already reading with (see `readingModeDefaultRows`).
  */
-export function defaultReadingModeFor(isPhone: boolean): ReadingMode {
-  return isPhone ? "scrolling" : "paginated";
+export function defaultReadingModeFor(isPhone?: boolean): ReadingMode {
+  void isPhone;
+  return "paginated";
 }
 
-/** A local marker: this device has already had its reading-mode default settled. */
-export const READING_MODE_DEFAULT_MARKER = "reading_mode_default_v1";
+/** A local marker: this device has already had its v1 reading-mode default settled (phones defaulted to scrolling). */
+export const PREVIOUS_READING_MODE_DEFAULT_MARKER = "reading_mode_default_v1";
+
+/** A local marker: this device has already had its v2 reading-mode default settled (phones default to paginated · cover). */
+export const READING_MODE_DEFAULT_MARKER = "reading_mode_default_v2";
 
 /**
  * The rows to write once on this device so that changing the phone default
- * does not change the reader under someone already reading. An install that
- * has finished onboarding and never picked a mode has been reading paginated,
- * the old default, so it gets that written down; a fresh install gets nothing
- * and falls through to `defaultReadingModeFor`. `null` when there is nothing
- * to do. `reading_mode` is a per-device setting (never synced), so this only
- * ever speaks for the device it runs on.
+ * does not change the reader under someone already reading.
+ *
+ * - An install that already picked `reading_mode` keeps it untouched.
+ * - A phone install that ran under the v1 default (`reading_mode_default_v1`
+ *   set, no explicit `reading_mode`) was reading in continuous scroll, so we
+ *   preserve `"scrolling"` for it.
+ * - A fresh install (or desktop/tablet) only gets the v2 marker and falls
+ *   through to `defaultReadingModeFor` (`"paginated"`).
+ * - `null` when v2 is already settled.
  */
 export function readingModeDefaultRows(
   settings: Record<string, string | undefined>,
+  isPhone = false,
 ): Record<string, string> | null {
   if (settings[READING_MODE_DEFAULT_MARKER]) return null;
-  const existingReader = settings.onboarding_state === "done";
   const picked = settings.reading_mode === "paginated" || settings.reading_mode === "scrolling";
-  return existingReader && !picked
-    ? { reading_mode: "paginated", [READING_MODE_DEFAULT_MARKER]: "1" }
-    : { [READING_MODE_DEFAULT_MARKER]: "1" };
+  if (picked) return { [READING_MODE_DEFAULT_MARKER]: "1" };
+  if (isPhone && settings[PREVIOUS_READING_MODE_DEFAULT_MARKER]) {
+    return { reading_mode: "scrolling", [READING_MODE_DEFAULT_MARKER]: "1" };
+  }
+  return { [READING_MODE_DEFAULT_MARKER]: "1" };
 }
 
 /**

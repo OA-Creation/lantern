@@ -3,9 +3,11 @@ import type { KeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
   chapterAtFraction,
+  chapterTickIndexAtFraction,
   fractionFromPointerX,
   type ScrubberTick,
 } from "../pages/reader/progress-scrubber-math";
+import { triggerHaptic } from "../services/haptics";
 
 interface ProgressScrubberProps {
   /** Whole-book progress, 0-100 — used whenever the pointer isn't actively dragging. */
@@ -43,6 +45,7 @@ export default function ProgressScrubber({
   const [dragFraction, setDragFraction] = useState<number | null>(null);
   const [hoverFraction, setHoverFraction] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const lastDragTickIndexRef = useRef<number>(-1);
 
   const currentFraction = dragFraction ?? progress / 100;
   const previewFraction = dragFraction ?? hoverFraction;
@@ -65,27 +68,37 @@ export default function ProgressScrubber({
       // Capture can be rejected (seen on WKWebView); touch already has
       // implicit capture from pointerdown, so the drag must proceed either way.
     }
+    const startFraction = fractionFromEvent(event);
+    lastDragTickIndexRef.current = chapterTickIndexAtFraction(ticks, startFraction);
     setIsDragging(true);
-    setDragFraction(fractionFromEvent(event));
-  }, [fractionFromEvent]);
+    setDragFraction(startFraction);
+  }, [fractionFromEvent, ticks]);
 
   const handlePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (isDragging) {
-      setDragFraction(fractionFromEvent(event));
+      const nextFraction = fractionFromEvent(event);
+      const nextTickIndex = chapterTickIndexAtFraction(ticks, nextFraction);
+      if (nextTickIndex >= 0 && lastDragTickIndexRef.current >= 0 && nextTickIndex !== lastDragTickIndexRef.current) {
+        triggerHaptic("select");
+      }
+      lastDragTickIndexRef.current = nextTickIndex;
+      setDragFraction(nextFraction);
     } else {
       setHoverFraction(fractionFromEvent(event));
     }
-  }, [fractionFromEvent, isDragging]);
+  }, [fractionFromEvent, isDragging, ticks]);
 
   const handlePointerUp = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (!isDragging) return;
     const fraction = fractionFromEvent(event);
+    lastDragTickIndexRef.current = -1;
     setIsDragging(false);
     setDragFraction(null);
     onCommit(fraction);
   }, [fractionFromEvent, isDragging, onCommit]);
 
   const handlePointerCancel = useCallback(() => {
+    lastDragTickIndexRef.current = -1;
     setIsDragging(false);
     setDragFraction(null);
   }, []);
