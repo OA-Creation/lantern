@@ -3,6 +3,7 @@ import { sentenceRangesInRange } from "../../components/reader-interaction";
 import type { FoliateView } from "./foliate-types";
 import { decideFollow, isReaderRelocation, type SentenceLocation } from "./read-aloud-follow";
 import { pickReadAloudStart } from "./read-aloud-start";
+import { weaveSentenceSwapsIn, weaveSpeechFor } from "./weave-speech";
 
 interface ReadAloudSection {
   linear?: string;
@@ -172,7 +173,25 @@ export function createFoliateContinuousSource(
     return null;
   };
 
-  return {
+  // Sentences are cut from a fresh copy of the chapter, which has no swaps in
+  // it; whether a sentence is shown in English is a fact of the page on
+  // screen, asked when the sentence is about to be read so it follows the
+  // swaps as they are now.
+  const spoken = (sentence: ContinuousReadSentence | null): ContinuousReadSentence | null => {
+    if (!sentence) return sentence;
+    const record = byId.get(sentence.id);
+    if (!record) return sentence;
+    try {
+      const contents = view().renderer?.getContents?.() as { index?: number; doc?: Document }[] | undefined;
+      const doc = contents?.find((content) => content.index === record.sectionIndex)?.doc;
+      const swapped = weaveSpeechFor(record.text, weaveSentenceSwapsIn(doc));
+      return swapped ? { ...sentence, text: swapped.text, language: swapped.language } : sentence;
+    } catch {
+      return sentence;
+    }
+  };
+
+  const source: ContinuousReadSource = {
     refocus() {
       // The reader asked for a particular sentence, so the page owes them that
       // sentence even if they had paged away from the voice earlier.
@@ -246,5 +265,11 @@ export function createFoliateContinuousSource(
       // very next sentence hold against a page this run just chose.
       readerTurnedAway = false;
     },
+  };
+  return {
+    ...source,
+    first: async (fromBeginning) => spoken(await source.first(fromBeginning)),
+    next: async (after) => spoken(await source.next(after)),
+    previous: async (before) => spoken(await source.previous(before)),
   };
 }

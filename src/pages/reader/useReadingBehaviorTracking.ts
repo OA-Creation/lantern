@@ -6,6 +6,7 @@ import {
   type ReadingOperationKind,
 } from "./reading-behavior";
 import type { FoliateView } from "./foliate-types";
+import { visibleTextOfRange } from "../../components/reader-interaction";
 
 export interface UseReadingBehaviorTrackingOptions {
   bookId: string | null;
@@ -78,7 +79,9 @@ export function useReadingBehaviorTracking({
       try {
         const location = view.lastLocation;
         const range = location?.range as Range | undefined;
-        const text = range?.toString();
+        // What the page shows: a swap's English counts as an English
+        // exposure, the hidden Chinese behind it not at all.
+        const text = range ? visibleTextOfRange(range) : undefined;
         if (!text) return;
         tracker.noteRelocate({
           chapter: chapterRef.current,

@@ -2,7 +2,7 @@
 // It runs inside the app's own webview and asks nothing of the page but what
 // a reader sees: a Chinese book on the shelf, a few words in it swapped for
 // English, the Chinese shown small above a new word the first time only, and
-// the card a tap on a swapped word opens.
+// the word menu a tap on a swapped word opens.
 //
 // Windows (scripts/e2e-weave.mjs) evaluates this file over WebView2's
 // DevTools port and calls the steps one by one, tapping with real input.
@@ -31,7 +31,8 @@
 // A swap is `span[data-weave]` with the English in `data-weave-text` and as
 // real text in its `span[data-weave-en]` (outside CFIs: `data-cfi-ignore`);
 // the Chinese stays beside it in `span[data-weave-hidden]`, shrunk to nothing; a first-time hint is `data-weave-gloss`, drawn by
-// `::after`. A tap opens a dialog labelled `learningCard.weave.title`.
+// `::after`. A tap opens the word menu (`[role="menu"]`) on the English, with
+// the Chinese it replaced in `[data-menu-gloss]`; copying gives the English.
 (() => {
   if (window.__lanternWeaveE2E) return;
   const config = window.__LANTERN_WEAVE_E2E ?? {};
@@ -67,11 +68,14 @@
   }
 
   const SWAP = "span[data-weave]";
-  const CARD_TITLES = ["换词", "Swapped word"];
+  // A tap on a swap opens the ordinary word menu, with the Chinese it
+  // replaced as the line under the dictionary (`[data-menu-gloss]`).
   const BUTTONS = {
-    know: ["这个我会", "I know this"],
-    collect: ["不认识，加入生词本", "Don't know it, add to vocabulary"],
+    know: ["我会了", "I know it"],
+    collect: ["加入生词本", "Add to vocabulary"],
   };
+  const buttonLabel = (button) => (button.getAttribute("aria-label") || button.innerText).trim();
+  const matches = (label, names) => names.some((name) => label.startsWith(name));
 
   /** Every swap of one book, with the frame it sits in (null for the main document). */
   function swapElements(kind) {
@@ -266,20 +270,34 @@
   };
 
   /**
-   * The book's own text in the first paragraph that holds a swap (the page
-   * without the English drawn in): still the original Chinese, so CFIs and
-   * ordinals are unchanged. What the copy menu gives is the reader's
-   * business and checked with it.
+   * What copying the first paragraph that holds a swap gives (maple 2A,
+   * 2026-12-09: copy what the page shows). A real selection and a real `copy`
+   * event, read back from the event's clipboard data: the English is in it and
+   * the Chinese it replaced is not. The book's own text (`bookText`) is still
+   * the original Chinese, so CFIs and ordinals are unchanged.
    */
   steps.copiedText = ({ kind }) => {
     const entry = swapElements(kind)[0];
     if (!entry) return null;
     const block = entry.element.closest("p") ?? entry.element.parentElement;
-    const text = bookText(block);
-    const english = swapElements(kind).map(({ element }) => element.getAttribute("data-weave-text"));
+    const doc = block.ownerDocument;
+    const view = doc.defaultView;
+    const selection = view.getSelection();
+    const range = doc.createRange();
+    range.selectNodeContents(block);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const clipboardData = new view.DataTransfer();
+    const event = new view.ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData });
+    block.dispatchEvent(event);
+    selection.removeAllRanges();
+    const text = clipboardData.getData("text/plain");
+    const english = entry.element.getAttribute("data-weave-text");
+    const chinese = chineseOf(entry.element);
     return {
       text: text.slice(0, 120),
-      original: !english.some((word) => text.includes(word)) && text.includes(chineseOf(entry.element)),
+      original: bookText(block).includes(chinese),
+      visible: Boolean(text) && text.includes(english) && !text.includes(chinese),
     };
   };
 
@@ -312,22 +330,23 @@
     return target;
   };
 
-  const card = () => [...document.querySelectorAll('[role="dialog"]')]
-    .find((element) => CARD_TITLES.includes(element.getAttribute("aria-label")));
+  const card = () => [...document.querySelectorAll('[role="menu"]')]
+    .find((element) => element.querySelector("[data-menu-gloss]"));
 
-  /** Waits for the card and checks it shows the English, the Chinese and its buttons. */
+  /** Waits for the word menu and checks it is about the English, shows the Chinese and its buttons. */
   steps.waitForCard = async ({ chinese, english, inVocab }) => {
-    const element = await waitFor(card, "the weave card", 15_000);
+    const element = await waitFor(card, "the word menu", 15_000);
     await sleep(600);
     const text = element.innerText;
-    const labels = [...element.querySelectorAll("button")].map((button) => button.innerText.trim()).filter(Boolean);
+    const gloss = element.querySelector("[data-menu-gloss]")?.innerText ?? "";
+    const labels = [...element.querySelectorAll("button")].map(buttonLabel).filter(Boolean);
     const { left, top, width, height } = element.getBoundingClientRect();
-    const has = (names) => labels.some((label) => names.includes(label));
+    const has = (names) => labels.some((label) => matches(label, names));
     const checks = {
-      english: text.includes(english),
-      chinese: text.includes(chinese),
-      know: has(BUTTONS.know),
-      collect: inVocab ? !has(BUTTONS.collect) : has(BUTTONS.collect),
+      english: element.getAttribute("aria-label") === english || text.includes(english),
+      chinese: gloss.includes(chinese),
+      know: inVocab ? !has(BUTTONS.know) : has(BUTTONS.know),
+      collect: has(BUTTONS.collect) || inVocab,
       onScreen: onScreen({ left, top, width, height }),
     };
     checks.pass = Object.values(checks).every(Boolean);
@@ -383,7 +402,7 @@
       result.card = await steps.waitForCard(result.tapped);
       await hold(`${kind}-card`);
       if (!swaps.checks.pass) throw new Error(`${kind} swaps: ${JSON.stringify(swaps.checks)}`);
-      if (!result.copied?.original) throw new Error(`${kind} copy: ${JSON.stringify(result.copied)}`);
+      if (!result.copied?.original || !result.copied?.visible) throw new Error(`${kind} copy: ${JSON.stringify(result.copied)}`);
       if (!result.card.checks.pass) throw new Error(`${kind} card: ${JSON.stringify(result.card.checks)}`);
       await steps.closeCard();
       result.status = "pass";

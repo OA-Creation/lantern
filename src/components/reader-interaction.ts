@@ -43,6 +43,12 @@ export interface ReaderInteraction {
   source: "foliate" | "text";
   format: "epub" | "pdf" | "text";
   locale?: string;
+  /**
+   * The original Chinese behind a swapped (中文替换) English word or sentence
+   * the interaction touches. The page shows the English, so `text` and
+   * `context` are English; this is what the AI compares against.
+   */
+  weaveQuote?: string;
 }
 
 /** A real text selection owns the click that created it. Annotation overlays
@@ -155,8 +161,132 @@ interface DomPoint {
   offset: number;
 }
 
+// `[data-weave-hidden]` is the original Chinese a swap keeps in the page as
+// the CFI anchor, shrunk to nothing: the reader sees only the English beside
+// it, so every word, sentence and context read from the page skips it.
 const INTERACTION_EXCLUSION_SELECTOR =
-  "script,style,noscript,textarea,input,[contenteditable='true']";
+  "script,style,noscript,textarea,input,[contenteditable='true'],[data-weave-hidden]";
+
+const WEAVE_WRAPPER_SELECTOR = "[data-weave]";
+const WEAVE_HIDDEN_SELECTOR = "[data-weave-hidden]";
+const WEAVE_EN_SELECTOR = "[data-weave-en]";
+
+function elementOf(node: Node | null): Element | null {
+  if (!node) return null;
+  const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
+  // Test doubles and detached text can stand in for a DOM without the query API.
+  return element && typeof element.closest === "function" ? element : null;
+}
+
+/** Whether `range` can touch a swap at all — the common case, a book with none, stays on `toString()`. */
+function rangeTouchesWeave(range: Range): boolean {
+  const ancestor = elementOf(range.commonAncestorContainer);
+  if (!ancestor || typeof ancestor.querySelector !== "function") return false;
+  return Boolean(ancestor.closest(WEAVE_WRAPPER_SELECTOR) || ancestor.querySelector(WEAVE_WRAPPER_SELECTOR));
+}
+
+/** Text of `node` with the parts matching `drop` left out. */
+function textWithout(node: Node, drop: string): string {
+  if (node.nodeType === Node.TEXT_NODE) return (node as Text).data;
+  if (node.nodeType === Node.ELEMENT_NODE && (node as Element).matches(drop)) return "";
+  let out = "";
+  for (let child = node.firstChild; child; child = child.nextSibling) out += textWithout(child, drop);
+  return out;
+}
+
+function rangeTextWithout(range: Range, drop: string): string {
+  if (!rangeTouchesWeave(range)) return range.toString();
+  // A range wholly inside the dropped part clones to a bare text node with no
+  // element left to recognise it by.
+  if (elementOf(range.commonAncestorContainer)?.closest(drop)) return "";
+  try {
+    return textWithout(range.cloneContents(), drop);
+  } catch {
+    return range.toString();
+  }
+}
+
+/** What the reader sees of `range`: a swap's English, never its hidden Chinese. */
+export function visibleTextOfRange(range: Range): string {
+  return rangeTextWithout(range, WEAVE_HIDDEN_SELECTOR);
+}
+
+/** What the book says in `range`: a swap's original Chinese, never the English. */
+export function originalTextOfRange(range: Range): string {
+  return rangeTextWithout(range, WEAVE_EN_SELECTOR);
+}
+
+/** What the reader sees inside `element`. */
+export function visibleTextOfElement(element: Element): string {
+  return typeof element.querySelector === "function" && element.querySelector(WEAVE_WRAPPER_SELECTOR)
+    ? textWithout(element, WEAVE_HIDDEN_SELECTOR)
+    : element.textContent ?? "";
+}
+
+/**
+ * The same range with any end inside a swap's English moved onto the hidden
+ * Chinese beside it: the English is `data-cfi-ignore`, outside the book's own
+ * text, so a CFI can only be taken on the Chinese. A start goes to the start
+ * of the Chinese and an end to its end, so the CFI covers the whole swap —
+ * exactly what the same gesture gives with swapping off.
+ */
+export function cfiRangeOf(range: Range): Range {
+  const startEn = elementOf(range.startContainer)?.closest(WEAVE_EN_SELECTOR);
+  const endEn = elementOf(range.endContainer)?.closest(WEAVE_EN_SELECTOR);
+  if (!startEn && !endEn) return range;
+  const hiddenOf = (en: Element) => en.closest(WEAVE_WRAPPER_SELECTOR)?.querySelector(WEAVE_HIDDEN_SELECTOR) ?? null;
+  const snapped = range.cloneRange();
+  const startHidden = startEn ? hiddenOf(startEn) : null;
+  const endHidden = endEn ? hiddenOf(endEn) : null;
+  if (startHidden) {
+    const first = firstTextNode(startHidden);
+    if (first) snapped.setStart(first, 0);
+    else snapped.setStartBefore(startHidden);
+  }
+  if (endHidden) {
+    const last = lastTextNode(endHidden);
+    if (last) snapped.setEnd(last, last.length);
+    else snapped.setEndAfter(endHidden);
+  }
+  return snapped;
+}
+
+function firstTextNode(node: Node): Text | null {
+  if (node.nodeType === Node.TEXT_NODE) return node as Text;
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    const found = firstTextNode(child);
+    if (found) return found;
+  }
+  return null;
+}
+
+function lastTextNode(node: Node): Text | null {
+  if (node.nodeType === Node.TEXT_NODE) return node as Text;
+  for (let child = node.lastChild; child; child = child.previousSibling) {
+    const found = lastTextNode(child);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** The original Chinese of every swap `range` touches, in page order. */
+export function weaveQuoteOfRange(range: Range): string | undefined {
+  if (!rangeTouchesWeave(range)) return undefined;
+  const ancestor = elementOf(range.commonAncestorContainer);
+  const inside = ancestor?.closest(WEAVE_WRAPPER_SELECTOR);
+  const wrappers = inside
+    ? [inside]
+    : Array.from(ancestor?.querySelectorAll(WEAVE_WRAPPER_SELECTOR) ?? []).filter((wrapper) => range.intersectsNode(wrapper));
+  const quotes = wrappers
+    .map((wrapper) => wrapper.querySelector(WEAVE_HIDDEN_SELECTOR)?.textContent?.trim() ?? "")
+    .filter(Boolean);
+  return quotes.length > 0 ? quotes.join(" / ") : undefined;
+}
+
+/** The language of the text `range` starts in: a swap's English says `en`. */
+export function rangeLocale(range: Range, fallback?: string): string | undefined {
+  return elementOf(range.startContainer)?.closest(WEAVE_EN_SELECTOR) ? "en" : fallback;
+}
 
 function closestTextRunRoot(node: Node): Element | null {
   let element = node.nodeType === Node.ELEMENT_NODE
@@ -593,7 +723,7 @@ export function detachedInteraction(
   locale?: string,
 ): ReaderInteraction | null {
   if (!range || !root || !root.contains(range.commonAncestorContainer)) return null;
-  const text = range.toString().trim();
+  const text = visibleTextOfRange(range).trim();
   const normalizedText = normalizeInteractionText(text);
   if (!text || !normalizedText) return null;
   const context = contextForRange(range, text);
@@ -761,9 +891,9 @@ export function contextForRange(range: Range, fallback: string): string {
   while (node && node.nodeType === Node.ELEMENT_NODE && !isBlockElement(node as Element)) {
     node = node.parentNode;
   }
-  const context = (node as Element | null)?.textContent?.trim() || fallback.trim();
+  const context = (node ? visibleTextOfElement(node as Element) : "").trim() || fallback.trim();
   if (context.length <= 800) return context;
-  const selected = range.toString().trim();
+  const selected = visibleTextOfRange(range).trim();
   const selectedIndex = context.indexOf(selected);
   if (selectedIndex < 0) return context.slice(0, 800);
   const start = Math.max(0, selectedIndex - 300);
@@ -830,7 +960,7 @@ function siblingBoundarySentence(
   let sibling = direction === "previous" ? root.previousElementSibling : root.nextElementSibling;
   while (sibling) {
     if (PROSE_SIBLING_TAGS.has(sibling.tagName.toUpperCase())) {
-      const text = sibling.textContent?.trim();
+      const text = visibleTextOfElement(sibling).trim();
       if (text) {
         const spans = sentenceSpansInSlice(text, 0, text.length, locale);
         if (spans.length === 0) return undefined;
@@ -906,7 +1036,7 @@ export function sentenceContextForRange(
   fallback?: string,
   locale?: string,
 ): SelectionSentenceContext | undefined {
-  const selected = range.toString().trim();
+  const selected = visibleTextOfRange(range).trim();
   if (!selected) return undefined;
   try {
     const root = closestTextRunRoot(range.commonAncestorContainer);
