@@ -507,6 +507,7 @@
   "ai.aliasDisclosure.low.saveFailed": "没保存成功，再试一次。",
   "chats.noMessages": "还没说过话",
   "chats.openInReader": "回到书里",
+  "chats.quoteBookGone": "这本书已经不在书库里了",
   "chats.rename": "重命名讨论",
   "chats.detailEmpty": "还没说过话",
   "chats.detailEmptySub": "接着说下去吧。",

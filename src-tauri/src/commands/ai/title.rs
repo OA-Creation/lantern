@@ -9,6 +9,7 @@
 
 use tauri::{AppHandle, State};
 
+use super::context::language::{normalize_language, response_language};
 use super::stream::{ensure_stream_credentials_ready, spawn_routed_stream};
 use super::ChatMessage;
 use crate::db::Db;
@@ -32,21 +33,13 @@ pub async fn ai_generate_title(
     db: State<'_, Db>,
     secrets: State<'_, Secrets>,
 ) -> AppResult<()> {
-    let language = {
-        let conn = db.reader();
-        conn.query_row(
-            "SELECT value FROM settings WHERE key = 'language'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap_or_else(|_| "en".to_string())
-    };
+    let language = response_language(&db.reader());
 
     let messages = title_messages(
         &question,
         passage.as_deref(),
         chapter.as_deref(),
-        title_language(&language, &question),
+        title_language(language, &question),
     );
 
     let event_name = format!("ai-title-chunk-{}", request_id);
@@ -79,7 +72,7 @@ enum TitleLanguage {
 /// The passage doesn't vote: most books here are English, read by people who
 /// ask about them in Chinese.
 fn title_language(ui_language: &str, question: &str) -> TitleLanguage {
-    if ui_language == "zh" || question.chars().any(is_cjk) {
+    if normalize_language(ui_language) == "zh" || question.chars().any(is_cjk) {
         TitleLanguage::Chinese
     } else {
         TitleLanguage::English
@@ -209,6 +202,22 @@ mod tests {
             title_language("en", "What is this?"),
             TitleLanguage::English
         );
+    }
+
+    // A `zh-CN` setting is a Chinese interface too; it used to miss the
+    // strict `== "zh"` and title an English question in English.
+    #[test]
+    fn a_zh_cn_setting_gets_a_chinese_title() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings (key, value) VALUES ('language', 'zh-CN');",
+        )
+        .unwrap();
+        let language = title_language(response_language(&conn), "What is this?");
+        assert_eq!(language, TitleLanguage::Chinese);
+        let messages = title_messages("What is this?", None, None, language);
+        assert!(messages[0].content.contains("Simplified Chinese"));
     }
 
     #[test]
