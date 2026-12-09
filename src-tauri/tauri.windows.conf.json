@@ -3,6 +3,11 @@
   "bundle": {
     "resources": {
       "binaries/windows/pdfium.dll": "pdfium.dll"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/hooks.nsh"
+      }
     }
   }
 }

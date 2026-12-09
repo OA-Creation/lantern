@@ -40,48 +40,6 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "fileAssociations": [
-      {
-        "ext": ["epub"],
-        "mimeType": "application/epub+zip",
-        "description": "EPUB Ebook"
-      },
-      {
-        "ext": ["pdf"],
-        "mimeType": "application/pdf",
-        "description": "PDF Document"
-      },
-      {
-        "ext": ["txt"],
-        "mimeType": "text/plain",
-        "description": "Plain Text Document"
-      },
-      {
-        "ext": ["md", "markdown"],
-        "mimeType": "text/markdown",
-        "description": "Markdown Document"
-      },
-      {
-        "ext": ["html", "htm"],
-        "mimeType": "text/html",
-        "description": "HTML Document"
-      },
-      {
-        "ext": ["mobi", "azw", "azw3"],
-        "mimeType": "application/x-mobipocket-ebook",
-        "description": "MOBI Ebook"
-      },
-      {
-        "ext": ["fb2", "fbz"],
-        "mimeType": "application/x-fictionbook+xml",
-        "description": "FictionBook Ebook"
-      },
-      {
-        "ext": ["cbz"],
-        "mimeType": "application/vnd.comicbook+zip",
-        "description": "Comic Book Archive"
-      }
-    ],
     "macOS": {
       "minimumSystemVersion": "12.0",
       "signingIdentity": "-",
