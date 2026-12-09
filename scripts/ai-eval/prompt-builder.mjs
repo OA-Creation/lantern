@@ -880,7 +880,8 @@ function formatViewportEvidence(viewportText) {
   return `\n\nThe following is the text currently visible in the user's reader:\n[Visible reading area]\n${viewportText}\n[/Visible reading area]`;
 }
 
-function buildChatAssembly(scenario, bookSpec, sections) {
+// The reader-side half of a chat turn: what the frontend packs and sends.
+function chatFrontend(scenario, bookSpec) {
   const indexStatus = scenario.indexStatus ?? bookSpec.indexStatus ?? "ready";
   const settings = scenario.settings ?? {};
   const language = settings.language ?? "zh";
@@ -956,6 +957,55 @@ function buildChatAssembly(scenario, bookSpec, sections) {
 
   const rawHistory = (scenario.history ?? []).map((m) => ({ role: m.role, content: m.content }));
   const allMessages = [...rawHistory, { role: "user", content: latestUserContent }];
+  return { indexStatus, language, spoilerGuardSetting, spoilerOverride, spoilerGuardActive, currentSectionIndex, currentChapter, viewportText, bookAuthor, focusWord, latestUserContent, allMessages };
+}
+
+// The request `context/eval.rs` hands to the real Rust assembler
+// (`--emit-requests`), built from the same frontend half as the mirror.
+export function chatRequestFor(books, scenario) {
+  if (!CHAT_ENTRIES.has(scenario.entry)) return null;
+  const bookSpec = books[scenario.book];
+  if (!bookSpec) throw new Error(`Unknown book key: ${scenario.book}`);
+  const f = chatFrontend(scenario, bookSpec);
+  const rawPrev = scenario.history?.length ? scenario.history[scenario.history.length - 1] : null;
+  const prevAssistant = rawPrev?.role === "assistant" ? rawPrev : null;
+  return {
+    id: scenario.id,
+    book: bookSpec,
+    indexStatus: f.indexStatus,
+    language: f.language,
+    spoilerGuard: f.spoilerGuardSetting,
+    readingSectionIndex: scenario.location?.sectionIndex ?? null,
+    readingCfi: scenario.location?.cfi ?? null,
+    libraryQuotes: scenario.libraryQuotes ?? [],
+    progress: scenario.location?.progress ?? null,
+    previousSnapshotMatches: Boolean(prevAssistant) && f.indexStatus === "ready",
+    chat: {
+      messages: f.allMessages,
+      bookTitle: bookSpec.title,
+      bookAuthor: f.bookAuthor,
+      currentChapter: f.currentChapter,
+      currentSectionIndex: f.currentSectionIndex,
+      previousRoute: prevAssistant?.route ?? null,
+      previousSectionIndex: prevAssistant?.sectionIndex ?? null,
+      previousSectionEndIndex: prevAssistant?.sectionEndIndex ?? null,
+      spoilerOverride: f.spoilerOverride || null,
+      viewportText: f.viewportText,
+      focusWord: f.focusWord ?? null,
+    },
+  };
+}
+
+const CHAT_ENTRIES = new Set([
+  "ai_chat",
+  "context_menu_quote_to_chat",
+  "learning_card_ask_ai",
+  "explain_popover_followup",
+  "chat_detail_view",
+]);
+
+function buildChatAssembly(scenario, bookSpec, sections) {
+  const { indexStatus, language, spoilerGuardSetting, spoilerOverride, spoilerGuardActive, currentSectionIndex, currentChapter, viewportText, bookAuthor, focusWord, latestUserContent, allMessages } = chatFrontend(scenario, bookSpec);
   const latestUserIndex = allMessages.length - 1;
   // Mirror src/hooks/aiChatRouting.ts:7-20 (`previousAssistantBeforeLatestUser`)
   const rawPrev = scenario.history?.length ? scenario.history[scenario.history.length - 1] : null;

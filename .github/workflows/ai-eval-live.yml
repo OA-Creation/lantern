@@ -8,7 +8,9 @@ name: AI eval (real model)
 # secret LANTERN_EVAL_KEY (a test-only key); LANTERN_EVAL_BASE_URL and
 # LANTERN_EVAL_MODEL pick the OpenAI-compatible endpoint and model. Without
 # the key the job says so and passes, so a fork or a fresh clone stays green.
-# The JSON report goes up as the `ai-eval-live` artifact.
+# The JSON report goes up as the `ai-eval-live` artifact. The chat scenarios'
+# prompts come from the app's own assembler (src-tauri/src/commands/ai/context/
+# eval.rs), so the model answers what the app would really send.
 on:
   workflow_dispatch:
   workflow_call:
@@ -32,22 +34,49 @@ jobs:
     name: AI eval (real model)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      HAS_KEY: ${{ secrets.LANTERN_EVAL_KEY != '' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - if: env.HAS_KEY != 'true'
+        run: echo "::notice::LANTERN_EVAL_KEY is not set; skipping the real-model eval."
+      - if: env.HAS_KEY == 'true'
+        uses: actions/checkout@v4
+      - if: env.HAS_KEY == 'true'
+        uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Answer the scenarios with a real model
+      - if: env.HAS_KEY == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: env.HAS_KEY == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          # The Backend job's cache (ci.yaml, saved on main): the same
+          # `--all-features` test build, so no copy of its own.
+          shared-key: backend
+          save-if: false
+      - if: env.HAS_KEY == 'true'
+        name: Install system dependencies (cached)
+        uses: awalsh128/cache-apt-pkgs-action@v1.6.0
+        timeout-minutes: 5
+        with:
+          packages: libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+          version: 1.0
+      - if: env.HAS_KEY == 'true'
+        name: Assemble the chat prompts with the app's own code
+        run: |
+          node scripts/ai-eval/run-eval.mjs --emit-requests "$RUNNER_TEMP/ai-eval-requests.json"
+          cd src-tauri
+          LANTERN_EVAL_REQUESTS="$RUNNER_TEMP/ai-eval-requests.json" \
+          LANTERN_EVAL_OUT="$RUNNER_TEMP/ai-eval-prompts.json" \
+            cargo test --all-features --lib commands::ai::context::eval -- --ignored
+      - if: env.HAS_KEY == 'true'
+        name: Answer the scenarios with a real model
         env:
           LANTERN_EVAL_KEY: ${{ secrets.LANTERN_EVAL_KEY }}
           LANTERN_EVAL_BASE_URL: ${{ secrets.LANTERN_EVAL_BASE_URL }}
           LANTERN_EVAL_MODEL: ${{ secrets.LANTERN_EVAL_MODEL }}
-        run: |
-          if [ -z "$LANTERN_EVAL_KEY" ]; then
-            echo "::notice::LANTERN_EVAL_KEY is not set; skipping the real-model eval."
-            exit 0
-          fi
-          node scripts/ai-eval/run-eval.mjs --live --gate --out ai-eval-live.json
+        run: node scripts/ai-eval/run-eval.mjs --live --gate --out ai-eval-live.json --rust-prompts "$RUNNER_TEMP/ai-eval-prompts.json"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
