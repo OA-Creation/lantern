@@ -8,16 +8,13 @@
  * Parity & Gap Statement:
  * - Directly mirrors exact routing, prompt wording, truncation, and handoff logic
  *   from:
- *     - Frontend: `src/hooks/useAiChat.ts` (`quotedContextBlock` L689-704,
- *       `messageContentForApi` L720-737), `src/hooks/aiChatRouting.ts`
- *       (`previousAssistantBeforeLatestUser` L7-20), `src/pages/Reader.tsx`
- *       (`onQuote` L4144-4153, `onAskAi` L4339-4352),
- *       `src/components/learning-card/LearningCardController.tsx` (`onAction` L617-626),
- *       `src/components/learning-card/ai-summary.ts` (`formatLearningCardAnalysis` L86-101),
- *       `src/components/ExplainPopover.tsx`, `src/components/TranslationPopover.tsx`,
+ *     - Frontend: the reader's hand-off to the AI panel is not mirrored but
+ *       imported — `src/services/aiHandoff.ts` (the factories every entry uses,
+ *       `quotedContextBlock`); still mirrored: `useAiChat.ts`
+ *       (`messageContentForApi`), `src/hooks/aiChatRouting.ts`
+ *       (`previousAssistantBeforeLatestUser` L7-20),
  *       `src/components/ChatDetailView.tsx` (L46-58),
- *       `src/components/chat-detail-helpers.ts` (`deriveBookIdentity` L45-55),
- *       `src/components/focus-word.ts`
+ *       `src/components/chat-detail-helpers.ts` (`deriveBookIdentity` L45-55)
  *     - Backend: `src-tauri/src/commands/ai/chat.rs` (`SELECTED_PASSAGE_STRUCTURE_GUIDE` L310,
  *       `enrich_bare_selection_from_viewport` L409-461, `append_chat_route_instructions` L464-636,
  *       `has_section_changed` L882-894, `resolve_turn_inheritance` L901-990, `ai_chat` L994-1827),
@@ -40,6 +37,21 @@
 
 import fs from "node:fs";
 import path from "node:path";
+
+// reader-interaction.ts names DOM node constants; Node has none, and the
+// hand-off only uses its string helpers.
+globalThis.Node ??= { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+const { composerQuoteFromHandoff, handoffFromStashedSelection, quotedContextBlock } =
+  await import("../../src/services/aiHandoff.ts");
+
+/** Which reader surface each chat entry stands for. */
+const HANDOFF_SOURCES = {
+  context_menu_quote_to_chat: "context_menu",
+  learning_card_ask_ai: "learning_card",
+  explain_popover_followup: "explain",
+  ai_chat: "auto_selection",
+};
+
 
 export const APP_PARITY_GAPS = [
   "Rust #[tauri::command] 依赖 Tauri Runtime / rusqlite Db / Secrets，Node 脚本无法直接 FFI 调用；本模块按源码 file:line 逐段镜像当前真实逻辑。",
@@ -73,138 +85,6 @@ const QUOTES_PREAMBLE =
 const SELECTED_PASSAGE_STRUCTURE_GUIDE =
   ' When the passage block labels `Selected text` alongside `Sentence containing selection` (and any `Previous sentence` / `Next sentence`), the user highlighted that word or phrase inside that sentence: treat `Sentence containing selection` as "this sentence" when they ask what the sentence means, use `Previous sentence` and `Next sentence` only to resolve context or references, and focus on `Selected text` when they ask about that word or phrase.';
 
-/** Mirror `src/components/learning-card/ai-summary.ts:3-101` */
-const PHONETIC_RE = /\/[^/\s][^/]*\/|\[[^\]\s][^\]]*\]/;
-const LABELED_PRONUNCIATION_RE = /^(?:发音|读音|音标|pronunciation)\s*[:：]\s*(.+)$/i;
-
-function cleanLine(value) {
-  return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
-}
-
-function extractPronunciation(wordInfo) {
-  if (!wordInfo) return "";
-  for (const entry of wordInfo.meta ?? []) {
-    const cleaned = cleanLine(entry);
-    const match = cleaned.match(PHONETIC_RE);
-    if (match) return match[0];
-  }
-  for (const detail of wordInfo.details ?? []) {
-    const cleaned = cleanLine(detail);
-    const phonetic = cleaned.match(PHONETIC_RE);
-    if (phonetic) return phonetic[0];
-    const labeled = cleaned.match(LABELED_PRONUNCIATION_RE);
-    if (labeled) return cleanLine(labeled[1]);
-  }
-  return "";
-}
-
-function moduleHeadline(content) {
-  if (!content) return "";
-  return cleanLine(content.summary) || cleanLine(content.heading) || cleanLine(content.details?.[0]);
-}
-
-function extractMeaning(result) {
-  const modules = result?.modules ?? {};
-  const primary =
-    moduleHeadline(modules.context_meaning) ||
-    moduleHeadline(modules.target_translation) ||
-    moduleHeadline(modules.sentence_gist);
-  if (primary) return primary;
-
-  const firstSense = modules.common_senses?.items?.[0];
-  if (firstSense) {
-    const title = cleanLine(firstSense.title);
-    const text = cleanLine(firstSense.text);
-    if (title && text && title !== text) return `${title} — ${text}`;
-    if (title || text) return title || text;
-  }
-  const sensesHeadline = moduleHeadline(modules.common_senses);
-  if (sensesHeadline) return sensesHeadline;
-
-  for (const [id, content] of Object.entries(modules)) {
-    if (id === "word_info" || id === "source_excerpt") continue;
-    const candidate = moduleHeadline(content) || cleanLine(content?.items?.[0]?.title);
-    if (candidate) return candidate;
-  }
-  return "";
-}
-
-function firstExampleFrom(content) {
-  for (const item of content?.items ?? []) {
-    for (const example of item.examples ?? []) {
-      const source = cleanLine(example.source);
-      if (!source) continue;
-      const target = cleanLine(example.target);
-      return target ? `${source} (${target})` : source;
-    }
-  }
-  return "";
-}
-
-function extractExample(result) {
-  const modules = result?.modules ?? {};
-  const preferred = firstExampleFrom(modules.common_senses);
-  if (preferred) return preferred;
-  for (const [id, content] of Object.entries(modules)) {
-    if (id === "common_senses") continue;
-    const found = firstExampleFrom(content);
-    if (found) return found;
-  }
-  return "";
-}
-
-function formatLearningCardAnalysis(result) {
-  if (!result || typeof result !== "object") return undefined;
-  const word =
-    cleanLine(result.sourceText) ||
-    cleanLine(result.modules?.word_info?.heading) ||
-    cleanLine(result.modules?.word_info?.summary);
-  const pronunciation = extractPronunciation(result.modules?.word_info);
-  const meaning = extractMeaning(result);
-  const example = extractExample(result);
-
-  const lines = [];
-  if (word) lines.push(`Word: ${word}`);
-  if (pronunciation) lines.push(`Pronunciation: ${pronunciation}`);
-  if (meaning) lines.push(`Meaning: ${meaning}`);
-  if (example) lines.push(`Example: ${example}`);
-  return lines.length > 0 ? lines.join("\n") : undefined;
-}
-
-/** Mirror `src/components/reader-interaction.ts:814-821, 938-943` */
-function selectionSentenceContextOf(selection) {
-  if (!selection) return undefined;
-  const selected = cleanLine(selection.text);
-  const rawSentence = cleanLine(selection.sentence);
-  const sentence = rawSentence && rawSentence !== selected ? rawSentence : undefined;
-  const previousSentence = cleanLine(selection.previousSentence) || undefined;
-  const nextSentence = cleanLine(selection.nextSentence) || undefined;
-  if (!sentence && !previousSentence && !nextSentence) return undefined;
-  const out = {};
-  if (sentence) out.sentence = sentence;
-  if (previousSentence) out.previousSentence = previousSentence;
-  if (nextSentence) out.nextSentence = nextSentence;
-  return out;
-}
-
-/** Mirror `src/hooks/useAiChat.ts:689-704` (`quotedContextBlock`) */
-function quotedContextBlock(quote) {
-  if (quote.kind === "reply") {
-    return `${QUOTED_REPLY_OPEN}\n${quote.text}\n${QUOTED_REPLY_CLOSE}`;
-  }
-  const sentence = quote.sentence?.trim();
-  const previousSentence = quote.previousSentence?.trim();
-  const nextSentence = quote.nextSentence?.trim();
-  if (!sentence && !previousSentence && !nextSentence) {
-    return `${SELECTED_PASSAGE_OPEN}\n${quote.text}\n${SELECTED_PASSAGE_CLOSE}`;
-  }
-  const lines = [`Selected text: ${quote.text}`];
-  if (sentence) lines.push(`Sentence containing selection: ${sentence}`);
-  if (previousSentence) lines.push(`Previous sentence: ${previousSentence}`);
-  if (nextSentence) lines.push(`Next sentence: ${nextSentence}`);
-  return `${SELECTED_PASSAGE_OPEN}\n${lines.join("\n")}\n${SELECTED_PASSAGE_CLOSE}`;
-}
-
 /** Parse repo plain-text test book fixtures into sections (`tests/fixtures/e2e/*.txt`). */
 export function loadBookSections(repoRoot, bookSpec) {
   if (Array.isArray(bookSpec.inlineSections)) {
@@ -235,16 +115,6 @@ export function loadBookSections(repoRoot, bookSpec) {
     text: s.paragraphs.join("\n\n"),
     paragraphs: s.paragraphs,
   }));
-}
-
-/** Mirror `src/components/focus-word.ts` */
-function focusWordFor(text) {
-  const word = (text ?? "").trim();
-  if (!word || /\s/.test(word)) return undefined;
-  if (/[，。；！？、：…—,;!?]/.test(word)) return undefined;
-  const chars = [...word];
-  const hasCjk = chars.some((ch) => /[㐀-䶿一-鿿豈-﫿぀-ヿ가-힯]/.test(ch));
-  return chars.length <= (hasCjk ? 8 : 24) ? word : undefined;
 }
 
 /** Mirror `src-tauri/src/commands/ai/prompt.rs::book_reference_block` */
@@ -889,68 +759,41 @@ function chatFrontend(scenario, bookSpec) {
   const spoilerOverride = Boolean(scenario.spoilerOverride);
   const spoilerGuardActive = spoilerGuardSetting && !spoilerOverride;
 
-  // Entry-specific frontend handoff packing (aligned with current main)
-  let attachedQuote = null;
-  let attachedAnalysis = null;
-  let focusWord = null;
   let currentSectionIndex = scenario.location?.sectionIndex ?? null;
   let currentChapter = scenario.location?.chapter ?? null;
   let viewportText = scenario.viewportText?.trim() || null;
-  let bookAuthor = bookSpec.author;
+  const bookAuthor = bookSpec.author;
 
-  if (scenario.entry === "context_menu_quote_to_chat") {
-    // Mirrors Reader.tsx:4144-4153: passes text, focusWord, and sentence context.
-    if (scenario.selection?.text) {
-      attachedQuote = {
-        text: scenario.selection.text,
-        ...selectionSentenceContextOf(scenario.selection),
-      };
-    }
-    focusWord = focusWordFor(scenario.selection?.text);
-  } else if (scenario.entry === "learning_card_ask_ai") {
-    // Mirrors LearningCardController.tsx:617-626, ai-summary.ts:86-101, Reader.tsx:4339-4352:
-    // passes text, plain-text summary (no raw JSON provenance), sentence context, and focusWord.
-    if (scenario.selection?.text) {
-      attachedQuote = {
-        text: scenario.selection.text,
-        ...selectionSentenceContextOf(scenario.selection),
-      };
-    }
-    attachedAnalysis = scenario.cardResultJson
-      ? (formatLearningCardAnalysis(scenario.cardResultJson) ?? null)
-      : null;
-    focusWord = focusWordFor(scenario.cardResultJson?.sourceText || scenario.selection?.text);
-  } else if (scenario.entry === "explain_popover_followup") {
-    // Mirrors ExplainPopover.tsx:521-530 + Reader.tsx:4399-4407 (since #410):
-    // text, focusWord, `Explanation: ...` as analysis, and the sentence context.
-    if (scenario.selection?.text) {
-      attachedQuote = {
-        text: scenario.selection.text,
-        ...selectionSentenceContextOf(scenario.selection),
-      };
-    }
-    attachedAnalysis = scenario.priorAnswer ? `Explanation: ${scenario.priorAnswer}` : null;
-    focusWord = focusWordFor(scenario.selection?.text);
-  } else if (scenario.entry === "chat_detail_view") {
-    // Mirrors ChatDetailView.tsx:46-58 & chat-detail-helpers.ts:45-55 (`deriveBookIdentity`):
-    // passes book title + author, omits old chapter / sectionIndex / viewportText.
+  // The app's own hand-off (`src/services/aiHandoff.ts`), not a mirror of it:
+  // each entry builds its quote through the same factory the reader uses.
+  let handoff = null;
+  if (scenario.entry === "chat_detail_view") {
+    // ChatDetailView.tsx + chat-detail-helpers.ts (`deriveBookIdentity`):
+    // book title + author only; no old chapter / sectionIndex / viewport.
     currentChapter = null;
     currentSectionIndex = null;
     viewportText = null;
   } else if (scenario.selection?.text) {
-    attachedQuote = {
-      text: scenario.selection.text,
-      ...selectionSentenceContextOf(scenario.selection),
-    };
+    const source = HANDOFF_SOURCES[scenario.entry] ?? "auto_selection";
+    const extra = {};
+    if (scenario.entry === "learning_card_ask_ai" && scenario.cardResultJson) {
+      extra.focusWordFrom = scenario.cardResultJson.sourceText;
+      extra.priorAnalysis = { kind: "learning_card", result: scenario.cardResultJson };
+    } else if (scenario.entry === "explain_popover_followup" && scenario.priorAnswer) {
+      extra.priorAnalysis = { kind: "explanation", text: scenario.priorAnswer };
+    }
+    handoff = handoffFromStashedSelection(scenario.selection, source, extra);
   }
+  const focusWord = handoff?.focusWord ?? null;
 
-  // Build user message via useAiChat.ts:689-737 (`quotedContextBlock` + `messageContentForApi`)
+  // useAiChat.ts `messageContentForApi`: the question, then the quote block,
+  // then the earlier analysis.
   const blocks = [];
-  if (attachedQuote) {
-    blocks.push(quotedContextBlock(attachedQuote));
-  }
-  if (attachedAnalysis) {
-    blocks.push(`[Existing learning-card analysis]\n${attachedAnalysis}\n[/Existing learning-card analysis]`);
+  if (handoff) {
+    blocks.push(quotedContextBlock(composerQuoteFromHandoff(handoff)));
+    if (handoff.priorAnalysis) {
+      blocks.push(`[Existing learning-card analysis]\n${handoff.priorAnalysis}\n[/Existing learning-card analysis]`);
+    }
   }
   const latestUserContent =
     blocks.length > 0 ? `${scenario.userQuestion}\n\n${blocks.join("\n\n")}` : scenario.userQuestion;

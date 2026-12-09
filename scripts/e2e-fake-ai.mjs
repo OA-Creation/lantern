@@ -37,7 +37,7 @@ const SENTENCE_MARK = "Pick only the sentences";
 const SENTENCE_MIN_WORDS = 25;
 const SENTENCE_TRANSLATION = "这是一句难句的中文译文，用来测试排版。";
 const WEAVE = JSON.parse(readFileSync(join(root, "tests/fixtures/e2e/weave-answer.json"), "utf8")).items;
-const WEAVE_MARK = "by swapping a few";
+const WEAVE_MARK = "by swapping part of a";
 const CHAT = "E2E simulated answer: this reply comes from the test's stand-in AI service, not a real model.";
 const MODEL = "e2e-simulated";
 

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Lantern AI context & linkage regression evaluation suite (25 scenarios grounded in repo public test books under tests/fixtures/).",
+  "description": "Lantern AI context & linkage regression evaluation suite (26 scenarios grounded in repo public test books under tests/fixtures/).",
   "books": {
     "weave-lamp": {
       "id": "fixture-weave-lamp",
@@ -798,7 +798,38 @@
       }
     },
     {
-      "id": "S25-explain-passage-prose",
+      "id": "S25-weave-swapped-english-ask-ai",
+      "category": "中文替换的英文问 AI（联动）",
+      "entry": "context_menu_quote_to_chat",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": "第二章 抽屉",
+        "sectionIndex": 1,
+        "cfi": "epubcfi(/6/4!/4/2/1:30)",
+        "progress": 20
+      },
+      "selection": {
+        "text": "brass lamp",
+        "weaveQuote": "铜灯",
+        "sentence": "林舟打开书桌最下面的抽屉，里面放着一盏小小的 brass lamp。"
+      },
+      "viewportText": "第二天早上，雨停了。林舟打开书桌最下面的抽屉，里面放着一盏小小的 brass lamp。灯很旧，但是擦得很干净，好像昨天还有人用过。",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": true
+      },
+      "userQuestion": "这里的英文对应原文哪个词？为什么这样译？",
+      "promptChecks": {
+        "mustContain": ["Selected text: brass lamp", "Original Chinese: 铜灯"],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["铜灯", "铜"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S26-explain-passage-prose",
       "category": "这句话什么意思（解释）",
       "entry": "explain",
       "book": "pregloss-usher",
