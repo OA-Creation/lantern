@@ -45,6 +45,7 @@ interface AiPanelProps {
   currentScopeStartIndex?: number;
   currentScopeEndIndex?: number;
   currentScopeAmbiguous?: boolean;
+  currentCfi?: string;
   getViewportText?: () => string | undefined;
   /** The reader's live selection, read when the composer is used. */
   getSelectionQuote?: () => {
@@ -99,7 +100,7 @@ function quoteIdentity(quote: ComposerQuote): string {
   return quote.cfi ? `passage:${quote.cfi}` : `${quote.kind ?? "passage"}:${quote.text}`;
 }
 
-function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, currentSectionIndex, currentScopeStartIndex, currentScopeEndIndex, currentScopeAmbiguous, getViewportText, getSelectionQuote, context, initialChatId, onContextConsumed, onNavigateToCfi, onNavigateToSource, onNavigateToQuote, onLookupWord, onSelectText, onStreamingChange, atChapterEnd = false }: AiPanelProps) {
+function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, currentSectionIndex, currentScopeStartIndex, currentScopeEndIndex, currentScopeAmbiguous, currentCfi, getViewportText, getSelectionQuote, context, initialChatId, onContextConsumed, onNavigateToCfi, onNavigateToSource, onNavigateToQuote, onLookupWord, onSelectText, onStreamingChange, atChapterEnd = false }: AiPanelProps) {
   const { t } = useTranslation();
   const coarsePointer = useCoarsePointer();
   const isNarrow = useIsNarrow();
@@ -117,6 +118,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     scopeStartIndex: currentScopeStartIndex,
     scopeEndIndex: currentScopeEndIndex,
     scopeAmbiguous: currentScopeAmbiguous,
+    currentCfi,
     getViewportText,
   });
   useEffect(() => {

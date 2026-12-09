@@ -461,7 +461,7 @@ fn enrich_bare_selection_from_viewport(history: &mut [ChatMessage], viewport_tex
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_chat_route_instructions(
+fn append_chat_route_instructions_with_spoiler(
     system_content: &mut SystemContent,
     route: ChatRoute,
     section_context: Option<&SectionContextMetadata>,
@@ -470,6 +470,7 @@ fn append_chat_route_instructions(
     quoted_reply: bool,
     selection: SelectionState,
     has_history: bool,
+    spoiler_guard_active: bool,
 ) {
     // Route-specific instructions change every turn (different scope, different
     // section stats, presence/absence of history) and must stay out of `stable`
@@ -585,11 +586,17 @@ fn append_chat_route_instructions(
         }
     } else if route == ChatRoute::CurrentSectionUnavailable {
         // Ungrounded-answer policy: reliable source text is missing, but the
-        // user still deserves an answer. Mandatory disclosure instead of a
-        // refusal; supplied partial evidence stays preferred.
-        system_content.variable.push_str(
-            "\n\nThe user asked about their current reading position, but the application could not supply reliable section source text (the index may still be building, or this book's format does not support it). Do not claim to have loaded the section. Still answer as helpfully as you can: prefer any evidence supplied in this conversation (a visible reading area, a quoted selection), and beyond that draw on your own knowledge of this book if you are confident you know it. You MUST open your answer with one brief sentence disclosing that it is not based on the book's actual text. If you do not know this book well enough, say so plainly and suggest selecting a passage — never invent plot details, quotes, or page contents.",
-        );
+        // user still deserves an answer. Under spoiler protection, never invite
+        // outside book knowledge that could spoil unread chapters.
+        if spoiler_guard_active {
+            system_content.variable.push_str(
+                "\n\nThe user asked about their current reading position, but the application could not supply reliable section source text (the index may still be building, or this book's format does not support it). Do not claim to have loaded the section. Spoiler protection is active: answer only from the read content and any evidence supplied in this conversation (such as the visible reading area or a quoted selection), and do not speculate about, infer, or reveal unread parts of the book. You MUST open your answer with one brief sentence disclosing that the section text is unavailable. If the supplied evidence does not cover the question, say so plainly and suggest selecting a passage — never invent plot details, quotes, or page contents.",
+            );
+        } else {
+            system_content.variable.push_str(
+                "\n\nThe user asked about their current reading position, but the application could not supply reliable section source text (the index may still be building, or this book's format does not support it). Do not claim to have loaded the section. Still answer as helpfully as you can: prefer any evidence supplied in this conversation (a visible reading area, a quoted selection), and beyond that draw on your own knowledge of this book if you are confident you know it. You MUST open your answer with one brief sentence disclosing that it is not based on the book's actual text. If you do not know this book well enough, say so plainly and suggest selecting a passage — never invent plot details, quotes, or page contents.",
+            );
+        }
         if live_scope_ambiguous {
             system_content.variable.push_str(
                 " In this case the table of contents maps several entries to one source file, so the chapter boundaries are ambiguous; avoid claims about where this chapter starts or ends.",
@@ -606,16 +613,28 @@ fn append_chat_route_instructions(
             append_viewport_evidence(system_content, viewport_text);
         }
     } else if route == ChatRoute::WholeBookUnavailable {
-        system_content.variable.push_str(
-            "\n\nThe user asked about the whole book, but no reliable original-text source bundle is available. Do not pretend to quote or scan the text. Still answer as helpfully as you can from your own knowledge of this book if you are confident you know it, and from any evidence supplied in this conversation. You MUST open your answer with one brief sentence disclosing that it is not based on the book's actual text. If you do not know this book well enough, say so plainly — never invent plot details or quotes.",
-        );
+        if spoiler_guard_active {
+            system_content.variable.push_str(
+                "\n\nThe user asked about the whole book, but no reliable original-text source bundle is available. Do not pretend to quote or scan the text. Spoiler protection is active: answer only from the read content and any evidence supplied in this conversation, and do not speculate about, infer, or reveal unread parts of the book. You MUST open your answer with one brief sentence disclosing that the book's indexed text is unavailable under spoiler protection. Never invent plot details or quotes.",
+            );
+        } else {
+            system_content.variable.push_str(
+                "\n\nThe user asked about the whole book, but no reliable original-text source bundle is available. Do not pretend to quote or scan the text. Still answer as helpfully as you can from your own knowledge of this book if you are confident you know it, and from any evidence supplied in this conversation. You MUST open your answer with one brief sentence disclosing that it is not based on the book's actual text. If you do not know this book well enough, say so plainly — never invent plot details or quotes.",
+            );
+        }
         if let Some(viewport_text) = viewport_text {
             append_viewport_evidence(system_content, viewport_text);
         }
     } else if route == ChatRoute::WholeBookVocabularyUnavailable {
-        system_content.variable.push_str(
-            "\n\nThe user requested a whole-book vocabulary scan, but a complete original-text source bundle is unavailable, so an actual scan is impossible. Do not fabricate a scan or claim coverage. If you know this book, you may offer a short list of words such a book is likely to make difficult, clearly presented as recalled examples from general knowledge rather than as a scan of the text, with a brief opening disclosure. Otherwise explain that a scan needs the book's index and suggest scanning the current chapter or a selection instead.",
-        );
+        if spoiler_guard_active {
+            system_content.variable.push_str(
+                "\n\nThe user requested a whole-book vocabulary scan, but a complete original-text source bundle is unavailable, so an actual scan is impossible. Do not fabricate a scan or claim coverage. Spoiler protection is active: answer only from the read content and any evidence supplied in this conversation, and do not speculate about or reveal vocabulary or details from unread parts of the book. Explain briefly that a whole-book scan is unavailable without the book's index under spoiler protection, and suggest scanning the current chapter or a selection instead.",
+            );
+        } else {
+            system_content.variable.push_str(
+                "\n\nThe user requested a whole-book vocabulary scan, but a complete original-text source bundle is unavailable, so an actual scan is impossible. Do not fabricate a scan or claim coverage. If you know this book, you may offer a short list of words such a book is likely to make difficult, clearly presented as recalled examples from general knowledge rather than as a scan of the text, with a brief opening disclosure. Otherwise explain that a scan needs the book's index and suggest scanning the current chapter or a selection instead.",
+            );
+        }
         if let Some(viewport_text) = viewport_text {
             append_viewport_evidence(system_content, viewport_text);
         }
@@ -633,6 +652,31 @@ fn append_chat_route_instructions(
     // small fraction of the stable block, and ordering correctness matters more.
     system_content.variable.push_str(ANSWER_DISCIPLINE);
     system_content.variable.push_str(MARKUP_GUIDE);
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn append_chat_route_instructions(
+    system_content: &mut SystemContent,
+    route: ChatRoute,
+    section_context: Option<&SectionContextMetadata>,
+    viewport_text: Option<&str>,
+    live_scope_ambiguous: bool,
+    quoted_reply: bool,
+    selection: SelectionState,
+    has_history: bool,
+) {
+    append_chat_route_instructions_with_spoiler(
+        system_content,
+        route,
+        section_context,
+        viewport_text,
+        live_scope_ambiguous,
+        quoted_reply,
+        selection,
+        has_history,
+        false,
+    );
 }
 
 /// What the model is told when the reader asks about the whole book while its
@@ -1011,6 +1055,7 @@ pub async fn ai_chat(
     // look past a cooldown it recorded itself.
     retry: Option<bool>,
     scope_override: Option<String>,
+    current_cfi: Option<String>,
     viewport_text: Option<String>,
     // The single word this turn is about, when the reader arrived here by
     // tapping 追问 on a lookup, a translation, or a word explanation. The
@@ -1244,8 +1289,12 @@ pub async fn ai_chat(
             // whole-section `Section` cutoff `resolve_cutoff` gives every
             // other caller (MCP tools included) when it can't be. See
             // `resolve_chat_cutoff`'s doc comment.
-            let resolution =
-                grounding::spoiler::resolve_chat_cutoff(&db, book_id, viewport_text.as_deref())?;
+            let resolution = grounding::spoiler::resolve_chat_cutoff_with_cfi(
+                &db,
+                book_id,
+                current_cfi.as_deref(),
+                viewport_text.as_deref(),
+            )?;
             if spoiler_override.unwrap_or(false) {
                 (false, None, resolution.progress)
             } else {
@@ -1388,7 +1437,12 @@ pub async fn ai_chat(
                             // lexical arm, chosen a few lines down, ever consults it).
                             let mut alias_resolution = {
                                 let conn = db.reader();
-                                grounding::aliases::resolve(&conn, &book_id, &query)?
+                                grounding::aliases::resolve_with_cutoff(
+                                    &conn,
+                                    &book_id,
+                                    &query,
+                                    spoiler_cutoff,
+                                )?
                             };
                             if let Some(payload) = alias_disclosure_payload(&alias_resolution) {
                                 let event_name = format!("ai-alias-resolution-{request_id}");
@@ -1503,11 +1557,12 @@ pub async fn ai_chat(
                             let matched_descriptions = match query_vector.as_deref() {
                                 Some(vector) => {
                                     let conn = db.reader();
-                                    grounding::aliases::resolve_descriptions(
+                                    grounding::aliases::resolve_descriptions_with_cutoff(
                                         &conn,
                                         &book_id,
                                         vector,
                                         &mut alias_resolution,
+                                        spoiler_cutoff,
                                     )
                                     .unwrap_or_else(|error| {
                                         log::warn!("description alias resolution failed: {error}");
@@ -1616,8 +1671,10 @@ pub async fn ai_chat(
                     {
                         overview = match spoiler_cutoff {
                             Some(cutoff) => {
-                                grounding::summarize::load_section_overview(&db, book_id, cutoff)
-                                    .unwrap_or(None)
+                                grounding::summarize::load_section_overview_before_current(
+                                    &db, book_id, cutoff,
+                                )
+                                .unwrap_or(None)
                             }
                             None => grounding::summarize::load_book_overview(&db, book_id)
                                 .unwrap_or(None),
@@ -1752,12 +1809,7 @@ pub async fn ai_chat(
                 &db,
                 word,
                 book_id.as_deref().unwrap_or_default(),
-                // No live position to hand over: this command never receives
-                // one in the shape `cutoff_for_position` parses. `find_quotes`
-                // falls back to the book's saved `current_cfi`, which the
-                // reader writes continuously, so it trails the live position by
-                // at most a page.
-                None,
+                current_cfi.as_deref(),
             )
             .unwrap_or_default();
             build_quote_block(&candidates)
@@ -1769,7 +1821,7 @@ pub async fn ai_chat(
     // that prefix each turn — the exact cost caching exists to avoid.
     system_content.variable.push_str(&quote_block);
 
-    append_chat_route_instructions(
+    append_chat_route_instructions_with_spoiler(
         &mut system_content,
         route,
         section_context.as_ref(),
@@ -1778,6 +1830,7 @@ pub async fn ai_chat(
         quoted_reply,
         selection,
         history.len() > 1,
+        spoiler_guard_active,
     );
     // Asked about the whole book while its overview is being written: the
     // answer goes without it, says why, and is marked so it can be re-asked.
@@ -3027,5 +3080,90 @@ mod tests {
         );
         assert_eq!(section_inheritance.effective_section_index, Some(1));
         assert!(section_inheritance.allow_carried_selection);
+    }
+
+    #[test]
+    fn unavailable_routes_forbid_own_knowledge_when_spoiler_guard_is_active() {
+        for route in [
+            ChatRoute::WholeBookUnavailable,
+            ChatRoute::CurrentSectionUnavailable,
+            ChatRoute::WholeBookVocabularyUnavailable,
+        ] {
+            let mut guarded = SystemContent {
+                stable: String::new(),
+                variable: String::new(),
+            };
+            append_chat_route_instructions_with_spoiler(
+                &mut guarded,
+                route,
+                None,
+                None,
+                false,
+                false,
+                SelectionState::Missing,
+                false,
+                true,
+            );
+            assert!(
+                !guarded.variable.contains("own knowledge"),
+                "spoiler guard must strip own-knowledge fallback for {route:?}"
+            );
+            assert!(
+                !guarded.variable.contains("general knowledge"),
+                "spoiler guard must strip general-knowledge fallback for {route:?}"
+            );
+            assert!(
+                guarded.variable.contains("Spoiler protection is active"),
+                "spoiler guard rule must be explicit for {route:?}"
+            );
+            assert!(
+                guarded.variable.contains("unread parts of the book"),
+                "unread-parts prohibition must be present for {route:?}"
+            );
+
+            let mut open = SystemContent {
+                stable: String::new(),
+                variable: String::new(),
+            };
+            append_chat_route_instructions_with_spoiler(
+                &mut open,
+                route,
+                None,
+                None,
+                false,
+                false,
+                SelectionState::Missing,
+                false,
+                false,
+            );
+            let expects_knowledge = if route == ChatRoute::WholeBookVocabularyUnavailable {
+                "general knowledge"
+            } else {
+                "own knowledge"
+            };
+            assert!(
+                open.variable.contains(expects_knowledge),
+                "spoiler guard off must keep existing fallback for {route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ai_chat_effective_cfi_prefers_live_position_over_saved_db_position() {
+        assert_eq!(
+            grounding::spoiler::select_effective_cfi(
+                Some("epubcfi(/6/10!/4/2:0)"),
+                Some("epubcfi(/6/4!/4/2:0)"),
+            ),
+            Some("epubcfi(/6/10!/4/2:0)"),
+        );
+        assert_eq!(
+            grounding::spoiler::select_effective_cfi(None, Some("epubcfi(/6/4!/4/2:0)")),
+            Some("epubcfi(/6/4!/4/2:0)"),
+        );
+        assert_eq!(
+            grounding::spoiler::select_effective_cfi(Some("  "), Some("textloc:v2:100:200")),
+            Some("textloc:v2:100:200"),
+        );
     }
 }

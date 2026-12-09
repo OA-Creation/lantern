@@ -530,9 +530,11 @@ impl LanternMcpHandler {
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let safe_overview = if resolution.active {
             match resolution.cutoff {
-                Some(cutoff) => {
-                    grounding::summarize::load_section_overview(&self.state.db, &book_id, cutoff)
-                }
+                Some(cutoff) => grounding::summarize::load_section_overview_before_current(
+                    &self.state.db,
+                    &book_id,
+                    cutoff,
+                ),
                 None => Ok(None),
             }
         } else {

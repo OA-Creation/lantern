@@ -3862,6 +3862,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   currentScopeStartIndex={currentScope.start}
                   currentScopeEndIndex={currentScope.end}
                   currentScopeAmbiguous={currentScope.ambiguous}
+                  currentCfi={liveLocation ?? book.current_cfi ?? undefined}
                   getViewportText={getViewportText}
                   getSelectionQuote={getSelectionQuote}
                   context={aiContext}

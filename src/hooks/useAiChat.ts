@@ -956,6 +956,8 @@ interface BookContext {
   scopeStartIndex?: number;
   scopeEndIndex?: number;
   scopeAmbiguous?: boolean;
+  /** Live reader position (CFI / textloc) sent per request for spoiler cutoff. */
+  currentCfi?: string;
   /** Text currently visible in the reader, captured at send time. */
   getViewportText?: () => string | undefined;
 }
@@ -1782,6 +1784,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
           retry: options?.retry ?? false,
           focusWord: options?.focusWord ?? null,
           scopeOverride,
+          currentCfi: bookContext?.currentCfi ?? null,
           viewportText,
           chatId: currentChatId,
           replaceMessageId: continuing ? null : targetAssistant?.dbId ?? null,
@@ -1824,7 +1827,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       }
       return true;
     },
-    [bookId, bookContext?.title, bookContext?.author, bookContext?.chapter, bookContext?.sectionIndex, bookContext?.scopeStartIndex, bookContext?.scopeEndIndex, bookContext?.scopeAmbiguous, getViewportText, createChat, prepareBookOverview, refreshChats, summariesAuto, detachActiveStream, loadChat]
+    [bookId, bookContext?.title, bookContext?.author, bookContext?.chapter, bookContext?.sectionIndex, bookContext?.scopeStartIndex, bookContext?.scopeEndIndex, bookContext?.scopeAmbiguous, bookContext?.currentCfi, getViewportText, createChat, prepareBookOverview, refreshChats, summariesAuto, detachActiveStream, loadChat]
   );
 
   const retryWithWholeBook = useCallback((assistantId: string) => {

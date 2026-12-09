@@ -18,6 +18,32 @@ pub(crate) fn parse_text_offset(value: &str) -> Option<i64> {
     value.strip_prefix("textloc:")?.parse::<i64>().ok()
 }
 
+/// Parse a text-book location using the `end` offset of `textloc:v2:start:end`
+/// so content visible in the lower half of the viewport counts as read. Falls
+/// back to `start` when `end` is absent or invalid, and supports legacy
+/// `textloc:<offset>`.
+pub(crate) fn parse_text_offset_end(value: &str) -> Option<i64> {
+    if let Some(rest) = value.strip_prefix("textloc:v2:") {
+        let mut parts = rest.split(':');
+        let start = parts.next()?.parse::<i64>().ok()?;
+        let end = parts.next().and_then(|part| part.parse::<i64>().ok());
+        return Some(end.map_or(start, |end| end.max(start)));
+    }
+    value.strip_prefix("textloc:")?.parse::<i64>().ok()
+}
+
+/// Choose the live reader CFI when present and non-blank; otherwise fall back
+/// to the persisted DB `current_cfi`.
+pub(crate) fn select_effective_cfi<'a>(
+    live_cfi: Option<&'a str>,
+    db_cfi: Option<&'a str>,
+) -> Option<&'a str> {
+    live_cfi
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| db_cfi.map(str::trim).filter(|value| !value.is_empty()))
+}
+
 pub(crate) fn parse_spine_section(value: &str) -> Option<i64> {
     let prefix = value.strip_prefix("epubcfi(/6/")?;
     let number = prefix
@@ -37,20 +63,289 @@ pub(crate) fn cutoff_for_position(render_format: &str, current_cfi: Option<&str>
     }
 }
 
+fn cutoff_for_chat_position(render_format: &str, current_cfi: Option<&str>) -> SpoilerCutoff {
+    let current_cfi = current_cfi.unwrap_or_default();
+    if render_format == "text" {
+        SpoilerCutoff::Character(parse_text_offset_end(current_cfi).unwrap_or(0).max(0))
+    } else {
+        SpoilerCutoff::Section(parse_spine_section(current_cfi).unwrap_or(0).max(0))
+    }
+}
+
 fn normalize_for_match(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Pure: locate which chunk contains the START of `visible_context` inside
-/// `chunks` (chunk_index, text pairs, ordered by chunk_index and belonging
-/// to one section), matching after whitespace normalization because the
-/// reader's live-extracted text and the indexer's stored text can disagree
-/// on whitespace. Returns `None` when `visible_context` is empty or cannot
-/// be found — callers must fall back to their own conservative or permissive
-/// default rather than treating "not found" as "nothing to hide."
-pub(crate) fn locate_visible_context_chunk(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchAnchor {
+    Start,
+    End,
+}
+
+const FUZZY_MAX_HAYSTACK_CHARS: usize = 60_000;
+const FUZZY_PROBE_CHARS: usize = 96;
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2A6DF}'
+            | '\u{3005}'
+    )
+}
+
+fn is_kana_or_bopomofo(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{3100}'..='\u{312F}'
+            | '\u{31A0}'..='\u{31BF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF65}'..='\u{FF9F}'
+            | '\u{02C7}'
+            | '\u{02CA}'
+            | '\u{02CB}'
+            | '\u{02D9}'
+    )
+}
+
+fn is_pinyin_tone_char(ch: char) -> bool {
+    matches!(
+        ch,
+        'ā' | 'á'
+            | 'ǎ'
+            | 'à'
+            | 'ē'
+            | 'é'
+            | 'ě'
+            | 'è'
+            | 'ī'
+            | 'í'
+            | 'ǐ'
+            | 'ì'
+            | 'ō'
+            | 'ó'
+            | 'ǒ'
+            | 'ò'
+            | 'ū'
+            | 'ú'
+            | 'ǔ'
+            | 'ù'
+            | 'ǖ'
+            | 'ǘ'
+            | 'ǚ'
+            | 'ǜ'
+            | 'ü'
+            | 'Ā'
+            | 'Á'
+            | 'Ǎ'
+            | 'À'
+            | 'Ē'
+            | 'É'
+            | 'Ě'
+            | 'È'
+            | 'Ī'
+            | 'Í'
+            | 'Ǐ'
+            | 'Ì'
+            | 'Ō'
+            | 'Ó'
+            | 'Ǒ'
+            | 'Ò'
+            | 'Ū'
+            | 'Ú'
+            | 'Ǔ'
+            | 'Ù'
+            | 'Ǖ'
+            | 'Ǘ'
+            | 'Ǚ'
+            | 'Ǜ'
+            | 'Ü'
+    )
+}
+
+fn is_ruby_annotation_body(slice: &[char]) -> bool {
+    if slice.is_empty() || slice.len() > 24 {
+        return false;
+    }
+    let non_space: Vec<char> = slice
+        .iter()
+        .copied()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    if non_space.is_empty() {
+        return false;
+    }
+    if non_space.iter().all(|&ch| is_kana_or_bopomofo(ch)) {
+        return true;
+    }
+    let has_tone = non_space.iter().any(|&ch| is_pinyin_tone_char(ch));
+    has_tone
+        && non_space
+            .iter()
+            .all(|&ch| ch.is_ascii_alphabetic() || is_pinyin_tone_char(ch) || ch == '\'')
+}
+
+fn strip_ruby_annotations(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    let mut in_interlinear_ruby = false;
+    let mut last_emitted: Option<char> = None;
+
+    while index < chars.len() {
+        let ch = chars[index];
+        match ch {
+            '\u{FFF9}' => {
+                index += 1;
+                continue;
+            }
+            '\u{FFFA}' => {
+                in_interlinear_ruby = true;
+                index += 1;
+                continue;
+            }
+            '\u{FFFB}' => {
+                in_interlinear_ruby = false;
+                index += 1;
+                continue;
+            }
+            _ if in_interlinear_ruby => {
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        let closing = match ch {
+            '(' => Some(')'),
+            '（' => Some('）'),
+            '《' => Some('》'),
+            _ => None,
+        };
+        if let Some(close_ch) = closing.filter(|_| last_emitted.is_some_and(is_cjk_char)) {
+            let search_end = (index + 1 + 25).min(chars.len());
+            if let Some(rel_close) = chars[index + 1..search_end]
+                .iter()
+                .position(|&candidate| candidate == close_ch)
+            {
+                let inner = &chars[index + 1..index + 1 + rel_close];
+                if is_ruby_annotation_body(inner) {
+                    index += rel_close + 2;
+                    continue;
+                }
+            }
+        }
+
+        out.push(ch);
+        if !ch.is_whitespace() {
+            last_emitted = Some(ch);
+        }
+        index += 1;
+    }
+    out
+}
+
+/// Loose normalization for fallback matching when live DOM text and indexed
+/// chunk text disagree on whitespace, full/half-width forms, typographic
+/// punctuation, or ruby/furigana annotations.
+fn normalize_loose(value: &str) -> Vec<char> {
+    let cleaned = strip_ruby_annotations(value);
+    let mut out = Vec::with_capacity(cleaned.len());
+    for ch in cleaned.chars() {
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'
+            )
+        {
+            continue;
+        }
+        let mapped = match ch {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            '。' | '…' => '.',
+            '、' => ',',
+            '“' | '”' | '「' | '」' | '『' | '』' => '"',
+            '‘' | '’' => '\'',
+            '—' | '–' | '―' => '-',
+            other => other,
+        };
+        for lower in mapped.to_lowercase() {
+            out.push(lower);
+        }
+    }
+    out
+}
+
+fn find_subslice(haystack: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Semi-global Levenshtein (Seller's algorithm): finds the best approximate
+/// match of `needle` inside `haystack`, returning `(start, end_exclusive)` in
+/// char indices when edit distance is within the allowed threshold.
+fn fuzzy_find_subslice(haystack: &[char], needle: &[char]) -> Option<(usize, usize)> {
+    let m = needle.len();
+    let n = haystack.len();
+    if m < 4 || n == 0 || n > FUZZY_MAX_HAYSTACK_CHARS {
+        return None;
+    }
+    let max_errors = if m < 12 { m / 4 } else { m / 3 };
+    if max_errors == 0 {
+        return None;
+    }
+
+    let mut prev_dp = vec![0_usize; n + 1];
+    let mut curr_dp = vec![0_usize; n + 1];
+    let mut prev_start: Vec<usize> = (0..=n).collect();
+    let mut curr_start = vec![0_usize; n + 1];
+
+    for (i, &needle_ch) in needle.iter().enumerate() {
+        curr_dp[0] = i + 1;
+        curr_start[0] = 0;
+        for (j, &hay_ch) in haystack.iter().enumerate() {
+            let sub = prev_dp[j] + usize::from(needle_ch != hay_ch);
+            let del = prev_dp[j + 1] + 1;
+            let ins = curr_dp[j] + 1;
+            if sub <= del && sub <= ins {
+                curr_dp[j + 1] = sub;
+                curr_start[j + 1] = prev_start[j];
+            } else if del <= ins {
+                curr_dp[j + 1] = del;
+                curr_start[j + 1] = prev_start[j + 1];
+            } else {
+                curr_dp[j + 1] = ins;
+                curr_start[j + 1] = curr_start[j];
+            }
+        }
+        std::mem::swap(&mut prev_dp, &mut curr_dp);
+        std::mem::swap(&mut prev_start, &mut curr_start);
+    }
+
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (j, (&errors, &start)) in prev_dp.iter().zip(prev_start.iter()).enumerate().skip(1) {
+        if errors <= max_errors
+            && start < j
+            && best.is_none_or(|(best_errors, _, _)| errors < best_errors)
+        {
+            best = Some((errors, start, j));
+        }
+    }
+    best.map(|(_, start, end)| (start, end))
+}
+
+fn locate_visible_context_chunk_with_anchor(
     chunks: &[(i64, String)],
     visible_context: &str,
+    anchor: MatchAnchor,
 ) -> Option<i64> {
     let needle = normalize_for_match(visible_context);
     if needle.is_empty() {
@@ -59,18 +354,90 @@ pub(crate) fn locate_visible_context_chunk(
     let mut haystack = String::new();
     let mut chunk_offsets = Vec::with_capacity(chunks.len());
     for (chunk_index, text) in chunks {
-        chunk_offsets.push((haystack.len(), *chunk_index));
+        let normalized = normalize_for_match(text);
+        if normalized.is_empty() {
+            continue;
+        }
         if !haystack.is_empty() {
             haystack.push(' ');
         }
-        haystack.push_str(&normalize_for_match(text));
+        chunk_offsets.push((haystack.len(), *chunk_index));
+        haystack.push_str(&normalized);
     }
-    let match_start = haystack.find(&needle)?;
-    chunk_offsets
+    if let Some(match_start) = haystack.find(&needle) {
+        let target = match anchor {
+            MatchAnchor::Start => match_start,
+            MatchAnchor::End => match_start + needle.len() - 1,
+        };
+        return chunk_offsets
+            .iter()
+            .rev()
+            .find(|(start, _)| *start <= target)
+            .map(|(_, chunk_index)| *chunk_index);
+    }
+
+    let loose_needle = normalize_loose(visible_context);
+    if loose_needle.is_empty() {
+        return None;
+    }
+    let mut loose_haystack = Vec::new();
+    let mut loose_offsets = Vec::with_capacity(chunks.len());
+    for (chunk_index, text) in chunks {
+        let normalized = normalize_loose(text);
+        if normalized.is_empty() {
+            continue;
+        }
+        loose_offsets.push((loose_haystack.len(), *chunk_index));
+        loose_haystack.extend(normalized);
+    }
+    if loose_haystack.is_empty() {
+        return None;
+    }
+    let span = if let Some(start) = find_subslice(&loose_haystack, &loose_needle) {
+        Some((start, start + loose_needle.len()))
+    } else {
+        let probe = if loose_needle.len() > FUZZY_PROBE_CHARS {
+            match anchor {
+                MatchAnchor::Start => &loose_needle[..FUZZY_PROBE_CHARS],
+                MatchAnchor::End => &loose_needle[loose_needle.len() - FUZZY_PROBE_CHARS..],
+            }
+        } else {
+            &loose_needle[..]
+        };
+        fuzzy_find_subslice(&loose_haystack, probe)
+    };
+    let (match_start, match_end) = span?;
+    let target = match anchor {
+        MatchAnchor::Start => match_start,
+        MatchAnchor::End => match_end.saturating_sub(1),
+    };
+    loose_offsets
         .iter()
         .rev()
-        .find(|(start, _)| *start <= match_start)
+        .find(|(start, _)| *start <= target)
         .map(|(_, chunk_index)| *chunk_index)
+}
+
+/// Pure: locate which chunk contains the START of `visible_context` inside
+/// `chunks` (chunk_index, text pairs, ordered by chunk_index and belonging
+/// to one section), matching after whitespace normalization and falling back
+/// to loose/fuzzy normalization. Returns `None` when `visible_context` is
+/// empty or cannot be found.
+pub(crate) fn locate_visible_context_chunk(
+    chunks: &[(i64, String)],
+    visible_context: &str,
+) -> Option<i64> {
+    locate_visible_context_chunk_with_anchor(chunks, visible_context, MatchAnchor::Start)
+}
+
+/// Pure: locate which chunk contains the END of `visible_context` inside
+/// `chunks`, so text visible in the lower half of the reader's viewport counts
+/// as read for chat spoiler protection.
+pub(crate) fn locate_visible_context_end_chunk(
+    chunks: &[(i64, String)],
+    visible_context: &str,
+) -> Option<i64> {
+    locate_visible_context_chunk_with_anchor(chunks, visible_context, MatchAnchor::End)
 }
 
 pub(crate) fn section_chunk_texts(
@@ -105,6 +472,22 @@ pub(crate) fn locate_section_chunk_index(
         .filter(|value| !value.is_empty())?;
     let chunks = section_chunk_texts(conn, book_id, section).ok()?;
     locate_visible_context_chunk(&chunks, visible_context)
+}
+
+/// Locate the chunk containing the END of `visible_context` within `section`'s
+/// indexed chunks, used by chat so sentences in the lower half of the visible
+/// viewport count as already read.
+pub(crate) fn locate_section_end_chunk_index(
+    conn: &Connection,
+    book_id: &str,
+    section: i64,
+    visible_context: Option<&str>,
+) -> Option<i64> {
+    let visible_context = visible_context
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let chunks = section_chunk_texts(conn, book_id, section).ok()?;
+    locate_visible_context_end_chunk(&chunks, visible_context)
 }
 
 /// The cutoff for something shown beside the page rather than asked of it
@@ -237,10 +620,34 @@ pub fn resolve_cutoff(db: &Db, book_id: &str) -> AppResult<SpoilerResolution> {
 ///
 /// Only `Section` cutoffs are ever narrowed; `Character` (txt/PDF) passes
 /// through unchanged, since it is already exact.
+#[cfg(test)]
 pub fn resolve_chat_cutoff(
     db: &Db,
     book_id: &str,
     viewport_text: Option<&str>,
+) -> AppResult<SpoilerResolution> {
+    resolve_chat_cutoff_inner(db, book_id, None, viewport_text, false)
+}
+
+/// Chat's live entry point: prefers the reader's live `current_cfi` over the
+/// persisted database `current_cfi`, takes the `end` offset for TXT
+/// `textloc:v2:start:end`, and anchors EPUB viewport matching to the end of
+/// the visible text.
+pub fn resolve_chat_cutoff_with_cfi(
+    db: &Db,
+    book_id: &str,
+    current_cfi: Option<&str>,
+    viewport_text: Option<&str>,
+) -> AppResult<SpoilerResolution> {
+    resolve_chat_cutoff_inner(db, book_id, current_cfi, viewport_text, true)
+}
+
+fn resolve_chat_cutoff_inner(
+    db: &Db,
+    book_id: &str,
+    live_cfi: Option<&str>,
+    viewport_text: Option<&str>,
+    use_text_end: bool,
 ) -> AppResult<SpoilerResolution> {
     let conn = db.reader();
     let enabled = guard_enabled(&conn, book_id)?;
@@ -258,11 +665,16 @@ pub fn resolve_chat_cutoff(
             progress: position.progress.clamp(0, 100),
         });
     }
-    let mut cutoff = cutoff_for_position(&position.render_format, position.current_cfi.as_deref());
+    let effective_cfi = select_effective_cfi(live_cfi, position.current_cfi.as_deref());
+    let mut cutoff = if use_text_end {
+        cutoff_for_chat_position(&position.render_format, effective_cfi)
+    } else {
+        cutoff_for_position(&position.render_format, effective_cfi)
+    };
     if position.render_format == "epub" {
         if let SpoilerCutoff::Section(section) = cutoff {
             if let Some(chunk_index) =
-                locate_section_chunk_index(&conn, book_id, section, viewport_text)
+                locate_section_end_chunk_index(&conn, book_id, section, viewport_text)
             {
                 cutoff = SpoilerCutoff::SectionPrefix {
                     section,
@@ -484,5 +896,129 @@ mod tests {
         let resolution = resolve_chat_cutoff(&db, "book", Some("anything")).unwrap();
         assert!(!resolution.active);
         assert_eq!(resolution.cutoff, None);
+    }
+
+    #[test]
+    fn locate_visible_context_end_chunk_anchors_to_match_end_across_chunks() {
+        let chunks = vec![
+            (0_i64, "...she stepped into the room.".to_string()),
+            (1_i64, "Bob turned to greet her.".to_string()),
+            (2_i64, "Later that evening, a storm broke.".to_string()),
+        ];
+        // Viewport text spans chunk 0 into chunk 1: anchoring to the end
+        // admits chunk 1 (lower half of screen) without admitting chunk 2.
+        assert_eq!(
+            locate_visible_context_end_chunk(&chunks, "the room. Bob turned"),
+            Some(1)
+        );
+        // Single-chunk match must not bleed into the following chunk.
+        assert_eq!(
+            locate_visible_context_end_chunk(&chunks, "...she stepped into the room."),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn locate_visible_context_end_chunk_handles_fullwidth_whitespace_and_ruby_variants() {
+        let chunks = vec![
+            (0_i64, "第一章开始。Hello, World!".to_string()),
+            (1_i64, "漢字を読む物語が静かに始まる。".to_string()),
+            (2_i64, "尾声在这里。".to_string()),
+        ];
+        // Full-width ASCII, ideographic spaces, and extra spaces between CJK chars.
+        assert_eq!(
+            locate_visible_context_end_chunk(&chunks, "第 一 章　开始。Ｈｅｌｌｏ，　Ｗｏｒｌｄ！"),
+            Some(0)
+        );
+        // Parenthesized ruby/furigana annotations in viewport text.
+        assert_eq!(
+            locate_visible_context_end_chunk(&chunks, "漢字（かんじ）を読む物語が静かに始まる。"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn locate_visible_context_end_chunk_handles_fuzzy_inline_ruby_and_footnotes() {
+        let chunks = vec![
+            (0_i64, "Alice arrived at the manor before dusk.".to_string()),
+            (1_i64, "She began to explore the quiet halls.".to_string()),
+            (2_i64, "漢字を読む物語が静かに始まる。".to_string()),
+        ];
+        // Footnote superscript marker present in DOM but stripped by indexer.
+        assert_eq!(
+            locate_visible_context_end_chunk(&chunks, "She began¹ to explore the quiet halls."),
+            Some(1)
+        );
+        // Unparenthesized inline furigana leaked into DOM textContent.
+        assert_eq!(
+            locate_visible_context_end_chunk(&chunks, "漢字かんじを読よむ物語が静かに始まる。"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn parse_text_offset_end_prefers_end_of_textloc_v2_range() {
+        assert_eq!(parse_text_offset_end("textloc:v2:100:250"), Some(250));
+        assert_eq!(parse_text_offset_end("textloc:v2:100"), Some(100));
+        assert_eq!(parse_text_offset_end("textloc:42"), Some(42));
+        assert_eq!(parse_text_offset_end("invalid"), None);
+    }
+
+    #[test]
+    fn select_effective_cfi_prefers_non_empty_live_cfi_over_db_cfi() {
+        assert_eq!(
+            select_effective_cfi(Some("epubcfi(/6/12!/4/2:0)"), Some("epubcfi(/6/4!/4/2:0)")),
+            Some("epubcfi(/6/12!/4/2:0)")
+        );
+        assert_eq!(
+            select_effective_cfi(Some("   "), Some("epubcfi(/6/4!/4/2:0)")),
+            Some("epubcfi(/6/4!/4/2:0)")
+        );
+        assert_eq!(
+            select_effective_cfi(None, Some("epubcfi(/6/4!/4/2:0)")),
+            Some("epubcfi(/6/4!/4/2:0)")
+        );
+        assert_eq!(select_effective_cfi(None, None), None);
+    }
+
+    #[test]
+    fn chat_cutoff_with_cfi_prefers_live_cfi_and_anchors_viewport_end() {
+        let (_dir, db) = test_db();
+        // DB still holds stale section 1, while live CFI has moved to section 3.
+        insert_book(&db, "book", "epub", Some("epubcfi(/6/4!/4/2:0)"));
+        insert_chunk(&db, "book", 3, 10, "Alice arrived at the manor.");
+        insert_chunk(&db, "book", 3, 11, "She began to explore the halls.");
+        insert_chunk(&db, "book", 3, 12, "Something moved in the shadows.");
+
+        let resolution = resolve_chat_cutoff_with_cfi(
+            &db,
+            "book",
+            Some("epubcfi(/6/8!/4/2:9)"),
+            Some("at the manor. She began to explore"),
+        )
+        .unwrap();
+        assert!(resolution.active);
+        assert_eq!(
+            resolution.cutoff,
+            Some(SpoilerCutoff::SectionPrefix {
+                section: 3,
+                chunk_index: 11,
+            })
+        );
+    }
+
+    #[test]
+    fn chat_cutoff_with_cfi_uses_textloc_v2_end_offset_for_text_books() {
+        let (_dir, db) = test_db();
+        insert_book(&db, "text-book", "text", Some("textloc:v2:100:105"));
+        let resolution = resolve_chat_cutoff_with_cfi(
+            &db,
+            "text-book",
+            Some("textloc:v2:200:350"),
+            None,
+        )
+        .unwrap();
+        assert!(resolution.active);
+        assert_eq!(resolution.cutoff, Some(SpoilerCutoff::Character(350)));
     }
 }

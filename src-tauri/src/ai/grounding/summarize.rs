@@ -753,7 +753,11 @@ pub fn load_book_overview(db: &Db, book_id: &str) -> AppResult<Option<BookOvervi
     Ok(Some(BookOverview { content, sections }))
 }
 
-pub fn load_section_overview(
+/// Load read-section summaries bounded by `cutoff`, excluding the current
+/// section (`< s`) when `cutoff` is a coarse `SpoilerCutoff::Section(s)`
+/// fallback so a whole-chapter summary cannot leak the unread tail of the
+/// current chapter.
+pub fn load_section_overview_before_current(
     db: &Db,
     book_id: &str,
     cutoff: super::retrieve::SpoilerCutoff,
@@ -783,21 +787,19 @@ pub fn load_section_overview(
          GROUP BY s.id, s.section_index, s.section_title, s.content
          ORDER BY s.section_index",
     )?;
-    let sections = filter_section_overviews(
-        statement
-            .query_map(params![book_id, source_sha256], |row| {
-                Ok((
-                    SectionOverview {
-                        section_index: row.get("section_index")?,
-                        section_title: row.get("section_title")?,
-                        content: row.get("content")?,
-                    },
-                    row.get::<_, Option<i64>>("max_char_end")?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?,
-        cutoff,
-    );
+    let rows = statement
+        .query_map(params![book_id, source_sha256], |row| {
+            Ok((
+                SectionOverview {
+                    section_index: row.get("section_index")?,
+                    section_title: row.get("section_title")?,
+                    content: row.get("content")?,
+                },
+                row.get::<_, Option<i64>>("max_char_end")?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let sections = filter_section_overviews_before_current(rows, cutoff);
     if sections.is_empty() {
         return Ok(None);
     }
@@ -807,6 +809,7 @@ pub fn load_section_overview(
     }))
 }
 
+#[cfg(test)]
 fn filter_section_overviews(
     sections: Vec<(SectionOverview, Option<i64>)>,
     cutoff: super::retrieve::SpoilerCutoff,
@@ -817,6 +820,22 @@ fn filter_section_overviews(
             cutoff
                 .allows_complete_chunk(section.section_index, char_end)
                 .then_some(section)
+        })
+        .collect()
+}
+
+fn filter_section_overviews_before_current(
+    sections: Vec<(SectionOverview, Option<i64>)>,
+    cutoff: super::retrieve::SpoilerCutoff,
+) -> Vec<SectionOverview> {
+    sections
+        .into_iter()
+        .filter_map(|(section, char_end)| {
+            let allowed = match cutoff {
+                super::retrieve::SpoilerCutoff::Section(current) => section.section_index < current,
+                other => other.allows_complete_chunk(section.section_index, char_end),
+            };
+            allowed.then_some(section)
         })
         .collect()
 }
@@ -1071,5 +1090,57 @@ mod tests {
         assert_eq!(content, "gen 0");
         assert!(!edited);
         assert_eq!(stored(&db, "section", 7), None);
+    }
+
+    #[test]
+    fn section_fallback_overview_excludes_current_section() {
+        let rows = || {
+            vec![
+                (
+                    SectionOverview {
+                        section_index: 0,
+                        section_title: Some("One".into()),
+                        content: "First".into(),
+                    },
+                    Some(99),
+                ),
+                (
+                    SectionOverview {
+                        section_index: 1,
+                        section_title: Some("Two".into()),
+                        content: "Second".into(),
+                    },
+                    Some(199),
+                ),
+                (
+                    SectionOverview {
+                        section_index: 2,
+                        section_title: Some("Three".into()),
+                        content: "Third".into(),
+                    },
+                    Some(299),
+                ),
+            ]
+        };
+        let at_section_0 = filter_section_overviews_before_current(
+            rows(),
+            crate::ai::grounding::retrieve::SpoilerCutoff::Section(0),
+        );
+        assert!(at_section_0.is_empty());
+
+        let at_section_2 = filter_section_overviews_before_current(
+            rows(),
+            crate::ai::grounding::retrieve::SpoilerCutoff::Section(2),
+        );
+        let indices: Vec<i64> = at_section_2.iter().map(|item| item.section_index).collect();
+        assert_eq!(indices, vec![0, 1]);
+
+        // Character cutoffs keep their exact char_end boundary.
+        let by_char = filter_section_overviews_before_current(
+            rows(),
+            crate::ai::grounding::retrieve::SpoilerCutoff::Character(199),
+        );
+        let char_indices: Vec<i64> = by_char.iter().map(|item| item.section_index).collect();
+        assert_eq!(char_indices, vec![0, 1]);
     }
 }
