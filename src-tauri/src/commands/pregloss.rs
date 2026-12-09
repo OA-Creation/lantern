@@ -26,6 +26,7 @@ use tauri::{AppHandle, Runtime, State};
 use crate::ai::grounding::chunk::estimate_tokens;
 use crate::ai::grounding::extract::{BlockText, SectionText};
 use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
+use crate::commands::ai::learner::{cefr_rank, LearnerSettings, CEFR_LEVELS};
 use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss_select::{visible_for, VisiblePregloss};
 use crate::db::Db;
@@ -45,6 +46,8 @@ const MAX_OUTPUT_TOKENS: u32 = 4_000;
 /// Longest gloss kept, in chars. The prompt asks for at most eight 汉字; a
 /// little slack, then drop rather than truncate mid-word.
 const MAX_GLOSS_CHARS: usize = 12;
+/// The English gloss is asked for in at most four words.
+const MAX_ENGLISH_GLOSS_CHARS: usize = 32;
 const MAX_QUOTE_CHARS: usize = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,24 +134,80 @@ pub fn chunk_section(blocks: &[BlockText], budget: usize) -> Vec<PreglossChunk> 
     chunks
 }
 
+/// The prompt as a reader with default settings (Chinese, B1) gets it.
+#[cfg(test)]
 pub fn prompt(chunk: &PreglossChunk) -> Vec<ChatMessage> {
+    prompt_for(chunk, &LearnerSettings::default())
+}
+
+/// The level the model lists candidates from. For a reader at B1 or above,
+/// B1 is a superset on purpose: the local filter (`pregloss_select`) drops
+/// what they know, so a change of level never costs another call. It only
+/// filters what the model listed, so a reader below B1 would never see the
+/// B1 words; their list starts at their own level.
+pub(crate) fn superset_level(learner: &LearnerSettings) -> &'static str {
+    CEFR_LEVELS[cefr_rank(&learner.cefr).min(cefr_rank("B1"))]
+}
+
+/// What besides the chunk's text changes the answer: the gloss language and
+/// the superset level. `None` for Chinese glosses from B1, the rows every
+/// cache written before this existed holds, so they stay readable.
+pub(crate) fn cache_variant(learner: &LearnerSettings) -> Option<String> {
+    let language = if learner.explains_in_english() {
+        "en"
+    } else {
+        "zh"
+    };
+    let level = superset_level(learner);
+    (language != "zh" || level != "B1").then(|| format!("{language}-{level}"))
+}
+
+/// A chunk's cache key under a variant: its content hash, prefixed by the
+/// variant when there is one. Shared with `sentence_gloss`.
+pub(crate) fn variant_hash(hash: &str, variant: Option<&str>) -> String {
+    match variant {
+        Some(variant) => format!("{variant}:{hash}"),
+        None => hash.to_string(),
+    }
+}
+
+/// Whether a stored cache key belongs to this variant.
+pub(crate) fn in_variant(stored: &str, variant: Option<&str>) -> bool {
+    match (stored.split_once(':'), variant) {
+        (None, None) => true,
+        (Some((tag, _)), Some(variant)) => tag == variant,
+        _ => false,
+    }
+}
+
+pub(crate) fn prompt_for(chunk: &PreglossChunk, learner: &LearnerSettings) -> Vec<ChatMessage> {
+    let level = superset_level(learner);
+    let above = CEFR_LEVELS[cefr_rank(level) + 1];
+    let article = if level.starts_with('A') { "an" } else { "a" };
+    let gloss = if learner.explains_in_english() {
+        "its meaning in this sentence in simple English, at most 4 words"
+    } else {
+        "its meaning in this sentence in Simplified Chinese, at most 8 characters"
+    };
+    let reader = learner.reader();
     vec![
         ChatMessage {
             role: "system".to_string(),
-            content: "You prepare reading glosses for a Chinese adult reading an English book. \
-                From the passage, list every word or phrase that a B1-level reader might not \
-                understand in this sentence, and be generous: the app filters your list against \
-                the reader's own level later, so include anything at B2 or above. Skip proper \
-                names. Also include common words used in an uncommon sense here, and idioms or \
-                phrasal verbs whose meaning is not the sum of their parts; skip common words used \
-                in their common sense. Respond with only a JSON object, no prose, no markdown \
-                fences: {\"items\": [{\"quote\": <the exact text as it appears in the passage, \
-                copied character for character>, \"lemma\": <dictionary form>, \"kind\": \
-                \"new_word\" | \"rare_sense\" | \"idiom\", \"level\": <CEFR level this sense \
-                needs, A1-C2>, \"key\": <true if the sentence is hard to follow without it>, \
-                \"gloss\": <its meaning in this sentence in Simplified Chinese, at most 8 \
-                characters>}]}. List each quote once, the first time it appears."
-                .to_string(),
+            content: format!(
+                "You prepare reading glosses for {reader} reading an English book. \
+                From the passage, list every word or phrase that {article} {level}-level reader \
+                might not understand in this sentence, and be generous: the app filters your \
+                list against the reader's own level later, so include anything at {above} or \
+                above. Skip proper names. Also include common words used in an uncommon sense \
+                here, and idioms or phrasal verbs whose meaning is not the sum of their parts; \
+                skip common words used in their common sense. Respond with only a JSON object, \
+                no prose, no markdown fences: {{\"items\": [{{\"quote\": <the exact text as it \
+                appears in the passage, copied character for character>, \"lemma\": <dictionary \
+                form>, \"kind\": \"new_word\" | \"rare_sense\" | \"idiom\", \"level\": <CEFR \
+                level this sense needs, A1-C2>, \"key\": <true if the sentence is hard to follow \
+                without it>, \"gloss\": <{gloss}>}}]}}. List each quote once, the first time \
+                it appears."
+            ),
         },
         ChatMessage {
             role: "user".to_string(),
@@ -217,7 +276,22 @@ pub(crate) fn parse_level(value: &str) -> Option<String> {
 /// response; an item whose quote is not literally in the chunk is dropped
 /// because it could not be placed on the page anyway and is a sign the model
 /// made it up. Duplicate quotes keep the first.
+#[cfg(test)]
 pub fn parse_items(response: &str, chunk_text: &str) -> Vec<PreglossItem> {
+    parse_items_for(response, chunk_text, false)
+}
+
+/// As [`parse_items`], for glosses asked in English when `english`.
+pub(crate) fn parse_items_for(
+    response: &str,
+    chunk_text: &str,
+    english: bool,
+) -> Vec<PreglossItem> {
+    let max_gloss = if english {
+        MAX_ENGLISH_GLOSS_CHARS
+    } else {
+        MAX_GLOSS_CHARS
+    };
     let Ok(envelope) = serde_json::from_str::<RawEnvelope>(strip_code_fence(response)) else {
         return Vec::new();
     };
@@ -231,7 +305,7 @@ pub fn parse_items(response: &str, chunk_text: &str) -> Vec<PreglossItem> {
                 return None;
             }
             let gloss = clean(raw.gloss)?;
-            if gloss.chars().count() > MAX_GLOSS_CHARS {
+            if gloss.chars().count() > max_gloss {
                 return None;
             }
             let item = PreglossItem {
@@ -269,6 +343,7 @@ fn store(
     book_id: &str,
     section_index: i64,
     chunk: &PreglossChunk,
+    hash: &str,
     items: &[PreglossItem],
 ) -> AppResult<()> {
     let json = serde_json::to_string(items).map_err(|error| AppError::Other(error.to_string()))?;
@@ -281,7 +356,7 @@ fn store(
         params![
             book_id,
             section_index,
-            chunk.hash,
+            hash,
             PROMPT_VERSION,
             chunk.char_start,
             json,
@@ -305,17 +380,21 @@ where
     F: FnMut(Vec<ChatMessage>) -> Fut,
     Fut: Future<Output = AppResult<String>>,
 {
+    let learner = LearnerSettings::load(db);
+    let variant = cache_variant(&learner);
+    let english = learner.explains_in_english();
     let mut results = Vec::with_capacity(chunks.len());
     for chunk in chunks {
+        let hash = variant_hash(&chunk.hash, variant.as_deref());
         let hit = {
             let conn = db.reader();
-            cached(&conn, book_id, section_index, &chunk.hash)?
+            cached(&conn, book_id, section_index, &hash)?
         };
         let items = match hit {
             Some(items) => items,
             None => {
-                let items = match complete(prompt(chunk)).await {
-                    Ok(text) => parse_items(&text, &chunk.text),
+                let items = match complete(prompt_for(chunk, &learner)).await {
+                    Ok(text) => parse_items_for(&text, &chunk.text, english),
                     Err(error) => {
                         log::warn!(
                             "pregloss: chunk call failed for {book_id}#{section_index}: {error}"
@@ -328,7 +407,7 @@ where
                         .conn
                         .lock()
                         .map_err(|error| AppError::Other(error.to_string()))?;
-                    store(&conn, book_id, section_index, chunk, &items)?;
+                    store(&conn, book_id, section_index, chunk, &hash, &items)?;
                 }
                 items
             }
@@ -751,5 +830,100 @@ mod tests {
         assert!(mostly_latin(&english));
         assert!(!mostly_latin(&chinese));
         assert!(!mostly_latin(&[]));
+    }
+
+    fn set(db: &Db, pairs: &[(&str, &str)]) {
+        let conn = db.conn.lock().unwrap();
+        for (key, value) in pairs {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+    }
+
+    fn system_for(db: &Db) -> String {
+        let chunk = chunk_section(&[block(PASSAGE, 0)], CHUNK_TOKEN_BUDGET).remove(0);
+        prompt_for(&chunk, &LearnerSettings::load(db)).remove(0).content
+    }
+
+    #[test]
+    fn a_chinese_b1_reader_gets_the_prompt_unchanged() {
+        let (_dir, db) = setup();
+        set(&db, &[("language", "zh"), ("cefr_level", "B1")]);
+        let chunk = chunk_section(&[block(PASSAGE, 0)], CHUNK_TOKEN_BUDGET).remove(0);
+        assert_eq!(system_for(&db), prompt(&chunk)[0].content);
+        assert!(system_for(&db).starts_with(
+            "You prepare reading glosses for a Chinese adult reading an English book."
+        ));
+        assert!(system_for(&db).contains("a B1-level reader"));
+        assert_eq!(cache_variant(&LearnerSettings::load(&db)), None);
+    }
+
+    /// The B1 superset is filtered locally by the reader's own level; a
+    /// reader below B1 would never be shown the B1 words the model left out.
+    #[test]
+    fn a_reader_below_b1_gets_a_list_from_their_own_level() {
+        let (_dir, db) = setup();
+        set(&db, &[("language", "zh"), ("cefr_level", "A2")]);
+        let system = system_for(&db);
+        assert!(system.contains("an A2-level reader"), "{system}");
+        assert!(system.contains("include anything at B1 or above"), "{system}");
+        set(&db, &[("cefr_level", "C1")]);
+        assert!(system_for(&db).contains("a B1-level reader"));
+        assert!(system_for(&db).contains("anything at B2 or above"));
+    }
+
+    #[test]
+    fn an_english_reader_gets_english_glosses_cached_apart() {
+        let (_dir, db) = setup();
+        let chunks = chunk_section(&[block(PASSAGE, 0)], CHUNK_TOKEN_BUDGET);
+        let english = r#"{"items":[{"quote":"gaunt","lemma":"gaunt","kind":"new_word","level":"C1","key":true,"gloss":"very thin, tired"}]}"#;
+        let chinese = r#"{"items":[{"quote":"gaunt","lemma":"gaunt","kind":"new_word","level":"C1","key":true,"gloss":"憔悴的"}]}"#;
+        let calls = Cell::new(0);
+        let run = |answer: &'static str, expect: &'static str| {
+            futures::executor::block_on(ensure_chunks(&db, "book1", 0, &chunks, |messages| {
+                calls.set(calls.get() + 1);
+                assert!(messages[0].content.contains(expect), "{}", messages[0].content);
+                async move { Ok(answer.to_string()) }
+            }))
+            .unwrap()
+        };
+        run(chinese, "Simplified Chinese");
+        set(
+            &db,
+            &[("language", "en"), ("explanation_mode", "english_by_level")],
+        );
+        let items = run(english, "in simple English, at most 4 words");
+        assert_eq!(calls.get(), 2, "another language is another cache key");
+        assert_eq!(items[0].items[0].gloss, "very thin, tired");
+        assert!(system_for(&db).starts_with("You prepare reading glosses for an adult reading"));
+        let shown = visible_for(&db, "book1", 0).unwrap();
+        assert!(shown.iter().all(|item| item.gloss != "憔悴的"));
+        // Back to Chinese: the first rows are still there, no new call.
+        set(&db, &[("explanation_mode", "adaptive_bilingual")]);
+        run(chinese, "Simplified Chinese");
+        assert_eq!(calls.get(), 2);
+        let shown = visible_for(&db, "book1", 0).unwrap();
+        assert!(shown.iter().all(|item| item.gloss != "very thin, tired"));
+    }
+
+    #[test]
+    fn rows_written_before_variants_belong_to_the_default_one() {
+        assert_eq!(variant_hash("abc", None), "abc");
+        assert_eq!(variant_hash("abc", Some("en-B1")), "en-B1:abc");
+        assert!(in_variant("abc", None));
+        assert!(!in_variant("abc", Some("en-B1")));
+        assert!(in_variant("en-B1:abc", Some("en-B1")));
+        assert!(!in_variant("en-B1:abc", Some("zh-A2")));
+        assert!(!in_variant("en-B1:abc", None));
+    }
+
+    #[test]
+    fn an_english_gloss_may_be_a_few_words_and_a_chinese_one_stays_short() {
+        let response = r#"{"items":[{"quote":"gaunt","lemma":"gaunt","kind":"new_word","level":"C1","gloss":"very thin, tired"}]}"#;
+        assert_eq!(parse_items_for(response, PASSAGE, true).len(), 1);
+        assert!(parse_items_for(response, PASSAGE, false).is_empty());
     }
 }

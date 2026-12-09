@@ -20,7 +20,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use crate::commands::pregloss::{PreglossItem, PreglossKind, PROMPT_VERSION};
+use crate::commands::ai::learner::LearnerSettings;
+use crate::commands::pregloss::{
+    cache_variant, in_variant, PreglossItem, PreglossKind, PROMPT_VERSION,
+};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::sync::events::{EventBody, PreglossFeedbackPayload};
@@ -104,15 +107,7 @@ pub fn item_difficulty(item: &PreglossItem, rank: Option<u32>) -> f64 {
 }
 
 pub(crate) fn declared_level(conn: &Connection) -> String {
-    conn.query_row(
-        "SELECT value FROM settings WHERE key = 'cefr_level'",
-        [],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| "B1".to_string())
+    LearnerSettings::from_conn(conn).cefr
 }
 
 /// θ is not stored. It is the declared level's seed with every verdict that
@@ -258,17 +253,27 @@ fn cached_items(
     book_id: &str,
     section_index: i64,
 ) -> AppResult<Vec<(Option<i64>, PreglossItem)>> {
+    // Rows of another gloss language or superset level stay cached for when
+    // the reader switches back, but are not drawn.
+    let variant = cache_variant(&LearnerSettings::from_conn(conn));
     let mut statement = conn.prepare(
-        "SELECT chunk_char_start, items_json FROM pregloss_cache
+        "SELECT chunk_char_start, items_json, chunk_hash FROM pregloss_cache
          WHERE book_id = ?1 AND section_index = ?2 AND prompt_version = ?3
          ORDER BY chunk_char_start",
     )?;
     let rows = statement.query_map(params![book_id, section_index, PROMPT_VERSION], |row| {
-        Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, Option<i64>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let (start, json) = row?;
+        let (start, json, hash) = row?;
+        if !in_variant(&hash, variant.as_deref()) {
+            continue;
+        }
         let parsed: Vec<PreglossItem> = serde_json::from_str(&json).unwrap_or_default();
         items.extend(parsed.into_iter().map(|item| (start, item)));
     }

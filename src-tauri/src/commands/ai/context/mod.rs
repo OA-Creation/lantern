@@ -6,5 +6,5 @@ pub(super) mod chat;
 #[cfg(test)]
 mod eval;
 pub(super) mod language;
-pub(super) mod learner;
+pub(crate) mod learner;
 pub(super) mod retrieval;

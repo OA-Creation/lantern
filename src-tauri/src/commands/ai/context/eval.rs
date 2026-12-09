@@ -11,7 +11,9 @@
 //! A request's `entry` picks the assembler: `learning_card` and `explain`
 //! run [`assemble_learning_card`] and [`assemble_explain`] against a library
 //! holding only the scenario's settings, profile and lookup record; `translation`,
-//! `xray` and `chat` run against the staged fixture book.
+//! `xray` and `chat` run against the staged fixture book; `pregloss`,
+//! `sentence_gloss` and `weave` run their real `ensure_chunks` pipeline with a
+//! capturing closure.
 //!
 //! ```sh
 //! node scripts/ai-eval/run-eval.mjs --emit-requests /tmp/req.json
@@ -20,6 +22,7 @@
 //! node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect --rust-prompts /tmp/prompts.json
 //! ```
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
@@ -30,14 +33,19 @@ use serde_json::{json, Map, Value};
 use super::chat::{assemble_chat, ChatEnv, ChatEnvelope};
 use super::super::xray::{assemble_xray, XrayEnvelope};
 use crate::ai::grounding::index::{ensure_index, IndexStatus};
+use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
 use crate::ai::grounding::segment::{segment_for_fts, SegmentMode};
 use crate::commands::ai::chat::{ready_index_source_hash, AliasDisclosurePayload};
 use crate::commands::ai::explain::{assemble_explain, ExplainInput};
 use crate::commands::ai::intent::IntentScope;
 use crate::commands::ai::learning_card::{assemble_learning_card, LearningCardInput};
 use crate::commands::ai::ChatMessage;
+use crate::commands::pregloss::{self, chunk_section};
 use crate::commands::translation::{assemble_translation, TranslationEnvelope};
+use crate::commands::{sentence_gloss, weave};
 use crate::db::Db;
+use crate::error::AppError;
+use futures::executor::block_on;
 
 /// The app's environment with every network call answering "none".
 struct OfflineEnv;
@@ -145,6 +153,23 @@ struct EvalChat {
     focus_word: Option<String>,
 }
 
+/// A background reading aid's scenario (`pregloss`, `sentence_gloss`,
+/// `weave`): one section of the book, under the reader's settings.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadingAidRequest {
+    id: String,
+    entry: String,
+    book: EvalBook,
+    language: String,
+    cefr: Option<String>,
+    explanation_mode: Option<String>,
+    section_index: i64,
+    /// Seeded as vocabulary words being learned, most recent first.
+    #[serde(default)]
+    vocab_hint: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct EvalMessage {
     role: String,
@@ -156,46 +181,14 @@ fn repo_root() -> PathBuf {
 }
 
 fn stage_library(dir: &Path, request: &EvalRequest) -> Db {
-    let book = &request.book;
-    let (source, format) = match (&book.epub_path, book.format.as_str()) {
-        (Some(epub), "epub") => (epub.as_str(), "epub"),
-        _ => (book.fixture_path.as_str(), book.format.as_str()),
-    };
-    let extension = Path::new(source)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("bin");
-    let staged = format!("books/{}.{extension}", book.id);
-    std::fs::create_dir_all(dir.join("books")).unwrap();
-    std::fs::copy(repo_root().join(source), dir.join(&staged))
-        .unwrap_or_else(|error| panic!("copy {source}: {error}"));
-    let db = Db::init(dir).unwrap();
     let cfi = request.reading_cfi.clone().or_else(|| {
         request
             .reading_section_index
             .map(|section| format!("epubcfi(/6/{}!/4/2/1:0)", (section + 1) * 2))
     });
+    let db = import_book(dir, &request.book, request.progress.unwrap_or(0), cfi);
     {
         let conn = db.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO books (
-                 id, title, author, file_path, format, source_format, render_format,
-                 source_file_path, source_sha256, status, progress, current_cfi,
-                 created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?4, ?6, 'reading', ?7, ?8,
-                       0, 0)",
-            params![
-                book.id,
-                book.title,
-                book.author.as_deref().unwrap_or_default(),
-                staged,
-                format,
-                format!("{}-source", book.id),
-                request.progress.unwrap_or(0),
-                cfi,
-            ],
-        )
-        .unwrap();
         for (key, value) in [
             ("language", request.language.as_str()),
             (
@@ -218,14 +211,54 @@ fn stage_library(dir: &Path, request: &EvalRequest) -> Db {
     // ground on yet, whatever the reason.
     if request.index_status == "ready" {
         assert_eq!(
-            ensure_index(&db, &book.id).unwrap(),
+            ensure_index(&db, &request.book.id).unwrap(),
             IndexStatus::Ready,
             "{}: indexing {} failed",
             request.id,
-            book.id
+            request.book.id
         );
     }
     seed_library_quotes(&db, &request.library_quotes);
+    db
+}
+
+/// Copies the scenario's fixture book into a fresh library and adds it.
+fn import_book(dir: &Path, book: &EvalBook, progress: i64, cfi: Option<String>) -> Db {
+    let (source, format) = match (&book.epub_path, book.format.as_str()) {
+        (Some(epub), "epub") => (epub.as_str(), "epub"),
+        _ => (book.fixture_path.as_str(), book.format.as_str()),
+    };
+    let extension = Path::new(source)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("bin");
+    let staged = format!("books/{}.{extension}", book.id);
+    std::fs::create_dir_all(dir.join("books")).unwrap();
+    std::fs::copy(repo_root().join(source), dir.join(&staged))
+        .unwrap_or_else(|error| panic!("copy {source}: {error}"));
+    let db = Db::init(dir).unwrap();
+    {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO books (
+                 id, title, author, file_path, format, source_format, render_format,
+                 source_file_path, source_sha256, status, progress, current_cfi,
+                 created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?4, ?6, 'reading', ?7, ?8,
+                       0, 0)",
+            params![
+                book.id,
+                book.title,
+                book.author.as_deref().unwrap_or_default(),
+                staged,
+                format,
+                format!("{}-source", book.id),
+                progress,
+                cfi,
+            ],
+        )
+        .unwrap();
+    }
     db
 }
 
@@ -563,6 +596,97 @@ fn assemble_learning_card_request(request: &EvalLearningCardRequest) -> Value {
     })
 }
 
+/// Runs the entry's own `ensure_chunks` on the section's first chunk, with
+/// a model call that fails (so nothing is cached), and returns the messages
+/// it would have sent. The settings, the vocabulary hint and the level are
+/// read from the library the way the app reads them.
+fn assemble_reading_aid(request: &ReadingAidRequest) -> Value {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = import_book(dir.path(), &request.book, 0, None);
+    {
+        let conn = db.conn.lock().unwrap();
+        let settings = [
+            ("language", Some(request.language.as_str())),
+            ("cefr_level", request.cefr.as_deref()),
+            ("explanation_mode", request.explanation_mode.as_deref()),
+        ];
+        for (key, value) in settings {
+            if let Some(value) = value {
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                    params![key, value],
+                )
+                .unwrap();
+            }
+        }
+        let newest = request.vocab_hint.len() as i64;
+        for (index, word) in request.vocab_hint.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, created_at, updated_at)
+                 VALUES (?1, NULL, ?1, '', 'new', ?2, ?2)",
+                params![word, newest - index as i64],
+            )
+            .unwrap();
+        }
+    }
+    let BookSource::Ready(source) = resolve_readable_source(&db, &request.book.id).unwrap() else {
+        panic!("{}: {} is not readable", request.id, request.book.id);
+    };
+    let sections = extract_source_text(&db, &request.book.id, &source).unwrap();
+    let section = sections
+        .iter()
+        .find(|section| section.section_index == request.section_index)
+        .unwrap_or_else(|| panic!("{}: no section {}", request.id, request.section_index));
+    let sent: RefCell<Option<Vec<ChatMessage>>> = RefCell::new(None);
+    let capture = |messages: Vec<ChatMessage>| {
+        sent.borrow_mut().get_or_insert(messages);
+        std::future::ready(Err::<String, _>(AppError::Other("eval: no model".into())))
+    };
+    let (book_id, section_index) = (request.book.id.as_str(), request.section_index);
+    match request.entry.as_str() {
+        "pregloss" => {
+            let chunks = chunk_section(&section.blocks, pregloss::CHUNK_TOKEN_BUDGET);
+            block_on(pregloss::ensure_chunks(&db, book_id, section_index, &chunks[..1], capture))
+                .map(drop)
+        }
+        "sentence_gloss" => {
+            let chunks = chunk_section(&section.blocks, pregloss::CHUNK_TOKEN_BUDGET);
+            block_on(sentence_gloss::ensure_chunks(
+                &db,
+                book_id,
+                section_index,
+                &chunks[..1],
+                capture,
+            ))
+        }
+        "weave" => {
+            let chunks = chunk_section(&section.blocks, weave::CHUNK_TOKEN_BUDGET);
+            let hint = weave::vocab_hint(&db.reader()).unwrap();
+            let level = weave::reader_level(&db);
+            block_on(weave::ensure_chunks(
+                &db,
+                book_id,
+                section_index,
+                &chunks[..1],
+                &hint,
+                level,
+                capture,
+            ))
+            .map(drop)
+        }
+        other => panic!("{}: unknown entry {other}", request.id),
+    }
+    .unwrap_or_else(|error| panic!("{}: {error}", request.id));
+    let messages = sent
+        .into_inner()
+        .unwrap_or_else(|| panic!("{}: nothing was sent", request.id));
+    json!({
+        "route": format!("{}_section", request.entry),
+        "spoilerGuardActive": false,
+        "messages": messages_json(&messages),
+    })
+}
+
 fn assemble_explain_request(request: &EvalExplainRequest) -> Value {
     let dir = tempfile::TempDir::new().unwrap();
     let db = stage_learner(dir.path(), &request.learner, None);
@@ -602,6 +726,11 @@ fn assemble_any(request: Value) -> (String, Value) {
             let prompt = assemble_explain_request(&request);
             (request.id, prompt)
         }
+        "pregloss" | "sentence_gloss" | "weave" => {
+            let request: ReadingAidRequest = serde_json::from_value(request).unwrap();
+            let prompt = assemble_reading_aid(&request);
+            (request.id, prompt)
+        }
         _ => {
             let request: EvalRequest = serde_json::from_value(request).unwrap();
             let prompt = tauri::async_runtime::block_on(assemble(&request));
@@ -609,7 +738,6 @@ fn assemble_any(request: Value) -> (String, Value) {
         }
     }
 }
-
 #[test]
 #[ignore = "driven by scripts/ai-eval/run-eval.mjs; needs LANTERN_EVAL_REQUESTS and LANTERN_EVAL_OUT"]
 fn dump_eval_prompts() {

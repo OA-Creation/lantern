@@ -23,8 +23,7 @@
  *       `references_earlier_turn` L463-516, `is_open_book_question` L522-566,
  *       `classify_chat_route` L568-704, `resolve_inherited_route` L712-749,
  *       `has_whole_book_intent` L828-985, `labeled_chat_history` L1015-1046),
- *       `prompt.rs`, `learning_card.rs`, `explain.rs`,
- *       `pregloss.rs`, `weave.rs`, `sentence_gloss.rs`, `lookup.rs`
+ *       `prompt.rs`, `learning_card.rs`, `lookup.rs`
  * - Cannot invoke Rust `#[tauri::command]` functions directly from Node without
  *   building a dedicated Rust CLI/test harness (they require `tauri::AppHandle`,
  *   `State<Db>`, `State<Secrets>`, and SQLite FTS5/vector indexes).
@@ -816,13 +815,41 @@ function learnerFor(scenario) {
   };
 }
 
+// A background reading aid (pregloss, sentence gloss, weave) runs on one
+// section of the book with the reader's settings; the vocabulary hint is
+// seeded as vocabulary words.
+const READING_AID_ENTRIES = new Set(["pregloss", "sentence_gloss", "weave"]);
+
+function readingAidRequestFor(books, scenario) {
+  const bookSpec = books[scenario.book];
+  if (!bookSpec) throw new Error(`Unknown book key: ${scenario.book}`);
+  return {
+    id: scenario.id,
+    entry: scenario.entry,
+    book: bookSpec,
+    language: scenario.settings?.language ?? "zh",
+    cefr: scenario.settings?.cefr ?? null,
+    explanationMode: scenario.settings?.explanationMode ?? null,
+    sectionIndex: scenario.location?.sectionIndex ?? 0,
+    vocabHint: scenario.vocabHint ?? [],
+  };
+}
+
 // Entries with no JS mirror here: only the real Rust assembler (`context/eval.rs`)
 // writes their prompts, so the eval checks them under `--rust-prompts` only.
-export const RUST_ONLY_ENTRIES = new Set(["explain", "translation", "xray"]);
+export const RUST_ONLY_ENTRIES = new Set([
+  "explain",
+  "translation",
+  "xray",
+  "pregloss",
+  "sentence_gloss",
+  "weave",
+]);
 
 // The request `context/eval.rs` hands to the real Rust assembler
 // (`--emit-requests`), by entry: what the reader's side sends that command.
 export function chatRequestFor(books, scenario) {
+  if (READING_AID_ENTRIES.has(scenario.entry)) return readingAidRequestFor(books, scenario);
   const bookSpec = books[scenario.book];
   if (!bookSpec) throw new Error(`Unknown book key: ${scenario.book}`);
   if (scenario.entry === "learning_card") {
@@ -1166,61 +1193,6 @@ function buildLearningCardAssembly(scenario, bookSpec) {
   };
 }
 
-function buildPreglossAssembly(scenario, sections) {
-  const sec = sections.find((s) => s.sectionIndex === (scenario.location?.sectionIndex ?? 0)) ?? sections[0];
-  return {
-    route: "pregloss_section",
-    spoilerGuardActive: false,
-    messages: [
-      {
-        role: "system",
-        content:
-          'You prepare reading glosses for a Chinese adult reading an English book. From the passage, list every word or phrase that a B1-level reader might not understand in this sentence, and be generous: the app filters your list against the reader\'s own level later, so include anything at B2 or above. Skip proper names. Also include common words used in an uncommon sense here, and idioms or phrasal verbs whose meaning is not the sum of their parts. Respond with only a JSON object, no prose, no markdown fences: {"items": [{"quote": ..., "lemma": ..., "kind": "new_word" | "rare_sense" | "idiom", "level": "A1-C2", "key": true|false, "gloss": "<Simplified Chinese, <= 8 chars>"}]}.',
-      },
-      { role: "user", content: sec?.text ?? "" },
-    ],
-  };
-}
-
-function buildWeaveAssembly(scenario, sections) {
-  const sec = sections.find((s) => s.sectionIndex === (scenario.location?.sectionIndex ?? 0)) ?? sections[0];
-  let system =
-    'You help a Chinese adult who is learning English (around B1) by swapping a few words of a Chinese book for English while they read. Skip chengyu, names of people and places, measure words, function words, pronouns, numbers. Respond with only a JSON object, no prose, no markdown fences: {"items": [[quote, english, lemma, level, guess]]}.';
-  if (Array.isArray(scenario.vocabHint) && scenario.vocabHint.length > 0) {
-    system += ` The reader is learning these English words; wherever the passage has a Chinese word that means one of them, include it with that English: ${scenario.vocabHint.join(", ")}.`;
-  }
-  return {
-    route: "weave_section",
-    spoilerGuardActive: false,
-    messages: [
-      { role: "system", content: system },
-      { role: "user", content: sec?.text ?? "" },
-    ],
-  };
-}
-
-function buildSentenceGlossAssembly(scenario, sections) {
-  const sec = sections.find((s) => s.sectionIndex === (scenario.location?.sectionIndex ?? 0)) ?? sections[0];
-  const sentences = (sec?.text ?? "")
-    .split(/\n\n+/)
-    .flatMap((p) => p.split(/(?<=[.!?])\s+/))
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const numbered = sentences.map((s, i) => `[${i + 1}] ${s}`).join("\n");
-  return {
-    route: "sentence_gloss_section",
-    spoilerGuardActive: false,
-    messages: [
-      {
-        role: "system",
-        content:
-          'You help a Chinese adult read an English book. The user message is a passage split into numbered sentences. Pick only the sentences that a reader who knows most of the words would still struggle to follow: tangled syntax, several idioms or figures of speech at once, or an allusion or cultural background. Skip short and plain sentences. Respond with only a JSON object: {"items": [{"n": <number>, "level": "B2"|"C1"|"C2", "reason": "syntax"|"idiom"|"background", "translation": "<Simplified Chinese>"}]}.',
-      },
-      { role: "user", content: numbered },
-    ],
-  };
-}
-
 // Returns `null` for entries in `RUST_ONLY_ENTRIES`.
 export function assemblePrompt(repoRoot, books, scenario) {
   if (RUST_ONLY_ENTRIES.has(scenario.entry)) return null;
@@ -1236,12 +1208,6 @@ export function assemblePrompt(repoRoot, books, scenario) {
       return buildChatAssembly(scenario, bookSpec, sections);
     case "learning_card":
       return buildLearningCardAssembly(scenario, bookSpec);
-    case "pregloss":
-      return buildPreglossAssembly(scenario, sections);
-    case "weave":
-      return buildWeaveAssembly(scenario, sections);
-    case "sentence_gloss":
-      return buildSentenceGlossAssembly(scenario, sections);
     default:
       throw new Error(`Unsupported entry: ${scenario.entry}`);
   }

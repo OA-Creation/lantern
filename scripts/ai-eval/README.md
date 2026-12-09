@@ -40,33 +40,30 @@ node scripts/ai-eval/run-eval.mjs --live --fail-on-defect
 
 - **已精确镜像**：
   - 前端引用打包：不再镜像，直接 import App 的 `src/services/aiHandoff.ts`（各入口共用的交接包工厂和 `quotedContextBlock`）；仍镜像的只剩 `useAiChat.ts::messageContentForApi` 的拼接顺序和 `ChatDetailView.tsx` 的书目信息
-  - 后端路由与提示词：`routing.rs::classify_chat_route` / `is_single_word_lookup` / `is_vocabulary_request`、`chat.rs::build_chat_system_content` / `append_chat_route_instructions`、`prompt.rs::book_reference_block`、`learning_card.rs`、`pregloss.rs`、`weave.rs`、`sentence_gloss.rs`
+  - 后端路由与提示词（仍保留给纯 Node 跑法的镜像）：`routing.rs::classify_chat_route` / `is_single_word_lookup` / `is_vocabulary_request`、`chat.rs::build_chat_system_content` / `append_chat_route_instructions`、`prompt.rs::book_reference_block`、`learning_card.rs`
+  - 后端真实 Rust 产出（已删掉对应 JS 镜像，仅在 `--rust-prompts` 下校验；纯 Node 跑法记为 `需 --rust-prompts`）：`explain.rs`、`translation.rs`、`xray.rs`、`pregloss.rs`、`sentence_gloss.rs`、`weave.rs`
 - **当前差距（后续通过方案 1 统一上下文层 + Rust CLI 桥接消除）**：
   1. Rust `#[tauri::command]` 强耦合 `tauri::AppHandle` 与 `State<Db>/<Secrets>`，Node 侧无法直接 FFI 调用；当前通过 `prompt-builder.mjs` 按行镜像。
   2. SQLite FTS5 BM25 与向量混合检索在脚本中以按章节+关键词过滤模拟，不测真实 embedding 召回排序（该部分由 `src-tauri/src/ai/grounding/context.rs` 的 `#[ignore]` 基准测试覆盖）。
   3. 跨书例句 `quotes` 与查词记忆 `lookupMemory` 来自 `scenarios.json` 固定夹具，不读取本地 `lantern.db`。
 
-## 讨论类场景读 App 真代码（Rust 组装层）
+## 所有场景读 App 真代码（Rust 组装层）
 
-`ai_chat`、右键引用、查词卡问 AI、解释追问、讨论页这五类场景，以及查词卡（`learning_card`）、解释
-（`explain`）、翻译（`translation`）与 X-Ray（`xray`），后端那一半由 App 自己的组装层
-`src-tauri/src/commands/ai/context/` 产出提示词（请求里的 `entry` 字段选组装函数）：
+讨论类（`ai_chat`、右键引用、查词卡问 AI、解释追问、讨论页）、查词卡（`learning_card`）、解释（`explain`）、翻译（`translation`）、X-Ray（`xray`）以及后台阅读辅助（`pregloss`、`sentence_gloss`、`weave`，S21–S23、S27）这全部入口的后端提示词，均由 App 自己的 Rust 代码与 `src-tauri/src/commands/ai/context/` 产出（请求里的 `entry` 字段选组装函数）：
 
 ```bash
-node scripts/ai-eval/run-eval.mjs --emit-requests /tmp/req.json   # 前端打包后的请求
+node scripts/ai-eval/run-eval.mjs --emit-requests /tmp/req.json   # 前端打包后的请求 + 后台阅读辅助请求
 cd src-tauri && LANTERN_EVAL_REQUESTS=/tmp/req.json LANTERN_EVAL_OUT=/tmp/prompts.json \
   cargo test --lib commands::ai::context::eval -- --ignored       # 导入夹具书、建索引、真组装
 cd .. && node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect --rust-prompts /tmp/prompts.json
 ```
 
 CI 的 Backend 作业每个 PR 都跑这一套；真模型评测（`ai-eval-live.yml`）也用 Rust 产出的提示词。
-没有网络：意图消歧和向量检索按「没有结果」走（App 里它们失败时也这样退回）。
+没有网络：意图消歧和向量检索按「没有结果」走（App 里它们失败时也这样退回）；后台阅读辅助以捕获回调拦截首次发出给模型的消息（不写缓存、不调网络）。
 
 前端打包（引用块、查词卡摘要、focusWord、中文替换的原中文）由 `aiHandoff.ts` 的工厂产出，
-`prompt-builder.mjs` 直接 import（Node 22.18+ 默认去类型运行 `.ts`）。解释、翻译和 X-Ray 没有 JS 镜像，
-不带 `--rust-prompts` 时标记为「需 `--rust-prompts`」；查词卡的镜像只留给没有 cargo 的 `npm run eval:ai`；
-其余入口（预注、中文替换、难句）仍在 `prompt-builder.mjs` 镜像里；这些入口迁进组装层时，同一个 PR 把它们的场景改走 Rust、删掉对应镜像。
-在那之前，改了这些入口的提示词，PR 里要同步改镜像。
+`prompt-builder.mjs` 直接 import（Node 22.18+ 默认去类型运行 `.ts`）。解释、翻译、X-Ray、预注、难句和中文替换均无 JS 镜像，
+不带 `--rust-prompts` 时标记为 `需 --rust-prompts`，由 `--rust-prompts` 跑法负责断言；讨论类与查词卡的镜像只留给没有 cargo 的 `npm run eval:ai`。
 
 ## 真模型评测（攒批）
 

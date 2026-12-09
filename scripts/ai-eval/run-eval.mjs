@@ -31,7 +31,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { APP_PARITY_GAPS, assemblePrompt as assembleMirror, chatRequestFor, estimateTokens } from "./prompt-builder.mjs";
+import {
+  APP_PARITY_GAPS,
+  assemblePrompt as assembleMirror,
+  chatRequestFor,
+  estimateTokens,
+} from "./prompt-builder.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -220,6 +225,7 @@ export function summarizeResults(results) {
   const promptFailed = results.filter((r) => !r.promptPass && !r.expectedDefect).length;
   const rustOnly = results.filter((r) => r.status === "rust_only").length;
   return {
+    rustOnly,
     total: results.length,
     passed,
     failed,

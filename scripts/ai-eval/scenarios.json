@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Lantern AI context & linkage regression evaluation suite (26 scenarios grounded in repo public test books under tests/fixtures/).",
+  "description": "Lantern AI context & linkage regression evaluation suite (27 scenarios grounded in repo public test books under tests/fixtures/).",
   "books": {
     "weave-lamp": {
       "id": "fixture-weave-lamp",
@@ -760,13 +760,13 @@
       },
       "userQuestion": "对混合难度章节运行 sentence_gloss_section（应只挑出 Poe 复杂句，跳过简单句）",
       "promptChecks": {
-        "mustContain": ["[1] Tom woke up early on Monday.", "Pick only the sentences", "melancholy House of Usher"],
+        "mustContain": ["[1] A Plain Day and the House of Usher", "[2] Tom woke up early on Monday.", "Pick only the sentences", "melancholy House of Usher"],
         "mustNotContain": []
       },
       "responseChecks": {
         "jsonValid": true,
-        "mustMentionAny": ["\"n\": 5", "\"n\":5", "\"n\": 10", "\"n\":10"],
-        "mustNotMatch": ["\"n\"\\s*:\\s*1\\b"]
+        "mustMentionAny": ["\"n\": 6", "\"n\":6", "\"n\": 11", "\"n\":11"],
+        "mustNotMatch": ["\"n\"\\s*:\\s*[12]\\b"]
       }
     },
     {
@@ -859,6 +859,33 @@
       "responseChecks": {
         "mustMentionAny": ["阴郁", "压抑", "忧郁", "沉重", "难以忍受", "gloom", "弥漫"],
         "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S27-pregloss-english-interface-english-glosses",
+      "category": "预注（选词覆盖）",
+      "entry": "pregloss",
+      "book": "real-mixed",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "progress": 10
+      },
+      "selection": null,
+      "settings": {
+        "language": "en",
+        "cefr": "B2",
+        "explanationMode": "english_by_level"
+      },
+      "userQuestion": "英文界面、讲解选「按等级用英文」的读者运行 pregloss_section：释义用英文简释，不把读者当成中国人",
+      "promptChecks": {
+        "mustContain": ["for an adult reading an English book", "in simple English, at most 4 words", "gaunt dog ambled"],
+        "mustNotContain": ["Simplified Chinese", "Chinese adult"]
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "mustMentionAny": ["eerily", "gaunt", "ambled", "oppressively", "melancholy", "frugal"],
+        "mustNotMatch": ["[\\u4e00-\\u9fff]"]
       }
     }
   ]

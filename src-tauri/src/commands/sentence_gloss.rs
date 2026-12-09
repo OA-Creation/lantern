@@ -27,8 +27,10 @@ use tauri::{AppHandle, Runtime, State};
 use crate::ai::grounding::extract::SectionText;
 use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
 use crate::commands::ai::ChatMessage;
+use crate::commands::ai::learner::LearnerSettings;
 use crate::commands::pregloss::{
-    chunk_section, chunks_in_window, mostly_latin, PreglossChunk, CHUNK_TOKEN_BUDGET,
+    chunk_section, chunks_in_window, in_variant, mostly_latin, variant_hash, PreglossChunk,
+    CHUNK_TOKEN_BUDGET,
 };
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -193,29 +195,48 @@ pub fn sentence_key(sentence: &str) -> String {
         .collect()
 }
 
+/// The prompt as a reader with default settings (Chinese) gets it.
+#[cfg(test)]
 pub fn prompt(sentences: &[String]) -> Vec<ChatMessage> {
+    prompt_for(sentences, &LearnerSettings::default())
+}
+
+/// What besides the chunk's text changes the answer: only the language the
+/// explanation is written in. `None` for Chinese, the rows every cache
+/// written before this existed holds.
+fn cache_variant(learner: &LearnerSettings) -> Option<&'static str> {
+    learner.explains_in_english().then_some("en")
+}
+
+pub(crate) fn prompt_for(sentences: &[String], learner: &LearnerSettings) -> Vec<ChatMessage> {
     let numbered = sentences
         .iter()
         .enumerate()
         .map(|(index, sentence)| format!("[{}] {}", index + 1, sentence))
         .collect::<Vec<_>>()
         .join("\n");
+    let reader = learner.reader();
+    let translation = if learner.explains_in_english() {
+        "the whole sentence said again in plain, simple English, keeping its meaning"
+    } else {
+        "a natural, faithful Simplified Chinese translation of the whole sentence"
+    };
     vec![
         ChatMessage {
             role: "system".to_string(),
-            content: "You help a Chinese adult read an English book. The user message is a \
+            content: format!(
+                "You help {reader} read an English book. The user message is a \
                 passage split into numbered sentences. Pick only the sentences that a reader \
                 who knows most of the words would still struggle to follow: tangled syntax \
                 (long embedded clauses, inversion, ellipsis), several idioms or figures of \
                 speech at once, or an allusion or cultural background the words do not \
                 explain. Skip short and plain sentences, and sentences that are hard only \
                 because of one rare word. Respond with only a JSON object, no prose, no \
-                markdown fences: {\"items\": [{\"n\": <the sentence number>, \"level\": <CEFR \
+                markdown fences: {{\"items\": [{{\"n\": <the sentence number>, \"level\": <CEFR \
                 level needed to follow it unaided: \"B2\", \"C1\" or \"C2\">, \"reason\": \
-                \"syntax\" | \"idiom\" | \"background\", \"translation\": <a natural, faithful \
-                Simplified Chinese translation of the whole sentence>}]}. An empty list is a \
-                fine answer."
-                .to_string(),
+                \"syntax\" | \"idiom\" | \"background\", \"translation\": <{translation}>}}]}}. \
+                An empty list is a fine answer."
+            ),
         },
         ChatMessage {
             role: "user".to_string(),
@@ -284,7 +305,18 @@ fn has_han(text: &str) -> bool {
 /// a number outside the list, a level below B2 (not a hard sentence), an
 /// unknown reason, or a translation that is empty, not Chinese, or far
 /// longer than any sentence needs. A repeated number keeps the first.
+#[cfg(test)]
 pub fn parse_items(response: &str, sentences: &[String]) -> Vec<SentenceItem> {
+    parse_items_for(response, sentences, false)
+}
+
+/// As [`parse_items`], for explanations asked in English when `english`:
+/// then the text must be English rather than Chinese.
+pub(crate) fn parse_items_for(
+    response: &str,
+    sentences: &[String],
+    english: bool,
+) -> Vec<SentenceItem> {
     let Ok(envelope) = serde_json::from_str::<RawEnvelope>(strip_code_fence(response)) else {
         return Vec::new();
     };
@@ -310,7 +342,7 @@ pub fn parse_items(response: &str, sentences: &[String]) -> Vec<SentenceItem> {
                 .join(" ");
             if translation.is_empty()
                 || translation.chars().count() > MAX_TRANSLATION_CHARS
-                || !has_han(&translation)
+                || has_han(&translation) == english
             {
                 return None;
             }
@@ -347,6 +379,7 @@ fn store(
     book_id: &str,
     section_index: i64,
     chunk: &PreglossChunk,
+    hash: &str,
     items: &[SentenceItem],
 ) -> AppResult<()> {
     let json = serde_json::to_string(items).map_err(|error| AppError::Other(error.to_string()))?;
@@ -359,7 +392,7 @@ fn store(
         params![
             book_id,
             section_index,
-            chunk.hash,
+            hash,
             PROMPT_VERSION,
             chunk.char_start,
             json,
@@ -385,10 +418,14 @@ where
     F: FnMut(Vec<ChatMessage>) -> Fut,
     Fut: Future<Output = AppResult<String>>,
 {
+    let learner = LearnerSettings::load(db);
+    let variant = cache_variant(&learner);
+    let english = learner.explains_in_english();
     for chunk in chunks {
+        let hash = variant_hash(&chunk.hash, variant);
         let hit = {
             let conn = db.reader();
-            cached(&conn, book_id, section_index, &chunk.hash)?
+            cached(&conn, book_id, section_index, &hash)?
         };
         if hit.is_some() {
             continue;
@@ -397,14 +434,14 @@ where
         if sentences.is_empty() {
             continue;
         }
-        match complete(prompt(&sentences)).await {
+        match complete(prompt_for(&sentences, &learner)).await {
             Ok(text) => {
-                let items = parse_items(&text, &sentences);
+                let items = parse_items_for(&text, &sentences, english);
                 let conn = db
                     .conn
                     .lock()
                     .map_err(|error| AppError::Other(error.to_string()))?;
-                store(&conn, book_id, section_index, chunk, &items)?;
+                store(&conn, book_id, section_index, chunk, &hash, &items)?;
             }
             Err(error) => {
                 log::warn!(
@@ -478,17 +515,27 @@ pub fn select(
 
 fn visible_for(db: &Db, book_id: &str, section_index: i64) -> AppResult<Vec<VisibleSentenceGloss>> {
     let conn = db.reader();
+    // Rows in the other explanation language stay cached for when the
+    // reader switches back, but are not drawn.
+    let variant = cache_variant(&LearnerSettings::from_conn(&conn));
     let mut statement = conn.prepare(
-        "SELECT chunk_char_start, items_json FROM sentence_gloss_cache
+        "SELECT chunk_char_start, items_json, chunk_hash FROM sentence_gloss_cache
          WHERE book_id = ?1 AND section_index = ?2 AND prompt_version = ?3
          ORDER BY chunk_char_start",
     )?;
     let rows = statement.query_map(params![book_id, section_index, PROMPT_VERSION], |row| {
-        Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, Option<i64>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let (start, json) = row?;
+        let (start, json, hash) = row?;
+        if !in_variant(&hash, variant) {
+            continue;
+        }
         let parsed: Vec<SentenceItem> = serde_json::from_str(&json).unwrap_or_default();
         items.extend(parsed.into_iter().map(|item| (start, item)));
     }
@@ -855,5 +902,85 @@ mod tests {
             "Had she known, she would never have come."
         );
         assert_eq!(visible[0].chunk_char_start, Some(0));
+    }
+
+    fn set(db: &Db, pairs: &[(&str, &str)]) {
+        let conn = db.conn.lock().unwrap();
+        for (key, value) in pairs {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_chinese_reader_gets_the_prompt_unchanged() {
+        let (_dir, db) = setup();
+        set(&db, &[("language", "zh"), ("cefr_level", "B1")]);
+        let sentences = vec!["One.".to_string()];
+        let learner = LearnerSettings::load(&db);
+        assert_eq!(
+            prompt_for(&sentences, &learner)[0].content,
+            prompt(&sentences)[0].content
+        );
+        assert!(prompt(&sentences)[0]
+            .content
+            .starts_with("You help a Chinese adult read an English book."));
+    }
+
+    #[test]
+    fn an_english_reader_gets_english_explanations_cached_apart() {
+        let (_dir, db) = setup();
+        let chunks = chunk_section(
+            &[BlockText {
+                text: "Had she known, she would never have come. He left.".into(),
+                char_start: Some(0),
+                char_end: Some(52),
+            }],
+            CHUNK_TOKEN_BUDGET,
+        );
+        let calls = Cell::new(0);
+        let run = |answer: &'static str, expect: &'static str| {
+            futures::executor::block_on(ensure_chunks(&db, "book1", 0, &chunks, |messages| {
+                calls.set(calls.get() + 1);
+                assert!(messages[0].content.contains(expect), "{}", messages[0].content);
+                async move { Ok(answer.to_string()) }
+            }))
+            .unwrap();
+        };
+        run(
+            r#"{"items":[{"n":1,"level":"C1","reason":"syntax","translation":"她要是早知道，就绝不会来。"}]}"#,
+            "Simplified Chinese translation",
+        );
+        set(
+            &db,
+            &[("language", "en"), ("explanation_mode", "english_by_level")],
+        );
+        run(
+            r#"{"items":[{"n":1,"level":"C1","reason":"syntax","translation":"If she had known, she would not have come."}]}"#,
+            "plain, simple English",
+        );
+        assert_eq!(calls.get(), 2, "another language is another cache key");
+        let shown = visible_for(&db, "book1", 0).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            shown[0].translation,
+            "If she had known, she would not have come."
+        );
+        set(&db, &[("language", "zh")]);
+        let shown = visible_for(&db, "book1", 0).unwrap();
+        assert_eq!(shown[0].translation, "她要是早知道，就绝不会来。");
+    }
+
+    #[test]
+    fn an_english_explanation_must_be_english() {
+        let sentences = vec!["Had she known, she would never have come.".to_string()];
+        let english = r#"{"items":[{"n":1,"level":"C1","reason":"syntax","translation":"If she had known, she would not have come."}]}"#;
+        let chinese = r#"{"items":[{"n":1,"level":"C1","reason":"syntax","translation":"她要是早知道，就绝不会来。"}]}"#;
+        assert_eq!(parse_items_for(english, &sentences, true).len(), 1);
+        assert!(parse_items_for(chinese, &sentences, true).is_empty());
+        assert!(parse_items_for(english, &sentences, false).is_empty());
     }
 }
