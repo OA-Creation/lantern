@@ -47,24 +47,12 @@ interface AiPanelProps {
   currentScopeAmbiguous?: boolean;
   currentCfi?: string;
   getViewportText?: () => string | undefined;
-  /** The reader's live selection, read when the composer is used. */
-  getSelectionQuote?: () => {
-    text: string;
-    cfi?: string;
-    sentence?: string;
-    previousSentence?: string;
-    nextSentence?: string;
-    focusWord?: string;
-  } | undefined;
-  context?: {
-    text: string;
-    cfi?: string;
-    analysis?: string;
-    focusWord?: string;
-    sentence?: string;
-    previousSentence?: string;
-    nextSentence?: string;
-  };
+  /** The reader's live selection, read when the composer is used. Built by
+   *  `services/aiHandoff.ts` like every other quote the reader hands over. */
+  getSelectionQuote?: () => ComposerQuote | undefined;
+  /** A quote handed over from the reader (引用, 问 AI, a follow-up), already
+   *  packed by `composerQuoteFromHandoff`. */
+  context?: ComposerQuote;
   initialChatId?: string;
   onContextConsumed?: () => void;
   onNavigateToCfi?: (cfi: string) => void;
@@ -81,6 +69,9 @@ interface AiPanelProps {
 
 const SCOPE_OPTIONS: AiChatScope[] = ["auto", "selection", "section", "book"];
 
+/** A chip in the composer. The reader builds these with
+ *  `composerQuoteFromHandoff` (`services/aiHandoff.ts`); this panel adds only
+ *  reply quotes of its own. */
 interface ComposerQuote {
   text: string;
   /** Absent means a book passage; "reply" quotes the assistant's own words. */
@@ -94,6 +85,8 @@ interface ComposerQuote {
   /** Set when the quote came from a lookup on one word — see `focus-word.ts`.
    *  The whole card rides in `text`; this is the word to fetch examples for. */
   focusWord?: string;
+  /** The original Chinese behind a swapped (中文替换) passage. */
+  weaveQuote?: string;
 }
 
 function quoteIdentity(quote: ComposerQuote): string {
@@ -196,6 +189,11 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     if (!initialChatId || chats.length === 0) return;
     if (arrivalChatLoadedRef.current === initialChatId) return;
     arrivalChatLoadedRef.current = initialChatId;
+    // Opening a saved discussion is not a follow-up to whatever was quoted
+    // before: a chip left over from another passage would ride into it.
+    setPendingQuotes([]);
+    setAutoQuote(undefined);
+    dismissedSelectionRef.current = undefined;
     loadChat(initialChatId);
   }, [initialChatId, chats.length, loadChat]);
 

@@ -43,6 +43,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::commands::ai::vocabulary::response_language;
 use crate::commands::ai::ChatMessage;
 use crate::commands::auto_analysis;
 use crate::commands::review_piles::{self, ReviewPile, ReviewPileKind};
@@ -181,14 +182,14 @@ fn build_prompt_payload(piles: &[ReviewPile]) -> Vec<PileForPrompt<'_>> {
         .collect()
 }
 
-fn curation_prompt(piles: &[ReviewPile]) -> AppResult<Vec<ChatMessage>> {
+/// `language` is the normalized reader language (`"zh"` / `"en"`): the labels
+/// are shown to the reader, so a Chinese reader asks for Chinese ones. The
+/// English prompt is the one this always sent.
+fn curation_prompt(piles: &[ReviewPile], language: &str) -> AppResult<Vec<ChatMessage>> {
     let payload = build_prompt_payload(piles);
     let json =
         serde_json::to_string(&payload).map_err(|error| AppError::Other(error.to_string()))?;
-    Ok(vec![
-        ChatMessage {
-            role: "system".to_string(),
-            content: "You reorganise a language learner's review piles. You are given a JSON \
+    let mut system = "You reorganise a language learner's review piles. You are given a JSON \
                 array of piles, each with a pileKey, a reason it exists, and its words (id + \
                 text only — never the reader's book text). Merge piles that are semantically \
                 similar, put them in a more sensible order, and split any pile whose word list \
@@ -199,7 +200,14 @@ fn curation_prompt(piles: &[ReviewPile]) -> AppResult<Vec<ChatMessage>> {
                 \":[\"...\"]}]}]}. Omit wordIds to keep a whole pile in a group; include it only \
                 to move a subset of one pile's words into that group. Every word must end up in \
                 at least one group. Keep each label under 20 words."
-                .to_string(),
+        .to_string();
+    if language == "zh" {
+        system.push_str(" Write each label in Simplified Chinese.");
+    }
+    Ok(vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: system,
         },
         ChatMessage {
             role: "user".to_string(),
@@ -503,7 +511,8 @@ async fn generate_curation_inner(
             "REVIEW_PILE_CURATION_NOTHING_TO_CURATE".to_string(),
         ));
     }
-    let messages = curation_prompt(&live_piles)?;
+    let language = response_language(&db.reader());
+    let messages = curation_prompt(&live_piles, language)?;
     let completion = crate::ai::router::complete_with_failover(
         app,
         db,
@@ -667,6 +676,38 @@ mod tests {
         insert_vocab_word(&conn, "w1", "book-a", "solitude");
         insert_lookup_record(&conn, "l1", "book-a", "solitude", "cfi-1", 1_000);
         insert_lookup_record(&conn, "l2", "book-a", "solitude", "cfi-2", 2_000);
+    }
+
+    // The labels are shown to the reader: a `zh-CN` setting asks for Chinese
+    // ones, and an English reader's prompt is exactly what it always was.
+    #[test]
+    fn a_zh_cn_setting_asks_for_chinese_labels() {
+        let (_dir, db) = setup();
+        seed_one_repeat_lookup_pile(db_ref(&db));
+        let piles = review_piles::list_review_piles_at(&db, 10_000).unwrap();
+
+        let english = curation_prompt(&piles, response_language(&db.reader())).unwrap();
+        assert!(english[0]
+            .content
+            .ends_with("Keep each label under 20 words."));
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('language', 'zh-CN')",
+                [],
+            )
+            .unwrap();
+        let chinese = curation_prompt(&piles, response_language(&db.reader())).unwrap();
+        assert_eq!(
+            chinese[0].content,
+            format!(
+                "{} Write each label in Simplified Chinese.",
+                english[0].content
+            )
+        );
+        assert_eq!(chinese[1].content, english[1].content);
     }
 
     // ---- The mandated test: off means byte-identical to the feature not existing ----
