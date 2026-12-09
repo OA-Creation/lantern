@@ -347,6 +347,40 @@ fn count_mentions(conn: &Connection, book_id: &str, text: &str) -> AppResult<i64
     .map_err(Into::into)
 }
 
+/// Like `count_mentions`, but restricted to chunks admitted by `cutoff` when
+/// spoiler protection is active so future mentions never leak into counts or
+/// ambiguity tie-breaking.
+pub(crate) fn count_mentions_with_cutoff(
+    conn: &Connection,
+    book_id: &str,
+    text: &str,
+    cutoff: Option<super::retrieve::SpoilerCutoff>,
+) -> AppResult<i64> {
+    let Some(cutoff) = cutoff else {
+        return count_mentions(conn, book_id, text);
+    };
+    let mut statement = conn.prepare(
+        "SELECT section_index, chunk_index, char_end FROM book_chunks
+         WHERE book_id = ?1 AND text LIKE '%' || ?2 || '%'",
+    )?;
+    let rows = statement
+        .query_map(params![book_id, text], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let count = rows
+        .into_iter()
+        .filter(|(section, chunk_index, char_end)| {
+            cutoff.allows_complete_chunk_at(*section, *chunk_index, *char_end)
+        })
+        .count() as i64;
+    Ok(count)
+}
+
 /// A reader teaching Lantern a name — or a description — it missed. `source =
 /// 'user'` from here on out, even if a same-keyed row already exists from a
 /// prior `'auto'` build — the whole point of `ON CONFLICT ... DO UPDATE` here
@@ -1636,6 +1670,46 @@ fn alias_groups(conn: &Connection, book_id: &str) -> AppResult<Vec<(String, Vec<
         .collect())
 }
 
+fn alias_groups_with_cutoff(
+    conn: &Connection,
+    book_id: &str,
+    spoiler_cutoff: Option<super::retrieve::SpoilerCutoff>,
+) -> AppResult<Vec<(String, Vec<AliasRow>)>> {
+    let groups = alias_groups(conn, book_id)?;
+    let Some(cutoff) = spoiler_cutoff else {
+        return Ok(groups);
+    };
+    let met: HashSet<String> = people_met(conn, book_id, cutoff)?
+        .into_iter()
+        .map(|person| person.canonical)
+        .collect();
+    let mut mention_cache: HashMap<String, i64> = HashMap::new();
+    let mut filtered = Vec::with_capacity(groups.len());
+    for (alias, rows) in groups {
+        let mut kept = Vec::new();
+        for mut row in rows {
+            if !met.contains(&row.canonical) {
+                continue;
+            }
+            let mentions = match mention_cache.get(&row.canonical) {
+                Some(&count) => count,
+                None => {
+                    let count =
+                        count_mentions_with_cutoff(conn, book_id, &row.canonical, Some(cutoff))?;
+                    mention_cache.insert(row.canonical.clone(), count);
+                    count
+                }
+            };
+            row.mentions = mentions;
+            kept.push(row);
+        }
+        if !kept.is_empty() {
+            filtered.push((alias, kept));
+        }
+    }
+    Ok(filtered)
+}
+
 fn is_word_char(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
 }
@@ -1869,8 +1943,21 @@ fn names_someone(query: &str, script: Script) -> bool {
 
 /// Resolve a chat query against this book's alias table. Zero model calls —
 /// see the module doc for why that's the point of this half of the feature.
+#[cfg(test)]
 pub fn resolve(conn: &Connection, book_id: &str, query: &str) -> AppResult<AliasResolution> {
-    let groups = alias_groups(conn, book_id)?;
+    resolve_with_cutoff(conn, book_id, query, None)
+}
+
+/// Like `resolve`, but when `spoiler_cutoff` is `Some`, hides people whose
+/// first appearance is after the cutoff and counts mentions only within the
+/// read portion.
+pub fn resolve_with_cutoff(
+    conn: &Connection,
+    book_id: &str,
+    query: &str,
+    spoiler_cutoff: Option<super::retrieve::SpoilerCutoff>,
+) -> AppResult<AliasResolution> {
+    let groups = alias_groups_with_cutoff(conn, book_id, spoiler_cutoff)?;
     // Kept as a String, not just its chars: the pinyin fallback below has to
     // read syllables off the *same* lowercased text the char indices were
     // taken from, or the two would disagree on any character whose lowercase
@@ -2265,19 +2352,130 @@ fn merge_description_candidates(
     true
 }
 
+fn canonical_met_by_cutoff(
+    conn: &Connection,
+    book_id: &str,
+    canonical: &str,
+    met_names: &HashSet<String>,
+    cutoff: super::retrieve::SpoilerCutoff,
+) -> AppResult<bool> {
+    if met_names.contains(canonical) {
+        return Ok(true);
+    }
+    // `people_met` only indexes canonicals that have at least one `kind = 'name'`
+    // row. If a canonical already has a name row and was not in `met_names`, it
+    // has not appeared before `cutoff`; otherwise (description-only canonical),
+    // check whether the canonical itself appears in any chunk admitted by `cutoff`.
+    let has_name_row: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM book_person_aliases WHERE book_id = ?1 AND canonical = ?2 AND kind = 'name')",
+        params![book_id, canonical],
+        |row| Ok(row.get::<_, i64>(0)? != 0),
+    )?;
+    if has_name_row {
+        return Ok(false);
+    }
+    let needle: Vec<char> = canonical.to_lowercase().chars().collect();
+    if needle.is_empty() {
+        return Ok(false);
+    }
+    let mut statement = conn.prepare(
+        "SELECT section_index, chunk_index, char_end, text FROM book_chunks
+         WHERE book_id = ?1 AND text LIKE '%' || ?2 || '%'",
+    )?;
+    let rows = statement
+        .query_map(params![book_id, canonical], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (section, chunk_index, char_end, text) in rows {
+        if !cutoff.allows_complete_chunk_at(section, chunk_index, char_end) {
+            continue;
+        }
+        let haystack: Vec<char> = text.to_lowercase().chars().collect();
+        let consumed = vec![false; haystack.len()];
+        if find_unconsumed_match(&haystack, &needle, &consumed).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Pass two, wired up: look up the description rows nearest this turn's query
 /// embedding and merge whatever clears the floor into `resolution`.
 ///
 /// `query_vector` must be the embedding retrieval already computed. This
 /// function makes no network call of its own and never will — see the section
 /// comment above.
+#[cfg(test)]
 pub fn resolve_descriptions(
     conn: &Connection,
     book_id: &str,
     query_vector: &[f32],
     resolution: &mut AliasResolution,
 ) -> AppResult<bool> {
-    let candidates = description_candidates(conn, book_id, query_vector)?;
+    resolve_descriptions_with_cutoff(conn, book_id, query_vector, resolution, None)
+}
+
+/// Like `resolve_descriptions`, but when `spoiler_cutoff` is `Some`, filters
+/// out people who have not yet appeared by `cutoff` and replaces mention
+/// counts with counts within the read portion.
+pub fn resolve_descriptions_with_cutoff(
+    conn: &Connection,
+    book_id: &str,
+    query_vector: &[f32],
+    resolution: &mut AliasResolution,
+    spoiler_cutoff: Option<super::retrieve::SpoilerCutoff>,
+) -> AppResult<bool> {
+    let mut candidates = description_candidates(conn, book_id, query_vector)?;
+    if let Some(cutoff) = spoiler_cutoff.filter(|_| !candidates.is_empty()) {
+        let met_names: HashSet<String> = people_met(conn, book_id, cutoff)?
+            .into_iter()
+            .map(|person| person.canonical)
+            .collect();
+        let mut met_cache: HashMap<String, bool> = HashMap::new();
+        let mut mention_cache: HashMap<String, i64> = HashMap::new();
+        let mut filtered = Vec::with_capacity(candidates.len());
+        for mut candidate in candidates {
+            let is_met = match met_cache.get(&candidate.canonical) {
+                Some(&value) => value,
+                None => {
+                    let value = canonical_met_by_cutoff(
+                        conn,
+                        book_id,
+                        &candidate.canonical,
+                        &met_names,
+                        cutoff,
+                    )?;
+                    met_cache.insert(candidate.canonical.clone(), value);
+                    value
+                }
+            };
+            if !is_met {
+                continue;
+            }
+            let mentions = match mention_cache.get(&candidate.canonical) {
+                Some(&count) => count,
+                None => {
+                    let count = count_mentions_with_cutoff(
+                        conn,
+                        book_id,
+                        &candidate.canonical,
+                        Some(cutoff),
+                    )?;
+                    mention_cache.insert(candidate.canonical.clone(), count);
+                    count
+                }
+            };
+            candidate.mentions = mentions;
+            filtered.push(candidate);
+        }
+        candidates = filtered;
+    }
     Ok(merge_description_candidates(resolution, candidates))
 }
 
@@ -4095,6 +4293,127 @@ mod tests {
         assert_eq!(people(&db, "b1", 0), Vec::new());
         insert_alias(&db, "b1", "Mr. Darcy", "Darcy", "auto", 1);
         assert_eq!(people(&db, "b1", 0), Vec::new());
+    }
+
+    #[test]
+    fn resolve_with_cutoff_hides_people_introduced_after_cutoff() {
+        let (_dir, db) = setup();
+        insert_chunk_at(&db, "b1", 0, 1, "Mr. Darcy greeted Elizabeth.");
+        insert_chunk_at(&db, "b1", 1, 5, "Mr. Wickham arrived in Meryton.");
+        insert_alias(&db, "b1", "Mr. Darcy", "达西", "auto", 50);
+        insert_alias(&db, "b1", "Mr. Wickham", "薇克姆", "auto", 30);
+
+        let conn = db.reader();
+        let cutoff = Some(SpoilerCutoff::Section(2));
+
+        let future = resolve_with_cutoff(&conn, "b1", "薇克姆是谁", cutoff).unwrap();
+        assert!(future.matched.is_empty());
+        assert!(!future.expanded_query.contains("Mr. Wickham"));
+
+        let seen = resolve_with_cutoff(&conn, "b1", "达西是谁", cutoff).unwrap();
+        assert_eq!(seen.confidence, AliasConfidence::High);
+        assert_eq!(seen.matched.len(), 1);
+        assert_eq!(seen.matched[0].canonicals, vec!["Mr. Darcy".to_string()]);
+
+        let unrestricted = resolve_with_cutoff(&conn, "b1", "薇克姆是谁", None).unwrap();
+        assert_eq!(unrestricted.confidence, AliasConfidence::High);
+        assert_eq!(
+            unrestricted.matched[0].canonicals,
+            vec!["Mr. Wickham".to_string()]
+        );
+    }
+
+    #[test]
+    fn count_mentions_with_cutoff_and_tie_break_only_count_before_cutoff() {
+        let (_dir, db) = setup();
+        insert_chunk_at(&db, "b1", 0, 1, "Alice spoke first.");
+        insert_chunk_at(&db, "b1", 1, 1, "Alice answered again.");
+        insert_chunk_at(&db, "b1", 2, 1, "Bob listened quietly.");
+        insert_chunk_at(&db, "b1", 3, 3, "Alice returned later.");
+        insert_chunk_at(&db, "b1", 4, 3, "Alice smiled.");
+        insert_chunk_at(&db, "b1", 5, 3, "Bob spoke.");
+        insert_chunk_at(&db, "b1", 6, 3, "Bob ran.");
+        insert_chunk_at(&db, "b1", 7, 3, "Bob won.");
+        insert_chunk_at(&db, "b1", 8, 3, "Bob left.");
+
+        insert_alias(&db, "b1", "Alice", "主角", "auto", 4);
+        insert_alias(&db, "b1", "Bob", "主角", "auto", 5);
+
+        let conn = db.reader();
+        assert_eq!(
+            count_mentions_with_cutoff(&conn, "b1", "Alice", Some(SpoilerCutoff::Section(2)))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            count_mentions_with_cutoff(&conn, "b1", "Alice", None).unwrap(),
+            4
+        );
+
+        let unrestricted = resolve_with_cutoff(&conn, "b1", "主角是谁", None).unwrap();
+        assert_eq!(unrestricted.default_canonical.as_deref(), Some("Bob"));
+
+        let guarded =
+            resolve_with_cutoff(&conn, "b1", "主角是谁", Some(SpoilerCutoff::Section(2))).unwrap();
+        assert_eq!(guarded.default_canonical.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn resolve_descriptions_with_cutoff_hides_people_introduced_after_cutoff() {
+        let (_dir, db) = setup();
+        insert_chunk_at(&db, "b1", 0, 5, "Mr. Collins bowed low.");
+        insert_description_alias(
+            &db,
+            "b1",
+            "Mr. Collins",
+            "那个总在拍马屁的牧师",
+            "谁最讨人厌",
+            30,
+        );
+        let id: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM book_person_aliases WHERE canonical = 'Mr. Collins'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let conn = db.conn.lock().unwrap();
+        super::super::vector::ensure_alias_vector_table(&conn, 4).unwrap();
+        conn.execute(
+            "INSERT INTO book_alias_vectors (alias_id, book_id, embedding) VALUES (?1, 'b1', ?2)",
+            params![
+                id,
+                super::super::vector::embedding_json(&[1.0, 0.0, 0.0, 0.0]).unwrap()
+            ],
+        )
+        .unwrap();
+
+        let mut hidden = empty_resolution("谁最讨人厌");
+        assert!(
+            !resolve_descriptions_with_cutoff(
+                &conn,
+                "b1",
+                &[1.0, 0.0, 0.0, 0.0],
+                &mut hidden,
+                Some(SpoilerCutoff::Section(2)),
+            )
+            .unwrap()
+        );
+        assert!(hidden.matched.is_empty());
+
+        let mut visible = empty_resolution("谁最讨人厌");
+        assert!(resolve_descriptions_with_cutoff(
+            &conn,
+            "b1",
+            &[1.0, 0.0, 0.0, 0.0],
+            &mut visible,
+            Some(SpoilerCutoff::Section(5)),
+        )
+        .unwrap());
+        assert_eq!(visible.matched[0].canonicals, vec!["Mr. Collins".to_string()]);
     }
 }
 
