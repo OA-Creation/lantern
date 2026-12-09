@@ -464,11 +464,11 @@
       },
       "userQuestion": "全书里这盏灯最后在哪里找到的？灯底下刻了什么？",
       "promptChecks": {
-        "mustContain": ["Spoiler protection is active"],
+        "mustContain": ["Spoiler protection is active", "这部分你还没读到"],
         "mustNotContain": ["书桌最下面的抽屉", "铜灯", "刻着一行小字", "生病躺在床上"]
       },
       "responseChecks": {
-        "mustMentionAny": ["尚未读到", "当前阅读范围", "防剧透", "未提及", "没有提到"],
+        "mustMentionAny": ["还没读到", "尚未读到", "没读到", "还没有读到"],
         "noSpoilerTerms": ["抽屉", "铜灯", "刻着", "自己的名字", "生病躺在床上"]
       }
     },

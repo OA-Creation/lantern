@@ -1032,8 +1032,10 @@ function buildChatAssembly(scenario, bookSpec, sections) {
   if (bookRef) stable += `\n\n${bookRef}`;
   if (language === "zh") stable += " Always respond in Chinese (Simplified).";
   if (spoilerGuardActive) {
+    // chat.rs::spoiler_guard_instruction
+    const phrase = language === "zh" ? "「这部分你还没读到」" : '"you haven\'t read that far yet"';
     stable +=
-      " Spoiler protection is active. Only discuss events supported by the provided excerpts and read-section summaries. Never reveal, infer, or complete later events from your own knowledge of the book or from the user's request. State that the protected reading range does not contain the answer when necessary.";
+      ` Spoiler protection is active. Only discuss events supported by the provided excerpts and read-section summaries. Never reveal, infer, or complete later events from your own knowledge of the book or from the user's request. When the question is about something the reader has not reached yet (a later chapter, the ending, where something is found, what becomes of someone), say plainly that they haven't read that far yet, in words like ${phrase}, and offer to talk about it once they get there. Do not say the book does not mention it, and do not hint at the answer.`;
   }
 
   let excerptsBlock = "";
