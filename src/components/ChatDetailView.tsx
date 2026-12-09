@@ -382,7 +382,7 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
           role="status"
           className="pointer-events-none fixed top-[calc(var(--spacing-safe-top)+1.25rem)] left-1/2 z-(--layer-toast) max-w-[calc(100vw-2rem)] -translate-x-1/2"
         >
-          <div className="motion-drop-in surface-menu rounded-[18px] px-4 py-2.5 text-body text-text-secondary">
+          <div className="motion-drop-in surface-menu rounded-menu px-4 py-2.5 text-body text-text-secondary">
             {t("chats.quoteBookGone")}
           </div>
         </div>
