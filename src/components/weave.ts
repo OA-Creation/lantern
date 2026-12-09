@@ -9,9 +9,11 @@
  * to swap (density, per-sentence and per-clause caps) and where the one-time
  * Chinese hint goes, then draws them.
  *
- * Drawing keeps the book's own text: the Chinese stays in the page inside a
- * zero-size span, and the English is a pseudo-element, so copying, read-aloud,
- * CFIs and the ordinals above all still see the original Chinese.
+ * Drawing keeps the book's own text in a dual-track wrapper: the original
+ * Chinese stays in a zero-size `[data-weave-hidden][data-cfi-transparent]`
+ * anchor, while a sibling `[data-weave-en][data-cfi-ignore]` carries the real
+ * English text node, so CFIs and ordinals still match the original Chinese
+ * while the English behaves like real text.
  */
 
 import {
@@ -24,7 +26,7 @@ import {
   RUBY_GLOSS_SCALE,
   uniformGlossLineHeight,
 } from "./passive-vocab.ts";
-import { indexText, type PreglossTextBlock, type TextIndex } from "./pregloss.ts";
+import { type PreglossTextBlock, type TextIndex } from "./pregloss.ts";
 
 export interface VisibleWeave {
   /** The exact Chinese text as it appears in the section. */
@@ -112,14 +114,116 @@ export const WEAVE_CHANGED_EVENT = "weave-changed";
 
 /** Attribute on a weave wrapper carrying what its card shows. */
 export const WEAVE_DATA_ATTRIBUTE = "data-weave";
+/** Attribute on the dual-track visible English span. */
+export const WEAVE_EN_ATTRIBUTE = "data-weave-en";
+/** Attribute on the zero-size Chinese CFI anchor span. */
+export const WEAVE_HIDDEN_ATTRIBUTE = "data-weave-hidden";
+/** Attribute telling `epubcfi.js` to reject this subtree completely. */
+export const WEAVE_CFI_IGNORE_ATTRIBUTE = "data-cfi-ignore";
 const WEAVE_TEXT_ATTRIBUTE = "data-weave-text";
 const WEAVE_GLOSS_ATTRIBUTE = "data-weave-gloss";
-const WEAVE_HIDDEN_ATTRIBUTE = "data-weave-hidden";
-/** `start`, `end` or `both`: where the English needs a thin space. */
+/** `start`, `end` or `both`: where the English needs a thin gap from Hanzi. */
 const WEAVE_PAD_ATTRIBUTE = "data-weave-pad";
 /** On a whole swapped sentence: its English may wrap. */
 const WEAVE_SENTENCE_ATTRIBUTE = "data-weave-sentence";
+/** On multi-word English phrases that may wrap at spaces. */
+const WEAVE_WRAP_ATTRIBUTE = "data-weave-wrap";
+/** On English ending in half-width sentence punctuation followed by Hanzi. */
+const WEAVE_PUNCT_END_ATTRIBUTE = "data-weave-punct-end";
 const HAN_CHAR = /\p{Script=Han}/u;
+const HALFWIDTH_SENTENCE_END = /[.!?]["'”’)\]]*$/;
+
+const WEAVE_INDEX_EXCLUDED_SELECTOR = [
+  "[data-passive-vocab-margin-rail]",
+  "[data-passive-vocab-popover]",
+  "[data-lantern-chapter-end]",
+  "[data-lantern-book-finished]",
+  `[${WEAVE_EN_ATTRIBUTE}]`,
+  `[${WEAVE_CFI_IGNORE_ATTRIBUTE}]`,
+  "script",
+  "style",
+  "noscript",
+].join(",");
+
+interface ZhWordSegmenter {
+  segment(value: string): Iterable<{ segment: string; index: number; isWordLike?: boolean }>;
+}
+
+let cachedZhSegmenter: ZhWordSegmenter | null | undefined;
+
+function zhWordSegmenter(): ZhWordSegmenter | null {
+  if (cachedZhSegmenter !== undefined) return cachedZhSegmenter;
+  const Segmenter = (Intl as typeof Intl & {
+    Segmenter?: new (locale?: string, options?: { granularity: "word" }) => ZhWordSegmenter;
+  }).Segmenter;
+  cachedZhSegmenter = Segmenter ? new Segmenter("zh", { granularity: "word" }) : null;
+  return cachedZhSegmenter;
+}
+
+const PURE_HAN_1_2 = /^\p{Script=Han}{1,2}$/u;
+// Common single-character Chinese surnames that rarely act as standalone
+// 1-char modifiers/verbs before a 2-char word; paired with Intl.Segmenter's
+// segment list so compounds like "森林" (2-char segment) are unaffected while
+// "林安静" ("林" + "安静") is not split into "林 quiet".
+const SURNAME_PREFIXES = new Set(
+  "林张王李刘陈杨赵黄周吴徐孙胡朱何郭罗梁宋郑谢韩唐冯董萧曹袁邓许傅沈曾彭吕苏卢蒋蔡贾魏薛叶阎潘杜戴钟汪姜范姚谭廖邹熊陆郝孔崔康邱秦顾侯邵孟段钱汤尹黎乔贺赖龚柳裴严戚舒屈程阮蓝闵席季颜梅盛霍虞柯莫裘缪杭洪钮嵇邢荣荀甄芮羿储靳邴糜巫焦巴郗仲伊仇栾甘厉戎符詹束韶郜蓟蒲邰索咸卓蔺屠蒙莘翟逄姬扶堵郦雍桑桂扈冀郏晏柴瞿慕茹宦艾庾耿弘匡寇阙欧聂晁敖融阚饶鞠丰巢蒯查荆竺逯桓",
+);
+
+interface ZhWordSegmentation {
+  boundaries: Set<number>;
+  /** Segment text ending at each character offset, for 1-char surname detection. */
+  prevSegmentAt: Map<number, string>;
+}
+
+/**
+ * Word boundaries of `text` from `Intl.Segmenter("zh", { granularity: "word" })`.
+ * A candidate span `[start, end)` that cuts inside a segmented word/name
+ * (e.g. matching "犹豫" inside "犹豫不决" or "安静" inside "林安静") is rejected.
+ */
+export function zhWordBoundaries(text: string): ZhWordSegmentation | null {
+  const segmenter = zhWordSegmenter();
+  if (!segmenter) return null;
+  const boundaries = new Set<number>([0, text.length]);
+  const prevSegmentAt = new Map<number, string>();
+  for (const part of segmenter.segment(text)) {
+    boundaries.add(part.index);
+    prevSegmentAt.set(part.index + part.segment.length, part.segment);
+  }
+  return { boundaries, prevSegmentAt };
+}
+
+function breaksZhWordOrName(segmentation: ZhWordSegmentation | null, start: number, end: number, quote: string): boolean {
+  if (!segmentation) return false;
+  if (!segmentation.boundaries.has(start) || !segmentation.boundaries.has(end)) return true;
+  if (PURE_HAN_1_2.test(quote)) {
+    const prev = segmentation.prevSegmentAt.get(start);
+    if (prev && prev.length === 1 && SURNAME_PREFIXES.has(prev)) return true;
+  }
+  return false;
+}
+
+/** Like `pregloss.ts#indexText`, but also ignores dual-track `[data-weave-en]` / `[data-cfi-ignore]`. */
+export function indexWeaveText(doc: Document): TextIndex {
+  const nodes: Text[] = [];
+  const starts: number[] = [];
+  let text = "";
+  const root = doc.body;
+  if (!root) return { text, nodes, starts };
+  const walker = doc.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      return parent && !parent.closest(WEAVE_INDEX_EXCLUDED_SELECTOR) ? 1 : 2;
+    },
+  });
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const value = (node as Text).data;
+    if (!value) continue;
+    nodes.push(node as Text);
+    starts.push(text.length);
+    text += value;
+  }
+  return { text, nodes, starts };
+}
 
 /**
  * The most of a section's words that may be swapped, in percent: a ceiling the
@@ -288,6 +392,7 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
   type Candidate = { item: VisibleWeave; ordinal: number; start: number; end: number; anchor: boolean; cost: number };
   const words: Candidate[] = [];
   const sentenceCandidates: Candidate[] = [];
+  const wordSeg = items.some((item) => !item.sentence) ? zhWordBoundaries(text) : null;
   for (const item of items) {
     if (!item.quote || !item.english || seen.has(item.quote)) continue;
     if (item.sentence && !style.sentences) continue;
@@ -295,6 +400,7 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
     weaveOccurrences(text, item.quote).forEach((start, ordinal) => {
       const end = start + item.quote.length;
       if (insideLatinWord(text, start, item.quote)) return;
+      if (!item.sentence && breaksZhWordOrName(wordSeg, start, end, item.quote)) return;
       if (options.canPlace && !options.canPlace(start, end)) return;
       const anchor = style.hint === "first" && !item.sentence && ordinal === item.glossOrdinal;
       if (item.sentence) {
@@ -492,8 +598,10 @@ export function weavePayload(item: VisibleWeave) {
   return JSON.stringify(payload);
 }
 
-/** The attributes of the two wrappers, shared by the EPUB install and the text-book renderer. */
+/** The attributes of the dual-track wrappers, shared by the EPUB install and the text-book renderer. */
 export function weaveWrapperAttributes(placement: WeavePlacement) {
+  const wraps = placement.item.sentence || /\s/.test(placement.item.english);
+  const punctEnd = placement.padEnd && HALFWIDTH_SENTENCE_END.test(placement.item.english.trimEnd());
   return {
     outer: {
       [PASSIVE_VOCAB_ROOT_ATTRIBUTE]: "",
@@ -511,14 +619,23 @@ export function weaveWrapperAttributes(placement: WeavePlacement) {
       [PASSIVE_VOCAB_CFI_TRANSPARENT_ATTRIBUTE]: "",
       [WEAVE_HIDDEN_ATTRIBUTE]: "",
     } as Record<string, string>,
+    en: {
+      [WEAVE_EN_ATTRIBUTE]: "",
+      [WEAVE_CFI_IGNORE_ATTRIBUTE]: "",
+      lang: "en",
+      ...(wraps ? { [WEAVE_WRAP_ATTRIBUTE]: "" } : {}),
+      ...(punctEnd ? { [WEAVE_PUNCT_END_ATTRIBUTE]: "" } : {}),
+    } as Record<string, string>,
   };
 }
 
 /**
- * The English is the outer wrapper's `::before` (a thin space keeps it off a
- * neighbouring Hanzi, not off punctuation), in the book's own font and colour; the Chinese inside is shrunk to
- * nothing but stays in the page. The one-time hint is the outer `::after`,
- * drawn above the word exactly like a pregloss gloss.
+ * Dual-track weave CSS: the original Chinese inside `[data-weave-hidden]` is
+ * shrunk to zero size and made non-interactive as the CFI anchor, while the
+ * sibling `[data-weave-en]` renders real English text in the book's own font
+ * and colour. Thin Hanzi spacing uses inline margins on `[data-weave-en]`
+ * instead of injected whitespace nodes; the one-time hint is the outer
+ * `::after` with an edge-clamping shift variable.
  */
 export function weaveCss() {
   return `
@@ -526,33 +643,38 @@ export function weaveCss() {
       position: relative;
       cursor: pointer;
     }
-    span[${WEAVE_DATA_ATTRIBUTE}]::before {
-      content: attr(${WEAVE_TEXT_ATTRIBUTE});
-      white-space: nowrap;
-    }
-    span[${WEAVE_SENTENCE_ATTRIBUTE}]::before {
-      white-space: normal;
-    }
-    span[${WEAVE_PAD_ATTRIBUTE}="start"]::before {
-      content: "\\2009" attr(${WEAVE_TEXT_ATTRIBUTE});
-    }
-    span[${WEAVE_PAD_ATTRIBUTE}="end"]::before {
-      content: attr(${WEAVE_TEXT_ATTRIBUTE}) "\\2009";
-    }
-    span[${WEAVE_PAD_ATTRIBUTE}="both"]::before {
-      content: "\\2009" attr(${WEAVE_TEXT_ATTRIBUTE}) "\\2009";
-    }
     span[${WEAVE_HIDDEN_ATTRIBUTE}] {
       font-size: 0;
       letter-spacing: 0;
       word-spacing: 0;
+      pointer-events: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    span[${WEAVE_EN_ATTRIBUTE}] {
+      white-space: nowrap;
+    }
+    span[${WEAVE_SENTENCE_ATTRIBUTE}] > span[${WEAVE_EN_ATTRIBUTE}],
+    span[${WEAVE_EN_ATTRIBUTE}][${WEAVE_WRAP_ATTRIBUTE}] {
+      white-space: normal;
+    }
+    span[${WEAVE_PAD_ATTRIBUTE}="start"] > span[${WEAVE_EN_ATTRIBUTE}],
+    span[${WEAVE_PAD_ATTRIBUTE}="both"] > span[${WEAVE_EN_ATTRIBUTE}] {
+      margin-inline-start: 0.18em;
+    }
+    span[${WEAVE_PAD_ATTRIBUTE}="end"] > span[${WEAVE_EN_ATTRIBUTE}],
+    span[${WEAVE_PAD_ATTRIBUTE}="both"] > span[${WEAVE_EN_ATTRIBUTE}] {
+      margin-inline-end: 0.18em;
+    }
+    span[${WEAVE_DATA_ATTRIBUTE}] > span[${WEAVE_EN_ATTRIBUTE}][${WEAVE_PUNCT_END_ATTRIBUTE}] {
+      margin-inline-end: 0.25em;
     }
     span[${WEAVE_GLOSS_ATTRIBUTE}]::after {
       content: attr(${WEAVE_GLOSS_ATTRIBUTE});
       position: absolute;
       bottom: calc(100% + ${RUBY_GLOSS_GAP}em);
       left: 50%;
-      transform: translateX(-50%);
+      transform: translateX(calc(-50% + var(--lantern-weave-gloss-shift, 0px)));
       white-space: nowrap;
       text-indent: 0;
       color: inherit;
@@ -565,12 +687,82 @@ export function weaveCss() {
   `;
 }
 
+const WEAVE_BLOCK_SELECTOR = "p,div,li,dd,dt,h1,h2,h3,h4,h5,h6,blockquote,pre,td,th,figcaption,section,article,body";
+
+/**
+ * Horizontal nudge (px) that keeps a centred hint above `[wordLeft, wordRight]`
+ * from overflowing `[boundLeft, boundRight]`.
+ */
+export function clampWeaveGlossShift(
+  wordLeft: number,
+  wordRight: number,
+  glossWidth: number,
+  boundLeft: number,
+  boundRight: number,
+  pad = 2,
+): number {
+  if (!Number.isFinite(wordLeft) || !Number.isFinite(wordRight)
+    || !Number.isFinite(glossWidth) || glossWidth <= 0
+    || !Number.isFinite(boundLeft) || !Number.isFinite(boundRight)
+    || boundRight <= boundLeft) {
+    return 0;
+  }
+  const centre = (wordLeft + wordRight) / 2;
+  const left = centre - glossWidth / 2;
+  const right = centre + glossWidth / 2;
+  const minLeft = boundLeft + pad;
+  const maxRight = boundRight - pad;
+  if (glossWidth >= maxRight - minLeft) return minLeft - left;
+  if (left < minLeft) return minLeft - left;
+  if (right > maxRight) return maxRight - right;
+  return 0;
+}
+
+/** Measure each first-time hint once and clamp it inside its column/block edges. */
+function clampWeaveGlosses(wrappers: HTMLElement[]) {
+  if (wrappers.length === 0) return;
+  const doc = wrappers[0].ownerDocument;
+  const view = doc?.defaultView;
+  if (!view || typeof view.getComputedStyle !== "function") return;
+  const shifts: Array<{ wrapper: HTMLElement; shift: number }> = [];
+  for (const wrapper of wrappers) {
+    if (typeof wrapper.getBoundingClientRect !== "function") continue;
+    const en = wrapper.querySelector?.(`[${WEAVE_EN_ATTRIBUTE}]`) ?? wrapper;
+    const rect = en.getBoundingClientRect();
+    if (!rect || (rect.width <= 0 && rect.height <= 0)) continue;
+    const glossWidth = parseFloat(view.getComputedStyle(wrapper, "::after").width);
+    if (!Number.isFinite(glossWidth) || glossWidth <= 0) continue;
+    const block = wrapper.closest?.(WEAVE_BLOCK_SELECTOR) ?? doc.body;
+    let boundLeft = 0;
+    let boundRight = doc.documentElement?.clientWidth ?? 0;
+    if (block && typeof block.getClientRects === "function") {
+      const midX = (rect.left + rect.right) / 2;
+      const midY = (rect.top + rect.bottom) / 2;
+      const blockRects = Array.from(block.getClientRects());
+      const containing = blockRects.find((box) => (
+        box.left <= midX && midX <= box.right && box.top <= midY && midY <= box.bottom
+      )) ?? block.getBoundingClientRect?.();
+      if (containing && containing.width > 0) {
+        boundLeft = containing.left;
+        boundRight = containing.right;
+      }
+    }
+    const shift = clampWeaveGlossShift(rect.left, rect.right, glossWidth, boundLeft, boundRight);
+    shifts.push({ wrapper, shift });
+  }
+  for (const { wrapper, shift } of shifts) {
+    const value = Math.abs(shift) >= 0.5 ? `${Math.round(shift)}px` : "";
+    if (value) wrapper.style?.setProperty?.("--lantern-weave-gloss-shift", value);
+    else wrapper.style?.removeProperty?.("--lantern-weave-gloss-shift");
+  }
+}
+
 /** Offsets where the text moves into another block element: sentences end there. */
 function blockBreaks(index: TextIndex) {
   const breaks: number[] = [];
   let previous: Element | null = null;
   index.nodes.forEach((node, i) => {
-    const block = node.parentElement?.closest("p,div,li,dd,dt,h1,h2,h3,h4,h5,h6,blockquote,pre,td,th,figcaption,section,article,body") ?? null;
+    const block = node.parentElement?.closest(WEAVE_BLOCK_SELECTOR) ?? null;
     if (i > 0 && block !== previous) breaks.push(index.starts[i]);
     previous = block;
   });
@@ -598,14 +790,36 @@ export interface WeaveInstallOptions {
   style?: WeaveStyle;
 }
 
+/** Remove dual-track weave wrappers and English nodes, restoring original Chinese text. */
+export function cleanupWeave(doc: Document) {
+  const parents = new Set<Node>();
+  doc.querySelectorAll(`[${WEAVE_EN_ATTRIBUTE}]`).forEach((node) => node.remove());
+  doc.querySelectorAll<HTMLElement>(`[${WEAVE_HIDDEN_ATTRIBUTE}]`).forEach((wrapper) => {
+    if (wrapper.parentNode) parents.add(wrapper.parentNode);
+    const content = doc.createDocumentFragment();
+    content.append(...wrapper.childNodes);
+    wrapper.replaceWith(content);
+  });
+  doc.querySelectorAll<HTMLElement>(`[${WEAVE_DATA_ATTRIBUTE}]`).forEach((wrapper) => {
+    if (wrapper.parentNode) parents.add(wrapper.parentNode);
+    const content = doc.createDocumentFragment();
+    content.append(...wrapper.childNodes);
+    wrapper.replaceWith(content);
+  });
+  for (const parent of parents) {
+    if (typeof parent.normalize === "function") parent.normalize();
+  }
+  doc.querySelectorAll(`style[${PASSIVE_VOCAB_STYLE_ATTRIBUTE}="weave"]`).forEach((node) => node.remove());
+}
+
 /**
- * Swap words in one section document. Call after the passive-vocab install,
- * whose cleanup also unwraps these wrappers and removes this sheet. A word
- * inside one of its glosses, or split across elements, is left alone.
+ * Swap words in one section document. Call after the passive-vocab install;
+ * call `cleanupWeave(doc)` before tearing down or re-indexing the document. A
+ * word inside one of its glosses, or split across elements, is left alone.
  * Returns the hints placed here for the first time, to be claimed.
  */
 export function installWeave(doc: Document, items: VisibleWeave[], options: WeaveInstallOptions = {}): WeaveAnchor[] {
-  const index = indexText(doc);
+  const index = indexWeaveText(doc);
   const plan = items.length === 0 ? { placements: [], anchors: [] } : planWeave(index.text, items, {
     breaks: blockBreaks(index),
     percent: options.percent,
@@ -615,6 +829,7 @@ export function installWeave(doc: Document, items: VisibleWeave[], options: Weav
       return node !== -1 && !index.nodes[node].parentElement?.closest(`[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}]`);
     },
   });
+  const glossedWrappers: HTMLElement[] = [];
   // Last first: splitting a text node keeps its head as the original node, so
   // the offsets of everything earlier stay valid.
   for (const placement of [...plan.placements].reverse()) {
@@ -623,14 +838,22 @@ export function installWeave(doc: Document, items: VisibleWeave[], options: Weav
     const local = placement.start - index.starts[at];
     const word = local > 0 ? node.splitText(local) : node;
     if (word.data.length > placement.end - placement.start) word.splitText(placement.end - placement.start);
-    const { outer, inner } = weaveWrapperAttributes(placement);
+    const { outer, inner, en } = weaveWrapperAttributes(placement);
     const outerSpan = doc.createElement("span");
     const innerSpan = doc.createElement("span");
+    const enSpan = doc.createElement("span");
     Object.entries(outer).forEach(([name, value]) => outerSpan.setAttribute(name, value));
     Object.entries(inner).forEach(([name, value]) => innerSpan.setAttribute(name, value));
+    Object.entries(en).forEach(([name, value]) => enSpan.setAttribute(name, value));
+    if (typeof doc.createTextNode === "function") {
+      enSpan.append(doc.createTextNode(placement.item.english));
+    } else {
+      enSpan.textContent = placement.item.english;
+    }
     word.parentNode?.insertBefore(outerSpan, word);
     innerSpan.append(word);
-    outerSpan.append(innerSpan);
+    outerSpan.append(innerSpan, enSpan);
+    if (placement.gloss) glossedWrappers.push(outerSpan);
   }
   const uniform = options.uniformLineHeight && (plan.placements.length > 0 || isMostlyHan(index.text));
   if (plan.placements.length > 0 || uniform) {
@@ -645,5 +868,6 @@ export function installWeave(doc: Document, items: VisibleWeave[], options: Weav
     ` : "");
     doc.head?.append(style);
   }
+  clampWeaveGlosses(glossedWrappers);
   return plan.anchors;
 }
