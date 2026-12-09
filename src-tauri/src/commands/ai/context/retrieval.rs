@@ -155,10 +155,13 @@ mod tests {
                 [],
             )
             .unwrap();
+            // Leave a chunk gap between c0 and the unrelated chunk so
+            // `retrieve_ranked`'s ±1 same-section neighbor merge keeps c0
+            // separate while `full_text` still sees both section-0 chunks.
             for (index, section, text) in [
                 (0, 0, "Mr. Darcy walked into the room and said nothing."),
-                (1, 0, "The weather at Netherfield was fine."),
-                (2, 3, "Mr. Darcy wrote a long letter."),
+                (2, 0, "The weather at Netherfield was fine."),
+                (3, 3, "Mr. Darcy wrote a long letter."),
             ] {
                 let id = format!("c{index}");
                 conn.execute(
