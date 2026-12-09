@@ -1,16 +1,23 @@
-tables 2d50b7e176ecf82495fe34b449c3d6b0c1f02844a9bc8e12aff550ead5c83f6d
+tables 8271479dd72fcdc27d3d5015ff203214a01033521866e95aec56c2d8a8a7b213
 events.rs is_syncable_setting: if MARKER_VISIBILITY_KEYS.contains(&key) {
 events.rs is_syncable_setting: return true;
 events.rs is_syncable_setting: }
 events.rs is_syncable_setting: if per_book {
 events.rs is_syncable_setting: key == "font"
 events.rs is_syncable_setting: } else {
-events.rs is_syncable_setting: key == "font_family" || key == BOOK_SOURCES_KEY || AI_CHAT_ROUTING_KEYS.contains(&key)
+events.rs is_syncable_setting: key == "font_family"
+events.rs is_syncable_setting: || key == BOOK_SOURCES_KEY
+events.rs is_syncable_setting: || AI_CHAT_ROUTING_KEYS.contains(&key)
+events.rs is_syncable_setting: || WEAVE_STYLE_KEYS.contains(&key)
 events.rs is_syncable_setting: }
 events.rs const BOOK_SOURCES_KEY: &str = "book_sources";
 events.rs const AI_CHAT_ROUTING_KEYS: &[&str] = &[: "ai_new_passage_new_chat",
 events.rs const AI_CHAT_ROUTING_KEYS: &[&str] = &[: "ai_new_passage_new_chat_while_open",
 events.rs const AI_CHAT_ROUTING_KEYS: &[&str] = &[: "ai_resume_chat_at_same_passage",
+events.rs const WEAVE_STYLE_KEYS: &[&str] = &[: "weave_hint",
+events.rs const WEAVE_STYLE_KEYS: &[&str] = &[: "weave_max_percent",
+events.rs const WEAVE_STYLE_KEYS: &[&str] = &[: "weave_mode",
+events.rs const WEAVE_STYLE_KEYS: &[&str] = &[: "weave_sentences",
 events.rs const MARKER_VISIBILITY_KEYS: &[&str] = &[: "show_lookup_markers",
 events.rs const MARKER_VISIBILITY_KEYS: &[&str] = &[: "show_new_vocab_markers",
 events.rs const MARKER_VISIBILITY_KEYS: &[&str] = &[: "show_learning_markers",

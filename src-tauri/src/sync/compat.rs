@@ -35,16 +35,23 @@
 //! existing entity or snapshot section, a partial update under a shared row
 //! clock, a change to a merge rule.
 //!
-//! Every unit that exists today has `min_reader = v = baseline`: every reader
+//! Every unit that predates G1 has `min_reader = v = baseline`: every reader
 //! that runs this module supports event schema 16 and snapshot schema 12, so
 //! no reader that could act on a finer split exists for them.
+//!
+//! Units added since:
+//!
+//! | Unit | `v` | `min_reader` | Why skippable |
+//! | --- | --- | --- | --- |
+//! | `setting.set` / `settings.<key>` for the weave style keys | event 17, snapshot 13 | 16, 12 | one settings key, its own clock |
+//! | `tombstones.setting` while it names a weave style key | snapshot 13 | 12 | each id is one key's clock |
 
 // The interface lands first so the WebDAV transport and export/import can
 // build against it; the replay engine and the writers adopt it next.
 #![allow(dead_code)]
 
-use super::events::{EventBody, EVENT_SCHEMA_VERSION};
-use super::snapshot::{SnapshotState, SNAPSHOT_SCHEMA_VERSION};
+use super::events::{is_weave_style_key, EventBody, EVENT_SCHEMA_VERSION};
+use super::snapshot::{SnapshotState, TombstoneRow, SNAPSHOT_SCHEMA_VERSION};
 
 /// Event reader version of this build.
 pub const READER_EVENT_VERSION: u32 = EVENT_SCHEMA_VERSION;
@@ -205,9 +212,20 @@ pub fn event_requirement(body: &EventBody) -> Requirement {
 
 /// What a `setting.set` for this key requires. A key that becomes syncable
 /// later gets its own skippable entry here: its clock is private to the key.
-pub fn setting_requirement(_per_book: bool, _key: &str) -> Requirement {
+pub fn setting_requirement(per_book: bool, key: &str) -> Requirement {
+    if !per_book && is_weave_style_key(key) {
+        return Requirement::skippable(WEAVE_STYLE_EVENT_V, EVENT_BASELINE);
+    }
     Requirement::stop_below(EVENT_BASELINE)
 }
+
+/// Event version that first syncs the weave style keys.
+const WEAVE_STYLE_EVENT_V: u32 = 17;
+/// Snapshot version that first carries the weave style keys.
+const WEAVE_STYLE_SNAPSHOT_V: u32 = 13;
+
+const _: () = assert!(READER_EVENT_VERSION >= WEAVE_STYLE_EVENT_V);
+const _: () = assert!(READER_SNAPSHOT_VERSION >= WEAVE_STYLE_SNAPSHOT_V);
 
 /// One snapshot section and what it requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,7 +330,7 @@ pub fn snapshot_wire_sections(state: &SnapshotState) -> Vec<(String, Requirement
         }
     }
     for (entity, list) in &state.tombstones {
-        let req = tombstone_requirement(entity);
+        let req = tombstone_list_requirement(entity, list);
         if !list.is_empty() && req != base {
             out.push((format!("tombstones.{entity}"), req));
         }
@@ -325,7 +343,10 @@ pub fn snapshot_wire_sections(state: &SnapshotState) -> Vec<(String, Requirement
 /// What a settings row for this key asks of a snapshot reader. A key that
 /// becomes syncable later gets a skippable entry here and in
 /// [`setting_requirement`].
-pub fn snapshot_setting_requirement(_per_book: bool, _key: &str) -> Requirement {
+pub fn snapshot_setting_requirement(per_book: bool, key: &str) -> Requirement {
+    if !per_book && is_weave_style_key(key) {
+        return Requirement::skippable(WEAVE_STYLE_SNAPSHOT_V, SNAPSHOT_BASELINE);
+    }
     Requirement::stop_below(SNAPSHOT_BASELINE)
 }
 
@@ -333,6 +354,22 @@ pub fn snapshot_setting_requirement(_per_book: bool, _key: &str) -> Requirement 
 /// entity type registers its tombstone name here with its section's entry.
 pub fn tombstone_requirement(_entity: &str) -> Requirement {
     Requirement::stop_below(SNAPSHOT_BASELINE)
+}
+
+/// What one tombstone list asks of a snapshot reader. A reader skips or takes
+/// `tombstones.<entity>` whole, so the list asks the most any id in it asks.
+/// A global `setting` tombstone's id is a bare settings key, and a reader that
+/// does not whitelist that key rejects the snapshot (`validate_tombstone_id`);
+/// a newly synced key therefore makes the list skippable for such readers.
+/// Skipping every setting tombstone is safe: each one is one key's clock.
+fn tombstone_list_requirement(entity: &str, list: &[TombstoneRow]) -> Requirement {
+    let entity_req = tombstone_requirement(entity);
+    if entity != "setting" {
+        return entity_req;
+    }
+    list.iter()
+        .map(|row| snapshot_setting_requirement(false, &row.id))
+        .fold(entity_req, |acc, req| if req.v > acc.v { req } else { acc })
 }
 
 /// The snapshot header pair: the highest `v` and the highest `min_reader`
@@ -418,6 +455,39 @@ mod tests {
             decide_snapshot(snapshot_requirement(&state)),
             Decision::Apply
         );
+    }
+
+    #[test]
+    fn weave_style_keys_are_skippable_global_settings_only() {
+        for key in [
+            "weave_hint",
+            "weave_max_percent",
+            "weave_mode",
+            "weave_sentences",
+        ] {
+            assert_eq!(
+                setting_requirement(false, key),
+                Requirement::skippable(17, 16)
+            );
+            assert_eq!(
+                snapshot_setting_requirement(false, key),
+                Requirement::skippable(13, 12)
+            );
+            assert_eq!(decide(setting_requirement(false, key), 16), Decision::Skip);
+            assert_eq!(
+                decide(snapshot_setting_requirement(false, key), 12),
+                Decision::Skip
+            );
+            assert_eq!(
+                setting_requirement(true, key),
+                Requirement::stop_below(EVENT_BASELINE)
+            );
+            assert!(crate::sync::events::is_syncable_setting(false, key));
+            assert!(!crate::sync::events::is_syncable_setting(true, key));
+        }
+        for key in ["auto_analysis_enabled_weave", "weave_cache", "weave_anchor"] {
+            assert!(!crate::sync::events::is_syncable_setting(false, key));
+        }
     }
 
     #[test]
