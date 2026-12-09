@@ -1,0 +1,317 @@
+//! The AI eval's view of the real assembler (`scripts/ai-eval/`).
+//!
+//! `run-eval.mjs --emit-requests` writes each scenario as the request the
+//! reader's side would send; [`dump_eval_prompts`] imports the scenario's
+//! fixture book into a fresh library, indexes it the way the app does, runs
+//! the same [`assemble_chat`] `ai_chat` runs, and writes the messages it
+//! would send. `run-eval.mjs --rust-prompts` then checks those instead of its
+//! JavaScript mirror. No network: the intent tie-break and the query
+//! embedding answer "none", which is also what the app does when they fail.
+//!
+//! ```sh
+//! node scripts/ai-eval/run-eval.mjs --emit-requests /tmp/req.json
+//! LANTERN_EVAL_REQUESTS=/tmp/req.json LANTERN_EVAL_OUT=/tmp/prompts.json \
+//!   cargo test --lib commands::ai::context::eval -- --ignored
+//! node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect --rust-prompts /tmp/prompts.json
+//! ```
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use super::chat::{assemble_chat, ChatEnv, ChatEnvelope};
+use crate::ai::grounding::index::{ensure_index, IndexStatus};
+use crate::ai::grounding::segment::{segment_for_fts, SegmentMode};
+use crate::commands::ai::chat::{ready_index_source_hash, AliasDisclosurePayload};
+use crate::commands::ai::intent::IntentScope;
+use crate::commands::ai::ChatMessage;
+use crate::db::Db;
+
+/// The app's environment with every network call answering "none".
+struct OfflineEnv;
+
+impl ChatEnv for OfflineEnv {
+    fn classify_intent(&self, _: &str) -> impl Future<Output = Option<IntentScope>> + Send {
+        std::future::ready(None)
+    }
+    fn query_embedding(&self, _: &str, _: String) -> impl Future<Output = Option<Vec<f32>>> + Send {
+        std::future::ready(None)
+    }
+    fn alias_disclosed(&self, _: &AliasDisclosurePayload) {}
+    fn grounding_status(&self, _: &str) {}
+    fn schedule_index(&self, _: &str) {}
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvalBook {
+    id: String,
+    title: String,
+    author: Option<String>,
+    format: String,
+    fixture_path: String,
+    epub_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvalRequest {
+    id: String,
+    book: EvalBook,
+    /// "ready" (index the fixture), "building"/"missing" (leave unindexed) or
+    /// "unsupported" (let the indexer refuse the format).
+    index_status: String,
+    language: String,
+    spoiler_guard: bool,
+    /// The section the reader is in; the reading position (and so the
+    /// spoiler cutoff) is the start of it.
+    reading_section_index: Option<i64>,
+    /// The scenario's own reading position, when it gives one.
+    reading_cfi: Option<String>,
+    progress: Option<i64>,
+    /// Sentences from other books in the library, for a word's examples.
+    #[serde(default)]
+    library_quotes: Vec<LibraryQuote>,
+    /// The previous answer was given against this same index snapshot.
+    previous_snapshot_matches: bool,
+    chat: EvalChat,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LibraryQuote {
+    book_id: String,
+    book_title: String,
+    section_index: i64,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvalChat {
+    messages: Vec<EvalMessage>,
+    book_title: Option<String>,
+    book_author: Option<String>,
+    current_chapter: Option<String>,
+    current_section_index: Option<i64>,
+    previous_route: Option<String>,
+    previous_section_index: Option<i64>,
+    previous_section_end_index: Option<i64>,
+    spoiler_override: Option<bool>,
+    viewport_text: Option<String>,
+    focus_word: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EvalMessage {
+    role: String,
+    content: String,
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn stage_library(dir: &Path, request: &EvalRequest) -> Db {
+    let book = &request.book;
+    let (source, format) = match (&book.epub_path, book.format.as_str()) {
+        (Some(epub), "epub") => (epub.as_str(), "epub"),
+        _ => (book.fixture_path.as_str(), book.format.as_str()),
+    };
+    let extension = Path::new(source)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("bin");
+    let staged = format!("books/{}.{extension}", book.id);
+    std::fs::create_dir_all(dir.join("books")).unwrap();
+    std::fs::copy(repo_root().join(source), dir.join(&staged))
+        .unwrap_or_else(|error| panic!("copy {source}: {error}"));
+    let db = Db::init(dir).unwrap();
+    let cfi = request.reading_cfi.clone().or_else(|| {
+        request
+            .reading_section_index
+            .map(|section| format!("epubcfi(/6/{}!/4/2/1:0)", (section + 1) * 2))
+    });
+    {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO books (
+                 id, title, author, file_path, format, source_format, render_format,
+                 source_file_path, source_sha256, status, progress, current_cfi,
+                 created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?4, ?6, 'reading', ?7, ?8,
+                       0, 0)",
+            params![
+                book.id,
+                book.title,
+                book.author.as_deref().unwrap_or_default(),
+                staged,
+                format,
+                format!("{}-source", book.id),
+                request.progress.unwrap_or(0),
+                cfi,
+            ],
+        )
+        .unwrap();
+        for (key, value) in [
+            ("language", request.language.as_str()),
+            (
+                "ai_spoiler_guard",
+                if request.spoiler_guard {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+    }
+    // Anything but "ready" stays unindexed: the reader has no index to
+    // ground on yet, whatever the reason.
+    if request.index_status == "ready" {
+        assert_eq!(
+            ensure_index(&db, &book.id).unwrap(),
+            IndexStatus::Ready,
+            "{}: indexing {} failed",
+            request.id,
+            book.id
+        );
+    }
+    seed_library_quotes(&db, &request.library_quotes);
+    db
+}
+
+/// Each quote becomes one chunk of a finished book in the library, so the
+/// real cross-book search finds it.
+fn seed_library_quotes(db: &Db, quotes: &[LibraryQuote]) {
+    let conn = db.conn.lock().unwrap();
+    for (index, quote) in quotes.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO books (
+                 id, title, author, file_path, format, render_format, status, progress,
+                 current_cfi, created_at, updated_at
+             ) VALUES (?1, ?2, '', '/nonexistent', 'epub', 'epub', 'finished', 100, ?3,
+                       0, 0)",
+            params![
+                quote.book_id,
+                quote.book_title,
+                format!("epubcfi(/6/{}!/4/2/1:0)", (quote.section_index + 2) * 2),
+            ],
+        )
+        .unwrap();
+        let id = format!("{}-quote-{index}", quote.book_id);
+        conn.execute(
+            "INSERT INTO book_chunks_fts (seg_text, seg_context, chunk_id, book_id)
+             VALUES (?1, '', ?2, ?3)",
+            params![
+                segment_for_fts(&quote.text, SegmentMode::Index),
+                id,
+                quote.book_id
+            ],
+        )
+        .unwrap();
+        let fts_rowid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, section_href, section_title,
+                  char_start, char_end, text, snippet, token_estimate, created_at, fts_rowid)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, NULL, ?5, ?5, 20, 0, ?6)",
+            params![
+                id,
+                quote.book_id,
+                index as i64,
+                quote.section_index,
+                quote.text,
+                fts_rowid
+            ],
+        )
+        .unwrap();
+    }
+}
+
+async fn assemble(request: &EvalRequest) -> Value {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = stage_library(dir.path(), request);
+    let chat = &request.chat;
+    let previous_source_hash = if request.previous_snapshot_matches {
+        ready_index_source_hash(&db, &request.book.id).unwrap_or(None)
+    } else {
+        None
+    };
+    let assembly = assemble_chat(
+        &db,
+        &OfflineEnv,
+        ChatEnvelope {
+            messages: chat
+                .messages
+                .iter()
+                .map(|message| ChatMessage {
+                    role: message.role.clone(),
+                    content: message.content.clone(),
+                })
+                .collect(),
+            book_id: Some(request.book.id.clone()),
+            book_title: chat.book_title.clone(),
+            book_author: chat.book_author.clone(),
+            current_chapter: chat.current_chapter.clone(),
+            current_section_index: chat.current_section_index,
+            previous_route: chat.previous_route.clone(),
+            previous_section_index: chat.previous_section_index,
+            previous_section_end_index: chat.previous_section_end_index,
+            previous_source_hash,
+            spoiler_override: chat.spoiler_override,
+            viewport_text: chat.viewport_text.clone(),
+            focus_word: chat.focus_word.clone(),
+            ..ChatEnvelope::default()
+        },
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}: {error}", request.id));
+    // The router's split for prompt caching (`system_cache_variable`) is
+    // joined back into the one system message every provider receives.
+    let mut messages: Vec<Value> = Vec::new();
+    for message in &assembly.api_messages {
+        if message.role == "system_cache_variable" {
+            if let Some(system) = messages.first_mut() {
+                let joined = format!(
+                    "{}{}",
+                    system["content"].as_str().unwrap_or(""),
+                    message.content
+                );
+                system["content"] = Value::String(joined);
+                continue;
+            }
+        }
+        messages.push(json!({ "role": message.role, "content": message.content }));
+    }
+    json!({
+        "route": assembly.result.route,
+        "spoilerGuardActive": assembly.result.spoiler_guard.active,
+        "effectiveSectionIndex": assembly.result.section_index,
+        "messages": messages,
+    })
+}
+
+#[test]
+#[ignore = "driven by scripts/ai-eval/run-eval.mjs; needs LANTERN_EVAL_REQUESTS and LANTERN_EVAL_OUT"]
+fn dump_eval_prompts() {
+    let requests_path =
+        std::env::var("LANTERN_EVAL_REQUESTS").expect("LANTERN_EVAL_REQUESTS is not set");
+    let out_path = std::env::var("LANTERN_EVAL_OUT").expect("LANTERN_EVAL_OUT is not set");
+    let requests: Vec<EvalRequest> =
+        serde_json::from_str(&std::fs::read_to_string(&requests_path).unwrap()).unwrap();
+    let mut out = Map::new();
+    for request in &requests {
+        let prompt = tauri::async_runtime::block_on(assemble(request));
+        out.insert(request.id.clone(), prompt);
+    }
+    std::fs::write(&out_path, serde_json::to_string_pretty(&out).unwrap()).unwrap();
+}

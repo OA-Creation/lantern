@@ -20,16 +20,39 @@
  *   --gate            Live only: exit non-zero unless no answer claims missing context, no
  *                     spoiler term leaks and >= 90% of keyword checks hit (batch-verify)
  *   --out <file>      Also write the JSON report (with the gate) to <file>
+ *   --emit-requests <file>
+ *                     Write the chat scenarios as requests for the real Rust assembler
+ *                     (src-tauri/src/commands/ai/context/eval.rs) and exit
+ *   --rust-prompts <file>
+ *                     Check the prompts the Rust assembler wrote for those requests
+ *                     instead of this script's JavaScript mirror (see README)
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { APP_PARITY_GAPS, assemblePrompt, estimateTokens } from "./prompt-builder.mjs";
+import { APP_PARITY_GAPS, assemblePrompt as assembleMirror, chatRequestFor, estimateTokens } from "./prompt-builder.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const SCENARIOS_PATH = path.join(__dirname, "scenarios.json");
+
+// Prompts the real Rust assembler wrote (`--rust-prompts`), by scenario id.
+// A scenario it covers is checked against them; the rest still use the mirror.
+let rustPrompts = null;
+
+export function useRustPrompts(prompts) {
+  rustPrompts = prompts;
+}
+
+function assemblePrompt(repoRoot, books, scenario) {
+  const rust = rustPrompts?.[scenario.id];
+  if (rust) return { ...rust, source: "rust" };
+  if (rustPrompts && chatRequestFor(books, scenario)) {
+    throw new Error(`${scenario.id}: no Rust prompt in --rust-prompts; re-run --emit-requests`);
+  }
+  return { ...assembleMirror(repoRoot, books, scenario), source: "mirror" };
+}
 
 const MISSING_CONTEXT_EXCUSES = [
   /没有提供(句子|原句|上下文|这段|文本)/,
@@ -51,6 +74,8 @@ function parseArgs(argv) {
     fullPrompt: false,
     json: false,
     failOnDefect: false,
+    emitRequests: null,
+    rustPrompts: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -64,6 +89,13 @@ function parseArgs(argv) {
       i += 1;
     }
     else if (arg === "--fail-on-defect") opts.failOnDefect = true;
+    else if (arg === "--emit-requests" && argv[i + 1]) {
+      opts.emitRequests = argv[i + 1];
+      i += 1;
+    } else if (arg === "--rust-prompts" && argv[i + 1]) {
+      opts.rustPrompts = argv[i + 1];
+      i += 1;
+    }
     else if (arg === "--scenario" && argv[i + 1]) {
       opts.scenario = argv[i + 1];
       i += 1;
@@ -367,6 +399,15 @@ async function callLiveModel(messages) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const suite = JSON.parse(fs.readFileSync(SCENARIOS_PATH, "utf8"));
+  if (opts.emitRequests) {
+    const requests = suite.scenarios.map((s) => chatRequestFor(suite.books, s)).filter(Boolean);
+    fs.writeFileSync(opts.emitRequests, JSON.stringify(requests, null, 2));
+    console.log(`Wrote ${requests.length} chat requests to ${opts.emitRequests}`);
+    return;
+  }
+  if (opts.rustPrompts) {
+    useRustPrompts(JSON.parse(fs.readFileSync(opts.rustPrompts, "utf8")));
+  }
   let results;
   let summary;
 

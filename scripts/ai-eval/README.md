@@ -46,9 +46,24 @@ node scripts/ai-eval/run-eval.mjs --live --fail-on-defect
   2. SQLite FTS5 BM25 与向量混合检索在脚本中以按章节+关键词过滤模拟，不测真实 embedding 召回排序（该部分由 `src-tauri/src/ai/grounding/context.rs` 的 `#[ignore]` 基准测试覆盖）。
   3. 跨书例句 `quotes` 与查词记忆 `lookupMemory` 来自 `scenarios.json` 固定夹具，不读取本地 `lantern.db`。
 
-## 修 AI 上下文的 PR 要同步改镜像
+## 讨论类场景读 App 真代码（Rust 组装层）
 
-`prompt-builder.mjs` 是按行镜像 Rust/前端的提示词组装，不调用真代码。所以改了 `routing.rs`、`chat.rs`、引用打包等逻辑的 PR，要在同一个 PR 里把对应镜像一起改掉，并删掉修好场景的 `expectedDefect`；否则 `npm run eval:ai` 会一直把它当已知缺陷。等统一上下文组装层提供 `assemble_for_eval` 后，评测改为直接调用 Rust 输出，镜像删除。
+`ai_chat`、右键引用、查词卡问 AI、解释追问、讨论页这五类场景，后端那一半由 App 自己的组装层
+`src-tauri/src/commands/ai/context/` 产出提示词：
+
+```bash
+node scripts/ai-eval/run-eval.mjs --emit-requests /tmp/req.json   # 前端打包后的请求
+cd src-tauri && LANTERN_EVAL_REQUESTS=/tmp/req.json LANTERN_EVAL_OUT=/tmp/prompts.json \
+  cargo test --lib commands::ai::context::eval -- --ignored       # 导入夹具书、建索引、真组装
+cd .. && node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect --rust-prompts /tmp/prompts.json
+```
+
+CI 的 Backend 作业每个 PR 都跑这一套；真模型评测（`ai-eval-live.yml`）也用 Rust 产出的提示词。
+没有网络：意图消歧和向量检索按「没有结果」走（App 里它们失败时也这样退回）。
+
+前端打包（引用块、查词卡摘要、focusWord）和其余入口（查词卡、翻译、X-Ray、预注、中文替换、难句）
+仍在 `prompt-builder.mjs` 镜像里；这些入口迁进组装层时，同一个 PR 把它们的场景改走 Rust、删掉对应镜像。
+在那之前，改了这些入口的提示词，PR 里要同步改镜像。
 
 ## 真模型评测（攒批）
 
