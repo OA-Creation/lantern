@@ -2,10 +2,149 @@ const createSVGElement = tag =>
     document.createElementNS('http://www.w3.org/2000/svg', tag)
 
 const fontMetrics = new WeakMap()
+const scratchRanges = new WeakMap()
+
+const WEAVE_SELECTOR = '[data-weave]'
+const WEAVE_HIDDEN_SELECTOR = '[data-weave-hidden]'
+const WEAVE_EN_SELECTOR = '[data-weave-en]'
+
+const isVisibleRect = rect => Boolean(rect && rect.width > 0 && rect.height > 0)
+
+const elementOf = node => (node?.nodeType === 1 ? node : node?.parentElement) ?? null
+
+const nodeLengthOf = node => {
+    if (!node) return 0
+    if (node.nodeType === 3 || node.nodeType === 4) return node.nodeValue?.length ?? 0
+    return node.childNodes?.length ?? 0
+}
+
+const isAtEndOf = (container, offset, el) => {
+    if (!el || !container) return false
+    if (container === el) return offset >= nodeLengthOf(el)
+    if (!el.contains?.(container)) return false
+    if (offset < nodeLengthOf(container)) return false
+    for (let cur = container; cur && cur !== el; cur = cur.parentNode) {
+        for (let sib = cur.nextSibling; sib; sib = sib.nextSibling) {
+            if (sib.nodeType === 3 || sib.nodeType === 4) {
+                if ((sib.nodeValue?.length ?? 0) > 0) return false
+            } else if (sib.nodeType === 1) {
+                if ((sib.textContent?.length ?? 0) > 0) return false
+            }
+        }
+    }
+    return true
+}
+
+const isAtStartOf = (container, offset, el) => {
+    if (!el || !container) return false
+    if (container === el) return offset === 0
+    if (!el.contains?.(container)) return false
+    if (offset > 0) return false
+    for (let cur = container; cur && cur !== el; cur = cur.parentNode) {
+        for (let sib = cur.previousSibling; sib; sib = sib.previousSibling) {
+            if (sib.nodeType === 3 || sib.nodeType === 4) {
+                if ((sib.nodeValue?.length ?? 0) > 0) return false
+            } else if (sib.nodeType === 1) {
+                if ((sib.textContent?.length ?? 0) > 0) return false
+            }
+        }
+    }
+    return true
+}
+
+const rangeIntersects = (range, node) => {
+    if (!range || !node) return false
+    if (typeof range.intersectsNode === 'function') {
+        try { return range.intersectsNode(node) } catch {}
+    }
+    const startEl = elementOf(range.startContainer)
+    const endEl = elementOf(range.endContainer)
+    return Boolean(node.contains?.(startEl) || node.contains?.(endEl))
+}
+
+const rangeCoversHidden = (range, hidden) => {
+    if (range.collapsed) return false
+    if (!rangeIntersects(range, hidden)) return false
+    if (isAtEndOf(range.startContainer, range.startOffset, hidden)) return false
+    if (isAtStartOf(range.endContainer, range.endOffset, hidden)) return false
+    return true
+}
+
+const weaveEnForHidden = hidden =>
+    hidden?.closest?.(WEAVE_SELECTOR)?.querySelector?.(WEAVE_EN_SELECTOR) ?? null
+
+// LANTERN: dual-track weave keeps the CFI-addressed Chinese inside a zero-size
+// `[data-weave-hidden]` span and renders visible English in a sibling
+// `[data-weave-en]`. Redirect any portion of `range` covering
+// `[data-weave-hidden]` to its sibling `[data-weave-en]` rects, while avoiding
+// duplicates when `range` already spans over `[data-weave-en]`.
+export const visibleRects = range => {
+    if (!range || range.collapsed) return range?.getClientRects?.() ?? []
+    const common = elementOf(range.commonAncestorContainer)
+    const insideHidden = common?.closest?.(WEAVE_HIDDEN_SELECTOR)
+    if (insideHidden) {
+        if (!rangeCoversHidden(range, insideHidden)) return []
+        const en = weaveEnForHidden(insideHidden)
+        if (en) {
+            const enRects = Array.from(en.getClientRects()).filter(isVisibleRect)
+            if (enRects.length > 0) return enRects
+        }
+        return Array.from(range.getClientRects()).filter(isVisibleRect)
+    }
+
+    const hiddens = common?.querySelectorAll?.(WEAVE_HIDDEN_SELECTOR)
+    if (!hiddens || hiddens.length === 0) return range.getClientRects()
+
+    // `epubcfi.partsToNode` uses `sum + length >= offset`, so a CFI starting
+    // right after a weave wrapper can land at the very end of
+    // `[data-weave-hidden]`. Advance the measured start past the outer
+    // `[data-weave]` so the sibling `[data-weave-en]` is not falsely painted.
+    let measureRange = range
+    const startHidden = elementOf(range.startContainer)?.closest?.(WEAVE_HIDDEN_SELECTOR)
+    if (startHidden && !rangeCoversHidden(range, startHidden)) {
+        const startOuter = startHidden.closest?.(WEAVE_SELECTOR)
+        const doc = startOuter?.ownerDocument
+        if (startOuter && doc?.createRange) {
+            let scratch = scratchRanges.get(doc)
+            if (!scratch) {
+                scratch = doc.createRange()
+                scratchRanges.set(doc, scratch)
+            }
+            try {
+                scratch.setStartAfter(startOuter)
+                scratch.setEnd(range.endContainer, range.endOffset)
+                measureRange = scratch
+            } catch {}
+        }
+    }
+
+    const base = Array.from(measureRange.getClientRects()).filter(isVisibleRect)
+    const before = []
+    const after = []
+    for (const hidden of hiddens) {
+        if (!rangeCoversHidden(measureRange, hidden)) continue
+        const en = weaveEnForHidden(hidden)
+        if (!en) continue
+        if (rangeIntersects(measureRange, en)) continue
+        const enRects = Array.from(en.getClientRects()).filter(isVisibleRect)
+        if (enRects.length === 0) continue
+        if (hidden.contains?.(measureRange.startContainer) && !hidden.contains?.(measureRange.endContainer)) {
+            before.push(...enRects)
+        } else {
+            after.push(...enRects)
+        }
+    }
+    if (before.length === 0 && after.length === 0) return base
+    return [...before, ...base, ...after]
+}
 
 const fontBoxHeight = range => {
     const node = range?.startContainer
-    const element = node?.nodeType === 1 ? node : node?.parentElement
+    const raw = node?.nodeType === 1 ? node : node?.parentElement
+    const hidden = raw?.closest?.(WEAVE_HIDDEN_SELECTOR)
+    const element = hidden
+        ? (weaveEnForHidden(hidden) ?? hidden.closest?.(WEAVE_SELECTOR) ?? raw)
+        : raw
     const doc = element?.ownerDocument
     const view = doc?.defaultView
     if (!view) return null
@@ -51,7 +190,7 @@ export class Overlayer {
     add(key, range, draw, options, reanchor) {
         if (this.#map.has(key)) this.remove(key)
         if (typeof range === 'function') range = range(this.#svg.getRootNode())
-        const rects = range.getClientRects()
+        const rects = visibleRects(range)
         const element = draw(rects, options)
         this.#svg.append(element)
         this.#map.set(key, { range, draw, options, element, rects, reanchor, text: range.toString() })
@@ -90,7 +229,7 @@ export class Overlayer {
     // per annotation); now a redraw costs at most one.
     #redrawWhere(test) {
         const objs = [...this.#map.values()].filter(test)
-        const rects = objs.map(obj => obj.range.getClientRects())
+        const rects = objs.map(obj => visibleRects(obj.range))
         objs.forEach((obj, i) => {
             const el = obj.draw(rects[i], obj.options)
             this.#svg.replaceChild(el, obj.element)

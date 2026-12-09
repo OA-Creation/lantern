@@ -289,13 +289,18 @@ const nodeToParts = (node, offset, filter) => {
 // not move CFIs. Skipping them indexes their children as if they were the
 // parent's own, and the adjacent text they split is merged back into one chunk
 // by indexChildNodes, so a CFI means the same thing whether or not the markers
-// happen to be in the document. Pass this to every fromRange/toRange call.
+// happen to be in the document. Elements carrying `data-cfi-ignore` (such as
+// dual-track weave English spans) are rejected along with their entire subtree.
+// Pass this to every fromRange/toRange call.
 export const TRANSPARENT_ATTRIBUTE = 'data-cfi-transparent'
+export const IGNORE_ATTRIBUTE = 'data-cfi-ignore'
 
-export const skipTransparent = node =>
-    node.nodeType === 1 && node.hasAttribute?.(TRANSPARENT_ATTRIBUTE)
-        ? NodeFilter.FILTER_SKIP
-        : NodeFilter.FILTER_ACCEPT
+export const skipTransparent = node => {
+    if (node.nodeType !== 1) return NodeFilter.FILTER_ACCEPT
+    if (node.hasAttribute?.(IGNORE_ATTRIBUTE)) return NodeFilter.FILTER_REJECT
+    if (node.hasAttribute?.(TRANSPARENT_ATTRIBUTE)) return NodeFilter.FILTER_SKIP
+    return NodeFilter.FILTER_ACCEPT
+}
 
 export const fromRange = (range, filter) => {
     const { startContainer, startOffset, endContainer, endOffset } = range

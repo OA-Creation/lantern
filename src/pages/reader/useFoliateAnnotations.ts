@@ -93,10 +93,16 @@ import {
 } from "../../components/sentence-gloss";
 import {
   WEAVE_CHANGED_EVENT,
+  WEAVE_DATA_ATTRIBUTE,
   WEAVE_DEFAULT_PERCENT,
+  WEAVE_EN_ATTRIBUTE,
+  WEAVE_HIDDEN_ATTRIBUTE,
   DEFAULT_WEAVE_STYLE,
   type WeaveStyle,
+  cleanupWeave,
+  indexWeaveText,
   installWeave,
+  isMostlyHan,
   withClaimedAnchors,
   type VisibleWeave,
 } from "../../components/weave";
@@ -220,6 +226,35 @@ interface DrawAnnotationDetail {
     progress?: number | null;
   };
   range?: Range;
+}
+
+const WEAVE_ANY_SELECTOR = `[${WEAVE_DATA_ATTRIBUTE}],[${WEAVE_EN_ATTRIBUTE}],[${WEAVE_HIDDEN_ATTRIBUTE}]`;
+const weaveHiddenRanges = new WeakMap<Document, Range>();
+
+function rangeTouchesSelector(range: Range, selector: string): boolean {
+  for (const node of [range.startContainer, range.endContainer, range.commonAncestorContainer]) {
+    const element = node.nodeType === 1 ? node as Element : node.parentElement;
+    if (element?.closest(selector)) return true;
+  }
+  return false;
+}
+
+function hiddenRangeOf(doc: Document, weaveOuter: Element): Range | null {
+  const hidden = weaveOuter.querySelector(`[${WEAVE_HIDDEN_ATTRIBUTE}]`);
+  if (!hidden) return null;
+  let scratch = weaveHiddenRanges.get(doc);
+  if (!scratch) {
+    scratch = doc.createRange();
+    weaveHiddenRanges.set(doc, scratch);
+  }
+  scratch.selectNodeContents(hidden);
+  return scratch;
+}
+
+function sectionIsMostlyHan(doc: Document): boolean | null {
+  const text = indexWeaveText(doc).text;
+  if (!text.trim()) return null;
+  return isMostlyHan(text);
 }
 
 /** Spoken text keeps the established weight; what is still ahead sits back. */
@@ -500,6 +535,8 @@ export function useFoliateAnnotations({
   // the page does not move meanwhile.
   const weaveClaimedRef = useRef(new Map<number, Map<string, number>>());
   const applyPassiveVocabRef = useRef<(() => void) | null>(null);
+  const applyFoliateMarkerStylesRef = useRef<((options?: { full?: boolean; redo?: Iterable<string>; docs?: Array<{ doc: Document; index: number }> }) => void) | null>(null);
+  const sectionHanCacheRef = useRef(new WeakMap<Document, boolean | null>());
   const requestPreglossRef = useRef<((index: number) => void) | null>(null);
   const requestSentenceGlossRef = useRef<((index: number) => void) | null>(null);
   const requestWeaveRef = useRef<((index: number) => void) | null>(null);
@@ -573,7 +610,9 @@ export function useFoliateAnnotations({
     try {
       const sourceRange = resolveLocation(cfi)!.anchor(doc);
       const wordRange = textRangeWithinRange(sourceRange, word, doc.documentElement.lang || undefined);
-      if (wordRange) visible = view.getCFI(index, wordRange);
+      if (wordRange && !rangeTouchesSelector(wordRange, `[${WEAVE_EN_ATTRIBUTE}]`)) {
+        visible = view.getCFI(index, wordRange);
+      }
     } catch {
       visible = null;
     }
@@ -791,9 +830,11 @@ export function useFoliateAnnotations({
       const resolved = resolveLocation(cfi);
       if (!resolved || resolved.index !== index) return null;
       const sourceRange = resolved.anchor(doc);
-      return word
+      const range = word
         ? textRangeWithinRange(sourceRange, word, doc.documentElement.lang || undefined)
         : sourceRange;
+      if (!range || rangeTouchesSelector(range, WEAVE_ANY_SELECTOR)) return null;
+      return range;
     } catch {
       return null;
     }
@@ -861,10 +902,18 @@ export function useFoliateAnnotations({
     // `scrollProp` and the size Foliate reports are always on the same axis:
     // vertical writing and scrolled flow both page along the block axis.
     const alongBlockAxis = renderer?.scrollProp === "scrollTop";
+    const weaveUpdatedDocs: Array<{ doc: Document; index: number }> = [];
+    const sectionHan = (doc: Document) => {
+      const cached = sectionHanCacheRef.current.get(doc);
+      if (cached !== undefined) return cached;
+      const detected = sectionIsMostlyHan(doc);
+      sectionHanCacheRef.current.set(doc, detected);
+      return detected;
+    };
     // Weave goes in last, over whatever the glosses left: their install
     // starts by clearing every wrapper, the weave ones included.
-    const installWeaveIn = (doc: Document, index: number) => {
-      if (!weaveEnabled || !bookId) return;
+    const installWeaveIn = (doc: Document, index: number, hanSection: boolean | null) => {
+      if (!weaveEnabled || !bookId || hanSection !== true) return false;
       const lineSpacing = readerSettingsRef.current.lineSpacing;
       const claimed = weaveClaimedRef.current.get(index) ?? new Map<string, number>();
       const anchors = installWeave(doc, withClaimedAnchors(weaveRef.current.get(index) ?? [], claimed), {
@@ -872,10 +921,12 @@ export function useFoliateAnnotations({
         percent: weavePercent,
         style: weaveStyle,
       });
-      if (anchors.length === 0) return;
-      anchors.forEach((anchor) => claimed.set(anchor.quote, anchor.ordinal));
-      weaveClaimedRef.current.set(index, claimed);
-      void invoke("weave_claim_anchors", { bookId, sectionIndex: index, anchors }).catch(() => {});
+      if (anchors.length > 0) {
+        anchors.forEach((anchor) => claimed.set(anchor.quote, anchor.ordinal));
+        weaveClaimedRef.current.set(index, claimed);
+        void invoke("weave_claim_anchors", { bookId, sectionIndex: index, anchors }).catch(() => {});
+      }
+      return Boolean(doc.querySelector(`[${WEAVE_EN_ATTRIBUTE}]`));
     };
     // A pass over the documents for the chapter-end line. Kept
     // separate from the word-gloss loop below rather than merged into it: the line has
@@ -1037,12 +1088,16 @@ export function useFoliateAnnotations({
     for (const { doc, index } of contents as Array<{ doc?: Document; index?: number }>) {
       if (!doc || typeof index !== "number") continue;
       const active = supportsWordMarkers && supportsReflowSettings;
+      const hanSection = active ? sectionHan(doc) : null;
       if (active) {
-        if (preglossEnabled) requestPreglossRef.current?.(index);
-        if (sentenceGlossEnabled) requestSentenceGlossRef.current?.(index);
-        if (weaveEnabled) requestWeaveRef.current?.(index);
+        if (hanSection === true) {
+          if (weaveEnabled) requestWeaveRef.current?.(index);
+        } else if (hanSection === false) {
+          if (preglossEnabled) requestPreglossRef.current?.(index);
+          if (sentenceGlossEnabled) requestSentenceGlossRef.current?.(index);
+        }
       }
-      const preglossItems = preglossEnabled ? preglossRef.current.get(index) : undefined;
+      const preglossItems = preglossEnabled && hanSection === false ? preglossRef.current.get(index) : undefined;
       const layerSettings = readerSettingsRef.current;
       const vocabInput = JSON.stringify(passiveVocab.enabled ? vocabIn(index) : []);
       const previousVocabInput = passiveVocabInputsRef.current.get(doc);
@@ -1058,8 +1113,8 @@ export function useFoliateAnnotations({
         preglossItems,
         // Pregloss leaves a word that is in the vocabulary book to the saved-word gloss.
         preglossItems?.length ? vocab.map((word) => word.word).join("\n") : "",
-        sentenceGlossEnabled ? sentenceGlossRef.current.get(index) : undefined,
-        weaveEnabled ? weaveRef.current.get(index) : undefined,
+        sentenceGlossEnabled && hanSection === false ? sentenceGlossRef.current.get(index) : undefined,
+        weaveEnabled && hanSection === true ? weaveRef.current.get(index) : undefined,
         screenSize,
         alongBlockAxis,
         layerSettings.lineSpacing,
@@ -1107,16 +1162,22 @@ export function useFoliateAnnotations({
         })) continue;
       }
       passiveScreensRef.current.delete(doc);
+      const hadWeave = Boolean(doc.querySelector(`[${WEAVE_DATA_ATTRIBUTE}]`));
+      cleanupWeave(doc);
       cleanupPassiveVocabAnnotations(doc);
       cleanupSentenceGlosses(doc);
-      if (!active) continue;
+      if (!active) {
+        if (hadWeave) weaveUpdatedDocs.push({ doc, index });
+        continue;
+      }
       // Sentence lines go in first: they add no text, so every offset and
       // range found below is the same with or without them.
-      const sentences: PlacedSentence[] = sentenceGlossEnabled
+      const sentences: PlacedSentence[] = sentenceGlossEnabled && hanSection === false
         ? installSentenceGlosses(doc, sentenceGlossRef.current.get(index) ?? [])
         : [];
-      if (!passiveVocab.enabled && !preglossEnabled) {
-        installWeaveIn(doc, index);
+      if (!passiveVocab.enabled && (!preglossEnabled || hanSection !== false)) {
+        const installedWeave = installWeaveIn(doc, index, hanSection);
+        if (hadWeave || installedWeave) weaveUpdatedDocs.push({ doc, index });
         continue;
       }
       // A measuring pass first, deliberately separate from the install below:
@@ -1153,7 +1214,7 @@ export function useFoliateAnnotations({
       // are capped per screen on their own budget. A word that is in the
       // vocabulary book is left to the saved-word gloss above.
       // A sentence that has its translation above it gets no word glosses.
-      const pregloss = preglossEnabled ? (preglossRef.current.get(index) ?? []) : [];
+      const pregloss = preglossEnabled && hanSection === false ? (preglossRef.current.get(index) ?? []) : [];
       const flatText = sentences.length > 0 ? sentenceGlossDocumentText(doc) : "";
       const preglossPlaced = pregloss.length === 0 ? [] : capPreglossPerScreen(
         placePregloss(doc, pregloss, vocab.map((word) => word.word)).flatMap((entry) => {
@@ -1191,9 +1252,10 @@ export function useFoliateAnnotations({
           const entry = preglossById.get(cfi);
           if (!entry) return resolveRange(cfi, word);
           const range = preglossRange(doc, entry.item.quote, entry.ordinal);
-          // Never wrap inside a gloss that is already there.
-          const container = range?.commonAncestorContainer;
-          const element = container?.nodeType === 1 ? container as Element : container?.parentElement;
+          // Never wrap inside a gloss or weave span that is already there.
+          if (!range || rangeTouchesSelector(range, WEAVE_ANY_SELECTOR)) return null;
+          const container = range.commonAncestorContainer;
+          const element = container.nodeType === 1 ? container as Element : container.parentElement;
           return element?.closest("[data-passive-vocab-root]") ? null : range;
         },
         style: passiveVocab.style,
@@ -1206,8 +1268,10 @@ export function useFoliateAnnotations({
           ? (isAutoLineSpacing(settings.lineSpacing) ? AUTO_LINE_SPACING_LATIN : Number(settings.lineSpacing))
           : undefined,
       });
-      installWeaveIn(doc, index);
+      const installedWeave = installWeaveIn(doc, index, hanSection);
+      if (hadWeave || installedWeave) weaveUpdatedDocs.push({ doc, index });
     }
+    return weaveUpdatedDocs;
   }, [
     aiAidsIn,
     anchorResolves,
@@ -1241,11 +1305,16 @@ export function useFoliateAnnotations({
   }, [viewRef]);
 
   // The gloss layers are the last writer of every paint and of a section's
-  // first load, so the overlay is repaired here.
+  // first load, so the overlay is repaired here. When dual-track weave added
+  // or removed `[data-weave-en]` spans, re-sync word marks so matching English
+  // words inside `[data-weave-en]` get marked before overlays are repaired.
   const applyPassiveVocabAnnotations = useCallback((loaded?: { doc: Document; index: number }, options?: { force?: boolean }) => {
-    installPassiveVocabLayers(loaded, options);
+    const weaveUpdatedDocs = installPassiveVocabLayers(loaded, options) ?? [];
+    if (weaveUpdatedDocs.length > 0 && readerSettingsRef.current.showLookupMarkers && wordMarkWordsRef.current.length > 0) {
+      applyFoliateMarkerStylesRef.current?.({ full: true, docs: weaveUpdatedDocs });
+    }
     repairOverlays();
-  }, [installPassiveVocabLayers, repairOverlays]);
+  }, [installPassiveVocabLayers, readerSettingsRef, repairOverlays]);
 
   useEffect(() => {
     applyPassiveVocabRef.current = () => applyPassiveVocabAnnotations();
@@ -1343,7 +1412,7 @@ export function useFoliateAnnotations({
    * fallback switch paints the whole chapter; otherwise only words that came,
    * went, or (`redo`) had an exception move are touched.
    */
-  const applyFoliateMarkerStyles = useCallback((options?: { full?: boolean; redo?: Iterable<string> }) => {
+  const applyFoliateMarkerStyles = useCallback((options?: { full?: boolean; redo?: Iterable<string>; docs?: Array<{ doc: Document; index: number }> }) => {
     const view = viewRef.current;
     if (!view || !supportsReflowSettings) return;
     const markerStyle = markerStyleRef.current;
@@ -1361,9 +1430,11 @@ export function useFoliateAnnotations({
     const exceptions = wordMarkExceptionsRef.current;
     const wordsWithExceptions = new Set(Array.from(exceptions, (key) => key.slice(0, key.indexOf("\0"))));
     let changed = false;
-    for (const { doc, index } of view.renderer?.getContents?.() ?? []) {
+    const targets = options?.docs ?? (view.renderer?.getContents?.() ?? []);
+    for (const { doc, index } of targets) {
       if (!doc || typeof index !== "number") continue;
       installCustomFontFacesInDocument(doc);
+      const hasWeave = Boolean(doc.querySelector(`[${WEAVE_DATA_ATTRIBUTE}]`));
       const outcome = syncWordMarks(
         doc,
         readerSettingsRef.current.showLookupMarkers ? wordMarkWordsRef.current : [],
@@ -1373,8 +1444,19 @@ export function useFoliateAnnotations({
           full: options?.full || !incrementalRef.current,
           redo: options?.redo,
           includeRange: (word, range) => {
+            if (!hasWeave && !wordsWithExceptions.has(word)) return true;
+            const currentRange = range();
+            const element = currentRange.startContainer.nodeType === 1
+              ? currentRange.startContainer as Element
+              : currentRange.startContainer.parentElement;
+            // Skip zero-size Chinese anchors; allow matching English inside `[data-weave-en]`.
+            if (hasWeave && element?.closest(`[${WEAVE_HIDDEN_ATTRIBUTE}]`)) return false;
             if (!wordsWithExceptions.has(word)) return true;
-            const location = view.getCFI(index, range());
+            const weaveOuter = hasWeave
+              ? element?.closest(`[${WEAVE_EN_ATTRIBUTE}]`)?.closest(`[${WEAVE_DATA_ATTRIBUTE}]`)
+              : null;
+            const targetRange = weaveOuter ? hiddenRangeOf(doc, weaveOuter) ?? currentRange : currentRange;
+            const location = view.getCFI(index, targetRange);
             return !exceptions.has(`${word}\0${location}`);
           },
         },
@@ -1387,6 +1469,9 @@ export function useFoliateAnnotations({
     if (!changed) return;
     view.refreshSearchHighlights();
   }, [markerStyleRef, readerSettingsRef, supportsReflowSettings, viewRef]);
+  useEffect(() => {
+    applyFoliateMarkerStylesRef.current = applyFoliateMarkerStyles;
+  }, [applyFoliateMarkerStyles]);
 
   const storeRef = useRef<MarkStore | null>(null);
   // An explicit refresh paints after its own read, with its own options; the
@@ -1636,6 +1721,7 @@ export function useFoliateAnnotations({
     const view = viewRef.current;
     for (const { doc } of view?.renderer?.getContents?.() ?? []) {
       if (doc) {
+        cleanupWeave(doc);
         cleanupPassiveVocabAnnotations(doc);
         cleanupChapterEndHint(doc);
         cleanupBookFinishedHint(doc);

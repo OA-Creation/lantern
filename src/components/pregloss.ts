@@ -64,6 +64,8 @@ const INJECTED_SELECTOR = [
   "[data-passive-vocab-popover]",
   "[data-lantern-chapter-end]",
   "[data-lantern-book-finished]",
+  "[data-weave-en]",
+  "[data-cfi-ignore]",
   "script",
   "style",
   "noscript",

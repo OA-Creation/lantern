@@ -1193,6 +1193,9 @@ function uniformLineHeightSheet(doc: Document, baseLineHeight: number) {
 export function cleanupPassiveVocabAnnotations(doc: Document) {
   installedAnnotations.delete(doc);
   markerTeardowns.get(doc)?.();
+  // Weave's English is real text beside the hidden Chinese, not the book's:
+  // drop it first so unwrapping leaves only the book's own nodes.
+  doc.querySelectorAll("[data-weave-en]").forEach((node) => node.remove());
   const parents = new Set<Node>();
   doc.querySelectorAll<HTMLElement>(`[${PASSIVE_VOCAB_NOWRAP_ATTRIBUTE}]`).forEach((span) => {
     if (span.parentNode) parents.add(span.parentNode);
