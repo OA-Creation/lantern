@@ -2187,16 +2187,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     onEscape: forwardEscape,
   });
 
+  const settingsReady =
+    settingsSettledBookId !== null
+    && settingsSettledBookId === bookId
+    && !loading;
+
   useFoliateView({
     book,
     bookId,
     bookReady,
     isTextBook,
     readerRetry,
-    settingsReady:
-      settingsSettledBookId !== null
-      && settingsSettledBookId === bookId
-      && !loading,
+    settingsReady,
     skipFrontMatterRef,
     readerSettings,
     readerSettingsRef,
@@ -3621,37 +3623,39 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             }}
           >
             {isTextBook ? (
-              <TextBookReader
-                key={`${book.id}:${readerRetry}`}
-                bookId={book.id}
-                initialLocation={textInitialLocation}
-                settings={readerSettings}
-                onReady={handleTextBookReady}
-                onProgress={handleTextBookProgress}
-                onInteraction={openLearningInteraction}
-                onError={handleTextBookError}
-                onRegisterNavigation={registerTextBookNavigation}
-                onRegisterPageNavigation={registerTextBookPageNavigation}
-                onHighlightClick={handleTextHighlightClick}
-                doubleClickQuickLookup={doubleClickQuickLookup}
-                markerStyle={markerStyle}
-                onReaderBinding={handleReaderBinding}
-                // The same handler the foliate tap-zone loop calls. Text books
-                // never get that loop — `readerOpenKey()` returns null for them,
-                // and they have no chapter iframe to attach listeners to — so
-                // the phone's three zones have to come in through the component.
-                onTapZone={handleTapZone}
-                chromeOpenRef={chromeOpenRef}
-                oneHandModeRef={oneHandModeRef}
-                preglossEnabled={preglossEnabled}
-                onPreglossTap={openPreglossCard}
-                sentenceGlossEnabled={sentenceGlossEnabled}
-                onSentenceGlossTap={openSentenceGlossCard}
-                weaveEnabled={weaveEnabled}
-                weavePercent={weavePercent}
-                weaveStyle={weaveStyle}
-                onWeaveTap={openWeaveCard}
-              />
+              settingsReady ? (
+                <TextBookReader
+                  key={`${book.id}:${readerRetry}`}
+                  bookId={book.id}
+                  initialLocation={textInitialLocation}
+                  settings={readerSettings}
+                  onReady={handleTextBookReady}
+                  onProgress={handleTextBookProgress}
+                  onInteraction={openLearningInteraction}
+                  onError={handleTextBookError}
+                  onRegisterNavigation={registerTextBookNavigation}
+                  onRegisterPageNavigation={registerTextBookPageNavigation}
+                  onHighlightClick={handleTextHighlightClick}
+                  doubleClickQuickLookup={doubleClickQuickLookup}
+                  markerStyle={markerStyle}
+                  onReaderBinding={handleReaderBinding}
+                  // The same handler the foliate tap-zone loop calls. Text books
+                  // never get that loop — `readerOpenKey()` returns null for them,
+                  // and they have no chapter iframe to attach listeners to — so
+                  // the phone's three zones have to come in through the component.
+                  onTapZone={handleTapZone}
+                  chromeOpenRef={chromeOpenRef}
+                  oneHandModeRef={oneHandModeRef}
+                  preglossEnabled={preglossEnabled}
+                  onPreglossTap={openPreglossCard}
+                  sentenceGlossEnabled={sentenceGlossEnabled}
+                  onSentenceGlossTap={openSentenceGlossCard}
+                  weaveEnabled={weaveEnabled}
+                  weavePercent={weavePercent}
+                  weaveStyle={weaveStyle}
+                  onWeaveTap={openWeaveCard}
+                />
+              ) : null
             ) : (
               <div
                 ref={viewerRef}
