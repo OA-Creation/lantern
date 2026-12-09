@@ -19,12 +19,25 @@ export interface ReaderSelectionSnapshot {
   range: Range;
 }
 
+export interface SelectionSentenceContext {
+  /** The complete sentence (or sentences) containing the selection, omitted
+   *  when the selection already equals that sentence verbatim. */
+  sentence?: string;
+  /** The sentence immediately before the containing sentence, when present. */
+  previousSentence?: string;
+  /** The sentence immediately after the containing sentence, when present. */
+  nextSentence?: string;
+}
+
 export interface ReaderInteraction {
   trigger: "word-menu" | "word-quick-lookup" | "selection-menu";
   kind: InteractionKind;
   text: string;
   normalizedText: string;
   context: string;
+  /** Sentence-level context around the selection, derived from the live Range
+   *  when available so repeated words in one paragraph pick the exact sentence. */
+  sentenceContext?: SelectionSentenceContext;
   location: string;
   anchorRect: SerializableRect;
   source: "foliate" | "text";
@@ -583,12 +596,14 @@ export function detachedInteraction(
   const text = range.toString().trim();
   const normalizedText = normalizeInteractionText(text);
   if (!text || !normalizedText) return null;
+  const context = contextForRange(range, text);
   return {
     trigger,
     kind: classifySelection(text, locale),
     text,
     normalizedText,
-    context: contextForRange(range, text),
+    context,
+    sentenceContext: sentenceContextForRange(range, context, locale),
     location: "",
     anchorRect: viewportRectForRange(range),
     source: "text",
@@ -612,9 +627,15 @@ export function withInheritedContext(
 ): ReaderInteraction {
   const passage = origin?.context?.trim();
   if (!passage) return interaction;
-  return passage.toLocaleLowerCase().includes(interaction.text.toLocaleLowerCase())
-    ? { ...interaction, context: passage }
-    : interaction;
+  if (!passage.toLocaleLowerCase().includes(interaction.text.toLocaleLowerCase())) {
+    return interaction;
+  }
+  const locale = origin?.locale ?? interaction.locale;
+  return {
+    ...interaction,
+    context: passage,
+    sentenceContext: extractSentenceContext(interaction.text, passage, locale),
+  };
 }
 
 export function selectedRange(doc: Document): Range | null {
@@ -747,6 +768,178 @@ export function contextForRange(range: Range, fallback: string): string {
   if (selectedIndex < 0) return context.slice(0, 800);
   const start = Math.max(0, selectedIndex - 300);
   return context.slice(start, Math.min(context.length, start + 800));
+}
+
+const MAX_CONTEXT_SENTENCE_CHARS = 600;
+const PROSE_SIBLING_TAGS = new Set(["P", "LI", "BLOCKQUOTE", "DD", "DT"]);
+
+function collapseSpaces(value: string): string {
+  return value.replace(/\s+/gu, " ").trim();
+}
+
+function clampSentence(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const collapsed = collapseSpaces(value);
+  if (!collapsed) return undefined;
+  return collapsed.length > MAX_CONTEXT_SENTENCE_CHARS
+    ? collapsed.slice(0, MAX_CONTEXT_SENTENCE_CHARS).trimEnd()
+    : collapsed;
+}
+
+function buildSentenceContextFromSpans(
+  text: string,
+  selected: string,
+  startOffset: number,
+  endOffset: number,
+  locale?: string,
+  adjacent?: { previous?: string; next?: string },
+): SelectionSentenceContext | undefined {
+  const spans = sentenceSpansInSlice(text, 0, text.length, locale);
+  if (spans.length === 0) return undefined;
+  const safeEnd = Math.max(startOffset + 1, endOffset);
+  let firstIndex = spans.findIndex((span) => span.end > startOffset);
+  if (firstIndex < 0) firstIndex = spans.length - 1;
+  let lastIndex = firstIndex;
+  for (let index = firstIndex; index < spans.length; index += 1) {
+    if (spans[index].start < safeEnd) lastIndex = index;
+    else break;
+  }
+  const containing = clampSentence(text.slice(spans[firstIndex].start, spans[lastIndex].end));
+  const previousSentence = clampSentence(
+    firstIndex > 0 ? spans[firstIndex - 1].text : adjacent?.previous,
+  );
+  const nextSentence = clampSentence(
+    lastIndex + 1 < spans.length ? spans[lastIndex + 1].text : adjacent?.next,
+  );
+  const normalizedSelected = collapseSpaces(selected);
+  const sentence = containing && containing !== normalizedSelected ? containing : undefined;
+  if (!sentence && !previousSentence && !nextSentence) return undefined;
+  const result: SelectionSentenceContext = {};
+  if (sentence) result.sentence = sentence;
+  if (previousSentence) result.previousSentence = previousSentence;
+  if (nextSentence) result.nextSentence = nextSentence;
+  return result;
+}
+
+function siblingBoundarySentence(
+  root: Element,
+  direction: "previous" | "next",
+  locale?: string,
+): string | undefined {
+  if (!PROSE_SIBLING_TAGS.has(root.tagName.toUpperCase())) return undefined;
+  let sibling = direction === "previous" ? root.previousElementSibling : root.nextElementSibling;
+  while (sibling) {
+    if (PROSE_SIBLING_TAGS.has(sibling.tagName.toUpperCase())) {
+      const text = sibling.textContent?.trim();
+      if (text) {
+        const spans = sentenceSpansInSlice(text, 0, text.length, locale);
+        if (spans.length === 0) return undefined;
+        return direction === "previous" ? spans[spans.length - 1].text : spans[0].text;
+      }
+    }
+    sibling = direction === "previous" ? sibling.previousElementSibling : sibling.nextElementSibling;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts the complete sentence containing `selectedText` (and its immediate
+ * neighboring sentences) from a surrounding paragraph or context snippet.
+ */
+export function extractSentenceContext(
+  selectedText: string,
+  surroundingText: string | undefined,
+  locale?: string,
+): SelectionSentenceContext | undefined {
+  const selected = selectedText.trim();
+  const surrounding = surroundingText?.trim();
+  if (!selected || !surrounding) return undefined;
+  const normalizedSelected = collapseSpaces(selected);
+  const normalizedSurrounding = collapseSpaces(surrounding);
+  if (!normalizedSelected || normalizedSurrounding === normalizedSelected) return undefined;
+
+  let matchStart = textMatchOffset(surrounding, selected, locale);
+  let matchLength = selected.length;
+  let source = surrounding;
+
+  if (matchStart === null) {
+    const collapsedOffset = textMatchOffset(normalizedSurrounding, normalizedSelected, locale);
+    if (collapsedOffset !== null) {
+      source = normalizedSurrounding;
+      matchStart = collapsedOffset;
+      matchLength = normalizedSelected.length;
+    } else {
+      const loweredOffset = normalizedSurrounding
+        .toLocaleLowerCase()
+        .indexOf(normalizedSelected.toLocaleLowerCase());
+      if (loweredOffset >= 0) {
+        source = normalizedSurrounding;
+        matchStart = loweredOffset;
+        matchLength = normalizedSelected.length;
+      }
+    }
+  }
+
+  if (matchStart === null) {
+    const fallbackSentence = clampSentence(normalizedSurrounding);
+    return fallbackSentence && fallbackSentence !== normalizedSelected
+      ? { sentence: fallbackSentence }
+      : undefined;
+  }
+
+  return buildSentenceContextFromSpans(
+    source,
+    selected,
+    matchStart,
+    matchStart + matchLength,
+    locale,
+  );
+}
+
+/**
+ * Extracts the exact containing sentence (and adjacent sentences) for a live
+ * DOM `Range`, using DOM offsets so repeated words in one paragraph resolve to
+ * the occurrence the reader actually selected.
+ */
+export function sentenceContextForRange(
+  range: Range,
+  fallback?: string,
+  locale?: string,
+): SelectionSentenceContext | undefined {
+  const selected = range.toString().trim();
+  if (!selected) return undefined;
+  try {
+    const root = closestTextRunRoot(range.commonAncestorContainer);
+    if (root && root.ownerDocument && typeof root.ownerDocument.createTreeWalker === "function") {
+      const run = flattenTextRun(root);
+      const startOffset = domPointToFlatOffset(run, range.startContainer, range.startOffset);
+      const endOffset = domPointToFlatOffset(run, range.endContainer, range.endOffset);
+      if (startOffset !== null && endOffset !== null && run.text.trim()) {
+        return buildSentenceContextFromSpans(
+          run.text,
+          selected,
+          startOffset,
+          endOffset,
+          locale,
+          {
+            previous: siblingBoundarySentence(root, "previous", locale),
+            next: siblingBoundarySentence(root, "next", locale),
+          },
+        );
+      }
+    }
+  } catch {
+    // Fall back to text matching on the block text when the Range spans exotic DOM nodes.
+  }
+  const surrounding = contextForRange(range, fallback ?? selected);
+  return extractSentenceContext(selected, surrounding, locale);
+}
+
+export function selectionSentenceContextOf(
+  interaction: Pick<ReaderInteraction, "text" | "context" | "locale" | "sentenceContext">,
+): SelectionSentenceContext | undefined {
+  return interaction.sentenceContext
+    ?? extractSentenceContext(interaction.text, interaction.context, interaction.locale);
 }
 
 export function serializableRect(rect: DOMRect | DOMRectReadOnly): SerializableRect {

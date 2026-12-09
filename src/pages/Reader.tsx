@@ -60,12 +60,16 @@ import {
   isInteractiveReaderTarget,
   normalizeInteractionText,
   selectedRange,
+  selectionSentenceContextOf,
+  sentenceContextForRange,
   serializableRect,
   withInheritedContext,
   wordRangeAtPoint,
   type ReaderInteraction,
+  type SelectionSentenceContext,
   type SerializableRect,
 } from "../components/reader-interaction";
+import { focusWordFor } from "../components/focus-word";
 import { type HighlightMutationPlan } from "../components/highlight-ranges";
 import { useReadingAssistanceSettings } from "./reader/useReadingAssistanceSettings";
 import { useContextMarkState } from "./reader/useContextMarkState";
@@ -98,8 +102,7 @@ import { READING_ACTIVITY_EVENT, useReadingSessionTracker } from "../hooks/useRe
 import { useReadingBehaviorTracking } from "./reader/useReadingBehaviorTracking";
 import type { FinalizedScreen } from "./reader/reading-behavior";
 import { collectWord, saveVocabWord } from "../components/vocab/collect";
-import PreglossCard, { type PreglossCardAction, type PreglossCardItem } from "../components/learning-card/PreglossCard";
-import { PREGLOSS_CHANGED_EVENT } from "../components/pregloss";
+import { PREGLOSS_CHANGED_EVENT, type PreglossItemPayload, type PreglossTap } from "../components/pregloss";
 import SentenceGlossCard, { type SentenceGlossCardAction } from "../components/learning-card/SentenceGlossCard";
 import {
   SENTENCE_GLOSS_CHANGED_EVENT,
@@ -144,6 +147,7 @@ import ReaderLeftSide from "./reader/ReaderLeftSide";
 import { pagesLeftInSection } from "./reader/progress-readout";
 import ReaderBookmarkEar from "./reader/ReaderBookmarkEar";
 import { canFoldWithPage, foldedEar, isAnchorOffPage } from "./reader/answer-fold";
+import { clearStashedSelection, type StashedSelectionQuote } from "./reader/stashed-selection";
 import { placeOnPage } from "./reader/foliate-continuous-source";
 import { confirmsLeave, escapeStep } from "./reader/reader-escape";
 import { isSystemBack } from "../services/android-shell";
@@ -486,7 +490,15 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const [diagnosticsPanelOpen, setDiagnosticsPanelOpen] = useState(false);
   const [showStuckHint, setShowStuckHint] = useState(false);
   const [readerRect, setReaderRect] = useState<SerializableRect | null>(null);
-  const [aiContext, setAiContext] = useState<{ text: string; cfi?: string; analysis?: string; focusWord?: string } | undefined>();
+  const [aiContext, setAiContext] = useState<{
+    text: string;
+    cfi?: string;
+    analysis?: string;
+    focusWord?: string;
+    sentence?: string;
+    previousSentence?: string;
+    nextSentence?: string;
+  } | undefined>();
   const [initialChatId, setInitialChatId] = useState<string | undefined>();
   const [aiStreaming, setAiStreaming] = useState(false);
   const [activeVocabCfi, setActiveVocabCfi] = useState<string | null>(null);
@@ -495,6 +507,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     y: number;
     text: string;
     context?: string;
+    sentenceContext?: SelectionSentenceContext;
     cfi?: string;
   } | null>(null);
   const [customAction, setCustomAction] = useState<{
@@ -529,6 +542,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     preglossEnabled,
     weaveEnabled,
     weavePercent,
+    weaveStyle,
     readerBindings,
     readerBindingsRef,
     sentenceGlossEnabled,
@@ -595,6 +609,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setReaderViewportEl(node);
   }, []);
   const viewRef = useRef<FoliateView | null>(null);
+  // What the selection said just before a finger's selection had to be dropped
+  // (see `clearReaderSelection`). The quote survives the highlight so the AI
+  // composer can still offer it, until the reader changes chapter. Not on every
+  // relocate: docking the AI panel on a wide touch screen reflows the page and
+  // fires one, which would drop the quote the moment the composer opens.
+  const stashedSelectionRef = useRef<StashedSelectionQuote | undefined>(undefined);
   // Every relocate: the jump pill's fade count, and the bookmark ear collecting
   // a learning card whose sentence the page turn took away (`answer-fold.ts`).
   const handleLocationChanged = useCallback(() => {
@@ -689,11 +709,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // Without this a selected sentence reached the model only if the reader
   // explicitly quoted it; a plain selection fell through to the whole viewport,
   // and the answer could not tell which sentence was being asked about.
-  // What the selection said just before a finger's selection had to be dropped
-  // (see `clearReaderSelection`). The quote survives the highlight so the AI
-  // composer can still offer it.
-  const stashedSelectionRef = useRef<{ text: string; cfi?: string } | undefined>(undefined);
-  const getSelectionQuote = useCallback((): { text: string; cfi?: string } | undefined => {
+  const getSelectionQuote = useCallback((): StashedSelectionQuote | undefined => {
     try {
       const view = viewRef.current;
       for (const content of view?.renderer?.getContents?.() ?? []) {
@@ -701,7 +717,30 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         const range = doc ? selectedRange(doc) : null;
         const text = range?.toString().trim();
         if (!range || !text) continue;
-        return { text, cfi: view?.getCFI(content.index, range) || undefined };
+        const locale = doc?.documentElement.lang || undefined;
+        const sentenceContext = sentenceContextForRange(range, text, locale);
+        return {
+          text,
+          cfi: view?.getCFI(content.index, range) || undefined,
+          focusWord: focusWordFor(text),
+          ...sentenceContext,
+        };
+      }
+      // Text books render directly inside the main document rather than a
+      // foliate iframe, so pick up any active selection inside `.text-book-reader`.
+      const textBookRoot = document.querySelector(".text-book-reader");
+      const textRange = textBookRoot ? selectedRange(document) : null;
+      const textSelection = textRange && textBookRoot?.contains(textRange.commonAncestorContainer)
+        ? textRange.toString().trim()
+        : "";
+      if (textRange && textSelection) {
+        const locale = document.documentElement.lang || undefined;
+        const sentenceContext = sentenceContextForRange(textRange, textSelection, locale);
+        return {
+          text: textSelection,
+          focusWord: focusWordFor(textSelection),
+          ...sentenceContext,
+        };
       }
     } catch {
       // A torn-down frame simply yields no selection.
@@ -730,10 +769,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const menuWasOpenRef = useRef(false);
   useEffect(() => {
     const open = contextMenu !== null;
-    if (open) stashedSelectionRef.current = undefined;
+    if (open) clearStashedSelection(stashedSelectionRef);
     else if (menuWasOpenRef.current) clearReaderSelection();
     menuWasOpenRef.current = open;
   }, [contextMenu, clearReaderSelection]);
+  useEffect(() => {
+    clearStashedSelection(stashedSelectionRef);
+  }, [bookId, currentSectionIndex, currentChapterIndex]);
   const rightSlotRef = useRef<HTMLDivElement>(null);
   const { handlePanelResizePointerDown, panelRef, panelWidth } = useSidePanelResize(viewRef, viewerRef, !isNarrow, rightSlotRef);
   // 「停靠」: an answer card moving into the right card (`dock-morph.ts`).
@@ -1201,49 +1243,31 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     selectionMenuRowCount,
   ]);
 
-  // A tap on a pregloss gloss. The card is local and instant; only its
-  // 详细讲讲 reaches AI, by handing the word on to the ordinary lookup card.
-  const [preglossCard, setPreglossCard] = useState<{ interaction: ReaderInteraction; item: PreglossCardItem } | null>(null);
-  const openPreglossCard = useCallback((interaction: ReaderInteraction, data: string) => {
+  // A tap on a pregloss word opens the ordinary word menu — dictionary,
+  // pronunciation, quick actions — with the in-sentence meaning as one line
+  // under the dictionary (maple, 2026-12-08, 1B). Tied to the interaction it
+  // came with, so any other menu shows without it.
+  const [menuGloss, setMenuGloss] = useState<{ interaction: ReaderInteraction; item: PreglossItemPayload; saved: boolean; tappedWord?: string } | null>(null);
+  const openPreglossCard = useCallback((interaction: ReaderInteraction, data: string, tap?: PreglossTap) => {
     try {
-      const item = JSON.parse(data) as PreglossCardItem;
+      const item = JSON.parse(data) as PreglossItemPayload;
       if (item && typeof item.lemma === "string" && typeof item.gloss === "string") {
-        setContextMenu(null);
-        setPreglossCard({ interaction, item });
+        cancelPendingWordClick();
+        cancelPendingSelectionMenu();
+        setMenuGloss({ interaction, item, saved: Boolean(tap?.saved), tappedWord: tap?.tappedWord });
+        loadMarkState(interaction);
+        setContextMenu(interaction);
       }
     } catch {
       // A wrapper whose payload does not parse is just a word.
     }
-  }, []);
-  const closePreglossCard = useCallback(() => setPreglossCard(null), []);
-  const handlePreglossAction = useCallback(async (action: PreglossCardAction) => {
-    if (!preglossCard) return;
-    const { interaction, item } = preglossCard;
-    const feedback = (known: boolean, source: "know_button" | "lookup") => invoke("pregloss_feedback", {
+  }, [cancelPendingSelectionMenu, cancelPendingWordClick, loadMarkState]);
+  const activeGloss = menuGloss && menuGloss.interaction === contextMenu ? menuGloss : null;
+  const sendPreglossFeedback = useCallback((item: PreglossItemPayload, known: boolean, source: "know_button" | "lookup") => (
+    invoke("pregloss_feedback", {
       input: { lemma: item.lemma, kind: item.kind, level: item.level, known, source, bookId: bookId ?? null },
-    }).then(() => window.dispatchEvent(new Event(PREGLOSS_CHANGED_EVENT)));
-    try {
-      if (action === "know") {
-        await feedback(true, "know_button");
-      } else if (action === "collect") {
-        await saveVocabWord({
-          bookId: bookId ?? null,
-          word: interaction.text,
-          gloss: item.gloss,
-          contextSentence: interaction.context || null,
-          cfi: interaction.location || null,
-        });
-        window.dispatchEvent(new CustomEvent("vocab-changed", { detail: { bookId, cfi: interaction.location, word: interaction.text } }));
-      } else {
-        void feedback(false, "lookup").catch(() => {});
-        openLearningCard({ ...interaction, trigger: "word-quick-lookup" });
-      }
-      setPreglossCard(null);
-    } catch (error) {
-      console.error("Pregloss card action failed:", error);
-      setReaderToast(t("learningCard.pregloss.failed"));
-    }
-  }, [bookId, openLearningCard, preglossCard, t]);
+    }).then(() => window.dispatchEvent(new Event(PREGLOSS_CHANGED_EVENT)))
+  ), [bookId]);
 
   // A tap on a sentence's translation line. Like the pregloss card, local
   // and instant; 详细讲讲 hands the sentence to the ordinary lookup card.
@@ -1297,7 +1321,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       if (item && typeof item.lemma === "string" && typeof item.english === "string" && typeof item.quote === "string") {
         setContextMenu(null);
         setWeaveCard({ interaction, item });
-        void weaveFeedback(item, false, "lookup").catch(() => {});
+        // A sentence is not a word the reader can know or not.
+        if (!item.sentence) void weaveFeedback(item, false, "lookup").catch(() => {});
       }
     } catch {
       // A wrapper whose payload does not parse is just a word.
@@ -1667,6 +1692,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     sentenceGlossEnabled,
     weaveEnabled,
     weavePercent,
+    weaveStyle,
     readerSettingsRef,
     viewRef,
     markerStyle,
@@ -1982,6 +2008,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         y: interaction.anchorRect.top,
         text: interaction.text,
         context: interaction.context,
+        sentenceContext: selectionSentenceContextOf(interaction),
         cfi: interaction.location,
       });
     } else if (actionId === "speak") {
@@ -1989,7 +2016,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     } else if (actionId === "copy") {
       void copyToClipboard(interaction.text);
     } else if (actionId === "ask_ai") {
-      setAiContext({ text: interaction.text, cfi: interaction.location });
+      setAiContext({
+        text: interaction.text,
+        cfi: interaction.location || undefined,
+        focusWord: focusWordFor(interaction.text),
+        ...selectionSentenceContextOf(interaction),
+      });
       setSidePanel("ai");
     } else if (actionId === "collect" && bookId) {
       void collectWord({
@@ -3567,6 +3599,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 onSentenceGlossTap={openSentenceGlossCard}
                 weaveEnabled={weaveEnabled}
                 weavePercent={weavePercent}
+                weaveStyle={weaveStyle}
                 onWeaveTap={openWeaveCard}
               />
             ) : (
@@ -4098,7 +4131,21 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             void copyToClipboard(contextMenu.text);
             setContextMenu(null);
           }}
+          gloss={activeGloss ? {
+            text: activeGloss.item.gloss,
+            saved: activeGloss.saved,
+            onKnow: activeGloss.saved ? undefined : () => {
+              const item = activeGloss.item;
+              setContextMenu(null);
+              sendPreglossFeedback(item, true, "know_button").catch((error) => {
+                console.error("Pregloss feedback failed:", error);
+                setReaderToast(t("learningCard.pregloss.failed"));
+              });
+            },
+          } : undefined}
+          dictionaryFallback={activeGloss?.tappedWord}
           onExplain={() => {
+            if (activeGloss && !activeGloss.saved) void sendPreglossFeedback(activeGloss.item, false, "lookup").catch(() => {});
             openLearningCard({ ...contextMenu, trigger: "word-quick-lookup" });
             setContextMenu(null);
           }}
@@ -4106,6 +4153,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             setAiContext({
               text: contextMenu.text,
               cfi: contextMenu.location || undefined,
+              focusWord: focusWordFor(contextMenu.text),
+              ...selectionSentenceContextOf(contextMenu),
             });
             openAiChat();
             setContextMenu(null);
@@ -4119,6 +4168,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             ? (definition) => handleDictionaryGlance(contextMenu, definition)
             : undefined}
           onLookup={() => {
+            if (activeGloss && !activeGloss.saved) void sendPreglossFeedback(activeGloss.item, false, "lookup").catch(() => {});
             openLearningCard({ ...contextMenu, trigger: "word-quick-lookup" });
             setContextMenu(null);
           }}
@@ -4138,12 +4188,31 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               y: contextMenu.anchorRect.top,
               text: contextMenu.text,
               context: contextMenu.context,
+              sentenceContext: selectionSentenceContextOf(contextMenu),
               cfi: contextMenu.location || undefined,
             });
             setContextMenu(null);
           }}
           onSave={() => {
             if (!bookId) return;
+            if (activeGloss) {
+              // Saved with the meaning it had in this sentence, as the old
+              // pregloss card did.
+              saveVocabWord({
+                bookId,
+                word: contextMenu.text,
+                gloss: activeGloss.item.gloss,
+                contextSentence: contextMenu.context || null,
+                cfi: contextMenu.location || null,
+              }).then(() => {
+                window.dispatchEvent(new CustomEvent("vocab-changed", { detail: { bookId, cfi: contextMenu.location, word: contextMenu.text } }));
+              }).catch((error) => {
+                console.error("Failed to save pregloss word:", error);
+                setReaderToast(t("learningCard.pregloss.failed"));
+              });
+              setContextMenu(null);
+              return;
+            }
             collectWord({
               bookId,
               word: contextMenu.text,
@@ -4275,12 +4344,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           onSelectText={(event) => openPanelSelectionMenu(event, card.interaction)}
           onClose={() => closeLearningCard(card.id)}
           onFocus={() => setTopLearningCardId(card.id)}
-          onAskAi={(quote, cfi, analysis, source) => {
+          onAskAi={(quote, cfi, analysis, source, sentenceContext, focusWord) => {
             // The card becomes the right card, so it goes as the right card
             // comes: read where it stands first, then let it go.
             prepareDockMorph(source, sidePanel !== null);
             closeLearningCard(card.id);
-            setAiContext({ text: quote, cfi, analysis });
+            setAiContext({
+              text: quote,
+              cfi,
+              analysis,
+              focusWord: focusWord ?? focusWordFor(quote),
+              ...(sentenceContext ?? selectionSentenceContextOf(card.interaction)),
+            });
             openAiChat();
           }}
           onViewAllNotes={() => {
@@ -4292,16 +4367,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           onLookupSuccess={handleLookupSuccess}
         />
       ))}</PresenceGroup>
-
-      {preglossCard && bookId && (
-        <PreglossCard
-          key={`${preglossCard.interaction.location}:${preglossCard.item.lemma}`}
-          interaction={preglossCard.interaction}
-          item={preglossCard.item}
-          onAction={handlePreglossAction}
-          onClose={closePreglossCard}
-        />
-      )}
 
       {sentenceGlossCard && bookId && (
         <SentenceGlossCard
@@ -4330,6 +4395,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             y={customAction.interaction.anchorRect.top}
             text={customAction.interaction.text}
             sentence={customAction.interaction.context}
+            sentenceContext={selectionSentenceContextOf(customAction.interaction)}
             bookTitle={book?.title}
             chapter={currentChapterIndex >= 0 && currentChapterIndex < chapters.length
               ? chapters[currentChapterIndex].title
@@ -4338,8 +4404,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             cfi={customAction.interaction.location}
             customAction={customAction.action}
             onClose={() => setCustomAction(null)}
-            onAskFollowUp={(quote, cfi, focusWord) => {
-              setAiContext({ text: quote, cfi, focusWord });
+            onAskFollowUp={(quote, cfi, focusWord, extra) => {
+              setAiContext({
+                text: quote,
+                cfi,
+                focusWord,
+                analysis: extra?.analysis,
+                ...extra?.sentenceContext,
+              });
               openAiChat();
             }}
           />
@@ -4352,6 +4424,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           y={translation.y}
           text={translation.text}
           context={translation.context}
+          sentenceContext={translation.sentenceContext}
           bookId={bookId!}
           bookTitle={book?.title}
           bookAuthor={book?.author}
@@ -4360,8 +4433,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             : undefined}
           cfi={translation.cfi}
           onClose={() => setTranslation(null)}
-          onAskFollowUp={(quote, cfi, focusWord) => {
-            setAiContext({ text: quote, cfi, focusWord });
+          onAskFollowUp={(quote, cfi, focusWord, extra) => {
+            setAiContext({
+              text: quote,
+              cfi,
+              focusWord,
+              analysis: extra?.analysis,
+              ...extra?.sentenceContext,
+            });
             openAiChat();
           }}
         />

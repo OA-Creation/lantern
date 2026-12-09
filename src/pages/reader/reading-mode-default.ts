@@ -55,3 +55,23 @@ export function globalsForFormat(
 ): Record<string, string> {
   return format === "pdf" ? { ...globals, reading_mode: "scrolling" } : globals;
 }
+
+/** A local marker: this phone has had its font size moved to the new default. */
+export const PHONE_FONT_SIZE_MARKER = "phone_font_size_v1";
+
+/**
+ * Once per phone (2026-12-08): the reader used to shrink text to fit 25em per
+ * line, which on a phone pinned every size above ~15px at 15px. Whatever size
+ * was stored there never showed, so it is not a choice worth keeping — reset
+ * the global size to the new phone default and drop each book's own size
+ * (the caller clears those with `clear_local_book_setting`). `font_size` is
+ * per-device and never synced, so this touches only this phone.
+ */
+export function phoneFontSizeRows(
+  settings: Record<string, string | undefined>,
+  isPhone: boolean,
+  phoneDefault: number,
+): Record<string, string> | null {
+  if (!isPhone || settings[PHONE_FONT_SIZE_MARKER]) return null;
+  return { font_size: String(phoneDefault), [PHONE_FONT_SIZE_MARKER]: "1" };
+}

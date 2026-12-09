@@ -1,0 +1,176 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  buildLiveRequestBody,
+  classifyScenarioResult,
+  computeExitCode,
+  evaluateDryRunScenarios,
+  formatTextReport,
+  summarizeResults,
+} from "../scripts/ai-eval/run-eval.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const SCENARIOS_PATH = path.join(REPO_ROOT, "scripts", "ai-eval", "scenarios.json");
+const RUN_EVAL_PATH = path.join(REPO_ROOT, "scripts", "ai-eval", "run-eval.mjs");
+const PACKAGE_JSON_PATH = path.join(REPO_ROOT, "package.json");
+
+test("buildLiveRequestBody omits temperature for Claude-compatible models", () => {
+  const messages = [
+    { role: "system", content: "You are a reading assistant." },
+    { role: "user", content: "Explain this sentence." },
+  ];
+  const body = buildLiveRequestBody("claude-sonnet-4-5", messages);
+  assert.deepEqual(body, { model: "claude-sonnet-4-5", messages });
+  assert.equal("temperature" in body, false);
+
+  const source = fs.readFileSync(RUN_EVAL_PATH, "utf8");
+  assert.equal(/\btemperature\s*:/.test(source), false);
+});
+
+test("classifyScenarioResult and computeExitCode handle all expectedDefect combinations", () => {
+  assert.equal(
+    classifyScenarioResult({ expectedDefect: false, promptPass: true, responsePass: null }),
+    "pass",
+  );
+  assert.equal(
+    classifyScenarioResult({ expectedDefect: false, promptPass: false, responsePass: null }),
+    "fail",
+  );
+  assert.equal(
+    classifyScenarioResult({ expectedDefect: true, promptPass: false, responsePass: null }),
+    "expected_defect",
+  );
+  assert.equal(
+    classifyScenarioResult({ expectedDefect: true, promptPass: true, responsePass: null }),
+    "stale_expected_defect",
+  );
+  assert.equal(
+    classifyScenarioResult({ expectedDefect: true, promptPass: true, responsePass: false }),
+    "expected_defect",
+  );
+  assert.equal(
+    classifyScenarioResult({ expectedDefect: true, promptPass: true, responsePass: true }),
+    "stale_expected_defect",
+  );
+
+  const onlyExpectedDefect = summarizeResults([
+    { promptPass: true, expectedDefect: false, status: "pass" },
+    { promptPass: false, expectedDefect: true, status: "expected_defect" },
+  ]);
+  assert.equal(onlyExpectedDefect.passed, 1);
+  assert.equal(onlyExpectedDefect.failed, 0);
+  assert.equal(onlyExpectedDefect.expectedDefects, 1);
+  assert.equal(onlyExpectedDefect.staleExpectedDefects, 0);
+  assert.equal(computeExitCode(onlyExpectedDefect, true), 0);
+
+  const unexpectedFailure = summarizeResults([
+    { promptPass: false, expectedDefect: false, status: "fail" },
+  ]);
+  assert.equal(unexpectedFailure.failed, 1);
+  assert.equal(computeExitCode(unexpectedFailure, false), 0);
+  assert.equal(computeExitCode(unexpectedFailure, true), 1);
+
+  const staleDefect = summarizeResults([
+    { promptPass: true, expectedDefect: true, status: "stale_expected_defect" },
+  ]);
+  assert.equal(staleDefect.staleExpectedDefects, 1);
+  assert.equal(computeExitCode(staleDefect, false), 0);
+  assert.equal(computeExitCode(staleDefect, true), 1);
+});
+
+test("formatTextReport prints 已知缺陷 for expected defects and deletion prompt when fixed", () => {
+  const results = [
+    {
+      id: "S04-known",
+      entry: "context_menu_quote_to_chat",
+      route: "selected_context",
+      spoilerGuardActive: true,
+      estTokens: 100,
+      promptPass: false,
+      promptFailures: ["missing context"],
+      knownDefect: "Reader.tsx:4098",
+      expectedDefect: true,
+      defectRef: "Reader.tsx:4098 / chat.rs:369",
+      status: "expected_defect",
+      responseFailures: null,
+      promptPreview: { systemHead: "sys", userHead: "usr" },
+    },
+    {
+      id: "S01-stale",
+      entry: "learning_card",
+      route: "learning_card:word",
+      spoilerGuardActive: false,
+      estTokens: 90,
+      promptPass: true,
+      promptFailures: [],
+      knownDefect: null,
+      expectedDefect: true,
+      defectRef: "#99",
+      status: "stale_expected_defect",
+      responseFailures: null,
+      promptPreview: { systemHead: "sys", userHead: "usr" },
+    },
+  ];
+  const summary = summarizeResults(results);
+  const text = formatTextReport({ live: false, results, summary, fullPrompt: false });
+
+  assert.match(text, /FAIL:\s*0/);
+  assert.match(text, /已知缺陷/);
+  assert.doesNotMatch(text, /\[FAIL\] S04-known/);
+  assert.match(text, /已修好，请删掉 expectedDefect 标记/);
+});
+
+test("dry-run suite exits 0 under --fail-on-defect and matches expectedDefect markers", () => {
+  const suite = JSON.parse(fs.readFileSync(SCENARIOS_PATH, "utf8"));
+  const { results, summary } = evaluateDryRunScenarios(REPO_ROOT, suite);
+
+  const marked = suite.scenarios.filter((s: { expectedDefect?: boolean }) => s.expectedDefect === true);
+  assert.equal(summary.failed, 0);
+  assert.equal(summary.staleExpectedDefects, 0);
+  assert.equal(summary.expectedDefects, marked.length);
+  assert.equal(computeExitCode(summary, true), 0);
+
+  for (const s of marked) {
+    assert.equal(typeof s.defectRef, "string");
+    assert.ok(s.defectRef.trim().length > 0, `${s.id} should carry a non-empty defectRef`);
+  }
+
+  const text = formatTextReport({ live: false, results, summary, fullPrompt: false });
+  assert.doesNotMatch(text, /\[FAIL\]/);
+  if (marked.length > 0) {
+    assert.match(text, /已知缺陷/);
+  }
+});
+
+test("marking a passing scenario as expectedDefect exits 1 under --fail-on-defect", () => {
+  const suite = JSON.parse(fs.readFileSync(SCENARIOS_PATH, "utf8"));
+  const mutatedSuite = {
+    ...suite,
+    scenarios: suite.scenarios.map((s: Record<string, unknown>) =>
+      s.id === "S01-word-meaning-in-sentence-card"
+        ? { ...s, expectedDefect: true, defectRef: "#test-stale" }
+        : s,
+    ),
+  };
+
+  const { results, summary } = evaluateDryRunScenarios(REPO_ROOT, mutatedSuite);
+  assert.equal(summary.staleExpectedDefects, 1);
+  assert.equal(computeExitCode(summary, true), 1);
+
+  const text = formatTextReport({ live: false, results, summary, fullPrompt: false });
+  assert.match(text, /S01-word-meaning-in-sentence-card/);
+  assert.match(text, /已修好，请删掉 expectedDefect 标记/);
+});
+
+test("package.json exposes eval:ai script", () => {
+  const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8"));
+  assert.equal(
+    pkg.scripts?.["eval:ai"],
+    "node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect",
+  );
+});

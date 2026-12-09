@@ -20,6 +20,11 @@ export interface ChatMessage {
    *  before quoting a reply existed keep their meaning. */
   contextKind?: ContextKind;
   contextCfi?: string;
+  /** The full sentence containing `context` when the reader selected a word or
+   *  shorter phrase, plus immediate neighbors for pronoun/discourse resolution. */
+  contextSentence?: string;
+  contextPreviousSentence?: string;
+  contextNextSentence?: string;
   /** Every quote attached to this turn, when the reader stacked more than
    *  one. `context` stays the first of them so a single quote reads the same
    *  everywhere. Each keeps its own kind: a quoted reply must never reach the
@@ -75,6 +80,9 @@ export interface QuotedContext {
   text: string;
   kind?: ContextKind;
   cfi?: string;
+  sentence?: string;
+  previousSentence?: string;
+  nextSentence?: string;
 }
 
 export interface SpoilerGuardMetadata {
@@ -309,6 +317,9 @@ interface BookAiState {
 interface ChatMessageMetadata {
   cfi?: string;
   contextKind?: ContextKind;
+  sentence?: string;
+  previousSentence?: string;
+  nextSentence?: string;
   contexts?: QuotedContext[];
   analysis?: string;
   reasoning?: string;
@@ -529,6 +540,9 @@ function parseQuotedContexts(value: unknown): QuotedContext[] | undefined {
       text: quote.text,
       kind: quote.kind === "reply" ? "reply" as const : undefined,
       cfi: typeof quote.cfi === "string" ? quote.cfi : undefined,
+      sentence: typeof quote.sentence === "string" && quote.sentence.trim() ? quote.sentence : undefined,
+      previousSentence: typeof quote.previousSentence === "string" && quote.previousSentence.trim() ? quote.previousSentence : undefined,
+      nextSentence: typeof quote.nextSentence === "string" && quote.nextSentence.trim() ? quote.nextSentence : undefined,
     }];
   });
   return quotes.length > 0 ? quotes : undefined;
@@ -543,6 +557,9 @@ function parseMessageMetadata(metadata: string | null): ChatMessageMetadata {
     return {
       cfi: typeof value.cfi === "string" ? value.cfi : undefined,
       contextKind: value.contextKind === "reply" ? "reply" : undefined,
+      sentence: typeof value.sentence === "string" && value.sentence.trim() ? value.sentence : undefined,
+      previousSentence: typeof value.previousSentence === "string" && value.previousSentence.trim() ? value.previousSentence : undefined,
+      nextSentence: typeof value.nextSentence === "string" && value.nextSentence.trim() ? value.nextSentence : undefined,
       contexts: parseQuotedContexts(value.contexts),
       analysis: typeof value.analysis === "string" ? value.analysis : undefined,
       reasoning: typeof value.reasoning === "string" ? value.reasoning : undefined,
@@ -569,7 +586,10 @@ export function serializeMessageMetadata(metadata: ChatMessageMetadata): string 
   if (metadata.cfi) compact.cfi = metadata.cfi;
   // Only the non-default kind is written, so passage rows stay byte-identical.
   if (metadata.contextKind === "reply") compact.contextKind = "reply";
-  // A lone quote is fully described by context/contextKind/cfi already.
+  if (metadata.sentence?.trim()) compact.sentence = metadata.sentence.trim();
+  if (metadata.previousSentence?.trim()) compact.previousSentence = metadata.previousSentence.trim();
+  if (metadata.nextSentence?.trim()) compact.nextSentence = metadata.nextSentence.trim();
+  // A lone quote is fully described by context/contextKind/cfi/sentence already.
   if ((metadata.contexts?.length ?? 0) > 1) compact.contexts = metadata.contexts;
   if (metadata.analysis) compact.analysis = metadata.analysis;
   if (metadata.reasoning) compact.reasoning = metadata.reasoning;
@@ -640,6 +660,9 @@ function messageFromRecord(record: ChatMsgRecord, bookId: string | undefined): C
     context: record.context ?? undefined,
     contextKind: metadata.contextKind,
     contextCfi: metadata.cfi,
+    contextSentence: metadata.sentence,
+    contextPreviousSentence: metadata.previousSentence,
+    contextNextSentence: metadata.nextSentence,
     contexts: metadata.contexts,
     contextAnalysis: metadata.analysis,
     reasoning: metadata.reasoning,
@@ -663,16 +686,34 @@ function messageFromRecord(record: ChatMsgRecord, bookId: string | undefined): C
 // A quoted reply must not carry the passage marker: the backend routes on
 // that literal string, and the selected-context route would present the
 // assistant's own earlier words as the book's source text for this turn.
-function quotedContextBlock(quote: QuotedContext): string {
-  return quote.kind === "reply"
-    ? `[Quoted from your earlier reply]\n${quote.text}\n[/Quoted from your earlier reply]`
-    : `[Selected passage]\n${quote.text}\n[/Selected passage]`;
+export function quotedContextBlock(quote: QuotedContext): string {
+  if (quote.kind === "reply") {
+    return `[Quoted from your earlier reply]\n${quote.text}\n[/Quoted from your earlier reply]`;
+  }
+  const sentence = quote.sentence?.trim();
+  const previousSentence = quote.previousSentence?.trim();
+  const nextSentence = quote.nextSentence?.trim();
+  if (!sentence && !previousSentence && !nextSentence) {
+    return `[Selected passage]\n${quote.text}\n[/Selected passage]`;
+  }
+  const lines = [`Selected text: ${quote.text}`];
+  if (sentence) lines.push(`Sentence containing selection: ${sentence}`);
+  if (previousSentence) lines.push(`Previous sentence: ${previousSentence}`);
+  if (nextSentence) lines.push(`Next sentence: ${nextSentence}`);
+  return `[Selected passage]\n${lines.join("\n")}\n[/Selected passage]`;
 }
 
 function messageQuotes(message: ChatMessage): QuotedContext[] {
   if (message.contexts?.length) return message.contexts;
   return message.context
-    ? [{ text: message.context, kind: message.contextKind, cfi: message.contextCfi }]
+    ? [{
+        text: message.context,
+        kind: message.contextKind,
+        cfi: message.contextCfi,
+        sentence: message.contextSentence,
+        previousSentence: message.contextPreviousSentence,
+        nextSentence: message.contextNextSentence,
+      }]
     : [];
 }
 
@@ -1391,6 +1432,9 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
         continueAssistantId?: string;
         scope?: AiChatScope;
         contextKind?: ContextKind;
+        contextSentence?: string;
+        contextPreviousSentence?: string;
+        contextNextSentence?: string;
         /** Every quote attached to this turn, first one first. */
         contexts?: QuotedContext[];
         /**
@@ -1508,6 +1552,11 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
         });
       }
 
+      const primaryQuote = options?.contexts?.[0];
+      const contextSentence = options?.contextSentence ?? primaryQuote?.sentence;
+      const contextPreviousSentence = options?.contextPreviousSentence ?? primaryQuote?.previousSentence;
+      const contextNextSentence = options?.contextNextSentence ?? primaryQuote?.nextSentence;
+
       const userMessage: ChatMessage = previousUser ?? {
         id: nextMsgId(),
         role: "user",
@@ -1515,6 +1564,9 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
         context,
         contextKind: options?.contextKind,
         contextCfi,
+        contextSentence,
+        contextPreviousSentence,
+        contextNextSentence,
         contexts: (options?.contexts?.length ?? 0) > 1 ? options?.contexts : undefined,
         contextAnalysis,
         sectionIndex: bookContext?.scopeStartIndex ?? bookContext?.sectionIndex,
@@ -1550,6 +1602,9 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
           const meta = serializeMessageMetadata({
             cfi: contextCfi,
             contextKind: userMessage.contextKind,
+            sentence: userMessage.contextSentence,
+            previousSentence: userMessage.contextPreviousSentence,
+            nextSentence: userMessage.contextNextSentence,
             contexts: userMessage.contexts,
             analysis: contextAnalysis,
             sectionIndex: userMessage.sectionIndex,
@@ -1785,6 +1840,9 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
         spoilerOverride: true,
         replaceAssistantId: assistantId,
         contextKind: userMessage.contextKind,
+        contextSentence: userMessage.contextSentence,
+        contextPreviousSentence: userMessage.contextPreviousSentence,
+        contextNextSentence: userMessage.contextNextSentence,
         contexts: userMessage.contexts,
       },
     );
@@ -1819,6 +1877,9 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       {
         replaceAssistantId: assistantId,
         contextKind: userMessage.contextKind,
+        contextSentence: userMessage.contextSentence,
+        contextPreviousSentence: userMessage.contextPreviousSentence,
+        contextNextSentence: userMessage.contextNextSentence,
         contexts: userMessage.contexts,
       },
     );
@@ -1842,6 +1903,9 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       {
         replaceAssistantId: assistantId,
         contextKind: userMessage.contextKind,
+        contextSentence: userMessage.contextSentence,
+        contextPreviousSentence: userMessage.contextPreviousSentence,
+        contextNextSentence: userMessage.contextNextSentence,
         contexts: userMessage.contexts,
         retry: true,
       },
@@ -1864,6 +1928,9 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       {
         replaceAssistantId: assistantId,
         contextKind: userMessage.contextKind,
+        contextSentence: userMessage.contextSentence,
+        contextPreviousSentence: userMessage.contextPreviousSentence,
+        contextNextSentence: userMessage.contextNextSentence,
         contexts: userMessage.contexts,
       },
     );
@@ -1900,6 +1967,9 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       {
         continueAssistantId: assistantId,
         contextKind: userMessage.contextKind,
+        contextSentence: userMessage.contextSentence,
+        contextPreviousSentence: userMessage.contextPreviousSentence,
+        contextNextSentence: userMessage.contextNextSentence,
         contexts: userMessage.contexts,
         retry: true,
       },

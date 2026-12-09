@@ -47,8 +47,23 @@ interface AiPanelProps {
   currentScopeAmbiguous?: boolean;
   getViewportText?: () => string | undefined;
   /** The reader's live selection, read when the composer is used. */
-  getSelectionQuote?: () => { text: string; cfi?: string } | undefined;
-  context?: { text: string; cfi?: string; analysis?: string; focusWord?: string };
+  getSelectionQuote?: () => {
+    text: string;
+    cfi?: string;
+    sentence?: string;
+    previousSentence?: string;
+    nextSentence?: string;
+    focusWord?: string;
+  } | undefined;
+  context?: {
+    text: string;
+    cfi?: string;
+    analysis?: string;
+    focusWord?: string;
+    sentence?: string;
+    previousSentence?: string;
+    nextSentence?: string;
+  };
   initialChatId?: string;
   onContextConsumed?: () => void;
   onNavigateToCfi?: (cfi: string) => void;
@@ -71,6 +86,10 @@ interface ComposerQuote {
   kind?: ContextKind;
   cfi?: string;
   analysis?: string;
+  /** The full sentence containing `text` when `text` is a word or shorter phrase. */
+  sentence?: string;
+  previousSentence?: string;
+  nextSentence?: string;
   /** Set when the quote came from a lookup on one word — see `focus-word.ts`.
    *  The whole card rides in `text`; this is the word to fetch examples for. */
   focusWord?: string;
@@ -327,6 +346,9 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     void send(input.trim(), quotes[0]?.text, quotes[0]?.cfi, quotes[0]?.analysis, {
       scope,
       contextKind: quotes[0]?.kind,
+      contextSentence: quotes[0]?.sentence,
+      contextPreviousSentence: quotes[0]?.previousSentence,
+      contextNextSentence: quotes[0]?.nextSentence,
       contexts: quotes,
       focusWord: takeFocusWord(quotes),
     }).then((taken) => {
@@ -376,6 +398,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     loadChat(id);
     setPickerOpen(false);
     setScope("auto");
+    clearQuotes();
     turnPrompt();
   };
 

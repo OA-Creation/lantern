@@ -31,7 +31,8 @@ import { installAndroidShell } from "./services/android-shell";
 import { onShelfWorkspace, requestLibraryAction } from "./components/library-actions";
 import { useCoarsePointer } from "./hooks/useCoarsePointer";
 import { getAllSettings, saveSettingsBulk } from "./hooks/useSettings";
-import { readingModeDefaultRows } from "./pages/reader/reading-mode-default";
+import { phoneFontSizeRows, readingModeDefaultRows } from "./pages/reader/reading-mode-default";
+import { defaultFontSizeFor } from "./components/reader-settings";
 import {
   installCustomFontFaces,
   loadCustomFonts,
@@ -150,6 +151,15 @@ export default function App() {
         // Phones now default to paginated · cover (P2); keep a v1 phone reader
         // who never chose a mode on the scrolling they were reading with.
         const readingModeRows = isMainWindow ? readingModeDefaultRows(settings, isPhoneFormFactor()) : null;
+        const fontRows = isMainWindow
+          ? phoneFontSizeRows(settings, isPhoneFormFactor(), defaultFontSizeFor(true))
+          : null;
+        if (fontRows) {
+          // Before the first book opens, so the reader starts at the new size.
+          invoke("clear_local_book_setting", { key: "font_size" })
+            .then(() => saveSettingsBulk(fontRows))
+            .catch(() => {});
+        }
         if (readingModeRows) {
           whenIdle(() => {
             window.setTimeout(() => {

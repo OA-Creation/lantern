@@ -384,10 +384,38 @@ function idForAnnotation(index: number) {
   return `lantern-passive-vocab-${index}`;
 }
 
+function enclosingFullWordMark(range: Range): Element | null {
+  const container = range.startContainer;
+  if (!container || container !== range.endContainer) return null;
+  if (container.nodeType === 1) {
+    const el = container as Element;
+    return el.hasAttribute("data-lantern-mark")
+      && range.startOffset === 0
+      && range.endOffset === el.childNodes.length
+      ? el
+      : null;
+  }
+  if (container.nodeType !== 3) return null;
+  const text = container as Text;
+  if (range.startOffset !== 0 || range.endOffset !== text.data.length) return null;
+  const parent = text.parentElement;
+  if (!parent?.hasAttribute("data-lantern-mark")) return null;
+  for (const child of parent.childNodes) {
+    if (child !== text && (child.nodeType !== 3 || (child as Text).data.length > 0)) return null;
+  }
+  return parent;
+}
+
 function transparentWrapper(doc: Document, range: Range, tag: "ruby" | "span") {
   const wrapper = doc.createElement(tag);
   wrapper.setAttribute(PASSIVE_VOCAB_ROOT_ATTRIBUTE, "");
   wrapper.setAttribute(PASSIVE_VOCAB_CFI_TRANSPARENT_ATTRIBUTE, "");
+  const mark = enclosingFullWordMark(range);
+  if (mark?.parentNode) {
+    mark.before(wrapper);
+    wrapper.append(mark);
+    return wrapper;
+  }
   const contents = range.extractContents();
   wrapper.append(contents);
   range.insertNode(wrapper);
@@ -415,6 +443,87 @@ function installRuby(doc: Document, range: Range, label: string, kind: PassiveVo
   ruby.setAttribute(PASSIVE_VOCAB_RUBY_TEXT_ATTRIBUTE, label);
   ruby.setAttribute(PASSIVE_VOCAB_KIND_ATTRIBUTE, kind);
   return ruby;
+}
+
+/** Marks the span that keeps a glossed word and its touching punctuation on one line. */
+export const PASSIVE_VOCAB_NOWRAP_ATTRIBUTE = "data-passive-vocab-nowrap";
+
+// Punctuation that belongs to the word it touches: closing marks after it,
+// opening marks before it. Runs of them ("word.”") travel together.
+const TRAILING_PUNCTUATION = /^[.,;:!?…”’)\]»"'—–]+/;
+const LEADING_PUNCTUATION = /[“‘([«"']+$/;
+
+/** How much of `after` must stay on the glossed word's line, and of `before`. */
+export function boundPunctuation(before: string, after: string): { lead: number; trail: number } {
+  return {
+    lead: LEADING_PUNCTUATION.exec(before)?.[0].length ?? 0,
+    trail: TRAILING_PUNCTUATION.exec(after)?.[0].length ?? 0,
+  };
+}
+
+/**
+ * A ruby is an inline-block, and WebKit allows a line break right after an
+ * inline-block even when a full stop follows — the period then opens the next
+ * line (Chromium does not break there). Wrap the ruby and the punctuation
+ * touching it in one `white-space: nowrap` span. The span is CFI-transparent
+ * and the split text nodes are merged back by the CFI walker, so no location
+ * moves; cleanup unwraps it like every other wrapper.
+ */
+function bindPunctuationToRuby(doc: Document, ruby: HTMLElement) {
+  const previous = ruby.previousSibling;
+  const next = ruby.nextSibling;
+  const before = previous?.nodeType === 3 ? (previous as Text).data : "";
+  const after = next?.nodeType === 3 ? (next as Text).data : "";
+  const { lead, trail } = boundPunctuation(before, after);
+  if (!lead && !trail) return;
+  const span = doc.createElement("span");
+  span.setAttribute(PASSIVE_VOCAB_NOWRAP_ATTRIBUTE, "");
+  span.setAttribute(PASSIVE_VOCAB_CFI_TRANSPARENT_ATTRIBUTE, "");
+  span.style.whiteSpace = "nowrap";
+  ruby.before(span);
+  if (lead) {
+    const text = previous as Text;
+    span.append(lead < before.length ? text.splitText(before.length - lead) : text);
+  }
+  span.append(ruby);
+  if (trail) {
+    const text = next as Text;
+    if (trail < text.data.length) text.splitText(trail);
+    span.append(text);
+  }
+}
+
+/** Undo `bindPunctuationToRuby` around one ruby that is about to be unwrapped. */
+function unbindPunctuation(ruby: HTMLElement): Node | null {
+  const span = typeof ruby.closest === "function"
+    ? ruby.closest(`[${PASSIVE_VOCAB_NOWRAP_ATTRIBUTE}]`)
+    : ruby.parentElement?.hasAttribute(PASSIVE_VOCAB_NOWRAP_ATTRIBUTE) ? ruby.parentElement : null;
+  if (!span) return null;
+  const parent = span.parentNode;
+  span.replaceWith(...span.childNodes);
+  return parent;
+}
+
+/**
+ * Re-binds punctuation for every direct-child ruby of `parent` in document
+ * order after unwrapping existing nowrap spans and normalizing adjacent text
+ * nodes, so incremental and whole installs produce identical DOM regardless of
+ * install/removal order or prior text-node splits.
+ */
+function rebindPunctuationIn(doc: Document, parent: Node) {
+  for (const child of Array.from(parent.childNodes)) {
+    if (child.nodeType === 1 && (child as Element).hasAttribute(PASSIVE_VOCAB_NOWRAP_ATTRIBUTE)) {
+      (child as Element).replaceWith(...child.childNodes);
+    }
+  }
+  if (typeof parent.normalize === "function") parent.normalize();
+  for (const child of Array.from(parent.childNodes)) {
+    if (child.nodeType === 1
+      && ((child as Element).localName ?? (child as Element).tagName).toLowerCase() === "ruby"
+      && (child as Element).hasAttribute(PASSIVE_VOCAB_ROOT_ATTRIBUTE)) {
+      bindPunctuationToRuby(doc, child as HTMLElement);
+    }
+  }
 }
 
 /** The gloss's font size in px for a given body size, floor included. */
@@ -494,6 +603,9 @@ export function passiveVocabRubyCss() {
       pointer-events: none;
       -webkit-user-select: none;
       user-select: none;
+    }
+    [${PASSIVE_VOCAB_NOWRAP_ATTRIBUTE}] > ruby[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}] {
+      white-space: normal;
     }
     ruby[${PASSIVE_VOCAB_KIND_ATTRIBUTE}="saved"] {
       border-bottom: 1px dotted currentColor;
@@ -927,6 +1039,7 @@ export function installPassiveVocabAnnotations(options: PassiveVocabDomInstallOp
   let index = 0;
   let markers = 0;
   const rubies: HTMLElement[] = [];
+  const rubyParents = new Set<Node>();
   for (const annotation of annotations) {
     const range = resolveRange(annotation.cfi, annotation.word);
     if (!range || range.collapsed || !annotation.label) continue;
@@ -942,6 +1055,7 @@ export function installPassiveVocabAnnotations(options: PassiveVocabDomInstallOp
         const ruby = installRuby(doc, range, annotation.label, kind, annotation.data);
         record.set(annotation.cfi, { key: annotationKey(annotation), wrapper: ruby });
         rubies.push(ruby);
+        if (ruby.parentNode) rubyParents.add(ruby.parentNode);
         index += 1;
       }
     } catch {
@@ -949,6 +1063,7 @@ export function installPassiveVocabAnnotations(options: PassiveVocabDomInstallOp
       // rest of the reader's document from loading.
     }
   }
+  for (const parent of rubyParents) rebindPunctuationIn(doc, parent);
   if (useMargin) installMarginOverflowBadges(doc, rails, overflow);
   if (!useMargin && options.uniformLineHeight) {
     doc.head?.append(uniformLineHeightSheet(doc, options.uniformLineHeight));
@@ -991,10 +1106,26 @@ export function updatePassiveVocabAnnotations(options: PassiveVocabDomInstallOpt
     record.delete(cfi);
   }
   if (gone.length > 0) closeMarkerPopover(doc);
+  const touchedParents = new Set<Node>();
   for (const wrapper of gone) {
+    const nowrapParent = unbindPunctuation(wrapper);
+    if (nowrapParent) touchedParents.add(nowrapParent);
+    if (wrapper.parentNode) touchedParents.add(wrapper.parentNode);
     const content = doc.createDocumentFragment();
     content.append(...wrapper.childNodes);
     wrapper.replaceWith(content);
+  }
+  if (gone.length > 0) {
+    doc.querySelectorAll<HTMLElement>(`[${PASSIVE_VOCAB_NOWRAP_ATTRIBUTE}]`).forEach((span) => {
+      if (typeof span.querySelector === "function"
+        && !span.querySelector(`ruby[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}]`)) {
+        if (span.parentNode) touchedParents.add(span.parentNode);
+        span.replaceWith(...span.childNodes);
+      }
+    });
+    for (const parent of touchedParents) {
+      if (typeof parent.normalize === "function") parent.normalize();
+    }
   }
   let added = false;
   for (const [cfi, annotation] of wanted) {
@@ -1006,11 +1137,13 @@ export function updatePassiveVocabAnnotations(options: PassiveVocabDomInstallOpt
         ? installMarker(doc, range, annotation.label)
         : installRuby(doc, range, annotation.label, annotation.kind ?? "saved", annotation.data);
       record.set(cfi, { key: annotationKey(annotation), wrapper });
+      if (wrapper.parentNode) touchedParents.add(wrapper.parentNode);
       added = true;
     } catch {
       // Same as a whole install: one bad range never blocks the rest.
     }
   }
+  for (const parent of touchedParents) rebindPunctuationIn(doc, parent);
   if (gone.length === 0 && !added) return true;
   const rubies = [...record.values()].map((entry) => entry.wrapper).filter((wrapper) => wrapper.localName === "ruby");
   const markers = record.size - rubies.length;
@@ -1060,14 +1193,23 @@ function uniformLineHeightSheet(doc: Document, baseLineHeight: number) {
 export function cleanupPassiveVocabAnnotations(doc: Document) {
   installedAnnotations.delete(doc);
   markerTeardowns.get(doc)?.();
+  const parents = new Set<Node>();
+  doc.querySelectorAll<HTMLElement>(`[${PASSIVE_VOCAB_NOWRAP_ATTRIBUTE}]`).forEach((span) => {
+    if (span.parentNode) parents.add(span.parentNode);
+    span.replaceWith(...span.childNodes);
+  });
   doc.querySelectorAll<HTMLElement>(`[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}]`).forEach((wrapper) => {
     // Every wrapper holds nothing but the book's own nodes — the ruby gloss is
     // a pseudo-element and the margin note lives on a rail — so unwrapping is
     // enough to put the paragraph back exactly as the book shipped it.
+    if (wrapper.parentNode) parents.add(wrapper.parentNode);
     const content = doc.createDocumentFragment();
     content.append(...wrapper.childNodes);
     wrapper.replaceWith(content);
   });
+  for (const parent of parents) {
+    if (typeof parent.normalize === "function") parent.normalize();
+  }
   doc.querySelectorAll(`[${PASSIVE_VOCAB_RAIL_ATTRIBUTE}]`).forEach((rail) => rail.remove());
   doc.querySelectorAll(`[${PASSIVE_VOCAB_POPOVER_ATTRIBUTE}]`).forEach((node) => node.remove());
   doc.querySelectorAll(`[${PASSIVE_VOCAB_STYLE_ATTRIBUTE}]`).forEach((node) => node.remove());

@@ -7,6 +7,14 @@ export const PREGLOSS_ENABLED_SETTING_KEY = "auto_analysis_enabled_pregloss";
 export const WEAVE_ENABLED_SETTING_KEY = "auto_analysis_enabled_weave";
 /** The most of a Chinese section weave may swap, in percent of its words. */
 export const WEAVE_MAX_PERCENT_SETTING_KEY = "weave_max_percent";
+/** 「新词中文提示」: first / chapter / never. */
+export const WEAVE_HINT_SETTING_KEY = "weave_hint";
+/** 「学法」: consolidate / mixed / stretch. Read by the backend. */
+export const WEAVE_MODE_SETTING_KEY = "weave_mode";
+/** 「整句换成英文」. */
+export const WEAVE_SENTENCES_SETTING_KEY = "weave_sentences";
+/** 英文书「标注多少」: fewer / standard / more. Read by the backend. */
+export const PREGLOSS_DENSITY_SETTING_KEY = "pregloss_density";
 
 /**
  * The AI reading aids (pregloss, sentence gloss, weave) ship on (2026-12-03,
@@ -35,10 +43,14 @@ export const READING_ASSISTANCE_SETTING_KEYS = [
   "passive_vocab_enabled",
   "passive_vocab_style",
   "passive_vocab_limit",
+  PREGLOSS_DENSITY_SETTING_KEY,
   PREGLOSS_ENABLED_SETTING_KEY,
   SENTENCE_GLOSS_ENABLED_SETTING_KEY,
   WEAVE_ENABLED_SETTING_KEY,
+  WEAVE_HINT_SETTING_KEY,
   WEAVE_MAX_PERCENT_SETTING_KEY,
+  WEAVE_MODE_SETTING_KEY,
+  WEAVE_SENTENCES_SETTING_KEY,
 ] as const;
 
 export async function notifyReadingAssistanceSettingsChanged(keys: string[]) {

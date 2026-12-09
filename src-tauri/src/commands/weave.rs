@@ -33,15 +33,23 @@ use crate::secrets::Secrets;
 /// Auto-analysis job id and `ai_usage_records.feature` tag. Ships off.
 pub const JOB_ID: &str = "weave";
 /// Bump whenever the prompt or the item schema changes.
-pub const PROMPT_VERSION: i64 = 1;
+///
+/// Version 2 (2026-12) asks for words across A1–C2 for the reader's own level,
+/// and for whole simple sentences. Version 1 rows stay readable: a chunk shows
+/// its newest cached version until the current one is filled in
+/// (`weave_select::book_items`).
+pub const PROMPT_VERSION: i64 = 2;
 /// In `estimate_tokens` units, where one Hanzi counts one: about 2 000
 /// characters, small enough that the superset (roughly one item per ten
 /// words) fits the output cap with room to spare.
 pub const CHUNK_TOKEN_BUDGET: usize = 2_000;
-const MAX_OUTPUT_TOKENS: u32 = 4_000;
+const MAX_OUTPUT_TOKENS: u32 = 6_000;
 const MAX_QUOTE_CHARS: usize = 8;
 const MAX_ENGLISH_CHARS: usize = 30;
 const MAX_ENGLISH_WORDS: usize = 3;
+/// A sentence worth swapping whole is short and plain.
+const MAX_SENTENCE_CHARS: usize = 40;
+const MAX_SENTENCE_ENGLISH_CHARS: usize = 160;
 /// How many of the reader's vocabulary words the prompt names as worth
 /// weaving in. A hint only: the cache does not key on it.
 const VOCAB_HINT_LIMIT: usize = 150;
@@ -59,6 +67,10 @@ pub struct WeaveItem {
     /// How easy the English is to guess from the Chinese around it: 1 easy,
     /// 2 medium, 3 hard.
     pub guess: u8,
+    /// A whole sentence swapped for English (prompt version 2). `quote` is
+    /// the Chinese sentence, `english` its translation, `lemma` empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sentence: bool,
 }
 
 pub fn is_han(ch: char) -> bool {
@@ -79,23 +91,32 @@ pub fn mostly_han(chunks: &[PreglossChunk]) -> bool {
     letters > 0 && han * 10 >= letters * 6
 }
 
-pub fn prompt(chunk: &PreglossChunk, vocab_hint: &[String]) -> Vec<ChatMessage> {
-    let mut system = String::from(
-        "You help a Chinese adult who is learning English (around B1) by swapping a few \
-        words of a Chinese book for English while they read. From the passage, list Chinese \
-        words that one English word could replace while the reader still follows the sentence \
-        from the Chinese around it. Be generous, about one in ten words: the app picks a few \
-        of them later. Good candidates are concrete nouns, verbs and adjectives whose English is \
-        one common or intermediate word (A2 to C1). Skip chengyu and other fixed expressions, \
-        classical Chinese, names of people and places, measure words, function words, pronouns, \
-        numbers, and the word a sentence's key information rests on. Use the same English for \
-        the same Chinese word every time. Give the English in the form that sits naturally in \
-        the Chinese sentence, usually the base form (他 hesitate 了一下). Respond with only a \
-        JSON object, no prose, no markdown fences: {\"items\": [[<the Chinese word exactly as \
-        it appears in the passage, copied character for character>, <the English to put in \
-        its place>, <its English dictionary form>, <CEFR level of this sense, A1-C2>, <how \
-        easy it is to guess from the sentence: 1 easy, 2 medium, 3 hard>]]}. List each \
-        Chinese word once.",
+pub fn prompt(chunk: &PreglossChunk, vocab_hint: &[String], level: &str) -> Vec<ChatMessage> {
+    let mut system = format!(
+        "You help a Chinese adult who is learning English (around {level}) by swapping part of a \
+        Chinese book for English while they read. From the passage, list two things.\n\
+        1. \"items\": Chinese words that one English word could replace while the reader still \
+        follows the sentence from the Chinese around it. Be generous, about one in eight words: \
+        the app picks some of them later. Cover every level from easy everyday words the reader \
+        surely knows (A1, A2) to words a little above their level ({level} and one level up): \
+        both are wanted. Good candidates are concrete nouns, verbs and adjectives whose English \
+        is one word. Skip chengyu and other fixed expressions, classical Chinese, names of people \
+        and places, measure words, function words, pronouns, numbers, and the word a sentence's \
+        key information rests on. Use the same English for the same Chinese word every time. \
+        Give the English in the form that sits naturally in the Chinese sentence, usually the \
+        base form (他 hesitate 了一下). Each item: [<the Chinese word exactly as it appears in the \
+        passage, copied character for character>, <the English to put in its place>, <its \
+        English dictionary form>, <CEFR level of this sense, A1-C2>, <how easy it is to guess \
+        from the sentence: 1 easy, 2 medium, 3 hard>]. List each Chinese word once.\n\
+        2. \"sentences\": short, plain sentences (at most 30 Chinese characters, everyday \
+        content, no names of people or places, not the sentence the passage turns on) that \
+        could be shown wholly in English. Dialogue lines are good. About one in five \
+        sentences. Translate each into natural, simple English using only words a {level} \
+        reader knows. Each: [<the whole Chinese sentence exactly as it appears in the passage, \
+        from its first character up to and including its closing punctuation>, <the English \
+        sentence>, <CEFR level of the English, A1-C2>].\n\
+        Respond with only a JSON object, no prose, no markdown fences: \
+        {{\"items\": [[...]], \"sentences\": [[...]]}}.",
     );
     if !vocab_hint.is_empty() {
         system.push_str(
@@ -139,6 +160,8 @@ enum RawItem {
 struct RawEnvelope {
     #[serde(default)]
     items: Vec<serde_json::Value>,
+    #[serde(default)]
+    sentences: Vec<serde_json::Value>,
 }
 
 type Fields = (
@@ -188,6 +211,69 @@ fn plain_english(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphabetic() || matches!(ch, ' ' | '-' | '\''))
 }
 
+fn plain_sentence(value: &str) -> bool {
+    value.chars().count() <= MAX_SENTENCE_ENGLISH_CHARS
+        && value.chars().filter(|ch| ch.is_ascii_alphabetic()).count() >= 2
+        && value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    ' ' | '-'
+                        | '\''
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | ';'
+                        | ':'
+                        | '"'
+                        | '\u{2019}'
+                        | '\u{201c}'
+                        | '\u{201d}'
+                )
+        })
+}
+
+fn sentence_item(value: serde_json::Value, chunk_text: &str) -> Option<WeaveItem> {
+    let (quote, english, level) = match value {
+        serde_json::Value::Array(values) => {
+            let text = |index: usize| {
+                values
+                    .get(index)
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            };
+            (text(0), text(1), text(2))
+        }
+        serde_json::Value::Object(map) => {
+            let text = |key: &str| map.get(key).and_then(|v| v.as_str()).map(str::to_string);
+            (text("quote"), text("english"), text("level"))
+        }
+        _ => return None,
+    };
+    let quote = clean(quote)?;
+    if quote.chars().count() > MAX_SENTENCE_CHARS
+        || quote.chars().filter(|ch| is_han(*ch)).count() < 2
+        || !chunk_text.contains(&quote)
+    {
+        return None;
+    }
+    let english = clean(english)?;
+    if !plain_sentence(&english) {
+        return None;
+    }
+    Some(WeaveItem {
+        level: level
+            .and_then(|level| parse_level(&level))
+            .unwrap_or_else(|| "A2".to_string()),
+        guess: 1,
+        quote,
+        english,
+        lemma: String::new(),
+        sentence: true,
+    })
+}
+
 /// Parses one chunk's response. A malformed item is dropped, never the whole
 /// response. The quote must be literally in the chunk and contain a Hanzi,
 /// the English must be plain English: anything else could not be placed or
@@ -197,36 +283,40 @@ pub fn parse_items(response: &str, chunk_text: &str) -> Vec<WeaveItem> {
         return Vec::new();
     };
     let mut seen = HashSet::new();
-    envelope
-        .items
-        .into_iter()
-        .filter_map(|value| {
-            let (quote, english, lemma, level, guess) =
-                fields(serde_json::from_value::<RawItem>(value).ok()?);
-            let quote = clean(quote)?;
-            if quote.chars().count() > MAX_QUOTE_CHARS
-                || !quote.chars().any(is_han)
-                || !chunk_text.contains(&quote)
-            {
-                return None;
-            }
-            let english = clean(english)?;
-            if !plain_english(&english) {
-                return None;
-            }
-            let lemma = clean(lemma)
-                .filter(|lemma| plain_english(lemma))
-                .unwrap_or_else(|| english.clone())
-                .to_lowercase();
-            let item = WeaveItem {
-                level: parse_level(&level?)?,
-                guess: parse_guess(guess),
-                quote,
-                english,
-                lemma,
-            };
-            seen.insert(item.quote.clone()).then_some(item)
+    let words = envelope.items.into_iter().filter_map(|value| {
+        let (quote, english, lemma, level, guess) =
+            fields(serde_json::from_value::<RawItem>(value).ok()?);
+        let quote = clean(quote)?;
+        if quote.chars().count() > MAX_QUOTE_CHARS
+            || !quote.chars().any(is_han)
+            || !chunk_text.contains(&quote)
+        {
+            return None;
+        }
+        let english = clean(english)?;
+        if !plain_english(&english) {
+            return None;
+        }
+        let lemma = clean(lemma)
+            .filter(|lemma| plain_english(lemma))
+            .unwrap_or_else(|| english.clone())
+            .to_lowercase();
+        Some(WeaveItem {
+            level: parse_level(&level?)?,
+            guess: parse_guess(guess),
+            quote,
+            english,
+            lemma,
+            sentence: false,
         })
+    });
+    let sentences = envelope
+        .sentences
+        .into_iter()
+        .filter_map(|value| sentence_item(value, chunk_text));
+    words
+        .chain(sentences)
+        .filter(|item| seen.insert(item.quote.clone()))
         .collect()
 }
 
@@ -283,6 +373,7 @@ pub async fn ensure_chunks<F, Fut>(
     section_index: i64,
     chunks: &[PreglossChunk],
     vocab_hint: &[String],
+    level: &str,
     mut complete: F,
 ) -> AppResult<usize>
 where
@@ -298,7 +389,7 @@ where
         let count = match hit {
             Some(items) => items.len(),
             None => {
-                let items = match complete(prompt(chunk, vocab_hint)).await {
+                let items = match complete(prompt(chunk, vocab_hint, level)).await {
                     Ok(text) => parse_items(&text, &chunk.text),
                     Err(error) => {
                         log::warn!(
@@ -381,6 +472,9 @@ pub async fn weave_section<R: Runtime>(
         to_char,
     );
     fill_chunks(&app, &db, &secrets, &book_id, section_index, &chunks, &hint).await?;
+    if crate::commands::weave_select::has_outdated_rows(&db.reader(), &book_id)? {
+        crate::commands::shelf_auto_status::queue_weave_upgrade(&app, &book_id);
+    }
     visible_for(&db, &book_id, section_index)
 }
 
@@ -400,31 +494,45 @@ pub(crate) async fn fill_chunks<R: Runtime>(
     if !mostly_han(chunks) {
         return Ok(false);
     }
+    let level = {
+        let conn = db.reader();
+        crate::commands::pregloss_select::load_estimate(&conn)
+            .map(|estimate| crate::commands::pregloss_select::level_for(estimate.theta))
+            .unwrap_or("B1")
+    };
     let (db_ref, secrets_ref) = (db, secrets);
-    ensure_chunks(db_ref, book_id, section_index, chunks, hint, |messages| {
-        let app = app.clone();
-        async move {
-            crate::ai::router::complete_with_failover_cached(
-                &app,
-                db_ref,
-                secrets_ref,
-                &messages,
-                Some(MAX_OUTPUT_TOKENS),
-                crate::ai::router::AiRequestPurpose::BackgroundUtility,
-                crate::ai::router::AiRetryMode::Automatic,
-                None,
-                None,
-                "weave",
-                // Must stay exactly `JOB_ID`: the auto-analysis console
-                // totals spend by this tag.
-                JOB_ID,
-                true,
-                None,
-            )
-            .await
-            .map(|completion| completion.text)
-        }
-    })
+    ensure_chunks(
+        db_ref,
+        book_id,
+        section_index,
+        chunks,
+        hint,
+        level,
+        |messages| {
+            let app = app.clone();
+            async move {
+                crate::ai::router::complete_with_failover_cached(
+                    &app,
+                    db_ref,
+                    secrets_ref,
+                    &messages,
+                    Some(MAX_OUTPUT_TOKENS),
+                    crate::ai::router::AiRequestPurpose::BackgroundUtility,
+                    crate::ai::router::AiRetryMode::Automatic,
+                    None,
+                    None,
+                    "weave",
+                    // Must stay exactly `JOB_ID`: the auto-analysis console
+                    // totals spend by this tag.
+                    JOB_ID,
+                    true,
+                    None,
+                )
+                .await
+                .map(|completion| completion.text)
+            }
+        },
+    )
     .await?;
     Ok(true)
 }
@@ -494,6 +602,44 @@ mod tests {
     }
 
     #[test]
+    fn sentences_are_parsed_whole_and_only_when_they_are_in_the_passage() {
+        let response = r#"{"items": [["犹豫", "hesitate", "hesitate", "B1", 1]],
+          "sentences": [
+            ["屋里很安静。", "It was quiet in the room.", "A2"],
+            {"quote": "他犹豫了一下，还是推开了那扇沉重的门。", "english": "He paused, then pushed the heavy door open.", "level": "b1"},
+            ["窗外下着雨。", "It was raining outside.", "A1"],
+            ["屋里很安静", "屋里很安静", "A1"]
+          ]}"#;
+        let items = parse_items(response, PASSAGE);
+        let sentences: Vec<_> = items.iter().filter(|item| item.sentence).collect();
+        // 窗外下着雨 is not in the passage; the last one has no English and
+        // repeats a quote anyway.
+        assert_eq!(sentences.len(), 2);
+        assert_eq!(sentences[0].quote, "屋里很安静。");
+        assert_eq!(sentences[0].english, "It was quiet in the room.");
+        assert_eq!(sentences[1].level, "B1");
+        assert!(sentences.iter().all(|item| item.lemma.is_empty()));
+        assert!(!items[0].sentence);
+    }
+
+    #[test]
+    fn a_version_one_row_still_reads_without_the_sentence_field() {
+        let stored =
+            r#"[{"quote":"犹豫","english":"hesitate","lemma":"hesitate","level":"B1","guess":1}]"#;
+        let items: Vec<WeaveItem> = serde_json::from_str(stored).unwrap();
+        assert!(!items[0].sentence);
+        // And a word item is stored without the field, as version 1 wrote it.
+        assert!(!serde_json::to_string(&items).unwrap().contains("sentence"));
+    }
+
+    #[test]
+    fn the_prompt_names_the_readers_level() {
+        let messages = prompt(&chunk(PASSAGE), &[], "B2");
+        assert!(messages[0].content.contains("around B2"));
+        assert!(messages[0].content.contains("\"sentences\""));
+    }
+
+    #[test]
     fn unparseable_response_is_empty_not_an_error() {
         assert!(parse_items("对不起", PASSAGE).is_empty());
         assert!(parse_items("{\"items\": 3}", PASSAGE).is_empty());
@@ -519,6 +665,7 @@ mod tests {
                 2,
                 &chunks,
                 &hint,
+                "B1",
                 |messages| {
                     calls.set(calls.get() + 1);
                     assert!(messages[0].content.contains("hesitate"));
@@ -539,12 +686,19 @@ mod tests {
         let chunks = vec![chunk(PASSAGE)];
         let calls = Cell::new(0);
         for _ in 0..2 {
-            let count =
-                futures::executor::block_on(ensure_chunks(&db, "book1", 0, &chunks, &[], |_| {
+            let count = futures::executor::block_on(ensure_chunks(
+                &db,
+                "book1",
+                0,
+                &chunks,
+                &[],
+                "B1",
+                |_| {
                     calls.set(calls.get() + 1);
                     async { Err(AppError::Other("offline".to_string())) }
-                }))
-                .unwrap();
+                },
+            ))
+            .unwrap();
             assert_eq!(count, 0);
         }
         assert_eq!(calls.get(), 2);
@@ -652,6 +806,7 @@ mod tests {
                     section.section_index,
                     &chunks,
                     &[],
+                    "B1",
                     |messages| {
                         let answer = fake_answer(&messages[1].content);
                         async move { Ok(answer) }
