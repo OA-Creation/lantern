@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
 use super::prompt::{language_name, strip_single_json_fence};
+use super::context::chat::{ChatEnv, TauriChatEnv};
+use super::context::retrieval::{retrieve_for_question, RetrievalPlan};
 use super::stream::ensure_stream_credentials_ready;
 use super::ChatMessage;
 use crate::ai::grounding::{self, CitedSource, IndexStatus};
@@ -11,14 +13,11 @@ use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
 
 const XRAY_CONTEXT_MAX_CHARS: usize = 2_000;
-/// This is a safety net, not the expected working set: for a single entity,
-/// FTS retrieval rarely surfaces more than this much genuinely relevant
-/// text, so in practice the effective limit is "how much the book says about
-/// this entity," not this constant. It stays at 96k rather than higher
-/// because the request goes through `complete_with_failover`, which may land
-/// on a user-configured model with a 128k context window — 96k of retrieval
-/// plus the prompt and response must still fit comfortably under that.
-const XRAY_RETRIEVAL_BUDGET_TOKENS: usize = 96_000;
+/// The same budget chat retrieves under: X-Ray searches the way chat does
+/// (names resolved through the alias table, hybrid when the book has
+/// vectors), so a card and an answer about the same person read the same
+/// evidence.
+const XRAY_RETRIEVAL_BUDGET_TOKENS: usize = grounding::RETRIEVAL_BUDGET_TOKENS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum XrayIndexGate {
@@ -129,7 +128,9 @@ fn normalize_response(mut response: XrayCardResponse, entity: &str) -> XrayCardR
 }
 
 /// Fallback cutoff: what to use when the finer-grained EPUB handling below
-/// doesn't apply or can't locate the reader's visible context. An EPUB CFI
+/// doesn't apply or can't locate the reader's visible context. Positions are
+/// read the way chat reads them (`resolve_chat_cutoff_with_cfi`): a TXT
+/// `textloc:v2:start:end` counts to `end`, the end of the screen. An EPUB CFI
 /// identifies the current spine item, not the exact visible character, so
 /// the conservative choice excludes the whole current item. This is
 /// deliberately conservative: missing an earlier mention is preferable to
@@ -138,7 +139,7 @@ fn safe_cutoff(
     render_format: &str,
     current_location: Option<&str>,
 ) -> grounding::retrieve::SpoilerCutoff {
-    let cutoff = grounding::spoiler::cutoff_for_position(render_format, current_location);
+    let cutoff = grounding::spoiler::cutoff_for_chat_position(render_format, current_location);
     if render_format == "epub" {
         match cutoff {
             grounding::retrieve::SpoilerCutoff::Section(section) => {
@@ -155,7 +156,7 @@ fn safe_cutoff(
 /// with a chunk-precise one. Locates the reader's `visible_context` snippet
 /// inside the current section's own stored chunk text and, when found,
 /// allows the section through up to and including the chunk where it
-/// starts — so a character introduced two pages into the current chapter is
+/// ends (chat's anchor: what is on screen has been read) — so a character introduced two pages into the current chapter is
 /// no longer "insufficient evidence." Falls back to `safe_cutoff`'s
 /// whole-section exclusion — never fails open — when there is no visible
 /// context, the section has no indexed chunks, or the text cannot be
@@ -171,7 +172,12 @@ fn epub_section_cutoff(
     // (`ai::grounding::spoiler`), which does the same lookup for chat but
     // falls back to the permissive `Section` cutoff instead of this
     // function's stricter whole-section exclusion.
-    match grounding::spoiler::locate_section_chunk_index(conn, book_id, section, visible_context) {
+    match grounding::spoiler::locate_section_end_chunk_index(
+        conn,
+        book_id,
+        section,
+        visible_context,
+    ) {
         Some(chunk_index) => grounding::retrieve::SpoilerCutoff::SectionPrefix {
             section,
             chunk_index,
@@ -195,7 +201,7 @@ fn position_cutoff(
 ) -> grounding::retrieve::SpoilerCutoff {
     if render_format == "epub" {
         if let grounding::retrieve::SpoilerCutoff::Section(section) =
-            grounding::spoiler::cutoff_for_position(render_format, current_location)
+            grounding::spoiler::cutoff_for_chat_position(render_format, current_location)
         {
             return epub_section_cutoff(conn, book_id, section, visible_context);
         }
@@ -223,37 +229,47 @@ fn scope_for(cutoff_in_force: bool) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[tauri::command]
-pub async fn ai_xray(
-    book_id: String,
-    entity: String,
-    visible_context: Option<String>,
-    current_location: Option<String>,
-    current_chapter: Option<String>,
-    progress: i32,
-    spoiler_override: bool,
-    request_id: String,
-    app: AppHandle,
-    db: State<'_, Db>,
-    secrets: State<'_, Secrets>,
-) -> AppResult<XrayCardResponse> {
-    let entity = entity.trim().to_string();
-    if entity.is_empty()
-        || entity.chars().count() > 256
-        || request_id.trim().is_empty()
-        || request_id.len() > 128
-        || current_location
-            .as_ref()
-            .is_some_and(|value| value.len() > 4_096)
-    {
-        return Err(AppError::Other("XRAY_REQUEST_INVALID".to_string()));
-    }
+/// What the reader's side sends for one card: `ai_xray`'s arguments, minus
+/// the ones about the provider call.
+#[derive(Debug, Default, Clone)]
+pub(in crate::commands::ai) struct XrayEnvelope {
+    pub book_id: String,
+    pub entity: String,
+    pub visible_context: Option<String>,
+    pub current_location: Option<String>,
+    pub current_chapter: Option<String>,
+    pub spoiler_override: bool,
+}
+
+/// One assembled card request: the provider messages and what the card
+/// reports beside the model's answer.
+pub(in crate::commands::ai) struct XrayAssembly {
+    pub messages: Vec<ChatMessage>,
+    pub sources: Vec<CitedSource>,
+    pub cutoff_active: bool,
+}
+
+/// Everything `ai_xray` decides before it talks to a provider. `env` supplies
+/// the query embedding and starts an index build; the eval passes one with no
+/// network.
+pub(in crate::commands::ai) async fn assemble_xray<E: ChatEnv>(
+    db: &Db,
+    env: &E,
+    envelope: XrayEnvelope,
+) -> AppResult<XrayAssembly> {
+    let XrayEnvelope {
+        book_id,
+        entity,
+        visible_context,
+        current_location,
+        current_chapter,
+        spoiler_override,
+    } = envelope;
     let visible_context = visible_context
         .map(|value| bounded(value, XRAY_CONTEXT_MAX_CHARS))
         .filter(|value| !value.is_empty());
 
-    let (book_title, book_author, render_format, stored_location, language) = {
+    let (book_title, book_author, render_format, stored_location, language, vector_enabled) = {
         let conn = db.reader();
         let book = conn
             .query_row(
@@ -271,24 +287,29 @@ pub async fn ai_xray(
             )
             .optional()?
             .ok_or_else(|| AppError::Other("BOOK_NOT_FOUND".to_string()))?;
-        let language = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'language'",
-                [],
+        let setting = |key: &str| {
+            conn.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                rusqlite::params![key],
                 |row| row.get::<_, String>(0),
             )
-            .optional()?
-            .unwrap_or_else(|| "en".to_string());
-        (book.0, book.1, book.2, book.3, language)
+            .optional()
+        };
+        let language = setting("language")?.unwrap_or_else(|| "en".to_string());
+        let vector_enabled = setting("ai_vector_retrieval")?.is_some_and(|value| value == "true");
+        (book.0, book.1, book.2, book.3, language, vector_enabled)
     };
 
-    let location = current_location.as_deref().or(stored_location.as_deref());
+    // The reader's live position wins over the last autosave, as in chat.
+    let location = grounding::spoiler::select_effective_cfi(
+        current_location.as_deref(),
+        stored_location.as_deref(),
+    );
     // Reuse the same settings-reading chain chat uses (global `ai_spoiler_guard`
     // + per-book override) instead of duplicating it here. Only `.active` is
-    // taken: xray keeps its own request-supplied `current_location`
-    // (preferring it over the book's last-saved position) for the actual
-    // cutoff, since a request can run ahead of the last autosave.
-    let guard_active = grounding::spoiler::resolve_cutoff(&db, &book_id)?.active;
+    // taken: the position is read by `position_cutoff` below — chat's reading,
+    // but failing closed where chat would admit the whole current section.
+    let guard_active = grounding::spoiler::resolve_cutoff(db, &book_id)?.active;
     let cutoff_active = cutoff_in_force(spoiler_override, guard_active);
     let cutoff = cutoff_active.then(|| {
         let conn = db.reader();
@@ -300,17 +321,13 @@ pub async fn ai_xray(
             visible_context.as_deref(),
         )
     });
-    let index_status = grounding::index::index_status(&db, &book_id)?;
+    let index_status = grounding::index::index_status(db, &book_id)?;
     let ready_for_source = index_status == IndexStatus::Ready
-        && grounding::index::ready_source_sha256(&db, &book_id)?.is_some();
+        && grounding::index::ready_source_sha256(db, &book_id)?.is_some();
     match xray_index_gate(index_status, ready_for_source) {
         XrayIndexGate::Ready => {}
         XrayIndexGate::ScheduleAndRetry => {
-            grounding::index::schedule_index(
-                app.clone(),
-                book_id.clone(),
-                crate::background_jobs::Priority::Waiting,
-            );
+            env.schedule_index(&book_id);
             return Err(AppError::Other("XRAY_INDEX_BUILDING".to_string()));
         }
         XrayIndexGate::Retry => {
@@ -323,16 +340,22 @@ pub async fn ai_xray(
             return Err(AppError::Other("XRAY_INDEX_UNSUPPORTED".to_string()));
         }
     }
-    let chunks = {
-        let conn = db.reader();
-        grounding::retrieve::retrieve(
-            &conn,
-            &book_id,
-            &entity,
-            XRAY_RETRIEVAL_BUDGET_TOKENS,
+    // The card names nobody to the reader, so the alias resolution is only
+    // used for the search, not disclosed.
+    let (chunks, _) = retrieve_for_question(
+        db,
+        env,
+        &book_id,
+        &entity,
+        RetrievalPlan {
+            budget: XRAY_RETRIEVAL_BUDGET_TOKENS,
             cutoff,
-        )?
-    };
+            vector_enabled,
+            full_text: false,
+        },
+        &mut |_| {},
+    )
+    .await?;
     let normalized_entity = entity.to_lowercase();
     let sources = chunks
         .iter()
@@ -379,6 +402,62 @@ pub async fn ai_xray(
                 .map_err(|error| AppError::Other(error.to_string()))?,
         },
     ];
+    Ok(XrayAssembly {
+        messages,
+        sources,
+        cutoff_active,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn ai_xray(
+    book_id: String,
+    entity: String,
+    visible_context: Option<String>,
+    current_location: Option<String>,
+    current_chapter: Option<String>,
+    progress: i32,
+    spoiler_override: bool,
+    request_id: String,
+    app: AppHandle,
+    db: State<'_, Db>,
+    secrets: State<'_, Secrets>,
+) -> AppResult<XrayCardResponse> {
+    let entity = entity.trim().to_string();
+    if entity.is_empty()
+        || entity.chars().count() > 256
+        || request_id.trim().is_empty()
+        || request_id.len() > 128
+        || current_location
+            .as_ref()
+            .is_some_and(|value| value.len() > 4_096)
+    {
+        return Err(AppError::Other("XRAY_REQUEST_INVALID".to_string()));
+    }
+    let env = TauriChatEnv {
+        app: &app,
+        db: &db,
+        secrets: &secrets,
+        request_id: &request_id,
+    };
+    let XrayAssembly {
+        messages,
+        sources,
+        cutoff_active,
+    } = assemble_xray(
+        &db,
+        &env,
+        XrayEnvelope {
+            book_id,
+            entity: entity.clone(),
+            visible_context,
+            current_location,
+            current_chapter,
+            spoiler_override,
+        },
+    )
+    .await?;
     ensure_stream_credentials_ready(&db, &secrets)?;
     let completion = crate::ai::router::complete_with_failover(
         &app,
@@ -421,9 +500,11 @@ mod tests {
 
     #[test]
     fn text_safe_cutoff_keeps_the_exact_character_boundary() {
+        // Chat's reading of a TXT position: what is on screen has been read,
+        // so the cutoff is the `end` of `textloc:v2:start:end`.
         assert_eq!(
             safe_cutoff("text", Some("textloc:v2:123:130")),
-            grounding::retrieve::SpoilerCutoff::Character(123),
+            grounding::retrieve::SpoilerCutoff::Character(130),
         );
     }
 

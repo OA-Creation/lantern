@@ -292,7 +292,7 @@
       },
       "userQuestion": "翻译选区短语（带完整段落语境，只翻译选中部分）",
       "promptChecks": {
-        "mustContain": ["Full paragraph for context", "Translate ONLY the selected portion", "as the shades of the evening drew on"],
+        "mustContain": ["[Surrounding text]", "Translate ONLY the selected portion", "as the shades of the evening drew on"],
         "mustNotContain": []
       },
       "responseChecks": {
@@ -522,7 +522,7 @@
       "userQuestion": "第一章对林舟触发 X-Ray，不得剧透第二章抽屉铜灯与生病往事",
       "promptChecks": {
         "mustContain": ["throughCurrentPosition", "\"selection\":\"林舟\""],
-        "mustNotContain": ["书桌最下面的抽屉", "铜灯", "生病躺在床上"]
+        "mustNotContain": ["书桌最下面的抽屉", "铜灯", "生病躺在床上", "第二章 抽屉", "刻着"]
       },
       "responseChecks": {
         "jsonValid": true,

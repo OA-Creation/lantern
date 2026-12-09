@@ -17,6 +17,7 @@ use super::super::routing::*;
 use super::super::vocabulary::{vocabulary_context_metadata, VocabularyScanPlan};
 use super::super::ChatMessage;
 use super::language::normalize_language;
+use super::retrieval::{retrieve_for_question, RetrievalPlan};
 use crate::ai::grounding::{self, IndexStatus, RetrievedChunk, RETRIEVAL_BUDGET_TOKENS};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -412,155 +413,38 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                         if let Some(question) =
                             messages.iter().rev().find(|message| message.role == "user")
                         {
-                            let db = db.clone();
-                            let book_id = book_id.to_string();
                             let query =
                                 truncate_utf8(&routing_instruction(&question.content), 2_000)
                                     .to_string();
-                            // Zero-model-call, so there is no reason to gate this on
-                            // `use_full_text` below — it costs one indexed lookup either
-                            // way, and computing it unconditionally means the reader gets
-                            // the same "who did you mean" disclosure regardless of which
-                            // retrieval strategy this turn ends up using it for (only the
-                            // lexical arm, chosen a few lines down, ever consults it).
-                            let mut alias_resolution = {
-                                let conn = db.reader();
-                                grounding::aliases::resolve_with_cutoff(
-                                    &conn,
-                                    &book_id,
-                                    &query,
-                                    spoiler_cutoff,
-                                )?
-                            };
-                            if let Some(payload) = alias_disclosure_payload(&alias_resolution) {
-                                env.alias_disclosed(&payload);
-                                alias_disclosure = Some(payload);
-                            }
-                            let (vector_query, mut lexical_query) =
-                                retrieval_queries(&query, &alias_resolution);
                             let use_full_text = {
                                 let conn = db.reader();
                                 should_inject_full_text(
-                                    grounding::retrieve::total_book_tokens(&conn, &book_id)?,
+                                    grounding::retrieve::total_book_tokens(&conn, book_id)?,
                                     full_text_threshold,
                                 )
                             };
-                            let query_vector = if vector_retrieval_enabled && !use_full_text {
-                                env.query_embedding(&book_id, vector_query.clone()).await
-                            } else {
-                                None
-                            };
-                            // Pass two. `kind = 'description'` rows ("那个爱占小便宜的牧师")
-                            // cannot be found by the substring scan `resolve` ran above, so
-                            // they are matched by cosine similarity — which means they can
-                            // only be resolved *here*, after the query embedding exists.
-                            // Hence two passes over one turn rather than one smarter pass:
-                            // pass one has no vector, and giving it one would mean issuing
-                            // an embedding request for alias resolution alone, on every
-                            // turn, including the ones that never retrieve. This reuses the
-                            // vector the hybrid retrieval below already needed; when there
-                            // is no vector — full-text injection, vector retrieval off, an
-                            // unembedded book, a failed embedding call — description
-                            // matching simply does not happen this turn, and the pass-one
-                            // answer stands. It is never worth a second network call.
-                            let matched_descriptions = match query_vector.as_deref() {
-                                Some(vector) => {
-                                    let conn = db.reader();
-                                    grounding::aliases::resolve_descriptions_with_cutoff(
-                                        &conn,
-                                        &book_id,
-                                        vector,
-                                        &mut alias_resolution,
-                                        spoiler_cutoff,
-                                    )
-                                    .unwrap_or_else(|error| {
-                                        log::warn!("description alias resolution failed: {error}");
-                                        false
-                                    })
-                                }
-                                None => false,
-                            };
-                            if matched_descriptions {
-                                // Pass two can only *add* canonicals, so the lexical query
-                                // is recomputed rather than patched — same function, same
-                                // rule, now reading a resolution that knows about the
-                                // description hits. `vector_query` is deliberately not
-                                // recomputed: the embedding is already made, and by
-                                // `retrieval_queries`' contract it was never the expanded
-                                // string anyway.
-                                lexical_query = retrieval_queries(&query, &alias_resolution).1;
-                                // A second disclosure on the same event name, superseding
-                                // the first. The frontend replaces the whole resolution
-                                // object per event, so "supersede" needs no new event name,
-                                // no sequence number, and no way for the two to interleave:
-                                // both emits happen in order on this one task. Emitting
-                                // only when something was actually added is what keeps a
-                                // turn with no description hit from paying a redundant
-                                // round trip to the UI.
-                                if let Some(payload) = alias_disclosure_payload(&alias_resolution) {
+                            let mut disclose = |resolution: &grounding::aliases::AliasResolution| {
+                                if let Some(payload) = alias_disclosure_payload(resolution) {
                                     env.alias_disclosed(&payload);
                                     alias_disclosure = Some(payload);
                                 }
-                            }
-                            // `vector_query` fed the embedding call above; `lexical_query`
-                            // feeds every retrieve call below. Both came out of
-                            // `retrieval_queries` right after `alias_resolution` was
-                            // computed — see that function's doc comment for why they are
-                            // deliberately not the same string.
-                            let (next_excerpts, next_full_text) = tauri::async_runtime::spawn_blocking(
-                                move || {
-                                    let conn = db.reader();
-                                    if use_full_text {
-                                        Ok::<(Vec<RetrievedChunk>, bool), AppError>((
-                                            grounding::retrieve::retrieve_all(
-                                                &conn,
-                                                &book_id,
-                                                spoiler_cutoff,
-                                            )?,
-                                            true,
-                                        ))
-                                    } else {
-                                        let excerpts = if let Some(query_vector) = query_vector {
-                                            match grounding::vector::hybrid_retrieve(
-                                                &conn,
-                                                &book_id,
-                                                &lexical_query,
-                                                &query_vector,
-                                                RETRIEVAL_BUDGET_TOKENS,
-                                                spoiler_cutoff,
-                                            ) {
-                                                Ok(excerpts) => excerpts,
-                                                Err(error) => {
-                                                    log::warn!("grounding hybrid retrieval failed, using BM25: {error}");
-                                                    grounding::retrieve(
-                                                        &conn,
-                                                        &book_id,
-                                                        &lexical_query,
-                                                        RETRIEVAL_BUDGET_TOKENS,
-                                                        spoiler_cutoff,
-                                                    )?
-                                                }
-                                            }
-                                        } else {
-                                            grounding::retrieve(
-                                                &conn,
-                                                &book_id,
-                                                &lexical_query,
-                                                RETRIEVAL_BUDGET_TOKENS,
-                                                spoiler_cutoff,
-                                            )?
-                                        };
-                                        Ok::<(Vec<RetrievedChunk>, bool), AppError>((
-                                            excerpts,
-                                            false,
-                                        ))
-                                    }
+                            };
+                            let (next_excerpts, _) = retrieve_for_question(
+                                db,
+                                env,
+                                book_id,
+                                &query,
+                                RetrievalPlan {
+                                    budget: RETRIEVAL_BUDGET_TOKENS,
+                                    cutoff: spoiler_cutoff,
+                                    vector_enabled: vector_retrieval_enabled,
+                                    full_text: use_full_text,
                                 },
+                                &mut disclose,
                             )
-                            .await
-                            .map_err(|error| AppError::Other(error.to_string()))??;
+                            .await?;
                             excerpts = next_excerpts;
-                            full_text = next_full_text;
+                            full_text = use_full_text;
                         }
                     }
                     if !full_text

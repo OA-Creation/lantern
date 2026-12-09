@@ -51,7 +51,8 @@ function assemblePrompt(repoRoot, books, scenario) {
   if (rustPrompts && chatRequestFor(books, scenario)) {
     throw new Error(`${scenario.id}: no Rust prompt in --rust-prompts; re-run --emit-requests`);
   }
-  return { ...assembleMirror(repoRoot, books, scenario), source: "mirror" };
+  const mirrored = assembleMirror(repoRoot, books, scenario);
+  return mirrored ? { ...mirrored, source: "mirror" } : null;
 }
 
 const MISSING_CONTEXT_EXCUSES = [
@@ -217,12 +218,14 @@ export function summarizeResults(results) {
   const staleExpectedDefects = results.filter((r) => r.status === "stale_expected_defect").length;
   const promptPassed = results.filter((r) => r.promptPass).length;
   const promptFailed = results.filter((r) => !r.promptPass && !r.expectedDefect).length;
+  const rustOnly = results.filter((r) => r.status === "rust_only").length;
   return {
     total: results.length,
     passed,
     failed,
     expectedDefects,
     staleExpectedDefects,
+    rustOnly,
     promptPassed,
     promptFailed,
   };
@@ -314,12 +317,37 @@ function buildScenarioResult(
   };
 }
 
+// A scenario whose JS mirror was removed: only `--rust-prompts` evaluates it.
+function rustOnlyResult(scenario) {
+  return {
+    id: scenario.id,
+    category: scenario.category,
+    entry: scenario.entry,
+    book: scenario.book,
+    route: null,
+    spoilerGuardActive: false,
+    estTokens: 0,
+    status: "rust_only",
+    expectedDefect: false,
+    defectRef: null,
+    promptPass: true,
+    promptFailures: [],
+    knownDefect: null,
+    responsePass: null,
+    responseFailures: null,
+    keywordChecked: false,
+    responsePreview: null,
+    promptPreview: { systemHead: "", userHead: "" },
+  };
+}
+
 export function evaluateDryRunScenarios(repoRoot, suite, { scenario = null, fullPrompt = false } = {}) {
   const selected = scenario
     ? suite.scenarios.filter((s) => s.id === scenario || s.id.startsWith(scenario))
     : suite.scenarios;
   const results = selected.map((item) => {
     const assembled = assemblePrompt(repoRoot, suite.books, item);
+    if (!assembled) return rustOnlyResult(item);
     const estTokens = estimateTokens(assembled.messages);
     const promptEval = evaluatePromptChecks(item, assembled);
     return buildScenarioResult(assembled, estTokens, item, promptEval, { fullPrompt });
@@ -333,8 +361,10 @@ export function formatTextReport({ live, results, summary, fullPrompt }) {
   lines.push(`Mode: ${live ? "LIVE" : "DRY-RUN (no network, no model calls)"}`);
   const staleSuffix =
     summary.staleExpectedDefects > 0 ? ` | 已修好待删标记: ${summary.staleExpectedDefects}` : "";
+  const rustOnlySuffix =
+    summary.rustOnly > 0 ? ` | 需 --rust-prompts: ${summary.rustOnly}` : "";
   lines.push(
-    `Scenarios: ${summary.total} | PASS: ${summary.passed} | FAIL: ${summary.failed} | 已知缺陷: ${summary.expectedDefects}${staleSuffix}`,
+    `Scenarios: ${summary.total} | PASS: ${summary.passed} | FAIL: ${summary.failed} | 已知缺陷: ${summary.expectedDefects}${staleSuffix}${rustOnlySuffix}`,
   );
   lines.push("");
   for (const r of results) {
@@ -342,6 +372,7 @@ export function formatTextReport({ live, results, summary, fullPrompt }) {
     if (r.status === "fail") badge = "FAIL";
     else if (r.status === "expected_defect") badge = r.defectRef ? `已知缺陷 ${r.defectRef}` : "已知缺陷";
     else if (r.status === "stale_expected_defect") badge = "已修好";
+    else if (r.status === "rust_only") badge = "需 --rust-prompts";
     lines.push(
       `[${badge}] ${r.id} (${r.entry} -> route=${r.route}, spoiler=${r.spoilerGuardActive}, ~${r.estTokens} tok)`,
     );
@@ -402,7 +433,7 @@ async function main() {
   if (opts.emitRequests) {
     const requests = suite.scenarios.map((s) => chatRequestFor(suite.books, s)).filter(Boolean);
     fs.writeFileSync(opts.emitRequests, JSON.stringify(requests, null, 2));
-    console.log(`Wrote ${requests.length} chat requests to ${opts.emitRequests}`);
+    console.log(`Wrote ${requests.length} requests to ${opts.emitRequests}`);
     return;
   }
   if (opts.rustPrompts) {
@@ -424,6 +455,10 @@ async function main() {
     results = [];
     for (const scenario of selected) {
       const assembled = assemblePrompt(REPO_ROOT, suite.books, scenario);
+      if (!assembled) {
+        results.push(rustOnlyResult(scenario));
+        continue;
+      }
       const estTokens = estimateTokens(assembled.messages);
       const promptEval = evaluatePromptChecks(scenario, assembled);
       let answer = "";
