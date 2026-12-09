@@ -59,7 +59,9 @@ pub const COMPACT_AGE_THRESHOLD_MS: i64 = 30 * 24 * 60 * 60 * 1_000; // 30 days
 // know the map, so it must reject the envelope rather than advance its
 // watermark past decisions it silently dropped.
 // Version 12 adds `pregloss_feedback`, for the same reason.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 12;
+// Version 13 syncs the weave style settings keys. Each key is skippable
+// (`compat::snapshot_setting_requirement`): a reader at 12 leaves them out.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 13;
 pub const MIN_SUPPORTED_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 

@@ -556,6 +556,169 @@ fn a_skipped_new_section_arrives_after_upgrade() {
 }
 
 // ---------------------------------------------------------------------------
+// The weave style keys (event 17 / snapshot 13), as this build writes them.
+// ---------------------------------------------------------------------------
+
+fn setting_value(device: &Device, key: &str) -> Option<String> {
+    device
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+        .ok()
+}
+
+fn clear_setting(key: &str) -> EventBody {
+    EventBody::SettingSet(SettingPayload {
+        book: None,
+        key: key.into(),
+        value: None,
+    })
+}
+
+/// A reader at 16 skips the weave keys this build's log writer stamps, keeps
+/// applying the rest of the peer's log, and takes the keys after upgrading.
+#[test]
+fn weave_style_keys_in_the_log_are_skipped_by_a_16_reader_and_arrive_after_upgrade() {
+    let (dir, shared) = setup();
+    let log = EventLog::open(
+        &shared.join("logs").join(format!("{PEER}.jsonl")),
+        PEER,
+        false,
+    )
+    .unwrap();
+    log.append(import("b1"), 1_000).unwrap();
+    let mode = log.append(setting("weave_mode", "stretch"), 1_100).unwrap();
+    log.append(setting("weave_max_percent", "30"), 1_150)
+        .unwrap();
+    log.append(setting("weave_sentences", "true"), 1_160)
+        .unwrap();
+    log.append(setting("weave_hint", "first"), 1_170).unwrap();
+    log.append(setting("font_family", "Literata"), 1_180)
+        .unwrap();
+    let last = log.append(highlight("h1"), 1_200).unwrap();
+    assert_eq!(mode.v, 17);
+    assert_eq!(mode.min_reader(), Some(16));
+    drop(log);
+
+    let old = Device::new(&shared, &dir.path().join("old"), "dev-O");
+    old.tick(OLD);
+    for key in [
+        "weave_mode",
+        "weave_max_percent",
+        "weave_sentences",
+        "weave_hint",
+    ] {
+        assert_eq!(setting_value(&old, key), None, "{key} skipped, not applied");
+    }
+    assert_eq!(
+        setting_value(&old, "font_family").as_deref(),
+        Some("Literata")
+    );
+    assert_eq!(old.count("highlights"), 1);
+    let (watermark, skipped_event, _) = old.replay_state(PEER);
+    assert_eq!(watermark.as_deref(), Some(last.id.as_str()));
+    assert_eq!(skipped_event, Some(i64::from(OLD.event)));
+
+    old.tick(NOW);
+    assert_eq!(
+        setting_value(&old, "weave_mode").as_deref(),
+        Some("stretch")
+    );
+    assert_eq!(
+        setting_value(&old, "weave_max_percent").as_deref(),
+        Some("30")
+    );
+    assert_eq!(
+        setting_value(&old, "weave_sentences").as_deref(),
+        Some("true")
+    );
+    assert_eq!(setting_value(&old, "weave_hint").as_deref(), Some("first"));
+    assert_eq!(old.replay_state(PEER).1, None);
+    assert_eq!(old.state(), in_order(&shared, dir.path()));
+}
+
+/// A snapshot this build writes with a weave key row and a weave key
+/// tombstone: the header asks for 13 but lets a reader at 12 skip, the reader
+/// at 12 applies everything else instead of rejecting the tombstone it does not
+/// whitelist, and after upgrading ends equal to the in-order device.
+#[test]
+fn weave_style_keys_in_a_snapshot_are_skipped_by_a_12_reader_and_arrive_after_upgrade() {
+    let (dir, shared) = setup();
+    let events = [
+        ev(1_000, import("b1")),
+        ev(1_050, setting("font_family", "Literata")),
+        ev(1_060, clear_setting("font_family")),
+        ev(1_100, setting("weave_mode", "stretch")),
+        ev(1_150, setting("weave_hint", "first")),
+        ev(1_160, clear_setting("weave_hint")),
+        ev(1_200, highlight("h1")),
+    ];
+    let path = shared.join("logs").join(format!("{PEER}.snapshot.json"));
+    Snapshot::from_events(PEER, &events)
+        .unwrap()
+        .write_atomic(&path)
+        .unwrap();
+    let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["v"], json!(13));
+    assert_eq!(raw["min_reader"], json!(12));
+    assert_eq!(
+        raw["sections"]["settings.weave_mode"],
+        json!({"v": 13, "min_reader": 12})
+    );
+    assert_eq!(
+        raw["sections"]["tombstones.setting"],
+        json!({"v": 13, "min_reader": 12})
+    );
+
+    let old = Device::new(&shared, &dir.path().join("old"), "dev-O");
+    old.tick(OLD);
+    assert_eq!(setting_value(&old, "weave_mode"), None);
+    assert_eq!(
+        old.count("highlights"),
+        1,
+        "the rest of the snapshot applies"
+    );
+    assert_eq!(old.replay_state(PEER).2, Some(i64::from(OLD.snapshot)));
+
+    old.tick(NOW);
+    assert_eq!(
+        setting_value(&old, "weave_mode").as_deref(),
+        Some("stretch")
+    );
+    assert_eq!(setting_value(&old, "weave_hint"), None);
+    assert_eq!(setting_value(&old, "font_family"), None);
+    assert_eq!(old.replay_state(PEER).2, None);
+    assert_eq!(old.state(), in_order(&shared, dir.path()));
+}
+
+/// Without a weave key, nothing this build writes asks more than G1's
+/// baselines: the version raise costs readers at 16/12 nothing else.
+#[test]
+fn a_snapshot_without_weave_keys_still_asks_for_the_baseline() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("s.snapshot.json");
+    Snapshot::from_events(
+        PEER,
+        &[
+            ev(1_000, import("b1")),
+            ev(1_050, setting("font_family", "Literata")),
+            ev(1_060, clear_setting("book_sources")),
+        ],
+    )
+    .unwrap()
+    .write_atomic(&path)
+    .unwrap();
+    let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["v"], json!(crate::sync::compat::SNAPSHOT_BASELINE));
+    assert!(raw.get("min_reader").is_none());
+    assert!(raw.get("sections").is_none());
+}
+
+// ---------------------------------------------------------------------------
 // A third device.
 // ---------------------------------------------------------------------------
 
@@ -660,7 +823,10 @@ fn wire_shape() -> String {
     for (file, text) in sources {
         // A Windows checkout may have CRLF line endings; the shape is the same.
         let text = text.replace("\r\n", "\n");
-        let text = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&text);
+        let text = text
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(&text);
         let mut inside: Option<String> = None;
         for raw in text.lines() {
             let trimmed = raw.trim();
@@ -682,7 +848,10 @@ fn wire_shape() -> String {
             };
             if let Some(name) = opens("pub struct ")
                 .or_else(|| opens("pub enum "))
-                .or_else(|| opens("pub fn is_syncable_setting(per_book: bool, key: &str) -> bool").map(|_| "is_syncable_setting".to_string()))
+                .or_else(|| {
+                    opens("pub fn is_syncable_setting(per_book: bool, key: &str) -> bool")
+                        .map(|_| "is_syncable_setting".to_string())
+                })
                 .or_else(|| {
                     raw.starts_with("const ")
                         .then(|| raw.trim_end_matches(';').to_string())
@@ -702,7 +871,10 @@ fn wire_shape() -> String {
 fn tables_digest() -> String {
     use sha2::{Digest, Sha256};
     let text = include_str!("compat.rs").replace("\r\n", "\n");
-    let tables = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&text);
+    let tables = text
+        .split("\n#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(&text);
     format!("{:x}", Sha256::digest(tables.as_bytes()))
 }
 
@@ -729,7 +901,10 @@ fn compat_fingerprint_matches_the_wire_shape() {
         .next()
         .and_then(|l| l.strip_prefix("tables "))
         .unwrap_or("");
-    let recorded_shape = recorded.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+    let recorded_shape = recorded
+        .split_once('\n')
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
     let shape_changed = recorded_shape != shape;
     if std::env::var_os("UPDATE_COMPAT_FINGERPRINT").is_some() {
         assert!(
@@ -782,8 +957,8 @@ fn replay_sample(sample: &Path) {
         .unwrap_or(None);
     assert_eq!(problem, None, "{label}: the snapshot was not applied");
     let (last, skipped_events, skipped_snapshot) = reader.replay_state(FIXTURE_DEVICE);
-    let log = fs::read_to_string(shared.join("logs").join(format!("{FIXTURE_DEVICE}.jsonl")))
-        .unwrap();
+    let log =
+        fs::read_to_string(shared.join("logs").join(format!("{FIXTURE_DEVICE}.jsonl"))).unwrap();
     let last_line: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert_eq!(
         last.as_deref(),

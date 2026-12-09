@@ -35,7 +35,9 @@ use sha2::{Digest, Sha256};
 /// Readers retain old-version support while older clients reject newer
 /// envelopes instead of advancing their watermark past data they cannot apply.
 // Version 15 arbitrates mutable book fields independently.
-pub const EVENT_SCHEMA_VERSION: u32 = 16;
+// Version 17 syncs the weave style settings keys, each skippable by readers at
+// 16 (`compat::setting_requirement`) because each key has its own clock.
+pub const EVENT_SCHEMA_VERSION: u32 = 17;
 pub const MIN_SUPPORTED_EVENT_SCHEMA_VERSION: u32 = 1;
 
 pub fn is_supported_event_schema_version(version: u32) -> bool {
@@ -66,6 +68,13 @@ pub fn is_supported_event_schema_version(version: u32) -> bool {
 /// one reader separates discussions, and changing devices should not change
 /// whether a newly quoted passage opens or resumes a conversation.
 ///
+/// How Chinese books weave English in is the fifth (event schema 17). Mode,
+/// share, whole sentences and the new-word hint describe how this reader
+/// studies, the same on every screen. The on/off switch is not among them:
+/// it is an auto-analysis job switch (`auto_analysis_enabled_weave`), one of
+/// a family that each device keeps, because turning it on starts whole-book AI
+/// work on that device. The weave cache and anchors stay local too.
+///
 /// So the gate is a key whitelist, not a table. The writer (which decides
 /// whether to emit at all), the reader (`apply_setting_set`), and `dump_state`
 /// (which selects the rows a snapshot carries) all consult it. So do
@@ -80,7 +89,10 @@ pub fn is_syncable_setting(per_book: bool, key: &str) -> bool {
     if per_book {
         key == "font"
     } else {
-        key == "font_family" || key == BOOK_SOURCES_KEY || AI_CHAT_ROUTING_KEYS.contains(&key)
+        key == "font_family"
+            || key == BOOK_SOURCES_KEY
+            || AI_CHAT_ROUTING_KEYS.contains(&key)
+            || WEAVE_STYLE_KEYS.contains(&key)
     }
 }
 
@@ -115,6 +127,20 @@ const AI_CHAT_ROUTING_KEYS: &[&str] = &[
     "ai_new_passage_new_chat_while_open",
     "ai_resume_chat_at_same_passage",
 ];
+
+/// How Chinese books weave English in. Global only; each key has its own LWW
+/// clock, so `compat` declares them skippable for readers below schema 17.
+const WEAVE_STYLE_KEYS: &[&str] = &[
+    "weave_hint",
+    "weave_max_percent",
+    "weave_mode",
+    "weave_sentences",
+];
+
+/// Whether `key` is one of the weave style keys (global settings only).
+pub(crate) fn is_weave_style_key(key: &str) -> bool {
+    WEAVE_STYLE_KEYS.contains(&key)
+}
 
 /// The four marker toggles, spelled the same in `settings` and `book_settings`
 /// — global and per-book live in different tables, so one name serves both.
