@@ -760,7 +760,7 @@
       },
       "userQuestion": "对混合难度章节运行 sentence_gloss_section（应只挑出 Poe 复杂句，跳过简单句）",
       "promptChecks": {
-        "mustContain": ["[1] Tom woke up early on Monday.", "Pick only the sentences", "melancholy House of Usher"],
+        "mustContain": ["[2] Tom woke up early on Monday.", "Pick only the sentences", "melancholy House of Usher"],
         "mustNotContain": []
       },
       "responseChecks": {

@@ -14,6 +14,10 @@ stayed broken in the others.
   command itself only claims the answer slot and streams.
 - `context/language.rs` — `normalize_language`: any `zh*` locale tag is Chinese. Every
   entry reads the `language` setting through it.
+- `context/learner.rs` — `LearnerSettings::load` (explanation mode, CEFR level, style,
+  translation language and interface language), `explains_in_english` and `reader`. Shared by
+  the background reading aids (`pregloss`, `sentence_gloss`, `weave`) so prompts and cache
+  variants follow the reader's settings instead of hardcoding a Chinese B1 reader.
 - `context/eval.rs` — the AI eval's bridge (test-only): imports a scenario's fixture book into
   a fresh library, indexes it, and runs `assemble_chat` with an offline `ChatEnv`. See
   `scripts/ai-eval/README.md`.

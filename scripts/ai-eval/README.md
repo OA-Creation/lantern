@@ -61,7 +61,9 @@ cd .. && node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect --rust-pro
 CI 的 Backend 作业每个 PR 都跑这一套；真模型评测（`ai-eval-live.yml`）也用 Rust 产出的提示词。
 没有网络：意图消歧和向量检索按「没有结果」走（App 里它们失败时也这样退回）。
 
-前端打包（引用块、查词卡摘要、focusWord）和其余入口（查词卡、翻译、X-Ray、预注、中文替换、难句）
+预注、难句、中文替换也已改走 Rust 真实组装（`prompt-builder.mjs` 中已删去对应镜像），运行 `npm run eval:ai`（不带 `--rust-prompts`）时会把它们记为「需 --rust-prompts」，不算失败。
+
+前端打包（引用块、查词卡摘要、focusWord）和其余入口（查词卡、翻译、X-Ray）
 仍在 `prompt-builder.mjs` 镜像里；这些入口迁进组装层时，同一个 PR 把它们的场景改走 Rust、删掉对应镜像。
 在那之前，改了这些入口的提示词，PR 里要同步改镜像。
 

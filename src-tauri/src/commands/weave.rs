@@ -21,8 +21,8 @@ use tauri::{AppHandle, Runtime, State};
 
 use crate::ai::grounding::extract::SectionText;
 use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
-use crate::commands::ai::ChatMessage;
 use crate::commands::ai::learner::LearnerSettings;
+use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss::{
     chunk_section, chunks_in_window, clean, parse_level, strip_code_fence, PreglossChunk,
 };
@@ -93,6 +93,7 @@ pub fn mostly_han(chunks: &[PreglossChunk]) -> bool {
 }
 
 /// The prompt as a reader who gets Chinese explanations sees it.
+#[cfg(test)]
 pub fn prompt(chunk: &PreglossChunk, vocab_hint: &[String], level: &str) -> Vec<ChatMessage> {
     prompt_for(chunk, vocab_hint, level, &LearnerSettings::default())
 }
@@ -1119,6 +1120,8 @@ mod tests {
             }
         }
         let english = prompt_for(&chunk(PASSAGE), &[], "B1", &LearnerSettings::load(&db.reader()));
-        assert!(english[0].content.starts_with("You help an adult who is learning English (around B1)"));
+        assert!(english[0]
+            .content
+            .starts_with("You help an adult who is learning English (around B1)"));
     }
 }

@@ -135,6 +135,7 @@ pub fn chunk_section(blocks: &[BlockText], budget: usize) -> Vec<PreglossChunk> 
 }
 
 /// The prompt as a reader with default settings (Chinese, B1) gets it.
+#[cfg(test)]
 pub fn prompt(chunk: &PreglossChunk) -> Vec<ChatMessage> {
     prompt_for(chunk, &LearnerSettings::default())
 }
@@ -275,6 +276,7 @@ pub(crate) fn parse_level(value: &str) -> Option<String> {
 /// response; an item whose quote is not literally in the chunk is dropped
 /// because it could not be placed on the page anyway and is a sign the model
 /// made it up. Duplicate quotes keep the first.
+#[cfg(test)]
 pub fn parse_items(response: &str, chunk_text: &str) -> Vec<PreglossItem> {
     parse_items_for(response, chunk_text, false)
 }
@@ -843,7 +845,9 @@ mod tests {
 
     fn system_for(db: &Db) -> String {
         let chunk = chunk_section(&[block(PASSAGE, 0)], CHUNK_TOKEN_BUDGET).remove(0);
-        prompt_for(&chunk, &LearnerSettings::load(&db.reader())).remove(0).content
+        prompt_for(&chunk, &LearnerSettings::load(&db.reader()))
+            .remove(0)
+            .content
     }
 
     #[test]
@@ -898,13 +902,33 @@ mod tests {
         assert_eq!(items[0].items[0].gloss, "very thin, tired");
         assert!(system_for(&db).starts_with("You prepare reading glosses for an adult reading"));
         let shown = visible_for(&db, "book1", 0).unwrap();
-        assert!(shown.iter().all(|item| item.gloss != "憔悴的"));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].quote, "gaunt");
+        assert_eq!(shown[0].gloss, "very thin, tired");
         // Back to Chinese: the first rows are still there, no new call.
         set(&db, &[("explanation_mode", "adaptive_bilingual")]);
         run(chinese, "Simplified Chinese");
         assert_eq!(calls.get(), 2);
         let shown = visible_for(&db, "book1", 0).unwrap();
-        assert!(shown.iter().all(|item| item.gloss != "very thin, tired"));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].quote, "gaunt");
+        assert_eq!(shown[0].gloss, "憔悴的");
+        let conn = db.reader();
+        let mut stmt = conn
+            .prepare(
+                "SELECT chunk_hash FROM pregloss_cache
+                 WHERE book_id = 'book1' AND section_index = 0",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        let mut hashes: Vec<String> = rows.collect::<Result<_, _>>().unwrap();
+        hashes.sort();
+        let mut expected = vec![
+            chunks[0].hash.clone(),
+            variant_hash(&chunks[0].hash, Some("en-B1")),
+        ];
+        expected.sort();
+        assert_eq!(hashes, expected);
     }
 
     #[test]

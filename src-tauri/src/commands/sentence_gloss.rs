@@ -26,8 +26,8 @@ use tauri::{AppHandle, Runtime, State};
 
 use crate::ai::grounding::extract::SectionText;
 use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
-use crate::commands::ai::ChatMessage;
 use crate::commands::ai::learner::LearnerSettings;
+use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss::{
     chunk_section, chunks_in_window, in_variant, mostly_latin, variant_hash, PreglossChunk,
     CHUNK_TOKEN_BUDGET,
@@ -196,6 +196,7 @@ pub fn sentence_key(sentence: &str) -> String {
 }
 
 /// The prompt as a reader with default settings (Chinese) gets it.
+#[cfg(test)]
 pub fn prompt(sentences: &[String]) -> Vec<ChatMessage> {
     prompt_for(sentences, &LearnerSettings::default())
 }
@@ -304,6 +305,7 @@ fn has_han(text: &str) -> bool {
 /// a number outside the list, a level below B2 (not a hard sentence), an
 /// unknown reason, or a translation that is empty, not Chinese, or far
 /// longer than any sentence needs. A repeated number keeps the first.
+#[cfg(test)]
 pub fn parse_items(response: &str, sentences: &[String]) -> Vec<SentenceItem> {
     parse_items_for(response, sentences, false)
 }

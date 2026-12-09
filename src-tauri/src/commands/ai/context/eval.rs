@@ -25,8 +25,8 @@ use serde_json::{json, Map, Value};
 
 use super::chat::{assemble_chat, ChatEnv, ChatEnvelope};
 use crate::ai::grounding::index::{ensure_index, IndexStatus};
-use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
 use crate::ai::grounding::segment::{segment_for_fts, SegmentMode};
+use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
 use crate::commands::ai::chat::{ready_index_source_hash, AliasDisclosurePayload};
 use crate::commands::ai::intent::IntentScope;
 use crate::commands::ai::ChatMessage;
