@@ -1,5 +1,5 @@
 import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, type ReactNode } from "react";
-import { motionEasing, prefersReducedMotion } from "./motion";
+import { motionDuration, motionEasing, prefersReducedMotion } from "./motion";
 import SlidingIndicator from "./ui/SlidingIndicator";
 import Segmented from "./ui/Segmented";
 import { PresenceLayer, usePresence } from "./presence";
@@ -59,6 +59,8 @@ import { focusFirstElement, trapTabKey } from "./focus-trap";
 import ConfirmDialog from "./settings/ConfirmDialog";
 import { UnsavedFormsContext, waitingForm, type UnsavedForm } from "./settings/unsaved-forms";
 import type { SettingsSection, SettingsView } from "./settings-destination";
+import { getSettingsDrawer } from "./settings-open";
+import { isDeepNarrowSettingsLevel } from "./phone-drawer-motion";
 import Block from "./ui/Block";
 
 export type { SettingsSection } from "./settings-destination";
@@ -67,10 +69,16 @@ const XL_PREVIEW_QUERY = "(min-width: 1280px)";
 
 interface SettingsModalProps {
   open: boolean;
-  onClose: () => void;
+  onClose: (reason?: "back" | "closeToHome") => void;
   /** Undefined is `"root"` — no section was asked for. See `SettingsRoot`. */
   initialSection?: SettingsSection;
   initialView?: SettingsView;
+  /** Phone drawer handoff: open straight onto a multi-pane home's list (阅读 / 学习 / AI). */
+  initialListHome?: SettingsHomeId;
+  /** True when handed off from the phone's push-page settings drawer. */
+  fromDrawer?: boolean;
+  /** Incremented when opening 通用 from the drawer's reader chip to focus 显示名称. */
+  focusDisplayNameNonce?: number;
 }
 
 /**
@@ -150,13 +158,29 @@ function narrowLevelOf(
   return { key: paneKey, ancestors: above };
 }
 
-export default function SettingsModal({ open, onClose, initialSection, initialView }: SettingsModalProps) {
+export default function SettingsModal({
+  open,
+  onClose,
+  initialSection,
+  initialView,
+  initialListHome,
+  fromDrawer = false,
+  focusDisplayNameNonce = 0,
+}: SettingsModalProps) {
   const { t, i18n } = useTranslation();
   const isNarrow = useIsNarrow();
-  const [activeSection, setActiveSection] = useState<SettingsSection | null>(() => initialLevel(initialSection));
+  const [activeSection, setActiveSection] = useState<SettingsSection | null>(() =>
+    initialListHome ? null : initialLevel(initialSection),
+  );
   const [activeView, setActiveView] = useState<SettingsView | undefined>(initialView);
   // Phone only: the home whose list of panes is on screen, while no pane is.
-  const [listHome, setListHome] = useState<SettingsHomeId | null>(null);
+  const [listHome, setListHome] = useState<SettingsHomeId | null>(() => initialListHome ?? null);
+  const [drawerCloseInstant, setDrawerCloseInstant] = useState(false);
+  const fromDrawerRef = useRef(fromDrawer);
+  const isAtDrawerChildRef = useRef(false);
+  const exitingToDrawerRef = useRef(false);
+  const lastFocusNonceRef = useRef(0);
+  const focusDisplayNamePendingRef = useRef(false);
   // Phone only: a page inside a pane (a service, a model, 生词辅助), as its
   // `SettingsSubPageHeader` reported it.
   const [subPage, setSubPageEntry] = useState<SettingsSubPageEntry | null>(null);
@@ -218,8 +242,51 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
     if (form) setFormGuard({ form, action });
     else action();
   }, []);
+  const requestCloseToHome = useCallback(() => {
+    guarded(() => {
+      exitingToDrawerRef.current = false;
+      setDrawerCloseInstant(false);
+      onCloseRef.current("closeToHome");
+    });
+  }, [guarded]);
   const requestClose = useCallback(() => {
-    guarded(() => onCloseRef.current());
+    guarded(() => {
+      if (fromDrawerRef.current && isNarrowNow()) {
+        if (swipedBackRef.current || prefersReducedMotion()) {
+          setDrawerCloseInstant(true);
+          getSettingsDrawer()?.setRelay({ mode: "idle" });
+          onCloseRef.current("back");
+          return;
+        }
+        if (exitingToDrawerRef.current) return;
+        const screen = screenRef.current;
+        if (!screen || typeof screen.animate !== "function") {
+          setDrawerCloseInstant(true);
+          getSettingsDrawer()?.setRelay({ mode: "idle" });
+          onCloseRef.current("back");
+          return;
+        }
+        exitingToDrawerRef.current = true;
+        setDrawerCloseInstant(true);
+        getSettingsDrawer()?.setRelay({ mode: "returning", animate: true });
+        screen.style.borderTopLeftRadius = "var(--radius-dialog)";
+        screen.style.borderBottomLeftRadius = "var(--radius-dialog)";
+        const anim = screen.animate(
+          [{ transform: "translate3d(0, 0, 0)" }, { transform: "translate3d(100%, 0, 0)" }],
+          { duration: motionDuration("base"), easing: motionEasing("spring-smooth"), fill: "forwards" },
+        );
+        const done = () => {
+          exitingToDrawerRef.current = false;
+          screen.style.borderTopLeftRadius = "";
+          screen.style.borderBottomLeftRadius = "";
+          onCloseRef.current("back");
+        };
+        anim.finished.then(done, done);
+        return;
+      }
+      setDrawerCloseInstant(false);
+      onCloseRef.current("back");
+    });
   }, [guarded]);
   /**
    * One level back, the same from every way of asking — the nav bar's round
@@ -268,7 +335,25 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
     },
     // Show the level underneath, moving in from its parked spot as the top
     // page is dragged off it (the picture taken when the top page was pushed).
+    // At Depth 1 handed off from the phone drawer, drive the live Settings Desk
+    // and peeking Home card directly instead of a cloned snapshot.
     onFrame: (fraction, dragging) => {
+      const screen = screenRef.current;
+      if (isAtDrawerChildRef.current) {
+        if (screen) {
+          const radius = fraction > 0 ? "var(--radius-dialog)" : "";
+          screen.style.borderTopLeftRadius = radius;
+          screen.style.borderBottomLeftRadius = radius;
+        }
+        if (dragging) {
+          getSettingsDrawer()?.setRelay({ mode: "dragging", fraction });
+        } else if (fraction >= 1) {
+          getSettingsDrawer()?.setRelay({ mode: "returning", animate: true });
+        } else {
+          getSettingsDrawer()?.setRelay({ mode: "pushed", animate: true });
+        }
+        return;
+      }
       const layer = underlayRef.current;
       if (!layer) return;
       if (fraction <= 0 && !dragging) {
@@ -347,9 +432,11 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
 
   useEffect(() => {
     if (!open) return;
-    setActiveSection(initialLevel(initialSection));
-    setListHome(null);
-  }, [open, initialSection]);
+    setActiveSection(initialListHome ? null : initialLevel(initialSection));
+    setListHome(initialListHome ?? null);
+    setDrawerCloseInstant(false);
+    exitingToDrawerRef.current = false;
+  }, [open, initialSection, initialListHome]);
 
   useEffect(() => {
     if (open) setActiveView(initialView);
@@ -376,6 +463,10 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
   }, [onClose]);
 
   useEffect(() => {
+    fromDrawerRef.current = fromDrawer;
+  }, [fromDrawer]);
+
+  useEffect(() => {
     previewDismissRef.current = escapePreviewDismiss;
     overlayPreviewRef.current = overlayPreviewOpen;
   }, [escapePreviewDismiss, overlayPreviewOpen]);
@@ -392,15 +483,17 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
     const available = home ? availableHomes(isPaneAvailable).find((candidate) => candidate.id === home.id) : undefined;
     levelBackRef.current = available && hasPaneList(available)
       ? () => requestList(available.id)
-      : activeSection !== null || listHome !== null ? requestRoot : null;
-  }, [isNarrow, activeSection, activeView, listHome, requestRoot, requestAdvanced, requestList]);
+      : fromDrawer
+        ? null
+        : activeSection !== null || listHome !== null ? requestRoot : null;
+  }, [isNarrow, fromDrawer, activeSection, activeView, listHome, requestRoot, requestAdvanced, requestList]);
 
   useEffect(() => {
     if (!open) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     const modal = modalRef.current;
     window.requestAnimationFrame(() => {
-      focusFirstElement(modal);
+      if (!focusDisplayNamePendingRef.current) focusFirstElement(modal);
     });
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -476,11 +569,61 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
     );
   }, [paneIndex]);
 
+  // When opened from the drawer's top reader chip, focus and select Display Name
+  // once GeneralSettings has painted its loaded value.
+  useLayoutEffect(() => {
+    if (open && focusDisplayNameNonce > 0 && focusDisplayNameNonce !== lastFocusNonceRef.current) {
+      lastFocusNonceRef.current = focusDisplayNameNonce;
+      focusDisplayNamePendingRef.current = true;
+    }
+  }, [open, focusDisplayNameNonce]);
+
+  useEffect(() => {
+    if (!open || activeSection !== "general" || loading || !focusDisplayNamePendingRef.current) return;
+    const frame = window.requestAnimationFrame(() => {
+      const input = modalRef.current?.querySelector<HTMLInputElement>(
+        "input:not([type='hidden']):not([type='checkbox']):not([type='radio'])",
+      );
+      if (!input) return;
+      focusDisplayNamePendingRef.current = false;
+      input.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+      input.focus({ preventScroll: true });
+      input.select();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, activeSection, loading, focusDisplayNameNonce]);
+
   // The phone's stack: which level is on screen, named so that the history
   // can tell a step forward from a step back (settings-stack.ts).
   const narrowLevel = narrowLevelOf(activeSection, activeView, listHome, subPage);
   const narrowKey = narrowLevel.key;
   const narrowAncestors = narrowLevel.ancestors;
+  const isDeepSubPage = isDeepNarrowSettingsLevel(narrowAncestors);
+  useEffect(() => {
+    isAtDrawerChildRef.current = open && isNarrow && fromDrawer && narrowAncestors.length === 1 && !subPage;
+  }, [open, isNarrow, fromDrawer, narrowAncestors.length, subPage]);
+  useLayoutEffect(() => {
+    if (!open || !isNarrow || !fromDrawer) return;
+    const screen = screenRef.current;
+    getSettingsDrawer()?.setRelay({ mode: "pushed", animate: true });
+    if (!screen || typeof screen.animate !== "function") return;
+    for (const animation of screen.getAnimations()) animation.cancel();
+    screen.style.borderTopLeftRadius = "";
+    screen.style.borderBottomLeftRadius = "";
+    if (prefersReducedMotion()) {
+      screen.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration: motionDuration("instant"),
+        easing: "linear",
+        fill: "backwards",
+      });
+    } else {
+      screen.animate([{ transform: "translate3d(100%, 0, 0)" }, { transform: "none" }], {
+        duration: motionDuration("travel"),
+        easing: motionEasing("spring-smooth"),
+        fill: "backwards",
+      });
+    }
+  }, [open, isNarrow, fromDrawer, initialSection, initialView, initialListHome]);
   useLayoutEffect(() => {
     if (!open || !isNarrow) {
       openedWithRef.current = null;
@@ -493,7 +636,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
     const fresh = pending !== null && performance.now() - pending.at < 1500;
     // A new way in (opening, or a link while open): the stack starts again
     // from where it lands.
-    const way = `${initialSection ?? ""}|${initialView ?? ""}`;
+    const way = `${initialSection ?? ""}|${initialView ?? ""}|${initialListHome ?? ""}`;
     if (openedWithRef.current !== way) {
       openedWithRef.current = way;
       historyRef.current = [];
@@ -514,7 +657,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
       runStackTransition(direction, screen, layer, pending.snapshot, () => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the level; the ancestors follow from it
-  }, [narrowKey, open, isNarrow, initialSection, initialView]);
+  }, [narrowKey, open, isNarrow, initialSection, initialView, initialListHome]);
 
   const presence = usePresence(open);
   if (!presence.mounted) return null;
@@ -767,8 +910,9 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
           aria-modal="true"
           aria-label={t("settings.title")}
           tabIndex={-1}
+          data-exit={drawerCloseInstant ? "none" : undefined}
           onClickCapture={noteScreen}
-          className="settings-scope motion-scrim fixed inset-0 z-(--layer-screen) flex flex-col overflow-hidden bg-bg-page pl-safe-left pr-safe-right"
+          className={`settings-scope ${fromDrawer ? "bg-transparent" : "motion-scrim bg-bg-page"} fixed inset-0 z-(--layer-screen) flex flex-col overflow-hidden pl-safe-left pr-safe-right`}
         >
           {/* The screen: nav bar and page, one level of the stack. The swipe
               slides it, not the fixed root, so the level underneath can show
@@ -784,6 +928,7 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
                 <div className="flex items-center gap-2 px-3 pb-2.5 pt-1">
                   <button
                     type="button"
+                    data-haptic="select"
                     onClick={atRoot ? requestClose : stepBack}
                     aria-label={atRoot ? t("common.close") : t("common.back")}
                     title={atRoot ? t("common.close") : t("common.back")}
@@ -797,12 +942,14 @@ export default function SettingsModal({ open, onClose, initialSection, initialVi
                   </h2>
                   <button
                     type="button"
-                    onClick={requestClose}
+                    data-haptic="select"
+                    onClick={requestCloseToHome}
                     aria-label={t("common.close")}
                     title={t("common.close")}
-                    className={`${NAV_BUTTON_CLASS} flex touch:hidden`}
+                    data-settings-close-home={isDeepSubPage ? "" : undefined}
+                    className={`${NAV_BUTTON_CLASS} flex ${isDeepSubPage ? "" : "touch:hidden"}`}
                   >
-                    <X className="size-4" />
+                    <X className="size-4 touch:size-5" />
                   </button>
                 </div>
               </div>

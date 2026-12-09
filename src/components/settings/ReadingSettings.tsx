@@ -36,10 +36,27 @@ import {
   PREGLOSS_ENABLED_SETTING_KEY,
   WEAVE_ENABLED_SETTING_KEY,
   WEAVE_MAX_PERCENT_SETTING_KEY,
+  PREGLOSS_DENSITY_SETTING_KEY,
+  WEAVE_HINT_SETTING_KEY,
+  WEAVE_MODE_SETTING_KEY,
+  WEAVE_SENTENCES_SETTING_KEY,
   notifyReadingAssistanceSettingsChanged,
   readingAidEnabled,
 } from "../reading-assistance-events";
-import { WEAVE_MAX_PERCENT, WEAVE_MIN_PERCENT, clampWeavePercent, parseWeavePercent } from "../weave";
+import {
+  WEAVE_IMMERSIVE_PERCENT,
+  WEAVE_MAX_PERCENT,
+  WEAVE_MIN_PERCENT,
+  clampWeavePercent,
+  parseWeaveMode,
+  parseWeavePercent,
+  parseWeaveStyle,
+  stepWeavePercent,
+  type WeaveHint,
+  type WeaveMode,
+  type WeaveStyle,
+} from "../weave";
+import { parsePreglossDensity, type PreglossDensity } from "../pregloss";
 import { SENTENCE_GLOSS_ENABLED_SETTING_KEY, SENTENCE_GLOSS_JOB_ID } from "../sentence-gloss";
 import { SETTINGS_ROW, ROW_CONTROL_WIDTH, type SettingsProps } from "./types";
 import Row, { SettingsGroup } from "./SettingsRow";
@@ -48,7 +65,7 @@ import { setAutoAnalysisJobEnabled } from "./auto-analysis-switch";
 import Chip from "../ui/Chip";
 import Segmented from "../ui/Segmented";
 import { useAiConfigured } from "../onboarding/ai-configured";
-import { platform } from "../../services/platform";
+import { isPhoneFormFactor, platform } from "../../services/platform";
 import {
   PageTurnBindingButton,
   type BindingDirection,
@@ -212,6 +229,15 @@ export default function ReadingSettings({
         setWeaveEnabled(!enabled);
       });
   };
+  // 学法, 整句, 新词提示 and 英文书「标注多少」: plain settings keys.
+  const [weaveMode, setWeaveModeState] = useState<WeaveMode>(() => parseWeaveMode(settings[WEAVE_MODE_SETTING_KEY]));
+  const [weaveStyle, setWeaveStyleState] = useState<WeaveStyle>(() => parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]));
+  const [preglossDensity, setPreglossDensityState] = useState<PreglossDensity>(() => parsePreglossDensity(settings[PREGLOSS_DENSITY_SETTING_KEY]));
+  useEffect(() => {
+    setWeaveModeState(parseWeaveMode(settings[WEAVE_MODE_SETTING_KEY]));
+    setWeaveStyleState(parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]));
+    setPreglossDensityState(parsePreglossDensity(settings[PREGLOSS_DENSITY_SETTING_KEY]));
+  }, [settings]);
   // Its ceiling: a percent of the section's words, never a quota.
   const [weavePercent, setWeavePercentState] = useState(() => parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
   useEffect(() => {
@@ -472,6 +498,37 @@ export default function ReadingSettings({
       if (saved) void notifyReadingAssistanceSettingsChanged([WEAVE_MAX_PERCENT_SETTING_KEY]).catch(() => {});
       else setWeavePercentState(weavePercent);
     });
+  };
+
+  // The backend reads 学法 and 标注多少 itself: the reader asks it again when
+  // told (`useReadingAssistanceSettings`), as for the ceiling above.
+  const saveReadingAid = (key: string, value: string, revert: () => void) => {
+    void persist({ [key]: value }, { toast: true }).then((saved) => {
+      if (saved) void notifyReadingAssistanceSettingsChanged([key]).catch(() => {});
+      else revert();
+    });
+  };
+  const setWeaveMode = (next: WeaveMode) => {
+    if (next === weaveMode) return;
+    const previous = weaveMode;
+    setWeaveModeState(next);
+    saveReadingAid(WEAVE_MODE_SETTING_KEY, next, () => setWeaveModeState(previous));
+  };
+  const setWeaveSentences = (sentences: boolean) => {
+    const previous = weaveStyle;
+    setWeaveStyleState({ ...weaveStyle, sentences });
+    saveReadingAid(WEAVE_SENTENCES_SETTING_KEY, String(sentences), () => setWeaveStyleState(previous));
+  };
+  const setWeaveHint = (hint: WeaveHint) => {
+    const previous = weaveStyle;
+    setWeaveStyleState({ ...weaveStyle, hint });
+    saveReadingAid(WEAVE_HINT_SETTING_KEY, hint, () => setWeaveStyleState(previous));
+  };
+  const setPreglossDensity = (next: PreglossDensity) => {
+    if (next === preglossDensity) return;
+    const previous = preglossDensity;
+    setPreglossDensityState(next);
+    saveReadingAid(PREGLOSS_DENSITY_SETTING_KEY, next, () => setPreglossDensityState(previous));
   };
 
   // One write for all twenty rows, and deliberately not recorded as applied:
@@ -832,17 +889,50 @@ export default function ReadingSettings({
               <span className="settings-hint">{t("settings.readingAids.vocabHint")}</span>
             </button>
           )}
+          preglossExtra={(
+            <Row
+              title={t("settings.reading.pregloss.densityTitle")}
+              control={(
+                <Segmented
+                  label={t("settings.reading.pregloss.densityTitle")}
+                  value={preglossDensity}
+                  onChange={setPreglossDensity}
+                  options={[
+                    { value: "fewer", label: t("settings.reading.pregloss.densityFewer") },
+                    { value: "standard", label: t("settings.reading.pregloss.densityStandard") },
+                    { value: "more", label: t("settings.reading.pregloss.densityMore") },
+                  ]}
+                />
+              )}
+            />
+          )}
           weaveExtra={(
-            // The weave ceiling belongs to the switch above, so it only shows
-            // while weave is on.
+            // These belong to the switch above, so they only show while weave is on.
+            <>
+            <Row
+              title={t("settings.reading.weave.modeTitle")}
+              hint={t(`settings.reading.weave.modeHint.${weaveMode}`)}
+              control={(
+                <Segmented
+                  label={t("settings.reading.weave.modeTitle")}
+                  value={weaveMode}
+                  onChange={setWeaveMode}
+                  options={[
+                    { value: "consolidate", label: t("settings.reading.weave.mode.consolidate") },
+                    { value: "mixed", label: t("settings.reading.weave.mode.mixed") },
+                    { value: "stretch", label: t("settings.reading.weave.mode.stretch") },
+                  ]}
+                />
+              )}
+            />
             <Row
               title={t("settings.reading.weave.limitTitle")}
-              hint={t("settings.reading.weave.limitShort")}
+              hint={t(weavePercent >= WEAVE_IMMERSIVE_PERCENT ? "settings.reading.weave.limitImmersive" : "settings.reading.weave.limitShort")}
               control={(
                 <div className="flex shrink-0 items-center gap-1 rounded-lg bg-bg-input p-1">
                   <button
                     type="button"
-                    onClick={() => setWeavePercent(weavePercent - 1)}
+                    onClick={() => setWeavePercent(stepWeavePercent(weavePercent, -1))}
                     disabled={weavePercent <= WEAVE_MIN_PERCENT}
                     aria-label={t("settings.reading.weave.limitFewer")}
                     title={t("settings.reading.weave.limitFewer")}
@@ -859,7 +949,7 @@ export default function ReadingSettings({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setWeavePercent(weavePercent + 1)}
+                    onClick={() => setWeavePercent(stepWeavePercent(weavePercent, 1))}
                     disabled={weavePercent >= WEAVE_MAX_PERCENT}
                     aria-label={t("settings.reading.weave.limitMore")}
                     title={t("settings.reading.weave.limitMore")}
@@ -870,6 +960,34 @@ export default function ReadingSettings({
                 </div>
               )}
             />
+            <Row
+              title={t("settings.reading.weave.sentencesTitle")}
+              hint={t("settings.reading.weave.sentencesHint")}
+              control={(
+                <Toggle
+                  label={t("settings.reading.weave.sentencesTitle")}
+                  checked={weaveStyle.sentences}
+                  onChange={setWeaveSentences}
+                />
+              )}
+            />
+            <Row
+              title={t("settings.reading.weave.hintTitle")}
+              control={(
+                <Select
+                  className={ROW_CONTROL_WIDTH}
+                  label={t("settings.reading.weave.hintTitle")}
+                  value={weaveStyle.hint}
+                  onChange={(value) => setWeaveHint(value as WeaveHint)}
+                  options={[
+                    { value: "first", label: t("settings.reading.weave.hint.first") },
+                    { value: "chapter", label: t("settings.reading.weave.hint.chapter") },
+                    { value: "never", label: t("settings.reading.weave.hint.never") },
+                  ]}
+                />
+              )}
+            />
+            </>
           )}
         />
       </div>
@@ -1079,7 +1197,8 @@ export default function ReadingSettings({
           title={t("settings.layout.fontSize")}
           control={<Stepper label={t("settings.layout.fontSize")} value={fontSize} onChange={setFontSize} {...numberRow("font_size", fontSize)} suffix="px" min={FONT_SIZE_MIN} max={FONT_SIZE_MAX} />}
         />
-        <Row
+        {/* A phone never shrinks (useReaderSettingsSync), so the switch would do nothing there. */}
+        {!isPhoneFormFactor() && <Row
           title={t("settings.layout.narrowFontShrink")}
           control={(
             <Toggle
@@ -1091,7 +1210,7 @@ export default function ReadingSettings({
               }}
             />
           )}
-        />
+        />}
         {/* Line Spacing —— 默认「自动」，按脚本分（中文 1.8 / 西文 1.6）。数字
             框没法表达「自动」，所以自动态下它显示两个默认值之间的落点，提示行说
             明；一旦手输数字就接管成具体值，再想回自动点提示行里的链接。 */}

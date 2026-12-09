@@ -2586,3 +2586,22 @@ html[data-route-motion="reduced"]::view-transition-new(*) {
     --ink: var(--ink-dark, rgba(251, 191, 36, 0.3));
   }
 }
+
+/*
+ * Phone push-page settings drawer (Scheme 1「推页桌面 · 满屏接力」, PhoneDrawer.tsx).
+ * While open or mid-drag, the Home root rises onto `--layer-screen` so the
+ * Settings Desk underneath covers `LargeTitleBar` (z-40) while staying behind
+ * `SettingsHost`'s full-screen sub-pages (same layer, later in DOM order).
+ */
+.phone-drawer-root[data-drawer-active="true"] {
+  z-index: var(--layer-screen);
+  overflow: hidden;
+}
+
+.phone-drawer-stage-elevated {
+  box-shadow: 0 0 0 0.5px var(--glass-rim), var(--shadow-context);
+}
+
+.phone-drawer-close-area[data-reduced="true"] {
+  background-color: var(--color-overlay);
+}

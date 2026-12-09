@@ -8,7 +8,12 @@ import type { PanelSelectionSource } from "../../hooks/usePanelTextSelection";
 import { COPIED_FEEDBACK_MS } from "../../utils/clipboard";
 import { createUuid } from "../../utils/randomUuid";
 import { aiFailureSentence, type AiFailure } from "../../utils/aiFailure";
-import type { ReaderInteraction, SerializableRect } from "../reader-interaction";
+import {
+  selectionSentenceContextOf,
+  type ReaderInteraction,
+  type SelectionSentenceContext,
+  type SerializableRect,
+} from "../reader-interaction";
 import BottomSheet from "../ui/BottomSheet";
 import { saveVocabWord } from "../vocab/collect";
 import { serializeCardSnapshot } from "../vocab/cardSnapshot";
@@ -23,6 +28,8 @@ import { cardPosition, clampCardPoint, type CardPoint } from "./placement";
 import { NO_INSETS } from "../anchored-placement";
 import { readWindowInsets } from "../viewport-bounds";
 import { cardVocabFields, moduleText, projection } from "./projection.ts";
+import { formatLearningCardAnalysis } from "./ai-summary.ts";
+import { focusWordFor } from "../focus-word";
 import type {
   CardDesignConfigV1,
   LearningCardActionId,
@@ -97,7 +104,14 @@ interface LearningCardControllerProps {
    * as the card moving into the right card. Absent on a bottom sheet, which
    * has no place of its own to move from.
    */
-  onAskAi: (quote: string, location?: string, analysis?: string, source?: HTMLElement | null) => void;
+  onAskAi: (
+    quote: string,
+    location?: string,
+    analysis?: string,
+    source?: HTMLElement | null,
+    sentenceContext?: SelectionSentenceContext,
+    focusWord?: string,
+  ) => void;
   onViewAllNotes?: () => void;
   onLookupSuccess?: (interaction: ReaderInteraction) => void;
   /** Passed through to a save from this card: `"quiz"` for the quiz paper. */
@@ -604,8 +618,10 @@ export default function LearningCardController({
       onAskAi(
         interaction.text,
         interaction.location,
-        JSON.stringify(result),
+        formatLearningCardAnalysis(result),
         coarsePointer ? null : wrapperRef.current,
+        selectionSentenceContextOf(interaction),
+        focusWordFor(result.sourceText || interaction.text),
       );
       return;
     }

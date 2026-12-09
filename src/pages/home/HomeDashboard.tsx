@@ -11,6 +11,7 @@ import { useBookDifficulty } from "../../hooks/useBookDifficulty";
 import { openCommandPalette } from "../../components/library-actions";
 import TitlebarActions from "../../components/TitlebarActions";
 import GlassCircleButton from "../../components/ui/GlassCircleButton";
+import { SyncStatusCircleButton } from "../../components/SyncStatus";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import { platform } from "../../services/platform";
 import { openSettings } from "../../components/settings-open";
@@ -127,6 +128,7 @@ export default function HomeDashboard({ userName, dueForReviewCount, refreshKey,
           </button>
           {isNarrow ? (
             <>
+              <SyncStatusCircleButton />
               <GlassCircleButton
                 data-haptic="light"
                 onClick={onImport}
@@ -223,7 +225,12 @@ function ContinueCard({ book, now }: { book: Book; now: Date }) {
   const coverRef = useRef<HTMLButtonElement>(null);
   const resume = () => {
     nameBookCover(coverRef.current);
-    openInReader(book.id, { cfi: book.current_cfi });
+    // No `cfi`: the reader already reopens a book where it was left
+    // (`useFoliateView` restores `current_cfi`). A `?cfi=` arrival is a jump
+    // instead, which flashes its target and offers "Back" — and the saved
+    // position is the whole visible range, so the flash painted the first
+    // screen purple (2026-12-08).
+    openInReader(book.id);
   };
 
   return (

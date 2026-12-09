@@ -12,6 +12,7 @@ import {
   rangeFromSelectionSnapshotAtPoint,
   replaceDocumentSelection,
   selectedRange,
+  sentenceContextForRange,
   snapshotSelectionRange,
   tripleClickRangeAtPoint,
   viewportRectForRange,
@@ -29,6 +30,7 @@ import { createSwipeTracker } from "./swipe-page-turn";
 import { classifyReaderTapInBox, frameClientXToHost, type TapZone } from "./tap-zones";
 import { isNarrowNow } from "../../hooks/useIsNarrow";
 import { SENTENCE_GLOSS_ATTRIBUTE, sentenceRangeAfter, type SentenceGlossCardItem } from "../../components/sentence-gloss";
+import type { PreglossTap } from "../../components/pregloss";
 
 /**
  * How close to the edge a drag has to get before the page turns. Wide enough to
@@ -97,7 +99,7 @@ interface ReaderInteractionsOptions {
   cancelPendingWordClick(): void;
   openLearningInteraction(interaction: ReaderInteraction): void;
   /** A tap on a pregloss gloss; `data` is the wrapper's `data-pregloss` JSON. */
-  openPreglossCard?(interaction: ReaderInteraction, data: string): void;
+  openPreglossCard?(interaction: ReaderInteraction, data: string, tap?: PreglossTap): void;
   /** A tap on a sentence translation line; `data` is its `data-sentence-gloss` JSON. */
   openSentenceGlossCard?(interaction: ReaderInteraction, data: string): void;
   /** A tap on a swapped word; `data` is the wrapper's `data-weave` JSON. */
@@ -242,17 +244,20 @@ export function useReaderInteractions({
       const normalizedText = normalizeInteractionText(text);
       const location = view.getCFI(index, range);
       if (!text || !normalizedText || !location) return null;
+      const locale = doc.documentElement.lang || undefined;
+      const context = contextForRange(range, text);
       return {
         trigger,
-        kind: classifySelection(text, doc.documentElement.lang || undefined),
+        kind: classifySelection(text, locale),
         text,
         normalizedText,
-        context: contextForRange(range, text),
+        context,
+        sentenceContext: sentenceContextForRange(range, context, locale),
         location,
         anchorRect: viewportRectForRange(range),
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
-        locale: doc.documentElement.lang || undefined,
+        locale,
       };
     };
 
@@ -277,12 +282,14 @@ export function useReaderInteractions({
       const location = view.getCFI(index, range);
       if (!text || !normalizedText || !location) return null;
       const locale = doc.documentElement.lang || undefined;
+      const context = contextForRange(range, text);
       return {
         trigger: viaSelection ? "selection-menu" : "word-menu",
         kind: viaSelection ? classifySelection(text, locale) : "word",
         text,
         normalizedText,
-        context: contextForRange(range, text),
+        context,
+        sentenceContext: sentenceContextForRange(range, context, locale),
         location,
         anchorRect: viewportRectForRange(range),
         source: "foliate",
@@ -716,7 +723,11 @@ export function useReaderInteractions({
         const interaction = interactionForRange(range, false);
         if (interaction) {
           event.preventDefault();
-          openPreglossCard(interaction, preglossData);
+          openPreglossCard(interaction, preglossData, {
+            saved: preglossTarget.getAttribute("data-passive-vocab-kind") === "saved",
+            tappedWord: wordRangeAtPoint(doc, event.clientX, event.clientY, doc.documentElement.lang || undefined)
+              ?.toString() || undefined,
+          });
           return;
         }
       }
@@ -865,17 +876,20 @@ export function useReaderInteractions({
       const location = view.getCFI(index, range);
       const normalizedText = normalizeInteractionText(text);
       if (!text || !normalizedText || !location) return;
+      const locale = doc.documentElement.lang || undefined;
+      const context = contextForRange(range, text);
       const interaction: ReaderInteraction = {
         trigger: "word-quick-lookup",
-        kind: classifySelection(text, doc.documentElement.lang || undefined),
+        kind: classifySelection(text, locale),
         text,
         normalizedText,
-        context: contextForRange(range, text),
+        context,
+        sentenceContext: sentenceContextForRange(range, context, locale),
         location,
         anchorRect: viewportRectForRange(range),
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
-        locale: doc.documentElement.lang || undefined,
+        locale,
       };
       if (!doubleClickQuickLookupRef.current) {
         if (handleReaderBinding("mouse:double", interaction)) event.preventDefault();
@@ -941,12 +955,14 @@ export function useReaderInteractions({
         const text = range.toString().trim();
         const normalizedText = normalizeInteractionText(text);
         const location = view.getCFI(index, range);
+        const context = contextForRange(range, text);
         const interaction: ReaderInteraction | null = normalizedText && location ? {
           trigger: "selection-menu",
           kind: classifySelection(text, locale),
           text,
           normalizedText,
-          context: contextForRange(range, text),
+          context,
+          sentenceContext: sentenceContextForRange(range, context, locale),
           location,
           anchorRect: viewportRectForRange(range),
           source: "foliate",

@@ -142,6 +142,9 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
 - Runner: a pass at start; every 60 s in front; 8 s after a local write; at once on
   coming to the front, on going to the back, and on "sync now". After a failure: 15 s,
   doubling, at most 10 min, or longer when the server sent `Retry-After`.
+- `SyncNowWait`: like `SyncNow`, a whole pass at once (no backoff wait), and when that
+  pass ends the waiter gets its `PassSummary` (files and bytes up and down) or the error
+  code. "Sync everything" (`sync_now_all`) uses it.
 - One request: four tries, 1 s doubling, at most 30 s per wait.
 
 ## Left for later packages

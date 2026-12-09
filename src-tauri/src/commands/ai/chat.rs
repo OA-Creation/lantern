@@ -303,6 +303,163 @@ enum SelectionState {
 /// follow-up question losing its referent.
 const HISTORY_IS_NOT_EVIDENCE: &str = "\n\nEarlier turns of this conversation are included in full. They are there so you can resolve what the user is referring to — \"this word\", \"that passage\", \"your second point\" — and they are not source evidence. A passage the reader attached to an earlier turn and has since moved on from appears between [Earlier passage] markers; your own earlier replies are your wording, not the book's. Every claim about what the book says must rest on this turn's supplied source material, never on the conversation. Resolve references from the conversation freely; never present it as source text.";
 
+/// Explains the labeled selection block the frontend attaches when the reader
+/// highlighted a word or short phrase inside a sentence, so asking "what does
+/// this sentence mean?" / "这句话什么意思" resolves directly to
+/// `Sentence containing selection` instead of claiming no sentence was given.
+const SELECTED_PASSAGE_STRUCTURE_GUIDE: &str = " When the passage block labels `Selected text` alongside `Sentence containing selection` (and any `Previous sentence` / `Next sentence`), the user highlighted that word or phrase inside that sentence: treat `Sentence containing selection` as \"this sentence\" when they ask what the sentence means, use `Previous sentence` and `Next sentence` only to resolve context or references, and focus on `Selected text` when they ask about that word or phrase.";
+
+/// Split a visible reading excerpt into trimmed sentences so a bare-word
+/// `[Selected passage]` (for instance, from an older persisted turn or a
+/// fragment DOM node) can still recover its containing sentence from the
+/// viewport text.
+fn split_viewport_sentences(text: &str) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' || ch == '\r' {
+            let trimmed = current.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !trimmed.is_empty() {
+                raw.push(trimmed);
+            }
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+        if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？') {
+            while let Some(&next) = chars.peek() {
+                if matches!(next, '"' | '\'' | '”' | '’' | ')' | ']' | '」' | '』' | '》') {
+                    chars.next();
+                    current.push(next);
+                } else {
+                    break;
+                }
+            }
+            let next_breaks = match chars.peek() {
+                None => true,
+                Some(&next) => {
+                    next.is_whitespace() || matches!(ch, '。' | '！' | '？')
+                }
+            };
+            if next_breaks {
+                let trimmed = current.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !trimmed.is_empty() {
+                    raw.push(trimmed);
+                }
+                current.clear();
+            }
+        }
+    }
+    let tail = current.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !tail.is_empty() {
+        raw.push(tail);
+    }
+
+    const ABBREVIATIONS: &[&str] = &["mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "jr.", "sr."];
+    let mut merged: Vec<String> = Vec::new();
+    for piece in raw {
+        let should_merge = merged.last().is_some_and(|prev| {
+            prev.split_whitespace()
+                .last()
+                .is_some_and(|word| ABBREVIATIONS.contains(&word.to_ascii_lowercase().as_str()))
+        });
+        if should_merge {
+            if let Some(prev) = merged.last_mut() {
+                prev.push(' ');
+                prev.push_str(&piece);
+            }
+        } else {
+            merged.push(piece);
+        }
+    }
+    merged
+}
+
+fn contains_selection_match(sentence: &str, selected: &str) -> bool {
+    let needle = selected.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack = sentence.to_lowercase();
+    let is_ascii_word_char = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let starts_ascii = needle.as_bytes().first().copied().is_some_and(is_ascii_word_char);
+    let ends_ascii = needle.as_bytes().last().copied().is_some_and(is_ascii_word_char);
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(&needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok = !starts_ascii
+            || abs == 0
+            || !is_ascii_word_char(haystack.as_bytes()[abs - 1]);
+        let after_ok = !ends_ascii
+            || end == haystack.len()
+            || !is_ascii_word_char(haystack.as_bytes()[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + needle.chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    false
+}
+
+/// Defense in depth: if the latest user turn carries a bare-word or short-phrase
+/// `[Selected passage]` without `Sentence containing selection:`, recover its
+/// sentence (and immediate neighbors) from `viewport_text` when available.
+fn enrich_bare_selection_from_viewport(history: &mut [ChatMessage], viewport_text: Option<&str>) {
+    let Some(viewport) = viewport_text.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let Some(latest_user) = history.iter_mut().rev().find(|message| message.role == "user") else {
+        return;
+    };
+    let Some(open_pos) = latest_user.content.find(SELECTED_PASSAGE_OPEN) else {
+        return;
+    };
+    let body_start = open_pos + SELECTED_PASSAGE_OPEN.len();
+    let Some(close_rel) = latest_user.content[body_start..].find(SELECTED_PASSAGE_CLOSE) else {
+        return;
+    };
+    let body_end = body_start + close_rel;
+    let body = latest_user.content[body_start..body_end].trim();
+    if body.is_empty()
+        || body.contains("Sentence containing selection:")
+        || body.contains("Selected text:")
+        || body.contains('\n')
+        || body.chars().count() > 120
+        || body.chars().any(|ch| matches!(ch, '.' | '!' | '?' | '。' | '！' | '？'))
+    {
+        return;
+    }
+
+    let sentences = split_viewport_sentences(viewport);
+    let Some(index) = sentences
+        .iter()
+        .position(|sentence| contains_selection_match(sentence, body))
+    else {
+        return;
+    };
+    let containing = &sentences[index];
+    if containing.eq_ignore_ascii_case(body) {
+        return;
+    }
+
+    let mut lines = vec![
+        format!("Selected text: {body}"),
+        format!("Sentence containing selection: {containing}"),
+    ];
+    if index > 0 {
+        lines.push(format!("Previous sentence: {}", sentences[index - 1]));
+    }
+    if index + 1 < sentences.len() {
+        lines.push(format!("Next sentence: {}", sentences[index + 1]));
+    }
+    let replacement = format!("\n{}\n", lines.join("\n"));
+    latest_user
+        .content
+        .replace_range(body_start..body_end, &replacement);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_chat_route_instructions(
     system_content: &mut SystemContent,
@@ -367,15 +524,25 @@ fn append_chat_route_instructions(
         ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
     ) {
         match selection {
-            SelectionState::Attached => system_content.variable.push_str(
-                "\n\nThe user's selected passage is the primary source for this request. Do not broaden the answer to unrelated book sections unless the user explicitly asks for that.",
-            ),
+            SelectionState::Attached => {
+                system_content.variable.push_str(
+                    "\n\nThe user's selected passage is the primary source for this request. Do not broaden the answer to unrelated book sections unless the user explicitly asks for that.",
+                );
+                system_content
+                    .variable
+                    .push_str(SELECTED_PASSAGE_STRUCTURE_GUIDE);
+            }
             // Without this the prompt named a selected passage that no message
             // in the request contained, and the model — correctly — answered
             // that it could not see what the user meant.
-            SelectionState::Carried => system_content.variable.push_str(
-                "\n\nThe user asked a follow-up without attaching a new selection, so the passage between [Carried passage] markers in the conversation is still the passage under discussion. Treat it as the selected passage for this request, and do not broaden the answer to unrelated book sections unless the user explicitly asks for that.",
-            ),
+            SelectionState::Carried => {
+                system_content.variable.push_str(
+                    "\n\nThe user asked a follow-up without attaching a new selection, so the passage between [Carried passage] markers in the conversation is still the passage under discussion. Treat it as the selected passage for this request, and do not broaden the answer to unrelated book sections unless the user explicitly asks for that.",
+                );
+                system_content
+                    .variable
+                    .push_str(SELECTED_PASSAGE_STRUCTURE_GUIDE);
+            }
             // Nothing was ever selected. Fall back to what the reader can see
             // rather than insisting on a source that does not exist.
             SelectionState::Missing => {
@@ -450,6 +617,13 @@ fn append_chat_route_instructions(
             "\n\nThe user requested a whole-book vocabulary scan, but a complete original-text source bundle is unavailable, so an actual scan is impossible. Do not fabricate a scan or claim coverage. If you know this book, you may offer a short list of words such a book is likely to make difficult, clearly presented as recalled examples from general knowledge rather than as a scan of the text, with a brief opening disclosure. Otherwise explain that a scan needs the book's index and suggest scanning the current chapter or a selection instead.",
         );
         if let Some(viewport_text) = viewport_text {
+            append_viewport_evidence(system_content, viewport_text);
+        }
+    } else if route == ChatRoute::Generic {
+        if let Some(viewport_text) = viewport_text {
+            system_content.variable.push_str(
+                "\n\nThe visible reading area below shows the page currently open in the user's reader as location context; use it if the question refers to what is on screen, while relying on the retrieved book excerpts and read-section summaries for broader book facts.",
+            );
             append_viewport_evidence(system_content, viewport_text);
         }
     }
@@ -695,6 +869,126 @@ fn format_book_overview(overview: &grounding::summarize::BookOverview) -> String
     rendered
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnInheritance {
+    inherited_route: Option<ChatRoute>,
+    effective_section_index: Option<i64>,
+    effective_section_end_index: Option<i64>,
+    latest_has_explicit_scope: bool,
+    live_scope_ambiguous: bool,
+    allow_carried_selection: bool,
+}
+
+fn has_section_changed(
+    previous_section_index: Option<i64>,
+    previous_section_end_index: Option<i64>,
+    current_section_index: Option<i64>,
+) -> bool {
+    let (Some(prev_start), Some(curr)) = (previous_section_index, current_section_index) else {
+        return false;
+    };
+    let prev_end = previous_section_end_index
+        .unwrap_or(prev_start)
+        .max(prev_start);
+    !(prev_start..=prev_end).contains(&curr)
+}
+
+/// Decide whether this turn inherits the previous turn's route, section range,
+/// and carried selection. Moving to a different chapter drops prior section and
+/// selection inheritance unless the reader explicitly points back ("刚才那句",
+/// "刚才那个词", "上面那段").
+#[allow(clippy::too_many_arguments)]
+fn resolve_turn_inheritance(
+    previous_route: Option<&str>,
+    previous_section_index: Option<i64>,
+    previous_section_end_index: Option<i64>,
+    scope_snapshot_matches: bool,
+    messages: &[ChatMessage],
+    latest_user_index: Option<usize>,
+    latest_question: &str,
+    latest_instruction: &str,
+    manual_scope: Option<ScopeOverride>,
+    current_scope_start_index: Option<i64>,
+    current_scope_end_index: Option<i64>,
+    current_scope_ambiguous: bool,
+) -> TurnInheritance {
+    let previous_section_index = previous_section_index.filter(|value| *value >= 0);
+    let previous_section_end_index = previous_section_end_index.filter(|value| *value >= 0);
+    let section_changed = has_section_changed(
+        previous_section_index,
+        previous_section_end_index,
+        current_scope_start_index,
+    );
+    let explicit_back_ref = references_earlier_turn(latest_instruction);
+    let drop_stale_inheritance = section_changed && !explicit_back_ref;
+
+    let (structured_previous_route, inherited_route) = if drop_stale_inheritance {
+        (None, None)
+    } else {
+        resolve_inherited_route(
+            previous_route,
+            scope_snapshot_matches,
+            messages,
+            latest_user_index,
+            current_scope_start_index,
+        )
+    };
+
+    let inherits_section_range = |route: &ChatRoute| {
+        matches!(
+            route,
+            ChatRoute::CurrentSection
+                | ChatRoute::CurrentSectionVocabulary
+                | ChatRoute::CurrentSectionUnavailable
+        ) || (explicit_back_ref
+            && matches!(
+                route,
+                ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
+            ))
+    };
+    let inherited_section_route = if explicit_back_ref {
+        structured_previous_route.or(inherited_route)
+    } else {
+        structured_previous_route
+    };
+    let inherited_section_index = inherited_section_route
+        .filter(inherits_section_range)
+        .and(previous_section_index);
+    let inherited_section_end_index = inherited_section_route
+        .filter(inherits_section_range)
+        .and(previous_section_end_index);
+
+    // A manual scope chip is an explicit scope: it pins the request to the
+    // live reader position and ignores inherited section indexes.
+    let latest_has_explicit_scope = manual_scope.is_some() || has_explicit_scope(latest_question);
+    let effective_section_index = if !latest_has_explicit_scope {
+        inherited_section_index.or(current_scope_start_index)
+    } else {
+        current_scope_start_index
+    };
+    let effective_section_end_index =
+        if !latest_has_explicit_scope && inherited_section_index.is_some() {
+            inherited_section_end_index
+        } else {
+            current_scope_end_index
+        };
+    // A vague follow-up may intentionally inherit the previous, already
+    // resolved section even after the viewport moves into an ambiguous TOC
+    // fragment. Apply the live ambiguity guard only when this request uses the
+    // current reader scope.
+    let live_scope_ambiguous =
+        current_scope_ambiguous && (latest_has_explicit_scope || inherited_section_index.is_none());
+
+    TurnInheritance {
+        inherited_route,
+        effective_section_index,
+        effective_section_end_index,
+        latest_has_explicit_scope,
+        live_scope_ambiguous,
+        allow_carried_selection: !drop_stale_inheritance,
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ai_chat(
@@ -823,53 +1117,25 @@ pub async fn ai_chat(
         .filter(|value| *value >= 0)
         .filter(|value| current_scope_start_index.is_some_and(|start| *value >= start));
     let current_scope_ambiguous = current_scope_ambiguous.unwrap_or(false);
-    let (structured_previous_route, inherited_route) = resolve_inherited_route(
+    let inheritance = resolve_turn_inheritance(
         previous_route.as_deref(),
+        previous_section_index,
+        previous_section_end_index,
         scope_snapshot_matches,
         &messages,
         latest_user_index,
+        latest_question,
+        &latest_instruction,
+        manual_scope,
         current_scope_start_index,
+        current_scope_end_index,
+        current_scope_ambiguous,
     );
-    let inherited_section_index = structured_previous_route
-        .filter(|route| {
-            matches!(
-                route,
-                ChatRoute::CurrentSection
-                    | ChatRoute::CurrentSectionVocabulary
-                    | ChatRoute::CurrentSectionUnavailable
-            )
-        })
-        .and(previous_section_index.filter(|value| *value >= 0));
-    let inherited_section_end_index = structured_previous_route
-        .filter(|route| {
-            matches!(
-                route,
-                ChatRoute::CurrentSection
-                    | ChatRoute::CurrentSectionVocabulary
-                    | ChatRoute::CurrentSectionUnavailable
-            )
-        })
-        .and(previous_section_end_index.filter(|value| *value >= 0));
-    // A manual scope chip is an explicit scope: it pins the request to the
-    // live reader position and ignores inherited section indexes.
-    let latest_has_explicit_scope = manual_scope.is_some() || has_explicit_scope(latest_question);
-    let effective_section_index = if !latest_has_explicit_scope {
-        inherited_section_index.or(current_scope_start_index)
-    } else {
-        current_scope_start_index
-    };
-    let effective_section_end_index =
-        if !latest_has_explicit_scope && inherited_section_index.is_some() {
-            inherited_section_end_index
-        } else {
-            current_scope_end_index
-        };
-    // A vague follow-up may intentionally inherit the previous, already
-    // resolved section even after the viewport moves into an ambiguous TOC
-    // fragment. Apply the live ambiguity guard only when this request uses the
-    // current reader scope.
-    let live_scope_ambiguous =
-        current_scope_ambiguous && (latest_has_explicit_scope || inherited_section_index.is_none());
+    let inherited_route = inheritance.inherited_route;
+    let effective_section_index = inheritance.effective_section_index;
+    let effective_section_end_index = inheritance.effective_section_end_index;
+    let latest_has_explicit_scope = inheritance.latest_has_explicit_scope;
+    let live_scope_ambiguous = inheritance.live_scope_ambiguous;
     let mut route = manual_scope
         .and_then(|scope| {
             route_for_override(
@@ -903,7 +1169,7 @@ pub async fn ai_chat(
                 if effective_section_index.is_some() {
                     ChatRoute::CurrentSection
                 } else {
-                    ChatRoute::CurrentSectionUnavailable
+                    ChatRoute::Generic
                 }
             }
             Some(intent::IntentScope::Book) => ChatRoute::WholeBook,
@@ -1400,10 +1666,12 @@ pub async fn ai_chat(
     // route reassignment above has settled.
     let selection = if is_selected_context(latest_question) {
         SelectionState::Attached
-    } else if matches!(
-        route,
-        ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
-    ) && has_earlier_selection(&messages, latest_user_index)
+    } else if inheritance.allow_carried_selection
+        && matches!(
+            route,
+            ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
+        )
+        && has_earlier_selection(&messages, latest_user_index)
     {
         SelectionState::Carried
     } else {
@@ -1416,11 +1684,18 @@ pub async fn ai_chat(
     // turn reads as the assistant forgetting, losing a trailing excerpt only
     // costs detail — and the source budget is whatever the reader's own
     // full-text threshold already permits.
-    let (history, history_omitted) = labeled_chat_history(
+    let (mut history, history_omitted) = labeled_chat_history(
         messages,
         CHAT_MAX_TOTAL_BYTES,
         selection == SelectionState::Carried,
     );
+    if matches!(
+        route,
+        ChatRoute::SelectedContext | ChatRoute::SelectedContextVocabulary
+    ) && selection == SelectionState::Attached
+    {
+        enrich_bare_selection_from_viewport(&mut history, viewport_text.as_deref());
+    }
     let excerpts_omitted =
         trim_excerpts_to_budget(&mut excerpts, chat_source_budget_bytes(full_text_threshold));
     if excerpts_omitted > 0 {
@@ -2523,5 +2798,234 @@ mod tests {
         assert!(json.get("default_canonical").is_none());
         assert!(json.get("expanded_query").is_none());
         assert!(json.get("expandedQuery").is_none());
+    }
+
+    #[test]
+    fn selected_context_prompt_explains_selected_text_and_containing_sentence() {
+        for state in [SelectionState::Attached, SelectionState::Carried] {
+            let (mut content, _) =
+                build_chat_system_content(None, None, None, "zh", None, &[], false, false, None);
+            append_chat_route_instructions(
+                &mut content,
+                ChatRoute::SelectedContext,
+                None,
+                None,
+                false,
+                false,
+                state,
+                state == SelectionState::Carried,
+            );
+            assert!(content.variable.contains("Selected text"));
+            assert!(content.variable.contains("Sentence containing selection"));
+            assert!(content.variable.contains("\"this sentence\""));
+            let guide = content
+                .variable
+                .find("Sentence containing selection")
+                .expect("selection structure guide");
+            let discipline = content
+                .variable
+                .find(ANSWER_DISCIPLINE)
+                .expect("answer discipline");
+            assert!(guide < discipline);
+        }
+    }
+
+    #[test]
+    fn bare_word_selection_is_enriched_with_containing_sentence_from_viewport() {
+        let mut history = vec![ChatMessage {
+            role: "user".into(),
+            content: "这句话什么意思？\n\n[Selected passage]\nneed\n[/Selected passage]".into(),
+        }];
+        let viewport = "She practiced needlework every afternoon. The crew had an urgent need for fresh water. Dawn was still hours away.";
+        enrich_bare_selection_from_viewport(&mut history, Some(viewport));
+        let enriched = &history[0].content;
+        assert!(enriched.contains("Selected text: need"));
+        assert!(enriched.contains(
+            "Sentence containing selection: The crew had an urgent need for fresh water."
+        ));
+        assert!(enriched.contains("Previous sentence: She practiced needlework every afternoon."));
+        assert!(enriched.contains("Next sentence: Dawn was still hours away."));
+
+        // Already-structured selection blocks must not be double-wrapped.
+        let snapshot = enriched.clone();
+        enrich_bare_selection_from_viewport(&mut history, Some(viewport));
+        assert_eq!(history[0].content, snapshot);
+    }
+
+    #[test]
+    fn generic_route_includes_viewport_text_when_available() {
+        let mut with_viewport = SystemContent {
+            stable: String::new(),
+            variable: String::new(),
+        };
+        append_chat_route_instructions(
+            &mut with_viewport,
+            ChatRoute::Generic,
+            None,
+            Some("Currently open page excerpt."),
+            false,
+            false,
+            SelectionState::Missing,
+            false,
+        );
+        assert!(with_viewport.stable.is_empty());
+        let viewport_pos = with_viewport
+            .variable
+            .find("[Visible reading area]")
+            .expect("viewport block present for generic route");
+        assert!(with_viewport
+            .variable
+            .contains("Currently open page excerpt."));
+        let discipline_pos = with_viewport
+            .variable
+            .find(ANSWER_DISCIPLINE)
+            .expect("answer discipline kept");
+        assert!(viewport_pos < discipline_pos);
+
+        let mut without_viewport = SystemContent {
+            stable: String::new(),
+            variable: String::new(),
+        };
+        append_chat_route_instructions(
+            &mut without_viewport,
+            ChatRoute::Generic,
+            None,
+            None,
+            false,
+            false,
+            SelectionState::Missing,
+            false,
+        );
+        assert!(!without_viewport.variable.contains("[Visible reading area]"));
+    }
+
+    #[test]
+    fn changing_section_drops_previous_selection_and_section_inheritance() {
+        let messages = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "[Selected passage]\nChapter 1 quote\n[/Selected passage]\n解释这句"
+                    .into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "第 1 章的解释".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "这里讲了什么".into(),
+            },
+        ];
+        let inheritance = resolve_turn_inheritance(
+            Some("selected_context"),
+            Some(1),
+            Some(1),
+            true,
+            &messages,
+            Some(2),
+            "这里讲了什么",
+            "这里讲了什么",
+            None,
+            Some(5),
+            Some(5),
+            false,
+        );
+        assert_eq!(inheritance.inherited_route, None);
+        assert_eq!(inheritance.effective_section_index, Some(5));
+        assert_eq!(inheritance.effective_section_end_index, Some(5));
+        assert!(!inheritance.allow_carried_selection);
+        assert_eq!(
+            classify_chat_route(
+                "这里讲了什么",
+                inheritance.effective_section_index,
+                inheritance.inherited_route,
+                false,
+            ),
+            ChatRoute::CurrentSection
+        );
+
+        let (history, _) = labeled_chat_history(
+            messages,
+            CHAT_MAX_TOTAL_BYTES,
+            inheritance.allow_carried_selection,
+        );
+        assert!(history[0].content.contains(EARLIER_PASSAGE_OPEN));
+        assert!(!history[0].content.contains(CARRIED_PASSAGE_OPEN));
+    }
+
+    #[test]
+    fn changing_section_keeps_inheritance_when_user_references_earlier_turn() {
+        let messages = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "[Selected passage]\nChapter 1 quote\n[/Selected passage]\n解释这句"
+                    .into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "第 1 章的解释".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "刚才那句什么意思".into(),
+            },
+        ];
+        let inheritance = resolve_turn_inheritance(
+            Some("selected_context"),
+            Some(1),
+            Some(1),
+            true,
+            &messages,
+            Some(2),
+            "刚才那句什么意思",
+            "刚才那句什么意思",
+            None,
+            Some(5),
+            Some(5),
+            false,
+        );
+        assert_eq!(
+            inheritance.inherited_route,
+            Some(ChatRoute::SelectedContext)
+        );
+        assert_eq!(inheritance.effective_section_index, Some(1));
+        assert!(inheritance.allow_carried_selection);
+        assert_eq!(
+            classify_chat_route(
+                "刚才那句什么意思",
+                inheritance.effective_section_index,
+                inheritance.inherited_route,
+                false,
+            ),
+            ChatRoute::SelectedContext
+        );
+
+        let (history, _) = labeled_chat_history(
+            messages.clone(),
+            CHAT_MAX_TOTAL_BYTES,
+            inheritance.allow_carried_selection,
+        );
+        assert!(history[0].content.contains(CARRIED_PASSAGE_OPEN));
+
+        let section_inheritance = resolve_turn_inheritance(
+            Some("current_section"),
+            Some(1),
+            Some(1),
+            true,
+            &messages,
+            Some(2),
+            "上面那段什么意思",
+            "上面那段什么意思",
+            None,
+            Some(5),
+            Some(5),
+            false,
+        );
+        assert_eq!(
+            section_inheritance.inherited_route,
+            Some(ChatRoute::CurrentSection)
+        );
+        assert_eq!(section_inheritance.effective_section_index, Some(1));
+        assert!(section_inheritance.allow_carried_selection);
     }
 }

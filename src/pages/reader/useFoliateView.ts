@@ -18,6 +18,7 @@ import {
   annotationClickShouldNavigate,
   classifySelection,
   contextForRange,
+  sentenceContextForRange,
   normalizeInteractionText,
   type ReaderInteraction,
 } from "../../components/reader-interaction";
@@ -917,12 +918,15 @@ export function useFoliateView({
           const iframeRect = iframe?.getBoundingClientRect();
           const text = range.toString().trim();
           if (!text) return;
+          const locale = range.startContainer.ownerDocument?.documentElement.lang || undefined;
+          const context = contextForRange(range, text);
           openLearningInteraction({
             trigger: "selection-menu",
             kind: "word",
             text,
             normalizedText: normalizeInteractionText(text),
-            context: contextForRange(range, text),
+            context,
+            sentenceContext: sentenceContextForRange(range, context, locale),
             location: value,
             anchorRect: {
               left: rect.left + (iframeRect?.left ?? 0),
@@ -934,7 +938,7 @@ export function useFoliateView({
             },
             source: "foliate",
             format: book.format === "pdf" ? "pdf" : "epub",
-            locale: range.startContainer.ownerDocument?.documentElement.lang || undefined,
+            locale,
           });
           return;
         }
@@ -952,15 +956,15 @@ export function useFoliateView({
               const iframeRect = iframe?.getBoundingClientRect();
               const text = highlight.text_content?.trim() || range.toString().trim();
               if (!text || contextMenuRequestRef.current !== requestToken) return;
+              const locale = range.startContainer.ownerDocument?.documentElement.lang || undefined;
+              const context = contextForRange(range, text);
               openLearningInteraction({
                 trigger: "selection-menu",
-                kind: classifySelection(
-                  text,
-                  range.startContainer.ownerDocument?.documentElement.lang || undefined,
-                ),
+                kind: classifySelection(text, locale),
                 text,
                 normalizedText: normalizeInteractionText(text),
-                context: contextForRange(range, text),
+                context,
+                sentenceContext: sentenceContextForRange(range, context, locale),
                 location: highlight.cfi_range,
                 anchorRect: {
                   left: rect.left + (iframeRect?.left ?? 0),
@@ -972,7 +976,7 @@ export function useFoliateView({
                 },
                 source: "foliate",
                 format: book.format === "pdf" ? "pdf" : "epub",
-                locale: range.startContainer.ownerDocument?.documentElement.lang || undefined,
+                locale,
               });
             }).catch(() => {});
           }, 240);

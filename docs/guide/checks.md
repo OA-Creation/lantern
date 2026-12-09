@@ -105,6 +105,28 @@ Controls are found by their i18n key, so a copy change does not break it; a rest
 
 `tests/patrol-coverage.test.ts` (in `npm run test:unit`) fails when a route in `src/App.tsx`, a settings section, or a `src/components/**/*{Dialog,Modal,Palette}.tsx` has no shot in `VIEWS` and no reason in `NOT_SHOT`. Shared shells under `src/components/ui/` are not counted. A new dialog gets a view that opens it (`covers: ["Name"]`), or a line in `NOT_SHOT` saying why the harness cannot reach it.
 
+## Agent-drafted changes (`npm run check:agy`)
+
+`scripts/agy-redflags.mjs` screens a change that a coding agent (Antigravity `agy`) drafted, before Claude commits it. It reads `git diff` against the merge base with `origin/main` (committed, uncommitted and new files; `TASK.md` and `RESULT.md` are skipped) and costs no model tokens. It is not in CI: it runs in the agent's worktree.
+
+It flags what lets a change pass its own tests without being right, or what needs a reviewer from another vendor:
+
+| Flag | Means |
+| --- | --- |
+| `test-changed`, `test-deleted` | an existing test was edited or removed (new test files are fine) |
+| `assertion-removed` | a removed line asserted something |
+| `check-disabled` | an added `.skip`, `#[ignore]`, `@ts-ignore`, `eslint-disable`, `#[allow(` or exemption |
+| `config-changed` | CI, lint, type-check, build or lock config changed |
+| `high-risk` | sync, migrations, backup/import-export, credentials: Claude reviews it |
+| `out-of-scope` | a file outside `--allow` (the task's allowed files, comma-separated globs) |
+| `too-big` | more changed lines than `--max-lines` (400) |
+
+Exit 0: queue as usual. Exit 1: Claude reads the diff before queueing; a flag is a reason to look, not a verdict. Why this exists: models working against tests they cannot pass often edit the tests instead (ImpossibleBench, 2025), and a reviewer from the same vendor shares the writer's blind spots.
+
+```
+npm run check:agy -- --allow 'src/components/reader/**,tests/reader-*' --json
+```
+
 ## When a check catches something already on `main`
 
 Fix it in a small follow-up straight away rather than leaving `main` red, and tell whoever merged it. Do not loosen the check or raise an allowance to make room.

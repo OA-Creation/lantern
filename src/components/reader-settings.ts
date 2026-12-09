@@ -6,6 +6,16 @@ import type { PageColumns, ReaderSettingsState } from "./ReaderSettings";
 export const FONT_SIZE_MIN = 12;
 export const FONT_SIZE_MAX = 48;
 
+/** Out-of-the-box size: 18 on a phone, 22 on a computer or tablet. */
+export function defaultFontSizeFor(isPhone: boolean): number {
+  return isPhone ? 18 : 22;
+}
+
+/** One press of A−/A+: 1px on a phone, where 2px is a big jump; 2px elsewhere. */
+export function fontSizeStepFor(isPhone: boolean): number {
+  return isPhone ? 1 : 2;
+}
+
 // Comfortable reading is 45-75 characters per line, and that range converts to
 // almost the same em width in both scripts we care about: 66 Latin characters
 // at ~0.5em average advance is ~33em, and ~35 CJK characters at 1em is ~35em.
@@ -164,6 +174,39 @@ export function getEffectivePageColumns(
   return width > Math.max(1, viewportHeight) ? 2 : 1;
 }
 
+/**
+ * Two pages only while each one still holds a full line at the reader's own
+ * size: below MEASURE_EM_MIN ems a column would have to shrink the text, and
+ * the size the reader picked would silently stop taking effect. So a large
+ * size shows one page for now — the stored 「双页」 stays, and a smaller size
+ * or a wider window brings the second page back. Reflowable text only; a PDF
+ * page has no font size. Same rule as Readium CSS: columns follow the line
+ * length in ems, not a fixed pixel width.
+ */
+export function fitPageColumnsToFontSize(
+  columns: PageColumns,
+  fontSize: number,
+  textWidth: number,
+): PageColumns {
+  if (columns !== 2) return columns;
+  return Math.max(1, textWidth) / 2 < MEASURE_EM_MIN * fontSize ? 1 : 2;
+}
+
+/**
+ * True when the reader chose 「双页」 and the window has room for it, but the
+ * font size alone is holding it at one page — the case the panel explains.
+ */
+export function isSinglePageForFontSize(
+  settings: Pick<ReaderSettingsState, "readingMode" | "pageColumns" | "margins" | "fontSize">,
+  viewportWidth: number,
+  viewportHeight: number,
+): boolean {
+  const columns = getEffectivePageColumns(settings, viewportWidth, viewportHeight);
+  if (columns !== 2) return false;
+  const marginFraction = Math.min(Math.max(settings.margins, 0), 100) / 100;
+  return fitPageColumnsToFontSize(columns, settings.fontSize, viewportWidth * (1 - marginFraction)) === 1;
+}
+
 export interface ReaderMeasure {
   columns: PageColumns;
   /** Size to render at; equals the user's size unless the column is too narrow. */
@@ -184,8 +227,12 @@ export function getReaderMeasure(
   viewportHeight: number,
 ): ReaderMeasure {
   const width = Math.max(1, viewportWidth);
-  const columns = getEffectivePageColumns(settings, width, viewportHeight);
   const marginFraction = Math.min(Math.max(settings.margins, 0), 100) / 100;
+  const columns = fitPageColumnsToFontSize(
+    getEffectivePageColumns(settings, width, viewportHeight),
+    settings.fontSize,
+    width * (1 - marginFraction),
+  );
   const available = (width * (1 - marginFraction)) / columns;
   const fontSize = getEffectiveFontSize(settings, available);
   return { columns, fontSize, columnWidth: capMeasureWidth(available, fontSize) };

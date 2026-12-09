@@ -572,6 +572,45 @@ pub fn on_book_imported<R: Runtime>(app: &AppHandle<R>, book_id: &str) {
     push(app, book_id.to_string());
 }
 
+/// An opened book whose weave was answered by an older prompt: bring the
+/// whole book up to the current one in the background, the chapter being
+/// read having been done first by the page. Nothing else is redone; a book
+/// already followed or already in the queue is left as it is.
+pub fn queue_weave_upgrade<R: Runtime>(app: &AppHandle<R>, book_id: &str) {
+    let db = app.state::<Db>().inner().clone();
+    let follow = {
+        let conn = db.reader();
+        background_chosen(&conn)
+            && crate::commands::auto_analysis::is_enabled(&conn, crate::commands::weave::JOB_ID)
+    };
+    if !follow {
+        return;
+    }
+    let added = update_ledger(&db, |ledger| {
+        if ledger.contains_key(book_id) {
+            return false;
+        }
+        ledger.insert(
+            book_id.to_string(),
+            Entry {
+                seen: true,
+                done: ALL_JOBS
+                    .iter()
+                    .filter(|job| **job != crate::commands::weave::JOB_ID)
+                    .map(|job| job.to_string())
+                    .collect(),
+                ..Entry::default()
+            },
+        );
+        true
+    });
+    match added {
+        Ok(true) => push(app, book_id.to_string()),
+        Ok(false) => {}
+        Err(error) => log::warn!("shelf auto status: could not queue {book_id}: {error}"),
+    }
+}
+
 /// Queue again whatever the last run left unfinished. At launch.
 pub fn resume<R: Runtime>(app: AppHandle<R>) {
     let db = app.state::<Db>().inner().clone();

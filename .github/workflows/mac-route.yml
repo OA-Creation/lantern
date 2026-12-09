@@ -20,7 +20,8 @@
 # - the run is not a pull request from a fork;
 # - the Mac's last health probe (mac-health.yml in this repository, every
 #   15 minutes: a download from GitHub at a usable speed) passed, and no more
-#   than an hour ago. On 2026-12-04 the Mac's link to GitHub dropped to about
+#   than 45 minutes ago, and no probe has waited over 15 minutes for a
+#   runner (the Mac off, asleep or logged out). On 2026-12-04 the Mac's link to GitHub dropped to about
 #   10 KB/s for an hour and every job sent to it failed in "Set up job".
 # - the lane is not backed up: fewer than `lane_size` + 1 of this repository's
 #   jobs on `label` are queued or running (a job beyond that would wait for a
@@ -73,14 +74,11 @@ jobs:
           LANE_SIZE: ${{ inputs.lane_size }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           GH_TOKEN: ${{ github.token }}
-          MAX_AGE: 3600
+          MAX_AGE: 2700
         run: |
           hosted='"macos-latest"'
           self="[\"self-hosted\",\"macOS\",\"ARM64\",\"$LABEL\"]"
           pick() { echo "runs-on=$1" >>"$GITHUB_OUTPUT"; echo "$2"; echo "$2" >>"$GITHUB_STEP_SUMMARY"; exit 0; }
-          # 2026-12-08: power cut at maple's, every Mac job goes to GitHub's until
-          # maple says the Mac is back. Delete this line to restore the routing.
-          pick "$hosted" "GitHub's Mac: the local Mac is switched off for now (power cut)."
           [ "$WANT" = self ] || pick "$hosted" "GitHub's Mac: the switch is '${WANT:-unset}', not 'self'."
           [ "$FORK" = true ] && pick "$hosted" "GitHub's Mac: pull request from a fork."
           url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/mac-health.yml/runs?branch=main&status=completed&per_page=10"
@@ -93,6 +91,16 @@ jobs:
           [ "$code" = 404 ] && pick "$self" "maple's Mac: there is no health probe on main yet, so the switch decides."
           [ "$code" = 200 ] || pick "$hosted" "GitHub's Mac: could not read the Mac's health probe (HTTP $code)."
           runs=$(cat runs.json)
+          # A probe that has waited for the Mac over 15 minutes without starting
+          # means its runners are not there (off, asleep, logged out): don't
+          # wait out MAX_AGE sending jobs that would queue behind it
+          # (2026-12-08: a power cut, jobs queued on the Mac for hours).
+          waiting=$(curl -sS -m 20 -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/mac-health.yml/runs?branch=main&status=queued&per_page=5" 2>/dev/null |
+            jq -r '[.workflow_runs[]?.created_at] | min // empty' 2>/dev/null || true)
+          if [ -n "$waiting" ] && [ $(($(date +%s) - $(date -d "$waiting" +%s))) -gt 900 ]; then
+            pick "$hosted" "GitHub's Mac: the Mac's health probe has waited since $waiting for a runner (Mac off, asleep or logged out)."
+          fi
           [ "$(echo "$runs" | jq -r '.total_count // "?"')" = 0 ] && pick "$self" "maple's Mac: the health probe has never run yet, so the switch decides."
           # A probe cancelled by the next one (or skipped) says nothing about
           # the Mac: judge by the latest probe that ran to an end (2026-12-06,

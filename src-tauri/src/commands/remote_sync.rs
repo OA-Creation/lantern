@@ -140,6 +140,12 @@ impl RemoteSyncState {
         self.handle.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(f)
     }
 
+    /// A copy of the running transfer's command channel, to wait on it
+    /// without holding this lock.
+    pub fn client(&self) -> Option<runner::RemoteSyncClient> {
+        self.with(RemoteSyncHandle::clone_sender)
+    }
+
     fn take(&self) -> Option<RemoteSyncHandle> {
         self.handle.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
@@ -296,6 +302,15 @@ fn stop(app: &AppHandle) {
 }
 
 fn after_pass(app: &AppHandle, report: Option<&PassReport>) {
+    let note = match report {
+        Some(r) => Ok((r.bytes_up, r.bytes_down)),
+        None => Err(app
+            .state::<RemoteSyncState>()
+            .with(|h| h.status().last_error)
+            .flatten()
+            .unwrap_or_else(|| "server_error".into())),
+    };
+    crate::sync::activity::note_drive_pass(app, note);
     let Some(report) = report else {
         // A failed pass still ends a background task waiting for it.
         let _ = app.emit(STATUS_EVENT, ());

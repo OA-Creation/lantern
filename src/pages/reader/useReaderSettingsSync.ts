@@ -22,6 +22,7 @@ import type {
 /** Every page-turn animation, in the order the pickers list them. */
 export const PAGE_TURN_ANIMATIONS: readonly PageTurnAnimation[] = ["slide", "cover", "book", "vertical", "fade", "none"];
 import {
+  defaultFontSizeFor,
   getDefaultReaderTheme,
   isReaderFontAvailable,
   parseReaderBackground,
@@ -176,8 +177,13 @@ export function createDefaultReaderSettings(): ReaderSettingsState {
     // through `isReaderFontAvailable()` when settings resolve on the platform.
     font: "times",
     cjkFont: "system",
-    fontSize: 22,
-    narrowFontShrink: true,
+    // A phone column is ~360px wide; 22 there is a desktop size squeezed
+    // down. 18 is what phone readers ship with (maple, 2026-12-08).
+    fontSize: defaultFontSizeFor(isPhoneFormFactor()),
+    // Off on a phone: shrinking to fit 25em there pinned every size at ~15px,
+    // so +/- did nothing. A phone is one column by design; the reader's size
+    // is the size.
+    narrowFontShrink: !isPhoneFormFactor(),
     readingMode: defaultReadingModeFor(isPhoneFormFactor()),
     pageColumns: 2,
     pageTurnAnimation: "slide",
@@ -258,7 +264,10 @@ export function resolveReaderSettings(
     fontSize: numberSetting(perBookSettings[perBookSettingKeys.fontSize])
       ?? (globalSettings.font_size ? parseInt(globalSettings.font_size) : defaults.fontSize),
     // Global-only: the reader panel has no per-book control for it.
-    narrowFontShrink: booleanSetting(globalSettings.narrow_font_shrink, previous.narrowFontShrink),
+    // A phone never shrinks, whatever the row says (see the default above).
+    narrowFontShrink: isPhoneFormFactor()
+      ? false
+      : booleanSetting(globalSettings.narrow_font_shrink, previous.narrowFontShrink),
     // Reading mode is book-shaped; animation and the following controls remain
     // global behavior that must not vary between books.
     readingMode: readingModeSetting(

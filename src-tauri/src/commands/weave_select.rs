@@ -2,15 +2,27 @@
 //!
 //! The model's superset is cut down by the same internal estimate pregloss
 //! uses (θ, `commands::pregloss_select`), the reader's per-word verdicts and
-//! the vocabulary book:
+//! the vocabulary book. Every candidate is one of two kinds
+//! (docs: /mnt/project-files/annotation-split-2026-12-08/):
+//!
+//! - a **new** word, a little above the reader (they know it with 20–70%
+//!   probability, or said they don't know it): learnt from the Chinese around
+//!   it, so it carries the small Chinese hint once per book;
+//! - a **base** word the reader knows (70–99.5%), or a whole simple sentence:
+//!   drawn without a hint, it is the English the reader reads fluently.
+//!
+//! The reader's `weave_mode` picks the mix: 巩固 (`consolidate`) only base,
+//! 进阶 (`stretch`) only new, 混合 (`mixed`, the default) both; the page then
+//! keeps new words to a quarter of its budget and at most 2% of the text.
 //!
 //! | priority | what | Chinese hint |
 //! | --- | --- | --- |
 //! | 0 | a word in the vocabulary book | never: recalling it is the point |
-//! | 1 | a word the reader said they don't know | once per book |
-//! | 2 | an edge word already used in an earlier chapter | once per book |
-//! | 3 | a word at the reader's edge, easy enough to guess | once per book |
-//! | 4 | a word the reader said they know | never |
+//! | 1 | new: a word the reader said they don't know | once per book |
+//! | 2 | new: an edge word already used in an earlier chapter | once per book |
+//! | 3 | new: a word at the reader's edge, easy enough to guess | once per book |
+//! | 4 | base: a word the reader knows | never |
+//! | 5 | base: a whole sentence | never |
 //!
 //! "Once per book" is the anchor: the first place the word was drawn keeps
 //! the small Chinese hint above it, and nowhere else does. The page decides
@@ -22,7 +34,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -34,10 +46,50 @@ use crate::db::Db;
 use crate::error::AppResult;
 use crate::word_frequency::{lookup_with, FormIndex};
 
-/// Below this the reader probably cannot work the word out; above the upper
-/// bound it is too easy to be worth the space.
+/// Below this the reader probably cannot work the word out.
 const MIN_KNOWN: f64 = 0.2;
-const MAX_KNOWN: f64 = 0.95;
+/// From here up a word counts as known: a base word, not a new one.
+const BASE_KNOWN: f64 = 0.7;
+/// Above this a word is too easy even to be worth reading in English.
+const MAX_KNOWN: f64 = 0.995;
+/// New words not seen in an earlier chapter, at most, per chapter: few, so
+/// each comes back often enough to be learnt.
+const MAX_FRESH_NEW_PER_SECTION: usize = 8;
+
+pub const WEAVE_MODE_KEY: &str = "weave_mode";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaveMode {
+    /// 巩固: only words the reader knows, and whole sentences.
+    Consolidate,
+    /// 混合: both; the default.
+    Mixed,
+    /// 进阶: only words a little above the reader.
+    Stretch,
+}
+
+impl WeaveMode {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("consolidate") => Self::Consolidate,
+            Some("stretch") => Self::Stretch,
+            _ => Self::Mixed,
+        }
+    }
+}
+
+fn load_mode(conn: &Connection) -> WeaveMode {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![WEAVE_MODE_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    WeaveMode::parse(value.as_deref())
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +101,10 @@ pub struct VisibleWeave {
     pub priority: u8,
     pub guess: u8,
     pub in_vocab: bool,
+    /// A word a little above the reader: the page keeps these few.
+    pub is_new: bool,
+    /// A whole sentence: `quote` is the Chinese sentence.
+    pub sentence: bool,
     /// The anchor is in this section: draw the hint at this occurrence of
     /// `quote` (0-based, among all its occurrences in the section's text).
     pub gloss_ordinal: Option<i64>,
@@ -76,6 +132,7 @@ pub struct Context<'a> {
     pub used_before: &'a HashSet<String>,
     pub anchors: &'a HashMap<String, Anchor>,
     pub section_index: i64,
+    pub mode: WeaveMode,
 }
 
 fn difficulty(item: &WeaveItem, rank: Option<u32>) -> f64 {
@@ -91,26 +148,37 @@ fn priority(
     in_vocab: bool,
     rank: Option<u32>,
 ) -> Option<u8> {
+    let mode = context.mode;
+    if item.sentence {
+        return (mode != WeaveMode::Stretch).then_some(5);
+    }
     if in_vocab {
         return Some(0);
     }
-    match context.overrides.get(&(item.lemma.clone(), String::new())) {
-        Some(false) => return Some(1),
-        Some(true) => return Some(4),
-        None => {}
-    }
-    if item.guess >= 3 {
-        return None;
-    }
-    let p = probability_known(context.estimate.effective(), difficulty(item, rank));
-    if !(MIN_KNOWN..=MAX_KNOWN).contains(&p) {
-        return None;
-    }
-    Some(if context.used_before.contains(&item.lemma) {
-        2
-    } else {
-        3
-    })
+    let priority = match context.overrides.get(&(item.lemma.clone(), String::new())) {
+        Some(false) => 1,
+        Some(true) => 4,
+        None => {
+            let p = probability_known(context.estimate.effective(), difficulty(item, rank));
+            if (BASE_KNOWN..=MAX_KNOWN).contains(&p) {
+                4
+            } else if (MIN_KNOWN..BASE_KNOWN).contains(&p) && item.guess < 3 {
+                if context.used_before.contains(&item.lemma) {
+                    2
+                } else {
+                    3
+                }
+            } else {
+                return None;
+            }
+        }
+    };
+    let wanted = match mode {
+        WeaveMode::Consolidate => priority == 4,
+        WeaveMode::Stretch => priority != 4,
+        WeaveMode::Mixed => true,
+    };
+    wanted.then_some(priority)
 }
 
 pub fn select(
@@ -119,16 +187,28 @@ pub fn select(
     rank_of: impl Fn(&str) -> Option<u32>,
 ) -> Vec<VisibleWeave> {
     let mut seen = HashSet::new();
+    let mut fresh = HashSet::new();
     items
         .into_iter()
         .filter_map(|(chunk_char_start, item)| {
             if !seen.insert(item.quote.clone()) {
                 return None;
             }
-            let in_vocab = context.vocab.contains(&item.lemma)
-                || context.vocab.contains(&item.english.to_lowercase());
+            let in_vocab = !item.sentence
+                && (context.vocab.contains(&item.lemma)
+                    || context.vocab.contains(&item.english.to_lowercase()));
             let priority = priority(&item, context, in_vocab, rank_of(&item.lemma))?;
-            let hinted = !in_vocab && priority != 4;
+            if priority == 3
+                && !fresh.contains(&item.lemma)
+                && fresh.len() >= MAX_FRESH_NEW_PER_SECTION
+            {
+                return None;
+            }
+            if priority == 3 {
+                fresh.insert(item.lemma.clone());
+            }
+            let is_new = (1..=3).contains(&priority);
+            let hinted = is_new;
             let anchor = context.anchors.get(&item.lemma);
             let gloss_ordinal = anchor
                 .filter(|anchor| {
@@ -141,6 +221,8 @@ pub fn select(
                 needs_anchor: hinted && anchor.is_none(),
                 gloss_ordinal,
                 in_vocab,
+                is_new,
+                sentence: item.sentence,
                 priority,
                 guess: item.guess,
                 chunk_char_start,
@@ -154,27 +236,48 @@ pub fn select(
 }
 
 /// Every cached item of the book, in reading order, tagged with its section
-/// and its chunk's start.
+/// and its chunk's start. A chunk not yet asked at the current prompt version
+/// shows its newest older answer meanwhile, so upgrading the prompt never
+/// blanks a page that had words on it.
 fn book_items(conn: &Connection, book_id: &str) -> AppResult<Vec<(i64, Option<i64>, WeaveItem)>> {
     let mut statement = conn.prepare(
-        "SELECT section_index, chunk_char_start, items_json FROM weave_cache
-         WHERE book_id = ?1 AND prompt_version = ?2
-         ORDER BY section_index, chunk_char_start",
+        "SELECT section_index, chunk_char_start, chunk_hash, prompt_version, items_json
+         FROM weave_cache
+         WHERE book_id = ?1 AND prompt_version <= ?2
+         ORDER BY section_index, chunk_char_start, chunk_hash, prompt_version DESC",
     )?;
     let rows = statement.query_map(params![book_id, PROMPT_VERSION], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, Option<i64>>(1)?,
             row.get::<_, String>(2)?,
+            row.get::<_, String>(4)?,
         ))
     })?;
     let mut items = Vec::new();
+    let mut taken: HashSet<(i64, String)> = HashSet::new();
     for row in rows {
-        let (section, start, json) = row?;
+        let (section, start, hash, json) = row?;
+        if !taken.insert((section, hash)) {
+            continue;
+        }
         let parsed: Vec<WeaveItem> = serde_json::from_str(&json).unwrap_or_default();
         items.extend(parsed.into_iter().map(|item| (section, start, item)));
     }
     Ok(items)
+}
+
+/// Whether part of the book was answered by an older prompt version: opening
+/// it then asks the shelf runner to bring the whole book up to date.
+pub(crate) fn has_outdated_rows(conn: &Connection, book_id: &str) -> AppResult<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM weave_cache WHERE book_id = ?1 AND prompt_version < ?2 LIMIT 1",
+            params![book_id, PROMPT_VERSION],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 /// One section's items with the book-wide mapping applied, plus the lemmas
@@ -187,7 +290,7 @@ pub fn section_items(
     let mut used_before = HashSet::new();
     let mut here = Vec::new();
     for (section, start, item) in book {
-        if section < section_index {
+        if section < section_index && !item.sentence {
             used_before.insert(item.lemma.clone());
         }
         let mapped = canonical
@@ -231,7 +334,7 @@ pub(crate) fn visible_for(
     book_id: &str,
     section_index: i64,
 ) -> AppResult<Vec<VisibleWeave>> {
-    let (book, estimate, overrides, vocab, anchors) = {
+    let (book, estimate, overrides, vocab, anchors, mode) = {
         let conn = db.reader();
         (
             book_items(&conn, book_id)?,
@@ -239,6 +342,7 @@ pub(crate) fn visible_for(
             overrides(&conn)?,
             vocab_words(&conn)?,
             anchors(&conn, book_id)?,
+            load_mode(&conn),
         )
     };
     let (items, used_before) = section_items(book, section_index);
@@ -249,6 +353,7 @@ pub(crate) fn visible_for(
         used_before: &used_before,
         anchors: &anchors,
         section_index,
+        mode,
     };
     let forms = FormIndex::new(db);
     Ok(select(items, &context, |lemma| {
@@ -329,6 +434,18 @@ mod tests {
             lemma: lemma.to_string(),
             level: level.to_string(),
             guess,
+            sentence: false,
+        }
+    }
+
+    fn sentence(quote: &str, english: &str) -> WeaveItem {
+        WeaveItem {
+            quote: quote.to_string(),
+            english: english.to_string(),
+            lemma: String::new(),
+            level: "A2".to_string(),
+            guess: 1,
+            sentence: true,
         }
     }
 
@@ -356,6 +473,7 @@ mod tests {
         vocab: HashSet<String>,
         used_before: HashSet<String>,
         anchors: HashMap<String, Anchor>,
+        mode: WeaveMode,
     }
 
     impl World {
@@ -366,6 +484,7 @@ mod tests {
                 vocab: HashSet::new(),
                 used_before: HashSet::new(),
                 anchors: HashMap::new(),
+                mode: WeaveMode::Mixed,
             }
         }
 
@@ -377,6 +496,7 @@ mod tests {
                 used_before: &self.used_before,
                 anchors: &self.anchors,
                 section_index,
+                mode: self.mode,
             };
             select(
                 items.into_iter().map(|item| (Some(0), item)),
@@ -393,23 +513,68 @@ mod tests {
             .collect()
     }
 
+    fn edge_words() -> Vec<WeaveItem> {
+        vec![
+            item("门", "door", "A1", 1),
+            item("犹豫", "hesitate", "B1", 1),
+            item("憔悴", "gaunt", "C1", 1),
+            item("沉重", "heavy", "A2", 3),
+            item("安静", "quiet", "A2", 2),
+            sentence("屋里很安静。", "It was quiet in the room."),
+        ]
+    }
+
     #[test]
-    fn edge_words_are_woven_and_too_easy_or_too_hard_ones_left_alone() {
+    fn known_words_are_base_edge_words_are_new_and_too_hard_ones_left_alone() {
         let world = World::new();
-        let visible = world.run(
-            vec![
-                item("门", "door", "A1", 1),
-                item("犹豫", "hesitate", "B1", 1),
-                item("憔悴", "gaunt", "C1", 1),
-                item("沉重", "heavy", "A2", 3),
-                item("安静", "quiet", "A2", 2),
-            ],
-            0,
+        let visible = world.run(edge_words(), 0);
+        // door/heavy/quiet are known (base, no hint); hesitate sits at the
+        // reader's edge (new, hinted once); gaunt is too hard to guess.
+        assert_eq!(
+            summary(&visible),
+            vec!["door:4", "hesitate:3", "heavy:4", "quiet:4", ":5"]
         );
-        assert_eq!(summary(&visible), vec!["hesitate:3", "quiet:3"]);
+        let hesitate = &visible[1];
+        assert!(hesitate.is_new && hesitate.needs_anchor && hesitate.gloss_ordinal.is_none());
         assert!(visible
             .iter()
-            .all(|item| item.needs_anchor && item.gloss_ordinal.is_none()));
+            .filter(|item| item.lemma != "hesitate")
+            .all(|item| !item.is_new && !item.needs_anchor));
+        assert!(visible[4].sentence);
+    }
+
+    #[test]
+    fn the_mode_picks_base_words_new_words_or_both() {
+        let mut world = World::new();
+        world.mode = WeaveMode::Consolidate;
+        assert_eq!(
+            summary(&world.run(edge_words(), 0)),
+            vec!["door:4", "heavy:4", "quiet:4", ":5"]
+        );
+        world.mode = WeaveMode::Stretch;
+        assert_eq!(summary(&world.run(edge_words(), 0)), vec!["hesitate:3"]);
+        assert_eq!(WeaveMode::parse(None), WeaveMode::Mixed);
+        assert_eq!(WeaveMode::parse(Some("stretch")), WeaveMode::Stretch);
+    }
+
+    #[test]
+    fn a_chapter_introduces_only_a_few_fresh_new_words() {
+        let world = World::new();
+        let quotes = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
+        let items: Vec<_> = quotes
+            .iter()
+            .enumerate()
+            .map(|(index, quote)| {
+                let mut item = item(quote, "hesitate", "B1", 1);
+                item.lemma = format!("word{index}");
+                item.english = item.lemma.clone();
+                item
+            })
+            .collect();
+        // Unknown to the frequency list, ranked by their B1 level: new words.
+        let visible = world.run(items, 0);
+        assert_eq!(visible.len(), MAX_FRESH_NEW_PER_SECTION);
+        assert!(visible.iter().all(|item| item.priority == 3));
     }
 
     #[test]
@@ -430,16 +595,16 @@ mod tests {
             .overrides
             .insert(("gaunt".into(), String::new()), false);
         world.overrides.insert(("door".into(), String::new()), true);
-        world.used_before.insert("quiet".into());
+        world.used_before.insert("hesitate".into());
         let visible = world.run(
             vec![
                 item("憔悴", "gaunt", "C1", 3),
                 item("门", "door", "A1", 1),
-                item("安静", "quiet", "A2", 1),
+                item("犹豫", "hesitate", "B1", 1),
             ],
             0,
         );
-        assert_eq!(summary(&visible), vec!["gaunt:1", "door:4", "quiet:2"]);
+        assert_eq!(summary(&visible), vec!["gaunt:1", "door:4", "hesitate:2"]);
         // A word the reader knows is drawn without a hint, so it needs no anchor.
         assert!(!visible[1].needs_anchor);
     }

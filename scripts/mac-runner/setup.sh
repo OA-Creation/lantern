@@ -125,6 +125,51 @@ stop_listeners() {
   [ -z "${p// /}" ] || sudo kill -KILL $p 2>/dev/null || true
   sleep 1
 }
+# A runner reads .env once, when it starts; the launcher keeps a copy of what
+# it read in .env.running. A runner that is up and whose .env has changed
+# since (or that has no copy: started before copies were kept) is stale.
+stale_runners() { # -> "repo lane" per line
+  local r l dir
+  for r in $(installed_repos); do for l in $ALL_LANES; do
+    [ -n "$(listener_of "$r" "$l")" ] || continue
+    dir=$(dir_of "$r" "$l")
+    sudo cmp -s "$dir/.env" "$dir/.env.running" || echo "$r $l"
+  done; done
+}
+listener_busy() { pgrep -P "$1" -f Runner.Worker >/dev/null 2>&1; } # listener pid
+# Stops one runner and leaves the others, and every job, alone: run.sh and
+# run-helper.sh above its listener first, or they would start it again.
+stop_runner() { # repo lane
+  local pid helper runsh i
+  pid=$(listener_of "$1" "$2"); [ -n "$pid" ] || return 0
+  helper=$(ps -o ppid= -p "$pid" | tr -d ' ')
+  runsh=$(ps -o ppid= -p "$helper" 2>/dev/null | tr -d ' ')
+  case "$(ps -o command= -p "$runsh" 2>/dev/null)" in *run.sh*) sudo kill -TERM "$runsh" 2>/dev/null || true ;; esac
+  case "$(ps -o command= -p "$helper" 2>/dev/null)" in *run-helper.sh*) sudo kill -TERM "$helper" 2>/dev/null || true ;; esac
+  sudo kill -TERM "$pid" 2>/dev/null || true
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    ps -p "$pid" >/dev/null 2>&1 || return 0
+    sleep 2
+  done
+  sudo kill -KILL "$pid" 2>/dev/null || true
+}
+# Restarts the stale runners that have no job; the busy ones are named and
+# left for the next start.
+stop_idle_stale() {
+  local r l pid busy=
+  while read -r r l; do
+    [ -n "$r" ] || continue
+    pid=$(listener_of "$r" "$l")
+    if [ -n "$pid" ] && listener_busy "$pid"; then
+      busy="$busy ${r#*/}（$(lane_word "$l")）"
+    else
+      echo "  重启空闲的 ${r#*/}（$(lane_word "$l")）"
+      stop_runner "$r" "$l"
+    fi
+  done <<<"$(stale_runners)"
+  [ -z "$busy" ] || echo "  正在跑检查、没重启：${busy}。它们空下来后再运行一次 bash setup.sh start"
+}
+
 # guard.sh keeps a place per running job in STATE (hold.<worker pid>) and
 # clears dead ones itself. LOCK is the one lock of the first guard, which jobs
 # that started under it may still hold.
@@ -265,6 +310,51 @@ write_path_file() { # runner dir
   sudo -u "$CI_USER" touch "$1/.env"
   sudo -u "$CI_USER" sed -i '' '/^PATH=/d' "$1/.env"
   echo "PATH=$JOB_PATH" | sudo -u "$CI_USER" tee -a "$1/.env" >/dev/null
+}
+
+# A job's actions come as tarballs from codeload.github.com. On 2026-12-07 this
+# Mac's line dropped for minutes at a time, and jobs failed before their first
+# step downloading actions/setup-node or rust-cache. With
+# ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE set, the runner takes an action from that
+# folder first (<owner>_<repo>_<sha>.tar.gz) and goes to the network only for
+# one it does not find there. One folder for every runner.
+ACTION_CACHE=$CI_HOME/action-archive-cache
+write_cache_env() { # runner dir
+  sudo -u "$CI_USER" sed -i '' '/^ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=/d' "$1/.env"
+  echo "ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=$ACTION_CACHE" | sudo -u "$CI_USER" tee -a "$1/.env" >/dev/null
+}
+# Fills the folder with the actions these runners have fetched before, at the
+# commit each tag pointed to then (from the workers' logs). A tag that moves
+# later is fetched from the network once, and the next start adds it here.
+# ACTION_CACHE_SEED=<dir> copies tarballs already downloaded elsewhere first.
+fill_action_cache() {
+  local urls u f n=0 bad=0
+  say "action 缓存：$ACTION_CACHE"
+  sudo -u "$CI_USER" mkdir -p "$ACTION_CACHE"
+  sudo chmod 755 "$ACTION_CACHE"
+  if [ -n "${ACTION_CACHE_SEED:-}" ]; then
+    for f in "$ACTION_CACHE_SEED"/*_*_*.tar.gz; do
+      [ -s "$f" ] && gzip -t "$f" 2>/dev/null || continue
+      sudo test -s "$ACTION_CACHE/$(basename "$f")" && continue
+      sudo install -o "$CI_USER" -g staff -m 644 "$f" "$ACTION_CACHE/" && n=$((n + 1))
+    done
+  fi
+  urls=$({ sudo sh -c "cat '$RUNNERS'/*/_diag/Worker_*.log" 2>/dev/null || true; } |
+    grep -oE 'https://codeload\.github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/tar\.gz/[0-9a-f]{40}' | sort -u || true)
+  for u in $urls; do
+    f=$(echo "$u" | sed -E 's|^https://codeload\.github\.com/([^/]+)/([^/]+)/tar\.gz/([0-9a-f]+)$|\1_\2_\3.tar.gz|')
+    sudo test -s "$ACTION_CACHE/$f" && continue
+    # The line drops for minutes: retry, and resume what was already fetched.
+    if sudo -u "$CI_USER" /bin/bash -c "cd '$ACTION_CACHE' &&
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -m 300 -C - -o '$f.part' '$u' &&
+        gzip -t '$f.part' && mv -f '$f.part' '$f' || { rm -f '$f.part'; exit 1; }"; then
+      n=$((n + 1))
+    else
+      bad=$((bad + 1))
+    fi
+  done
+  echo "  新增 $n 个，共 $(sudo find "$ACTION_CACHE" -name '*.tar.gz' | wc -l | tr -d ' ') 个，$(sudo du -sh "$ACTION_CACHE" | cut -f1)"
+  [ "$bad" = 0 ] || echo "  !! $bad 个没下载下来（网络），下次 start 再补；运行器会照常联网取它们"
 }
 
 install_guard() { # repo — root-owned hook files, one guard per lane; jobs read them fresh each time
@@ -433,6 +523,7 @@ both_lanes() { # repo
   # not restarted, and the order is part of "the same".
   install_guard "$1"
   for lane in $LANES; do write_path_file "$(dir_of "$1" "$lane")"; done
+  for lane in $LANES; do write_cache_env "$(dir_of "$1" "$lane")"; done
 }
 
 add_repo() { # repo
@@ -493,7 +584,12 @@ trap '' HUP
 # out later why a runner is not up: nobody sees this window.
 exec > >(tee -a "$HOME/mac-ci-launch.log") 2>&1
 echo "== $(date '+%Y-%m-%d %H:%M:%S') mac-ci.command"
-running() { ps -axww -o user=,command= | awk -v u="$(id -un)" '$1 == u && /Runner\.Listener/'; }
+# A listener's command line ends in "Runner.Listener run". This used to match
+# the bare name and was piped into `grep -F <dir>/bin/Runner.Listener`, whose
+# own command line (same user) matched too: every runner looked up, and the
+# launcher started none (2026-12-04, 2026-12-07). Match the full ending, and
+# test the list with `case`, which starts no process.
+running() { ps -axww -o user=,command= | awk -v u="$(id -un)" '$1 == u && /Runner\.Listener run$/'; }
 # Nothing runs yet, so any place is left from before.
 running | grep -q . || rm -rf /tmp/maple-mac-ci.lock /tmp/maple-mac-ci.d
 started=0
@@ -501,9 +597,11 @@ for dir in "$HOME"/runners/*/; do
   dir=${dir%/}
   [ -f "$dir/.runner" ] || continue
   # Only the runners that are not up: the others may be in the middle of a job.
-  running | grep -qF "$dir/bin/Runner.Listener" && continue
+  up=$(running)
+  case "$up" in *"$dir/bin/Runner.Listener run"*) continue ;; esac
   echo "启动 $(cat "$dir/.repo" 2>/dev/null || basename "$dir")（$(basename "$dir")）"
   mkdir -p "$dir/_diag"
+  cp -f "$dir/.env" "$dir/.env.running" 2>/dev/null || true # what this runner read (see stale_runners)
   (cd "$dir" && exec nohup nice -n 5 ./run.sh >>"$dir/_diag/terminal.log" 2>&1) &
   started=$((started + 1))
 done
@@ -527,6 +625,56 @@ CMD
   <key>RunAtLoad</key><true/>
 </dict></plist>
 PLIST
+  write_watch
+}
+
+# Runners that die while macci stays logged in (2026-12-08: a power cut, the
+# Mac on battery and the line down; every runner ended at 08:19 and none came
+# back for eight hours) are started again by a second agent of macci's: every
+# two minutes it looks for a registered runner with no process and, if there
+# is one, reopens the launcher, which starts only the missing ones. It needs
+# no password: it runs as macci, in macci's own session. `setup.sh stop`
+# leaves a marker that keeps it quiet until the next `start`. It reopens the
+# launcher at most once in ten minutes, so a runner that cannot stay up does
+# not fill macci's screen with Terminal windows.
+WATCH=$CI_HOME/mac-ci-watch.sh
+WATCH_AGENT=$CI_HOME/Library/LaunchAgents/dev.maple.macci.watch.plist
+STOPPED=$CI_HOME/.mac-ci-stopped
+write_watch() {
+  say "每 2 分钟检查一次：运行器掉了就自动重开（不用密码）"
+  sudo -u "$CI_USER" tee "$WATCH" >/dev/null <<WATCHSH
+#!/bin/bash
+[ -e "$STOPPED" ] && exit 0
+up=\$(ps -axww -o user=,command= | awk -v u="\$(id -un)" '\$1 == u && /Runner\\.Listener run\$/')
+missing=
+for dir in "\$HOME"/runners/*/; do
+  dir=\${dir%/}
+  [ -f "\$dir/.runner" ] || continue
+  case "\$up" in *"\$dir/bin/Runner.Listener run"*) ;; *) missing="\$missing \$(basename "\$dir")" ;; esac
+done
+[ -n "\$missing" ] || exit 0
+stamp=\$HOME/.mac-ci-watch.last
+if [ -e "\$stamp" ] && [ \$((\$(date +%s) - \$(stat -f %m "\$stamp"))) -lt 600 ]; then exit 0; fi
+touch "\$stamp"
+echo "== \$(date '+%Y-%m-%d %H:%M:%S') watch: not running:\$missing; reopening the launcher" >>"\$HOME/mac-ci-launch.log"
+/usr/bin/open -a Terminal "$LAUNCHER"
+WATCHSH
+  sudo chmod 755 "$WATCH"
+  sudo -u "$CI_USER" tee "$WATCH_AGENT" >/dev/null <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.maple.macci.watch</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$WATCH</string></array>
+  <key>StartInterval</key><integer>120</integer>
+  <key>RunAtLoad</key><false/>
+</dict></plist>
+PLIST
+  # Load it now into macci's session (a login loads it by itself later on).
+  local uid; uid=$(ci_uid)
+  sudo launchctl bootout "gui/$uid/dev.maple.macci.watch" 2>/dev/null || true
+  sudo launchctl bootstrap "gui/$uid" "$WATCH_AGENT" 2>/dev/null ||
+    echo "  !! 没能立刻加载（$CI_USER 下次登录时会自动加载）"
 }
 
 remove_legacy() { # the first draft kept lantern's runner in ~/actions-runner
@@ -679,6 +827,7 @@ start_runners() {
   sudo -v
   sudo launchctl print "gui/$uid" >/dev/null 2>&1 ||
     die "Mac CI 账户现在没登录：从菜单栏切换登录一次再回来，然后重跑这条命令。"
+  sudo rm -f "$STOPPED"
   before="$(env_sum) $(launcher_sum)"
   write_launcher
   for r in $(installed_repos); do
@@ -686,6 +835,7 @@ start_runners() {
     both_lanes "$r"
   done
   [ -z "$TGZ" ] || rm -rf "$(dirname "$TGZ")"
+  fill_action_cache
   install_turn
   install_keepawake
   allow_ui_tests
@@ -699,8 +849,14 @@ start_runners() {
   if [ "${before% *}" = "${after% *}" ] && [ "$have" != 0 ]; then
     restart=
   elif [ -n "$(worker_pids)" ]; then
-    say "有检查正在跑：不打断它，改过的运行器配置下次重启时生效"
+    say "有检查正在跑：不打断它，只重启配置改过且空闲的运行器"
     restart=
+  fi
+  # Also when nothing else changed: a runner left stale by an earlier start
+  # because it had a job then.
+  if [ -z "$restart" ] && [ "$have" != 0 ]; then
+    stop_idle_stale
+    have=$(count_words $(listener_pids))
   fi
   if [ -z "$restart" ]; then
     kill_orphan_guards
@@ -757,7 +913,7 @@ start_build_runners() { # uid -> starts every build runner that is not up
     sudo -u "$CI_USER" mkdir -p "$dir/_diag"
     sudo launchctl asuser "$uid" sudo -u "$CI_USER" -H /bin/bash -c \
       "export LANG=en_US.UTF-8 PATH=\"\$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\"
-       cd '$dir' && (exec nohup nice -n 5 ./run.sh >>_diag/terminal.log 2>&1 </dev/null &)" ||
+       cd '$dir' && { cp -f .env .env.running 2>/dev/null || true; } && (exec nohup nice -n 5 ./run.sh >>_diag/terminal.log 2>&1 </dev/null &)" ||
       echo "  ✗ 没能启动 ${r} 的$(lane_word "$l")运行器（原因见上一行）"
     n=$((n + 1))
   done; done
@@ -776,6 +932,8 @@ stop_runners() {
   need_maple
   local repos=${*:-$(installed_repos)} r
   for r in $repos; do set_route "$r" hosted; done
+  # Keeps the watch agent from starting them again (start removes it).
+  [ $# -ne 0 ] || ! ci_uid >/dev/null || sudo -u "$CI_USER" touch "$STOPPED"
   if [ $# -eq 0 ] && ci_uid >/dev/null && any_listener; then
     stop_listeners
     echo "运行器已全部停下。"
@@ -860,7 +1018,7 @@ set_limits() {
       busy) file=busy; case "$v" in off) ;; '' | *[!0-9]*) die "busy 要一个百分比（例如 67）或 off" ;; esac ;;
       typing) file=busy-typing; case "$v" in off) ;; '' | *[!0-9]*) die "typing 要一个百分比（例如 33）或 off" ;; esac ;;
       first) file=first; case "$v" in '' | *[!A-Za-z0-9._,-]*) die "first 要仓库名（不带所有者），逗号分隔，例如 first=lantern 或 first=lantern,XL_Translator；none 为平等轮流" ;; esac ;;
-      *) die "不认识的上限「$kv」。可用：builds=N slots=N cores=half|all|N busy=百分比|off typing=百分比|off first=仓库,仓库|none" ;;
+      *) die "不认识的上限「${kv}」。可用：builds=N slots=N cores=half|all|N busy=百分比|off typing=百分比|off first=仓库,仓库|none" ;;
     esac
     sudo mkdir -p "$LIBEXEC"
     echo "$v" | sudo tee "$LIBEXEC/$file.new" >/dev/null

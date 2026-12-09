@@ -85,12 +85,23 @@ pub(super) fn route_for_override(
 }
 
 /// Detect a lookup of one specific word ("这个单词是什么意思", "what does the
-/// word X mean"). Such questions mention vocabulary keywords but must not
-/// trigger a list-style vocabulary scan of the section or book.
+/// word X mean") or a comparison between specific words ("A 和 B 有什么区别").
+/// Such questions mention vocabulary keywords but must not trigger a list-style
+/// vocabulary scan of the section or book.
 pub(super) fn is_single_word_lookup(lower: &str) -> bool {
     let list_intent = [
         "哪些",
+        "哪几个",
         "列出",
+        "列一下",
+        "列举",
+        "找出",
+        "挑出",
+        "提取",
+        "生词表",
+        "难词表",
+        "词汇表",
+        "单词表",
         "都有什么",
         "list",
         "which words",
@@ -101,9 +112,50 @@ pub(super) fn is_single_word_lookup(lower: &str) -> bool {
     if list_intent {
         return false;
     }
-    if ["这个单词", "这个词", "那个单词", "那个词", "该词", "此词"]
-        .iter()
-        .any(|pattern| lower.contains(pattern))
+    if [
+        "这个单词",
+        "这个英文单词",
+        "这个英语单词",
+        "这个英文词",
+        "这个英语词",
+        "这个词",
+        "这个生词",
+        "这个难词",
+        "这个词语",
+        "那个单词",
+        "那个英文单词",
+        "那个英语单词",
+        "那个英文词",
+        "那个英语词",
+        "那个词",
+        "那个生词",
+        "那个难词",
+        "该词",
+        "该单词",
+        "此词",
+        "此单词",
+        "这两个词",
+        "这两个单词",
+        "两个词",
+        "两个单词",
+        "有什么区别",
+        "的区别",
+        "有什么不同",
+        "的不同",
+        "怎么区分",
+        "区分一下",
+        "对比一下",
+        "对比",
+        "相比",
+        "difference between",
+        "distinguish",
+        "compare",
+        " vs ",
+        "vs.",
+        "these two words",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
     {
         return true;
     }
@@ -183,9 +235,10 @@ pub(super) fn is_vocabulary_request(value: &str) -> bool {
     if !has_vocabulary_topic {
         return false;
     }
-    // A topic mention ("背单词", "词汇量") is not a request to scan the
-    // book. Only enter the extraction route when the reader asks for an
-    // operation on vocabulary, or sends a terse vocabulary-only request.
+    // A topic mention ("背单词", "词汇量") or a meaning question about one word
+    // is not a request to scan the chapter. Only enter the extraction route
+    // when the reader asks to list/extract vocabulary or sends a terse
+    // vocabulary-only request.
     [
         "哪些",
         "哪几个",
@@ -200,17 +253,16 @@ pub(super) fn is_vocabulary_request(value: &str) -> bool {
         "扫描",
         "标出",
         "划出",
-        "解释单词",
+        "生词表",
+        "难词表",
+        "词汇表",
+        "单词表",
         "解释难词",
         "解释词汇",
-        "讲解单词",
         "讲解难词",
         "讲解词汇",
-        "释义",
-        "怎么读",
-        "什么意思",
-        "什么词",
         "list",
+        "vocabulary list",
         "which words",
         "what words",
         "what are the difficult",
@@ -221,13 +273,14 @@ pub(super) fn is_vocabulary_request(value: &str) -> bool {
         "identify",
         "find",
         "scan",
-        "define",
     ]
     .iter()
     .any(|pattern| lower.contains(pattern))
         || [
             "难词",
             "生词",
+            "生词表",
+            "难词表",
             "重点词汇",
             "vocabulary",
             "difficult words",
@@ -365,6 +418,153 @@ pub(super) fn routing_instruction(value: &str) -> String {
     result
 }
 
+fn has_word_token(lower: &str, token: &str) -> bool {
+    let mut search_start = 0;
+    while let Some(pos) = lower[search_start..].find(token) {
+        let abs = search_start + pos;
+        let end = abs + token.len();
+        let before_ok = abs == 0 || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let after_ok = end == lower.len() || !lower.as_bytes()[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        search_start = end;
+    }
+    false
+}
+
+/// Explicit pointers to the text right in front of the reader ("这里", "这句",
+/// "这页"). When present, an open-looking question ("这里提到的他是谁") stays
+/// anchored to local context rather than widening to generic retrieval.
+fn is_local_deictic_reference(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    [
+        "这里",
+        "这句",
+        "这一句",
+        "本句",
+        "这页",
+        "这一页",
+        "本页",
+        "当前页",
+        "this sentence",
+        "this page",
+        "on this page",
+        "right here",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+        || has_word_token(&lower, "here")
+}
+
+/// Explicit back-reference to an earlier turn's quote, word, or passage
+/// ("刚才那句", "刚才那个词", "上面那段"). Keeps turn inheritance alive even
+/// after the reader has flipped to another chapter.
+pub(super) fn references_earlier_turn(instruction: &str) -> bool {
+    let lower = instruction.to_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    [
+        "刚才那",
+        "刚才的",
+        "刚刚那",
+        "刚刚的",
+        "刚才说",
+        "刚才提",
+        "上面那",
+        "上面的",
+        "上一段",
+        "上一句",
+        "上一轮",
+        "上一个词",
+        "上个词",
+        "上文那",
+        "前面那句",
+        "前面那段",
+        "前面那个词",
+        "之前那句",
+        "之前那段",
+        "之前那个词",
+    ]
+    .iter()
+    .any(|pattern| compact.contains(pattern))
+        || [
+            "that earlier sentence",
+            "that previous sentence",
+            "the earlier sentence",
+            "the previous sentence",
+            "that earlier passage",
+            "that previous passage",
+            "the earlier passage",
+            "the previous passage",
+            "that earlier word",
+            "that previous word",
+            "the earlier word",
+            "the previous word",
+            "the quote above",
+            "the passage above",
+            "the sentence above",
+            "the word above",
+            "just now",
+            "what we just",
+            "what you just",
+        ]
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+}
+
+/// Open-ended book questions that do not point at the current passage or
+/// chapter — asking who a character is ("达西是谁") or recalling earlier
+/// events ("前面发生了什么") — route to `ChatRoute::Generic` so book-wide
+/// retrieval (under spoiler protection) and `classify_ambiguous_intent` can run.
+fn is_open_book_question(value: &str) -> bool {
+    if is_local_deictic_reference(value)
+        || is_current_passage_request(value)
+        || references_earlier_turn(value)
+    {
+        return false;
+    }
+    let lower = value.to_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    [
+        "是谁",
+        "谁是",
+        "谁",
+        "之前",
+        "前面",
+        "前文",
+        "上次",
+        "以前",
+        "先前",
+        "此前",
+        "后来怎么了",
+        "后来",
+        "发生过什么",
+        "发生了什么",
+    ]
+    .iter()
+    .any(|pattern| compact.contains(pattern))
+        || [
+            "who is ",
+            "who was ",
+            "who are ",
+            "who's ",
+            "what happened before",
+            "what happened earlier",
+            "what happened previously",
+            "earlier in the",
+            "previously",
+            "last time",
+        ]
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+}
+
 pub(super) fn classify_chat_route(
     question: &str,
     current_section_index: Option<i64>,
@@ -405,11 +605,17 @@ pub(super) fn classify_chat_route(
             ChatRoute::WholeBook
         };
     }
+    if is_open_book_question(&instruction) {
+        return ChatRoute::Generic;
+    }
     if let Some(route) = inherited_route {
         return match (route, current_section_index) {
-            (ChatRoute::CurrentSection | ChatRoute::CurrentSectionVocabulary, None) => {
-                ChatRoute::CurrentSectionUnavailable
-            }
+            (
+                ChatRoute::CurrentSection
+                | ChatRoute::CurrentSectionVocabulary
+                | ChatRoute::CurrentSectionUnavailable,
+                None,
+            ) => ChatRoute::Generic,
             (ChatRoute::SelectedContext, _) => {
                 if is_vocabulary_request(&instruction) {
                     ChatRoute::SelectedContextVocabulary
@@ -464,7 +670,11 @@ pub(super) fn classify_chat_route(
         // "Explain this passage" with nothing selected: the visible reading
         // area IS the passage the user means.
         return if !has_viewport {
-            ChatRoute::CurrentSectionUnavailable
+            if current_section_index.is_some() {
+                ChatRoute::CurrentSectionUnavailable
+            } else {
+                ChatRoute::Generic
+            }
         } else if is_vocabulary_request(&instruction) {
             ChatRoute::ViewportContextVocabulary
         } else {
@@ -477,19 +687,19 @@ pub(super) fn classify_chat_route(
         } else if has_viewport {
             ChatRoute::ViewportContextVocabulary
         } else {
-            ChatRoute::CurrentSectionUnavailable
+            ChatRoute::Generic
         };
     }
     // No explicit scope, no selection, no inherited route: anchor to the
-    // current section rather than falling back to generic retrieval. A reader
-    // asking "what does this mean?" or "explain this" is always asking about
-    // what they are reading, not about the book in the abstract.
+    // current section when reading inside one, or the visible area; with
+    // neither (e.g. continuing a chat from the discussions page), fall back
+    // to generic book retrieval rather than CurrentSectionUnavailable.
     if current_section_index.is_some() {
         ChatRoute::CurrentSection
     } else if has_viewport {
         ChatRoute::ViewportContext
     } else {
-        ChatRoute::CurrentSectionUnavailable
+        ChatRoute::Generic
     }
 }
 
@@ -556,22 +766,19 @@ pub(super) fn inherited_route_from_previous_user(
         return None;
     }
     if is_current_section_request(&instruction) {
-        return Some(if current_section_index.is_none() {
-            ChatRoute::CurrentSectionUnavailable
+        return if current_section_index.is_none() {
+            None
         } else if is_vocabulary_request(&instruction) {
-            ChatRoute::CurrentSectionVocabulary
+            Some(ChatRoute::CurrentSectionVocabulary)
         } else {
-            ChatRoute::CurrentSection
-        });
+            Some(ChatRoute::CurrentSection)
+        };
     }
     if is_selected_context(&previous.content) {
         return Some(ChatRoute::SelectedContext);
     }
-    is_vocabulary_request(&instruction).then_some(if current_section_index.is_some() {
-        ChatRoute::CurrentSectionVocabulary
-    } else {
-        ChatRoute::CurrentSectionUnavailable
-    })
+    (is_vocabulary_request(&instruction) && current_section_index.is_some())
+        .then_some(ChatRoute::CurrentSectionVocabulary)
 }
 
 pub(super) fn route_name(route: ChatRoute) -> &'static str {
@@ -647,7 +854,34 @@ pub(super) fn has_whole_book_intent(value: &str) -> bool {
     .any(|pattern| lower.contains(pattern));
     // Unambiguous whole-book phrasing. These also defeat a local-scope
     // reading ("总结全书前半部分" mentioning a chapter as comparison).
-    const EXPLICIT_CHINESE_SCOPE: [&str; 6] = ["全书", "整本书", "整部", "全篇", "整篇", "全文"];
+    // "全文" is checked separately so local qualifiers like "本段全文",
+    // "这段全文", "这页全文", or "本章全文" do not trigger whole-book scope.
+    const EXPLICIT_CHINESE_BOOK_SCOPE: [&str; 5] = ["全书", "整本书", "整部", "全篇", "整篇"];
+    const LOCAL_FULL_TEXT_PHRASES: [&str; 23] = [
+        "本章全文",
+        "本章的全文",
+        "本章节全文",
+        "翻译本章全文",
+        "这章全文",
+        "这一章全文",
+        "当前章节全文",
+        "本节全文",
+        "这一节全文",
+        "本段全文",
+        "本段的全文",
+        "这段全文",
+        "这段的全文",
+        "这一段全文",
+        "这一段的全文",
+        "当前段落全文",
+        "当前段落的全文",
+        "这页全文",
+        "这页的全文",
+        "这一页全文",
+        "这一页的全文",
+        "本页全文",
+        "本页的全文",
+    ];
     const EXPLICIT_ENGLISH_SCOPE: [&str; 7] = [
         "whole book",
         "entire book",
@@ -661,9 +895,13 @@ pub(super) fn has_whole_book_intent(value: &str) -> bool {
     // in play — "full text" alone means the book, but "full text of this
     // chapter" must stay local, so these never defeat a local-scope reading.
     const LOOSE_ENGLISH_SCOPE: [&str; 2] = ["full text", "finale"];
-    let explicit_chinese_scope = EXPLICIT_CHINESE_SCOPE
+    let has_local_full_text = LOCAL_FULL_TEXT_PHRASES
         .iter()
         .any(|pattern| compact.contains(pattern));
+    let explicit_chinese_scope = EXPLICIT_CHINESE_BOOK_SCOPE
+        .iter()
+        .any(|pattern| compact.contains(pattern))
+        || (compact.contains("全文") && !has_local_full_text);
     let explicit_english_scope = EXPLICIT_ENGLISH_SCOPE
         .iter()
         .any(|pattern| lower.contains(pattern));
@@ -1521,5 +1759,115 @@ mod tests {
             assert!(!instruction.contains(quoted), "leaked {quoted}");
         }
         assert!(instruction.contains("这两处怎么对应"));
+    }
+
+    #[test]
+    fn open_character_and_recap_questions_route_to_generic_even_with_current_section() {
+        for question in [
+            "达西是谁？",
+            "前面发生了什么？",
+            "之前发生了什么？",
+            "上次他们见面说了什么？",
+            "以前是怎么回事？",
+            "后来怎么了？",
+            "Who is Darcy?",
+            "What happened earlier in the story?",
+        ] {
+            assert_eq!(
+                classify_chat_route(question, Some(3), None, true),
+                ChatRoute::Generic,
+                "with viewport: {question}"
+            );
+            assert_eq!(
+                classify_chat_route(question, Some(3), None, false),
+                ChatRoute::Generic,
+                "without viewport: {question}"
+            );
+        }
+        // Even after a chapter-scoped turn, asking who a character is breaks out to Generic.
+        assert_eq!(
+            classify_chat_route("达西是谁？", Some(3), Some(ChatRoute::CurrentSection), true),
+            ChatRoute::Generic
+        );
+    }
+
+    #[test]
+    fn local_eye_level_questions_stay_anchored_to_local_scope() {
+        for question in [
+            "这里讲了什么",
+            "这句什么意思",
+            "这页讲了什么",
+            "这里提到的他是谁？",
+            "本章讲了什么",
+        ] {
+            assert_eq!(
+                classify_chat_route(question, Some(3), None, false),
+                ChatRoute::CurrentSection,
+                "{question}"
+            );
+        }
+        // Passage phrasing ("这一段") routes through is_current_passage_request
+        // to the live viewport rather than Generic, matching existing passage tests.
+        assert_eq!(
+            classify_chat_route("这一段讲了什么", Some(3), None, true),
+            ChatRoute::ViewportContext
+        );
+    }
+
+    #[test]
+    fn missing_section_and_viewport_falls_back_to_generic_unless_chapter_explicit() {
+        assert_eq!(
+            classify_chat_route("外婆和林舟有哪些感人细节", None, None, false),
+            ChatRoute::Generic
+        );
+        assert_eq!(
+            classify_chat_route("继续聊聊这个主题", None, Some(ChatRoute::CurrentSection), false),
+            ChatRoute::Generic
+        );
+        // Explicitly asking for the current chapter without one still discloses unavailability.
+        assert_eq!(
+            classify_chat_route("总结这一章", None, None, false),
+            ChatRoute::CurrentSectionUnavailable
+        );
+    }
+
+    #[test]
+    fn english_word_meaning_and_comparison_are_not_vocabulary_scans() {
+        for question in [
+            "frugal 这个英文单词是什么意思？和 economical 有什么区别？",
+            "frugal 这个词怎么理解？",
+            "frugal 和 economical 有什么区别？",
+            "frugal 和 economical 对比一下",
+        ] {
+            assert!(!is_vocabulary_request(question), "{question}");
+            assert_ne!(
+                classify_chat_route(question, Some(3), None, false),
+                ChatRoute::CurrentSectionVocabulary,
+                "{question}"
+            );
+        }
+        for list_question in ["列出本章生词", "挑出本章难词", "找出本章生词", "本章生词表"] {
+            assert_eq!(
+                classify_chat_route(list_question, Some(3), None, false),
+                ChatRoute::CurrentSectionVocabulary,
+                "{list_question}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_full_text_phrases_do_not_trigger_whole_book() {
+        for question in ["翻译本段全文", "翻译这段全文", "翻译这页全文"] {
+            assert!(!has_whole_book_intent(question), "{question}");
+            assert_ne!(
+                classify_chat_route(question, Some(3), None, true),
+                ChatRoute::WholeBook,
+                "{question}"
+            );
+        }
+        assert_eq!(
+            classify_chat_route("翻译这页全文", Some(3), None, false),
+            ChatRoute::CurrentSection
+        );
     }
 }

@@ -202,6 +202,7 @@ The router's pages, generated from `src/App.tsx`:
 | `validation.rs` | Checks on incoming events |
 | `watcher.rs` | Watching the shared folder and triggering replay |
 | `writer.rs` | `SyncWriter`: the chokepoint every mutating command goes through |
+| `activity.rs` | The app-wide sync status in memory (the `sync-activity` event, `sync_activity` / `sync_now_all` read it); touches neither the sync folder nor the event format. Change it to change what the sync status shows |
 <!-- /map -->
 
 <!-- map: src-tauri/src/platform (dirs, *.rs) -->
@@ -235,6 +236,7 @@ The router's pages, generated from `src/App.tsx`:
 | `ocr-runtime/` | Building the OCR runtime package |
 | `perf/` | Performance probes and their budgets (`perf/README.md`) |
 | `codemods/` | One-off rewrites kept for the next drift (`icon-ladder.mjs`: icon sizes onto the six steps) |
+| `ai-eval/` | AI context regression scenarios (`npm run eval:ai`; JS mirror of the prompt assembly until `assemble_for_eval`, README) |
 | `motion/` | Phone motion probes run against the harness: frame timing for book open/close and page turns (`measure.cjs`), before/after frame captures (`shots.cjs`), and the page-misalignment repro (`repro-misalign.cjs`) |
 <!-- /map -->
 
@@ -346,8 +348,10 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 | `npm run build` | `tsc && vite build && npm run build:reader-assets && npm run check:reader-compat` |
 | `npm run build:reader-assets` | `node scripts/build-reader-assets.mjs` |
 | `npm run check:reader-compat` | `node scripts/check-reader-compat.mjs` |
+| `npm run check:agy` | `node scripts/agy-redflags.mjs` |
 | `npm run check:docs` | `node scripts/check-docs.mjs` |
 | `npm run check:design` | `node scripts/check-design.mjs` |
+| `npm run eval:ai` | `node scripts/ai-eval/run-eval.mjs --dry-run --fail-on-defect` |
 | `npm run test:unit` | `node --experimental-strip-types --test tests/*.test.ts` |
 | `npm run typecheck:tests` | `tsc --noEmit -p tsconfig.tests.json` |
 | `npm run smoke` | `vite --config vite.config.harness.ts` |
