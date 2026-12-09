@@ -107,7 +107,6 @@ impl SystemContent {
 /// it the rule invites agreement with readings that do not parse at all.
 const ANSWER_DISCIPLINE: &str = "\n\nWhen the user proposes a reading of their own, including a translation they call odd, do not treat it as a mistake to correct until you have tested it. Say in your first sentence whether their reading is grammatically possible — a different question from whether it is the right one here — and only then give the reading the context supports, with the reason. Never offer a fixed phrase, a collocation, or \"this is a common expression\" as proof that a competing parse is impossible: an idiom tells the user what is usual, not what the grammar permits. Before citing a missing word as proof against their reading, check whether the reading you favor leaves the same word missing. Treat \"I don't understand this sentence\" the same way whenever the sentence admits more than one reading. When their reading genuinely does not work, say so just as plainly: what is required is a verdict, not agreement.\n\nAnswer the specific gap the user names, not the general topic around it.\n\nWhen the user pushes back or asks again, treat your previous answer as having failed. Do not restate it in new wording or with more examples. Name the step they are challenging and address that step in your first sentence. If they ask why it is X and not Y, supply the evidence that rules Y out — citing a fixed phrase or a convention is not evidence.\n\nHold positions on evidence, not on pressure. Never invent a rule to defend an answer. If you cannot rule out the user's reading, say so plainly and separate what is structurally possible from what is the natural reading here and why. If they are right, say which sentence of yours was wrong, once — no repeated apologies, no re-running your whole earlier answer, and never concede merely because they are insistent. If they are wrong, say so directly and show what settles it. An argument that would apply just as well to your own reading is not an argument — drop it instead of hedging it into a tendency.\n\nMatch length to the question. Do not re-translate, re-quote, or re-explain what the user has already shown they understand, do not translate a sentence you already translated earlier in this conversation, and do not add example lists, tables, or alternative phrasings nobody asked for.";
 
-#[allow(clippy::too_many_arguments)]
 /// The spoiler guard's standing rule. Besides "don't reveal", it tells the
 /// model what to say when the question reaches past where the reader is:
 /// "you haven't read that far yet", not "the book doesn't mention it" — the
@@ -124,6 +123,7 @@ fn spoiler_guard_instruction(language: &str) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_chat_system_content(
     book_title: Option<&str>,
     book_author: Option<&str>,
