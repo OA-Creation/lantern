@@ -507,6 +507,7 @@
   "ai.aliasDisclosure.low.saveFailed": "Couldn't save that — try again.",
   "chats.noMessages": "Nothing said yet",
   "chats.openInReader": "Back to the book",
+  "chats.quoteBookGone": "That book is no longer in your library",
   "chats.rename": "Rename discussion",
   "chats.detailEmpty": "Nothing said yet",
   "chats.detailEmptySub": "Pick up where you left off.",

@@ -66,6 +66,7 @@ import {
   rangeLocale,
   sentenceContextForRange,
   serializableRect,
+  weaveQuoteOfRange,
   withInheritedContext,
   wordRangeAtPoint,
   type ReaderInteraction,
@@ -149,7 +150,16 @@ import ReaderLeftSide from "./reader/ReaderLeftSide";
 import { pagesLeftInSection } from "./reader/progress-readout";
 import ReaderBookmarkEar from "./reader/ReaderBookmarkEar";
 import { canFoldWithPage, foldedEar, isAnchorOffPage } from "./reader/answer-fold";
-import { clearStashedSelection, type StashedSelectionQuote } from "./reader/stashed-selection";
+import { clearStashedSelection } from "./reader/stashed-selection";
+import {
+  composerQuoteFromHandoff,
+  handoffFromInteraction,
+  handoffFromStashedSelection,
+  type AiHandoffExtra,
+  type AiHandoffPayload,
+  type AiHandoffSource,
+  type ComposerQuote,
+} from "../services/aiHandoff";
 import { placeOnPage } from "./reader/foliate-continuous-source";
 import { confirmsLeave, escapeStep } from "./reader/reader-escape";
 import { isSystemBack } from "../services/android-shell";
@@ -511,15 +521,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const [diagnosticsPanelOpen, setDiagnosticsPanelOpen] = useState(false);
   const [showStuckHint, setShowStuckHint] = useState(false);
   const [readerRect, setReaderRect] = useState<SerializableRect | null>(null);
-  const [aiContext, setAiContext] = useState<{
-    text: string;
-    cfi?: string;
-    analysis?: string;
-    focusWord?: string;
-    sentence?: string;
-    previousSentence?: string;
-    nextSentence?: string;
-  } | undefined>();
+  // What the AI panel is handed: always built by `services/aiHandoff.ts`.
+  const [aiContext, setAiQuote] = useState<ComposerQuote | undefined>();
   const [initialChatId, setInitialChatId] = useState<string | undefined>();
   const [aiStreaming, setAiStreaming] = useState(false);
   const [activeVocabCfi, setActiveVocabCfi] = useState<string | null>(null);
@@ -530,6 +533,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     context?: string;
     sentenceContext?: SelectionSentenceContext;
     cfi?: string;
+    weaveQuote?: string;
   } | null>(null);
   const [customAction, setCustomAction] = useState<{
     interaction: ReaderInteraction;
@@ -635,7 +639,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // composer can still offer it, until the reader changes chapter. Not on every
   // relocate: docking the AI panel on a wide touch screen reflows the page and
   // fires one, which would drop the quote the moment the composer opens.
-  const stashedSelectionRef = useRef<StashedSelectionQuote | undefined>(undefined);
+  const stashedSelectionRef = useRef<ComposerQuote | undefined>(undefined);
   // Every relocate: the jump pill's fade count, and the bookmark ear collecting
   // a learning card whose sentence the page turn took away (`answer-fold.ts`).
   const handleLocationChanged = useCallback(() => {
@@ -726,11 +730,40 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     location: currentCfiRef.current,
     viewportText: getViewportText()?.slice(0, 2000),
   }), [getViewportText]);
+  // Every quote the reader hands the AI panel goes through the factories in
+  // `services/aiHandoff.ts`; this adds where the reader is now.
+  // Read through a ref so the hand-off stays one function for the reader's
+  // life, and the key bindings holding it never rebind on a page turn.
+  const handoffPlaceRef = useRef<{ chapter?: string; sectionIndex?: number }>({});
+  useEffect(() => {
+    handoffPlaceRef.current = {
+      chapter: currentChapterTitle ?? undefined,
+      sectionIndex: currentSectionIndex >= 0 ? currentSectionIndex : undefined,
+    };
+  }, [currentChapterTitle, currentSectionIndex]);
+  const handOffToAi = useCallback((payload: AiHandoffPayload) => {
+    const place = handoffPlaceRef.current;
+    setAiQuote(composerQuoteFromHandoff({
+      ...payload,
+      chapter: payload.chapter ?? place.chapter,
+      sectionIndex: payload.sectionIndex ?? place.sectionIndex,
+    }));
+  }, []);
+  /** A hand-off straight from a reader interaction. `focusWord` is the word the
+   *  surface is about, when that is not the selection itself; the factory
+   *  still decides whether it is word-shaped. */
+  const setAiContext = useCallback(({ source, interaction, focusWord, ...extra }: {
+    source: AiHandoffSource;
+    interaction: ReaderInteraction;
+    focusWord?: string;
+  } & Omit<AiHandoffExtra, "focusWordFrom">) => {
+    handOffToAi(handoffFromInteraction(interaction, source, { ...extra, focusWordFrom: focusWord }));
+  }, [handOffToAi]);
   // The reader's live selection, for the AI composer to attach on its own.
   // Without this a selected sentence reached the model only if the reader
   // explicitly quoted it; a plain selection fell through to the whole viewport,
   // and the answer could not tell which sentence was being asked about.
-  const getSelectionQuote = useCallback((): StashedSelectionQuote | undefined => {
+  const getSelectionQuote = useCallback((): ComposerQuote | undefined => {
     try {
       const view = viewRef.current;
       for (const content of view?.renderer?.getContents?.() ?? []) {
@@ -740,12 +773,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         if (!range || !text) continue;
         const locale = rangeLocale(range, doc?.documentElement.lang || undefined);
         const sentenceContext = sentenceContextForRange(range, text, locale);
-        return {
+        return composerQuoteFromHandoff(handoffFromStashedSelection({
           text,
           cfi: view?.getCFI(content.index, cfiRangeOf(range)) || undefined,
-          focusWord: focusWordFor(text),
+          weaveQuote: weaveQuoteOfRange(range),
           ...sentenceContext,
-        };
+        }, "auto_selection"));
       }
       // Text books render directly inside the main document rather than a
       // foliate iframe, so pick up any active selection inside `.text-book-reader`.
@@ -757,11 +790,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       if (textRange && textSelection) {
         const locale = document.documentElement.lang || undefined;
         const sentenceContext = sentenceContextForRange(textRange, textSelection, locale);
-        return {
+        return composerQuoteFromHandoff(handoffFromStashedSelection({
           text: textSelection,
-          focusWord: focusWordFor(textSelection),
           ...sentenceContext,
-        };
+        }, "auto_selection"));
       }
     } catch {
       // A torn-down frame simply yields no selection.
@@ -2027,6 +2059,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         context: interaction.context,
         sentenceContext: selectionSentenceContextOf(interaction),
         cfi: interaction.location,
+        weaveQuote: interaction.weaveQuote,
       });
     } else if (actionId === "speak") {
       speakSelection(interaction.text, interaction.kind);
@@ -2034,10 +2067,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       void copyToClipboard(interaction.text);
     } else if (actionId === "ask_ai") {
       setAiContext({
-        text: interaction.text,
-        cfi: interaction.location || undefined,
-        focusWord: focusWordFor(interaction.text),
-        ...selectionSentenceContextOf(interaction),
+        source: "context_menu",
+        interaction,
+        sentenceContext: selectionSentenceContextOf(interaction),
       });
       setSidePanel("ai");
     } else if (actionId === "collect" && bookId) {
@@ -2093,6 +2125,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     supportsWordMarkers,
     t,
     setSidePanel,
+    setAiContext,
   ]);
   const handleOpenSearch = useCallback(() => {
     if (!supportsSearch) return;
@@ -2479,7 +2512,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     await refreshAnnotations();
   }, [bookId, refreshAnnotations]);
 
-  const consumeAiContext = useCallback(() => setAiContext(undefined), []);
+  const consumeAiContext = useCallback(() => setAiQuote(undefined), []);
 
   // Tapping a citation in an answer means "show me that passage", which on a
   // narrow screen it cannot do while the conversation is covering it. Nothing
@@ -4170,10 +4203,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           }}
           onQuote={() => {
             setAiContext({
-              text: contextMenu.text,
-              cfi: contextMenu.location || undefined,
-              focusWord: focusWordFor(contextMenu.text),
-              ...selectionSentenceContextOf(contextMenu),
+              source: "context_menu",
+              interaction: contextMenu,
+              sentenceContext: selectionSentenceContextOf(contextMenu),
             });
             openAiChat();
             setContextMenu(null);
@@ -4209,6 +4241,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               context: contextMenu.context,
               sentenceContext: selectionSentenceContextOf(contextMenu),
               cfi: contextMenu.location || undefined,
+              weaveQuote: contextMenu.weaveQuote,
             });
             setContextMenu(null);
           }}
@@ -4380,11 +4413,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             prepareDockMorph(source, sidePanel !== null);
             closeLearningCard(card.id);
             setAiContext({
-              text: quote,
+              source: "learning_card",
+              interaction: { ...card.interaction, text: quote },
               cfi,
-              analysis,
+              priorAnalysis: { kind: "learning_card", summary: analysis },
               focusWord: focusWord ?? focusWordFor(quote),
-              ...(sentenceContext ?? selectionSentenceContextOf(card.interaction)),
+              sentenceContext: sentenceContext ?? selectionSentenceContextOf(card.interaction),
             });
             openAiChat();
           }}
@@ -4424,14 +4458,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             cfi={customAction.interaction.location}
             customAction={customAction.action}
             onClose={() => setCustomAction(null)}
-            onAskFollowUp={(quote, cfi, focusWord, extra) => {
-              setAiContext({
-                text: quote,
-                cfi,
-                focusWord,
-                analysis: extra?.analysis,
-                ...extra?.sentenceContext,
-              });
+            weaveQuote={customAction.interaction.weaveQuote}
+            onAskFollowUp={(payload) => {
+              handOffToAi(payload);
               openAiChat();
             }}
           />
@@ -4453,14 +4482,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             : undefined}
           cfi={translation.cfi}
           onClose={() => setTranslation(null)}
-          onAskFollowUp={(quote, cfi, focusWord, extra) => {
-            setAiContext({
-              text: quote,
-              cfi,
-              focusWord,
-              analysis: extra?.analysis,
-              ...extra?.sentenceContext,
-            });
+          weaveQuote={translation.weaveQuote}
+          onAskFollowUp={(payload) => {
+            handOffToAi(payload);
             openAiChat();
           }}
         />
