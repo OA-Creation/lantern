@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import i18n from "../../i18n";
 import { createUuid } from "../../utils/randomUuid";
 import { clampGloss, condenseGloss, isShortGloss } from "./gloss.ts";
+import { triggerHaptic } from "../../services/haptics";
 
 export interface SaveVocabWordArgs {
   /**
@@ -88,17 +89,24 @@ export async function resolveVocabGloss({ word, contextSentence, gloss }: SaveVo
  */
 export async function saveVocabWord<T = unknown>(args: SaveVocabWordArgs) {
   const definition = await resolveVocabGloss(args);
-  return invoke<T>("add_vocab_word", {
-    bookId: args.bookId,
-    word: args.word,
-    definition,
-    contextSentence: args.contextSentence || null,
-    contextExplanation: args.contextExplanation || null,
-    cfi: args.cfi || null,
-    cardSnapshot: args.cardSnapshot || null,
-    source: args.source || null,
-    sourceLabel: args.sourceLabel || null,
-  });
+  try {
+    const saved = await invoke<T>("add_vocab_word", {
+      bookId: args.bookId,
+      word: args.word,
+      definition,
+      contextSentence: args.contextSentence || null,
+      contextExplanation: args.contextExplanation || null,
+      cfi: args.cfi || null,
+      cardSnapshot: args.cardSnapshot || null,
+      source: args.source || null,
+      sourceLabel: args.sourceLabel || null,
+    });
+    triggerHaptic("success");
+    return saved;
+  } catch (error) {
+    triggerHaptic("error");
+    throw error;
+  }
 }
 
 /** The selection menu's "save" — no long text to keep, so no explanation. */

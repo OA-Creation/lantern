@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
+use super::context::learner::LearnerSettings;
 use super::lookup::learning_card_memory_block;
 use super::prompt::{
     book_reference_block, checked_learning_text, explanation_matches_translation,
-    learning_language_strategy, normalized_explanation_mode, normalized_explanation_style,
-    strip_single_json_fence,
+    learning_language_strategy, strip_single_json_fence,
 };
 use super::stream::ensure_stream_credentials_ready;
 use super::ChatMessage;
@@ -116,7 +116,7 @@ struct RequestedLearningModule {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-struct LearningCardRequestShape {
+pub(super) struct LearningCardRequestShape {
     modules: Vec<RequestedLearningModule>,
     example_count: u64,
     key_term_count: u64,
@@ -999,6 +999,76 @@ fn learning_card_max_tokens(request: &LearningCardRequestShape) -> u32 {
     }
 }
 
+/// What the reader's side sends for one card.
+pub(super) struct LearningCardInput<'a> {
+    pub text: &'a str,
+    pub context: Option<&'a str>,
+    pub kind: &'a str,
+    pub book_title: Option<&'a str>,
+    pub book_author: Option<&'a str>,
+    pub chapter: Option<&'a str>,
+    pub card_config: &'a str,
+}
+
+/// The messages `ai_learning_card` sends, and the module shape its answer is
+/// checked against. Reads the reader's settings and, for a word, their own
+/// record of it as of `now_ms`; no network. The AI eval runs this too
+/// (`context/eval.rs`).
+pub(super) fn assemble_learning_card(
+    db: &Db,
+    input: &LearningCardInput<'_>,
+    now_ms: i64,
+) -> AppResult<(Vec<ChatMessage>, LearningCardRequestShape)> {
+    let kind = input.kind;
+    let mut request = learning_request_from_config(kind, input.card_config)?;
+    let learner = LearnerSettings::load(db);
+    // Word cards only. A phrase or a passage is almost never looked up at
+    // the same normalized text twice, and it never carries a mastery row.
+    let memory = (kind == "word")
+        .then(|| learning_card_memory_block(&db.reader(), input.text, now_ms))
+        .flatten();
+    suppress_redundant_translation(
+        &mut request,
+        &learner.explanation_mode,
+        &learner.cefr,
+        &learner.translation_language,
+    );
+    let mut system_prompt = learning_card_system_prompt(
+        kind,
+        &request,
+        &learner.explanation_mode,
+        &learner.cefr,
+        &learner.style,
+        &learner.translation_language,
+    )?;
+    if let Some(reference) =
+        book_reference_block(input.book_title, input.book_author, input.chapter)
+    {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&reference);
+    }
+    if let Some(memory) = memory {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&memory);
+    }
+    let user_payload = serde_json::json!({
+        "selectedText": input.text,
+        "surroundingContext": input.context,
+    });
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: system_prompt,
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: serde_json::to_string(&user_payload)
+                .map_err(|error| AppError::Other(error.to_string()))?,
+        },
+    ];
+    Ok((messages, request))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn ai_learning_card(
@@ -1039,76 +1109,19 @@ pub async fn ai_learning_card(
     if request_id.len() > 128 || request_id.trim().is_empty() {
         return Err(AppError::Other("AI_REQUEST_ID_INVALID".to_string()));
     }
-    let mut request = learning_request_from_config(&kind, &card_config)?;
-    let (cefr, explanation_mode, explanation_style, translation_language, memory) = {
-        let conn = db.reader();
-        let get = |key: &str| -> Option<String> {
-            conn.query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                rusqlite::params![key],
-                |row| row.get(0),
-            )
-            .ok()
-        };
-        let translation_language = get("translation_language")
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "zh".to_string());
-        // Word cards only. A phrase or a passage is almost never looked up at
-        // the same normalized text twice, and it never carries a mastery row.
-        let memory = (kind == "word")
-            .then(|| {
-                learning_card_memory_block(&conn, &text, crate::time::now_ms())
-            })
-            .flatten();
-        (
-            get("cefr_level").unwrap_or_else(|| "B1".to_string()),
-            normalized_explanation_mode(get("explanation_mode").as_deref()).to_string(),
-            normalized_explanation_style(get("explanation_style").as_deref()).to_string(),
-            translation_language,
-            memory,
-        )
-    };
-    suppress_redundant_translation(
-        &mut request,
-        &explanation_mode,
-        &cefr,
-        &translation_language,
-    );
-    let mut system_prompt = learning_card_system_prompt(
-        &kind,
-        &request,
-        &explanation_mode,
-        &cefr,
-        &explanation_style,
-        &translation_language,
+    let (messages, request) = assemble_learning_card(
+        &db,
+        &LearningCardInput {
+            text: &text,
+            context: context.as_deref(),
+            kind: &kind,
+            book_title: book_title.as_deref(),
+            book_author: book_author.as_deref(),
+            chapter: chapter.as_deref(),
+            card_config: &card_config,
+        },
+        crate::time::now_ms(),
     )?;
-    if let Some(reference) = book_reference_block(
-        book_title.as_deref(),
-        book_author.as_deref(),
-        chapter.as_deref(),
-    ) {
-        system_prompt.push_str("\n\n");
-        system_prompt.push_str(&reference);
-    }
-    if let Some(memory) = memory {
-        system_prompt.push_str("\n\n");
-        system_prompt.push_str(&memory);
-    }
-    let user_payload = serde_json::json!({
-        "selectedText": text,
-        "surroundingContext": context,
-    });
-    let messages = vec![
-        ChatMessage {
-            role: "system".to_string(),
-            content: system_prompt,
-        },
-        ChatMessage {
-            role: "user".to_string(),
-            content: serde_json::to_string(&user_payload)
-                .map_err(|error| AppError::Other(error.to_string()))?,
-        },
-    ];
     let max_tokens = learning_card_max_tokens(&request);
     ensure_stream_credentials_ready(&db, &secrets)?;
     let stream_event_name = format!("ai-learning-card-chunk-{request_id}");

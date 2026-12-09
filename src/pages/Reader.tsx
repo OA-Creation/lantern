@@ -80,7 +80,7 @@ import { useContextMarkState } from "./reader/useContextMarkState";
 import { highlightMutationPlan, highlightRemovalPlan } from "./reader/highlight-plans";
 import { useLearningCards } from "./reader/useLearningCards";
 import { readerMenuAction } from "./reader/menu-actions";
-import { getBook, markFinished, needsPreparation, retryPreparation, type Book } from "../hooks/useBooks";
+import { getBook, getCachedBook, markFinished, needsPreparation, retryPreparation, type Book } from "../hooks/useBooks";
 import { getAllSettings, getBookSettings } from "../hooks/useSettings";
 import type { Highlight } from "../hooks/useBookmarks";
 import { LearningCardController } from "../components/learning-card";
@@ -292,7 +292,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       console.error("Failed to open the main library:", error);
     });
   }, []);
-  const [book, setBook] = useState<Book | null>(null);
+  const [book, setBook] = useState<Book | null>(() => getCachedBook(bookId));
   // The shelf's 「整理好了」 has done its job once the book is open.
   const openedBookId = book?.id;
   useEffect(() => {
@@ -1891,10 +1891,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     dbSettingsLoadedRef.current = null;
     skipFrontMatterRef.current = true;
     setSettingsSettledBookId(null);
+    const cachedBook = getCachedBook(bookId);
     setLoading(true);
     setFailedBookId(null);
     setReaderError(null);
-    setBook(null);
+    setBook(cachedBook);
     resetAnnotationState();
     currentCfiRef.current = null;
     chaptersRef.current = [];
@@ -2192,7 +2193,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     bookReady,
     isTextBook,
     readerRetry,
-    settingsReady: settingsSettledBookId !== null && settingsSettledBookId === bookId,
+    settingsReady:
+      settingsSettledBookId !== null
+      && settingsSettledBookId === bookId
+      && !loading,
     skipFrontMatterRef,
     readerSettings,
     readerSettingsRef,
@@ -2585,7 +2589,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     onExport: openExport,
   }), [bookId, closeNarrowPanels, navigateToCfi, openExport, resolveExportChapter, selectedNoteAnchor]);
 
-  if (isAwaitingRoutedBook(loading, bookId, book?.id, failedBookId)) {
+  if (isAwaitingRoutedBook(loading && book?.id !== bookId, bookId, book?.id, failedBookId)) {
     return (
       <div className="flex flex-col items-center justify-center h-screen gap-3">
         <Spinner size="lg" className="text-text-muted" />
@@ -4024,7 +4028,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 the main window without replacing this reader window. */}
             <button
               type="button"
-              data-haptic="light"
               onClick={(event) => {
                 event.stopPropagation();
                 if (isStandaloneWindow) openMainLibrary();

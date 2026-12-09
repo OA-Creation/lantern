@@ -36,7 +36,6 @@ import {
   assemblePrompt as assembleMirror,
   chatRequestFor,
   estimateTokens,
-  RUST_ONLY_ENTRIES,
 } from "./prompt-builder.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -57,9 +56,8 @@ function assemblePrompt(repoRoot, books, scenario) {
   if (rustPrompts && chatRequestFor(books, scenario)) {
     throw new Error(`${scenario.id}: no Rust prompt in --rust-prompts; re-run --emit-requests`);
   }
-  // No mirror to fall back on: reported as needing the Rust prompts.
-  if (RUST_ONLY_ENTRIES.has(scenario.entry)) return null;
-  return { ...assembleMirror(repoRoot, books, scenario), source: "mirror" };
+  const mirrored = assembleMirror(repoRoot, books, scenario);
+  return mirrored ? { ...mirrored, source: "mirror" } : null;
 }
 
 const MISSING_CONTEXT_EXCUSES = [
@@ -233,6 +231,7 @@ export function summarizeResults(results) {
     failed,
     expectedDefects,
     staleExpectedDefects,
+    rustOnly,
     promptPassed,
     promptFailed,
   };
@@ -324,21 +323,26 @@ function buildScenarioResult(
   };
 }
 
-// A scenario only the Rust assembler can answer, in a run without
-// `--rust-prompts` (`npm run eval:ai`). Neither a pass nor a failure; CI's
-// Backend job and the live run check it with the Rust prompts.
+// A scenario whose JS mirror was removed: only `--rust-prompts` evaluates it.
 function rustOnlyResult(scenario) {
   return {
     id: scenario.id,
     category: scenario.category,
     entry: scenario.entry,
+    book: scenario.book,
     route: null,
     spoilerGuardActive: false,
     estTokens: 0,
     status: "rust_only",
-    promptPass: true,
     expectedDefect: false,
+    defectRef: null,
+    promptPass: true,
     promptFailures: [],
+    knownDefect: null,
+    responsePass: null,
+    responseFailures: null,
+    keywordChecked: false,
+    responsePreview: null,
     promptPreview: { systemHead: "", userHead: "" },
   };
 }
@@ -363,10 +367,10 @@ export function formatTextReport({ live, results, summary, fullPrompt }) {
   lines.push(`Mode: ${live ? "LIVE" : "DRY-RUN (no network, no model calls)"}`);
   const staleSuffix =
     summary.staleExpectedDefects > 0 ? ` | 已修好待删标记: ${summary.staleExpectedDefects}` : "";
+  const rustOnlySuffix =
+    summary.rustOnly > 0 ? ` | 需 --rust-prompts: ${summary.rustOnly}` : "";
   lines.push(
-    `Scenarios: ${summary.total} | PASS: ${summary.passed} | FAIL: ${summary.failed} | 已知缺陷: ${summary.expectedDefects}${staleSuffix}${
-      summary.rustOnly > 0 ? ` | 需 --rust-prompts: ${summary.rustOnly}` : ""
-    }`,
+    `Scenarios: ${summary.total} | PASS: ${summary.passed} | FAIL: ${summary.failed} | 已知缺陷: ${summary.expectedDefects}${staleSuffix}${rustOnlySuffix}`,
   );
   lines.push("");
   for (const r of results) {
@@ -435,7 +439,7 @@ async function main() {
   if (opts.emitRequests) {
     const requests = suite.scenarios.map((s) => chatRequestFor(suite.books, s)).filter(Boolean);
     fs.writeFileSync(opts.emitRequests, JSON.stringify(requests, null, 2));
-    console.log(`Wrote ${requests.length} chat requests to ${opts.emitRequests}`);
+    console.log(`Wrote ${requests.length} requests to ${opts.emitRequests}`);
     return;
   }
   if (opts.rustPrompts) {

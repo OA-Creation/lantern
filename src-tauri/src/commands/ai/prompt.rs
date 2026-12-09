@@ -53,7 +53,7 @@ pub(super) fn explanation_matches_translation(
     }
 }
 
-fn normalized_cefr_level(cefr: &str) -> &str {
+pub(super) fn normalized_cefr_level(cefr: &str) -> &str {
     if matches!(cefr, "A1" | "A2" | "B1" | "B2" | "C1" | "C2") {
         cefr
     } else {
@@ -74,12 +74,29 @@ const LEVEL_GOVERNS_LANGUAGE_ONLY: &str = " The level sets the language of the e
 /// off the shared exit of `explanation_strategy` rather than a language arm.
 const SHARED_PROSE_SHAPE: &str = "\n\nThese rules govern the shape of an explanation, never its coverage. They apply at every level and in every explanation style:\n— Open each module with the meaning itself, in one short clause. Do not open by ruling out another sense, by naming the part of speech, or by restating the question.\n— Order points by usefulness to a reader mid-sentence: what it means here, how to recognise it, what it goes with, then background and contrasts. Etymology and sense history come last, never first.\n— One point per entry in `details`. A point may be a full, formal sentence; it may not be two points joined by 而／其中／由于／从而／二者.\n— Parentheses may hold only pronunciation, an example, or the original English form. Never put the meaning itself, or an explanation, in parentheses.\n— When a grammatical or stylistic term is used, state the plain-language point first and name the term after it.\n— Put an English example on its own entry, followed by its Chinese rendering. Never trail an example after a sentence of analysis.";
 
+/// [`SHARED_PROSE_SHAPE`] for an answer written as running sentences (explain,
+/// a custom action). Same content rules; the card's vocabulary (`details`,
+/// modules) never reaches a prompt whose answer has none, so a model there is
+/// not led to invent a JSON card.
+const SHARED_PROSE_SHAPE_SENTENCES: &str = "\n\nThese rules govern the shape of an explanation, never its coverage. They apply at every level and in every explanation style:\n— Open with the meaning itself, in one short clause. Do not open by ruling out another sense, by naming the part of speech, or by restating the question.\n— Order points by usefulness to a reader mid-sentence: what it means here, how to recognise it, what it goes with, then background and contrasts. Etymology and sense history come last, never first.\n— One point per sentence. A sentence may be full and formal; it may not be two points joined by 而／其中／由于／从而／二者.\n— Parentheses may hold only pronunciation, an example, or the original English form. Never put the meaning itself, or an explanation, in parentheses.\n— When a grammatical or stylistic term is used, state the plain-language point first and name the term after it.\n— Give an English example a sentence of its own, followed by its Chinese rendering. Never trail an example after a sentence of analysis.";
+
+/// Which answer an explanation strategy is written for: the learning card's
+/// JSON modules, or plain sentences.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnswerShape {
+    Card,
+    Sentences,
+}
+
 /// The two style arms. Style governs how much background an explanation
 /// carries; the CEFR level governs the words it is carried in. The two are
 /// orthogonal, so both constants close with a floor: `thorough` may not trade
 /// coverage for brevity, and `essential` may not drop a point the sentence
 /// cannot be read without.
 const STYLE_THOROUGH: &str = "\n\nExplanation style: thorough. Cover the background as well as the use: etymology when it explains the current sense, register and how formal the word is, how the senses diverged, and how the word differs from its near-synonyms. Formal written Chinese is welcome here — long pre-nominal modifiers, nominal constructions such as 进行／作出／具有, and subordinate clauses are all allowed, as long as each entry still carries exactly one point. Never trade coverage for brevity.";
+
+/// [`STYLE_THOROUGH`] for a sentences answer: one point per sentence, not per entry.
+const STYLE_THOROUGH_SENTENCES: &str = "\n\nExplanation style: thorough. Cover the background as well as the use: etymology when it explains the current sense, register and how formal the word is, how the senses diverged, and how the word differs from its near-synonyms. Formal written Chinese is welcome here — long pre-nominal modifiers, nominal constructions such as 进行／作出／具有, and subordinate clauses are all allowed, as long as each sentence still carries exactly one point. Never trade coverage for brevity.";
 
 const STYLE_ESSENTIAL: &str = "\n\nExplanation style: essential. Cover only what the reader can act on in this sentence: what it means here, how to recognise it, and what it usually goes with. Leave out etymology, register notes, sense history, and synonym contrasts unless the sentence cannot be understood without them. Write short Chinese sentences, lead with verbs, and avoid nominal constructions such as 进行／作出／具有. Never leave out a point the reader needs to read this sentence.";
 
@@ -95,7 +112,18 @@ fn above_level_gloss_rule(level: &str, chinese_gloss_allowed: bool) -> String {
     format!(" When an explanation needs a word above CEFR {level}, keep the accurate word and gloss it where it appears — {gloss} when the gloss is two or three words, otherwise as its own short sentence immediately after. Never leave an above-level word unglossed, and never replace it with a vaguer one.")
 }
 
+/// The explanation rules for the learning card's JSON modules.
 pub(super) fn explanation_strategy(mode: &str, cefr: &str, style: &str) -> String {
+    strategy_for(mode, cefr, style, AnswerShape::Card)
+}
+
+/// The explanation rules for an answer written as sentences (explain, a
+/// custom action): the card's content rules without its JSON vocabulary.
+pub(super) fn sentences_explanation_strategy(mode: &str, cefr: &str, style: &str) -> String {
+    strategy_for(mode, cefr, style, AnswerShape::Sentences)
+}
+
+fn strategy_for(mode: &str, cefr: &str, style: &str, shape: AnswerShape) -> String {
     let level = normalized_cefr_level(cefr);
     // Wording only: sentence length, register, and vocabulary range. Anything
     // that would limit what gets covered belongs to the density settings.
@@ -120,25 +148,33 @@ pub(super) fn explanation_strategy(mode: &str, cefr: &str, style: &str) -> Strin
         _ if level == "B2" => format!(
             "Use adaptive bilingual explanation: clear CEFR B2 English is primary; add brief Chinese (Simplified) only where an abstract point could be misunderstood. {english_constraint} Do not mechanically duplicate sentences."
         ),
+        _ if shape == AnswerShape::Sentences => format!(
+            "Use English as the explanation language at CEFR {level}, with precise wording appropriate to that level. {english_constraint} Do not add a separate Chinese gloss."
+        ),
         _ => format!(
             "Use English as the explanation language at CEFR {level}, with precise wording appropriate to that level. {english_constraint} Put Chinese only in the requested target_translation module; do not add a separate Chinese gloss to explanation modules."
         ),
     };
     // Style is orthogonal to the explanation language: an English-only mode
     // still gets its style arm, and the level still governs wording alone.
-    let style_rules = match normalized_explanation_style(Some(style)) {
-        "essential" => STYLE_ESSENTIAL,
-        _ => STYLE_THOROUGH,
+    let style_rules = match (normalized_explanation_style(Some(style)), shape) {
+        ("essential", _) => STYLE_ESSENTIAL,
+        (_, AnswerShape::Card) => STYLE_THOROUGH,
+        (_, AnswerShape::Sentences) => STYLE_THOROUGH_SENTENCES,
+    };
+    let prose_shape = match shape {
+        AnswerShape::Card => SHARED_PROSE_SHAPE,
+        AnswerShape::Sentences => SHARED_PROSE_SHAPE_SENTENCES,
     };
     // Chinese explanations have no English level to fall short of.
     if mode == "chinese" {
-        return format!("{strategy}{SHARED_PROSE_SHAPE}{style_rules}");
+        return format!("{strategy}{prose_shape}{style_rules}");
     }
     // An English-only mode stays English-only: its gloss is simpler English.
     let chinese_gloss_allowed =
         mode == "adaptive_bilingual" && matches!(level, "A1" | "A2" | "B1" | "B2");
     format!(
-        "{strategy}{LEVEL_GOVERNS_LANGUAGE_ONLY}{}{SHARED_PROSE_SHAPE}{style_rules}",
+        "{strategy}{LEVEL_GOVERNS_LANGUAGE_ONLY}{}{prose_shape}{style_rules}",
         above_level_gloss_rule(level, chinese_gloss_allowed),
     )
 }
@@ -158,6 +194,24 @@ pub(super) fn learning_language_strategy(
         "Learner level: {level}. Explanation mode: {}. Translation language: {translation}. The translation language applies only to the requested target_translation module; do not let it change the explanation language. {}",
         normalized_explanation_mode(Some(mode)),
         explanation_strategy(mode, level, style),
+    )
+}
+
+/// [`learning_language_strategy`] for an answer written as sentences (a
+/// custom action): the translation language only matters when the action
+/// asks for a translation, and there is no module to point at.
+pub(super) fn sentences_learning_language_strategy(
+    mode: &str,
+    cefr: &str,
+    style: &str,
+    translation_language: &str,
+) -> String {
+    let level = normalized_cefr_level(cefr);
+    let translation = language_name(translation_language);
+    format!(
+        "Learner level: {level}. Explanation mode: {}. Translation language: {translation}. Use the translation language only for a translation the requirement asks for; do not let it change the explanation language. {}",
+        normalized_explanation_mode(Some(mode)),
+        sentences_explanation_strategy(mode, level, style),
     )
 }
 
@@ -443,6 +497,70 @@ mod tests {
         assert!(!essential.contains(THOROUGH_MARKER));
         // The translation caveat survives moving ahead of the strategy block.
         assert!(essential.contains("applies only to the requested target_translation module"));
+    }
+
+    /// Words that only mean something inside the learning card's JSON.
+    const CARD_VOCABULARY: [&str; 3] = ["details", "module", "target_translation"];
+
+    #[test]
+    fn a_sentences_answer_never_hears_about_card_fields() {
+        for mode in [
+            "english_by_level",
+            "adaptive_bilingual",
+            "chinese",
+            "damaged",
+        ] {
+            for level in ["A1", "A2", "B1", "B2", "C1", "C2", "x"] {
+                for style in ["thorough", "essential"] {
+                    for strategy in [
+                        sentences_explanation_strategy(mode, level, style),
+                        sentences_learning_language_strategy(mode, level, style, "zh"),
+                    ] {
+                        for word in CARD_VOCABULARY {
+                            assert!(
+                                !strategy.contains(word),
+                                "{mode}/{level}/{style} mentions {word}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sentences_answer_keeps_the_card_content_rules() {
+        for mode in ["english_by_level", "adaptive_bilingual", "chinese"] {
+            for level in ["A1", "B2", "C1"] {
+                for style in ["thorough", "essential"] {
+                    let card = explanation_strategy(mode, level, style);
+                    let sentences = sentences_explanation_strategy(mode, level, style);
+                    for rule in [
+                        "These rules govern the shape of an explanation",
+                        "with the meaning itself, in one short clause",
+                        "Order points by usefulness to a reader mid-sentence",
+                        "Parentheses may hold only pronunciation, an example, or the original English form.",
+                        "state the plain-language point first and name the term after it",
+                    ] {
+                        assert!(card.contains(rule), "card {mode}/{level}/{style}: {rule}");
+                        assert!(
+                            sentences.contains(rule),
+                            "sentences {mode}/{level}/{style}: {rule}"
+                        );
+                    }
+                    assert!(sentences.contains("One point per sentence."));
+                    // Language, level and style arms are shared, not rewritten.
+                    assert_eq!(
+                        card.contains("not how much is explained"),
+                        sentences.contains("not how much is explained")
+                    );
+                    assert_eq!(
+                        card.contains(THOROUGH_MARKER),
+                        sentences.contains(THOROUGH_MARKER)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

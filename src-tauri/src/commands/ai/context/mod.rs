@@ -7,3 +7,4 @@ pub(super) mod chat;
 mod eval;
 pub(super) mod language;
 pub(crate) mod learner;
+pub(super) mod retrieval;

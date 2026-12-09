@@ -418,7 +418,7 @@ where
     F: FnMut(Vec<ChatMessage>) -> Fut,
     Fut: Future<Output = AppResult<String>>,
 {
-    let learner = LearnerSettings::load(&db.reader());
+    let learner = LearnerSettings::load(db);
     let variant = cache_variant(&learner);
     let english = learner.explains_in_english();
     for chunk in chunks {
@@ -517,7 +517,7 @@ fn visible_for(db: &Db, book_id: &str, section_index: i64) -> AppResult<Vec<Visi
     let conn = db.reader();
     // Rows in the other explanation language stay cached for when the
     // reader switches back, but are not drawn.
-    let variant = cache_variant(&LearnerSettings::load(&conn));
+    let variant = cache_variant(&LearnerSettings::from_conn(&conn));
     let mut statement = conn.prepare(
         "SELECT chunk_char_start, items_json, chunk_hash FROM sentence_gloss_cache
          WHERE book_id = ?1 AND section_index = ?2 AND prompt_version = ?3
@@ -920,7 +920,7 @@ mod tests {
         let (_dir, db) = setup();
         set(&db, &[("language", "zh"), ("cefr_level", "B1")]);
         let sentences = vec!["One.".to_string()];
-        let learner = LearnerSettings::load(&db.reader());
+        let learner = LearnerSettings::load(&db);
         assert_eq!(
             prompt_for(&sentences, &learner)[0].content,
             prompt(&sentences)[0].content

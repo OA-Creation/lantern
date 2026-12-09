@@ -146,7 +146,7 @@ pub fn prompt(chunk: &PreglossChunk) -> Vec<ChatMessage> {
 /// filters what the model listed, so a reader below B1 would never see the
 /// B1 words; their list starts at their own level.
 pub(crate) fn superset_level(learner: &LearnerSettings) -> &'static str {
-    CEFR_LEVELS[cefr_rank(learner.cefr).min(cefr_rank("B1"))]
+    CEFR_LEVELS[cefr_rank(&learner.cefr).min(cefr_rank("B1"))]
 }
 
 /// What besides the chunk's text changes the answer: the gloss language and
@@ -380,7 +380,7 @@ where
     F: FnMut(Vec<ChatMessage>) -> Fut,
     Fut: Future<Output = AppResult<String>>,
 {
-    let learner = LearnerSettings::load(&db.reader());
+    let learner = LearnerSettings::load(db);
     let variant = cache_variant(&learner);
     let english = learner.explains_in_english();
     let mut results = Vec::with_capacity(chunks.len());
@@ -845,7 +845,7 @@ mod tests {
 
     fn system_for(db: &Db) -> String {
         let chunk = chunk_section(&[block(PASSAGE, 0)], CHUNK_TOKEN_BUDGET).remove(0);
-        prompt_for(&chunk, &LearnerSettings::load(&db.reader())).remove(0).content
+        prompt_for(&chunk, &LearnerSettings::load(db)).remove(0).content
     }
 
     #[test]
@@ -858,7 +858,7 @@ mod tests {
             "You prepare reading glosses for a Chinese adult reading an English book."
         ));
         assert!(system_for(&db).contains("a B1-level reader"));
-        assert_eq!(cache_variant(&LearnerSettings::load(&db.reader())), None);
+        assert_eq!(cache_variant(&LearnerSettings::load(&db)), None);
     }
 
     /// The B1 superset is filtered locally by the reader's own level; a

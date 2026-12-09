@@ -107,7 +107,7 @@ pub fn item_difficulty(item: &PreglossItem, rank: Option<u32>) -> f64 {
 }
 
 pub(crate) fn declared_level(conn: &Connection) -> String {
-    LearnerSettings::load(conn).cefr.to_string()
+    LearnerSettings::from_conn(conn).cefr
 }
 
 /// θ is not stored. It is the declared level's seed with every verdict that
@@ -255,7 +255,7 @@ fn cached_items(
 ) -> AppResult<Vec<(Option<i64>, PreglossItem)>> {
     // Rows of another gloss language or superset level stay cached for when
     // the reader switches back, but are not drawn.
-    let variant = cache_variant(&LearnerSettings::load(conn));
+    let variant = cache_variant(&LearnerSettings::from_conn(conn));
     let mut statement = conn.prepare(
         "SELECT chunk_char_start, items_json, chunk_hash FROM pregloss_cache
          WHERE book_id = ?1 AND section_index = ?2 AND prompt_version = ?3

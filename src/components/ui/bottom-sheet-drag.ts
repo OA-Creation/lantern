@@ -67,3 +67,9 @@ export function sheetRecedeProgress(
   if (!drag || drag.startHeight <= 0) return rest;
   return Math.min(1, Math.max(0, (rest * drag.visibleHeight) / drag.startHeight));
 }
+
+/** Which detent stop a live drag height currently sits in (half vs full), for越档 haptic tick. */
+export function sheetDetentZone(visibleHeight: number, containerHeight: number): SheetDetent {
+  const half = containerHeight * HALF_FRACTION;
+  return visibleHeight > (half + containerHeight) / 2 ? "full" : "half";
+}

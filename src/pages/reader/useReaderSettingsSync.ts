@@ -18,9 +18,6 @@ import type {
   ReadingMode,
   ScrollChapterJoin,
 } from "../../components/ReaderSettings";
-
-/** Every page-turn animation, in the order the pickers list them. */
-export const PAGE_TURN_ANIMATIONS: readonly PageTurnAnimation[] = ["slide", "cover", "book", "vertical", "fade", "none"];
 import {
   defaultFontSizeFor,
   getDefaultReaderTheme,
@@ -49,6 +46,38 @@ import {
   type PerBookReaderSettings,
   type ReaderSettingsPromotionUndo,
 } from "./reader-settings-scope.ts";
+
+/** Every page-turn animation, in the order the pickers list them (P2 default, P1, P3). */
+export const PAGE_TURN_ANIMATIONS: readonly PageTurnAnimation[] = ["cover", "slide", "light"];
+
+/** Default page-turn style for new installs and unknown stored values (P2 覆盖). */
+export const DEFAULT_PAGE_TURN_ANIMATION: PageTurnAnimation = "cover";
+
+/**
+ * Migrates stored `page_turn_animation` values (including retired styles from
+ * older versions and any corrupt/unknown value) to one of the three current
+ * styles (`cover` | `slide` | `light`), never throwing.
+ */
+export function migratePageTurnAnimation(
+  value: string | null | undefined,
+  fallback: PageTurnAnimation = DEFAULT_PAGE_TURN_ANIMATION,
+): PageTurnAnimation {
+  switch (value) {
+    case "cover":
+    case "slide":
+    case "light":
+      return value;
+    case "book":
+      return "cover";
+    case "vertical":
+      return "slide";
+    case "fade":
+    case "none":
+      return "light";
+    default:
+      return fallback;
+  }
+}
 
 // Exported so the handful of places that need to write one of these settings
 // outside a full diff — the chapter-end hint's own "don't show again", which
@@ -120,9 +149,8 @@ function pageTurnAnimationSetting(
   value: string | undefined,
   fallback: PageTurnAnimation,
 ): PageTurnAnimation {
-  return (PAGE_TURN_ANIMATIONS as readonly string[]).includes(value ?? "")
-    ? value as PageTurnAnimation
-    : fallback;
+  if (value === undefined) return fallback;
+  return migratePageTurnAnimation(value, DEFAULT_PAGE_TURN_ANIMATION);
 }
 
 function scrollChapterJoinSetting(
@@ -186,7 +214,7 @@ export function createDefaultReaderSettings(): ReaderSettingsState {
     narrowFontShrink: !isPhoneFormFactor(),
     readingMode: defaultReadingModeFor(isPhoneFormFactor()),
     pageColumns: 2,
-    pageTurnAnimation: "slide",
+    pageTurnAnimation: DEFAULT_PAGE_TURN_ANIMATION,
     scrollChapterJoin: "continuous",
     showChapterProgress: true,
     showBookProgress: true,
@@ -274,8 +302,8 @@ export function resolveReaderSettings(
       perBookSettings[perBookSettingKeys.readingMode],
       readingModeSetting(
         globalSettings.reading_mode,
-        // Until App writes it down, a device already reading keeps pages.
-        readingModeSetting(readingModeDefaultRows(globalSettings)?.reading_mode, defaults.readingMode),
+        // Until App writes it down, a v1 phone reader who never picked keeps scrolling.
+        readingModeSetting(readingModeDefaultRows(globalSettings, isPhoneFormFactor())?.reading_mode, defaults.readingMode),
       ),
     ),
     pageTurnAnimation: pageTurnAnimationSetting(globalSettings.page_turn_animation, previous.pageTurnAnimation),

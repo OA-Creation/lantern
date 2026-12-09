@@ -1,0 +1,240 @@
+//! Retrieval for a question about the book, shared by chat and X-Ray: resolve
+//! the names in it (taught and automatic aliases, under the reading cutoff),
+//! then search the index — hybrid when the book has vectors, BM25 otherwise —
+//! or, when the caller decided the whole book fits, take all of it.
+
+use super::super::chat::retrieval_queries;
+use super::chat::ChatEnv;
+use crate::ai::grounding::{self, aliases::AliasResolution, retrieve::SpoilerCutoff, RetrievedChunk};
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
+
+/// How one question is searched.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::commands::ai) struct RetrievalPlan {
+    /// Token budget for the excerpts.
+    pub budget: usize,
+    /// Reading-protection cutoff; `None` searches the whole book.
+    pub cutoff: Option<SpoilerCutoff>,
+    /// The reader turned vector retrieval on (`ai_vector_retrieval`).
+    pub vector_enabled: bool,
+    /// Inject the whole book (up to the cutoff) instead of searching.
+    pub full_text: bool,
+}
+
+/// Find the excerpts that answer `question`, and who its names were taken to
+/// mean. `on_aliases` hears the resolution as soon as it is known and again if
+/// description matching (which needs the query vector) adds to it, so a
+/// caller can tell the reader before the search finishes.
+pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
+    db: &Db,
+    env: &E,
+    book_id: &str,
+    question: &str,
+    plan: RetrievalPlan,
+    on_aliases: &mut (dyn FnMut(&AliasResolution) + Send),
+) -> AppResult<(Vec<RetrievedChunk>, AliasResolution)> {
+    let RetrievalPlan {
+        budget,
+        cutoff,
+        vector_enabled,
+        full_text,
+    } = plan;
+    // Zero-model-call, so it runs whatever strategy this turn uses: the reader
+    // gets the same "who did you mean" disclosure either way (only the lexical
+    // arm below ever consults it).
+    let mut alias_resolution = {
+        let conn = db.reader();
+        grounding::aliases::resolve_with_cutoff(&conn, book_id, question, cutoff)?
+    };
+    on_aliases(&alias_resolution);
+    let (vector_query, mut lexical_query) = retrieval_queries(question, &alias_resolution);
+    let query_vector = if vector_enabled && !full_text {
+        env.query_embedding(book_id, vector_query.clone()).await
+    } else {
+        None
+    };
+    // Pass two. `kind = 'description'` rows ("那个爱占小便宜的牧师") cannot be
+    // found by the substring scan above, so they are matched by cosine
+    // similarity — only possible once the query vector exists. When there is
+    // no vector (full text, vector retrieval off, an unembedded book, a failed
+    // embedding call) description matching does not happen this turn; it is
+    // never worth a second network call.
+    let matched_descriptions = match query_vector.as_deref() {
+        Some(vector) => {
+            let conn = db.reader();
+            grounding::aliases::resolve_descriptions_with_cutoff(
+                &conn,
+                book_id,
+                vector,
+                &mut alias_resolution,
+                cutoff,
+            )
+            .unwrap_or_else(|error| {
+                log::warn!("description alias resolution failed: {error}");
+                false
+            })
+        }
+        None => false,
+    };
+    if matched_descriptions {
+        // Pass two only adds canonicals, so the lexical query is recomputed by
+        // the same rule. `vector_query` is not: the embedding is already made,
+        // and by `retrieval_queries`' contract it was never the expansion.
+        lexical_query = retrieval_queries(question, &alias_resolution).1;
+        on_aliases(&alias_resolution);
+    }
+    let db = db.clone();
+    let book_id = book_id.to_string();
+    let excerpts = tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.reader();
+        if full_text {
+            return grounding::retrieve::retrieve_all(&conn, &book_id, cutoff);
+        }
+        if let Some(query_vector) = query_vector {
+            match grounding::vector::hybrid_retrieve(
+                &conn,
+                &book_id,
+                &lexical_query,
+                &query_vector,
+                budget,
+                cutoff,
+            ) {
+                Ok(excerpts) => return Ok(excerpts),
+                Err(error) => {
+                    log::warn!("grounding hybrid retrieval failed, using BM25: {error}");
+                }
+            }
+        }
+        grounding::retrieve(&conn, &book_id, &lexical_query, budget, cutoff)
+    })
+    .await
+    .map_err(|error| AppError::Other(error.to_string()))??;
+    Ok((excerpts, alias_resolution))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use rusqlite::params;
+
+    use super::*;
+    use crate::ai::grounding::segment::{segment_for_fts, SegmentMode};
+    use crate::commands::ai::chat::AliasDisclosurePayload;
+    use crate::commands::ai::intent::IntentScope;
+
+    struct Offline;
+
+    impl ChatEnv for Offline {
+        fn classify_intent(&self, _: &str) -> impl Future<Output = Option<IntentScope>> + Send {
+            std::future::ready(None)
+        }
+        fn query_embedding(
+            &self,
+            _: &str,
+            _: String,
+        ) -> impl Future<Output = Option<Vec<f32>>> + Send {
+            std::future::ready(None)
+        }
+        fn alias_disclosed(&self, _: &AliasDisclosurePayload) {}
+        fn grounding_status(&self, _: &str) {}
+        fn schedule_index(&self, _: &str) {}
+    }
+
+    fn library() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id, title, author, file_path, format, render_format,
+                                    progress, created_at, updated_at)
+                 VALUES ('b1', 'Pride and Prejudice', 'Jane Austen', '/tmp/b1', 'epub', 'epub',
+                         0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            // Leave a chunk gap between c0 and the unrelated chunk so
+            // `retrieve_ranked`'s ±1 same-section neighbor merge keeps c0
+            // separate while `full_text` still sees both section-0 chunks.
+            for (index, section, text) in [
+                (0, 0, "Mr. Darcy walked into the room and said nothing."),
+                (2, 0, "The weather at Netherfield was fine."),
+                (3, 3, "Mr. Darcy wrote a long letter."),
+            ] {
+                let id = format!("c{index}");
+                conn.execute(
+                    "INSERT INTO book_chunks_fts (seg_text, seg_context, chunk_id, book_id)
+                     VALUES (?1, '', ?2, 'b1')",
+                    params![segment_for_fts(text, SegmentMode::Index), id],
+                )
+                .unwrap();
+                let fts_rowid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO book_chunks
+                         (id, book_id, chunk_index, section_index, section_title, text, snippet,
+                          token_estimate, created_at, fts_rowid)
+                     VALUES (?1, 'b1', ?2, ?3, 'Chapter', ?4, ?4, 20, 0, ?5)",
+                    params![id, index, section, text, fts_rowid],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO book_person_aliases
+                     (id, book_id, canonical, alias, source, mentions, created_at)
+                 VALUES ('a1', 'b1', 'Mr. Darcy', '达西', 'user', 2, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        (dir, db)
+    }
+
+    fn plan(cutoff: Option<SpoilerCutoff>) -> RetrievalPlan {
+        RetrievalPlan {
+            budget: grounding::RETRIEVAL_BUDGET_TOKENS,
+            cutoff,
+            vector_enabled: true,
+            full_text: false,
+        }
+    }
+
+    #[test]
+    fn a_name_from_the_alias_table_finds_the_person_under_the_cutoff() {
+        let (_dir, db) = library();
+        let mut heard = 0;
+        let (excerpts, resolution) = tauri::async_runtime::block_on(retrieve_for_question(
+            &db,
+            &Offline,
+            "b1",
+            "达西",
+            plan(Some(SpoilerCutoff::Section(0))),
+            &mut |_| heard += 1,
+        ))
+        .unwrap();
+        assert_eq!(heard, 1);
+        assert!(resolution.expanded_query.contains("Mr. Darcy"));
+        let texts: Vec<&str> = excerpts.iter().map(|chunk| chunk.text.as_str()).collect();
+        assert!(texts.contains(&"Mr. Darcy walked into the room and said nothing."));
+        assert!(!texts.contains(&"Mr. Darcy wrote a long letter."), "{texts:?}");
+    }
+
+    #[test]
+    fn full_text_takes_the_whole_book_up_to_the_cutoff() {
+        let (_dir, db) = library();
+        let (excerpts, _) = tauri::async_runtime::block_on(retrieve_for_question(
+            &db,
+            &Offline,
+            "b1",
+            "anything",
+            RetrievalPlan {
+                full_text: true,
+                ..plan(Some(SpoilerCutoff::Section(0)))
+            },
+            &mut |_| {},
+        ))
+        .unwrap();
+        assert_eq!(excerpts.len(), 2);
+    }
+}

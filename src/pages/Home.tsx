@@ -142,6 +142,13 @@ function readStoredFilter(): string {
   return sessionStorage.getItem(ACTIVE_FILTER_SESSION_KEY) || "all";
 }
 
+/**
+ * Preserves the shelf's scroll offset across single-window `/reader/:bookId`
+ * visits so returning via C1 `book-close` lands on the exact same shelf view
+ * without jumping back to the top.
+ */
+let savedShelfScrollTop = 0;
+
 export default function Home() {
   const { t } = useTranslation();
   const location = useLocation();
@@ -182,6 +189,11 @@ export default function Home() {
   const collections = useCollections();
 
   const isNarrow = useIsNarrow();
+  const shelfScrollRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = shelfScrollRef.current;
+    if (el && savedShelfScrollTop > 0) el.scrollTop = savedShelfScrollTop;
+  }, []);
   const changeViewMode = useCallback((mode: ViewMode) => {
     setViewMode(mode);
     localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
@@ -806,7 +818,11 @@ export default function Home() {
           home indicator either way. */}
       {/* While the shelf shows nothing, the scroller is a column, so the
           empty state below takes only the height left under the header. */}
-      <div className={`flex-1 overflow-auto pb-[max(var(--tabbar-clearance),var(--spacing-safe-bottom))] ${shelfShowsNothing ? "flex flex-col" : ""}`}>
+      <div
+        ref={shelfScrollRef}
+        onScroll={(event) => { savedShelfScrollTop = event.currentTarget.scrollTop; }}
+        className={`flex-1 overflow-auto pb-[max(var(--tabbar-clearance),var(--spacing-safe-bottom))] ${shelfShowsNothing ? "flex flex-col" : ""}`}
+      >
         <div className={`${TOP_INSET} mx-auto w-full max-w-[1560px] px-page`}>
           {/* Searching is about the shelf; the dashboard steps aside so the
               results start at the top. */}

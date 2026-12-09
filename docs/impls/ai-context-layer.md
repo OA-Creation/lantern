@@ -14,15 +14,22 @@ stayed broken in the others.
   command itself only claims the answer slot and streams.
 - `context/language.rs` — `normalize_language` / `response_language`: any `zh*` locale tag
   is Chinese. Every entry reads the `language` setting through it.
-- `context/learner.rs` — `LearnerSettings`: unified reader settings (`explanation_mode`,
-  `cefr`, `style`, `translation_language`, `language`), plus `explains_in_english()` and
-  `reader()`. Used by the background reading aids (`pregloss`, `sentence_gloss`, `weave`)
-  instead of hardcoding "a Chinese adult" / B1; `pregloss` and `sentence_gloss` key their
-  local cache by variant so Chinese/English glosses and sub-B1 supersets stay cached apart.
+- `context/learner.rs` — `LearnerSettings::load` / `from_conn`: explanation mode, CEFR level,
+  style, translation language and app language, normalized once, plus `explains_in_english()`
+  and `reader()`. Shared by the learning card, explain, custom actions and background reading
+  aids (`pregloss`, `sentence_gloss`, `weave`). Explain and custom actions also carry the
+  reader profile (`profile::injection_block`); `pregloss` and `sentence_gloss` key their local
+  cache by variant so Chinese/English glosses and sub-B1 supersets stay cached apart.
+- `context/retrieval.rs` — shared reading-protection cutoff and excerpt retrieval used by
+  `chat.rs` and `xray.rs`.
+- Each entry keeps its own `assemble_<entry>` next to its command (`learning_card.rs`,
+  `explain.rs`, `custom_action.rs`, `translation.rs`, `xray.rs`); the command validates,
+  assembles and streams.
 - `context/eval.rs` — the AI eval's bridge (test-only): imports a scenario's fixture book into
-  a fresh library, indexes it for chat scenarios (`assemble_chat` with an offline `ChatEnv`),
-  and runs `pregloss`, `sentence_gloss`, and `weave` through their real `ensure_chunks`
-  pipelines with a capturing closure. See `scripts/ai-eval/README.md`.
+  a fresh library and dispatches by `entry` across `chat` (`assemble_chat` with an offline
+  `ChatEnv`), `learning_card`, `explain`, `translation`, `xray`, and the background reading
+  aids (`pregloss`, `sentence_gloss`, `weave` via their real `ensure_chunks` pipelines). See
+  `scripts/ai-eval/README.md`.
 
 ## Rules
 

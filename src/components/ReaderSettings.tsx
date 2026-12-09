@@ -72,7 +72,7 @@ const sliderClass =
 
 export type ReadingMode = "scrolling" | "paginated";
 export type PageColumns = 1 | 2;
-export type PageTurnAnimation = "none" | "slide" | "fade" | "cover" | "book" | "vertical";
+export type PageTurnAnimation = "cover" | "slide" | "light";
 /** Scrolled flow at a chapter's end: run straight on, or want a firmer push. */
 export type ScrollChapterJoin = "continuous" | "pause";
 export type ParagraphSpacing = "original" | "none" | "compact" | "comfortable" | "loose";

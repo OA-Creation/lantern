@@ -448,7 +448,7 @@ where
     F: FnMut(Vec<ChatMessage>) -> Fut,
     Fut: Future<Output = AppResult<String>>,
 {
-    let learner = LearnerSettings::load(&db.reader());
+    let learner = LearnerSettings::load(db);
     let mut total = 0;
     for chunk in chunks {
         let hit = {
@@ -1106,7 +1106,7 @@ mod tests {
     #[test]
     fn the_reader_is_described_by_their_explanation_language() {
         let (_dir, db) = setup();
-        let chinese = prompt_for(&chunk(PASSAGE), &[], "B1", &LearnerSettings::load(&db.reader()));
+        let chinese = prompt_for(&chunk(PASSAGE), &[], "B1", &LearnerSettings::load(&db));
         assert_eq!(chinese[0].content, prompt(&chunk(PASSAGE), &[], "B1")[0].content);
         assert!(chinese[0].content.starts_with("You help a Chinese adult who is learning English"));
         {
@@ -1119,7 +1119,7 @@ mod tests {
                 .unwrap();
             }
         }
-        let english = prompt_for(&chunk(PASSAGE), &[], "B1", &LearnerSettings::load(&db.reader()));
+        let english = prompt_for(&chunk(PASSAGE), &[], "B1", &LearnerSettings::load(&db));
         assert!(english[0].content.starts_with("You help an adult who is learning English (around B1)"));
     }
 }
