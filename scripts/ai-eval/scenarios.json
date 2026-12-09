@@ -796,6 +796,33 @@
         "mustMentionAny": ["无法", "未能加载", "未基于", "没有提供正文", "选中段落", "索引"],
         "noSpoilerTerms": []
       }
+    },
+    {
+      "id": "S25-pregloss-english-interface-english-glosses",
+      "category": "预注（选词覆盖）",
+      "entry": "pregloss",
+      "book": "real-mixed",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "progress": 10
+      },
+      "selection": null,
+      "settings": {
+        "language": "en",
+        "cefr": "B2",
+        "explanationMode": "english_by_level"
+      },
+      "userQuestion": "英文界面、讲解选「按等级用英文」的读者运行 pregloss_section：释义用英文简释，不把读者当成中国人",
+      "promptChecks": {
+        "mustContain": ["for an adult reading an English book", "in simple English, at most 4 words", "gaunt dog ambled"],
+        "mustNotContain": ["Simplified Chinese", "Chinese adult"]
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "mustMentionAny": ["eerily", "gaunt", "ambled", "oppressively", "melancholy", "frugal"],
+        "mustNotMatch": ["[\\u4e00-\\u9fff]"]
+      }
     }
   ]
 }

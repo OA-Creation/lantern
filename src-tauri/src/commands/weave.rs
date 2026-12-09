@@ -22,6 +22,7 @@ use tauri::{AppHandle, Runtime, State};
 use crate::ai::grounding::extract::SectionText;
 use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
 use crate::commands::ai::ChatMessage;
+use crate::commands::ai::learner::LearnerSettings;
 use crate::commands::pregloss::{
     chunk_section, chunks_in_window, clean, parse_level, strip_code_fence, PreglossChunk,
 };
@@ -91,9 +92,20 @@ pub fn mostly_han(chunks: &[PreglossChunk]) -> bool {
     letters > 0 && han * 10 >= letters * 6
 }
 
+/// The prompt as a reader who gets Chinese explanations sees it.
 pub fn prompt(chunk: &PreglossChunk, vocab_hint: &[String], level: &str) -> Vec<ChatMessage> {
+    prompt_for(chunk, vocab_hint, level, &LearnerSettings::default())
+}
+
+pub(crate) fn prompt_for(
+    chunk: &PreglossChunk,
+    vocab_hint: &[String],
+    level: &str,
+    learner: &LearnerSettings,
+) -> Vec<ChatMessage> {
+    let reader = learner.reader();
     let mut system = format!(
-        "You help a Chinese adult who is learning English (around {level}) by swapping part of a \
+        "You help {reader} who is learning English (around {level}) by swapping part of a \
         Chinese book for English while they read. From the passage, list two things.\n\
         1. \"items\": Chinese words that one English word could replace while the reader still \
         follows the sentence from the Chinese around it. Be generous, about one in eight words: \
@@ -435,6 +447,7 @@ where
     F: FnMut(Vec<ChatMessage>) -> Fut,
     Fut: Future<Output = AppResult<String>>,
 {
+    let learner = LearnerSettings::load(&db.reader());
     let mut total = 0;
     for chunk in chunks {
         let hit = {
@@ -444,7 +457,7 @@ where
         let count = match hit {
             Some(items) => items.len(),
             None => {
-                let items = match complete(prompt(chunk, vocab_hint, level)).await {
+                let items = match complete(prompt_for(chunk, vocab_hint, level, &learner)).await {
                     Ok(text) => parse_items(&text, &chunk.text),
                     Err(error) => {
                         log::warn!(
@@ -466,6 +479,15 @@ where
         total += count;
     }
     Ok(total)
+}
+
+/// The level the prompt names: the one nearest the reader's estimated
+/// vocabulary edge, which their feedback moves away from the declared one.
+pub(crate) fn reader_level(db: &Db) -> &'static str {
+    let conn = db.reader();
+    crate::commands::pregloss_select::load_estimate(&conn)
+        .map(|estimate| crate::commands::pregloss_select::level_for(estimate.theta))
+        .unwrap_or("B1")
 }
 
 /// The reader's vocabulary words still being learned, most recent first.
@@ -549,12 +571,7 @@ pub(crate) async fn fill_chunks<R: Runtime>(
     if !mostly_han(chunks) {
         return Ok(false);
     }
-    let level = {
-        let conn = db.reader();
-        crate::commands::pregloss_select::load_estimate(&conn)
-            .map(|estimate| crate::commands::pregloss_select::level_for(estimate.theta))
-            .unwrap_or("B1")
-    };
+    let level = reader_level(db);
     let (db_ref, secrets_ref) = (db, secrets);
     ensure_chunks(
         db_ref,
@@ -1083,5 +1100,25 @@ mod tests {
             items[0].english,
             "He whispered, \u{2018}Wait\u{2014}don\u{2019}t go\u{2026}\u{2019}"
         );
+    }
+
+    #[test]
+    fn the_reader_is_described_by_their_explanation_language() {
+        let (_dir, db) = setup();
+        let chinese = prompt_for(&chunk(PASSAGE), &[], "B1", &LearnerSettings::load(&db.reader()));
+        assert_eq!(chinese[0].content, prompt(&chunk(PASSAGE), &[], "B1")[0].content);
+        assert!(chinese[0].content.starts_with("You help a Chinese adult who is learning English"));
+        {
+            let conn = db.conn.lock().unwrap();
+            for (key, value) in [("language", "en"), ("explanation_mode", "english_by_level")] {
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                    params![key, value],
+                )
+                .unwrap();
+            }
+        }
+        let english = prompt_for(&chunk(PASSAGE), &[], "B1", &LearnerSettings::load(&db.reader()));
+        assert!(english[0].content.starts_with("You help an adult who is learning English (around B1)"));
     }
 }
