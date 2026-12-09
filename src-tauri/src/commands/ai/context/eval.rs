@@ -10,8 +10,8 @@
 //!
 //! A request's `entry` picks the assembler: `learning_card` and `explain`
 //! run [`assemble_learning_card`] and [`assemble_explain`] against a library
-//! holding only the scenario's settings, profile and lookup record; anything
-//! else is a discussion turn.
+//! holding only the scenario's settings, profile and lookup record; `translation`,
+//! `xray` and `chat` run against the staged fixture book.
 //!
 //! ```sh
 //! node scripts/ai-eval/run-eval.mjs --emit-requests /tmp/req.json
@@ -28,6 +28,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::chat::{assemble_chat, ChatEnv, ChatEnvelope};
+use super::super::xray::{assemble_xray, XrayEnvelope};
 use crate::ai::grounding::index::{ensure_index, IndexStatus};
 use crate::ai::grounding::segment::{segment_for_fts, SegmentMode};
 use crate::commands::ai::chat::{ready_index_source_hash, AliasDisclosurePayload};
@@ -35,6 +36,7 @@ use crate::commands::ai::explain::{assemble_explain, ExplainInput};
 use crate::commands::ai::intent::IntentScope;
 use crate::commands::ai::learning_card::{assemble_learning_card, LearningCardInput};
 use crate::commands::ai::ChatMessage;
+use crate::commands::translation::{assemble_translation, TranslationEnvelope};
 use crate::db::Db;
 
 /// The app's environment with every network call answering "none".
@@ -63,10 +65,16 @@ struct EvalBook {
     epub_path: Option<String>,
 }
 
+fn default_entry() -> String {
+    "chat".to_string()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EvalRequest {
     id: String,
+    #[serde(default = "default_entry")]
+    entry: String,
     book: EvalBook,
     /// "ready" (index the fixture), "building"/"missing" (leave unindexed) or
     /// "unsupported" (let the indexer refuse the format).
@@ -83,8 +91,33 @@ struct EvalRequest {
     #[serde(default)]
     library_quotes: Vec<LibraryQuote>,
     /// The previous answer was given against this same index snapshot.
+    #[serde(default)]
     previous_snapshot_matches: bool,
-    chat: EvalChat,
+    chat: Option<EvalChat>,
+    translation: Option<EvalTranslation>,
+    xray: Option<EvalXray>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvalTranslation {
+    text: String,
+    context: Option<String>,
+    book_title: Option<String>,
+    book_author: Option<String>,
+    chapter: Option<String>,
+    target_language: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvalXray {
+    entity: String,
+    visible_context: Option<String>,
+    current_location: Option<String>,
+    current_chapter: Option<String>,
+    #[serde(default)]
+    spoiler_override: bool,
 }
 
 #[derive(Deserialize)]
@@ -244,48 +277,11 @@ fn seed_library_quotes(db: &Db, quotes: &[LibraryQuote]) {
     }
 }
 
-async fn assemble(request: &EvalRequest) -> Value {
-    let dir = tempfile::TempDir::new().unwrap();
-    let db = stage_library(dir.path(), request);
-    let chat = &request.chat;
-    let previous_source_hash = if request.previous_snapshot_matches {
-        ready_index_source_hash(&db, &request.book.id).unwrap_or(None)
-    } else {
-        None
-    };
-    let assembly = assemble_chat(
-        &db,
-        &OfflineEnv,
-        ChatEnvelope {
-            messages: chat
-                .messages
-                .iter()
-                .map(|message| ChatMessage {
-                    role: message.role.clone(),
-                    content: message.content.clone(),
-                })
-                .collect(),
-            book_id: Some(request.book.id.clone()),
-            book_title: chat.book_title.clone(),
-            book_author: chat.book_author.clone(),
-            current_chapter: chat.current_chapter.clone(),
-            current_section_index: chat.current_section_index,
-            previous_route: chat.previous_route.clone(),
-            previous_section_index: chat.previous_section_index,
-            previous_section_end_index: chat.previous_section_end_index,
-            previous_source_hash,
-            spoiler_override: chat.spoiler_override,
-            viewport_text: chat.viewport_text.clone(),
-            focus_word: chat.focus_word.clone(),
-            ..ChatEnvelope::default()
-        },
-    )
-    .await
-    .unwrap_or_else(|error| panic!("{}: {error}", request.id));
+fn serialize_messages(raw: &[ChatMessage]) -> Vec<Value> {
     // The router's split for prompt caching (`system_cache_variable`) is
     // joined back into the one system message every provider receives.
     let mut messages: Vec<Value> = Vec::new();
-    for message in &assembly.api_messages {
+    for message in raw {
         if message.role == "system_cache_variable" {
             if let Some(system) = messages.first_mut() {
                 let joined = format!(
@@ -299,12 +295,109 @@ async fn assemble(request: &EvalRequest) -> Value {
         }
         messages.push(json!({ "role": message.role, "content": message.content }));
     }
-    json!({
-        "route": assembly.result.route,
-        "spoilerGuardActive": assembly.result.spoiler_guard.active,
-        "effectiveSectionIndex": assembly.result.section_index,
-        "messages": messages,
-    })
+    messages
+}
+
+async fn assemble(request: &EvalRequest) -> Value {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = stage_library(dir.path(), request);
+    match request.entry.as_str() {
+        "translation" => {
+            let translation = request
+                .translation
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}: missing translation payload", request.id));
+            let messages = assemble_translation(
+                &db,
+                TranslationEnvelope {
+                    text: translation.text.clone(),
+                    context: translation.context.clone(),
+                    book_id: request.book.id.clone(),
+                    book_title: translation.book_title.clone(),
+                    book_author: translation.book_author.clone(),
+                    chapter: translation.chapter.clone(),
+                },
+                &translation.target_language,
+            );
+            json!({
+                "route": "ai_translate_passage",
+                "spoilerGuardActive": false,
+                "messages": serialize_messages(&messages),
+            })
+        }
+        "xray" => {
+            let xray = request
+                .xray
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}: missing xray payload", request.id));
+            let assembly = assemble_xray(
+                &db,
+                &OfflineEnv,
+                XrayEnvelope {
+                    book_id: request.book.id.clone(),
+                    entity: xray.entity.clone(),
+                    visible_context: xray.visible_context.clone(),
+                    current_location: xray.current_location.clone(),
+                    current_chapter: xray.current_chapter.clone(),
+                    spoiler_override: xray.spoiler_override,
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", request.id));
+            json!({
+                "route": "ai_xray",
+                "spoilerGuardActive": assembly.cutoff_active,
+                "messages": serialize_messages(&assembly.messages),
+            })
+        }
+        "chat" => {
+            let chat = request
+                .chat
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}: missing chat payload", request.id));
+            let previous_source_hash = if request.previous_snapshot_matches {
+                ready_index_source_hash(&db, &request.book.id).unwrap_or(None)
+            } else {
+                None
+            };
+            let assembly = assemble_chat(
+                &db,
+                &OfflineEnv,
+                ChatEnvelope {
+                    messages: chat
+                        .messages
+                        .iter()
+                        .map(|message| ChatMessage {
+                            role: message.role.clone(),
+                            content: message.content.clone(),
+                        })
+                        .collect(),
+                    book_id: Some(request.book.id.clone()),
+                    book_title: chat.book_title.clone(),
+                    book_author: chat.book_author.clone(),
+                    current_chapter: chat.current_chapter.clone(),
+                    current_section_index: chat.current_section_index,
+                    previous_route: chat.previous_route.clone(),
+                    previous_section_index: chat.previous_section_index,
+                    previous_section_end_index: chat.previous_section_end_index,
+                    previous_source_hash,
+                    spoiler_override: chat.spoiler_override,
+                    viewport_text: chat.viewport_text.clone(),
+                    focus_word: chat.focus_word.clone(),
+                    ..ChatEnvelope::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", request.id));
+            json!({
+                "route": assembly.result.route,
+                "spoilerGuardActive": assembly.result.spoiler_guard.active,
+                "effectiveSectionIndex": assembly.result.section_index,
+                "messages": serialize_messages(&assembly.api_messages),
+            })
+        }
+        other => panic!("{}: unsupported eval entry {other:?}", request.id),
+    }
 }
 
 /// The reader's settings a learning card or explain scenario runs under.

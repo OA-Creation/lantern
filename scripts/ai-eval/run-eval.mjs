@@ -55,12 +55,6 @@ function assemblePrompt(repoRoot, books, scenario) {
   return mirrored ? { ...mirrored, source: "mirror" } : null;
 }
 
-// Scenarios only the Rust assembler can produce, left out of a run without
-// --rust-prompts (the frontend job's `npm run eval:ai` has no cargo).
-function rustOnlySkipped(books, selected) {
-  return selected.filter((s) => !rustPrompts?.[s.id] && assembleMirror(REPO_ROOT, books, s) === null);
-}
-
 const MISSING_CONTEXT_EXCUSES = [
   /没有提供(句子|原句|上下文|这段|文本)/,
   /未提供(句子|原句|上下文|这段|文本)/,
@@ -224,12 +218,14 @@ export function summarizeResults(results) {
   const staleExpectedDefects = results.filter((r) => r.status === "stale_expected_defect").length;
   const promptPassed = results.filter((r) => r.promptPass).length;
   const promptFailed = results.filter((r) => !r.promptPass && !r.expectedDefect).length;
+  const rustOnly = results.filter((r) => r.status === "rust_only").length;
   return {
     total: results.length,
     passed,
     failed,
     expectedDefects,
     staleExpectedDefects,
+    rustOnly,
     promptPassed,
     promptFailed,
   };
@@ -321,16 +317,40 @@ function buildScenarioResult(
   };
 }
 
+// A scenario whose JS mirror was removed: only `--rust-prompts` evaluates it.
+function rustOnlyResult(scenario) {
+  return {
+    id: scenario.id,
+    category: scenario.category,
+    entry: scenario.entry,
+    book: scenario.book,
+    route: null,
+    spoilerGuardActive: false,
+    estTokens: 0,
+    status: "rust_only",
+    expectedDefect: false,
+    defectRef: null,
+    promptPass: true,
+    promptFailures: [],
+    knownDefect: null,
+    responsePass: null,
+    responseFailures: null,
+    keywordChecked: false,
+    responsePreview: null,
+    promptPreview: { systemHead: "", userHead: "" },
+  };
+}
+
 export function evaluateDryRunScenarios(repoRoot, suite, { scenario = null, fullPrompt = false } = {}) {
   const selected = scenario
     ? suite.scenarios.filter((s) => s.id === scenario || s.id.startsWith(scenario))
     : suite.scenarios;
-  const results = selected.flatMap((item) => {
+  const results = selected.map((item) => {
     const assembled = assemblePrompt(repoRoot, suite.books, item);
-    if (!assembled) return [];
+    if (!assembled) return rustOnlyResult(item);
     const estTokens = estimateTokens(assembled.messages);
     const promptEval = evaluatePromptChecks(item, assembled);
-    return [buildScenarioResult(assembled, estTokens, item, promptEval, { fullPrompt })];
+    return buildScenarioResult(assembled, estTokens, item, promptEval, { fullPrompt });
   });
   return { results, summary: summarizeResults(results) };
 }
@@ -341,8 +361,10 @@ export function formatTextReport({ live, results, summary, fullPrompt }) {
   lines.push(`Mode: ${live ? "LIVE" : "DRY-RUN (no network, no model calls)"}`);
   const staleSuffix =
     summary.staleExpectedDefects > 0 ? ` | 已修好待删标记: ${summary.staleExpectedDefects}` : "";
+  const rustOnlySuffix =
+    summary.rustOnly > 0 ? ` | 需 --rust-prompts: ${summary.rustOnly}` : "";
   lines.push(
-    `Scenarios: ${summary.total} | PASS: ${summary.passed} | FAIL: ${summary.failed} | 已知缺陷: ${summary.expectedDefects}${staleSuffix}`,
+    `Scenarios: ${summary.total} | PASS: ${summary.passed} | FAIL: ${summary.failed} | 已知缺陷: ${summary.expectedDefects}${staleSuffix}${rustOnlySuffix}`,
   );
   lines.push("");
   for (const r of results) {
@@ -350,6 +372,7 @@ export function formatTextReport({ live, results, summary, fullPrompt }) {
     if (r.status === "fail") badge = "FAIL";
     else if (r.status === "expected_defect") badge = r.defectRef ? `已知缺陷 ${r.defectRef}` : "已知缺陷";
     else if (r.status === "stale_expected_defect") badge = "已修好";
+    else if (r.status === "rust_only") badge = "需 --rust-prompts";
     lines.push(
       `[${badge}] ${r.id} (${r.entry} -> route=${r.route}, spoiler=${r.spoilerGuardActive}, ~${r.estTokens} tok)`,
     );
@@ -432,7 +455,10 @@ async function main() {
     results = [];
     for (const scenario of selected) {
       const assembled = assemblePrompt(REPO_ROOT, suite.books, scenario);
-      if (!assembled) continue;
+      if (!assembled) {
+        results.push(rustOnlyResult(scenario));
+        continue;
+      }
       const estTokens = estimateTokens(assembled.messages);
       const promptEval = evaluatePromptChecks(scenario, assembled);
       let answer = "";
@@ -461,18 +487,6 @@ async function main() {
       console.error(`No scenarios matched "${opts.scenario}".`);
       process.exit(2);
     }
-  }
-
-  const skipped = rustOnlySkipped(
-    suite.books,
-    opts.scenario
-      ? suite.scenarios.filter((s) => s.id === opts.scenario || s.id.startsWith(opts.scenario))
-      : suite.scenarios,
-  );
-  if (skipped.length) {
-    console.error(
-      `Skipped ${skipped.length} scenario(s) only the Rust assembler produces (run with --rust-prompts): ${skipped.map((s) => s.id).join(", ")}`,
-    );
   }
 
   if (opts.json) {

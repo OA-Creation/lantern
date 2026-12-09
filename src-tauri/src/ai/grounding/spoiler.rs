@@ -63,7 +63,7 @@ pub(crate) fn cutoff_for_position(render_format: &str, current_cfi: Option<&str>
     }
 }
 
-fn cutoff_for_chat_position(render_format: &str, current_cfi: Option<&str>) -> SpoilerCutoff {
+pub(crate) fn cutoff_for_chat_position(render_format: &str, current_cfi: Option<&str>) -> SpoilerCutoff {
     let current_cfi = current_cfi.unwrap_or_default();
     if render_format == "text" {
         SpoilerCutoff::Character(parse_text_offset_end(current_cfi).unwrap_or(0).max(0))
@@ -78,6 +78,9 @@ fn normalize_for_match(value: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchAnchor {
+    // Only the start-anchored tests still read a viewport from its top: every
+    // live entry anchors to the end of what is on screen.
+    #[cfg_attr(not(test), allow(dead_code))]
     Start,
     End,
 }
@@ -423,6 +426,7 @@ fn locate_visible_context_chunk_with_anchor(
 /// to one section), matching after whitespace normalization and falling back
 /// to loose/fuzzy normalization. Returns `None` when `visible_context` is
 /// empty or cannot be found.
+#[cfg(test)]
 pub(crate) fn locate_visible_context_chunk(
     chunks: &[(i64, String)],
     visible_context: &str,
@@ -454,29 +458,9 @@ pub(crate) fn section_chunk_texts(
     .collect()
 }
 
-/// Locate the chunk containing the start of `visible_context` within
-/// `section`'s own indexed chunks. Shared by `ai_xray` (which then keeps its
-/// own conservative whole-section fallback) and `resolve_chat_cutoff` (which
-/// falls back to the permissive `Section` cutoff instead). Returns `None`
-/// when there is no usable `visible_context`, the section has no indexed
-/// chunks, or the text cannot be located (stale index, extraction drift, or
-/// text that genuinely isn't in this section).
-pub(crate) fn locate_section_chunk_index(
-    conn: &Connection,
-    book_id: &str,
-    section: i64,
-    visible_context: Option<&str>,
-) -> Option<i64> {
-    let visible_context = visible_context
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-    let chunks = section_chunk_texts(conn, book_id, section).ok()?;
-    locate_visible_context_chunk(&chunks, visible_context)
-}
-
 /// Locate the chunk containing the END of `visible_context` within `section`'s
-/// indexed chunks, used by chat so sentences in the lower half of the visible
-/// viewport count as already read.
+/// indexed chunks, used by chat, X-Ray and the 「本章」 list so sentences in the
+/// lower half of the visible viewport count as already read.
 pub(crate) fn locate_section_end_chunk_index(
     conn: &Connection,
     book_id: &str,
@@ -492,10 +476,12 @@ pub(crate) fn locate_section_end_chunk_index(
 
 /// The cutoff for something shown beside the page rather than asked of it
 /// (the 「本章」 people list): from the reader's live `location` instead of the
-/// saved one, and failing closed. An EPUB position that cannot be pinned to a
-/// chunk admits nothing of the current section, and the chunk under the top
-/// of the screen is not admitted either — the opposite of chat's
-/// permissive fallback, because nothing here is asked for — it is just shown.
+/// saved one, on chat's reading (`resolve_chat_cutoff_with_cfi`) — a TXT
+/// location counts to the end of the screen, and an EPUB position is pinned to
+/// the chunk holding the end of `viewport_text` — but failing closed: an EPUB
+/// position that cannot be pinned admits nothing of the current section,
+/// where chat would admit all of it, because nothing here is asked for — it is
+/// just shown.
 pub(crate) fn live_position_cutoff(
     conn: &Connection,
     book_id: &str,
@@ -510,15 +496,13 @@ pub(crate) fn live_position_cutoff(
         )
         .optional()?
         .unwrap_or_default();
-    let cutoff = cutoff_for_position(&render_format, location);
+    let cutoff = cutoff_for_chat_position(&render_format, location);
     Ok(match cutoff {
         SpoilerCutoff::Section(section) if render_format == "epub" => {
             SpoilerCutoff::SectionPrefix {
                 section,
-                // The chunk under the top of the screen runs on past it, so
-                // only the chunks before it count as read.
-                chunk_index: locate_section_chunk_index(conn, book_id, section, viewport_text)
-                    .map_or(-1, |chunk_index| chunk_index - 1),
+                chunk_index: locate_section_end_chunk_index(conn, book_id, section, viewport_text)
+                    .unwrap_or(-1),
             }
         }
         other => other,
@@ -606,8 +590,8 @@ pub fn resolve_cutoff(db: &Db, book_id: &str) -> AppResult<SpoilerResolution> {
 /// tighten a whole-chapter `Section` cutoff down to a `SectionPrefix`
 /// bounded at the chunk containing `viewport_text` — the text the reader's
 /// screen is currently showing, captured client-side at send time. This is
-/// the same technique `ai_xray` uses (see `commands/ai/xray.rs`), reused
-/// here rather than duplicated via `locate_section_chunk_index`.
+/// the same technique `ai_xray` uses (see `commands/ai/xray.rs`), both
+/// through `locate_section_end_chunk_index`.
 ///
 /// Unlike xray, which fails closed to a stricter whole-section exclusion
 /// when it cannot locate the text (it has no query of its own to fall back
@@ -1020,5 +1004,44 @@ mod tests {
         .unwrap();
         assert!(resolution.active);
         assert_eq!(resolution.cutoff, Some(SpoilerCutoff::Character(350)));
+    }
+
+    #[test]
+    fn live_position_cutoff_reads_a_position_the_way_chat_does() {
+        let (_dir, db) = test_db();
+        insert_book(&db, "txt", "text", None);
+        insert_book(&db, "ep", "epub", None);
+        insert_chunk(&db, "ep", 3, 10, "Alice arrived at the manor.");
+        insert_chunk(&db, "ep", 3, 11, "She began to explore the halls.");
+        insert_chunk(&db, "ep", 3, 12, "Something moved in the shadows.");
+        let conn = db.reader();
+        // TXT: the end of what is on screen, not its start.
+        assert_eq!(
+            live_position_cutoff(&conn, "txt", Some("textloc:v2:100:180"), None).unwrap(),
+            SpoilerCutoff::Character(180)
+        );
+        // EPUB: the chunk holding the END of the viewport is admitted.
+        assert_eq!(
+            live_position_cutoff(
+                &conn,
+                "ep",
+                Some("epubcfi(/6/8!/4/2:9)"),
+                Some("Alice arrived at the manor. She began to explore the halls.")
+            )
+            .unwrap(),
+            SpoilerCutoff::SectionPrefix {
+                section: 3,
+                chunk_index: 11
+            }
+        );
+        // Not located: nothing of the current section (fails closed).
+        assert_eq!(
+            live_position_cutoff(&conn, "ep", Some("epubcfi(/6/8!/4/2:9)"), Some("never indexed"))
+                .unwrap(),
+            SpoilerCutoff::SectionPrefix {
+                section: 3,
+                chunk_index: -1
+            }
+        );
     }
 }
