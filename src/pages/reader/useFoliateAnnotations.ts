@@ -1344,11 +1344,12 @@ export function useFoliateAnnotations({
     requestPreglossRef.current = requestPregloss;
   }, [requestPregloss]);
 
-  // The card's 这个我会 / 详细讲讲 change what the backend selects: forget
-  // this book's sections and ask again (cache only, no AI on a known chunk).
+  // The card's 这个我会 / 详细讲讲 change what the backend selects: keep what is
+  // drawn and ask again (cache only, no AI on a known chunk), so the page does
+  // not flash back to plain text while the updated selection loads.
   useEffect(() => {
     const onChanged = () => {
-      preglossRef.current.reset();
+      preglossRef.current.reset({ keepDrawn: true });
       applyPassiveVocabRef.current?.();
     };
     window.addEventListener(PREGLOSS_CHANGED_EVENT, onChanged);
