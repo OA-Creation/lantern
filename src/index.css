@@ -2522,10 +2522,19 @@ html[data-route-motion="reduced"]::view-transition-new(*) {
   z-index: var(--layer-screen);
   overflow: hidden;
   overflow: clip;
+  contain: layout paint;
 }
 
 .phone-drawer-stage-elevated {
+  border-radius: var(--radius-dialog);
+  overflow: hidden;
+  overflow: clip;
   box-shadow: 0 0 0 0.5px var(--glass-rim), var(--shadow-context);
+}
+
+.phone-drawer-desk-scrim {
+  background-color: var(--color-overlay);
+  will-change: opacity;
 }
 
 .phone-drawer-close-area[data-reduced="true"] {

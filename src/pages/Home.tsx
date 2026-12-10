@@ -561,7 +561,7 @@ export default function Home() {
     }
   };
 
-  const handleImport = async () => {
+  const handleImport = useCallback(async () => {
     // The centred overlay used to make a second import unreachable while one
     // ran; the toast that replaced it does not, so the guard is explicit.
     if (importing) return;
@@ -583,7 +583,23 @@ export default function Home() {
       console.error("Failed to import book:", err);
       setImportError(formatError(err));
     }
-  };
+  }, [importing, refresh, refreshCounts, showOnShelf, t]);
+
+  const handleOpenReview = useCallback(() => {
+    setVocabInitialView("review");
+    setVocabFocusWord(undefined);
+    setActiveFilter("vocab");
+  }, []);
+
+  const handleBooksChanged = useCallback(() => {
+    refreshRef.current();
+    countsRefreshRef.current();
+    collectionsRefreshRef.current();
+  }, []);
+
+  const handleStartArrange = useCallback(() => {
+    setArranging(true);
+  }, []);
 
   // The command palette's requests (see `library-actions.ts`). Through a ref so
   // the listener is registered once and still calls this render's import.
@@ -722,7 +738,6 @@ export default function Home() {
     </div>
   );
 
-  const onBooksChanged = () => { refresh(); refreshCounts(); collections.refresh(); };
   const activeCollectionId = collectionId;
   const shelfBooks = loading ? (
     <LoadingNote className="text-text-muted text-callout">{t("home.loading")}</LoadingNote>
@@ -774,13 +789,13 @@ export default function Home() {
   ) : (
     <BookSortContext ids={displayBooks.map((book) => book.id)} enabled={canMoveBooks} list={viewMode === "list"} arranging={arranging} onMove={(from, to) => { void handleMoveBook(from, to); }}>
     {viewMode === "list" ? (
-    <BookList books={displayBooks} hasMore={hasMore} loadMore={loadMore} loadingMore={loadingMore} sortable={canMoveBooks} activeCollectionId={activeCollectionId} onBooksChanged={onBooksChanged} onArrange={() => setArranging(true)} locatedBookId={located} />
+    <BookList books={displayBooks} hasMore={hasMore} loadMore={loadMore} loadingMore={loadingMore} sortable={canMoveBooks} activeCollectionId={activeCollectionId} onBooksChanged={handleBooksChanged} onArrange={handleStartArrange} locatedBookId={located} />
     ) : (
     // The column count only ever narrows the grid on a narrow screen —
     // a wide window always gets the auto-fill grid, whichever of
     // grid2/grid3 happens to be stored, because the button that sets it
     // isn't even on screen there.
-    <BookGrid books={displayBooks} hasMore={hasMore} loadMore={loadMore} loadingMore={loadingMore} sortable={canMoveBooks} activeCollectionId={activeCollectionId} onBooksChanged={onBooksChanged} onArrange={() => setArranging(true)} columns={isNarrow ? (viewMode === "grid2" ? 2 : 3) : undefined} trailing={isNarrow ? undefined : importTile} locatedBookId={located} />
+    <BookGrid books={displayBooks} hasMore={hasMore} loadMore={loadMore} loadingMore={loadingMore} sortable={canMoveBooks} activeCollectionId={activeCollectionId} onBooksChanged={handleBooksChanged} onArrange={handleStartArrange} columns={isNarrow ? (viewMode === "grid2" ? 2 : 3) : undefined} trailing={isNarrow ? undefined : importTile} locatedBookId={located} />
     )}
     </BookSortContext>
   );
@@ -832,7 +847,7 @@ export default function Home() {
               dueForReviewCount={dueForReviewCount}
               refreshKey={dashboardKey}
               onImport={handleImport}
-              onReview={() => { setVocabInitialView("review"); setVocabFocusWord(undefined); setActiveFilter("vocab"); }}
+              onReview={handleOpenReview}
               onOpenFilter={handleFilterChange}
             />
           )}

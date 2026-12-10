@@ -179,6 +179,7 @@ export default function SettingsModal({
   const fromDrawerRef = useRef(fromDrawer);
   const isAtDrawerChildRef = useRef(false);
   const drawerSwipeActiveRef = useRef(false);
+  const drawerSwipeRoundedRef = useRef(false);
   const exitingToDrawerRef = useRef(false);
   const lastFocusNonceRef = useRef(0);
   const focusDisplayNamePendingRef = useRef(false);
@@ -343,8 +344,10 @@ export default function SettingsModal({
     onFrame: (fraction, dragging) => {
       const screen = screenRef.current;
       if (isAtDrawerChildRef.current) {
-        if (screen) {
-          const radius = fraction > 0 ? "var(--radius-dialog)" : "";
+        const shouldRound = fraction > 0;
+        if (screen && drawerSwipeRoundedRef.current !== shouldRound) {
+          drawerSwipeRoundedRef.current = shouldRound;
+          const radius = shouldRound ? "var(--radius-dialog)" : "";
           screen.style.borderTopLeftRadius = radius;
           screen.style.borderBottomLeftRadius = radius;
         }

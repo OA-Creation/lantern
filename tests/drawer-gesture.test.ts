@@ -3,7 +3,9 @@ import { describe, it } from "node:test";
 
 import {
   DRAWER_EDGE_ZONE_PX,
+  DRAWER_HORIZONTAL_CLAIM_PX,
   DRAWER_SETTLE_MS,
+  DRAWER_VELOCITY_STALE_MS,
   DrawerGestureController,
   type DrawerGestureState,
 } from "../src/hooks/useDrawerGesture.ts";
@@ -284,5 +286,98 @@ describe("what the component subscribes to", () => {
 
   it("keeps the settle duration next to the gesture constants", () => {
     assert.equal(DRAWER_SETTLE_MS, 200);
+  });
+});
+
+describe("zero-jump lock, stale velocity decay, and mid-flight interruption", () => {
+  it("compensates horizontal claim slop so slow drags glide from 0px without an initial jump", () => {
+    const d = drawer();
+    assert.equal(d.down(5), true);
+    // Walk 1px at a time until crossing DRAWER_HORIZONTAL_CLAIM_PX (8px).
+    for (let dx = 1; dx < DRAWER_HORIZONTAL_CLAIM_PX; dx += 1) {
+      d.move(5 + dx, 400, 8);
+      assert.equal(d.dragging, false);
+      assert.equal(d.fraction, 0);
+    }
+    // Exact claim frame: dragging starts at fraction === 0 (zero 8px jump).
+    d.move(5 + DRAWER_HORIZONTAL_CLAIM_PX, 400, 8);
+    assert.equal(d.dragging, true);
+    assert.equal(d.fraction, 0);
+    // Next pixel moves smoothly by 1/WIDTH.
+    d.move(5 + DRAWER_HORIZONTAL_CLAIM_PX + 1, 400, 8);
+    assert.ok(Math.abs(d.fraction - 1 / WIDTH) < 1e-6);
+  });
+
+  it("decays release velocity to zero when the finger pauses longer than the stale window before lifting", () => {
+    const d = drawer();
+    d.down(5);
+    d.move(85, 400, 10); // fast initial flick (~8 px/ms), only ~24% open
+    // Finger holds still past DRAWER_VELOCITY_STALE_MS (80ms) before releasing.
+    d.up(85, 400, DRAWER_VELOCITY_STALE_MS + 15);
+    assert.equal(d.open, false, "paused release must settle by position, not stale flick velocity");
+    assert.equal(d.frames[d.frames.length - 1].velocity, 0);
+  });
+
+  it("ignores sub-pixel touch jitter during a pause so stale velocity still zeroes out", () => {
+    const d = drawer();
+    d.down(5);
+    d.move(85, 400, 10); // fast flick
+    d.move(85.2, 400, DRAWER_VELOCITY_STALE_MS + 10); // stationary sensor jitter
+    d.up(85.2, 400, 5);
+    assert.equal(d.open, false);
+    assert.equal(d.frames[d.frames.length - 1].velocity, 0);
+  });
+
+  it("exposes release velocity on an active flick so the spring can inherit momentum", () => {
+    const d = drawer();
+    d.down(5);
+    d.move(35, 400, 200);
+    d.move(75, 400, 10); // 4 px/ms
+    d.up(75, 400, 0);
+    assert.equal(d.open, true);
+    const settled = d.frames[d.frames.length - 1];
+    assert.ok(settled.velocity >= 3.5, `expected flick velocity to be preserved, got ${settled.velocity}`);
+  });
+
+  it("catches a mid-flight animation at its live fraction with zero jump and allows either direction", () => {
+    const d = drawer(false);
+    d.controller.interruptAt(0.45);
+    // Mid-flight catch works anywhere on screen, even outside the left edge zone.
+    assert.equal(d.down(180), true);
+    d.move(180 + DRAWER_HORIZONTAL_CLAIM_PX + 30, 400, 16);
+    assert.equal(d.dragging, true);
+    assert.ok(Math.abs(d.fraction - (0.45 + 30 / WIDTH)) < 1e-6);
+    // Reversing left past the start point smoothly decreases fraction below 0.45.
+    d.move(180 + DRAWER_HORIZONTAL_CLAIM_PX - 60, 400, 16);
+    assert.ok(Math.abs(d.fraction - (0.45 - 60 / WIDTH)) < 1e-6);
+    d.up(180 + DRAWER_HORIZONTAL_CLAIM_PX - 60, 400, 100);
+    assert.equal(d.open, false);
+  });
+
+  it("settles cleanly if a mid-flight catch is released without dragging", () => {
+    const d = drawer(false);
+    d.controller.interruptAt(0.62);
+    assert.equal(d.down(180), true);
+    d.up(180, 400, 20);
+    assert.equal(d.open, true);
+    assert.equal(d.fraction, 1);
+  });
+
+  it("supports full-stage rightward swipe via allowAnywhere while rejecting wrong-way drags at bounds", () => {
+    const d = drawer(false);
+    // Wrong-way leftward swipe on closed Home is rejected immediately.
+    assert.equal(d.controller.pointerDown({ pointerId: POINTER, clientX: 200, clientY: 400 }, { allowAnywhere: true }), true);
+    d.move(180, 400, 16);
+    assert.equal(d.controller.getPhase(), "rejected");
+    assert.equal(d.dragging, false);
+    d.up(180, 400, 16);
+
+    // Rightward swipe from middle of Home claims smoothly.
+    assert.equal(d.controller.pointerDown({ pointerId: POINTER, clientX: 120, clientY: 400 }, { allowAnywhere: true }), true);
+    d.move(120 + DRAWER_HORIZONTAL_CLAIM_PX + 180, 400, 16);
+    assert.equal(d.dragging, true);
+    assert.ok(d.fraction >= 0.5);
+    d.up(120 + DRAWER_HORIZONTAL_CLAIM_PX + 180, 400, 100);
+    assert.equal(d.open, true);
   });
 });

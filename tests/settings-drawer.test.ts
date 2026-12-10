@@ -5,16 +5,23 @@ import { runInNewContext } from "node:vm";
 
 import {
   DRAWER_DESK_GAP_PX,
+  DRAWER_DESK_SCRIM_MAX_OPACITY,
   DRAWER_MAX_TRAVEL_PX,
   DRAWER_OFFSCREEN_MARGIN_PX,
   DRAWER_PEEK_PX,
+  DRAWER_SPRING_OMEGA_CLOSE,
+  DRAWER_SPRING_OMEGA_OPEN,
   DRAWER_STAGE_RADIUS_PX,
   DRAWER_STAGE_SCALE,
   drawerDeskFrame,
   drawerDeskRightPadding,
+  drawerDeskScrimOpacity,
+  drawerDeskTransform,
   drawerStageFrame,
+  drawerStageTransform,
   drawerTravelWidth,
   isDeepNarrowSettingsLevel,
+  stepCriticallyDampedSpring,
 } from "../src/components/phone-drawer-motion.ts";
 
 describe("phone-drawer-motion (Scheme 1 geometry)", () => {
@@ -92,6 +99,53 @@ describe("phone-drawer-motion (Scheme 1 geometry)", () => {
     assert.equal(isDeepNarrowSettingsLevel(["root"]), false);
     assert.equal(isDeepNarrowSettingsLevel(["root", "list:ai"]), true);
     assert.equal(isDeepNarrowSettingsLevel(["root", "list:ai", "pane:services:models"]), true);
+  });
+
+  it("computes compositor-only stage/desk transforms and scrim opacity without filter or borderRadius", () => {
+    assert.equal(drawerStageTransform(0, 0, 393, false), "");
+    assert.equal(drawerStageTransform(1, 0, 393, true), "");
+    assert.equal(drawerStageTransform(1, 0, 393, false), `translate3d(312px, 0, 0) scale(${DRAWER_STAGE_SCALE})`);
+    assert.equal(
+      drawerStageTransform(1, 1, 393, false),
+      `translate3d(${393 + DRAWER_OFFSCREEN_MARGIN_PX}px, 0, 0) scale(${DRAWER_STAGE_SCALE})`,
+    );
+
+    assert.equal(drawerDeskTransform(1, 0, false), "");
+    assert.equal(drawerDeskTransform(1, 1, false), "translate3d(-28%, 0, 0)");
+    assert.equal(drawerDeskTransform(1, 0.5, false), "translate3d(-14%, 0, 0)");
+    assert.equal(drawerDeskTransform(1, 1, true), "");
+
+    assert.equal(drawerDeskScrimOpacity(0, false), 0);
+    assert.equal(drawerDeskScrimOpacity(1, false), DRAWER_DESK_SCRIM_MAX_OPACITY);
+    assert.equal(drawerDeskScrimOpacity(0.5, false), DRAWER_DESK_SCRIM_MAX_OPACITY / 2);
+    assert.equal(drawerDeskScrimOpacity(1, true), 0);
+  });
+
+  it("runs a critically damped spring that preserves release velocity and converges without oscillation", () => {
+    // Zero-velocity open from 0 -> 1 never overshoots or oscillates backward.
+    let prev = 0;
+    for (let ms = 16; ms <= 500; ms += 16) {
+      const step = stepCriticallyDampedSpring(0, 1, 0, ms / 1000, DRAWER_SPRING_OMEGA_OPEN);
+      assert.ok(step.fraction >= prev - 1e-6, `monotonic increase violated at ${ms}ms`);
+      assert.ok(step.fraction <= 1, `fraction exceeded 1 at ${ms}ms`);
+      prev = step.fraction;
+    }
+    const doneOpen = stepCriticallyDampedSpring(0, 1, 0, 0.6, DRAWER_SPRING_OMEGA_OPEN);
+    assert.equal(doneOpen.settled, true);
+    assert.equal(doneOpen.fraction, 1);
+
+    // Positive release velocity accelerates opening compared to zero release velocity.
+    const slow = stepCriticallyDampedSpring(0.3, 1, 0, 0.05, DRAWER_SPRING_OMEGA_OPEN);
+    const flick = stepCriticallyDampedSpring(0.3, 1, 8, 0.05, DRAWER_SPRING_OMEGA_OPEN);
+    assert.ok(flick.fraction > slow.fraction + 0.1, "flick velocity must carry the drawer forward faster");
+
+    // Closing from 1 -> 0 with negative flick velocity converges cleanly to 0.
+    const closingMid = stepCriticallyDampedSpring(0.7, 0, -6, 0.04, DRAWER_SPRING_OMEGA_CLOSE);
+    const closingZeroV = stepCriticallyDampedSpring(0.7, 0, 0, 0.04, DRAWER_SPRING_OMEGA_CLOSE);
+    assert.ok(closingMid.fraction < closingZeroV.fraction, "closing flick velocity must accelerate closing");
+    const doneClose = stepCriticallyDampedSpring(1, 0, 0, 0.5, DRAWER_SPRING_OMEGA_CLOSE);
+    assert.equal(doneClose.settled, true);
+    assert.equal(doneClose.fraction, 0);
   });
 });
 
