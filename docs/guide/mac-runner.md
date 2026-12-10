@@ -205,7 +205,7 @@ rules live in the guard on the Mac, in one place for all repositories.
   changes it), **one of them at most in the window lane**: there is one
   screen. A window job and a build job of the same repository run together.
 - maple sets how much the Mac takes on with `setup.sh limits`: `slots=N`
-  (jobs at once, 2), `cores=half|all|N` (what one job compiles with),
+  (jobs at once, 1–99, default 2), `cores=half|all|N` (what one job compiles with),
   `busy=PCT|off` and `typing=PCT|off` (the load, as a percentage of the
   cores, from which one job at a time runs: 67, and 33 while he is at the
   keyboard). They apply from the next job on. `builds=N` (1 to 4) is how many
@@ -232,12 +232,21 @@ rules live in the guard on the Mac, in one place for all repositories.
   `RAYON_NUM_THREADS` and `MAPLE_MAC_CORES` to the job's environment. A tool
   that reads none of them (`xcodebuild`: pass `-jobs "$MAPLE_MAC_CORES"`) is
   not limited.
-- **Something heavy run by hand** (a local build, a simulator run, a test
-  script) goes through `mac-ci-turn <command>`: one place, counted as the
-  window one, ahead of every job still waiting, held until the command ends.
-  `mac-ci-turn --alone <command>` takes the whole Mac, for a timing that
-  nothing may disturb. `--wait 600` gives up (exit 75) if no place comes free
-  in ten minutes. Do not wait for "no `Runner.Worker` process" instead: a job
+- **Something heavy run by hand** (a local build, unit test, simulator run, or
+  test script) goes through `mac-ci-turn [--build|--window|--alone] [--wait SECONDS] <command>`,
+  ahead of waiting CI jobs and held until the command ends:
+  - **Default / `--build`**: takes one `build` place up to `slots` concurrent
+    runs (`1`–`99`, default `2`), so multiple headless builds/tests (or `1`
+    window run alongside `slots - 1` builds) run in parallel.
+  - **`--window`**: takes the single `window` place (at most 1 globally,
+    alongside up to `slots - 1` builds), for real windows, GUI tests, or the
+    simulator.
+  - **`--alone`**: takes the whole Mac exclusively (waits for all running work
+    to finish and holds off every new run until it ends), for a timing that
+    nothing may disturb.
+  - **`--wait SECONDS`** (e.g. `--wait 600`): gives up (exit 75) if no place
+    comes free in time.
+  Do not wait for "no `Runner.Worker` process" instead: a job
   that is only queueing has one too. On 2026-12-04 a CI job, an `xcodebuild`
   and two test scripts started by hand ran together and macOS put the
   overheating Mac to sleep; the runner was offline for half an hour.

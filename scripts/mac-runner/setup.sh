@@ -38,7 +38,8 @@
 # - a LaunchAgent in maple's account that keeps the Mac from sleeping while
 #   it is on mains power, so the runners stay online;
 # - /usr/local/bin/mac-ci-turn (turn.sh): run something heavy by hand in the
-#   same queue, ahead of the jobs that are waiting (`--alone`: the whole Mac).
+#   same queue, ahead of the jobs that are waiting (default: build place;
+#   `--window`: window place; `--alone`: the whole Mac).
 set -Eeuo pipefail
 # Never stop without saying where: a command that fails outside an `if`/`||`
 # ends the script, and without this it would end it silently.
@@ -806,7 +807,7 @@ self_check() {
     echo "  ✗ 防休眠没在运行：运行 start 会装"; bad=$((bad + 1))
   fi
   if [ -x /usr/local/bin/mac-ci-turn ]; then
-    echo "  ✓ 本机的重任务用 mac-ci-turn <命令> 排进同一个队（占 1 个名额，优先于等待中的检查；--alone 占整台）"
+    echo "  ✓ 本机的重任务用 mac-ci-turn <命令> 排进同一个队（默认占 1 个并行名额，优先于等待中的检查；--window 占窗口名额；--alone 占整台）"
   else
     echo "  ✗ 还没装 mac-ci-turn：运行 start 会装"; bad=$((bad + 1))
   fi
@@ -1013,7 +1014,7 @@ set_limits() {
     k=${kv%%=*} v=${kv#*=}
     case "$k" in
       builds) file=builds; case "$v" in [1-4]) ;; *) die "builds 要 1 到 4，例如 builds=2" ;; esac ;;
-      slots) file=slots; case "$v" in [1-9]) ;; *) die "slots 要 1 到 9，例如 slots=3" ;; esac ;;
+      slots) file=slots; case "$v" in [1-9] | [1-9][0-9]) ;; *) die "slots 要 1 到 99，例如 slots=3" ;; esac ;;
       cores) file=cores; case "$v" in half | all) ;; '' | *[!0-9]*) die "cores 要 half、all 或一个数字" ;; esac ;;
       busy) file=busy; case "$v" in off) ;; '' | *[!0-9]*) die "busy 要一个百分比（例如 67）或 off" ;; esac ;;
       typing) file=busy-typing; case "$v" in off) ;; '' | *[!0-9]*) die "typing 要一个百分比（例如 33）或 off" ;; esac ;;
