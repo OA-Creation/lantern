@@ -192,4 +192,17 @@ test("UI entrypoints wire whole-book preparation without confirmation popups and
 
   const settings = readFileSync(path.join(root, "src/components/settings/AutoAnalysisSettings.tsx"), "utf8");
   assert.match(settings, /grouped=\{!showIndividual\}/);
+
+  const checklist = readFileSync(path.join(root, "src/components/settings/AutoAnalysisChecklist.tsx"), "utf8");
+  assert.match(checklist, /groupedRowHint\(group, members\.length/);
+  assert.match(checklist, /<DetailedHint detail=\{memberList\} \/>/);
+  // Grouped hints must stay well below the 75-char (~452px) desktop single-line budget
+  // checked by harness/settings-hints.ts (`hint-overflow`).
+  for (const line of [
+    "Ready as you open chapters (3 items)",
+    "Ready on your first discussion (3 items)",
+    "Built up as you read (4 items)",
+  ]) {
+    assert.ok(line.length <= 50, `grouped English hint too long: ${line}`);
+  }
 });

@@ -2,10 +2,38 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import Toggle from "../ui/Toggle";
 import Button from "../ui/Button";
+import DetailedHint from "../ui/DetailedHint";
 import SettingsRow, { SettingsGroup, SettingsNotice } from "./SettingsRow";
 import { formatYuan, modelDisplayName } from "./ai-prices";
-import { bookCostYuan, bookTokens, groupJobs } from "./auto-analysis-cost";
+import { bookCostYuan, bookTokens, groupJobs, type ChecklistGroupId } from "./auto-analysis-cost";
 import { compactTokens, tokenScaleFor, type AutoAnalysisJobView } from "./auto-analysis";
+
+function groupedRowHint(
+  group: ChecklistGroupId,
+  count: number,
+  t: (key: string, options?: Record<string, unknown>) => string,
+  language: string,
+): string {
+  const isZh = language.toLowerCase().startsWith("zh");
+  const enCount = count === 1 ? "1 item" : `${count} items`;
+  const defaults: Record<ChecklistGroupId, { zh: string; en: string }> = {
+    reading: {
+      zh: `翻开章节时按需准备（共 ${count} 项）`,
+      en: `Ready as you open chapters (${enCount})`,
+    },
+    discussion: {
+      zh: `开始讨论时按需准备（共 ${count} 项）`,
+      en: `Ready on your first discussion (${enCount})`,
+    },
+    accumulated: {
+      zh: `随阅读慢慢积累（共 ${count} 项）`,
+      en: `Built up as you read (${enCount})`,
+    },
+  };
+  const key = `settings.autoAnalysis.groupHint.${group}`;
+  const fallback = defaults[group];
+  return t(key, { count, defaultValue: isZh ? fallback.zh : fallback.en });
+}
 
 /**
  * 「哪些功能会自动用 AI」: every automatic job in three groups — while
@@ -112,11 +140,12 @@ export default function AutoAnalysisChecklist({
           {groupJobs(jobs).map(([group, members]) => {
             const label = t(`settings.autoAnalysis.group.${group}`);
             const on = members.some((job) => job.enabled);
+            const memberList = members.map((job) => title(job.id)).join(t("settings.autoAnalysis.listSeparator"));
             return (
               <SettingsRow
                 key={group}
                 title={label}
-                hint={members.map((job) => title(job.id)).join(t("settings.autoAnalysis.listSeparator"))}
+                hint={groupedRowHint(group, members.length, t, i18n.language)}
                 className={disabled ? "settings-row-unavailable" : ""}
                 control={(
                   <Toggle
@@ -126,7 +155,11 @@ export default function AutoAnalysisChecklist({
                     onChange={(next) => onToggle(members.map((job) => job.id), next)}
                   />
                 )}
-              />
+              >
+                <div className="settings-row-extra pb-2">
+                  <DetailedHint detail={memberList} />
+                </div>
+              </SettingsRow>
             );
           })}
         </SettingsGroup>
