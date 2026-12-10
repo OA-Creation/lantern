@@ -210,7 +210,7 @@ fn repeat_lookups_piles(conn: &Connection) -> AppResult<Vec<ReviewPile>> {
              GROUP BY book_id, word
              HAVING SUM(cards) * 2 + SUM(glances) >= 4
          ) agg ON agg.book_id = v.book_id AND agg.word = lower(trim(v.word))
-         WHERE v.list_status = 'confirmed'",
+         WHERE v.list_status = 'confirmed' AND v.mastery != 'mastered'",
     )?;
     let rows = stmt
         .query_map([], |row| {
@@ -1163,5 +1163,53 @@ mod tests {
         assert!(!piles
             .iter()
             .any(|p| matches!(p.kind, ReviewPileKind::LongUnseen)));
+    }
+
+    #[test]
+    fn a_mastered_word_is_excluded_from_repeat_lookups_pile() {
+        let (_dir, db) = setup();
+        let conn = db.conn.lock().unwrap();
+        insert_book(&conn, "book-a", "Book A");
+        conn.execute(
+            "INSERT INTO vocab_words (id, book_id, word, definition, mastery, list_status, created_at, updated_at)
+             VALUES ('w-mastered', 'book-a', 'solitude', 'definition', 'mastered', 'confirmed', 1700000000000, 1700000000000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vocab_words (id, book_id, word, definition, mastery, list_status, created_at, updated_at)
+             VALUES ('w-learning', 'book-a', 'reverie', 'definition', 'learning', 'confirmed', 1700000000000, 1700000000000)",
+            [],
+        )
+        .unwrap();
+        insert_lookup_record(
+            &conn,
+            "l1",
+            "book-a",
+            "solitude",
+            None,
+            Some("cfi-1"),
+            1_000,
+            2,
+        );
+        insert_glances(&conn, "book-a", "solitude", 2_000, 6);
+        insert_lookup_record(
+            &conn,
+            "l2",
+            "book-a",
+            "reverie",
+            None,
+            Some("cfi-2"),
+            3_000,
+            2,
+        );
+        drop(conn);
+
+        let piles = list_review_piles_at(&db, 10_000).unwrap();
+        let pile = piles
+            .iter()
+            .find(|p| matches!(p.kind, ReviewPileKind::RepeatLookupsInBook { .. }))
+            .expect("expected a RepeatLookupsInBook pile for the learning word");
+        assert_eq!(pile.word_ids, vec!["w-learning".to_string()]);
     }
 }
