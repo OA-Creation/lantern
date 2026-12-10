@@ -308,7 +308,9 @@ export function getReaderCSS(
       line-height: ${baseLineHeight} !important;
       letter-spacing: ${letterSpacing} !important;
       word-spacing: ${wordSpacing} !important;
-      text-wrap: pretty;
+      text-wrap: ${settings.textJustification ? "pretty" : "wrap"};
+      text-autospace: normal;
+      hanging-punctuation: allow-end;
     }
     p, span, div, li, td, th, h1, h2, h3, h4, h5, h6 {
       color: ${themeColors.text} !important;
@@ -336,6 +338,8 @@ export function getReaderCSS(
       -webkit-hyphens: none;
       hyphens: none;
       overflow-wrap: break-word;
+      text-autospace: no-autospace;
+      hanging-punctuation: none;
     }
     pre {
       max-width: 100% !important;

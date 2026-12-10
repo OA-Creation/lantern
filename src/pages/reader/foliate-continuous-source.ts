@@ -16,6 +16,94 @@ interface SentenceRecord extends ContinuousReadSentence {
   range: Range;
 }
 
+const EPUB_OPS_NS = "http://www.idpf.org/2007/ops";
+const SOFT_HYPHEN_RE = /\u00AD/g;
+const FOOTNOTE_WRAPPER_PUNCTUATION_RE = /^[\s()[\]{}〔〕【】*†‡§]*$/;
+const TTS_TEMPORARY_EXCLUSION_ATTR = "data-weave-hidden";
+
+function normalizedTagName(element: Element): string {
+  return (element.localName || element.tagName || "").toUpperCase();
+}
+
+function hasAttributeToken(value: string | null | undefined, token: string): boolean {
+  if (!value) return false;
+  return value.trim().split(/\s+/).includes(token);
+}
+
+function isNoterefElement(element: Element): boolean {
+  const epubType = element.getAttributeNS?.(EPUB_OPS_NS, "type")
+    || element.getAttribute?.("epub:type");
+  if (hasAttributeToken(epubType, "noteref")) return true;
+  const role = element.getAttribute?.("role");
+  if (hasAttributeToken(role, "doc-noteref")) return true;
+  return false;
+}
+
+function isFootnoteSupWrapper(element: Element): boolean {
+  if (normalizedTagName(element) !== "SUP") return false;
+  let hasNoteref = false;
+  const walk = (node: Node): boolean => {
+    if (node.nodeType === 3) {
+      return FOOTNOTE_WRAPPER_PUNCTUATION_RE.test(node.nodeValue ?? "");
+    }
+    if (node.nodeType === 1) {
+      const child = node as Element;
+      if (isNoterefElement(child)) {
+        hasNoteref = true;
+        return true;
+      }
+      for (let grand = child.firstChild; grand; grand = grand.nextSibling) {
+        if (!walk(grand)) return false;
+      }
+      return true;
+    }
+    return true;
+  };
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    if (!walk(child)) return false;
+  }
+  return hasNoteref;
+}
+
+/**
+ * Whether `element` is non-prose markup that TTS must skip (ruby annotations
+ * `<rt>`/`<rp>` and EPUB/ARIA footnote reference markers).
+ */
+export function isTtsExcludedElement(element: Element): boolean {
+  const tag = normalizedTagName(element);
+  if (tag === "RT" || tag === "RP") return true;
+  if (isNoterefElement(element)) return true;
+  if (isFootnoteSupWrapper(element)) return true;
+  return false;
+}
+
+/**
+ * Temporarily marks TTS-excluded annotation nodes with `data-weave-hidden` on
+ * the private chapter document while `sentenceRangesInRange` flattens text,
+ * without removing any DOM nodes so every EPUB CFI stays byte-identical to the
+ * rendered document.
+ */
+function markTtsExcludedNodes(root: Element): Element[] {
+  const marked: Element[] = [];
+  for (const element of Array.from(root.querySelectorAll("*"))) {
+    if (!isTtsExcludedElement(element)) continue;
+    if (element.hasAttribute(TTS_TEMPORARY_EXCLUSION_ATTR)) continue;
+    element.setAttribute(TTS_TEMPORARY_EXCLUSION_ATTR, "");
+    marked.push(element);
+  }
+  return marked;
+}
+
+function unmarkTtsExcludedNodes(marked: Element[]): void {
+  for (const element of marked) {
+    element.removeAttribute(TTS_TEMPORARY_EXCLUSION_ATTR);
+  }
+}
+
+export function cleanTtsSentenceText(text: string): string {
+  return text.replace(SOFT_HYPHEN_RE, "").replace(/[ \t]{2,}/g, " ").trim();
+}
+
 function sentenceLanguage(range: Range, doc: Document) {
   const element = range.startContainer.nodeType === 1
     ? range.startContainer as Element
@@ -127,13 +215,20 @@ export function createFoliateContinuousSource(
     const section = sections()[index];
     if (!section) return [];
     const doc = await section.createDocument();
-    const bodyRange = doc.createRange();
-    bodyRange.selectNodeContents(doc.body);
-    const sentences = sentenceRangesInRange(bodyRange, doc.documentElement.lang || undefined);
+    if (!doc.body) return [];
+    const temporarilyHidden = markTtsExcludedNodes(doc.body);
+    let sentences: ReturnType<typeof sentenceRangesInRange>;
+    try {
+      const bodyRange = doc.createRange();
+      bodyRange.selectNodeContents(doc.body);
+      sentences = sentenceRangesInRange(bodyRange, doc.documentElement.lang || undefined);
+    } finally {
+      unmarkTtsExcludedNodes(temporarilyHidden);
+    }
     const records: SentenceRecord[] = [];
     for (const sentence of sentences) {
       const range = sentence.range;
-      const sentenceText = sentence.text.trim();
+      const sentenceText = cleanTtsSentenceText(sentence.text);
       if (!sentenceText) continue;
       const id = view().getCFI(index, range);
       const record: SentenceRecord = {

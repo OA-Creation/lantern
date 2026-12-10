@@ -52,6 +52,144 @@ const EDGE_TURN_MARGIN_PX = 24;
 const EDGE_TURN_INTERVAL_MS = 600;
 
 const TOUCH_CALLOUT_STYLE_ID = "lantern-touch-callout";
+const EPUB_OPS_NS = "http://www.idpf.org/2007/ops";
+const SOFT_HYPHEN_RE = /\u00AD/g;
+const FOOTNOTE_WRAPPER_PUNCTUATION_RE = /^[\s()[\]{}〔〕【】*†‡§]*$/;
+const COPY_BLOCK_TAGS = new Set([
+  "P", "DIV", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6",
+  "TR", "SECTION", "ARTICLE", "ASIDE", "FIGCAPTION", "DT", "DD", "PRE",
+]);
+
+function normalizedElementTag(element: Element): string {
+  return (element.localName || element.tagName || "").toUpperCase();
+}
+
+function hasAttributeToken(value: string | null | undefined, token: string): boolean {
+  if (!value) return false;
+  return value.trim().split(/\s+/).includes(token);
+}
+
+function isNoterefElement(element: Element): boolean {
+  const epubType = element.getAttributeNS?.(EPUB_OPS_NS, "type")
+    || element.getAttribute?.("epub:type");
+  if (hasAttributeToken(epubType, "noteref")) return true;
+  const role = element.getAttribute?.("role");
+  if (hasAttributeToken(role, "doc-noteref")) return true;
+  return false;
+}
+
+function isFootnoteSupWrapper(element: Element): boolean {
+  if (normalizedElementTag(element) !== "SUP") return false;
+  let hasNoteref = false;
+  const walk = (node: Node): boolean => {
+    if (node.nodeType === 3) {
+      return FOOTNOTE_WRAPPER_PUNCTUATION_RE.test(node.nodeValue ?? "");
+    }
+    if (node.nodeType === 1) {
+      const child = node as Element;
+      if (isNoterefElement(child)) {
+        hasNoteref = true;
+        return true;
+      }
+      for (let grand = child.firstChild; grand; grand = grand.nextSibling) {
+        if (!walk(grand)) return false;
+      }
+      return true;
+    }
+    return true;
+  };
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    if (!walk(child)) return false;
+  }
+  return hasNoteref;
+}
+
+function isCopyExcludedElement(element: Element): boolean {
+  if (element.hasAttribute?.("data-weave-hidden")) return true;
+  const tag = normalizedElementTag(element);
+  if (tag === "RT" || tag === "RP") return true;
+  if (isNoterefElement(element)) return true;
+  if (isFootnoteSupWrapper(element)) return true;
+  return false;
+}
+
+function hasCopyExcludedAncestor(node: Node | null): boolean {
+  let current: Element | null = node
+    ? (node.nodeType === 1 ? node as Element : node.parentElement)
+    : null;
+  while (current) {
+    if (isCopyExcludedElement(current)) return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+/**
+ * Extracts clean plain text for clipboard copy: keeps weave English (stripping
+ * hidden Chinese anchors), drops soft hyphens (`\u00AD`), ruby annotations
+ * (`<rt>`/`<rp>`), and footnote reference markers (`epub:type="noteref"` /
+ * `role="doc-noteref"`). Reports `modified: false` when nothing was stripped so
+ * the caller can leave native browser copy untouched.
+ */
+export function extractCleanCopyText(range: Range): { text: string; modified: boolean } {
+  if (hasCopyExcludedAncestor(range.commonAncestorContainer)) {
+    return { text: "", modified: range.toString().length > 0 };
+  }
+  try {
+    const fragment = range.cloneContents();
+    let stripped = false;
+    const parts: string[] = [];
+    const walk = (node: Node): void => {
+      if (node.nodeType === 3) {
+        const raw = node.nodeValue ?? "";
+        if (raw.includes("\u00AD")) {
+          stripped = true;
+          parts.push(raw.replace(SOFT_HYPHEN_RE, ""));
+        } else {
+          parts.push(raw);
+        }
+        return;
+      }
+      if (node.nodeType === 1) {
+        const element = node as Element;
+        if (isCopyExcludedElement(element)) {
+          if ((element.textContent ?? "").length > 0) stripped = true;
+          return;
+        }
+        const tag = normalizedElementTag(element);
+        if (tag === "BR") {
+          parts.push("\n");
+          return;
+        }
+        const isBlock = COPY_BLOCK_TAGS.has(tag);
+        const beforeLen = parts.length;
+        if (
+          isBlock
+          && parts.length > 0
+          && !/\n[ \t]*$/.test(parts[parts.length - 1])
+        ) {
+          parts.push("\n");
+        }
+        const contentStart = parts.length;
+        for (let child = element.firstChild; child; child = child.nextSibling) {
+          walk(child);
+        }
+        if (isBlock && parts.length === contentStart && parts.length > beforeLen) {
+          parts.pop();
+        }
+        return;
+      }
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        walk(child);
+      }
+    };
+    walk(fragment);
+    return { text: parts.join(""), modified: stripped };
+  } catch {
+    const fallback = visibleTextOfRange(range).replace(SOFT_HYPHEN_RE, "");
+    return { text: fallback, modified: fallback !== range.toString() };
+  }
+}
 
 interface InteractionView {
   getCFI(index: number, range: Range): string;
@@ -683,14 +821,16 @@ export function useReaderInteractions({
       handlePageTurnMouseDown(event);
     }, true);
     doc.addEventListener("contextmenu", handlePageTurnContextMenu, true);
-    // Copy gives what the page shows: a swap's English, not the hidden
-    // Chinese kept beside it as the position anchor.
+    // Copy gives clean prose: weave English without hidden Chinese anchors,
+    // no invisible soft hyphens (\u00AD), no ruby readings (<rt>/<rp>), and no
+    // superscript footnote numbers. When nothing needs stripping, let the
+    // browser run its native copy path untouched.
     doc.addEventListener("copy", (event: ClipboardEvent) => {
       const range = selectedRange(doc);
       if (!range || !event.clipboardData) return;
-      const visible = visibleTextOfRange(range);
-      if (visible === range.toString()) return;
-      event.clipboardData.setData("text/plain", visible);
+      const { text, modified } = extractCleanCopyText(range);
+      if (!modified) return;
+      event.clipboardData.setData("text/plain", text);
       event.preventDefault();
     });
     doc.addEventListener("wheel", handlePageTurnWheel, { passive: false });
