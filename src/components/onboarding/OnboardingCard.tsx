@@ -11,6 +11,7 @@ import {
   ONBOARDING_DONE,
   ONBOARDING_STATE_KEY,
   READING_AIDS_OFFERED_STORAGE_KEY,
+  importFailureMessageKey,
   onboardingProgressLabel,
   readingAidValuesToKeep,
   shouldOfferReadingAids,
@@ -119,7 +120,9 @@ export default function OnboardingCard() {
     }
     const failureSummary = summarizeImportFailures(result.failures);
     if (failureSummary.kind === "singleFailure") {
-      setImportError(failureSummary.message);
+      const [failure] = result.failures;
+      const key = importFailureMessageKey(failure.error);
+      setImportError(key ? t(key, { name: failure.file_name }) : failureSummary.message);
     } else if (failureSummary.kind === "batchFailure") {
       setImportError(t("import.batchFailedCount", { count: failureSummary.failedCount }));
     }
@@ -222,7 +225,7 @@ export default function OnboardingCard() {
             className="motion-dialog surface-dialog flex max-h-full w-[min(560px,100%)] flex-col overflow-hidden"
           >
             {!aidsOnly && (
-            <div className="flex items-center justify-between gap-3 border-b border-border-light px-5 py-3">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border-light px-5 py-3">
               <div className="flex items-center gap-1.5">
                 {dots.map((dot) => {
                   const done = step > dot;
@@ -247,7 +250,7 @@ export default function OnboardingCard() {
             </div>
             )}
 
-            <div className="overflow-y-auto px-5 py-5">
+            <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-5 pt-5 [&>div>*:last-child]:sticky [&>div>*:last-child]:bottom-0 [&>div>*:last-child]:z-10 [&>div>*:last-child]:-mx-5 [&>div>*:last-child]:bg-bg-surface [&>div>*:last-child]:px-5 [&>div>*:last-child]:pb-5">
               {aidsOnly ? (
                 <ReadingAidsStep
                   titleId={titleId}

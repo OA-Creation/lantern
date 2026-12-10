@@ -30,8 +30,12 @@ function CoverImage({ src, alt, title }: { src: string | null; alt: string; titl
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   if (!src || failedSrc === src) {
     return (
-      <div className="w-full h-full flex items-center justify-center bg-bg-muted">
-        {title && <span className="text-callout text-text-muted text-center px-4">{title}</span>}
+      <div className="w-full h-full min-w-0 flex items-center justify-center overflow-hidden bg-bg-muted px-4">
+        {title && (
+          <span className="max-w-full break-words [overflow-wrap:anywhere] line-clamp-4 overflow-hidden text-callout text-text-muted text-center">
+            {title}
+          </span>
+        )}
       </div>
     );
   }

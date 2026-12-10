@@ -33,6 +33,7 @@ import { BookSortContext } from "../components/BookSort";
 import { openSettings } from "../components/settings-open";
 import { listenForSettingsChanged } from "../components/settings-events";
 import { getAllSettings } from "../hooks/useSettings";
+import { importFailureMessageKey } from "../components/onboarding/onboarding-state";
 import LibraryHintBanner from "../components/onboarding/LibraryHintBanner";
 import Button from "../components/ui/Button";
 import LoadingNote from "../components/ui/LoadingNote";
@@ -71,9 +72,8 @@ function importFailureMessage(failures: readonly ImportFailure[], t: TFunction):
   const summary = summarizeImportFailures(failures);
   if (summary.kind === "singleFailure") {
     const [failure] = failures;
-    if (failure.error === "UNSUPPORTED_FORMAT") return t("import.unsupportedFile", { name: failure.file_name });
-    // Android could not read the file another app or the picker handed over.
-    if (failure.error === "BOOK_IMPORT_READ_FAILED") return t("import.readFailed", { name: failure.file_name });
+    const key = importFailureMessageKey(failure.error);
+    if (key) return t(key, { name: failure.file_name });
     return summary.message;
   }
   if (summary.kind === "batchFailure") return t("import.batchFailedCount", { count: summary.failedCount });
