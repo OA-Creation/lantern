@@ -20,11 +20,9 @@ import {
   PASSIVE_VOCAB_CFI_TRANSPARENT_ATTRIBUTE,
   PASSIVE_VOCAB_ROOT_ATTRIBUTE,
   PASSIVE_VOCAB_STYLE_ATTRIBUTE,
-  RUBY_GLOSS_GAP,
   RUBY_GLOSS_LINE_HEIGHT,
   RUBY_GLOSS_MIN_PX,
   RUBY_GLOSS_SCALE,
-  uniformGlossLineHeight,
 } from "./passive-vocab.ts";
 import { type PreglossTextBlock, type TextIndex } from "./pregloss.ts";
 
@@ -537,12 +535,17 @@ export interface BlockWeave {
   end: number;
 }
 
+export interface WeaveTextBlock extends PreglossTextBlock {
+  /** Headings are left in the book's original language while keeping section ordinals aligned. */
+  heading?: boolean;
+}
+
 /**
  * The text-book twin of `planWeave`. A section's blocks are joined with line
  * breaks, which also end a sentence, so ordinals count over the whole section
  * as the backend counts them.
  */
-export function planWeaveInBlocks(blocks: PreglossTextBlock[], items: VisibleWeave[], percent = WEAVE_DEFAULT_PERCENT, style: WeaveStyle = DEFAULT_WEAVE_STYLE) {
+export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[], percent = WEAVE_DEFAULT_PERCENT, style: WeaveStyle = DEFAULT_WEAVE_STYLE) {
   const starts: number[] = [];
   let text = "";
   blocks.forEach((block, index) => {
@@ -560,6 +563,7 @@ export function planWeaveInBlocks(blocks: PreglossTextBlock[], items: VisibleWea
     style,
     canPlace: (start, end) => {
       const index = blockAt(start);
+      if (blocks[index].heading) return false;
       return end <= starts[index] + blocks[index].text.length;
     },
   });
@@ -644,7 +648,13 @@ export function weaveCss() {
       cursor: pointer;
     }
     span[${WEAVE_HIDDEN_ATTRIBUTE}] {
+      display: inline-block;
+      width: 0;
+      height: 0;
+      overflow: hidden;
+      vertical-align: baseline;
       font-size: 0;
+      line-height: 0;
       letter-spacing: 0;
       word-spacing: 0;
       pointer-events: none;
@@ -672,7 +682,7 @@ export function weaveCss() {
     span[${WEAVE_GLOSS_ATTRIBUTE}]::after {
       content: attr(${WEAVE_GLOSS_ATTRIBUTE});
       position: absolute;
-      bottom: calc(100% + ${RUBY_GLOSS_GAP}em);
+      bottom: calc(100% - 0.08em);
       left: 50%;
       transform: translateX(calc(-50% + var(--lantern-weave-gloss-shift, 0px)));
       white-space: nowrap;
@@ -687,7 +697,9 @@ export function weaveCss() {
   `;
 }
 
-const WEAVE_BLOCK_SELECTOR = "p,div,li,dd,dt,h1,h2,h3,h4,h5,h6,blockquote,pre,td,th,figcaption,section,article,body";
+const WEAVE_HEADING_SELECTOR = "h1,h2,h3,h4,h5,h6";
+const WEAVE_BLOCK_SELECTOR = "p,div,li,dd,dt,blockquote,pre,td,th,figcaption,section,article,body";
+const WEAVE_BREAK_SELECTOR = `${WEAVE_BLOCK_SELECTOR},${WEAVE_HEADING_SELECTOR}`;
 
 /**
  * Horizontal nudge (px) that keeps a centred hint above `[wordLeft, wordRight]`
@@ -762,7 +774,7 @@ function blockBreaks(index: TextIndex) {
   const breaks: number[] = [];
   let previous: Element | null = null;
   index.nodes.forEach((node, i) => {
-    const block = node.parentElement?.closest(WEAVE_BLOCK_SELECTOR) ?? null;
+    const block = node.parentElement?.closest(WEAVE_BREAK_SELECTOR) ?? null;
     if (i > 0 && block !== previous) breaks.push(index.starts[i]);
     previous = block;
   });
@@ -826,7 +838,9 @@ export function installWeave(doc: Document, items: VisibleWeave[], options: Weav
     style: options.style,
     canPlace: (start, end) => {
       const node = nodeHolding(index, start, end);
-      return node !== -1 && !index.nodes[node].parentElement?.closest(`[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}]`);
+      if (node === -1) return false;
+      const parent = index.nodes[node].parentElement;
+      return !parent?.closest(`[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}],${WEAVE_HEADING_SELECTOR}`);
     },
   });
   const glossedWrappers: HTMLElement[] = [];
@@ -862,8 +876,8 @@ export function installWeave(doc: Document, items: VisibleWeave[], options: Weav
     // `html` in the selector outranks the reader stylesheet's bare `p` etc.,
     // as the passive-vocab uniform sheet does.
     style.textContent = weaveCss() + (uniform ? `
-      html body, html :is(p, span, div, li, td, th, blockquote, h1, h2, h3, h4, h5, h6) {
-        line-height: ${uniformGlossLineHeight(options.uniformLineHeight!)} !important;
+      html body, html :is(p, span, div, li, td, th, blockquote) {
+        line-height: max(${options.uniformLineHeight!}em, calc(1.45em + 14px)) !important;
       }
     ` : "");
     doc.head?.append(style);

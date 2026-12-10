@@ -106,6 +106,63 @@ import {
   type WeaveAnchor,
 } from "./weave";
 
+interface PinnedSpreadAnchor {
+  spread: number;
+  offset: number;
+  /** While a smooth programmatic jump is travelling toward `spread`, intermediate spreads do not clear it. */
+  settlingUntil?: number;
+}
+
+interface PaginatedScrollOffsetInput {
+  sampledOffset: number;
+  currentSpread: number;
+  pinned: PinnedSpreadAnchor | null;
+  /** Whether `pinned.offset` currently lies inside the visible spread (`leftColumnStart <= offset <= rightColumnEnd`). */
+  pinnedInVisibleSpread: boolean;
+  now?: number;
+}
+
+interface PaginatedScrollOffsetResolution {
+  offset: number;
+  nextPinned: PinnedSpreadAnchor | null;
+  preservedPinned: boolean;
+  skipReport: boolean;
+}
+
+/**
+ * In paginated mode (especially two-column spreads), restoring or jumping to an
+ * offset in the right column aligns the viewport to the spread's left column.
+ * Keep the saved offset while the reader remains on that spread and the offset
+ * is still inside the visible spread; only switch to the sampled left-column
+ * offset after the reader actually turns pages or scrolls away.
+ */
+function resolvePaginatedScrollOffset({
+  sampledOffset,
+  currentSpread,
+  pinned,
+  pinnedInVisibleSpread,
+  now = Date.now(),
+}: PaginatedScrollOffsetInput): PaginatedScrollOffsetResolution {
+  if (!pinned) {
+    return { offset: sampledOffset, nextPinned: null, preservedPinned: false, skipReport: false };
+  }
+  if (currentSpread === pinned.spread) {
+    if (pinnedInVisibleSpread) {
+      return {
+        offset: pinned.offset,
+        nextPinned: { spread: pinned.spread, offset: pinned.offset },
+        preservedPinned: true,
+        skipReport: false,
+      };
+    }
+    return { offset: sampledOffset, nextPinned: null, preservedPinned: false, skipReport: false };
+  }
+  if (pinned.settlingUntil !== undefined && now < pinned.settlingUntil) {
+    return { offset: pinned.offset, nextPinned: pinned, preservedPinned: true, skipReport: true };
+  }
+  return { offset: sampledOffset, nextPinned: null, preservedPinned: false, skipReport: false };
+}
+
 interface TextBookReaderProps {
   bookId: string;
   initialLocation?: string | null;
@@ -1241,6 +1298,7 @@ function TextBookReader({
   const scrollFrameRef = useRef<number | null>(null);
   const paginationSettleTimerRef = useRef<number | null>(null);
   const initialLocationRef = useRef(initialLocation);
+  const pinnedSpreadAnchorRef = useRef<PinnedSpreadAnchor | null>(null);
   const progressReadyRef = useRef(false);
   const loadGenerationRef = useRef(0);
   const loadActiveRef = useRef(false);
@@ -1468,7 +1526,11 @@ function TextBookReader({
       if (items.length === 0) continue;
       const blocks = documentBlocks
         .filter((block) => tocIndexAtOffset(document, block.source_start) === section)
-        .map((block) => ({ start: block.source_start, text: block.text }));
+        .map((block) => ({
+          start: block.source_start,
+          text: block.text,
+          heading: block.kind === "heading",
+        }));
       const plan = planWeaveInBlocks(blocks, items, weavePercent, weaveStyle);
       for (const entry of plan.placed) {
         const list = byBlock.get(entry.block) ?? [];
@@ -1556,6 +1618,7 @@ function TextBookReader({
         if (!loadActiveRef.current || generation !== loadGenerationRef.current) return;
         setPreparationPending(false);
         loadedGenerationRef.current = generation;
+        pinnedSpreadAnchorRef.current = null;
         progressReadyRef.current = false;
         setDocument(result);
         onReady(result);
@@ -1578,6 +1641,7 @@ function TextBookReader({
 
   useEffect(() => {
     initialLocationRef.current = initialLocation;
+    pinnedSpreadAnchorRef.current = null;
   }, [bookId, initialLocation]);
 
   useEffect(() => {
@@ -1743,25 +1807,30 @@ function TextBookReader({
     };
   }, [effectivePageColumns, isPaginated]);
 
-  const scrollToSpread = useCallback((spreadIndex: number, behavior?: ScrollBehavior) => {
+  const scrollToSpread = useCallback((spreadIndex: number, behavior?: ScrollBehavior): number | null => {
     const container = containerRef.current;
-    if (!container || !isPaginated) return;
+    if (!container || !isPaginated) return null;
     const viewportWidth = Math.max(1, container.clientWidth);
     const maximumIndex = Math.max(0, Math.ceil(container.scrollWidth / viewportWidth) - 1);
     const targetIndex = Math.min(maximumIndex, Math.max(0, spreadIndex));
-    container.scrollTo({
-      left: targetIndex * viewportWidth,
-      behavior: behavior ?? (
-        pageTurnAnimation === "slide" && !prefersReducedMotion()
-          ? "smooth"
-          : "auto"
-      ),
-    });
+    const targetLeft = targetIndex * viewportWidth;
+    if (Math.abs(container.scrollLeft - targetLeft) >= 1) {
+      container.scrollTo({
+        left: targetLeft,
+        behavior: behavior ?? (
+          pageTurnAnimation === "slide" && !prefersReducedMotion()
+            ? "smooth"
+            : "auto"
+        ),
+      });
+    }
+    return targetIndex;
   }, [isPaginated, pageTurnAnimation]);
 
   const navigateByPage = useCallback((direction: -1 | 1) => {
     const container = containerRef.current;
     if (!container) return;
+    pinnedSpreadAnchorRef.current = null;
     if (isPaginated) {
       const currentSpread = Math.round(container.scrollLeft / Math.max(1, container.clientWidth));
       scrollToSpread(currentSpread + direction);
@@ -1806,8 +1875,17 @@ function TextBookReader({
       const pageSlotWidth = viewportWidth / effectivePageColumns;
       const targetLeft = containerRef.current.scrollLeft + targetRect.left - containerRect.left;
       const physicalPage = Math.max(0, Math.floor(targetLeft / Math.max(1, pageSlotWidth)));
-      scrollToSpread(Math.floor(physicalPage / effectivePageColumns), effectiveBehavior);
+      const targetSpread = Math.floor(physicalPage / effectivePageColumns);
+      const landedSpread = scrollToSpread(targetSpread, effectiveBehavior);
+      pinnedSpreadAnchorRef.current = landedSpread !== null
+        ? {
+          spread: landedSpread,
+          offset: resolved.start,
+          ...(effectiveBehavior === "smooth" ? { settlingUntil: Date.now() + 800 } : {}),
+        }
+        : null;
     } else {
+      pinnedSpreadAnchorRef.current = null;
       scrollRenderedOffsetIntoView(containerRef.current, target, renderedOffset, effectiveBehavior);
     }
     if (flash) {
@@ -2019,8 +2097,43 @@ function TextBookReader({
         : container.scrollHeight - container.clientHeight;
       sourceOffset = Math.round((numerator / Math.max(1, denominator)) * sourceEnd);
     }
-    sourceOffset = atEnd ? sourceEnd : Math.min(sourceEnd, Math.max(0, sourceOffset));
-    const progress = atEnd
+    let preservedPinned = false;
+    if (isPaginated && pinnedSpreadAnchorRef.current) {
+      const pinned = pinnedSpreadAnchorRef.current;
+      const viewportWidth = Math.max(1, container.clientWidth);
+      const pageSlotWidth = viewportWidth / effectivePageColumns;
+      const currentSpread = Math.round(container.scrollLeft / viewportWidth);
+      let pinnedInVisibleSpread = sourceOffset <= pinned.offset;
+      if (currentSpread === pinned.spread) {
+        if (renderedElementsByStartRef.current.size === 0) updateRenderedBlockCache();
+        const pinnedBlock = documentBlocks[blockIndexAtOffset(documentBlocks, pinned.offset)];
+        const pinnedElement = pinnedBlock
+          ? renderedElementsByStartRef.current.get(pinnedBlock.source_start)
+          : undefined;
+        if (pinnedBlock && pinnedElement) {
+          const renderedOff = sourceOffsetToRenderedOffset(pinnedBlock, pinned.offset);
+          const pinnedRect = rectAtRenderedOffset(pinnedElement, renderedOff) ?? pinnedElement.getBoundingClientRect();
+          const pinnedLeft = container.scrollLeft + pinnedRect.left - containerRect.left;
+          const pinnedPhysicalPage = Math.max(0, Math.floor(pinnedLeft / Math.max(1, pageSlotWidth)));
+          const pinnedSpread = Math.floor(pinnedPhysicalPage / effectivePageColumns);
+          pinnedInVisibleSpread = pinnedSpread === currentSpread && sourceOffset <= pinned.offset;
+        }
+      }
+      const resolution = resolvePaginatedScrollOffset({
+        sampledOffset: sourceOffset,
+        currentSpread,
+        pinned,
+        pinnedInVisibleSpread,
+      });
+      pinnedSpreadAnchorRef.current = resolution.nextPinned;
+      if (resolution.skipReport) return;
+      sourceOffset = resolution.offset;
+      preservedPinned = resolution.preservedPinned;
+    }
+    sourceOffset = atEnd && !preservedPinned
+      ? sourceEnd
+      : Math.min(sourceEnd, Math.max(0, sourceOffset));
+    const progress = atEnd && !preservedPinned
       ? 100
       : Math.round((sourceOffset / Math.max(1, sourceEnd)) * 100);
     const location = textLocation(sourceOffset);
