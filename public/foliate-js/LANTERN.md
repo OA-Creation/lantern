@@ -203,3 +203,26 @@ paginated flow and laid out at the full spread width (`computeColumnizeWidth`)
 instead of being cramped top-left into one half of a two-column spread; the
 cover-turn mirror copies the same attribute and column width so transitions stay
 1:1. Tested in `tests/sim-foliate-footnote-reflow-table.test.ts`.
+
+## Non-superscript footnote markers and loose-anchor extraction
+
+Upstream `footnotes.js` only treats non-EPUB-3 links as footnote references
+when the link (or its direct child/parent) is a `<sup>` or styled with
+superscript `vertical-align`. Chinese and older Calibre-converted EPUBs
+frequently render inline endnote links as plain text markers such as `[1]`,
+`〔12〕`, `(1)`, `①`–`⑳`, `*`/`†`/`‡`/`※`, or `注1` without `<sup>` or
+`epub:type="noteref"`, so clicking them used to jump straight to the end of the
+book. `isFootnoteReference` now also accepts those inline marker links when the
+`href` carries an internal fragment (matching footnote keywords like
+`fn`/`note`/`endnote`/`footnote`/`annot`/`ref`/`calibre_link`/`filepos` or a
+short numbered anchor, while rejecting chapter/section fragments and any link
+inside `<nav>` or TOC containers).
+
+`extractFootnote` also now handles loose-body and shared-container footnote
+anchors (`<a id="fn1">[1]</a>` directly under `doc.body` or inside a multi-note
+`<div>` followed by text/inline nodes up to `<br>`, `<hr>`, a block boundary,
+or the next footnote anchor) by returning a `Range` over that note slice (or
+the following block when the anchor itself is empty), instead of throwing
+`Failed to extract footnote` or dumping an entire shared notes container.
+`isFootnoteReference` and `extractFootnote` are exported for unit tests in
+`tests/feat-phrase-card-and-footnotes.test.ts`.
