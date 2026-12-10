@@ -262,9 +262,9 @@ const evaluate = async (cdp, expression) =>
 
 /** Injected once per page: find a visible control by its name and say where it is. */
 const FINDER = `window.__patrolFind = (text, within) => {
-  const root = (within && document.querySelector(within)) || document;
-  const els = [...root.querySelectorAll('button,a,[role=button],[role=menuitem],[role=tab],[role=option],[role=link],summary,label,[tabindex]')];
-  const shown = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden'; };
+  const shown = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && !el.closest('[inert]'); };
+  const roots = within ? [...document.querySelectorAll(within)].filter(shown) : [document];
+  const els = roots.flatMap((root) => [...root.querySelectorAll('button,a,[role=button],[role=menuitem],[role=tab],[role=option],[role=link],summary,label,[tabindex]')]);
   const name = (el) => (el.getAttribute('aria-label') || el.textContent || '').replace(/\\s+/g, ' ').trim();
   const visible = els.filter(shown);
   const el = visible.find((e) => name(e) === text) || visible.find((e) => name(e).startsWith(text));
@@ -326,7 +326,7 @@ async function shoot(cdp, view, variant, lang, labelOf) {
   try {
     for (const s of view.steps ?? []) await step(cdp, s, labelOf);
     await sleep(500);
-    if (view.expect && !(await evaluate(cdp, `[...document.querySelectorAll(${JSON.stringify(view.expect)})].some((e) => e.getBoundingClientRect().width > 0)`))) {
+    if (view.expect && !(await evaluate(cdp, `[...document.querySelectorAll(${JSON.stringify(view.expect)})].some((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden' && !e.closest('[inert]'); })`))) {
       problem = "该打开的弹窗没出现";
     }
   } catch (error) {
