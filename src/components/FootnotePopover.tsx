@@ -1,6 +1,12 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowRight } from "./icons.ts";
+import {
+  normalizeInteractionText,
+  segmentInteractionWords,
+  type SerializableRect,
+} from "./reader-interaction.ts";
+import { segmentSentences } from "./speech/routing.ts";
 import { usePopoverPosition } from "./use-popover-position";
 
 // Total bubble width and the staging width used when laying out and measuring
@@ -11,6 +17,316 @@ export const FOOTNOTE_POPOVER_WIDTH = 340;
 export const FOOTNOTE_CONTENT_WIDTH = 300;
 export const FOOTNOTE_POPOVER_MIN_HEIGHT = 48;
 export const FOOTNOTE_POPOVER_MAX_HEIGHT = 320;
+export const FOOTNOTE_WORD_LOOKUP_EVENT = "lantern:footnote-word-lookup";
+
+export interface FootnoteWordLookupDetail {
+  word: string;
+  sentence: string;
+  rect: SerializableRect;
+}
+
+const FOOTNOTE_INTERACTIVE_SELECTOR = 'a, button, input, textarea, select, [role="link"], [role="button"]';
+const FOOTNOTE_BLOCK_TAGS = new Set([
+  "P", "DIV", "LI", "DD", "DT", "BLOCKQUOTE", "TD", "TH", "SECTION", "ARTICLE", "ASIDE",
+]);
+
+interface CaretPositionLike {
+  offsetNode: Node | null;
+  offset: number;
+}
+
+interface ShadowCaretDocument {
+  caretPositionFromPoint?(
+    x: number,
+    y: number,
+    options?: { shadowRoots?: ShadowRoot[] },
+  ): CaretPositionLike | null;
+  caretRangeFromPoint?(x: number, y: number): Range | null;
+}
+
+interface ShadowRootCaretLike extends ShadowRoot {
+  caretPositionFromPoint?(x: number, y: number): CaretPositionLike | null;
+  caretRangeFromPoint?(x: number, y: number): Range | null;
+  getSelection?(): Selection | null;
+}
+
+function nodeIsInside(root: Node, candidate: Node | null): boolean {
+  let current: Node | null = candidate;
+  while (current) {
+    if (current === root) return true;
+    current = current.parentNode;
+  }
+  return false;
+}
+
+function closestElementOf(node: Node | null): Element | null {
+  if (!node) return null;
+  return node.nodeType === 1 ? node as Element : node.parentElement;
+}
+
+function isInsideInteractiveElement(node: Node | null): boolean {
+  const el = closestElementOf(node);
+  return Boolean(el && typeof el.closest === "function" && el.closest(FOOTNOTE_INTERACTIVE_SELECTOR));
+}
+
+function resolveCaretPointInShadow(
+  shadowRoot: ShadowRootCaretLike,
+  body: Element,
+  x: number,
+  y: number,
+): { node: Text; offset: number } | null {
+  const doc = (body.ownerDocument ?? (typeof document !== "undefined" ? document : null)) as ShadowCaretDocument | null;
+
+  const tryPos = (pos: CaretPositionLike | null | undefined) => {
+    if (!pos?.offsetNode || pos.offsetNode.nodeType !== 3) return null;
+    if (!nodeIsInside(body, pos.offsetNode)) return null;
+    return { node: pos.offsetNode as Text, offset: Math.max(0, pos.offset) };
+  };
+
+  const tryRange = (range: Range | null | undefined) => {
+    if (!range?.startContainer || range.startContainer.nodeType !== 3) return null;
+    if (!nodeIsInside(body, range.startContainer)) return null;
+    return { node: range.startContainer as Text, offset: Math.max(0, range.startOffset) };
+  };
+
+  if (typeof shadowRoot.caretPositionFromPoint === "function") {
+    const hit = tryPos(shadowRoot.caretPositionFromPoint(x, y));
+    if (hit) return hit;
+  }
+  if (doc && typeof doc.caretPositionFromPoint === "function") {
+    const hit = tryPos(doc.caretPositionFromPoint(x, y, { shadowRoots: [shadowRoot] }));
+    if (hit) return hit;
+  }
+  if (typeof shadowRoot.caretRangeFromPoint === "function") {
+    const hit = tryRange(shadowRoot.caretRangeFromPoint(x, y));
+    if (hit) return hit;
+  }
+  if (doc && typeof doc.caretRangeFromPoint === "function") {
+    const hit = tryRange(doc.caretRangeFromPoint(x, y));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findBlockRootWithin(node: Node, body: Element): Element {
+  let current: Element | null = closestElementOf(node);
+  while (current && current !== body) {
+    const tag = (current.localName || current.tagName || "").toUpperCase();
+    if (FOOTNOTE_BLOCK_TAGS.has(tag)) return current;
+    current = current.parentElement;
+  }
+  return body;
+}
+
+interface FootnoteTextEntry {
+  node: Text;
+  start: number;
+  end: number;
+}
+
+function collectBlockTextEntries(root: Element): { text: string; entries: FootnoteTextEntry[] } {
+  const entries: FootnoteTextEntry[] = [];
+  let text = "";
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      const value = node.nodeValue ?? "";
+      if (value.length > 0) {
+        const start = text.length;
+        text += value;
+        entries.push({ node: node as Text, start, end: text.length });
+      }
+      return;
+    }
+    if (node.nodeType === 1) {
+      const tag = ((node as Element).localName || (node as Element).tagName || "").toUpperCase();
+      if (tag === "SCRIPT" || tag === "STYLE") return;
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        walk(child);
+      }
+    }
+  };
+  walk(root);
+  return { text, entries };
+}
+
+function resolveDomPoint(
+  entries: readonly FootnoteTextEntry[],
+  flatOffset: number,
+  preferEnd: boolean,
+): { node: Text; offset: number } | null {
+  for (const entry of entries) {
+    const inRange = preferEnd
+      ? flatOffset >= entry.start && flatOffset <= entry.end
+      : flatOffset >= entry.start && flatOffset < entry.end;
+    if (inRange) {
+      return { node: entry.node, offset: flatOffset - entry.start };
+    }
+  }
+  const last = entries[entries.length - 1];
+  return last ? { node: last.node, offset: last.end - last.start } : null;
+}
+
+function measureWordRect(
+  doc: Document | null,
+  entries: readonly FootnoteTextEntry[],
+  wordStart: number,
+  wordEnd: number,
+  fallbackX: number,
+  fallbackY: number,
+): SerializableRect {
+  if (doc && typeof doc.createRange === "function") {
+    const startPoint = resolveDomPoint(entries, wordStart, false);
+    const endPoint = resolveDomPoint(entries, wordEnd, true);
+    if (startPoint && endPoint) {
+      try {
+        const range = doc.createRange();
+        range.setStart(startPoint.node, startPoint.offset);
+        range.setEnd(endPoint.node, endPoint.offset);
+        const rect = range.getBoundingClientRect?.();
+        if (rect && (rect.width > 0 || rect.height > 0 || rect.left !== 0 || rect.top !== 0)) {
+          return {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            width: rect.width,
+            height: rect.height,
+          };
+        }
+      } catch {
+        // Fall through to pointer coordinate rect.
+      }
+    }
+  }
+  return {
+    left: fallbackX,
+    top: fallbackY,
+    right: fallbackX,
+    bottom: fallbackY,
+    width: 0,
+    height: 0,
+  };
+}
+
+/**
+ * Resolves the plain word, surrounding sentence, and client `DOMRect` at `(x, y)`
+ * inside a FootnotePopover Shadow DOM body. Returns `null` when the tap landed
+ * on whitespace, punctuation, or an interactive `<a>` element.
+ */
+export function resolveFootnoteWordAtPoint(
+  shadowRoot: ShadowRoot,
+  body: Element,
+  clientX: number,
+  clientY: number,
+): FootnoteWordLookupDetail | null {
+  const caret = resolveCaretPointInShadow(shadowRoot as ShadowRootCaretLike, body, clientX, clientY);
+  if (!caret) return null;
+  if (isInsideInteractiveElement(caret.node)) return null;
+
+  const blockRoot = findBlockRootWithin(caret.node, body);
+  const { text, entries } = collectBlockTextEntries(blockRoot);
+  const targetEntry = entries.find((entry) => entry.node === caret.node);
+  if (!targetEntry) return null;
+
+  const clampedLocal = Math.min(caret.offset, targetEntry.end - targetEntry.start);
+  const flatOffset = targetEntry.start + clampedLocal;
+  const locale = body.getAttribute("lang") || undefined;
+
+  const words = segmentInteractionWords(text, locale);
+  const matchedWord = words.find((w) => flatOffset >= w.index && flatOffset < w.index + w.segment.length)
+    ?? words.find((w) => flatOffset === w.index + w.segment.length);
+  if (!matchedWord) return null;
+
+  const word = matchedWord.segment.trim();
+  if (!word || !normalizeInteractionText(word)) return null;
+
+  const sentences = segmentSentences(text, locale);
+  const matchedSentence = sentences.find((s) => flatOffset >= s.start && flatOffset < s.end)
+    ?? sentences.find((s) => flatOffset === s.end);
+  const sentence = (matchedSentence?.text ?? text).replace(/\s+/g, " ").trim();
+
+  const rect = measureWordRect(
+    body.ownerDocument,
+    entries,
+    matchedWord.index,
+    matchedWord.index + matchedWord.segment.length,
+    clientX,
+    clientY,
+  );
+  return { word, sentence, rect };
+}
+
+function hasMultiWordSelection(
+  shadowRoot: ShadowRootCaretLike,
+  doc: Document | null,
+  locale: string | undefined,
+): boolean {
+  const selections = [
+    shadowRoot.getSelection?.() ?? null,
+    doc?.getSelection?.() ?? null,
+  ];
+  for (const selection of selections) {
+    if (!selection || selection.isCollapsed) continue;
+    const selectedText = selection.toString().trim();
+    if (!selectedText) continue;
+    const words = segmentInteractionWords(selectedText, locale);
+    if (words.length > 1 || /\s/.test(selectedText)) return true;
+  }
+  return false;
+}
+
+/**
+ * Attaches plain-word tap lookup inside a FootnotePopover Shadow DOM host.
+ * Dispatches `"lantern:footnote-word-lookup"` on `window` and invokes optional
+ * `onWordLookup` when the reader clicks a plain word (not a link or multi-word selection).
+ */
+export function attachFootnoteWordLookup(
+  contentHost: HTMLElement,
+  onWordLookup?: (detail: FootnoteWordLookupDetail) => void,
+): () => void {
+  const shadowRoot = contentHost.shadowRoot as ShadowRootCaretLike | null;
+  const body = shadowRoot?.querySelector?.(".lantern-footnote-body") ?? null;
+  if (!shadowRoot || !body) return () => {};
+
+  const handleClick = (event: Event) => {
+    const mouseEvent = event as MouseEvent;
+    if (
+      mouseEvent.defaultPrevented
+      || (typeof mouseEvent.button === "number" && mouseEvent.button !== 0)
+      || mouseEvent.metaKey
+      || mouseEvent.ctrlKey
+      || mouseEvent.altKey
+      || mouseEvent.shiftKey
+    ) {
+      return;
+    }
+    if (isInsideInteractiveElement(mouseEvent.target as Node | null)) return;
+
+    const locale = body.getAttribute("lang") || undefined;
+    if (hasMultiWordSelection(shadowRoot, body.ownerDocument, locale)) return;
+
+    const detail = resolveFootnoteWordAtPoint(
+      shadowRoot,
+      body,
+      mouseEvent.clientX,
+      mouseEvent.clientY,
+    );
+    if (!detail) return;
+
+    onWordLookup?.(detail);
+    if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+      window.dispatchEvent(new CustomEvent<FootnoteWordLookupDetail>(
+        FOOTNOTE_WORD_LOOKUP_EVENT,
+        { detail },
+      ));
+    }
+  };
+
+  body.addEventListener("click", handleClick);
+  return () => {
+    body.removeEventListener("click", handleClick);
+  };
+}
 
 const FOOTNOTE_FORBIDDEN_TAGS = "script, iframe, object, embed, base, meta";
 const FOOTNOTE_DANGEROUS_URL = /^\s*(?:javascript|vbscript|data\s*:\s*text\/html)/i;
@@ -156,6 +472,7 @@ export interface FootnotePopoverData {
 interface FootnotePopoverProps extends FootnotePopoverData {
   onClose: () => void;
   onJumpToSource: () => void;
+  onWordLookup?: (detail: FootnoteWordLookupDetail) => void;
 }
 
 export default function FootnotePopover({
@@ -165,10 +482,15 @@ export default function FootnotePopover({
   contentHost,
   onClose,
   onJumpToSource,
+  onWordLookup,
 }: FootnotePopoverProps) {
   const { t } = useTranslation();
   const { ref: floatingRef, style: floatingStyle, className: motionClass, isOutside } = usePopoverPosition(x, y);
   const bodyHostRef = useRef<HTMLDivElement>(null);
+  const onWordLookupRef = useRef(onWordLookup);
+  useLayoutEffect(() => {
+    onWordLookupRef.current = onWordLookup;
+  }, [onWordLookup]);
 
   // Mount the extracted, iframe-free footnote host synchronously before paint
   // so Floating UI measures the real bubble height on its first pass. Moving a
@@ -177,7 +499,11 @@ export default function FootnotePopover({
     const host = bodyHostRef.current;
     if (!host) return;
     host.replaceChildren(contentHost);
+    const detachWordLookup = attachFootnoteWordLookup(contentHost, (detail) => {
+      onWordLookupRef.current?.(detail);
+    });
     return () => {
+      detachWordLookup();
       if (contentHost.parentNode === host) {
         host.removeChild(contentHost);
       }

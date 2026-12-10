@@ -49,6 +49,7 @@ import {
   getFootnoteCSS,
   getReaderCSS,
 } from "./reader-theme";
+import { applyDarkMediaGuard, isDarkReaderTheme } from "./dark-media-guard";
 import { movedDuringReflow, reflowAnchor, type ReflowHold } from "./reader-reflow-anchor";
 import {
   buildFootnoteContentHost,
@@ -939,6 +940,10 @@ export function useFoliateView({
         installCjkFontFacesInDocument(doc);
         installEnhancedFontFaceInChapter(doc);
         installCustomFontFacesInDocument(doc);
+        applyDarkMediaGuard(
+          doc,
+          isDarkReaderTheme(readerSettingsRef.current.theme, readerSettingsRef.current.customTheme),
+        );
         if (loadedInteractionDocumentsRef.current.has(doc)) return;
         loadedInteractionDocumentsRef.current.add(doc);
         window.requestAnimationFrame(() => {
@@ -1209,6 +1214,10 @@ export function useFoliateView({
           appliedFontSizeRef.current = measure.fontSize;
           view.renderer.setStyles?.(getReaderCSS(readerSettings, measure.fontSize));
           applyReflowLayout(view, readerSettings, viewport.clientWidth, viewport.clientHeight);
+          const dark = isDarkReaderTheme(readerSettings.theme, readerSettings.customTheme);
+          for (const { doc } of view.renderer.getContents?.() ?? []) {
+            if (doc) applyDarkMediaGuard(doc, dark);
+          }
         },
         goToAnchor: (anchor) => view.goTo?.(anchor, { history: false }),
       });

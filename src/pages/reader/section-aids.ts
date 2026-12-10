@@ -53,6 +53,20 @@ export function aidSignature(items: readonly unknown[]): string {
   return JSON.stringify(items);
 }
 
+export const DEFAULT_SECTION_AID_LOOKAHEAD = 2;
+
+export interface SectionAidCommands<T> {
+  read: (index: number) => Promise<T[]>;
+  fill: (index: number) => Promise<T[]>;
+}
+
+export interface SectionAidRequestOptions {
+  /** Total spine sections in the book; indices `>= totalSections` are skipped. */
+  totalSections?: number;
+  /** Override how many upcoming chapters to prefetch sequentially (default 2). */
+  lookahead?: number;
+}
+
 /**
  * One aid's lists for an EPUB book, per section (spine index), and which
  * sections were already asked for. A section is asked for once per open book
@@ -63,7 +77,19 @@ export class SectionAidCache<T> {
   private signatures = new Map<number, string>();
   private requested = new Set<number>();
   private prefetched = new Set<number>();
+  private inFlightPrefetch = new Set<number>();
   private generation = 0;
+  private prefetchSeq = 0;
+  private activeAnchor: number | null = null;
+  private activeCommands: SectionAidCommands<T> | null = null;
+  private activeTotalSections: number | undefined = undefined;
+  private activeLookahead: number;
+  private readonly defaultLookahead: number;
+
+  constructor(lookahead = DEFAULT_SECTION_AID_LOOKAHEAD) {
+    this.defaultLookahead = Math.max(0, Math.floor(lookahead));
+    this.activeLookahead = this.defaultLookahead;
+  }
 
   /** The section's list as last stored; the same array until its content changes. */
   get(index: number): T[] | undefined {
@@ -77,8 +103,14 @@ export class SectionAidCache<T> {
    */
   reset(options?: { keepDrawn?: boolean }) {
     this.generation += 1;
+    this.prefetchSeq += 1;
     this.requested = new Set();
     this.prefetched = new Set();
+    this.inFlightPrefetch = new Set();
+    this.activeAnchor = null;
+    this.activeCommands = null;
+    this.activeTotalSections = undefined;
+    this.activeLookahead = this.defaultLookahead;
     if (!options?.keepDrawn) {
       this.items = new Map();
       this.signatures = new Map();
@@ -98,48 +130,108 @@ export class SectionAidCache<T> {
     return true;
   }
 
-  private prefetch(
-    next: number,
-    generation: number,
-    commands: {
-      read: (index: number) => Promise<T[]>;
-      fill: (index: number) => Promise<T[]>;
-    },
-  ): Promise<void> {
-    if (this.requested.has(next)) return Promise.resolve();
-    return commands.fill(next).then((items) => {
-      if (generation !== this.generation) return;
-      this.put(next, items);
-      if (!this.requested.has(next)) {
-        this.requested.add(next);
-        this.prefetched.add(next);
+  private hasInFlightWithinWindow(anchor: number, lookahead: number, totalSections?: number): boolean {
+    for (let offset = 1; offset <= lookahead; offset += 1) {
+      const target = anchor + offset;
+      if (target < 0) continue;
+      if (totalSections !== undefined && target >= totalSections) break;
+      if (this.inFlightPrefetch.has(target)) return true;
+    }
+    return false;
+  }
+
+  private runLookaheadStep(generation: number, seq: number): Promise<void> {
+    if (generation !== this.generation || seq !== this.prefetchSeq) {
+      return Promise.resolve();
+    }
+    const anchor = this.activeAnchor;
+    const commands = this.activeCommands;
+    if (anchor === null || !commands || this.activeLookahead <= 0) {
+      return Promise.resolve();
+    }
+
+    for (let offset = 1; offset <= this.activeLookahead; offset += 1) {
+      const next = anchor + offset;
+      if (next < 0) continue;
+      if (this.activeTotalSections !== undefined && next >= this.activeTotalSections) {
+        return Promise.resolve();
       }
-    });
+      if (this.requested.has(next)) continue;
+      if (this.inFlightPrefetch.has(next)) {
+        // Sequential lookahead: let the active background fill settle before advancing.
+        return Promise.resolve();
+      }
+      this.inFlightPrefetch.add(next);
+      return commands.fill(next).then(
+        (items) => {
+          this.inFlightPrefetch.delete(next);
+          if (generation !== this.generation) return;
+          this.put(next, items);
+          if (!this.requested.has(next)) {
+            this.requested.add(next);
+            this.prefetched.add(next);
+          }
+          if (seq !== this.prefetchSeq) return;
+          return this.runLookaheadStep(generation, seq);
+        },
+        () => {
+          this.inFlightPrefetch.delete(next);
+        },
+      );
+    }
+    return Promise.resolve();
   }
 
   /**
-   * Load a section once (see `loadSectionAid`), then prepare the next one
-   * unless it was asked for already. A prefetched section is stored and marked
-   * requested so turning into it avoids repeating `read` + `fill` while still
-   * keeping the one-chapter lookahead going. `changed` runs after each store
-   * that changed the section's content, and only then.
+   * Load a section once (see `loadSectionAid`), then sequentially prepare up to
+   * `lookahead` upcoming chapters (`index + 1` and `index + 2` by default) in
+   * the background. A prefetched section is stored and marked requested so
+   * turning into it avoids repeating `read` + `fill` while sliding the
+   * lookahead window forward. If the reader jumps away, any older lookahead
+   * chain yields cleanly. `changed` runs after each store that changed the
+   * section's content, and only then.
    */
-  request(index: number, commands: {
-    read: (index: number) => Promise<T[]>;
-    fill: (index: number) => Promise<T[]>;
-  }, changed: () => void) {
+  request(
+    index: number,
+    commands: SectionAidCommands<T>,
+    changed: () => void,
+    options?: SectionAidRequestOptions,
+  ) {
+    const lookahead = options?.lookahead !== undefined
+      ? Math.max(0, Math.floor(options.lookahead))
+      : this.defaultLookahead;
+    const totalSections = (
+      typeof options?.totalSections === "number"
+      && Number.isFinite(options.totalSections)
+      && options.totalSections >= 0
+    )
+      ? Math.floor(options.totalSections)
+      : undefined;
+
     if (this.requested.has(index)) {
       if (this.prefetched.delete(index)) {
-        void this.prefetch(index + 1, this.generation, commands).catch(() => {});
+        this.activeAnchor = index;
+        this.activeCommands = commands;
+        this.activeTotalSections = totalSections;
+        this.activeLookahead = lookahead;
+        if (!this.hasInFlightWithinWindow(index, lookahead, totalSections)) {
+          const seq = ++this.prefetchSeq;
+          void this.runLookaheadStep(this.generation, seq).catch(() => {});
+        }
       }
       return;
     }
     this.requested.add(index);
+    this.activeAnchor = index;
+    this.activeCommands = commands;
+    this.activeTotalSections = totalSections;
+    this.activeLookahead = lookahead;
     const generation = this.generation;
+    const seq = ++this.prefetchSeq;
     void loadSectionAid<T>({
       read: () => commands.read(index),
       fill: () => commands.fill(index),
-      prefetch: () => this.prefetch(index + 1, generation, commands),
+      prefetch: () => this.runLookaheadStep(generation, seq),
       store: (items) => {
         if (this.put(index, items)) changed();
       },
