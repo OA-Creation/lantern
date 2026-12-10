@@ -234,6 +234,7 @@ The router's pages, generated from `src/App.tsx`:
 | --- | --- |
 | `lib/` | Shell helpers shared by the end-to-end scripts |
 | `mac-runner/` | Setup and guards for the self-hosted Mac runner (`docs/guide/mac-runner.md`) |
+| `mac-vm/` | Ephemeral Tart macOS VM pilot: throttled IPSW downloader, headless image builder, non-fork JIT scheduler and LaunchAgent helpers (`scripts/mac-vm/README.md`) |
 | `ocr-runtime/` | Building the OCR runtime package |
 | `perf/` | Performance probes and their budgets (`perf/README.md`) |
 | `codemods/` | One-off rewrites kept for the next drift (`icon-ladder.mjs`: icon sizes onto the six steps) |
