@@ -242,7 +242,7 @@ export interface VocabAidCopy {
   englishPresetHints: Record<EnglishAidPreset, string>;
   englishFootnote: string;
   fineTuneLabel: string;
-  glossStyleTitle: string;
+  glossStyleSuffix: string;
   glossStyleHint: string;
   markerStyleLinkTitle: string;
   markerStyleLinkHint: string;
@@ -288,7 +288,7 @@ export function vocabAidCopy(language: string | undefined): VocabAidCopy {
       },
       englishFootnote: "难词预注与长难句译文按章生成，结果留在本地",
       fineTuneLabel: "展开细调",
-      glossStyleTitle: "生词注释样式与预览",
+      glossStyleSuffix: "样式与预览",
       glossStyleHint: "词上方或页边栏，附实时效果预览",
       markerStyleLinkTitle: "标记颜色与下划线样式",
       markerStyleLinkHint: "前往正文标记调整颜色与透明度",
@@ -334,7 +334,7 @@ export function vocabAidCopy(language: string | undefined): VocabAidCopy {
     },
     englishFootnote: "Chapter glosses and translations stay on this device",
     fineTuneLabel: "Fine-tune details",
-    glossStyleTitle: "Gloss layout & preview",
+    glossStyleSuffix: "style & preview",
     glossStyleHint: "Above word or margin, with live preview",
     markerStyleLinkTitle: "Marker colour & style",
     markerStyleLinkHint: "Adjust colours and opacity in Markers",

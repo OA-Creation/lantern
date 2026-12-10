@@ -159,6 +159,12 @@ test("D3: settings views fold fine-tuning behind default-collapsed disclosures a
   assert.match(readingSource, /<DisclosureSummary/);
   assert.match(readingSource, /book_open_card_enabled/);
   assert.match(readingSource, /setSubPage\("passiveVocab"\)/);
+  // PassiveVocab sub-page entry stays visible outside the collapsed disclosure with the
+  // localized "生词辅助" / "Vocabulary assist" label for Depth-3 phone navigation.
+  const passiveButtonIndex = readingSource.indexOf("onClick={onOpenPassiveVocab}");
+  const disclosureIndex = readingSource.indexOf("data-english-aids-disclosure");
+  assert.ok(passiveButtonIndex > 0 && disclosureIndex > passiveButtonIndex, "PassiveVocab entry must appear outside the collapsed English aids disclosure");
+  assert.match(readingSource.slice(passiveButtonIndex, disclosureIndex), /settings\.passiveVocab\.title/);
 
   const passiveSource = readFileSync("src/components/settings/PassiveVocabSettings.tsx", "utf8");
   assert.match(passiveSource, /data-passive-vocab-fine-tune/);

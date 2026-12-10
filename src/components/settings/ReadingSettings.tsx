@@ -105,7 +105,6 @@ import { useCoarsePointer } from "../../hooks/useCoarsePointer";
 import PassiveVocabSettings from "./PassiveVocabSettings";
 import type { PassiveVocabPreviewState } from "./PassiveVocabPreview";
 import {
-  formatPassiveVocabSummary,
   parsePassiveVocabSettings,
   type PassiveVocabSettings as PassiveVocabSettingsValue,
 } from "../passive-vocab";
@@ -1427,6 +1426,22 @@ function ReadingAidsView({
             )}
           />
         )}
+        <button
+          type="button"
+          onClick={onOpenPassiveVocab}
+          className={`${SETTINGS_ROW} group w-full cursor-pointer text-left`}
+        >
+          <span className="settings-title max-md:flex-[1_1_10rem]">
+            {`${t("settings.passiveVocab.title")} · ${aidCopy.glossStyleSuffix}`}
+          </span>
+          <span className="flex shrink-0 items-center gap-1 text-body text-text-muted group-hover:text-text-primary">
+            {passiveVocab.enabled
+              ? t(passiveVocab.style === "margin" ? "settings.passiveVocab.styleMargin" : "settings.passiveVocab.styleRuby")
+              : t("settings.passiveVocab.summaryOff")}
+            <ChevronRight size={16} />
+          </span>
+          <span className="settings-hint">{aidCopy.glossStyleHint}</span>
+        </button>
         <details className="group" data-english-aids-disclosure="">
           <DisclosureSummary className="px-1 py-2 text-caption font-medium text-text-secondary hover:text-text-primary">
             {aidCopy.fineTuneLabel}
@@ -1443,18 +1458,6 @@ function ReadingAidsView({
                 />
               )}
             />
-            <button
-              type="button"
-              onClick={onOpenPassiveVocab}
-              className={`${SETTINGS_ROW} group w-full cursor-pointer text-left`}
-            >
-              <span className="settings-title max-md:flex-[1_1_10rem]">{aidCopy.glossStyleTitle}</span>
-              <span className="flex shrink-0 items-center gap-1 text-body text-text-muted group-hover:text-text-primary">
-                {formatPassiveVocabSummary(passiveVocab, (key, params) => t(key, params))}
-                <ChevronRight size={16} />
-              </span>
-              <span className="settings-hint">{aidCopy.glossStyleHint}</span>
-            </button>
             <Row
               title={t("settings.reading.pregloss.title")}
               hint={t("settings.reading.pregloss.short")}
