@@ -39,6 +39,11 @@ import Button from "../components/ui/Button";
 import LoadingNote from "../components/ui/LoadingNote";
 import Input from "../components/ui/Input";
 import { useBooks, moveBook, importBookDialog, IMPORT_SLOW_HINT_MS, type Book, type ImportFailure, type ImportFinished } from "../hooks/useBooks";
+import ReplaceBookDialog, {
+  enqueueReplaceCandidates,
+  type ReplaceCandidate,
+  type ReplaceResolution,
+} from "../components/ReplaceBookDialog";
 import { prefersReducedMotion } from "../components/motion";
 import { summarizeImportFailures } from "../hooks/import-batch";
 import { useCollections } from "../hooks/useCollections";
@@ -178,6 +183,10 @@ export default function Home() {
   // A book picked or dropped again: the shelf says it is already there and
   // shows where (`locating`, then `located`).
   const [onShelfNotice, setOnShelfNotice] = useState<string | null>(null);
+  const [replaceQueue, setReplaceQueue] = useState<ReplaceCandidate[]>([]);
+  const [replaceQueueTotal, setReplaceQueueTotal] = useState(0);
+  const [replaceBusyAction, setReplaceBusyAction] = useState<ReplaceResolution | null>(null);
+  const [replaceError, setReplaceError] = useState<string | null>(null);
   const [locating, setLocating] = useState<string | null>(null);
   const [located, setLocated] = useState<string | null>(null);
   // How many books were listed when the search last asked for a page.
@@ -499,6 +508,64 @@ export default function Home() {
     return () => { unlisten.then((fn) => fn()); };
   }, []);
 
+  const queueReplaceCandidates = useCallback((incoming: readonly ReplaceCandidate[] | undefined) => {
+    if (!incoming || incoming.length === 0) return;
+    setReplaceQueue((current) => {
+      const next = enqueueReplaceCandidates(current, incoming);
+      if (next.length > current.length) {
+        setReplaceQueueTotal((prev) => (current.length === 0 ? next.length : prev + (next.length - current.length)));
+      }
+      return next;
+    });
+    setReplaceError(null);
+  }, []);
+
+  const handleResolveReplace = useCallback(async (action: ReplaceResolution) => {
+    const current = replaceQueue[0];
+    if (!current || replaceBusyAction !== null) return;
+    if (action === "cancel") {
+      setReplaceQueue((prev) => {
+        const rest = prev.slice(1);
+        if (rest.length === 0) setReplaceQueueTotal(0);
+        return rest;
+      });
+      setReplaceError(null);
+      void invoke("resolve_book_replacement", { token: current.token, action: "cancel" }).catch(() => {});
+      return;
+    }
+
+    setReplaceBusyAction(action);
+    setReplaceError(null);
+    try {
+      const result = await invoke<Book | null>("resolve_book_replacement", {
+        token: current.token,
+        action,
+      });
+      setReplaceQueue((prev) => {
+        const rest = prev.slice(1);
+        if (rest.length === 0) setReplaceQueueTotal(0);
+        return rest;
+      });
+      refreshRef.current();
+      countsRefreshRef.current();
+      if (action === "replace_existing" && result) {
+        setOnShelfNotice(t("import.replaceDone", { title: result.title }));
+        locateAskedAt.current = null;
+        setLocated(null);
+        setLocating(result.id);
+      }
+    } catch (err) {
+      const raw = formatError(err);
+      if (raw.includes("REPLACE_CANDIDATE_EXPIRED")) {
+        setReplaceError(t("import.replaceExpired"));
+      } else {
+        setReplaceError(raw);
+      }
+    } finally {
+      setReplaceBusyAction(null);
+    }
+  }, [replaceQueue, replaceBusyAction, t]);
+
   // Covers native file association and drag/drop imports. The backend emits
   // these after the copy has completed, so a refresh cannot race the import.
   // The batch reports the same "importing" toast and failure summary as the
@@ -511,18 +578,19 @@ export default function Home() {
       refreshRef.current();
       countsRefreshRef.current();
     });
-    const unlistenFinished = listen<ImportFinished>("book-import-finished", (event) => {
+    const unlistenFinished = listen<ImportFinished & { replace_candidates?: ReplaceCandidate[] }>("book-import-finished", (event) => {
       setImporting(false);
       const message = importFailureMessage(event.payload.failures, t);
       if (message) setImportError(message);
       showOnShelf(event.payload.on_shelf);
+      queueReplaceCandidates(event.payload.replace_candidates);
     });
     return () => {
       unlistenStarted.then((fn) => fn());
       unlistenSuccess.then((fn) => fn());
       unlistenFinished.then((fn) => fn());
     };
-  }, [t, showOnShelf]);
+  }, [t, showOnShelf, queueReplaceCandidates]);
 
   const displayBooks = books;
   const canMoveBooks = activeFilter === "all" && !searchQuery && !debouncedSearchQuery && !loading && !sortSaving;
@@ -568,7 +636,9 @@ export default function Home() {
     try {
       setImporting(true);
       try {
-        const result = await importBookDialog.importFiles();
+        const result = await importBookDialog.importFiles() as Awaited<ReturnType<typeof importBookDialog.importFiles>> & {
+          replace_candidates?: ReplaceCandidate[];
+        };
         if (result.imported.length > 0) {
           refresh();
           refreshCounts();
@@ -576,6 +646,7 @@ export default function Home() {
         const failureMessage = importFailureMessage(result.failures, t);
         if (failureMessage) setImportError(failureMessage);
         showOnShelf(result.on_shelf);
+        queueReplaceCandidates(result.replace_candidates);
       } finally {
         setImporting(false);
       }
@@ -583,7 +654,7 @@ export default function Home() {
       console.error("Failed to import book:", err);
       setImportError(formatError(err));
     }
-  }, [importing, refresh, refreshCounts, showOnShelf, t]);
+  }, [importing, refresh, refreshCounts, showOnShelf, queueReplaceCandidates, t]);
 
   const handleOpenReview = useCallback(() => {
     setVocabInitialView("review");
@@ -980,6 +1051,17 @@ export default function Home() {
 
       <Presence>{onShelfNotice && (
         <Toast>{onShelfNotice}</Toast>
+      )}</Presence>
+
+      <Presence>{replaceQueue[0] && (
+        <ReplaceBookDialog
+          candidate={replaceQueue[0]}
+          queueIndex={Math.max(0, replaceQueueTotal - replaceQueue.length)}
+          queueTotal={Math.max(replaceQueueTotal, replaceQueue.length)}
+          busyAction={replaceBusyAction}
+          error={replaceError}
+          onResolve={(action) => { void handleResolveReplace(action); }}
+        />
       )}</Presence>
 
       <Presence>{importError && (

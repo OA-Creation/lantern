@@ -1,7 +1,18 @@
-use super::format::{detect_import_format, source_sha256, unsupported_format, ImportFormat};
+use super::format::{
+    decode_txt, detect_import_format, html_to_text, markdown_to_text, source_sha256,
+    unsupported_format, ImportFormat,
+};
 use super::pdf::extract_pdf;
 use super::query::resolve_book_paths;
+use super::text_prepare::{
+    legacy_prepared_document_path, prepared_document_backup_path, prepared_document_path,
+    prepared_document_temporary_path,
+};
 use super::*;
+use crate::sync::events::HighlightPayload;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 /// Sanitize a book title into a safe filename slug.
 /// Keeps alphanumeric, spaces (→ hyphens), and common punctuation, then truncates.
@@ -50,11 +61,25 @@ pub(super) fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
 /// Build a human-readable filename: `{slug}_{short-id}.{ext}`
 pub(super) fn book_filename(title: &str, book_id: &str, ext: &str) -> String {
     let slug = slugify(title);
-    let short_id = &book_id[..8]; // first 8 chars of UUID
+    let short_id = &book_id[..book_id.len().min(8)]; // first 8 chars of UUID
     if slug.is_empty() {
         format!("{}.{}", book_id, ext)
     } else {
         format!("{}_{}.{}", slug, short_id, ext)
+    }
+}
+
+/// Build a content-distinct filename for an in-place book file replacement:
+/// `{slug}_{short-id}_{short-hash}.{ext}` so synced clouds treat the updated
+/// edition as a fresh blob rather than racing an existing file handle.
+fn book_filename_with_hash(title: &str, book_id: &str, source_sha256: &str, ext: &str) -> String {
+    let slug = slugify(title);
+    let short_id = &book_id[..book_id.len().min(8)];
+    let short_hash = &source_sha256[..source_sha256.len().min(8)];
+    if slug.is_empty() {
+        format!("{}_{}.{}", book_id, short_hash, ext)
+    } else {
+        format!("{}_{}_{}.{}", slug, short_id, short_hash, ext)
     }
 }
 
@@ -577,23 +602,7 @@ fn do_insert_book(
     Ok(())
 }
 
-fn import_user_selected_path(
-    path: &Path,
-    db: &Db,
-    sync: &SyncWriter,
-    app: &AppHandle,
-) -> AppResult<Imported> {
-    let file_path = path
-        .to_str()
-        .ok_or_else(|| AppError::Other("BOOK_IMPORT_PATH_INVALID".to_string()))?;
-    let mut book = match do_import_from_path(file_path, db, sync)? {
-        Imported::New(book) => book,
-        Imported::OnShelf(mut book) => {
-            prepare_again_now_the_file_is_here(&mut book, db, app)?;
-            resolve_book_paths(&mut book, db, Some(app))?;
-            return Ok(Imported::OnShelf(book));
-        }
-    };
+fn schedule_post_import_jobs(book: &Book, app: &AppHandle, notify_shelf_auto_status: bool) {
     if book.render_format.as_deref() == Some("text") {
         schedule_text_book_preparation(app.clone(), book.id.clone());
     } else if is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref()) {
@@ -611,10 +620,82 @@ fn import_user_selected_path(
         // which is the first moment their text exists.
         crate::commands::book_difficulty::schedule_book_difficulty(app.clone(), book.id.clone());
     }
-    // The `BookImported` AI jobs, once the index above is ready.
-    crate::commands::shelf_auto_status::on_book_imported(app, &book.id);
+    if notify_shelf_auto_status {
+        // The `BookImported` AI jobs, once the index above is ready.
+        crate::commands::shelf_auto_status::on_book_imported(app, &book.id);
+    }
+}
+
+/// Interactive import outcome for user-initiated imports (file picker,
+/// drag-and-drop, OS "Open With"). Headless callers (`do_import_from_path`,
+/// MCP, tests) keep the two-arm `Imported` contract.
+enum InteractiveImported {
+    New(Book),
+    OnShelf(Book),
+    ReplaceCandidate(ReplaceCandidate),
+}
+
+fn import_user_selected_path(
+    path: &Path,
+    db: &Db,
+    sync: &SyncWriter,
+    app: &AppHandle,
+) -> AppResult<InteractiveImported> {
+    let file_path = path
+        .to_str()
+        .ok_or_else(|| AppError::Other("BOOK_IMPORT_PATH_INVALID".to_string()))?;
+    let format = detect_import_format(path)?;
+    let source_hash = source_sha256(path)?;
+    let _same_file = SameFileImport::claim(&source_hash);
+    if let Some(mut book) = book_from_same_file(db, &source_hash)? {
+        log::info!(
+            "import_book: {file_path} is already on the shelf as {}",
+            book.id
+        );
+        restore_missing_file(path, &source_hash, &book, db, sync);
+        prepare_again_now_the_file_is_here(&mut book, db, app)?;
+        resolve_book_paths(&mut book, db, Some(app))?;
+        return Ok(InteractiveImported::OnShelf(book));
+    }
+
+    if let Some(candidate) = try_stage_replace_candidate(path, format, &source_hash, db, Some(app))?
+    {
+        return Ok(InteractiveImported::ReplaceCandidate(candidate));
+    }
+
+    let _mutation = sync.mutation_guard()?;
+    log::info!(
+        "import_book: start file={file_path} format={}",
+        format.source_name()
+    );
+    let mut book = import_format_with_hash(file_path, format, source_hash, db, sync)?;
+    schedule_post_import_jobs(&book, app, true);
     resolve_book_paths(&mut book, db, Some(app))?;
-    Ok(Imported::New(book))
+    Ok(InteractiveImported::New(book))
+}
+
+/// A newly picked/dropped file whose SHA-256 differs from every file on the
+/// shelf, yet whose normalized `(title, author)` and format uniquely match an
+/// existing book. Held in a local staging copy under `token` so the webview
+/// never touches arbitrary filesystem paths.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplaceCandidate {
+    pub token: String,
+    pub file_name: String,
+    pub existing_book: Book,
+    pub incoming_title: String,
+    pub incoming_author: String,
+    pub highlight_count: usize,
+    pub note_count: usize,
+}
+
+/// Reader's decision in the same-book replacement prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceResolution {
+    ReplaceExisting,
+    ImportAsNew,
+    Cancel,
 }
 
 /// One file's outcome within a dialog-driven import batch that failed —
@@ -627,7 +708,7 @@ pub struct ImportFailure {
     pub error: String,
 }
 
-/// Result of a (possibly multi-file) dialog import. All three empty means the
+/// Result of a (possibly multi-file) dialog import. All fields empty means the
 /// user cancelled the picker — that is not itself an error.
 #[derive(Debug, Default, Serialize)]
 pub struct ImportBatchResult {
@@ -636,14 +717,21 @@ pub struct ImportBatchResult {
     /// Books the picked files had already made, left as they are: the shelf
     /// says so and shows where they are.
     pub on_shelf: Vec<Book>,
+    /// Files with a different hash that uniquely matched an existing book on
+    /// the shelf by normalized title, author, and format; waiting for the
+    /// reader to choose between updating the existing book or adding a new one.
+    pub replace_candidates: Vec<ReplaceCandidate>,
 }
 
 impl ImportBatchResult {
     /// Records one picked file's outcome.
-    fn add(&mut self, file_name: String, path: &Path, outcome: AppResult<Imported>) {
+    fn add(&mut self, file_name: String, path: &Path, outcome: AppResult<InteractiveImported>) {
         match outcome {
-            Ok(Imported::New(book)) => self.imported.push(book),
-            Ok(Imported::OnShelf(book)) => self.on_shelf.push(book),
+            Ok(InteractiveImported::New(book)) => self.imported.push(book),
+            Ok(InteractiveImported::OnShelf(book)) => self.on_shelf.push(book),
+            Ok(InteractiveImported::ReplaceCandidate(candidate)) => {
+                self.replace_candidates.push(candidate)
+            }
             Err(error) => {
                 log::warn!(
                     "import_book_from_dialog: failed for {}: {error}",
@@ -820,7 +908,12 @@ pub(crate) fn import_external_paths(paths: Vec<PathBuf>, app: AppHandle) {
             return;
         };
         let batch = import_paths(paths, Vec::new(), &db, &sync, &app);
-        announce_finished(&app, &batch.failures, &batch.on_shelf);
+        announce_finished(
+            &app,
+            &batch.failures,
+            &batch.on_shelf,
+            &batch.replace_candidates,
+        );
     });
 }
 
@@ -901,13 +994,17 @@ fn open_paths(
     app: &AppHandle,
 ) {
     let batch = import_paths(paths, failures, db, sync, app);
-    let book = match (batch.imported.as_slice(), batch.on_shelf.as_slice()) {
-        ([book], []) | ([], [book]) => Some(book.id.clone()),
+    let book = match (
+        batch.imported.as_slice(),
+        batch.on_shelf.as_slice(),
+        batch.replace_candidates.is_empty(),
+    ) {
+        ([book], [], true) | ([], [book], true) => Some(book.id.clone()),
         _ => None,
     };
     // The book that opens needs no word that it was on the shelf already.
     let on_shelf: &[Book] = if book.is_some() { &[] } else { &batch.on_shelf };
-    announce_finished(app, &batch.failures, on_shelf);
+    announce_finished(app, &batch.failures, on_shelf, &batch.replace_candidates);
     if let (Some(id), Some(request)) = (book, app.try_state::<OpenRequest>()) {
         log::info!("open with: opening book {id}");
         *request.slot() = Some(id);
@@ -919,6 +1016,7 @@ fn open_paths(
 struct ImportedPaths {
     imported: Vec<Book>,
     on_shelf: Vec<Book>,
+    replace_candidates: Vec<ReplaceCandidate>,
     failures: Vec<ImportFailure>,
 }
 
@@ -927,13 +1025,26 @@ struct ImportedPaths {
 struct ImportFinished<'a> {
     failures: &'a [ImportFailure],
     on_shelf: &'a [Book],
+    replace_candidates: &'a [ReplaceCandidate],
 }
 
 /// Ends the batch `import_paths` announced: `book-import-finished` with every
 /// failure — files of a kind Lantern cannot open included — and the books
 /// that were on the shelf already, for the shelf to say so and point at them.
-fn announce_finished(app: &AppHandle, failures: &[ImportFailure], on_shelf: &[Book]) {
-    let _ = app.emit("book-import-finished", ImportFinished { failures, on_shelf });
+fn announce_finished(
+    app: &AppHandle,
+    failures: &[ImportFailure],
+    on_shelf: &[Book],
+    replace_candidates: &[ReplaceCandidate],
+) {
+    let _ = app.emit(
+        "book-import-finished",
+        ImportFinished {
+            failures,
+            on_shelf,
+            replace_candidates,
+        },
+    );
 }
 
 /// Announces the batch so the shelf can show the same "importing" toast as
@@ -961,13 +1072,17 @@ fn import_paths(
     let _ = app.emit("book-import-started", importable.len());
     let mut imported = Vec::new();
     let mut on_shelf = Vec::new();
+    let mut replace_candidates = Vec::new();
     for path in importable {
         match import_user_selected_path(path.as_path(), db, sync, app) {
-            Ok(Imported::New(book)) => {
+            Ok(InteractiveImported::New(book)) => {
                 let _ = app.emit("book-imported", &book);
                 imported.push(book);
             }
-            Ok(Imported::OnShelf(book)) => on_shelf.push(book),
+            Ok(InteractiveImported::OnShelf(book)) => on_shelf.push(book),
+            Ok(InteractiveImported::ReplaceCandidate(candidate)) => {
+                replace_candidates.push(candidate)
+            }
             Err(error) => {
                 log::warn!(
                     "import_book: native import failed for {}: {error}",
@@ -983,6 +1098,7 @@ fn import_paths(
     ImportedPaths {
         imported,
         on_shelf,
+        replace_candidates,
         failures,
     }
 }
@@ -1046,7 +1162,18 @@ pub(crate) fn do_import_from_path(
         "import_book: start file={file_path} format={}",
         format.source_name()
     );
-    let book = match format {
+    let book = import_format_with_hash(file_path, format, source_sha256, db, sync)?;
+    Ok(Imported::New(book))
+}
+
+fn import_format_with_hash(
+    file_path: &str,
+    format: ImportFormat,
+    source_sha256: String,
+    db: &Db,
+    sync: &SyncWriter,
+) -> AppResult<Book> {
+    match format {
         ImportFormat::Pdf => import_pdf(file_path, source_sha256, db, sync),
         ImportFormat::Epub => import_epub(file_path, source_sha256, db, sync),
         ImportFormat::Txt => import_text(file_path, source_sha256, "txt", db, sync),
@@ -1055,8 +1182,7 @@ pub(crate) fn do_import_from_path(
         ImportFormat::Mobi | ImportFormat::Fb2 | ImportFormat::Fbz | ImportFormat::Cbz => {
             import_native(file_path, source_sha256, format, db, sync)
         }
-    }?;
-    Ok(Imported::New(book))
+    }
 }
 
 /// Puts back the file of a book on the shelf that this device does not have
@@ -1210,5 +1336,1528 @@ impl Drop for SameFileImport {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.0);
         IMPORT_DONE.notify_all();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Same-book replacement detection, staging, and lossless file update
+// ---------------------------------------------------------------------------
+
+const PENDING_REPLACEMENT_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct PendingReplacement {
+    staged_dir: PathBuf,
+    staged_path: PathBuf,
+    format: ImportFormat,
+    source_sha256: String,
+    existing_book_id: String,
+    created_at: Instant,
+}
+
+impl Drop for PendingReplacement {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.staged_dir);
+    }
+}
+
+static PENDING_REPLACEMENTS: LazyLock<Mutex<HashMap<String, PendingReplacement>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn prune_expired_pending(store: &mut HashMap<String, PendingReplacement>) {
+    let now = Instant::now();
+    store.retain(|_, item| now.saturating_duration_since(item.created_at) < PENDING_REPLACEMENT_TTL);
+}
+
+fn fold_fullwidth(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '【' => '[',
+            '】' => ']',
+            '—' | '–' => '-',
+            _ => c,
+        })
+        .collect()
+}
+
+fn collapse_and_tighten_brackets(input: &str) -> String {
+    let mut collapsed = String::with_capacity(input.len());
+    let mut pending_space = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            pending_space = !collapsed.is_empty();
+            continue;
+        }
+        if matches!(ch, '(' | ')' | '[' | ']' | ':') {
+            pending_space = false;
+            collapsed.push(ch);
+            continue;
+        }
+        if pending_space && !collapsed.ends_with(['(', '[', ':']) {
+            collapsed.push(' ');
+        }
+        pending_space = false;
+        collapsed.push(ch);
+    }
+    collapsed
+}
+
+/// Normalize a book title for same-book detection: folds full/half-width ASCII
+/// and brackets, strips book-title wrappers (`《》`, `「」`, quotes), collapses
+/// whitespace, and lowercases. Returns `None` for empty or generic placeholder
+/// titles (`"Untitled"`, `"未命名"`, etc.).
+pub(crate) fn normalize_book_title(raw: &str) -> Option<String> {
+    let folded = fold_fullwidth(raw);
+    let cleaned: String = folded
+        .chars()
+        .map(|ch| match ch {
+            '《' | '》' | '〈' | '〉' | '「' | '」' | '『' | '』' => ' ',
+            _ => ch,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches(|ch: char| {
+        matches!(ch, '"' | '\'' | '“' | '”' | '‘' | '’')
+    });
+    let normalized = collapse_and_tighten_brackets(trimmed).to_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    if matches!(
+        normalized.as_str(),
+        "untitled"
+            | "unknown"
+            | "unknown title"
+            | "new document"
+            | "document"
+            | "book"
+            | "未命名"
+            | "无标题"
+            | "新建文本文档"
+    ) {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Normalize an author name; returns `None` for blank or generic placeholder
+/// values like `"Unknown Author"` or `"佚名"`.
+pub(crate) fn normalize_book_author(raw: &str) -> Option<String> {
+    let folded = fold_fullwidth(raw);
+    let trimmed = folded.trim().trim_matches(|ch: char| {
+        matches!(ch, '"' | '\'' | '“' | '”' | '‘' | '’')
+    });
+    let normalized = collapse_and_tighten_brackets(trimmed).to_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    if matches!(
+        normalized.as_str(),
+        "unknown"
+            | "unknown author"
+            | "anonymous"
+            | "n/a"
+            | "none"
+            | "佚名"
+            | "未知"
+            | "未知作者"
+            | "不详"
+    ) {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn author_tokens(normalized: &str) -> Vec<&str> {
+    let mut tokens: Vec<&str> = normalized
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '.' | ';'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    tokens.sort_unstable();
+    tokens
+}
+
+pub(crate) fn authors_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let tokens_a = author_tokens(a);
+    let tokens_b = author_tokens(b);
+    tokens_a.len() >= 2 && tokens_a == tokens_b
+}
+
+fn source_format_for_import(path: &Path, format: ImportFormat) -> AppResult<(String, String)> {
+    match format {
+        ImportFormat::Pdf => Ok(("pdf".to_string(), "pdf".to_string())),
+        ImportFormat::Epub => Ok(("epub".to_string(), "epub".to_string())),
+        ImportFormat::Txt => Ok((
+            "txt".to_string(),
+            path.extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("txt")
+                .to_ascii_lowercase(),
+        )),
+        ImportFormat::Markdown => Ok((
+            "markdown".to_string(),
+            path.extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("md")
+                .to_ascii_lowercase(),
+        )),
+        ImportFormat::Html => Ok((
+            "html".to_string(),
+            path.extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("html")
+                .to_ascii_lowercase(),
+        )),
+        ImportFormat::Mobi | ImportFormat::Fb2 | ImportFormat::Fbz | ImportFormat::Cbz => {
+            let ext = format
+                .native_extension(path)
+                .ok_or_else(unsupported_format)?;
+            let source_format = if format == ImportFormat::Mobi {
+                ext.clone()
+            } else {
+                format.source_name().to_string()
+            };
+            Ok((source_format, ext))
+        }
+    }
+}
+
+fn has_books_with_source_format(db: &Db, source_format: &str) -> AppResult<bool> {
+    let exists: bool = db.reader().query_row(
+        "SELECT EXISTS(SELECT 1 FROM books WHERE LOWER(COALESCE(source_format, format)) = LOWER(?1))",
+        params![source_format],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
+fn inspect_incoming_title_author(path: &Path, format: ImportFormat) -> AppResult<(String, String)> {
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("Untitled")
+        .trim();
+    let fallback_title = if stem.is_empty() { "Untitled" } else { stem };
+    match format {
+        ImportFormat::Epub => {
+            let metadata = epub::extract_metadata(path)?;
+            Ok((metadata.title, metadata.author))
+        }
+        ImportFormat::Pdf => {
+            let extracted = extract_pdf(path, fallback_title);
+            Ok((extracted.title, extracted.author))
+        }
+        ImportFormat::Txt | ImportFormat::Markdown | ImportFormat::Html => {
+            Ok((fallback_title.to_string(), "Unknown Author".to_string()))
+        }
+        ImportFormat::Mobi => {
+            let embedded = super::mobi_meta::extract_metadata(path).unwrap_or_default();
+            Ok((
+                embedded
+                    .title
+                    .unwrap_or_else(|| fallback_title.to_string()),
+                embedded
+                    .author
+                    .unwrap_or_else(|| "Unknown Author".to_string()),
+            ))
+        }
+        ImportFormat::Fb2 | ImportFormat::Fbz | ImportFormat::Cbz => {
+            Ok((fallback_title.to_string(), "Unknown Author".to_string()))
+        }
+    }
+}
+
+/// Find the unique non-deleted book on the shelf matching `(title, author)` and
+/// `source_format`. Returns `Ok(None)` when there is no match, when the title
+/// is blank/generic, or when more than one existing book matches (ambiguous).
+pub(crate) fn find_replace_candidate(
+    db: &Db,
+    incoming_title: &str,
+    incoming_author: &str,
+    source_format: &str,
+) -> AppResult<Option<Book>> {
+    let Some(norm_title) = normalize_book_title(incoming_title) else {
+        return Ok(None);
+    };
+    let norm_author = normalize_book_author(incoming_author);
+    if norm_title.is_ascii() && norm_title.len() < 2 && norm_author.is_none() {
+        return Ok(None);
+    }
+
+    let matched_ids: Vec<String> = {
+        let conn = db.reader();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, author FROM books
+             WHERE LOWER(COALESCE(source_format, format)) = LOWER(?1)",
+        )?;
+        let rows = stmt.query_map(params![source_format], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let (id, existing_title, existing_author) = row?;
+            if normalize_book_title(&existing_title).as_deref() != Some(norm_title.as_str()) {
+                continue;
+            }
+            let existing_norm_author = normalize_book_author(&existing_author);
+            let author_ok = match (norm_author.as_deref(), existing_norm_author.as_deref()) {
+                (Some(a), Some(b)) => authors_match(a, b),
+                _ => true,
+            };
+            if author_ok {
+                ids.push(id);
+                if ids.len() > 1 {
+                    return Ok(None);
+                }
+            }
+        }
+        ids
+    };
+
+    if matched_ids.len() == 1 {
+        Ok(Some(super::query::query_book(db, &matched_ids[0])?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn query_book_annotation_counts(db: &Db, book_id: &str) -> AppResult<(usize, usize)> {
+    let conn = db.reader();
+    let highlights: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM highlights WHERE book_id = ?1",
+        params![book_id],
+        |row| row.get(0),
+    )?;
+    let notes: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM notes WHERE book_id = ?1 AND scope = 'book'",
+        params![book_id],
+        |row| row.get(0),
+    )?;
+    Ok((highlights.max(0) as usize, notes.max(0) as usize))
+}
+
+fn safe_staged_filename(path: &Path, fallback_ext: &str) -> String {
+    let name = path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .filter(|name| {
+            !name.is_empty()
+                && *name != "."
+                && *name != ".."
+                && !name.contains('/')
+                && !name.contains('\\')
+                && !name.contains('\0')
+        });
+    match name {
+        Some(valid) => valid.to_string(),
+        None => format!("book.{fallback_ext}"),
+    }
+}
+
+fn try_stage_replace_candidate(
+    path: &Path,
+    format: ImportFormat,
+    source_hash: &str,
+    db: &Db,
+    app: Option<&AppHandle>,
+) -> AppResult<Option<ReplaceCandidate>> {
+    let (source_format, ext) = source_format_for_import(path, format)?;
+    if !has_books_with_source_format(db, &source_format)? {
+        return Ok(None);
+    }
+    let (incoming_title, incoming_author) = inspect_incoming_title_author(path, format)?;
+    let Some(mut existing_book) =
+        find_replace_candidate(db, &incoming_title, &incoming_author, &source_format)?
+    else {
+        return Ok(None);
+    };
+
+    let (highlight_count, note_count) = query_book_annotation_counts(db, &existing_book.id)?;
+    resolve_book_paths(&mut existing_book, db, app)?;
+
+    let token = uuid::Uuid::new_v4().to_string();
+    let local_dir = db.local_data_dir()?;
+    let staged_dir = local_dir.join("pending_imports").join(&token);
+    fs::create_dir_all(&staged_dir)?;
+    let safe_name = safe_staged_filename(path, &ext);
+    let staged_path = staged_dir.join(&safe_name);
+    if let Err(error) = fs::copy(path, &staged_path) {
+        let _ = fs::remove_dir_all(&staged_dir);
+        return Err(error.into());
+    }
+
+    let file_name = display_file_name(path);
+    let pending = PendingReplacement {
+        staged_dir,
+        staged_path,
+        format,
+        source_sha256: source_hash.to_string(),
+        existing_book_id: existing_book.id.clone(),
+        created_at: Instant::now(),
+    };
+
+    {
+        let mut store = PENDING_REPLACEMENTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_expired_pending(&mut store);
+        // Replace any stale pending entry for the exact same (book, file hash).
+        store.retain(|_, item| {
+            !(item.existing_book_id == pending.existing_book_id
+                && item.source_sha256 == pending.source_sha256)
+        });
+        store.insert(token.clone(), pending);
+    }
+
+    Ok(Some(ReplaceCandidate {
+        token,
+        file_name,
+        existing_book,
+        incoming_title,
+        incoming_author,
+        highlight_count,
+        note_count,
+    }))
+}
+
+fn parse_text_loc(value: &str) -> Option<(usize, usize)> {
+    let rest = value.strip_prefix("textloc:v2:")?;
+    let (start, end) = rest.split_once(':')?;
+    let start: usize = start.parse().ok()?;
+    let end: usize = end.parse().ok()?;
+    (end >= start).then_some((start, end))
+}
+
+fn utf16_offset_at_byte(text: &str, byte_idx: usize) -> usize {
+    text[..byte_idx].encode_utf16().count()
+}
+
+fn slice_by_utf16(text: &str, start_u16: usize, end_u16: usize) -> Option<String> {
+    if end_u16 < start_u16 {
+        return None;
+    }
+    let mut current = 0usize;
+    let mut byte_start = None;
+    let mut byte_end = None;
+    for (byte_idx, ch) in text.char_indices() {
+        if current == start_u16 && byte_start.is_none() {
+            byte_start = Some(byte_idx);
+        }
+        if current == end_u16 {
+            byte_end = Some(byte_idx);
+            break;
+        }
+        current += ch.len_utf16();
+    }
+    if current == start_u16 && byte_start.is_none() {
+        byte_start = Some(text.len());
+    }
+    if current == end_u16 && byte_end.is_none() {
+        byte_end = Some(text.len());
+    }
+    let (bs, be) = (byte_start?, byte_end?);
+    Some(text[bs..be].to_string())
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Re-anchor a `textloc:v2:<start>:<end>` highlight in a revised text book
+/// using exact substring search first, then whitespace-collapsed matching,
+/// choosing the occurrence closest to `old_start`. Returns `None` when the old
+/// anchor already matches or when the quote is absent (never deletes notes).
+fn reanchor_text_location(normalized_text: &str, old_cfi: &str, quote: &str) -> Option<String> {
+    let (old_start, old_end) = parse_text_loc(old_cfi)?;
+    let trimmed_quote = quote.trim();
+    if trimmed_quote.is_empty() {
+        return None;
+    }
+    let collapsed_quote = collapse_whitespace(trimmed_quote);
+    if let Some(existing_slice) = slice_by_utf16(normalized_text, old_start, old_end) {
+        if existing_slice == quote || collapse_whitespace(&existing_slice) == collapsed_quote {
+            return None;
+        }
+    }
+
+    // 1. Exact substring search, choosing the occurrence closest to old_start.
+    let mut best: Option<(usize, usize, usize)> = None;
+    let mut search_from = 0usize;
+    while let Some(rel) = normalized_text[search_from..].find(trimmed_quote) {
+        let byte_start = search_from + rel;
+        let u16_start = utf16_offset_at_byte(normalized_text, byte_start);
+        let u16_end = u16_start + trimmed_quote.encode_utf16().count();
+        let distance = u16_start.abs_diff(old_start);
+        if best.is_none_or(|(best_dist, _, _)| distance < best_dist) {
+            best = Some((distance, u16_start, u16_end));
+        }
+        let step = normalized_text[byte_start..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        search_from = byte_start + step;
+    }
+    if let Some((_, new_start, new_end)) = best {
+        if new_start != old_start || new_end != old_end {
+            return Some(format!("textloc:v2:{new_start}:{new_end}"));
+        }
+        return None;
+    }
+
+    // 2. Whitespace-collapsed search (handles line-wrap / reflow edits).
+    let mut flat = String::with_capacity(normalized_text.len());
+    let mut flat_u16_starts: Vec<usize> = Vec::new();
+    let mut flat_u16_ends: Vec<usize> = Vec::new();
+    let mut u16_cursor = 0usize;
+    for ch in normalized_text.chars() {
+        let ch_u16 = ch.len_utf16();
+        if ch.is_whitespace() {
+            if !flat.ends_with(' ') {
+                flat.push(' ');
+                flat_u16_starts.push(u16_cursor);
+                flat_u16_ends.push(u16_cursor + ch_u16);
+            } else if let Some(last) = flat_u16_ends.last_mut() {
+                *last = u16_cursor + ch_u16;
+            }
+        } else {
+            flat.push(ch);
+            for _ in 0..ch.len_utf8() {
+                flat_u16_starts.push(u16_cursor);
+                flat_u16_ends.push(u16_cursor + ch_u16);
+            }
+        }
+        u16_cursor += ch_u16;
+    }
+    let mut flat_best: Option<(usize, usize, usize)> = None;
+    let mut flat_from = 0usize;
+    while let Some(rel) = flat[flat_from..].find(&collapsed_quote) {
+        let byte_start = flat_from + rel;
+        let byte_end = byte_start + collapsed_quote.len();
+        if let (Some(&u16_start), Some(&u16_end)) = (
+            flat_u16_starts.get(byte_start),
+            flat_u16_ends.get(byte_end.saturating_sub(1)),
+        ) {
+            let distance = u16_start.abs_diff(old_start);
+            if flat_best.is_none_or(|(best_dist, _, _)| distance < best_dist) {
+                flat_best = Some((distance, u16_start, u16_end));
+            }
+        }
+        let step = flat[byte_start..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        flat_from = byte_start + step;
+    }
+    if let Some((_, new_start, new_end)) = flat_best {
+        if new_start != old_start || new_end != old_end {
+            return Some(format!("textloc:v2:{new_start}:{new_end}"));
+        }
+    }
+    None
+}
+
+struct HighlightReanchor {
+    old_id: String,
+    old_cfi: String,
+    new_cfi: String,
+    color: String,
+    text_content: String,
+}
+
+struct NoteReanchor {
+    id: String,
+    anchor_kind: String,
+    normalized_word: Option<String>,
+    scope: String,
+    new_location: String,
+    selected_text: Option<String>,
+    content: String,
+    content_format: String,
+    created_at: i64,
+}
+
+struct TextReanchorPlan {
+    highlights: Vec<HighlightReanchor>,
+    notes: Vec<NoteReanchor>,
+    clamped_current_cfi: Option<String>,
+}
+
+fn plan_text_reanchoring(
+    db: &Db,
+    existing: &Book,
+    staged_path: &Path,
+    source_format: &str,
+) -> TextReanchorPlan {
+    let empty = TextReanchorPlan {
+        highlights: Vec::new(),
+        notes: Vec::new(),
+        clamped_current_cfi: None,
+    };
+    let Ok(bytes) = fs::read(staged_path) else {
+        return empty;
+    };
+    let Ok(decoded) = decode_txt(&bytes) else {
+        return empty;
+    };
+    let text = match source_format {
+        "markdown" => markdown_to_text(&decoded),
+        "html" => html_to_text(&decoded),
+        _ => decoded,
+    };
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let total_u16 = normalized.encode_utf16().count();
+
+    let mut highlight_moves = Vec::new();
+    let mut location_map: HashMap<String, String> = HashMap::new();
+    let mut note_moves = Vec::new();
+
+    {
+        let conn = db.reader();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, cfi_range, color, text_content FROM highlights WHERE book_id = ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![existing.id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (id, cfi_range, color, text_content) = row;
+                    let Some(text_content) = text_content else {
+                        continue;
+                    };
+                    if let Some(new_cfi) =
+                        reanchor_text_location(&normalized, &cfi_range, &text_content)
+                    {
+                        location_map.insert(cfi_range.clone(), new_cfi.clone());
+                        highlight_moves.push(HighlightReanchor {
+                            old_id: id,
+                            old_cfi: cfi_range,
+                            new_cfi,
+                            color,
+                            text_content,
+                        });
+                    }
+                }
+            }
+        };
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, anchor_kind, normalized_word, scope, location, selected_text, content, content_format, created_at
+             FROM notes WHERE book_id = ?1 AND scope = 'book' AND location IS NOT NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![existing.id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (
+                        id,
+                        anchor_kind,
+                        normalized_word,
+                        scope,
+                        location,
+                        selected_text,
+                        content,
+                        content_format,
+                        created_at,
+                    ) = row;
+                    let moved = location_map.get(&location).cloned().or_else(|| {
+                        selected_text
+                            .as_deref()
+                            .and_then(|quote| reanchor_text_location(&normalized, &location, quote))
+                    });
+                    if let Some(new_location) = moved {
+                        note_moves.push(NoteReanchor {
+                            id,
+                            anchor_kind,
+                            normalized_word,
+                            scope,
+                            new_location,
+                            selected_text,
+                            content,
+                            content_format,
+                            created_at,
+                        });
+                    }
+                }
+            }
+        };
+    }
+
+    let clamped_current_cfi = existing
+        .current_cfi
+        .as_deref()
+        .and_then(parse_text_loc)
+        .and_then(|(start, _)| {
+            if start >= total_u16 && total_u16 > 0 {
+                let ratio = f64::from(existing.progress.clamp(0, 100)) / 100.0;
+                let target = ((total_u16 as f64) * ratio)
+                    .round()
+                    .clamp(0.0, total_u16.saturating_sub(1) as f64)
+                    as usize;
+                Some(format!("textloc:v2:{target}:{target}"))
+            } else {
+                None
+            }
+        });
+
+    TextReanchorPlan {
+        highlights: highlight_moves,
+        notes: note_moves,
+        clamped_current_cfi,
+    }
+}
+
+fn cleanup_book_derived_caches(local_dir: &Path, book_id: &str) {
+    let prepared_path = prepared_document_path(local_dir, book_id);
+    let _ = fs::remove_file(&prepared_path);
+    if let Ok(backup_path) = prepared_document_backup_path(&prepared_path) {
+        let _ = fs::remove_file(backup_path);
+    }
+    if let Ok(temporary_path) = prepared_document_temporary_path(&prepared_path) {
+        let _ = fs::remove_file(temporary_path);
+    }
+    let _ = fs::remove_file(legacy_prepared_document_path(local_dir, book_id));
+    let converted_path = converted_document_path(local_dir, book_id);
+    let _ = fs::remove_file(&converted_path);
+    if let Ok(temporary_path) = convert_prepare::converted_temporary_path(&converted_path) {
+        let _ = fs::remove_file(temporary_path);
+    }
+}
+
+/// Replace `existing_book_id`'s stored source file with the revised file at
+/// `staged_path` while preserving the book's ID, reading progress, reading
+/// sessions, highlights, notes, vocabulary links, and AI discussions.
+pub(crate) fn do_replace_existing_book(
+    existing_book_id: &str,
+    staged_path: &Path,
+    format: ImportFormat,
+    new_source_sha256: String,
+    db: &Db,
+    sync: &SyncWriter,
+) -> AppResult<Book> {
+    crate::sync::validation::validate_entity_id(existing_book_id)?;
+    let _same_file = SameFileImport::claim(&new_source_sha256);
+    let _mutation = sync.mutation_guard()?;
+
+    let existing = super::query::query_book(db, existing_book_id)?;
+    let (incoming_source_format, ext) = source_format_for_import(staged_path, format)?;
+    let existing_source_format = existing
+        .source_format
+        .as_deref()
+        .unwrap_or(&existing.format);
+    if !existing_source_format.eq_ignore_ascii_case(&incoming_source_format) {
+        return Err(AppError::Other("REPLACE_BOOK_FORMAT_MISMATCH".to_string()));
+    }
+
+    let data_dir = db
+        .data_dir
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?
+        .clone();
+    let is_text = existing.render_format.as_deref() == Some("text")
+        || matches!(
+            format,
+            ImportFormat::Txt | ImportFormat::Markdown | ImportFormat::Html
+        );
+    let is_conversion = is_conversion_book(
+        existing.render_format.as_deref(),
+        existing.source_format.as_deref(),
+    );
+
+    // Extract format-specific metadata BEFORE acquiring the SQLite write lock.
+    let mut new_pages: Option<i32> = None;
+    let mut new_cover: Option<Vec<u8>> = None;
+    let mut new_description: Option<String> = None;
+    let mut new_language: Option<String> = None;
+    let mut new_author: Option<String> = None;
+
+    match format {
+        ImportFormat::Epub => {
+            let metadata = epub::extract_metadata(staged_path)?;
+            new_pages = Some(epub::count_chapters(staged_path)? as i32);
+            new_cover = metadata.cover_data;
+            new_description = metadata.description;
+            new_language = metadata.language;
+            new_author = Some(metadata.author);
+        }
+        ImportFormat::Pdf => {
+            let extracted = extract_pdf(staged_path, &existing.title);
+            new_pages = Some(extracted.pages);
+            new_cover = extracted.cover;
+            new_description = extracted.description;
+            new_author = Some(extracted.author);
+        }
+        ImportFormat::Mobi => {
+            let embedded = super::mobi_meta::extract_metadata(staged_path).unwrap_or_default();
+            new_cover = embedded.cover_data;
+            new_description = embedded.description;
+            new_author = embedded.author;
+        }
+        ImportFormat::Txt
+        | ImportFormat::Markdown
+        | ImportFormat::Html
+        | ImportFormat::Fb2
+        | ImportFormat::Fbz
+        | ImportFormat::Cbz => {}
+    }
+
+    let cover_bytes = new_cover
+        .filter(|bytes| !bytes.is_empty())
+        .map(mutate::limit_imported_cover);
+    let new_cover_path = cover_bytes
+        .as_deref()
+        .map(|bytes| crate::sync::covers::relative_path(&existing.id, bytes));
+
+    let upgrade_author = normalize_book_author(&existing.author).is_none()
+        && new_author
+            .as_deref()
+            .and_then(normalize_book_author)
+            .is_some();
+    let author_to_set = if upgrade_author { new_author } else { None };
+    let description_to_set = new_description.filter(|desc| !desc.trim().is_empty());
+
+    let subdir = if is_text { "sources" } else { "books" };
+    let target_dir = data_dir.join(subdir);
+    fs::create_dir_all(&target_dir)?;
+    let new_filename =
+        book_filename_with_hash(&existing.title, &existing.id, &new_source_sha256, &ext);
+    let new_rel_path = format!("{subdir}/{new_filename}");
+    let new_dest = target_dir.join(&new_filename);
+    let cleanup = ImportFileCleanup::new([new_dest.clone()]);
+    fs::copy(staged_path, &new_dest)?;
+
+    let text_reanchor = if is_text {
+        Some(plan_text_reanchoring(
+            db,
+            &existing,
+            staged_path,
+            &incoming_source_format,
+        ))
+    } else {
+        None
+    };
+
+    let new_preparation_state = if is_text || is_conversion {
+        "pending"
+    } else {
+        "ready"
+    };
+    let device = sync.self_device().to_string();
+
+    sync.with_tx_now(db, |tx, now, events| {
+        let changed = tx.execute(
+            "UPDATE books
+             SET file_path = ?1,
+                 source_file_path = ?1,
+                 source_sha256 = ?2,
+                 preparation_state = ?3,
+                 preparation_error = NULL,
+                 updated_at = ?4,
+                 updated_by_device = ?5
+             WHERE id = ?6",
+            params![
+                new_rel_path,
+                new_source_sha256,
+                new_preparation_state,
+                now,
+                device,
+                existing.id,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(AppError::Other("BOOK_NOT_FOUND".to_string()));
+        }
+        events.push(EventBody::BookMetadataSet {
+            book: existing.id.clone(),
+            field: "file_path".to_string(),
+            value: serde_json::Value::String(new_rel_path.clone()),
+        });
+
+        if let Some(pages) = new_pages {
+            tx.execute(
+                "UPDATE books SET pages = ?1, updated_at = ?2, updated_by_device = ?3 WHERE id = ?4",
+                params![pages, now, device, existing.id],
+            )?;
+            events.push(EventBody::BookMetadataSet {
+                book: existing.id.clone(),
+                field: "pages".to_string(),
+                value: serde_json::Value::Number(pages.into()),
+            });
+        }
+
+        if let (Some(cp), Some(bytes)) = (new_cover_path.as_deref(), cover_bytes.as_deref()) {
+            tx.execute(
+                "UPDATE books SET cover_path = ?1, cover_data = ?2, updated_at = ?3, updated_by_device = ?4 WHERE id = ?5",
+                params![cp, bytes, now, device, existing.id],
+            )?;
+            events.push(EventBody::BookMetadataSet {
+                book: existing.id.clone(),
+                field: "cover_path".to_string(),
+                value: serde_json::Value::String(cp.to_string()),
+            });
+        }
+
+        if let Some(desc) = description_to_set.as_deref() {
+            tx.execute(
+                "UPDATE books SET description = ?1, updated_at = ?2, updated_by_device = ?3 WHERE id = ?4",
+                params![desc, now, device, existing.id],
+            )?;
+            events.push(EventBody::BookMetadataSet {
+                book: existing.id.clone(),
+                field: "description".to_string(),
+                value: serde_json::Value::String(desc.to_string()),
+            });
+        }
+
+        if let Some(author) = author_to_set.as_deref() {
+            tx.execute(
+                "UPDATE books SET author = ?1, updated_at = ?2, updated_by_device = ?3 WHERE id = ?4",
+                params![author, now, device, existing.id],
+            )?;
+            events.push(EventBody::BookMetadataSet {
+                book: existing.id.clone(),
+                field: "author".to_string(),
+                value: serde_json::Value::String(author.to_string()),
+            });
+        }
+
+        if let Some(lang) = new_language.as_deref() {
+            tx.execute(
+                "UPDATE books SET language = ?1 WHERE id = ?2",
+                params![lang, existing.id],
+            )?;
+        }
+
+        if let Some(plan) = &text_reanchor {
+            for moved in &plan.highlights {
+                let deleted = tx.execute(
+                    "DELETE FROM highlights WHERE id = ?1 AND book_id = ?2 AND cfi_range = ?3",
+                    params![moved.old_id, existing.id, moved.old_cfi],
+                )?;
+                if deleted > 0 {
+                    merge::insert_tombstone(tx, entity::HIGHLIGHT, &moved.old_id, now)?;
+                    events.push(EventBody::HighlightDelete {
+                        id: moved.old_id.clone(),
+                    });
+                    let new_id = uuid::Uuid::new_v4().to_string();
+                    tx.execute(
+                        "INSERT INTO highlights (id, book_id, cfi_range, color, text_content, created_at, updated_at, updated_by_device)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                        params![
+                            new_id,
+                            existing.id,
+                            moved.new_cfi,
+                            moved.color,
+                            moved.text_content,
+                            now,
+                            device,
+                        ],
+                    )?;
+                    events.push(EventBody::HighlightAdd(HighlightPayload {
+                        id: new_id,
+                        book_id: existing.id.clone(),
+                        cfi_range: moved.new_cfi.clone(),
+                        color: moved.color.clone(),
+                        text_content: Some(moved.text_content.clone()),
+                    }));
+                }
+            }
+
+            for note in &plan.notes {
+                tx.execute(
+                    "UPDATE notes SET location = ?1, updated_at = ?2, updated_by_device = ?3 WHERE id = ?4 AND book_id = ?5",
+                    params![note.new_location, now, device, note.id, existing.id],
+                )?;
+                events.push(EventBody::NoteUpsert(NotePayload {
+                    id: note.id.clone(),
+                    book_id: Some(existing.id.clone()),
+                    anchor_kind: note.anchor_kind.clone(),
+                    normalized_word: note.normalized_word.clone(),
+                    scope: note.scope.clone(),
+                    location: Some(note.new_location.clone()),
+                    selected_text: note.selected_text.clone(),
+                    content: note.content.clone(),
+                    content_format: note.content_format.clone(),
+                    created_at: note.created_at,
+                }));
+            }
+
+            if let Some(clamped_cfi) = plan.clamped_current_cfi.as_deref() {
+                tx.execute(
+                    "UPDATE books SET current_cfi = ?1, updated_at = ?2, updated_by_device = ?3 WHERE id = ?4",
+                    params![clamped_cfi, now, device, existing.id],
+                )?;
+                events.push(EventBody::BookProgressSet {
+                    book: existing.id.clone(),
+                    progress: existing.progress,
+                    cfi: Some(clamped_cfi.to_string()),
+                });
+            }
+        }
+
+        Ok(())
+    })?;
+
+    cleanup.commit();
+
+    if let (Some(cp), Some(bytes)) = (new_cover_path.as_deref(), cover_bytes.as_deref()) {
+        sync.queue_cover_write(db, &existing.id, bytes);
+        thumbs::write_logged(db, &existing.id, cp, bytes);
+    }
+
+    if let Ok(local_dir) = db.local_data_dir() {
+        cleanup_book_derived_caches(&local_dir, &existing.id);
+    }
+
+    // Remove the replaced local source file(s) best-effort once the new file is committed.
+    let mut old_paths = vec![existing.file_path.clone()];
+    if let Some(old_source) = existing.source_file_path.as_ref() {
+        if old_source != &existing.file_path {
+            old_paths.push(old_source.clone());
+        }
+    }
+    for old_rel in old_paths {
+        if old_rel != new_rel_path {
+            if let Ok(abs) = db.resolve_path(&old_rel) {
+                let _ = fs::remove_file(abs);
+            }
+        }
+    }
+
+    log::info!(
+        "import_book: replaced source file of book {} -> {}",
+        existing.id,
+        new_rel_path
+    );
+    super::query::query_book(db, &existing.id)
+}
+
+/// Complete or cancel a pending same-book replacement identified by `token`.
+#[tauri::command(async)]
+pub fn resolve_book_replacement(
+    token: String,
+    action: ReplaceResolution,
+    app: AppHandle,
+    db: State<'_, Db>,
+    sync: State<'_, SyncWriter>,
+) -> AppResult<Option<Book>> {
+    let pending = {
+        let mut store = PENDING_REPLACEMENTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_expired_pending(&mut store);
+        store.remove(&token)
+    };
+
+    if action == ReplaceResolution::Cancel {
+        // Dropping `pending` removes the staged directory.
+        return Ok(None);
+    }
+
+    let Some(pending) = pending else {
+        return Err(AppError::Other("REPLACE_CANDIDATE_EXPIRED".to_string()));
+    };
+
+    match action {
+        ReplaceResolution::ReplaceExisting => {
+            let mut updated = do_replace_existing_book(
+                &pending.existing_book_id,
+                &pending.staged_path,
+                pending.format,
+                pending.source_sha256.clone(),
+                &db,
+                &sync,
+            )?;
+            schedule_post_import_jobs(&updated, &app, false);
+            resolve_book_paths(&mut updated, &db, Some(&app))?;
+            let _ = app.emit("book-imported", &updated);
+            let _ = app.emit(
+                "book-metadata-changed",
+                serde_json::json!({
+                    "id": updated.id,
+                    "title": updated.title,
+                    "author": updated.author,
+                }),
+            );
+            Ok(Some(updated))
+        }
+        ReplaceResolution::ImportAsNew => {
+            let staged_str = pending
+                .staged_path
+                .to_str()
+                .ok_or_else(|| AppError::Other("BOOK_IMPORT_PATH_INVALID".to_string()))?;
+            let _same_file = SameFileImport::claim(&pending.source_sha256);
+            if let Some(mut book) = book_from_same_file(&db, &pending.source_sha256)? {
+                prepare_again_now_the_file_is_here(&mut book, &db, &app)?;
+                resolve_book_paths(&mut book, &db, Some(&app))?;
+                return Ok(Some(book));
+            }
+            let _mutation = sync.mutation_guard()?;
+            let mut book = import_format_with_hash(
+                staged_str,
+                pending.format,
+                pending.source_sha256.clone(),
+                &db,
+                &sync,
+            )?;
+            schedule_post_import_jobs(&book, &app, true);
+            resolve_book_paths(&mut book, &db, Some(&app))?;
+            let _ = app.emit("book-imported", &book);
+            Ok(Some(book))
+        }
+        ReplaceResolution::Cancel => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+    use crate::db::Db;
+    use tempfile::TempDir;
+
+    fn setup() -> (TempDir, Db, SyncWriter) {
+        let dir = TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let sync = SyncWriter::new("dev-A".to_string());
+        (dir, db, sync)
+    }
+
+    fn write_minimal_epub(
+        path: &Path,
+        title: &str,
+        author: &str,
+        chapters: &[(&str, &str)],
+        description: Option<&str>,
+    ) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("mimetype", stored).unwrap();
+        zip.write_all(b"application/epub+zip").unwrap();
+
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("META-INF/container.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .unwrap();
+
+        let mut manifest = String::new();
+        let mut spine = String::new();
+        for (idx, (name, _)) in chapters.iter().enumerate() {
+            manifest.push_str(&format!(
+                r#"<item id="ch{idx}" href="{name}" media-type="application/xhtml+xml"/>"#
+            ));
+            spine.push_str(&format!(r#"<itemref idref="ch{idx}"/>"#));
+        }
+        let desc_xml = description
+            .map(|d| format!("<dc:description>{d}</dc:description>"))
+            .unwrap_or_default();
+        let opf = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    <dc:creator>{author}</dc:creator>
+    {desc_xml}
+  </metadata>
+  <manifest>{manifest}</manifest>
+  <spine>{spine}</spine>
+</package>"#
+        );
+        zip.start_file("OEBPS/content.opf", opts).unwrap();
+        zip.write_all(opf.as_bytes()).unwrap();
+
+        for (name, body) in chapters {
+            zip.start_file(format!("OEBPS/{name}"), opts).unwrap();
+            let xhtml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><body><p>{body}</p></body></html>"#
+            );
+            zip.write_all(xhtml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn normalize_title_and_author_handles_punctuation_width_and_placeholders() {
+        assert_eq!(
+            normalize_book_title("  《三体（精校版）》 "),
+            normalize_book_title("三体 (精校版)")
+        );
+        assert_eq!(
+            normalize_book_title("Dune:  Messiah"),
+            normalize_book_title("dune：messiah")
+        );
+        assert_eq!(normalize_book_title(""), None);
+        assert_eq!(normalize_book_title("  Untitled  "), None);
+        assert_eq!(normalize_book_title("未命名"), None);
+        assert_eq!(normalize_book_title("无标题"), None);
+
+        assert_eq!(normalize_book_author("Unknown Author"), None);
+        assert_eq!(normalize_book_author("佚名"), None);
+        let a = normalize_book_author("George Orwell").unwrap();
+        let b = normalize_book_author("Orwell, George").unwrap();
+        assert!(authors_match(&a, &b));
+        assert!(!authors_match("george orwell", "aldous huxley"));
+    }
+
+    #[test]
+    fn find_replace_candidate_requires_same_format_author_and_uniqueness() {
+        let (dir, db, sync) = setup();
+        let epub1 = dir.path().join("dune.epub");
+        write_minimal_epub(
+            &epub1,
+            "Dune",
+            "Frank Herbert",
+            &[("ch1.xhtml", "First edition.")],
+            None,
+        );
+        let Imported::New(book1) = do_import_from_path(epub1.to_str().unwrap(), &db, &sync).unwrap()
+        else {
+            panic!("expected new book");
+        };
+
+        // Exact normalized match + same format hits book1.
+        let found = find_replace_candidate(&db, "  《DUNE》 ", "Herbert, Frank", "epub").unwrap();
+        assert_eq!(found.as_ref().map(|b| b.id.as_str()), Some(book1.id.as_str()));
+
+        // Different format must not match.
+        assert!(find_replace_candidate(&db, "Dune", "Frank Herbert", "pdf")
+            .unwrap()
+            .is_none());
+
+        // Different author when both known must not match.
+        assert!(find_replace_candidate(&db, "Dune", "Someone Else", "epub")
+            .unwrap()
+            .is_none());
+
+        // Generic title never matches.
+        assert!(find_replace_candidate(&db, "Untitled", "Frank Herbert", "epub")
+            .unwrap()
+            .is_none());
+
+        // Adding a second book with the same title + author + format makes matching ambiguous -> None.
+        let epub2 = dir.path().join("dune-alt.epub");
+        write_minimal_epub(
+            &epub2,
+            "Dune",
+            "Frank Herbert",
+            &[("ch1.xhtml", "Second edition.")],
+            None,
+        );
+        let _ = do_import_from_path(epub2.to_str().unwrap(), &db, &sync).unwrap();
+        assert!(find_replace_candidate(&db, "Dune", "Frank Herbert", "epub")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn stage_replace_candidate_reports_counts_and_cleans_up_on_drop() {
+        let (dir, db, sync) = setup();
+        let v1 = dir.path().join("walden-v1.epub");
+        write_minimal_epub(
+            &v1,
+            "Walden",
+            "Henry David Thoreau",
+            &[("ch1.xhtml", "I went to the woods.")],
+            None,
+        );
+        let Imported::New(book) = do_import_from_path(v1.to_str().unwrap(), &db, &sync).unwrap()
+        else {
+            panic!("expected new book");
+        };
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO highlights (id, book_id, cfi_range, color, text_content, created_at, updated_at, updated_by_device)
+                 VALUES ('h1', ?1, 'epubcfi(/6/2!/4/2)', 'yellow', 'I went to the woods.', 10, 10, 'dev-A')",
+                params![book.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notes (id, book_id, anchor_kind, scope, location, selected_text, content, content_format, created_at, updated_at, updated_by_device)
+                 VALUES ('n1', ?1, 'selection', 'book', 'epubcfi(/6/2!/4/2)', 'I went to the woods.', 'Classic opening', 'plain', 10, 10, 'dev-A')",
+                params![book.id],
+            )
+            .unwrap();
+        }
+
+        let v2 = dir.path().join("walden-v2.epub");
+        write_minimal_epub(
+            &v2,
+            "Walden",
+            "Henry David Thoreau",
+            &[
+                ("ch1.xhtml", "I went to the woods because I wished to live deliberately."),
+                ("ch2.xhtml", "Economy."),
+            ],
+            Some("Revised edition"),
+        );
+        let hash2 = source_sha256(&v2).unwrap();
+        let candidate = try_stage_replace_candidate(&v2, ImportFormat::Epub, &hash2, &db, None)
+            .unwrap()
+            .expect("expected replace candidate");
+
+        assert_eq!(candidate.existing_book.id, book.id);
+        assert_eq!(candidate.highlight_count, 1);
+        assert_eq!(candidate.note_count, 1);
+
+        let staged_dir = {
+            let mut store = PENDING_REPLACEMENTS.lock().unwrap();
+            let pending = store.remove(&candidate.token).expect("pending entry");
+            assert!(pending.staged_path.is_file());
+            let dir_path = pending.staged_dir.clone();
+            drop(pending);
+            dir_path
+        };
+        assert!(!staged_dir.exists(), "staged temp dir must be cleaned up on drop");
+    }
+
+    #[test]
+    fn replace_existing_epub_preserves_progress_notes_vocab_and_clears_caches() {
+        let (dir, db, sync) = setup();
+        let v1 = dir.path().join("1984-v1.epub");
+        write_minimal_epub(
+            &v1,
+            "Nineteen Eighty-Four",
+            "George Orwell",
+            &[("ch1.xhtml", "It was a bright cold day in April.")],
+            None,
+        );
+        let Imported::New(book) = do_import_from_path(v1.to_str().unwrap(), &db, &sync).unwrap()
+        else {
+            panic!("expected new book");
+        };
+        let old_abs = db.resolve_path(&book.file_path).unwrap();
+        assert!(old_abs.is_file());
+
+        // Populate reading progress, highlight, note, vocab word, chat, and reading session.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE books SET status = 'reading', progress = 42, current_cfi = 'epubcfi(/6/2!/4/2)' WHERE id = ?1",
+                params![book.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO highlights (id, book_id, cfi_range, color, text_content, created_at, updated_at, updated_by_device)
+                 VALUES ('h1', ?1, 'epubcfi(/6/2!/4/2)', 'amber', 'bright cold day', 100, 100, 'dev-A')",
+                params![book.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notes (id, book_id, anchor_kind, scope, location, selected_text, content, content_format, created_at, updated_at, updated_by_device)
+                 VALUES ('n1', ?1, 'selection', 'book', 'epubcfi(/6/2!/4/2)', 'bright cold day', 'Atmosphere', 'plain', 100, 100, 'dev-A')",
+                params![book.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vocab_words (id, word, book_id, definition, context_sentence, mastery, created_at, updated_at, updated_by_device)
+                 VALUES ('v1', 'bright', ?1, 'shining', 'It was a bright cold day.', 'learning', 100, 100, 'dev-A')",
+                params![book.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chats (id, book_id, title, created_at, updated_at, updated_by_device)
+                 VALUES ('c1', ?1, 'Opening discussion', 100, 100, 'dev-A')",
+                params![book.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reading_sessions (id, book_id, started_at, ended_at, active_seconds, created_at)
+                 VALUES ('rs1', ?1, 100000, 700000, 600, 700000)",
+                params![book.id],
+            )
+            .unwrap();
+        }
+
+        // Plant a stale prepared cache file to ensure replacement cleans it.
+        let local_dir = db.local_data_dir().unwrap();
+        let stale_prepared = prepared_document_path(&local_dir, &book.id);
+        fs::create_dir_all(stale_prepared.parent().unwrap()).unwrap();
+        fs::write(&stale_prepared, b"{}").unwrap();
+        assert!(stale_prepared.is_file());
+
+        let v2 = dir.path().join("1984-v2.epub");
+        write_minimal_epub(
+            &v2,
+            "Nineteen Eighty-Four",
+            "George Orwell",
+            &[
+                ("ch1.xhtml", "It was a bright cold day in April, and the clocks were striking thirteen."),
+                ("ch2.xhtml", "Winston Smith."),
+            ],
+            Some("Clean proofread edition"),
+        );
+        let hash2 = source_sha256(&v2).unwrap();
+
+        let updated = do_replace_existing_book(
+            &book.id,
+            &v2,
+            ImportFormat::Epub,
+            hash2.clone(),
+            &db,
+            &sync,
+        )
+        .unwrap();
+
+        assert_eq!(updated.id, book.id);
+        assert_eq!(updated.progress, 42);
+        assert_eq!(updated.status, "reading");
+        assert_eq!(updated.current_cfi.as_deref(), Some("epubcfi(/6/2!/4/2)"));
+        assert_eq!(updated.pages, Some(2));
+        assert_eq!(updated.source_sha256.as_deref(), Some(hash2.as_str()));
+        assert_eq!(updated.description.as_deref(), Some("Clean proofread edition"));
+        assert_ne!(updated.file_path, book.file_path);
+        assert!(db.resolve_path(&updated.file_path).unwrap().is_file());
+        assert!(!old_abs.exists());
+        assert!(!stale_prepared.exists(), "stale prepared cache must be cleared");
+
+        let conn = db.reader();
+        let total_books: i64 = conn.query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0)).unwrap();
+        let hl_count: i64 = conn.query_row("SELECT COUNT(*) FROM highlights WHERE book_id = ?1", params![book.id], |r| r.get(0)).unwrap();
+        let note_count: i64 = conn.query_row("SELECT COUNT(*) FROM notes WHERE book_id = ?1", params![book.id], |r| r.get(0)).unwrap();
+        let vocab_count: i64 = conn.query_row("SELECT COUNT(*) FROM vocab_words WHERE book_id = ?1", params![book.id], |r| r.get(0)).unwrap();
+        let chat_count: i64 = conn.query_row("SELECT COUNT(*) FROM chats WHERE book_id = ?1", params![book.id], |r| r.get(0)).unwrap();
+        let session_count: i64 = conn.query_row("SELECT COUNT(*) FROM reading_sessions WHERE book_id = ?1", params![book.id], |r| r.get(0)).unwrap();
+        assert_eq!(total_books, 1);
+        assert_eq!(hl_count, 1);
+        assert_eq!(note_count, 1);
+        assert_eq!(vocab_count, 1);
+        assert_eq!(chat_count, 1);
+        assert_eq!(session_count, 1);
+    }
+
+    #[test]
+    fn replace_existing_txt_reanchors_shifted_highlights_and_linked_notes_without_dropping_missing() {
+        let (dir, db, sync) = setup();
+        let v1_text = "Chapter 1\n\nI went to the woods.\n\nOld paragraph removed later.";
+        let v1 = dir.path().join("Walden.txt");
+        fs::write(&v1, v1_text).unwrap();
+
+        let Imported::New(book) = do_import_from_path(v1.to_str().unwrap(), &db, &sync).unwrap()
+        else {
+            panic!("expected new book");
+        };
+
+        let quote1 = "I went to the woods.";
+        let start1 = utf16_offset_at_byte(v1_text, v1_text.find(quote1).unwrap());
+        let end1 = start1 + quote1.encode_utf16().count();
+        let cfi1 = format!("textloc:v2:{start1}:{end1}");
+
+        let quote2 = "Old paragraph removed later.";
+        let start2 = utf16_offset_at_byte(v1_text, v1_text.find(quote2).unwrap());
+        let end2 = start2 + quote2.encode_utf16().count();
+        let cfi2 = format!("textloc:v2:{start2}:{end2}");
+
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE books SET status = 'reading', progress = 50, current_cfi = ?2, preparation_state = 'ready' WHERE id = ?1",
+                params![book.id, cfi1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO highlights (id, book_id, cfi_range, color, text_content, created_at, updated_at, updated_by_device)
+                 VALUES ('h1', ?1, ?2, 'yellow', ?3, 10, 10, 'dev-A')",
+                params![book.id, cfi1, quote1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notes (id, book_id, anchor_kind, scope, location, selected_text, content, content_format, created_at, updated_at, updated_by_device)
+                 VALUES ('n1', ?1, 'selection', 'book', ?2, ?3, 'Keep linked!', 'plain', 10, 10, 'dev-A')",
+                params![book.id, cfi1, quote1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO highlights (id, book_id, cfi_range, color, text_content, created_at, updated_at, updated_by_device)
+                 VALUES ('h2', ?1, ?2, 'blue', ?3, 11, 11, 'dev-A')",
+                params![book.id, cfi2, quote2],
+            )
+            .unwrap();
+        }
+
+        // Revised edition inserts a preface before Chapter 1 and removes the second paragraph.
+        let v2_text = "Preface: Proofread Edition\n\nChapter 1\n\nI went to the woods.\n\nNew ending.";
+        let v2 = dir.path().join("Walden.txt");
+        fs::write(&v2, v2_text).unwrap();
+        let hash2 = source_sha256(&v2).unwrap();
+
+        let updated = do_replace_existing_book(
+            &book.id,
+            &v2,
+            ImportFormat::Txt,
+            hash2,
+            &db,
+            &sync,
+        )
+        .unwrap();
+
+        assert_eq!(updated.preparation_state, "pending");
+        assert_eq!(updated.progress, 50);
+
+        let expected_start1 = utf16_offset_at_byte(v2_text, v2_text.find(quote1).unwrap());
+        let expected_end1 = expected_start1 + quote1.encode_utf16().count();
+        let expected_cfi1 = format!("textloc:v2:{expected_start1}:{expected_end1}");
+        assert_ne!(expected_cfi1, cfi1);
+
+        let conn = db.reader();
+        let moved_hl_cfi: String = conn
+            .query_row(
+                "SELECT cfi_range FROM highlights WHERE book_id = ?1 AND text_content = ?2",
+                params![book.id, quote1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let moved_note_loc: String = conn
+            .query_row(
+                "SELECT location FROM notes WHERE id = 'n1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved_hl_cfi, expected_cfi1);
+        assert_eq!(moved_note_loc, expected_cfi1, "linked note must follow re-anchored highlight");
+
+        // Second highlight whose text was deleted in v2 must still be preserved (never lost).
+        let preserved_text: String = conn
+            .query_row(
+                "SELECT text_content FROM highlights WHERE id = 'h2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved_text, quote2);
     }
 }

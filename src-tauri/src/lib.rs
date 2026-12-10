@@ -863,6 +863,7 @@ pub fn run() {
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             commands::library_backup::library_restore_apply,
             commands::books::import_book_from_dialog,
+            commands::books::resolve_book_replacement,
             commands::books::take_open_request,
             commands::books::list_books,
             commands::books::move_book,
