@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import {
   chapterAtFraction,
   chapterTickIndexAtFraction,
+  clampFraction,
   fractionFromPointerX,
   type ScrubberTick,
 } from "../pages/reader/progress-scrubber-math";
@@ -47,7 +48,7 @@ export default function ProgressScrubber({
   const [isDragging, setIsDragging] = useState(false);
   const lastDragTickIndexRef = useRef<number>(-1);
 
-  const currentFraction = dragFraction ?? progress / 100;
+  const currentFraction = dragFraction ?? clampFraction(progress / 100);
   const previewFraction = dragFraction ?? hoverFraction;
   const previewChapter = useMemo(
     () => (previewFraction === null ? undefined : chapterAtFraction(ticks, previewFraction)),

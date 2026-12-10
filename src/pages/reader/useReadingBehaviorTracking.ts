@@ -27,6 +27,9 @@ export interface ReadingBehaviorTracking {
    * lists as an operation that isn't already a `relocate` (page turn and
    * scrolling both arrive as `relocate` and need no separate call here). */
   recordOperation(kind: ReadingOperationKind, normalizedWord?: string): void;
+  /** Feed a screen boundary directly from non-Foliate readers (e.g. TXT /
+   * Markdown `TextBookReader`) whose relocates do not come from `viewRef`. */
+  noteRelocate(input: { chapter?: string | null; cfi: string | null; visibleText: string }): void;
 }
 
 interface HighlightChangedDetail {
@@ -73,9 +76,9 @@ export function useReadingBehaviorTracking({
   useEffect(() => {
     if (!enabled || !readerReady || !bookId) return;
     const view = viewRef.current;
-    if (!view) return;
 
     const onRelocate = () => {
+      if (!view) return;
       try {
         const location = view.lastLocation;
         const range = location?.range as Range | undefined;
@@ -108,7 +111,7 @@ export function useReadingBehaviorTracking({
       if (document.visibilityState === "hidden") tracker.forceFlush();
     };
 
-    view.addEventListener("relocate", onRelocate);
+    if (view) view.addEventListener("relocate", onRelocate);
     window.addEventListener("highlight-changed", onHighlightChanged);
     window.addEventListener("bookmark-changed", onBookmarkChanged);
     window.addEventListener("blur", onForceFlush);
@@ -116,7 +119,7 @@ export function useReadingBehaviorTracking({
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
-      view.removeEventListener("relocate", onRelocate);
+      if (view) view.removeEventListener("relocate", onRelocate);
       window.removeEventListener("highlight-changed", onHighlightChanged);
       window.removeEventListener("bookmark-changed", onBookmarkChanged);
       window.removeEventListener("blur", onForceFlush);
@@ -130,6 +133,15 @@ export function useReadingBehaviorTracking({
     () => ({
       recordOperation: (kind: ReadingOperationKind, normalizedWord?: string) =>
         tracker.recordOperation(kind, normalizedWord),
+      noteRelocate: (input: { chapter?: string | null; cfi: string | null; visibleText: string }) => {
+        const text = input.visibleText.trim();
+        if (!text) return;
+        tracker.noteRelocate({
+          chapter: input.chapter !== undefined ? input.chapter : chapterRef.current,
+          cfi: input.cfi,
+          visibleText: text,
+        });
+      },
     }),
     [tracker]
   );

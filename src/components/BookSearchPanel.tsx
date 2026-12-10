@@ -15,6 +15,8 @@ import {
 } from "../pages/reader/book-search";
 import type { FoliateSearchYield, FoliateView } from "../pages/reader/foliate-types";
 import { loadFoliateModules } from "../pages/reader/foliate-modules";
+import { parseTextLocation } from "./text-book-location";
+import type { TextBookSearchSource } from "./TextBookReader";
 import ProgressBar from "./ui/ProgressBar";
 
 interface BookSearchPanelProps {
@@ -22,6 +24,8 @@ interface BookSearchPanelProps {
   onClose: () => void;
   bookId: string;
   viewRef: MutableRefObject<FoliateView | null>;
+  /** Search source for TXT/Markdown books (which do not mount a FoliateView). */
+  textSearchRef?: MutableRefObject<TextBookSearchSource | null>;
   /** Bumped by the reader on every ⌘F, even while already open, so the input re-focuses/re-selects. */
   focusToken: number;
   onNavigateToCfi: (cfi: string) => void;
@@ -106,11 +110,39 @@ export function startCancellableBookSearch(
   };
 }
 
+/** Whether a TXT search hit (`textloc:v2:...`) overlaps a highlight or vocab location. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function textLocationFallsWithin(hitLocation: string, scopeLocation: string): boolean {
+  const hit = parseTextLocation(hitLocation);
+  const scope = parseTextLocation(scopeLocation);
+  if (!hit || !scope) return false;
+  if (scope.start === scope.end) {
+    return scope.start >= hit.start && scope.start <= hit.end;
+  }
+  return hit.start <= scope.end && hit.end >= scope.start;
+}
+
+/** Filters TXT/Markdown search result groups to hits matching highlight or vocab `textloc` spans. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function filterTextGroupsByScope(
+  groups: readonly SearchChapterGroup[],
+  scopeLocations: readonly string[],
+): SearchChapterGroup[] {
+  return groups
+    .map((group) => ({
+      label: group.label,
+      hits: group.hits.filter((hit) =>
+        scopeLocations.some((location) => textLocationFallsWithin(hit.cfi, location))),
+    }))
+    .filter((group) => group.hits.length > 0);
+}
+
 export default function BookSearchPanel({
   open,
   onClose,
   bookId,
   viewRef,
+  textSearchRef,
   focusToken,
   onNavigateToCfi,
   variant = "column",
@@ -185,7 +217,7 @@ export default function BookSearchPanel({
   // query, closing the panel, or unmounting marks the run cancelled and calls
   // `iterator.return?.()` right away, terminating the background chapter walk.
   useEffect(() => {
-    const view = viewRef.current;
+    const searchEngine = viewRef.current ?? textSearchRef?.current ?? null;
     const generation = ++searchGenerationRef.current;
     const previousIterator = activeSearchIteratorRef.current;
     activeSearchIteratorRef.current = null;
@@ -194,15 +226,15 @@ export default function BookSearchPanel({
     setLastClickedCfi(null);
     setSearchProgress(null);
     setIsSearching(false);
-    if (!open || !view) return;
+    if (!open || !searchEngine) return;
     if (!isSearchableQuery(activeQuery)) {
       // Nothing left to show — and nothing left to show it in, either: drop
       // whatever matches the previous query annotated in the text.
-      view.clearSearch();
+      searchEngine.clearSearch();
       return;
     }
     setIsSearching(true);
-    const iterator = view.search({ query: activeQuery });
+    const iterator = searchEngine.search({ query: activeQuery });
     activeSearchIteratorRef.current = iterator;
     const cancel = startCancellableBookSearch(iterator, {
       onProgress: (progress) => {
@@ -238,7 +270,7 @@ export default function BookSearchPanel({
       }
       cancel();
     };
-  }, [activeQuery, open, viewRef]);
+  }, [activeQuery, open, textSearchRef, viewRef]);
 
   const scopeLocations = useMemo(() => {
     if (scope === "highlights") return highlights.map((highlight) => highlight.cfi_range);
@@ -252,6 +284,11 @@ export default function BookSearchPanel({
 
   const displayGroups = useMemo(() => {
     if (scope === "book") return rawGroups;
+    const hasTextHits = rawGroups.some((group) =>
+      group.hits.some((hit) => hit.cfi.startsWith("textloc:")));
+    if (hasTextHits) {
+      return filterTextGroupsByScope(rawGroups, scopeLocations);
+    }
     if (!cfiModule) return [];
     return filterGroupsByScope(rawGroups, scope, scopeLocations, cfiModule);
   }, [rawGroups, scope, scopeLocations, cfiModule]);
@@ -271,7 +308,7 @@ export default function BookSearchPanel({
 
   const handleResultClick = (cfi: string) => {
     setLastClickedCfi(cfi);
-    viewRef.current?.setActiveSearch(cfi);
+    (viewRef.current ?? textSearchRef?.current)?.setActiveSearch(cfi);
     onNavigateToCfi(cfi);
   };
 
@@ -363,11 +400,13 @@ export default function BookSearchPanel({
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            {displayGroups.map((group) => (
-              <div key={group.label}>
-                <h3 className="px-1 pb-1 text-caption font-semibold uppercase tracking-wide text-text-muted">
-                  {group.label}
-                </h3>
+            {displayGroups.map((group, groupIndex) => (
+              <div key={`${group.label}-${groupIndex}`}>
+                {group.label && (
+                  <h3 className="px-1 pb-1 text-caption font-semibold uppercase tracking-wide text-text-muted">
+                    {group.label}
+                  </h3>
+                )}
                 <div className="flex flex-col gap-0.5">
                   {group.hits.map((hit) => {
                     const parts = normalizeExcerpt(hit.excerpt);
