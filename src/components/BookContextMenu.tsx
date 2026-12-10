@@ -3,6 +3,7 @@ import { Presence } from "./presence";
 import {
   AppWindow,
   ArrowUpDown,
+  BookMarked,
   BookOpen,
   CheckCircle2,
   CircleDashed,
@@ -24,6 +25,7 @@ import { deriveBookIndexState, type BookIndexState, type IndexDetails } from "./
 import { anchorTransformOrigin } from "./motion";
 import { isPaletteRowActivation } from "./command-palette/palette-model";
 import { platform } from "../services/platform";
+import { prepareWholeBookLabel } from "../hooks/useShelfAutoStatus";
 
 /** Fixed width of the collections submenu — it is set on the element too. */
 const SUBMENU_WIDTH = 200;
@@ -41,6 +43,8 @@ interface BookContextMenuProps {
   /** Shown only where a second window can exist. */
   onOpenInNewWindow?: () => void;
   onViewDetails: () => void;
+  /** Quietly queue whole-book preparation (reading aids, index, aliases, summaries). */
+  onPrepareWholeBook?: () => void;
   onMarkFinished: () => void;
   onMarkReading: () => void;
   onMarkUnread: () => void;
@@ -65,6 +69,7 @@ export default function BookContextMenu({
   onClose,
   onOpenInNewWindow,
   onViewDetails,
+  onPrepareWholeBook,
   onMarkFinished,
   onMarkReading,
   onMarkUnread,
@@ -79,7 +84,7 @@ export default function BookContextMenu({
   const [newName, setNewName] = useState("");
   const [creatingNew, setCreatingNew] = useState(false);
   const { collections, create, addBook, removeBook } = useCollections();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   // A finger has no hover, so the collections row cannot be a hover trigger on
   // a phone — and it cannot be *both* either: WebKit's post-tap compatibility
   // burst fires `mouseover` and `click` at the same element, so a row that
@@ -261,6 +266,17 @@ export default function BookContextMenu({
             {t("bookMenu.viewDetails")}
           </span>
         </button>
+        {onPrepareWholeBook && (
+          <button
+            onClick={onPrepareWholeBook}
+            className="flex items-center gap-3 w-full px-3 h-[30px] touch:h-11 rounded-[var(--radius-item)] text-left cursor-pointer hover:bg-accent-bg transition-colors"
+          >
+            <BookMarked size={16} className="text-text-muted" />
+            <span className="flex-1 text-body font-medium text-text-primary tracking-[-0.08px]">
+              {prepareWholeBookLabel(t, i18n.language)}
+            </span>
+          </button>
+        )}
 
         {onArrange && (
           <button

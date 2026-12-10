@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-import { useSettings } from "./useSettings";
-import { backgroundHold, type HoldableModel } from "../utils/backgroundHold";
-import type { AiServiceFailure } from "../utils/aiFailure";
+import { useSettings } from "./useSettings.ts";
+import { backgroundHold, type HoldableModel } from "../utils/backgroundHold.ts";
+import type { AiServiceFailure } from "../utils/aiFailure.ts";
 
 /** Mirrors the backend's `AutoState` (`commands/shelf_auto_status.rs`). */
 export type ShelfAutoState = "queued" | "running" | "done" | "failed";
@@ -25,6 +25,8 @@ export interface ShelfAutoStatus {
   bookId: string;
   state: ShelfAutoState;
   items: ShelfAutoItem[];
+  /** True when the book was explicitly queued via 「整理整本书」. */
+  wholeBook?: boolean;
 }
 
 /** What a card shows: the book's status, with background work held for the reader folded in. */
@@ -35,9 +37,97 @@ export interface ShelfAutoView extends ShelfAutoStatus {
   finished: number;
 }
 
+export type PrepareWholeBookResult = "queued" | "no_background_model";
+
+const CHAPTER_JOBS = new Set(["pregloss", "sentence_gloss", "weave"]);
+
+/** Translation key variables keep new fallback strings decoupled from en/zh.json merges. */
+const PREPARE_WHOLE_BOOK_KEY = "bookMenu.prepareWholeBook";
+const WHOLE_BOOK_CLOUD_KEY = "shelfAuto.wholeBookCloudFirst";
+const WHOLE_BOOK_MISSING_KEY = "shelfAuto.wholeBookMissingFile";
+const WHOLE_BOOK_NO_MODEL_KEY = "shelfAuto.wholeBookNoModel";
+
+type Translator = (key: string, options?: Record<string, unknown>) => string;
+
+function isChineseLocale(language: string | undefined): boolean {
+  return (language ?? "").toLowerCase().startsWith("zh");
+}
+
+export function prepareWholeBookLabel(t: Translator, language: string | undefined): string {
+  return t(PREPARE_WHOLE_BOOK_KEY, {
+    defaultValue: isChineseLocale(language) ? "整理整本书" : "Get whole book ready",
+  });
+}
+
+export function wholeBookUnavailableNotice(t: Translator, language: string | undefined): string {
+  return t(WHOLE_BOOK_CLOUD_KEY, {
+    defaultValue: isChineseLocale(language)
+      ? "这本书还在云端，先打开下载到本机再整理"
+      : "This book is still in iCloud. Download it to this device first.",
+  });
+}
+
+export function wholeBookMissingFileNotice(t: Translator, language: string | undefined): string {
+  return t(WHOLE_BOOK_MISSING_KEY, {
+    defaultValue: isChineseLocale(language)
+      ? "找不到这本书的文件，先检查文件位置再整理"
+      : "The book file is missing on this device.",
+  });
+}
+
+export function wholeBookNoModelNotice(t: Translator, language: string | undefined): string {
+  return t(WHOLE_BOOK_NO_MODEL_KEY, {
+    defaultValue: isChineseLocale(language)
+      ? "先在设置里选一个后台模型，再整理整本书"
+      : "Choose a background model in Settings before getting a whole book ready.",
+  });
+}
+
+/** Active chapter-by-chapter progress when a reading aid is running, else `null`. */
+export function chapterProgressOf(view: ShelfAutoView): { done: number; total: number } | null {
+  if (view.state !== "running") return null;
+  const active = view.items.find(
+    (item) => CHAPTER_JOBS.has(item.job) && item.state === "running" && typeof item.total === "number" && item.total > 0,
+  );
+  if (!active || typeof active.total !== "number") return null;
+  return { done: active.done ?? 0, total: active.total };
+}
+
+/**
+ * The running line under a book's title:
+ * - While working through chapters: 「整理中 3 / 18 章」 (compact: 「3 / 18 章」;
+ *   en: "Getting ready · 3 / 18 chapters").
+ * - Otherwise (non-chapter wrap-up jobs or aggregate progress): falls back to
+ *   the item count 「整理中 3/5」.
+ */
+export function formatShelfAutoRunningLine(
+  view: ShelfAutoView,
+  t: Translator,
+  language: string | undefined,
+  compact = false,
+): string {
+  const chapter = chapterProgressOf(view);
+  if (chapter) {
+    const chaptersText = t("shelfAuto.item.chapters", { done: chapter.done, total: chapter.total });
+    if (compact) {
+      return isChineseLocale(language)
+        ? chaptersText
+        : t("shelfAuto.countOnly", { done: chapter.done, total: chapter.total });
+    }
+    const prefix = t("shelfAuto.state.running");
+    return isChineseLocale(language) ? `${prefix} ${chaptersText}` : `${prefix} · ${chaptersText}`;
+  }
+  const total = view.items.length;
+  return compact
+    ? t("shelfAuto.countOnly", { done: view.finished, total })
+    : t("shelfAuto.running", { done: view.finished, total });
+}
+
 /** Whether the shelf line should be drawn for this book at all. */
 export function showsShelfAutoLine(view: ShelfAutoView | null, everOpened: boolean): view is ShelfAutoView {
   if (!view) return false;
+  // A book prepared via 「整理整本书」 keeps 「✓ 整理好了」 visible even after opening.
+  if (view.wholeBook) return true;
   // A book being read goes back to its progress the moment it is done.
   return !(view.state === "done" && everOpened);
 }
@@ -48,8 +138,36 @@ export function listShelfAutoStatus(bookIds?: string[]): Promise<ShelfAutoStatus
   return invoke<ShelfAutoStatus[]>("list_shelf_auto_status", { bookIds: bookIds ?? null });
 }
 
-export function retryShelfAutoStatus(bookIds: string[]): Promise<void> {
+export function retryShelfAutoStatus(
+  bookIds: string[],
+  options?: { wholeBook?: boolean },
+): Promise<void> {
+  if (options?.wholeBook) {
+    return invoke<void>("retry_shelf_auto_status", { bookIds, wholeBook: true });
+  }
   return invoke<void>("retry_shelf_auto_status", { bookIds });
+}
+
+/** Explicitly queue 「整理整本书」 for one book without touching `lib.rs`. */
+export function prepareWholeBookCommand(bookId: string): Promise<void> {
+  return retryShelfAutoStatus([bookId], { wholeBook: true });
+}
+
+/**
+ * Quietly start downloading the free open-source ECDICT offline dictionary when
+ * it is neither installed nor already downloading, so offline lookups stay fast.
+ */
+export async function ensureOfflineDictionarySilently(): Promise<boolean> {
+  try {
+    const status = await invoke<{ ecdict?: { state?: string } }>("offline_dictionary_status");
+    if (status?.ecdict?.state === "not_downloaded") {
+      await invoke("offline_dictionary_download");
+      return true;
+    }
+  } catch {
+    // Best-effort companion; never block or surface errors during whole-book prep.
+  }
+  return false;
 }
 
 /** The reader opened the book: 「整理好了」 has been seen. */
@@ -83,6 +201,7 @@ export function shelfAutoView(status: ShelfAutoStatus, hold: AiServiceFailure | 
 export function useShelfAutoStatus(): {
   statusOf: (bookId: string) => ShelfAutoView | null;
   retry: (bookId: string) => void;
+  prepareWholeBook: (bookId: string) => PrepareWholeBookResult;
 } {
   const { settings } = useSettings();
   const backgroundId = settings.ai_background_profile_id;
@@ -176,5 +295,29 @@ export function useShelfAutoStatus(): {
     [reloadHold],
   );
 
-  return { statusOf, retry };
+  const prepareWholeBook = useCallback(
+    (bookId: string): PrepareWholeBookResult => {
+      if (!backgroundId) {
+        return "no_background_model";
+      }
+      reloadHold();
+      prepareWholeBookCommand(bookId)
+        .then(() => listShelfAutoStatus([bookId]))
+        .then((list) => {
+          const row = list.find((item) => item.bookId === bookId);
+          if (!row) return;
+          setRows((current) => {
+            const next = new Map(current);
+            next.set(bookId, row);
+            return next;
+          });
+        })
+        .catch(() => {});
+      void ensureOfflineDictionarySilently();
+      return "queued";
+    },
+    [backgroundId, reloadHold],
+  );
+
+  return { statusOf, retry, prepareWholeBook };
 }

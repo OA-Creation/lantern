@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Presence } from "../components/presence";
 import { useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowLeft, BookOpen, MoreHorizontal, Pencil, Trash2 } from "../components/icons.ts";
+import { AlertCircle, ArrowLeft, BookMarked, BookOpen, MoreHorizontal, Pencil, Trash2 } from "../components/icons.ts";
 
 import {
   deleteBook,
@@ -45,6 +45,15 @@ import { platform } from "../services/platform";
 import { bookCoverSrc, withCoverThumbs } from "../utils/book-cover";
 import { useCoverThumbsReady } from "../hooks/useCoverThumbsReady";
 import ProgressBar from "../components/ui/ProgressBar";
+import Toast from "../components/ui/Toast";
+import ShelfAutoStatusLine from "../components/ShelfAutoStatusLine";
+import {
+  prepareWholeBookLabel,
+  useShelfAutoStatus,
+  wholeBookMissingFileNotice,
+  wholeBookNoModelNotice,
+  wholeBookUnavailableNotice,
+} from "../hooks/useShelfAutoStatus";
 
 
 /**
@@ -118,6 +127,21 @@ export default function BookDetails() {
   });
 
   const { difficulty, loading, callError, compute, setOverride } = useBookDifficulty(id);
+  const autoStatus = useShelfAutoStatus();
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
+
+  const showNotice = useCallback((message: string) => {
+    setNotice(message);
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => setNotice(null), 3200);
+  }, []);
 
   const numbers = useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language]);
   const dateTime = useMemo(
@@ -220,6 +244,23 @@ export default function BookDetails() {
     ? numbers.format(difficulty.totalTokens)
     : "—";
 
+  const prepareLabel = prepareWholeBookLabel(t, i18n.language);
+  const wholeBookView = autoStatus.statusOf(book.id);
+  const handlePrepareWholeBook = () => {
+    if (book.available === false) {
+      showNotice(wholeBookUnavailableNotice(t, i18n.language));
+      return;
+    }
+    if (book.file_missing) {
+      showNotice(wholeBookMissingFileNotice(t, i18n.language));
+      return;
+    }
+    const outcome = autoStatus.prepareWholeBook(book.id);
+    if (outcome === "no_background_model") {
+      showNotice(wholeBookNoModelNotice(t, i18n.language));
+    }
+  };
+
   const metrics: Array<[string, string]> = [
     [`${Math.round(book.progress)}%`, t("bookDetails.metricProgress")],
     [duration, t("bookDetails.metricFocused")],
@@ -277,6 +318,9 @@ export default function BookDetails() {
                 </span>
               </Button>
               <div className="toolbar-group">
+                <Button variant="ghost" size="toolbar" className="text-text-secondary" onClick={handlePrepareWholeBook}>
+                  {prepareLabel}
+                </Button>
                 <Button variant="ghost" size="toolbar" className="text-text-secondary" onClick={() => setEditing(true)}>
                   {t("bookMenu.editInfo")}
                 </Button>
@@ -294,6 +338,14 @@ export default function BookDetails() {
           title={t("bookDetails.moreActions")}
         >
           <div className="px-2 pb-1">
+            <button
+              type="button"
+              onClick={() => { setMoreOpen(false); handlePrepareWholeBook(); }}
+              className="flex h-12 w-full cursor-pointer items-center gap-3 rounded-[var(--radius-item)] px-3 text-left text-text-primary"
+            >
+              <BookMarked size={20} className="text-text-muted" aria-hidden="true" />
+              <span className="text-subhead">{prepareLabel}</span>
+            </button>
             <button
               type="button"
               onClick={() => { setMoreOpen(false); setEditing(true); }}
@@ -347,6 +399,14 @@ export default function BookDetails() {
               <p className="mt-2 text-caption text-text-muted">
                 {t("bookDetails.progressLine", { percent: Math.round(book.progress) })}
               </p>
+              {wholeBookView && (
+                <ShelfAutoStatusLine
+                  view={wholeBookView}
+                  title={book.title}
+                  onRetry={() => autoStatus.retry(book.id)}
+                  className="mt-2"
+                />
+              )}
             </div>
           </section>
 
@@ -439,6 +499,12 @@ export default function BookDetails() {
             onConfirm={remove}
           />
         ) : null}</Presence>
+
+        <Presence>{notice && (
+          <Toast icon={<AlertCircle size={14} className="shrink-0 text-text-muted" />}>
+            {notice}
+          </Toast>
+        )}</Presence>
       </main>
     </>
   );

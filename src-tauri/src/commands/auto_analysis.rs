@@ -126,13 +126,13 @@ pub struct AutoAnalysisJob {
 pub const JOBS: &[AutoAnalysisJob] = &[
     AutoAnalysisJob {
         id: crate::ai::grounding::context::JOB_ID,
-        trigger: AutoAnalysisTrigger::BookImported,
+        trigger: AutoAnalysisTrigger::DiscussionStarted,
         layer: AutoAnalysisLayer::Feature,
         default_enabled: true,
     },
     AutoAnalysisJob {
         id: crate::ai::grounding::aliases::JOB_ID,
-        trigger: AutoAnalysisTrigger::BookImported,
+        trigger: AutoAnalysisTrigger::DiscussionStarted,
         layer: AutoAnalysisLayer::Feature,
         default_enabled: true,
     },
@@ -166,10 +166,9 @@ pub const JOBS: &[AutoAnalysisJob] = &[
     },
     AutoAnalysisJob {
         id: crate::commands::pregloss::JOB_ID,
-        // Imported books are worked through whole in the background
-        // (`commands::shelf_auto_status`, user decision 2026-12-07); opening
-        // a chapter before its turn still does that chapter first.
-        trigger: AutoAnalysisTrigger::BookImported,
+        // Pay-as-you-read when a chapter opens; whole-book preparation is
+        // triggered explicitly by the reader via 「整理整本书」.
+        trigger: AutoAnalysisTrigger::ChapterOpened,
         // Makes reading itself easier, the same way for everyone; the
         // filtering to this reader's level happens locally and costs nothing.
         layer: AutoAnalysisLayer::Feature,
@@ -182,9 +181,9 @@ pub const JOBS: &[AutoAnalysisJob] = &[
     },
     AutoAnalysisJob {
         id: crate::commands::sentence_gloss::JOB_ID,
-        // Same cadence and cache as pregloss: the whole book after import,
-        // and the chapter being read first; each paid for once.
-        trigger: AutoAnalysisTrigger::BookImported,
+        // Same cadence and cache as pregloss: on chapter open, or whole book
+        // when the reader chooses 「整理整本书」; each paid for once.
+        trigger: AutoAnalysisTrigger::ChapterOpened,
         layer: AutoAnalysisLayer::Feature,
         // Ships on, with its own switch (user decision 2026-12-03, reversing
         // 2026-11-30's "off"; see pregloss above).
@@ -194,7 +193,7 @@ pub const JOBS: &[AutoAnalysisJob] = &[
         id: crate::commands::weave::JOB_ID,
         // Pregloss's twin for Chinese books: same cadence, same reasons, and
         // on by default since 2026-12-03 like it.
-        trigger: AutoAnalysisTrigger::BookImported,
+        trigger: AutoAnalysisTrigger::ChapterOpened,
         layer: AutoAnalysisLayer::Feature,
         default_enabled: true,
     },
@@ -525,15 +524,12 @@ pub(crate) fn set_enabled_for_test(db: &Db, job_id: &str, enabled: bool) {
 pub fn set_auto_analysis_enabled<R: tauri::Runtime>(
     job_id: String,
     enabled: bool,
-    app: tauri::AppHandle<R>,
+    _app: tauri::AppHandle<R>,
     db: State<'_, Db>,
 ) -> AppResult<AutoAnalysisJobView> {
-    let view = set_enabled_inner(&db, &job_id, enabled)?;
-    // A book-wide job turned on works through the shelf's unfinished books.
-    if enabled && crate::commands::shelf_auto_status::ALL_JOBS.contains(&job_id.as_str()) {
-        crate::commands::shelf_auto_status::queue_shelf(&app);
-    }
-    Ok(view)
+    // Importing or toggling switches never queues the whole library for remote
+    // LLM calls (S9); readers explicitly ask for a book via 「整理整本书」.
+    set_enabled_inner(&db, &job_id, enabled)
 }
 
 /// Flip every job's switch at once: the checklist's 「全部关闭」, and the
@@ -545,14 +541,12 @@ pub fn set_auto_analysis_enabled<R: tauri::Runtime>(
 #[tauri::command]
 pub fn set_all_auto_analysis_enabled<R: tauri::Runtime>(
     enabled: bool,
-    app: tauri::AppHandle<R>,
+    _app: tauri::AppHandle<R>,
     db: State<'_, Db>,
 ) -> AppResult<AutoAnalysisConsole> {
-    let console = set_all_enabled_inner(&db, enabled)?;
-    if enabled {
-        crate::commands::shelf_auto_status::queue_shelf(&app);
-    }
-    Ok(console)
+    // Same S9 rule: toggling all switches never launches whole-library remote
+    // LLM jobs in the background.
+    set_all_enabled_inner(&db, enabled)
 }
 
 pub(crate) fn set_all_enabled_inner(db: &Db, enabled: bool) -> AppResult<AutoAnalysisConsole> {
@@ -960,5 +954,30 @@ mod tests {
             off.ever_enabled,
             "a default-on job stays ever_enabled even after being switched off"
         );
+    }
+
+    #[test]
+    fn no_remote_llm_job_triggers_automatically_on_book_import() {
+        assert!(
+            JOBS.iter()
+                .all(|job| job.trigger != AutoAnalysisTrigger::BookImported),
+            "importing a book must default to 0 remote LLM tokens"
+        );
+        for id in [
+            crate::commands::pregloss::JOB_ID,
+            crate::commands::sentence_gloss::JOB_ID,
+            crate::commands::weave::JOB_ID,
+        ] {
+            let entry = job(id).unwrap();
+            assert_eq!(entry.trigger, AutoAnalysisTrigger::ChapterOpened);
+        }
+        for id in [
+            crate::ai::grounding::context::JOB_ID,
+            crate::ai::grounding::aliases::JOB_ID,
+            crate::ai::grounding::summarize::BOOK_SUMMARY_JOB_ID,
+        ] {
+            let entry = job(id).unwrap();
+            assert_eq!(entry.trigger, AutoAnalysisTrigger::DiscussionStarted);
+        }
     }
 }

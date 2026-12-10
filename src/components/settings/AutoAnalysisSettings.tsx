@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ExternalLink } from "../icons.ts";
+import Button from "../ui/Button";
 import DetailedHint from "../ui/DetailedHint";
 import { presetFor } from "./aiPresets";
 import { setAllAutoAnalysisJobsEnabled, setAutoAnalysisJobEnabled } from "./auto-analysis-switch";
@@ -39,10 +40,16 @@ import {
  * - **What switching off leaves behind**, in the same detail. Turning a job
  *   off removes the automatic trigger, never the feature.
  */
+const IMPORT_ZERO_TOKEN_KEY = "settings.autoAnalysis.importZeroToken";
+const SHOW_INDIVIDUAL_KEY = "settings.autoAnalysis.showIndividual";
+const HIDE_INDIVIDUAL_KEY = "settings.autoAnalysis.hideIndividual";
+
 export default function AutoAnalysisSettings() {
   const { t, i18n } = useTranslation();
   const [data, setData] = useState<AutoAnalysisConsoleData | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [showIndividual, setShowIndividual] = useState(false);
+  const isZh = i18n.language.toLowerCase().startsWith("zh");
   const scale = tokenScaleFor(i18n.language);
   const backgroundModel = useBackgroundModel();
 
@@ -109,11 +116,21 @@ export default function AutoAnalysisSettings() {
     .map((provider) => ({ provider, url: presetFor(provider)?.usagePage ?? null }))
     .filter((entry): entry is { provider: string; url: string } => entry.url !== null);
 
+  const importZeroTokenNote = t(IMPORT_ZERO_TOKEN_KEY, {
+    defaultValue: isZh
+      ? "导入新书不会自动消耗额度。翻开章节或开始讨论时按需准备；想提前备好整本书，在书架右键点「整理整本书」。"
+      : "Importing a book uses no quota. Chapters and discussions get ready as you go; to prepare a whole book ahead of time, choose “Get whole book ready” on the shelf.",
+  });
+  const toggleIndividualLabel = showIndividual
+    ? t(HIDE_INDIVIDUAL_KEY, { defaultValue: isZh ? "收起逐项设置" : "Hide individual items" })
+    : t(SHOW_INDIVIDUAL_KEY, { defaultValue: isZh ? "展开逐项设置" : "Show individual items" });
+
   return (
     <div className="flex flex-col">
       {/* Whether background work stopped or slowed down right now (E2b, R3):
           first, because it says why the jobs below are not running as usual. */}
       <BackgroundStatusNotice className="mb-4" />
+      <p className="settings-footnote mb-2">{importZeroTokenNote}</p>
       <p className="settings-footnote mb-4">{t("settings.autoAnalysis.pacing")}</p>
 
       <BackgroundStartCard />
@@ -122,6 +139,7 @@ export default function AutoAnalysisSettings() {
         jobs={data.jobs}
         backgroundModel={backgroundModel}
         busy={busy !== null}
+        grouped={!showIndividual}
         notice={<BackgroundLunaNotice onAddLuna={() => openSettings({ section: "services", view: "models" })} />}
         rowHint={(job) => {
           const when = t(`settings.autoAnalysis.trigger.${job.trigger}`, { defaultValue: t("settings.autoAnalysis.trigger.unknown") });
@@ -146,6 +164,16 @@ export default function AutoAnalysisSettings() {
         onToggle={(ids, enabled) => void setEnabled(ids, enabled)}
         onToggleAll={(enabled) => void setAll(enabled)}
       />
+
+      <div className="mt-3 flex justify-end">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => setShowIndividual((open) => !open)}
+        >
+          {toggleIndividualLabel}
+        </Button>
+      </div>
 
       {/* What actually ran: the reader's own tokens, against what they spent by hand. */}
       <p className="settings-footnote mt-4">

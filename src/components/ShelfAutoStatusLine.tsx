@@ -9,7 +9,11 @@ import { pushKeyLayer } from "./layer-stack";
 import { Presence, presencePortal } from "./presence";
 import { openSettings } from "./settings-open";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
-import type { ShelfAutoItem, ShelfAutoView } from "../hooks/useShelfAutoStatus";
+import {
+  formatShelfAutoRunningLine,
+  type ShelfAutoItem,
+  type ShelfAutoView,
+} from "../hooks/useShelfAutoStatus";
 import { aiFailureOf, aiFailureSentence } from "../utils/aiFailure";
 
 /** The wait mark: the progress ring's track, dashed. Same 12px slot as the small spinner. */
@@ -42,10 +46,9 @@ export default function ShelfAutoStatusLine({
   onRetry: () => void;
   className?: string;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const total = view.items.length;
 
   let content: React.ReactNode;
   if (view.state === "running") {
@@ -53,9 +56,7 @@ export default function ShelfAutoStatusLine({
       <>
         <Spinner size="sm" className="text-accent-text" fallback={<WaitRing />} />
         <span className="truncate tabular-nums">
-          {compact
-            ? t("shelfAuto.countOnly", { done: view.finished, total })
-            : t("shelfAuto.running", { done: view.finished, total })}
+          {formatShelfAutoRunningLine(view, t, i18n.language, compact)}
         </span>
       </>
     );
