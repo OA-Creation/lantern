@@ -62,6 +62,7 @@ export class SectionAidCache<T> {
   private items = new Map<number, T[]>();
   private signatures = new Map<number, string>();
   private requested = new Set<number>();
+  private prefetched = new Set<number>();
   private generation = 0;
 
   /** The section's list as last stored; the same array until its content changes. */
@@ -77,6 +78,7 @@ export class SectionAidCache<T> {
   reset(options?: { keepDrawn?: boolean }) {
     this.generation += 1;
     this.requested = new Set();
+    this.prefetched = new Set();
     if (!options?.keepDrawn) {
       this.items = new Map();
       this.signatures = new Map();
@@ -96,22 +98,48 @@ export class SectionAidCache<T> {
     return true;
   }
 
+  private prefetch(
+    next: number,
+    generation: number,
+    commands: {
+      read: (index: number) => Promise<T[]>;
+      fill: (index: number) => Promise<T[]>;
+    },
+  ): Promise<void> {
+    if (this.requested.has(next)) return Promise.resolve();
+    return commands.fill(next).then((items) => {
+      if (generation !== this.generation) return;
+      this.put(next, items);
+      if (!this.requested.has(next)) {
+        this.requested.add(next);
+        this.prefetched.add(next);
+      }
+    });
+  }
+
   /**
    * Load a section once (see `loadSectionAid`), then prepare the next one
-   * unless it was asked for already. `changed` runs after each store that
-   * changed the section's content, and only then.
+   * unless it was asked for already. A prefetched section is stored and marked
+   * requested so turning into it avoids repeating `read` + `fill` while still
+   * keeping the one-chapter lookahead going. `changed` runs after each store
+   * that changed the section's content, and only then.
    */
   request(index: number, commands: {
     read: (index: number) => Promise<T[]>;
     fill: (index: number) => Promise<T[]>;
   }, changed: () => void) {
-    if (this.requested.has(index)) return;
+    if (this.requested.has(index)) {
+      if (this.prefetched.delete(index)) {
+        void this.prefetch(index + 1, this.generation, commands).catch(() => {});
+      }
+      return;
+    }
     this.requested.add(index);
     const generation = this.generation;
     void loadSectionAid<T>({
       read: () => commands.read(index),
       fill: () => commands.fill(index),
-      prefetch: () => (this.requested.has(index + 1) ? Promise.resolve() : commands.fill(index + 1)),
+      prefetch: () => this.prefetch(index + 1, generation, commands),
       store: (items) => {
         if (this.put(index, items)) changed();
       },

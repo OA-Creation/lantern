@@ -12,8 +12,9 @@
 //! else is dropped before it reaches the cache. That is also how the page
 //! finds the word again, so no Chinese word segmenter is needed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -172,9 +173,9 @@ enum RawItem {
 #[derive(Deserialize)]
 struct RawEnvelope {
     #[serde(default)]
-    items: Vec<serde_json::Value>,
+    items: Option<Vec<serde_json::Value>>,
     #[serde(default)]
-    sentences: Vec<serde_json::Value>,
+    sentences: Option<Vec<serde_json::Value>>,
 }
 
 type Fields = (
@@ -342,50 +343,100 @@ fn sentence_item(value: serde_json::Value, chunk_text: &str) -> Option<WeaveItem
     })
 }
 
+/// Parses one chunk's response, distinguishing a valid JSON envelope (with
+/// `"items"` and/or `"sentences"`, even if empty) from unparseable output (`None`).
+fn try_parse_items(response: &str, chunk_text: &str) -> Option<Vec<WeaveItem>> {
+    let envelope = serde_json::from_str::<RawEnvelope>(strip_code_fence(response)).ok()?;
+    if envelope.items.is_none() && envelope.sentences.is_none() {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let words = envelope
+        .items
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|value| {
+            let (quote, english, lemma, level, guess) =
+                fields(serde_json::from_value::<RawItem>(value).ok()?);
+            let quote = clean(quote)?;
+            if quote.chars().count() > MAX_QUOTE_CHARS
+                || !quote.chars().any(is_han)
+                || !chunk_text.contains(&quote)
+            {
+                return None;
+            }
+            let english = clean(english)?;
+            if !plain_english(&english) {
+                return None;
+            }
+            let lemma = clean(lemma)
+                .filter(|lemma| plain_english(lemma))
+                .unwrap_or_else(|| english.clone())
+                .to_lowercase();
+            Some(WeaveItem {
+                level: parse_level(&level?)?,
+                guess: parse_guess(guess),
+                quote,
+                english,
+                lemma,
+                sentence: false,
+            })
+        });
+    let sentences = envelope
+        .sentences
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|value| sentence_item(value, chunk_text));
+    Some(
+        words
+            .chain(sentences)
+            .filter(|item| seen.insert(item.quote.clone()))
+            .collect(),
+    )
+}
+
 /// Parses one chunk's response. A malformed item is dropped, never the whole
 /// response. The quote must be literally in the chunk and contain a Hanzi,
 /// the English must be plain English: anything else could not be placed or
 /// would put something other than English on the page.
+#[cfg(test)]
 pub fn parse_items(response: &str, chunk_text: &str) -> Vec<WeaveItem> {
-    let Ok(envelope) = serde_json::from_str::<RawEnvelope>(strip_code_fence(response)) else {
-        return Vec::new();
+    try_parse_items(response, chunk_text).unwrap_or_default()
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct ChunkJobKey {
+    database: usize,
+    book_id: String,
+    section_index: i64,
+    chunk_hash: String,
+}
+
+fn chunk_in_flight_lock(
+    db: &Db,
+    book_id: &str,
+    section_index: i64,
+    chunk_hash: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    type Jobs = HashMap<ChunkJobKey, Weak<tokio::sync::Mutex<()>>>;
+    static JOBS: OnceLock<Mutex<Jobs>> = OnceLock::new();
+    let mut jobs = JOBS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    jobs.retain(|_, job| job.strong_count() > 0);
+    let key = ChunkJobKey {
+        database: Arc::as_ptr(&db.conn) as usize,
+        book_id: book_id.to_string(),
+        section_index,
+        chunk_hash: chunk_hash.to_string(),
     };
-    let mut seen = HashSet::new();
-    let words = envelope.items.into_iter().filter_map(|value| {
-        let (quote, english, lemma, level, guess) =
-            fields(serde_json::from_value::<RawItem>(value).ok()?);
-        let quote = clean(quote)?;
-        if quote.chars().count() > MAX_QUOTE_CHARS
-            || !quote.chars().any(is_han)
-            || !chunk_text.contains(&quote)
-        {
-            return None;
-        }
-        let english = clean(english)?;
-        if !plain_english(&english) {
-            return None;
-        }
-        let lemma = clean(lemma)
-            .filter(|lemma| plain_english(lemma))
-            .unwrap_or_else(|| english.clone())
-            .to_lowercase();
-        Some(WeaveItem {
-            level: parse_level(&level?)?,
-            guess: parse_guess(guess),
-            quote,
-            english,
-            lemma,
-            sentence: false,
-        })
-    });
-    let sentences = envelope
-        .sentences
-        .into_iter()
-        .filter_map(|value| sentence_item(value, chunk_text));
-    words
-        .chain(sentences)
-        .filter(|item| seen.insert(item.quote.clone()))
-        .collect()
+    if let Some(job) = jobs.get(&key).and_then(Weak::upgrade) {
+        return job;
+    }
+    let job = Arc::new(tokio::sync::Mutex::new(()));
+    jobs.insert(key, Arc::downgrade(&job));
+    job
 }
 
 fn cached(
@@ -393,16 +444,37 @@ fn cached(
     book_id: &str,
     section_index: i64,
     hash: &str,
-) -> AppResult<Option<Vec<WeaveItem>>> {
-    let json: Option<String> = conn
+) -> AppResult<Option<(Vec<WeaveItem>, Option<i64>)>> {
+    let row: Option<(String, Option<i64>)> = conn
         .query_row(
-            "SELECT items_json FROM weave_cache
+            "SELECT items_json, chunk_char_start FROM weave_cache
              WHERE book_id = ?1 AND section_index = ?2 AND chunk_hash = ?3 AND prompt_version = ?4",
             params![book_id, section_index, hash, PROMPT_VERSION],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+    Ok(row.and_then(|(json, char_start)| {
+        serde_json::from_str(&json)
+            .ok()
+            .map(|items| (items, char_start))
+    }))
+}
+
+fn backfill_char_start(
+    conn: &Connection,
+    book_id: &str,
+    section_index: i64,
+    hash: &str,
+    char_start: i64,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE weave_cache
+         SET chunk_char_start = ?5
+         WHERE book_id = ?1 AND section_index = ?2 AND chunk_hash = ?3 AND prompt_version = ?4
+           AND chunk_char_start IS NULL",
+        params![book_id, section_index, hash, PROMPT_VERSION, char_start],
+    )?;
+    Ok(())
 }
 
 fn store(
@@ -433,8 +505,11 @@ fn store(
 }
 
 /// Makes sure every chunk has cached items, calling `complete` only for the
-/// ones that do not. Returns how many items the chunks hold in all. A failed
-/// or empty call is not cached, as in pregloss.
+/// ones that do not. Returns how many items the chunks hold in all. Concurrent
+/// requests for the same chunk coalesce behind an in-flight lock so background
+/// analysis and foreground opening never pay twice. A failed or unparseable
+/// call is not cached, while a valid empty answer (`{"items": []}`) is cached
+/// so short chapters without candidates do not re-spend tokens.
 pub async fn ensure_chunks<F, Fut>(
     db: &Db,
     book_id: &str,
@@ -456,25 +531,68 @@ where
             cached(&conn, book_id, section_index, &chunk.hash)?
         };
         let count = match hit {
-            Some(items) => items.len(),
-            None => {
-                let items = match complete(prompt_for(chunk, vocab_hint, level, &learner)).await {
-                    Ok(text) => parse_items(&text, &chunk.text),
-                    Err(error) => {
-                        log::warn!(
-                            "weave: chunk call failed for {book_id}#{section_index}: {error}"
-                        );
-                        Vec::new()
+            Some((items, stored_char_start)) => {
+                if stored_char_start.is_none() {
+                    if let Some(char_start) = chunk.char_start {
+                        let conn = db
+                            .conn
+                            .lock()
+                            .map_err(|error| AppError::Other(error.to_string()))?;
+                        backfill_char_start(&conn, book_id, section_index, &chunk.hash, char_start)?;
                     }
-                };
-                if !items.is_empty() {
-                    let conn = db
-                        .conn
-                        .lock()
-                        .map_err(|error| AppError::Other(error.to_string()))?;
-                    store(&conn, book_id, section_index, chunk, &items)?;
                 }
                 items.len()
+            }
+            None => {
+                let lock = chunk_in_flight_lock(db, book_id, section_index, &chunk.hash);
+                let _guard = lock.lock().await;
+                let hit = {
+                    let conn = db.reader();
+                    cached(&conn, book_id, section_index, &chunk.hash)?
+                };
+                match hit {
+                    Some((items, stored_char_start)) => {
+                        if stored_char_start.is_none() {
+                            if let Some(char_start) = chunk.char_start {
+                                let conn = db
+                                    .conn
+                                    .lock()
+                                    .map_err(|error| AppError::Other(error.to_string()))?;
+                                backfill_char_start(
+                                    &conn,
+                                    book_id,
+                                    section_index,
+                                    &chunk.hash,
+                                    char_start,
+                                )?;
+                            }
+                        }
+                        items.len()
+                    }
+                    None => {
+                        let parsed =
+                            match complete(prompt_for(chunk, vocab_hint, level, &learner)).await {
+                                Ok(text) => try_parse_items(&text, &chunk.text),
+                                Err(error) => {
+                                    log::warn!(
+                                        "weave: chunk call failed for {book_id}#{section_index}: {error}"
+                                    );
+                                    None
+                                }
+                            };
+                        match parsed {
+                            Some(items) => {
+                                let conn = db
+                                    .conn
+                                    .lock()
+                                    .map_err(|error| AppError::Other(error.to_string()))?;
+                                store(&conn, book_id, section_index, chunk, &items)?;
+                                items.len()
+                            }
+                            None => 0,
+                        }
+                    }
+                }
             }
         };
         total += count;
@@ -1121,5 +1239,100 @@ mod tests {
         }
         let english = prompt_for(&chunk(PASSAGE), &[], "B1", &LearnerSettings::load(&db));
         assert!(english[0].content.starts_with("You help an adult who is learning English (around B1)"));
+    }
+
+    #[test]
+    fn a_valid_empty_response_is_cached_but_unparseable_output_is_not() {
+        let (_dir, db) = setup();
+        let chunks = vec![chunk(PASSAGE)];
+        let calls = Cell::new(0);
+        for bad in ["对不起", "{}", r#"{"error": "rate_limited"}"#] {
+            let count = futures::executor::block_on(ensure_chunks(
+                &db,
+                "book1",
+                0,
+                &chunks,
+                &[],
+                "B1",
+                |_| {
+                    calls.set(calls.get() + 1);
+                    async move { Ok(bad.to_string()) }
+                },
+            ))
+            .unwrap();
+            assert_eq!(count, 0);
+        }
+        assert_eq!(calls.get(), 3);
+
+        for _ in 0..2 {
+            let count = futures::executor::block_on(ensure_chunks(
+                &db,
+                "book1",
+                0,
+                &chunks,
+                &[],
+                "B1",
+                |_| {
+                    calls.set(calls.get() + 1);
+                    async { Ok(r#"{"items": [], "sentences": []}"#.to_string()) }
+                },
+            ))
+            .unwrap();
+            assert_eq!(count, 0);
+        }
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn concurrent_requests_for_the_same_chunk_coalesce_to_one_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, db) = setup();
+        let chunks = vec![chunk(PASSAGE)];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let answer = r#"{"items":[["犹豫","hesitate","hesitate","B1",1]]}"#;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let first = ensure_chunks(&db, "book1", 1, &chunks, &[], "B1", |_| {
+                let calls = Arc::clone(&calls);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(answer.to_string())
+                }
+            });
+            let second = async {
+                entered.notified().await;
+                let release_task = tokio::spawn({
+                    let release = Arc::clone(&release);
+                    async move {
+                        tokio::task::yield_now().await;
+                        release.notify_one();
+                    }
+                });
+                let result = ensure_chunks(&db, "book1", 1, &chunks, &[], "B1", |_| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(answer.to_string())
+                    }
+                })
+                .await;
+                release_task.await.unwrap();
+                result
+            };
+            let (left, right) = tokio::join!(first, second);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(left.unwrap(), 1);
+            assert_eq!(right.unwrap(), 1);
+        });
     }
 }

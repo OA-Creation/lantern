@@ -15,6 +15,32 @@ pub struct BlockText {
     pub char_end: Option<i64>,
 }
 
+/// Running character start offset of each block in a section's
+/// whitespace-normalized plain-text stream (blocks separated by one char).
+///
+/// Formats that already carry book-wide offsets (`BlockText::char_start`, e.g.
+/// plain-text books) keep them verbatim. EPUB and PDF leave
+/// `BlockText::char_start` as `None` so `book_chunks` and chat citations keep
+/// distinguishing plain-text `textloc:` jumps from EPUB `section_href` jumps,
+/// while pregloss/weave chunking gets stable section-relative offsets here.
+pub fn block_stream_starts(blocks: &[BlockText]) -> Vec<Option<i64>> {
+    let mut offset = 0_i64;
+    blocks
+        .iter()
+        .map(|block| {
+            let trimmed = block.text.trim();
+            if trimmed.is_empty() {
+                return block.char_start;
+            }
+            let start = block.char_start.unwrap_or(offset);
+            offset = offset
+                .saturating_add(trimmed.chars().count() as i64)
+                .saturating_add(1);
+            Some(start)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionText {
     pub section_index: i64,
@@ -735,5 +761,36 @@ mod tests {
         assert!(is_scanned_pdf(6, 499));
         assert!(!is_scanned_pdf(5, 0));
         assert!(!is_scanned_pdf(6, 500));
+    }
+
+    #[test]
+    fn epub_blocks_compute_running_stream_starts_without_touching_explicit_offsets() {
+        let (blocks, _) = chapter_blocks(
+            "<html><body><h1>Title</h1><p>First   paragraph.</p><p>Second.</p></body></html>",
+        );
+        assert_eq!(blocks.len(), 3);
+        // EPUB BlockText keeps char_start/char_end as None for book_chunks / citation routing.
+        assert!(blocks.iter().all(|b| b.char_start.is_none() && b.char_end.is_none()));
+        // "Title" (5) + 1 = 6; "First paragraph." (16) + 1 = 23.
+        assert_eq!(block_stream_starts(&blocks), vec![Some(0), Some(6), Some(23)]);
+
+        let explicit = vec![
+            BlockText {
+                text: "alpha".into(),
+                char_start: Some(100),
+                char_end: Some(105),
+            },
+            BlockText {
+                text: "   ".into(),
+                char_start: None,
+                char_end: None,
+            },
+            BlockText {
+                text: "beta".into(),
+                char_start: Some(250),
+                char_end: Some(254),
+            },
+        ];
+        assert_eq!(block_stream_starts(&explicit), vec![Some(100), None, Some(250)]);
     }
 }

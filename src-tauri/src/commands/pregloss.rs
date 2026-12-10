@@ -15,8 +15,9 @@
 //! Every item must quote text that is really in its chunk; anything the
 //! model invents is dropped before it reaches the cache.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Runtime, State};
 
 use crate::ai::grounding::chunk::estimate_tokens;
-use crate::ai::grounding::extract::{BlockText, SectionText};
+use crate::ai::grounding::extract::{block_stream_starts, BlockText, SectionText};
 use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
 use crate::commands::ai::learner::{cefr_rank, LearnerSettings, CEFR_LEVELS};
 use crate::commands::ai::ChatMessage;
@@ -113,7 +114,8 @@ pub fn chunk_section(blocks: &[BlockText], budget: usize) -> Vec<PreglossChunk> 
         *start = None;
         *used = 0;
     };
-    for block in blocks {
+    let block_starts = block_stream_starts(blocks);
+    for (block, block_start) in blocks.iter().zip(block_starts) {
         let trimmed = block.text.trim();
         if trimmed.is_empty() {
             continue;
@@ -123,7 +125,7 @@ pub fn chunk_section(blocks: &[BlockText], budget: usize) -> Vec<PreglossChunk> 
             flush(&mut text, &mut start, &mut used);
         }
         if text.is_empty() {
-            start = block.char_start;
+            start = block_start;
         } else {
             text.push_str("\n\n");
         }
@@ -246,7 +248,6 @@ struct RawItem {
 
 #[derive(Deserialize)]
 struct RawEnvelope {
-    #[serde(default)]
     items: Vec<RawItem>,
 }
 
@@ -281,44 +282,90 @@ pub fn parse_items(response: &str, chunk_text: &str) -> Vec<PreglossItem> {
     parse_items_for(response, chunk_text, false)
 }
 
-/// As [`parse_items`], for glosses asked in English when `english`.
-pub(crate) fn parse_items_for(
+/// Parses one chunk's response, distinguishing a valid JSON envelope (including
+/// an empty `{"items": []}`) from unparseable output (`None`).
+fn try_parse_items_for(
     response: &str,
     chunk_text: &str,
     english: bool,
-) -> Vec<PreglossItem> {
+) -> Option<Vec<PreglossItem>> {
     let max_gloss = if english {
         MAX_ENGLISH_GLOSS_CHARS
     } else {
         MAX_GLOSS_CHARS
     };
-    let Ok(envelope) = serde_json::from_str::<RawEnvelope>(strip_code_fence(response)) else {
-        return Vec::new();
-    };
+    let envelope = serde_json::from_str::<RawEnvelope>(strip_code_fence(response)).ok()?;
     let mut seen = HashSet::new();
-    envelope
-        .items
-        .into_iter()
-        .filter_map(|raw| {
-            let quote = clean(raw.quote)?;
-            if quote.chars().count() > MAX_QUOTE_CHARS || !chunk_text.contains(&quote) {
-                return None;
-            }
-            let gloss = clean(raw.gloss)?;
-            if gloss.chars().count() > max_gloss {
-                return None;
-            }
-            let item = PreglossItem {
-                lemma: clean(raw.lemma).unwrap_or_else(|| quote.to_lowercase()),
-                kind: parse_kind(raw.kind.as_deref()?.trim())?,
-                level: parse_level(raw.level.as_deref()?)?,
-                key: raw.key.unwrap_or(false),
-                gloss,
-                quote,
-            };
-            seen.insert(item.quote.to_lowercase()).then_some(item)
-        })
-        .collect()
+    Some(
+        envelope
+            .items
+            .into_iter()
+            .filter_map(|raw| {
+                let quote = clean(raw.quote)?;
+                if quote.chars().count() > MAX_QUOTE_CHARS || !chunk_text.contains(&quote) {
+                    return None;
+                }
+                let gloss = clean(raw.gloss)?;
+                if gloss.chars().count() > max_gloss {
+                    return None;
+                }
+                let item = PreglossItem {
+                    lemma: clean(raw.lemma).unwrap_or_else(|| quote.to_lowercase()),
+                    kind: parse_kind(raw.kind.as_deref()?.trim())?,
+                    level: parse_level(raw.level.as_deref()?)?,
+                    key: raw.key.unwrap_or(false),
+                    gloss,
+                    quote,
+                };
+                seen.insert(item.quote.to_lowercase()).then_some(item)
+            })
+            .collect(),
+    )
+}
+
+/// As [`parse_items`], for glosses asked in English when `english`.
+#[cfg(test)]
+pub(crate) fn parse_items_for(
+    response: &str,
+    chunk_text: &str,
+    english: bool,
+) -> Vec<PreglossItem> {
+    try_parse_items_for(response, chunk_text, english).unwrap_or_default()
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct ChunkJobKey {
+    database: usize,
+    book_id: String,
+    section_index: i64,
+    chunk_hash: String,
+}
+
+fn chunk_in_flight_lock(
+    db: &Db,
+    book_id: &str,
+    section_index: i64,
+    chunk_hash: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    type Jobs = HashMap<ChunkJobKey, Weak<tokio::sync::Mutex<()>>>;
+    static JOBS: OnceLock<Mutex<Jobs>> = OnceLock::new();
+    let mut jobs = JOBS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    jobs.retain(|_, job| job.strong_count() > 0);
+    let key = ChunkJobKey {
+        database: Arc::as_ptr(&db.conn) as usize,
+        book_id: book_id.to_string(),
+        section_index,
+        chunk_hash: chunk_hash.to_string(),
+    };
+    if let Some(job) = jobs.get(&key).and_then(Weak::upgrade) {
+        return job;
+    }
+    let job = Arc::new(tokio::sync::Mutex::new(()));
+    jobs.insert(key, Arc::downgrade(&job));
+    job
 }
 
 fn cached(
@@ -326,16 +373,37 @@ fn cached(
     book_id: &str,
     section_index: i64,
     hash: &str,
-) -> AppResult<Option<Vec<PreglossItem>>> {
-    let json: Option<String> = conn
+) -> AppResult<Option<(Vec<PreglossItem>, Option<i64>)>> {
+    let row: Option<(String, Option<i64>)> = conn
         .query_row(
-            "SELECT items_json FROM pregloss_cache
+            "SELECT items_json, chunk_char_start FROM pregloss_cache
              WHERE book_id = ?1 AND section_index = ?2 AND chunk_hash = ?3 AND prompt_version = ?4",
             params![book_id, section_index, hash, PROMPT_VERSION],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+    Ok(row.and_then(|(json, char_start)| {
+        serde_json::from_str(&json)
+            .ok()
+            .map(|items| (items, char_start))
+    }))
+}
+
+fn backfill_char_start(
+    conn: &rusqlite::Connection,
+    book_id: &str,
+    section_index: i64,
+    hash: &str,
+    char_start: i64,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE pregloss_cache
+         SET chunk_char_start = ?5
+         WHERE book_id = ?1 AND section_index = ?2 AND chunk_hash = ?3 AND prompt_version = ?4
+           AND chunk_char_start IS NULL",
+        params![book_id, section_index, hash, PROMPT_VERSION, char_start],
+    )?;
+    Ok(())
 }
 
 fn store(
@@ -367,8 +435,10 @@ fn store(
 }
 
 /// Returns every chunk's items, calling `complete` only for chunks that are
-/// not cached yet. A failed or empty call is not cached — an empty cache row
-/// would turn one network hiccup into a chapter that never gets glosses.
+/// not cached yet. Concurrent requests for the same chunk coalesce behind an
+/// in-flight lock so background analysis and foreground opening never pay
+/// twice. A failed or unparseable call is not cached, while a valid empty
+/// answer (`{"items": []}`) is cached so plain chapters do not re-spend tokens.
 pub async fn ensure_chunks<F, Fut>(
     db: &Db,
     book_id: &str,
@@ -391,25 +461,67 @@ where
             cached(&conn, book_id, section_index, &hash)?
         };
         let items = match hit {
-            Some(items) => items,
-            None => {
-                let items = match complete(prompt_for(chunk, &learner)).await {
-                    Ok(text) => parse_items_for(&text, &chunk.text, english),
-                    Err(error) => {
-                        log::warn!(
-                            "pregloss: chunk call failed for {book_id}#{section_index}: {error}"
-                        );
-                        Vec::new()
+            Some((items, stored_char_start)) => {
+                if stored_char_start.is_none() {
+                    if let Some(char_start) = chunk.char_start {
+                        let conn = db
+                            .conn
+                            .lock()
+                            .map_err(|error| AppError::Other(error.to_string()))?;
+                        backfill_char_start(&conn, book_id, section_index, &hash, char_start)?;
                     }
-                };
-                if !items.is_empty() {
-                    let conn = db
-                        .conn
-                        .lock()
-                        .map_err(|error| AppError::Other(error.to_string()))?;
-                    store(&conn, book_id, section_index, chunk, &hash, &items)?;
                 }
                 items
+            }
+            None => {
+                let lock = chunk_in_flight_lock(db, book_id, section_index, &hash);
+                let _guard = lock.lock().await;
+                let hit = {
+                    let conn = db.reader();
+                    cached(&conn, book_id, section_index, &hash)?
+                };
+                match hit {
+                    Some((items, stored_char_start)) => {
+                        if stored_char_start.is_none() {
+                            if let Some(char_start) = chunk.char_start {
+                                let conn = db
+                                    .conn
+                                    .lock()
+                                    .map_err(|error| AppError::Other(error.to_string()))?;
+                                backfill_char_start(
+                                    &conn,
+                                    book_id,
+                                    section_index,
+                                    &hash,
+                                    char_start,
+                                )?;
+                            }
+                        }
+                        items
+                    }
+                    None => {
+                        let parsed = match complete(prompt_for(chunk, &learner)).await {
+                            Ok(text) => try_parse_items_for(&text, &chunk.text, english),
+                            Err(error) => {
+                                log::warn!(
+                                    "pregloss: chunk call failed for {book_id}#{section_index}: {error}"
+                                );
+                                None
+                            }
+                        };
+                        match parsed {
+                            Some(items) => {
+                                let conn = db
+                                    .conn
+                                    .lock()
+                                    .map_err(|error| AppError::Other(error.to_string()))?;
+                                store(&conn, book_id, section_index, chunk, &hash, &items)?;
+                                items
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                }
             }
         };
         results.push(PreglossChunkResult {
@@ -436,7 +548,7 @@ pub fn mostly_latin(chunks: &[PreglossChunk]) -> bool {
 
 /// The chunks that overlap `[from, to)` in the book's text, for a caller
 /// that only wants part of a long section. A chunk runs from its own start to
-/// the next chunk's; a chunk with no known start (EPUB) is always kept, so a
+/// the next chunk's; a chunk with no known start is always kept, so a
 /// window never empties a section it cannot measure. No window keeps all.
 pub fn chunks_in_window(
     chunks: Vec<PreglossChunk>,
@@ -925,5 +1037,143 @@ mod tests {
         let response = r#"{"items":[{"quote":"gaunt","lemma":"gaunt","kind":"new_word","level":"C1","gloss":"very thin, tired"}]}"#;
         assert_eq!(parse_items_for(response, PASSAGE, true).len(), 1);
         assert!(parse_items_for(response, PASSAGE, false).is_empty());
+    }
+
+    #[test]
+    fn epub_blocks_without_char_start_get_running_chunk_offsets() {
+        let epub_block = |text: &str| BlockText {
+            text: text.to_string(),
+            char_start: None,
+            char_end: None,
+        };
+        let blocks = vec![
+            epub_block("In the spring flowers bloom."),
+            epub_block("   "),
+            epub_block("The cat will spring at the bird."),
+        ];
+        let split = chunk_section(&blocks, 6);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].char_start, Some(0));
+        // "In the spring flowers bloom." is 28 chars + 1 separator = 29.
+        assert_eq!(split[1].char_start, Some(29));
+    }
+
+    #[test]
+    fn a_valid_empty_response_is_cached_but_unparseable_output_is_not() {
+        let (_dir, db) = setup();
+        let chunks = chunk_section(&[block(PASSAGE, 0)], CHUNK_TOKEN_BUDGET);
+        let calls = Cell::new(0);
+        // Unparseable prose and an object missing "items" must not be cached.
+        for bad in ["sorry, I can't", "{}", r#"{"error": "rate_limited"}"#] {
+            let result =
+                futures::executor::block_on(ensure_chunks(&db, "book1", 0, &chunks, |_| {
+                    calls.set(calls.get() + 1);
+                    async move { Ok(bad.to_string()) }
+                }))
+                .unwrap();
+            assert!(result[0].items.is_empty());
+        }
+        assert_eq!(calls.get(), 3);
+
+        // A valid empty JSON envelope is cached and reused without another call.
+        for _ in 0..2 {
+            let result =
+                futures::executor::block_on(ensure_chunks(&db, "book1", 0, &chunks, |_| {
+                    calls.set(calls.get() + 1);
+                    async { Ok(r#"{"items": []}"#.to_string()) }
+                }))
+                .unwrap();
+            assert!(result[0].items.is_empty());
+        }
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn concurrent_requests_for_the_same_chunk_coalesce_to_one_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, db) = setup();
+        let chunks = chunk_section(&[block(PASSAGE, 0)], CHUNK_TOKEN_BUDGET);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let answer = r#"{"items":[{"quote":"gaunt","lemma":"gaunt","kind":"new_word","level":"C1","key":true,"gloss":"憔悴的"}]}"#;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let first = ensure_chunks(&db, "book1", 1, &chunks, |_| {
+                let calls = Arc::clone(&calls);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(answer.to_string())
+                }
+            });
+            let second = async {
+                entered.notified().await;
+                let release_task = tokio::spawn({
+                    let release = Arc::clone(&release);
+                    async move {
+                        tokio::task::yield_now().await;
+                        release.notify_one();
+                    }
+                });
+                let result = ensure_chunks(&db, "book1", 1, &chunks, |_| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(answer.to_string())
+                    }
+                })
+                .await;
+                release_task.await.unwrap();
+                result
+            };
+            let (left, right) = tokio::join!(first, second);
+            let left = left.unwrap();
+            let right = right.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(left[0].items, right[0].items);
+            assert_eq!(left[0].items.len(), 1);
+        });
+    }
+
+    #[test]
+    fn legacy_null_char_start_cache_row_is_backfilled_without_calling_model() {
+        let (_dir, db) = setup();
+        let chunks = chunk_section(&[block(PASSAGE, 42)], CHUNK_TOKEN_BUDGET);
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO pregloss_cache
+                   (book_id, section_index, chunk_hash, prompt_version, chunk_char_start, items_json, created_at)
+                 VALUES ('book1', 5, ?1, ?2, NULL, '[]', 0)",
+                params![chunks[0].hash, PROMPT_VERSION],
+            )
+            .unwrap();
+        }
+        let calls = Cell::new(0);
+        let result = futures::executor::block_on(ensure_chunks(&db, "book1", 5, &chunks, |_| {
+            calls.set(calls.get() + 1);
+            async { Ok(r#"{"items": []}"#.to_string()) }
+        }))
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+        assert!(result[0].items.is_empty());
+        let stored_start: Option<i64> = db
+            .reader()
+            .query_row(
+                "SELECT chunk_char_start FROM pregloss_cache
+                 WHERE book_id = 'book1' AND section_index = 5 AND chunk_hash = ?1",
+                params![chunks[0].hash],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_start, Some(42));
     }
 }

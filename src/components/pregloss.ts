@@ -119,10 +119,94 @@ export function quoteOccurrences(text: string, quote: string): number[] {
 }
 
 /**
- * Pin each candidate to the first occurrence of its quote that no earlier
- * candidate took. Candidates come back per chunk and the chunk offsets are
- * not known for EPUB, so document order is the only order there is; two
- * candidates with the same quote land on its first two occurrences.
+ * Maps each UTF-16 index in `text` to its offset in the whitespace-normalized
+ * text stream (matching Rust `extract.rs::block_stream_starts`, where blocks
+ * are whitespace-collapsed and separated by a single character).
+ */
+function normalizedOffsets(text: string): Int32Array {
+  const offsets = new Int32Array(text.length);
+  let norm = 0;
+  let inSpace = true;
+  for (let i = 0; i < text.length; i += 1) {
+    offsets[i] = norm;
+    const code = text.charCodeAt(i);
+    const isSpace =
+      code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 160
+      || (code > 127 && /\s/.test(text[i]));
+    if (isSpace) {
+      if (!inSpace) {
+        norm += 1;
+        inSpace = true;
+      }
+    } else {
+      norm += 1;
+      inSpace = false;
+    }
+  }
+  return offsets;
+}
+
+const CHUNK_WINDOW_MIN_TOLERANCE = 512;
+
+function pickOrdinalForChunk(
+  occurrences: number[],
+  claimed: Set<number>,
+  normOffsets: Int32Array,
+  chunkStart: number,
+  sortedChunkStarts: number[],
+): number | null {
+  const idx = sortedChunkStarts.indexOf(chunkStart);
+  const prevStart = idx > 0 ? sortedChunkStarts[idx - 1] : 0;
+  const nextStart = idx >= 0 && idx + 1 < sortedChunkStarts.length
+    ? sortedChunkStarts[idx + 1]
+    : Number.POSITIVE_INFINITY;
+
+  // Prefer the first unclaimed occurrence inside [chunkStart, nextStart).
+  for (let ordinal = 0; ordinal < occurrences.length; ordinal += 1) {
+    if (claimed.has(ordinal)) continue;
+    const pos = normOffsets[occurrences[ordinal]] ?? occurrences[ordinal];
+    if (pos >= chunkStart && pos < nextStart) return ordinal;
+  }
+
+  // Otherwise check a bounded tolerance window around the chunk to absorb
+  // minor DOM/extraction drift without reaching back into earlier chunks.
+  const gapBefore = Math.max(0, chunkStart - prevStart);
+  const tolBefore = chunkStart > 0
+    ? Math.min(
+      Math.max(CHUNK_WINDOW_MIN_TOLERANCE, Math.floor(chunkStart * 0.05)),
+      Math.floor(gapBefore * 0.25),
+    )
+    : 0;
+  const tolAfter = Number.isFinite(nextStart)
+    ? Math.min(
+      Math.max(CHUNK_WINDOW_MIN_TOLERANCE, Math.floor(nextStart * 0.05)),
+      Math.floor((nextStart - chunkStart) * 0.25),
+    )
+    : 0;
+  const windowStart = Math.max(0, chunkStart - tolBefore);
+  const windowEnd = Number.isFinite(nextStart) ? nextStart + tolAfter : Number.POSITIVE_INFINITY;
+
+  let bestOrdinal: number | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (let ordinal = 0; ordinal < occurrences.length; ordinal += 1) {
+    if (claimed.has(ordinal)) continue;
+    const pos = normOffsets[occurrences[ordinal]] ?? occurrences[ordinal];
+    if (pos < windowStart || pos > windowEnd) continue;
+    const distance = pos < chunkStart ? chunkStart - pos : pos - nextStart;
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestOrdinal = ordinal;
+    }
+  }
+  return bestOrdinal;
+}
+
+/**
+ * Pin each candidate to an unclaimed occurrence of its quote. When the backend
+ * provides `chunkCharStart`, prefer an occurrence inside that chunk's window
+ * (with tolerance for DOM whitespace differences) so a rare sense late in a
+ * chapter never lands on a common sense earlier; without `chunkCharStart` (or
+ * if the window misses), fall back smoothly to global document order.
  * Words already in the vocabulary book are marked saved: a word that
  * qualifies for both is shown as "查过的".
  */
@@ -141,14 +225,49 @@ export function placePreglossInText(
   savedWords: Iterable<string> = [],
 ): PlacedPregloss[] {
   const saved = new Set([...savedWords].map((word) => word.toLowerCase()));
-  const claimed = new Map<string, number>();
+  const claimed = new Map<string, Set<number>>();
+  const occurrencesCache = new Map<string, number[]>();
+  const sortedChunkStarts = Array.from(
+    new Set(
+      items
+        .map((item) => item.chunkCharStart)
+        .filter((start): start is number => typeof start === "number" && Number.isFinite(start) && start >= 0),
+    ),
+  ).sort((a, b) => a - b);
+  const normOffsets = sortedChunkStarts.length > 0 ? normalizedOffsets(text) : null;
   const placed: PlacedPregloss[] = [];
   for (const item of items) {
     const isSaved = saved.has(item.lemma.toLowerCase()) || saved.has(item.quote.toLowerCase());
-    const occurrences = quoteOccurrences(text, item.quote);
-    const ordinal = claimed.get(item.quote) ?? 0;
-    if (ordinal >= occurrences.length) continue;
-    claimed.set(item.quote, ordinal + 1);
+    let occurrences = occurrencesCache.get(item.quote);
+    if (!occurrences) {
+      occurrences = quoteOccurrences(text, item.quote);
+      occurrencesCache.set(item.quote, occurrences);
+    }
+    if (occurrences.length === 0) continue;
+    let used = claimed.get(item.quote);
+    if (!used) {
+      used = new Set<number>();
+      claimed.set(item.quote, used);
+    }
+    let ordinal: number | null = null;
+    if (
+      normOffsets
+      && typeof item.chunkCharStart === "number"
+      && Number.isFinite(item.chunkCharStart)
+      && item.chunkCharStart >= 0
+    ) {
+      ordinal = pickOrdinalForChunk(occurrences, used, normOffsets, item.chunkCharStart, sortedChunkStarts);
+    }
+    if (ordinal === null) {
+      for (let i = 0; i < occurrences.length; i += 1) {
+        if (!used.has(i)) {
+          ordinal = i;
+          break;
+        }
+      }
+    }
+    if (ordinal === null) continue;
+    used.add(ordinal);
     placed.push({ item, ordinal, saved: isSaved || Boolean(item.lookedUp) });
   }
   return placed;
