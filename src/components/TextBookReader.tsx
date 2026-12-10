@@ -1,4 +1,4 @@
-import { isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactElement, type ReactNode } from "react";
+import { forwardRef, isValidElement, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactElement, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -26,6 +26,7 @@ import type { Highlight } from "../hooks/useBookmarks";
 import {
   classifySelection,
   contextForRange,
+  extractSentenceContext,
   sentenceContextForRange,
   expandRangeToWordBoundaries,
   isInteractiveReaderTarget,
@@ -41,7 +42,10 @@ import {
   wordRangeAtPoint,
   type ReaderInteraction,
   type ReaderSelectionSnapshot,
+  type SelectionSentenceContext,
 } from "./reader-interaction";
+import type { FoliateSearchHit, FoliateSearchYield } from "../pages/reader/foliate-types";
+import type { PacePosition } from "../pages/reader/reading-pace";
 import { bindingFromKeyboardEvent } from "./reader-bindings";
 import { expandWordForms } from "./word-forms";
 import {
@@ -262,6 +266,32 @@ export interface TextBookPageNavigation {
   next: () => void;
 }
 
+export interface TextBookSearchSource {
+  search: (opts: { query: string; matchCase?: boolean }) => AsyncGenerator<FoliateSearchYield>;
+  clearSearch: () => void;
+  setActiveSearch: (location: string | null) => void;
+}
+
+export interface TextBookReaderHandle extends TextBookSearchSource {
+  /** Visible text currently on screen (uses weave visible English, skips hidden Chinese). */
+  getViewportText: () => string;
+  /** Current TOC/section index at the reader's position. */
+  getCurrentSectionIndex: () => number;
+  /** Current whole-book fraction (0-1) and `textloc:v2:...` string. */
+  getLocation: () => { fraction: number; location: string | null };
+  /** Paragraph and sentence context surrounding a `textloc:v2:...` range (e.g. clicked highlight). */
+  getHighlightContext: (location: string, fallbackText?: string) => {
+    context: string;
+    sentenceContext?: SelectionSentenceContext;
+  };
+  /** Jump to a whole-book fraction (0-1), used by `ProgressScrubber`. */
+  goToFraction: (fraction: number) => boolean;
+  /** Whole-book start fraction (0-1) for each TOC entry, used by scrubber ticks and left spine. */
+  getSectionFractions: () => number[];
+  /** Total source length of the prepared text document in normalized UTF-16 code units. */
+  getTotalSourceLength: () => number;
+}
+
 export interface TextBookProgressDetails {
   chapterProgress: number;
   page?: {
@@ -269,6 +299,256 @@ export interface TextBookProgressDetails {
     visibleEnd: number;
     total: number;
   };
+  pacePosition?: PacePosition | null;
+  visibleText?: string;
+  /** Set on initial offset-0 open so Reader updates live state/tracking without writing a redundant DB row. */
+  skipPersist?: boolean;
+}
+
+export interface ViewportRectBox {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Computes `PacePosition` for a TXT/Markdown viewport in the same whole-book
+ * fraction units EPUB uses, so `derivePaceStep` and `useProgressReadout` work
+ * identically across both formats in paginated and scrolled layouts.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function computeTextBookPacePosition(input: {
+  sourceOffset: number;
+  sourceEnd: number;
+  sectionEndOffset: number;
+  isPaginated: boolean;
+  clientWidth: number;
+  scrollWidth: number;
+  clientHeight: number;
+  scrollHeight: number;
+}): PacePosition | null {
+  if (!(input.sourceEnd > 0) || !Number.isFinite(input.sourceOffset)) return null;
+  const fraction = Math.min(1, Math.max(0, input.sourceOffset / input.sourceEnd));
+  const sectionEnd = Math.min(1, Math.max(fraction, input.sectionEndOffset / input.sourceEnd));
+  const viewportSize = input.isPaginated ? input.clientWidth : input.clientHeight;
+  const totalSize = input.isPaginated ? input.scrollWidth : input.scrollHeight;
+  if (!(viewportSize > 0) || !(totalSize > 0)) return null;
+  const screen = Math.min(1, Math.max(1e-6, viewportSize / totalSize));
+  return { fraction, sectionEnd, screen };
+}
+
+/**
+ * Slices a rendered block's visible text proportionally when the block spans
+ * beyond the reader viewport (e.g. a long paragraph straddling columns in
+ * paginated mode or partially scrolled off-screen). Allocates zero live Ranges.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function slicePartiallyVisibleBlockText(
+  text: string,
+  rects: readonly ViewportRectBox[],
+  container: ViewportRectBox,
+  isPaginated: boolean,
+): string {
+  if (!text || rects.length === 0) return "";
+  let before = 0;
+  let visible = 0;
+  let after = 0;
+  let sawVisible = false;
+
+  for (const rect of rects) {
+    if (rect.width <= 0 && rect.height <= 0) continue;
+    const span = Math.max(1, rect.height);
+    if (isPaginated) {
+      if (rect.right <= container.left + 1) {
+        if (!sawVisible) before += span;
+        else after += span;
+      } else if (rect.left >= container.right - 1) {
+        after += span;
+      } else {
+        sawVisible = true;
+        const visH = Math.max(0, Math.min(rect.bottom, container.bottom) - Math.max(rect.top, container.top));
+        const aboveH = Math.max(0, container.top - rect.top);
+        const belowH = Math.max(0, rect.bottom - container.bottom);
+        if (visH > 0) {
+          before += aboveH;
+          visible += visH;
+          after += belowH;
+        } else if (rect.bottom <= container.top) {
+          before += span;
+        } else {
+          after += span;
+        }
+      }
+    } else if (rect.bottom <= container.top + 1) {
+      if (!sawVisible) before += span;
+      else after += span;
+    } else if (rect.top >= container.bottom - 1) {
+      after += span;
+    } else {
+      sawVisible = true;
+      const aboveH = Math.max(0, container.top - rect.top);
+      const belowH = Math.max(0, rect.bottom - container.bottom);
+      const visH = Math.max(0, Math.min(rect.bottom, container.bottom) - Math.max(rect.top, container.top));
+      before += aboveH;
+      visible += visH;
+      after += belowH;
+    }
+  }
+
+  if (visible <= 0) return "";
+  const total = before + visible + after;
+  if (total <= 0 || (before <= 1 && after <= 1)) return text;
+
+  let startIdx = Math.floor((before / total) * text.length);
+  let endIdx = Math.ceil(((before + visible) / total) * text.length);
+  if (
+    startIdx > 0
+    && startIdx < text.length
+    && /[A-Za-z0-9]/.test(text[startIdx])
+    && /[A-Za-z0-9]/.test(text[startIdx - 1])
+  ) {
+    const nextBreak = text.slice(startIdx).search(/[^A-Za-z0-9]/);
+    if (nextBreak > 0 && nextBreak < 24) startIdx += nextBreak;
+  }
+  if (
+    endIdx > startIdx
+    && endIdx < text.length
+    && /[A-Za-z0-9]/.test(text[endIdx - 1])
+    && /[A-Za-z0-9]/.test(text[endIdx])
+  ) {
+    const nextBreak = text.slice(endIdx).search(/[^A-Za-z0-9]/);
+    if (nextBreak > 0 && nextBreak < 24) endIdx += nextBreak;
+  }
+  return text.slice(Math.max(0, startIdx), Math.min(text.length, endIdx)).trim();
+}
+
+const SEARCH_EXCERPT_BEFORE = 36;
+const SEARCH_EXCERPT_AFTER = 48;
+const SEARCH_YIELD_EVERY_BLOCKS = 120;
+
+function escapeSearchRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildSearchExcerpt(text: string, start: number, end: number) {
+  const preStart = Math.max(0, start - SEARCH_EXCERPT_BEFORE);
+  const postEnd = Math.min(text.length, end + SEARCH_EXCERPT_AFTER);
+  return {
+    pre: `${preStart > 0 ? "…" : ""}${text.slice(preStart, start)}`,
+    match: text.slice(start, end),
+    post: `${text.slice(end, postEnd)}${postEnd < text.length ? "…" : ""}`,
+  };
+}
+
+/**
+ * Streams whole-book search matches over a prepared `TextBookDocument` in the
+ * exact `FoliateSearchYield` protocol that `BookSearchPanel` and
+ * `startCancellableBookSearch` consume, yielding cooperatively between chapters
+ * and block batches so `iterator.return?.()` aborts immediately.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export async function* searchTextBookDocument(
+  doc: TextBookDocument,
+  query: string,
+  options: { matchCase?: boolean; yieldEveryBlocks?: number } = {},
+): AsyncGenerator<FoliateSearchYield> {
+  const needle = query.trim();
+  if (!needle) {
+    yield "done";
+    return;
+  }
+  const blocks = doc.chunks.flatMap((chunk) => chunk.blocks);
+  if (blocks.length === 0) {
+    yield "done";
+    return;
+  }
+  const regex = new RegExp(escapeSearchRegExp(needle), options.matchCase ? "g" : "gi");
+  const yieldEvery = Math.max(1, options.yieldEveryBlocks ?? SEARCH_YIELD_EVERY_BLOCKS);
+
+  let currentSection = -1;
+  let currentLabel = "";
+  let sectionHits: FoliateSearchHit[] = [];
+
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    const section = tocIndexAtOffset(doc, block.source_start);
+    if (section !== currentSection) {
+      if (sectionHits.length > 0) {
+        yield { label: currentLabel, subitems: sectionHits };
+        sectionHits = [];
+      }
+      currentSection = section;
+      currentLabel = doc.toc[section]?.title ?? "";
+      if (index > 0) {
+        yield { progress: index / blocks.length };
+        await Promise.resolve();
+      }
+    }
+
+    regex.lastIndex = 0;
+    let match = regex.exec(block.text);
+    while (match !== null) {
+      const matchStart = match.index;
+      const matchEnd = matchStart + match[0].length;
+      if (matchEnd > matchStart) {
+        const sourceStart = renderedOffsetToSourceOffset(block, matchStart, "start");
+        const sourceEnd = renderedOffsetToSourceOffset(block, matchEnd, "end");
+        sectionHits.push({
+          cfi: textLocation(sourceStart, sourceEnd),
+          excerpt: buildSearchExcerpt(block.text, matchStart, matchEnd),
+        });
+      }
+      match = regex.exec(block.text);
+    }
+
+    if ((index + 1) % yieldEvery === 0 && index + 1 < blocks.length) {
+      yield { progress: (index + 1) / blocks.length };
+      await Promise.resolve();
+    }
+  }
+
+  if (sectionHits.length > 0) {
+    yield { label: currentLabel, subitems: sectionHits };
+  }
+  yield { progress: 1 };
+  yield "done";
+}
+
+/**
+ * Resolves full paragraph and sentence context around a `textloc:v2:...` range
+ * for clicked TXT highlights and AI/lookup handoffs.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function extractTextBookHighlightContext(
+  blocks: readonly TextBookBlock[],
+  location: string,
+  fallbackText?: string,
+  renderedElement?: HTMLElement | null,
+  locale?: string,
+): { context: string; sentenceContext?: SelectionSentenceContext } {
+  const resolved = parseTextLocation(location);
+  if (!resolved || blocks.length === 0) {
+    return { context: fallbackText?.trim() ?? "" };
+  }
+  const block = blocks[blockIndexAtOffset(blocks as TextBookBlock[], resolved.start)];
+  if (!block) {
+    return { context: fallbackText?.trim() ?? "" };
+  }
+  const paragraphText = (renderedElement ? visibleTextOfNode(renderedElement) : block.text).trim();
+  const startRendered = sourceOffsetToRenderedOffset(block, Math.max(resolved.start, block.source_start));
+  const endRendered = sourceOffsetToRenderedOffset(block, Math.min(resolved.end, block.source_end));
+  const sliceFromBlock = endRendered > startRendered
+    ? block.text.slice(startRendered, endRendered).trim()
+    : "";
+  const selected = fallbackText?.trim() || sliceFromBlock;
+  const context = paragraphText || selected;
+  const sentenceContext = selected && context
+    ? extractSentenceContext(selected, context, locale)
+    : undefined;
+  return { context, sentenceContext };
 }
 
 interface WordMarkRule {
@@ -656,6 +936,7 @@ function renderHighlightedBlock(
   hiddenPregloss: ReadonlySet<string> = new Set(),
   sentences: BlockSentence[] = NO_SENTENCES,
   weave: BlockWeave[] = NO_WEAVE,
+  activeSearchRange: { start: number; end: number } | null = null,
 ): ReactNode[] {
   // Never place passive/pregloss ruby over a weave span.
   const filteredPregloss = weave.length === 0
@@ -705,13 +986,33 @@ function renderHighlightedBlock(
     ranges.findIndex((candidate) => candidate.start === range.start && candidate.end === range.end) === index
   ));
 
+  const searchRanges = (() => {
+    if (!activeSearchRange || activeSearchRange.end <= block.source_start || activeSearchRange.start >= block.source_end) {
+      return [];
+    }
+    const start = sourceOffsetToRenderedOffset(block, Math.max(activeSearchRange.start, block.source_start));
+    const end = sourceOffsetToRenderedOffset(block, Math.min(activeSearchRange.end, block.source_end));
+    return end > start ? [{ start, end }] : [];
+  })();
+
   const ranges = [
-    ...manualRanges.map((range) => ({ ...range, kind: "manual" as const })),
+    ...searchRanges.map((range, priority) => ({
+      start: range.start,
+      end: range.end,
+      highlight: null,
+      priority,
+      kind: "search" as const,
+    })),
+    ...manualRanges.map((range) => ({
+      ...range,
+      priority: searchRanges.length + range.priority,
+      kind: "manual" as const,
+    })),
     ...automaticRanges.map((range, priority) => ({
       start: range.start,
       end: range.end,
       highlight: null,
-      priority: manualRanges.length + priority,
+      priority: searchRanges.length + manualRanges.length + priority,
       kind: (range.faded ? "automaticFaded" : "automatic") as "automatic" | "automaticFaded",
     })),
   ].sort((a, b) => a.start - b.start || a.end - b.end || a.priority - b.priority);
@@ -739,7 +1040,7 @@ function renderHighlightedBlock(
     start: number;
     end: number;
     highlight: Highlight | null;
-    kind: "manual" | "automatic" | "automaticFaded" | null;
+    kind: "search" | "manual" | "automatic" | "automaticFaded" | null;
     gloss?: number;
   }> = [];
   let previous = 0;
@@ -905,6 +1206,20 @@ function renderHighlightedBlock(
       }
       continue;
     }
+    if (segment.kind === "search") {
+      pushNode(
+        <span
+          key={`search:${segment.start}:${segment.end}`}
+          data-search-hit="active"
+          className="rounded-sm bg-accent-bg text-accent-text"
+        >
+          {block.text.slice(segment.start, segment.end)}
+        </span>,
+        segment.gloss,
+        next,
+      );
+      continue;
+    }
     if (segment.kind === "automatic" || segment.kind === "automaticFaded") {
       const faded = segment.kind === "automaticFaded";
       const configured = effectiveAutomaticMarkerStyle(markerStyle);
@@ -1053,6 +1368,20 @@ function tocIndexAtOffset(document: TextBookDocument, sourceOffset: number) {
   return current;
 }
 
+function chapterEndOffset(
+  document: TextBookDocument,
+  tocIndex: number,
+  sourceEnd: number,
+): number {
+  const chapterStart = document.toc[tocIndex]?.source_offset ?? 0;
+  for (let index = tocIndex + 1; index < document.toc.length; index += 1) {
+    if (document.toc[index].source_offset > chapterStart) {
+      return document.toc[index].source_offset;
+    }
+  }
+  return sourceEnd;
+}
+
 function chapterProgressAtOffset(
   document: TextBookDocument,
   tocIndex: number,
@@ -1060,13 +1389,7 @@ function chapterProgressAtOffset(
   sourceEnd: number,
 ) {
   const chapterStart = document.toc[tocIndex]?.source_offset ?? 0;
-  let chapterEnd = sourceEnd;
-  for (let index = tocIndex + 1; index < document.toc.length; index += 1) {
-    if (document.toc[index].source_offset > chapterStart) {
-      chapterEnd = document.toc[index].source_offset;
-      break;
-    }
-  }
+  const chapterEnd = chapterEndOffset(document, tocIndex, sourceEnd);
   const fraction = (sourceOffset - chapterStart) / Math.max(1, chapterEnd - chapterStart);
   return Math.min(100, Math.max(0, Math.round(fraction * 100)));
 }
@@ -1247,7 +1570,7 @@ function useSectionGlosses<T>(
   return { bySection, requestAtRef };
 }
 
-function TextBookReader({
+const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(function TextBookReader({
   bookId,
   initialLocation,
   settings,
@@ -1272,8 +1595,13 @@ function TextBookReader({
   weavePercent = WEAVE_DEFAULT_PERCENT,
   weaveStyle = DEFAULT_WEAVE_STYLE,
   onWeaveTap,
-}: TextBookReaderProps) {
+}: TextBookReaderProps, ref) {
   const [document, setDocument] = useState<TextBookDocument | null>(null);
+  const documentRef = useRef<TextBookDocument | null>(null);
+  const documentBlocksRef = useRef<TextBookBlock[]>([]);
+  const currentSourceOffsetRef = useRef(0);
+  const currentTocIndexRef = useRef(0);
+  const [activeSearchRange, setActiveSearchRange] = useState<{ start: number; end: number } | null>(null);
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [wordMarks, setWordMarks] = useState<WordMarkRule[]>([]);
   const [wordMarkExceptions, setWordMarkExceptions] = useState<WordMarkException[]>([]);
@@ -1620,6 +1948,10 @@ function TextBookReader({
         loadedGenerationRef.current = generation;
         pinnedSpreadAnchorRef.current = null;
         progressReadyRef.current = false;
+        documentRef.current = result;
+        documentBlocksRef.current = result.chunks.flatMap((chunk) => chunk.blocks);
+        currentSourceOffsetRef.current = parseTextLocation(initialLocationRef.current)?.start ?? 0;
+        currentTocIndexRef.current = tocIndexAtOffset(result, currentSourceOffsetRef.current);
         setDocument(result);
         onReady(result);
         await Promise.allSettled([refreshHighlights(), refreshWordMarks()]);
@@ -1649,6 +1981,11 @@ function TextBookReader({
     loadActiveRef.current = true;
     loadInFlightRef.current = null;
     loadedGenerationRef.current = null;
+    documentRef.current = null;
+    documentBlocksRef.current = [];
+    currentSourceOffsetRef.current = 0;
+    currentTocIndexRef.current = 0;
+    setActiveSearchRange(null);
     setDocument(null);
     setPreparationPending(false);
     progressReadyRef.current = false;
@@ -1922,6 +2259,134 @@ function TextBookReader({
     };
   }, [document, isPaginated, navigateToLocation]);
 
+  const readViewportText = useCallback((): string => {
+    const container = containerRef.current;
+    const article = articleRef.current;
+    if (container && article) {
+      const containerRect = container.getBoundingClientRect();
+      if (containerRect.width > 0 && containerRect.height > 0) {
+        const elements = renderedBlocksRef.current.length > 0
+          ? renderedBlocksRef.current.map((entry) => entry.element)
+          : Array.from(article.querySelectorAll<HTMLElement>("[data-text-source-start][data-text-source-end]"));
+        const parts: string[] = [];
+        for (const element of elements) {
+          const bounds = element.getBoundingClientRect();
+          if (
+            bounds.right <= containerRect.left + 1
+            || bounds.left >= containerRect.right - 1
+            || bounds.bottom <= containerRect.top + 1
+            || bounds.top >= containerRect.bottom - 1
+          ) {
+            continue;
+          }
+          const clientRects = Array.from(element.getClientRects());
+          const rects = clientRects.length > 0 ? clientRects : [bounds];
+          const text = visibleTextOfNode(element);
+          const slice = slicePartiallyVisibleBlockText(text, rects, containerRect, isPaginated).trim();
+          if (slice) parts.push(slice);
+        }
+        if (parts.length > 0) return parts.join("\n");
+      }
+    }
+    const blocks = documentBlocksRef.current;
+    if (blocks.length === 0) return "";
+    const startIdx = blockIndexAtOffset(blocks, currentSourceOffsetRef.current);
+    const fallbackParts: string[] = [];
+    let chars = 0;
+    for (let index = startIdx; index < blocks.length && chars < 1500; index += 1) {
+      const text = blocks[index].text.trim();
+      if (!text) continue;
+      fallbackParts.push(text);
+      chars += text.length;
+    }
+    return fallbackParts.join("\n");
+  }, [isPaginated]);
+
+  const computeCurrentPacePosition = useCallback((
+    doc: TextBookDocument,
+    tocIndex: number,
+    sourceOffset: number,
+    sourceEnd: number,
+  ): PacePosition | null => {
+    const container = containerRef.current;
+    if (!container) return null;
+    return computeTextBookPacePosition({
+      sourceOffset,
+      sourceEnd,
+      sectionEndOffset: chapterEndOffset(doc, tocIndex, sourceEnd),
+      isPaginated,
+      clientWidth: container.clientWidth,
+      scrollWidth: container.scrollWidth,
+      clientHeight: container.clientHeight,
+      scrollHeight: container.scrollHeight,
+    });
+  }, [isPaginated]);
+
+  useImperativeHandle(ref, () => ({
+    getViewportText: () => readViewportText(),
+    getCurrentSectionIndex: () => currentTocIndexRef.current,
+    getLocation: () => {
+      const blocks = documentBlocksRef.current;
+      const sourceEnd = blocks[blocks.length - 1]?.source_end ?? 0;
+      const offset = currentSourceOffsetRef.current;
+      return {
+        fraction: sourceEnd > 0 ? Math.min(1, Math.max(0, offset / sourceEnd)) : 0,
+        location: blocks.length > 0 ? textLocation(offset) : null,
+      };
+    },
+    getHighlightContext: (location: string, fallbackText?: string) => {
+      const blocks = documentBlocksRef.current;
+      const resolved = parseTextLocation(location);
+      const block = resolved && blocks.length > 0
+        ? blocks[blockIndexAtOffset(blocks, resolved.start)]
+        : undefined;
+      const element = block ? renderedElementsByStartRef.current.get(block.source_start) : undefined;
+      return extractTextBookHighlightContext(
+        blocks,
+        location,
+        fallbackText,
+        element,
+        window.document.documentElement.lang || undefined,
+      );
+    },
+    search: ({ query, matchCase }) => {
+      const doc = documentRef.current;
+      if (!doc) {
+        return (async function* empty() {
+          yield "done" as const;
+        })();
+      }
+      return searchTextBookDocument(doc, query, { matchCase });
+    },
+    setActiveSearch: (location: string | null) => {
+      const parsed = parseTextLocation(location);
+      setActiveSearchRange(parsed && parsed.end > parsed.start ? { start: parsed.start, end: parsed.end } : null);
+    },
+    clearSearch: () => {
+      setActiveSearchRange(null);
+    },
+    goToFraction: (fraction: number) => {
+      const blocks = documentBlocksRef.current;
+      const sourceEnd = blocks[blocks.length - 1]?.source_end ?? 0;
+      if (sourceEnd <= 0) return false;
+      const clamped = Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : 0;
+      const targetOffset = Math.round(clamped * sourceEnd);
+      return navigateToLocation(textLocation(targetOffset), false, "smooth") !== null;
+    },
+    getSectionFractions: () => {
+      const doc = documentRef.current;
+      if (!doc) return [];
+      const blocks = documentBlocksRef.current;
+      const sourceEnd = blocks[blocks.length - 1]?.source_end ?? 0;
+      if (sourceEnd <= 0) return doc.toc.map(() => 0);
+      return doc.toc.map((entry) => Math.min(1, Math.max(0, entry.source_offset / sourceEnd)));
+    },
+    getTotalSourceLength: () => {
+      const blocks = documentBlocksRef.current;
+      return blocks[blocks.length - 1]?.source_end ?? 0;
+    },
+  }), [navigateToLocation, readViewportText]);
+
   // When weave placements appear, disappear, or change density in paginated
   // mode, English text changes column counts before the reader's current
   // offset. Re-anchor synchronously before paint so the reader stays on the
@@ -1955,6 +2420,8 @@ function TextBookReader({
       const normalizedLocation = textLocation(sourceOffset);
       initialLocationRef.current = normalizedLocation;
       const tocIndex = tocIndexAtOffset(document, sourceOffset);
+      currentSourceOffsetRef.current = sourceOffset;
+      currentTocIndexRef.current = tocIndex;
       onProgress(
         Math.min(100, Math.max(0, Math.round((sourceOffset / Math.max(1, sourceEnd)) * 100))),
         normalizedLocation,
@@ -1962,6 +2429,8 @@ function TextBookReader({
         {
           chapterProgress: chapterProgressAtOffset(document, tocIndex, sourceOffset, sourceEnd),
           page: paginationInfo(),
+          pacePosition: computeCurrentPacePosition(document, tocIndex, sourceOffset, sourceEnd),
+          visibleText: readViewportText(),
         },
       );
     });
@@ -1971,12 +2440,14 @@ function TextBookReader({
       weaveReanchoringRef.current = false;
     };
   }, [
+    computeCurrentPacePosition,
     document,
     documentBlocks,
     isPaginated,
     navigateToLocation,
     onProgress,
     paginationInfo,
+    readViewportText,
     updateRenderedBlockCache,
     weavePlan,
   ]);
@@ -2012,6 +2483,8 @@ function TextBookReader({
           requestWeaveAtRef.current?.(sourceOffset);
           const progress = Math.round((sourceOffset / Math.max(1, sourceEnd)) * 100);
           const tocIndex = tocIndexAtOffset(document, sourceOffset);
+          currentSourceOffsetRef.current = sourceOffset;
+          currentTocIndexRef.current = tocIndex;
           onProgress(
             Math.min(100, Math.max(0, progress)),
             normalizedLocation,
@@ -2019,6 +2492,8 @@ function TextBookReader({
             {
               chapterProgress: chapterProgressAtOffset(document, tocIndex, sourceOffset, sourceEnd),
               page: paginationInfo(),
+              pacePosition: computeCurrentPacePosition(document, tocIndex, sourceOffset, sourceEnd),
+              visibleText: readViewportText(),
             },
           );
         }
@@ -2028,6 +2503,23 @@ function TextBookReader({
           requestPreglossAtRef.current?.(0);
           requestSentenceGlossAtRef.current?.(0);
           requestWeaveAtRef.current?.(0);
+          const sourceEnd = documentBlocks[documentBlocks.length - 1]?.source_end ?? 0;
+          const tocIndex = tocIndexAtOffset(document, 0);
+          const normalizedLocation = textLocation(0);
+          currentSourceOffsetRef.current = 0;
+          currentTocIndexRef.current = tocIndex;
+          onProgress(
+            0,
+            normalizedLocation,
+            tocIndex,
+            {
+              chapterProgress: chapterProgressAtOffset(document, tocIndex, 0, sourceEnd),
+              page: paginationInfo(),
+              pacePosition: computeCurrentPacePosition(document, tocIndex, 0, sourceEnd),
+              visibleText: readViewportText(),
+              skipPersist: true,
+            },
+          );
         }
       });
     });
@@ -2036,7 +2528,17 @@ function TextBookReader({
       cancelAnimationFrame(frame);
       if (settleFrame) cancelAnimationFrame(settleFrame);
     };
-  }, [document, documentBlocks, navigateToLocation, onProgress, paginationInfo, requestPreglossAtRef, requestSentenceGlossAtRef]);
+  }, [
+    computeCurrentPacePosition,
+    document,
+    documentBlocks,
+    navigateToLocation,
+    onProgress,
+    paginationInfo,
+    readViewportText,
+    requestPreglossAtRef,
+    requestSentenceGlossAtRef,
+  ]);
 
   const reportScrollProgress = useCallback(() => {
     const container = containerRef.current;
@@ -2142,6 +2644,8 @@ function TextBookReader({
     requestSentenceGlossAtRef.current?.(sourceOffset);
     requestWeaveAtRef.current?.(sourceOffset);
     const tocIndex = tocIndexAtOffset(document, sourceOffset);
+    currentSourceOffsetRef.current = sourceOffset;
+    currentTocIndexRef.current = tocIndex;
     onProgress(
       Math.min(100, Math.max(0, progress)),
       location,
@@ -2149,9 +2653,12 @@ function TextBookReader({
       {
         chapterProgress: chapterProgressAtOffset(document, tocIndex, sourceOffset, sourceEnd),
         page: paginationInfo(),
+        pacePosition: computeCurrentPacePosition(document, tocIndex, sourceOffset, sourceEnd),
+        visibleText: readViewportText(),
       },
     );
   }, [
+    computeCurrentPacePosition,
     document,
     documentBlocks,
     documentBlocksByStart,
@@ -2159,6 +2666,7 @@ function TextBookReader({
     isPaginated,
     onProgress,
     paginationInfo,
+    readViewportText,
     requestPreglossAtRef,
     requestSentenceGlossAtRef,
     settings.margins,
@@ -2619,6 +3127,7 @@ function TextBookReader({
             hiddenPregloss,
             sentenceGlossByBlock.get(block.source_start),
             weavePlan.byBlock.get(block.source_start),
+            activeSearchRange,
           );
           // Weave on: Chinese lines get the same uniform height, for the
           // one-time hint above a swapped word.
@@ -2674,6 +3183,7 @@ function TextBookReader({
       </section>
     );
   }) ?? null, [
+    activeSearchRange,
     automaticExceptionSet,
     automaticWordSet,
     document,
@@ -2837,6 +3347,6 @@ function TextBookReader({
       )}
     </div>
   );
-}
+});
 
 export default memo(TextBookReader);

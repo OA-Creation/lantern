@@ -42,7 +42,10 @@ import TableOfContents from "../components/TableOfContents";
 import ReaderChapterPalette from "../components/command-palette/ReaderChapterPalette";
 import BookSearchPanel from "../components/BookSearchPanel";
 import { parseTocSavedState, type TocSavedState } from "../components/toc-state";
-import TextBookReader from "../components/TextBookReader";
+import TextBookReader, {
+  type TextBookProgressDetails,
+  type TextBookReaderHandle,
+} from "../components/TextBookReader";
 import ReaderZoneGuide from "../components/ReaderZoneGuide";
 import { shouldShowZoneGuide, ZONE_GUIDE_SHOWN_KEY } from "./reader/zone-guide";
 import { textLocation, type TextBookDocument } from "../components/text-book-location";
@@ -57,6 +60,7 @@ import type { CitedSource, QuotedSource } from "../hooks/useAiChat";
 import {
   classifySelection,
   detachedInteraction,
+  extractSentenceContext,
   isInteractiveReaderTarget,
   normalizeInteractionText,
   selectedRange,
@@ -186,7 +190,7 @@ import ReaderDiagnosticsPanel from "../components/ReaderDiagnosticsPanel";
 import { logIgnoredError } from "../utils/logIgnoredError";
 import { copyToClipboard } from "../utils/clipboard";
 import { useReaderZoom } from "./reader/useReaderZoom";
-import { useProgressReadout } from "./reader/useProgressReadout";
+import { isMostlyCjkText, useProgressReadout } from "./reader/useProgressReadout";
 import type { PacePosition } from "./reader/reading-pace";
 import { chaptersToTicks, type ScrubberTick } from "./reader/progress-scrubber-math";
 import ProgressScrubber from "../components/ProgressScrubber";
@@ -274,11 +278,6 @@ function logicalScopeAnchor(chapters: readonly TocChapter[], index: number): num
 
 const appWindow = getCurrentWebviewWindow();
 const isStandaloneWindow = appWindow.label.startsWith("reader-");
-
-interface TextReaderProgressDetails {
-  chapterProgress: number;
-  page?: ReaderPageInfo;
-}
 
 /**
  * The one line a word menu shows under the dictionary for a word the page
@@ -529,16 +528,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const currentCfiRef = useRef<string | null>(null);
   // The same location as state, for the views that must follow every move.
   const [liveLocation, setLiveLocation] = useState<string | null>(null);
-  // P1.5/P1.6 (click-cycle readout + scrubber) are scoped to paginated EPUBs —
-  // the exact boundary `getReaderCapabilities` already draws between "genuine
-  // EPUB" and everything that must degrade (PDF's own page/zoom readout,
-  // and text books, both keep their existing footer untouched).
-  const supportsScrubber = (book?.render_format || book?.format) === "epub";
-  // P1.2 search runs on `view.search()`, which only exists for the foliate
-  // view — text books bypass it entirely (isTextBook), and PDF sections have
-  // no `createDocument` for it to walk, so whole-book search would silently
-  // find nothing there. Scoped to EPUB only, same boundary as the scrubber.
-  const supportsSearch = (book?.render_format || book?.format) === "epub";
+  // P1.5/P1.6 (click-cycle readout + scrubber) and P1.2 whole-book search cover
+  // both EPUBs (via Foliate) and TXT/Markdown books (via TextBookReaderHandle);
+  // PDF keeps its own page/zoom readout.
+  const supportsScrubber = (book?.render_format || book?.format) === "epub" || isTextBook;
+  const supportsSearch = (book?.render_format || book?.format) === "epub" || isTextBook;
   const {
     pushJump,
     popJump,
@@ -550,6 +544,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const [readerError, setReaderError] = useState<ReaderOpenError | null>(null);
   const [readerRetry, setReaderRetry] = useState(0);
   const [textInitialLocation, setTextInitialLocation] = useState<string | null>(null);
+  const [textTotalSourceLength, setTextTotalSourceLength] = useState(0);
   // Which book's settings read has finished — success or failure, since a
   // failed read just means the reader opens on defaults. `dbSettingsLoadedRef`
   // deliberately tracks only the success case (it gates per-book override
@@ -677,6 +672,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setReaderViewportEl(node);
   }, []);
   const viewRef = useRef<FoliateView | null>(null);
+  const textBookReaderRef = useRef<TextBookReaderHandle | null>(null);
   // What the selection said just before a finger's selection had to be dropped
   // (see `clearReaderSelection`). The quote survives the highlight so the AI
   // composer can still offer it, until the reader changes chapter. Not on every
@@ -704,12 +700,15 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     if (searchNavigationClosingRef.current) {
       searchNavigationClosingRef.current = false;
       const view = viewRef.current;
+      const textReader = textBookReaderRef.current;
       const timer = window.setTimeout(() => {
         if (viewRef.current === view) view?.clearSearch();
+        if (textBookReaderRef.current === textReader) textReader?.clearSearch();
       }, 3000);
       return () => window.clearTimeout(timer);
     }
     viewRef.current?.clearSearch();
+    textBookReaderRef.current?.clearSearch();
   }, [bookId, searchOpen]);
   // Raw dwell/exposure collection for the future mastery/review engine
   // (docs/impls/archive/reading-driven-mastery-and-review.md) — collection and
@@ -724,7 +723,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const currentChapterTitle = currentChapterIndex >= 0 && currentChapterIndex < chapters.length
     ? chapters[currentChapterIndex].title
     : null;
-  const { recordOperation: recordReadingOperation } = useReadingBehaviorTracking({
+  const {
+    recordOperation: recordReadingOperation,
+    noteRelocate: noteReadingRelocate,
+  } = useReadingBehaviorTracking({
     bookId: bookId ?? null,
     enabled: true,
     readerReady: bookReady,
@@ -756,17 +758,22 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   }), [t]);
   const resolveExportChapter = useCallback(async (cfi: string) => (await viewRef.current?.getTOCItemOf(cfi))?.label, []);
   // Text currently visible in the reader: foliate reports the visible Range
-  // with every relocate. Captured lazily at AI send time; PDFs and unloaded
-  // views simply yield nothing.
+  // with every relocate, and TextBookReader computes visible text via its
+  // imperative handle. Captured lazily at AI send time and for pace/exposure
+  // calibration; PDFs and unloaded views simply yield nothing.
   const getViewportText = useCallback((): string | undefined => {
     try {
+      if (isTextBook) {
+        const text = textBookReaderRef.current?.getViewportText()?.trim() ?? "";
+        return text || undefined;
+      }
       const range = viewRef.current?.lastLocation?.range as Range | undefined;
       const text = range ? visibleTextOfRange(range).trim() : "";
       return text || undefined;
     } catch {
       return undefined;
     }
-  }, []);
+  }, [isTextBook]);
   // 「本章」's people list reads the same live position the AI's unread-pages
   // guard does, so nobody shows before the page that names them.
   const readPeoplePosition = useCallback(() => ({
@@ -958,6 +965,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     pacePosition,
     progress,
     readerSettings,
+    totalChars: isTextBook && textTotalSourceLength > 0 ? textTotalSourceLength : undefined,
+    isCjk: isMostlyCjkText(book?.title) ?? false,
+    getSampleText: getViewportText,
   });
   const textReaderNavigateRef = useRef<((location: string, flash?: boolean) => boolean) | null>(null);
 
@@ -1006,13 +1016,20 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    * whole-book fraction (the unit the scrubber itself works in).
    */
   const handleScrubberCommit = useCallback((fraction: number) => {
+    if (isTextBook) {
+      const textReader = textBookReaderRef.current;
+      if (!textReader) return;
+      pushJump(currentCfiRef.current, getCurrentJumpLabel());
+      textReader.goToFraction(fraction);
+      return;
+    }
     const view = viewRef.current;
     if (!view) return;
     pushJump(currentCfiRef.current, getCurrentJumpLabel());
     view.goToFraction(fraction).catch((error: unknown) => {
       logIgnoredError("reader.scrubber-navigate", error);
     });
-  }, [getCurrentJumpLabel, pushJump]);
+  }, [getCurrentJumpLabel, isTextBook, pushJump]);
 
   /**
    * The return pill / ⌘[ / Alt+← action: pop the last jump and land back on
@@ -1053,6 +1070,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       depth: entry.depth,
       sectionIndex,
     }));
+    const lastChunk = document.chunks[document.chunks.length - 1];
+    const lastBlock = lastChunk?.blocks[lastChunk.blocks.length - 1];
+    setTextTotalSourceLength(lastBlock?.source_end ?? 0);
     chaptersRef.current = textChapters;
     setChapters(textChapters);
     setCurrentChapterIndex((current) => current < 0 ? 0 : current);
@@ -1091,20 +1111,33 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     nextProgress: number,
     textLocationValue: string,
     chapterIndex: number,
-    details?: TextReaderProgressDetails,
+    details?: TextBookProgressDetails,
   ) => {
     const safeProgress = sanitizeProgressPercent(nextProgress);
     const safeChapterProgress = sanitizeProgressPercent(details?.chapterProgress, safeProgress);
     setProgress(safeProgress);
     setChapterProgress(safeChapterProgress);
     setPageInfo(details?.page ?? null);
+    setPacePosition(details?.pacePosition ?? null);
     currentCfiRef.current = textLocationValue;
     setCurrentChapterIndex(chapterIndex);
     setCurrentSectionIndex(chapterIndex);
-    if (bookId) queueReadingProgress(bookId, safeProgress, textLocationValue);
-    // The text-book equivalent of foliate's `relocate` — same fade-counter feed (P1.3).
+    if (bookId && !details?.skipPersist) queueReadingProgress(bookId, safeProgress, textLocationValue);
+    // The text-book equivalent of foliate's `relocate` — drives jump-pill fade
+    // (P1.3) and screen-exposure tracking (passive mastery, fade-out, completion).
     notifyLocationChanged();
-  }, [bookId, notifyLocationChanged, queueReadingProgress]);
+    const visibleText = details?.visibleText ?? textBookReaderRef.current?.getViewportText() ?? "";
+    if (visibleText) {
+      const chapterTitle = chapterIndex >= 0 && chapterIndex < chaptersRef.current.length
+        ? chaptersRef.current[chapterIndex].title
+        : null;
+      noteReadingRelocate({
+        chapter: chapterTitle,
+        cfi: textLocationValue,
+        visibleText,
+      });
+    }
+  }, [bookId, noteReadingRelocate, notifyLocationChanged, queueReadingProgress]);
 
   const cancelPendingWordClick = useCallback(() => {
     if (pendingWordClickRef.current !== null) {
@@ -1340,6 +1373,44 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     recordReadingOperation,
     selectionMenuRowCount,
   ]);
+
+  // Footnote popovers dispatch `"lantern:footnote-word-lookup"` when the reader
+  // taps an unfamiliar word inside a footnote; route it into Lantern's normal
+  // word-tap lookup card anchored at the tapped word's viewport rect.
+  useEffect(() => {
+    const onFootnoteWordLookup = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        word?: string;
+        sentence?: string;
+        rect?: SerializableRect;
+      }>).detail;
+      const word = detail?.word?.trim();
+      const normalizedText = word ? normalizeInteractionText(word) : "";
+      if (!word || !normalizedText || !detail?.rect) return;
+      const context = detail.sentence?.trim() || word;
+      openLearningInteraction({
+        trigger: "word-menu",
+        kind: "word",
+        text: word,
+        normalizedText,
+        context,
+        sentenceContext: detail.sentence ? extractSentenceContext(word, detail.sentence) : undefined,
+        location: "",
+        anchorRect: {
+          left: detail.rect.left,
+          top: detail.rect.top,
+          right: detail.rect.right,
+          bottom: detail.rect.bottom,
+          width: detail.rect.width,
+          height: detail.rect.height,
+        },
+        source: "text",
+        format: book?.format === "pdf" ? "pdf" : isTextBook ? "text" : "epub",
+      });
+    };
+    window.addEventListener("lantern:footnote-word-lookup", onFootnoteWordLookup);
+    return () => window.removeEventListener("lantern:footnote-word-lookup", onFootnoteWordLookup);
+  }, [book?.format, isTextBook, openLearningInteraction]);
 
   // A tap on a pregloss word opens the ordinary word menu — dictionary,
   // pronunciation, quick actions — with the in-sentence meaning as one line
@@ -1594,6 +1665,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const handleTextHighlightClick = useCallback((highlight: Highlight, rect: DOMRect, fallbackText?: string) => {
     const text = highlight.text_content?.trim() || fallbackText?.trim();
     if (!text) return;
+    const highlightContext = textBookReaderRef.current?.getHighlightContext(highlight.cfi_range, text);
     cancelPendingWordClick();
     pendingWordClickRef.current = window.setTimeout(() => {
       pendingWordClickRef.current = null;
@@ -1602,7 +1674,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         kind: classifySelection(text),
         text,
         normalizedText: normalizeInteractionText(text),
-        context: text,
+        context: highlightContext?.context || text,
+        sentenceContext: highlightContext?.sentenceContext,
         location: highlight.cfi_range,
         anchorRect: serializableRect(rect),
         source: "text",
@@ -1748,14 +1821,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       return;
     }
     try {
-      setScrubberTicks(chaptersToTicks(chapters, viewRef.current?.getSectionFractions?.() ?? []));
+      const fractions = isTextBook
+        ? (textBookReaderRef.current?.getSectionFractions() ?? [])
+        : (viewRef.current?.getSectionFractions?.() ?? []);
+      setScrubberTicks(chaptersToTicks(chapters, fractions));
     } catch {
       setScrubberTicks([]);
     }
-  }, [supportsScrubber, bookReady, chapters]);
+  }, [supportsScrubber, bookReady, chapters, isTextBook]);
 
-  // The left spine's chapter boundaries. Any format foliate can report section
-  // starts for; the rest get one segment for the whole book.
+  // The left spine's chapter boundaries. Any format that reports section starts
+  // (EPUB via Foliate, TXT/Markdown via TextBookReaderHandle); the rest get one
+  // segment for the whole book.
   const [sectionFractions, setSectionFractions] = useState<number[]>([]);
   useEffect(() => {
     if (!bookReady) {
@@ -1763,11 +1840,15 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       return;
     }
     try {
-      setSectionFractions(viewRef.current?.getSectionFractions?.() ?? []);
+      setSectionFractions(
+        isTextBook
+          ? (textBookReaderRef.current?.getSectionFractions() ?? [])
+          : (viewRef.current?.getSectionFractions?.() ?? []),
+      );
     } catch {
       setSectionFractions([]);
     }
-  }, [bookReady, chapters]);
+  }, [bookReady, chapters, isTextBook]);
   const spine = useMemo(
     () => spineSegments(chapters, sectionFractions, progress),
     [chapters, sectionFractions, progress],
@@ -2029,6 +2110,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setPacePosition(null);
     setBookReady(false);
     setTextInitialLocation(null);
+    setTextTotalSourceLength(0);
     resetProgressReadout();
     flushBookProgress(bookId).then((saved) => {
       if (cancelled) return null;
@@ -3035,6 +3117,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       onClose={() => setSearchOpen(false)}
       bookId={id}
       viewRef={viewRef}
+      textSearchRef={textBookReaderRef}
       focusToken={searchFocusToken}
       variant={variant}
       onNavigateToCfi={(cfi) => {
@@ -3771,6 +3854,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             {isTextBook ? (
               settingsReady ? (
                 <TextBookReader
+                  ref={textBookReaderRef}
                   key={`${book.id}:${readerRetry}`}
                   bookId={book.id}
                   initialLocation={textInitialLocation}
