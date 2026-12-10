@@ -38,7 +38,11 @@ import {
   recordReflowTiming,
   setDiagnosticContext,
 } from "../../utils/readerDiagnostics";
-import { createChapterPaginationMarker } from "./chapter-pagination";
+import {
+  createLazyChapterPaginationMarker,
+  type LazyChapterPaginationMarker,
+} from "./chapter-pagination";
+import { openRemoteBookFile } from "./remote-range-file";
 import {
   applyPdfLayout,
   applyReflowLayout,
@@ -358,6 +362,37 @@ async function resolveTocSectionIndex(
   }
 }
 
+async function enrichChaptersWithSectionIndex(
+  book: { resolveHref?: (href: string) => unknown | Promise<unknown> },
+  chapters: readonly TocChapter[],
+  isCancelled: () => boolean,
+  batchSize = 16,
+): Promise<TocChapter[] | null> {
+  const resolved: TocChapter[] = new Array(chapters.length);
+  for (let start = 0; start < chapters.length; start += batchSize) {
+    if (isCancelled()) return null;
+    const end = Math.min(chapters.length, start + batchSize);
+    const slice = chapters.slice(start, end);
+    const batch = await Promise.all(slice.map(async (chapter) => ({
+      ...chapter,
+      sectionIndex: await resolveTocSectionIndex(
+        book,
+        chapter.targetHref ?? chapter.href,
+      ),
+      sectionFragment: (chapter.targetHref ?? chapter.href)?.split("#")[1] || undefined,
+    })));
+    for (let i = 0; i < batch.length; i += 1) {
+      resolved[start + i] = batch[i];
+    }
+    if (end < chapters.length && !isCancelled()) {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 0);
+      });
+    }
+  }
+  return isCancelled() ? null : resolved;
+}
+
 export function useFoliateView({
   book,
   bookId,
@@ -493,6 +528,7 @@ export function useFoliateView({
     // ever see.
     const fetchAbort = new AbortController();
     let activeView: FoliateView | null = null;
+    let activeChapterMarker: LazyChapterPaginationMarker | null = null;
     let firstSectionLogged = false;
     let lastValidProgress = sanitizeProgressPercent(book.progress, 0);
     let footnoteStagingHost: HTMLDivElement | null = null;
@@ -647,22 +683,6 @@ export function useFoliateView({
       container.appendChild(view);
       viewRef.current = view;
 
-      logReaderDiagnostic("reader.open.fetch-start");
-      const response = await withTimeout(
-        fetch(convertFileSrc(book.file_path), { signal: fetchAbort.signal }),
-        30_000,
-        "READER_FILE_TIMEOUT",
-      );
-      logReaderDiagnostic("reader.open.fetch-done", `status=${response.status}`);
-      // Superseded while the file was on the wire. Everything past here is the
-      // expensive half of the open — reading the body and handing it to
-      // foliate's `makeBook` — and it is exactly the half that used to run
-      // concurrently with the replacement open and race it.
-      if (cancelled) {
-        logReaderDiagnostic("reader.open.superseded", "at=fetch-done");
-        return;
-      }
-      if (!response.ok) throw new Error(`READER_FILE_${response.status}`);
       const extension = (book.render_format || book.format || "epub").toLowerCase();
       const mime = {
         epub: "application/epub+zip",
@@ -674,16 +694,33 @@ export function useFoliateView({
         fbz: "application/x-zip-compressed-fb2",
         cbz: "application/vnd.comicbook+zip",
       }[extension] || "application/octet-stream";
-      const file = new File(
-        [await withTimeout(response.blob(), 30_000, "READER_FILE_READ_TIMEOUT")],
-        `book.${extension}`,
-        { type: mime },
-      );
+
+      logReaderDiagnostic("reader.open.fetch-start");
+      const openedFile = await openRemoteBookFile({
+        url: convertFileSrc(book.file_path),
+        extension,
+        mime,
+        fileName: `book.${extension}`,
+        signal: fetchAbort.signal,
+        fetchTimeoutMs: 30_000,
+        readTimeoutMs: 30_000,
+        onFetchDone: (status, phase) => {
+          logReaderDiagnostic("reader.open.fetch-done", `status=${status} phase=${phase}`);
+        },
+      });
+      // Superseded while the file was on the wire. Everything past here is the
+      // expensive half of the open — handing it to foliate's `makeBook` — and
+      // it is exactly the half that used to run concurrently with the
+      // replacement open and race it.
       if (cancelled) {
         logReaderDiagnostic("reader.open.superseded", "at=file-read");
         return;
       }
-      logReaderDiagnostic("reader.open.view-open-start", `bytes=${file.size} mime=${mime}`);
+      const file = openedFile.file;
+      logReaderDiagnostic(
+        "reader.open.view-open-start",
+        `bytes=${file.size} mime=${mime} mode=${openedFile.mode}`,
+      );
       await withTimeout(view.open(file), 45_000, "READER_OPEN_TIMEOUT");
       if (cancelled) return;
       logReaderDiagnostic("reader.open.view-open-done");
@@ -693,38 +730,24 @@ export function useFoliateView({
       openedCapabilities = getReaderCapabilities(extension, renditionLayout);
       onRenditionLayoutRef.current(renditionLayout);
 
-      // This was the one await in the open flow with no timeout: it eagerly
-      // resolves every TOC href, and on Safari 15.1 a section resolve can hang
-      // forever (foliate swallows the underlying error), wedging the reader on
-      // "Preparing book…" with no error surfaced. Guard it, and degrade to no
-      // chapter-start markers rather than failing the whole open — reading
-      // works without them, and the timeout gives us a diagnostic anchor.
+      // Build the chapter-start marker lazily without blocking first paint:
+      // `load` resolves only the opening section's TOC entries on demand, while
+      // the remaining TOC entries resolve progressively after `setBookReady`.
       let markChapterStarts: (doc: Document, index: number) => number;
       if (!openedCapabilities.supportsReflowSettings) {
         // Fixed-layout books (PDF, pre-paginated EPUB) have no columns for a
         // chapter-start break to act on, so the markers would change nothing
-        // on screen. Resolving every TOC entry for them only held up the
-        // first page — for a PDF, a second pass over an outline `view.open`
-        // had just resolved, with one worker round trip per entry.
+        // on screen.
         logReaderDiagnostic("reader.open.chapter-marker-skipped", "fixed-layout");
         markChapterStarts = () => 0;
       } else {
-        try {
-          logReaderDiagnostic("reader.open.chapter-marker-start");
-          markChapterStarts = await withTimeout(
-            createChapterPaginationMarker(view.book, (done, total) => {
-              // Frozen at the hang point, `done/total` says how many chapters
-              // resolved before a section wedged — the key "Preparing" signal.
-              setDiagnosticContext("chapter.resolve", `${done}/${total}`);
-            }),
-            20_000,
-            "READER_CHAPTER_MARKER_TIMEOUT",
-          );
-          logReaderDiagnostic("reader.open.chapter-marker-done");
-        } catch (error) {
-          logReaderDiagnostic("reader.open.chapter-marker-timeout", error);
-          markChapterStarts = () => 0;
-        }
+        const lazyMarker = createLazyChapterPaginationMarker(view.book, {
+          onProgress: (done, total) => {
+            setDiagnosticContext("chapter.resolve", `${done}/${total}`);
+          },
+        });
+        activeChapterMarker = lazyMarker;
+        markChapterStarts = (doc, index) => lazyMarker.mark(doc, index);
       }
       if (cancelled) return;
       if (openedCapabilities.supportsReflowSettings) {
@@ -756,25 +779,11 @@ export function useFoliateView({
         view.renderer.setStyles?.(getReaderCSS(readerSettings, appliedFontSizeRef.current));
       }
 
+      let initialChapters: TocChapter[] | null = null;
       if (Array.isArray(view.book.toc)) {
-        const chapters = flattenToc(view.book.toc);
-        chaptersRef.current = chapters;
-        setChapters(chapters);
-        // Keep the UI's flattened TOC, but enrich it with raw section starts
-        // so the AI planner can expand a logical reading unit beyond the
-        // single XHTML/page currently visible in Foliate.
-        void Promise.all(chapters.map(async (chapter) => ({
-          ...chapter,
-          sectionIndex: await resolveTocSectionIndex(
-            view.book,
-            chapter.targetHref ?? chapter.href,
-          ),
-          sectionFragment: (chapter.targetHref ?? chapter.href)?.split("#")[1] || undefined,
-        }))).then((resolved) => {
-          if (cancelled) return;
-          chaptersRef.current = resolved;
-          setChapters(resolved);
-        });
+        initialChapters = flattenToc(view.book.toc);
+        chaptersRef.current = initialChapters;
+        setChapters(initialChapters);
       }
 
       // A location that names nodes its section no longer has (the book's
@@ -1108,10 +1117,34 @@ export function useFoliateView({
       logReaderDiagnostic("reader.open.init-done");
       setBookReady(true);
       logReaderDiagnostic("reader.open.ready");
+
+      // Finish whole-book TOC chapter-marker resolution and TOC sectionIndex
+      // enrichment after first paint so large books open without waiting on
+      // hundreds of chapters; both abort immediately when the book closes.
+      if (activeChapterMarker) {
+        const marker = activeChapterMarker;
+        logReaderDiagnostic("reader.open.chapter-marker-bg-start");
+        void marker.startBackground().then(() => {
+          if (!cancelled) logReaderDiagnostic("reader.open.chapter-marker-bg-done");
+        });
+      }
+      if (initialChapters && initialChapters.length > 0) {
+        const chaptersToEnrich = initialChapters;
+        void enrichChaptersWithSectionIndex(
+          view.book,
+          chaptersToEnrich,
+          () => cancelled,
+        ).then((resolved) => {
+          if (cancelled || !resolved) return;
+          chaptersRef.current = resolved;
+          setChapters(resolved);
+        });
+      }
     };
 
     const initialization = initFoliate();
     initialization.catch((error) => {
+      activeChapterMarker?.cancel();
       if (cancelled) return;
       console.error("Failed to initialize foliate-js:", error);
       logReaderDiagnostic("reader.open.failed", error);
@@ -1131,6 +1164,7 @@ export function useFoliateView({
     return () => {
       cancelled = true;
       fetchAbort.abort();
+      activeChapterMarker?.cancel();
       readerInteractionGenerationRef.current += 1;
       cancelPendingWordClick();
       cancelPendingSelectionMenu();
