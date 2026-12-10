@@ -313,6 +313,7 @@ export default function PhoneDrawer({ rootRef, stageRef, userName }: PhoneDrawer
         resetDomToRest();
       },
       setRelay: (next) => {
+        if (!subPageOpenRef.current) return;
         relayRef.current = next;
         paintAll(drawer.getState(), next);
       },
@@ -504,7 +505,7 @@ export default function PhoneDrawer({ rootRef, stageRef, userName }: PhoneDrawer
         aria-label={t("settings.title")}
         inert={!open || subPageOpen}
         style={{ visibility: "hidden" }}
-        className="settings-scope fixed inset-0 z-0 flex flex-col overflow-hidden bg-bg-page outline-none"
+        className="settings-scope overflow-clip-safe fixed inset-0 z-0 flex flex-col bg-bg-page outline-none"
       >
         <div
           ref={deskInnerRef}

@@ -178,6 +178,7 @@ export default function SettingsModal({
   const [drawerCloseInstant, setDrawerCloseInstant] = useState(false);
   const fromDrawerRef = useRef(fromDrawer);
   const isAtDrawerChildRef = useRef(false);
+  const drawerSwipeActiveRef = useRef(false);
   const exitingToDrawerRef = useRef(false);
   const lastFocusNonceRef = useRef(0);
   const focusDisplayNamePendingRef = useRef(false);
@@ -252,7 +253,9 @@ export default function SettingsModal({
   const requestClose = useCallback(() => {
     guarded(() => {
       if (fromDrawerRef.current && isNarrowNow()) {
-        if (swipedBackRef.current || prefersReducedMotion()) {
+        const swipedBack = swipedBackRef.current;
+        swipedBackRef.current = false;
+        if (swipedBack || prefersReducedMotion()) {
           setDrawerCloseInstant(true);
           getSettingsDrawer()?.setRelay({ mode: "idle" });
           onCloseRef.current("back");
@@ -346,10 +349,13 @@ export default function SettingsModal({
           screen.style.borderBottomLeftRadius = radius;
         }
         if (dragging) {
+          drawerSwipeActiveRef.current = true;
           getSettingsDrawer()?.setRelay({ mode: "dragging", fraction });
         } else if (fraction >= 1) {
+          drawerSwipeActiveRef.current = false;
           getSettingsDrawer()?.setRelay({ mode: "returning", animate: true });
-        } else {
+        } else if (drawerSwipeActiveRef.current) {
+          drawerSwipeActiveRef.current = false;
           getSettingsDrawer()?.setRelay({ mode: "pushed", animate: true });
         }
         return;
@@ -514,7 +520,7 @@ export default function SettingsModal({
     document.addEventListener("keydown", handler);
     return () => {
       document.removeEventListener("keydown", handler);
-      previousFocusRef.current?.focus();
+      previousFocusRef.current?.focus({ preventScroll: true });
       previousFocusRef.current = null;
     };
   }, [open, stepBack, noteScreen]);
@@ -522,12 +528,12 @@ export default function SettingsModal({
   useEffect(() => {
     if (!overlayPreviewOpen) return;
     previewPreviousFocusRef.current = document.activeElement as HTMLElement | null;
-    const animationFrame = window.requestAnimationFrame(() => previewCloseRef.current?.focus());
+    const animationFrame = window.requestAnimationFrame(() => previewCloseRef.current?.focus({ preventScroll: true }));
     return () => {
       window.cancelAnimationFrame(animationFrame);
       const previousFocus = previewPreviousFocusRef.current;
       previewPreviousFocusRef.current = null;
-      if (previousFocus?.isConnected) previousFocus.focus();
+      if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
     };
   }, [overlayPreviewOpen]);
 
@@ -586,7 +592,19 @@ export default function SettingsModal({
       );
       if (!input) return;
       focusDisplayNamePendingRef.current = false;
-      input.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+      const scroller = scrollerRef.current;
+      if (scroller) {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const inputRect = input.getBoundingClientRect();
+        const targetTop =
+          scroller.scrollTop + (inputRect.top - scrollerRect.top) - (scrollerRect.height - inputRect.height) / 2;
+        scroller.scrollTo({
+          top: Math.max(0, targetTop),
+          behavior: prefersReducedMotion() ? "auto" : "smooth",
+        });
+      } else {
+        input.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+      }
       input.focus({ preventScroll: true });
       input.select();
     });
@@ -599,8 +617,10 @@ export default function SettingsModal({
   const narrowKey = narrowLevel.key;
   const narrowAncestors = narrowLevel.ancestors;
   const isDeepSubPage = isDeepNarrowSettingsLevel(narrowAncestors);
-  useEffect(() => {
-    isAtDrawerChildRef.current = open && isNarrow && fromDrawer && narrowAncestors.length === 1 && !subPage;
+  useLayoutEffect(() => {
+    const atDrawerChild = open && isNarrow && fromDrawer && narrowAncestors.length === 1 && !subPage;
+    isAtDrawerChildRef.current = atDrawerChild;
+    if (!atDrawerChild) drawerSwipeActiveRef.current = false;
   }, [open, isNarrow, fromDrawer, narrowAncestors.length, subPage]);
   useLayoutEffect(() => {
     if (!open || !isNarrow || !fromDrawer) return;
@@ -912,7 +932,7 @@ export default function SettingsModal({
           tabIndex={-1}
           data-exit={drawerCloseInstant ? "none" : undefined}
           onClickCapture={noteScreen}
-          className={`settings-scope ${fromDrawer ? "bg-transparent" : "motion-scrim bg-bg-page"} fixed inset-0 z-(--layer-screen) flex flex-col overflow-hidden pl-safe-left pr-safe-right`}
+          className={`settings-scope ${fromDrawer ? "bg-transparent" : "motion-scrim bg-bg-page"} overflow-clip-safe fixed inset-0 z-(--layer-screen) flex flex-col pl-safe-left pr-safe-right`}
         >
           {/* The screen: nav bar and page, one level of the stack. The swipe
               slides it, not the fixed root, so the level underneath can show

@@ -2512,9 +2512,16 @@ html[data-route-motion="reduced"]::view-transition-new(*) {
  * Settings Desk underneath covers `LargeTitleBar` (z-40) while staying behind
  * `SettingsHost`'s full-screen sub-pages (same layer, later in DOM order).
  */
+/* Clip without creating a scroll container so programmatic focus on transformed layers cannot set scrollLeft (iOS 15 falls back to hidden). */
+.overflow-clip-safe {
+  overflow: hidden;
+  overflow: clip;
+}
+
 .phone-drawer-root[data-drawer-active="true"] {
   z-index: var(--layer-screen);
   overflow: hidden;
+  overflow: clip;
 }
 
 .phone-drawer-stage-elevated {

@@ -206,5 +206,5 @@ function describeForInitialFocus(element: HTMLElement): InitialFocusInfo {
  * shortcut gets no ring; one reached by Tab does.
  */
 export function focusFirstElement(container: HTMLElement | null | undefined): void {
-  pickInitialFocus(getFocusableElements(container), describeForInitialFocus)?.focus();
+  pickInitialFocus(getFocusableElements(container), describeForInitialFocus)?.focus({ preventScroll: true });
 }
