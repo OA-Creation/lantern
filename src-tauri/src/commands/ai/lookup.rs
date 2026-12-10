@@ -54,6 +54,81 @@ impl LookupMemory {
     }
 }
 
+fn query_lookup_history(
+    conn: &rusqlite::Connection,
+    terms: &[String],
+) -> Option<(i64, i64, Option<String>)> {
+    if terms.is_empty() {
+        return None;
+    }
+    let placeholders = (1..=terms.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT SUM(lookup_count),
+                MAX(last_looked_up_at),
+                (SELECT definition FROM lookup_records
+                  WHERE normalized_text IN ({placeholders}) AND definition <> ''
+                  ORDER BY last_looked_up_at DESC LIMIT 1)
+         FROM lookup_records
+         WHERE normalized_text IN ({placeholders})"
+    );
+    conn.query_row(&sql, rusqlite::params_from_iter(terms.iter()), |row| {
+        Ok((row.get::<_, Option<i64>>(0)?, row.get(1)?, row.get(2)?))
+    })
+    .ok()
+    .and_then(
+        |(times, last, definition): (Option<i64>, Option<i64>, Option<String>)| {
+            Some((times?, last?, definition))
+        },
+    )
+}
+
+fn query_vocab_memory(
+    conn: &rusqlite::Connection,
+    terms: &[String],
+) -> Option<(String, i64, Option<String>)> {
+    if terms.is_empty() {
+        return None;
+    }
+    let placeholders = (1..=terms.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT v.mastery, v.review_count, b.title
+         FROM vocab_words v
+         LEFT JOIN books b ON b.id = v.book_id
+         WHERE v.word COLLATE NOCASE IN ({placeholders})
+         ORDER BY CASE v.mastery WHEN 'mastered' THEN 0 WHEN 'familiar' THEN 1 WHEN 'learning' THEN 2 ELSE 3 END,
+                  v.updated_at DESC
+         LIMIT 1"
+    );
+    conn.query_row(&sql, rusqlite::params_from_iter(terms.iter()), |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .ok()
+}
+
+fn lemma_fallback_terms(normalized: &str) -> Vec<String> {
+    let candidates = crate::word_frequency::lemmatizer::lemma_candidates(normalized);
+    let mut terms = Vec::new();
+    let mut push = |term: String| {
+        if !term.is_empty() && term != normalized && !terms.contains(&term) {
+            terms.push(term);
+        }
+    };
+    for candidate in candidates.iter().skip(1) {
+        push(candidate.clone());
+    }
+    let primary_lemma = candidates.get(1).map(String::as_str).unwrap_or(normalized);
+    for inflection in crate::word_frequency::lemmatizer::inflections_of(primary_lemma) {
+        push(inflection);
+    }
+    terms
+}
+
 /// The user's record for a word, or `None` when they have never looked it up
 /// and never saved it.
 ///
@@ -73,41 +148,28 @@ pub(crate) fn lookup_memory(
     // One word looked up at five places is five rows: the unique key is
     // (book_id, cfi, normalized_text). Summing across them is the only way to
     // see "the fifth time"; a single row's `lookup_count` counts one position.
-    let history: Option<(i64, i64, Option<String>)> = conn
-        .query_row(
-            "SELECT SUM(lookup_count),
-                    MAX(last_looked_up_at),
-                    (SELECT definition FROM lookup_records
-                      WHERE normalized_text = ?1 AND definition <> ''
-                      ORDER BY last_looked_up_at DESC LIMIT 1)
-             FROM lookup_records
-             WHERE normalized_text = ?1",
-            rusqlite::params![normalized],
-            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .ok()
-        .and_then(
-            |(times, last, definition): (Option<i64>, Option<i64>, Option<String>)| {
-                Some((times?, last?, definition))
-            },
-        );
+    let exact = [normalized.clone()];
+    let mut history = query_lookup_history(conn, &exact);
 
     // A word saved in two books can carry two different states — marked
     // mastered in one, auto-added as `new` by a lookup in the other. The
     // furthest-along row wins: the reader already proved they know it.
-    let vocabulary: Option<(String, i64, Option<String>)> = conn
-        .query_row(
-            "SELECT v.mastery, v.review_count, b.title
-             FROM vocab_words v
-             LEFT JOIN books b ON b.id = v.book_id
-             WHERE v.word = ?1 COLLATE NOCASE
-             ORDER BY CASE v.mastery WHEN 'mastered' THEN 0 WHEN 'familiar' THEN 1 WHEN 'learning' THEN 2 ELSE 3 END,
-                      v.updated_at DESC
-             LIMIT 1",
-            rusqlite::params![normalized],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .ok();
+    let mut vocabulary = query_vocab_memory(conn, &exact);
+
+    // Fall back to shared-lemma forms when the exact spelling misses so saving
+    // or looking up "resign" / "swell" is still remembered on "resigned" /
+    // "swollen" (and vice versa).
+    if history.is_none() || vocabulary.is_none() {
+        let related = lemma_fallback_terms(&normalized);
+        if !related.is_empty() {
+            if history.is_none() {
+                history = query_lookup_history(conn, &related);
+            }
+            if vocabulary.is_none() {
+                vocabulary = query_vocab_memory(conn, &related);
+            }
+        }
+    }
 
     if history.is_none() && vocabulary.is_none() {
         return None;
@@ -440,5 +502,54 @@ mod tests {
         let kept = "辞".repeat(LOOKUP_MEMORY_DEFINITION_BYTES / "辞".len());
         assert!(block.contains(&kept), "{block}");
         assert!(!block.contains(&format!("{kept}辞")), "{block}");
+    }
+
+    #[test]
+    fn lookup_memory_associates_inflected_word_with_saved_and_looked_up_lemma() {
+        let conn = library_with_books(&["b1"]);
+        record_lookup(
+            &conn,
+            "b1",
+            "cfi/1",
+            "resign",
+            "to give up a position",
+            NOW_MS - 3 * DAY_MS,
+            2,
+        );
+        save_word(&conn, "v1", "b1", "resign", "familiar");
+
+        let block = learning_card_memory_block(&conn, "resigned", NOW_MS).unwrap();
+        assert!(block.contains("\"looked_up_times\":2"), "{block}");
+        assert!(block.contains("\"mastery\":\"familiar\""), "{block}");
+        assert!(block.contains("to give up a position"), "{block}");
+    }
+
+    #[test]
+    fn lookup_memory_associates_irregular_and_sibling_inflections_via_shared_lemma() {
+        let conn = library_with_books(&["b1"]);
+        save_word(&conn, "v1", "b1", "swell", "learning");
+        save_word(&conn, "v2", "b1", "ran", "mastered");
+        record_lookup(
+            &conn,
+            "b1",
+            "cfi/1",
+            "resigned",
+            "accepted reluctantly",
+            NOW_MS - DAY_MS,
+            1,
+        );
+
+        let swollen = lookup_memory(&conn, "swollen", NOW_MS).unwrap();
+        assert_eq!(swollen.mastery.as_deref(), Some("learning"));
+
+        let running = lookup_memory(&conn, "running", NOW_MS).unwrap();
+        assert_eq!(running.mastery.as_deref(), Some("mastered"));
+
+        let resigning = lookup_memory(&conn, "resigning", NOW_MS).unwrap();
+        assert_eq!(resigning.looked_up_times, Some(1));
+        assert_eq!(
+            resigning.previous_definition.as_deref(),
+            Some("accepted reluctantly")
+        );
     }
 }

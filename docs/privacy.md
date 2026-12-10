@@ -4,7 +4,7 @@
 
 ## 中文
 
-最后更新：2026 年 12 月 6 日。适用于 Lantern 的 Mac、Windows、iPhone 和安卓版本。
+最后更新：2026 年 12 月 10 日。适用于 Lantern 的 Mac、Windows、iPhone 和安卓版本。
 
 ### 简单说
 
@@ -23,7 +23,7 @@ API 密钥和登录令牌单独存在本机的另一个文件里，不和书库�
 
 点一个词时，Lantern 把这个词或词组（不带所在的句子）发给有道词典（dict.youdao.com）查释义。生词本等别的地方要用一个词的释义时，也会这样向有道查。同一个词，应用每次运行只查一次。
 
-- 少发：在「设置 › 学习 › 查词」下载离线词典（ECDICT，从 GitHub 下载）或导入自己的 .mdx 词典，再把「查词顺序」改成「先查离线词典」，离线词典里有的词就不再发给有道。
+- 少发：在「设置 › 学习 › 查词」下载离线词典（ECDICT，从 GitHub 下载）或导入自己的 .mdx 词典。装好后默认先查已安装的离线词典，离线词典里有的词不再发给有道，查不到时才问有道（除非你在「查词顺序」里显式选了「先查有道」）。
 - 点词时不查：关掉同一页的「单击查词」。
 
 ### 朗读
@@ -100,7 +100,7 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 
 ## English
 
-Last updated: December 6, 2026. Covers Lantern on Mac, Windows, iPhone and Android.
+Last updated: December 10, 2026. Covers Lantern on Mac, Windows, iPhone and Android.
 
 ### In short
 
@@ -119,7 +119,7 @@ API keys and sign-in tokens are kept in a separate file on the device, apart fro
 
 When you click or tap a word, Lantern sends that word or phrase (not the sentence around it) to the Youdao dictionary (dict.youdao.com) for its definition. Other places that need a word's definition, such as your vocabulary, ask Youdao the same way. Each word is asked once per app run.
 
-- To send less: in Settings › Learning › Lookup, download the offline dictionary (ECDICT, from GitHub) or import your own .mdx dictionary, then set Lookup order to Offline dictionaries first; words they have are no longer sent to Youdao.
+- To send less: in Settings › Learning › Lookup, download the offline dictionary (ECDICT, from GitHub) or import your own .mdx dictionary. Once installed, Lantern checks your offline dictionaries first by default — words they have are no longer sent to Youdao, and only misses fall back to Youdao (unless Lookup order is explicitly set to Youdao first).
 - To stop lookups on click: turn off Click to look up on the same page.
 
 ### Read-aloud

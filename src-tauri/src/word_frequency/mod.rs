@@ -138,6 +138,8 @@ use crate::db::Db;
 use crate::error::AppResult;
 use crate::sync::events::normalize_learning_term;
 
+pub mod lemmatizer;
+
 /// `<word> <rank>` per line, `#`-prefixed lines are comments. Generated —
 /// see the module doc's "Data source" section and the header of the file
 /// itself, which carries the attribution CC BY 3.0 requires.
@@ -328,8 +330,20 @@ pub fn lookup_with(forms: &FormIndex<'_>, word: &str) -> AppResult<Option<Freque
     if let Some(entry) = best {
         return Ok(Some(entry));
     }
-    for candidate in forms.related(&normalized)? {
-        if let Some(entry) = table().get(candidate) {
+    let related = forms.related(&normalized)?;
+    if !related.is_empty() {
+        for candidate in related {
+            if let Some(entry) = table().get(candidate) {
+                return Ok(Some(*entry));
+            }
+        }
+        return Ok(None);
+    }
+    for candidate in lemmatizer::lemma_candidates(&normalized)
+        .into_iter()
+        .skip(1)
+    {
+        if let Some(entry) = table().get(&candidate) {
             return Ok(Some(*entry));
         }
     }
