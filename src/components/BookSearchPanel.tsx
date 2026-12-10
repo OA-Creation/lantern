@@ -13,7 +13,7 @@ import {
   type CfiModule,
   type SearchChapterGroup,
 } from "../pages/reader/book-search";
-import type { FoliateView } from "../pages/reader/foliate-types";
+import type { FoliateSearchYield, FoliateView } from "../pages/reader/foliate-types";
 import { loadFoliateModules } from "../pages/reader/foliate-modules";
 import ProgressBar from "./ui/ProgressBar";
 
@@ -33,6 +33,78 @@ interface BookSearchPanelProps {
 const SEARCH_DEBOUNCE_MS = 400;
 
 const SCOPES: BookSearchScope[] = ["book", "highlights", "vocab"];
+
+export interface CancellableBookSearchCallbacks {
+  onProgress: (progress: number) => void;
+  onGroup: (group: SearchChapterGroup) => void;
+  onDone: () => void;
+  onError: (error: unknown) => void;
+}
+
+function abortSearchIterator(iterator: AsyncIterator<FoliateSearchYield> | null): void {
+  if (!iterator) return;
+  try {
+    void Promise.resolve(iterator.return?.()).catch(() => {});
+  } catch {
+    // Ignore synchronous teardown failures on a superseded search generator.
+  }
+}
+
+/**
+ * Consumes a `view.search()` async generator and returns a cancel handle that
+ * marks the run cancelled and immediately invokes `iterator.return?.()` so the
+ * engine stops walking remaining chapters instead of burning CPU/battery.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function startCancellableBookSearch(
+  iterator: AsyncIterator<FoliateSearchYield>,
+  callbacks: CancellableBookSearchCallbacks,
+): () => void {
+  let cancelled = false;
+  let returned = false;
+  const stopIterator = () => {
+    if (returned) return;
+    returned = true;
+    abortSearchIterator(iterator);
+  };
+
+  (async () => {
+    try {
+      while (!cancelled) {
+        const step = await iterator.next();
+        if (cancelled) {
+          stopIterator();
+          return;
+        }
+        if (step.done) {
+          callbacks.onDone();
+          return;
+        }
+        const result = step.value;
+        if (result === "done") {
+          callbacks.onDone();
+          stopIterator();
+          return;
+        }
+        if ("progress" in result) {
+          callbacks.onProgress(result.progress);
+        } else {
+          callbacks.onGroup({ label: result.label, hits: result.subitems });
+        }
+      }
+    } catch (error: unknown) {
+      if (!cancelled) {
+        callbacks.onError(error);
+      }
+    }
+  })();
+
+  return () => {
+    if (cancelled) return;
+    cancelled = true;
+    stopIterator();
+  };
+}
 
 export default function BookSearchPanel({
   open,
@@ -54,6 +126,7 @@ export default function BookSearchPanel({
   const [cfiModule, setCfiModule] = useState<CfiModule | null>(null);
   const [lastClickedCfi, setLastClickedCfi] = useState<string | null>(null);
   const searchGenerationRef = useRef(0);
+  const activeSearchIteratorRef = useRef<AsyncIterator<FoliateSearchYield> | null>(null);
 
   const { highlights } = useHighlights(bookId);
   const { words } = useDictionary(bookId);
@@ -107,14 +180,16 @@ export default function BookSearchPanel({
     return () => window.clearTimeout(timer);
   }, [query, open]);
 
-  // Runs (and cleanly supersedes) the engine search for `activeQuery`. A
-  // generation token, bumped every time this effect re-runs, is checked after
-  // every yield — the previous run's loop keeps executing in the background
-  // (an async generator has no cancel API) but stops writing to state the
-  // instant a newer query starts, so no stale results can land after it.
+  // Runs (and cleanly supersedes) the engine search for `activeQuery`. Both a
+  // generation token and the active async iterator are tracked so typing a new
+  // query, closing the panel, or unmounting marks the run cancelled and calls
+  // `iterator.return?.()` right away, terminating the background chapter walk.
   useEffect(() => {
     const view = viewRef.current;
     const generation = ++searchGenerationRef.current;
+    const previousIterator = activeSearchIteratorRef.current;
+    activeSearchIteratorRef.current = null;
+    abortSearchIterator(previousIterator);
     setRawGroups([]);
     setLastClickedCfi(null);
     setSearchProgress(null);
@@ -127,29 +202,42 @@ export default function BookSearchPanel({
       return;
     }
     setIsSearching(true);
-    (async () => {
-      try {
-        for await (const result of view.search({ query: activeQuery })) {
-          if (searchGenerationRef.current !== generation) return;
-          if (result === "done") {
-            setIsSearching(false);
-            setSearchProgress(null);
-            return;
-          }
-          if ("progress" in result) {
-            setSearchProgress(result.progress);
-          } else {
-            setRawGroups((prev) => [...prev, { label: result.label, hits: result.subitems }]);
-          }
+    const iterator = view.search({ query: activeQuery });
+    activeSearchIteratorRef.current = iterator;
+    const cancel = startCancellableBookSearch(iterator, {
+      onProgress: (progress) => {
+        if (searchGenerationRef.current !== generation) return;
+        setSearchProgress(progress);
+      },
+      onGroup: (group) => {
+        if (searchGenerationRef.current !== generation) return;
+        setRawGroups((prev) => [...prev, group]);
+      },
+      onDone: () => {
+        if (activeSearchIteratorRef.current === iterator) {
+          activeSearchIteratorRef.current = null;
         }
-      } catch (error: unknown) {
+        if (searchGenerationRef.current !== generation) return;
+        setIsSearching(false);
+        setSearchProgress(null);
+      },
+      onError: (error) => {
+        if (activeSearchIteratorRef.current === iterator) {
+          activeSearchIteratorRef.current = null;
+        }
         if (searchGenerationRef.current === generation) {
           setIsSearching(false);
           setSearchProgress(null);
         }
         logIgnoredError("reader.book-search", error);
+      },
+    });
+    return () => {
+      if (activeSearchIteratorRef.current === iterator) {
+        activeSearchIteratorRef.current = null;
       }
-    })();
+      cancel();
+    };
   }, [activeQuery, open, viewRef]);
 
   const scopeLocations = useMemo(() => {

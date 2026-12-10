@@ -170,7 +170,8 @@ export function markTypographyIndentExceptions(doc: Document): void {
     const previousSibling = paragraph.previousElementSibling;
     const noIndent = paragraph === firstParagraph
       || neverIndent.has(paragraph)
-      || (previousSibling !== null && HEADING_OR_RULE_TAGS.has(normalizedTagName(previousSibling)));
+      || (previousSibling !== null && HEADING_OR_RULE_TAGS.has(normalizedTagName(previousSibling)))
+      || hasLeadingFullwidthIndent(paragraph.textContent);
     paragraph.classList.toggle(TYPOGRAPHY_NO_INDENT_PARAGRAPH_CLASS, noIndent);
     paragraph.classList.toggle(
       TYPOGRAPHY_BLANK_BLOCK_CLASS,
@@ -222,6 +223,49 @@ export function isPublisherAlignedValue(textAlign: string): boolean {
   return textAlign === "center" || textAlign === "right" || textAlign === "end";
 }
 
+const LEADING_FULLWIDTH_INDENT = /^[ \t\r\n]*\u3000{2,}/;
+const LANG_SAMPLE_MAX_CHARS = 2000;
+
+/**
+ * Legacy CJK EPUBs often bake two full-width ideographic spaces (`\u3000\u3000`)
+ * directly into each paragraph; adding `text-indent: 2em` on top doubles it to 4em.
+ */
+export function hasLeadingFullwidthIndent(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return LEADING_FULLWIDTH_INDENT.test(text);
+}
+
+/**
+ * Infers a coarse script language (`"zh"`, `"ja"`, `"ko"`, `"en"`) from a chapter
+ * prose sample when a broken EPUB omits `<html lang>`. Returns `null` for empty,
+ * numeric, or non-matching scripts (e.g. Cyrillic/Arabic) to avoid mis-tagging.
+ */
+export function inferDocumentLanguage(sample: string): "zh" | "ja" | "ko" | "en" | null {
+  const slice = sample.length > LANG_SAMPLE_MAX_CHARS
+    ? sample.slice(0, LANG_SAMPLE_MAX_CHARS)
+    : sample;
+  const totalLetters = slice.match(/\p{L}/gu)?.length ?? 0;
+  if (totalLetters === 0) return null;
+  const han = slice.match(/\p{Script=Han}/gu)?.length ?? 0;
+  const kana = slice.match(/\p{Script=Hiragana}|\p{Script=Katakana}/gu)?.length ?? 0;
+  const hangul = slice.match(/\p{Script=Hangul}/gu)?.length ?? 0;
+  const latin = slice.match(/\p{Script=Latin}/gu)?.length ?? 0;
+  const cjk = han + kana + hangul;
+  if (cjk > 0 && cjk * 2 >= latin && cjk * 2 >= totalLetters - cjk) {
+    if (hangul > 0 && hangul >= kana && (hangul >= han || hangul / cjk >= 0.2)) {
+      return "ko";
+    }
+    if (kana > 0 && (kana >= han || kana / (han + kana) >= 0.08)) {
+      return "ja";
+    }
+    if (han > 0) return "zh";
+  }
+  if (latin > 0 && latin * 2 >= totalLetters) {
+    return "en";
+  }
+  return null;
+}
+
 interface PublisherTypographyRead {
   element: HTMLElement;
   inlineDiv: boolean;
@@ -229,6 +273,7 @@ interface PublisherTypographyRead {
   hangingIndent: boolean;
   dropCap: boolean;
   dropCapLineHeight: string;
+  fullwidthIndent: boolean;
 }
 
 /**
@@ -280,6 +325,11 @@ export function stampPublisherTypography(doc: Document): void {
   const restoreText = readerStyle?.textContent ?? null;
   if (readerStyle) readerStyle.textContent = "";
   const reads: PublisherTypographyRead[] = [];
+  const root = doc.documentElement ?? null;
+  const needsLang = Boolean(root && !root.lang?.trim());
+  const xmlLang = needsLang ? (root?.getAttribute?.("xml:lang")?.trim() || "") : "";
+  const langSamples: string[] = [];
+  let langSampleLen = 0;
   try {
     // Pass 1 — read only. `querySelector`/`localName` are DOM-tree lookups,
     // not layout reads, so the inline-div test is free to sit here.
@@ -297,8 +347,14 @@ export function stampPublisherTypography(doc: Document): void {
           hangingIndent: false,
           dropCap: false,
           dropCapLineHeight: "",
+          fullwidthIndent: false,
         });
         continue;
+      }
+      const text = element.textContent ?? "";
+      if (needsLang && !xmlLang && langSampleLen < LANG_SAMPLE_MAX_CHARS && text) {
+        langSamples.push(text);
+        langSampleLen += text.length;
       }
       const paragraphStyle = view.getComputedStyle(element);
       const firstLetter = view.getComputedStyle(element, "::first-letter");
@@ -313,15 +369,29 @@ export function stampPublisherTypography(doc: Document): void {
           parsePx(paragraphStyle.fontSize),
         ),
         dropCapLineHeight: firstLetter.lineHeight,
+        fullwidthIndent: hasLeadingFullwidthIndent(text),
       });
     }
+    const inferredLang = needsLang
+      ? (xmlLang || inferDocumentLanguage(
+        langSampleLen >= 20
+          ? langSamples.join("\n")
+          : (doc.body?.textContent ?? langSamples.join("\n")),
+      ))
+      : null;
     // Pass 2 — write only.
+    if (root && inferredLang) {
+      root.lang = inferredLang;
+    }
     for (const read of reads) {
       const { element } = read;
       element.classList.toggle(TYPOGRAPHY_INLINE_DIV_CLASS, read.inlineDiv);
       element.classList.toggle(TYPOGRAPHY_PUBLISHER_ALIGNED_CLASS, read.publisherAligned);
       element.classList.toggle(TYPOGRAPHY_HANGING_INDENT_CLASS, read.hangingIndent);
       element.classList.toggle(TYPOGRAPHY_DROP_CAP_PARAGRAPH_CLASS, read.dropCap);
+      if (read.fullwidthIndent) {
+        element.classList.add(TYPOGRAPHY_NO_INDENT_PARAGRAPH_CLASS);
+      }
       if (read.dropCap) {
         element.style.setProperty(TYPOGRAPHY_DROP_CAP_LINE_HEIGHT_VAR, read.dropCapLineHeight);
       } else {
