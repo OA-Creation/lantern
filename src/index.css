@@ -348,6 +348,31 @@
   }
 }
 
+/* Phone landscape (e.g. iPhone 852×393) clears the 48rem `md:` width query
+ * while `useIsNarrow()` keeps the phone shell (`PhoneDrawer` + `TabBar` +
+ * phone reader chrome). Mirror the phone page gutter, hide the desktop-only
+ * `md:flex` header search pill (which also carries a desktop shortcut badge),
+ * and keep scroll/reader surfaces clear of the horizontal Dynamic Island /
+ * notch safe insets (`--native-safe-left` / `--native-safe-right`). */
+@media (max-height: 500px) and (pointer: coarse) {
+  :root {
+    --spacing-page: 16px;
+  }
+  .phone-drawer-root button.toolbar-search.hidden {
+    display: none;
+  }
+  .phone-drawer-root > .bg-bg-page:not(.fixed),
+  [data-reader-stage] > .shrink-0 > header,
+  [data-reader-stage] > .relative.flex.flex-1.overflow-hidden {
+    padding-left: var(--spacing-safe-left);
+    padding-right: var(--spacing-safe-right);
+  }
+  [data-reader-stage] > footer > .h-6 > button {
+    padding-left: max(16px, var(--spacing-safe-left));
+    padding-right: max(16px, var(--spacing-safe-right));
+  }
+}
+
 /* ══════════════════════════════════════════════════════════════════════
  * Glass: the floating bars, and nothing else
  *
@@ -640,6 +665,14 @@
   .segmented > button:focus-visible {
     outline: 2px solid var(--color-accent);
     outline-offset: 1px;
+  }
+  @media (pointer: coarse) {
+    .segmented {
+      height: 42px;
+    }
+    .segmented > button {
+      height: 36px;
+    }
   }
 
   /* A phone page has no rule under its header either: its list fades out over
@@ -1385,6 +1418,15 @@ html:not([data-focus-source="keyboard"]) :focus {
   textarea,
   select {
     font-size: 16px;
+  }
+
+  /* Give range sliders a 36px touch target band on coarse pointers while
+   * keeping the painted track visually slender via `background-clip`. */
+  input[type="range"] {
+    height: 36px;
+    padding-top: 15px;
+    padding-bottom: 15px;
+    background-clip: content-box;
   }
 }
 

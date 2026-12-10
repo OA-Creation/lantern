@@ -68,7 +68,7 @@ import {
 import Spinner from "./ui/Spinner";
 
 const sliderClass =
-  "w-full h-1 cursor-pointer appearance-none rounded-full bg-border [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3.5 [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-bg-surface [&::-webkit-slider-thumb]:border [&::-webkit-slider-thumb]:border-border [&::-webkit-slider-thumb]:shadow-sm";
+  "w-full h-1 touch:h-9 cursor-pointer appearance-none rounded-full bg-border [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3.5 [&::-webkit-slider-thumb]:h-3.5 touch:[&::-webkit-slider-thumb]:size-5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-bg-surface [&::-webkit-slider-thumb]:border [&::-webkit-slider-thumb]:border-border [&::-webkit-slider-thumb]:shadow-sm";
 
 export type ReadingMode = "scrolling" | "paginated";
 export type PageColumns = 1 | 2;
@@ -580,7 +580,7 @@ function ReaderSettings({
         <button
           type="button"
           disabled={scopeBusy}
-          className="underline decoration-accent underline-offset-2 hover:text-accent-text disabled:opacity-50"
+          className="underline decoration-accent underline-offset-2 hover:text-accent-text disabled:opacity-50 touch:inline-flex touch:min-h-9 touch:items-center touch:px-1"
           onClick={() => void restoreOverrides(
             [perBookSettingKeys[key]],
             t("readerSettings.scope.restoredOne", { setting: settingLabel(key) }),
@@ -634,7 +634,7 @@ function ReaderSettings({
       scroll={false}
       sheetRef={(node) => { popoverRef.current = node; }}
     >
-      <div data-reader-settings className="flex min-h-0 flex-1 flex-col">{content}</div>
+      <div data-reader-settings className="flex min-h-0 flex-1 flex-col pl-safe-left pr-safe-right">{content}</div>
     </BottomSheet>
   );
 
@@ -755,8 +755,8 @@ function ReaderSettings({
             </p>
             {scopeError && <p role="alert" className="mt-3 text-caption text-danger-text">{t("readerSettings.scope.actionFailed")}</p>}
             <div className="mt-4 flex gap-2">
-              <button type="button" className="h-9 flex-1 rounded-full border border-border text-caption hover:bg-bg-input" onClick={() => setScopeView("manage")}>{t("common.back")}</button>
-              <button type="button" disabled={scopeBusy} className="h-9 flex-1 rounded-full bg-accent px-2 text-caption font-medium text-on-accent disabled:opacity-50" onClick={() => void promoteOverrides()}>
+              <button type="button" className="h-9 flex-1 rounded-full border border-border text-caption hover:bg-bg-input touch:h-11" onClick={() => setScopeView("manage")}>{t("common.back")}</button>
+              <button type="button" disabled={scopeBusy} className="h-9 flex-1 rounded-full bg-accent px-2 text-caption font-medium text-on-accent disabled:opacity-50 touch:h-11" onClick={() => void promoteOverrides()}>
                 {scopeBusy ? <Spinner size="md" className="mx-auto" /> : t("readerSettings.scope.confirmPromote")}
               </button>
             </div>
@@ -817,7 +817,7 @@ function ReaderSettings({
             </div>
             <div className="shrink-0 border-t border-border bg-bg-surface px-4 pb-3 pt-2.5 shadow-[0_-8px_20px_rgba(60,45,20,0.04)]">
               <p className="mb-2 text-center text-caption text-text-muted">{selectedCount > 0 ? t("readerSettings.scope.selectionTotal", { selected: selectedCount, total: conflicts.length }) : t("readerSettings.scope.noneSelected")}</p>
-              <button type="button" className="h-9 w-full rounded-full bg-accent text-caption font-medium text-on-accent" onClick={() => setScopeView("confirm")}>{t("readerSettings.scope.confirmSelection", { count: selectedCount })}</button>
+              <button type="button" className="h-9 w-full rounded-full bg-accent text-caption font-medium text-on-accent touch:h-11" onClick={() => setScopeView("confirm")}>{t("readerSettings.scope.confirmSelection", { count: selectedCount })}</button>
             </div>
           </>
         )}
@@ -899,7 +899,7 @@ function ReaderSettings({
         <div className="flex h-[44px] items-center">
         <button
           onClick={() => update({ fontSize: Math.max(FONT_SIZE_MIN, settings.fontSize - fontSizeStep) })}
-          className="flex-1 flex items-center justify-center h-7 border-r border-border cursor-pointer text-text-primary hover:bg-bg-input"
+          className="flex-1 flex items-center justify-center h-7 touch:h-11 border-r border-border cursor-pointer text-text-primary hover:bg-bg-input"
         >
           <span className="text-callout font-medium">A-</span>
         </button>
@@ -908,7 +908,7 @@ function ReaderSettings({
         </span>
         <button
           onClick={() => update({ fontSize: Math.min(FONT_SIZE_MAX, settings.fontSize + fontSizeStep) })}
-          className="flex-1 flex items-center justify-center h-9 border-l border-border cursor-pointer text-text-primary hover:bg-bg-input"
+          className="flex-1 flex items-center justify-center h-9 touch:h-11 border-l border-border cursor-pointer text-text-primary hover:bg-bg-input"
         >
           <span className="text-headline font-medium tracking-[-0.45px]">A+</span>
         </button>
@@ -922,7 +922,7 @@ function ReaderSettings({
           <button
             key={theme.id}
             onClick={() => update({ theme: theme.id })}
-            className="flex flex-col items-center gap-1.5 cursor-pointer"
+            className="flex flex-col items-center gap-1.5 cursor-pointer touch:min-h-11 touch:min-w-10 touch:justify-center"
           >
             <div
               className={`size-8 rounded-full ${theme.color} flex items-center justify-center ${
@@ -990,7 +990,7 @@ function ReaderSettings({
                 {settings.lineSpacing}
                 <button
                   type="button"
-                  className="text-caption text-accent-text underline underline-offset-2"
+                  className="text-caption text-accent-text underline underline-offset-2 touch:inline-flex touch:min-h-9 touch:items-center touch:px-2"
                   onClick={() => update({ lineSpacing: "auto" })}
                 >
                   {t("readerSettings.lineSpacingAuto")}
@@ -1167,7 +1167,7 @@ function ReaderSettings({
             />
           </div>
           {passiveVocabAvailable && onOpenPassiveVocabSettings && (
-            <button type="button" onClick={onOpenPassiveVocabSettings} className="mt-2 -ml-2 h-7 px-2 rounded-full text-caption text-accent-text hover:bg-accent-bg">
+            <button type="button" onClick={onOpenPassiveVocabSettings} className="mt-2 -ml-2 h-7 px-2 rounded-full text-caption text-accent-text hover:bg-accent-bg touch:h-10">
               {t("readerSettings.passiveVocabSettings")}
             </button>
           )}
@@ -1205,7 +1205,7 @@ function ReaderSettings({
                 <button
                   type="button"
                   disabled={clearLookupBusy}
-                  className="h-8 px-2 rounded-full text-caption text-text-muted hover:bg-bg-input disabled:opacity-50"
+                  className="h-8 px-2 rounded-full text-caption text-text-muted hover:bg-bg-input disabled:opacity-50 touch:h-10"
                   onClick={() => {
                     setClearLookupConfirm(false);
                     setClearLookupError(false);
@@ -1216,7 +1216,7 @@ function ReaderSettings({
                 <button
                   type="button"
                   disabled={clearLookupBusy}
-                  className="h-8 px-2 rounded-full inline-flex items-center gap-1.5 text-caption text-danger-text hover:bg-danger-bg disabled:opacity-50"
+                  className="h-8 px-2 rounded-full inline-flex items-center gap-1.5 text-caption text-danger-text hover:bg-danger-bg disabled:opacity-50 touch:h-10"
                   onClick={async () => {
                     setClearLookupBusy(true);
                     setClearLookupError(false);
@@ -1238,7 +1238,7 @@ function ReaderSettings({
           ) : (
             <button
               type="button"
-              className="h-8 -mx-2 px-2 rounded-full inline-flex items-center gap-2 text-caption text-danger-text hover:bg-danger-bg"
+              className="h-8 -mx-2 px-2 rounded-full inline-flex items-center gap-2 text-caption text-danger-text hover:bg-danger-bg touch:h-10"
               onClick={() => setClearLookupConfirm(true)}
             >
               <Trash2 size={14} />
