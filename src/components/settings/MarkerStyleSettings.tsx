@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Presence } from "../presence";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, Info, Pipette } from "../icons.ts";
+import { AlertTriangle, ChevronRight, Info, Pipette } from "../icons.ts";
 import { useTranslation } from "react-i18next";
-import Row, { SettingsGroup } from "./SettingsRow";
+import Row, { SettingsGroup, SettingsNotice } from "./SettingsRow";
+import Button from "../ui/Button";
+import DisclosureSummary from "../ui/Disclosure";
 import Segmented from "../ui/Segmented";
 import Chip from "../ui/Chip";
 import DetailedHint from "../ui/DetailedHint";
+import { openSettings } from "../settings-open";
+import { vocabAidCopy } from "./vocab-aid-presets";
 import {
   MARKER_COLOR_PRESETS,
   effectiveAutomaticMarkerStyle,
@@ -53,6 +57,8 @@ interface MarkerStyleSettingsProps {
    */
   lookupNeverFade: boolean;
   onLookupNeverFadeChange: (value: boolean) => void;
+  /** Jump directly to Reading › Reading aids where vocabulary aids are unified. */
+  onOpenReadingAids?: () => void;
 }
 
 /** Which of the two styles the controls below the sample are editing. */
@@ -458,6 +464,8 @@ function VisibilitySection({
   onChange: (value: MarkerVisibility) => void;
   lookupNeverFade: boolean;
   onLookupNeverFadeChange: (value: boolean) => void;
+  /** Jump directly to Reading › Reading aids where vocabulary aids are unified. */
+  onOpenReadingAids?: () => void;
 }) {
   const { t } = useTranslation();
   // The same reasoning the collision chips use: these sit on the settings panel
@@ -555,8 +563,10 @@ export default function MarkerStyleSettings({
   onVisibilityChange,
   lookupNeverFade,
   onLookupNeverFadeChange,
+  onOpenReadingAids,
 }: MarkerStyleSettingsProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const aidCopy = vocabAidCopy(i18n.language);
   const [customFonts, setCustomFonts] = useState<CustomFontRecord[]>([]);
   const [editing, setEditing] = useState<EditTarget>("manual");
 
@@ -595,6 +605,17 @@ export default function MarkerStyleSettings({
     // has no mark to demonstrate.
     familiar: visibility.showLearningMarkers ? systemMarkCss(systemMark.familiar, backdrop) : undefined,
   });
+
+  const visibilitySummary = markerVisibilitySummary(visibility);
+  const visibilitySummaryLabel = visibilitySummary.state === "all"
+    ? t("settings.tools.markers.visibility.summaryAll", { total: visibilitySummary.total })
+    : visibilitySummary.state === "none"
+      ? t("settings.tools.markers.visibility.summaryNone")
+      : t("settings.tools.markers.visibility.summaryPartial", {
+          shown: visibilitySummary.shown,
+          total: visibilitySummary.total,
+        });
+  const jumpToReadingAids = onOpenReadingAids ?? (() => openSettings({ section: "reading", view: "aids" }));
 
   return (
     <div>
@@ -671,55 +692,92 @@ export default function MarkerStyleSettings({
 
       {editable && <StyleControls value={edited} onChange={applyEdit} />}
 
-      <SettingsGroup
-        footnote={customFonts.length === 0 ? t("settings.tools.markers.customFontHint") : undefined}
-      >
-        <Row
-          title={t("settings.tools.markers.layoutAffecting")}
-          hint={t("settings.tools.markers.layoutAffectingShort")}
-          control={(
-            <Toggle
-              label={t("settings.tools.markers.layoutAffecting")}
-              checked={value.layoutAffectingMarkers}
-              onChange={(layoutAffectingMarkers) => onChange({ ...value, layoutAffectingMarkers })}
-            />
+      {/* Cross-link to Reading › Reading aids so vocabulary aid controls stay
+          unified in one primary home instead of duplicating top-level switches. */}
+      <SettingsGroup>
+        <SettingsNotice
+          tone="neutral"
+          className="max-md:flex-wrap"
+          action={(
+            <Button variant="ghost" size="sm" onClick={jumpToReadingAids}>
+              {aidCopy.markersOpenAidsAction}
+              <ChevronRight size={14} />
+            </Button>
           )}
         >
-          <DetailedHint className="settings-row-extra pb-2" detail={t("settings.tools.markers.layoutAffectingHint")} />
-        </Row>
-        {lookupRow}
+          <span className="text-caption leading-5 text-text-secondary" data-markers-aids-link="">
+            {aidCopy.markersUnifiedNotice}
+          </span>
+        </SettingsNotice>
       </SettingsGroup>
 
-      {/* Directly under the lookup switch, the other question about when a
-          mark appears at all rather than what it looks like. */}
-      <VisibilitySection
-        visibility={visibility}
-        automatic={automatic}
-        onChange={onVisibilityChange}
-        lookupNeverFade={lookupNeverFade}
-        onLookupNeverFadeChange={onLookupNeverFadeChange}
-      />
-
-      <SettingsGroup>
-        <Row
-          title={t("settings.tools.markers.wordScope")}
-          hint={t("settings.tools.markers.wordScopeHint")}
-          control={(
-            <Select
-              className={ROW_CONTROL_WIDTH}
-              value={value.wordMatchScope}
-              onChange={(scope) => {
-                onChange({ ...value, wordMatchScope: scope as MarkerStyleConfig["wordMatchScope"] });
-              }}
-              options={[
-                { value: "current", label: t("settings.tools.markers.currentOnly") },
-                { value: "book", label: t("settings.tools.markers.sameWordsInBook") },
-                { value: "forms", label: t("settings.tools.markers.sameWordForms") },
-              ]}
+      {/* Vocabulary-mark visibility & fade behavior: folded behind a disclosure
+          here because Reading › Reading aids now owns the primary presets. */}
+      <section className="settings-group" data-marker-visibility-disclosure="">
+        <details className="group">
+          <DisclosureSummary className="px-1 py-2 text-caption font-medium text-text-secondary hover:text-text-primary">
+            <span>{aidCopy.markersVisibilityDisclosure}</span>
+            <span className="ml-2 font-normal tabular-nums text-text-muted">{visibilitySummaryLabel}</span>
+          </DisclosureSummary>
+          <div className="mt-1">
+            {lookupRow && <SettingsGroup>{lookupRow}</SettingsGroup>}
+            <VisibilitySection
+              visibility={visibility}
+              automatic={automatic}
+              onChange={onVisibilityChange}
+              lookupNeverFade={lookupNeverFade}
+              onLookupNeverFadeChange={onLookupNeverFadeChange}
             />
-          )}
-        />
-      </SettingsGroup>
+          </div>
+        </details>
+      </section>
+
+      {/* Secondary layout & word-matching scope options: folded behind a
+          disclosure so the page stays focused on visual marker appearance. */}
+      <section className="settings-group" data-marker-advanced-disclosure="">
+        <details className="group">
+          <DisclosureSummary className="px-1 py-2 text-caption font-medium text-text-secondary hover:text-text-primary">
+            {aidCopy.markersAdvancedDisclosure}
+          </DisclosureSummary>
+          <div className="mt-1">
+            <SettingsGroup
+              footnote={customFonts.length === 0 ? t("settings.tools.markers.customFontHint") : undefined}
+            >
+              <Row
+                title={t("settings.tools.markers.layoutAffecting")}
+                hint={t("settings.tools.markers.layoutAffectingShort")}
+                control={(
+                  <Toggle
+                    label={t("settings.tools.markers.layoutAffecting")}
+                    checked={value.layoutAffectingMarkers}
+                    onChange={(layoutAffectingMarkers) => onChange({ ...value, layoutAffectingMarkers })}
+                  />
+                )}
+              >
+                <DetailedHint className="settings-row-extra pb-2" detail={t("settings.tools.markers.layoutAffectingHint")} />
+              </Row>
+              <Row
+                title={t("settings.tools.markers.wordScope")}
+                hint={t("settings.tools.markers.wordScopeHint")}
+                control={(
+                  <Select
+                    className={ROW_CONTROL_WIDTH}
+                    value={value.wordMatchScope}
+                    onChange={(scope) => {
+                      onChange({ ...value, wordMatchScope: scope as MarkerStyleConfig["wordMatchScope"] });
+                    }}
+                    options={[
+                      { value: "current", label: t("settings.tools.markers.currentOnly") },
+                      { value: "book", label: t("settings.tools.markers.sameWordsInBook") },
+                      { value: "forms", label: t("settings.tools.markers.sameWordForms") },
+                    ]}
+                  />
+                )}
+              />
+            </SettingsGroup>
+          </div>
+        </details>
+      </section>
     </div>
   );
 }

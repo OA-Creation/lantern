@@ -44,6 +44,7 @@ import {
   type MarkerVisibility,
 } from "../mark-palette";
 import { notifyReadingAssistanceSettingsChanged } from "../reading-assistance-events";
+import { openSettings } from "../settings-open";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import {
   addPendingWrites,
@@ -722,6 +723,7 @@ export default function ToolsSettings({
               setLookupMarkersNeverFade(enabled);
               persistLegacy("lookup_markers_never_fade", String(enabled));
             }}
+            onOpenReadingAids={() => openSettings({ section: "reading", view: "aids" })}
             lookupRow={(
               <Row
                 title={t("settings.tools.autoHighlightLookupWords")}

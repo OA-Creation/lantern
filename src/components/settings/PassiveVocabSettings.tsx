@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import Row, { SettingsGroup, SettingsSubPageHeader } from "./SettingsRow";
+import DisclosureSummary from "../ui/Disclosure";
 import { PanelRightOpen } from "../icons.ts";
 import Toggle from "../ui/Toggle";
 import Stepper from "../ui/Stepper";
 import { nextRadioIndex } from "../ui/radio-group";
+import { vocabAidCopy } from "./vocab-aid-presets";
 import {
   PASSIVE_VOCAB_MAX_LIMIT,
   PASSIVE_VOCAB_MIN_LIMIT,
@@ -97,7 +99,8 @@ export default function PassiveVocabSettings({
   onBack,
   onPreviewChange,
 }: PassiveVocabSettingsProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const aidCopy = vocabAidCopy(i18n.language);
   const [passive, setPassive] = useState<PassiveVocabSettingsValue>(() => parsePassiveVocabSettings(settings));
   const [saveFailed, setSaveFailed] = useState(false);
   // The preview is the point of this page, so it starts open rather than
@@ -237,32 +240,43 @@ export default function PassiveVocabSettings({
             </div>
           </SettingsGroup>
 
-          {/* How many definitions one screen may carry */}
+          {/* Per-screen limit and mastery fade stages live behind a disclosure so
+              this sub-page stays focused on visual layout and live preview. */}
           <SettingsGroup footnote={`${t("settings.passiveVocab.privacyTitle")} · ${t("settings.passiveVocab.privacyBody")}`}>
-            <Row
-              title={t("settings.passiveVocab.limit")}
-              hint={t("settings.passiveVocab.limitHint")}
-              control={(
-                // A count, not a density: the reader is choosing how many
-                // definitions they will actually see.
-                <Stepper
-                  label={t("settings.passiveVocab.limit")}
-                  min={PASSIVE_VOCAB_MIN_LIMIT}
-                  max={PASSIVE_VOCAB_MAX_LIMIT}
-                  value={passive.limit}
-                  onChange={(limit) => update({ limit })}
-                />
-              )}
-            >
-            {/* The three stages, stated once. Without this the marker stage
-                looks like a bug the first time a definition turns into a dotted
-                line on its own. */}
-            <ul className="settings-row-extra grid gap-1 pb-2.5">
-              <li className="text-caption leading-[17px] text-text-muted">{t("settings.passiveVocab.stageDefinition")}</li>
-              <li className="text-caption leading-[17px] text-text-muted">{t("settings.passiveVocab.stageMarker")}</li>
-              <li className="text-caption leading-[17px] text-text-muted">{t("settings.passiveVocab.stageNone")}</li>
-            </ul>
-            </Row>
+            <details className="group" data-passive-vocab-fine-tune="">
+              <DisclosureSummary className="px-1 py-2 text-caption font-medium text-text-secondary hover:text-text-primary">
+                <span>{aidCopy.passiveFineTuneLabel}</span>
+                <span className="ml-2 font-normal text-text-muted">
+                  {t("settings.passiveVocab.summaryLimit", { count: passive.limit })}
+                </span>
+              </DisclosureSummary>
+              <div className="mt-1">
+                <Row
+                  title={t("settings.passiveVocab.limit")}
+                  hint={t("settings.passiveVocab.limitHint")}
+                  control={(
+                    // A count, not a density: the reader is choosing how many
+                    // definitions they will actually see.
+                    <Stepper
+                      label={t("settings.passiveVocab.limit")}
+                      min={PASSIVE_VOCAB_MIN_LIMIT}
+                      max={PASSIVE_VOCAB_MAX_LIMIT}
+                      value={passive.limit}
+                      onChange={(limit) => update({ limit })}
+                    />
+                  )}
+                >
+                  {/* The three stages, stated once. Without this the marker stage
+                      looks like a bug the first time a definition turns into a dotted
+                      line on its own. */}
+                  <ul className="settings-row-extra grid gap-1 pb-2.5">
+                    <li className="text-caption leading-[17px] text-text-muted">{t("settings.passiveVocab.stageDefinition")}</li>
+                    <li className="text-caption leading-[17px] text-text-muted">{t("settings.passiveVocab.stageMarker")}</li>
+                    <li className="text-caption leading-[17px] text-text-muted">{t("settings.passiveVocab.stageNone")}</li>
+                  </ul>
+                </Row>
+              </div>
+            </details>
           </SettingsGroup>
         </>
       ) : (
