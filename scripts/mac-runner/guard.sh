@@ -34,8 +34,9 @@
 #      Typing alone never holds a job back. A job that
 #      finds the Mac busy with nothing of ours running waits up to ten
 #      minutes for it to calm down, then runs anyway.
-#    - `mac-ci-turn <command>` (turn.sh) takes a place for something run by
-#      hand and goes ahead of every waiting job; `--alone` takes the whole Mac.
+#    - `mac-ci-turn <command>` (turn.sh) takes a build place by default
+#      (`--window`: the window place; `--alone`: the whole Mac) and goes
+#      ahead of every waiting job.
 #    - Each job is told how many cores to compile on (file `cores`: half by
 #      default, `all`, or a number; CARGO_BUILD_JOBS and friends, through
 #      GITHUB_ENV), so that CAP jobs together fill the Mac, not several times
@@ -97,7 +98,7 @@ if [ "${GITHUB_JOB:-}" = mac-health ]; then
 fi
 case "$LANE" in build | window) ;; *) LANE=window ;; esac
 CAP=$(cat "$CAP_FILE" 2>/dev/null)
-case "$CAP" in [1-9]) ;; *) CAP=2 ;; esac
+case "$CAP" in [1-9] | [1-9][0-9]) ;; *) CAP=2 ;; esac
 KEY=$(printf %s "$REPO" | tr -c 'A-Za-z0-9._-' '_')
 
 # ---- what the Mac is doing --------------------------------------------------
@@ -321,7 +322,7 @@ my_turn() {
 }
 # May this job start now? Sets WAITING_FOR when it may not.
 free_now() {
-  local running window_waiting build_waiting last
+  local running window_waiting build_waiting last local_build local_window local_need_win local_need
   tally
   look
   running=$((N_BUILD + N_WINDOW))
@@ -332,14 +333,20 @@ free_now() {
   if [ "$(count "$STATE"/want.alone.* "$STATE"/want-excl.*)" != 0 ]; then
     WAITING_FOR="a run that needs the whole Mac, ahead in the queue"; return 1
   fi
+  local_build=$(count "$STATE"/want.build.L*)
+  local_window=$(count "$STATE"/want.window.L*)
+  local_need_win=0
+  [ "$local_window" != 0 ] && [ "$N_WINDOW" = 0 ] && local_need_win=1
+  local_need=$((local_build + local_need_win))
   # Only jobs that rank at least as well as this one can hold it back.
-  window_waiting=$(($(count "$STATE"/want.window.L*) + $(waiting noworse window)))
+  window_waiting=$(waiting noworse window)
   build_waiting=$(waiting noworse build)
   last=$(cat "$STATE/turn.lane" 2>/dev/null)
   if [ "$LANE" = window ]; then
-    if [ "$(count "$STATE"/want.window.L*)" != 0 ]; then WAITING_FOR="a local run (mac-ci-turn) ahead in the queue"; return 1; fi
+    if [ "$local_window" != 0 ]; then WAITING_FOR="a local run (mac-ci-turn) ahead in the queue"; return 1; fi
     if [ "$N_WINDOW" != 0 ]; then WAITING_FOR="the window lane"; return 1; fi
     if [ "$running" -ge "$CAP_NOW" ]; then WAITING_FOR="a free place (${WHY:-$CAP at a time})"; return 1; fi
+    if [ $((running + local_build)) -ge "$CAP_NOW" ]; then WAITING_FOR="a local run (mac-ci-turn) ahead in the queue"; return 1; fi
     # With one place for everything, the lanes take turns too.
     if [ "$CAP_NOW" = 1 ] && [ "$build_waiting" != 0 ] && [ "$last" = window ]; then
       WAITING_FOR="a build job whose turn it is (${WHY:-one at a time})"; return 1
@@ -348,11 +355,12 @@ free_now() {
     # A window job that could start as soon as a place is free keeps one
     # place: two builds in a row would otherwise shut it out for good.
     local keep=0
-    [ "$window_waiting" != 0 ] && [ "$N_WINDOW" = 0 ] && keep=1
-    [ "$CAP_NOW" = 1 ] && [ "$last" != build ] && [ "$(count "$STATE"/want.window.L*)" = 0 ] && keep=0
-    if [ $((running + keep)) -ge "$CAP_NOW" ]; then
-      if [ "$keep" = 1 ] && [ "$running" -lt "$CAP_NOW" ]; then WAITING_FOR="a window job ahead in the queue"
-      else WAITING_FOR="a free place (${WHY:-$CAP at a time})"; fi
+    [ "$window_waiting" != 0 ] && [ "$N_WINDOW" = 0 ] && [ "$local_need_win" = 0 ] && keep=1
+    [ "$CAP_NOW" = 1 ] && [ "$last" != build ] && keep=0
+    if [ $((running + local_need + keep)) -ge "$CAP_NOW" ]; then
+      if [ "$running" -ge "$CAP_NOW" ]; then WAITING_FOR="a free place (${WHY:-$CAP at a time})"
+      elif [ $((running + local_need)) -ge "$CAP_NOW" ]; then WAITING_FOR="a local run (mac-ci-turn) ahead in the queue"
+      else WAITING_FOR="a window job ahead in the queue"; fi
       return 1
     fi
   fi
@@ -362,7 +370,7 @@ free_now() {
   # the window lane is taken.)
   local other_lane=build
   [ "$LANE" = build ] && other_lane=window
-  if [ $((running + 1)) -ge "$CAP_NOW" ] && [ "$(waiting better "$other_lane")" != 0 ] &&
+  if [ $((running + local_need + 1)) -ge "$CAP_NOW" ] && [ "$(waiting better "$other_lane")" != 0 ] &&
     { [ "$other_lane" = build ] || [ "$N_WINDOW" = 0 ]; }; then
     WAITING_FOR="a $other_lane job of a repository that goes first"; return 1
   fi

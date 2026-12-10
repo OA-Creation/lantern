@@ -155,7 +155,7 @@ after l b && ok "--alone waited for the build to finish" || bad "--alone ran bes
 after c l && ok "and a build queued later waited for it" || bad "a build ran beside or before the --alone run"
 clean
 worker a 6 window r1; sleep 1
-bash "$T/mac-ci-turn" --wait 2 true >"$T/turn.log" 2>&1; rc=$?
+bash "$T/mac-ci-turn" --window --wait 2 true >"$T/turn.log" 2>&1; rc=$?
 [ "$rc" = 75 ] && [ "$(ls "$T/state" | grep -c 'L[0-9]')" = 0 ] && ok "--wait gives up with 75 and leaves nothing" || bad "--wait: exit $rc, state $(ls "$T/state" | tr '\n' ' ')"
 wait; clean
 turn sleep 300; sleep 2
@@ -224,6 +224,104 @@ echo none >"$T/first"
 worker w0 4 window r2; sleep 1; worker w1 2 window r1; sleep 1; worker w2 2 window r2; wait
 after w2 w1 && ok "first=none: plain turns again" || bad "first=none still put r2 first"
 rm -f "$T/first"; echo 2 >"$T/slots"; clean
+
+echo "14. mac-ci-turn: default build slots concurrency, --window, --alone FIFO, and two-digit slots"
+turn_job() { # name seconds [turn-flags...]
+  local name=$1 secs=$2; shift 2
+  bash "$T/mac-ci-turn" "$@" sh -c "
+    date +%s >'$T/$name.start'
+    mkdir -p '$T/active'
+    : >'$T/active/$name'
+    n=\$(ls '$T/active' 2>/dev/null | wc -l | tr -d ' ')
+    echo \"\$n\" >>'$T/peak.log'
+    sleep '$secs'
+    rm -f '$T/active/$name'
+    date +%s >'$T/$name.end'
+  " >"$T/$name.log" 2>&1 &
+}
+max_peak() { awk 'BEGIN{m=0} $1+0>m{m=$1+0} END{print m}' "$T/peak.log" 2>/dev/null || echo 0; }
+clean_turn() { clean; rm -rf "$T/active" "$T/peak.log"; }
+
+# 14a. CAP=3: 3 default builds run concurrently; 4th waits and enters when one exits.
+echo 3 >"$T/slots"
+turn_job tb1 4; turn_job tb2 4; turn_job tb3 4; turn_job tb4 4; wait
+first_end=$(t tb1.end)
+for j in tb2 tb3 tb4; do [ "$(t "$j.end")" -lt "$first_end" ] && first_end=$(t "$j.end"); done
+late=0
+for j in tb1 tb2 tb3 tb4; do [ "$(t "$j.start")" -ge "$first_end" ] && late=$((late + 1)); done
+peak=$(max_peak)
+ran tb1 && ran tb2 && ran tb3 && ran tb4 && [ "$peak" = 3 ] && [ "$late" = 1 ] &&
+  ok "CAP=3: 3 default builds ran concurrently and the 4th waited for a free slot" ||
+  bad "CAP=3 default builds: peak=$peak late=$late starts=$(t tb1.start),$(t tb2.start),$(t tb3.start),$(t tb4.start) ends=$(t tb1.end),$(t tb2.end),$(t tb3.end),$(t tb4.end)"
+clean_turn
+
+# Default build runs immediately beside a running window when slots are free,
+# and --wait gives up with 75 when all build slots are full.
+worker a 5 window r1; sleep 1
+bash "$T/mac-ci-turn" --wait 2 true >"$T/turn-free.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && ok "default build ran immediately beside a window worker with free slots" || bad "default build waited beside window: exit $rc"
+wait; clean_turn
+turn_job fb1 5; turn_job fb2 5; turn_job fb3 5 --build; sleep 1
+bash "$T/mac-ci-turn" --wait 2 true >"$T/turn-full.log" 2>&1; rc=$?
+wait
+[ "$rc" = 75 ] && [ "$(ls "$T/state" | grep -c 'L[0-9]')" = 0 ] &&
+  ok "default build --wait gives up with 75 when all 3 slots are full" ||
+  bad "full-slots --wait: exit $rc, state $(ls "$T/state" | tr '\n' ' ')"
+clean_turn
+
+# 14b. CAP=3: 1 --window + 2 default builds run concurrently; 2nd --window waits
+# for the 1st --window without blocking builds from using the free build slots.
+turn_job w1 5 --window; sleep 1
+turn_job w2 2 --window; sleep 1
+turn_job b1 4; turn_job b2 4; wait
+peak=$(max_peak)
+overlap w1 b1 && overlap w1 b2 && overlap b1 b2 && [ "$peak" = 3 ] &&
+  ok "CAP=3: 1 --window and 2 builds ran concurrently (queued 2nd --window did not block builds)" ||
+  bad "window+builds overlap: peak=$peak w1=$(t w1.start)-$(t w1.end) b1=$(t b1.start)-$(t b1.end) b2=$(t b2.start)-$(t b2.end)"
+after w2 w1 && ok "2nd --window waited for 1st --window to finish" ||
+  bad "two --window runs overlapped: w1=$(t w1.start)-$(t w1.end) w2=$(t w2.start)-$(t w2.end)"
+clean_turn
+
+# 14c. --alone is mutually exclusive with build & window, and queued --alone is
+# not starved by later builds arriving while a slot is still free.
+turn_job b1 5; turn_job w1 5 --window; sleep 1
+turn_job a1 3 --alone; sleep 1
+turn_job b2 2; turn_job b3 2; wait
+after a1 b1 && after a1 w1 && ok "--alone waited for running build and window" ||
+  bad "--alone overlapped running work: b1=$(t b1.end) w1=$(t w1.end) a1=$(t a1.start)"
+after b2 a1 && after b3 a1 && ok "queued --alone was not starved by later builds (even with 1 free slot)" ||
+  bad "later builds jumped ahead of --alone: a1=$(t a1.start)-$(t a1.end) b2=$(t b2.start) b3=$(t b3.start)"
+overlap b2 b3 && ok "builds queued behind --alone ran concurrently once it finished" ||
+  bad "b2 and b3 did not overlap after --alone: b2=$(t b2.start)-$(t b2.end) b3=$(t b3.start)-$(t b3.end)"
+clean_turn
+turn_job a2 4 --alone; sleep 1; turn_job w3 1 --window; wait
+after w3 a2 && ok "--window waited for running --alone" ||
+  bad "--window overlapped --alone: a2=$(t a2.end) w3=$(t w3.start)"
+clean_turn
+
+# 14d. Two-digit CAP (slots=10) works in both turn.sh and guard.sh; invalid falls back to 2.
+echo 10 >"$T/slots"
+for i in 1 2 3 4 5 6 7 8 9 10; do turn_job "s$i" 5; done
+sleep 2
+turn_job s11 1
+wait
+first_end=$(t s1.end)
+for i in 2 3 4 5 6 7 8 9 10; do [ "$(t "s$i.end")" -lt "$first_end" ] && first_end=$(t "s$i.end"); done
+peak=$(max_peak)
+ran s11 && [ "$peak" = 10 ] && [ "$(t s11.start)" -ge "$first_end" ] &&
+  ok "CAP=10: 10 builds ran concurrently and the 11th waited" ||
+  bad "CAP=10: peak=$peak s11.start=$(t s11.start) first_end=$first_end"
+clean_turn
+worker g10 1 build r1; wait
+grep -q "at most 10 jobs at a time" "$T/g10.log" &&
+  ok "guard.sh honours two-digit CAP=10" ||
+  bad "guard.sh did not parse CAP=10: $(tr '\n' ' ' <"$T/g10.log")"
+clean_turn
+echo 0 >"$T/slots"
+turn_job f1 4; turn_job f2 4; turn_job f3 2; wait
+peak=$(max_peak)
+[ "$peak" = 2 ] && ok "invalid slots=0 falls back to 2" || bad "slots=0 peak=$peak (expected 2)"
+echo 2 >"$T/slots"; clean_turn
 
 [ "$fail" = 0 ] && echo "ALL PASSED" || echo "SOME FAILED"
 exit "$fail"
