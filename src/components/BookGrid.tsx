@@ -14,8 +14,15 @@ import DeleteBookDialog, { type DeleteBookNotePolicy } from "./DeleteBookDialog"
 import IndexManagerModal from "./IndexManagerModal";
 import LoadMoreSentinel from "./ui/LoadMoreSentinel";
 import { useShelfCoverage } from "../hooks/useShelfCoverage";
-import { showsShelfAutoLine, useShelfAutoStatus } from "../hooks/useShelfAutoStatus";
+import {
+  showsShelfAutoLine,
+  useShelfAutoStatus,
+  wholeBookMissingFileNotice,
+  wholeBookNoModelNotice,
+  wholeBookUnavailableNotice,
+} from "../hooks/useShelfAutoStatus";
 import ShelfAutoStatusLine from "./ShelfAutoStatusLine";
+import Toast from "./ui/Toast";
 import { useLongPress } from "../hooks/useLongPress";
 import { SortableBookItem } from "./BookSort";
 import { platform } from "../services/platform";
@@ -100,11 +107,13 @@ interface BookGridProps {
 }
 
 export default function BookGrid({ books, hasMore, loadMore, loadingMore, activeCollectionId, onBooksChanged, columns, trailing, sortable = false, onArrange, locatedBookId }: BookGridProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const requestOpen = useBookOpenGate();
   const navigate = useNavigate();
   const coverageOf = useShelfCoverage();
   const autoStatus = useShelfAutoStatus();
+  const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -113,6 +122,33 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
   const [editBook, setEditBook] = useState<Book | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Book | null>(null);
   const [indexBookId, setIndexBookId] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
+
+  const showNotice = (message: string) => {
+    setNotice(message);
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => setNotice(null), 3200);
+  };
+
+  const handlePrepareWholeBook = (book: Book) => {
+    if (book.available === false) {
+      showNotice(wholeBookUnavailableNotice(t, i18n.language));
+      return;
+    }
+    if (book.file_missing) {
+      showNotice(wholeBookMissingFileNotice(t, i18n.language));
+      return;
+    }
+    const outcome = autoStatus.prepareWholeBook(book.id);
+    if (outcome === "no_background_model") {
+      showNotice(wholeBookNoModelNotice(t, i18n.language));
+    }
+  };
 
   // The staggered entrance, decided once at mount and never revisited.
   const [staggerEntrance] = useState(() => !shelfEntranceSpent);
@@ -306,6 +342,15 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
             setContextMenu(null);
             navigate(`/book/${id}`);
           }}
+          onPrepareWholeBook={
+            isPendingPreparation(contextMenu.book)
+              ? undefined
+              : () => {
+                const book = contextMenu.book;
+                setContextMenu(null);
+                handlePrepareWholeBook(book);
+              }
+          }
           onMarkFinished={async () => {
             await markFinished(contextMenu.book.id);
             setContextMenu(null);
@@ -369,6 +414,12 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
       )}</Presence>
 
       {hasMore && <LoadMoreSentinel loadMore={loadMore} loadingMore={loadingMore} />}
+
+      <Presence>{notice && (
+        <Toast icon={<AlertCircle size={14} className="shrink-0 text-text-muted" />}>
+          {notice}
+        </Toast>
+      )}</Presence>
     </>
   );
 }

@@ -43,7 +43,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
-use crate::ai::grounding::{aliases, context, index};
+use crate::ai::grounding::{aliases, context, index, summarize};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
@@ -69,6 +69,9 @@ pub const READING_JOBS: [&str; 3] = [
     crate::commands::weave::JOB_ID,
 ];
 
+/// Whole-book overview and section summaries, included in 「整理整本书」.
+pub const SUMMARY_JOB: &str = summarize::BOOK_SUMMARY_JOB_ID;
+
 /// Every job the shelf counts, in the order the runner takes them.
 pub const ALL_JOBS: [&str; 5] = [
     AI_JOBS[0],
@@ -76,6 +79,18 @@ pub const ALL_JOBS: [&str; 5] = [
     READING_JOBS[0],
     READING_JOBS[1],
     READING_JOBS[2],
+];
+
+/// Every job included when the reader asks for 「整理整本书」: reading aids
+/// across every chapter first (so chapter progress advances immediately), then
+/// discussion retrieval context, person aliases, and book/section summaries.
+pub const WHOLE_BOOK_JOBS: [&str; 6] = [
+    READING_JOBS[0],
+    READING_JOBS[1],
+    READING_JOBS[2],
+    AI_JOBS[0],
+    AI_JOBS[1],
+    SUMMARY_JOB,
 ];
 
 /// Whether a reading aid is for a book in `language` (the book's own
@@ -120,6 +135,10 @@ struct Entry {
     /// Sections finished and in all, for a reading aid that has started.
     #[serde(default)]
     progress: BTreeMap<String, [i64; 2]>,
+    /// Explicitly requested via 「整理整本书」: runs the whole-book suite and
+    /// keeps 「✓ 整理好了」 visible on the shelf even after the book is opened.
+    #[serde(default)]
+    whole_book: bool,
 }
 
 type Ledger = BTreeMap<String, Entry>;
@@ -216,6 +235,10 @@ pub struct AutoItem {
     pub error: Option<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShelfAutoStatus {
@@ -224,6 +247,9 @@ pub struct ShelfAutoStatus {
     /// stopped, else done if everything is, else waiting.
     pub state: AutoState,
     pub items: Vec<AutoItem>,
+    /// True when the book was explicitly prepared via 「整理整本书」.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub whole_book: bool,
 }
 
 /// What the runner is doing, as the status read needs it.
@@ -335,6 +361,57 @@ fn aliases_item(book_id: &str, entry: &Entry) -> AutoItem {
     item(job, AutoState::Queued)
 }
 
+fn has_fresh_summary(conn: &Connection, book_id: &str) -> AppResult<bool> {
+    let source_hash: Option<String> = conn
+        .query_row(
+            "SELECT source_sha256 FROM book_index_state WHERE book_id = ?1 AND status = 'ready'",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let summary_hash: Option<String> = conn
+        .query_row(
+            "SELECT source_sha256 FROM book_summaries WHERE book_id = ?1 AND scope = 'book'",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(matches!(
+        (source_hash.as_deref(), summary_hash.as_deref()),
+        (Some(source), Some(summary)) if !source.is_empty() && source == summary
+    ))
+}
+
+fn summary_item(
+    conn: &Connection,
+    book_id: &str,
+    entry: &Entry,
+    runner: &RunnerView,
+) -> AppResult<AutoItem> {
+    let job = SUMMARY_JOB;
+    if let Some(error) = entry.failed.get(job) {
+        return Ok(AutoItem {
+            error: Some(error.clone()),
+            ..item(job, AutoState::Failed)
+        });
+    }
+    if let Some((done, total)) = summarize::overview_in_progress(book_id) {
+        return Ok(AutoItem {
+            done: (total > 0).then_some(done as i64),
+            total: (total > 0).then_some(total as i64),
+            ..item(job, AutoState::Running)
+        });
+    }
+    if runner.current.as_deref() == Some(book_id) && runner.job.as_deref() == Some(job) {
+        return Ok(item(job, AutoState::Running));
+    }
+    if entry.done.iter().any(|done| done == job) || has_fresh_summary(conn, book_id)? {
+        return Ok(item(job, AutoState::Done));
+    }
+    Ok(item(job, AutoState::Queued))
+}
+
 /// One followed book, or `None` when nothing that applies to it is on.
 fn book_status(
     conn: &Connection,
@@ -351,17 +428,33 @@ fn book_status(
         )
         .optional()?
         .flatten();
+    let active_jobs: Vec<&str> = if entry.whole_book {
+        WHOLE_BOOK_JOBS
+            .into_iter()
+            .filter(|job| {
+                // `ensure_context_lines` enforces its own auto_analysis gate,
+                // so omit it when the reader switched it off rather than
+                // reporting a stuck or fake-done row.
+                *job != context::JOB_ID
+                    || crate::commands::auto_analysis::is_enabled(conn, context::JOB_ID)
+            })
+            .collect()
+    } else {
+        jobs.to_vec()
+    };
     let mut items = Vec::new();
-    for job in jobs {
+    for job in active_jobs {
         if entry.skipped.iter().any(|skipped| skipped == job)
             || !fits_language(job, language.as_deref())
         {
             continue;
         }
-        if *job == context::JOB_ID {
+        if job == context::JOB_ID {
             items.push(context_item(conn, book_id, entry)?);
-        } else if *job == aliases::JOB_ID {
+        } else if job == aliases::JOB_ID {
             items.push(aliases_item(book_id, entry));
+        } else if job == SUMMARY_JOB {
+            items.push(summary_item(conn, book_id, entry, runner)?);
         } else {
             items.push(reading_item(book_id, job, entry, runner));
         }
@@ -387,6 +480,7 @@ fn book_status(
         book_id: book_id.to_string(),
         state,
         items,
+        whole_book: entry.whole_book,
     }))
 }
 
@@ -429,7 +523,7 @@ fn load_statuses(
                 continue;
             }
             match book_status(&conn, book_id, entry, &jobs, runner)? {
-                Some(status) if status.state == AutoState::Done && entry.seen => {
+                Some(status) if status.state == AutoState::Done && entry.seen && !entry.whole_book => {
                     finished.push(book_id.clone());
                 }
                 Some(status) => statuses.push(status),
@@ -456,10 +550,11 @@ pub fn list_shelf_auto_status(
 }
 
 /// The reader opened the book. A finished book leaves the shelf's attention
-/// now; an unfinished one leaves as soon as it finishes.
+/// now; an unfinished one leaves as soon as it finishes. Whole-book
+/// preparations stay visible as 「✓ 整理好了」 even after opening.
 fn mark_seen(db: &Db, book_id: &str) -> AppResult<bool> {
     update_ledger(db, |ledger| match ledger.get_mut(book_id) {
-        Some(entry) if !entry.seen => {
+        Some(entry) if !entry.seen && !entry.whole_book => {
             entry.seen = true;
             true
         }
@@ -480,16 +575,73 @@ pub fn mark_shelf_auto_status_seen(
     Ok(())
 }
 
-/// 「重试」: forget what stopped and queue the books again. A stopped word
-/// count goes back to its own queue.
+/// Record one or more books as explicitly requested via 「整理整本书」.
+fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>> {
+    let existing: Vec<String> = {
+        let conn = db.reader();
+        if !background_chosen(&conn) {
+            return Ok(Vec::new());
+        }
+        let mut statement = conn.prepare("SELECT 1 FROM books WHERE id = ?1")?;
+        let mut found = Vec::new();
+        for book_id in book_ids {
+            if statement.exists(params![book_id])? {
+                found.push(book_id.clone());
+            }
+        }
+        found
+    };
+    if existing.is_empty() {
+        return Ok(Vec::new());
+    }
+    update_ledger(db, |ledger| {
+        for book_id in &existing {
+            let entry = ledger.entry(book_id.clone()).or_default();
+            entry.whole_book = true;
+            entry.seen = false;
+            entry.failed.clear();
+            entry.skipped.clear();
+        }
+    })?;
+    Ok(existing)
+}
+
+/// 「重试」 or 「整理整本书」 (`whole_book = Some(true)`):
+/// - Without `whole_book`: forget what stopped and queue followed books again.
+/// - With `whole_book = Some(true)`: explicitly queue the whole-book suite
+///   (every chapter's reading aids, passage locators, person aliases, and
+///   book/section summaries) for each requested book.
 #[tauri::command(async)]
 pub fn retry_shelf_auto_status(
     book_ids: Vec<String>,
+    whole_book: Option<bool>,
     app: AppHandle,
     db: State<'_, Db>,
 ) -> AppResult<()> {
     for book_id in &book_ids {
         crate::sync::validation::validate_entity_id(book_id)?;
+    }
+    if whole_book.unwrap_or(false) {
+        let queued = queue_whole_book_inner(&db, &book_ids)?;
+        for book_id in queued {
+            let needs_difficulty = db
+                .reader()
+                .query_row(
+                    "SELECT status FROM book_difficulty WHERE book_id = ?1",
+                    params![book_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .is_none_or(|status| status == "failed");
+            if needs_difficulty {
+                crate::commands::book_difficulty::schedule_book_difficulty(
+                    app.clone(),
+                    book_id.clone(),
+                );
+            }
+            push(&app, book_id);
+        }
+        return Ok(());
     }
     let followed = update_ledger(&db, |ledger| {
         let mut followed = Vec::new();
@@ -552,25 +704,13 @@ fn runner_view() -> RunnerView {
     })
 }
 
-/// A book just came onto the shelf. Followed, and queued, only when a
-/// background model is chosen and a `BookImported` switch is on.
-pub fn on_book_imported<R: Runtime>(app: &AppHandle<R>, book_id: &str) {
-    let db = app.state::<Db>().inner().clone();
-    let follow = {
-        let conn = db.reader();
-        background_chosen(&conn) && !switched_on_jobs(&conn).is_empty()
-    };
-    if !follow {
-        return;
-    }
-    if let Err(error) = update_ledger(&db, |ledger| {
-        ledger.insert(book_id.to_string(), Entry::default());
-    }) {
-        log::warn!("shelf auto status: could not follow {book_id}: {error}");
-        return;
-    }
-    push(app, book_id.to_string());
-}
+/// A book just came onto the shelf.
+///
+/// Importing defaults to 0 tokens (S9): local zero-token jobs (`schedule_index`
+/// and `schedule_book_difficulty`) already run in `commands::books::import`,
+/// while remote LLM whole-book jobs wait until the reader explicitly asks for
+/// 「整理整本书」.
+pub fn on_book_imported<R: Runtime>(_app: &AppHandle<R>, _book_id: &str) {}
 
 /// An opened book whose weave was answered by an older prompt: bring the
 /// whole book up to the current one in the background, the chapter being
@@ -720,18 +860,33 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         index::IndexStatus::Unsupported | index::IndexStatus::Failed => {
             update_ledger(&db, |ledger| {
                 if let Some(entry) = ledger.get_mut(book_id) {
-                    entry.skipped = ALL_JOBS.iter().map(|job| job.to_string()).collect();
+                    let jobs: &[&str] = if entry.whole_book {
+                        &WHOLE_BOOK_JOBS
+                    } else {
+                        &ALL_JOBS
+                    };
+                    entry.skipped = jobs.iter().map(|job| job.to_string()).collect();
                 }
             })?;
             return Ok(Ran::Finished);
         }
     }
 
+    if entry.whole_book {
+        run_reading_aids(app, &db, &secrets, book_id, &entry).await?;
+    }
+
     for job in AI_JOBS {
         if entry.done.iter().any(|done| done == job) || entry.skipped.iter().any(|s| s == job) {
             continue;
         }
-        if !crate::commands::auto_analysis::is_enabled(&db.reader(), job) {
+        if !entry.whole_book && !crate::commands::auto_analysis::is_enabled(&db.reader(), job) {
+            continue;
+        }
+        if entry.whole_book
+            && job == context::JOB_ID
+            && !crate::commands::auto_analysis::is_enabled(&db.reader(), job)
+        {
             continue;
         }
         // Another run (the index manager, the whole-library batch, a
@@ -756,6 +911,16 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
                 }
             };
             context::ensure_context_lines(app, &db, &secrets, book_id, Some(&report)).await
+        } else if entry.whole_book {
+            emit(app, book_id);
+            let already_built = aliases::list_person_aliases(&db.reader(), book_id)
+                .map(|groups| !groups.is_empty())
+                .unwrap_or(false);
+            if already_built {
+                Ok(())
+            } else {
+                aliases::build_person_aliases(app, &db, &secrets, book_id).await
+            }
         } else {
             emit(app, book_id);
             aliases::ensure_person_aliases(app, &db, &secrets, book_id).await
@@ -779,7 +944,55 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         })?;
         emit(app, book_id);
     }
-    run_reading_aids(app, &db, &secrets, book_id, &entry).await?;
+
+    if entry.whole_book
+        && !entry.done.iter().any(|done| done == SUMMARY_JOB)
+        && !entry.skipped.iter().any(|skipped| skipped == SUMMARY_JOB)
+    {
+        if summarize::overview_in_progress(book_id).is_some() {
+            return Ok(Ran::NotReady);
+        }
+        with_runner(|runner| runner.job = Some(SUMMARY_JOB.to_string()));
+        emit(app, book_id);
+        let outcome = if has_fresh_summary(&db.reader(), book_id)? {
+            Ok(())
+        } else {
+            let request_id = format!("whole-book-summary-{book_id}");
+            summarize::generate_book_summaries(
+                app,
+                &db,
+                &secrets,
+                book_id,
+                &request_id,
+                false,
+                "user",
+            )
+            .await
+        };
+        with_runner(|runner| runner.job = None);
+        let stopped = outcome.as_ref().err().map(ToString::to_string);
+        update_ledger(&db, |ledger| {
+            let Some(entry) = ledger.get_mut(book_id) else {
+                return;
+            };
+            match &stopped {
+                None => {
+                    entry.failed.remove(SUMMARY_JOB);
+                    if !entry.done.iter().any(|done| done == SUMMARY_JOB) {
+                        entry.done.push(SUMMARY_JOB.to_string());
+                    }
+                }
+                Some(error) => {
+                    entry.failed.insert(SUMMARY_JOB.to_string(), error.clone());
+                }
+            }
+        })?;
+        emit(app, book_id);
+    }
+
+    if !entry.whole_book {
+        run_reading_aids(app, &db, &secrets, book_id, &entry).await?;
+    }
     Ok(Ran::Finished)
 }
 
@@ -808,7 +1021,7 @@ async fn run_reading_aids<R: Runtime>(
         READING_JOBS
             .into_iter()
             .filter(|job| {
-                crate::commands::auto_analysis::is_enabled(&conn, job)
+                (entry.whole_book || crate::commands::auto_analysis::is_enabled(&conn, job))
                     && fits_language(job, language.as_deref())
                     && !entry.done.iter().any(|done| done == job)
                     && !entry.skipped.iter().any(|skipped| skipped == job)
@@ -832,6 +1045,14 @@ async fn run_reading_aids<R: Runtime>(
     let total = sections.len() as i64;
     for job in jobs {
         with_runner(|runner| runner.job = Some(job.to_string()));
+        if total > 0 {
+            update_ledger(db, |ledger| {
+                if let Some(entry) = ledger.get_mut(book_id) {
+                    entry.progress.entry(job.to_string()).or_insert([0, total]);
+                }
+            })?;
+            emit(app, book_id);
+        }
         let hint = if job == weave::JOB_ID {
             weave::vocab_hint(&db.reader())?
         } else {
@@ -841,8 +1062,9 @@ async fn run_reading_aids<R: Runtime>(
         let mut stopped = None;
         let mut last = Instant::now() - PROGRESS_EVENT_GAP;
         for (position, section) in sections.iter().enumerate() {
-            // A switch turned off mid-book stops at the next section.
-            if !crate::commands::auto_analysis::is_enabled(&db.reader(), job) {
+            // A switch turned off mid-book stops automatic runs at the next
+            // section; explicit 「整理整本书」 runs through to the end.
+            if !entry.whole_book && !crate::commands::auto_analysis::is_enabled(&db.reader(), job) {
                 return Ok(());
             }
             let outcome = if job == weave::JOB_ID {
@@ -915,50 +1137,165 @@ async fn run_reading_aids<R: Runtime>(
     Ok(())
 }
 
-/// A switch came on, or the background model was chosen: queue the books on
-/// the shelf that are not marked finished, most recently touched first. A
-/// book already opened counts as seen, so once it is done its card goes back
-/// to its reading progress straight away.
-pub fn queue_shelf<R: Runtime>(app: &AppHandle<R>) {
-    let db = app.state::<Db>().inner().clone();
-    let books: Vec<(String, bool)> = {
-        let conn = db.reader();
-        if !background_chosen(&conn) || switched_on_jobs(&conn).is_empty() {
-            return;
-        }
-        let rows = conn
-            .prepare(
-                "SELECT id, progress > 0 OR status = 'reading' FROM books
-                 WHERE status != 'finished' ORDER BY updated_at DESC",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()
-            });
-        match rows {
-            Ok(rows) => rows,
-            Err(error) => {
-                log::warn!("shelf auto status: could not list the shelf: {error}");
-                return;
-            }
-        }
-    };
-    let followed = update_ledger(&db, |ledger| {
-        for (book_id, opened) in &books {
-            let entry = ledger.entry(book_id.clone()).or_default();
-            entry.seen |= *opened;
-            entry.failed.clear();
-        }
-    });
-    if let Err(error) = followed {
-        log::warn!("shelf auto status: could not follow the shelf: {error}");
-        return;
-    }
-    for (book_id, _) in books {
-        push(app, book_id);
-    }
-}
+/// Whole-shelf automatic sweeps are disabled (S9): choosing a background model
+/// or flipping a switch never spends quota across the whole library. Readers
+/// explicitly prepare individual books via 「整理整本书」.
+pub fn queue_shelf<R: Runtime>(_app: &AppHandle<R>) {}
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod s9_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn test_db() -> (TempDir, Db) {
+        let dir = TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        (dir, db)
+    }
+
+    fn insert_book(db: &Db, id: &str, language: Option<&str>) {
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO books (
+                     id, title, author, language, file_path, source_format, render_format,
+                     status, progress, created_at, updated_at
+                 ) VALUES (?1, 'Title', 'Author', ?2, 'books/b.epub', 'epub', 'epub', 'unread', 0, 1, 1)",
+                params![id, language],
+            )
+            .unwrap();
+    }
+
+    fn choose_background(db: &Db) {
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, 'profile-1')
+                 ON CONFLICT(key) DO UPDATE SET value = 'profile-1'",
+                params![crate::ai::router::BACKGROUND_PROFILE_KEY],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn import_and_queue_shelf_do_not_enqueue_remote_llm_work() {
+        let (_dir, db) = test_db();
+        choose_background(&db);
+        insert_book(&db, "b1", Some("en"));
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        on_book_imported(app.handle(), "b1");
+        queue_shelf(app.handle());
+        assert!(read_ledger(&db.reader()).is_empty());
+        assert!(load_statuses(&db, None, &RunnerView::default())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn whole_book_request_queues_all_expected_jobs_by_language() {
+        let (_dir, db) = test_db();
+        choose_background(&db);
+        insert_book(&db, "en-book", Some("en"));
+        insert_book(&db, "zh-book", Some("zh-CN"));
+
+        let queued =
+            queue_whole_book_inner(&db, &["en-book".to_string(), "zh-book".to_string()]).unwrap();
+        assert_eq!(queued.len(), 2);
+
+        let statuses = load_statuses(&db, None, &RunnerView::default()).unwrap();
+        let en = statuses.iter().find(|s| s.book_id == "en-book").unwrap();
+        assert!(en.whole_book);
+        let en_jobs: Vec<&str> = en.items.iter().map(|item| item.job.as_str()).collect();
+        assert_eq!(
+            en_jobs,
+            vec![
+                DIFFICULTY,
+                "pregloss",
+                "sentence_gloss",
+                context::JOB_ID,
+                aliases::JOB_ID,
+                SUMMARY_JOB,
+            ]
+        );
+
+        let zh = statuses.iter().find(|s| s.book_id == "zh-book").unwrap();
+        assert!(zh.whole_book);
+        let zh_jobs: Vec<&str> = zh.items.iter().map(|item| item.job.as_str()).collect();
+        assert_eq!(
+            zh_jobs,
+            vec![
+                DIFFICULTY,
+                "weave",
+                context::JOB_ID,
+                aliases::JOB_ID,
+                SUMMARY_JOB,
+            ]
+        );
+    }
+
+    #[test]
+    fn whole_book_ready_status_persists_even_after_opening_book() {
+        let (_dir, db) = test_db();
+        choose_background(&db);
+        insert_book(&db, "en-book", Some("en"));
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO book_difficulty (book_id, status) VALUES ('en-book', 'done')",
+                [],
+            )
+            .unwrap();
+        queue_whole_book_inner(&db, &["en-book".to_string()]).unwrap();
+        update_ledger(&db, |ledger| {
+            let entry = ledger.get_mut("en-book").unwrap();
+            entry.done = WHOLE_BOOK_JOBS.iter().map(|job| job.to_string()).collect();
+        })
+        .unwrap();
+
+        let before = load_statuses(&db, None, &RunnerView::default()).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].state, AutoState::Done);
+        assert!(before[0].whole_book);
+
+        // Opening the book must not clear a whole-book 「✓ 整理好了」 mark.
+        assert!(!mark_seen(&db, "en-book").unwrap());
+        let after = load_statuses(&db, None, &RunnerView::default()).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].state, AutoState::Done);
+        assert!(after[0].whole_book);
+    }
+
+    #[test]
+    fn whole_book_still_runs_reading_aids_aliases_and_summary_when_auto_switches_are_off() {
+        let (_dir, db) = test_db();
+        choose_background(&db);
+        insert_book(&db, "en-book", Some("en"));
+        crate::commands::auto_analysis::set_all_enabled_inner(&db, false).unwrap();
+
+        queue_whole_book_inner(&db, &["en-book".to_string()]).unwrap();
+        let statuses = load_statuses(&db, None, &RunnerView::default()).unwrap();
+        assert_eq!(statuses.len(), 1);
+        let jobs: Vec<&str> = statuses[0]
+            .items
+            .iter()
+            .map(|item| item.job.as_str())
+            .collect();
+        assert_eq!(
+            jobs,
+            vec![
+                DIFFICULTY,
+                "pregloss",
+                "sentence_gloss",
+                aliases::JOB_ID,
+                SUMMARY_JOB,
+            ]
+        );
+    }
+}
