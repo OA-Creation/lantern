@@ -67,7 +67,7 @@ export default function GeneralSettings({ settings, loading, save, showSavedToas
       });
       savesRef.current = result;
       return result;
-    }, () => showSavedToast(i18n.t("readerSettings.scope.actionFailed")), () => showSavedToast(message));
+    }, () => showSavedToast(t("readerSettings.scope.actionFailed")), () => showSavedToast(message));
   };
 
   const theme = themePreferenceOf(settings.theme);

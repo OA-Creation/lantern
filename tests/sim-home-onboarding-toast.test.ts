@@ -194,8 +194,8 @@ test("B-P2-2: Settings saved toast resolves dynamically after a live interface l
   assert.equal(dynamicToastRenders.length, 2, "both narrow and desktop SettingsModal layouts should resolve default toast dynamically");
 
   // GeneralSettings language switch relies on the default (undefined) toast
-  // message and reads `i18n.t(...)` on failure rather than a stale `t`.
-  assert.match(general, /i18n\.t\("readerSettings\.scope\.actionFailed"\)/);
+  // message so SettingsModal resolves `t("settings.saved")` in the new locale.
+  assert.match(general, /showSavedToast\(message\)/);
   assert.match(general, /persist\("language",\s*lang,\s*async \(\) => \{[\s\S]*await i18n\.changeLanguage\(lang\);[\s\S]*\}\);/);
 
   // Simulate the exact async closure sequence: capture `showSavedToast` while
