@@ -23,7 +23,7 @@ import AiModelDetail from "./AiModelDetail";
 import ConnectionResult from "./ConnectionResult";
 import { checkFailureLine } from "./check-failure";
 import AiServiceDetail from "./AiServiceDetail";
-import AiRoleRows from "./AiRoleRows";
+import AiRoleRows, { AI_ROLES_MANUAL_KEY, autoAssignRoleUpdates } from "./AiRoleRows";
 import AddModelDialog, { type AddModelStart } from "./AddModelDialog";
 import type { AddModelTarget, NewServiceKind } from "./ai-add-target";
 import ConnectServiceFlow, { type ConnectStep } from "./ConnectServiceFlow";
@@ -31,7 +31,7 @@ import { useServiceDraft } from "./useServiceDraft";
 import { GENERIC_EFFORT_HINTS, type AiConnectionTestResult, type AiCredential, type AiEffortHints, type AiProfile, type OAuthStatus } from "./ai-profile";
 import { flatOrder, groupServices, serviceKeyOf } from "./ai-services";
 import { isUsableHere, roleRoute } from "./role-route";
-import { AI_ROLES } from "./ai-roles";
+import { AI_ROLES, ROLE_SETTING_KEY } from "./ai-roles";
 import type { AiRole } from "./ai-roles";
 import { isLocalModelServerProvider } from "./aiPresets";
 import { isProfileConfigComplete } from "./ai-draft-profiles";
@@ -135,6 +135,10 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   const [profiles, setProfiles] = useState<AiProfile[]>([]);
   const [savedProfiles, setSavedProfiles] = useState<AiProfile[]>([]);
   const [credentials, setCredentials] = useState<Record<string, AiCredential[]>>({});
+  const credentialsRef = useRef<Record<string, AiCredential[]>>({});
+  useEffect(() => {
+    credentialsRef.current = credentials;
+  }, [credentials]);
   const { checks: modelChecks, refresh: refreshModelChecks, recheck: recheckModel } = useModelChecks();
   const [effortHints, setEffortHints] = useState<Record<string, AiEffortHints>>({});
   const [testResults, setTestResults] = useState<Record<string, AiConnectionTestResult>>({});
@@ -211,11 +215,15 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
 
   const refreshCredentials = useCallback(async (profileId: string) => {
     const next = await invoke<AiCredential[]>("ai_list_credentials", { profileId });
-    setCredentials((current) => ({ ...current, [profileId]: next }));
+    setCredentials((current) => {
+      const updated = { ...current, [profileId]: next };
+      credentialsRef.current = updated;
+      return updated;
+    });
     return next;
   }, []);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<{ profiles: AiProfile[]; credentials: Record<string, AiCredential[]> } | null> => {
     setError(null);
     try {
       const nextProfiles = await invoke<AiProfile[]>("ai_list_profiles");
@@ -225,17 +233,21 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
           await invoke<AiCredential[]>("ai_list_credentials", { profileId: profile.id }),
         ] as const),
       );
+      const nextCredentials = Object.fromEntries(credentialEntries);
       replaceProfiles(nextProfiles);
       replaceSavedProfiles(nextProfiles);
-      setCredentials(Object.fromEntries(credentialEntries));
+      credentialsRef.current = nextCredentials;
+      setCredentials(nextCredentials);
       setExpandedId((current) => current && nextProfiles.some((profile) => profile.id === current) ? current : null);
       try {
         setOauthStatus(await invoke<OAuthStatus>("openai_oauth_status"));
       } catch {
         // OAuth is optional; profile and API-key configuration remain usable.
       }
+      return { profiles: nextProfiles, credentials: nextCredentials };
     } catch (nextError) {
       setError(errorText(nextError));
+      return null;
     } finally {
       setLoading(false);
     }
@@ -456,12 +468,33 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     () => new Map(services.flatMap((service) => service.profiles.map((profile) => [profile.id, service] as const))),
     [services],
   );
-  const usable = useMemo(() => shownProfiles.filter((profile) => isUsableHere(
-    profile,
-    isProfileConfigComplete(profile),
-    (credentials[profile.id] ?? []).filter((credential) => credential.enabled).length,
-    isLocalModelServerProvider(profile.provider),
-  )), [credentials, shownProfiles]);
+  const computeUsable = useCallback(
+    (list: readonly AiProfile[], creds: Record<string, AiCredential[]>) => list.filter((profile) => isUsableHere(
+      profile,
+      isProfileConfigComplete(profile),
+      (creds[profile.id] ?? []).filter((credential) => credential.enabled).length,
+      isLocalModelServerProvider(profile.provider),
+    )),
+    [],
+  );
+  const autoAssignRoles = useCallback(
+    async (nextProfiles: readonly AiProfile[], nextCredentials: Record<string, AiCredential[]>) => {
+      const nextUsable = computeUsable(nextProfiles, nextCredentials);
+      const updates = autoAssignRoleUpdates({
+        profiles: nextProfiles,
+        usable: nextUsable,
+        settings: settingsRef.current,
+      });
+      if (Object.keys(updates).length > 0) {
+        await saveSettings(updates);
+      }
+    },
+    [computeUsable, saveSettings],
+  );
+  const usable = useMemo(
+    () => computeUsable(shownProfiles, credentials),
+    [computeUsable, credentials, shownProfiles],
+  );
   const route = useMemo(() => roleRoute({ profiles: shownProfiles, usable, settings }), [settings, shownProfiles, usable]);
   const rolesOf = useCallback((profileId: string): AiRole[] => (
     AI_ROLES.filter((role) => route[role].first?.id === profileId)
@@ -554,7 +587,8 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       const added = await addServiceModels(target, models);
       setAddStart(null);
       setConnect(null);
-      await load();
+      const loaded = await load();
+      if (loaded) await autoAssignRoles(loaded.profiles, loaded.credentials);
       showSavedToast(t("settings.models.added", { count: models.length }));
       // Each new model is checked once, one after another, and says how it
       // went on its own row: nobody has to go and find 测试连接.
@@ -563,7 +597,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       setError(errorText(nextError));
       throw nextError;
     }
-  }, [addServiceModels, load, showSavedToast, t]);
+  }, [addServiceModels, autoAssignRoles, load, showSavedToast, t]);
 
   /* ── A service ── */
 
@@ -588,7 +622,13 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setError(null);
     try {
       await invoke("ai_set_service_key", { profileIds: ids, value });
-      const [first] = await Promise.all(ids.map((id) => refreshCredentials(id)));
+      const refreshed = await Promise.all(ids.map((id) => refreshCredentials(id)));
+      const [first] = refreshed;
+      const nextCredentials = { ...credentialsRef.current };
+      ids.forEach((id, index) => {
+        nextCredentials[id] = refreshed[index] ?? [];
+      });
+      await autoAssignRoles(profilesRef.current, nextCredentials);
       // Services are told apart by their key too: an open one stays open
       // under its new one rather than folding shut on the paste.
       const reopened = serviceKeyOf(service.profiles[0], first ?? []);
@@ -599,7 +639,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       setError(errorText(nextError));
       throw nextError;
     }
-  }, [markHealthStale, refreshCredentials, showSavedToast, t]);
+  }, [autoAssignRoles, markHealthStale, refreshCredentials, showSavedToast, t]);
 
   const changeService = useCallback((service: AiService, patch: Partial<AiProfile>) => {
     for (const profile of service.profiles) updateProfile(profile.id, patch);
@@ -693,6 +733,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setError(null);
     try {
       await invoke("ai_set_profile_enabled", { id, enabled });
+      if (enabled) await autoAssignRoles(profilesRef.current, credentialsRef.current);
     } catch (nextError) {
       replaceProfiles(updateOne(profilesRef.current, id, { enabled: previous }));
       replaceSavedProfiles(updateOne(savedProfilesRef.current, id, { enabled: previous }));
@@ -1211,7 +1252,13 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
           profiles={shownProfiles}
           usable={usable}
           settings={settings}
-          onChoose={(key, value) => void saveSetting(key, value)}
+          onChoose={(key, value) => {
+            if ((Object.values(ROLE_SETTING_KEY) as string[]).includes(key)) {
+              void saveSettings({ [key]: value, [AI_ROLES_MANUAL_KEY]: "true" });
+            } else {
+              void saveSetting(key, value);
+            }
+          }}
           onAddLuna={addLuna}
         />
       )}
