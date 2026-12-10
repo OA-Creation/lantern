@@ -47,9 +47,10 @@ import {
 } from "./reader-theme";
 import { movedDuringReflow, reflowAnchor, type ReflowHold } from "./reader-reflow-anchor";
 import {
+  buildFootnoteContentHost,
+  clampFootnoteHeight,
   FOOTNOTE_CONTENT_WIDTH,
   FOOTNOTE_POPOVER_MAX_HEIGHT,
-  FOOTNOTE_POPOVER_MIN_HEIGHT,
   type FootnotePopoverData,
 } from "../../components/FootnotePopover";
 import {
@@ -75,6 +76,61 @@ import {
   stampPublisherTypography,
 } from "./reader-typography";
 import type { SidePanel, TracesTab } from "./side-panel";
+
+export interface ReflowAnchorState {
+  hold: ReflowHold | null;
+  restoring: boolean;
+  restoreToken: number;
+}
+
+/**
+ * Runs a synchronous reflow (`setStyles` and/or `applyReflowLayout`) while
+ * keeping the reader's original reading anchor locked across consecutive
+ * typography or resize relayouts (B-P0-2).
+ *
+ * Holding `state.hold.anchor` while a previous `goTo(anchor)` restore is still
+ * in flight ensures rapid consecutive `A+`/`A-` clicks never mistake an
+ * intermediate settled CFI for a user page turn and walk backwards toward the
+ * chapter start.
+ */
+export function runReflowWithAnchorRestore(options: {
+  state: ReflowAnchorState;
+  enabled: boolean;
+  getCurrentCfi: () => string | null | undefined;
+  performReflow: () => void;
+  goToAnchor: ((anchor: string) => unknown) | undefined;
+}): void {
+  const { state, enabled, getCurrentCfi, performReflow, goToAnchor } = options;
+  const anchor = enabled
+    ? (state.restoring && state.hold
+      ? state.hold.anchor
+      : reflowAnchor(state.hold, getCurrentCfi()))
+    : null;
+  performReflow();
+  if (!enabled || !anchor) return;
+  const after = getCurrentCfi();
+  const hold: ReflowHold = { anchor, settled: after ?? anchor };
+  state.hold = hold;
+  if (movedDuringReflow(anchor, after)) {
+    const token = ++state.restoreToken;
+    state.restoring = true;
+    void Promise.resolve(goToAnchor?.(anchor)).then(() => {
+      if (state.restoreToken === token) {
+        state.restoring = false;
+      }
+      const settled = getCurrentCfi();
+      if (state.hold === hold && settled) {
+        hold.settled = settled;
+      }
+    }).catch(() => {
+      if (state.restoreToken === token) {
+        state.restoring = false;
+      }
+    });
+  } else {
+    state.restoring = false;
+  }
+}
 
 function getPdfStartCfi(
   progress: number,
@@ -395,8 +451,12 @@ export function useFoliateView({
   // Size the reader stylesheet was last written with. Tracked because the
   // narrow-viewport shrink can change it on resize alone.
   const appliedFontSizeRef = useRef(readerSettings.fontSize);
-  // The location repeated reflows hold to (see the resize handler below).
-  const reflowAnchorRef = useRef<ReflowHold | null>(null);
+  // The location repeated reflows hold to (shared by settings and resize reflows).
+  const reflowAnchorStateRef = useRef<ReflowAnchorState>({
+    hold: null,
+    restoring: false,
+    restoreToken: 0,
+  });
   // Which passive-vocab presentation the loaded documents were installed with.
   const appliedNarrowViewportRef = useRef(
     isNarrowPassiveVocabViewport(typeof window === "undefined" ? 0 : window.innerWidth),
@@ -419,6 +479,9 @@ export function useFoliateView({
     const container = viewerRef.current;
     container.innerHTML = "";
     loadedInteractionDocumentsRef.current = new WeakSet<Document>();
+    reflowAnchorStateRef.current.hold = null;
+    reflowAnchorStateRef.current.restoring = false;
+    reflowAnchorStateRef.current.restoreToken += 1;
     setBookReady(false);
     // A retry recreates Foliate without changing the book id. Clear the
     // previous section until the new view emits its first relocate event.
@@ -498,15 +561,16 @@ export function useFoliateView({
       const footnoteHandler: FootnoteHandlerLike | null = FootnoteHandlerCtor
         ? new FootnoteHandlerCtor()
         : null;
-      // Kept permanently off-screen (not just unmounted) rather than created
-      // per-click: FootnoteHandler renders into it before React ever sees the
-      // click, and Foliate's paginator needs a connected element with real
-      // dimensions to lay out against at that point. FootnotePopover moves
-      // the finished nested view out of here and into the visible bubble.
+      // Kept permanently off-screen rather than created per-click:
+      // FootnoteHandler loads the chapter section into a temporary nested
+      // `<foliate-view>` here, extracts the target footnote into `doc.body`,
+      // and then we materialize that extracted DOM into an iframe-free Shadow
+      // DOM host so mounting into FootnotePopover never reparents a live
+      // `<iframe>` (which reloads the full chapter in Chromium and WebKit).
       footnoteStagingHost = document.createElement("div");
       footnoteStagingHost.style.cssText = "position:fixed; top:0; left:-99999px; "
-        + `width:${FOOTNOTE_CONTENT_WIDTH}px; height:${FOOTNOTE_POPOVER_MAX_HEIGHT}px; `
-        + "overflow:hidden; visibility:hidden; pointer-events:none;";
+        + `width:${FOOTNOTE_CONTENT_WIDTH}px; `
+        + "visibility:hidden; pointer-events:none;";
       document.body.appendChild(footnoteStagingHost);
       const stagingHost = footnoteStagingHost;
 
@@ -536,44 +600,38 @@ export function useFoliateView({
         if (!pendingFootnote || pendingFootnote.nestedView !== nestedView) return;
         const current = pendingFootnote;
         pendingFootnote = null;
-        if (cancelled) {
-          nestedView.remove();
+        // Detach the temporary staging `<foliate-view>` after paginator's
+        // synchronous `View#load` continuation completes (removing it inline
+        // would null `doc.defaultView` before `getDirection(doc)` runs). Never
+        // `.close()` it: it shares the main view's `book` instance.
+        const disposeNestedView = () => {
+          window.setTimeout(() => nestedView.remove(), 0);
+        };
+        if (cancelled || footnoteRequestRef.current !== current.token) {
+          disposeNestedView();
           return;
         }
-        // Publishers commonly author footnote asides with an HTML `hidden`
-        // attribute so they render only as a popup and never inline — Foliate
-        // flags that case here but doesn't clear it, so nothing would show.
-        if (hidden) (target as HTMLElement | null)?.removeAttribute?.("hidden");
         const contents = (nestedView.renderer?.getContents?.() ?? []) as Array<{ doc?: Document }>;
         const doc = contents[0]?.doc;
-        // The popover is its own document, and the main view's `load` handler
-        // never fires for it — so without this it names the reading font in
-        // `getFootnoteCSS` while declaring none of the faces, and falls back to
-        // the generic serif. Latent until the default font became a bundled
-        // one; before that the default happened to be a system face.
-        if (doc) {
-          installBuiltinFontFacesInDocument(doc);
-          installCjkFontFacesInDocument(doc);
-          installEnhancedFontFaceInChapter(doc);
-          installCustomFontFacesInDocument(doc);
-        }
-        const measured = doc ? Math.ceil(doc.documentElement.getBoundingClientRect().height) : 0;
-        const height = Math.min(
-          FOOTNOTE_POPOVER_MAX_HEIGHT,
-          Math.max(FOOTNOTE_POPOVER_MIN_HEIGHT, measured || FOOTNOTE_POPOVER_MIN_HEIGHT),
+        const footnoteCss = getFootnoteCSS(readerSettingsRef.current);
+        const contentHost = buildFootnoteContentHost(doc, footnoteCss, { hidden, target });
+        // Measure the iframe-free Shadow DOM host at the popover's content
+        // width (unlike `nestedView`'s iframe, which is still `display: none`
+        // during `afterLoad` and always measured 0px).
+        stagingHost.appendChild(contentHost);
+        const measured = Math.max(
+          contentHost.getBoundingClientRect().height,
+          contentHost.scrollHeight,
         );
-        nestedView.style.height = `${height}px`;
-        if (footnoteRequestRef.current !== current.token) {
-          // Superseded by a later click before this one finished rendering.
-          nestedView.remove();
-          return;
-        }
+        contentHost.remove();
+        disposeNestedView();
+        const height = clampFootnoteHeight(measured);
         setFootnote({
           x: current.x,
           y: current.y,
           marker: current.marker,
           href: current.href,
-          contentHost: nestedView,
+          contentHost,
           contentHeight: height,
         });
       }) as EventListener);
@@ -1102,12 +1160,24 @@ export function useFoliateView({
     if (!view?.renderer) return;
     if (capabilities.supportsReflowSettings) {
       const viewport = viewerRef.current ?? view;
-      // Styles first, layout second: the columnize pass inside applyReflowLayout
-      // has to measure the document at its final font size.
-      const measure = getReaderMeasure(readerSettings, viewport.clientWidth, viewport.clientHeight);
-      appliedFontSizeRef.current = measure.fontSize;
-      view.renderer.setStyles?.(getReaderCSS(readerSettings, measure.fontSize));
-      applyReflowLayout(view, readerSettings, viewport.clientWidth, viewport.clientHeight);
+      // Hold the reading anchor across settings-driven reflows (font size,
+      // spacing, margins, columns) just like viewport resizes, so repeated A+
+      // / A- clicks keep the active sentence in view instead of walking back
+      // toward the chapter start.
+      runReflowWithAnchorRestore({
+        state: reflowAnchorStateRef.current,
+        enabled: bookReady,
+        getCurrentCfi: () => currentCfiRef.current,
+        performReflow: () => {
+          // Styles first, layout second: the columnize pass inside
+          // applyReflowLayout has to measure the document at its final font size.
+          const measure = getReaderMeasure(readerSettings, viewport.clientWidth, viewport.clientHeight);
+          appliedFontSizeRef.current = measure.fontSize;
+          view.renderer.setStyles?.(getReaderCSS(readerSettings, measure.fontSize));
+          applyReflowLayout(view, readerSettings, viewport.clientWidth, viewport.clientHeight);
+        },
+        goToAnchor: (anchor) => view.goTo?.(anchor, { history: false }),
+      });
     } else if (capabilities.supportsSpread) {
       if (book?.format === "pdf") {
         const viewport = viewerRef.current ?? view;
@@ -1116,7 +1186,7 @@ export function useFoliateView({
         view.renderer.setAttribute("max-column-count", String(readerSettings.pageColumns));
       }
     }
-  }, [book?.format, bookReady, capabilities, readerSettings, viewRef, viewerRef]);
+  }, [book?.format, bookReady, capabilities, currentCfiRef, readerSettings, viewRef, viewerRef]);
 
   useEffect(() => {
     if (!bookReady || !capabilities.supportsReflowSettings || !viewerRef.current) return;
@@ -1128,49 +1198,38 @@ export function useFoliateView({
         // Foliate re-columnizes synchronously inside these setAttribute calls,
         // so this delta is the real cost of the reflow the user feels on drag.
         const started = performance.now();
-        // A resize can cross the narrow-viewport threshold, which changes the
-        // size the text renders at. Rewriting the stylesheet costs a reflow, so
-        // only do it when that resolved size actually moved — and do it before
-        // the columnize pass, which has to measure the final size.
-        const measure = getReaderMeasure(
-          readerSettingsRef.current,
-          viewer.clientWidth,
-          viewer.clientHeight,
-        );
-        if (measure.fontSize !== appliedFontSizeRef.current) {
-          appliedFontSizeRef.current = measure.fontSize;
-          view.renderer.setStyles?.(getReaderCSS(readerSettingsRef.current, measure.fontSize));
-        }
-        // Re-columnizing puts different text on the page, and foliate's own
-        // re-anchor works off the whole previously-visible range — when the new
-        // columns are shorter that range no longer fits and the page can land
-        // somewhere else. Hold the location across the relayout: `relocate`
-        // fires synchronously from inside applyReflowLayout, so the reading
-        // either side of it is a genuine before/after pair.
-        //
-        // The anchor is the page the reader last turned to, not whatever the
-        // previous reflow settled on: restoring lands on the page that
-        // *contains* the anchor, which starts earlier, and re-anchoring to that
-        // on every reflow walks the reader backwards a page at a time.
-        const anchor = reflowAnchor(reflowAnchorRef.current, currentCfiRef.current);
-        applyReflowLayout(
-          view,
-          readerSettingsRef.current,
-          viewer.clientWidth,
-          viewer.clientHeight,
-        );
-        recordReflowTiming(performance.now() - started);
-        if (anchor) {
-          const hold = { anchor, settled: currentCfiRef.current ?? anchor };
-          reflowAnchorRef.current = hold;
-          if (movedDuringReflow(anchor, currentCfiRef.current)) {
-            void Promise.resolve(view.goTo?.(anchor, { history: false })).then(() => {
-              if (reflowAnchorRef.current === hold && currentCfiRef.current) {
-                hold.settled = currentCfiRef.current;
-              }
-            }).catch(() => {});
-          }
-        }
+        // Hold the location across the relayout using the same anchor-hold
+        // controller as settings-driven reflows so resize and typography
+        // changes never walk the reader backwards a page at a time.
+        runReflowWithAnchorRestore({
+          state: reflowAnchorStateRef.current,
+          enabled: true,
+          getCurrentCfi: () => currentCfiRef.current,
+          performReflow: () => {
+            // A resize can cross the narrow-viewport threshold, which changes
+            // the size the text renders at. Rewriting the stylesheet costs a
+            // reflow, so only do it when that resolved size actually moved —
+            // and do it before the columnize pass, which has to measure the
+            // final size.
+            const measure = getReaderMeasure(
+              readerSettingsRef.current,
+              viewer.clientWidth,
+              viewer.clientHeight,
+            );
+            if (measure.fontSize !== appliedFontSizeRef.current) {
+              appliedFontSizeRef.current = measure.fontSize;
+              view.renderer.setStyles?.(getReaderCSS(readerSettingsRef.current, measure.fontSize));
+            }
+            applyReflowLayout(
+              view,
+              readerSettingsRef.current,
+              viewer.clientWidth,
+              viewer.clientHeight,
+            );
+            recordReflowTiming(performance.now() - started);
+          },
+          goToAnchor: (anchor) => view.goTo?.(anchor, { history: false }),
+        });
         // Passive-vocab notes pick margin rail or ruby from the window width at
         // install time. Crossing that threshold mid-session leaves rails in a
         // window too narrow for them (or ruby in one that has room again), so

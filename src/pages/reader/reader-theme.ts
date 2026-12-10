@@ -330,10 +330,38 @@ export function getReaderCSS(
       -webkit-hyphens: none;
       hyphens: none;
     }
-    /* Code and preformatted text must not be hyphenated. */
+    /* Code and preformatted text must not be hyphenated, and must stay inside
+       their column rather than bleeding across column gaps or mobile pages. */
     pre, code, kbd, samp, tt {
       -webkit-hyphens: none;
       hyphens: none;
+      overflow-wrap: break-word;
+    }
+    pre {
+      max-width: 100% !important;
+      box-sizing: border-box !important;
+      white-space: pre-wrap !important;
+      overflow-wrap: break-word !important;
+      overflow-wrap: anywhere !important;
+      overflow-x: auto !important;
+    }
+    pre code {
+      white-space: pre-wrap !important;
+      overflow-wrap: break-word !important;
+      overflow-wrap: anywhere !important;
+    }
+    /* Wide tables ignore max-width under display:table when column min-widths
+       exceed the measure; block + horizontal scroll keeps them inside one
+       column without clipping narrow tables. */
+    table {
+      display: block !important;
+      width: fit-content;
+      max-width: 100% !important;
+      overflow-x: auto !important;
+      box-sizing: border-box !important;
+    }
+    td, th {
+      overflow-wrap: break-word;
     }
     a, a span {
       color: ${readerLinkColor(settings.theme)} !important;
@@ -359,6 +387,35 @@ export function getReaderCSS(
       max-width: 100% !important;
       overflow: hidden !important;
     }
+    /* Pure single-image plates (marked by paginator.js when a paginated
+       section holds one illustration and at most a short caption) center
+       across the full spread instead of sitting top-left in one half-column.
+       Keep flex cross-axis stretched (not align-items:center) so percentage-
+       width SVGs never collapse to 0px in WebKit/Chromium. */
+    html[data-lantern-single-image] body {
+      min-height: 100% !important;
+      display: flex !important;
+      flex-direction: column !important;
+      justify-content: center !important;
+      box-sizing: border-box !important;
+      text-align: center !important;
+    }
+    html[data-lantern-single-image] figure,
+    html[data-lantern-single-image] p,
+    html[data-lantern-single-image] div,
+    html[data-lantern-single-image] section {
+      margin-top: 0 !important;
+      margin-bottom: 0 !important;
+      max-width: 100% !important;
+      text-align: center !important;
+    }
+    html[data-lantern-single-image] img,
+    html[data-lantern-single-image] svg,
+    html[data-lantern-single-image] video {
+      display: block !important;
+      margin-left: auto !important;
+      margin-right: auto !important;
+    }
     ${settings.theme === "dark" || settings.theme === "quiet" ? `
     /* Illustrations keep their white page background; at full brightness they
        glare against a dark paper, so night themes dim them slightly — the same
@@ -370,26 +427,46 @@ export function getReaderCSS(
   `;
 }
 
-// Styles for the footnote popover's nested foliate-view. It has no font-size
-// control of its own, so this fixes a compact size/line-height instead of
-// following `getReaderCSS`'s reader-configured ones.
+// Styles for the footnote popover's extracted Shadow DOM host (and kept
+// compatible with document roots). It has no font-size control of its own, so
+// this fixes a compact size/line-height instead of following `getReaderCSS`'s
+// reader-configured ones.
 export function getFootnoteCSS(settings: ReaderSettingsState): string {
   const themeColors = getThemeStyles(settings.theme, settings.customTheme);
   const fontFamily = getFontFamily(settings.font, settings.cjkFont);
   return `
     ${chapterColorScheme(settings)}
-    html, body {
+    :host {
+      display: block;
+    }
+    :host, .lantern-footnote-body, html, body {
       margin: 0 !important;
       padding: 0 !important;
       background: transparent !important;
     }
-    body {
+    :host, .lantern-footnote-body, body {
       color: ${themeColors.text} !important;
       font-family: ${fontFamily} !important;
       font-size: 13.5px !important;
       line-height: 1.6 !important;
+      overflow-wrap: break-word;
+    }
+    p, span, div, li, dd, dt, blockquote, td, th {
+      color: ${themeColors.text} !important;
+    }
+    .lantern-footnote-body > :first-child {
+      margin-top: 0 !important;
+    }
+    .lantern-footnote-body > :last-child {
+      margin-bottom: 0 !important;
     }
     a { color: ${themeColors.text}; }
+    pre {
+      max-width: 100% !important;
+      white-space: pre-wrap !important;
+      overflow-wrap: break-word !important;
+      box-sizing: border-box !important;
+    }
     img, svg, video {
       max-width: 100% !important;
       height: auto !important;
