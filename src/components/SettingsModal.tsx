@@ -428,16 +428,17 @@ export default function SettingsModal({
     });
   }, [guarded]);
 
-  // Toast state
+  // Toast state (`null` resolves to `t("settings.saved")` at render time so
+  // switching interface language immediately shows the toast in the new locale).
   const [showToast, setShowToast] = useState(false);
-  const [toastMessage, setToastMessage] = useState("");
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimeout = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const showSavedToast = (msg = t("settings.saved")) => {
+  const showSavedToast = useCallback((msg?: string) => {
     if (toastTimeout.current) clearTimeout(toastTimeout.current);
-    setToastMessage(msg);
+    setToastMessage(msg ?? null);
     setShowToast(true);
     toastTimeout.current = setTimeout(() => setShowToast(false), 1500);
-  };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -1024,7 +1025,7 @@ export default function SettingsModal({
             className="pointer-events-none absolute inset-0 z-0 flex flex-col overflow-hidden pl-safe-left pr-safe-right data-[place=over]:z-20"
           />
 
-          <Presence>{showToast && <Toast>{toastMessage}</Toast>}</Presence>
+          <Presence>{showToast && <Toast>{toastMessage ?? t("settings.saved")}</Toast>}</Presence>
           {formGuardDialog}
         </div>
       </PresenceLayer>
@@ -1214,7 +1215,7 @@ export default function SettingsModal({
 
         {/* Toast */}
         <Presence>{showToast && (
-          <Toast>{toastMessage}</Toast>
+          <Toast>{toastMessage ?? t("settings.saved")}</Toast>
         )}</Presence>
         {formGuardDialog}
       </div>

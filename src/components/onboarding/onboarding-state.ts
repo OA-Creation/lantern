@@ -7,6 +7,7 @@
  */
 
 import type { BookSource } from "../book-sources";
+import { isLocalModelServerProvider } from "../settings/aiPresets.ts";
 
 /** A single settings key, `"done"` once the card has been completed or
  * skipped in full. Any other value (including absent/empty) means "show it."
@@ -78,6 +79,11 @@ export function isCefrLevelUnset(settings: Record<string, string>): boolean {
 export interface AiProfileLike {
   id: string;
   enabled: boolean;
+  provider?: string;
+  auth_mode?: string;
+  base_url?: string | null;
+  model?: string;
+  state?: string;
 }
 
 export interface AiCredentialLike {
@@ -86,23 +92,75 @@ export interface AiCredentialLike {
   state: string;
 }
 
+function authenticatesWithoutKeys(profile: AiProfileLike): boolean {
+  const provider = profile.provider?.trim().toLowerCase();
+  if (!provider) return false;
+  if (isLocalModelServerProvider(provider)) return true;
+  return profile.auth_mode?.trim().toLowerCase() === "oauth" && provider === "openai";
+}
+
+function isProfileModelReady(profile: AiProfileLike): boolean {
+  return profile.model === undefined || profile.model.trim() !== "";
+}
+
 /**
  * `ai_active_profile` on the backend only requires an *enabled profile row*
  * to exist — it does not check that the profile has a working credential. A
  * profile can be enabled with zero credentials, or with only credentials
  * that failed their last test (`state === "invalid"`), and still count as
  * "active" there. For onboarding and the library hint, "configured" has to
- * mean something a person can actually use: at least one enabled, non-invalid
- * credential attached to an enabled profile.
+ * mean something a person can actually use: either an enabled, non-invalid
+ * keyless local server (`ollama` / `lmstudio`) or OpenAI OAuth profile (mirrors
+ * `authenticates_without_keys` in `src-tauri/src/ai/router.rs`), or at least
+ * one enabled, non-invalid credential attached to an enabled profile.
  */
 export function isAiConfigured(profiles: AiProfileLike[], credentials: AiCredentialLike[]): boolean {
-  const enabledProfileIds = new Set(profiles.filter((profile) => profile.enabled).map((profile) => profile.id));
+  const enabledProfiles = profiles.filter((profile) => profile.enabled && isProfileModelReady(profile));
+  if (enabledProfiles.some((profile) => profile.state !== "invalid" && authenticatesWithoutKeys(profile))) {
+    return true;
+  }
+  const enabledProfileIds = new Set(enabledProfiles.map((profile) => profile.id));
   return credentials.some(
     (credential) =>
       credential.enabled
       && credential.state !== "invalid"
       && enabledProfileIds.has(credential.profile_id),
   );
+}
+
+export type ImportFailureTranslationKey =
+  | "import.unsupportedFile"
+  | "import.invalidContainer"
+  | "import.encodingUncertain"
+  | "import.textTooLarge"
+  | "import.emptyBook"
+  | "import.readFailed";
+
+/**
+ * Maps Rust book-import internal error codes (from `commands/books/format.rs`,
+ * `import.rs`, and `text_prepare.rs`) to user-facing i18n keys so raw codes
+ * such as `INVALID_CONTAINER` or `ENCODING_UNCERTAIN` never surface in toasts.
+ */
+export function importFailureMessageKey(errorCode: string): ImportFailureTranslationKey | null {
+  switch (errorCode.trim()) {
+    case "UNSUPPORTED_FORMAT":
+      return "import.unsupportedFile";
+    case "INVALID_CONTAINER":
+      return "import.invalidContainer";
+    case "ENCODING_UNCERTAIN":
+      return "import.encodingUncertain";
+    case "TEXT_FILE_TOO_LARGE":
+    case "TEXT_BOOK_TOO_LARGE":
+      return "import.textTooLarge";
+    case "EMPTY_BOOK":
+      return "import.emptyBook";
+    case "BOOK_IMPORT_READ_FAILED":
+    case "BOOK_IMPORT_PATH_INVALID":
+    case "BOOK_FILE_PATH_INVALID":
+      return "import.readFailed";
+    default:
+      return null;
+  }
 }
 
 /** The mockup's two book-source groups, in the mockup's order: free/public

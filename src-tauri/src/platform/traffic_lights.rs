@@ -247,25 +247,38 @@ mod mac {
 
     pub fn probe(window: &NSWindow) -> crate::commands::traffic_lights::LightsProbe {
         let frame = window.frame();
-        let buttons = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton]
-            .into_iter()
-            .filter_map(|kind| window.standardWindowButton(kind))
-            .map(|button| {
-                let rect = button.convertRect_toView(button.bounds(), None);
-                crate::commands::traffic_lights::ButtonRect {
-                    left: rect.origin.x,
-                    top: frame.size.height - (rect.origin.y + rect.size.height),
-                    width: rect.size.width,
-                    height: rect.size.height,
-                }
-            })
-            .collect();
+        let full_screen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+        let buttons = if full_screen {
+            // In native full screen AppKit moves the standard window buttons
+            // into its auto-hiding `NSToolbarFullScreenWindow`, so flipping
+            // their rects against this window's height produces bogus Y values.
+            Vec::new()
+        } else {
+            [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton]
+                .into_iter()
+                .filter_map(|kind| window.standardWindowButton(kind))
+                .filter(|button| {
+                    button
+                        .window()
+                        .is_some_and(|owner| std::ptr::eq(Retained::as_ptr(&owner), window))
+                })
+                .map(|button| {
+                    let rect = button.convertRect_toView(button.bounds(), None);
+                    crate::commands::traffic_lights::ButtonRect {
+                        left: rect.origin.x,
+                        top: frame.size.height - (rect.origin.y + rect.size.height),
+                        width: rect.size.width,
+                        height: rect.size.height,
+                    }
+                })
+                .collect()
+        };
         let placement = PLACEMENTS.with(|map| map.borrow().get(&key(window)).cloned());
         crate::commands::traffic_lights::LightsProbe {
             window_width: frame.size.width,
             window_height: frame.size.height,
             buttons,
-            full_screen: window.styleMask().contains(NSWindowStyleMask::FullScreen),
+            full_screen,
             key_window: window.isKeyWindow(),
             frame_watch_off: placement.as_ref().is_some_and(|p| p.frame_watch_off.get()),
             requested: placement.map(|p| p.position.get()),
