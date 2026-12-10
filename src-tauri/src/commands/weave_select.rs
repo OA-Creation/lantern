@@ -17,7 +17,7 @@
 //!
 //! | priority | what | Chinese hint |
 //! | --- | --- | --- |
-//! | 0 | a word in the vocabulary book | never: recalling it is the point |
+//! | 0 | a confirmed, non-mastered word in the vocabulary book | once per book if `new` or recently forgotten / low-stability `learning`; never for consolidating words |
 //! | 1 | new: a word the reader said they don't know | once per book |
 //! | 2 | new: an edge word already used in an earlier chapter | once per book |
 //! | 3 | new: a word at the reader's edge, easy enough to guess | once per book |
@@ -121,13 +121,20 @@ pub struct Anchor {
     pub ordinal: i64,
 }
 
+/// FSRS stability (in days) below which a `learning` vocabulary word still
+/// carries a one-time Chinese hint on its first weave occurrence.
+const WEAVE_VOCAB_LOW_STABILITY_DAYS: f64 = 3.0;
+
 /// Everything `select` needs to know about the reader and the book.
 pub struct Context<'a> {
     pub estimate: &'a Estimate,
     /// (lemma, sense) → known, from `pregloss_feedback`.
     pub overrides: &'a HashMap<(String, String), bool>,
-    /// Lowercased vocabulary-book words.
+    /// Lowercased confirmed, non-mastered vocabulary-book words (Priority 0).
     pub vocab: &'a HashSet<String>,
+    /// Subset of `vocab` words that are `new` or recently forgotten / low-stability
+    /// `learning` and therefore allowed a one-time Chinese hint on first appearance.
+    pub vocab_hints: &'a HashSet<String>,
     /// Lemmas the book already drew in earlier sections.
     pub used_before: &'a HashSet<String>,
     pub anchors: &'a HashMap<String, Anchor>,
@@ -197,6 +204,9 @@ pub fn select(
             let in_vocab = !item.sentence
                 && (context.vocab.contains(&item.lemma)
                     || context.vocab.contains(&item.english.to_lowercase()));
+            let vocab_hint = in_vocab
+                && (context.vocab_hints.contains(&item.lemma)
+                    || context.vocab_hints.contains(&item.english.to_lowercase()));
             let priority = priority(&item, context, in_vocab, rank_of(&item.lemma))?;
             if priority == 3
                 && !fresh.contains(&item.lemma)
@@ -208,7 +218,7 @@ pub fn select(
                 fresh.insert(item.lemma.clone());
             }
             let is_new = (1..=3).contains(&priority);
-            let hinted = is_new;
+            let hinted = is_new || vocab_hint;
             let anchor = context.anchors.get(&item.lemma);
             let gloss_ordinal = anchor
                 .filter(|anchor| {
@@ -341,12 +351,64 @@ pub fn section_items(
     (here, used_before)
 }
 
-fn vocab_words(conn: &Connection) -> AppResult<HashSet<String>> {
-    let mut statement = conn.prepare("SELECT DISTINCT lower(trim(word)) FROM vocab_words")?;
-    let words = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<_, _>>()?;
-    Ok(words)
+fn vocab_needs_gentle_hint(
+    mastery: &str,
+    review_count: i64,
+    last_review_rating: Option<&str>,
+    fsrs_stability: Option<f64>,
+) -> bool {
+    match mastery {
+        "new" => true,
+        "learning" => {
+            review_count == 0
+                || last_review_rating == Some("again")
+                || fsrs_stability.is_some_and(|stability| stability < WEAVE_VOCAB_LOW_STABILITY_DAYS)
+        }
+        _ => false,
+    }
+}
+
+/// Confirmed, non-mastered vocabulary-book words for Priority 0, plus the
+/// subset of them that still need a one-time Chinese hint (`new`, or
+/// recently forgotten / low-stability `learning`).
+fn vocab_words(conn: &Connection) -> AppResult<(HashSet<String>, HashSet<String>)> {
+    let mut statement = conn.prepare(
+        "SELECT lower(trim(word)), mastery, review_count, last_review_rating, fsrs_stability
+         FROM vocab_words
+         WHERE list_status = 'confirmed'
+         ORDER BY updated_at DESC, id ASC",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<f64>>(4)?,
+        ))
+    })?;
+    let mut seen = HashSet::new();
+    let mut words = HashSet::new();
+    let mut hints = HashSet::new();
+    for row in rows {
+        let (word, mastery, review_count, last_review_rating, fsrs_stability) = row?;
+        if word.is_empty() || !seen.insert(word.clone()) {
+            continue;
+        }
+        if mastery == "mastered" {
+            continue;
+        }
+        if vocab_needs_gentle_hint(
+            &mastery,
+            review_count,
+            last_review_rating.as_deref(),
+            fsrs_stability,
+        ) {
+            hints.insert(word.clone());
+        }
+        words.insert(word);
+    }
+    Ok((words, hints))
 }
 
 fn anchors(conn: &Connection, book_id: &str) -> AppResult<HashMap<String, Anchor>> {
@@ -371,7 +433,7 @@ pub(crate) fn visible_for(
     book_id: &str,
     section_index: i64,
 ) -> AppResult<Vec<VisibleWeave>> {
-    let (book, estimate, overrides, vocab, anchors, mode) = {
+    let (book, estimate, overrides, (vocab, vocab_hints), anchors, mode) = {
         let conn = db.reader();
         (
             book_items(&conn, book_id)?,
@@ -387,6 +449,7 @@ pub(crate) fn visible_for(
         estimate: &estimate,
         overrides: &overrides,
         vocab: &vocab,
+        vocab_hints: &vocab_hints,
         used_before: &used_before,
         anchors: &anchors,
         section_index,
@@ -508,6 +571,7 @@ mod tests {
         estimate: Estimate,
         overrides: HashMap<(String, String), bool>,
         vocab: HashSet<String>,
+        vocab_hints: HashSet<String>,
         used_before: HashSet<String>,
         anchors: HashMap<String, Anchor>,
         mode: WeaveMode,
@@ -519,6 +583,7 @@ mod tests {
                 estimate: settled(),
                 overrides: HashMap::new(),
                 vocab: HashSet::new(),
+                vocab_hints: HashSet::new(),
                 used_before: HashSet::new(),
                 anchors: HashMap::new(),
                 mode: WeaveMode::Mixed,
@@ -530,6 +595,7 @@ mod tests {
                 estimate: &self.estimate,
                 overrides: &self.overrides,
                 vocab: &self.vocab,
+                vocab_hints: &self.vocab_hints,
                 used_before: &self.used_before,
                 anchors: &self.anchors,
                 section_index,
@@ -860,5 +926,117 @@ mod tests {
         let visible = visible_for(&db, "book1", 0).unwrap();
         let visible_quotes: Vec<_> = visible.iter().map(|item| item.quote.as_str()).collect();
         assert_eq!(visible_quotes, vec!["安静", "沉重", "屋里很安静。"]);
+    }
+
+    #[test]
+    fn vocab_words_excludes_mastered_and_watchlist_and_tiers_gentle_hints() {
+        let (_dir, db) = setup_book_db();
+        {
+            let conn = db.conn.lock().unwrap();
+            // Confirmed mastered -> excluded from Priority 0 (returns to normal pool).
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, review_count, list_status, created_at, updated_at)
+                 VALUES ('v-mastered', 'book1', 'gaunt', 'thin', 'mastered', 5, 'confirmed', 100, 200)",
+                [],
+            )
+            .unwrap();
+            // Watchlist word -> excluded from Priority 0.
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, review_count, list_status, created_at, updated_at)
+                 VALUES ('v-watch', 'book1', 'waver', 'hesitate', 'new', 0, 'watchlist', 100, 200)",
+                [],
+            )
+            .unwrap();
+            // Confirmed new -> Priority 0 + gentle first-time hint.
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, review_count, list_status, created_at, updated_at)
+                 VALUES ('v-new', 'book1', 'lantern', 'lamp', 'new', 0, 'confirmed', 100, 200)",
+                [],
+            )
+            .unwrap();
+            // Confirmed learning with `again` rating -> Priority 0 + gentle hint.
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, review_count, last_review_rating, fsrs_stability, list_status, created_at, updated_at)
+                 VALUES ('v-again', 'book1', 'solitude', 'alone', 'learning', 3, 'again', 4.5, 'confirmed', 100, 200)",
+                [],
+            )
+            .unwrap();
+            // Confirmed learning with low FSRS stability (< 3.0) -> Priority 0 + gentle hint.
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, review_count, last_review_rating, fsrs_stability, list_status, created_at, updated_at)
+                 VALUES ('v-low-stab', 'book1', 'reverie', 'daydream', 'learning', 2, 'good', 1.8, 'confirmed', 100, 200)",
+                [],
+            )
+            .unwrap();
+            // Confirmed learning with zero reviews -> Priority 0 + gentle hint.
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, review_count, list_status, created_at, updated_at)
+                 VALUES ('v-zero-rev', 'book1', 'candour', 'frankness', 'learning', 0, 'confirmed', 100, 200)",
+                [],
+            )
+            .unwrap();
+            // Confirmed consolidating learning (reviewed, good, stability >= 3.0) -> Priority 0, NO hint.
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, review_count, last_review_rating, fsrs_stability, list_status, created_at, updated_at)
+                 VALUES ('v-stable', 'book1', 'steady', 'firm', 'learning', 3, 'good', 6.0, 'confirmed', 100, 200)",
+                [],
+            )
+            .unwrap();
+            // Confirmed familiar -> Priority 0, NO hint.
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, review_count, last_review_rating, fsrs_stability, list_status, created_at, updated_at)
+                 VALUES ('v-familiar', 'book1', 'quiet', 'calm', 'familiar', 4, 'good', 12.0, 'confirmed', 100, 200)",
+                [],
+            )
+            .unwrap();
+        }
+        let (vocab, hints) = vocab_words(&db.reader()).unwrap();
+        assert!(!vocab.contains("gaunt"));
+        assert!(!vocab.contains("waver"));
+        for active in ["lantern", "solitude", "reverie", "candour", "steady", "quiet"] {
+            assert!(vocab.contains(active), "expected {active} in Priority 0 vocab");
+        }
+        for hinted in ["lantern", "solitude", "reverie", "candour"] {
+            assert!(hints.contains(hinted), "expected {hinted} to carry gentle hint");
+        }
+        for unhinted in ["steady", "quiet"] {
+            assert!(!hints.contains(unhinted), "expected {unhinted} to stay active-recall without hint");
+        }
+    }
+
+    #[test]
+    fn select_gives_gentle_hint_to_hinted_vocab_words_and_keeps_mastered_out_of_priority_zero() {
+        let mut world = World::new();
+        // "gaunt" is mastered (not in world.vocab) -> C1 with guess=3 drops out of Priority 0.
+        // "lantern" is confirmed new -> Priority 0 with needs_anchor = true.
+        // "steady" is consolidating -> Priority 0 with needs_anchor = false.
+        world.vocab.insert("lantern".into());
+        world.vocab_hints.insert("lantern".into());
+        world.vocab.insert("steady".into());
+        let visible = world.run(
+            vec![
+                item("憔悴", "gaunt", "C1", 3),
+                item("灯笼", "lantern", "C1", 3),
+                item("稳固", "steady", "C1", 3),
+                item("门", "door", "A1", 1),
+            ],
+            0,
+        );
+        assert_eq!(summary(&visible), vec!["lantern:0", "steady:0", "door:4"]);
+        assert!(visible[0].in_vocab && !visible[0].is_new && visible[0].needs_anchor);
+        assert!(visible[1].in_vocab && !visible[1].is_new && !visible[1].needs_anchor);
+
+        // Once claimed, the hinted vocab word renders its hint only at the anchor occurrence.
+        world.anchors.insert(
+            "lantern".into(),
+            Anchor {
+                quote: "灯笼".into(),
+                section_index: 0,
+                ordinal: 2,
+            },
+        );
+        let claimed = world.run(vec![item("灯笼", "lantern", "C1", 3)], 0);
+        assert_eq!(claimed[0].gloss_ordinal, Some(2));
+        assert!(!claimed[0].needs_anchor);
     }
 }

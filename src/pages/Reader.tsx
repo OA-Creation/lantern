@@ -106,7 +106,12 @@ import { READING_ACTIVITY_EVENT, useReadingSessionTracker } from "../hooks/useRe
 import { useReadingBehaviorTracking } from "./reader/useReadingBehaviorTracking";
 import type { FinalizedScreen } from "./reader/reading-behavior";
 import { collectWord, saveVocabWord } from "../components/vocab/collect";
-import { PREGLOSS_CHANGED_EVENT, type PreglossItemPayload, type PreglossTap } from "../components/pregloss";
+import {
+  PREGLOSS_CHANGED_EVENT,
+  PREGLOSS_DATA_ATTRIBUTE,
+  type PreglossItemPayload,
+  type PreglossTap,
+} from "../components/pregloss";
 import SentenceGlossCard, { type SentenceGlossCardAction } from "../components/learning-card/SentenceGlossCard";
 import {
   SENTENCE_GLOSS_CHANGED_EVENT,
@@ -1344,6 +1349,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // A tap on a swap's English (中文替换) opens the same menu, with the Chinese
   // it replaced as that line (maple, 2026-12-09, PR-4).
   const [menuGloss, setMenuGloss] = useState<MenuGloss | null>(null);
+  const menuGlossRef = useRef<MenuGloss | null>(null);
+  useEffect(() => {
+    menuGlossRef.current = menuGloss;
+  }, [menuGloss]);
   const sendPreglossFeedback = useCallback((item: PreglossItemPayload, known: boolean, source: "know_button" | "lookup") => (
     invoke("pregloss_feedback", {
       input: { lemma: item.lemma, kind: item.kind, level: item.level, known, source, bookId: bookId ?? null },
@@ -1446,12 +1455,57 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     if (!translation || !sentenceGlossEnabled || !isSentenceLookup(translation.text)) return;
     void sentenceGlossFeedback(translation.text, null, false, "lookup").catch(() => {});
   }, [sentenceGlossEnabled, sentenceGlossFeedback, translation]);
+  const reportUnglossedWordLookup = useCallback((interaction: ReaderInteraction) => {
+    if (interaction.kind !== "word" || interaction.weaveQuote) return;
+    const lemma = (interaction.normalizedText || normalizeInteractionText(interaction.text))
+      .replace(/’/g, "'")
+      .trim()
+      .toLowerCase();
+    if (!lemma || lemma.length > 64 || !/^[a-z]+(?:['-][a-z]+)*$/.test(lemma)) return;
+    const currentGloss = menuGlossRef.current;
+    if (currentGloss && currentGloss.interaction === interaction && !currentGloss.original) return;
+    const docs: Array<Document | null | undefined> = isTextBook
+      ? [document]
+      : ((viewRef.current?.renderer?.getContents?.() ?? []) as Array<{ doc?: Document }>).map((content) => content.doc);
+    for (const doc of docs) {
+      if (!doc) continue;
+      const nodes = doc.querySelectorAll(`[${PREGLOSS_DATA_ATTRIBUTE}]`);
+      for (let i = 0; i < nodes.length; i += 1) {
+        const node = nodes[i];
+        if (normalizeInteractionText(node.textContent ?? "").replace(/’/g, "'") === lemma) return;
+        const raw = node.getAttribute(PREGLOSS_DATA_ATTRIBUTE);
+        if (!raw) continue;
+        try {
+          const payload = JSON.parse(raw) as Partial<PreglossItemPayload>;
+          if (typeof payload.lemma === "string" && payload.lemma.replace(/’/g, "'").trim().toLowerCase() === lemma) {
+            return;
+          }
+        } catch {
+          // Ignore malformed payload and keep checking remaining wrappers.
+        }
+      }
+    }
+    void invoke("pregloss_feedback", {
+      input: {
+        lemma,
+        kind: "new_word",
+        level: null,
+        known: false,
+        source: "lookup",
+        bookId: bookId ?? null,
+      },
+    }).then(() => {
+      if (preglossEnabled) window.dispatchEvent(new Event(PREGLOSS_CHANGED_EVENT));
+    }).catch(() => {});
+  }, [bookId, isTextBook, preglossEnabled]);
+
   const handleLookupSuccess = useCallback((interaction: ReaderInteraction) => {
     // A completed lookup is the strongest engagement signal, and also the
     // §2.1/§2.4 trigger that upweights the OTHER words on this screen — see
     // reading-behavior.ts. Recorded unconditionally, ahead of the
     // auto-highlight-only logic below.
     recordReadingOperation("lookup", interaction.normalizedText || undefined);
+    reportUnglossedWordLookup(interaction);
     if (!bookId
       || interaction.kind !== "word"
       || !interaction.location
@@ -1490,6 +1544,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     markMatchingWordsRef,
     markerStyleRef,
     recordReadingOperation,
+    reportUnglossedWordLookup,
     supportsManualAnnotations,
     supportsWordMarkers,
   ]);
@@ -1502,6 +1557,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     // check proves exactly as well as an AI card does. The glanced word itself
     // lands in `lookedUpWords` and so collects no boost of its own.
     recordReadingOperation("lookup", interaction.normalizedText || undefined);
+    reportUnglossedWordLookup(interaction);
     // Half a lookup's worth of demotion, plus a lifetime tally that files the
     // word into the watchlist on its fourth glance — see
     // docs/impls/archive/dictionary-glance-mastery.md.
@@ -1519,7 +1575,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }).catch(() => {
       // A glance is a background signal; a failed one is not worth a toast.
     });
-  }, [bookId, recordReadingOperation]);
+  }, [bookId, recordReadingOperation, reportUnglossedWordLookup]);
 
   const handleTextBookError = useCallback((error: string) => {
     setReaderError(toReaderOpenError(error, "text"));

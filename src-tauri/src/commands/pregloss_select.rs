@@ -14,7 +14,7 @@
 //! The declared level (`settings.cefr_level`) only seeds θ. Nothing here ever
 //! writes it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,23 @@ pub fn load_estimate(conn: &Connection) -> AppResult<Estimate> {
     Ok(estimate)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedbackVerdict {
+    pub known: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VocabSignal {
+    /// Word reached `mastered` in `vocab_words`: auto-mutes plain `NewWord`
+    /// glosses unless a newer `pregloss_feedback(known = false)` overrules it.
+    Mastered { updated_at: i64 },
+    /// Word is actively `new` or `learning` in `vocab_words`: keeps plain
+    /// `NewWord` glossed even below θ, unless a newer `pregloss_feedback(known = true)`
+    /// overrules it.
+    NeedsGloss { updated_at: i64 },
+}
+
 pub(crate) fn overrides(conn: &Connection) -> AppResult<HashMap<(String, String), bool>> {
     let mut statement = conn.prepare("SELECT lemma, sense, known FROM pregloss_feedback")?;
     let rows = statement.query_map([], |row| {
@@ -142,6 +159,56 @@ pub(crate) fn overrides(conn: &Connection) -> AppResult<HashMap<(String, String)
         ))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn feedback_verdicts(conn: &Connection) -> AppResult<HashMap<(String, String), FeedbackVerdict>> {
+    let mut statement =
+        conn.prepare("SELECT lemma, sense, known, updated_at FROM pregloss_feedback")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+            FeedbackVerdict {
+                known: row.get::<_, i64>(2)? != 0,
+                updated_at: row.get::<_, i64>(3)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn vocab_signals(conn: &Connection) -> AppResult<HashMap<String, VocabSignal>> {
+    let mut statement = conn.prepare(
+        "SELECT lower(trim(word)), mastery, updated_at, last_reviewed_at
+         FROM vocab_words
+         ORDER BY updated_at DESC, (list_status = 'confirmed') DESC, id ASC",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+        ))
+    })?;
+    let mut seen = HashSet::new();
+    let mut signals = HashMap::new();
+    for row in rows {
+        let (word, mastery, updated_at, last_reviewed_at) = row?;
+        if word.is_empty() || !seen.insert(word.clone()) {
+            continue;
+        }
+        let ts = updated_at.max(last_reviewed_at.unwrap_or(0));
+        match mastery.as_str() {
+            "mastered" => {
+                signals.insert(word, VocabSignal::Mastered { updated_at: ts });
+            }
+            "new" | "learning" => {
+                signals.insert(word, VocabSignal::NeedsGloss { updated_at: ts });
+            }
+            _ => {}
+        }
+    }
+    Ok(signals)
 }
 
 pub(crate) fn lemma_key(lemma: &str) -> String {
@@ -214,10 +281,29 @@ pub fn select(
 
 /// `select`, glossing words the reader knows with less than `threshold`
 /// probability (`pregloss_density`).
+#[cfg(test)]
 pub fn select_with_threshold(
     items: impl IntoIterator<Item = (Option<i64>, PreglossItem)>,
     estimate: &Estimate,
     overrides: &HashMap<(String, String), bool>,
+    rank_of: impl Fn(&str) -> Option<u32>,
+    threshold: f64,
+) -> Vec<VisiblePregloss> {
+    let verdicts: HashMap<(String, String), FeedbackVerdict> = overrides
+        .iter()
+        .map(|(key, &known)| (key.clone(), FeedbackVerdict { known, updated_at: 0 }))
+        .collect();
+    let no_vocab = HashMap::new();
+    select_with_vocab_and_threshold(items, estimate, &verdicts, &no_vocab, rank_of, threshold)
+}
+
+/// `select_with_threshold`, also merging `vocab_words.mastery` for plain
+/// `NewWord` candidates while leaving `RareSense` and `Idiom` untouched.
+pub fn select_with_vocab_and_threshold(
+    items: impl IntoIterator<Item = (Option<i64>, PreglossItem)>,
+    estimate: &Estimate,
+    verdicts: &HashMap<(String, String), FeedbackVerdict>,
+    vocab: &HashMap<String, VocabSignal>,
     rank_of: impl Fn(&str) -> Option<u32>,
     threshold: f64,
 ) -> Vec<VisiblePregloss> {
@@ -226,13 +312,38 @@ pub fn select_with_threshold(
         .into_iter()
         .filter_map(|(chunk_char_start, item)| {
             let key = (lemma_key(&item.lemma), sense_key(item.kind).to_string());
-            let looked_up = overrides.get(&key) == Some(&false);
-            let show = match overrides.get(&key) {
-                Some(known) => !known,
-                None => {
-                    probability_known(theta, item_difficulty(&item, rank_of(&item.lemma)))
-                        < threshold
+            let feedback = verdicts.get(&key).copied();
+            let vocab_signal = (item.kind == PreglossKind::NewWord)
+                .then(|| {
+                    vocab
+                        .get(&key.0)
+                        .or_else(|| vocab.get(&lemma_key(&item.quote)))
+                        .copied()
+                })
+                .flatten();
+            let (show, looked_up) = match (feedback, vocab_signal) {
+                (Some(fb), Some(VocabSignal::Mastered { updated_at })) => {
+                    if !fb.known && fb.updated_at > updated_at {
+                        (true, true)
+                    } else {
+                        (false, false)
+                    }
                 }
+                (None, Some(VocabSignal::Mastered { .. })) => (false, false),
+                (Some(fb), Some(VocabSignal::NeedsGloss { updated_at })) => {
+                    if fb.known && fb.updated_at >= updated_at {
+                        (false, false)
+                    } else {
+                        (true, !fb.known)
+                    }
+                }
+                (None, Some(VocabSignal::NeedsGloss { .. })) => (true, false),
+                (Some(fb), None) => (!fb.known, !fb.known),
+                (None, None) => (
+                    probability_known(theta, item_difficulty(&item, rank_of(&item.lemma)))
+                        < threshold,
+                    false,
+                ),
             };
             show.then_some(VisiblePregloss {
                 quote: item.quote,
@@ -285,20 +396,22 @@ pub(crate) fn visible_for(
     book_id: &str,
     section_index: i64,
 ) -> AppResult<Vec<VisiblePregloss>> {
-    let (items, estimate, overrides, threshold) = {
+    let (items, estimate, verdicts, vocab, threshold) = {
         let conn = db.reader();
         (
             cached_items(&conn, book_id, section_index)?,
             load_estimate(&conn)?,
-            overrides(&conn)?,
+            feedback_verdicts(&conn)?,
+            vocab_signals(&conn)?,
             load_density_threshold(&conn),
         )
     };
     let forms = FormIndex::new(db);
-    Ok(select_with_threshold(
+    Ok(select_with_vocab_and_threshold(
         items,
         &estimate,
-        &overrides,
+        &verdicts,
+        &vocab,
         |lemma| {
             lookup_with(&forms, lemma)
                 .ok()
@@ -691,5 +804,241 @@ mod tests {
         assert!(validate_pregloss_feedback_fields("gaunt", "verb", "lookup", Some(9.0)).is_err());
         assert!(validate_pregloss_feedback_fields("gaunt", "", "lookup", Some(f64::NAN)).is_err());
         assert!(validate_pregloss_feedback_fields("gaunt", "rare", "know_button", None).is_ok());
+    }
+
+    #[test]
+    fn mastered_vocab_word_mutes_plain_new_word_but_keeps_rare_sense_and_idiom() {
+        let verdicts = HashMap::new();
+        let mut vocab = HashMap::new();
+        vocab.insert("gaunt".to_string(), VocabSignal::Mastered { updated_at: 200 });
+        vocab.insert("spring".to_string(), VocabSignal::Mastered { updated_at: 200 });
+        vocab.insert(
+            "put up with".to_string(),
+            VocabSignal::Mastered { updated_at: 200 },
+        );
+        let visible = select_with_vocab_and_threshold(
+            vec![
+                (Some(0), item("gaunt", PreglossKind::NewWord, "C1")),
+                (Some(0), item("gaunt", PreglossKind::RareSense, "C1")),
+                (Some(0), item("spring", PreglossKind::RareSense, "B2")),
+                (Some(0), item("put up with", PreglossKind::Idiom, "B2")),
+            ],
+            &settled("B1"),
+            &verdicts,
+            &vocab,
+            ranks,
+            0.5,
+        );
+        let keys: Vec<String> = visible
+            .into_iter()
+            .map(|v| format!("{}:{}", v.lemma, sense_key(v.kind)))
+            .collect();
+        assert_eq!(keys, vec!["gaunt:rare", "spring:rare", "put up with:idiom"]);
+    }
+
+    #[test]
+    fn later_lookup_feedback_overrules_mastered_vocab_word_while_older_lookup_does_not() {
+        let mut vocab = HashMap::new();
+        vocab.insert("gaunt".to_string(), VocabSignal::Mastered { updated_at: 200 });
+
+        let mut older_lookup = HashMap::new();
+        older_lookup.insert(
+            ("gaunt".to_string(), String::new()),
+            FeedbackVerdict {
+                known: false,
+                updated_at: 100,
+            },
+        );
+        assert!(select_with_vocab_and_threshold(
+            vec![(Some(0), item("gaunt", PreglossKind::NewWord, "C1"))],
+            &settled("B1"),
+            &older_lookup,
+            &vocab,
+            ranks,
+            0.5,
+        )
+        .is_empty());
+
+        let mut newer_lookup = HashMap::new();
+        newer_lookup.insert(
+            ("gaunt".to_string(), String::new()),
+            FeedbackVerdict {
+                known: false,
+                updated_at: 300,
+            },
+        );
+        let visible = select_with_vocab_and_threshold(
+            vec![(Some(0), item("gaunt", PreglossKind::NewWord, "C1"))],
+            &settled("B1"),
+            &newer_lookup,
+            &vocab,
+            ranks,
+            0.5,
+        );
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].lemma, "gaunt");
+        assert!(visible[0].looked_up);
+    }
+
+    #[test]
+    fn learning_or_new_vocab_word_stays_glossed_below_theta_unless_later_marked_known() {
+        let mut vocab = HashMap::new();
+        // "house" (rank 300) is far below B1 θ, so θ alone would hide it.
+        vocab.insert(
+            "house".to_string(),
+            VocabSignal::NeedsGloss { updated_at: 200 },
+        );
+
+        // No feedback -> shown because it's actively being learned.
+        let visible = select_with_vocab_and_threshold(
+            vec![(Some(0), item("house", PreglossKind::NewWord, "A1"))],
+            &settled("B1"),
+            &HashMap::new(),
+            &vocab,
+            ranks,
+            0.5,
+        );
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].lemma, "house");
+
+        // Older "I know this" (100) before a later FSRS Again / learning update (200) -> revived.
+        let mut older_known = HashMap::new();
+        older_known.insert(
+            ("house".to_string(), String::new()),
+            FeedbackVerdict {
+                known: true,
+                updated_at: 100,
+            },
+        );
+        let revived = select_with_vocab_and_threshold(
+            vec![(Some(0), item("house", PreglossKind::NewWord, "A1"))],
+            &settled("B1"),
+            &older_known,
+            &vocab,
+            ranks,
+            0.5,
+        );
+        assert_eq!(revived.len(), 1);
+
+        // Newer "I know this" (300) after the vocab update (200) -> immediately hidden.
+        let mut newer_known = HashMap::new();
+        newer_known.insert(
+            ("house".to_string(), String::new()),
+            FeedbackVerdict {
+                known: true,
+                updated_at: 300,
+            },
+        );
+        assert!(select_with_vocab_and_threshold(
+            vec![(Some(0), item("house", PreglossKind::NewWord, "A1"))],
+            &settled("B1"),
+            &newer_known,
+            &vocab,
+            ranks,
+            0.5,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn visible_for_reads_vocab_words_mastery_from_db() {
+        let (_dir, db, _sync) = setup();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('cefr_level', 'B1')
+                 ON CONFLICT(key) DO UPDATE SET value = 'B1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES ('book1', 'Test', 'Author', 'books/test.epub', 'reading', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            let items = vec![
+                item("gaunt", PreglossKind::NewWord, "C1"),
+                item("gaunt", PreglossKind::RareSense, "C1"),
+                item("house", PreglossKind::NewWord, "A1"),
+                item("ledger", PreglossKind::NewWord, "C1"),
+            ];
+            let variant = cache_variant(&LearnerSettings::from_conn(&conn));
+            let chunk_hash = match variant {
+                Some(v) => format!("{v}:c1"),
+                None => "c1".to_string(),
+            };
+            conn.execute(
+                "INSERT INTO pregloss_cache
+                   (book_id, section_index, chunk_hash, prompt_version, chunk_char_start, items_json, created_at)
+                 VALUES ('book1', 0, ?1, ?2, 0, ?3, 0)",
+                params![chunk_hash, PROMPT_VERSION, serde_json::to_string(&items).unwrap()],
+            )
+            .unwrap();
+            // gaunt is mastered (should mute NewWord, keep RareSense).
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, list_status, created_at, updated_at)
+                 VALUES ('v1', 'book1', 'gaunt', 'thin', 'mastered', 'confirmed', 100, 200)",
+                [],
+            )
+            .unwrap();
+            // house is learning (should show even though common/below θ).
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, list_status, last_review_rating, last_reviewed_at, created_at, updated_at)
+                 VALUES ('v2', 'book1', 'house', 'building', 'learning', 'confirmed', 'again', 250, 100, 250)",
+                [],
+            )
+            .unwrap();
+            // ledger has an older learning row and a newer familiar row: newest row wins (familiar -> normal θ).
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, list_status, created_at, updated_at)
+                 VALUES ('v3-old', 'book1', 'ledger', 'book', 'learning', 'confirmed', 100, 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vocab_words (id, book_id, word, definition, mastery, list_status, created_at, updated_at)
+                 VALUES ('v3-new', 'book1', 'ledger', 'book', 'familiar', 'confirmed', 100, 300)",
+                [],
+            )
+            .unwrap();
+        }
+        let visible = visible_for(&db, "book1", 0).unwrap();
+        let keys: Vec<String> = visible
+            .iter()
+            .map(|v| format!("{}:{}", v.lemma, sense_key(v.kind)))
+            .collect();
+        assert!(!keys.contains(&"gaunt:".to_string()));
+        assert!(keys.contains(&"gaunt:rare".to_string()));
+        assert!(keys.contains(&"house:".to_string()));
+    }
+
+    #[test]
+    fn unglossed_lookup_feedback_lowers_theta() {
+        let (_dir, db, sync) = setup();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('cefr_level', 'C1')
+                 ON CONFLICT(key) DO UPDATE SET value = 'C1'",
+                [],
+            )
+            .unwrap();
+        }
+        let before = load_estimate(&db.reader()).unwrap();
+        let after = record_feedback(
+            &db,
+            &sync,
+            &FeedbackInput {
+                lemma: "house".to_string(),
+                kind: PreglossKind::NewWord,
+                level: None,
+                known: false,
+                source: FeedbackSource::Lookup,
+                book_id: Some("b1".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(after.theta < before.theta);
     }
 }
