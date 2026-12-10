@@ -371,7 +371,7 @@ export default function SpeechSettings({
                 date: new Date(voiceHints.updated_at ?? 0).toLocaleDateString(),
               })}
               {" "}
-              <button type="button" className="cursor-pointer hover:underline" onClick={() => void forgetVoiceOptions()}>
+              <button type="button" className="tap-44 cursor-pointer hover:underline" onClick={() => void forgetVoiceOptions()}>
                 {t("settings.speech.custom.voiceForget")}
               </button>
             </>
@@ -490,7 +490,7 @@ export default function SpeechSettings({
           />
           {/* The presets as ticks under the track: one tap each, at the place
               on the track they stand for. */}
-          <div className="relative mt-1 h-5">
+          <div className="relative mt-1 h-5 touch:mt-0 touch:h-9">
             {SPEECH_RATE_PRESETS.map((preset) => {
               const at = (preset - SPEECH_RATE_RANGE.min) / (SPEECH_RATE_RANGE.max - SPEECH_RATE_RANGE.min);
               return (
@@ -503,7 +503,7 @@ export default function SpeechSettings({
                     persist({ [SPEECH_RATE_SETTING_KEY]: String(preset) });
                   }}
                   style={{ left: `${at * 100}%`, transform: `translateX(-${at * 100}%)` }}
-                  className={`absolute top-0 cursor-pointer rounded px-0.5 text-caption tabular-nums hover:text-text-primary ${
+                  className={`absolute top-0 inline-flex cursor-pointer items-center justify-center rounded px-0.5 text-caption tabular-nums hover:text-text-primary touch:h-9 touch:min-w-9 touch:px-1.5 ${
                     rate === preset ? "font-medium text-accent-text" : "text-text-muted"
                   }`}
                 >

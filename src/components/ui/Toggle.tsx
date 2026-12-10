@@ -43,7 +43,7 @@ export default function Toggle({ checked, onChange, disabled, label }: TogglePro
       data-haptic="select"
       onClick={() => !disabled && onChange(!checked)}
       disabled={disabled}
-      className={`relative shrink-0 rounded-full pressable ${
+      className={`relative shrink-0 rounded-full pressable touch:after:content-[''] touch:after:absolute touch:after:-inset-2 ${
         disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
       }`}
     >

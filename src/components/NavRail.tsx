@@ -31,6 +31,11 @@ interface NavRailProps {
 export default function NavRail({ activeFilter, onFilterChange, dueForReviewCount, userName, onOpenSettings }: NavRailProps) {
   const { t } = useTranslation();
   const initials = avatarInitials(userName || t("settings.general.displayNameDefault"));
+  const searchShortcut = platform.id === "ios" || platform.id === "android"
+    ? null
+    : platform.id === "macos"
+      ? "⌘K"
+      : "Ctrl K";
 
   return (
     <nav
@@ -105,7 +110,7 @@ export default function NavRail({ activeFilter, onFilterChange, dueForReviewCoun
         className="flex h-11 w-[60px] cursor-pointer flex-col items-center justify-center gap-[3px] rounded-[9px] text-micro text-text-secondary transition-colors duration-[var(--motion-instant)] hover:bg-bg-surface/70 hover:text-text-primary"
       >
         <Search size={20} aria-hidden="true" />
-        <span>{platform.id === "macos" ? "⌘K" : "Ctrl K"}</span>
+        {searchShortcut && <span>{searchShortcut}</span>}
       </button>
       <button
         type="button"
