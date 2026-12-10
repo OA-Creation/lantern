@@ -70,6 +70,9 @@ jobs:
       - name: Sweep every route for runtime errors
         run: npm run smoke:ci
         timeout-minutes: 12
+      - name: Mobile settings sub-page back-navigation alignment
+        run: node scripts/e2e-phone-settings-back.mjs
+        timeout-minutes: 3
       # The reports distinguish app faults from harness gaps (an unstubbed
       # command answered with `{}` looks exactly like a bug). Keep them on
       # failures so that call can be made without reproducing locally. Both
