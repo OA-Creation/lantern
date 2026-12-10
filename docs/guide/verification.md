@@ -1,9 +1,13 @@
 # Verification cadence
 
+> **Current Mac CI & release policy (2026-12-09):**
+> 1. **Daily development & merges:** run incremental builds and headless unit tests locally in parallel isolated worktrees via `mac-ci-turn` (1–5 min, zero external downloads, never steal foreground focus), then push PRs through GitHub Linux/Windows fast checks (`CI ok` + `Queue ok`, with `MAC_CI_ENABLED` off by default → 0 GitHub Mac CI) and auto-merge to `main`.
+> 2. **Real-window UI tests:** paused until Tart macOS VMs are ready (then enable with `MAC_CI_ENABLED=true`).
+> 3. **Official releases:** always tag on GitHub (`release-tag.yml` → `release.yml` / `ios-testflight.yml`) so GitHub Actions builds, signs, notarizes, and packages all four platforms in the cloud — never build release packages locally. Legacy `macci` self-hosted runners are decommissioned.
+
 Adopted 2026-12-03. Every pull request runs the cheap checks and merges when they pass. The
-expensive checks (real-OS end-to-end runs, performance comparisons, checks on the
-maintainer's Mac) run once per batch of 3 to 5 merges. High-risk changes still pass the
-expensive checks before they merge.
+expensive checks (real-OS end-to-end runs, performance comparisons) run once per batch of 3 to 5 merges (Windows/Linux while `MAC_CI_ENABLED` is off). High-risk changes still pass the
+expensive checks that cover them before they merge.
 
 Why: across 11-30 to 12-03, `ci.yaml` took a median 5 minutes, but waiting for every check on
 a pull request took a median 11 minutes and 36 to 63 minutes for the slowest quarter, almost
@@ -67,14 +71,19 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
   starts): a group superseded by a newer group of the same pull request, and the runs of a pull
   request that is no longer open. The newest group of an open pull request is never touched,
   since cancelling it would take the pull request out of the queue.
-- **Where the Mac checks run:** GitHub Actions macOS and iOS CI jobs (both
-  self-hosted and GitHub-hosted `macos-*` runners) are currently **paused**
-  unless the repository variable `MAC_CI_ENABLED` is `true` (unset/false skips
-  every macOS/iOS job cleanly in `queue.yml`, `batch-verify.yml`,
+- **Where the Mac checks run:** Legacy `macci` self-hosted runners are
+  decommissioned, and all automated GitHub Actions macOS/iOS CI jobs (both
+  self-hosted and GitHub-hosted `macos-*`) are currently **paused** unless the
+  repository variable `MAC_CI_ENABLED` is `true` (unset/false skips every
+  macOS/iOS job cleanly in `queue.yml`, `batch-verify.yml`,
   `release-candidate.yml`, `warm-caches.yml`, `e2e-sync-interop.yml`, and each
-  mixed workflow while keeping Windows, Linux, and Android jobs running; local
-  macOS checks run in isolated worktrees via `mac-ci-turn`). When
-  `MAC_CI_ENABLED=true`, the source of truth is `mac-route.yml` and `docs/guide/mac-runner.md`; this paragraph is the usual shape: maple's Mac first, GitHub's Macs when it can't take them soon (all GitHub while the Mac is switched off).
+  mixed workflow while keeping Windows, Linux, and Android jobs running). Daily
+  macOS builds and headless tests run locally in isolated worktrees via
+  `mac-ci-turn` without stealing foreground focus; real-window UI tests wait for
+  Tart VMs; official releases (`release-tag.yml` / `release.yml` /
+  `ios-testflight.yml` `upload` and `distribute`) remain on GitHub Actions and
+  are unaffected by `MAC_CI_ENABLED`. When `MAC_CI_ENABLED=true`, `mac-route.yml`
+  and `docs/guide/mac-runner.md` govern runner selection.
   `mac-route.yml` picks the Mac when its switch says `self` (`MAC_RUNNER` for builds,
   `MAC_RUNNER_WINDOWS` for checks that open a window), its health probe passed within the hour,
   and its lane is not backed up (no more than one job per lane slot already queued or running

@@ -22,7 +22,7 @@ This directory contains implementation guides for the Lantern ebook reader. Comp
 - [Verification cadence — per-PR checks and batches](verification.md)
 - [macOS distribution and signing](macos-distribution.md)
 - [iPhone builds on TestFlight](ios-testflight.md)
-- [Self-hosted Mac runner](mac-runner.md) — maple's Mac runs the macOS checks; how it stays private
+- [Mac CI & self-hosted runner guide](mac-runner.md) — GitHub Mac CI paused behind `MAC_CI_ENABLED` (legacy `macci` runners decommissioned); local `mac-ci-turn`, Tart VM plan, and cloud release policy
 - [Security notes — local credentials](security.md)
 - [Product screenshots — shot list and brief](screenshots.md)
 - [Checks — what each one holds and how to satisfy it](checks.md)

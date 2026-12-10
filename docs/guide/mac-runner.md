@@ -1,26 +1,36 @@
-# Self-hosted Mac runner
+# Mac CI & self-hosted runner guide
 
-maple's Mac runs this repository's macOS checks as a GitHub self-hosted runner,
-so they no longer wait in the queue for GitHub's own Macs (p75 31 minutes,
-some never started). It is not shared: nothing outside this repository can
-send it work, and pull requests from forks never reach it.
+> **Current state (2026-12-09):** The legacy `macci` self-hosted GitHub Actions
+> runners have been decommissioned, and all automated GitHub Mac CI jobs (both
+> self-hosted and GitHub-hosted `macos-*`) are **paused** behind the repository
+> variable `MAC_CI_ENABLED` (unset/false by default).
 
-## Status: GitHub Mac CI paused behind `MAC_CI_ENABLED` (2026-12-09)
+## Current operating rules (2026-12-09)
 
-All GitHub Actions macOS and iOS CI jobs — both the self-hosted Mac runners and
-GitHub's `macos-*` runners — are currently **paused** across PRs, the merge
-queue, pushes to `main`, schedules, and reusable workflows unless the repository
-variable `MAC_CI_ENABLED` is set to `true` (unset or any other value skips them
-cleanly while Windows, Linux, and Android jobs continue running).
+1. **Daily development & merges:** work in parallel isolated local worktrees and
+   run incremental builds + headless unit tests locally through `mac-ci-turn`
+   (1–5 minutes, zero external downloads, never steal foreground focus), then
+   push a PR and auto-merge to `main` once GitHub's Linux/Windows fast checks
+   (`CI ok`, `Queue ok`, with 0 GitHub Mac CI) are green.
+2. **Real-window UI tests:** paused for now; once Tart macOS VMs are ready,
+   migrate window E2E there and resume via `gh variable set MAC_CI_ENABLED --repo OA-Creation/lantern --body true`
+   (and configure runner routing as needed).
+3. **Official releases:** always triggered via a Git tag on GitHub Actions
+   (`release-tag.yml` → `release.yml` / `ios-testflight.yml`) to build, sign,
+   notarize, and package all four platforms (macOS, Windows, Android, iOS
+   TestFlight) in the cloud — never build release artifacts locally. These
+   release/upload workflows (`release-tag.yml`, `release.yml`,
+   `ios-testflight.yml` `upload`/`distribute`, plus manual diagnostic/OCR
+   workflows `notary-check.yml`, `notary-probe.yml`, `ocr-runtime.yml`) are
+   **not** gated by `MAC_CI_ENABLED`.
 
-- **Local macOS verification while paused:** run heavy builds/tests in an
-  isolated worktree through `mac-ci-turn` on maple's Mac.
-- **How to resume (e.g., once the VM runner is ready):** set the repository
-  variable `gh variable set MAC_CI_ENABLED --repo OA-Creation/lantern --body true`
-  (and restore `MAC_RUNNER` / `MAC_RUNNER_WINDOWS` as needed). Manual release /
-  diagnostic workflows (`release.yml`, `ios-testflight.yml` signed upload,
-  `notary-check.yml`, `notary-probe.yml`, `ocr-runtime.yml`) remain manual /
-  tag-only and are not triggered by daily PRs or schedules.
+---
+
+## Historical architecture (when `MAC_CI_ENABLED=true` & legacy `macci` runner)
+
+The sections below document the routing and guard architecture that runs when
+`MAC_CI_ENABLED=true` (kept intact so switching to Tart VM runners later only
+needs flipping the variable and updating runner labels).
 
 ### Previous active routing (when `MAC_CI_ENABLED=true`)
 

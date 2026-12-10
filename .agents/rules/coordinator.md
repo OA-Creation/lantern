@@ -33,9 +33,13 @@ description: Antigravity coordinator workflow, model floor, verification tiers, 
   - **严禁为变绿修改或删除已有测试、严禁加 `skip`**；测试与需求真有冲突时停下汇报清楚。
   - 普通改动不做额外独立小审；触及**同步协议、数据结构（迁移 / 备份 / 导入导出）、密钥与隐私**三类高风险改动，或修改已有测试 / CI 配置时，入队前必须逐行审查 diff。
 
-## 4. 验证分流与跨仓边界
-- **三级验证分流**（细则以 [`docs/guide/verification.md`](../../docs/guide/verification.md) 为准）：
-  - **L1 云端 Linux 容器**（默认全包、零排队）：单元与集成测试、类型与 lint、接口与设置持久化、浏览器假后端冒烟与 Playwright 截图（`npm run smoke:ci`）。
-  - **L2 云端 macOS / Windows（GitHub Actions）**：进合并队列时或 `main` 按批（`batch-verify.yml`）验证打包、真实窗口 E2E、自动更新与平台专属逻辑；高风险改动合并前单跑覆盖它的 E2E。
-  - **L3 维护者真机**：仅限 L1 / L2 物理上无法完成的真机签名公证体验与本机凭据操作，下沉前须写清 L1 / L2 已验结果与 L3 逐条判定单；禁止在维护者使用电脑时弹窗抢前台焦点。
-- **跨仓共享基础设施**：同组织三仓（`OA-Creation/lantern`、`OA-Creation/XL_Translator`、`OA-Creation/moments-photo-memory`）业务代码互不依赖；自托管 Mac 运行器守护与选路规则以本仓 `mac-route.yml` 与 [`docs/guide/mac-runner.md`](../../docs/guide/mac-runner.md) 为唯一事实源，选路变更由本仓通知其余两仓同步。
+## 4. 验证分流、发版与跨仓边界
+- **当前 Mac CI 与日常合并规程**（细则见 [`docs/guide/verification.md`](../../docs/guide/verification.md) 与 [`docs/guide/mac-runner.md`](../../docs/guide/mac-runner.md)）：
+  1. **日常开发与合并**：统一走「本机多 worktree 并行 + 本地 `mac-ci-turn` 增量编译与无头单测（1–5 分钟、零外网下载、严禁弹窗抢焦点）→ 推 PR 仅过 GitHub Linux / Windows 快速检查（`MAC_CI_ENABLED` 默认关闭，0 GitHub Mac CI）直接开启 squash `auto-merge` 合入 `main`」。
+  2. **真窗口 UI 测试**：暂不跑，待 Tart 虚拟机装好后迁入虚拟机（届时设 `MAC_CI_ENABLED=true` 恢复）。
+  3. **正式发版**：一律走 tag 由 GitHub 云端流水线（`release-tag.yml` / `release.yml` / `ios-testflight.yml`）编译、签名、公证并出四端包（macOS / Windows / Android / iOS TestFlight），不用本机编发版包，且不受 `MAC_CI_ENABLED` 拦截；旧 `macci` 自托管运行器已摘除。
+- **分级验证范围**：
+  - **L1 云端 Linux 容器 / 本机无头验证**：单元与集成测试、类型与 lint、接口与设置持久化、浏览器假后端冒烟与 Playwright 截图（`npm run smoke:ci`），以及本机 `mac-ci-turn` 增量编译与无头单测。
+  - **L2 云端 Windows / Android（GitHub Actions）**：进合并队列时或 `main` 按批（`batch-verify.yml`）验证 Windows / Android 打包、自动更新与平台专属逻辑（GitHub Mac CI 在 `MAC_CI_ENABLED` 开启前跳过）。
+  - **L3 维护者真机**：仅限云端无法完成的真机体验与本机凭据操作，下沉前须写清已验结果与 L3 逐条判定单；禁止在维护者使用电脑时弹窗抢前台焦点。
+- **跨仓共享基础设施**：同组织三仓（`OA-Creation/lantern`、`OA-Creation/XL_Translator`、`OA-Creation/moments-photo-memory`）业务代码互不依赖；本机算力排队继续使用 `mac-ci-turn`，Mac CI 开关与路由规则以本仓 `mac-route.yml` 与 [`docs/guide/mac-runner.md`](../../docs/guide/mac-runner.md) 为唯一事实源，后续迁入 Tart 虚拟机后的变更由本仓通知其余两仓同步。

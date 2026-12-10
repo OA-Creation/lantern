@@ -121,8 +121,14 @@ jobs:
           esac
 
           for check in "CI ok" "Queue ok"; do
-            result=$(gh api "repos/$GH_REPO/commits/$SHA/check-runs?per_page=100" \
-              --jq "[.check_runs[] | select(.name == \"$check\") | .conclusion] | if index(\"success\") then \"success\" else (first // \"missing\") end")
+            conclusions=$(gh api --paginate "repos/$GH_REPO/commits/$SHA/check-runs?per_page=100" \
+              --jq ".check_runs[] | select(.name == \"$check\") | (.conclusion // \"pending\")")
+            if printf '%s\n' "$conclusions" | grep -qx "success"; then
+              result="success"
+            else
+              result=$(printf '%s\n' "$conclusions" | awk 'NF { print; exit }')
+              result="${result:-missing}"
+            fi
             if [ "$result" != "success" ]; then
               echo "::error::'$check' on $SHA is $result, not success; wait for it or pick a green commit"; exit 1
             fi
