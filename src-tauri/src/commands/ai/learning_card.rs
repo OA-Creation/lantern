@@ -351,7 +351,7 @@ fn learning_request_from_config(kind: &str, raw: &str) -> AppResult<LearningCard
 
 fn learning_kind_scope(kind: &str) -> &'static str {
     match kind {
-        "word" => "Explain the selected word as used in this exact context.",
+        "word" => "Explain the selected word as used in this exact context. First check `surroundingContext` to see whether the selected word actually functions as a core part of a phrasal verb, separable phrasal verb, idiom, or fixed collocation whose meaning differs from the word in isolation (for example `put up with`, `give ... up`, `take ... into account`, `take ... for granted`, or `in light of`). When it does, treat that complete expression as the unit of meaning across the card instead of glossing the clicked word literally on its own (show split object slots with `...`). When the word carries its own standalone sense in the sentence, explain the word itself normally.",
         "phrase" => "Explain the selected phrase in its exact context. Prefer its contextual or idiomatic meaning over a word-by-word gloss.",
         "passage" => "Interpret the selected sentence or passage without restating it.",
         _ => "",
@@ -373,13 +373,16 @@ fn module_instruction(
     key_term_count: u64,
 ) -> String {
     let instruction = match module.id.as_str() {
-        "context_meaning" if matches!(kind, "word" | "phrase") => "Put the contextual meaning by itself in `summary`: a bare phrase with no framing words or final punctuation, about 8 characters in Chinese, Japanese, or Korean and never more than 14, or about 4 words in other languages and never more than 24 characters. Put the explanation of what it does or implies here in the first `details` entry. Do not begin with grammar, part of speech, or a contrast with another sense.",
+        "context_meaning" if kind == "word" => "Put the contextual meaning by itself in `summary`: a bare phrase with no framing words or final punctuation, about 8 characters in Chinese, Japanese, or Korean and never more than 14, or about 4 words in other languages and never more than 24 characters. Put the explanation of what it does or implies here in the first `details` entry. Do not begin with grammar, part of speech, or a contrast with another sense. If the selected word acts as part of a phrasal verb, separable phrasal verb, idiom, or fixed collocation in `surroundingContext`, put that complete expression in `heading` (for example `put up with` or `take ... into account`), put the expression's concise contextual meaning in `summary`, and explain how the whole expression works here in `details`; for an ordinary standalone word, omit `heading`.",
+        "context_meaning" if kind == "phrase" => "Put the contextual meaning by itself in `summary`: a bare phrase with no framing words or final punctuation, about 8 characters in Chinese, Japanese, or Korean and never more than 14, or about 4 words in other languages and never more than 24 characters. Put the explanation of what it does or implies here in the first `details` entry. Do not begin with grammar, part of speech, or a contrast with another sense.",
         "context_meaning" => "State the passage's contextual meaning in `summary`, then put distinct implications or links to the surrounding context in separate `details` entries.",
         "sentence_gist" => "State what the whole surrounding sentence says in plain everyday wording. Do not translate it piece by piece or name grammar.",
         "grammar_role" => "Explain who does what and which part of the sentence each remaining piece describes. Use no grammar terms, tense names, clause names, parts of speech, or sentence-element labels.",
-        "word_info" => "Use `heading` for the lemma when useful and `meta` for pronunciation, part of speech, and the selected form. Put only additional form information in `details`.",
+        "word_info" => "Use `heading` for the lemma when useful and `meta` for pronunciation, part of speech, and the selected form. Put only additional form information (such as the enclosing phrasal verb or fixed expression pattern when the selected word acts inside one) in `details`.",
+        "target_translation" if kind == "word" => "Put one natural translation of the selection as used here in `summary`, not a list of dictionary senses. When the selected word belongs to a phrasal verb, separable phrase, or idiom in this sentence, translate that full expression as used here.",
         "target_translation" => "Put one natural translation of the selection as used here in `summary`, not a list of dictionary senses.",
         "common_senses" => "Lead with the contextual sense and mark it as the one used here. Put each sense in one `items` entry with the meaning in `title`, its typical use in `text`, and part of speech in `meta`. Order later senses by commonness.",
+        "collocations" if kind == "word" => "Put each high-frequency collocation, preposition pattern, or fixed combination in its own `items` entry. Cover the contextual sense first. When the selected word belongs to a phrasal verb, separable phrase, or idiom in `surroundingContext`, lead with that exact expression as the first item (showing any split slot with `...`) and explain its contextual meaning before listing related patterns.",
         "collocations" => "Put each high-frequency collocation, preposition pattern, or fixed combination in its own `items` entry. Cover the contextual sense first.",
         "morphology" => "Explain useful base forms, inflections, derived words, roots, prefixes, or suffixes. Include only relationships that are reliable and relevant.",
         "synonyms" => "Compare easily confused near-synonyms and state the practical usage difference. Cover the contextual sense first.",
@@ -1751,6 +1754,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn word_card_prompt_detects_phrasal_verbs_separable_phrases_and_idioms() {
+        let word_request = default_learning_request("word").unwrap();
+        let word_prompt = learning_card_system_prompt(
+            "word",
+            &word_request,
+            "adaptive_bilingual",
+            "B1",
+            "thorough",
+            "zh",
+        )
+        .unwrap();
+
+        assert!(word_prompt.contains("phrasal verb, separable phrasal verb, idiom, or fixed collocation"));
+        assert!(word_prompt.contains("`put up with`"));
+        assert!(word_prompt.contains("`take ... into account`"));
+        assert!(word_prompt.contains("put that complete expression in `heading`"));
+        assert!(word_prompt.contains("lead with that exact expression as the first item"));
+        assert!(word_prompt.contains("translate that full expression as used here"));
+
+        // Non-word cards keep their own scoped instructions without the
+        // single-word upgrade clause.
+        let phrase_request = default_learning_request("phrase").unwrap();
+        let phrase_prompt = learning_card_system_prompt(
+            "phrase",
+            &phrase_request,
+            "adaptive_bilingual",
+            "B1",
+            "thorough",
+            "zh",
+        )
+        .unwrap();
+        assert!(!phrase_prompt.contains("put that complete expression in `heading`"));
+    }
+
+    #[test]
+    fn word_card_response_with_expression_heading_preserves_source_text_and_schema() {
+        let request = default_learning_request("word").unwrap();
+        let raw = r#"{"version":1,"kind":"word","sourceText":"put up with","modules":{
+            "context_meaning":{"heading":"`put up with`","summary":"忍受，容忍","details":["在句中与 `up with` 构成固定动词短语 `put up with`，表示勉强忍受令人不快的事。"]},
+            "word_info":{"heading":"put","meta":["/pʊt/","verb","put"],"details":["本句中构成动词短语 `put up with`。"]},
+            "target_translation":{"summary":"忍受"},
+            "collocations":{"items":[{"title":"`put up with`","text":"忍受、容忍某人或某事"}]}
+        }}"#;
+        let parsed = parse_learning_card_response(raw, "word", "put", &request).unwrap();
+        assert!(parsed.complete);
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.kind, "word");
+        // Vocab key stays anchored to the clicked word, never overwritten by the model.
+        assert_eq!(parsed.source_text, "put");
+        assert_eq!(
+            parsed.modules["context_meaning"].heading.as_deref(),
+            Some("`put up with`")
+        );
+        assert_eq!(
+            parsed.modules["context_meaning"].summary.as_deref(),
+            Some("忍受，容忍")
+        );
+        assert_eq!(
+            parsed.modules["collocations"].items[0].title,
+            "`put up with`"
+        );
     }
 
     /// Seeds the app's data dir for the real-app dock-morph check
