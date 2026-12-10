@@ -1,16 +1,14 @@
 import { useState, useRef, useEffect, useCallback, useLayoutEffect, memo, type ReactNode } from "react";
 import { PresenceLayer, usePresence } from "./presence";
 import { useTranslation } from "react-i18next";
-import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
-  ChevronLeft,
-  ChevronRight,
   Keyboard,
   MousePointer2,
-  Search,
   Trash2,
 } from "./icons.ts";
+import Button from "./ui/Button";
+import DisclosureSummary from "./ui/Disclosure";
 import Toggle from "./ui/Toggle";
 import { useIsNarrow } from "../hooks/useIsNarrow";
 import { isPhoneFormFactor } from "../services/platform";
@@ -48,17 +46,13 @@ import {
   type LineSpacing,
 } from "./reader-paragraph-settings";
 import {
-  filterReaderSettingConflicts,
   isPendingUndoActionable,
   overriddenStateKeys,
   perBookSettingKeys,
   promotableRows,
   promotionToastLabel,
-  toggleVisibleConflictSelection,
   type PendingReaderSettingsUndo,
-  type PerBookOverrideKey,
   type PerBookReaderSettings,
-  type ReaderSettingConflict,
   type ReaderSettingsPromotionUndo,
 } from "../pages/reader/reader-settings-scope";
 import {
@@ -136,9 +130,6 @@ export interface ReaderSettingsState {
  * its four other panels — the page stays visible above it, which is the point
  * of adjusting typography.
  */
-const POPOVER_CLASS =
-  "fixed z-50 flex w-[320px] max-w-[calc(100dvw-16px)] flex-col overflow-hidden surface-panel bg-bg-surface";
-
 interface ReaderSettingsProps {
   open: boolean;
   onClose: () => void;
@@ -265,7 +256,6 @@ function ReaderSettings({
   onClose,
   anchorRef,
   settings,
-  globalSettings,
   onSettingsChange,
   capabilities,
   onClearLookupMarks,
@@ -290,16 +280,12 @@ function ReaderSettings({
   const [clearLookupBusy, setClearLookupBusy] = useState(false);
   const [clearLookupError, setClearLookupError] = useState(false);
   const [capturingBinding, setCapturingBinding] = useState<BindingDirection | null>(null);
-  const [scopeView, setScopeView] = useState<"main" | "manage" | "confirm" | "choose">("main");
   const [scopeBusy, setScopeBusy] = useState(false);
   const [scopeError, setScopeError] = useState(false);
-  const [conflicts, setConflicts] = useState<ReaderSettingConflict[]>([]);
-  const [conflictQuery, setConflictQuery] = useState("");
-  const [selectedConflictIds, setSelectedConflictIds] = useState<Set<string>>(() => new Set());
   // One slot for both undoable scope actions — see `PendingReaderSettingsUndo`.
   const [pendingUndo, setPendingUndo] = useState<PendingReaderSettingsUndo | null>(null);
-  // The toast lives in the main view, where `scopeError` is never rendered, so
-  // a failed undo needs a message of its own or it disappears entirely.
+  // A failed undo needs a message of its own beside the toast so it does not
+  // disappear silently.
   const [undoError, setUndoError] = useState<string | null>(null);
 
   useLayoutEffect(() => {
@@ -378,13 +364,6 @@ function ReaderSettings({
         setClearLookupError(false);
         return;
       }
-      if (scopeView !== "main") {
-        if (scopeBusy) return;
-        setScopeError(false);
-        // Same one-step-back walk as the header's chevron.
-        setScopeView(scopeView === "manage" ? "main" : scopeView === "confirm" ? "manage" : "confirm");
-        return;
-      }
       onClose();
     };
     document.addEventListener("keydown", handleEscape);
@@ -395,8 +374,6 @@ function ReaderSettings({
     capturingBinding,
     clearLookupConfirm,
     clearLookupBusy,
-    scopeView,
-    scopeBusy,
   ]);
 
   // Auto-dismiss, same duration as the reader's own toast (`readerToast` in
@@ -416,11 +393,8 @@ function ReaderSettings({
     setClearLookupConfirm(false);
     setClearLookupError(false);
     setCapturingBinding(null);
-    setScopeView("main");
     setScopeError(false);
     setUndoError(null);
-    setConflictQuery("");
-    setSelectedConflictIds(new Set());
   }, [open]);
 
   const update = useCallback((partial: Partial<ReaderSettingsState>) => {
@@ -429,7 +403,6 @@ function ReaderSettings({
 
   const overrideStateKeys = overriddenStateKeys(bookOverrides);
   const promotableKeys = promotableRows(bookOverrides);
-  const visibleConflicts = filterReaderSettingConflicts(conflicts, conflictQuery);
 
   const restoreOverrides = useCallback(async (keys: string[], label: string) => {
     if (!onRestoreBookOverrides || keys.length === 0) return;
@@ -440,7 +413,6 @@ function ReaderSettings({
       setUndoError(null);
       // Replaces any pending promote-undo: only the latest action is undoable.
       setPendingUndo({ kind: "restore", label, values: deleted });
-      setScopeView("main");
     } catch {
       setScopeError(true);
     } finally {
@@ -448,35 +420,15 @@ function ReaderSettings({
     }
   }, [onRestoreBookOverrides]);
 
-  const openPromotion = useCallback(async () => {
-    if (!bookId || promotableKeys.length === 0) return;
-    setScopeBusy(true);
-    setScopeError(false);
-    try {
-      const next = await invoke<ReaderSettingConflict[]>("list_reader_setting_conflicts", {
-        sourceBookId: bookId,
-        keys: promotableKeys,
-      });
-      setConflicts(next);
-      setSelectedConflictIds(new Set());
-      setConflictQuery("");
-      setScopeView("confirm");
-    } catch {
-      setScopeError(true);
-    } finally {
-      setScopeBusy(false);
-    }
-  }, [bookId, promotableKeys]);
-
   const promoteOverrides = useCallback(async () => {
-    if (!onPromoteBookOverrides) return;
+    if (!onPromoteBookOverrides || promotableKeys.length === 0) return;
     setScopeBusy(true);
     setScopeError(false);
     // A holder rather than a plain `let`: the callback fires during the await,
     // and this is the only copy of what the promotion displaced.
     const captured: { undo: ReaderSettingsPromotionUndo | null } = { undo: null };
     try {
-      await onPromoteBookOverrides([...selectedConflictIds], (undo) => {
+      await onPromoteBookOverrides([], (undo) => {
         captured.undo = undo;
       });
       setUndoError(null);
@@ -486,19 +438,16 @@ function ReaderSettings({
       setPendingUndo(captured.undo
         ? {
           kind: "promote",
-          // Counted off the payload, not off `selectedConflictIds` — the
-          // selection is what was asked for, the payload is what moved.
           label: promotionToastLabel(captured.undo, bookId, t),
           undo: captured.undo,
         }
         : null);
-      setScopeView("main");
     } catch {
       setScopeError(true);
     } finally {
       setScopeBusy(false);
     }
-  }, [bookId, onPromoteBookOverrides, selectedConflictIds, t]);
+  }, [bookId, onPromoteBookOverrides, promotableKeys.length, t]);
 
   const runPendingUndo = useCallback(async () => {
     if (!pendingUndo) return;
@@ -535,29 +484,6 @@ function ReaderSettings({
     custom: t("readerSettings.themeCustom"),
   };
 
-  const settingLabel = (key: PerBookOverrideKey) => t(`readerSettings.scope.settings.${key}`);
-  const settingValue = (key: PerBookOverrideKey, source = settings) => {
-    const value = source[key];
-    if (typeof value === "boolean") return t(value ? "common.on" : "common.off");
-    if (key === "theme") return themeLabels[String(value)] ?? String(value);
-    if (key === "font") {
-      return getReaderFontOptions(String(value), t("readerSettings.fontUnavailable"))
-        .find((option) => option.value === value)?.label ?? String(value);
-    }
-    if (key === "readingMode") return t(value === "scrolling" ? "readerSettings.scrolling" : "readerSettings.pageTurning");
-    if (key === "pageColumns") return t(value === 1 ? "readerSettings.singlePage" : "readerSettings.twoPages");
-    if (key === "paragraphSpacing") {
-      return value === "original"
-        ? t("readerSettings.publisherDefault")
-        : t(`readerSettings.paragraphSpacing.${value}`);
-    }
-    if (key === "fontSize") return `${value}px`;
-    if (key === "charSpacing" || key === "wordSpacing" || key === "margins") return `${value}%`;
-    if (key === "lineSpacing") {
-      return isAutoLineSpacing(value as LineSpacing) ? t("readerSettings.lineSpacingAuto") : `${value}×`;
-    }
-    return String(value);
-  };
   const isPhone = isPhoneFormFactor();
   const fontSizeStep = fontSizeStepFor(isPhone);
   // 单页/双页 sits under 翻页 only where a second page can actually show:
@@ -571,47 +497,6 @@ function ReaderSettings({
     && getEffectivePageColumns({ readingMode: "paginated", pageColumns: 2 }, viewportWidth, viewportHeight) === 2;
   const singlePageForFontSize = capabilities.supportsReflowSettings
     && isSinglePageForFontSize(settings, viewportWidth, viewportHeight);
-  const overrideNote = (key: PerBookOverrideKey) => (
-    bookOverrides[perBookSettingKeys[key]] !== undefined ? (
-      <div className="mt-1.5 flex items-center gap-1 text-caption text-accent-text">
-        <span className="size-1 rounded-full bg-accent" aria-hidden="true" />
-        <span>{t("readerSettings.scope.bookSpecific")}</span>
-        <span aria-hidden="true">·</span>
-        <button
-          type="button"
-          disabled={scopeBusy}
-          className="underline decoration-accent underline-offset-2 hover:text-accent-text disabled:opacity-50 touch:inline-flex touch:min-h-9 touch:items-center touch:px-1"
-          onClick={() => void restoreOverrides(
-            [perBookSettingKeys[key]],
-            t("readerSettings.scope.restoredOne", { setting: settingLabel(key) }),
-          )}
-        >
-          {t("readerSettings.scope.followGlobal")}
-        </button>
-      </div>
-    ) : null
-  );
-
-  /**
-   * The scope sub-views' heading inside the narrow sheet: a ⟨ that walks one
-   * level up, then the sub-view's name. The sheet itself is dismissed the way
-   * every sheet is — the grabber or the page above it.
-   */
-  const sheetBar = (title: string, onBack: () => void) => (
-    <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border-light pl-1 pr-3">
-      <button
-        type="button"
-        onClick={onBack}
-        aria-label={t("common.back")}
-        className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-lg text-text-secondary hover:bg-bg-input"
-      >
-        <ChevronLeft size={20} />
-      </button>
-      <span className="min-w-0 flex-1 truncate text-subhead font-semibold text-text-primary">
-        {title}
-      </span>
-    </div>
-  );
 
   // Narrow keeps rendering while closed so the sheet can slide away; it costs
   // nothing on a page turn, since this component is memoized.
@@ -638,212 +523,11 @@ function ReaderSettings({
     </BottomSheet>
   );
 
-  if (scopeView !== "main") {
-    const stepBack = () => setScopeView(scopeView === "manage" ? "main" : scopeView === "confirm" ? "manage" : "confirm");
-    const selectedCount = selectedConflictIds.size;
-    const allVisibleSelected = visibleConflicts.length > 0
-      && visibleConflicts.every((conflict) => selectedConflictIds.has(conflict.id));
-    const scopePanel = (
-      <div
-        ref={isNarrow ? undefined : popoverRef}
-        data-reader-settings
-        className={isNarrow ? "flex min-h-0 flex-1 flex-col" : POPOVER_CLASS}
-        style={isNarrow ? undefined : { top: position.top, right: position.right, height: position.maxHeight, maxHeight: position.maxHeight }}
-      >
-        {isNarrow ? sheetBar(t(`readerSettings.scope.${scopeView}Title`), stepBack) : (
-          <div className="flex h-12 shrink-0 items-center border-b border-border-light px-3">
-            <button
-              type="button"
-              className="mr-1 flex size-8 items-center justify-center rounded-full text-text-muted hover:bg-bg-input"
-              onClick={stepBack}
-              aria-label={t("common.back")}
-            >
-              <ChevronLeft size={16} />
-            </button>
-            <h2 className="text-body font-medium text-text-primary">
-              {t(`readerSettings.scope.${scopeView}Title`)}
-            </h2>
-            <button
-              type="button"
-              className="ml-auto flex size-8 items-center justify-center rounded-full text-title text-text-muted hover:bg-bg-input"
-              onClick={onClose}
-              aria-label={t("common.close")}
-            >
-              ×
-            </button>
-          </div>
-        )}
-
-        {scopeView === "manage" && (
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
-            <div className="rounded-lg bg-accent-bg p-3">
-              <p className="text-body font-medium text-text-primary">
-                {t("readerSettings.scope.overrideCount", { count: overrideStateKeys.length })}
-              </p>
-              <p className="mt-1 text-caption leading-4 text-text-muted">{t("readerSettings.scope.manageHint")}</p>
-            </div>
-            <div className="mt-3 overflow-hidden rounded-lg border border-border">
-              {overrideStateKeys.map((key) => (
-                <div key={key} className="flex items-center justify-between gap-3 border-t border-border-light px-3 py-2.5 first:border-t-0">
-                  <span className="text-caption font-medium text-text-primary">{settingLabel(key)}</span>
-                  <span className="max-w-[170px] text-right text-caption leading-4">
-                    <span className="block truncate text-text-muted">
-                      {t(promotableKeys.includes(perBookSettingKeys[key])
-                        ? "readerSettings.scope.globalValue"
-                        : "readerSettings.scope.defaultValue")}: {settingValue(key, globalSettings)}
-                    </span>
-                    <span className="block truncate text-accent-text">
-                      {t("readerSettings.scope.bookValue")}: {settingValue(key)}
-                    </span>
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div className="mt-4 flex flex-col gap-2">
-              {promotableKeys.length > 0 && (
-                <button
-                  type="button"
-                  disabled={scopeBusy}
-                  className="flex w-full items-center rounded-lg border border-border px-3 py-3 text-left hover:bg-bg-input disabled:opacity-50"
-                  onClick={() => void openPromotion()}
-                >
-                  <span><strong className="block text-caption font-medium">{t("readerSettings.scope.promote", { count: promotableKeys.length })}</strong><span className="mt-1 block text-caption text-text-muted">{t("readerSettings.scope.promoteHint")}</span></span>
-                  {scopeBusy ? <Spinner size="md" className="ml-auto" fallback={<ChevronRight className="ml-auto text-text-muted" size={16} />} /> : <ChevronRight className="ml-auto text-text-muted" size={16} />}
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={scopeBusy}
-                className="flex w-full items-center rounded-lg border border-border px-3 py-3 text-left hover:bg-bg-input disabled:opacity-50"
-                onClick={() => void restoreOverrides(
-                  overrideStateKeys.map((key) => perBookSettingKeys[key]),
-                  t("readerSettings.scope.restoredAll"),
-                )}
-              >
-                <span><strong className="block text-caption font-medium">{t("readerSettings.scope.restoreAll")}</strong><span className="mt-1 block text-caption text-text-muted">{t("readerSettings.scope.restoreAllHint")}</span></span>
-                <ChevronRight className="ml-auto text-text-muted" size={16} />
-              </button>
-            </div>
-            {scopeError && <p role="alert" className="mt-3 text-caption text-danger-text">{t("readerSettings.scope.actionFailed")}</p>}
-          </div>
-        )}
-
-        {scopeView === "confirm" && (
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
-            <div className="flex size-9 items-center justify-center rounded-full bg-accent-bg text-accent-text"><Check size={16} /></div>
-            <h3 className="mt-3 text-subhead font-medium text-text-primary">{t("readerSettings.scope.confirmHeading")}</h3>
-            <p className="mt-1.5 text-caption leading-4 text-text-muted">{t("readerSettings.scope.confirmHint", { count: promotableKeys.length })}</p>
-            <div className="mt-3 rounded-lg bg-bg-input px-3 py-2.5 text-caption leading-5 text-text-secondary">
-              {overrideStateKeys.filter((key) => promotableKeys.includes(perBookSettingKeys[key])).map((key) => (
-                <div key={key} className="flex justify-between gap-3"><span>{settingLabel(key)}</span><span className="truncate text-text-primary">{settingValue(key)}</span></div>
-              ))}
-            </div>
-            {conflicts.length > 0 && (
-              <button
-                type="button"
-                className="mt-3 flex w-full items-center rounded-lg border border-border px-3 py-3 text-left hover:bg-bg-input"
-                onClick={() => setScopeView("choose")}
-              >
-                <span><strong className="block text-caption font-medium">{t("readerSettings.scope.extraApply")}</strong><span className="mt-1 block text-caption text-text-muted">{selectedCount > 0 ? t("readerSettings.scope.selectedBooks", { count: selectedCount }) : t("readerSettings.scope.keepOthers")}</span></span>
-                <ChevronRight className="ml-auto text-text-muted" size={16} />
-              </button>
-            )}
-            <p className="mt-3 rounded-lg border border-accent/20 bg-accent-bg px-3 py-2.5 text-caption leading-4 text-text-muted">
-              {selectedCount > 0
-                ? t("readerSettings.scope.impactSelected", { count: selectedCount })
-                : t("readerSettings.scope.impactDefault", { count: conflicts.length })}
-            </p>
-            {scopeError && <p role="alert" className="mt-3 text-caption text-danger-text">{t("readerSettings.scope.actionFailed")}</p>}
-            <div className="mt-4 flex gap-2">
-              <button type="button" className="h-9 flex-1 rounded-full border border-border text-caption hover:bg-bg-input touch:h-11" onClick={() => setScopeView("manage")}>{t("common.back")}</button>
-              <button type="button" disabled={scopeBusy} className="h-9 flex-1 rounded-full bg-accent px-2 text-caption font-medium text-on-accent disabled:opacity-50 touch:h-11" onClick={() => void promoteOverrides()}>
-                {scopeBusy ? <Spinner size="md" className="mx-auto" /> : t("readerSettings.scope.confirmPromote")}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {scopeView === "choose" && (
-          <>
-            <div className="shrink-0 border-b border-border-light bg-bg-surface px-3 pb-2.5 pt-3">
-              <h3 className="text-body font-medium text-text-primary">{t("readerSettings.scope.chooseHeading", { count: promotableKeys.length })}</h3>
-              <p className="mt-1 text-caption leading-4 text-text-muted">{t("readerSettings.scope.chooseHint")}</p>
-              {conflicts.length >= 6 && (
-                <>
-                  <label className="field-soft mt-3 flex h-9 items-center gap-2 rounded-md bg-bg-input px-2.5">
-                    <Search size={14} className="text-text-muted" />
-                    <input value={conflictQuery} onChange={(event) => setConflictQuery(event.target.value)} className="min-w-0 flex-1 bg-transparent text-caption text-text-primary outline-none" placeholder={t("readerSettings.scope.searchBooks")} />
-                  </label>
-                  <div className="mt-2 flex items-center text-caption">
-                    <span className="text-text-muted">{conflictQuery.trim() ? t("readerSettings.scope.searchResults", { count: visibleConflicts.length }) : t("readerSettings.scope.conflictCount", { count: conflicts.length })}</span>
-                    <button
-                      type="button"
-                      disabled={visibleConflicts.length === 0}
-                      className="ml-auto font-medium text-accent-text disabled:opacity-40"
-                      onClick={() => setSelectedConflictIds((current) => toggleVisibleConflictSelection(current, visibleConflicts))}
-                    >
-                      {allVisibleSelected
-                        ? t("readerSettings.scope.unselectVisible", { count: visibleConflicts.length })
-                        : conflictQuery.trim()
-                          ? t("readerSettings.scope.selectVisible", { count: visibleConflicts.length })
-                          : t("readerSettings.scope.selectAll", { count: conflicts.length })}
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-            <div className="min-h-0 flex-1 overscroll-contain overflow-y-auto px-3 py-2 [scrollbar-gutter:stable]">
-              {visibleConflicts.map((conflict) => {
-                const selected = selectedConflictIds.has(conflict.id);
-                return (
-                  <button
-                    key={conflict.id}
-                    type="button"
-                    aria-pressed={selected}
-                    className={`mb-2 flex w-full items-center gap-2 rounded-lg border px-3 py-2.5 text-left ${selected ? "border-accent bg-accent-bg" : "border-border hover:bg-bg-input"}`}
-                    onClick={() => setSelectedConflictIds((current) => {
-                      const next = new Set(current);
-                      if (next.has(conflict.id)) next.delete(conflict.id);
-                      else next.add(conflict.id);
-                      return next;
-                    })}
-                  >
-                    <span className="min-w-0 flex-1"><strong className="block truncate text-caption font-medium text-text-primary">{conflict.title}</strong><span className="mt-1 block truncate text-caption text-text-muted">{conflict.author || t("common.unknownAuthor")} · {t("readerSettings.scope.keysWillUpdate", { count: conflict.conflicting_keys.length })}</span></span>
-                    <span className={`shrink-0 rounded-full px-2 py-1 text-micro ${selected ? "bg-accent text-on-accent" : "bg-bg-input text-text-muted"}`}>{t(selected ? "readerSettings.scope.willUpdate" : "readerSettings.scope.keepOriginal")}</span>
-                  </button>
-                );
-              })}
-              {visibleConflicts.length === 0 && <p className="py-8 text-center text-caption text-text-muted">{t("readerSettings.scope.noSearchResults")}</p>}
-            </div>
-            <div className="shrink-0 border-t border-border bg-bg-surface px-4 pb-3 pt-2.5 shadow-[0_-8px_20px_rgba(60,45,20,0.04)]">
-              <p className="mb-2 text-center text-caption text-text-muted">{selectedCount > 0 ? t("readerSettings.scope.selectionTotal", { selected: selectedCount, total: conflicts.length }) : t("readerSettings.scope.noneSelected")}</p>
-              <button type="button" className="h-9 w-full rounded-full bg-accent text-caption font-medium text-on-accent touch:h-11" onClick={() => setScopeView("confirm")}>{t("readerSettings.scope.confirmSelection", { count: selectedCount })}</button>
-            </div>
-          </>
-        )}
-      </div>
-    );
-    return isNarrow ? narrowSheet(scopePanel) : scopePanel;
-  }
+  const hasScopeActions = overrideStateKeys.length > 0
+    && Boolean((promotableKeys.length > 0 && onPromoteBookOverrides) || onRestoreBookOverrides);
 
   const mainBody = (
     <>
-      {overrideStateKeys.length > 0 ? (
-        <button
-          type="button"
-          className="m-3 mb-0 flex shrink-0 items-center gap-2 rounded-lg border border-accent/25 bg-accent-bg px-3 py-2.5 text-left hover:border-accent/40"
-          onClick={() => setScopeView("manage")}
-        >
-          <span className="size-1.5 shrink-0 rounded-full bg-accent" />
-          <span className="min-w-0"><strong className="block text-caption font-medium text-text-primary">{t("readerSettings.scope.overrideCount", { count: overrideStateKeys.length })}</strong><span className="mt-0.5 block text-caption text-text-muted">{t("readerSettings.scope.summaryHint")}</span></span>
-          <ChevronRight className="ml-auto shrink-0 text-text-muted" size={16} />
-        </button>
-      ) : (
-        <div className="m-3 mb-0 flex shrink-0 items-start gap-2 rounded-lg bg-bg-input px-3 py-2.5">
-          <span className="mt-1 size-1.5 shrink-0 rounded-full bg-text-muted" />
-          <span><strong className="block text-caption font-medium text-text-primary">{t("readerSettings.scope.followingAll")}</strong><span className="mt-0.5 block text-caption leading-4 text-text-muted">{t("readerSettings.scope.followingAllHint")}</span></span>
-        </div>
-      )}
       {/* How the book moves: pages or one long scroll, and under it the
           effect that suits the choice (maple, 2026-12-05: a switch first, a
           dropdown below it). Only where the renderer can scroll at all. */}
@@ -889,8 +573,6 @@ function ReaderSettings({
               options={scrollChapterJoinOptions(t)}
             />
           )}
-          {overrideNote("readingMode")}
-          {showPageColumns && overrideNote("pageColumns")}
         </div>
       )}
 
@@ -913,7 +595,6 @@ function ReaderSettings({
           <span className="text-headline font-medium tracking-[-0.45px]">A+</span>
         </button>
         </div>
-        {overrideNote("fontSize")}
       </div>)}
 
       {/* Theme selector */}
@@ -943,9 +624,6 @@ function ReaderSettings({
           </button>
         ))}
       </div>
-      {bookOverrides[perBookSettingKeys.theme] !== undefined && (
-        <div className="-mt-1 border-b border-border-light px-4 pb-2">{overrideNote("theme")}</div>
-      )}
 
       {/* Font family — hidden for PDFs */}
       {capabilities.supportsReflowSettings && (
@@ -959,7 +637,6 @@ function ReaderSettings({
             options={getReaderFontOptions(settings.font, t("readerSettings.fontUnavailable"))}
           />
         </div>
-        {overrideNote("font")}
         <div className="mt-3 flex flex-col gap-1">
           <span className="text-caption text-text-muted">{t("readerSettings.fontCjk")}</span>
           <Select
@@ -1012,7 +689,6 @@ function ReaderSettings({
           {isAutoLineSpacing(settings.lineSpacing) && (
             <p className="text-caption leading-4 text-text-muted">{t("readerSettings.lineSpacingAutoHint")}</p>
           )}
-          {overrideNote("lineSpacing")}
         </div>
 
         {/* Character Spacing */}
@@ -1030,7 +706,6 @@ function ReaderSettings({
             onChange={(e) => update({ charSpacing: Number(e.target.value) })}
             className={sliderClass}
           />
-          {overrideNote("charSpacing")}
         </div>
 
         {/* Word Spacing */}
@@ -1048,7 +723,6 @@ function ReaderSettings({
             onChange={(e) => update({ wordSpacing: Number(e.target.value) })}
             className={sliderClass}
           />
-          {overrideNote("wordSpacing")}
         </div>
 
         <div className="border-t border-border-light pt-4">
@@ -1060,7 +734,6 @@ function ReaderSettings({
             </div>
             <Toggle label={t("readerSettings.justify")} checked={settings.textJustification} onChange={(checked) => update({ textJustification: checked })} />
           </div>
-          {overrideNote("textJustification")}
           <div className="mt-3">
             <div className="flex items-center justify-between gap-3">
               <span className="text-body font-medium text-text-primary">{t("readerSettings.paragraphSpacing")}</span>
@@ -1085,7 +758,6 @@ function ReaderSettings({
                 </button>
               ))}
             </div>
-            {overrideNote("paragraphSpacing")}
           </div>
           <div className="mt-3 flex items-center justify-between gap-4">
             <div>
@@ -1094,7 +766,6 @@ function ReaderSettings({
             </div>
             <Toggle label={t("readerSettings.firstLineIndent")} checked={settings.firstLineIndent} onChange={(checked) => update(withFirstLineIndent(checked, settings))} />
           </div>
-          {overrideNote("firstLineIndent")}
           {paragraphStyleMode(settings) !== "neutral" && (
             <p className="mt-2 text-caption leading-4 text-text-muted">
               {t(paragraphStyleMode(settings) === "indent"
@@ -1119,7 +790,6 @@ function ReaderSettings({
             onChange={(e) => update({ margins: Number(e.target.value) })}
             className={sliderClass}
           />
-          {overrideNote("margins")}
         </div>
       </div>)}
 
@@ -1134,16 +804,13 @@ function ReaderSettings({
             ["showNewVocabMarkers", "readerSettings.newVocabMarkers"],
             ["showLearningMarkers", "readerSettings.learningMarkers"],
           ].map(([key, label]) => (
-            <div key={key}>
-              <div className="flex items-center justify-between gap-4">
-                <span className="text-body text-text-primary">{t(label)}</span>
-                <Toggle
-                  label={t(label)}
-                  checked={settings[key as keyof Pick<ReaderSettingsState, "showLookupMarkers" | "showNewVocabMarkers" | "showLearningMarkers">]}
-                  onChange={(checked) => update({ [key]: checked } as Partial<ReaderSettingsState>)}
-                />
-              </div>
-              {overrideNote(key as PerBookOverrideKey)}
+            <div key={key} className="flex items-center justify-between gap-4">
+              <span className="text-body text-text-primary">{t(label)}</span>
+              <Toggle
+                label={t(label)}
+                checked={settings[key as keyof Pick<ReaderSettingsState, "showLookupMarkers" | "showNewVocabMarkers" | "showLearningMarkers">]}
+                onChange={(checked) => update({ [key]: checked } as Partial<ReaderSettingsState>)}
+              />
             </div>
           ))}
         </div>
@@ -1188,6 +855,51 @@ function ReaderSettings({
           />
         </div>
       </div>
+
+      {hasScopeActions && (
+        <div className="border-t border-border-light px-4 py-3">
+          <details className="group" data-reader-scope-disclosure>
+            <DisclosureSummary className="text-caption font-medium text-text-secondary hover:text-text-primary">
+              {t("readerSettings.scope.overrideCount", { count: overrideStateKeys.length })}
+            </DisclosureSummary>
+            <div className="mt-2.5 flex flex-col gap-2">
+              <p className="text-caption leading-4 text-text-muted">
+                {t("readerSettings.scope.manageHint")}
+              </p>
+              {promotableKeys.length > 0 && onPromoteBookOverrides && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={scopeBusy}
+                  className="w-full justify-center"
+                  onClick={() => void promoteOverrides()}
+                >
+                  {t("readerSettings.scope.promote", { count: promotableKeys.length })}
+                </Button>
+              )}
+              {onRestoreBookOverrides && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={scopeBusy}
+                  className="w-full justify-center"
+                  onClick={() => void restoreOverrides(
+                    overrideStateKeys.map((key) => perBookSettingKeys[key]),
+                    t("readerSettings.scope.restoredAll"),
+                  )}
+                >
+                  {t("readerSettings.scope.restoreAll")}
+                </Button>
+              )}
+              {scopeError && (
+                <p role="alert" className="text-caption text-danger-text">
+                  {t("readerSettings.scope.actionFailed")}
+                </p>
+              )}
+            </div>
+          </details>
+        </div>
+      )}
 
       {onClearLookupMarks && (
         <div className="px-4 py-3 border-t border-border-light">

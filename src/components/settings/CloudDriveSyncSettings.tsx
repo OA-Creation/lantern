@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Trash2 } from "../icons.ts";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
+import DisclosureSummary from "../ui/Disclosure";
 import Input from "../ui/Input";
 import Segmented from "../ui/Segmented";
 import Toggle from "../ui/Toggle";
@@ -16,6 +17,7 @@ import {
   cloudSyncNotices,
   remoteErrorKey,
   unreadablePeers,
+  type CloudNotice,
   type CloudProvider,
   type RemoteSyncView,
 } from "./cloud-sync-status";
@@ -50,6 +52,36 @@ interface Props {
 /** Refresh while the pane is open, in case no pass event arrives (offline). */
 const REFRESH_MS = 30_000;
 
+const PRIMARY_CLOUD_STATUS_KEYS = new Set([
+  "settings.cloudSync.status.ok",
+  "settings.cloudSync.status.waiting",
+]);
+
+function partitionCloudSyncNotices(
+  notices: readonly CloudNotice[],
+  options: {
+    error: string | null;
+    alongsideIcloud: boolean;
+    peers: ReadonlyArray<Pick<PeerInfo, "device_uuid" | "newer_than_this">>;
+    unreadablePeerIds: ReadonlySet<string>;
+  },
+) {
+  const primary: CloudNotice[] = [];
+  const diagnostic: CloudNotice[] = [];
+  for (const notice of notices) {
+    if (PRIMARY_CLOUD_STATUS_KEYS.has(notice.key)) primary.push(notice);
+    else diagnostic.push(notice);
+  }
+  const hasAlert = Boolean(
+    options.error
+    || diagnostic.some((notice) => notice.tone === "danger" || notice.tone === "warn")
+    || (!options.alongsideIcloud && options.peers.some(
+      (peer) => Boolean(peer.newer_than_this) || options.unreadablePeerIds.has(peer.device_uuid),
+    )),
+  );
+  return { primary, diagnostic, hasAlert };
+}
+
 /**
  * 网盘同步 (Windows, and beside iCloud on macOS and iOS; Android later): sign
  * in to 坚果云 or another WebDAV server, and see and act on what the transfer
@@ -72,6 +104,8 @@ export default function CloudDriveSyncSettings({ switchRow = false }: Props) {
   /** The switch is on but this device has not signed in yet. */
   const [formOpen, setFormOpen] = useState(false);
   const [icloudOn, setIcloudOn] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const prevDiagnosticAlertRef = useRef(false);
 
   const [provider, setProvider] = useState<CloudProvider>("nutstore");
   const [serverUrl, setServerUrl] = useState("");
@@ -208,6 +242,23 @@ export default function CloudDriveSyncSettings({ switchRow = false }: Props) {
     },
   } : null);
 
+  const signedInStatus = view?.signed_in ? view.status : null;
+  const signedInNotices = view?.signed_in ? cloudSyncNotices(view, peers, now) : [];
+  const unreadablePeerIds = unreadablePeers(signedInStatus);
+  const partitionedNotices = partitionCloudSyncNotices(signedInNotices, {
+    error: view?.signed_in ? error : null,
+    alongsideIcloud: Boolean(view?.alongside_icloud),
+    peers,
+    unreadablePeerIds,
+  });
+
+  useEffect(() => {
+    if (partitionedNotices.hasAlert && !prevDiagnosticAlertRef.current) {
+      setDiagnosticsOpen(true);
+    }
+    prevDiagnosticAlertRef.current = partitionedNotices.hasAlert;
+  }, [partitionedNotices.hasAlert]);
+
   if (!view) {
     if (switchRow) return switchBlock;
     return (
@@ -300,35 +351,41 @@ export default function CloudDriveSyncSettings({ switchRow = false }: Props) {
   }
 
   const status = view.status;
-  const notices = cloudSyncNotices(view, peers, now);
+  const { primary: primaryNotices, diagnostic: diagnosticNotices, hasAlert: hasDiagnosticAlert } = partitionedNotices;
   const providerName =
     view.provider === "nutstore" ? t("settings.cloudSync.providerNutstore") : view.server_url ?? "";
+  const hasDiagnosticsContent = Boolean(
+    error
+    || diagnosticNotices.length > 0
+    || (!view.alongside_icloud && peers.length > 0),
+  );
+
+  const renderNotice = (notice: CloudNotice) => (
+    <SettingsNotice
+      key={notice.key}
+      tone={notice.tone}
+      action={
+        notice.action && (
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={busy}
+            onClick={() => run(() => invoke(notice.action!.command))}
+          >
+            {t(notice.action.labelKey)}
+          </Button>
+        )
+      }
+    >
+      <p className="text-body">{t(notice.key, notice.values)}</p>
+    </SettingsNotice>
+  );
 
   return (
     <>
       {switchBlock}
       <SettingsGroup footnote={t("settings.cloudSync.signedInFootnote")}>
-        {errorNotice}
-        {notices.map((notice) => (
-          <SettingsNotice
-            key={notice.key}
-            tone={notice.tone}
-            action={
-              notice.action && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => run(() => invoke(notice.action!.command))}
-                >
-                  {t(notice.action.labelKey)}
-                </Button>
-              )
-            }
-          >
-            <p className="text-body">{t(notice.key, notice.values)}</p>
-          </SettingsNotice>
-        ))}
+        {primaryNotices.map(renderNotice)}
         <SettingsRow
           title={t("settings.cloudSync.signedInAs", { provider: providerName })}
           hint={view.username ?? undefined}
@@ -388,57 +445,96 @@ export default function CloudDriveSyncSettings({ switchRow = false }: Props) {
 
       {/* Alongside iCloud the devices are listed once, in the iCloud block:
           the drive's devices are relayed into that folder. */}
-      {!view.alongside_icloud && <SettingsGroup label={t("settings.cloudSync.otherDevices")}>
-        {peers.length === 0 ? (
-          <SettingsRow title={t("settings.cloudSync.noPeers")} />
-        ) : (
-          peers.map((peer) =>
-            pendingRemoval?.device_uuid === peer.device_uuid ? (
-              <SettingsRow
-                key={peer.device_uuid}
-                title={t("settings.cloudSync.removeDeviceTitle", { name: peer.name })}
-                hint={t(
-                  unreadablePeers(status).has(peer.device_uuid)
-                    ? "settings.cloudSync.removeDeviceUnreadableHint"
-                    : "settings.cloudSync.removeDeviceHint",
-                )}
-                control={
-                  <div className="flex shrink-0 gap-2">
-                    <Button variant="ghost" size="sm" onClick={() => setPendingRemoval(null)}>
-                      {t("settings.cloudSync.cancel")}
-                    </Button>
-                    <Button variant="primary" size="sm" disabled={busy} onClick={removePeer}>
-                      {t("settings.cloudSync.removeDeviceConfirm")}
-                    </Button>
-                  </div>
-                }
-              />
-            ) : (
+      {!view.alongside_icloud && (
+        <SettingsGroup label={t("settings.cloudSync.otherDevices")}>
+          {peers.length === 0 ? (
+            <SettingsRow title={t("settings.cloudSync.noPeers")} />
+          ) : (
+            peers.map((peer) => (
               <SettingsRow
                 key={peer.device_uuid}
                 title={peer.name}
-                hint={
-                  peer.newer_than_this
-                    ? t("settings.cloudSync.peerNewer", { version: peer.app_version })
-                    : t("settings.cloudSync.lastSeen", { time: relative(peer.last_seen, now, t) })
-                }
-                control={
-                  peer.relayed ? undefined : <Button
-                    variant="icon"
-                    size="sm"
-                    disabled={busy || !view.running}
-                    onClick={() => setPendingRemoval(peer)}
-                    aria-label={t("settings.cloudSync.removeDevice")}
-                    title={t("settings.cloudSync.removeDevice")}
-                  >
-                    <Trash2 size={14} />
-                  </Button>
-                }
+                hint={t("settings.cloudSync.lastSeen", { time: relative(peer.last_seen, now, t) })}
               />
-            ),
-          )
-        )}
-      </SettingsGroup>}
+            ))
+          )}
+        </SettingsGroup>
+      )}
+
+      {hasDiagnosticsContent && (
+        <details
+          className="group mt-4"
+          open={diagnosticsOpen}
+          onToggle={(event) => setDiagnosticsOpen(event.currentTarget.open)}
+          data-sync-diagnostics="cloud"
+        >
+          <DisclosureSummary className="text-caption font-medium text-text-secondary hover:text-text-primary">
+            <span>{t("settings.diagnostics.title")}</span>
+            {hasDiagnosticAlert && (
+              <span className="ml-1 size-1.5 rounded-full bg-warning" aria-hidden="true" />
+            )}
+          </DisclosureSummary>
+          <div className="mt-2">
+            {(errorNotice || diagnosticNotices.length > 0) && (
+              <SettingsGroup>
+                {errorNotice}
+                {diagnosticNotices.map(renderNotice)}
+              </SettingsGroup>
+            )}
+            {!view.alongside_icloud && peers.length > 0 && (
+              <SettingsGroup label={t("settings.cloudSync.otherDevices")}>
+                {peers.map((peer) =>
+                  pendingRemoval?.device_uuid === peer.device_uuid ? (
+                    <SettingsRow
+                      key={peer.device_uuid}
+                      title={t("settings.cloudSync.removeDeviceTitle", { name: peer.name })}
+                      hint={t(
+                        unreadablePeerIds.has(peer.device_uuid)
+                          ? "settings.cloudSync.removeDeviceUnreadableHint"
+                          : "settings.cloudSync.removeDeviceHint",
+                      )}
+                      control={
+                        <div className="flex shrink-0 gap-2">
+                          <Button variant="ghost" size="sm" onClick={() => setPendingRemoval(null)}>
+                            {t("settings.cloudSync.cancel")}
+                          </Button>
+                          <Button variant="primary" size="sm" disabled={busy} onClick={removePeer}>
+                            {t("settings.cloudSync.removeDeviceConfirm")}
+                          </Button>
+                        </div>
+                      }
+                    />
+                  ) : (
+                    <SettingsRow
+                      key={peer.device_uuid}
+                      title={peer.name}
+                      hint={
+                        peer.newer_than_this
+                          ? t("settings.cloudSync.peerNewer", { version: peer.app_version })
+                          : t("settings.cloudSync.lastSeen", { time: relative(peer.last_seen, now, t) })
+                      }
+                      control={
+                        peer.relayed ? undefined : (
+                          <Button
+                            variant="icon"
+                            size="sm"
+                            disabled={busy || !view.running}
+                            onClick={() => setPendingRemoval(peer)}
+                            aria-label={t("settings.cloudSync.removeDevice")}
+                            title={t("settings.cloudSync.removeDevice")}
+                          >
+                            <Trash2 size={14} />
+                          </Button>
+                        )
+                      }
+                    />
+                  ),
+                )}
+              </SettingsGroup>
+            )}
+          </div>
+        </details>
+      )}
     </>
   );
 }

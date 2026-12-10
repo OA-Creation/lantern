@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { FolderOpen, Monitor, Smartphone, Laptop, Trash2 } from "../icons.ts";
 import { useTranslation } from "react-i18next";
 import Dialog from "../ui/Dialog";
+import DisclosureSummary from "../ui/Disclosure";
 import { Presence } from "../presence";
 import ConfirmDialog from "./ConfirmDialog";
 import Toggle from "../ui/Toggle";
@@ -119,6 +120,24 @@ function isRetryableSyncError(error: string | null): boolean {
 
 const CELLULAR_CONSENT_OPTIONS: readonly CellularDownloadConsent[] = ["ask", "allow", "deny"];
 
+function hasLibrarySyncDiagnosticAlert(input: {
+  error: string | null;
+  syncOn: boolean;
+  uploadPaused: boolean;
+  peers: ReadonlyArray<Pick<PeerInfo, "newer_than_this" | "older_than_this" | "snapshot_problem">>;
+}): boolean {
+  return Boolean(
+    input.error
+    || (input.syncOn && input.uploadPaused)
+    || (input.syncOn && input.peers.some((peer) => (
+      Boolean(peer.newer_than_this)
+      || Boolean(peer.older_than_this)
+      || peer.snapshot_problem === "unreadable"
+      || peer.snapshot_problem === "too_large"
+    ))),
+  );
+}
+
 export default function LibrarySyncSettings({ settings, save, showSavedToast }: SettingsProps) {
   const { t } = useTranslation();
   const [status, setStatus] = useState<SyncStatus | null>(null);
@@ -139,6 +158,8 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
   // is open. Cheap; the component re-renders are bounded.
   const [now, setNow] = useState(0);
   const [disableProgress, setDisableProgress] = useState<SyncDisableProgress | null>(null);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const prevDiagnosticAlertRef = useRef(false);
 
   const refresh = useCallback(async () => {
     setLoadingStatus(true);
@@ -304,6 +325,20 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
   const available = status?.available ?? false;
   const peers = status?.peers ?? [];
   const dataView = syncDataView(status ?? { pending_events: 0 }, t);
+  const diagnosticAlert = hasLibrarySyncDiagnosticAlert({
+    error,
+    syncOn,
+    uploadPaused: Boolean(dataView.paused),
+    peers,
+  });
+
+  useEffect(() => {
+    if (diagnosticAlert && !prevDiagnosticAlertRef.current) {
+      setDiagnosticsOpen(true);
+    }
+    prevDiagnosticAlertRef.current = diagnosticAlert;
+  }, [diagnosticAlert]);
+
   const initialStatusLoading = loadingStatus && !status;
   const disableProgressValue = disableProgress ? progressPercent(disableProgress) : 0;
   // D-016. Absent settings row reads the same as an explicit "ask" — the
@@ -320,41 +355,17 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
     () => showSavedToast(),
   );
 
+  const showFolderRow = platform.hasFileReveal && !onDriveAlone;
+  const hasDiagnosticsContent = Boolean(
+    showFolderRow
+    || syncOn
+    || error
+    || movedPeers.length > 0,
+  );
+
   return (
     <>
       <div>
-        {/* The folder is Lantern's own and cannot be moved, so this row
-            reports rather than offers. The button is the whole reason the
-            path is still worth showing: it is the answer to "where are my
-            books", which is what the folder picker used to answer by
-            accident. Take the button away and the row is a container path
-            nobody can act on — on iOS that is forty characters of
-            `/private/var/mobile/Containers/…` that would blow the row open
-            to say nothing. So the whole row goes with the button, not just
-            the button. Screen 19 of the mockup has no folder row at all. */}
-        {platform.hasFileReveal && !onDriveAlone && (
-          <>
-            <div className={SETTINGS_ROW}>
-              <div className={SETTINGS_ROW_TEXT}>
-                <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
-                  {t("settings.librarySync.folder")}
-                </p>
-                <p className="text-caption text-text-muted mt-0.5 truncate" title={status?.shared_dir ?? undefined}>
-                  {status?.shared_dir ?? t("settings.librarySync.folderPending")}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={revealSharedDirectory}
-                disabled={!status?.shared_dir}
-                className="shrink-0 flex items-center gap-1.5 text-body font-medium text-accent-text hover:bg-accent-bg rounded-md px-2.5 py-1.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-              >
-                <FolderOpen size={14} />
-                {t("settings.librarySync.openLocation")}
-              </button>
-            </div>
-          </>
-        )}
         {/* Sync toggle */}
         <div className={SETTINGS_ROW}>
           {busy || initialStatusLoading ? (
@@ -394,66 +405,15 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
           )}
         </div>
 
-        {/* Apple devices that moved to the cloud drive: say where they went,
-            since they no longer show as devices here. */}
-        {movedPeers.map((peer) => (
-          <div key={peer.device_uuid} role="status" className="my-3 flex items-start gap-3 rounded-md bg-bg-muted px-3 py-2.5">
-            <p className="min-w-0 flex-1 text-body leading-[1.6] text-text-secondary">
-              {t("settings.librarySync.peerMovedToDrive", { name: peer.name })}
-            </p>
-            <button
-              type="button"
-              onClick={() => setPendingRemoval({
-                device_uuid: peer.device_uuid,
-                name: peer.name,
-                platform: peer.platform,
-                app_version: "",
-                max_event_schema: 0,
-                last_seen: peer.moved_at,
-                pending_events: 0,
-              })}
-              disabled={busy}
-              aria-label={t("settings.librarySync.removeDevice")}
-              title={t("settings.librarySync.removeDevice")}
-              className="shrink-0 flex items-center justify-center rounded-lg p-1 -m-1 touch:m-0 touch:size-11 touch:p-0 text-text-muted hover:text-danger-text disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-            >
-              <Trash2 size={14} />
-            </button>
-          </div>
-        ))}
-
-        {/* This device's sync data: its size against the snapshot limit, and
-            why uploads are held back when they are. Only here — no banner,
-            no badge elsewhere (package 11). */}
-        {syncOn && status && (dataView.size || dataView.paused) && (
-          <>
-            {dataView.paused && (
-              <div role="status" className="my-3 rounded-md bg-warning/10 px-3 py-2.5">
-                <p className="text-body leading-[1.6] text-warning">{dataView.paused}</p>
-                {dataView.pending && (
-                  <p className="text-caption text-text-muted mt-1">{dataView.pending}</p>
-                )}
-              </div>
-            )}
-            {dataView.size && (
-              <div className={SETTINGS_ROW}>
-                <p className="min-w-0 text-callout font-medium text-text-primary tracking-[-0.15px]">
-                  {t("settings.librarySync.dataSize")}
-                </p>
-                <p className="shrink-0 text-body text-text-muted tabular-nums">{dataView.size}</p>
-              </div>
-            )}
-          </>
-        )}
-
-        {/* Other devices — visible whenever the user has sync on,
-            including queue-only sessions where the engine hasn't
-            booted this launch. The peer list reads from manifest
-            files on disk, not from the running engine, so it's still
-            meaningful offline. The empty state still renders so a
-            single-device user understands why the list is empty. */}
+        {/* Last sync timestamp + connected devices summary — clean daily surface. */}
         {syncOn && (
           <>
+            <p className="pt-2 text-caption text-text-muted">
+              {t("settings.librarySync.lastSyncAt", {
+                time: formatRelative(status?.last_replay_at ?? null, now),
+              })}
+            </p>
+
             <div className="pt-4 pb-2">
               <p className="text-caption font-semibold text-text-muted tracking-[0.6px]">
                 {t("settings.librarySync.otherDevices").toUpperCase()}
@@ -480,6 +440,166 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
                             {t("settings.librarySync.lastSeen", {
                               time: formatRelative(p.last_seen, now),
                             })}
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* Notes — always visible. */}
+        <p className="settings-footnote">{t("settings.librarySync.footnote")}</p>
+
+        {/* D-016 — the remembered cellular-download answer, and the only
+            place to change it back once given. Gated on `hasCellularReachability`
+            (D-005: a named capability, not a platform check) — it answers a
+            question ("cellular or Wi-Fi") that only has an answer on a
+            device with a cellular radio, so it stays off a build with no
+            reachability read at all rather than showing a control that can
+            never do anything but sit on "ask". */}
+        {platform.hasCellularReachability && (
+          <>
+            <div className={SETTINGS_ROW}>
+              <div className="min-w-0 flex-1">
+                <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
+                  {t("settings.library.cellularConsent.label")}
+                </p>
+                <p className="text-caption text-text-muted mt-0.5 leading-[1.45]">
+                  {t("settings.library.cellularConsent.hint")}
+                </p>
+              </div>
+              <Select
+                className={ROW_CONTROL_WIDTH}
+                value={cellularConsent}
+                onChange={(value) => { void saveCellularConsent(value); }}
+                options={CELLULAR_CONSENT_OPTIONS.map((option) => ({
+                  value: option,
+                  label: t(`settings.library.cellularConsent.${option}`),
+                }))}
+              />
+            </div>
+          </>
+        )}
+
+        {/* Collapsed engineering diagnostics & maintenance: folder reveal,
+            log compaction, sync data size, moved-channel peers, snapshot
+            diagnostics, peer removal, and sync errors. Auto-opens only when
+            an error or actionable sync alert requires user attention. */}
+        {hasDiagnosticsContent && (
+          <details
+            className="group pt-3"
+            open={diagnosticsOpen}
+            onToggle={(event) => setDiagnosticsOpen(event.currentTarget.open)}
+            data-sync-diagnostics="icloud"
+          >
+            <DisclosureSummary className="text-caption font-medium text-text-secondary hover:text-text-primary">
+              <span>{t("settings.diagnostics.title")}</span>
+              {diagnosticAlert && (
+                <span className="ml-1 size-1.5 rounded-full bg-warning" aria-hidden="true" />
+              )}
+            </DisclosureSummary>
+            <div className="mt-2">
+              {error && (
+                <div className="flex flex-col items-start gap-1 md:flex-row md:items-center md:justify-between bg-danger-bg border border-danger-border rounded-lg px-3.5 py-2 mb-3">
+                  <span className="text-caption text-danger-text leading-[1.45]">
+                    {syncErrorMessage(error, t)}
+                  </span>
+                  {isRetryableSyncError(error) && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="inline-flex items-center touch:min-h-11 text-caption font-medium text-danger-text underline cursor-pointer md:ml-2 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                      onClick={onRetry}
+                    >
+                      {t("settings.ai.retry")}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {syncOn && status && dataView.paused && (
+                <div role="status" className="my-3 rounded-md bg-warning/10 px-3 py-2.5">
+                  <p className="text-body leading-[1.6] text-warning">{dataView.paused}</p>
+                  {dataView.pending && (
+                    <p className="text-caption text-text-muted mt-1">{dataView.pending}</p>
+                  )}
+                </div>
+              )}
+
+              {movedPeers.map((peer) => (
+                <div key={peer.device_uuid} role="status" className="my-3 flex items-start gap-3 rounded-md bg-bg-muted px-3 py-2.5">
+                  <p className="min-w-0 flex-1 text-body leading-[1.6] text-text-secondary">
+                    {t("settings.librarySync.peerMovedToDrive", { name: peer.name })}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPendingRemoval({
+                      device_uuid: peer.device_uuid,
+                      name: peer.name,
+                      platform: peer.platform,
+                      app_version: "",
+                      max_event_schema: 0,
+                      last_seen: peer.moved_at,
+                      pending_events: 0,
+                    })}
+                    disabled={busy}
+                    aria-label={t("settings.librarySync.removeDevice")}
+                    title={t("settings.librarySync.removeDevice")}
+                    className="shrink-0 flex items-center justify-center rounded-lg p-1 -m-1 touch:m-0 touch:size-11 touch:p-0 text-text-muted hover:text-danger-text disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+
+              {showFolderRow && (
+                <div className={SETTINGS_ROW}>
+                  <div className={SETTINGS_ROW_TEXT}>
+                    <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
+                      {t("settings.librarySync.folder")}
+                    </p>
+                    <p className="text-caption text-text-muted mt-0.5 truncate" title={status?.shared_dir ?? undefined}>
+                      {status?.shared_dir ?? t("settings.librarySync.folderPending")}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={revealSharedDirectory}
+                    disabled={!status?.shared_dir}
+                    className="shrink-0 flex items-center gap-1.5 text-body font-medium text-accent-text hover:bg-accent-bg rounded-md px-2.5 py-1.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <FolderOpen size={14} />
+                    {t("settings.librarySync.openLocation")}
+                  </button>
+                </div>
+              )}
+
+              {syncOn && status && dataView.size && (
+                <div className={SETTINGS_ROW}>
+                  <p className="min-w-0 text-callout font-medium text-text-primary tracking-[-0.15px]">
+                    {t("settings.librarySync.dataSize")}
+                  </p>
+                  <p className="shrink-0 text-body text-text-muted tabular-nums">{dataView.size}</p>
+                </div>
+              )}
+
+              {syncOn && peers.length > 0 && (
+                <div className="flex flex-col gap-2 pt-3">
+                  {peers.map((p) => {
+                    const Icon = platformIcon(p.platform);
+                    return (
+                      <div
+                        key={p.device_uuid}
+                        className="flex items-center gap-3 bg-bg-muted rounded-[var(--radius-field)] px-3 py-2.5"
+                      >
+                        <Icon size={16} className="text-text-muted shrink-0" />
+                        <div className="flex-1 min-w-0">
+                          <p className="text-body font-medium text-text-primary truncate">
+                            {p.name}
                           </p>
                           {p.newer_than_this && (
                             <p className="text-caption text-warning">
@@ -529,96 +649,22 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
                   })}
                 </div>
               )}
+
+              {syncOn && (
+                <div className="pt-3 pb-1">
+                  <button
+                    type="button"
+                    onClick={onCompact}
+                    disabled={busy || !engineRunning}
+                    title={!engineRunning ? t("settings.librarySync.paused") : undefined}
+                    className="inline-flex items-center touch:min-h-11 text-body font-medium text-accent-text hover:underline disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {t("settings.librarySync.compact")}
+                  </button>
+                </div>
+              )}
             </div>
-
-            {/* Actions row. Sync now / Compact log both require the
-                engine to be running this session — disable them when
-                we're in queue-only mode so the user isn't confused by
-                an error toast. The "Last sync" caption still renders
-                whatever the backend reports. */}
-            {/* Two verbs and a timestamp. Side by side they need ~330px of
-                the 358px a 390px phone leaves after the page gutters, and the
-                timestamp is the piece that loses — it would be the thing that
-                truncates, and "上次同步 2 分…" is worse than useless. Stacked
-                below `md:` instead. Width, not pointer type: a desktop window
-                dragged narrow has the same problem. */}
-            <div className="flex flex-col items-start gap-1 md:flex-row md:items-center md:justify-between md:gap-4 pt-4 pb-2">
-              <div className="flex items-center gap-4">
-                {/* 立即同步 moved to the 同步状态 block below both channels
-                    (SyncStatusSettingsBlock): one button for every channel. */}
-                <button
-                  type="button"
-                  onClick={onCompact}
-                  disabled={busy || !engineRunning}
-                  title={!engineRunning ? t("settings.librarySync.paused") : undefined}
-                  className="inline-flex items-center touch:min-h-11 text-body font-medium text-accent-text hover:underline disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  {t("settings.librarySync.compact")}
-                </button>
-              </div>
-              <p className="text-caption text-text-muted">
-                {t("settings.librarySync.lastSyncAt", {
-                  time: formatRelative(status?.last_replay_at ?? null, now),
-                })}
-              </p>
-            </div>
-          </>
-        )}
-
-        {/* Notes — always visible. */}
-        <p className="settings-footnote">{t("settings.librarySync.footnote")}</p>
-
-        {/* D-016 — the remembered cellular-download answer, and the only
-            place to change it back once given. Gated on `hasCellularReachability`
-            (D-005: a named capability, not a platform check) — it answers a
-            question ("cellular or Wi-Fi") that only has an answer on a
-            device with a cellular radio, so it stays off a build with no
-            reachability read at all rather than showing a control that can
-            never do anything but sit on "ask". */}
-        {platform.hasCellularReachability && (
-          <>
-            <div className={SETTINGS_ROW}>
-              <div className="min-w-0 flex-1">
-                <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
-                  {t("settings.library.cellularConsent.label")}
-                </p>
-                <p className="text-caption text-text-muted mt-0.5 leading-[1.45]">
-                  {t("settings.library.cellularConsent.hint")}
-                </p>
-              </div>
-              <Select
-                className={ROW_CONTROL_WIDTH}
-                value={cellularConsent}
-                onChange={(value) => { void saveCellularConsent(value); }}
-                options={CELLULAR_CONSENT_OPTIONS.map((option) => ({
-                  value: option,
-                  label: t(`settings.library.cellularConsent.${option}`),
-                }))}
-              />
-            </div>
-          </>
-        )}
-
-        {/* Error. Every one of these messages is a full sentence of
-            instructions — 「先在 iPhone 上打开一次 Lantern…」 is three lines at
-            390px. Beside it, Retry squeezes the sentence into a column;
-            beneath it, both are readable. */}
-        {error && (
-          <div className="flex flex-col items-start gap-1 md:flex-row md:items-center md:justify-between bg-danger-bg border border-danger-border rounded-lg px-3.5 py-2 mt-3">
-            <span className="text-caption text-danger-text leading-[1.45]">
-              {syncErrorMessage(error, t)}
-            </span>
-            {isRetryableSyncError(error) && (
-              <button
-                type="button"
-                disabled={busy}
-                className="inline-flex items-center touch:min-h-11 text-caption font-medium text-danger-text underline cursor-pointer md:ml-2 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
-                onClick={onRetry}
-              >
-                {t("settings.ai.retry")}
-              </button>
-            )}
-          </div>
+          </details>
         )}
       </div>
 
