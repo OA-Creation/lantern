@@ -208,6 +208,44 @@ import { markShelfAutoStatusSeen } from "../hooks/useShelfAutoStatus";
 // reader — so the markdown renderer it needs waits for that action too.
 const ExplainPopover = lazy(() => import("../components/ExplainPopover"));
 
+/**
+ * Whether a reader viewport resize or orientation change reflows the page
+ * enough that pixel-anchored word/gloss popovers would hover over unrelated text.
+ */
+function shouldDismissAnchoredOverlaysOnResize(
+  prev: { width: number; height: number } | null,
+  next: { width: number; height: number },
+): boolean {
+  if (!prev || prev.width <= 0 || prev.height <= 0 || next.width <= 0 || next.height <= 0) {
+    return false;
+  }
+  const orientationFlipped = (prev.width > prev.height) !== (next.width > next.height);
+  if (orientationFlipped) return true;
+  return Math.abs(next.width - prev.width) >= 48 || Math.abs(next.height - prev.height) >= 80;
+}
+
+/**
+ * Count the actual navigable leaf chapters in a possibly nested TOC, so books
+ * grouped under Part containers (e.g. 2 Parts containing 6 Chapters) report 6
+ * instead of 2.
+ */
+function countTocChapters(
+  chapters: readonly Pick<TocChapter, "depth" | "href" | "targetHref">[],
+): number {
+  if (chapters.length === 0) return 0;
+  let navigableLeaves = 0;
+  let totalLeaves = 0;
+  for (let i = 0; i < chapters.length; i += 1) {
+    const hasChildren = i + 1 < chapters.length && chapters[i + 1].depth > chapters[i].depth;
+    if (hasChildren) continue;
+    totalLeaves += 1;
+    if (chapters[i].targetHref || chapters[i].href) navigableLeaves += 1;
+  }
+  if (navigableLeaves > 0) return navigableLeaves;
+  if (totalLeaves > 0) return totalLeaves;
+  return chapters.length;
+}
+
 function tocKind(chapter: TocChapter) {
   return tocUnitKind({ label: chapter.title });
 }
@@ -1678,7 +1716,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     () => spineSegments(chapters, sectionFractions, progress),
     [chapters, sectionFractions, progress],
   );
-  const topLevelChapterCount = useMemo(() => chapters.filter((chapter) => chapter.depth === 0).length, [chapters]);
+  const tocChapterCount = useMemo(() => countTocChapters(chapters), [chapters]);
 
 
   const currentScope = useMemo(() => {
@@ -2291,6 +2329,15 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setInitialChatId,
   });
 
+  const anchorViewportSizeRef = useRef<{ width: number; height: number } | null>(null);
+  const hasAnchoredOverlay = Boolean(
+    contextMenu || sentenceGlossCard || translation || customAction || footnote,
+  );
+  const hasAnchoredOverlayRef = useRef(hasAnchoredOverlay);
+  useEffect(() => {
+    hasAnchoredOverlayRef.current = hasAnchoredOverlay;
+  }, [hasAnchoredOverlay]);
+
   useEffect(() => {
     const element = readerViewportEl;
     if (!element) return;
@@ -2298,17 +2345,34 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     const update = () => {
       if (frame) cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
-        setReaderRect(serializableRect(element.getBoundingClientRect()));
+        const nextRect = serializableRect(element.getBoundingClientRect());
+        setReaderRect(nextRect);
+        if (nextRect.width > 0 && nextRect.height > 0) {
+          const nextSize = { width: nextRect.width, height: nextRect.height };
+          if (shouldDismissAnchoredOverlaysOnResize(anchorViewportSizeRef.current, nextSize)) {
+            anchorViewportSizeRef.current = nextSize;
+            setContextMenu(null);
+            setMenuGloss(null);
+            setSentenceGlossCard(null);
+            setTranslation(null);
+            setCustomAction(null);
+            setFootnote(null);
+          } else if (!anchorViewportSizeRef.current || !hasAnchoredOverlayRef.current) {
+            anchorViewportSizeRef.current = nextSize;
+          }
+        }
       });
     };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(element);
     window.addEventListener("resize", update);
+    window.addEventListener("orientationchange", update);
     return () => {
       if (frame) cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener("resize", update);
+      window.removeEventListener("orientationchange", update);
     };
   }, [readerViewportEl]);
 
@@ -3603,7 +3667,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             textBox={spineTextBox}
             slotWidth={slotWidth(sides.left, LEFT_CARD_WIDTH, false)}
             slotRef={leftSlotRef}
-            chapterCount={topLevelChapterCount}
+            chapterCount={tocChapterCount}
             canSearch={Boolean(supportsSearch && bookId)}
             peekOnHover={edgePeek}
             onPeek={peekLeftSide}

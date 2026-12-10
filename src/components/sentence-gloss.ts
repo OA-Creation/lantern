@@ -174,6 +174,12 @@ export function sentenceGlossCss() {
       text-indent: 0;
       margin: .35em 0 .05em;
       cursor: pointer;
+      break-inside: avoid;
+      -webkit-column-break-inside: avoid;
+      page-break-inside: avoid;
+      break-after: avoid;
+      -webkit-column-break-after: avoid;
+      page-break-after: avoid;
     }
     [${SENTENCE_GLOSS_ATTRIBUTE}]::before {
       content: attr(${SENTENCE_GLOSS_TEXT_ATTRIBUTE});
@@ -185,6 +191,9 @@ export function sentenceGlossCss() {
       text-align: start;
       -webkit-user-select: none;
       user-select: none;
+      break-after: avoid;
+      -webkit-column-break-after: avoid;
+      page-break-after: avoid;
     }
   `;
 }

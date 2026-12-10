@@ -40,6 +40,21 @@ interface PageTurnInputOptions {
   onPdfZoomFit(): void;
 }
 
+export function nodeContainsEventTarget(
+  container: Node | null | undefined,
+  target: EventTarget | null | undefined,
+): boolean {
+  if (!container || !target) return false;
+  const nodeCtor = container.ownerDocument?.defaultView?.Node
+    ?? (typeof Node !== "undefined" ? Node : null);
+  if (nodeCtor) {
+    if (!(target instanceof nodeCtor)) return false;
+  } else if (typeof (target as Partial<Node>).nodeType !== "number") {
+    return false;
+  }
+  return container.contains(target as Node);
+}
+
 function isEditableEventTarget(target: EventTarget | null): boolean {
   const element = target as HTMLElement | null;
   return Boolean(element?.closest?.("input, textarea, select, [contenteditable='true'], [role='textbox']"));
@@ -80,7 +95,7 @@ export function usePageTurnInput({
   const handlePageTurnKeyDown = useCallback((event: KeyboardEvent) => {
     if (event.defaultPrevented) return;
     const target = event.target as HTMLElement | null;
-    if (target && panelRef.current?.contains(target)) {
+    if (nodeContainsEventTarget(panelRef.current, target)) {
       keyboardBlockedRef.current = true;
       return;
     }
