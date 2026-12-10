@@ -420,12 +420,27 @@ export function getReaderCSS(
       margin-left: auto !important;
       margin-right: auto !important;
     }
-    ${settings.theme === "dark" || settings.theme === "quiet" ? `
-    /* Illustrations keep their white page background; at full brightness they
-       glare against a dark paper, so night themes dim them slightly — the same
-       treatment Apple Books and Kindle give images in their night modes. */
+    ${readerColorScheme(settings.theme, settings.customTheme) === "dark" ? `
+    /* Night themes dim full-color illustrations gently, invert transparent
+       dark-ink formulas so black strokes stay visible on dark paper, and
+       soften opaque white-background monochrome diagrams with a subtle pad. */
     img, svg, video {
-      filter: brightness(0.85);
+      filter: brightness(0.92);
+    }
+    img[data-lantern-dark-media="invert-ink"],
+    svg[data-lantern-dark-media="invert-ink"] {
+      filter: invert(0.92) hue-rotate(180deg) !important;
+    }
+    img[data-lantern-dark-media="soft-paper"],
+    svg[data-lantern-dark-media="soft-paper"] {
+      background-color: rgba(244, 241, 234, 0.92);
+      border-radius: 6px;
+      padding: 4px;
+      filter: brightness(0.88) contrast(1.04) !important;
+    }
+    img[data-lantern-dark-media="photo"],
+    svg[data-lantern-dark-media="photo"] {
+      filter: brightness(0.92);
     }
     ` : ""}
   `;

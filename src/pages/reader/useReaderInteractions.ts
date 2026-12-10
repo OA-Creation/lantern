@@ -41,6 +41,14 @@ import { isNarrowNow } from "../../hooks/useIsNarrow";
 import { triggerHaptic } from "../../services/haptics";
 import { SENTENCE_GLOSS_ATTRIBUTE, sentenceRangeAfter, type SentenceGlossCardItem } from "../../components/sentence-gloss";
 import type { PreglossTap } from "../../components/pregloss";
+import {
+  createMediaDoubleTapTracker,
+  LIGHTBOX_DOUBLE_TAP_WINDOW_MS,
+  openImageLightbox,
+  resolveLightboxMediaTarget,
+  type LightboxMediaTarget,
+} from "../../components/ImageLightbox";
+import { DARK_MEDIA_ACTIVE_ATTR } from "./dark-media-guard";
 
 /**
  * How close to the edge a drag has to get before the page turns. Wide enough to
@@ -288,6 +296,17 @@ interface ReaderInteractionsOptions {
   onEscape(): void;
 }
 
+function isChapterDarkTheme(doc: Document): boolean {
+  if (doc.documentElement?.getAttribute(DARK_MEDIA_ACTIVE_ATTR) === "1") return true;
+  try {
+    const scheme = doc.defaultView?.getComputedStyle?.(doc.documentElement)?.colorScheme;
+    if (scheme && scheme.includes("dark") && !scheme.includes("light")) return true;
+  } catch {
+    // Ignore style lookup failures on detached or test documents.
+  }
+  return false;
+}
+
 function canvasHasVisibleContent(canvas: HTMLCanvasElement): boolean {
   try {
     const context = canvas.getContext("2d", { willReadFrequently: true });
@@ -488,6 +507,30 @@ export function useReaderInteractions({
      * page has already travelled far past the hold's tolerance.
      */
     const swipe = createSwipeTracker();
+    const mediaDoubleTap = createMediaDoubleTapTracker();
+    let lastPointerType = "mouse";
+    let pendingMediaMenuTapTimer: number | null = null;
+    let lastLightboxOpenedAt = 0;
+    const cancelPendingMediaMenuTap = () => {
+      if (pendingMediaMenuTapTimer !== null) {
+        window.clearTimeout(pendingMediaMenuTapTimer);
+        pendingMediaMenuTapTimer = null;
+      }
+    };
+    const openLightboxForMedia = (media: LightboxMediaTarget) => {
+      cancelPendingMediaMenuTap();
+      cancelPendingWordClick();
+      cancelPendingSelectionMenu();
+      lastLightboxOpenedAt = performance.now();
+      openImageLightbox({
+        src: media.src,
+        alt: media.alt,
+        caption: media.caption,
+        isDarkTheme: isChapterDarkTheme(doc),
+        darkMediaKind: media.darkMediaKind,
+        sourceElement: doc.defaultView?.frameElement ?? (typeof document !== "undefined" ? document.documentElement : null),
+      });
+    };
     let longPressTimer: number | null = null;
     /**
      * The selection this press started with, taken at pointerdown rather than
@@ -602,6 +645,7 @@ export function useReaderInteractions({
 
     doc.addEventListener("pointerdown", (event: PointerEvent) => {
       if (event.button !== 0) return;
+      lastPointerType = event.pointerType || "mouse";
       activePointerId = event.pointerId;
       pointerStart = { x: event.clientX, y: event.clientY };
       pointerMoved = false;
@@ -722,6 +766,7 @@ export function useReaderInteractions({
       window.addEventListener("pointercancel", handleHostPointerCancel);
       window.addEventListener("blur", handleHostBlur);
       contentWindow?.addEventListener("unload", () => {
+        cancelPendingMediaMenuTap();
         window.removeEventListener("pointerup", handleHostPointerUp);
         window.removeEventListener("pointercancel", handleHostPointerCancel);
         window.removeEventListener("blur", handleHostBlur);
@@ -958,6 +1003,8 @@ export function useReaderInteractions({
           // With the chrome up, every tap means "put it away", and it goes
           // away now: no second tap could change the answer, and a visible lag
           // on a dismiss reads as a control that did not register the press.
+          cancelPendingMediaMenuTap();
+          mediaDoubleTap.reset();
           onTapZone("menu");
           return;
         }
@@ -983,6 +1030,8 @@ export function useReaderInteractions({
             // the text, the CFI and the anchor rect, so 标记 / 收藏 / 复制 read
             // from it, never from the live selection. Clearing the snapshot
             // keeps that honest: it describes a selection, and there is none.
+            cancelPendingMediaMenuTap();
+            mediaDoubleTap.reset();
             selectionSnapshot = null;
             openLearningInteraction(wordInteraction);
             return;
@@ -996,8 +1045,43 @@ export function useReaderInteractions({
             oneHandModeRef.current,
           )
           : "menu";
+        const media = bookFormat !== "pdf"
+          ? resolveLightboxMediaTarget(event.target)
+          : null;
+        if (media) {
+          if (mediaDoubleTap.tap(media.element, event.clientX, event.clientY, performance.now())) {
+            event.preventDefault();
+            openLightboxForMedia(media);
+            return;
+          }
+          if (zone === "menu") {
+            cancelPendingMediaMenuTap();
+            pendingMediaMenuTapTimer = window.setTimeout(() => {
+              pendingMediaMenuTapTimer = null;
+              if (readerInteractionGenerationRef.current !== interactionGeneration) return;
+              onTapZone("menu");
+            }, LIGHTBOX_DOUBLE_TAP_WINDOW_MS);
+            return;
+          }
+          // Left/right tap zones on full-image plates turn pages immediately (PR #449).
+          cancelPendingMediaMenuTap();
+          onTapZone(zone);
+          return;
+        }
+        cancelPendingMediaMenuTap();
+        mediaDoubleTap.reset();
         onTapZone(zone);
         return;
+      }
+      if (lastPointerType === "touch" && bookFormat !== "pdf") {
+        const media = resolveLightboxMediaTarget(event.target);
+        if (media) {
+          if (mediaDoubleTap.tap(media.element, event.clientX, event.clientY, performance.now())) {
+            event.preventDefault();
+            openLightboxForMedia(media);
+          }
+          return;
+        }
       }
       if (!supportsSelection) return;
       if (showMissingPdfTextIntent()) return;
@@ -1032,6 +1116,20 @@ export function useReaderInteractions({
     doc.addEventListener("dblclick", (event: MouseEvent) => {
       cancelPendingWordClick();
       cancelPendingSelectionMenu();
+      if (
+        bookFormat !== "pdf"
+        && !isNarrowNow()
+        && !isInteractiveReaderTarget(event.target)
+        && performance.now() - lastLightboxOpenedAt > 350
+      ) {
+        const media = resolveLightboxMediaTarget(event.target);
+        if (media) {
+          event.preventDefault();
+          event.stopPropagation();
+          openLightboxForMedia(media);
+          return;
+        }
+      }
       // Below the breakpoint each of the two taps already got its own
       // immediate answer from the click handler — a third answer here would
       // only reopen the same card over itself.
