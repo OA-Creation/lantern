@@ -16,13 +16,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowLeft, BookOpen, CheckCircle2, Eye, RotateCcw } from "../components/icons.ts";
+import { ArrowLeft, ArrowRight, BookOpen, CheckCircle2, Eye, RotateCcw } from "../components/icons.ts";
 
 import Button from "../components/ui/Button";
 import PronounceButton from "../components/speech/PronounceButton";
 import { useSettings } from "../hooks/useSettings";
 import { useIsNarrow } from "../hooks/useIsNarrow";
 import { useEdgeSwipeBack } from "../hooks/useEdgeSwipeBack";
+import { useOpenBook } from "../hooks/useOpenBook";
 import type { DictionaryWord } from "../hooks/useDictionary";
 import { dueMergedEntries, hasQuizSource, mergeVocabWords, type MergedVocabEntry } from "../components/vocab/merge";
 import {
@@ -41,6 +42,84 @@ import { RAIL_LESS_TOP_ROW, TOP_INSET } from "../utils/top-inset";
 import { platform } from "../services/platform";
 
 type Rating = "again" | "hard" | "good" | "easy";
+
+/** Soft per-round cap so a large overdue backlog never opens as "1 / 248". */
+const REVIEW_BATCH_SIZE = 20;
+/** Re-test an "Again" card after 3–4 intervening cards in the same sitting. */
+const AGAIN_REINSERT_OFFSET = 4;
+/** Cap per-word reinserts in one round so a stubborn word cannot loop forever. */
+const MAX_AGAIN_REINSERTS_PER_WORD = 2;
+
+/** Most-overdue words first so each 20-card batch tackles the highest-priority debt. */
+function prioritizeDueEntries(entries: MergedVocabEntry[]): MergedVocabEntry[] {
+  return entries
+    .map((entry, index) => ({ entry, index }))
+    .sort((a, b) => {
+      const aDue = a.entry.nextReviewAt ?? Number.POSITIVE_INFINITY;
+      const bDue = b.entry.nextReviewAt ?? Number.POSITIVE_INFINITY;
+      if (aDue !== bDue) return aDue - bDue;
+      return a.index - b.index;
+    })
+    .map(({ entry }) => entry);
+}
+
+/** Splits a due queue into the current gentle batch and the remaining backlog. */
+function splitReviewBatch(
+  entries: MergedVocabEntry[],
+  batchSize = REVIEW_BATCH_SIZE,
+): { batch: MergedVocabEntry[]; remaining: MergedVocabEntry[] } {
+  if (entries.length <= batchSize) {
+    return { batch: entries, remaining: [] };
+  }
+  return {
+    batch: entries.slice(0, batchSize),
+    remaining: entries.slice(batchSize),
+  };
+}
+
+/**
+ * Dynamically reinserts an "Again" card at `min(currentIndex + 4, queue.length)`
+ * (cloned so even re-testing the last card triggers a clean question-side reset),
+ * capped at 2 reinserts per word in a single round.
+ */
+function reinsertAgainCard(
+  queue: MergedVocabEntry[],
+  currentIndex: number,
+  reinsertCounts: Readonly<Record<string, number>>,
+): {
+  nextQueue: MergedVocabEntry[];
+  nextReinsertCounts: Record<string, number>;
+  reinserted: boolean;
+} {
+  const card = queue[currentIndex];
+  if (!card) {
+    return { nextQueue: queue, nextReinsertCounts: { ...reinsertCounts }, reinserted: false };
+  }
+  const prior = reinsertCounts[card.key] ?? 0;
+  if (prior >= MAX_AGAIN_REINSERTS_PER_WORD) {
+    return { nextQueue: queue, nextReinsertCounts: { ...reinsertCounts }, reinserted: false };
+  }
+  const insertAt = Math.min(currentIndex + AGAIN_REINSERT_OFFSET, queue.length);
+  const cloned: MergedVocabEntry = { ...card };
+  const nextQueue = [...queue.slice(0, insertAt), cloned, ...queue.slice(insertAt)];
+  return {
+    nextQueue,
+    nextReinsertCounts: { ...reinsertCounts, [card.key]: prior + 1 },
+    reinserted: true,
+  };
+}
+
+/** Inline bilingual fallback copy for batching (keeps locale JSON untouched). */
+function flashcardLoopCopy(isZh: boolean, remainingCount: number, nextBatchSize: number) {
+  return {
+    backlogHint: isZh ? `还有 ${remainingCount} 词待复习` : `${remainingCount} more waiting`,
+    batchDoneTitle: isZh ? "这一组完成了" : "This batch is done",
+    batchDoneSub: isZh
+      ? `还有 ${remainingCount} 个到期词，可以继续下一组，也可以先歇一会儿。`
+      : `${remainingCount} more due words are waiting — continue when ready or take a break.`,
+    continueNextBatch: isZh ? `继续下一组（${nextBatchSize} 词）` : `Continue next batch (${nextBatchSize})`,
+  };
+}
 
 /**
  * The page moves focus onto 「显示答案」 and then the first rating so Space and
@@ -78,11 +157,13 @@ function pileShortLabel(kind: ReviewPileKind): string | null {
 }
 
 export default function FlashcardReview() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
+  const openInReader = useOpenBook();
   const [searchParams] = useSearchParams();
   const pileParam = searchParams.get("pile");
   const wordParam = searchParams.get("word");
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? "").toLowerCase().startsWith("zh");
 
   const [now] = useState(() => Date.now());
   const [words, setWords] = useState<DictionaryWord[] | null>(null);
@@ -144,19 +225,23 @@ export default function FlashcardReview() {
   }, [pileParam, piles]);
   const pileSuffix = matchedPile ? pileShortLabel(matchedPile.kind) : null;
 
-  // Built once, from whichever source the URL named, and frozen from then on:
-  // rating a card changes its schedule, which must not reshuffle or shrink the
-  // round already in progress. Re-fires harmlessly if deps change before the
-  // guard trips, but never again after.
+  // Built once, from whichever source the URL named, and frozen for the active
+  // batch (capped at 20 cards to prevent backlog overwhelm). Rating a card
+  // changes its backend schedule without reshuffling the round, except "Again"
+  // which dynamically reinserts the lapsed card 3-4 positions ahead.
   const [queue, setQueue] = useState<MergedVocabEntry[] | null>(null);
+  const [remainingQueue, setRemainingQueue] = useState<MergedVocabEntry[]>([]);
+  const againReinsertCountsRef = useRef<Record<string, number>>({});
   const initializedRef = useRef(false);
   useEffect(() => {
     if (initializedRef.current || !dataReady) return;
     initializedRef.current = true;
+    againReinsertCountsRef.current = {};
 
     if (pileParam) {
       if (!matchedPile) {
         setQueue([]);
+        setRemainingQueue([]);
         return;
       }
       const byRowId = new Map<string, MergedVocabEntry>();
@@ -172,19 +257,30 @@ export default function FlashcardReview() {
           built.push(entry);
         }
       }
-      setQueue(built);
+      const { batch, remaining } = splitReviewBatch(built);
+      setQueue(batch);
+      setRemainingQueue(remaining);
       return;
     }
+
+    const prioritizedDue = prioritizeDueEntries(dueEntries);
 
     if (wordParam) {
       const target = allEntries.find((entry) => entry.key === wordParam);
       if (target) {
-        setQueue([target, ...dueEntries.filter((entry) => entry.key !== target.key)]);
+        const { batch, remaining } = splitReviewBatch([
+          target,
+          ...prioritizedDue.filter((entry) => entry.key !== target.key),
+        ]);
+        setQueue(batch);
+        setRemainingQueue(remaining);
         return;
       }
     }
 
-    setQueue(dueEntries);
+    const { batch, remaining } = splitReviewBatch(prioritizedDue);
+    setQueue(batch);
+    setRemainingQueue(remaining);
   }, [dataReady, pileParam, wordParam, matchedPile, allEntries, dueEntries]);
 
   const [reviewIndex, setReviewIndex] = useState(0);
@@ -221,11 +317,38 @@ export default function FlashcardReview() {
     () => (reviewRow ? contextualReviewSource(vocabSourceText(reviewRow, t), reviewRow.chapter, t("common.unknownBook")) : null),
     [reviewRow, t],
   );
+  const nextBatchSize = Math.min(REVIEW_BATCH_SIZE, remainingQueue.length);
+  const loopCopy = useMemo(
+    () => flashcardLoopCopy(isZh, remainingQueue.length, nextBatchSize),
+    [isZh, remainingQueue.length, nextBatchSize],
+  );
+  const sourceJumpLabel = useMemo(() => {
+    const base = t("vocab.openInReader");
+    if (!reviewSource) return base;
+    return reviewSource.chapter
+      ? `${base} · ${reviewSource.bookTitle} · ${reviewSource.chapter}`
+      : `${base} · ${reviewSource.bookTitle}`;
+  }, [reviewSource, t]);
 
   const goBack = useCallback(() => {
     if (reviewSubmittingRef.current) return;
     navigate(-1);
   }, [navigate]);
+
+  const openSourceInReader = useCallback(() => {
+    if (!reviewRow?.book_id || reviewSubmittingRef.current) return;
+    openInReader(reviewRow.book_id, { cfi: reviewRow.cfi ?? undefined });
+  }, [openInReader, reviewRow]);
+
+  const startNextBatch = useCallback(() => {
+    if (remainingQueue.length === 0) return;
+    const { batch, remaining } = splitReviewBatch(remainingQueue);
+    againReinsertCountsRef.current = {};
+    setQueue(batch);
+    setRemainingQueue(remaining);
+    setReviewIndex(0);
+    setReviewComplete(false);
+  }, [remainingQueue]);
 
   // 左滑返回 = 页头返回按钮的触屏拼法；goBack 自带「评分提交中不退出」的闸。
   const isNarrow = useIsNarrow();
@@ -249,8 +372,17 @@ export default function FlashcardReview() {
       // One rating for the word. The backend writes the resulting schedule
       // through to the word's other records.
       await recordReview(reviewing.representative.id, rating);
+      let nextQueue = queue;
+      if (rating === "again") {
+        const result = reinsertAgainCard(queue, reviewIndex, againReinsertCountsRef.current);
+        if (result.reinserted) {
+          againReinsertCountsRef.current = result.nextReinsertCounts;
+          nextQueue = result.nextQueue;
+          setQueue(nextQueue);
+        }
+      }
       const nextIndex = reviewIndex + 1;
-      if (nextIndex < queue.length) setReviewIndex(nextIndex);
+      if (nextIndex < nextQueue.length) setReviewIndex(nextIndex);
       else setReviewComplete(true);
     } catch {
       setReviewError(true);
@@ -302,7 +434,7 @@ export default function FlashcardReview() {
     if (isCoarsePointer()) return;
     const frame = window.requestAnimationFrame(() => (reviewing ? reviewRevealRef.current?.focus() : mainRef.current?.focus()));
     return () => window.cancelAnimationFrame(frame);
-  }, [reviewComplete, reviewing]);
+  }, [reviewComplete, reviewing, reviewIndex]);
 
   useEffect(() => {
     if (!reviewing && !done) return;
@@ -337,7 +469,7 @@ export default function FlashcardReview() {
     if (!reviewing || !reviewAnswerVisible || isCoarsePointer()) return;
     const frame = window.requestAnimationFrame(() => mainRef.current?.querySelector<HTMLButtonElement>("[data-review-rating]")?.focus());
     return () => window.cancelAnimationFrame(frame);
-  }, [reviewAnswerVisible, reviewing]);
+  }, [reviewAnswerVisible, reviewing, reviewIndex]);
 
   return (
     <main
@@ -397,6 +529,11 @@ export default function FlashcardReview() {
       >
         <div className="h-full bg-accent transition-[width] duration-200 motion-reduce:transition-none" style={{ width: `${reviewProgress.ratio * 100}%` }} />
       </div>
+      {!done && queue && remainingQueue.length > 0 && (
+        <p className="shrink-0 px-4 pt-2.5 text-center text-caption text-text-muted">
+          {loopCopy.backlogHint}
+        </p>
+      )}
 
       {/* pb carries the home indicator's inset — the last card's controls
           would otherwise end up underneath it. */}
@@ -416,9 +553,20 @@ export default function FlashcardReview() {
         ) : queue === null ? null : done ? (
           <div className="mx-auto max-w-[520px] py-10 text-center">
             <CheckCircle2 size={32} className="mx-auto text-accent-text" />
-            <h2 className="mt-3 text-subhead font-semibold text-text-primary">{t("vocab.reviewComplete")}</h2>
-            <p className="mt-2 text-body text-text-secondary">{t("vocab.reviewCompleteSub")}</p>
-            <Button className="mt-6" variant="primary" size="md" onClick={goBack}>{t("common.back")}</Button>
+            <h2 className="mt-3 text-subhead font-semibold text-text-primary">
+              {remainingQueue.length > 0 ? loopCopy.batchDoneTitle : t("vocab.reviewComplete")}
+            </h2>
+            <p className="mt-2 text-body text-text-secondary">
+              {remainingQueue.length > 0 ? loopCopy.batchDoneSub : t("vocab.reviewCompleteSub")}
+            </p>
+            {remainingQueue.length > 0 ? (
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                <Button variant="primary" size="md" onClick={startNextBatch}>{loopCopy.continueNextBatch}</Button>
+                <Button variant="secondary" size="md" onClick={goBack}>{t("common.back")}</Button>
+              </div>
+            ) : (
+              <Button className="mt-6" variant="primary" size="md" onClick={goBack}>{t("common.back")}</Button>
+            )}
           </div>
         ) : reviewing && (
           // On a phone the card fills the screen and its main action sits at
@@ -432,14 +580,34 @@ export default function FlashcardReview() {
             )}
             {!reviewAnswerVisible ? (
               <div className="flex min-h-[300px] flex-col text-center touch:flex-1">
-                <p className="flex items-center justify-center gap-1.5 text-caption text-text-muted">
-                  <BookOpen size={12} className="shrink-0" />
+                <div className="flex flex-wrap items-center justify-center gap-1.5 text-caption text-text-muted">
                   {reviewContexts.length > 1 && <span className="shrink-0">{t("vocab.review.contextFrom")}</span>}
-                  <span className="max-w-[220px] truncate">{reviewSource?.bookTitle}</span>
-                  {reviewSource?.chapter && <>
-                    <span aria-hidden="true" className="text-text-muted/60">·</span>
-                    <span className="max-w-[180px] truncate">{reviewSource.chapter}</span>
-                  </>}
+                  {reviewRow?.book_id ? (
+                    <button
+                      type="button"
+                      onClick={openSourceInReader}
+                      title={sourceJumpLabel}
+                      aria-label={sourceJumpLabel}
+                      className={`inline-flex max-w-full items-center gap-1.5 rounded-full border border-border-light bg-bg-surface px-2.5 py-1 text-caption text-text-secondary hover:border-accent hover:bg-accent-bg hover:text-accent-text cursor-pointer ${REVIEW_FOCUS_RING}`}
+                    >
+                      <BookOpen size={12} aria-hidden="true" className="shrink-0" />
+                      <span className="max-w-[200px] truncate">{reviewSource?.bookTitle}</span>
+                      {reviewSource?.chapter && <>
+                        <span aria-hidden="true" className="text-text-muted/60">·</span>
+                        <span className="max-w-[160px] truncate">{reviewSource.chapter}</span>
+                      </>}
+                      <ArrowRight size={12} aria-hidden="true" className="shrink-0 opacity-70" />
+                    </button>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5">
+                      <BookOpen size={12} aria-hidden="true" className="shrink-0" />
+                      <span className="max-w-[220px] truncate">{reviewSource?.bookTitle}</span>
+                      {reviewSource?.chapter && <>
+                        <span aria-hidden="true" className="text-text-muted/60">·</span>
+                        <span className="max-w-[180px] truncate">{reviewSource.chapter}</span>
+                      </>}
+                    </span>
+                  )}
                   {reviewContexts.length > 1 && (
                     <button
                       type="button"
@@ -451,7 +619,7 @@ export default function FlashcardReview() {
                       {t("vocab.review.swapContext")}
                     </button>
                   )}
-                </p>
+                </div>
                 {reviewContextPickerOpen && reviewContexts.length > 1 && (
                   <div className="mx-auto mt-3 flex w-full max-w-md flex-col gap-1.5 rounded-md border border-border-light bg-bg-muted p-2 text-left">
                     <p className="text-micro font-semibold uppercase tracking-[0.4px] text-text-muted">
@@ -507,6 +675,25 @@ export default function FlashcardReview() {
                   <p className="text-headline font-semibold text-text-primary">{reviewing.word}</p>
                   <PronounceButton text={reviewing.word} size="md" />
                 </div>
+                {reviewRow?.book_id && reviewSource && (
+                  <div className="mt-2.5 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={openSourceInReader}
+                      title={sourceJumpLabel}
+                      aria-label={sourceJumpLabel}
+                      className={`inline-flex max-w-full items-center gap-1.5 rounded-full border border-border-light bg-bg-surface px-2.5 py-1 text-caption text-text-secondary hover:border-accent hover:bg-accent-bg hover:text-accent-text cursor-pointer ${REVIEW_FOCUS_RING}`}
+                    >
+                      <BookOpen size={12} aria-hidden="true" className="shrink-0" />
+                      <span className="max-w-[200px] truncate">{reviewSource.bookTitle}</span>
+                      {reviewSource.chapter && <>
+                        <span aria-hidden="true" className="text-text-muted/60">·</span>
+                        <span className="max-w-[160px] truncate">{reviewSource.chapter}</span>
+                      </>}
+                      <ArrowRight size={12} aria-hidden="true" className="shrink-0 opacity-70" />
+                    </button>
+                  </div>
+                )}
                 {!reviewCloze && <p className="mt-3 rounded-md bg-bg-muted px-3 py-2 text-center text-caption text-text-muted">{t("vocab.reviewNoContext")}</p>}
                 {reviewAnswer && <p className="mt-4 text-center font-serif text-subhead leading-7 text-text-secondary">{reviewAnswer.before}<mark className="rounded bg-accent-bg px-0.5 font-semibold text-accent-text">{reviewAnswer.answer}</mark>{reviewAnswer.after}</p>}
                 <div className="mt-4 rounded-md bg-bg-muted p-3">
