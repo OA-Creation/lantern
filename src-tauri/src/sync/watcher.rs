@@ -22,12 +22,24 @@
 //! shutdown handle is a `WatcherHandle` whose `Drop` flips a `stop` flag
 //! and joins the thread.
 //!
-//! Reader-active suppression (the spec's "skip while reader session is
-//! active") is **not yet implemented** — every fired tick runs through.
-//! In practice the tick is fast enough that the user doesn't notice; if
-//! it shows up as a perceptible reader hiccup we add a `Mutex<bool>`
-//! flag from the reader commands later.
+//! Reader-active throttling and idle self-healing compaction:
+//! - When local reading progress (`book_field_clocks` where `field = 'progress'`
+//!   and `updated_by_device = self_device`) was stamped within
+//!   `READER_ACTIVE_WINDOW_MS`, the watcher gently widens its debounce window
+//!   from 250 ms to `READER_ACTIVE_DEBOUNCE` (2.5 s) so peer bursts do not
+//!   contend with page-turn SQLite writes or drain battery.
+//! - Consecutive ticks during sustained external bursts are spaced by at least
+//!   `BURST_COOLDOWN` (750 ms), and events touching only this device's own
+//!   `<self>.jsonl` / `<self>.snapshot.json` are filtered out so local page
+//!   turns never trigger pointless peer-replay ticks.
+//! - When the watcher has been quiet (`IDLE_COMPACT_QUIET_PERIOD`), the reader
+//!   is idle, the outbox is empty, no peer has an unresolved snapshot problem,
+//!   and every known active peer advertises `SNAPSHOT_SCHEMA_VERSION` (or this
+//!   is a single-device folder), the watcher silently folds the own log once it
+//!   crosses 50 % of the hard compaction threshold.
 
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -37,12 +49,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use notify::{recommended_watcher, RecursiveMode, Watcher};
+use rusqlite::params;
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
 use crate::platform::icloud_query::{self, QueryHandle};
+use super::peers;
 use super::replay::ReplayEngine;
+use super::snapshot;
 
 /// What woke the loop.
 ///
@@ -60,6 +75,61 @@ enum Wake {
 /// download notifications, short enough that a peer write feels
 /// instant on the receiving device.
 const DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Maximum wait slice inside `recv_timeout` so shutdown (`WatcherHandle::drop`)
+/// stays responsive even while a longer reader-active debounce is running.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long after a local reading-progress write the reader is considered
+/// actively turning pages.
+const READER_ACTIVE_WINDOW_MS: i64 = 10_000;
+
+/// Gentle debounce window while the reader is actively turning pages, keeping
+/// peer bursts from contending for the SQLite write lock every 250 ms.
+const READER_ACTIVE_DEBOUNCE: Duration = Duration::from_millis(2_500);
+
+/// Minimum spacing between consecutive watcher ticks during sustained external
+/// file bursts.
+const BURST_COOLDOWN: Duration = Duration::from_millis(750);
+
+/// Quiet period (no incoming watcher signals) before checking whether an idle
+/// self-healing compaction is warranted.
+const IDLE_COMPACT_QUIET_PERIOD: Duration = Duration::from_secs(300);
+
+/// Minimum interval between idle compaction attempts / failure retries.
+const IDLE_COMPACT_COOLDOWN: Duration = Duration::from_secs(600);
+
+/// Proactive idle compaction triggers at 50 % of the hard log thresholds once
+/// a prior snapshot exists and all safety watermarks pass.
+const IDLE_COMPACT_LOG_BYTE_THRESHOLD: u64 = snapshot::COMPACT_LOG_BYTE_THRESHOLD / 2;
+const IDLE_COMPACT_LOG_EVENT_THRESHOLD: usize = snapshot::COMPACT_LOG_EVENT_THRESHOLD / 2;
+
+#[derive(Debug, Clone, Copy)]
+struct LoopConfig {
+    debounce: Duration,
+    reader_active_debounce: Duration,
+    reader_active_window_ms: i64,
+    burst_cooldown: Duration,
+    idle_compact_quiet: Duration,
+    idle_compact_cooldown: Duration,
+    idle_compact_min_bytes: u64,
+    idle_compact_min_events: usize,
+}
+
+impl Default for LoopConfig {
+    fn default() -> Self {
+        Self {
+            debounce: DEBOUNCE,
+            reader_active_debounce: READER_ACTIVE_DEBOUNCE,
+            reader_active_window_ms: READER_ACTIVE_WINDOW_MS,
+            burst_cooldown: BURST_COOLDOWN,
+            idle_compact_quiet: IDLE_COMPACT_QUIET_PERIOD,
+            idle_compact_cooldown: IDLE_COMPACT_COOLDOWN,
+            idle_compact_min_bytes: IDLE_COMPACT_LOG_BYTE_THRESHOLD,
+            idle_compact_min_events: IDLE_COMPACT_LOG_EVENT_THRESHOLD,
+        }
+    }
+}
 
 /// RAII handle returned by `spawn`. Dropping it signals the watcher
 /// thread to stop and joins it. Stored in Tauri state for the app's
@@ -177,32 +247,69 @@ pub fn spawn(shared_dir: PathBuf, db: Db, engine: Arc<ReplayEngine>) -> AppResul
 }
 
 fn run_loop(rx: mpsc::Receiver<Wake>, stop: Arc<AtomicBool>, db: Db, engine: Arc<ReplayEngine>) {
+    run_loop_with_config(rx, stop, db, engine, LoopConfig::default());
+}
+
+fn run_loop_with_config(
+    rx: mpsc::Receiver<Wake>,
+    stop: Arc<AtomicBool>,
+    db: Db,
+    engine: Arc<ReplayEngine>,
+    config: LoopConfig,
+) {
+    let mut last_activity = Instant::now();
+    let mut last_tick_at: Option<Instant> = None;
+    let mut last_idle_compact_check: Option<Instant> = None;
+
     // Outer loop: block until the next event (with a periodic stop
     // check via short timeout). Inner loop: debounce-drain any events
-    // that arrive within DEBOUNCE.
+    // that arrive within the effective debounce window.
     while !stop.load(Ordering::SeqCst) {
         // Block up to 250 ms so shutdown is responsive without burning
         // CPU when the shared dir is quiet.
-        let first = match rx.recv_timeout(Duration::from_millis(250)) {
+        let first = match rx.recv_timeout(STOP_POLL_INTERVAL) {
             Ok(ev) => ev,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if last_activity.elapsed() >= config.idle_compact_quiet
+                    && last_idle_compact_check
+                        .is_none_or(|at| at.elapsed() >= config.idle_compact_cooldown)
+                {
+                    last_idle_compact_check = Some(Instant::now());
+                    let _ = maybe_idle_compact(&db, &engine, &config, crate::time::now_ms());
+                }
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        if !wakes_the_engine(&first) {
+        last_activity = Instant::now();
+        if !wakes_the_engine_for(&first, &engine.self_device) {
             continue;
         }
 
-        // Debounce drain: keep accepting events until DEBOUNCE has
-        // elapsed since the FIRST event of this batch.
-        let deadline = Instant::now() + DEBOUNCE;
-        loop {
+        // Choose a gentle debounce window: widen to 2.5 s while the reader is
+        // actively turning pages, and pace sustained external bursts so rapid
+        // peer writes never hammer the SQLite write lock every 250 ms.
+        let now_ms = crate::time::now_ms();
+        let reader_active = is_reader_active(
+            &db,
+            &engine.self_device,
+            now_ms,
+            config.reader_active_window_ms,
+        );
+        let debounce = effective_debounce(reader_active, last_tick_at, Instant::now(), &config);
+
+        // Debounce drain: keep accepting events until `debounce` has
+        // elapsed since the FIRST event of this batch, polling `stop`
+        // every STOP_POLL_INTERVAL so shutdown stays responsive.
+        let deadline = Instant::now() + debounce;
+        while !stop.load(Ordering::SeqCst) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            match rx.recv_timeout(remaining) {
-                Ok(_) => continue, // drain
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            match rx.recv_timeout(remaining.min(STOP_POLL_INTERVAL)) {
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
         }
@@ -228,6 +335,72 @@ fn run_loop(rx: mpsc::Receiver<Wake>, stop: Arc<AtomicBool>, db: Db, engine: Arc
         if let Err(e) = engine.tick(&db) {
             log::error!("sync watcher: tick failed: {e}");
         }
+        let finished = Instant::now();
+        last_tick_at = Some(finished);
+        last_activity = finished;
+    }
+}
+
+/// Read the latest local reading-progress timestamp (`field = 'progress'`)
+/// via the read-only connection so active reading detection never contends
+/// for the SQLite write lock.
+fn last_local_progress_ms(db: &Db, self_device: &str) -> Option<i64> {
+    let reader = db.reader();
+    reader
+        .query_row(
+            "SELECT MAX(updated_at) FROM book_field_clocks
+             WHERE field = 'progress' AND updated_by_device = ?1",
+            params![self_device],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+}
+
+fn is_reader_active_at(last_progress_ms: Option<i64>, now_ms: i64, window_ms: i64) -> bool {
+    let Some(last) = last_progress_ms else {
+        return false;
+    };
+    let age_ms = now_ms.saturating_sub(last);
+    // Allow a small negative skew (up to 5 s) from SyncWriter's logical clock
+    // advancing slightly past wall clock on rapid writes.
+    (-5_000..window_ms).contains(&age_ms)
+}
+
+fn is_reader_active(db: &Db, self_device: &str, now_ms: i64, window_ms: i64) -> bool {
+    is_reader_active_at(last_local_progress_ms(db, self_device), now_ms, window_ms)
+}
+
+fn effective_debounce(
+    reader_active: bool,
+    last_tick_at: Option<Instant>,
+    now: Instant,
+    config: &LoopConfig,
+) -> Duration {
+    let base = if reader_active {
+        config.reader_active_debounce
+    } else {
+        config.debounce
+    };
+    let cooldown_remaining = last_tick_at
+        .map(|prev| {
+            config
+                .burst_cooldown
+                .saturating_sub(now.saturating_duration_since(prev))
+        })
+        .unwrap_or(Duration::ZERO);
+    base.max(cooldown_remaining)
+}
+
+/// Whether this wake is worth a `tick` for `self_device`.
+///
+/// Events that only touch this device's own `<self>.jsonl` or
+/// `<self>.snapshot.json` are skipped so local reading progress writes do not
+/// immediately wake the watcher into a redundant peer-replay pass.
+fn wakes_the_engine_for(wake: &Wake, self_device: &str) -> bool {
+    match wake {
+        Wake::Fs(event) => wakes_the_engine(wake) && !is_own_sync_event(event, self_device),
+        Wake::ICloud => wakes_the_engine(wake),
     }
 }
 
@@ -242,6 +415,199 @@ fn wakes_the_engine(wake: &Wake) -> bool {
     match wake {
         Wake::Fs(event) => is_relevant_event(event),
         Wake::ICloud => true,
+    }
+}
+
+/// True when `ev` exclusively references this device's own log or snapshot
+/// file under `logs/`. Mixed events (containing any peer or asset path) return
+/// `false` so peer updates are never suppressed.
+fn is_own_sync_event(ev: &notify::Event, self_device: &str) -> bool {
+    if ev.paths.is_empty() || self_device.is_empty() {
+        return false;
+    }
+    let own_log = format!("{self_device}.jsonl");
+    let own_snap = format!("{self_device}.snapshot.json");
+    ev.paths.iter().all(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case(&own_log) || name.eq_ignore_ascii_case(&own_snap)
+            })
+    })
+}
+
+/// Perform a silent idle self-healing compaction when all five safety gates
+/// hold:
+/// 1. Reader is not actively turning pages.
+/// 2. Compaction health is clear (no upload pause, outside failure cooldown).
+/// 3. A prior snapshot already exists and the own log crossed the idle
+///    threshold (50 % of the hard byte/event caps, or `should_compact`).
+/// 4. Outbox (`_pending_publish`) is empty and no peer has an unresolved
+///    `snapshot_problem` in `_replay_state` (read via `db.reader()`).
+/// 5. Every known active remote peer advertises `SNAPSHOT_SCHEMA_VERSION`
+///    (no legacy/evicted/unidentified peer could be forced onto an unreadable
+///    snapshot early), or this is a single-device sync folder.
+fn maybe_idle_compact(
+    db: &Db,
+    engine: &ReplayEngine,
+    config: &LoopConfig,
+    now_ms: i64,
+) -> bool {
+    if !idle_compaction_eligible(db, engine, config, now_ms) {
+        return false;
+    }
+    let _permit = crate::lifecycle::gate().permit();
+    match snapshot::compact_own_log(&engine.shared_dir, &engine.own_log, db) {
+        Ok(report) if report.snapshot_written => {
+            log::info!(
+                "sync watcher: idle compaction folded {} events, freed {} bytes",
+                report.events_folded,
+                report.bytes_freed,
+            );
+            true
+        }
+        Ok(_) | Err(_) => false,
+    }
+}
+
+fn idle_compaction_eligible(
+    db: &Db,
+    engine: &ReplayEngine,
+    config: &LoopConfig,
+    now_ms: i64,
+) -> bool {
+    if is_reader_active(db, &engine.self_device, now_ms, config.reader_active_window_ms) {
+        return false;
+    }
+
+    if snapshot::upload_pause(&engine.own_log).is_some() {
+        return false;
+    }
+    let recently_failed = engine
+        .own_log
+        .compaction_health()
+        .last_failure
+        .is_some_and(|at| at.elapsed() < config.idle_compact_cooldown);
+    if recently_failed {
+        return false;
+    }
+
+    let logs_dir = engine.shared_dir.join("logs");
+    let log_path = logs_dir.join(format!("{}.jsonl", engine.self_device));
+    let snap_path = logs_dir.join(format!("{}.snapshot.json", engine.self_device));
+    if !snap_path.is_file() {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(&log_path) else {
+        return false;
+    };
+    if meta.len() == 0 {
+        return false;
+    }
+    let meets_threshold = meta.len() >= config.idle_compact_min_bytes
+        || count_lines_bounded(&log_path, config.idle_compact_min_events).unwrap_or(0)
+            >= config.idle_compact_min_events
+        || snapshot::should_compact(&engine.shared_dir, &engine.self_device);
+    if !meets_threshold {
+        return false;
+    }
+
+    if !db_is_idle_clean(db) {
+        return false;
+    }
+
+    all_active_peers_support_current_snapshot(&engine.shared_dir, &engine.self_device)
+}
+
+fn db_is_idle_clean(db: &Db) -> bool {
+    let reader = db.reader();
+    let pending: i64 = reader
+        .query_row("SELECT COUNT(*) FROM _pending_publish", [], |row| row.get(0))
+        .unwrap_or(1);
+    if pending > 0 {
+        return false;
+    }
+    let problems: i64 = reader
+        .query_row(
+            "SELECT COUNT(*) FROM _replay_state WHERE snapshot_problem IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(1);
+    problems == 0
+}
+
+fn all_active_peers_support_current_snapshot(shared_dir: &Path, self_device: &str) -> bool {
+    // If any peer manifest under `devices/` is still an iCloud placeholder,
+    // we cannot inspect its `max_snapshot_schema` — fail safe and skip.
+    let devices_dir = shared_dir.join("devices");
+    if let Ok(entries) = std::fs::read_dir(&devices_dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".icloud"))
+            {
+                return false;
+            }
+        }
+    }
+
+    let Ok(known) = peers::list_peers(shared_dir, self_device) else {
+        return false;
+    };
+    let mut known_ids: HashSet<String> = HashSet::with_capacity(known.len());
+    for peer in &known {
+        known_ids.insert(peer.device_uuid.to_ascii_lowercase());
+        if peer.moved_to.is_none()
+            && !peer
+                .max_snapshot_schema
+                .is_some_and(|v| v >= snapshot::SNAPSHOT_SCHEMA_VERSION)
+        {
+            return false;
+        }
+    }
+
+    // Check `logs/` for any remote peer log (or evicted placeholder) that does
+    // not have a verified peer manifest in `devices/`.
+    let self_lower = self_device.to_ascii_lowercase();
+    if let Ok(entries) = std::fs::read_dir(shared_dir.join("logs")) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_ascii_lowercase) else {
+                continue;
+            };
+            let normalized = name
+                .strip_suffix(".icloud")
+                .map(|s| s.strip_prefix('.').unwrap_or(s))
+                .unwrap_or(&name);
+            let Some(stem) = normalized.strip_suffix(".jsonl") else {
+                continue;
+            };
+            if stem == self_lower {
+                continue;
+            }
+            if !known_ids.contains(stem) {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn count_lines_bounded(path: &Path, stop_after: usize) -> std::io::Result<usize> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut lines = 0;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(lines);
+        }
+        lines += buffer[..read].iter().filter(|byte| **byte == b'\n').count();
+        if lines >= stop_after {
+            return Ok(lines);
+        }
     }
 }
 
@@ -553,6 +919,330 @@ mod tests {
         let (_db_tmp, db) = make_db();
         let _handle = spawn(shared_dir.path().to_path_buf(), db, engine).unwrap();
         assert!(logs.exists(), "spawn should create the logs dir");
+    }
+
+    fn write_test_snapshot(shared: &Path, device: &str) {
+        let snap_path = shared.join("logs").join(format!("{device}.snapshot.json"));
+        let snap = snapshot::Snapshot {
+            v: snapshot::SNAPSHOT_SCHEMA_VERSION,
+            device: device.to_string(),
+            id: "01HZA0000000000000000000F0".into(),
+            generated_at: crate::time::now_ms(),
+            truncated_before: None,
+            state: snapshot::SnapshotState::default(),
+            min_reader: None,
+            writer_v: None,
+            sections: Default::default(),
+        };
+        snap.write_atomic(&snap_path).unwrap();
+    }
+
+    fn write_peer_manifest(
+        shared: &Path,
+        peer_uuid: &str,
+        max_snapshot_schema: Option<u32>,
+        moved_to: Option<&str>,
+    ) {
+        let dir = shared.join("devices");
+        fs::create_dir_all(&dir).unwrap();
+        let peer = peers::Peer {
+            device_uuid: peer_uuid.to_string(),
+            name: "Peer".into(),
+            platform: "macos".into(),
+            app_version: "4.1.2".into(),
+            max_event_schema: EVENT_SCHEMA_VERSION,
+            max_snapshot_schema,
+            last_seen: crate::time::now_ms(),
+            moved_to: moved_to.map(str::to_string),
+            via: Some("icloud".into()),
+        };
+        let bytes = serde_json::to_vec(&peer).unwrap();
+        fs::write(dir.join(format!("{peer_uuid}.json")), bytes).unwrap();
+    }
+
+    fn seed_progress_clock(db: &Db, book_id: &str, device: &str, ts: i64) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO books
+             (id, title, author, file_path, format, status, progress, created_at, updated_at, updated_by_device)
+             VALUES (?1, 'T', 'A', 'books/b.epub', 'epub', 'reading', 25, 1, ?2, ?3)",
+            params![book_id, ts, device],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO book_field_clocks (book_id, field, updated_at, updated_by_device)
+             VALUES (?1, 'progress', ?2, ?3)
+             ON CONFLICT(book_id, field) DO UPDATE
+               SET updated_at = excluded.updated_at,
+                   updated_by_device = excluded.updated_by_device",
+            params![book_id, ts, device],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn effective_debounce_throttles_active_reading_and_bursts() {
+        let config = LoopConfig::default();
+        let now = Instant::now();
+
+        assert_eq!(
+            effective_debounce(false, None, now, &config),
+            DEBOUNCE,
+            "idle watcher keeps snappy 250 ms debounce"
+        );
+        assert_eq!(
+            effective_debounce(true, None, now, &config),
+            READER_ACTIVE_DEBOUNCE,
+            "active reader widens debounce to 2.5 s"
+        );
+
+        let just_ran = now.checked_sub(Duration::from_millis(100)).unwrap();
+        let burst = effective_debounce(false, Some(just_ran), now, &config);
+        assert!(
+            burst >= Duration::from_millis(600) && burst <= BURST_COOLDOWN,
+            "back-to-back ticks are paced by BURST_COOLDOWN, got {burst:?}"
+        );
+
+        let long_ago = now.checked_sub(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            effective_debounce(false, Some(long_ago), now, &config),
+            DEBOUNCE,
+            "cooldown expires once BURST_COOLDOWN has elapsed"
+        );
+    }
+
+    #[test]
+    fn reader_activity_tracks_only_local_progress_clocks() {
+        let (_tmp, db) = make_db();
+        let now_ms = 1_700_000_000_000;
+
+        assert!(!is_reader_active(&db, "self", now_ms, READER_ACTIVE_WINDOW_MS));
+
+        // Peer progress stamp must not make this device look actively reading.
+        seed_progress_clock(&db, "b1", "peer-A", now_ms - 500);
+        assert!(!is_reader_active(&db, "self", now_ms, READER_ACTIVE_WINDOW_MS));
+
+        // Local progress stamp within window marks reader active.
+        seed_progress_clock(&db, "b1", "self", now_ms - 2_000);
+        assert!(is_reader_active(&db, "self", now_ms, READER_ACTIVE_WINDOW_MS));
+
+        // Once the window elapses, reader is idle again.
+        assert!(!is_reader_active(
+            &db,
+            "self",
+            now_ms + READER_ACTIVE_WINDOW_MS,
+            READER_ACTIVE_WINDOW_MS,
+        ));
+    }
+
+    #[test]
+    fn own_log_and_snapshot_events_do_not_wake_watcher() {
+        let make_ev = |paths: &[&str]| {
+            let mut ev = notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Data(notify::event::DataChange::Content),
+            ));
+            ev.paths = paths.iter().map(PathBuf::from).collect();
+            Wake::Fs(Box::new(ev))
+        };
+
+        assert!(!wakes_the_engine_for(
+            &make_ev(&["/shared/logs/dev-self.jsonl"]),
+            "dev-self"
+        ));
+        assert!(!wakes_the_engine_for(
+            &make_ev(&["/shared/logs/dev-self.snapshot.json"]),
+            "dev-self"
+        ));
+        // Mixed batch containing a peer file MUST still wake the engine.
+        assert!(wakes_the_engine_for(
+            &make_ev(&["/shared/logs/dev-self.jsonl", "/shared/logs/peer-A.jsonl"]),
+            "dev-self"
+        ));
+        // Conflict copy of own log is treated as a peer file and wakes the engine.
+        assert!(wakes_the_engine_for(
+            &make_ev(&["/shared/logs/dev-self 2.jsonl"]),
+            "dev-self"
+        ));
+    }
+
+    #[test]
+    fn idle_compaction_respects_all_safety_watermarks() {
+        let self_uuid = "11111111-1111-1111-1111-111111111111";
+        let peer_uuid = "22222222-2222-2222-2222-222222222222";
+        let shared_dir = TempDir::new().unwrap();
+        let (engine, _logs) = make_engine(shared_dir.path(), self_uuid);
+        let (_db_tmp, db) = make_db();
+        let now_ms = crate::time::now_ms();
+
+        // Append 3 events and lower test threshold to 2 events.
+        for i in 0..3 {
+            engine
+                .own_log
+                .append(import(&format!("b{i}")), now_ms - 60_000 + i)
+                .unwrap();
+        }
+        let cfg = LoopConfig {
+            idle_compact_min_bytes: u64::MAX,
+            idle_compact_min_events: 2,
+            ..LoopConfig::default()
+        };
+
+        // Gate 3: No prior snapshot yet -> must NOT compact.
+        assert!(!idle_compaction_eligible(&db, &engine, &cfg, now_ms));
+
+        write_test_snapshot(shared_dir.path(), self_uuid);
+        // Single-device, prior snapshot exists, outbox empty -> eligible!
+        assert!(idle_compaction_eligible(&db, &engine, &cfg, now_ms));
+
+        // Gate 1: Reader active -> blocked.
+        seed_progress_clock(&db, "b0", self_uuid, now_ms - 1_000);
+        assert!(!idle_compaction_eligible(&db, &engine, &cfg, now_ms));
+        // Advance clock past active window -> eligible again.
+        let after_reading = now_ms + READER_ACTIVE_WINDOW_MS + 1_000;
+        assert!(idle_compaction_eligible(&db, &engine, &cfg, after_reading));
+
+        // Gate 4a: Pending outbox event -> blocked.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO _pending_publish (id, ts, body_json, created_at) VALUES ('ev-1', 1, '{}', 1)",
+                [],
+            )
+            .unwrap();
+        assert!(!idle_compaction_eligible(&db, &engine, &cfg, after_reading));
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM _pending_publish", [])
+            .unwrap();
+        assert!(idle_compaction_eligible(&db, &engine, &cfg, after_reading));
+
+        // Gate 4b: Unresolved snapshot problem -> blocked.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO _replay_state (peer_device, snapshot_problem, updated_at)
+                 VALUES (?1, 'waiting', ?2)",
+                params![peer_uuid, now_ms],
+            )
+            .unwrap();
+        assert!(!idle_compaction_eligible(&db, &engine, &cfg, after_reading));
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM _replay_state", [])
+            .unwrap();
+
+        // Gate 5a: Legacy active peer (older max_snapshot_schema) -> blocked.
+        write_peer_manifest(
+            shared_dir.path(),
+            peer_uuid,
+            Some(snapshot::SNAPSHOT_SCHEMA_VERSION - 1),
+            None,
+        );
+        assert!(!idle_compaction_eligible(&db, &engine, &cfg, after_reading));
+
+        // Gate 5b: Legacy pre-G1 peer (max_snapshot_schema = None) -> blocked.
+        write_peer_manifest(shared_dir.path(), peer_uuid, None, None);
+        assert!(!idle_compaction_eligible(&db, &engine, &cfg, after_reading));
+
+        // Gate 5c: Active peer upgraded to current schema -> eligible!
+        write_peer_manifest(
+            shared_dir.path(),
+            peer_uuid,
+            Some(snapshot::SNAPSHOT_SCHEMA_VERSION),
+            None,
+        );
+        assert!(idle_compaction_eligible(&db, &engine, &cfg, after_reading));
+
+        // Gate 5d: iCloud-evicted manifest placeholder -> blocked.
+        let placeholder = shared_dir
+            .path()
+            .join("devices")
+            .join(".33333333-3333-3333-3333-333333333333.json.icloud");
+        fs::write(&placeholder, b"").unwrap();
+        assert!(!idle_compaction_eligible(&db, &engine, &cfg, after_reading));
+        fs::remove_file(&placeholder).unwrap();
+
+        // Gate 5e: Unidentified remote peer log without manifest -> blocked.
+        let orphan_log = shared_dir
+            .path()
+            .join("logs")
+            .join("44444444-4444-4444-4444-444444444444.jsonl");
+        fs::write(&orphan_log, b"").unwrap();
+        assert!(!idle_compaction_eligible(&db, &engine, &cfg, after_reading));
+        fs::remove_file(&orphan_log).unwrap();
+
+        // Actually run idle compaction -> folds all 3 events and truncates log!
+        assert!(maybe_idle_compact(&db, &engine, &cfg, after_reading));
+        assert_eq!(
+            fs::metadata(engine.own_log.path()).unwrap().len(),
+            0,
+            "idle compaction should truncate the folded own log"
+        );
+        // Running again on empty log is a clean no-op.
+        assert!(!maybe_idle_compact(&db, &engine, &cfg, after_reading));
+    }
+
+    #[test]
+    fn run_loop_triggers_idle_compaction_when_quiet_and_stops_promptly() {
+        let self_uuid = "11111111-1111-1111-1111-111111111111";
+        let shared_dir = TempDir::new().unwrap();
+        let (engine, _logs) = make_engine(shared_dir.path(), self_uuid);
+        let (_db_tmp, db) = make_db();
+        let now_ms = crate::time::now_ms();
+
+        write_test_snapshot(shared_dir.path(), self_uuid);
+        for i in 0..3 {
+            engine
+                .own_log
+                .append(import(&format!("idle-{i}")), now_ms - 60_000 + i)
+                .unwrap();
+        }
+        assert!(fs::metadata(engine.own_log.path()).unwrap().len() > 0);
+
+        let (_tx, rx) = mpsc::channel::<Wake>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let engine_clone = Arc::clone(&engine);
+        let db_clone = db.clone();
+        let cfg = LoopConfig {
+            idle_compact_quiet: Duration::from_millis(50),
+            idle_compact_cooldown: Duration::from_millis(50),
+            idle_compact_min_bytes: u64::MAX,
+            idle_compact_min_events: 2,
+            ..LoopConfig::default()
+        };
+
+        let handle = thread::spawn(move || {
+            run_loop_with_config(rx, stop_clone, db_clone, engine_clone, cfg);
+        });
+
+        // Wait for one timeout slice (<= 250 ms) + compaction. Generous cap so
+        // heavy parallel test runs cannot flake while `compact_own_log` runs
+        // scratch migrations and fsyncs.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if fs::metadata(engine.own_log.path()).unwrap().len() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            fs::metadata(engine.own_log.path()).unwrap().len(),
+            0,
+            "run_loop should self-heal compact own log once quiet"
+        );
+
+        let stop_started = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(1),
+            "watcher thread must exit promptly on stop"
+        );
     }
 
     /// Connection / engine smoke for a clippy-relevant code path —

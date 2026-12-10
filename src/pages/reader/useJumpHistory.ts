@@ -19,6 +19,70 @@ export interface JumpHistoryEntry {
  */
 export const FADE_AFTER_PAGE_TURNS = 3;
 
+/**
+ * Short window during which a second jump after at most one relocate (e.g. a
+ * layout reflow right after landing, or a quick single-page peek while
+ * scrubbing) is still treated as exploratory probing rather than a new
+ * reading session, preserving the true pre-jump origin at the top of the stack.
+ */
+export const PROBE_COALESCE_WINDOW_MS = 1500;
+
+export interface CoalesceJumpContext {
+  /** True while the top of the stack came from a push (not a return pop). */
+  exploratoryActive: boolean;
+  /** Ordinary page turns completed since that push landed. */
+  turnsSincePush: number;
+  /** Milliseconds elapsed since the previous push, when known. */
+  msSinceLastPush?: number;
+}
+
+/**
+ * Decide whether a new jump origin should coalesce with the current top of
+ * the stack instead of pushing an intermediate exploratory stop.
+ *
+ * Returns `true` when:
+ * - the stack already ends at the exact same `location`, OR
+ * - the reader is still in an exploratory jump sequence (`exploratoryActive`)
+ *   and has not turned any ordinary page yet (`turnsSincePush === 0`), OR
+ * - only a single relocate occurred within `PROBE_COALESCE_WINDOW_MS` (covers
+ *   post-jump reflow relocates or rapid scrubber/search probing).
+ */
+export function shouldCoalesceJump(
+  stack: readonly JumpHistoryEntry[],
+  entry: JumpHistoryEntry,
+  context: CoalesceJumpContext,
+): boolean {
+  if (stack.length === 0) return false;
+  const top = stack[stack.length - 1];
+  if (top.location === entry.location) return true;
+  if (!context.exploratoryActive) return false;
+  if (context.turnsSincePush === 0) return true;
+  if (
+    context.turnsSincePush === 1
+    && context.msSinceLastPush !== undefined
+    && context.msSinceLastPush >= 0
+    && context.msSinceLastPush < PROBE_COALESCE_WINDOW_MS
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Push `entry` onto `stack`, or preserve the existing original pre-jump entry
+ * when `shouldCoalesceJump` indicates this is an intermediate exploratory hop.
+ */
+export function pushEntryCoalesced(
+  stack: readonly JumpHistoryEntry[],
+  entry: JumpHistoryEntry,
+  context: CoalesceJumpContext,
+): { stack: JumpHistoryEntry[]; coalesced: boolean } {
+  if (shouldCoalesceJump(stack, entry, context)) {
+    return { stack: [...stack], coalesced: true };
+  }
+  return { stack: pushEntry(stack, entry), coalesced: false };
+}
+
 export function pushEntry(
   stack: readonly JumpHistoryEntry[],
   entry: JumpHistoryEntry,
@@ -107,6 +171,8 @@ export interface UseJumpHistoryResult {
 export function useJumpHistory(bookId: string | undefined): UseJumpHistoryResult {
   const stackRef = useRef<JumpHistoryEntry[]>([]);
   const fadeRef = useRef<FadeCounter>(initialFadeCounter());
+  const exploratoryRef = useRef(false);
+  const lastPushAtRef = useRef<number | null>(null);
   const [ui, setUi] = useState<{ visible: boolean; label: string | null }>({
     visible: false,
     label: null,
@@ -117,20 +183,39 @@ export function useJumpHistory(bookId: string | undefined): UseJumpHistoryResult
   useEffect(() => {
     stackRef.current = [];
     fadeRef.current = initialFadeCounter();
+    exploratoryRef.current = false;
+    lastPushAtRef.current = null;
     setUi({ visible: false, label: null });
   }, [bookId]);
 
   const pushJump = useCallback((location: string | null | undefined, label: string) => {
     if (!location) return;
-    stackRef.current = pushEntry(stackRef.current, { location, label });
+    const now = Date.now();
+    const msSinceLastPush = lastPushAtRef.current === null
+      ? undefined
+      : now - lastPushAtRef.current;
+    const { stack } = pushEntryCoalesced(
+      stackRef.current,
+      { location, label },
+      {
+        exploratoryActive: exploratoryRef.current,
+        turnsSincePush: fadeRef.current.turnsSincePush,
+        msSinceLastPush,
+      },
+    );
+    stackRef.current = stack;
+    exploratoryRef.current = true;
+    lastPushAtRef.current = now;
     fadeRef.current = armFadeCounter();
-    setUi({ visible: true, label });
+    setUi({ visible: true, label: topLabel(stack) });
   }, []);
 
   const popJump = useCallback((): JumpHistoryEntry | undefined => {
     const { stack, popped } = popEntry(stackRef.current);
     if (!popped) return undefined;
     stackRef.current = stack;
+    exploratoryRef.current = false;
+    lastPushAtRef.current = null;
     fadeRef.current = armFadeCounter();
     setUi({ visible: stack.length > 0, label: topLabel(stack) });
     return popped;

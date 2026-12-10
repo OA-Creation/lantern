@@ -1,6 +1,17 @@
 import { updateReadingProgress } from "../../hooks/useBooks";
 
-interface Position { bookId: string; progress: number; cfi: string; sequence: number }
+interface Position {
+  bookId: string;
+  progress: number;
+  cfi: string;
+  sequence: number;
+  priorSequence: number;
+}
+interface SavedPosition {
+  progress: number;
+  cfi: string;
+  sequence: number;
+}
 // A → B → A can leave an older session saving while its replacement starts.
 // Serialize each book and never retry an obsolete position over a newer one.
 let nextSequence = 0;
@@ -11,6 +22,8 @@ export class ReadingProgressWriter {
   private pending: Position | null = null;
   private timer: number | null = null;
   private inFlight: Promise<boolean> | null = null;
+  private inFlightPosition: Position | null = null;
+  private lastSaved = new Map<string, SavedPosition>();
   private autoSave: boolean;
 
   /**
@@ -28,13 +41,46 @@ export class ReadingProgressWriter {
     return this.pending !== null || this.inFlight !== null;
   }
 
+  /**
+   * Record a position already known to be persisted on disk (e.g. the initial
+   * position loaded when opening a book) so redundant relocates at that exact
+   * `(progress, cfi)` — such as wake-from-sleep or pure window resize — never
+   * emit a new `update_reading_progress` write and refresh LWW `updated_at`.
+   */
+  setBaseline(bookId: string, progress: number, cfi: string): void {
+    const latestSeq = newestPosition.get(bookId) ?? 0;
+    this.lastSaved.set(bookId, { progress, cfi, sequence: latestSeq });
+    if (
+      !this.inFlight
+      && this.pending
+      && this.pending.bookId === bookId
+      && this.pending.progress === progress
+      && this.pending.cfi === cfi
+    ) {
+      this.pending = null;
+      this.clearTimer();
+    }
+  }
+
   setAutoSave(enabled: boolean): void {
     this.autoSave = enabled;
-    if (!enabled && this.timer !== null) {
+    if (!enabled) this.clearTimer();
+    if (enabled && this.pending && this.timer === null && !this.inFlight) this.schedule(750);
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) {
       window.clearTimeout(this.timer);
       this.timer = null;
     }
-    if (enabled && this.pending && this.timer === null && !this.inFlight) this.schedule(750);
+  }
+
+  private matchesSaved(bookId: string, progress: number, cfi: string, expectedSequence: number): boolean {
+    const saved = this.lastSaved.get(bookId);
+    return !!saved
+      && saved.sequence === expectedSequence
+      && saved.progress === progress
+      && saved.cfi === cfi;
   }
 
   /**
@@ -48,9 +94,47 @@ export class ReadingProgressWriter {
    * `totalScreens` plumbing this replaces, in `useFoliateView.ts`).
    */
   queue(bookId: string, progress: number, cfi: string): void {
+    const latestSeq = newestPosition.get(bookId) ?? 0;
+
+    if (
+      this.pending
+      && this.pending.bookId === bookId
+      && this.pending.progress === progress
+      && this.pending.cfi === cfi
+    ) {
+      if (this.autoSave && this.timer === null && !this.inFlight) this.schedule(750);
+      return;
+    }
+
+    if (!this.inFlight) {
+      if (
+        this.pending
+        && this.pending.bookId === bookId
+        && this.pending.sequence === latestSeq
+        && this.matchesSaved(bookId, progress, cfi, this.pending.priorSequence)
+      ) {
+        this.pending = null;
+        this.clearTimer();
+        this.lastSaved.set(bookId, { progress, cfi, sequence: latestSeq });
+        return;
+      }
+      if (!this.pending && this.matchesSaved(bookId, progress, cfi, latestSeq)) {
+        return;
+      }
+    } else if (
+      !this.pending
+      && this.inFlightPosition
+      && this.inFlightPosition.bookId === bookId
+      && this.inFlightPosition.progress === progress
+      && this.inFlightPosition.cfi === cfi
+      && this.inFlightPosition.sequence === latestSeq
+    ) {
+      return;
+    }
+
     const sequence = ++nextSequence;
     newestPosition.set(bookId, sequence);
-    this.pending = { bookId, progress, cfi, sequence };
+    this.pending = { bookId, progress, cfi, sequence, priorSequence: latestSeq };
     if (!this.autoSave || this.timer !== null || this.inFlight) return;
     this.schedule(750);
   }
@@ -63,10 +147,7 @@ export class ReadingProgressWriter {
   }
 
   async flush(drain = true): Promise<boolean> {
-    if (this.timer !== null) {
-      window.clearTimeout(this.timer);
-      this.timer = null;
-    }
+    this.clearTimer();
     if (this.inFlight) {
       if (!await this.inFlight) return false;
       return drain ? this.flush() : true;
@@ -74,11 +155,13 @@ export class ReadingProgressWriter {
     const pending = this.pending;
     if (!pending) return true;
     this.pending = null;
+    this.inFlightPosition = pending;
     this.inFlight = this.write(pending, bookWrites.get(pending.bookId));
     const writing = this.inFlight;
     bookWrites.set(pending.bookId, writing);
     const saved = await writing;
     this.inFlight = null;
+    this.inFlightPosition = null;
     if (bookWrites.get(pending.bookId) === writing) bookWrites.delete(pending.bookId);
     return saved && drain && this.pending ? this.flush() : saved;
   }
@@ -91,7 +174,21 @@ export class ReadingProgressWriter {
         saved = true;
         return true;
       }
+      if (this.matchesSaved(pending.bookId, pending.progress, pending.cfi, pending.priorSequence)) {
+        this.lastSaved.set(pending.bookId, {
+          progress: pending.progress,
+          cfi: pending.cfi,
+          sequence: pending.sequence,
+        });
+        saved = true;
+        return true;
+      }
       const autoFinished = await updateReadingProgress(pending.bookId, pending.progress, pending.cfi);
+      this.lastSaved.set(pending.bookId, {
+        progress: pending.progress,
+        cfi: pending.cfi,
+        sequence: pending.sequence,
+      });
       saved = true;
       if (autoFinished) this.onAutoFinished?.(pending.bookId);
       return true;
