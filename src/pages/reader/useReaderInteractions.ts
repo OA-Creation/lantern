@@ -31,7 +31,12 @@ import { persistAppZoom, readAppZoom } from "../../services/app-zoom-window";
 import { clickCountGraceMs } from "./click-grace";
 import { createLongPressTracker, LONG_PRESS } from "../../utils/long-press";
 import { createSwipeTracker } from "./swipe-page-turn";
-import { classifyReaderTapInBox, frameClientXToHost, type TapZone } from "./tap-zones";
+import {
+  classifyReaderTapInBox,
+  frameClientXToHost,
+  isReaderMediaTapTarget,
+  type TapZone,
+} from "./tap-zones";
 import { isNarrowNow } from "../../hooks/useIsNarrow";
 import { triggerHaptic } from "../../services/haptics";
 import { SENTENCE_GLOSS_ATTRIBUTE, sentenceRangeAfter, type SentenceGlossCardItem } from "../../components/sentence-gloss";
@@ -689,6 +694,10 @@ export function useReaderInteractions({
       event.preventDefault();
     });
     doc.addEventListener("wheel", handlePageTurnWheel, { passive: false });
+    // Prevent native image drag from hijacking swipe gestures on full-image pages.
+    doc.addEventListener("dragstart", (event: DragEvent) => {
+      if (isReaderMediaTapTarget(event.target)) event.preventDefault();
+    });
 
     doc.addEventListener("click", (event: MouseEvent) => {
       if (annotationClickDocumentRef.current === doc) return;
@@ -812,7 +821,7 @@ export function useReaderInteractions({
           onTapZone("menu");
           return;
         }
-        if (supportsSelection) {
+        if (supportsSelection && !isReaderMediaTapTarget(event.target)) {
           const wordRange = wordRangeAtPoint(
             doc,
             event.clientX,

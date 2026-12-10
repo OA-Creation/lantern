@@ -55,6 +55,8 @@ export class TOCProgress {
     }
 }
 
+const clampUnit = x => Number.isFinite(x) ? Math.max(0, Math.min(1, x)) : 0
+
 export class SectionProgress {
     constructor(sections, sizePerLoc, sizePerTimeUnit) {
         this.sizes = sections.map(s => s.linear != 'no' && s.size > 0 ? s.size : 0)
@@ -64,26 +66,44 @@ export class SectionProgress {
         this.sectionFractions = this.#getSectionFractions()
     }
     #getSectionFractions() {
-        const { sizeTotal } = this
+        const { sizeTotal, sizes } = this
         const results = [0]
+        if (!(sizeTotal > 0)) {
+            const count = sizes.length
+            if (count > 0) {
+                for (let i = 1; i <= count; i++) results.push(i / count)
+            }
+            return results
+        }
         let sum = 0
-        for (const size of this.sizes) results.push((sum += size) / sizeTotal)
+        for (const size of sizes) results.push((sum += size) / sizeTotal)
         return results
     }
     // get progress given index of and fractions within a section
     getProgress(index, fractionInSection, pageFraction = 0) {
         const { sizes, sizePerLoc, sizePerTimeUnit, sizeTotal } = this
-        const sizeInSection = sizes[index] ?? 0
-        const sizeBefore = sizes.slice(0, index).reduce((a, b) => a + b, 0)
-        const size = sizeBefore + fractionInSection * sizeInSection
-        const nextSize = size + pageFraction * sizeInSection
-        const remainingTotal = sizeTotal - size
-        const remainingSection = (1 - fractionInSection) * sizeInSection
+        const safeFraction = clampUnit(fractionInSection)
+        const safePageFraction = clampUnit(pageFraction)
+        const count = sizes.length
+        const safeIndex = Number.isFinite(index)
+            ? Math.max(0, Math.min(Math.max(0, count - 1), Math.trunc(index)))
+            : 0
+        const sizeInSection = sizes[safeIndex] ?? 0
+        const sizeBefore = sizes.slice(0, safeIndex).reduce((a, b) => a + b, 0)
+        const size = sizeBefore + safeFraction * sizeInSection
+        const nextSize = sizeTotal > 0
+            ? Math.min(sizeTotal, size + safePageFraction * sizeInSection)
+            : 0
+        const remainingTotal = Math.max(0, sizeTotal - size)
+        const remainingSection = (1 - safeFraction) * sizeInSection
+        const fraction = sizeTotal > 0
+            ? clampUnit(nextSize / sizeTotal)
+            : (count > 0 ? clampUnit((safeIndex + Math.min(1, safeFraction + safePageFraction)) / count) : 0)
         return {
-            fraction: nextSize / sizeTotal,
+            fraction,
             section: {
-                current: index,
-                total: sizes.length,
+                current: safeIndex,
+                total: count,
             },
             location: {
                 current: Math.floor(size / sizePerLoc),
@@ -99,15 +119,24 @@ export class SectionProgress {
     // the inverse of `getProgress`
     // get index of and fraction in section based on total fraction
     getSection(fraction) {
-        if (fraction <= 0) return [0, 0]
-        if (fraction >= 1) return [this.sizes.length - 1, 1]
-        fraction = fraction + Number.EPSILON
+        if (!Number.isFinite(fraction) || fraction <= 0) return [0, 0]
+        const count = this.sizes.length
+        if (count === 0) return [0, 0]
+        if (fraction >= 1) return [count - 1, 1]
         const { sizeTotal } = this
+        if (!(sizeTotal > 0)) {
+            const scaled = fraction * count
+            const index = Math.min(count - 1, Math.floor(scaled))
+            return [index, scaled - index]
+        }
+        fraction = fraction + Number.EPSILON
         let index = this.sectionFractions.findIndex(x => x > fraction) - 1
         if (index < 0) return [0, 0]
-        while (!this.sizes[index]) index++
+        while (index < count - 1 && !this.sizes[index]) index++
+        const sectionSize = this.sizes[index]
+        if (!(sectionSize > 0)) return [index, 0]
         const fractionInSection = (fraction - this.sectionFractions[index])
-            / (this.sizes[index] / sizeTotal)
-        return [index, fractionInSection]
+            / (sectionSize / sizeTotal)
+        return [index, clampUnit(fractionInSection)]
     }
 }

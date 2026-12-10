@@ -81,7 +81,32 @@ test("H1 matrix keeps chrome silent and wires key milestones", () => {
   assert.match(collect, /triggerHaptic\("success"\)/);
   assert.match(collect, /triggerHaptic\("error"\)/);
   assert.match(bookmarks, /triggerHaptic\("light"\)/);
-  assert.match(foliateView, /Math\.abs\(sectionIndex - lastRelocatedSection\) === 1/);
-  assert.match(foliateView, /triggerHaptic\("light"\)/);
+  assert.doesNotMatch(foliateView, /triggerHaptic/);
   assert.match(interactions, /triggerHaptic\("light"\)/);
+});
+
+test("reader page turns (in-chapter and cross-chapter) never trigger haptics", () => {
+  const foliateView = readFileSync("src/pages/reader/useFoliateView.ts", "utf8");
+  const pageTurnInput = readFileSync("src/pages/reader/usePageTurnInput.ts", "utf8");
+  const pageTurnTransition = readFileSync("src/components/page-turn-transition.ts", "utf8");
+  const textBookReader = readFileSync("src/components/TextBookReader.tsx", "utf8");
+  const paginator = readFileSync("public/foliate-js/paginator.js", "utf8");
+  const hapticsDoc = readFileSync("src/services/haptics.ts", "utf8");
+
+  for (const [name, source] of [
+    ["useFoliateView.ts", foliateView],
+    ["usePageTurnInput.ts", pageTurnInput],
+    ["page-turn-transition.ts", pageTurnTransition],
+    ["TextBookReader.tsx", textBookReader],
+    ["paginator.js", paginator],
+  ] as const) {
+    assert.doesNotMatch(source, /triggerHaptic/, `${name} must not trigger haptics on page turns`);
+    assert.doesNotMatch(source, /data-haptic/, `${name} must not attach data-haptic to page-turn surfaces`);
+  }
+
+  // Only the 500 ms long-press menu in useReaderInteractions keeps a light haptic.
+  const interactions = readFileSync("src/pages/reader/useReaderInteractions.ts", "utf8");
+  const interactionHaptics = interactions.match(/triggerHaptic\(/g) ?? [];
+  assert.equal(interactionHaptics.length, 1);
+  assert.doesNotMatch(hapticsDoc, /chapter-boundary turns/i);
 });

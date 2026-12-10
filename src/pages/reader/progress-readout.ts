@@ -58,3 +58,25 @@ export function pagesLeftInSection(
   if (!pageInfo) return 0;
   return Math.max(0, pageInfo.total - Math.max(pageInfo.current, pageInfo.visibleEnd ?? 0));
 }
+
+/**
+ * Clamps a whole-book or chapter percentage to a finite integer in [0, 100].
+ * Guards against NaN, ±Infinity, and -0 ever reaching UI text or persisted state.
+ */
+export function sanitizeProgressPercent(value: unknown, fallback = 0): number {
+  const safeFallback = typeof fallback === "number" && Number.isFinite(fallback)
+    ? Math.max(0, Math.min(100, Math.round(fallback)))
+    : 0;
+  if (typeof value !== "number" || !Number.isFinite(value)) return safeFallback;
+  const percent = Math.round(value);
+  if (percent <= 0) return 0;
+  return Math.min(100, percent);
+}
+
+/** Converts a 0–1 reading fraction into a finite integer percentage in [0, 100]. */
+export function fractionToProgressPercent(fraction: unknown, fallback = 0): number {
+  if (typeof fraction !== "number" || !Number.isFinite(fraction)) {
+    return sanitizeProgressPercent(fallback, 0);
+  }
+  return sanitizeProgressPercent(fraction * 100, fallback);
+}

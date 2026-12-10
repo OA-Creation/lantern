@@ -65,6 +65,7 @@ import type {
   TocChapter,
 } from "./foliate-types";
 import { paceScreenPosition, type PacePosition } from "./reading-pace";
+import { fractionToProgressPercent, sanitizeProgressPercent } from "./progress-readout";
 import { readerOpenKey } from "./reader-open-key";
 import { restorableLocation } from "./restorable-location";
 import { toReaderOpenError, type ReaderOpenError } from "./reader-open-error";
@@ -74,7 +75,6 @@ import {
   stampPublisherTypography,
 } from "./reader-typography";
 import type { SidePanel, TracesTab } from "./side-panel";
-import { triggerHaptic } from "../../services/haptics";
 
 function getPdfStartCfi(
   progress: number,
@@ -431,7 +431,7 @@ export function useFoliateView({
     const fetchAbort = new AbortController();
     let activeView: FoliateView | null = null;
     let firstSectionLogged = false;
-    let lastRelocatedSection = -1;
+    let lastValidProgress = sanitizeProgressPercent(book.progress, 0);
     let footnoteStagingHost: HTMLDivElement | null = null;
     let openedCapabilities = initialCapabilities;
 
@@ -734,17 +734,13 @@ export function useFoliateView({
       view.addEventListener("relocate", ((event: CustomEvent) => {
         const { fraction, section, cfi } = event.detail;
         const tocItem = event.detail.tocItem as FoliateTocItem | undefined;
-        const nextProgress = Math.round((fraction ?? 0) * 100);
+        const nextProgress = fractionToProgressPercent(fraction, lastValidProgress);
+        if (typeof fraction === "number" && Number.isFinite(fraction)) {
+          lastValidProgress = nextProgress;
+        }
         setProgress(nextProgress);
         const sectionIndex = typeof section?.current === "number" ? section.current : -1;
         if (sectionIndex >= 0) {
-          // H1: ordinary in-chapter page turns stay silent; crossing into an
-          // adjacent chapter (paginated cross-chapter or scrolled edge-pull)
-          // gives one crisp light tap.
-          if (lastRelocatedSection >= 0 && Math.abs(sectionIndex - lastRelocatedSection) === 1) {
-            triggerHaptic("light");
-          }
-          lastRelocatedSection = sectionIndex;
           setCurrentSectionIndex(sectionIndex);
         }
         const sectionFractions = view.getSectionFractions?.() ?? [];
@@ -753,9 +749,11 @@ export function useFoliateView({
         const sectionProgress = Number.isFinite(sectionStart)
           && Number.isFinite(sectionEnd)
           && sectionEnd > sectionStart
-          ? ((fraction ?? sectionStart) - sectionStart) / (sectionEnd - sectionStart)
+          && typeof fraction === "number"
+          && Number.isFinite(fraction)
+          ? (fraction - sectionStart) / (sectionEnd - sectionStart)
           : 0;
-        setChapterProgress(Math.round(Math.max(0, Math.min(1, sectionProgress)) * 100));
+        setChapterProgress(fractionToProgressPercent(sectionProgress, 0));
         currentCfiRef.current = cfi;
 
         const activeSettings = readerSettingsRef.current;

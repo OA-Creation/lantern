@@ -18,6 +18,7 @@ import {
   pagesLeftInSection,
   parseProgressReadoutMode,
   progressReadoutSettingKey,
+  sanitizeProgressPercent,
   type ProgressReadoutMode,
 } from "./progress-readout";
 
@@ -145,17 +146,18 @@ export function useProgressReadout({
   // whole-object dependency a hand-written deps array would declare.
   const progressReadoutText = (() => {
     if (effectiveProgressReadoutMode === "hidden") return null;
+    const safeProgress = sanitizeProgressPercent(progress);
     if (effectiveProgressReadoutMode === "bookProgress") {
       // The resting readout answers both questions a reader glances down for:
       // how far into the book, and how much of this chapter is left. On the
       // chapter's last page there is nothing left to count.
       const pagesLeft = pagesLeftInSection(pageInfo);
       return pagesLeft > 0
-        ? t("reader.progressReadout.bookAndChapterLeft", { progress, count: pagesLeft })
-        : t("reader.bookProgress", { progress });
+        ? t("reader.progressReadout.bookAndChapterLeft", { progress: safeProgress, count: pagesLeft })
+        : t("reader.bookProgress", { progress: safeProgress });
     }
     if (effectiveProgressReadoutMode === "page") {
-      if (!pageInfo) return t("reader.bookProgress", { progress });
+      if (!pageInfo) return t("reader.bookProgress", { progress: safeProgress });
       // `pageInfo` counts pages within a Foliate section, which need not match
       // the book's chapter boundaries.
       return pageInfo.visibleEnd && pageInfo.visibleEnd > pageInfo.current
@@ -176,9 +178,9 @@ export function useProgressReadout({
     // bookTime — whole-book percentage plus estimated time left.
     const minutes = minutesLeft(
       secondsPerFraction,
-      1 - (pacePosition?.fraction ?? progress / 100),
+      1 - (pacePosition?.fraction ?? safeProgress / 100),
     );
-    const percentText = t("reader.bookProgress", { progress });
+    const percentText = t("reader.bookProgress", { progress: safeProgress });
     return minutes === null
       ? `${percentText} · ${t("reader.progressReadout.calculating")}`
       : `${percentText} · ${t("reader.progressReadout.minutesLeft", { minutes })}`;

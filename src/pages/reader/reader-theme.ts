@@ -353,6 +353,7 @@ export function getReaderCSS(
       height: auto !important;
       object-fit: contain !important;
       box-sizing: border-box !important;
+      -webkit-user-drag: none;
     }
     figure {
       max-width: 100% !important;

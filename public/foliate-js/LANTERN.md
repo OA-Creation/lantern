@@ -170,3 +170,17 @@ In scrolled mode, `touchstart`/`touchmove` bind `{ passive: true }`, the edge-fa
 mask lives on the non-scrolling `#container-wrap`, and `#pullAtEdge` reads
 `scrollTop`/`clientHeight`/`scrollHeight` without forcing `getBoundingClientRect()`
 reflows. Tested in `tests/paginator-touch-align.test.ts`.
+
+## Full-image and zero-size sections
+
+An EPUB section whose `#contentRange` measures zero width (such as a full-page
+chapter illustration authored via `body { background-image }`, out-of-flow
+positioning, or an image/SVG still sizing) previously made `View#expand()`
+compute `pageCount = 0`, collapsing the iframe to `0px` (so left/right tap-zone
+clicks never entered the chapter document) and leaving `pages = 2`, which
+divided by `pages - 2 = 0` in `#afterScroll` and emitted `NaN` progress.
+`computeExpandedPageCount` now floors every loaded section at 1 page,
+`computePaginatedRelocateMetrics` and scrolled `#afterScroll` always emit finite
+unit fractions, and `SectionProgress` (`progress.js`) clamps non-finite section
+inputs and falls back to uniform section weights when `sizeTotal === 0`. Tested
+in `tests/reader-image-and-progress.test.ts`.

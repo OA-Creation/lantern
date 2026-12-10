@@ -7,7 +7,7 @@ import { listenForSettingsChanged } from "../components/settings-events.ts";
  * - Markup opt-in via `data-haptic="light" | "medium" | "select" | "success" | "warning" | "error"`
  *   fires on primary `pointerdown` so feedback lands without waiting for lift + `click`.
  * - Programmatic state crossings (sheet detent crossing, scrubber chapter ticks,
- *   500 ms long-press menu, chapter-boundary turns, vocab save & highlight toggle)
+ *   500 ms long-press menu, vocab save & highlight toggle)
  *   call `triggerHaptic(kind)` directly.
  * - Inert off mobile platforms or when 通用 → 触感反馈 is turned off.
  */

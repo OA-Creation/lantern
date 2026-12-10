@@ -12,6 +12,31 @@ export const VIEWPORT_SCALE_EPSILON = 0.01
 export const isViewportZoomed = scale =>
     typeof scale === 'number' && Number.isFinite(scale) && scale > 1 + VIEWPORT_SCALE_EPSILON
 
+// LANTERN: a loaded section always occupies at least one page, even when its
+// `#contentRange` reports zero size (e.g. a full-page illustration drawn via
+// `body { background-image }`, out-of-flow positioning, or an image/SVG still
+// sizing). Letting `pageCount` fall to 0 collapsed the iframe to `0px` (eating
+// left/right tap-zone clicks) and left `pages = 2`, causing `(page - 1) / (pages - 2)`
+// to emit `NaN` progress on relocate.
+export const computeExpandedPageCount = (contentSize, size) => {
+    if (!(size > 0) || !Number.isFinite(size)) return 1
+    if (!Number.isFinite(contentSize) || contentSize <= 0) return 1
+    return Math.max(1, Math.ceil(contentSize / size))
+}
+
+// LANTERN: keep paginated relocate metrics finite even if `pages <= 2` or
+// layout metrics are transiently unmeasured.
+export const computePaginatedRelocateMetrics = ({ page, pages }) => {
+    const safePages = Number.isFinite(pages) ? pages : 0
+    const textPages = safePages - 2
+    if (!(textPages > 0)) return { fraction: 0, size: 1 }
+    const safePage = Number.isFinite(page) ? page : 1
+    return {
+        fraction: Math.max(0, Math.min(1, (safePage - 1) / textPages)),
+        size: 1 / textPages,
+    }
+}
+
 // LANTERN: page-turn motion profiles chosen with maple (2026-12-08):
 //   cover (P2, default): 280ms critical-damping dual-layer cover + warm paper shadow + 5% parallax/dim, 32% threshold
 //   slide (P1): 240–340ms velocity-matched smooth GPU slide (300ms single-segment for tap/key) + seam shadow, 35% threshold
@@ -609,10 +634,11 @@ class View {
             const rootRect = documentElement.getBoundingClientRect()
             // offset caused by column break at the start of the page
             // which seem to be supported only by WebKit and only for horizontal writing
-            const contentStart = this.#vertical ? 0
+            const hasContentBox = contentRect.width > 0 || contentRect.height > 0
+            const contentStart = !hasContentBox || this.#vertical ? 0
                 : this.#rtl ? rootRect.right - contentRect.right : contentRect.left - rootRect.left
-            const contentSize = contentStart + contentRect[side]
-            const pageCount = Math.ceil(contentSize / this.#size)
+            const contentSize = hasContentBox ? contentStart + contentRect[side] : 0
+            const pageCount = computeExpandedPageCount(contentSize, this.#size)
             const expandedSize = pageCount * this.#size
             this.#element.style.padding = '0'
             this.#iframe.style[side] = `${expandedSize}px`
@@ -1820,7 +1846,7 @@ export class Paginator extends HTMLElement {
         }
         const { pages } = this
         if (!pages) return
-        const textPages = pages - 2
+        const textPages = Math.max(1, pages - 2)
         const newPage = Math.round(anchor * (textPages - 1))
         await this.#scrollToPage(newPage + 1, reason)
     }
@@ -1871,12 +1897,19 @@ export class Paginator extends HTMLElement {
         // throws "Cannot read properties of undefined (reading 'cfi')".
         if (index < 0) return
         const detail = { reason, range, index }
-        if (this.scrolled) detail.fraction = this.start / this.viewSize
-        else if (this.pages > 0) {
+        if (this.scrolled) {
+            detail.fraction = this.viewSize > 0
+                ? Math.max(0, Math.min(1, this.start / this.viewSize))
+                : 0
+        } else if (this.pages > 0) {
             const { page, pages } = this
             this.#header.style.visibility = page > 1 ? 'visible' : 'hidden'
-            detail.fraction = (page - 1) / (pages - 2)
-            detail.size = 1 / (pages - 2)
+            const { fraction, size } = computePaginatedRelocateMetrics({ page, pages })
+            detail.fraction = fraction
+            detail.size = size
+        } else {
+            detail.fraction = 0
+            detail.size = 1
         }
         this.#lastRelocate = { index, pages: this.pages, page: this.page }
         this.dispatchEvent(new CustomEvent('relocate', { detail }))
