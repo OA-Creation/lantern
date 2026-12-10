@@ -13,7 +13,7 @@
 - **EPUB rendering:** foliate-js (vendored in `/public/foliate-js/` — edit in place, see its `LANTERN.md`)
 - **i18n:** i18next + react-i18next (`src/i18n/en.json`, `src/i18n/zh.json`)
 - **Icons:** Phosphor, imported only through `src/components/icons.ts` (thin ink lines, one weight; `AiMark` is the assistant's mark, not sparkles)
-- **CI:** GitHub Actions — `ci.yaml` (pushes to `main`, PRs and the merge queue), `queue.yml` (slow checks, merge queue only), `release.yml` (tag-triggered builds), `release-tag.yml` (one-click release: tags on GitHub, then runs `release.yml`)
+- **CI:** GitHub Actions — `ci.yaml` (pushes to `main`, PRs and the merge queue), `queue.yml` (slow Linux/Windows/Android checks, merge queue only; GitHub Mac CI is paused with `MAC_CI_ENABLED` off, daily macOS builds/headless tests run locally in isolated worktrees via `mac-ci-turn`, and real-window UI tests wait for Tart VMs), `release.yml` & `ios-testflight.yml` (tag-triggered cloud builds/signing for all four platforms, unaffected by `MAC_CI_ENABLED`), `release-tag.yml` (one-click release: tags on GitHub, then runs `release.yml`)
 
 ## Project Layout
 

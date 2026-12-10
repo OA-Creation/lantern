@@ -1,11 +1,38 @@
-# Self-hosted Mac runner
+# Mac CI & self-hosted runner guide
 
-maple's Mac runs this repository's macOS checks as a GitHub self-hosted runner,
-so they no longer wait in the queue for GitHub's own Macs (p75 31 minutes,
-some never started). It is not shared: nothing outside this repository can
-send it work, and pull requests from forks never reach it.
+> **Current state (2026-12-09):** The legacy `macci` self-hosted GitHub Actions
+> runners have been decommissioned, and all automated GitHub Mac CI jobs (both
+> self-hosted and GitHub-hosted `macos-*`) are **paused** behind the repository
+> variable `MAC_CI_ENABLED` (unset/false by default).
 
-## Status: both lanes on the Mac first, GitHub's Macs as overflow (2026-12-06)
+## Current operating rules (2026-12-09)
+
+1. **Daily development & merges:** work in parallel isolated local worktrees and
+   run incremental builds + headless unit tests locally through `mac-ci-turn`
+   (1–5 minutes, zero external downloads, never steal foreground focus), then
+   push a PR and auto-merge to `main` once GitHub's Linux/Windows fast checks
+   (`CI ok`, `Queue ok`, with 0 GitHub Mac CI) are green.
+2. **Real-window UI tests:** paused for now; once Tart macOS VMs are ready,
+   migrate window E2E there and resume via `gh variable set MAC_CI_ENABLED --repo OA-Creation/lantern --body true`
+   (and configure runner routing as needed).
+3. **Official releases:** always triggered via a Git tag on GitHub Actions
+   (`release-tag.yml` → `release.yml` / `ios-testflight.yml`) to build, sign,
+   notarize, and package all four platforms (macOS, Windows, Android, iOS
+   TestFlight) in the cloud — never build release artifacts locally. These
+   release/upload workflows (`release-tag.yml`, `release.yml`,
+   `ios-testflight.yml` `upload`/`distribute`, plus manual diagnostic/OCR
+   workflows `notary-check.yml`, `notary-probe.yml`, `ocr-runtime.yml`) are
+   **not** gated by `MAC_CI_ENABLED`.
+
+---
+
+## Historical architecture (when `MAC_CI_ENABLED=true` & legacy `macci` runner)
+
+The sections below document the routing and guard architecture that runs when
+`MAC_CI_ENABLED=true` (kept intact so switching to Tart VM runners later only
+needs flipping the variable and updating runner labels).
+
+### Previous active routing (when `MAC_CI_ENABLED=true`)
 
 Lantern's macOS checks are split by whether they open a window:
 

@@ -54,6 +54,7 @@ jobs:
   # `want: hosted` sends it back to GitHub's, as does a manual run with
   # `mac: hosted`.
   route:
+    if: vars.MAC_CI_ENABLED == 'true'
     uses: ./.github/workflows/mac-route.yml
     with:
       want: ${{ inputs.mac_want || inputs.mac || vars.MAC_RUNNER }}
@@ -64,11 +65,12 @@ jobs:
   # (scripts/mac-runner/guard.sh). It means nothing on GitHub's runners.
   shared-https:
     name: HTTPS handshake (${{ matrix.os }})
+    needs: route
+    if: ${{ !cancelled() && (needs.route.result == 'success' || needs.route.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-    needs: route
+        os: ${{ fromJSON(vars.MAC_CI_ENABLED == 'true' && '["macos-latest","windows-latest"]' || '["windows-latest"]') }}
     runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(needs.route.outputs.runs-on) || matrix.os }}
     timeout-minutes: 60
     defaults:

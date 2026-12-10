@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(vars.MAC_CI_ENABLED == 'true' && '["macos-latest","windows-latest"]' || '["windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -71,6 +71,7 @@ jobs:
   # so it keeps its own Rust cache under the shared key `e2e-ios`.
   warm-ios:
     name: Warm (iOS Simulator)
+    if: vars.MAC_CI_ENABLED == 'true'
     runs-on: macos-latest
     timeout-minutes: 90
     env:

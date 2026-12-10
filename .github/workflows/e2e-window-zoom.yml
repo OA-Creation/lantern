@@ -33,6 +33,7 @@ jobs:
   # the lane is healthy and not backed up; GitHub's macos-latest otherwise
   # (always for fork pull requests). See mac-route.yml, docs/guide/mac-runner.md.
   route:
+    if: vars.MAC_CI_ENABLED == 'true'
     uses: ./.github/workflows/mac-route.yml
     with:
       # GitHub's Mac only for now: on the Mac's window lane every scenario
@@ -42,6 +43,7 @@ jobs:
 
   macos:
     needs: route
+    if: vars.MAC_CI_ENABLED == 'true'
     runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 25
     steps:

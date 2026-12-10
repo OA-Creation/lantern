@@ -29,6 +29,7 @@ concurrency:
 jobs:
   mac-health:
     name: probe
+    if: vars.MAC_CI_ENABLED == 'true'
     runs-on: [self-hosted, macOS, ARM64, lantern-mac]
     timeout-minutes: 10
     steps:

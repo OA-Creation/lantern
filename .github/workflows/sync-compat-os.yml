@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(vars.MAC_CI_ENABLED == 'true' && '["macos-latest","windows-latest"]' || '["windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -119,10 +119,18 @@ jobs:
           path: ${{ runner.temp }}/platforms
 
       - name: Linux sample, compared with macOS and Windows
+        env:
+          MAC_CI_ENABLED: ${{ vars.MAC_CI_ENABLED }}
         run: |
           node scripts/write-sync-compat-fixture.mjs 0.0.0 "$RUNNER_TEMP/linux"
-          for os in macos-latest windows-latest; do
+          platforms=(windows-latest)
+          if [ "$MAC_CI_ENABLED" = "true" ]; then
+            platforms=(macos-latest windows-latest)
+          else
+            echo "::notice::macOS sync-compat check skipped while GitHub Mac CI is paused (MAC_CI_ENABLED != true)"
+          fi
+          for os in "${platforms[@]}"; do
             echo "== $os"
             diff -r "$RUNNER_TEMP/linux" "$RUNNER_TEMP/platforms/sync-sample-$os"
           done
-          echo "macOS, Windows and Linux write the same sync files"
+          echo "Checked platforms (${platforms[*]}) and Linux write the same sync files"

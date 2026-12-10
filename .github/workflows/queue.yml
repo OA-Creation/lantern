@@ -121,7 +121,7 @@ jobs:
 
   e2e-ios-sim:
     needs: select
-    if: contains(fromJSON(needs.select.outputs.run), 'e2e-ios-sim')
+    if: vars.MAC_CI_ENABLED == 'true' && contains(fromJSON(needs.select.outputs.run), 'e2e-ios-sim')
     uses: ./.github/workflows/e2e-ios-sim.yml
     secrets: inherit
     with:
@@ -129,7 +129,7 @@ jobs:
 
   e2e-mac-windows:
     needs: select
-    if: contains(fromJSON(needs.select.outputs.run), 'e2e-mac-windows')
+    if: vars.MAC_CI_ENABLED == 'true' && contains(fromJSON(needs.select.outputs.run), 'e2e-mac-windows')
     uses: ./.github/workflows/e2e-mac-windows.yml
     secrets: inherit
 
@@ -157,7 +157,7 @@ jobs:
 
   e2e-sync-interop:
     needs: select
-    if: contains(fromJSON(needs.select.outputs.run), 'e2e-sync-interop')
+    if: vars.MAC_CI_ENABLED == 'true' && contains(fromJSON(needs.select.outputs.run), 'e2e-sync-interop')
     uses: ./.github/workflows/e2e-sync-interop.yml
     secrets: inherit
 
@@ -185,7 +185,7 @@ jobs:
 
   e2e-window-chrome:
     needs: select
-    if: contains(fromJSON(needs.select.outputs.run), 'e2e-window-chrome')
+    if: vars.MAC_CI_ENABLED == 'true' && contains(fromJSON(needs.select.outputs.run), 'e2e-window-chrome')
     uses: ./.github/workflows/e2e-window-chrome.yml
     secrets: inherit
     with:
@@ -193,7 +193,7 @@ jobs:
 
   e2e-window-zoom:
     needs: select
-    if: contains(fromJSON(needs.select.outputs.run), 'e2e-window-zoom')
+    if: vars.MAC_CI_ENABLED == 'true' && contains(fromJSON(needs.select.outputs.run), 'e2e-window-zoom')
     uses: ./.github/workflows/e2e-window-zoom.yml
     secrets: inherit
     with:
@@ -209,7 +209,7 @@ jobs:
 
   icon-composer:
     needs: select
-    if: contains(fromJSON(needs.select.outputs.run), 'icon-composer')
+    if: vars.MAC_CI_ENABLED == 'true' && contains(fromJSON(needs.select.outputs.run), 'icon-composer')
     uses: ./.github/workflows/icon-composer.yml
     secrets: inherit
 
@@ -223,7 +223,7 @@ jobs:
 
   ios-testflight:
     needs: select
-    if: contains(fromJSON(needs.select.outputs.run), 'ios-testflight')
+    if: vars.MAC_CI_ENABLED == 'true' && contains(fromJSON(needs.select.outputs.run), 'ios-testflight')
     uses: ./.github/workflows/ios-testflight.yml
     secrets: inherit
     with:
@@ -244,7 +244,7 @@ jobs:
 
   transfer-memory-ios-sim:
     needs: select
-    if: contains(fromJSON(needs.select.outputs.run), 'transfer-memory-ios-sim')
+    if: vars.MAC_CI_ENABLED == 'true' && contains(fromJSON(needs.select.outputs.run), 'transfer-memory-ios-sim')
     uses: ./.github/workflows/transfer-memory-ios-sim.yml
     secrets: inherit
 
