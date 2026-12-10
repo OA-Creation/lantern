@@ -37,6 +37,80 @@ export const computePaginatedRelocateMetrics = ({ page, pages }) => {
     }
 }
 
+const SINGLE_IMAGE_ATTR = 'data-lantern-single-image'
+const SINGLE_IMAGE_MAX_CAPTION_CHARS = 140
+const SINGLE_IMAGE_MIN_INTRINSIC_PX = 120
+
+// LANTERN: `#container` already sits inside `#top`'s outer `--_margin`
+// header/footer tracks, so subtracting `margin * 2` again in `setImageSize`
+// double-counted the vertical margin and crushed tall images down to ~84px
+// in mobile landscape (`852x393`). Reserve only a small baseline/rounding
+// cushion (plus a bounded caption allowance when a single-image plate also
+// carries a short heading or figcaption) so illustrations use the reading
+// area without spilling onto an extra blank page.
+export const computePaginatedImageMaxExtent = (availableExtent, captionAllowance = 0) => {
+    if (!(availableExtent > 0) || !Number.isFinite(availableExtent)) return 1
+    const cushion = Math.min(8, Math.floor(availableExtent * 0.04))
+    const safeCaption = Number.isFinite(captionAllowance) && captionAllowance > 0
+        ? Math.min(captionAllowance, Math.floor(availableExtent * 0.3))
+        : 0
+    return Math.max(1, Math.floor(availableExtent - cushion - safeCaption))
+}
+
+// LANTERN: detects sections that are pure single-illustration plates (cover
+// pages, full-page PNG/SVG art, or a single `<figure>` with a short caption)
+// so wide two-column spreads present them centered across the full spread
+// instead of squeezing them top-left inside a single half-column.
+export const inspectSingleImageDocument = doc => {
+    const body = doc?.body
+    if (!body || typeof body.querySelectorAll !== 'function') {
+        return { isSingleImage: false, hasCaption: false }
+    }
+    if (body.querySelector('table, ul, ol, pre, blockquote, form')) {
+        return { isSingleImage: false, hasCaption: false }
+    }
+    const rawMedia = Array.from(body.querySelectorAll('img, svg, video'))
+    const topMedia = rawMedia.filter(el => {
+        const parent = el.parentElement
+        return !parent || typeof parent.closest !== 'function' || !parent.closest('svg')
+    })
+    if (topMedia.length !== 1) {
+        return { isSingleImage: false, hasCaption: false }
+    }
+    const media = topMedia[0]
+    const tag = String(media.localName || media.tagName || '').toLowerCase()
+    if (tag === 'img') {
+        const nw = Number(media.naturalWidth)
+        const nh = Number(media.naturalHeight)
+        if (nw > 0 && nh > 0 && Math.max(nw, nh) < SINGLE_IMAGE_MIN_INTRINSIC_PX) {
+            return { isSingleImage: false, hasCaption: false }
+        }
+    }
+    const totalLen = (body.textContent ?? '').trim().length
+    const svgLen = tag === 'svg' ? (media.textContent ?? '').trim().length : 0
+    const captionLen = Math.max(0, totalLen - svgLen)
+    if (captionLen > SINGLE_IMAGE_MAX_CAPTION_CHARS) {
+        return { isSingleImage: false, hasCaption: false }
+    }
+    const textBlocks = Array.from(body.querySelectorAll('p, h1, h2, h3, h4, h5, h6, figcaption'))
+        .filter(el => (el.textContent ?? '').trim().length > 0)
+    if (textBlocks.length > 2) {
+        return { isSingleImage: false, hasCaption: false }
+    }
+    return { isSingleImage: true, hasCaption: captionLen > 0 }
+}
+
+export const isPureSingleImageDocument = doc =>
+    inspectSingleImageDocument(doc).isSingleImage
+
+export const computeColumnizeWidth = ({ width, gap, columnWidth, singleImage, vertical }) => {
+    if (!vertical && singleImage && Number.isFinite(width) && width > 0) {
+        const safeGap = Number.isFinite(gap) && gap > 0 ? gap : 0
+        return Math.max(1, Math.trunc(width - safeGap))
+    }
+    return Math.trunc(columnWidth)
+}
+
 // LANTERN: page-turn motion profiles chosen with maple (2026-12-08):
 //   cover (P2, default): 280ms critical-damping dual-layer cover + warm paper shadow + 5% parallax/dim, 32% threshold
 //   slide (P1): 240–340ms velocity-matched smooth GPU slide (300ms single-segment for tap/key) + seam shadow, 35% threshold
@@ -553,6 +627,7 @@ class View {
         const vertical = this.#vertical
         const doc = this.document
         if (!doc) return
+        doc.documentElement.removeAttribute(SINGLE_IMAGE_ATTR)
         setStylesImportant(doc.documentElement, {
             'box-sizing': 'border-box',
             'padding': vertical ? `${gap}px 0` : `0 ${gap}px`,
@@ -572,9 +647,21 @@ class View {
         this.#size = vertical ? height : width
 
         const doc = this.document
+        const { isSingleImage, hasCaption } = vertical
+            ? { isSingleImage: false, hasCaption: false }
+            : inspectSingleImageDocument(doc)
+        if (isSingleImage) doc.documentElement.setAttribute(SINGLE_IMAGE_ATTR, '')
+        else doc.documentElement.removeAttribute(SINGLE_IMAGE_ATTR)
+        const effectiveColumnWidth = computeColumnizeWidth({
+            width,
+            gap,
+            columnWidth,
+            singleImage: isSingleImage,
+            vertical,
+        })
         setStylesImportant(doc.documentElement, {
             'box-sizing': 'border-box',
-            'column-width': `${Math.trunc(columnWidth)}px`,
+            'column-width': `${effectiveColumnWidth}px`,
             'column-gap': `${gap}px`,
             'column-fill': 'auto',
             ...(vertical
@@ -596,14 +683,17 @@ class View {
             'max-width': 'none',
             'margin': '0',
         })
-        this.setImageSize()
+        this.setImageSize({ hasCaption: isSingleImage && hasCaption })
         this.expand()
     }
-    setImageSize() {
-        const { width, height, margin, flow } = this.#layout
+    setImageSize({ hasCaption = false } = {}) {
+        const { width, height, flow } = this.#layout
         const vertical = this.#vertical
         const doc = this.document
         const isScrolled = flow === 'scrolled'
+        const captionAllowance = hasCaption ? 40 : 0
+        const maxBlockExtent = computePaginatedImageMaxExtent(height, captionAllowance)
+        const maxVerticalWidth = computePaginatedImageMaxExtent(width)
         for (const el of doc.body.querySelectorAll('img, svg, video')) {
             // preserve max size if they are already set
             const { maxHeight, maxWidth } = doc.defaultView.getComputedStyle(el)
@@ -613,9 +703,9 @@ class View {
                     ? 'none'
                     : vertical
                         ? (maxHeight !== 'none' && maxHeight !== '0px' ? maxHeight : '100%')
-                        : `${height - margin * 2}px`,
+                        : `${maxBlockExtent}px`,
                 'max-width': vertical
-                    ? `${width - margin * 2}px`
+                    ? `${maxVerticalWidth}px`
                     : (maxWidth !== 'none' && maxWidth !== '0px' ? maxWidth : '100%'),
                 'object-fit': 'contain',
                 'page-break-inside': 'avoid',
@@ -1077,9 +1167,19 @@ export class Paginator extends HTMLElement {
         }
         const { width, height, gap, columnWidth } = layout
         const size = this.#vertical ? height : width
+        const singleImage = !this.#vertical && liveDoc.documentElement.hasAttribute(SINGLE_IMAGE_ATTR)
+        if (singleImage) doc.documentElement.setAttribute(SINGLE_IMAGE_ATTR, '')
+        else doc.documentElement.removeAttribute(SINGLE_IMAGE_ATTR)
+        const effectiveColumnWidth = computeColumnizeWidth({
+            width,
+            gap,
+            columnWidth,
+            singleImage,
+            vertical: this.#vertical,
+        })
         setStylesImportant(doc.documentElement, {
             'box-sizing': 'border-box',
-            'column-width': `${Math.trunc(columnWidth)}px`,
+            'column-width': `${effectiveColumnWidth}px`,
             'column-gap': `${gap}px`,
             'column-fill': 'auto',
             ...(this.#vertical ? { width: `${width}px` } : { height: `${height}px` }),

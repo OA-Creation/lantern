@@ -184,3 +184,22 @@ divided by `pages - 2 = 0` in `#afterScroll` and emitted `NaN` progress.
 unit fractions, and `SectionProgress` (`progress.js`) clamps non-finite section
 inputs and falls back to uniform section weights when `sizeTotal === 0`. Tested
 in `tests/reader-image-and-progress.test.ts`.
+
+## Paginated image sizing and pure single-image plates
+
+In paginated flow, `#container` already sits inside `#top`'s outer `--_margin`
+header and footer tracks. Upstream's `View#setImageSize()` subtracted
+`margin * 2` a second time (`height - margin * 2`), which wasted `96px` on
+every horizontal spread and crushed tall illustrations down to `~84px` on short
+landscape phone viewports (`852×393`). `computePaginatedImageMaxExtent` now
+sizes images against the container's actual extent with only a small
+baseline/rounding cushion (plus a bounded caption allowance when a single-image
+plate carries a short heading or `<figcaption>`).
+
+Sections that hold a single illustration with no prose (`inspectSingleImageDocument`:
+one top-level `img`/`svg`/`video`, no complex block structures, and at most a
+short caption) are stamped with `data-lantern-single-image` in horizontal
+paginated flow and laid out at the full spread width (`computeColumnizeWidth`)
+instead of being cramped top-left into one half of a two-column spread; the
+cover-turn mirror copies the same attribute and column width so transitions stay
+1:1. Tested in `tests/sim-foliate-footnote-reflow-table.test.ts`.
