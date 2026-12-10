@@ -84,3 +84,57 @@ export function classifyReaderTapInBox(
 ): TapZone {
   return classifyReaderTap(clientX - box.left, box.width, oneHand);
 }
+
+const READER_MEDIA_TAGS = new Set(["IMG", "IMAGE", "SVG", "VIDEO", "PICTURE"]);
+
+/**
+ * Whether a reader click/drag landed directly on a non-text media node (an
+ * illustration `<img>`, SVG `<image>`, `<svg>`, `<video>`, or `<picture>`).
+ * SVG `<text>`/`<tspan>` and `<figcaption>` stay false so selectable captions
+ * and diagram labels remain lookable.
+ */
+export function isReaderMediaTapTarget(target: EventTarget | null): boolean {
+  const node = target as Node | null;
+  const element = node?.nodeType === 1 ? node as Element : node?.parentElement;
+  const tag = element?.tagName?.toUpperCase();
+  return Boolean(tag && READER_MEDIA_TAGS.has(tag));
+}
+
+export interface NarrowHostTapOptions {
+  narrow: boolean;
+  bookReady: boolean;
+  chromeOpen: boolean;
+  hasActiveSelection: boolean;
+  hasOpenOverlay?: boolean;
+  button: number;
+  hasModifierKey: boolean;
+  defaultPrevented: boolean;
+  interactiveTarget: boolean;
+  clientX: number;
+  box: { left: number; width: number } | null | undefined;
+  oneHand: boolean;
+}
+
+/**
+ * Resolves a narrow-viewport tap that landed on the Foliate host outside the
+ * chapter iframe (for example `foliate-paginator`'s outer margin tracks or
+ * `#background` behind a full-page illustration). Clicks inside the chapter
+ * iframe never bubble out to the host, so there is no double-handling.
+ */
+export function resolveNarrowHostTapZone(options: NarrowHostTapOptions): TapZone | null {
+  if (
+    !options.narrow
+    || !options.bookReady
+    || options.hasActiveSelection
+    || options.hasOpenOverlay
+    || options.defaultPrevented
+    || options.interactiveTarget
+    || options.button !== 0
+    || options.hasModifierKey
+  ) {
+    return null;
+  }
+  if (options.chromeOpen) return "menu";
+  if (!options.box || !(options.box.width > 0)) return "menu";
+  return classifyReaderTapInBox(options.clientX, options.box, options.oneHand);
+}

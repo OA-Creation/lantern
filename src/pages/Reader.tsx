@@ -147,7 +147,7 @@ import { useLingering } from "./reader/useLingering";
 import ReaderRightSide from "./reader/ReaderRightSide";
 import { spineSegments } from "./reader/reader-spine";
 import ReaderLeftSide from "./reader/ReaderLeftSide";
-import { pagesLeftInSection } from "./reader/progress-readout";
+import { pagesLeftInSection, sanitizeProgressPercent } from "./reader/progress-readout";
 import ReaderBookmarkEar from "./reader/ReaderBookmarkEar";
 import { canFoldWithPage, foldedEar, isAnchorOffPage } from "./reader/answer-fold";
 import { clearStashedSelection } from "./reader/stashed-selection";
@@ -165,7 +165,7 @@ import { confirmsLeave, escapeStep } from "./reader/reader-escape";
 import { isSystemBack } from "../services/android-shell";
 import { useChromeFade } from "./reader/useChromeFade";
 import { closesOnNavigate, narrowPanel, type ReaderPanelId } from "./reader/narrow-panels";
-import type { TapZone } from "./reader/tap-zones";
+import { resolveNarrowHostTapZone, type TapZone } from "./reader/tap-zones";
 import { isNarrowNow, useIsNarrow } from "../hooks/useIsNarrow";
 import { isCoarsePointer } from "../hooks/useCoarsePointer";
 import type { PanelSelectionSource } from "../hooks/usePanelTextSelection";
@@ -1050,13 +1050,15 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     chapterIndex: number,
     details?: TextReaderProgressDetails,
   ) => {
-    setProgress(nextProgress);
-    setChapterProgress(details?.chapterProgress ?? nextProgress);
+    const safeProgress = sanitizeProgressPercent(nextProgress);
+    const safeChapterProgress = sanitizeProgressPercent(details?.chapterProgress, safeProgress);
+    setProgress(safeProgress);
+    setChapterProgress(safeChapterProgress);
     setPageInfo(details?.page ?? null);
     currentCfiRef.current = textLocationValue;
     setCurrentChapterIndex(chapterIndex);
     setCurrentSectionIndex(chapterIndex);
-    if (bookId) queueReadingProgress(bookId, nextProgress, textLocationValue);
+    if (bookId) queueReadingProgress(bookId, safeProgress, textLocationValue);
     // The text-book equivalent of foliate's `relocate` — same fade-counter feed (P1.3).
     notifyLocationChanged();
   }, [bookId, notifyLocationChanged, queueReadingProgress]);
@@ -1593,6 +1595,30 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }
     handleSwipePageTurn(zone);
   }, [handleSwipePageTurn]);
+
+  const handleViewerHostClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    const view = viewRef.current;
+    const contents = (view?.renderer?.getContents?.() ?? []) as Array<{ doc?: Document }>;
+    const hasActiveSelection = contents.some(({ doc }) => {
+      const sel = doc?.getSelection?.();
+      return Boolean(sel && !sel.isCollapsed);
+    });
+    const zone = resolveNarrowHostTapZone({
+      narrow: isNarrowNow(),
+      bookReady,
+      chromeOpen: chromeOpenRef.current,
+      hasActiveSelection,
+      hasOpenOverlay: Boolean(settingsOpen || contextMenu || translation || customAction || chapterPaletteOpen),
+      button: event.button,
+      hasModifierKey: event.metaKey || event.ctrlKey || event.altKey || event.shiftKey,
+      defaultPrevented: event.defaultPrevented,
+      interactiveTarget: isInteractiveReaderTarget(event.target),
+      clientX: event.clientX,
+      box: view?.getBoundingClientRect() ?? viewerRef.current?.getBoundingClientRect(),
+      oneHand: oneHandModeRef.current,
+    });
+    if (zone) handleTapZone(zone);
+  }, [bookReady, chapterPaletteOpen, contextMenu, customAction, handleTapZone, settingsOpen, translation]);
 
   const tocChapters = useMemo(() => chapters.map((chapter, i) => ({
     title: chapter.title,
@@ -3040,11 +3066,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         {book.format === "pdf" && pageInfo ? (
           <span>{t("reader.pageOf", { current: pageInfo.current, total: pageInfo.total })}</span>
         ) : readerSettings.showChapterProgress ? (
-          <span>{t("reader.chapterProgress", { progress: chapterProgress })}</span>
+          <span>{t("reader.chapterProgress", { progress: sanitizeProgressPercent(chapterProgress) })}</span>
         ) : null}
         {readerSettings.showBookProgress && book.format !== "pdf" && (
           <span className="border-l border-current/20 pl-2">
-            {t("reader.bookProgress", { progress })}
+            {t("reader.bookProgress", { progress: sanitizeProgressPercent(progress) })}
           </span>
         )}
         {readerSettings.readingMode === "paginated" && readerSettings.showPageNumbers && pageInfo && book.format !== "pdf" && (
@@ -3661,6 +3687,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 ref={viewerRef}
                 className="w-full h-full"
                 style={book.format === "pdf" ? { backgroundColor: "#ffffff" } : undefined}
+                onClick={handleViewerHostClick}
               />
             )}
             {book.format === "pdf" && (() => {
