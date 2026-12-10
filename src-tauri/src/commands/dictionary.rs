@@ -681,6 +681,20 @@ fn combine_with_local(
     }
 }
 
+/// Pure half of the local-first path: returns a local hit immediately and
+/// falls back to the online result (via [`combine_with_local`]) only on a
+/// local miss.
+fn combine_local_first(
+    local: Option<DictionaryEntry>,
+    online: impl FnOnce() -> Result<DictionaryEntry, String>,
+    offline_dictionary_expected: bool,
+) -> Result<DictionaryEntry, String> {
+    match local {
+        Some(entry) => Ok(entry),
+        None => combine_with_local(online(), None, offline_dictionary_expected),
+    }
+}
+
 /// Network and service failures are not cached: the next click after the
 /// connection or Youdao comes back should reach it, not replay the outage.
 fn is_cacheable(result: &Result<DictionaryEntry, String>) -> bool {
@@ -691,13 +705,14 @@ fn is_cacheable(result: &Result<DictionaryEntry, String>) -> bool {
     )
 }
 
-/// The single-click dictionary layer. By default Youdao answers and the local
-/// dictionaries (imported MDict files, then the downloaded ECDICT) only step
-/// in when it cannot; with `dictionary_source = local` they are asked first
-/// and Youdao only hears about the words they do not have. Cached either way
-/// so the same word never triggers a second request in this session —
-/// including a not-found, so a word that failed once does not get hammered on
-/// every re-click.
+/// The single-click dictionary layer. When a local dictionary (imported MDict
+/// or downloaded ECDICT) is installed and `dictionary_source` has not been
+/// explicitly locked to `"online"`, local dictionaries answer first in ~1ms
+/// and Youdao seamlessly fills misses. With no local dictionary installed — or
+/// with `dictionary_source = online` — Youdao answers first and local
+/// dictionaries step in when it cannot. Cached either way so the same word
+/// never triggers a second request in this session — including a not-found, so
+/// a word that failed once does not get hammered on every re-click.
 #[tauri::command]
 pub async fn dictionary_lookup_word(
     word: String,
@@ -725,9 +740,12 @@ pub async fn dictionary_lookup_word(
     }
 
     let result = if offline.local_first() {
-        match offline.lookup(&query).await {
-            Some(entry) => Ok(entry),
-            None => combine_with_local(online_lookup(&query).await, None, offline.expects_ecdict()),
+        let local = offline.lookup(&query).await;
+        if local.is_some() {
+            combine_local_first(local, || unreachable!(), offline.expects_ecdict())
+        } else {
+            let online = online_lookup(&query).await;
+            combine_local_first(None, || online, offline.expects_ecdict())
         }
     } else {
         let online = online_lookup(&query).await;
@@ -1250,6 +1268,22 @@ mod tests {
         let good = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 65\r\nConnection: close\r\n\r\n{\"result\":{\"code\":200},\"data\":{\"entries\":[{\"explain\":\"n. 银\"}]}}";
         let parsed = ask(&serve_once(good)).await.expect("parses");
         assert_eq!(parsed.result.code, 200);
+    }
+
+    #[test]
+    fn local_first_returns_local_hit_without_online_and_falls_back_on_miss() {
+        let hit = combine_local_first(
+            Some(sample_entry(Some("ECDICT"))),
+            || panic!("online must not be consulted when local hits"),
+            true,
+        );
+        assert_eq!(hit.unwrap().source.as_deref(), Some("ECDICT"));
+
+        let fallback = combine_local_first(None, || Ok(sample_entry(None)), true);
+        assert_eq!(fallback.unwrap().source, None);
+
+        let offline_miss = combine_local_first(None, || Err(ERR_UNAVAILABLE.to_string()), false);
+        assert_eq!(offline_miss.unwrap_err(), ERR_OFFLINE_MISSING);
     }
 
     #[tokio::test]

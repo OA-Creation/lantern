@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -94,6 +94,20 @@ fn pending(db: &Db) -> bool {
 
 // --- Lookup -----------------------------------------------------------------
 
+/// Decides whether local dictionaries answer before Youdao:
+/// - `"local"` always asks local first;
+/// - `"online"` explicitly locks online-first (local only fills failures);
+/// - unset/default automatically prefers local-first whenever ECDICT or an
+///   imported MDict is installed, giving 1ms lookups with online fallback on
+///   misses, and stays online-first when no local dictionary exists.
+pub(crate) fn resolve_local_first(source: Option<&str>, has_local: bool) -> bool {
+    match source {
+        Some("local") => true,
+        Some("online") => false,
+        _ => has_local,
+    }
+}
+
 /// Everything one lookup needs, read up front so the async command does not
 /// hold the database across its network awaits.
 pub(crate) struct LocalLookup {
@@ -106,10 +120,13 @@ pub(crate) struct LocalLookup {
 impl LocalLookup {
     pub(crate) fn for_db(db: &Db) -> AppResult<Self> {
         let root = root(db)?;
+        let ecdict_installed = root.join(ECDICT_FILE).is_file();
+        let has_local = ecdict_installed || !list_mdx(&root).is_empty();
+        let source = read_setting(db, SOURCE_KEY);
         Ok(Self {
-            ecdict_installed: root.join(ECDICT_FILE).is_file(),
+            ecdict_installed,
             ecdict_pending: pending(db),
-            local_first: read_setting(db, SOURCE_KEY).as_deref() == Some("local"),
+            local_first: resolve_local_first(source.as_deref(), has_local),
             root,
         })
     }
@@ -143,12 +160,38 @@ impl LocalLookup {
 fn lookup_local(root: &Path, query: &str) -> Option<DictionaryEntry> {
     let dictionaries = list_mdx(root);
     let ecdict = root.join(ECDICT_FILE);
-    lookup_candidates(query).into_iter().find_map(|candidate| {
-        dictionaries
-            .iter()
-            .find_map(|dictionary| lookup_mdx(root, dictionary, &candidate))
-            .or_else(|| lookup_ecdict(&ecdict, &candidate).ok().flatten())
-    })
+    lookup_candidates_with_lemmas(query)
+        .into_iter()
+        .find_map(|candidate| {
+            dictionaries
+                .iter()
+                .find_map(|dictionary| lookup_mdx(root, dictionary, &candidate))
+                .or_else(|| lookup_ecdict(&ecdict, &candidate).ok().flatten())
+        })
+}
+
+/// Direct surface candidates from [`lookup_candidates`], followed by
+/// deterministic English lemma candidates so inflected words (`swollen`,
+/// `knives`, `writhing`, `spied`, `hesitated`) resolve to their base headwords
+/// when the surface spelling is absent from local dictionaries.
+fn lookup_candidates_with_lemmas(query: &str) -> Vec<String> {
+    let mut candidates = lookup_candidates(query);
+    let surface_len = candidates.len();
+    for index in 0..surface_len {
+        let surface = candidates[index].clone();
+        for lemma in crate::word_frequency::lemmatizer::lemma_candidates(&surface)
+            .into_iter()
+            .skip(1)
+        {
+            if !candidates
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&lemma))
+            {
+                candidates.push(lemma);
+            }
+        }
+    }
+    candidates
 }
 
 /// The spellings to try for a word as it was clicked in running text, best
@@ -182,27 +225,117 @@ fn lookup_candidates(query: &str) -> Vec<String> {
     candidates
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EcdictFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+struct CachedEcdict {
+    stamp: EcdictFileStamp,
+    conn: Connection,
+    last_used: u64,
+    #[cfg(test)]
+    reuses: u64,
+}
+
+const MAX_CACHED_ECDICT_CONNS: usize = 16;
+
+fn ecdict_cache() -> &'static Mutex<HashMap<PathBuf, CachedEcdict>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedEcdict>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_ecdict_use_tick() -> u64 {
+    static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    TICK.fetch_add(1, Ordering::Relaxed)
+}
+
+fn invalidate_ecdict_cache_for(path: &Path) {
+    if let Ok(mut cache) = ecdict_cache().lock() {
+        cache.remove(path);
+    }
+}
+
+fn query_ecdict_row(
+    conn: &Connection,
+    query: &str,
+) -> rusqlite::Result<Option<(String, Option<String>, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT word, phonetic, translation FROM entries
+         WHERE word = ?1 COLLATE NOCASE
+         ORDER BY word = ?1 DESC
+         LIMIT 1",
+    )?;
+    stmt.query_row(params![query], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })
+    .optional()
+}
+
 fn lookup_ecdict(path: &Path, query: &str) -> AppResult<Option<DictionaryEntry>> {
-    if !path.is_file() {
+    let Ok(meta) = fs::metadata(path) else {
+        invalidate_ecdict_cache_for(path);
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        invalidate_ecdict_cache_for(path);
         return Ok(None);
     }
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let row = conn
-        .query_row(
-            "SELECT word, phonetic, translation FROM entries
-             WHERE word = ?1 COLLATE NOCASE
-             ORDER BY word = ?1 DESC
-             LIMIT 1",
-            params![query],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()?;
+    let stamp = EcdictFileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    };
+
+    let row = {
+        let mut cache = ecdict_cache()
+            .lock()
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        let needs_open = cache.get(path).is_none_or(|cached| cached.stamp != stamp);
+        if needs_open {
+            // Drop any prior handle for this path before reopening.
+            cache.remove(path);
+            if cache.len() >= MAX_CACHED_ECDICT_CONNS {
+                if let Some(evict_key) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key.clone())
+                {
+                    cache.remove(&evict_key);
+                }
+            }
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            cache.insert(
+                path.to_path_buf(),
+                CachedEcdict {
+                    stamp,
+                    conn,
+                    last_used: next_ecdict_use_tick(),
+                    #[cfg(test)]
+                    reuses: 0,
+                },
+            );
+        } else if let Some(cached) = cache.get_mut(path) {
+            cached.last_used = next_ecdict_use_tick();
+            #[cfg(test)]
+            {
+                cached.reuses += 1;
+            }
+        }
+        let cached = cache.get(path).expect("just inserted");
+        match query_ecdict_row(&cached.conn, query) {
+            Ok(row) => row,
+            Err(err) => {
+                cache.remove(path);
+                return Err(err.into());
+            }
+        }
+    };
+
     Ok(row.and_then(|(word, phonetic, translation)| {
         let phonetic = phonetic.filter(|p| !p.trim().is_empty());
         let mut entry =
@@ -616,6 +749,7 @@ pub(crate) fn build_ecdict_db(csv_path: &Path, destination: &Path) -> AppResult<
     let (word_at, phonetic_at, translation_at) =
         (column("word")?, column("phonetic")?, column("translation")?);
 
+    invalidate_ecdict_cache_for(destination);
     let mut conn = Connection::open(destination)?;
     conn.execute_batch(
         "PRAGMA journal_mode = OFF;
@@ -866,9 +1000,12 @@ fn install_from_csv(root: &Path, csv: &Path) -> AppResult<()> {
         .map_err(|_| error("OFFLINE_DICTIONARY_STORAGE_FAILED"))?
         .into_temp_path();
     build_ecdict_db(csv, &staging)?;
+    let destination = root.join(ECDICT_FILE);
+    invalidate_ecdict_cache_for(&destination);
     staging
-        .persist(root.join(ECDICT_FILE))
+        .persist(&destination)
         .map_err(|_| error("OFFLINE_DICTIONARY_STORAGE_FAILED"))?;
+    invalidate_ecdict_cache_for(&destination);
     Ok(())
 }
 
@@ -997,7 +1134,9 @@ pub fn offline_dictionary_remove_ecdict(
     db: State<'_, Db>,
 ) -> AppResult<OfflineDictionaryStatus> {
     let root = root(&db)?;
-    match fs::remove_file(root.join(ECDICT_FILE)) {
+    let ecdict = root.join(ECDICT_FILE);
+    invalidate_ecdict_cache_for(&ecdict);
+    match fs::remove_file(&ecdict) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(error("OFFLINE_DICTIONARY_REMOVE_FAILED")),
@@ -1450,5 +1589,119 @@ empty,,,,,,,,0,0,,,\n";
         .await
         .unwrap_err();
         assert_eq!(failed.to_string(), "OFFLINE_DICTIONARY_DOWNLOAD_FAILED");
+    }
+
+    #[test]
+    fn local_lookup_resolves_inflected_words_via_deterministic_lemmatizer() {
+        let root = tempfile::tempdir().unwrap();
+        let csv = root.path().join("lemmas.csv");
+        fs::write(
+            &csv,
+            "word,phonetic,definition,translation,pos,collins,oxford,tag,bnc,frq,exchange,detail,audio\n\
+swell,swel,v expand,v. 膨胀；肿胀,,,,,0,0,,,\n\
+knife,naɪf,n blade,n. 刀,,,,,0,0,,,\n\
+writhe,raɪð,v twist,v. 扭动；翻腾,,,,,0,0,,,\n\
+spy,spaɪ,v observe,v. 发现；侦察,,,,,0,0,,,\n\
+hesitate,ˈhezɪteɪt,v pause,v. 犹豫,,,,,0,0,,,\n",
+        )
+        .unwrap();
+        build_ecdict_db(&csv, &root.path().join(ECDICT_FILE)).unwrap();
+
+        for (inflected, expected) in [
+            ("swollen", "swell"),
+            ("knives", "knife"),
+            ("writhing", "writhe"),
+            ("spied", "spy"),
+            ("hesitated", "hesitate"),
+        ] {
+            let entry = lookup_local(root.path(), inflected)
+                .unwrap_or_else(|| panic!("expected local hit for {inflected}"));
+            assert_eq!(entry.word, expected, "unexpected headword for {inflected}");
+            assert_eq!(entry.source.as_deref(), Some("ECDICT"));
+        }
+
+        // Also verify MDict lookup hits through lemma fallback when only the
+        // base headword is present in the imported dictionary.
+        let mdx_root = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("lemmas.mdx");
+        write_mdx(
+            &source,
+            "LemmaDict",
+            &[("writhe", "<p>v. 扭动</p>"), ("knife", "<p>n. 刀</p>")],
+        );
+        import_mdx_at(mdx_root.path(), &source, 1).unwrap();
+        assert_eq!(
+            lookup_local(mdx_root.path(), "writhing").unwrap().word,
+            "writhe"
+        );
+        assert_eq!(
+            lookup_local(mdx_root.path(), "knives").unwrap().word,
+            "knife"
+        );
+    }
+
+    #[test]
+    fn ecdict_connection_is_reused_and_invalidated_on_removal_or_reinstall() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = build(dir.path());
+
+        assert_eq!(lookup_ecdict(&db, "bank").unwrap().unwrap().word, "bank");
+        assert_eq!(ecdict_cache().lock().unwrap().get(&db).unwrap().reuses, 0);
+        // Second query reuses the cached read-only connection.
+        assert_eq!(lookup_ecdict(&db, "went").unwrap().unwrap().word, "went");
+        assert_eq!(ecdict_cache().lock().unwrap().get(&db).unwrap().reuses, 1);
+
+        // Removing the file invalidates the cached handle and cleanly yields None.
+        invalidate_ecdict_cache_for(&db);
+        assert!(!ecdict_cache().lock().unwrap().contains_key(&db));
+        fs::remove_file(&db).unwrap();
+        assert!(lookup_ecdict(&db, "bank").unwrap().is_none());
+
+        // Reinstalling a different database at the same path reflects new entries immediately.
+        let csv2 = dir.path().join("ecdict2.csv");
+        fs::write(
+            &csv2,
+            "word,phonetic,definition,translation\nlantern,ˈlæntən,n lamp,n. 灯笼\n",
+        )
+        .unwrap();
+        build_ecdict_db(&csv2, &db).unwrap();
+        assert!(lookup_ecdict(&db, "bank").unwrap().is_none());
+        assert_eq!(
+            lookup_ecdict(&db, "lantern").unwrap().unwrap().word,
+            "lantern"
+        );
+    }
+
+    #[test]
+    fn local_first_defaults_to_local_when_installed_unless_explicitly_online() {
+        assert!(!resolve_local_first(None, false));
+        assert!(resolve_local_first(None, true));
+        assert!(!resolve_local_first(Some("online"), true));
+        assert!(!resolve_local_first(Some("online"), false));
+        assert!(resolve_local_first(Some("local"), true));
+        assert!(resolve_local_first(Some("local"), false));
+
+        // End-to-end check against a real Db + local data dir.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        assert!(!LocalLookup::for_db(&db).unwrap().local_first());
+
+        let dict_root = root(&db).unwrap();
+        fs::create_dir_all(&dict_root).unwrap();
+        build(&dict_root);
+        assert!(
+            LocalLookup::for_db(&db).unwrap().local_first(),
+            "installed ECDICT with unset dictionary_source should default to local-first"
+        );
+
+        write_setting(&db, SOURCE_KEY, "online").unwrap();
+        assert!(
+            !LocalLookup::for_db(&db).unwrap().local_first(),
+            "explicit online setting must still win over installed local dictionaries"
+        );
+
+        write_setting(&db, SOURCE_KEY, "local").unwrap();
+        assert!(LocalLookup::for_db(&db).unwrap().local_first());
     }
 }
