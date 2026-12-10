@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { invoke } from "@tauri-apps/api/core";
@@ -46,6 +46,9 @@ interface WeekNumbers {
   lookups: number;
 }
 
+let cachedContinueBook: Book | null = null;
+let cachedWeekNumbers: WeekNumbers | null = null;
+
 /**
  * The top of the library: a greeting, the book you were reading, and today
  * (design v2 §5, 「首页 = 接着读」; canvas board 「v2 首页」). Everything below
@@ -57,15 +60,11 @@ interface WeekNumbers {
  * for), tucks the chapter's words out of the 接着读 card, and stands the three
  * 今日 tiles on end so they fit one row.
  */
-export default function HomeDashboard({ userName, dueForReviewCount, refreshKey, onImport, onReview, onOpenFilter }: HomeDashboardProps) {
+const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount, refreshKey, onImport, onReview, onOpenFilter }: HomeDashboardProps) {
   const { t, i18n } = useTranslation();
   const [now] = useState(() => new Date());
-  const [book, setBook] = useState<Book | null>(
-    () => (HomeDashboard as unknown as { _bookCache?: Book | null })._bookCache ?? null,
-  );
-  const [week, setWeek] = useState<WeekNumbers | null>(
-    () => (HomeDashboard as unknown as { _weekCache?: WeekNumbers | null })._weekCache ?? null,
-  );
+  const [book, setBook] = useState<Book | null>(() => cachedContinueBook);
+  const [week, setWeek] = useState<WeekNumbers | null>(() => cachedWeekNumbers);
 
   useEffect(() => {
     let alive = true;
@@ -80,7 +79,7 @@ export default function HomeDashboard({ userName, dueForReviewCount, refreshKey,
       .then((page) => {
         if (!alive) return;
         const next = page.books[0] ?? null;
-        (HomeDashboard as unknown as { _bookCache?: Book | null })._bookCache = next;
+        cachedContinueBook = next;
         setBook(next);
       })
       .catch(() => { if (alive) setBook(null); });
@@ -88,7 +87,7 @@ export default function HomeDashboard({ userName, dueForReviewCount, refreshKey,
   }, [refreshKey]);
   useCoverThumbsReady((ready) => setBook((current) => {
     const next = current ? withCoverThumbs([current], ready)[0] : current;
-    if (next) (HomeDashboard as unknown as { _bookCache?: Book | null })._bookCache = next;
+    if (next) cachedContinueBook = next;
     return next;
   }));
 
@@ -109,7 +108,7 @@ export default function HomeDashboard({ userName, dueForReviewCount, refreshKey,
           newWords: learning?.newWordsCount ?? 0,
           lookups: learning?.lookupCount ?? 0,
         };
-        (HomeDashboard as unknown as { _weekCache?: WeekNumbers | null })._weekCache = nextWeek;
+        cachedWeekNumbers = nextWeek;
         setWeek(nextWeek);
       })
       .catch(() => { if (alive) setWeek(null); });
@@ -195,7 +194,9 @@ export default function HomeDashboard({ userName, dueForReviewCount, refreshKey,
       </section>
     </div>
   );
-}
+});
+
+export default HomeDashboard;
 
 function weekTitle(t: (key: string, options?: Record<string, unknown>) => string, seconds: number): string {
   const { hours, minutes } = splitDuration(seconds);

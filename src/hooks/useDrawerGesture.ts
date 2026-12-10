@@ -31,20 +31,35 @@ export const DRAWER_HORIZONTAL_CLAIM_PX = DRAWER_VERTICAL_LOCK_PX;
  */
 export const DRAWER_VELOCITY_WINDOW_MS = 100;
 
-/** Everything the gesture needs from a pointer event, and nothing more. */
+/**
+ * If the pointer has stayed still for longer than this before lifting, release
+ * velocity decays to zero so pausing mid-drag never triggers a phantom flick.
+ */
+export const DRAWER_VELOCITY_STALE_MS = 80;
+
+/** Everything the gesture needs from a pointer or touch event, and nothing more. */
 export interface DrawerPointerInput {
   pointerId: number;
   clientX: number;
   clientY: number;
 }
 
+export interface DrawerPointerDownOptions {
+  /** Allow starting outside the left edge strip (e.g. full-stage swipe or mid-flight catch). */
+  readonly allowAnywhere?: boolean;
+}
+
+export type DrawerGesturePhase = "idle" | "candidate" | "dragging" | "rejected";
+
 export interface DrawerGestureState {
   /** 0 = closed, 1 = fully open. Clamped. */
   fraction: number;
   /** The settled target. During a drag this still reports where it settled last. */
   open: boolean;
-  /** True while the finger owns the position — the component's transition goes on only when false. */
+  /** True while the finger owns the position — the spring runs only when false. */
   dragging: boolean;
+  /** Horizontal release velocity in px/ms (non-zero on gesture release, 0 otherwise). */
+  velocity: number;
 }
 
 export interface DrawerGestureConfig {
@@ -54,8 +69,6 @@ export interface DrawerGestureConfig {
   now?: () => number;
   initialOpen?: boolean;
 }
-
-type Phase = "idle" | "candidate" | "dragging" | "rejected";
 
 const clampFraction = (value: number) => (value < 0 ? 0 : value > 1 ? 1 : value);
 
@@ -73,13 +86,18 @@ export class DrawerGestureController {
   private openState: boolean;
   private dragging = false;
 
-  private phase: Phase = "idle";
+  private phase: DrawerGesturePhase = "idle";
   private activePointer: number | null = null;
   private startX = 0;
   private startY = 0;
+  private anchorX = 0;
   private baseFraction = 0;
   private travel = 1;
   private samples: { x: number; t: number }[] = [];
+  private lastMoveTime = 0;
+  private lastMovedX = 0;
+  private lastVelocity = 0;
+  private interruptedMidFlight = false;
 
   private frameListeners = new Set<(state: DrawerGestureState) => void>();
   private settledListeners = new Set<() => void>();
@@ -101,7 +119,10 @@ export class DrawerGestureController {
     fraction: this.fractionRef.current,
     open: this.openState,
     dragging: this.dragging,
+    velocity: this.lastVelocity,
   });
+
+  readonly getPhase = (): DrawerGesturePhase => this.phase;
 
   readonly isOpen = (): boolean => this.openState;
 
@@ -121,10 +142,21 @@ export class DrawerGestureController {
     };
   };
 
-  /** For the hamburger button, the scrim, and Esc. Abandons any drag in flight. */
+  /**
+   * Catch a mid-flight spring animation at its exact rendered fraction before
+   * feeding the interrupting `pointerDown`. The next drag continues seamlessly
+   * from `liveFraction` with zero jump.
+   */
+  readonly interruptAt = (liveFraction: number): void => {
+    const clamped = clampFraction(liveFraction);
+    this.fractionRef.current = clamped;
+    this.interruptedMidFlight = clamped > 0 && clamped < 1;
+  };
+
+  /** For the avatar button, the scrim, and Esc. Abandons any drag in flight. */
   readonly setOpen = (open: boolean): void => {
     this.reset();
-    this.settle(open);
+    this.settle(open, 0);
   };
 
   /**
@@ -133,18 +165,25 @@ export class DrawerGestureController {
    * or the shelf stops scrolling. A true here is still not a claim: the drawer
    * only starts moving once `pointerMove` clears the direction lock.
    */
-  readonly pointerDown = (event: DrawerPointerInput): boolean => {
+  readonly pointerDown = (event: DrawerPointerInput, options?: DrawerPointerDownOptions): boolean => {
     if (this.activePointer !== null) return false;
-    // Opening is edge-only, because the middle of the shelf is spoken for by
-    // future horizontal gestures. Closing takes any start point on the drawer.
-    if (!this.openState && event.clientX >= DRAWER_EDGE_ZONE_PX) return false;
+    // Opening is edge-only by default; callers can opt into full-stage swipes
+    // outside horizontal scrollers, and a mid-flight animation can always be caught.
+    if (!this.openState && !this.interruptedMidFlight && !options?.allowAnywhere && event.clientX >= DRAWER_EDGE_ZONE_PX) {
+      return false;
+    }
 
+    const now = this.clock();
     this.phase = "candidate";
     this.activePointer = event.pointerId;
     this.startX = event.clientX;
     this.startY = event.clientY;
-    this.baseFraction = this.openState ? 1 : 0;
-    this.samples = [{ x: event.clientX, t: this.clock() }];
+    this.anchorX = event.clientX;
+    this.baseFraction = this.interruptedMidFlight ? this.fractionRef.current : (this.openState ? 1 : 0);
+    this.lastMoveTime = now;
+    this.lastMovedX = event.clientX;
+    this.lastVelocity = 0;
+    this.samples = [{ x: event.clientX, t: now }];
     return true;
   };
 
@@ -165,26 +204,45 @@ export class DrawerGestureController {
       }
       if (Math.abs(dx) < DRAWER_HORIZONTAL_CLAIM_PX) return;
       if (Math.abs(dx) < Math.abs(dy) * DRAWER_DIRECTION_DOMINANCE) return;
+      // At a resting boundary, ignore gestures moving further past the wall so
+      // a leftward swipe on closed Home or rightward drag on open Desk stays inert.
+      if ((this.baseFraction <= 0 && dx < 0) || (this.baseFraction >= 1 && dx > 0)) {
+        this.phase = "rejected";
+        return;
+      }
       this.phase = "dragging";
       this.dragging = true;
+      this.interruptedMidFlight = false;
       this.travel = Math.max(1, this.width());
+      // Compensate for the horizontal claim slop so the drawer glides out from
+      // 0px without snapping forward 8px on the first frame.
+      const slop = Math.min(Math.abs(dx), DRAWER_HORIZONTAL_CLAIM_PX);
+      this.anchorX = this.startX + Math.sign(dx) * slop;
+      const effectiveDx = event.clientX - this.anchorX;
+      this.write(clampFraction(this.baseFraction + effectiveDx / this.travel), true);
+      return;
     }
 
-    // Measured from the original touch point, not from where the claim landed,
-    // so the drawer's edge stays under the finger that pulled it out.
-    this.write(clampFraction(this.baseFraction + dx / this.travel));
+    const effectiveDx = event.clientX - this.anchorX;
+    this.write(clampFraction(this.baseFraction + effectiveDx / this.travel));
   };
 
   readonly pointerUp = (event: DrawerPointerInput): void => {
     if (event.pointerId !== this.activePointer) return;
     if (this.phase !== "dragging") {
+      const wasMidFlight = this.interruptedMidFlight;
+      const liveFraction = this.fractionRef.current;
       this.reset();
+      if (wasMidFlight) {
+        this.settle(liveFraction >= DRAWER_POSITION_THRESHOLD, 0);
+      }
       return;
     }
-    this.pushSample(event.clientX);
-    const target = this.settleTarget();
+    const now = this.clock();
+    const velocity = this.recentVelocity(now, event.clientX);
+    const target = this.settleTarget(velocity);
     this.reset();
-    this.settle(target);
+    this.settle(target, velocity);
   };
 
   /**
@@ -194,10 +252,10 @@ export class DrawerGestureController {
    */
   readonly pointerCancel = (event: DrawerPointerInput): void => {
     if (event.pointerId !== this.activePointer) return;
-    const wasDragging = this.phase === "dragging";
+    const wasDragging = this.phase === "dragging" || this.interruptedMidFlight;
     const fraction = this.fractionRef.current;
     this.reset();
-    if (wasDragging) this.settle(fraction >= DRAWER_POSITION_THRESHOLD);
+    if (wasDragging) this.settle(fraction >= DRAWER_POSITION_THRESHOLD, 0);
   };
 
   /**
@@ -205,46 +263,58 @@ export class DrawerGestureController {
    * travelled 30% of the way falls back closed, which reads as the drawer
    * ignoring the gesture rather than as a threshold being missed.
    */
-  private settleTarget(): boolean {
-    const velocity = this.recentVelocity();
-    if (velocity !== null && Math.abs(velocity) >= DRAWER_FLICK_VELOCITY_PX_PER_MS) return velocity > 0;
+  private settleTarget(velocity: number): boolean {
+    if (Math.abs(velocity) >= DRAWER_FLICK_VELOCITY_PX_PER_MS) return velocity > 0;
     return this.fractionRef.current >= DRAWER_POSITION_THRESHOLD;
   }
 
-  private recentVelocity(): number | null {
+  private recentVelocity(now: number, releaseX: number): number {
+    if (Math.abs(releaseX - this.lastMovedX) >= 0.5) {
+      this.pushSampleAt(releaseX, now);
+    }
+    // Finger held still past the stale window before lifting: decay to zero so
+    // an earlier fast sweep cannot launch the drawer after the user paused.
+    if (now - this.lastMoveTime > DRAWER_VELOCITY_STALE_MS) return 0;
     const last = this.samples[this.samples.length - 1];
-    if (!last || this.samples.length < 2) return null;
-    const cutoff = last.t - DRAWER_VELOCITY_WINDOW_MS;
+    if (!last || this.samples.length < 2) return 0;
+    const cutoff = now - DRAWER_VELOCITY_WINDOW_MS;
     let first = this.samples[this.samples.length - 2];
     for (let i = this.samples.length - 2; i >= 0; i--) {
       if (this.samples[i].t < cutoff) break;
       first = this.samples[i];
     }
-    const elapsed = last.t - first.t;
-    if (elapsed <= 0) return null;
+    const elapsed = Math.max(now, last.t) - first.t;
+    if (elapsed <= 0) return 0;
     return (last.x - first.x) / elapsed;
   }
 
   private pushSample(x: number) {
-    const t = this.clock();
+    this.pushSampleAt(x, this.clock());
+  }
+
+  private pushSampleAt(x: number, t: number) {
     this.samples.push({ x, t });
-    // Keep one sample beyond the window, so a gesture that pauses and then
-    // releases still has two points to divide.
+    if (Math.abs(x - this.lastMovedX) >= 0.5) {
+      this.lastMoveTime = t;
+      this.lastMovedX = x;
+    }
     while (this.samples.length > 2 && this.samples[1].t < t - DRAWER_VELOCITY_WINDOW_MS) {
       this.samples.shift();
     }
   }
 
-  private write(fraction: number) {
-    if (fraction === this.fractionRef.current) return;
+  private write(fraction: number, forceEmit = false) {
+    if (!forceEmit && fraction === this.fractionRef.current) return;
     this.fractionRef.current = fraction;
+    this.lastVelocity = 0;
     this.emit();
   }
 
-  private settle(open: boolean) {
+  private settle(open: boolean, velocity: number) {
     const flipped = open !== this.openState;
     this.openState = open;
     this.dragging = false;
+    this.lastVelocity = velocity;
     this.fractionRef.current = open ? 1 : 0;
     this.emit();
     if (flipped) for (const listener of this.settledListeners) listener();
@@ -253,6 +323,7 @@ export class DrawerGestureController {
   private reset() {
     this.phase = "idle";
     this.activePointer = null;
+    this.interruptedMidFlight = false;
     this.samples = [];
   }
 
@@ -284,6 +355,8 @@ export function useDrawerGesture(config: DrawerGestureConfig) {
       fractionRef: controller.fractionRef,
       subscribe: controller.subscribe,
       getState: controller.getState,
+      getPhase: controller.getPhase,
+      interruptAt: controller.interruptAt,
       setOpen: controller.setOpen,
       /** Returns false when the drawer wants nothing to do with this pointer — leave it alone. */
       onPointerDown: controller.pointerDown,

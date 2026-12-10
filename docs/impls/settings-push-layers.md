@@ -63,14 +63,24 @@ maple 于 2026-12-08 选定方案 1「推页桌面 · 满屏接力」（对照�
 `design-settings-drawer/index.html`），去掉手机侧边栏里与底部标签栏和首页
 `ShelfChips` 重复的五个工作区入口与书架分组，让左边缘右滑直接露出设置首页：
 
-- **推页桌面（`PhoneDrawer.tsx` + `phone-drawer-motion.ts`）**：在手机端首页的
-  五个底部标签页（首页、生词本、笔记、讨论、阅读记录）任意一页，从左缘 20 px
+- **推页桌面（`PhoneDrawer.tsx` + `phone-drawer-motion.ts` + `useDrawerGesture.ts`）**：在手机端首页的
+  五个底部标签页（首页、生词本、笔记、讨论、阅读记录）任意一页，从左缘 20 px 或主舞台任意非横滚区域
   右滑，或点击首页右上角头像按钮，主舞台（含浮动标签栏）跟手向右推开并缩成
   `scale(0.92)`、`24px` 圆角、带暖棕阴影的纸卡（393 px 屏宽下推至 `x=312px`，
-  右侧露边 `81px`），底下直接露出 `.settings-scope` 设置桌面。松手回弹或落位用
-  `--motion-base` + `--spring-smooth`（打开）与 `DRAWER_SETTLE_MS` +
-  `--ease-out-soft`（合回）；`prefers-reduced-motion: reduce` 下不缩放、不位移，
-  仅以 `--motion-instant` 线性淡入。
+  右侧露边 `81px`），底下直接露出 `.settings-scope` 设置桌面。
+  - **纯 GPU 合成层驱动**：激活期间仅由静态类 `.phone-drawer-stage-elevated` 持有 `24px`
+    圆角与阴影，拖拽与弹簧每帧只更新 `transform: translate3d(...) scale(...)`（二级页接力
+    使用独立遮罩 `.phone-drawer-desk-scrim` 的 `opacity` 替代 `filter: brightness(...)`），
+    并把手势合并到 `requestAnimationFrame`，全程零 `border-radius`/`filter` 逐帧重绘与零强制回流
+    （`LargeTitleBar` 的 `MutationObserver` 同步忽略不涉及 `display: none` 切换的 `style` 变更）。
+  - **触摸优先与物理跟手**：移动端通过 `touchstart`（passive）+ 动态挂载/失活即拆的
+    `{ passive: false }` `touchmove` 在 8 px 方向锁确立后接管并 `preventDefault()`，避免
+    iOS `WKWebView` `pointercancel` 断触且不阻塞纵向滚动；锁点扣除起手死区实现 0 px 跳变起手；
+    松手使用 80 ms 停顿衰减窗口测速并交由解析临界阻尼弹簧（`stepCriticallyDampedSpring`，
+    $\zeta = 1.0$）继承初速度收敛，动画途中任意时刻触摸均可原地抓停接管；
+    `prefers-reduced-motion: reduce` 下不缩放、不位移，仅以 `--motion-instant` 线性淡入。
+  - **零拖拽中重渲染**：设置摘要在挂载时批量预热并在关闭后/返回时单次合并刷新，不闪骨架屏；
+    `SettingsModal` 预加载与初始焦点测量推迟到开启动画落位之后。
 - **顶部头像与分组**：设置桌面顶部左侧为「设置」，右侧为头像和显示名称胶囊（点击
   进入「通用」并聚焦「显示名称」输入框）；下方三组七行复用 `SETTINGS_HOME_GROUPS`
   与平台可用性过滤，右侧实时显示语言、CEFR 等级、AI 连接状态与同步开关，取值与

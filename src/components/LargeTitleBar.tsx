@@ -42,11 +42,32 @@ export default function LargeTitleBar() {
     };
 
     attach();
-    // Pages mount their heading late (data loads, tabs swap it), so keep looking.
-    const mutations = new MutationObserver(attach);
     // Attributes too: switching back to a workspace already visited only
     // flips its container's display (React <Activity>), no node is added.
-    mutations.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "hidden"] });
+    // Ignore unrelated inline style mutations (e.g. 60/120Hz transform drags)
+    // so animations never trigger `findLargeTitle` / `getClientRects()` reflows.
+    const hasDisplayNone = (style: string | null) => style !== null && /display\s*:\s*none/i.test(style);
+    const mutations = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === "childList" || record.attributeName === "hidden") {
+          attach();
+          return;
+        }
+        if (record.attributeName === "style" && record.target instanceof Element) {
+          if (hasDisplayNone(record.oldValue) !== hasDisplayNone(record.target.getAttribute("style"))) {
+            attach();
+            return;
+          }
+        }
+      }
+    });
+    mutations.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeOldValue: true,
+      attributeFilter: ["style", "hidden"],
+    });
     // Any scroller can move, but only the one carrying the large title runs
     // under the status bar; a page whose title sits in a fixed header (notes,
     // discussions) scrolls a list below it and must not get the fade.
