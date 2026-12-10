@@ -27,24 +27,31 @@ use rusqlite::{params, OptionalExtension, Transaction};
 
 use crate::calibration;
 use crate::commands::lookup_history::normalize;
-use crate::commands::vocab::{create_watchlist_word_from_glance, set_auto_mastery};
+use crate::commands::vocab::{
+    create_watchlist_word_from_glance, defer_vocab_review_from_reading, set_auto_mastery,
+    set_auto_mastery_with_srs, ReadingSrsUpdate,
+};
 use crate::error::AppResult;
 use crate::sync::events::EventBody;
 
 use super::{
-    apply_exposures, apply_lookup, ChapterExposures, Exposure, ExposureBatch, Lookup, LookupKind,
+    apply_exposures, apply_lookup, evaluate_reading_srs_deferral, ChapterExposures, Exposure,
+    ExposureBatch, LastReadingDeferral, Lookup, LookupKind, ReadingSrsDeferral, ReadingSrsInput,
     Tier, WordState, GLANCE_DEDUPE_WINDOW_MS, GLANCE_ENTRY_THRESHOLD, REASON_EXPOSURE_PROMOTION,
-    REASON_GLANCE_ENTRY, REASON_LOOKUP_DEMOTION, REASON_REPEAT_LOOKUP_DEMOTION,
+    REASON_GLANCE_ENTRY, REASON_LOOKUP_DEMOTION, REASON_READING_SRS_DEFERRAL,
+    REASON_REPEAT_LOOKUP_DEMOTION,
 };
 
 /// One `reading_word_exposures` row with unscored occurrences on it.
 struct PendingRow {
     id: String,
+    chapter: String,
     normalized_word: String,
     encounter_count: i64,
     scored_encounter_count: i64,
     lookup_active_count: i64,
     scored_lookup_active_count: i64,
+    last_seen_at: i64,
 }
 
 impl PendingRow {
@@ -87,6 +94,19 @@ impl PendingRow {
 
 /// A vocabulary row this book's exposures can be scored against.
 struct VocabTarget {
+    id: String,
+    tier: Tier,
+    mastery: String,
+    is_confirmed: bool,
+    next_review_at: Option<i64>,
+    review_interval_days: i64,
+    last_reviewed_at: Option<i64>,
+    fsrs_stability: Option<f64>,
+    has_fsrs_difficulty: bool,
+}
+
+/// Slim target used by the lookup demotion path, which only moves tiers.
+struct LookupTarget {
     id: String,
     tier: Tier,
     mastery: String,
@@ -154,9 +174,53 @@ pub fn score_book_exposures(
                 chapters: rows.iter().map(|row| row.to_chapter_exposures()).collect(),
             };
             let decision = apply_exposures(&state, &batch);
+            let latest_exposure_at = rows
+                .iter()
+                .map(|row| row.last_seen_at)
+                .max()
+                .unwrap_or(now);
+            let latest_chapter = rows
+                .iter()
+                .max_by_key(|row| row.last_seen_at)
+                .map(|row| row.chapter.as_str())
+                .filter(|chapter| !chapter.is_empty());
+            let chapters: Vec<&str> = rows.iter().map(|row| row.chapter.as_str()).collect();
+            let srs_deferral = if target.is_confirmed && target.next_review_at.is_some() {
+                let last_deferral = load_last_reading_deferral(tx, &target.id)?;
+                evaluate_reading_srs_deferral(
+                    &ReadingSrsInput {
+                        is_confirmed: target.is_confirmed,
+                        next_review_at: target.next_review_at,
+                        review_interval_days: target.review_interval_days,
+                        last_reviewed_at: target.last_reviewed_at,
+                        fsrs_stability: target.fsrs_stability,
+                        has_fsrs_difficulty: target.has_fsrs_difficulty,
+                        promoted_to: decision.changed.then_some(decision.tier),
+                        latest_exposure_at,
+                    },
+                    &chapters,
+                    last_deferral.as_ref(),
+                    now,
+                )
+            } else {
+                None
+            };
+            let srs_update = srs_deferral.map(|deferral| ReadingSrsUpdate {
+                next_review_at: deferral.next_review_at,
+                review_interval_days: deferral.review_interval_days,
+                fsrs_stability: deferral.fsrs_stability,
+            });
             if decision.changed {
-                let detail = exposure_detail(tx, &book_title, book_id, word)?;
-                set_auto_mastery(
+                let detail = exposure_detail(
+                    tx,
+                    &book_title,
+                    book_id,
+                    word,
+                    latest_chapter,
+                    latest_exposure_at,
+                    srs_deferral.as_ref(),
+                )?;
+                set_auto_mastery_with_srs(
                     tx,
                     events,
                     &target.id,
@@ -164,10 +228,28 @@ pub fn score_book_exposures(
                     decision.tier.as_str(),
                     REASON_EXPOSURE_PROMOTION,
                     &detail,
+                    srs_update,
                     now,
                     device,
                 )?;
                 changed += 1;
+            } else if let (Some(deferral), Some(update)) = (srs_deferral, srs_update) {
+                let detail = reading_srs_deferral_detail(
+                    &book_title,
+                    latest_chapter,
+                    latest_exposure_at,
+                    &deferral,
+                );
+                defer_vocab_review_from_reading(
+                    tx,
+                    events,
+                    &target.id,
+                    update,
+                    REASON_READING_SRS_DEFERRAL,
+                    &detail,
+                    now,
+                    device,
+                )?;
             }
             save_progress(tx, &target.id, decision.credit, &state, now)?;
         }
@@ -418,7 +500,7 @@ fn load_lookup_targets(
     book_id: &str,
     lookup_text: &str,
     normalized: &str,
-) -> AppResult<Vec<VocabTarget>> {
+) -> AppResult<Vec<LookupTarget>> {
     let mut stmt = tx.prepare(
         "SELECT id, word, mastery FROM vocab_words
           WHERE word COLLATE NOCASE IN (?1, ?2)
@@ -436,7 +518,7 @@ fn load_lookup_targets(
     Ok(rows
         .into_iter()
         .filter_map(|(id, _, mastery)| {
-            Tier::from_db_str(&mastery).map(|tier| VocabTarget { id, tier, mastery })
+            Tier::from_db_str(&mastery).map(|tier| LookupTarget { id, tier, mastery })
         })
         .collect())
 }
@@ -500,6 +582,9 @@ fn exposure_detail(
     book_title: &Option<String>,
     book_id: &str,
     word: &str,
+    latest_chapter: Option<&str>,
+    latest_exposure_at: i64,
+    srs_deferral: Option<&ReadingSrsDeferral>,
 ) -> AppResult<String> {
     let sightings = load_sightings(tx, book_id, word)?;
     let exposures: i64 = sightings.iter().map(|row| row.encounters).sum();
@@ -514,7 +599,92 @@ fn exposure_detail(
     }
     detail.insert("exposures".to_string(), exposures.into());
     detail.insert("distinct_days".to_string(), distinct_days.into());
+    if let Some(deferral) = srs_deferral {
+        if let Some(chapter) = latest_chapter {
+            detail.insert("chapter".to_string(), chapter.to_string().into());
+        }
+        detail.insert("exposure_at".to_string(), latest_exposure_at.into());
+        detail.insert(
+            "previous_next_review_at".to_string(),
+            deferral.previous_next_review_at.into(),
+        );
+        detail.insert("next_review_at".to_string(), deferral.next_review_at.into());
+        detail.insert(
+            "srs_deferred_days".to_string(),
+            deferral.deferred_days.into(),
+        );
+    }
     Ok(serde_json::Value::Object(detail).to_string())
+}
+
+fn reading_srs_deferral_detail(
+    book_title: &Option<String>,
+    latest_chapter: Option<&str>,
+    latest_exposure_at: i64,
+    deferral: &ReadingSrsDeferral,
+) -> String {
+    let mut detail = serde_json::Map::new();
+    detail.insert(
+        "reason".to_string(),
+        REASON_READING_SRS_DEFERRAL.to_string().into(),
+    );
+    if let Some(title) = book_title {
+        detail.insert("book_title".to_string(), title.clone().into());
+    }
+    if let Some(chapter) = latest_chapter {
+        detail.insert("chapter".to_string(), chapter.to_string().into());
+    }
+    detail.insert("exposure_at".to_string(), latest_exposure_at.into());
+    detail.insert(
+        "previous_next_review_at".to_string(),
+        deferral.previous_next_review_at.into(),
+    );
+    detail.insert("next_review_at".to_string(), deferral.next_review_at.into());
+    detail.insert("deferred_days".to_string(), deferral.deferred_days.into());
+    serde_json::Value::Object(detail).to_string()
+}
+
+/// Reads the most recent reading-driven SRS deferral recorded in
+/// `mastery_events` for this word so the cooldown/chapter gate works without
+/// adding a new schema column.
+fn load_last_reading_deferral(
+    tx: &Transaction<'_>,
+    vocab_word_id: &str,
+) -> AppResult<Option<LastReadingDeferral>> {
+    let mut stmt = tx.prepare(
+        "SELECT detail FROM mastery_events
+          WHERE vocab_word_id = ?1
+            AND reason IN (?2, ?3)
+          ORDER BY created_at DESC, rowid DESC
+          LIMIT 5",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            vocab_word_id,
+            REASON_READING_SRS_DEFERRAL,
+            REASON_EXPOSURE_PROMOTION,
+        ],
+        |row| row.get::<_, String>(0),
+    )?;
+    for row in rows {
+        let raw = row?;
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(exposure_at) = parsed.get("exposure_at").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        let chapter = parsed
+            .get("chapter")
+            .and_then(|v| v.as_str())
+            .filter(|ch| !ch.is_empty())
+            .map(str::to_string);
+        return Ok(Some(LastReadingDeferral {
+            exposure_at,
+            chapter,
+        }));
+    }
+    Ok(None)
 }
 
 /// Everything one word's rows across a book remember about when it was met.
@@ -584,8 +754,8 @@ fn local_day(at_ms: i64) -> String {
 
 fn load_pending(tx: &Transaction<'_>, book_id: &str) -> AppResult<Vec<PendingRow>> {
     let mut stmt = tx.prepare(
-        "SELECT id, normalized_word, encounter_count, scored_encounter_count,
-                encounters_on_lookup_active_screen, scored_lookup_active_count
+        "SELECT id, chapter, normalized_word, encounter_count, scored_encounter_count,
+                encounters_on_lookup_active_screen, scored_lookup_active_count, last_seen_at
            FROM reading_word_exposures
           WHERE book_id = ?1 AND encounter_count > scored_encounter_count
           ORDER BY chapter, normalized_word",
@@ -594,32 +764,36 @@ fn load_pending(tx: &Transaction<'_>, book_id: &str) -> AppResult<Vec<PendingRow
         .query_map(params![book_id], |row| {
             Ok(PendingRow {
                 id: row.get("id")?,
+                chapter: row.get("chapter")?,
                 normalized_word: row.get("normalized_word")?,
                 encounter_count: row.get("encounter_count")?,
                 scored_encounter_count: row.get("scored_encounter_count")?,
                 lookup_active_count: row.get("encounters_on_lookup_active_screen")?,
                 scored_lookup_active_count: row.get("scored_lookup_active_count")?,
+                last_seen_at: row.get("last_seen_at")?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-/// The book's vocabulary rows, keyed by the same normalization the exposure
-/// rows already went through.
+/// Vocabulary rows this book's exposures can score against: every row from
+/// this book (confirmed or watchlist), plus confirmed vocabulary from other
+/// books so reading naturally relieves SRS debt across the whole library.
 ///
-/// Two saved rows can normalize to one key (`"Quiet"` and `"quiet,"`). The
-/// oldest wins, because that is the row the rest of the app treats as the
-/// entry — and because a stable rule matters more here than which rule: every
-/// tier written through `set_auto_mastery` is copied to the word's siblings
-/// anyway, so the two rows do not end up disagreeing.
+/// Two saved rows can normalize to one key (`"Quiet"` and `"quiet,"`). This
+/// book's own row wins first, then confirmed rows, then oldest — every tier
+/// and schedule write propagates to siblings anyway, so copies never diverge.
 fn load_vocab_targets(
     tx: &Transaction<'_>,
     book_id: &str,
 ) -> AppResult<HashMap<String, VocabTarget>> {
     let mut stmt = tx.prepare(
-        "SELECT id, word, mastery FROM vocab_words
-          WHERE book_id = ?1 ORDER BY created_at ASC, id ASC",
+        "SELECT id, word, mastery, list_status, next_review_at,
+                review_interval_days, last_reviewed_at, fsrs_stability, fsrs_difficulty
+           FROM vocab_words
+          WHERE book_id = ?1 OR list_status = 'confirmed'
+          ORDER BY (book_id = ?1) DESC, (list_status = 'confirmed') DESC, created_at ASC, id ASC",
     )?;
     let mut targets: HashMap<String, VocabTarget> = HashMap::new();
     let rows = stmt.query_map(params![book_id], |row| {
@@ -627,18 +801,42 @@ fn load_vocab_targets(
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+            row.get::<_, Option<f64>>(7)?,
+            row.get::<_, Option<f64>>(8)?.is_some(),
         ))
     })?;
     for row in rows {
-        let (id, word, mastery) = row?;
+        let (
+            id,
+            word,
+            mastery,
+            list_status,
+            next_review_at,
+            review_interval_days,
+            last_reviewed_at,
+            fsrs_stability,
+            has_fsrs_difficulty,
+        ) = row?;
         // An unparseable tier means something upstream is wrong; scoring it
         // as brand new would quietly overwrite whatever it really was.
         let Some(tier) = Tier::from_db_str(&mastery) else {
             continue;
         };
-        targets
-            .entry(normalize(&word))
-            .or_insert(VocabTarget { id, tier, mastery });
+        targets.entry(normalize(&word)).or_insert(VocabTarget {
+            id,
+            tier,
+            mastery,
+            is_confirmed: list_status == "confirmed",
+            next_review_at,
+            review_interval_days,
+            last_reviewed_at,
+            fsrs_stability,
+            has_fsrs_difficulty,
+        });
     }
     Ok(targets)
 }
@@ -745,3 +943,297 @@ impl WordState {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reading_srs_store_tests {
+    use rusqlite::params;
+
+    use crate::commands::reading_behavior::{
+        record_reading_behavior_batch_inner, ScreenExposureInput,
+    };
+    use crate::commands::vocab::query_vocab_due;
+    use crate::db::Db;
+    use crate::mastery::{DAY_MS, MASTERED_CONSOLIDATION_DAYS, REASON_READING_SRS_DEFERRAL};
+    use crate::sync::writer::SyncWriter;
+
+    fn setup() -> (tempfile::TempDir, Db, SyncWriter) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let sync = SyncWriter::new("dev-test".to_string());
+        let now = crate::time::now_ms();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO books
+                    (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES
+                    ('book-1', 'Quiet Book', 'Author', 'book1.epub', 'reading', 10, {now}, {now}),
+                    ('book-2', 'Second Book', 'Author', 'book2.epub', 'reading', 5, {now}, {now});"
+            ))
+            .unwrap();
+        (dir, db, sync)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_vocab(
+        db: &Db,
+        id: &str,
+        book_id: &str,
+        word: &str,
+        mastery: &str,
+        list_status: &str,
+        next_review_at: Option<i64>,
+        review_interval_days: i64,
+        last_reviewed_at: Option<i64>,
+        fsrs_stability: Option<f64>,
+        fsrs_difficulty: Option<f64>,
+    ) {
+        let now = crate::time::now_ms();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO vocab_words
+                    (id, book_id, word, definition, mastery, list_status, review_count,
+                     next_review_at, review_interval_days, last_reviewed_at,
+                     fsrs_stability, fsrs_difficulty, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'a definition', ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                params![
+                    id,
+                    book_id,
+                    word,
+                    mastery,
+                    list_status,
+                    next_review_at,
+                    review_interval_days,
+                    last_reviewed_at,
+                    fsrs_stability,
+                    fsrs_difficulty,
+                    now,
+                ],
+            )
+            .unwrap();
+    }
+
+    fn screen(
+        book_id: &str,
+        chapter: &str,
+        words: &[&str],
+        started_at: i64,
+    ) -> ScreenExposureInput {
+        ScreenExposureInput {
+            book_id: book_id.to_string(),
+            chapter: Some(chapter.to_string()),
+            cfi: None,
+            started_at,
+            ended_at: started_at + 60_000,
+            operation_count: 1,
+            lookup_count: 0,
+            word_count: words.len() as i64,
+            words: words.iter().map(|w| w.to_string()).collect(),
+            looked_up_words: Vec::new(),
+        }
+    }
+
+    fn srs_fields(db: &Db, id: &str) -> (String, Option<i64>, i64, Option<f64>) {
+        db.reader()
+            .query_row(
+                "SELECT mastery, next_review_at, review_interval_days, fsrs_stability
+                   FROM vocab_words WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn natural_promotion_to_mastered_clears_overdue_srs_debt_for_60_days() {
+        let (_dir, db, sync) = setup();
+        let now = crate::time::now_ms();
+        seed_vocab(
+            &db,
+            "v1",
+            "book-1",
+            "ephemeral",
+            "familiar",
+            "confirmed",
+            Some(now - 2 * DAY_MS),
+            7,
+            Some(now - 9 * DAY_MS),
+            Some(10.0),
+            Some(4.5),
+        );
+        assert_eq!(query_vocab_due(&db).unwrap().len(), 1);
+
+        // 8 chapters without lookup promote familiar -> mastered.
+        for idx in 0..8 {
+            let chapter = format!("Chapter {}", idx + 1);
+            let started_at = now - 8 * DAY_MS + idx * DAY_MS;
+            record_reading_behavior_batch_inner(
+                &[screen("book-1", &chapter, &["ephemeral"], started_at)],
+                &db,
+                &sync,
+            )
+            .unwrap();
+        }
+
+        let (mastery, next_review_at, interval_days, stability) = srs_fields(&db, "v1");
+        assert_eq!(mastery, "mastered");
+        assert!(
+            next_review_at.unwrap() >= now + (MASTERED_CONSOLIDATION_DAYS - 1) * DAY_MS,
+            "promoted mastered word should move out to long consolidation window"
+        );
+        assert!(interval_days >= MASTERED_CONSOLIDATION_DAYS);
+        assert_eq!(stability, Some(60.0));
+        assert!(
+            query_vocab_due(&db).unwrap().is_empty(),
+            "promoted mastered word must no longer appear in today's due queue"
+        );
+    }
+
+    #[test]
+    fn valid_exposure_on_due_confirmed_word_defers_schedule_and_audits_without_lowering_stability() {
+        let (_dir, db, sync) = setup();
+        let now = crate::time::now_ms();
+        let due_at = now - DAY_MS;
+        let last_reviewed = now - 11 * DAY_MS;
+        seed_vocab(
+            &db,
+            "v1",
+            "book-1",
+            "luminous",
+            "learning",
+            "confirmed",
+            Some(due_at),
+            10,
+            Some(last_reviewed),
+            Some(35.0),
+            Some(4.0),
+        );
+        // Sibling in book-2 should receive the same deferred schedule.
+        seed_vocab(
+            &db,
+            "v2",
+            "book-2",
+            "luminous",
+            "learning",
+            "confirmed",
+            Some(due_at),
+            10,
+            Some(last_reviewed),
+            Some(35.0),
+            Some(4.0),
+        );
+
+        record_reading_behavior_batch_inner(
+            &[screen("book-1", "Chapter 4", &["luminous"], now - 30_000)],
+            &db,
+            &sync,
+        )
+        .unwrap();
+
+        let (m1, next1, interval1, stab1) = srs_fields(&db, "v1");
+        let (_, next2, _, _) = srs_fields(&db, "v2");
+        assert_eq!(m1, "learning");
+        assert!(next1.unwrap() >= now + 4 * DAY_MS);
+        assert_eq!(next1, next2, "sibling row must inherit deferred due date");
+        assert_eq!(interval1, 10);
+        assert_eq!(stab1, Some(35.0), "high fsrs_stability must not decrease");
+        assert!(query_vocab_due(&db).unwrap().is_empty());
+
+        let events = crate::commands::mastery_events::list_mastery_events_for(&db, "v1").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].reason, REASON_READING_SRS_DEFERRAL);
+        let detail: serde_json::Value = serde_json::from_str(&events[0].detail).unwrap();
+        assert_eq!(detail["chapter"], "Chapter 4");
+        assert_eq!(detail["deferred_days"], 5);
+    }
+
+    #[test]
+    fn skimmed_screen_or_watchlist_word_never_defers_srs_schedule() {
+        let (_dir, db, sync) = setup();
+        let now = crate::time::now_ms();
+        let due_at = now - DAY_MS;
+        seed_vocab(
+            &db,
+            "v-confirmed",
+            "book-1",
+            "brisk",
+            "learning",
+            "confirmed",
+            Some(due_at),
+            6,
+            Some(now - 7 * DAY_MS),
+            Some(6.0),
+            Some(5.0),
+        );
+        seed_vocab(
+            &db,
+            "v-watch",
+            "book-1",
+            "watchword",
+            "learning",
+            "watchlist",
+            Some(due_at),
+            6,
+            Some(now - 7 * DAY_MS),
+            Some(6.0),
+            Some(5.0),
+        );
+
+        // Skimmed page (400 words in 1s -> 24,000 wpm > ABSOLUTE_MAX_WPM) must not defer confirmed word.
+        record_reading_behavior_batch_inner(
+            &[ScreenExposureInput {
+                word_count: 400,
+                ended_at: now - 59_000,
+                ..screen("book-1", "Chapter 1", &["brisk"], now - 60_000)
+            }],
+            &db,
+            &sync,
+        )
+        .unwrap();
+        assert_eq!(srs_fields(&db, "v-confirmed").1, Some(due_at));
+
+        // Normal exposure on a watchlist word must not defer SRS either.
+        record_reading_behavior_batch_inner(
+            &[screen("book-1", "Chapter 1", &["watchword"], now - 60_000)],
+            &db,
+            &sync,
+        )
+        .unwrap();
+        assert_eq!(srs_fields(&db, "v-watch").1, Some(due_at));
+    }
+
+    #[test]
+    fn reading_in_second_book_relieves_due_confirmed_word_saved_in_first_book() {
+        let (_dir, db, sync) = setup();
+        let now = crate::time::now_ms();
+        let due_at = now - DAY_MS;
+        seed_vocab(
+            &db,
+            "v1",
+            "book-1",
+            "serene",
+            "familiar",
+            "confirmed",
+            Some(due_at),
+            8,
+            Some(now - 9 * DAY_MS),
+            Some(12.0),
+            Some(4.0),
+        );
+
+        // Encountered cleanly in book-2 (where it was never explicitly saved).
+        record_reading_behavior_batch_inner(
+            &[screen("book-2", "Chapter 2", &["serene"], now - 30_000)],
+            &db,
+            &sync,
+        )
+        .unwrap();
+
+        let (_, next_due, _, _) = srs_fields(&db, "v1");
+        assert!(next_due.unwrap() >= now + 3 * DAY_MS);
+        assert!(query_vocab_due(&db).unwrap().is_empty());
+    }
+}

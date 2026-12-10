@@ -632,6 +632,16 @@ fn propagate_progress_to_siblings(
     Ok(())
 }
 
+/// Optional SRS schedule adjustment produced by valid non-lookup reading
+/// exposure ("Reading IS the SRS"). Travels through the existing
+/// [`EventBody::VocabMasterySet`] wire event with zero protocol changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ReadingSrsUpdate {
+    pub next_review_at: i64,
+    pub review_interval_days: i64,
+    pub fsrs_stability: Option<f64>,
+}
+
 /// Write a tier the reading-exposure engine decided, with its explanation.
 ///
 /// The engine lives in `crate::mastery::store` and decides *what* the tier
@@ -642,11 +652,12 @@ fn propagate_progress_to_siblings(
 /// answerable: `mastery_source = 'auto'` and the `detail` JSON the
 /// word-detail page builds its one sentence from.
 ///
+/// When `srs_update` is `None` (e.g. lookup demotion or glance entry),
 /// `next_review_at` and the whole FSRS block are read and written back
-/// untouched. Reading a word in a book is not an answer to a review card, so
-/// it must not move the review schedule; but `propagate_progress_to_siblings`
-/// copies the whole progress struct, so the current values have to travel
-/// with it or the siblings would be reset to nothing.
+/// untouched. When `srs_update` is `Some` (reading exposure promotion that
+/// also relieves SRS debt), the new `next_review_at`, `review_interval_days`,
+/// and non-decreasing `fsrs_stability` travel in the same `VocabMasterySet`
+/// event and propagate to siblings.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn set_auto_mastery(
     tx: &rusqlite::Transaction,
@@ -659,8 +670,35 @@ pub(crate) fn set_auto_mastery(
     now: i64,
     device: &str,
 ) -> AppResult<()> {
+    set_auto_mastery_with_srs(
+        tx,
+        events,
+        id,
+        previous_mastery,
+        mastery,
+        reason,
+        detail,
+        None,
+        now,
+        device,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_auto_mastery_with_srs(
+    tx: &rusqlite::Transaction,
+    events: &mut Vec<EventBody>,
+    id: &str,
+    previous_mastery: &str,
+    mastery: &str,
+    reason: &str,
+    detail: &str,
+    srs_update: Option<ReadingSrsUpdate>,
+    now: i64,
+    device: &str,
+) -> AppResult<()> {
     validate_mastery(mastery)?;
-    let (word, review, next_review_at) = tx.query_row_cached(
+    let (word, review, current_next_review_at) = tx.query_row_cached(
         "SELECT word, review_count, review_interval_days, last_reviewed_at,
                 last_review_rating, fsrs_stability, fsrs_difficulty, fsrs_version,
                 next_review_at
@@ -675,13 +713,46 @@ pub(crate) fn set_auto_mastery(
         },
     )?;
 
-    tx.execute_cached(
-        "UPDATE vocab_words
-         SET mastery = ?1, mastery_source = 'auto', mastery_reason = ?2,
-             updated_at = ?3, updated_by_device = ?4
-         WHERE id = ?5",
-        params![mastery, detail, now, device, id],
-    )?;
+    let (next_review_at, review_interval_days, fsrs_stability) = match srs_update {
+        Some(update) => {
+            tx.execute_cached(
+                "UPDATE vocab_words
+                 SET mastery = ?1, mastery_source = 'auto', mastery_reason = ?2,
+                     next_review_at = ?3, review_interval_days = ?4, fsrs_stability = ?5,
+                     updated_at = ?6, updated_by_device = ?7
+                 WHERE id = ?8",
+                params![
+                    mastery,
+                    detail,
+                    update.next_review_at,
+                    update.review_interval_days,
+                    update.fsrs_stability,
+                    now,
+                    device,
+                    id,
+                ],
+            )?;
+            (
+                Some(update.next_review_at),
+                update.review_interval_days,
+                update.fsrs_stability,
+            )
+        }
+        None => {
+            tx.execute_cached(
+                "UPDATE vocab_words
+                 SET mastery = ?1, mastery_source = 'auto', mastery_reason = ?2,
+                     updated_at = ?3, updated_by_device = ?4
+                 WHERE id = ?5",
+                params![mastery, detail, now, device, id],
+            )?;
+            (
+                current_next_review_at,
+                review.review_interval_days,
+                review.fsrs_stability,
+            )
+        }
+    };
     record_mastery_event(
         tx,
         id,
@@ -697,14 +768,98 @@ pub(crate) fn set_auto_mastery(
         mastery: mastery.to_string(),
         next_review_at,
         review_count: review.review_count,
-        review_interval_days: review.review_interval_days,
+        review_interval_days,
         last_reviewed_at: review.last_reviewed_at,
         last_review_rating: review.last_review_rating,
-        fsrs_stability: review.fsrs_stability,
+        fsrs_stability,
         fsrs_difficulty: review.fsrs_difficulty,
         fsrs_version: review.fsrs_version,
         mastery_source: "auto".to_string(),
         mastery_reason: Some(detail.to_string()),
+    };
+    events.push(EventBody::VocabMasterySet {
+        id: id.to_string(),
+        mastery: progress.mastery.clone(),
+        next_review_at: progress.next_review_at,
+        review_count: progress.review_count,
+        review_interval_days: progress.review_interval_days,
+        last_reviewed_at: progress.last_reviewed_at,
+        last_review_rating: progress.last_review_rating.clone(),
+        fsrs_stability: progress.fsrs_stability,
+        fsrs_difficulty: progress.fsrs_difficulty,
+        fsrs_version: progress.fsrs_version,
+        mastery_source: progress.mastery_source.clone(),
+        mastery_reason: progress.mastery_reason.clone(),
+    });
+    propagate_progress_to_siblings(tx, events, id, &word, &progress, now, device)
+}
+
+/// Defer a confirmed word's active SRS schedule after valid non-lookup reading
+/// exposure without changing its mastery tier or provenance.
+///
+/// Leaves `mastery`, `mastery_source`, `mastery_reason`, `review_count`,
+/// `last_reviewed_at`, `last_review_rating`, and `fsrs_difficulty` intact,
+/// appends an auditable `mastery_events` row (`reading_srs_deferral`), emits
+/// the existing `VocabMasterySet` sync event, and propagates to siblings.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn defer_vocab_review_from_reading(
+    tx: &rusqlite::Transaction,
+    events: &mut Vec<EventBody>,
+    id: &str,
+    srs_update: ReadingSrsUpdate,
+    reason: &str,
+    detail: &str,
+    now: i64,
+    device: &str,
+) -> AppResult<()> {
+    let (word, mastery, mastery_source, mastery_reason, review) = tx.query_row_cached(
+        "SELECT word, mastery, mastery_source, mastery_reason,
+                review_count, review_interval_days, last_reviewed_at,
+                last_review_rating, fsrs_stability, fsrs_difficulty, fsrs_version
+           FROM vocab_words WHERE id = ?1",
+        params![id],
+        |row| {
+            Ok((
+                row.get::<_, String>("word")?,
+                row.get::<_, String>("mastery")?,
+                row.get::<_, String>("mastery_source")?,
+                row.get::<_, Option<String>>("mastery_reason")?,
+                row_to_review_state(row)?,
+            ))
+        },
+    )?;
+
+    tx.execute_cached(
+        "UPDATE vocab_words
+         SET next_review_at = ?1, review_interval_days = ?2, fsrs_stability = ?3,
+             updated_at = ?4, updated_by_device = ?5
+         WHERE id = ?6",
+        params![
+            srs_update.next_review_at,
+            srs_update.review_interval_days,
+            srs_update.fsrs_stability,
+            now,
+            device,
+            id,
+        ],
+    )?;
+
+    record_mastery_event(
+        tx, id, &mastery, &mastery, "auto", reason, detail, now,
+    )?;
+
+    let progress = VocabProgress {
+        mastery,
+        next_review_at: Some(srs_update.next_review_at),
+        review_count: review.review_count,
+        review_interval_days: srs_update.review_interval_days,
+        last_reviewed_at: review.last_reviewed_at,
+        last_review_rating: review.last_review_rating,
+        fsrs_stability: srs_update.fsrs_stability,
+        fsrs_difficulty: review.fsrs_difficulty,
+        fsrs_version: review.fsrs_version,
+        mastery_source,
+        mastery_reason,
     };
     events.push(EventBody::VocabMasterySet {
         id: id.to_string(),
@@ -4741,6 +4896,130 @@ mod tests {
         assert_eq!(definition, "the second summary");
         assert_eq!(explanation.as_deref(), Some("the second paragraph"));
         assert_eq!(snapshot, Some(new_snapshot));
+    }
+
+    #[test]
+    fn defer_vocab_review_from_reading_propagates_to_siblings_and_keeps_tier_provenance() {
+        let (_dir, db, sync, a, b, other) = setup_sibling_db();
+        let now = 1_750_000_000_000_i64;
+        let last_reviewed = now - 8 * DAY_MS;
+        let old_due = now - DAY_MS;
+        let new_due = now + 7 * DAY_MS;
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE vocab_words
+                    SET mastery = 'familiar', mastery_source = 'auto',
+                        mastery_reason = '{\"reason\":\"exposure_promotion\"}',
+                        review_count = 2, review_interval_days = 7,
+                        next_review_at = ?1, last_reviewed_at = ?2,
+                        last_review_rating = 'good', fsrs_stability = 18.5,
+                        fsrs_difficulty = 4.2
+                  WHERE id IN (?3, ?4)",
+                params![old_due, last_reviewed, a, b],
+            )
+            .unwrap();
+
+        let emitted = sync
+            .with_tx_now(&db, |tx, ts, events| {
+                defer_vocab_review_from_reading(
+                    tx,
+                    events,
+                    &a,
+                    ReadingSrsUpdate {
+                        next_review_at: new_due,
+                        review_interval_days: 7,
+                        fsrs_stability: Some(18.5),
+                    },
+                    crate::mastery::REASON_READING_SRS_DEFERRAL,
+                    "{\"reason\":\"reading_srs_deferral\",\"deferred_days\":7}",
+                    ts,
+                    "dev-test",
+                )?;
+                Ok(events.clone())
+            })
+            .unwrap();
+
+        let stored_a = stored_word(&db, &a);
+        let stored_b = stored_word(&db, &b);
+        let stored_other = stored_word(&db, &other);
+        assert_eq!(stored_a.next_review_at, Some(new_due));
+        assert_eq!(stored_b.next_review_at, Some(new_due));
+        assert_eq!(stored_other.next_review_at, None);
+        // Tier, provenance, review_count, and explicit review timestamp remain intact.
+        assert_eq!(stored_a.mastery, "familiar");
+        assert_eq!(stored_a.mastery_source, "auto");
+        assert_eq!(
+            stored_a.mastery_reason.as_deref(),
+            Some("{\"reason\":\"exposure_promotion\"}")
+        );
+        assert_eq!(stored_a.review_count, 2);
+        assert_eq!(stored_a.last_reviewed_at, Some(last_reviewed));
+        assert_eq!(stored_a.fsrs_stability, Some(18.5));
+
+        // Existing VocabMasterySet wire event emitted for both primary and sibling.
+        let mastery_events_wire: Vec<_> = emitted
+            .iter()
+            .filter(|ev| matches!(ev, EventBody::VocabMasterySet { .. }))
+            .collect();
+        assert_eq!(mastery_events_wire.len(), 2);
+
+        let audit = crate::commands::mastery_events::list_mastery_events_for(&db, &a).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].reason, crate::mastery::REASON_READING_SRS_DEFERRAL);
+        assert_eq!(audit[0].from_mastery, "familiar");
+        assert_eq!(audit[0].to_mastery, "familiar");
+        assert_eq!(audit[0].source, "auto");
+    }
+
+    #[test]
+    fn set_auto_mastery_with_srs_updates_tier_and_consolidation_schedule_together() {
+        let (_dir, db, sync, a, b, _other) = setup_sibling_db();
+        let now = 1_750_000_000_000_i64;
+        let target_due = now + 60 * DAY_MS;
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE vocab_words
+                    SET mastery = 'familiar', next_review_at = ?1,
+                        review_interval_days = 10, fsrs_stability = 14.0,
+                        fsrs_difficulty = 4.5
+                  WHERE id IN (?2, ?3)",
+                params![now - DAY_MS, a, b],
+            )
+            .unwrap();
+
+        sync.with_tx_now(&db, |tx, ts, events| {
+            set_auto_mastery_with_srs(
+                tx,
+                events,
+                &a,
+                "familiar",
+                "mastered",
+                crate::mastery::REASON_EXPOSURE_PROMOTION,
+                "{\"reason\":\"exposure_promotion\",\"srs_deferred_days\":61}",
+                Some(ReadingSrsUpdate {
+                    next_review_at: target_due,
+                    review_interval_days: 60,
+                    fsrs_stability: Some(60.0),
+                }),
+                ts,
+                "dev-test",
+            )
+        })
+        .unwrap();
+
+        for id in [&a, &b] {
+            let word = stored_word(&db, id);
+            assert_eq!(word.mastery, "mastered");
+            assert_eq!(word.next_review_at, Some(target_due));
+            assert_eq!(word.review_interval_days, 60);
+            assert_eq!(word.fsrs_stability, Some(60.0));
+        }
     }
 }
 

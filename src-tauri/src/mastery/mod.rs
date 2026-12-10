@@ -326,6 +326,27 @@ pub const REASON_REPEAT_LOOKUP_DEMOTION: &str = "repeat_lookup_demotion";
 /// [`GLANCE_ENTRY_THRESHOLD`] glances filed a word the reader never opened a
 /// card for into the watchlist.
 pub const REASON_GLANCE_ENTRY: &str = "glance_entry";
+/// Valid non-lookup reading exposure gently pushed an active SRS due date
+/// forward ("Reading IS the SRS").
+pub const REASON_READING_SRS_DEFERRAL: &str = "reading_srs_deferral";
+
+/// Milliseconds in one calendar day.
+pub(crate) const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// When reading exposure promotes a confirmed word to `mastered`, push any
+/// nearer SRS due date out to at least this long consolidation window so a
+/// word just mastered in a book is not still glowing overdue in flashcards.
+pub(crate) const MASTERED_CONSOLIDATION_DAYS: i64 = 60;
+
+/// Minimum elapsed time between two implicit reading deferrals within the
+/// same chapter; a different chapter qualifies immediately.
+pub(crate) const MIN_DEFERRAL_COOLDOWN_MS: i64 = 12 * 60 * 60 * 1000;
+
+/// Bounds for an implicit non-mastered reading deferral (in days).
+const MIN_IMPLICIT_DEFER_DAYS: i64 = 3;
+const MAX_IMPLICIT_DEFER_DAYS: i64 = 14;
+const FAMILIAR_PROMOTION_MIN_DEFER_DAYS: i64 = 7;
+const FAMILIAR_PROMOTION_MAX_DEFER_DAYS: i64 = 30;
 
 /// One screen on which the word was visible and *not* looked up.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -819,7 +840,309 @@ pub fn auto_finish_progress_reached(progress: i32) -> bool {
     progress >= AUTO_FINISH_PROGRESS_THRESHOLD
 }
 
+/// The SRS scheduling state of one confirmed vocabulary word, read before
+/// deciding whether valid non-lookup reading exposure should relieve its
+/// flashcard schedule ("Reading IS the SRS").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReadingSrsInput {
+    pub is_confirmed: bool,
+    pub next_review_at: Option<i64>,
+    pub review_interval_days: i64,
+    pub last_reviewed_at: Option<i64>,
+    pub fsrs_stability: Option<f64>,
+    pub has_fsrs_difficulty: bool,
+    /// `Some(new_tier)` when the current exposure pass just promoted the word.
+    pub promoted_to: Option<Tier>,
+    /// Most recent valid non-lookup exposure timestamp in this pass.
+    pub latest_exposure_at: i64,
+}
+
+/// The most recent implicit reading deferral recorded for this word, used to
+/// keep repeated flushes inside the same chapter and sitting from deferring
+/// the same card over and over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastReadingDeferral {
+    pub exposure_at: i64,
+    pub chapter: Option<String>,
+}
+
+/// The resulting SRS schedule nudge from valid non-lookup reading exposure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReadingSrsDeferral {
+    pub previous_next_review_at: i64,
+    pub next_review_at: i64,
+    pub review_interval_days: i64,
+    pub fsrs_stability: Option<f64>,
+    pub deferred_days: i64,
+}
+
+/// Decide whether valid non-lookup reading exposure should push a confirmed
+/// word's flashcard due date forward.
+///
+/// Two rules:
+/// 1. **Promoted to `mastered`**: push `next_review_at` out to at least
+///    `now + MASTERED_CONSOLIDATION_DAYS` (never pulling an even further date
+///    closer, and never reducing an existing high `fsrs_stability`).
+/// 2. **Due or approaching due** (overdue, or already inside the second half
+///    of its current review interval): if the exposure happened strictly after
+///    `last_reviewed_at` and in a new chapter or new sitting relative to the
+///    last implicit deferral, gently push `next_review_at` forward by half the
+///    current interval (clamped to +3..=14 days, or +7..=30 days on promotion
+///    to `familiar`), preserving or gently lifting `fsrs_stability`.
+pub fn evaluate_reading_srs_deferral(
+    input: &ReadingSrsInput,
+    exposure_chapters: &[&str],
+    last_deferral: Option<&LastReadingDeferral>,
+    now: i64,
+) -> Option<ReadingSrsDeferral> {
+    if !input.is_confirmed {
+        return None;
+    }
+    let due_at = input.next_review_at?;
+
+    // Rule 1: natural reading promotion to `mastered` clears short-term SRS
+    // debt into a long consolidation window.
+    if input.promoted_to == Some(Tier::Mastered) {
+        let target_due = now.saturating_add(MASTERED_CONSOLIDATION_DAYS.saturating_mul(DAY_MS));
+        if due_at >= target_due {
+            return None;
+        }
+        let next_interval = input.review_interval_days.max(MASTERED_CONSOLIDATION_DAYS);
+        let next_stability = match (input.fsrs_stability, input.has_fsrs_difficulty) {
+            (Some(s), true) => Some(s.max(MASTERED_CONSOLIDATION_DAYS as f64)),
+            (s, _) => s,
+        };
+        let deferred_days = ((target_due.saturating_sub(due_at)) as f64 / DAY_MS as f64)
+            .ceil()
+            .max(1.0) as i64;
+        return Some(ReadingSrsDeferral {
+            previous_next_review_at: due_at,
+            next_review_at: target_due,
+            review_interval_days: next_interval,
+            fsrs_stability: next_stability,
+            deferred_days,
+        });
+    }
+
+    // Rule 2: exposure must have occurred after the last explicit review so a
+    // late-flushed pre-review screen cannot override a fresh flashcard rating.
+    if let Some(reviewed_at) = input.last_reviewed_at {
+        if input.latest_exposure_at <= reviewed_at {
+            return None;
+        }
+    }
+
+    // Check due or second-half-of-interval window.
+    let effective_interval_days = input.review_interval_days.max(1);
+    let span_ms = match input.last_reviewed_at {
+        Some(last) if due_at > last => (due_at - last).max(DAY_MS),
+        _ => effective_interval_days.saturating_mul(DAY_MS),
+    };
+    let in_due_window = due_at <= now || due_at.saturating_sub(now) <= span_ms / 2;
+    if !in_due_window {
+        return None;
+    }
+
+    // Guard against repeated deferrals in the same chapter and sitting.
+    if let Some(prev) = last_deferral {
+        if input.latest_exposure_at <= prev.exposure_at {
+            return None;
+        }
+        let has_new_chapter = match prev.chapter.as_deref() {
+            Some(prev_ch) if !prev_ch.is_empty() => exposure_chapters
+                .iter()
+                .any(|ch| !ch.is_empty() && *ch != prev_ch),
+            _ => false,
+        };
+        let cooldown_passed =
+            input.latest_exposure_at.saturating_sub(prev.exposure_at) >= MIN_DEFERRAL_COOLDOWN_MS;
+        if !has_new_chapter && !cooldown_passed {
+            return None;
+        }
+    }
+
+    let proportional = ((effective_interval_days as f64) * 0.5).round() as i64;
+    let defer_days = if input.promoted_to == Some(Tier::Familiar) {
+        proportional.clamp(
+            FAMILIAR_PROMOTION_MIN_DEFER_DAYS,
+            FAMILIAR_PROMOTION_MAX_DEFER_DAYS,
+        )
+    } else {
+        proportional.clamp(MIN_IMPLICIT_DEFER_DAYS, MAX_IMPLICIT_DEFER_DAYS)
+    };
+    let base_ms = now.max(due_at);
+    let next_review_at = base_ms.saturating_add(defer_days.saturating_mul(DAY_MS));
+    let next_interval = input.review_interval_days.max(defer_days);
+    // Never reduce an existing high FSRS stability.
+    let next_stability = match (input.fsrs_stability, input.has_fsrs_difficulty) {
+        (Some(s), true) => Some(s.max(defer_days as f64)),
+        (s, _) => s,
+    };
+
+    Some(ReadingSrsDeferral {
+        previous_next_review_at: due_at,
+        next_review_at,
+        review_interval_days: next_interval,
+        fsrs_stability: next_stability,
+        deferred_days: defer_days,
+    })
+}
+
 pub mod store;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reading_srs_tests {
+    use super::*;
+
+    const NOW: i64 = 1_750_000_000_000;
+
+    fn base_input() -> ReadingSrsInput {
+        ReadingSrsInput {
+            is_confirmed: true,
+            next_review_at: Some(NOW - DAY_MS),
+            review_interval_days: 10,
+            last_reviewed_at: Some(NOW - 11 * DAY_MS),
+            fsrs_stability: Some(12.0),
+            has_fsrs_difficulty: true,
+            promoted_to: None,
+            latest_exposure_at: NOW - 1_000,
+        }
+    }
+
+    #[test]
+    fn promoted_to_mastered_pushes_due_date_to_long_consolidation_window() {
+        let input = ReadingSrsInput {
+            promoted_to: Some(Tier::Mastered),
+            fsrs_stability: Some(12.0),
+            ..base_input()
+        };
+        let deferral = evaluate_reading_srs_deferral(&input, &["Ch 8"], None, NOW).unwrap();
+        assert_eq!(
+            deferral.next_review_at,
+            NOW + MASTERED_CONSOLIDATION_DAYS * DAY_MS
+        );
+        assert_eq!(deferral.review_interval_days, MASTERED_CONSOLIDATION_DAYS);
+        assert_eq!(deferral.fsrs_stability, Some(60.0));
+    }
+
+    #[test]
+    fn promoted_to_mastered_never_pulls_closer_or_lowers_high_stability() {
+        let already_far = ReadingSrsInput {
+            promoted_to: Some(Tier::Mastered),
+            next_review_at: Some(NOW + 90 * DAY_MS),
+            fsrs_stability: Some(95.0),
+            ..base_input()
+        };
+        assert_eq!(
+            evaluate_reading_srs_deferral(&already_far, &["Ch 9"], None, NOW),
+            None
+        );
+
+        let high_stability_but_due = ReadingSrsInput {
+            promoted_to: Some(Tier::Mastered),
+            next_review_at: Some(NOW - DAY_MS),
+            fsrs_stability: Some(85.0),
+            ..base_input()
+        };
+        let deferral =
+            evaluate_reading_srs_deferral(&high_stability_but_due, &["Ch 9"], None, NOW).unwrap();
+        assert_eq!(deferral.fsrs_stability, Some(85.0));
+    }
+
+    #[test]
+    fn overdue_confirmed_word_defers_gently_and_preserves_high_stability() {
+        let input = ReadingSrsInput {
+            review_interval_days: 10,
+            fsrs_stability: Some(42.0),
+            ..base_input()
+        };
+        let deferral = evaluate_reading_srs_deferral(&input, &["Ch 2"], None, NOW).unwrap();
+        assert_eq!(deferral.deferred_days, 5);
+        assert_eq!(deferral.next_review_at, NOW + 5 * DAY_MS);
+        assert_eq!(deferral.review_interval_days, 10);
+        assert_eq!(deferral.fsrs_stability, Some(42.0));
+    }
+
+    #[test]
+    fn approaching_due_in_second_half_defers_but_first_half_does_not() {
+        // 10-day interval, 3 days left -> in second half (3 <= 5) -> eligible.
+        let second_half = ReadingSrsInput {
+            next_review_at: Some(NOW + 3 * DAY_MS),
+            last_reviewed_at: Some(NOW - 7 * DAY_MS),
+            review_interval_days: 10,
+            ..base_input()
+        };
+        let deferral = evaluate_reading_srs_deferral(&second_half, &["Ch 3"], None, NOW).unwrap();
+        assert_eq!(deferral.deferred_days, 5);
+        assert_eq!(deferral.next_review_at, NOW + 8 * DAY_MS);
+
+        // 10-day interval, 8 days left -> still in first half -> skip.
+        let first_half = ReadingSrsInput {
+            next_review_at: Some(NOW + 8 * DAY_MS),
+            last_reviewed_at: Some(NOW - 2 * DAY_MS),
+            review_interval_days: 10,
+            ..base_input()
+        };
+        assert_eq!(
+            evaluate_reading_srs_deferral(&first_half, &["Ch 3"], None, NOW),
+            None
+        );
+    }
+
+    #[test]
+    fn exposure_before_last_review_or_same_chapter_within_cooldown_is_ignored() {
+        let pre_review = ReadingSrsInput {
+            last_reviewed_at: Some(NOW - 1_000),
+            latest_exposure_at: NOW - 2_000,
+            ..base_input()
+        };
+        assert_eq!(
+            evaluate_reading_srs_deferral(&pre_review, &["Ch 2"], None, NOW),
+            None
+        );
+
+        let prev = LastReadingDeferral {
+            exposure_at: NOW - 60_000,
+            chapter: Some("Ch 2".to_string()),
+        };
+        // Same chapter 1 minute later -> blocked by cooldown.
+        assert_eq!(
+            evaluate_reading_srs_deferral(&base_input(), &["Ch 2"], Some(&prev), NOW),
+            None
+        );
+        // Different chapter -> allowed immediately.
+        assert!(
+            evaluate_reading_srs_deferral(&base_input(), &["Ch 3"], Some(&prev), NOW).is_some()
+        );
+        // Same chapter after 12h cooldown -> allowed.
+        let later = ReadingSrsInput {
+            latest_exposure_at: prev.exposure_at + MIN_DEFERRAL_COOLDOWN_MS,
+            ..base_input()
+        };
+        assert!(evaluate_reading_srs_deferral(&later, &["Ch 2"], Some(&prev), NOW).is_some());
+    }
+
+    #[test]
+    fn watchlist_or_unscheduled_word_is_never_deferred() {
+        let watchlist = ReadingSrsInput {
+            is_confirmed: false,
+            ..base_input()
+        };
+        assert_eq!(
+            evaluate_reading_srs_deferral(&watchlist, &["Ch 1"], None, NOW),
+            None
+        );
+
+        let unscheduled = ReadingSrsInput {
+            next_review_at: None,
+            ..base_input()
+        };
+        assert_eq!(
+            evaluate_reading_srs_deferral(&unscheduled, &["Ch 1"], None, NOW),
+            None
+        );
+    }
+}
