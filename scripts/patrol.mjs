@@ -103,6 +103,7 @@ export const NOT_SHOT = {
   ReaderExportDialog: "从阅读页笔记面板导出时出现，要先选中笔记，步骤太深；发版前手动点一次",
   RestoreBackupDialog: "要先选一个备份文件（系统文件选择框），浏览器测试环境打不开",
   TransferImportDialog: "要先选一个迁移文件（系统文件选择框），浏览器测试环境打不开",
+  ReplaceBookDialog: "要先选或拖入一本与书架同名但内容不同的本地书（系统文件选择框），浏览器测试环境打不开",
   HardLimitDialog: "画像超过硬上限才出现，测试数据里没有这么大的画像",
   DeleteAllDialog: "在画像编辑器里，测试数据没有可删的画像卡",
   DeleteCardDialog: "在画像编辑器里，测试数据没有可删的画像卡",
