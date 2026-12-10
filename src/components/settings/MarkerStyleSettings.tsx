@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Presence } from "../presence";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, ChevronDown, ChevronRight, Info, Pipette } from "../icons.ts";
+import { AlertTriangle, Info, Pipette } from "../icons.ts";
 import { useTranslation } from "react-i18next";
 import Row, { SettingsGroup } from "./SettingsRow";
 import Segmented from "../ui/Segmented";
@@ -33,7 +33,6 @@ import Select from "../ui/Select";
 import Toggle from "../ui/Toggle";
 import ColorSwatches from "../ui/ColorSwatches";
 import { ROW_CONTROL_WIDTH } from "./types";
-import WordFormsManager from "./WordFormsManager";
 
 interface MarkerStyleSettingsProps {
   value: MarkerStyleConfig;
@@ -559,7 +558,6 @@ export default function MarkerStyleSettings({
 }: MarkerStyleSettingsProps) {
   const { t } = useTranslation();
   const [customFonts, setCustomFonts] = useState<CustomFontRecord[]>([]);
-  const [wordFormsOpen, setWordFormsOpen] = useState(true);
   const [editing, setEditing] = useState<EditTarget>("manual");
 
   useEffect(() => {
@@ -703,31 +701,14 @@ export default function MarkerStyleSettings({
       />
 
       <SettingsGroup>
-        {/* Last: the word-form list can run long and scrolls on its own, so
-            nothing that needs finding sits below it. */}
         <Row
-          title={(
-            <span className="inline-flex items-center gap-1">
-              {value.wordMatchScope === "forms" && (
-                <button
-                  type="button"
-                  aria-expanded={wordFormsOpen}
-                  onClick={() => setWordFormsOpen((open) => !open)}
-                  className="-ml-1 flex size-6 shrink-0 items-center justify-center rounded-md text-text-muted hover:bg-bg-input touch:size-11"
-                >
-                  {wordFormsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                </button>
-              )}
-              {t("settings.tools.markers.wordScope")}
-            </span>
-          )}
+          title={t("settings.tools.markers.wordScope")}
           hint={t("settings.tools.markers.wordScopeHint")}
           control={(
             <Select
               className={ROW_CONTROL_WIDTH}
               value={value.wordMatchScope}
               onChange={(scope) => {
-                if (scope === "forms") setWordFormsOpen(true);
                 onChange({ ...value, wordMatchScope: scope as MarkerStyleConfig["wordMatchScope"] });
               }}
               options={[
@@ -739,8 +720,6 @@ export default function MarkerStyleSettings({
           )}
         />
       </SettingsGroup>
-
-      {value.wordMatchScope === "forms" && wordFormsOpen && <WordFormsManager />}
     </div>
   );
 }

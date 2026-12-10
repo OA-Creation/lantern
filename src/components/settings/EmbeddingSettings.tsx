@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Activity, AlertCircle, Check } from "../icons.ts";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
 import DetailedHint from "../ui/DetailedHint";
+import DisclosureSummary from "../ui/Disclosure";
 import Input from "../ui/Input";
 import Toggle from "../ui/Toggle";
-import Row, { SettingsGroup } from "./SettingsRow";
+import Row, { SettingsGroup, SettingsNotice } from "./SettingsRow";
+import { serviceNameFrom } from "./ai-names";
 import { useSettings } from "../../hooks/useSettings";
 import { platform } from "../../services/platform";
 import { logIgnoredError } from "../../utils/logIgnoredError";
@@ -45,6 +47,120 @@ interface EmbeddingProbeResult {
   error?: string | null;
 }
 
+export interface EmbeddingCandidateProfile {
+  id: string;
+  label: string;
+  provider: string;
+  auth_mode: string;
+  base_url: string | null;
+  model: string;
+  enabled: boolean;
+  priority: number;
+}
+
+export interface ReusableEmbeddingSource {
+  profileId: string;
+  provider: string;
+  label: string;
+  baseUrl: string | null;
+  endpoint: string;
+  suggestedModel: string;
+  keyless: boolean;
+  autoKeyReuse: boolean;
+}
+
+export type EmbeddingBannerMode = "reusing" | "offer_reuse" | "explicit_ready" | "manual";
+
+const PROVIDER_DEFAULT_BASE_URL: Record<string, string> = {
+  openai: "https://api.openai.com",
+  ollama: "http://localhost:11434",
+  lmstudio: "http://localhost:1234",
+};
+
+/**
+ * Derive an OpenAI-compatible `/embeddings` endpoint from a chat service base
+ * URL, matching `ai::compat_endpoint` in Rust (`src-tauri/src/ai/mod.rs`).
+ */
+export function compatEmbeddingEndpoint(baseUrl: string): string {
+  const base = baseUrl.trim().replace(/\/+$/, "");
+  if (!base) return "";
+  if (base.endsWith("/embeddings")) return base;
+  for (const suffix of ["/chat/completions", "/responses"]) {
+    if (base.endsWith(suffix)) {
+      return `${base.slice(0, -suffix.length)}/embeddings`;
+    }
+  }
+  if (/\/v\d+$/i.test(base)) {
+    return `${base}/embeddings`;
+  }
+  return `${base}/v1/embeddings`;
+}
+
+/**
+ * Find the highest-priority enabled AI profile that can serve embeddings from
+ * the same origin (OpenAI / OpenAI-compatible relay / Ollama / LM Studio).
+ */
+export function findReusableEmbeddingSource(
+  profiles: readonly EmbeddingCandidateProfile[],
+): ReusableEmbeddingSource | null {
+  const ordered = [...profiles]
+    .filter((profile) => profile.enabled)
+    .sort((left, right) => left.priority - right.priority);
+  for (const profile of ordered) {
+    const provider = profile.provider.trim().toLowerCase();
+    const authMode = profile.auth_mode.trim().toLowerCase();
+    const rawBase = profile.base_url?.trim() || PROVIDER_DEFAULT_BASE_URL[provider] || "";
+    if (!rawBase) continue;
+    if ((provider === "openai" || provider === "custom") && authMode === "api_key") {
+      return {
+        profileId: profile.id,
+        provider,
+        label: profile.label,
+        baseUrl: profile.base_url,
+        endpoint: compatEmbeddingEndpoint(rawBase),
+        suggestedModel: "text-embedding-3-small",
+        keyless: false,
+        autoKeyReuse: true,
+      };
+    }
+    if (provider === "ollama" || provider === "lmstudio") {
+      return {
+        profileId: profile.id,
+        provider,
+        label: profile.label,
+        baseUrl: profile.base_url,
+        endpoint: compatEmbeddingEndpoint(rawBase),
+        suggestedModel: provider === "ollama" ? "nomic-embed-text" : "text-embedding-3-small",
+        keyless: true,
+        autoKeyReuse: false,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Decide how to present the embedding configuration area:
+ * - `reusing`: backend is already reusing the active AI service automatically.
+ * - `offer_reuse`: a compatible AI service exists and can be reused in one click.
+ * - `explicit_ready`: an explicit standalone endpoint is configured and working.
+ * - `manual`: no reusable source or explicit probe needs manual input.
+ */
+export function resolveEmbeddingBannerMode({
+  configuredExplicitly,
+  available,
+  reusable,
+}: {
+  configuredExplicitly: boolean;
+  available: boolean;
+  reusable: ReusableEmbeddingSource | null;
+}): EmbeddingBannerMode {
+  if (!configuredExplicitly && available) return "reusing";
+  if (!configuredExplicitly && reusable != null) return "offer_reuse";
+  if (configuredExplicitly && available) return "explicit_ready";
+  return "manual";
+}
+
 /**
  * Index MOBI / AZW3 books from the EPUB converted on this computer
  * (`grounding::source::INDEX_CONVERTED_BOOKS_KEY`). Off unless `"true"`:
@@ -62,12 +178,15 @@ function errorText(error: unknown): string {
  * succeeds, so there is nothing to save from here.
  */
 export default function EmbeddingSettings() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isZh = (i18n.language || "").toLowerCase().startsWith("zh");
   const { settings, save: saveSetting } = useSettings();
   const [availability, setAvailability] = useState<VectorAvailability>({
     available: false,
     reason: "requires_compatible_provider",
   });
+  const [profiles, setProfiles] = useState<EmbeddingCandidateProfile[]>([]);
+  const [customFormOpen, setCustomFormOpen] = useState(false);
   const [endpoint, setEndpoint] = useState("");
   const [model, setModel] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -98,6 +217,18 @@ export default function EmbeddingSettings() {
       setAvailability({ available: false, reason: "requires_compatible_provider" });
     });
   }, [refreshAvailability]);
+
+  useEffect(() => {
+    let disposed = false;
+    invoke<EmbeddingCandidateProfile[]>("ai_list_profiles")
+      .then((list) => {
+        if (!disposed) setProfiles(list);
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+    };
+  }, []);
 
   // Calibre on this computer: the converted-books switch indexes the EPUB a
   // conversion made, so without Calibre there is nothing for it to do.
@@ -302,6 +433,113 @@ export default function EmbeddingSettings() {
 
   const keyCommit = useKeyCommit(setApiKey, (key) => testEmbedding({ key }));
 
+  const configuredExplicitly = settings.ai_embedding_configured === "true";
+  const reusable = useMemo(() => findReusableEmbeddingSource(profiles), [profiles]);
+  const reusableName = reusable
+    ? serviceNameFrom(reusable.label, reusable.provider, reusable.baseUrl, t)
+    : null;
+  const bannerMode = resolveEmbeddingBannerMode({
+    configuredExplicitly,
+    available: availability.available,
+    reusable,
+  });
+  const showManualFormOpen = customFormOpen || bannerMode === "manual" || probe?.ok === false;
+
+  const reuseExistingService = async (candidate: ReusableEmbeddingSource) => {
+    setError(null);
+    if (candidate.keyless) {
+      setEndpoint(candidate.endpoint);
+      setModel(candidate.suggestedModel);
+      setApiKey("");
+      const nextEndpoint = cleanText(candidate.endpoint);
+      const nextModel = cleanText(candidate.suggestedModel);
+      setTesting(true);
+      try {
+        const result = await invoke<EmbeddingProbeResult>("ai_embedding_probe", {
+          endpoint: nextEndpoint,
+          model: nextModel,
+          apiKey: null,
+        });
+        setProbe(result);
+        if (result.ok) {
+          await refreshAvailability();
+        } else {
+          setCustomFormOpen(true);
+        }
+      } catch (nextError) {
+        setProbe(null);
+        setError(errorText(nextError));
+        setCustomFormOpen(true);
+      } finally {
+        setTesting(false);
+      }
+      return;
+    }
+    setEndpoint(candidate.endpoint);
+    setModel(candidate.suggestedModel);
+    if (configuredExplicitly) {
+      try {
+        await saveSetting("ai_embedding_configured", "false");
+        await refreshAvailability();
+      } catch (nextError) {
+        setError(errorText(nextError));
+      }
+      return;
+    }
+    setCustomFormOpen(true);
+  };
+
+  const switchToAutoReuse = async () => {
+    setError(null);
+    setProbe(null);
+    try {
+      await saveSetting("ai_embedding_configured", "false");
+      await refreshAvailability();
+      setCustomFormOpen(false);
+    } catch (nextError) {
+      setError(errorText(nextError));
+    }
+  };
+
+  const manualDisclosureLabel = bannerMode === "reusing" || bannerMode === "offer_reuse"
+    ? (isZh ? "改用独立搜索模型（自定义地址与密钥）" : "Use a separate search model (custom URL & key)")
+    : (isZh ? "编辑独立搜索模型配置" : "Edit standalone search model");
+
+  const reusingMessage = (() => {
+    const modelName = availability.model || "text-embedding-3-small";
+    const dims = availability.dimensions;
+    const detail = dims ? `${modelName} · ${dims}` : modelName;
+    if (isZh) {
+      return reusableName
+        ? `已自动复用「${reusableName}」的端点与密钥（${detail}），无需重复填写。`
+        : `已自动复用当前 AI 服务的端点与密钥（${detail}），无需重复填写。`;
+    }
+    return reusableName
+      ? `Reusing ${reusableName}'s endpoint and key automatically (${detail}) — no duplicate setup needed.`
+      : `Reusing your active AI service automatically (${detail}) — no duplicate setup needed.`;
+  })();
+
+  const offerReuseMessage = (() => {
+    if (!reusable || !reusableName) return "";
+    if (reusable.keyless) {
+      return isZh
+        ? `检测到已配置本机服务「${reusableName}」，可一键复用其地址，无需重复填写。`
+        : `Detected local service ${reusableName}. Reuse its endpoint in one click.`;
+    }
+    return isZh
+      ? `检测到已配置「${reusableName}」，可一键填入同源端点，无需重复查找地址。`
+      : `Detected ${reusableName}. Fill its compatible embeddings endpoint in one click.`;
+  })();
+
+  const explicitReadyMessage = (() => {
+    const base = t("settings.ai.embeddingAvailable", {
+      dimensions: probe?.dimensions ?? availability.dimensions,
+      latency: probe?.latencyMs ?? "-",
+    });
+    const activeModel = availability.model || cleanText(model);
+    return activeModel ? `${activeModel} · ${base}` : base;
+  })();
+
   const row = deriveLibraryIndexRow({ available: availability.available, needs, batch });
   const innerCounters =
     bookProgress?.state === "running" ? visibleCounters(bookProgress, bookSummary) : null;
@@ -363,82 +601,153 @@ export default function EmbeddingSettings() {
     );
   };
 
+  const manualFormFields = (
+    <>
+      <Row
+        stacked
+        title={t("settings.ai.embeddingEndpoint")}
+        control={(
+          <Input
+            value={endpoint}
+            onChange={(event) => setEndpoint(event.target.value)}
+            onFocus={(event) => { focusedValueRef.current = event.currentTarget.value; }}
+            onBlur={(event) => {
+              const next = cleanText(event.currentTarget.value);
+              setEndpoint(next);
+              if (next !== cleanText(focusedValueRef.current)) void testEmbedding({ endpoint: next });
+            }}
+            placeholder="http://localhost:11434/v1/embeddings"
+          />
+        )}
+      />
+      <Row
+        stacked
+        title={t("settings.ai.embeddingModel")}
+        control={(
+          <Input
+            value={model}
+            onChange={(event) => setModel(event.target.value)}
+            onFocus={(event) => { focusedValueRef.current = event.currentTarget.value; }}
+            onBlur={(event) => {
+              const next = cleanText(event.currentTarget.value);
+              setModel(next);
+              if (next !== cleanText(focusedValueRef.current)) void testEmbedding({ model: next });
+            }}
+            placeholder="text-embedding-3-small"
+          />
+        )}
+      />
+      <Row
+        stacked
+        title={t("settings.ai.embeddingKey")}
+        control={(
+          <div className="flex items-center gap-2">
+            <Input
+              className="min-w-0 flex-1"
+              type="password"
+              value={apiKey}
+              onChange={(event) => setApiKey(event.target.value)}
+              {...keyCommit}
+              placeholder={t("settings.ai.embeddingKeyPlaceholder")}
+            />
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void testEmbedding()}
+              disabled={testing || !cleanText(endpoint) || !cleanText(model)}
+            >
+              {testing ? <Spinner size="md" fallback={<Activity size={14} />} /> : <Activity size={14} />}
+              {t("settings.ai.embeddingTest")}
+            </Button>
+          </div>
+        )}
+      >
+        {(probe || availability.available) && (
+          <p className={`text-caption ${probe?.ok === false ? "text-danger-text" : "text-success-text"}`}>
+            {probe?.ok === false
+              ? t("settings.ai.embeddingFailed")
+              : t("settings.ai.embeddingAvailable", {
+                  dimensions: probe?.dimensions ?? availability.dimensions,
+                  latency: probe?.latencyMs ?? "-",
+                })}
+          </p>
+        )}
+      </Row>
+    </>
+  );
+
   return (
     <div className="pb-6">
       <SettingsGroup
         label={t("settings.ai.embeddingTitle")}
         footnote={<DetailedHint hint={t("settings.ai.embeddingHint")} detail={t("settings.ai.embeddingDetail")} />}
       >
-        <Row
-          stacked
-          title={t("settings.ai.embeddingEndpoint")}
-          control={(
-            <Input
-              value={endpoint}
-              onChange={(event) => setEndpoint(event.target.value)}
-              onFocus={(event) => { focusedValueRef.current = event.currentTarget.value; }}
-              onBlur={(event) => {
-                const next = cleanText(event.currentTarget.value);
-                setEndpoint(next);
-                if (next !== cleanText(focusedValueRef.current)) void testEmbedding({ endpoint: next });
-              }}
-              placeholder="http://localhost:11434/v1/embeddings"
-            />
-          )}
-        />
-        <Row
-          stacked
-          title={t("settings.ai.embeddingModel")}
-          control={(
-            <Input
-              value={model}
-              onChange={(event) => setModel(event.target.value)}
-              onFocus={(event) => { focusedValueRef.current = event.currentTarget.value; }}
-              onBlur={(event) => {
-                const next = cleanText(event.currentTarget.value);
-                setModel(next);
-                if (next !== cleanText(focusedValueRef.current)) void testEmbedding({ model: next });
-              }}
-              placeholder="text-embedding-3-small"
-            />
-          )}
-        />
-        <Row
-          stacked
-          title={t("settings.ai.embeddingKey")}
-          control={(
-            <div className="flex items-center gap-2">
-              <Input
-                className="min-w-0 flex-1"
-                type="password"
-                value={apiKey}
-                onChange={(event) => setApiKey(event.target.value)}
-                {...keyCommit}
-                placeholder={t("settings.ai.embeddingKeyPlaceholder")}
-              />
+        {bannerMode === "reusing" && (
+          <SettingsNotice tone="ok" className="max-md:flex-wrap">
+            <span className="text-caption leading-5 text-text-secondary" data-embedding-reuse="auto">
+              {reusingMessage}
+            </span>
+          </SettingsNotice>
+        )}
+
+        {bannerMode === "offer_reuse" && reusable && (
+          <SettingsNotice
+            tone="accent"
+            className="max-md:flex-wrap"
+            action={(
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => void testEmbedding()}
-                disabled={testing || !cleanText(endpoint) || !cleanText(model)}
+                onClick={() => void reuseExistingService(reusable)}
+                disabled={testing}
               >
-                {testing ? <Spinner size="md" fallback={<Activity size={14} />} /> : <Activity size={14} />}
-                {t("settings.ai.embeddingTest")}
+                {testing && <Spinner size="sm" />}
+                {isZh ? "一键复用" : "Reuse now"}
               </Button>
-            </div>
-          )}
-        >
-          {(probe || availability.available) && (
-            <p className={`text-caption ${probe?.ok === false ? "text-danger-text" : "text-success-text"}`}>
-              {probe?.ok === false
-                ? t("settings.ai.embeddingFailed")
-                : t("settings.ai.embeddingAvailable", {
-                    dimensions: probe?.dimensions ?? availability.dimensions,
-                    latency: probe?.latencyMs ?? "-",
-                  })}
-            </p>
-          )}
-        </Row>
+            )}
+          >
+            <span className="text-caption leading-5 text-text-secondary" data-embedding-reuse="offer">
+              {offerReuseMessage}
+            </span>
+          </SettingsNotice>
+        )}
+
+        {bannerMode === "explicit_ready" && (
+          <SettingsNotice
+            tone="ok"
+            className="max-md:flex-wrap"
+            action={reusable?.autoKeyReuse ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => void switchToAutoReuse()}
+                disabled={testing}
+              >
+                {isZh ? "改用已有 AI 服务" : "Reuse AI service"}
+              </Button>
+            ) : undefined}
+          >
+            <span className="text-caption leading-5 text-text-secondary" data-embedding-reuse="explicit">
+              {explicitReadyMessage}
+            </span>
+          </SettingsNotice>
+        )}
+
+        {bannerMode === "manual" ? (
+          manualFormFields
+        ) : (
+          <details
+            className="group"
+            open={showManualFormOpen}
+            onToggle={(event) => setCustomFormOpen(event.currentTarget.open)}
+            data-embedding-custom-disclosure=""
+          >
+            <DisclosureSummary className="px-1 py-2 text-caption text-text-secondary hover:text-text-primary">
+              {manualDisclosureLabel}
+            </DisclosureSummary>
+            <div className="mt-1">{manualFormFields}</div>
+          </details>
+        )}
       </SettingsGroup>
 
       <div className="settings-group">
