@@ -288,13 +288,146 @@ fn english_child_heading(line: &str) -> Option<HeadingRank> {
     (english_number_phrase_len(&words[1..]) > 0).then_some(rank)
 }
 
+fn is_cjk_numeral_char(character: char) -> bool {
+    character.is_ascii_digit()
+        || ('\u{FF10}'..='\u{FF19}').contains(&character)
+        || "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆柒捌玖拾佰仟".contains(character)
+}
+
+fn starts_with_cjk_heading_separator(value: &str) -> bool {
+    value.chars().next().is_some_and(|character| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                ':' | '：' | '-' | '\u{2013}' | '\u{2014}' | '\u{00b7}' | '、' | '.' | '．' | '/'
+            )
+    })
+}
+
+fn looks_like_cjk_prose_sentence(line: &str, has_separator: bool) -> bool {
+    let trimmed = line.trim_end_matches(|character: char| {
+        matches!(
+            character,
+            '"' | '\''
+                | '\u{2019}'
+                | '\u{201d}'
+                | '」'
+                | '』'
+                | '）'
+                | ')'
+                | '》'
+                | '】'
+                | ']'
+        )
+    });
+    if trimmed
+        .chars()
+        .rev()
+        .skip(1)
+        .any(|character| matches!(character, '。' | '；'))
+    {
+        return true;
+    }
+    if trimmed.ends_with(['。', '；', ';']) {
+        return true;
+    }
+    if trimmed.ends_with(['？', '！', '?', '!']) {
+        let char_len = line.chars().count();
+        let has_clause_break = trimmed.contains(['，', ',', '；', ';', '。']);
+        if has_clause_break || (!has_separator && char_len >= 8) || char_len >= 18 {
+            return true;
+        }
+    }
+    false
+}
+
+fn consume_cjk_heading_suffix_number(value: &str) -> Option<&str> {
+    let trimmed = value.trim_start();
+    if let Some((open, close)) = [('(', ')'), ('（', '）')]
+        .into_iter()
+        .find(|(open, _)| trimmed.starts_with(*open))
+    {
+        let inner = trimmed.strip_prefix(open)?;
+        let close_pos = inner.find(close)?;
+        let inside = &inner[..close_pos];
+        if !inside.is_empty()
+            && (inside.chars().all(is_cjk_numeral_char)
+                || matches!(inside, "上" | "中" | "下"))
+        {
+            return Some(&inner[close_pos + close.len_utf8()..]);
+        }
+        return None;
+    }
+
+    let mut numeral_end = 0_usize;
+    for (index, character) in trimmed.char_indices() {
+        if is_cjk_numeral_char(character) {
+            numeral_end = index + character.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if numeral_end > 0 {
+        return Some(&trimmed[numeral_end..]);
+    }
+    for part in ["上", "中", "下"] {
+        if let Some(after) = trimmed.strip_prefix(part) {
+            return Some(after);
+        }
+    }
+    None
+}
+
+fn cjk_top_level_heading(line: &str) -> Option<ParsedHeading> {
+    const CJK_TOP_LEVEL_HEADINGS: [&str; 15] = [
+        "序言",
+        "序章",
+        "序",
+        "楔子",
+        "引子",
+        "尾声",
+        "尾聲",
+        "终章",
+        "終章",
+        "后记",
+        "後記",
+        "番外",
+        "プロローグ",
+        "エピローグ",
+        "あとがき",
+    ];
+
+    for keyword in CJK_TOP_LEVEL_HEADINGS {
+        let Some(rest) = line.strip_prefix(keyword) else {
+            continue;
+        };
+        let rest = if keyword == "番外" {
+            rest.strip_prefix('篇').unwrap_or(rest)
+        } else {
+            rest
+        };
+        if rest.is_empty() {
+            return Some(ParsedHeading::TopLevel(line.to_string()));
+        }
+        if let Some(after_num) = consume_cjk_heading_suffix_number(rest) {
+            if (after_num.is_empty() || starts_with_cjk_heading_separator(after_num))
+                && !looks_like_cjk_prose_sentence(line, true)
+            {
+                return Some(ParsedHeading::TopLevel(line.to_string()));
+            }
+        }
+        if starts_with_cjk_heading_separator(rest) && !looks_like_cjk_prose_sentence(line, true) {
+            return Some(ParsedHeading::TopLevel(line.to_string()));
+        }
+    }
+    None
+}
+
 fn prefixed_chinese_heading_unit(line: &str) -> Option<char> {
     let rest = line.strip_prefix('第')?;
     let mut numeral_end = 0_usize;
     for (index, character) in rest.char_indices() {
-        if character.is_ascii_digit()
-            || "零〇一二三四五六七八九十百千万两壹贰叁肆伍陆柒捌玖拾佰仟".contains(character)
-        {
+        if is_cjk_numeral_char(character) {
             numeral_end = index + character.len_utf8();
         } else {
             break;
@@ -306,7 +439,12 @@ fn prefixed_chinese_heading_unit(line: &str) -> Option<char> {
 
     let mut suffix = rest[numeral_end..].chars();
     let unit = suffix.next()?;
-    if !"章节回卷部篇集".contains(unit) {
+    if !"章节節回卷部篇集話话幕".contains(unit) {
+        return None;
+    }
+    let after_unit = &rest[numeral_end + unit.len_utf8()..];
+    let has_separator = after_unit.is_empty() || starts_with_cjk_heading_separator(after_unit);
+    if looks_like_cjk_prose_sentence(line, has_separator) {
         return None;
     }
     Some(unit)
@@ -314,17 +452,17 @@ fn prefixed_chinese_heading_unit(line: &str) -> Option<char> {
 
 fn chinese_heading(line: &str) -> Option<ParsedHeading> {
     if let Some(unit) = prefixed_chinese_heading_unit(line) {
-        if matches!(unit, '章' | '节' | '回') {
+        if matches!(unit, '章' | '节' | '節' | '回' | '話' | '话') {
             return Some(ParsedHeading::Child {
                 title: line.to_string(),
-                rank: if unit == '节' {
+                rank: if matches!(unit, '节' | '節') {
                     HeadingRank::Section
                 } else {
                     HeadingRank::Chapter
                 },
             });
         }
-        if matches!(unit, '卷' | '部' | '篇' | '集') {
+        if matches!(unit, '卷' | '部' | '篇' | '集' | '幕') {
             return Some(ParsedHeading::Parent {
                 title: line.to_string(),
                 rank: if unit == '卷' {
@@ -336,6 +474,9 @@ fn chinese_heading(line: &str) -> Option<ParsedHeading> {
             });
         }
     }
+    if let Some(top_level) = cjk_top_level_heading(line) {
+        return Some(top_level);
+    }
     let compact = line.split_whitespace().next().unwrap_or(line);
     let mut characters = compact.chars();
     let first = characters.next();
@@ -346,6 +487,13 @@ fn chinese_heading(line: &str) -> Option<ParsedHeading> {
                 character.is_ascii_digit() || "零〇一二三四五六七八九十百千两".contains(character)
             })
     {
+        let after_prefix: String = characters.collect();
+        let has_separator = after_prefix.is_empty()
+            || starts_with_cjk_heading_separator(&after_prefix)
+            || line.len() > compact.len();
+        if looks_like_cjk_prose_sentence(line, has_separator) {
+            return None;
+        }
         return Some(ParsedHeading::Parent {
             title: line.to_string(),
             rank: if matches!(second, Some('卷')) || matches!(first, Some('卷')) {
@@ -911,4 +1059,129 @@ pub(super) fn text_document_parts(
         }
     }
     (chunks, toc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toc_entries(text: &str) -> Vec<(String, u8)> {
+        let (_, toc) = text_document_parts(text, true);
+        toc.into_iter()
+            .map(|entry| (entry.title, entry.depth))
+            .collect()
+    }
+
+    #[test]
+    fn recognizes_chinese_unnumbered_top_level_and_extra_headings() {
+        let text = [
+            "序",
+            "正文",
+            "序言：写在前面",
+            "正文",
+            "序章 黎明",
+            "正文",
+            "楔子",
+            "正文",
+            "引子 雨夜",
+            "正文",
+            "第一卷",
+            "第一章 开始",
+            "正文",
+            "尾声",
+            "正文",
+            "终章：归途",
+            "正文",
+            "后记",
+            "正文",
+            "番外",
+            "正文",
+            "番外一 重逢",
+            "正文",
+            "番外 1：十年后",
+            "正文",
+        ]
+        .join("\n");
+
+        let entries = toc_entries(&text);
+        let expected = vec![
+            ("序".to_string(), 0),
+            ("序言：写在前面".to_string(), 0),
+            ("序章 黎明".to_string(), 0),
+            ("楔子".to_string(), 0),
+            ("引子 雨夜".to_string(), 0),
+            ("第一卷".to_string(), 0),
+            ("第一章 开始".to_string(), 1),
+            ("尾声".to_string(), 0),
+            ("终章：归途".to_string(), 0),
+            ("后记".to_string(), 0),
+            ("番外".to_string(), 0),
+            ("番外一 重逢".to_string(), 0),
+            ("番外 1：十年后".to_string(), 0),
+        ];
+        assert_eq!(entries, expected);
+    }
+
+    #[test]
+    fn recognizes_japanese_and_webnovel_chapter_units() {
+        let text = [
+            "プロローグ",
+            "本文",
+            "第一幕 序曲",
+            "第1話 旅立ち",
+            "本文",
+            "第2话 新的旅程",
+            "本文",
+            "第３話 静かな夜",
+            "本文",
+            "エピローグ",
+            "本文",
+        ]
+        .join("\n");
+
+        let entries = toc_entries(&text);
+        assert_eq!(
+            entries,
+            vec![
+                ("プロローグ".to_string(), 0),
+                ("第一幕 序曲".to_string(), 0),
+                ("第1話 旅立ち".to_string(), 1),
+                ("第2话 新的旅程".to_string(), 1),
+                ("第３話 静かな夜".to_string(), 1),
+                ("エピローグ".to_string(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn guards_against_splitting_cjk_prose_sentences_into_headings() {
+        let text = [
+            "第一章 开始",
+            "第一章里作者提到过这个细节。",
+            "第二章里他写道：“那是一个雨夜。”",
+            "第三章写到这里就结束了；",
+            "第四章的结局怎么会变成这样？",
+            "第五章的反转实在太令人震撼了！",
+            "序幕缓缓拉开了。",
+            "序言里交代了主人公的身世。",
+            "后记写得非常感人。",
+            "番外的剧情我还没有看完。",
+            "下卷里他终于说出了全部真相。",
+            "第二章 出发！",
+            "正文继续。",
+            "第三章：你是谁？",
+            "正文结束。",
+        ]
+        .join("\n");
+
+        let entries = toc_entries(&text);
+        assert_eq!(
+            entries,
+            vec![
+                ("第一章 开始".to_string(), 0),
+                ("第二章 出发！".to_string(), 0),
+                ("第三章：你是谁？".to_string(), 0),
+            ]
+        );
+    }
 }
