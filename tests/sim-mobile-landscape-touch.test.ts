@@ -299,4 +299,17 @@ describe("[B-P2-1] coarse-pointer touch target contracts", () => {
     assert.equal(fontStepperHits.length, 2, "both A- and A+ buttons must expand to h-11 under touch:");
     assert.match(readerSettings, /touch:min-h-11 touch:min-w-10/);
   });
+
+  it("anchors useSyncActivity startup quiet window after first mount with CI headroom", async () => {
+    const syncActivity = await readRepo("src/hooks/useSyncActivity.ts");
+    const match = /STARTUP_QUIET_MS\s*=\s*([\d_]+)/.exec(syncActivity);
+    assert.ok(match, "useSyncActivity.ts must define STARTUP_QUIET_MS");
+    const quietMs = Number(match[1].replaceAll("_", ""));
+    assert.ok(quietMs >= 5_000, `STARTUP_QUIET_MS (${quietMs}) must stay >= 5000ms for CI cold-start headroom`);
+    assert.match(
+      syncActivity,
+      /if\s*\(quietUntil === null\)\s*quietUntil = now \+ STARTUP_QUIET_MS/,
+      "quiet window must anchor on first mount rather than module load",
+    );
+  });
 });

@@ -44,11 +44,15 @@ export interface SyncActivity {
 
 /**
  * Past the startup command budget window (`STARTUP_WINDOW_MS = 3000` in
- * `harness/smoke-gate.mjs`), with headroom so initial mounts do not spend a
- * startup IPC call on `sync_activity`.
+ * `harness/smoke-gate.mjs`), anchored on the first mount with enough headroom
+ * so slow cold starts (e.g. >1s before `[data-book-cover]` paints on CI) do
+ * not race `sync_activity` into the post-shelf startup window. Later mounts
+ * (such as opening Settings after startup) still refresh immediately, and
+ * backend `sync-activity` / `sync-initial-tick-done` events update live at
+ * any time.
  */
-const STARTUP_QUIET_MS = 4_000;
-const loadedAt = Date.now();
+export const STARTUP_QUIET_MS = 6_000;
+let quietUntil: number | null = null;
 
 /**
  * The app-wide sync status: one source for the rail button, the phone's
@@ -74,7 +78,9 @@ export function useSyncActivity(): SyncActivity {
   }, []);
 
   useEffect(() => {
-    const wait = STARTUP_QUIET_MS - (Date.now() - loadedAt);
+    const now = Date.now();
+    if (quietUntil === null) quietUntil = now + STARTUP_QUIET_MS;
+    const wait = quietUntil - now;
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (wait > 0) {
       timer = setTimeout(() => void refresh(), wait);
