@@ -2572,6 +2572,42 @@ html[data-route-motion="reduced"]::view-transition-new(*) {
   overflow: hidden;
   overflow: clip;
   box-shadow: 0 0 0 0.5px var(--glass-rim), var(--shadow-context);
+  contain: layout style;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.phone-drawer-root[data-drawer-active="true"] > [role="dialog"],
+.phone-drawer-settings-screen,
+.phone-drawer-settings-underlay {
+  contain: layout style;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+/* Drag-time background compositor isolation (120Hz GPU budget):
+ * While PhoneDrawer or the phone Settings stack is dragging or settling on a
+ * spring, freeze background backdrop-filter recalculations (swapping glass bars
+ * to solid surface fill so they never flash transparent) and disable background
+ * pointer-events and hover transitions. */
+:root[data-drawer-dragging="true"] .phone-drawer-root :is(.glass-bar, .toolbar-group, .toolbar-search) {
+  background-color: var(--glass-solid);
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+:root[data-drawer-dragging="true"] .edge-fade-top::before,
+:root[data-drawer-dragging="true"] .edge-fade-bottom::before {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+:root[data-drawer-dragging="true"] .phone-drawer-stage-elevated,
+:root[data-drawer-dragging="true"] .phone-drawer-stage-elevated *,
+:root[data-drawer-dragging="true"] .phone-drawer-settings-underlay,
+:root[data-drawer-dragging="true"] .phone-drawer-settings-underlay * {
+  pointer-events: none !important;
+  transition: none !important;
 }
 
 .phone-drawer-desk-scrim {

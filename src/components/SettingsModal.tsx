@@ -37,35 +37,44 @@ import {
 } from "./settings/settings-sections";
 import {
   nextHistory,
-  runStackTransition,
   showSnapshot,
   SettingsStackContext,
   STACK_SCROLLER_ATTR,
   takeSnapshot,
-  underlayFrame,
+  UNDER_SHIFT,
   type ScreenSnapshot,
   type SettingsStackApi,
   type SettingsSubPageEntry,
   type StackEntry,
 } from "./settings/settings-stack";
-import { EDGE_BACK_SETTLE_MS } from "../hooks/edge-back-gesture";
 import { isServicesViewAvailable, type ServicesView } from "./settings/services-views";
 import type { ToolsView } from "./settings/ToolsSettings";
 import { useSettings } from "../hooks/useSettings";
 import { isNarrowNow, useIsNarrow } from "../hooks/useIsNarrow";
-import { useEdgeSwipeBack } from "../hooks/useEdgeSwipeBack";
 import { platform } from "../services/platform";
 import { focusFirstElement, trapTabKey } from "./focus-trap";
 import ConfirmDialog from "./settings/ConfirmDialog";
 import { UnsavedFormsContext, waitingForm, type UnsavedForm } from "./settings/unsaved-forms";
 import type { SettingsSection, SettingsView } from "./settings-destination";
 import { getSettingsDrawer } from "./settings-open";
-import { isDeepNarrowSettingsLevel } from "./phone-drawer-motion";
+import { DRAWER_DESK_SCRIM_MAX_OPACITY, isDeepNarrowSettingsLevel } from "./phone-drawer-motion";
+import {
+  acquireDrawerDragging,
+  HorizontalSwipeController,
+  PHONE_SPRING_MAX_DT_SEC,
+  PHONE_SPRING_OMEGA,
+  SETTINGS_BACK_EDGE_ZONE_PX,
+  stepAnalyticalSpring,
+  SWIPE_HORIZONTAL_DOMINANCE,
+  type SwipePointInput,
+} from "./phone-swipe-engine";
 import Block from "./ui/Block";
 
 export type { SettingsSection } from "./settings-destination";
 
 const XL_PREVIEW_QUERY = "(min-width: 1280px)";
+const SWIPE_BACK_IGNORE_SELECTOR = 'input, textarea, select, [contenteditable="true"], [role="slider"]';
+const TOUCH_POINTER_SUPPRESS_MS = 400;
 
 interface SettingsModalProps {
   open: boolean;
@@ -188,7 +197,9 @@ export default function SettingsModal({
   const [subPage, setSubPageEntry] = useState<SettingsSubPageEntry | null>(null);
   const stackApi = useMemo<SettingsStackApi>(() => ({ setSubPage: setSubPageEntry }), []);
   const screenRef = useRef<HTMLDivElement | null>(null);
+  const [screenNode, setScreenNode] = useState<HTMLDivElement | null>(null);
   const underlayRef = useRef<HTMLDivElement>(null);
+  const underlayScrimRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
   // The stack's history and the picture of the screen taken just before the
   // tap (or Escape, or back key) that changes the level; see settings-stack.ts.
@@ -197,6 +208,64 @@ export default function SettingsModal({
   const swipedBackRef = useRef(false);
   const dragUnderRef = useRef<HTMLElement | null>(null);
   const openedWithRef = useRef<string | null>(null);
+  const stackSpringRafRef = useRef<number | null>(null);
+  const swipeSpringRafRef = useRef<number | null>(null);
+  const liveSwipeFractionRef = useRef(0);
+  const releaseStackDraggingRef = useRef<(() => void) | null>(null);
+  const [swipeBackCtrl] = useState(() => new HorizontalSwipeController({ width: () => 1 }));
+  const holdStackDragging = useCallback(() => {
+    if (!releaseStackDraggingRef.current) {
+      releaseStackDraggingRef.current = acquireDrawerDragging();
+    }
+  }, []);
+  const releaseStackDragging = useCallback(() => {
+    const release = releaseStackDraggingRef.current;
+    if (release) {
+      releaseStackDraggingRef.current = null;
+      release();
+    }
+  }, []);
+  const cancelPhoneSprings = useCallback(() => {
+    if (stackSpringRafRef.current !== null) {
+      window.cancelAnimationFrame(stackSpringRafRef.current);
+      stackSpringRafRef.current = null;
+    }
+    if (swipeSpringRafRef.current !== null) {
+      window.cancelAnimationFrame(swipeSpringRafRef.current);
+      swipeSpringRafRef.current = null;
+    }
+  }, []);
+  const resetPhoneLayers = useCallback(() => {
+    const screen = screenRef.current;
+    const layer = underlayRef.current;
+    const scrim = underlayScrimRef.current;
+    drawerSwipeActiveRef.current = false;
+    drawerSwipeRoundedRef.current = false;
+    liveSwipeFractionRef.current = 0;
+    dragUnderRef.current = null;
+    if (screen) {
+      screen.style.transition = "";
+      screen.style.transform = "";
+      screen.style.willChange = "";
+      screen.style.boxShadow = "";
+      screen.style.borderTopLeftRadius = "";
+      screen.style.borderBottomLeftRadius = "";
+    }
+    if (layer) {
+      delete layer.dataset.place;
+      layer.replaceChildren();
+    }
+    if (scrim) {
+      scrim.style.transition = "";
+      scrim.style.opacity = "0";
+      scrim.style.zIndex = "";
+    }
+    releaseStackDragging();
+  }, [releaseStackDragging]);
+  useEffect(() => () => {
+    cancelPhoneSprings();
+    releaseStackDragging();
+  }, [cancelPhoneSprings, releaseStackDragging]);
   const [toolsPreview, setToolsPreview] = useState<ToolsPreviewState | null>(null);
   const [passiveVocabPreview, setPassiveVocabPreview] = useState<PassiveVocabPreviewState | null>(null);
   const { settings, loading, refresh, save, saveBulk } = useSettings();
@@ -246,17 +315,21 @@ export default function SettingsModal({
   }, []);
   const requestCloseToHome = useCallback(() => {
     guarded(() => {
+      cancelPhoneSprings();
+      resetPhoneLayers();
       exitingToDrawerRef.current = false;
       setDrawerCloseInstant(false);
       onCloseRef.current("closeToHome");
     });
-  }, [guarded]);
+  }, [cancelPhoneSprings, guarded, resetPhoneLayers]);
   const requestClose = useCallback(() => {
     guarded(() => {
       if (fromDrawerRef.current && isNarrowNow()) {
         const swipedBack = swipedBackRef.current;
         swipedBackRef.current = false;
         if (swipedBack || prefersReducedMotion()) {
+          cancelPhoneSprings();
+          resetPhoneLayers();
           setDrawerCloseInstant(true);
           getSettingsDrawer()?.setRelay({ mode: "idle" });
           onCloseRef.current("back");
@@ -264,34 +337,57 @@ export default function SettingsModal({
         }
         if (exitingToDrawerRef.current) return;
         const screen = screenRef.current;
-        if (!screen || typeof screen.animate !== "function") {
+        if (!screen) {
+          cancelPhoneSprings();
+          resetPhoneLayers();
           setDrawerCloseInstant(true);
           getSettingsDrawer()?.setRelay({ mode: "idle" });
           onCloseRef.current("back");
           return;
         }
+        cancelPhoneSprings();
+        holdStackDragging();
         exitingToDrawerRef.current = true;
         setDrawerCloseInstant(true);
-        getSettingsDrawer()?.setRelay({ mode: "returning", animate: true });
+        const travel = screen.offsetWidth || window.innerWidth || 393;
+        screen.style.transition = "none";
+        screen.style.willChange = "transform";
         screen.style.borderTopLeftRadius = "var(--radius-dialog)";
         screen.style.borderBottomLeftRadius = "var(--radius-dialog)";
-        const anim = screen.animate(
-          [{ transform: "translate3d(0, 0, 0)" }, { transform: "translate3d(100%, 0, 0)" }],
-          { duration: motionDuration("base"), easing: motionEasing("spring-smooth"), fill: "forwards" },
-        );
-        const done = () => {
-          exitingToDrawerRef.current = false;
-          screen.style.borderTopLeftRadius = "";
-          screen.style.borderBottomLeftRadius = "";
-          onCloseRef.current("back");
+        screen.style.boxShadow = "var(--shadow-context)";
+
+        let pos = 0;
+        let vel = 0;
+        let lastTime: number | null = null;
+        const tick = (now: number) => {
+          const dtSec =
+            lastTime === null
+              ? 1 / 120
+              : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
+          lastTime = now;
+          const step = stepAnalyticalSpring(pos, 1, vel, dtSec, PHONE_SPRING_OMEGA);
+          pos = step.position;
+          vel = step.velocity;
+          screen.style.transform = `translate3d(${Math.round(pos * travel * 100) / 100}px, 0, 0)`;
+          getSettingsDrawer()?.setRelay({ mode: "dragging", fraction: pos });
+
+          if (step.settled) {
+            stackSpringRafRef.current = null;
+            exitingToDrawerRef.current = false;
+            resetPhoneLayers();
+            getSettingsDrawer()?.setRelay({ mode: "idle" });
+            onCloseRef.current("back");
+            return;
+          }
+          stackSpringRafRef.current = window.requestAnimationFrame(tick);
         };
-        anim.finished.then(done, done);
+        stackSpringRafRef.current = window.requestAnimationFrame(tick);
         return;
       }
       setDrawerCloseInstant(false);
       onCloseRef.current("back");
     });
-  }, [guarded]);
+  }, [cancelPhoneSprings, guarded, holdStackDragging, resetPhoneLayers]);
   /**
    * One level back, the same from every way of asking — the nav bar's round
    * button, Escape, the left-edge swipe and Android's back key (which replays
@@ -324,71 +420,324 @@ export default function SettingsModal({
     pendingSnapshotRef.current = { snapshot: takeSnapshot(screen), at: performance.now() };
   }, []);
 
-  // Left-edge swipe on the narrow modal — the touch spelling of the nav bar's
-  // ⟨, walking the same layers Escape does below: a settings sub-page first,
-  // then a pushed section, then the modal itself. Off while an overlay
-  // preview covers the modal: the preview owns the screen, and its own
-  // dismissal is a button, not an edge.
-  const { ref: modalSwipeRef, pointerHandlers: modalSwipeHandlers } = useEdgeSwipeBack<HTMLDivElement>({
-    enabled: open && isNarrow && !overlayPreviewOpen,
-    onBack: () => {
-      // The page already slid off under the finger: the level change that
-      // follows must not animate it a second time.
-      swipedBackRef.current = true;
-      stepBack();
-    },
-    // Show the level underneath, moving in from its parked spot as the top
-    // page is dragged off it (the picture taken when the top page was pushed).
-    // At Depth 1 handed off from the phone drawer, drive the live Settings Desk
-    // and peeking Home card directly instead of a cloned snapshot.
-    onFrame: (fraction, dragging) => {
-      const screen = screenRef.current;
-      if (isAtDrawerChildRef.current) {
-        const shouldRound = fraction > 0;
-        if (screen && drawerSwipeRoundedRef.current !== shouldRound) {
-          drawerSwipeRoundedRef.current = shouldRound;
-          const radius = shouldRound ? "var(--radius-dialog)" : "";
-          screen.style.borderTopLeftRadius = radius;
-          screen.style.borderBottomLeftRadius = radius;
+  // 120Hz Left-Edge Swipe-Back on the phone settings stack:
+  // - Uses `HorizontalSwipeController` (`IDLE -> PENDING -> HORIZONTAL | VERTICAL`)
+  //   with `{ passive: false }` `touchmove` directly on `screenNode` so iOS
+  //   WKWebView never cancels or rubber-bands mid-swipe.
+  // - Compensates 8px slop (`originX = clientX`) for a 0.0px first-frame glide,
+  //   supports mid-flight spring catch, and drives ONLY GPU `translate3d` +
+  //   scrim `opacity` (zero `filter: brightness(...)`, zero `box-shadow` transition).
+  // - Accepts synthetic PointerEvents so headless E2E tests exercise the exact
+  //   same state machine and analytical spring.
+  const paintSwipeBackFrame = useCallback((fraction: number, moving: boolean) => {
+    const screen = screenRef.current;
+    if (!screen) return;
+    const travel = screen.offsetWidth || window.innerWidth || 393;
+    const clamped = fraction < 0 ? 0 : fraction > 1 ? 1 : fraction;
+    liveSwipeFractionRef.current = clamped;
+
+    screen.style.transition = "none";
+    screen.style.willChange = moving ? "transform" : "";
+    screen.style.transform = clamped > 0 ? `translate3d(${Math.round(clamped * travel * 100) / 100}px, 0, 0)` : "";
+    screen.style.boxShadow = clamped > 0 ? "var(--shadow-context)" : "";
+
+    if (isAtDrawerChildRef.current) {
+      const shouldRound = clamped > 0;
+      if (drawerSwipeRoundedRef.current !== shouldRound) {
+        drawerSwipeRoundedRef.current = shouldRound;
+        const radius = shouldRound ? "var(--radius-dialog)" : "";
+        screen.style.borderTopLeftRadius = radius;
+        screen.style.borderBottomLeftRadius = radius;
+      }
+      drawerSwipeActiveRef.current = true;
+      getSettingsDrawer()?.setRelay({ mode: "dragging", fraction: clamped });
+      return;
+    }
+
+    const layer = underlayRef.current;
+    const scrim = underlayScrimRef.current;
+    if (!layer) return;
+    if (clamped <= 0 && !moving) {
+      dragUnderRef.current = null;
+      delete layer.dataset.place;
+      layer.replaceChildren();
+      if (scrim) {
+        scrim.style.opacity = "0";
+        scrim.style.zIndex = "";
+      }
+      return;
+    }
+    if (!dragUnderRef.current) {
+      const history = historyRef.current;
+      const below = history.length > 1 ? history[history.length - 2].snapshot : null;
+      if (!below) return;
+      layer.dataset.place = "under";
+      dragUnderRef.current = showSnapshot(layer, below);
+    }
+    const underShift = -UNDER_SHIFT * (1 - clamped) * 100;
+    dragUnderRef.current.style.transition = "none";
+    dragUnderRef.current.style.filter = "";
+    dragUnderRef.current.style.transform = `translate3d(${Math.round(underShift * 100) / 100}%, 0, 0)`;
+    if (scrim) {
+      scrim.style.zIndex = "5";
+      scrim.style.transition = "none";
+      scrim.style.opacity = String(Math.round(DRAWER_DESK_SCRIM_MAX_OPACITY * (1 - clamped) * 10000) / 10000);
+    }
+  }, []);
+
+  const stepBackRef = useRef(stepBack);
+  useEffect(() => {
+    stepBackRef.current = stepBack;
+  }, [stepBack]);
+
+  const swipeBackEnabled = open && isNarrow && !overlayPreviewOpen;
+
+  useLayoutEffect(() => {
+    if (!swipeBackEnabled || !screenNode) return;
+    const swipe = swipeBackCtrl;
+
+    let travelWidth = screenNode.offsetWidth || window.innerWidth || 393;
+    swipe.configure({ width: () => travelWidth });
+
+    let activeTouchId: number | null = null;
+    let touchActive = false;
+    let lastTouchEndAt = 0;
+    let swallowClickUntil = 0;
+    let pendingBackFinish: (() => void) | null = null;
+
+    const measureWidth = () => {
+      travelWidth = screenNode.offsetWidth || window.innerWidth || 393;
+    };
+
+    const startSwipeSettle = (targetBack: boolean, releaseVelocityPxPerSec: number) => {
+      if (swipeSpringRafRef.current !== null) {
+        window.cancelAnimationFrame(swipeSpringRafRef.current);
+        swipeSpringRafRef.current = null;
+      }
+      const target = targetBack ? 1 : 0;
+      const finish = () => {
+        pendingBackFinish = null;
+        if (targetBack) {
+          swipedBackRef.current = true;
+          const atDrawer = isAtDrawerChildRef.current;
+          resetPhoneLayers();
+          if (atDrawer) getSettingsDrawer()?.setRelay({ mode: "idle" });
+          stepBackRef.current();
+        } else {
+          const atDrawer = isAtDrawerChildRef.current;
+          resetPhoneLayers();
+          if (atDrawer) getSettingsDrawer()?.setRelay({ mode: "pushed", animate: false });
         }
-        if (dragging) {
-          drawerSwipeActiveRef.current = true;
-          getSettingsDrawer()?.setRelay({ mode: "dragging", fraction });
-        } else if (fraction >= 1) {
-          drawerSwipeActiveRef.current = false;
-          getSettingsDrawer()?.setRelay({ mode: "returning", animate: true });
-        } else if (drawerSwipeActiveRef.current) {
-          drawerSwipeActiveRef.current = false;
-          getSettingsDrawer()?.setRelay({ mode: "pushed", animate: true });
-        }
+      };
+
+      if (prefersReducedMotion()) {
+        finish();
         return;
       }
-      const layer = underlayRef.current;
-      if (!layer) return;
-      if (fraction <= 0 && !dragging) {
-        dragUnderRef.current = null;
-        layer.replaceChildren();
-        return;
+
+      holdStackDragging();
+      let pos = liveSwipeFractionRef.current;
+      let vel = releaseVelocityPxPerSec / Math.max(1, travelWidth);
+      if (targetBack) pendingBackFinish = finish;
+
+      let lastTime: number | null = null;
+      const tick = (now: number) => {
+        const dtSec =
+          lastTime === null
+            ? 1 / 120
+            : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
+        lastTime = now;
+        const step = stepAnalyticalSpring(pos, target, vel, dtSec, PHONE_SPRING_OMEGA);
+        pos = step.position;
+        vel = step.velocity;
+
+        if (step.settled) {
+          swipeSpringRafRef.current = null;
+          paintSwipeBackFrame(target, false);
+          finish();
+          return;
+        }
+        paintSwipeBackFrame(pos, true);
+        swipeSpringRafRef.current = window.requestAnimationFrame(tick);
+      };
+
+      paintSwipeBackFrame(pos, true);
+      swipeSpringRafRef.current = window.requestAnimationFrame(tick);
+    };
+
+    const canStartSwipeBack = (input: SwipePointInput, target: EventTarget | null): boolean => {
+      swallowClickUntil = 0;
+      if (target instanceof Element && target.closest(SWIPE_BACK_IGNORE_SELECTOR)) return false;
+
+      // Mid-flight catch of a swipe-back spring (either returning to 0 or heading to 1).
+      if (
+        swipeSpringRafRef.current !== null &&
+        liveSwipeFractionRef.current > 0 &&
+        liveSwipeFractionRef.current < 1
+      ) {
+        if (pendingBackFinish && liveSwipeFractionRef.current >= 0.85) {
+          window.cancelAnimationFrame(swipeSpringRafRef.current);
+          swipeSpringRafRef.current = null;
+          pendingBackFinish();
+          return false;
+        }
+        window.cancelAnimationFrame(swipeSpringRafRef.current);
+        swipeSpringRafRef.current = null;
+        pendingBackFinish = null;
+        measureWidth();
+        return swipe.begin(input, {
+          baseFraction: liveSwipeFractionRef.current,
+          allowBothDirections: true,
+          rightOnly: true,
+          horizontalDominance: SWIPE_HORIZONTAL_DOMINANCE,
+        });
       }
-      if (!dragUnderRef.current) {
-        const history = historyRef.current;
-        const below = history.length > 1 ? history[history.length - 2].snapshot : null;
-        if (!below) return;
-        layer.dataset.place = "under";
-        dragUnderRef.current = showSnapshot(layer, below);
+
+      if (input.x >= SETTINGS_BACK_EDGE_ZONE_PX) return false;
+      measureWidth();
+      return swipe.begin(input, {
+        baseFraction: 0,
+        rightOnly: true,
+        horizontalDominance: SWIPE_HORIZONTAL_DOMINANCE,
+      });
+    };
+
+    const applyMove = (input: SwipePointInput): boolean => {
+      const result = swipe.move(input);
+      if (result.phase !== "HORIZONTAL") return false;
+      swallowClickUntil = performance.now() + 80;
+      if (stackSpringRafRef.current !== null) {
+        window.cancelAnimationFrame(stackSpringRafRef.current);
+        stackSpringRafRef.current = null;
       }
-      const frame = underlayFrame(fraction);
-      const node = dragUnderRef.current;
-      const settle = `${EDGE_BACK_SETTLE_MS}ms ${motionEasing("out-soft")}`;
-      node.style.transition = dragging ? "none" : `transform ${settle}, filter ${settle}`;
-      node.style.transform = frame.transform;
-      node.style.filter = frame.filter;
-    },
-  });
+      holdStackDragging();
+      paintSwipeBackFrame(result.fraction, true);
+      return true;
+    };
+
+    const finishSwipe = (result: ReturnType<HorizontalSwipeController["end"]>) => {
+      if (!result) return;
+      if (result.wasHorizontal) swallowClickUntil = performance.now() + 80;
+      if (!result.wasHorizontal && !result.wasInterruptedCatch) return;
+      liveSwipeFractionRef.current = result.fraction;
+      startSwipeSettle(result.target === 1, result.velocityPxPerSec);
+    };
+
+    const findTouch = (list: TouchList, id: number): Touch | null => {
+      for (let i = 0; i < list.length; i += 1) {
+        if (list[i].identifier === id) return list[i];
+      }
+      return null;
+    };
+
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1 || activeTouchId !== null) return;
+      const touch = event.touches[0];
+      const accepted = canStartSwipeBack(
+        { id: touch.identifier, x: touch.clientX, y: touch.clientY },
+        event.target,
+      );
+      if (!accepted) return;
+      activeTouchId = touch.identifier;
+      touchActive = true;
+    };
+
+    const onTouchMove = (event: TouchEvent) => {
+      if (activeTouchId === null) return;
+      if (swipe.getPhase() === "VERTICAL") return;
+      const touch = findTouch(event.touches, activeTouchId);
+      if (!touch) return;
+      const horizontal = applyMove({ id: activeTouchId, x: touch.clientX, y: touch.clientY });
+      if (horizontal && event.cancelable) {
+        event.preventDefault();
+      }
+    };
+
+    const onTouchEnd = (event: TouchEvent) => {
+      if (activeTouchId === null) return;
+      const touch = findTouch(event.changedTouches, activeTouchId);
+      if (!touch) return;
+      const id = activeTouchId;
+      activeTouchId = null;
+      touchActive = false;
+      lastTouchEndAt = performance.now();
+      finishSwipe(swipe.end({ id, x: touch.clientX, y: touch.clientY }));
+    };
+
+    const onTouchCancel = (event: TouchEvent) => {
+      if (activeTouchId === null) return;
+      const touch = findTouch(event.changedTouches, activeTouchId);
+      const id = activeTouchId;
+      activeTouchId = null;
+      touchActive = false;
+      lastTouchEndAt = performance.now();
+      finishSwipe(swipe.cancel(touch ? touch.identifier : id));
+    };
+
+    const shouldSkipPointer = (event: PointerEvent) =>
+      touchActive || (event.pointerType === "touch" && performance.now() - lastTouchEndAt < TOUCH_POINTER_SUPPRESS_MS);
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.pointerType !== "touch" || shouldSkipPointer(event)) return;
+      canStartSwipeBack({ id: event.pointerId, x: event.clientX, y: event.clientY }, event.target);
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      if (shouldSkipPointer(event) || swipe.getActiveId() !== event.pointerId) return;
+      applyMove({ id: event.pointerId, x: event.clientX, y: event.clientY });
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      if (shouldSkipPointer(event) || swipe.getActiveId() !== event.pointerId) return;
+      finishSwipe(swipe.end({ id: event.pointerId, x: event.clientX, y: event.clientY }));
+    };
+    const onPointerCancel = (event: PointerEvent) => {
+      if (shouldSkipPointer(event) || swipe.getActiveId() !== event.pointerId) return;
+      finishSwipe(swipe.cancel(event.pointerId));
+    };
+    const onClickCapture = (event: MouseEvent) => {
+      if (swallowClickUntil === 0) return;
+      const now = performance.now();
+      const shouldSwallow = now <= swallowClickUntil;
+      swallowClickUntil = 0;
+      if (!shouldSwallow) return;
+      event.stopPropagation();
+      event.preventDefault();
+    };
+
+    screenNode.addEventListener("touchstart", onTouchStart, { passive: true });
+    screenNode.addEventListener("touchmove", onTouchMove, { passive: false });
+    screenNode.addEventListener("touchend", onTouchEnd, { passive: true });
+    screenNode.addEventListener("touchcancel", onTouchCancel, { passive: true });
+    screenNode.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+    screenNode.addEventListener("click", onClickCapture, true);
+    window.addEventListener("resize", measureWidth);
+
+    return () => {
+      swipe.reset();
+      if (swipeSpringRafRef.current !== null) {
+        window.cancelAnimationFrame(swipeSpringRafRef.current);
+        swipeSpringRafRef.current = null;
+      }
+      screenNode.removeEventListener("touchstart", onTouchStart);
+      screenNode.removeEventListener("touchmove", onTouchMove);
+      screenNode.removeEventListener("touchend", onTouchEnd);
+      screenNode.removeEventListener("touchcancel", onTouchCancel);
+      screenNode.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+      screenNode.removeEventListener("click", onClickCapture, true);
+      window.removeEventListener("resize", measureWidth);
+      resetPhoneLayers();
+    };
+  }, [holdStackDragging, paintSwipeBackFrame, resetPhoneLayers, screenNode, swipeBackCtrl, swipeBackEnabled]);
+
   const screenSwipeRef = useCallback((node: HTMLDivElement | null) => {
     screenRef.current = node;
-    modalSwipeRef(node);
-  }, [modalSwipeRef]);
+    setScreenNode(node);
+  }, [setScreenNode]);
   /** Open a pane — a home's entry, a tab, a row of 高级. Guarded like any other navigation. */
   const requestPane = (target: { section: SettingsSection; view?: SettingsView }) => {
     if (target.section === activeSection && (target.view ?? defaultViewOf(target.section)) === (activeView ?? defaultViewOf(target.section))) return;
@@ -629,25 +978,73 @@ export default function SettingsModal({
   useLayoutEffect(() => {
     if (!open || !isNarrow || !fromDrawer) return;
     const screen = screenRef.current;
-    getSettingsDrawer()?.setRelay({ mode: "pushed", animate: true });
-    if (!screen || typeof screen.animate !== "function") return;
-    for (const animation of screen.getAnimations()) animation.cancel();
+    cancelPhoneSprings();
+    if (!screen) {
+      getSettingsDrawer()?.setRelay({ mode: "pushed", animate: false });
+      return;
+    }
+    if (typeof screen.getAnimations === "function") {
+      for (const animation of screen.getAnimations()) animation.cancel();
+    }
     screen.style.borderTopLeftRadius = "";
     screen.style.borderBottomLeftRadius = "";
     if (prefersReducedMotion()) {
-      screen.animate([{ opacity: 0 }, { opacity: 1 }], {
-        duration: motionDuration("instant"),
-        easing: "linear",
-        fill: "backwards",
-      });
-    } else {
-      screen.animate([{ transform: "translate3d(100%, 0, 0)" }, { transform: "none" }], {
-        duration: motionDuration("travel"),
-        easing: motionEasing("spring-smooth"),
-        fill: "backwards",
-      });
+      getSettingsDrawer()?.setRelay({ mode: "pushed", animate: false });
+      if (typeof screen.animate === "function") {
+        screen.animate([{ opacity: 0 }, { opacity: 1 }], {
+          duration: motionDuration("instant"),
+          easing: "linear",
+          fill: "backwards",
+        });
+      }
+      return;
     }
-  }, [open, isNarrow, fromDrawer, initialSection, initialView, initialListHome]);
+    // Frame-locked 120Hz analytical spring driving BOTH the incoming sub-page
+    // and PhoneDrawer's background relay on the exact same rAF tick.
+    holdStackDragging();
+    const travel = screen.offsetWidth || window.innerWidth || 393;
+    screen.style.transition = "none";
+    screen.style.willChange = "transform";
+    screen.style.boxShadow = "var(--shadow-context)";
+    let pos = 1;
+    let vel = 0;
+    let lastTime: number | null = null;
+    const paint = (p: number) => {
+      screen.style.transform = p > 0 ? `translate3d(${Math.round(p * travel * 100) / 100}px, 0, 0)` : "";
+      getSettingsDrawer()?.setRelay({ mode: "dragging", fraction: p });
+    };
+    const tick = (now: number) => {
+      const dtSec =
+        lastTime === null
+          ? 1 / 120
+          : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
+      lastTime = now;
+      const step = stepAnalyticalSpring(pos, 0, vel, dtSec, PHONE_SPRING_OMEGA);
+      pos = step.position;
+      vel = step.velocity;
+      if (step.settled) {
+        stackSpringRafRef.current = null;
+        screen.style.transform = "";
+        screen.style.willChange = "";
+        screen.style.boxShadow = "";
+        screen.style.transition = "";
+        getSettingsDrawer()?.setRelay({ mode: "pushed", animate: false });
+        releaseStackDragging();
+        return;
+      }
+      paint(pos);
+      stackSpringRafRef.current = window.requestAnimationFrame(tick);
+    };
+    paint(1);
+    stackSpringRafRef.current = window.requestAnimationFrame(tick);
+    return () => {
+      if (stackSpringRafRef.current !== null) {
+        window.cancelAnimationFrame(stackSpringRafRef.current);
+        stackSpringRafRef.current = null;
+      }
+      releaseStackDragging();
+    };
+  }, [cancelPhoneSprings, holdStackDragging, open, isNarrow, fromDrawer, initialSection, initialView, initialListHome, releaseStackDragging]);
   useLayoutEffect(() => {
     if (!open || !isNarrow) {
       openedWithRef.current = null;
@@ -677,8 +1074,67 @@ export default function SettingsModal({
     if (scroller) scroller.scrollTop = cameBack ? top.snapshot?.scrollTop ?? 0 : 0;
     const screen = screenRef.current;
     const layer = underlayRef.current;
-    if (direction && !swiped && fresh && screen && layer) {
-      runStackTransition(direction, screen, layer, pending.snapshot, () => {});
+    const scrim = underlayScrimRef.current;
+    if (direction && !swiped && fresh && screen && layer && !prefersReducedMotion()) {
+      cancelPhoneSprings();
+      holdStackDragging();
+      const old = showSnapshot(layer, pending.snapshot);
+      old.style.transition = "none";
+      old.style.filter = "";
+      const travel = screen.offsetWidth || window.innerWidth || 393;
+      const isPush = direction === "push";
+      layer.dataset.place = isPush ? "under" : "over";
+      if (scrim) {
+        scrim.style.transition = "none";
+        scrim.style.zIndex = isPush ? "5" : "15";
+      }
+      screen.style.transition = "none";
+      screen.style.willChange = "transform";
+      old.style.willChange = "transform";
+      if (isPush) screen.style.boxShadow = "var(--shadow-context)";
+      else old.style.boxShadow = "var(--shadow-context)";
+
+      let pos = 0;
+      let vel = 0;
+      let lastTime: number | null = null;
+      const paintStep = (p: number) => {
+        if (isPush) {
+          // New screen glides 100% -> 0%; old snapshot parallax shifts 0 -> -28% & dims via scrim.
+          const screenX = Math.round((1 - p) * travel * 100) / 100;
+          const underShift = Math.round(-UNDER_SHIFT * p * 10000) / 100;
+          screen.style.transform = `translate3d(${screenX}px, 0, 0)`;
+          old.style.transform = `translate3d(${underShift}%, 0, 0)`;
+          if (scrim) scrim.style.opacity = String(Math.round(DRAWER_DESK_SCRIM_MAX_OPACITY * p * 10000) / 10000);
+        } else {
+          // Old snapshot glides 0 -> 100% over top; revealed screen returns -28% -> 0% & undims.
+          const oldX = Math.round(p * travel * 100) / 100;
+          const screenShift = Math.round(-UNDER_SHIFT * (1 - p) * 10000) / 100;
+          old.style.transform = `translate3d(${oldX}px, 0, 0)`;
+          screen.style.transform = `translate3d(${screenShift}%, 0, 0)`;
+          if (scrim) scrim.style.opacity = String(Math.round(DRAWER_DESK_SCRIM_MAX_OPACITY * (1 - p) * 10000) / 10000);
+        }
+      };
+      const tick = (now: number) => {
+        const dtSec =
+          lastTime === null
+            ? 1 / 120
+            : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
+        lastTime = now;
+        const step = stepAnalyticalSpring(pos, 1, vel, dtSec, PHONE_SPRING_OMEGA);
+        pos = step.position;
+        vel = step.velocity;
+        if (step.settled) {
+          stackSpringRafRef.current = null;
+          old.style.willChange = "";
+          old.style.boxShadow = "";
+          resetPhoneLayers();
+          return;
+        }
+        paintStep(pos);
+        stackSpringRafRef.current = window.requestAnimationFrame(tick);
+      };
+      paintStep(0);
+      stackSpringRafRef.current = window.requestAnimationFrame(tick);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the level; the ancestors follow from it
   }, [narrowKey, open, isNarrow, initialSection, initialView, initialListHome]);
@@ -719,6 +1175,13 @@ export default function SettingsModal({
     />
   ) : null;
 
+  const paneLabel = (pane: SettingsPane): string => {
+    if (isNarrow && pane.section === "tools" && pane.view === "bindings") {
+      return i18n.language.toLowerCase().startsWith("zh") ? "触控与手势" : "Touch & gestures";
+    }
+    return t(pane.labelKey);
+  };
+
   /**
    * A home's panes as a list, one row each: a name, the line under it, and a
    * chevron. 高级's page on both layouts; on a phone also 阅读, 学习 and AI,
@@ -741,7 +1204,7 @@ export default function SettingsModal({
           >
             <Icon className="size-4 shrink-0 text-text-muted touch:size-[18px]" />
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-callout font-medium text-text-primary touch:text-subhead">{t(pane.labelKey)}</span>
+              <span className="block truncate text-callout font-medium text-text-primary touch:text-subhead">{paneLabel(pane)}</span>
               {pane.subtitleKey && (
                 <span className="block truncate text-caption text-text-muted touch:text-body">{t(pane.subtitleKey)}</span>
               )}
@@ -880,7 +1343,7 @@ export default function SettingsModal({
       : listOf
         ? t(listOf.labelKey)
         : paneHome
-          ? hasPaneList(paneHome) && currentPane ? t(currentPane.labelKey) : t(paneHome.labelKey)
+          ? hasPaneList(paneHome) && currentPane ? paneLabel(currentPane) : t(paneHome.labelKey)
           : t("settings.title");
 
     const homeRow = (home: SettingsHome) => {
@@ -943,9 +1406,8 @@ export default function SettingsModal({
               through as it goes. It paints its own ground to cover that level. */}
           <SettingsStackContext.Provider value={stackApi}>
             <div
-              className="relative z-10 flex min-h-0 flex-1 touch-pan-y flex-col bg-bg-page"
+              className="phone-drawer-settings-screen relative z-10 flex min-h-0 flex-1 touch-pan-y flex-col bg-bg-page"
               ref={screenSwipeRef}
-              {...modalSwipeHandlers}
             >
               {/* Nav bar: the round back button, then this level's title on the left. */}
               <div className="shrink-0 pt-safe-top">
@@ -1022,7 +1484,14 @@ export default function SettingsModal({
             ref={underlayRef}
             aria-hidden="true"
             inert
-            className="pointer-events-none absolute inset-0 z-0 flex flex-col overflow-hidden pl-safe-left pr-safe-right data-[place=over]:z-20"
+            className="phone-drawer-settings-underlay pointer-events-none absolute inset-0 z-0 flex flex-col overflow-hidden pl-safe-left pr-safe-right data-[place=over]:z-20"
+          />
+          {/* Compositor-only dimming scrim for stack push/pop/swipe-back (zero `filter: brightness`). */}
+          <div
+            ref={underlayScrimRef}
+            aria-hidden="true"
+            style={{ opacity: 0 }}
+            className="phone-drawer-desk-scrim pointer-events-none absolute inset-0 z-0"
           />
 
           <Presence>{showToast && <Toast>{toastMessage ?? t("settings.saved")}</Toast>}</Presence>
