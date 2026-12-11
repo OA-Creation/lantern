@@ -4350,16 +4350,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           clears the reader's selection. */}
       {isNarrow && (
         <div
+          data-reader-chrome="narrow"
           inert={!chromeOpen}
           aria-hidden={!chromeOpen || undefined}
-          className={`pointer-events-none absolute inset-0 z-30 transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
-            chromeOpen ? "opacity-100" : "opacity-0"
-          }`}
+          className="pointer-events-none absolute inset-0 z-30"
         >
           <div
-            className={`absolute inset-x-0 top-0 flex items-center gap-2 pl-[max(12px,var(--spacing-safe-left))] pr-[max(12px,var(--spacing-safe-right))] ${TOP_INSET} transition-[translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
-              chromeOpen ? "translate-y-0" : "-translate-y-2"
-            }`}
+            className={`absolute inset-x-0 top-0 flex items-center gap-2 pl-[max(12px,var(--spacing-safe-left))] pr-[max(12px,var(--spacing-safe-right))] ${TOP_INSET}`}
           >
             {/* Same handoff as the silent strip below: reveal the library in
                 the main window without replacing this reader window. */}
@@ -4371,7 +4368,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 else leaveReader();
               }}
               aria-label={t("reader.returnToLibrary")}
-              className="glass-bar pointer-events-auto mt-1 grid size-11 shrink-0 cursor-pointer place-items-center rounded-full text-text-primary"
+              className={`glass-bar mt-1 grid size-11 shrink-0 cursor-pointer place-items-center rounded-full text-text-primary transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
+                chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none -translate-y-2 opacity-0"
+              }`}
             >
               {isStandaloneWindow ? <BookOpen size={20} /> : <ArrowLeft size={20} />}
             </button>
@@ -4380,7 +4379,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 question a reader who just opened the controls is most likely
                 asking. */}
             <div
-              className="glass-bar pointer-events-auto mt-1 flex h-11 min-w-0 flex-1 flex-col items-center justify-center rounded-full px-4"
+              className={`glass-bar mt-1 flex h-11 min-w-0 flex-1 flex-col items-center justify-center rounded-full px-4 transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
+                chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none -translate-y-2 opacity-0"
+              }`}
               onClick={(event) => event.stopPropagation()}
             >
               <span className="w-full truncate text-center text-body font-semibold leading-[18px] text-text-primary">
@@ -4395,8 +4396,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               data-haptic="light"
               onClick={(event) => { event.stopPropagation(); setChromeOpen(false); toggleAiPanel(); }}
               aria-label={t("reader.aiAssistant")}
-              className={`glass-bar pointer-events-auto mt-1 grid size-11 shrink-0 cursor-pointer place-items-center rounded-full ${
+              className={`glass-bar mt-1 grid size-11 shrink-0 cursor-pointer place-items-center rounded-full transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
                 sidePanel === "ai" ? "text-accent-text" : "text-text-primary"
+              } ${
+                chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none -translate-y-2 opacity-0"
               }`}
             >
               <AiMark size={20} />
@@ -4404,12 +4407,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           </div>
 
           <div
-            className={`absolute inset-x-0 bottom-0 pl-[max(12px,var(--spacing-safe-left))] pr-[max(12px,var(--spacing-safe-right))] pb-[max(12px,var(--spacing-safe-bottom))] transition-[translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
-              chromeOpen ? "translate-y-0" : "translate-y-2"
-            }`}
+            className="absolute inset-x-0 bottom-0 pl-[max(12px,var(--spacing-safe-left))] pr-[max(12px,var(--spacing-safe-right))] pb-[max(12px,var(--spacing-safe-bottom))]"
           >
             <div
-              className="glass-bar pointer-events-auto rounded-[26px] px-1 pb-1"
+              data-reader-chrome-tray=""
+              className={`glass-bar bg-bg-surface/88 rounded-[26px] px-1 pb-1 transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
+                chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none translate-y-2 opacity-0"
+              }`}
               onClick={(event) => event.stopPropagation()}
             >
               {/* The scrubber is unconditional here: a reader who has
@@ -4418,6 +4422,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               {supportsScrubber && (
                 <div className="px-4 pt-3.5">
                   <ProgressScrubber
+                    raised
                     progress={progress}
                     ticks={scrubberTicks}
                     onCommit={handleScrubberCommit}
