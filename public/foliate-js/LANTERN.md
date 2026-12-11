@@ -155,6 +155,22 @@ In paginated mode (`animated` + `turn-style="cover" | "slide" | "curl" | "light"
   the live page underneath (isolated via `computeCoverUnderlayClip` so page N+2
   never bleeds into the right margin) eases from `-5%` / `brightness(0.92)` to
   `0%` / `1`; threshold 32% or flick > 0.35 px/ms.
+- **1:1 mirror fidelity for `#cover-layer` (`syncCoverMirrorDocument`,
+  `syncDocumentStyles`, `syncDocumentBody`, `serializeStyleElementCss`,
+  `computeMirrorStyleFingerprint`)**: `#cover-layer`'s inert `#coverIframe`
+  mirrors the full live chapter state — `<head>` `<link rel="stylesheet">` and
+  `<style>` cascade order (reusing loaded `<link>` and unchanged `@font-face`
+  `<style>` elements in place so fonts never flash or reload), CSSOM
+  `insertRule()` rules, root `<style>` elements, `adoptedStyleSheets`, all
+  `<html>`/`<body>` attributes and CSS variables, the full annotated `<body>`
+  DOM (grey Chinese sentence translations, pregloss / saved-word ruby glosses,
+  dual-track weave, word marks, typography stamps, image sizing, dark-media
+  flags), and the SVG overlayer. A `MutationObserver` on the live document plus
+  `View#onExpand` mark the mirror dirty and coalesce updates to one frame (never
+  mutating mid-drag/mid-animation), and a synchronous `#syncCoverMirrorNow()`
+  guard runs before frame 0 of any drag or animated turn so even silent CSSOM
+  changes or same-frame mutations render with `0.00px` drift. Tested in
+  `tests/fix-paginator-mirror-annotations.test.ts`.
 - **P1 `slide`**: 1:1 GPU `translate3d` with a subtle `#seam-shadow`, 35%
   threshold or flick > 0.35 px/ms, velocity-matched 240–340ms release settle,
   and a single continuous 300ms curve for tap/keyboard turns (zero mid-turn pause).
