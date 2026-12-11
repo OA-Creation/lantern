@@ -341,13 +341,15 @@ test("Reader.tsx and paginator.js wire full-screen sheet curl without touching o
 
 function findChromiumBinary(): string | null {
   const candidates = [
+    process.env.CHROME_BIN,
     process.env.CHROME_PATH,
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
   ].filter((p): p is string => Boolean(p));
   for (const p of candidates) {
     if (existsSync(p)) return p;
@@ -424,20 +426,6 @@ class CdpClient {
       // ignore
     }
   }
-}
-
-async function waitForJson<T>(url: string, timeoutMs = 15_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return await res.json() as T;
-    } catch {
-      // retry
-    }
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  throw new Error(`Timed out waiting for ${url}`);
 }
 
 function buildFullscreenHarnessHtml(): string {
@@ -681,22 +669,48 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
     assert.ok(addr && typeof addr === "object");
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    const debugPort = 41000 + Math.floor(Math.random() * 10000);
-    chrome = spawn(chromeBin, [
-      "--headless=new",
-      "--disable-gpu",
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      `--remote-debugging-port=${debugPort}`,
-      `--user-data-dir=${userDataDir}`,
-      "about:blank",
-    ], { stdio: "ignore" });
-
-    const targets = await waitForJson<Array<{ type: string; webSocketDebuggerUrl?: string }>>(
-      `http://127.0.0.1:${debugPort}/json`,
+    chrome = spawn(
+      chromeBin,
+      [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-background-networking",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--mute-audio",
+        "--remote-debugging-port=0",
+        `--user-data-dir=${userDataDir}`,
+        "about:blank",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
     );
+
+    const browserWsUrl = await new Promise<string>((resolve, reject) => {
+      let stderr = "";
+      const timer = setTimeout(() => reject(new Error(`Chrome startup timed out:\n${stderr}`)), 15_000);
+      chrome!.stderr?.on("data", (chunk) => {
+        stderr += String(chunk);
+        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (match) {
+          clearTimeout(timer);
+          resolve(match[1]);
+        }
+      });
+      chrome!.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Chrome exited early (${code}):\n${stderr}`));
+      });
+    });
+
+    const httpBase = browserWsUrl.replace(/^ws:\/\//, "http://").replace(/\/devtools\/.*$/, "");
+    const targets = await (await fetch(`${httpBase}/json/list`)).json() as Array<{
+      type: string;
+      webSocketDebuggerUrl?: string;
+    }>;
     const pageTarget = targets.find((item) => item.type === "page" && item.webSocketDebuggerUrl);
-    assert.ok(pageTarget?.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl, "No page target found in headless Chrome");
 
     cdp = await CdpClient.connect(pageTarget.webSocketDebuggerUrl);
     await cdp.send("Page.enable");
