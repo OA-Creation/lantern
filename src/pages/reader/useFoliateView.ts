@@ -762,7 +762,12 @@ export function useFoliateView({
         if (book.format === "pdf") {
           applyPdfLayout(view, readerSettings, container.clientWidth, container.clientHeight);
         } else {
-          view.renderer.setAttribute("max-column-count", String(readerSettings.pageColumns));
+          const effectiveColumns = getEffectivePageColumns(
+            readerSettings,
+            container.clientWidth,
+            container.clientHeight,
+          );
+          view.renderer.setAttribute("max-column-count", String(effectiveColumns));
         }
       }
       if (openedCapabilities.supportsZoom && book.format === "pdf") {
@@ -1199,6 +1204,9 @@ export function useFoliateView({
     if (!view?.renderer) return;
     if (capabilities.supportsReflowSettings) {
       const viewport = viewerRef.current ?? view;
+      if (readerSettings.readingMode === "paginated") {
+        view.renderer.snapToAlignedPage?.();
+      }
       // Hold the reading anchor across settings-driven reflows (font size,
       // spacing, margins, columns) just like viewport resizes, so repeated A+
       // / A- clicks keep the active sentence in view instead of walking back
@@ -1226,7 +1234,13 @@ export function useFoliateView({
         const viewport = viewerRef.current ?? view;
         applyPdfLayout(view, readerSettings, viewport.clientWidth, viewport.clientHeight);
       } else {
-        view.renderer.setAttribute("max-column-count", String(readerSettings.pageColumns));
+        const viewport = viewerRef.current ?? view;
+        const effectiveColumns = getEffectivePageColumns(
+          readerSettings,
+          viewport.clientWidth,
+          viewport.clientHeight,
+        );
+        view.renderer.setAttribute("max-column-count", String(effectiveColumns));
       }
     }
   }, [book?.format, bookReady, capabilities, currentCfiRef, readerSettings, viewRef, viewerRef]);
@@ -1238,6 +1252,9 @@ export function useFoliateView({
     const applyCurrentLayout = () => {
       const view = viewRef.current;
       if (view?.renderer) {
+        if (readerSettingsRef.current.readingMode === "paginated") {
+          view.renderer.snapToAlignedPage?.();
+        }
         // Foliate re-columnizes synchronously inside these setAttribute calls,
         // so this delta is the real cost of the reflow the user feels on drag.
         const started = performance.now();
@@ -1292,6 +1309,9 @@ export function useFoliateView({
       });
     };
     const resize = () => {
+      if (readerSettingsRef.current.readingMode === "paginated") {
+        viewRef.current?.renderer?.snapToAlignedPage?.();
+      }
       // While the side panel is dragged the viewer resizes every frame. Skip
       // those intermediate reflows — dragObserver relayouts once when the drag
       // ends (see below), so we never pay for the expensive columnize mid-drag.

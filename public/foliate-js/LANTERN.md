@@ -171,6 +171,42 @@ mask lives on the non-scrolling `#container-wrap`, and `#pullAtEdge` reads
 `scrollTop`/`clientHeight`/`scrollHeight` without forcing `getBoundingClientRect()`
 reflows. Tested in `tests/paginator-touch-align.test.ts`.
 
+## Integer-pixel stride lock, hard page-snap guard, and 120Hz follow-finger drag
+
+Sub-pixel `#container` widths, fractional percentage gaps (`gap = 7%` or `4%`),
+and truncated `column-width` values previously drifted across multi-column pages
+so adjacent pages peeked into the viewport; interrupted drags or browser
+auto-scrolls when opening Settings / modals / blur could also strand `scrollLeft`
+between pages (Issue #475).
+
+- **Exact integer stride lock (`computeIntegerPaginatedLayout`)**: In paginated
+  flow, `#beforeRender` measures `#container-wrap` (which `#observer` watches to
+  avoid resize loops) and quantizes `halfGap` (integer), `gap = 2 * halfGap`
+  (even integer), `columnWidth` (integer), and `stride = divisor * (columnWidth + gap)`
+  (exact integer `<= rawSize`). `#container` and `#cover-layer` are locked to
+  that exact integer box (`overflow: hidden`, `margin-inline: auto`), `get size()`
+  returns `#lockedStride`, and `View#columnize` writes both `width` and `height`
+  before `expand()` so resize/rotation measurements never read a stale width.
+- **Phone landscape single-column guard (`isPhoneLandscapeViewport`)**: Coarse
+  touch phones in landscape (`pointer: coarse` and `Math.min(w, h) < 600`)
+  clamp automatic column count to `1` so rotating a phone never splits into a
+  cramped two-column desktop spread.
+- **Authoritative hard page-snap guard (`resolveAlignedPageOffset`,
+  `snapToAlignedPage`)**: Idle paginated scroll events check alignment and
+  self-heal immediately via `#healMisalignedScroll()`; `blur`,
+  `visibilitychange`, `pointercancel`, `touchcancel`, `ResizeObserver`, and
+  host dialog/settings-open hooks (`usePageTurnInput` / `useFoliateView`) call
+  `snapToAlignedPage()` to cancel any in-flight drag or animation and snap to
+  an exact integer content-page multiple of `stride`.
+- **120Hz directional-locked drag (`classifyTouchDragAxis`, `updateTouchVelocity`)**:
+  Paginated touch drags wait past `TOUCH_DRAG_SLOP_PX` (`8px`) and require
+  `TOUCH_AXIS_LOCK_RATIO` (`1.15×`) dominance before calling `preventDefault()`
+  and engaging GPU `translate3d` tracking (yielding to vertical gestures,
+  taps, and active text selections), coalesce compositor writes per animation
+  frame (`requestAnimationFrame`), and smooth flick velocity with a bounded EMA
+  immune to `dt <= 0` or pauses > 120ms. Tested in
+  `tests/feat-integer-paginator-snap.test.ts`.
+
 ## Full-image and zero-size sections
 
 An EPUB section whose `#contentRange` measures zero width (such as a full-page
