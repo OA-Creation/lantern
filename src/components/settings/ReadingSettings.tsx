@@ -60,10 +60,33 @@ import { parsePreglossDensity, type PreglossDensity } from "../pregloss";
 import { SENTENCE_GLOSS_ENABLED_SETTING_KEY, SENTENCE_GLOSS_JOB_ID } from "../sentence-gloss";
 import { SETTINGS_ROW, ROW_CONTROL_WIDTH, type SettingsProps } from "./types";
 import Row, { SettingsGroup } from "./SettingsRow";
-import ReadingAidRows from "./ReadingAidRows";
+import DisclosureSummary from "../ui/Disclosure";
 import { setAutoAnalysisJobEnabled } from "./auto-analysis-switch";
 import Chip from "../ui/Chip";
 import Segmented from "../ui/Segmented";
+import { openSettings } from "../settings-open";
+import {
+  MARKER_VISIBILITY_KEYS,
+  MARKER_VISIBILITY_SETTING_KEY,
+  resolveMarkerVisibility,
+  type MarkerVisibility,
+  type MarkerVisibilityKey,
+} from "../mark-palette";
+import {
+  AUTO_HIGHLIGHT_LOOKUP_WORDS_KEY,
+  ENGLISH_AID_PRESETS,
+  LOOKUP_MARKERS_NEVER_FADE_KEY,
+  WEAVE_PRESETS,
+  buildEnglishAidMasterMutation,
+  buildEnglishAidPresetMutation,
+  buildWeavePresetSettings,
+  detectEnglishAidPreset,
+  detectWeavePreset,
+  isEnglishAidMasterEnabled,
+  vocabAidCopy,
+  type EnglishAidMutation,
+  type WeavePreset,
+} from "./vocab-aid-presets";
 import { useAiConfigured } from "../onboarding/ai-configured";
 import { isPhoneFormFactor, platform } from "../../services/platform";
 import {
@@ -81,7 +104,10 @@ import { DEFAULT_NEXT_PAGE_BINDING, DEFAULT_PREVIOUS_PAGE_BINDING } from "../rea
 import { useCoarsePointer } from "../../hooks/useCoarsePointer";
 import PassiveVocabSettings from "./PassiveVocabSettings";
 import type { PassiveVocabPreviewState } from "./PassiveVocabPreview";
-import { parsePassiveVocabSettings } from "../passive-vocab";
+import {
+  parsePassiveVocabSettings,
+  type PassiveVocabSettings as PassiveVocabSettingsValue,
+} from "../passive-vocab";
 import type { SettingsView } from "../settings-destination";
 import EnhancedFontSettings from "./EnhancedFontSettings";
 import ReaderBackgroundSettings from "./ReaderBackgroundSettings";
@@ -188,62 +214,6 @@ export default function ReadingSettings({
   const tab = readingTabOf(initialView);
   const [subPage, setSubPage] = useState<"passiveVocab" | null>(initialView === "passiveVocab" ? "passiveVocab" : null);
   const aiConfigured = useAiConfigured();
-  // Pregloss is an auto-analysis job; this row and the job's row in
-  // 自动分析 are two doors to the same switch.
-  const [preglossEnabled, setPreglossEnabled] = useState(false);
-  useEffect(() => {
-    setPreglossEnabled(readingAidEnabled(settings[PREGLOSS_ENABLED_SETTING_KEY]));
-  }, [settings]);
-  const setPregloss = (enabled: boolean) => {
-    setPreglossEnabled(enabled);
-    setAutoAnalysisJobEnabled("pregloss", enabled)
-      .then(() => showSavedToast())
-      .catch((error) => {
-        console.error("Failed to switch pregloss:", error);
-        setPreglossEnabled(!enabled);
-      });
-  };
-  const [sentenceGlossEnabled, setSentenceGlossEnabled] = useState(false);
-  useEffect(() => {
-    setSentenceGlossEnabled(readingAidEnabled(settings[SENTENCE_GLOSS_ENABLED_SETTING_KEY]));
-  }, [settings]);
-  const setSentenceGloss = (enabled: boolean) => {
-    setSentenceGlossEnabled(enabled);
-    setAutoAnalysisJobEnabled(SENTENCE_GLOSS_JOB_ID, enabled)
-      .then(() => showSavedToast())
-      .catch((error) => {
-        console.error("Failed to switch sentence translations:", error);
-        setSentenceGlossEnabled(!enabled);
-      });
-  };
-  // Weave (中文书里换英文词) is an auto-analysis job too, switched the same way.
-  const [weaveEnabled, setWeaveEnabled] = useState(false);
-  useEffect(() => {
-    setWeaveEnabled(readingAidEnabled(settings[WEAVE_ENABLED_SETTING_KEY]));
-  }, [settings]);
-  const setWeave = (enabled: boolean) => {
-    setWeaveEnabled(enabled);
-    setAutoAnalysisJobEnabled("weave", enabled)
-      .then(() => showSavedToast())
-      .catch((error) => {
-        console.error("Failed to switch weave:", error);
-        setWeaveEnabled(!enabled);
-      });
-  };
-  // 学法, 整句, 新词提示 and 英文书「标注多少」: plain settings keys.
-  const [weaveMode, setWeaveModeState] = useState<WeaveMode>(() => parseWeaveMode(settings[WEAVE_MODE_SETTING_KEY]));
-  const [weaveStyle, setWeaveStyleState] = useState<WeaveStyle>(() => parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]));
-  const [preglossDensity, setPreglossDensityState] = useState<PreglossDensity>(() => parsePreglossDensity(settings[PREGLOSS_DENSITY_SETTING_KEY]));
-  useEffect(() => {
-    setWeaveModeState(parseWeaveMode(settings[WEAVE_MODE_SETTING_KEY]));
-    setWeaveStyleState(parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]));
-    setPreglossDensityState(parsePreglossDensity(settings[PREGLOSS_DENSITY_SETTING_KEY]));
-  }, [settings]);
-  // Its ceiling: a percent of the section's words, never a quota.
-  const [weavePercent, setWeavePercentState] = useState(() => parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
-  useEffect(() => {
-    setWeavePercentState(parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
-  }, [settings]);
   const [readerTheme, setReaderTheme] = useState<ReaderTheme>(getDefaultReaderTheme());
   const [customTheme, setCustomTheme] = useState<ReaderCustomTheme>(() => parseReaderCustomTheme(null));
   const [readerBackground, setReaderBackground] = useState<ReaderBackground | null>(null);
@@ -495,49 +465,6 @@ export default function ReadingSettings({
         setWritesSettled((count) => count + 1);
       });
   }, [saveBulk, showSavedToast, t]);
-
-  // The reader redraws its swaps when told; the number is clamped here so a
-  // fast double tap cannot step past the range the buttons show.
-  const setWeavePercent = (value: number) => {
-    const next = clampWeavePercent(value);
-    if (next === weavePercent) return;
-    setWeavePercentState(next);
-    void persist({ [WEAVE_MAX_PERCENT_SETTING_KEY]: String(next) }, { toast: true }).then((saved) => {
-      if (saved) void notifyReadingAssistanceSettingsChanged([WEAVE_MAX_PERCENT_SETTING_KEY]).catch(() => {});
-      else setWeavePercentState(weavePercent);
-    });
-  };
-
-  // The backend reads 学法 and 标注多少 itself: the reader asks it again when
-  // told (`useReadingAssistanceSettings`), as for the ceiling above.
-  const saveReadingAid = (key: string, value: string, revert: () => void) => {
-    void persist({ [key]: value }, { toast: true }).then((saved) => {
-      if (saved) void notifyReadingAssistanceSettingsChanged([key]).catch(() => {});
-      else revert();
-    });
-  };
-  const setWeaveMode = (next: WeaveMode) => {
-    if (next === weaveMode) return;
-    const previous = weaveMode;
-    setWeaveModeState(next);
-    saveReadingAid(WEAVE_MODE_SETTING_KEY, next, () => setWeaveModeState(previous));
-  };
-  const setWeaveSentences = (sentences: boolean) => {
-    const previous = weaveStyle;
-    setWeaveStyleState({ ...weaveStyle, sentences });
-    saveReadingAid(WEAVE_SENTENCES_SETTING_KEY, String(sentences), () => setWeaveStyleState(previous));
-  };
-  const setWeaveHint = (hint: WeaveHint) => {
-    const previous = weaveStyle;
-    setWeaveStyleState({ ...weaveStyle, hint });
-    saveReadingAid(WEAVE_HINT_SETTING_KEY, hint, () => setWeaveStyleState(previous));
-  };
-  const setPreglossDensity = (next: PreglossDensity) => {
-    if (next === preglossDensity) return;
-    const previous = preglossDensity;
-    setPreglossDensityState(next);
-    saveReadingAid(PREGLOSS_DENSITY_SETTING_KEY, next, () => setPreglossDensityState(previous));
-  };
 
   // One write for all twenty rows, and deliberately not recorded as applied:
   // `saveBulk` pushes the new values back into `settings`, and the effect above
@@ -862,143 +789,19 @@ export default function ReadingSettings({
 
   if (tab === "aids") {
     return (
-      <div>
-        <ReadingAidRows
-          values={{
-            bookOpenCard: bookOpenCardEnabled,
-            pregloss: preglossEnabled,
-            sentenceGloss: sentenceGlossEnabled,
-            weave: weaveEnabled,
-          }}
-          onChange={(key, enabled) => {
-            if (key === "pregloss") setPregloss(enabled);
-            else if (key === "sentenceGloss") setSentenceGloss(enabled);
-            else if (key === "weave") setWeave(enabled);
-            else {
-              setBookOpenCardEnabled(enabled);
-              void persist({ book_open_card_enabled: String(enabled) }, { toast: true });
-            }
-          }}
-          aiConfigured={aiConfigured}
-          onConfigureAi={onConfigureAi}
-          vocabRow={(
-            // Vocabulary assist has a sub-page of its own — style, density and
-            // a live preview do not fit a single row.
-            <button
-              type="button"
-              onClick={() => setSubPage("passiveVocab")}
-              className={`${SETTINGS_ROW} group w-full cursor-pointer text-left`}
-            >
-              <span className="settings-title max-md:flex-[1_1_10rem]">{t("settings.passiveVocab.title")}</span>
-              <span className="flex shrink-0 items-center gap-1 text-body text-text-muted group-hover:text-text-primary">
-                {t(parsePassiveVocabSettings(settings).enabled ? "settings.passiveVocab.summaryOn" : "settings.passiveVocab.summaryOff")}
-                <ChevronRight size={16} />
-              </span>
-              <span className="settings-hint">{t("settings.readingAids.vocabHint")}</span>
-            </button>
-          )}
-          preglossExtra={(
-            <Row
-              title={t("settings.reading.pregloss.densityTitle")}
-              control={(
-                <Segmented
-                  label={t("settings.reading.pregloss.densityTitle")}
-                  value={preglossDensity}
-                  onChange={setPreglossDensity}
-                  options={[
-                    { value: "fewer", label: t("settings.reading.pregloss.densityFewer") },
-                    { value: "standard", label: t("settings.reading.pregloss.densityStandard") },
-                    { value: "more", label: t("settings.reading.pregloss.densityMore") },
-                  ]}
-                />
-              )}
-            />
-          )}
-          weaveExtra={(
-            // These belong to the switch above, so they only show while weave is on.
-            <>
-            <Row
-              title={t("settings.reading.weave.modeTitle")}
-              hint={t(`settings.reading.weave.modeHint.${weaveMode}`)}
-              control={(
-                <Segmented
-                  label={t("settings.reading.weave.modeTitle")}
-                  value={weaveMode}
-                  onChange={setWeaveMode}
-                  options={[
-                    { value: "consolidate", label: t("settings.reading.weave.mode.consolidate") },
-                    { value: "mixed", label: t("settings.reading.weave.mode.mixed") },
-                    { value: "stretch", label: t("settings.reading.weave.mode.stretch") },
-                  ]}
-                />
-              )}
-            />
-            <Row
-              title={t("settings.reading.weave.limitTitle")}
-              hint={t(weavePercent >= WEAVE_IMMERSIVE_PERCENT ? "settings.reading.weave.limitImmersive" : "settings.reading.weave.limitShort")}
-              control={(
-                <div className="flex shrink-0 items-center gap-1 rounded-lg bg-bg-input p-1">
-                  <button
-                    type="button"
-                    onClick={() => setWeavePercent(stepWeavePercent(weavePercent, -1))}
-                    disabled={weavePercent <= WEAVE_MIN_PERCENT}
-                    aria-label={t("settings.reading.weave.limitFewer")}
-                    title={t("settings.reading.weave.limitFewer")}
-                    className="flex size-[30px] items-center justify-center rounded-md text-text-secondary hover:bg-bg-surface hover:text-text-primary disabled:opacity-35 disabled:hover:bg-transparent touch:size-11"
-                  >
-                    <Minus size={14} />
-                  </button>
-                  <span
-                    role="status"
-                    aria-label={t("settings.reading.weave.limit", { percent: weavePercent })}
-                    className="min-w-[44px] text-center text-callout font-semibold text-text-primary tabular-nums"
-                  >
-                    {weavePercent}%
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setWeavePercent(stepWeavePercent(weavePercent, 1))}
-                    disabled={weavePercent >= WEAVE_MAX_PERCENT}
-                    aria-label={t("settings.reading.weave.limitMore")}
-                    title={t("settings.reading.weave.limitMore")}
-                    className="flex size-[30px] items-center justify-center rounded-md text-text-secondary hover:bg-bg-surface hover:text-text-primary disabled:opacity-35 disabled:hover:bg-transparent touch:size-11"
-                  >
-                    <Plus size={14} />
-                  </button>
-                </div>
-              )}
-            />
-            <Row
-              title={t("settings.reading.weave.sentencesTitle")}
-              hint={t("settings.reading.weave.sentencesHint")}
-              control={(
-                <Toggle
-                  label={t("settings.reading.weave.sentencesTitle")}
-                  checked={weaveStyle.sentences}
-                  onChange={setWeaveSentences}
-                />
-              )}
-            />
-            <Row
-              title={t("settings.reading.weave.hintTitle")}
-              control={(
-                <Select
-                  className={ROW_CONTROL_WIDTH}
-                  label={t("settings.reading.weave.hintTitle")}
-                  value={weaveStyle.hint}
-                  onChange={(value) => setWeaveHint(value as WeaveHint)}
-                  options={[
-                    { value: "first", label: t("settings.reading.weave.hint.first") },
-                    { value: "chapter", label: t("settings.reading.weave.hint.chapter") },
-                    { value: "never", label: t("settings.reading.weave.hint.never") },
-                  ]}
-                />
-              )}
-            />
-            </>
-          )}
-        />
-      </div>
+      <ReadingAidsView
+        settings={settings}
+        aiConfigured={aiConfigured}
+        bookOpenCardEnabled={bookOpenCardEnabled}
+        onBookOpenCardChange={(enabled) => {
+          setBookOpenCardEnabled(enabled);
+          void persist({ book_open_card_enabled: String(enabled) }, { toast: true });
+        }}
+        onConfigureAi={onConfigureAi}
+        onOpenPassiveVocab={() => setSubPage("passiveVocab")}
+        persist={persist}
+        showSavedToast={showSavedToast}
+      />
     );
   }
 
@@ -1337,6 +1140,562 @@ export default function ReadingSettings({
         )}
       </div>
       {restoreDialog}
+    </div>
+  );
+}
+
+interface ReadingAidsViewProps {
+  settings: Record<string, string>;
+  aiConfigured: boolean | null;
+  bookOpenCardEnabled: boolean;
+  onBookOpenCardChange: (enabled: boolean) => void;
+  onConfigureAi?: () => void;
+  onOpenPassiveVocab: () => void;
+  persist: (entries: Record<string, string>, options?: { repaint?: boolean; toast?: boolean }) => Promise<boolean>;
+  showSavedToast: (message?: string) => void;
+}
+
+/**
+ * Unified two-card mental model for Settings › 阅读 › 阅读辅助:
+ * Card 1 coordinates English reading aids (saved-word glosses, chapter pregloss,
+ * sentence help, and text vocabulary marks); Card 2 coordinates Chinese-book
+ * English weave. Secondary knobs stay folded behind default-collapsed disclosures.
+ */
+function ReadingAidsView({
+  settings,
+  aiConfigured,
+  bookOpenCardEnabled,
+  onBookOpenCardChange,
+  onConfigureAi,
+  onOpenPassiveVocab,
+  persist,
+  showSavedToast,
+}: ReadingAidsViewProps) {
+  const { t, i18n } = useTranslation();
+  const aidCopy = vocabAidCopy(i18n.language);
+  const aiMissing = aiConfigured === false;
+
+  const [preglossEnabled, setPreglossEnabled] = useState(() => readingAidEnabled(settings[PREGLOSS_ENABLED_SETTING_KEY]));
+  const [sentenceGlossEnabled, setSentenceGlossEnabled] = useState(() => readingAidEnabled(settings[SENTENCE_GLOSS_ENABLED_SETTING_KEY]));
+  const [weaveEnabled, setWeaveEnabled] = useState(() => readingAidEnabled(settings[WEAVE_ENABLED_SETTING_KEY]));
+  const [weaveMode, setWeaveModeState] = useState<WeaveMode>(() => parseWeaveMode(settings[WEAVE_MODE_SETTING_KEY]));
+  const [weaveStyle, setWeaveStyleState] = useState<WeaveStyle>(
+    () => parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]),
+  );
+  const [preglossDensity, setPreglossDensityState] = useState<PreglossDensity>(
+    () => parsePreglossDensity(settings[PREGLOSS_DENSITY_SETTING_KEY]),
+  );
+  const [weavePercent, setWeavePercentState] = useState(() => parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
+  const [passiveVocab, setPassiveVocab] = useState<PassiveVocabSettingsValue>(() => parsePassiveVocabSettings(settings));
+  const [markerVisibility, setMarkerVisibility] = useState<MarkerVisibility>(() => resolveMarkerVisibility(settings));
+  const [lookupNeverFade, setLookupNeverFadeState] = useState(() => settings[LOOKUP_MARKERS_NEVER_FADE_KEY] === "true");
+  const [autoHighlightLookupWords, setAutoHighlightLookupWordsState] = useState(
+    () => settings[AUTO_HIGHLIGHT_LOOKUP_WORDS_KEY] !== "false",
+  );
+
+  useEffect(() => {
+    setPreglossEnabled(readingAidEnabled(settings[PREGLOSS_ENABLED_SETTING_KEY]));
+    setSentenceGlossEnabled(readingAidEnabled(settings[SENTENCE_GLOSS_ENABLED_SETTING_KEY]));
+    setWeaveEnabled(readingAidEnabled(settings[WEAVE_ENABLED_SETTING_KEY]));
+    setWeaveModeState(parseWeaveMode(settings[WEAVE_MODE_SETTING_KEY]));
+    setWeaveStyleState(parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]));
+    setPreglossDensityState(parsePreglossDensity(settings[PREGLOSS_DENSITY_SETTING_KEY]));
+    setWeavePercentState(parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
+    setPassiveVocab(parsePassiveVocabSettings(settings));
+    setMarkerVisibility(resolveMarkerVisibility(settings));
+    setLookupNeverFadeState(settings[LOOKUP_MARKERS_NEVER_FADE_KEY] === "true");
+    setAutoHighlightLookupWordsState(settings[AUTO_HIGHLIGHT_LOOKUP_WORDS_KEY] !== "false");
+  }, [settings]);
+
+  const setPregloss = (enabled: boolean) => {
+    setPreglossEnabled(enabled);
+    setAutoAnalysisJobEnabled("pregloss", enabled)
+      .then(() => showSavedToast())
+      .catch((error) => {
+        console.error("Failed to switch pregloss:", error);
+        setPreglossEnabled(!enabled);
+      });
+  };
+  const setSentenceGloss = (enabled: boolean) => {
+    setSentenceGlossEnabled(enabled);
+    setAutoAnalysisJobEnabled(SENTENCE_GLOSS_JOB_ID, enabled)
+      .then(() => showSavedToast())
+      .catch((error) => {
+        console.error("Failed to switch sentence translations:", error);
+        setSentenceGlossEnabled(!enabled);
+      });
+  };
+  const setWeave = (enabled: boolean) => {
+    setWeaveEnabled(enabled);
+    setAutoAnalysisJobEnabled("weave", enabled)
+      .then(() => showSavedToast())
+      .catch((error) => {
+        console.error("Failed to switch weave:", error);
+        setWeaveEnabled(!enabled);
+      });
+  };
+  const saveReadingAid = (key: string, value: string, revert: () => void) => {
+    void persist({ [key]: value }, { toast: true }).then((saved) => {
+      if (saved) void notifyReadingAssistanceSettingsChanged([key]).catch(() => {});
+      else revert();
+    });
+  };
+  const setWeavePercent = (value: number) => {
+    const next = clampWeavePercent(value);
+    if (next === weavePercent) return;
+    const previous = weavePercent;
+    setWeavePercentState(next);
+    saveReadingAid(WEAVE_MAX_PERCENT_SETTING_KEY, String(next), () => setWeavePercentState(previous));
+  };
+  const setWeaveMode = (next: WeaveMode) => {
+    if (next === weaveMode) return;
+    const previous = weaveMode;
+    setWeaveModeState(next);
+    saveReadingAid(WEAVE_MODE_SETTING_KEY, next, () => setWeaveModeState(previous));
+  };
+  const setWeaveSentences = (sentences: boolean) => {
+    const previous = weaveStyle;
+    setWeaveStyleState({ ...weaveStyle, sentences });
+    saveReadingAid(WEAVE_SENTENCES_SETTING_KEY, String(sentences), () => setWeaveStyleState(previous));
+  };
+  const setWeaveHint = (hint: WeaveHint) => {
+    const previous = weaveStyle;
+    setWeaveStyleState({ ...weaveStyle, hint });
+    saveReadingAid(WEAVE_HINT_SETTING_KEY, hint, () => setWeaveStyleState(previous));
+  };
+  const setPreglossDensity = (next: PreglossDensity) => {
+    if (next === preglossDensity) return;
+    const previous = preglossDensity;
+    setPreglossDensityState(next);
+    saveReadingAid(PREGLOSS_DENSITY_SETTING_KEY, next, () => setPreglossDensityState(previous));
+  };
+  const setPassiveVocabEnabled = (enabled: boolean) => {
+    const previous = passiveVocab;
+    setPassiveVocab({ ...passiveVocab, enabled });
+    saveReadingAid("passive_vocab_enabled", String(enabled), () => setPassiveVocab(previous));
+  };
+  const setLookupNeverFade = (enabled: boolean) => {
+    const previous = lookupNeverFade;
+    setLookupNeverFadeState(enabled);
+    saveReadingAid(LOOKUP_MARKERS_NEVER_FADE_KEY, String(enabled), () => setLookupNeverFadeState(previous));
+  };
+  const setAutoHighlightLookup = (enabled: boolean) => {
+    const previous = autoHighlightLookupWords;
+    setAutoHighlightLookupWordsState(enabled);
+    saveReadingAid(AUTO_HIGHLIGHT_LOOKUP_WORDS_KEY, String(enabled), () => setAutoHighlightLookupWordsState(previous));
+  };
+  const setMarkerVisibilityKey = (key: MarkerVisibilityKey, enabled: boolean) => {
+    const previous = markerVisibility;
+    setMarkerVisibility({ ...markerVisibility, [key]: enabled });
+    saveReadingAid(MARKER_VISIBILITY_SETTING_KEY[key], String(enabled), () => setMarkerVisibility(previous));
+  };
+  const applyEnglishAidMutation = (mutation: EnglishAidMutation) => {
+    const previousPassive = passiveVocab;
+    const previousDensity = preglossDensity;
+    const previousVisibility = markerVisibility;
+    const previousNeverFade = lookupNeverFade;
+    const previousPregloss = preglossEnabled;
+    const previousSentence = sentenceGlossEnabled;
+
+    const merged = { ...settings, ...mutation.settings };
+    setPassiveVocab(parsePassiveVocabSettings(merged));
+    if (PREGLOSS_DENSITY_SETTING_KEY in mutation.settings) {
+      setPreglossDensityState(parsePreglossDensity(mutation.settings[PREGLOSS_DENSITY_SETTING_KEY]));
+    }
+    setMarkerVisibility(resolveMarkerVisibility(merged));
+    if (LOOKUP_MARKERS_NEVER_FADE_KEY in mutation.settings) {
+      setLookupNeverFadeState(mutation.settings[LOOKUP_MARKERS_NEVER_FADE_KEY] === "true");
+    }
+
+    const keys = Object.keys(mutation.settings);
+    if (keys.length > 0) {
+      void persist(mutation.settings, { toast: true }).then((saved) => {
+        if (saved) void notifyReadingAssistanceSettingsChanged(keys).catch(() => {});
+        else {
+          setPassiveVocab(previousPassive);
+          setPreglossDensityState(previousDensity);
+          setMarkerVisibility(previousVisibility);
+          setLookupNeverFadeState(previousNeverFade);
+        }
+      });
+    }
+
+    if (mutation.jobs.pregloss !== undefined && mutation.jobs.pregloss !== previousPregloss) {
+      const nextPregloss = mutation.jobs.pregloss;
+      setPreglossEnabled(nextPregloss);
+      setAutoAnalysisJobEnabled("pregloss", nextPregloss).catch((error) => {
+        console.error("Failed to switch pregloss:", error);
+        setPreglossEnabled(previousPregloss);
+      });
+    }
+    if (mutation.jobs.sentence_gloss !== undefined && mutation.jobs.sentence_gloss !== previousSentence) {
+      const nextSentence = mutation.jobs.sentence_gloss;
+      setSentenceGlossEnabled(nextSentence);
+      setAutoAnalysisJobEnabled(SENTENCE_GLOSS_JOB_ID, nextSentence).catch((error) => {
+        console.error("Failed to switch sentence translations:", error);
+        setSentenceGlossEnabled(previousSentence);
+      });
+    }
+  };
+  const setWeavePreset = (preset: WeavePreset) => {
+    const entries = buildWeavePresetSettings(preset);
+    const previousPercent = weavePercent;
+    const previousMode = weaveMode;
+    const previousStyle = weaveStyle;
+    setWeavePercentState(parseWeavePercent(entries[WEAVE_MAX_PERCENT_SETTING_KEY]));
+    setWeaveModeState(parseWeaveMode(entries[WEAVE_MODE_SETTING_KEY]));
+    setWeaveStyleState(parseWeaveStyle(entries[WEAVE_SENTENCES_SETTING_KEY], weaveStyle.hint));
+    const keys = Object.keys(entries);
+    void persist(entries, { toast: true }).then((saved) => {
+      if (saved) void notifyReadingAssistanceSettingsChanged(keys).catch(() => {});
+      else {
+        setWeavePercentState(previousPercent);
+        setWeaveModeState(previousMode);
+        setWeaveStyleState(previousStyle);
+      }
+    });
+  };
+
+  const englishAidState = {
+    passiveVocab,
+    preglossEnabled,
+    preglossDensity,
+    sentenceGlossEnabled,
+    markerVisibility,
+    lookupNeverFade,
+    autoHighlightLookupWords,
+  };
+  const englishMasterEnabled = isEnglishAidMasterEnabled(englishAidState, aiConfigured);
+  const englishPreset = detectEnglishAidPreset(englishAidState);
+  const weavePreset = detectWeavePreset({ percent: weavePercent, style: weaveStyle });
+  const aiMissingFootnote = (
+    <span>
+      {t("settings.readingAids.aiMissing")}
+      {onConfigureAi && (
+        <>
+          {" "}
+          <button type="button" onClick={onConfigureAi} className="font-medium text-accent-text hover:underline">
+            {t("settings.readingAids.configureAi")}
+          </button>
+        </>
+      )}
+    </span>
+  );
+  const markerChipLabelKey: Record<MarkerVisibilityKey, string> = {
+    showLookupMarkers: "settings.tools.markers.visibility.lookup",
+    showNewVocabMarkers: "settings.tools.markers.visibility.vocabNew",
+    showLearningMarkers: "settings.tools.markers.visibility.learning",
+  };
+
+  return (
+    <div>
+      {/* Card 1: English reading aids (saved-word glosses + chapter pregloss + sentence help + vocab marks) */}
+      <SettingsGroup
+        label={aidCopy.englishCardLabel}
+        footnote={aiMissing ? aiMissingFootnote : aidCopy.englishFootnote}
+      >
+        <Row
+          title={aidCopy.englishMasterTitle}
+          hint={aidCopy.englishMasterHint}
+          control={(
+            <Toggle
+              label={aidCopy.englishMasterTitle}
+              checked={englishMasterEnabled}
+              onChange={(enabled) => applyEnglishAidMutation(
+                buildEnglishAidMasterMutation(enabled, englishPreset, { includeAiJobs: !aiMissing }),
+              )}
+            />
+          )}
+        />
+        {englishMasterEnabled && (
+          <Row
+            title={aidCopy.englishPresetTitle}
+            hint={aidCopy.englishPresetHints[englishPreset]}
+            control={(
+              <Segmented
+                label={aidCopy.englishPresetTitle}
+                value={englishPreset}
+                onChange={(preset) => applyEnglishAidMutation(
+                  buildEnglishAidPresetMutation(preset, { includeAiJobs: !aiMissing }),
+                )}
+                options={ENGLISH_AID_PRESETS.map((preset) => ({
+                  value: preset,
+                  label: aidCopy.englishPresetLabels[preset],
+                }))}
+              />
+            )}
+          />
+        )}
+        <button
+          type="button"
+          onClick={onOpenPassiveVocab}
+          className={`${SETTINGS_ROW} group w-full cursor-pointer text-left`}
+        >
+          <span className="settings-title max-md:flex-[1_1_10rem]">
+            {`${t("settings.passiveVocab.title")} · ${aidCopy.glossStyleSuffix}`}
+          </span>
+          <span className="flex shrink-0 items-center gap-1 text-body text-text-muted group-hover:text-text-primary">
+            {passiveVocab.enabled
+              ? t(passiveVocab.style === "margin" ? "settings.passiveVocab.styleMargin" : "settings.passiveVocab.styleRuby")
+              : t("settings.passiveVocab.summaryOff")}
+            <ChevronRight size={16} />
+          </span>
+          <span className="settings-hint">{aidCopy.glossStyleHint}</span>
+        </button>
+        <details className="group" data-english-aids-disclosure="">
+          <DisclosureSummary className="px-1 py-2 text-caption font-medium text-text-secondary hover:text-text-primary">
+            {aidCopy.fineTuneLabel}
+          </DisclosureSummary>
+          <div className="mt-1">
+            <Row
+              title={t("settings.passiveVocab.title")}
+              hint={t("settings.readingAids.vocabHint")}
+              control={(
+                <Toggle
+                  label={t("settings.passiveVocab.title")}
+                  checked={passiveVocab.enabled}
+                  onChange={setPassiveVocabEnabled}
+                />
+              )}
+            />
+            <Row
+              title={t("settings.reading.pregloss.title")}
+              hint={t("settings.reading.pregloss.short")}
+              className={aiMissing ? "settings-row-unavailable" : ""}
+              control={(
+                <Toggle
+                  label={aiMissing ? `${t("settings.reading.pregloss.title")} · ${t("settings.readingAids.aiMissing")}` : t("settings.reading.pregloss.title")}
+                  checked={preglossEnabled}
+                  disabled={aiMissing}
+                  onChange={setPregloss}
+                />
+              )}
+            />
+            {preglossEnabled && !aiMissing && (
+              <Row
+                title={t("settings.reading.pregloss.densityTitle")}
+                control={(
+                  <Segmented
+                    label={t("settings.reading.pregloss.densityTitle")}
+                    value={preglossDensity}
+                    onChange={setPreglossDensity}
+                    options={[
+                      { value: "fewer", label: t("settings.reading.pregloss.densityFewer") },
+                      { value: "standard", label: t("settings.reading.pregloss.densityStandard") },
+                      { value: "more", label: t("settings.reading.pregloss.densityMore") },
+                    ]}
+                  />
+                )}
+              />
+            )}
+            <Row
+              title={t("settings.reading.sentenceGloss.title")}
+              hint={t("settings.reading.sentenceGloss.short")}
+              className={aiMissing ? "settings-row-unavailable" : ""}
+              control={(
+                <Toggle
+                  label={aiMissing ? `${t("settings.reading.sentenceGloss.title")} · ${t("settings.readingAids.aiMissing")}` : t("settings.reading.sentenceGloss.title")}
+                  checked={sentenceGlossEnabled}
+                  disabled={aiMissing}
+                  onChange={setSentenceGloss}
+                />
+              )}
+            />
+            <Row
+              stacked
+              title={aidCopy.vocabMarksChipTitle}
+              hint={aidCopy.vocabMarksChipHint}
+              control={(
+                <div className="flex flex-wrap gap-1.5" role="group" aria-label={aidCopy.vocabMarksChipTitle}>
+                  {MARKER_VISIBILITY_KEYS.map((key) => (
+                    <Chip
+                      key={key}
+                      label={t(markerChipLabelKey[key])}
+                      selected={markerVisibility[key]}
+                      onChange={(next) => setMarkerVisibilityKey(key, next)}
+                    />
+                  ))}
+                </div>
+              )}
+            />
+            {markerVisibility.showLookupMarkers && (
+              <Row
+                title={t("settings.tools.markers.visibility.lookupNeverFade")}
+                hint={t("settings.tools.markers.visibility.lookupNeverFadeHint")}
+                control={(
+                  <Toggle
+                    label={t("settings.tools.markers.visibility.lookupNeverFade")}
+                    checked={lookupNeverFade}
+                    onChange={setLookupNeverFade}
+                  />
+                )}
+              />
+            )}
+            <Row
+              title={t("settings.tools.autoHighlightLookupWords")}
+              hint={t("settings.tools.autoHighlightLookupWordsHint")}
+              control={(
+                <Toggle
+                  label={t("settings.tools.autoHighlightLookupWords")}
+                  checked={autoHighlightLookupWords}
+                  onChange={setAutoHighlightLookup}
+                />
+              )}
+            />
+            <button
+              type="button"
+              onClick={() => openSettings({ section: "tools", view: "markers" })}
+              className={`${SETTINGS_ROW} group w-full cursor-pointer text-left`}
+            >
+              <span className="settings-title max-md:flex-[1_1_10rem]">{aidCopy.markerStyleLinkTitle}</span>
+              <span className="flex shrink-0 items-center gap-1 text-body text-text-muted group-hover:text-text-primary">
+                {aidCopy.markerStyleLinkValue}
+                <ChevronRight size={16} />
+              </span>
+              <span className="settings-hint">{aidCopy.markerStyleLinkHint}</span>
+            </button>
+          </div>
+        </details>
+      </SettingsGroup>
+
+      {/* Card 2: Chinese book English weave */}
+      <SettingsGroup
+        label={aidCopy.weaveCardLabel}
+        footnote={aiMissing ? aiMissingFootnote : aidCopy.weaveFootnote}
+      >
+        <Row
+          title={aidCopy.weaveMasterTitle}
+          hint={aidCopy.weaveMasterHint}
+          className={aiMissing ? "settings-row-unavailable" : ""}
+          control={(
+            <Toggle
+              label={aiMissing ? `${aidCopy.weaveMasterTitle} · ${t("settings.readingAids.aiMissing")}` : aidCopy.weaveMasterTitle}
+              checked={weaveEnabled}
+              disabled={aiMissing}
+              onChange={setWeave}
+            />
+          )}
+        />
+        {weaveEnabled && !aiMissing && (
+          <>
+            <Row
+              title={aidCopy.weavePresetTitle}
+              hint={aidCopy.weavePresetHints[weavePreset]}
+              control={(
+                <Segmented
+                  label={aidCopy.weavePresetTitle}
+                  value={weavePreset}
+                  onChange={setWeavePreset}
+                  options={WEAVE_PRESETS.map((preset) => ({
+                    value: preset,
+                    label: aidCopy.weavePresetLabels[preset],
+                  }))}
+                />
+              )}
+            />
+            <details className="group" data-weave-aids-disclosure="">
+              <DisclosureSummary className="px-1 py-2 text-caption font-medium text-text-secondary hover:text-text-primary">
+                {aidCopy.fineTuneLabel}
+              </DisclosureSummary>
+              <div className="mt-1">
+                <Row
+                  title={t("settings.reading.weave.modeTitle")}
+                  hint={t(`settings.reading.weave.modeHint.${weaveMode}`)}
+                  control={(
+                    <Segmented
+                      label={t("settings.reading.weave.modeTitle")}
+                      value={weaveMode}
+                      onChange={setWeaveMode}
+                      options={[
+                        { value: "consolidate", label: t("settings.reading.weave.mode.consolidate") },
+                        { value: "mixed", label: t("settings.reading.weave.mode.mixed") },
+                        { value: "stretch", label: t("settings.reading.weave.mode.stretch") },
+                      ]}
+                    />
+                  )}
+                />
+                <Row
+                  title={t("settings.reading.weave.limitTitle")}
+                  hint={t(weavePercent >= WEAVE_IMMERSIVE_PERCENT ? "settings.reading.weave.limitImmersive" : "settings.reading.weave.limitShort")}
+                  control={(
+                    <div className="flex shrink-0 items-center gap-1 rounded-item bg-bg-input p-1">
+                      <button
+                        type="button"
+                        onClick={() => setWeavePercent(stepWeavePercent(weavePercent, -1))}
+                        disabled={weavePercent <= WEAVE_MIN_PERCENT}
+                        aria-label={t("settings.reading.weave.limitFewer")}
+                        title={t("settings.reading.weave.limitFewer")}
+                        className="flex size-[30px] items-center justify-center rounded-sm text-text-secondary hover:bg-bg-surface hover:text-text-primary disabled:opacity-35 disabled:hover:bg-transparent touch:size-11"
+                      >
+                        <Minus size={14} />
+                      </button>
+                      <span
+                        role="status"
+                        aria-label={t("settings.reading.weave.limit", { percent: weavePercent })}
+                        className="min-w-[44px] text-center text-callout font-semibold text-text-primary tabular-nums"
+                      >
+                        {weavePercent}%
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setWeavePercent(stepWeavePercent(weavePercent, 1))}
+                        disabled={weavePercent >= WEAVE_MAX_PERCENT}
+                        aria-label={t("settings.reading.weave.limitMore")}
+                        title={t("settings.reading.weave.limitMore")}
+                        className="flex size-[30px] items-center justify-center rounded-sm text-text-secondary hover:bg-bg-surface hover:text-text-primary disabled:opacity-35 disabled:hover:bg-transparent touch:size-11"
+                      >
+                        <Plus size={14} />
+                      </button>
+                    </div>
+                  )}
+                />
+                <Row
+                  title={t("settings.reading.weave.sentencesTitle")}
+                  hint={t("settings.reading.weave.sentencesHint")}
+                  control={(
+                    <Toggle
+                      label={t("settings.reading.weave.sentencesTitle")}
+                      checked={weaveStyle.sentences}
+                      onChange={setWeaveSentences}
+                    />
+                  )}
+                />
+                <Row
+                  title={t("settings.reading.weave.hintTitle")}
+                  control={(
+                    <Select
+                      className={ROW_CONTROL_WIDTH}
+                      label={t("settings.reading.weave.hintTitle")}
+                      value={weaveStyle.hint}
+                      onChange={(value) => setWeaveHint(value as WeaveHint)}
+                      options={[
+                        { value: "first", label: t("settings.reading.weave.hint.first") },
+                        { value: "chapter", label: t("settings.reading.weave.hint.chapter") },
+                        { value: "never", label: t("settings.reading.weave.hint.never") },
+                      ]}
+                    />
+                  )}
+                />
+              </div>
+            </details>
+          </>
+        )}
+      </SettingsGroup>
+
+      {/* Quiet standalone switch: book open card (also referenced by bookOpenCard.undoToastMessage) */}
+      <SettingsGroup>
+        <Row
+          title={t("bookOpenCard.settingsTitle")}
+          hint={t("settings.readingAids.openCardHint")}
+          control={(
+            <Toggle
+              label={t("bookOpenCard.settingsTitle")}
+              checked={bookOpenCardEnabled}
+              onChange={onBookOpenCardChange}
+            />
+          )}
+        />
+      </SettingsGroup>
     </div>
   );
 }
