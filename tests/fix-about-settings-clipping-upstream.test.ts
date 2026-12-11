@@ -71,13 +71,40 @@ test("AboutSettings removes all upstream baseline and upstream project/Quill UI 
     assert.doesNotMatch(aboutSource, pattern, `AboutSettings.tsx must not contain ${label}`);
   }
 
-  // Diagnostics copy payload retains Lantern's own build metadata.
-  assert.match(aboutSource, /`Lantern \$\{buildInfo\.version\}`/);
-  assert.match(aboutSource, /`Commit: \$\{buildInfo\.commit\}`/);
-  assert.match(aboutSource, /`Built: \$\{buildInfo\.built_at\}`/);
-  assert.match(aboutSource, /`Channel: \$\{buildInfo\.channel\}`/);
-  assert.match(aboutSource, /`Platform: \$\{platform \|\| "unknown"\}`/);
-  assert.match(aboutSource, /`Bundle ID: \$\{buildInfo\.bundle_identifier\}`/);
+  // Tagline and build diagnostics card are removed from AboutSettings.
+  const removedAboutPatterns: Array<[string, RegExp]> = [
+    ["tagline i18n key", /settings\.about\.description/],
+    ["commit i18n key", /settings\.about\.commit/],
+    ["channel i18n key", /settings\.about\.channel/],
+    ["buildDate i18n key", /settings\.about\.buildDate/],
+    ["copyDiagnostics i18n key", /settings\.about\.copyDiagnostics/],
+    ["copied i18n key", /settings\.about\.copied/],
+    ["copyDiagnostics handler", /\bcopyDiagnostics\b/],
+    ["COPIED_FEEDBACK_MS import", /\bCOPIED_FEEDBACK_MS\b/],
+    ["buildInfo.commit usage", /buildInfo\.commit/],
+    ["buildInfo.built_at usage", /buildInfo\.built_at/],
+    ["buildInfo.channel usage", /buildInfo\.channel/],
+    ["buildInfo.bundle_identifier usage", /buildInfo\.bundle_identifier/],
+    ["unused Copy or Check icon import", /import\s*\{[^}]*\b(?:Copy|Check)\b[^}]*\}\s*from\s*"\.\.\/icons\.ts"/],
+    ["unused Copy or Check icon JSX", /<(?:Copy|Check)\b/],
+  ];
+
+  for (const [label, pattern] of removedAboutPatterns) {
+    assert.doesNotMatch(aboutSource, pattern, `AboutSettings.tsx must not contain ${label}`);
+  }
+
+  // Version badge still loads from app_build_info and Check for Updates stays gated on hasUpdater.
+  assert.match(aboutSource, /invoke<BuildInfo>\("app_build_info"\)/);
+  assert.match(aboutSource, /v\{buildInfo\?\.version \?\? "\.\.\."\}/);
+  assert.match(aboutSource, /\{platformCaps\.hasUpdater && \(/);
+
+  // Updated section heading and link labels in both locales.
+  assert.equal(zhLocale["settings.about.currentVersion"], "项目与支持");
+  assert.equal(enLocale["settings.about.currentVersion"], "Project & support");
+  assert.equal(zhLocale["settings.about.releases"], "更新日志");
+  assert.equal(enLocale["settings.about.releases"], "Release notes");
+  assert.equal(zhLocale["settings.about.documentation"], "使用说明");
+  assert.equal(enLocale["settings.about.documentation"], "User guide");
 
   // Report an issue keeps pointing to OA-Creation/lantern GitHub Issues.
   assert.match(aboutSource, /const CURRENT_REPOSITORY_URL = "https:\/\/github\.com\/OA-Creation\/lantern";/);
@@ -85,8 +112,9 @@ test("AboutSettings removes all upstream baseline and upstream project/Quill UI 
   assert.match(aboutSource, /onClick=\{\(\) => open\(CURRENT_ISSUES_URL\)\}/);
   assert.match(aboutSource, /t\("settings\.about\.issues"\)/);
 
-  // License row stays clean MIT without upstream fork label.
+  // License row stays clean MIT without upstream fork label, and word-frequency attribution stays intact.
   assert.match(aboutSource, /<span className="text-caption text-text-muted">MIT<\/span>/);
+  assert.match(aboutSource, /CC BY 3\.0 · Google Books Ngram/);
 
   // Upstream attribution remains preserved in README.md.
   assert.match(readmeSource, /quill/i);
