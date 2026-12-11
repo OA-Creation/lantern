@@ -1,6 +1,6 @@
 [package]
 name = "lantern"
-version = "4.1.4"
+version = "4.1.5"
 description = "A personalized English learning ebook reader"
 authors = ["OA"]
 edition = "2021"
