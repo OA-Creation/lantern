@@ -302,6 +302,7 @@ export interface ActiveShieldInput {
 
 export type ActiveShieldOutcome =
   | "absorbed-whitespace-double-tap"
+  | "absorbed-chrome-dismiss-double-tap"
   | "dismissed-chrome"
   | "dismissed-overlay"
   | null;
@@ -332,6 +333,8 @@ export interface MobileTapGestureController {
   cancelPendingWordLookup(): void;
   reset(): void;
   hasPendingCenterWordLookup(): boolean;
+  /** True while a post-chrome-dismiss double-tap absorption window is armed. */
+  hasPendingShieldAbsorb(): boolean;
 }
 
 const DEFAULT_TIMERS: MobileTapTimerHost = {
@@ -362,6 +365,7 @@ export function createMobileTapGestureController(
   let pendingTimer: number | null = null;
   let pendingCenterTap: { x: number; y: number; at: number } | null = null;
   let recentWhitespaceMenuOpen: { x: number; y: number; at: number } | null = null;
+  let recentChromeDismiss: { x: number; y: number; at: number } | null = null;
 
   const cancelPendingWordLookup = () => {
     if (pendingTimer !== null) {
@@ -374,6 +378,7 @@ export function createMobileTapGestureController(
   const reset = () => {
     cancelPendingWordLookup();
     recentWhitespaceMenuOpen = null;
+    recentChromeDismiss = null;
   };
 
   const isWithinDoubleTap = (
@@ -418,8 +423,25 @@ export function createMobileTapGestureController(
           return "absorbed-whitespace-double-tap";
         }
         reset();
+        recentChromeDismiss = { x, y, at: now };
         onTapZone("menu");
         return "dismissed-chrome";
+      }
+      if (recentChromeDismiss) {
+        const dismissed = recentChromeDismiss;
+        recentChromeDismiss = null;
+        if (
+          isWithinDoubleTap(
+            dismissed,
+            x,
+            y,
+            now,
+            CENTER_WHITESPACE_DOUBLE_TAP_ABSORB_MS,
+          )
+        ) {
+          cancelPendingWordLookup();
+          return "absorbed-chrome-dismiss-double-tap";
+        }
       }
       return null;
     },
@@ -454,6 +476,7 @@ export function createMobileTapGestureController(
         if (hasWordTarget) {
           cancelPendingWordLookup();
           recentWhitespaceMenuOpen = null;
+          recentChromeDismiss = null;
           pendingCenterTap = { x, y, at: now };
           pendingTimer = timers.setTimeout(() => {
             pendingTimer = null;
@@ -465,6 +488,7 @@ export function createMobileTapGestureController(
         }
 
         cancelPendingWordLookup();
+        recentChromeDismiss = null;
         recentWhitespaceMenuOpen = { x, y, at: now };
         onTapZone("menu");
         return "center-whitespace-menu";
@@ -482,5 +506,6 @@ export function createMobileTapGestureController(
     cancelPendingWordLookup,
     reset,
     hasPendingCenterWordLookup: () => pendingTimer !== null,
+    hasPendingShieldAbsorb: () => recentChromeDismiss !== null,
   };
 }

@@ -6,7 +6,7 @@ import { PresenceLayer, usePresence } from "./presence";
 import { Presence } from "./presence";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { X, ChevronLeft, ChevronRight } from "./icons.ts";
+import { X, ChevronLeft, ChevronRight, Hand } from "./icons.ts";
 import GeneralSettings from "./settings/GeneralSettings";
 import ProfileContent from "./ProfileContent";
 import ReadingSettings from "./settings/ReadingSettings";
@@ -51,6 +51,7 @@ import { isServicesViewAvailable, type ServicesView } from "./settings/services-
 import type { ToolsView } from "./settings/ToolsSettings";
 import { useSettings } from "../hooks/useSettings";
 import { isNarrowNow, useIsNarrow } from "../hooks/useIsNarrow";
+import { useIsMobileShell } from "../hooks/useIsMobileShell";
 import { platform } from "../services/platform";
 import { focusFirstElement, trapTabKey } from "./focus-trap";
 import ConfirmDialog from "./settings/ConfirmDialog";
@@ -178,6 +179,7 @@ export default function SettingsModal({
 }: SettingsModalProps) {
   const { t, i18n } = useTranslation();
   const isNarrow = useIsNarrow();
+  const isMobileShell = useIsMobileShell();
   const [activeSection, setActiveSection] = useState<SettingsSection | null>(() =>
     initialListHome ? null : initialLevel(initialSection),
   );
@@ -1175,11 +1177,21 @@ export default function SettingsModal({
     />
   ) : null;
 
+  const isMobileTouchBindingsPane = (pane: SettingsPane): boolean =>
+    isMobileShell && pane.section === "tools" && pane.view === "bindings";
+
   const paneLabel = (pane: SettingsPane): string => {
-    if (isNarrow && pane.section === "tools" && pane.view === "bindings") {
+    if (isMobileTouchBindingsPane(pane)) {
       return i18n.language.toLowerCase().startsWith("zh") ? "触控与手势" : "Touch & gestures";
     }
     return t(pane.labelKey);
+  };
+
+  const paneSubtitle = (pane: SettingsPane): string | null => {
+    if (isMobileTouchBindingsPane(pane)) {
+      return t("settings.advanced.touchGesturesSubtitle");
+    }
+    return pane.subtitleKey ? t(pane.subtitleKey) : null;
   };
 
   /**
@@ -1191,7 +1203,8 @@ export default function SettingsModal({
     // A group block like every other pane's rows (S4), not a white outlined card.
     <Block className={isNarrow ? "mb-4 px-1 touch:mb-6" : "mt-3 px-1"}>
       {home.panes.map((pane) => {
-        const Icon = pane.icon;
+        const Icon = isMobileTouchBindingsPane(pane) ? Hand : pane.icon;
+        const subtitle = paneSubtitle(pane);
         return (
           <button
             key={`${pane.section}:${pane.view ?? ""}`}
@@ -1205,8 +1218,8 @@ export default function SettingsModal({
             <Icon className="size-4 shrink-0 text-text-muted touch:size-[18px]" />
             <span className="min-w-0 flex-1">
               <span className="block truncate text-callout font-medium text-text-primary touch:text-subhead">{paneLabel(pane)}</span>
-              {pane.subtitleKey && (
-                <span className="block truncate text-caption text-text-muted touch:text-body">{t(pane.subtitleKey)}</span>
+              {subtitle && (
+                <span className="block truncate text-caption text-text-muted touch:text-body">{subtitle}</span>
               )}
             </span>
             <ChevronRight className="size-3.5 shrink-0 text-text-muted/55 touch:size-4" />

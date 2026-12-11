@@ -1026,7 +1026,7 @@ export function useReaderInteractions({
       const overlayWasOpen = Boolean(transientOverlayOpenRef?.current || overlayOpenAtPointerDown);
       overlayOpenAtPointerDown = false;
       const chromeIsOpen = Boolean(chromeOpenRef.current);
-      if (!chromeIsOpen && !overlayWasOpen) return;
+      if (!chromeIsOpen && !overlayWasOpen && !mobileTap.hasPendingShieldAbsorb()) return;
 
       const hostPoint = resolveHostPoint(event);
       const outcome = mobileTap.handleActiveShield({

@@ -1443,6 +1443,7 @@
   "settings.advanced.menuSubtitle": "点词、选词组、选句子时菜单里有哪些动作",
   "settings.advanced.cardsSubtitle": "学习卡片显示哪几块、自定义模块",
   "settings.advanced.bindingsSubtitle": "给动作配上按键或点按",
+  "settings.advanced.touchGesturesSubtitle": "阅读翻页、唤起菜单与查词手势",
   "settings.advanced.markersSubtitle": "正文里查词、生词标记的样式和显示",
   "settings.advanced.embeddingSubtitle": "AI 回答时检索全书用的模型",
   "settings.advanced.ocrSubtitle": "识别扫描版 PDF 里的文字",

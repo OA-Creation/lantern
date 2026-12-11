@@ -1452,6 +1452,7 @@
   "settings.advanced.menuSubtitle": "Which actions the menu offers for a word, phrase or sentence",
   "settings.advanced.cardsSubtitle": "Which parts a learning card shows; custom modules",
   "settings.advanced.bindingsSubtitle": "Bind actions to keys or clicks",
+  "settings.advanced.touchGesturesSubtitle": "Page turns, reader menu, and lookup gestures",
   "settings.advanced.markersSubtitle": "How lookup and vocabulary markers look in the text",
   "settings.advanced.embeddingSubtitle": "The model AI uses to search the whole book",
   "settings.advanced.ocrSubtitle": "Recognise text in scanned PDFs",
