@@ -121,7 +121,7 @@ export interface AiEffortHints {
   options: string[];
   /** Epoch milliseconds; `null` when nothing was ever learned. */
   updated_at: number | null;
-  source: "service" | "rejection" | "generic";
+  source: "service" | "rejection" | "catalog" | "generic";
   supported: boolean;
 }
 

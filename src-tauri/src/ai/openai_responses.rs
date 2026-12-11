@@ -87,9 +87,7 @@ fn request_body(
     });
     // The Responses API nests the level under `reasoning`, unlike the
     // chat-completions shape's top-level `reasoning_effort`.
-    if let Some(effort) = effort {
-        body["reasoning"] = serde_json::json!({ "effort": effort });
-    }
+    crate::ai::reasoning::apply_openai_responses_reasoning(&mut body, effort);
     if let Some(temperature) = temperature {
         body["temperature"] = serde_json::json!(temperature);
     }
@@ -249,6 +247,7 @@ pub async fn stream_chat<R: Runtime>(
 #[derive(Default)]
 struct ResponseStreamState {
     emitted_text: bool,
+    think_splitter: crate::ai::reasoning::ThinkTagSplitter,
 }
 
 fn response_output(payload: &serde_json::Value) -> AppResult<(String, bool)> {
@@ -296,7 +295,8 @@ fn emit_completed_response<R: Runtime>(
     if let Some(value) = payload.get("usage").filter(|value| !value.is_null()) {
         crate::ai::usage::merge_into(usage, value.clone());
     }
-    let (text, has_tool_call) = response_output(payload)?;
+    let (raw_text, has_tool_call) = response_output(payload)?;
+    let text = crate::ai::reasoning::strip_think_blocks(&raw_text);
     if text.trim().is_empty() {
         return Err(AppError::Ai(if has_tool_call {
             "AI_TOOL_CALL_UNSUPPORTED".to_string()
@@ -345,21 +345,38 @@ fn process_data<R: Runtime>(
             // Skip empty deltas so a leading blank chunk doesn't block failover
             // to another credential (see the `emitted` gate in the router).
             if let Some(delta) = parsed["delta"].as_str().filter(|value| !value.is_empty()) {
-                emitted.store(true, Ordering::Relaxed);
-                if !delta.trim().is_empty() {
-                    state.emitted_text = true;
+                let split = state.think_splitter.push(delta);
+                if !split.reasoning.is_empty() {
+                    emitted.store(true, Ordering::Relaxed);
+                    emit_chunk(
+                        app,
+                        event_name,
+                        AiStreamChunk {
+                            delta: String::new(),
+                            reasoning_delta: Some(split.reasoning),
+                            sources: None,
+                            done: false,
+                            error: None,
+                        },
+                    );
                 }
-                emit_chunk(
-                    app,
-                    event_name,
-                    AiStreamChunk {
-                        delta: delta.to_string(),
-                        reasoning_delta: None,
-                        sources: None,
-                        done: false,
-                        error: None,
-                    },
-                );
+                if !split.content.is_empty() {
+                    emitted.store(true, Ordering::Relaxed);
+                    if !split.content.trim().is_empty() {
+                        state.emitted_text = true;
+                    }
+                    emit_chunk(
+                        app,
+                        event_name,
+                        AiStreamChunk {
+                            delta: split.content,
+                            reasoning_delta: None,
+                            sources: None,
+                            done: false,
+                            error: None,
+                        },
+                    );
+                }
             }
         }
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
@@ -403,7 +420,40 @@ fn process_data<R: Runtime>(
             {
                 crate::ai::usage::merge_into(usage, value.clone());
             }
-            let (final_text, has_tool_call) = response_output(&parsed["response"])?;
+            let tail = state.think_splitter.finish();
+            if !tail.reasoning.is_empty() {
+                emitted.store(true, Ordering::Relaxed);
+                emit_chunk(
+                    app,
+                    event_name,
+                    AiStreamChunk {
+                        delta: String::new(),
+                        reasoning_delta: Some(tail.reasoning),
+                        sources: None,
+                        done: false,
+                        error: None,
+                    },
+                );
+            }
+            if !tail.content.is_empty() {
+                emitted.store(true, Ordering::Relaxed);
+                if !tail.content.trim().is_empty() {
+                    state.emitted_text = true;
+                }
+                emit_chunk(
+                    app,
+                    event_name,
+                    AiStreamChunk {
+                        delta: tail.content,
+                        reasoning_delta: None,
+                        sources: None,
+                        done: false,
+                        error: None,
+                    },
+                );
+            }
+            let (raw_final_text, has_tool_call) = response_output(&parsed["response"])?;
+            let final_text = crate::ai::reasoning::strip_think_blocks(&raw_final_text);
             if !state.emitted_text && !final_text.trim().is_empty() {
                 emitted.store(true, Ordering::Relaxed);
                 state.emitted_text = true;

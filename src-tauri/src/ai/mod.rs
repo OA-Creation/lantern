@@ -8,6 +8,7 @@ pub mod openai_compat;
 pub mod openai_responses;
 pub mod provider_words;
 pub(crate) mod rate_limit;
+pub mod reasoning;
 pub mod request_counts;
 pub mod router;
 mod sse;

@@ -28,7 +28,8 @@ import AddModelDialog, { type AddModelStart } from "./AddModelDialog";
 import type { AddModelTarget, NewServiceKind } from "./ai-add-target";
 import ConnectServiceFlow, { type ConnectStep } from "./ConnectServiceFlow";
 import { useServiceDraft } from "./useServiceDraft";
-import { GENERIC_EFFORT_HINTS, type AiConnectionTestResult, type AiCredential, type AiEffortHints, type AiProfile, type OAuthStatus } from "./ai-profile";
+import { type AiConnectionTestResult, type AiCredential, type AiEffortHints, type AiProfile, type OAuthStatus } from "./ai-profile";
+import { inferOfflineEffortHints } from "./ai-reasoning";
 import { flatOrder, groupServices, serviceKeyOf } from "./ai-services";
 import { isUsableHere, roleRoute } from "./role-route";
 import { AI_ROLES, ROLE_SETTING_KEY } from "./ai-roles";
@@ -1094,7 +1095,8 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
               isLocalModelServerProvider(profile.provider)
                 || (profile.auth_mode === "oauth" ? oauthStatus.connected : service.credentials.length > 0)
             }
-            learnedEfforts={effortHints[profile.id] ?? GENERIC_EFFORT_HINTS}
+            learnedEfforts={effortHints[profile.id] ?? inferOfflineEffortHints(profile.provider, profile.base_url, profile.model)}
+            roles={rolesOf(profile.id)}
             testResult={testResults[profile.id]}
             healthStale={staleHealthIds.has(profile.id)}
             hasFallback={usable.some((other) => other.id !== profile.id)}

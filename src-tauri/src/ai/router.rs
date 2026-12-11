@@ -1341,21 +1341,22 @@ fn is_reader_choice(profile: &AiProfile, effort: &str) -> bool {
     profile.view.reasoning_effort.as_deref() == Some(effort)
 }
 
-/// Whether Lantern's `none` is worth sending to this endpoint.
-///
-/// The stored levels exist only because this endpoint once rejected an effort
-/// and spelled out what it takes instead. Sending a level it did not name would
-/// buy one rejection and one retry on every lookup from then on, so `none` is
-/// dropped and the model is left to its own default — slower, but it answers.
+/// Whether Lantern's `none` (or an automatic recommended effort) is worth
+/// sending to this endpoint.
 fn endpoint_may_accept(db: &Db, profile: &AiProfile, effort: &str) -> bool {
+    if effort == "default" {
+        return false;
+    }
     if is_reader_choice(profile, effort) {
         return true;
     }
-    // The Anthropic adapter turns `none` into the least thinking each model
-    // allows (`claude_no_thinking`), whether or not the model lists
-    // "disabled", so it is always worth sending there.
-    if effort == "none" && profile.view.provider == "anthropic" {
-        return true;
+    let (base_url, model) = effort_hint_key(
+        &profile.view.provider,
+        profile.view.base_url.as_deref(),
+        &profile.view.model,
+    );
+    if crate::ai::reasoning::is_reasoning_rejected(&base_url, &model) {
+        return false;
     }
     let known = reasoning_effort_options(
         db,
@@ -1364,7 +1365,69 @@ fn endpoint_may_accept(db: &Db, profile: &AiProfile, effort: &str) -> bool {
         &profile.view.model,
     )
     .unwrap_or_default();
+    if !known.supported {
+        return false;
+    }
+    // The Anthropic adapter turns `none` into the least thinking each model
+    // allows (`claude_no_thinking`), whether or not the model lists
+    // "disabled", so it is always worth sending on thinking-capable Claude models.
+    if effort == "none" && profile.view.provider == "anthropic" {
+        return true;
+    }
     known.source == EffortSource::Generic || known.options.iter().any(|option| option == effort)
+}
+
+/// Resolve the actual reasoning effort to send for one request, combining
+/// explicit reader overrides with reading-scenario adaptive defaults.
+pub(crate) fn resolve_effective_effort(
+    db: &Db,
+    profile: &AiProfileView,
+    purpose: AiRequestPurpose,
+) -> Option<String> {
+    let uses_reader_setting = !matches!(
+        purpose,
+        AiRequestPurpose::Utility | AiRequestPurpose::BackgroundUtility
+    ) || profile.reasoning_effort_all_features;
+
+    if uses_reader_setting {
+        if let Some(explicit) = profile
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return (explicit != "default").then(|| explicit.to_string());
+        }
+    }
+
+    let hints = reasoning_effort_options(
+        db,
+        &profile.provider,
+        profile.base_url.as_deref(),
+        &profile.model,
+    )
+    .unwrap_or_default();
+
+    if hints.source == EffortSource::Generic {
+        return effort_for(profile, purpose)
+            .filter(|e| *e != "default")
+            .map(str::to_string);
+    }
+
+    let discussion_id = chosen_profile_id(db, DISCUSSION_PROFILE_KEY).ok().flatten();
+    let lookup_id = chosen_profile_id(db, LOOKUP_PROFILE_KEY).ok().flatten();
+    let is_dedicated_discussion = discussion_id.as_deref() == Some(profile.id.as_str())
+        && lookup_id
+            .as_deref()
+            .is_some_and(|id| id != profile.id.as_str());
+
+    crate::ai::reasoning::recommended_effort_for_purpose(
+        &hints.options,
+        hints.supported,
+        false,
+        purpose,
+        is_dedicated_discussion,
+    )
 }
 
 fn normalize_reasoning_effort(value: Option<String>) -> AppResult<Option<String>> {
@@ -1442,10 +1505,12 @@ pub(crate) fn parse_supported_values(message: &str) -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffortSource {
-    /// The service's model list named them (`effort_reports`).
+    /// The service's model list named them (`effort_reports` / Ollama `/api/show`).
     Service,
     /// A refused request named them (`handle_effort_rejection`).
     Rejection,
+    /// Matched in Lantern's built-in zero-network model capability catalog.
+    Catalog,
     /// Nothing is known: the plain levels most services take. A refusal of
     /// one of them teaches the real list.
     Generic,
@@ -1456,6 +1521,7 @@ impl EffortSource {
         match self {
             Self::Service => "service",
             Self::Rejection => "rejection",
+            Self::Catalog => "catalog",
             Self::Generic => "generic",
         }
     }
@@ -1550,40 +1616,59 @@ pub fn reasoning_effort_options(
     base_url: Option<&str>,
     model: &str,
 ) -> AppResult<EffortHints> {
-    let (base_url, model) = effort_hint_key(provider, base_url, model);
+    let (hint_base_url, hint_model) = effort_hint_key(provider, base_url, model);
     let stored: Option<(String, i64)> = db
         .conn
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?
         .query_row(
             "SELECT options, updated_at FROM ai_reasoning_effort_hints WHERE base_url = ?1 AND model = ?2",
-            params![base_url, model],
+            params![hint_base_url, hint_model],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((payload, updated_at)) = stored else {
-        return Ok(EffortHints::default());
-    };
-    let (options, source, supported) =
-        match serde_json::from_str::<StoredEfforts>(&payload) {
-            Ok(stored) if stored.source == "service" => {
-                (stored.options, EffortSource::Service, stored.supported)
-            }
-            _ => (
-                serde_json::from_str::<Vec<String>>(&payload).unwrap_or_default(),
-                EffortSource::Rejection,
-                true,
-            ),
-        };
-    if options.is_empty() && supported {
-        return Ok(EffortHints::default());
+    if let Some((payload, updated_at)) = stored {
+        let (options, source, supported) =
+            match serde_json::from_str::<StoredEfforts>(&payload) {
+                Ok(stored) if stored.source == "service" => {
+                    (stored.options, EffortSource::Service, stored.supported)
+                }
+                _ => (
+                    serde_json::from_str::<Vec<String>>(&payload).unwrap_or_default(),
+                    EffortSource::Rejection,
+                    true,
+                ),
+            };
+        if !options.is_empty() || !supported {
+            return Ok(EffortHints {
+                options,
+                updated_at: Some(updated_at),
+                source,
+                supported,
+            });
+        }
     }
-    Ok(EffortHints {
-        options,
-        updated_at: Some(updated_at),
-        source,
-        supported,
-    })
+
+    if crate::ai::reasoning::is_reasoning_rejected(&hint_base_url, &hint_model) {
+        return Ok(EffortHints {
+            options: Vec::new(),
+            updated_at: None,
+            source: EffortSource::Rejection,
+            supported: false,
+        });
+    }
+
+    let offline = crate::ai::reasoning::classify_model_offline(provider, base_url, model);
+    if offline.category != crate::ai::reasoning::ReasoningCategory::Unknown {
+        return Ok(EffortHints {
+            options: offline.options,
+            updated_at: None,
+            source: EffortSource::Catalog,
+            supported: offline.supported,
+        });
+    }
+
+    Ok(EffortHints::default())
 }
 
 /// Lantern's spelling of a level a service names.
@@ -1606,12 +1691,21 @@ fn lantern_effort(level: &str) -> String {
 ///   stored. https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties
 ///
 /// OpenAI, DeepSeek, Ollama and LM Studio list no levels (checked 12-07).
+#[cfg(test)]
 fn effort_reports(provider: &str, value: &serde_json::Value) -> Vec<(String, Vec<String>, bool)> {
+    effort_reports_for(provider, None, value)
+}
+
+fn effort_reports_for(
+    provider: &str,
+    base_url: Option<&str>,
+    value: &serde_json::Value,
+) -> Vec<(String, Vec<String>, bool)> {
     if provider == "ollama" {
         return Vec::new();
     }
     let Some(items) = value.get("data").and_then(serde_json::Value::as_array) else {
-        return Vec::new();
+        return crate::ai::reasoning::gemini_native_effort_reports(base_url, value);
     };
     let mut reports = Vec::new();
     for item in items.iter().take(2_000) {
@@ -1645,13 +1739,11 @@ fn effort_reports(provider: &str, value: &serde_json::Value) -> Vec<(String, Vec
                 }
             }
             reports.push((id.to_string(), options, supported));
-        } else if let Some(reasoning) = item.get("reasoning").filter(|value| value.is_object()) {
-            let Some(levels) = reasoning
-                .get("supported_efforts")
-                .and_then(serde_json::Value::as_array)
-            else {
-                continue;
-            };
+        } else if let Some(levels) = item
+            .get("reasoning")
+            .and_then(|value| value.get("supported_efforts"))
+            .and_then(serde_json::Value::as_array)
+        {
             // Listed highest first; offered lowest first like everywhere else.
             let mut options: Vec<String> = levels
                 .iter()
@@ -1670,6 +1762,12 @@ fn effort_reports(provider: &str, value: &serde_json::Value) -> Vec<(String, Vec
                 continue;
             }
             reports.push((id.to_string(), options, true));
+        } else if let Some((options, supported)) =
+            crate::ai::reasoning::capabilities_from_supported_parameters(
+                provider, base_url, id, item,
+            )
+        {
+            reports.push((id.to_string(), options, supported));
         }
     }
     reports
@@ -1678,7 +1776,7 @@ fn effort_reports(provider: &str, value: &serde_json::Value) -> Vec<(String, Vec
 /// Keep what a model list said about levels. One transaction: a gateway's
 /// list can hold hundreds of models.
 fn store_effort_reports(db: &Db, profile: &AiProfileView, value: &serde_json::Value) {
-    let reports = effort_reports(&profile.provider, value);
+    let reports = effort_reports_for(&profile.provider, profile.base_url.as_deref(), value);
     if reports.is_empty() {
         return;
     }
@@ -1713,6 +1811,7 @@ pub fn forget_reasoning_effort_options(
     model: &str,
 ) -> AppResult<()> {
     let (base_url, model) = effort_hint_key(provider, base_url, model);
+    crate::ai::reasoning::forget_reasoning_rejection(&base_url, &model);
     db.conn
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?
@@ -1766,12 +1865,8 @@ struct AiReasoningEffortCleared {
 }
 
 /// Decide whether a failed attempt should be retried without the reasoning
-/// effort, and record what the failure taught us.
-///
-/// The check is deliberately wide: any request-shaped rejection (400/422) while
-/// an effort was set retries once without it. Gateways word this rejection every
-/// way imaginable, and the cost of being wrong is one extra failed request,
-/// while the cost of being narrow is an answer the user never gets.
+/// effort, and record what the failure taught us. Returns `(should_retry,
+/// learned_options)`.
 fn handle_effort_rejection<R: Runtime>(
     app: &AppHandle<R>,
     db: &Db,
@@ -1780,16 +1875,22 @@ fn handle_effort_rejection<R: Runtime>(
     error: &AppError,
     provider_message: Option<&str>,
     persist_clear: bool,
-) -> bool {
+) -> (bool, Vec<String>) {
     if !matches!(classify_error(error), AiErrorKind::Request) {
-        return false;
+        return (false, Vec::new());
     }
     let (base_url, model) = effort_hint_key(
         &profile.view.provider,
         profile.view.base_url.as_deref(),
         &profile.view.model,
     );
-    let options = parse_supported_values(provider_message.unwrap_or(&error.to_string()));
+    let rejection_text = provider_message.unwrap_or("");
+    let fallback_error = error.to_string();
+    let options = parse_supported_values(if rejection_text.is_empty() {
+        &fallback_error
+    } else {
+        rejection_text
+    });
     if !options.is_empty() {
         store_effort_hints(
             db,
@@ -1799,10 +1900,14 @@ fn handle_effort_rejection<R: Runtime>(
             EffortSource::Rejection,
             true,
         );
+    } else if crate::ai::reasoning::looks_like_reasoning_rejection(rejection_text)
+        || crate::ai::reasoning::looks_like_reasoning_rejection(&fallback_error)
+    {
+        crate::ai::reasoning::mark_reasoning_rejected(&base_url, &model);
     }
-    // Lantern's own `none` was never the reader's decision, so an endpoint that
-    // refuses it costs them nothing beyond the silent retry below: no setting of
-    // theirs is cleared, and there is nothing to tell them about.
+    // Lantern's own `none` / auto-recommended effort was never the reader's
+    // explicit choice, so an endpoint that refuses it costs them nothing beyond
+    // the silent retry below: no setting is cleared and no toast fires.
     let reader_choice = is_reader_choice(profile, effort);
     if persist_clear && reader_choice {
         if let Ok(conn) = db.conn.lock() {
@@ -1824,11 +1929,11 @@ fn handle_effort_rejection<R: Runtime>(
                 profile_id: profile.view.id.clone(),
                 profile_label: profile.view.label.clone(),
                 effort: effort.to_string(),
-                options,
+                options: options.clone(),
             },
         );
     }
-    true
+    (true, options)
 }
 
 /// Switches already announced: the pair of models a request moved between,
@@ -2528,6 +2633,7 @@ async fn stream_wire<R: Runtime>(
         WireProtocol::ChatCompletions => {
             crate::ai::openai_compat::stream_chat(
                 app,
+                &profile.view.provider,
                 base_url,
                 api_key,
                 &profile.view.model,
@@ -2781,20 +2887,22 @@ async fn stream_once_with_effort_fallback_inner<R: Runtime>(
         return result;
     };
     let said = words.and_then(|words| words.message);
-    if emitted.load(Ordering::Relaxed)
-        || !handle_effort_rejection(
-            app,
-            db,
-            profile,
-            effort,
-            error,
-            said.as_deref(),
-            persist_clear,
-        )
-    {
+    if emitted.load(Ordering::Relaxed) {
         return result;
     }
-    stream_once(
+    let (should_retry, learned_options) = handle_effort_rejection(
+        app,
+        db,
+        profile,
+        effort,
+        error,
+        said.as_deref(),
+        persist_clear,
+    );
+    if !should_retry {
+        return result;
+    }
+    let retry_result = stream_once(
         app,
         profile,
         api_key,
@@ -2808,7 +2916,19 @@ async fn stream_once_with_effort_fallback_inner<R: Runtime>(
         usage,
         cancel,
     )
-    .await
+    .await;
+    if retry_result.is_ok() && learned_options.is_empty() {
+        // Stripping the reasoning parameter turned a 400/422 into success:
+        // cache `(base_url, model)` in memory so subsequent requests skip
+        // injecting it on the very first attempt.
+        let (base_url, model) = effort_hint_key(
+            &profile.view.provider,
+            profile.view.base_url.as_deref(),
+            &profile.view.model,
+        );
+        crate::ai::reasoning::mark_reasoning_rejected(&base_url, &model);
+    }
+    retry_result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3124,12 +3244,25 @@ async fn read_json_limited(response: reqwest::Response) -> AppResult<serde_json:
 /// included, returns the OpenAI `{data:[{id}]}` shape and falls through to the
 /// `else` arms below.
 fn parse_model_ids(provider: &str, value: &serde_json::Value) -> AppResult<Vec<String>> {
-    let values = if provider == "ollama" {
-        value.get("models").and_then(serde_json::Value::as_array)
+    let (values, gemini_shape) = if provider == "ollama" {
+        (
+            value
+                .get("models")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| AppError::Other("AI_MODEL_LIST_INVALID".to_string()))?,
+            false,
+        )
+    } else if let Some(data) = value.get("data").and_then(serde_json::Value::as_array) {
+        (data, false)
+    } else if let Some(models) = value
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        (models, true)
     } else {
-        value.get("data").and_then(serde_json::Value::as_array)
-    }
-    .ok_or_else(|| AppError::Other("AI_MODEL_LIST_INVALID".to_string()))?;
+        return Err(AppError::Other("AI_MODEL_LIST_INVALID".to_string()));
+    };
 
     let mut models = BTreeSet::new();
     for item in values.iter().take(2_000) {
@@ -3137,6 +3270,11 @@ fn parse_model_ids(provider: &str, value: &serde_json::Value) -> AppResult<Vec<S
             item.get("model")
                 .or_else(|| item.get("name"))
                 .and_then(serde_json::Value::as_str)
+        } else if gemini_shape {
+            item.get("name")
+                .or_else(|| item.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(|raw| raw.strip_prefix("models/").unwrap_or(raw))
         } else {
             item.get("id").and_then(serde_json::Value::as_str)
         };
@@ -3177,6 +3315,62 @@ pub async fn list_openai_models(base_url: &str, api_key: &str) -> AppResult<Vec<
     parse_model_ids("openai", &value)
 }
 
+async fn probe_ollama_capabilities(db: &Db, profile: &AiProfileView, models: &[String]) {
+    let Ok(base) = resolve_base_url(profile) else {
+        return;
+    };
+    let base = base.trim_end_matches('/');
+    let show_url = if base.ends_with("/api") {
+        format!("{base}/show")
+    } else {
+        format!("{base}/api/show")
+    };
+    let client = crate::ai::http_client();
+    let mut reports: Vec<(String, Vec<String>, bool)> = Vec::new();
+    for model in models.iter().take(20) {
+        let req = client
+            .post(&show_url)
+            .json(&serde_json::json!({ "model": model }))
+            .send();
+        let Ok(Ok(response)) = tokio::time::timeout(Duration::from_secs(2), req).await else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(value) = read_json_limited(response).await else {
+            continue;
+        };
+        if let Some((options, supported)) =
+            crate::ai::reasoning::parse_ollama_show_capabilities(model, &value)
+        {
+            reports.push((model.clone(), options, supported));
+        }
+    }
+    if reports.is_empty() {
+        return;
+    }
+    let Ok(mut conn) = db.conn.lock() else {
+        return;
+    };
+    let Ok(tx) = conn.transaction() else {
+        return;
+    };
+    for (model, options, supported) in &reports {
+        let (hint_base, hint_model) =
+            effort_hint_key(&profile.provider, profile.base_url.as_deref(), model);
+        store_effort_hints_with(
+            &tx,
+            &hint_base,
+            &hint_model,
+            options,
+            EffortSource::Service,
+            *supported,
+        );
+    }
+    let _ = tx.commit();
+}
+
 async fn list_models_once(
     db: &Db,
     profile: &AiProfile,
@@ -3202,7 +3396,11 @@ async fn list_models_once(
     }
     let value = read_json_limited(response).await?;
     let models = parse_model_ids(&profile.view.provider, &value)?;
-    store_effort_reports(db, &profile.view, &value);
+    if profile.view.provider == "ollama" {
+        probe_ollama_capabilities(db, &profile.view, &models).await;
+    } else {
+        store_effort_reports(db, &profile.view, &value);
+    }
     Ok(models)
 }
 
@@ -3539,10 +3737,11 @@ pub async fn complete_with_failover_cached<R: Runtime>(
 
     let profile = routed?;
     let total_ms = started.elapsed().as_millis() as u64;
-    let text = output
+    let raw_text = output
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?
         .clone();
+    let text = crate::ai::reasoning::strip_think_blocks(&raw_text);
     let first_token_ms = *first_token_ms
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?;
@@ -3581,7 +3780,8 @@ async fn stream_with_profile_inner<R: Runtime>(
     // This path is background work against a model the user pinned by hand
     // (currently only book summaries), so the effort only rides along when the
     // profile opted every feature in.
-    let effort = effort_for(&profile.view, AiRequestPurpose::Utility);
+    let effort = resolve_effective_effort(db, &profile.view, AiRequestPurpose::Utility);
+    let effort = effort.as_deref();
     if profile.view.auth_mode == "oauth" && profile.view.provider == "openai" {
         let (token, account_id) = crate::ai::oauth::get_valid_token(secrets).await?;
         let started = Instant::now();
@@ -3824,10 +4024,11 @@ pub async fn complete_with_profile<R: Runtime>(
         finish_request(id);
     }
     let profile = routed?;
-    let text = output
+    let raw_text = output
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?
         .clone();
+    let text = crate::ai::reasoning::strip_think_blocks(&raw_text);
     Ok(AiCompletion {
         text,
         profile_id: profile.id,
@@ -4024,6 +4225,7 @@ async fn stream_with_failover_inner<R: Runtime>(
             };
             let emitted = Arc::new(AtomicBool::new(false));
             let usage = Arc::new(Mutex::new(None::<serde_json::Value>));
+            let effective_effort = resolve_effective_effort(db, &profile.view, purpose);
             let result = stream_once_with_effort_fallback(
                 app,
                 db,
@@ -4033,7 +4235,7 @@ async fn stream_with_failover_inner<R: Runtime>(
                 messages,
                 event_name,
                 max_tokens,
-                effort_for(&profile.view, purpose),
+                effective_effort.as_deref(),
                 true,
                 cache_last_message,
                 Arc::clone(&emitted),
@@ -5118,7 +5320,11 @@ async fn timed_stream_once<R: Runtime>(
         messages,
         event_name,
         max_tokens,
-        profile.view.reasoning_effort.as_deref(),
+        profile
+            .view
+            .reasoning_effort
+            .as_deref()
+            .filter(|e| *e != "default"),
         persist_effort_clear,
         false,
         Arc::clone(&emitted),
@@ -9783,5 +9989,392 @@ mod tests {
         };
         let (result, _) = within_deadlines(answering, &flag, true, limits).await;
         assert!(result.unwrap_err().to_string().contains("AI_TOTAL_TIMEOUT"));
+    }
+
+    #[test]
+    fn adaptive_three_tier_priority_and_slot_recommendations() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+
+        // Level 2 offline catalog: non-reasoning models are unsupported (0 UI placeholder)
+        for (provider, model) in [
+            ("openai", "gpt-4o"),
+            ("openai", "gpt-4.1-mini"),
+            ("anthropic", "claude-3-5-sonnet-20241022"),
+            ("deepseek", "deepseek-chat"),
+            ("custom", "qwen-plus"),
+            ("deepseek", "deepseek-reasoner"),
+            ("custom", "qwq-32b"),
+        ] {
+            let hints = reasoning_effort_options(&db, provider, None, model).unwrap();
+            assert_eq!(hints.source, EffortSource::Catalog, "{model}");
+            assert!(!hints.supported, "{model}");
+            assert!(hints.options.is_empty(), "{model}");
+        }
+
+        // Level 2 offline catalog: hybrid vs pure reasoning
+        let claude45 = reasoning_effort_options(&db, "anthropic", None, "claude-sonnet-4-5-20250929").unwrap();
+        assert_eq!(claude45.source, EffortSource::Catalog);
+        assert!(claude45.supported);
+        assert!(claude45.options.contains(&"none".to_string()));
+
+        let o3 = reasoning_effort_options(&db, "openai", None, "o3-mini").unwrap();
+        assert_eq!(o3.source, EffortSource::Catalog);
+        assert!(o3.supported);
+        assert!(!o3.options.contains(&"none".to_string()));
+
+        // Level 1 native service metadata outranks Level 2 catalog
+        let openrouter_view = view("or", "OpenRouter", Some("https://openrouter.ai/api/v1"));
+        let or_payload = serde_json::json!({
+            "data": [
+                {
+                    "id": "custom/proxy-reasoner",
+                    "supported_parameters": ["temperature", "max_tokens", "reasoning", "include_reasoning"]
+                },
+                {
+                    "id": "openai/gpt-5",
+                    "supported_parameters": ["temperature", "max_tokens"]
+                }
+            ]
+        });
+        store_effort_reports(&db, &openrouter_view, &or_payload);
+
+        let proxy_reasoner = reasoning_effort_options(
+            &db,
+            "custom",
+            Some("https://openrouter.ai/api/v1"),
+            "custom/proxy-reasoner",
+        )
+        .unwrap();
+        assert_eq!(proxy_reasoner.source, EffortSource::Service);
+        assert!(proxy_reasoner.supported);
+
+        let service_override = reasoning_effort_options(
+            &db,
+            "custom",
+            Some("https://openrouter.ai/api/v1"),
+            "openai/gpt-5",
+        )
+        .unwrap();
+        assert_eq!(service_override.source, EffortSource::Service);
+        assert!(!service_override.supported);
+
+        // Slot-aware automatic effort resolution
+        let discussion_profile = create_profile(
+            &db,
+            "Claude".into(),
+            "anthropic".into(),
+            "api_key".into(),
+            None,
+            "claude-sonnet-4-5-20250929".into(),
+            0.3,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        let lookup_profile = create_profile(
+            &db,
+            "OpenAI".into(),
+            "openai".into(),
+            "api_key".into(),
+            None,
+            "o4-mini".into(),
+            0.3,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+
+        // Shared single-model setup (no separate lookup profile): Hybrid Chat → none
+        assert_eq!(
+            resolve_effective_effort(&db, &discussion_profile, AiRequestPurpose::Chat).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            resolve_effective_effort(&db, &discussion_profile, AiRequestPurpose::Utility).as_deref(),
+            Some("none")
+        );
+        // Pure reasoning lookup model: cannot turn off → low
+        assert_eq!(
+            resolve_effective_effort(&db, &lookup_profile, AiRequestPurpose::Utility).as_deref(),
+            Some("low")
+        );
+
+        // Dedicated discussion slot (discussion != lookup): Chat → low
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![DISCUSSION_PROFILE_KEY, discussion_profile.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![LOOKUP_PROFILE_KEY, lookup_profile.id],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            resolve_effective_effort(&db, &discussion_profile, AiRequestPurpose::Chat).as_deref(),
+            Some("low")
+        );
+        // Explicit "default" sends nothing on the wire
+        let mut explicit_default = discussion_profile.clone();
+        explicit_default.reasoning_effort = Some("default".into());
+        assert_eq!(
+            resolve_effective_effort(&db, &explicit_default, AiRequestPurpose::Chat),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn http_400_and_422_silently_strip_reasoning_and_cache_rejection_in_memory() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::ai::reasoning::clear_rejection_cache_for_test();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured = Arc::clone(&bodies);
+
+        tokio::spawn(async move {
+            let responses = [
+                // 1st call: relay rejects reasoning_effort with HTTP 400
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":{"message":"Unknown parameter: reasoning_effort"}}"#.to_string(),
+                ),
+                // Silent retry without reasoning_effort succeeds
+                ("200 OK", "text/event-stream", sse_answer("first ok")),
+                // 2nd call to same (base_url, model): cache skips reasoning_effort on attempt 1!
+                ("200 OK", "text/event-stream", sse_answer("second ok")),
+                // 3rd call to a different model on same base_url: gets HTTP 422 on enable_thinking
+                (
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    r#"{"detail":"extra fields not permitted: enable_thinking"}"#.to_string(),
+                ),
+                // Silent retry without enable_thinking succeeds
+                ("200 OK", "text/event-stream", sse_answer("third ok")),
+            ];
+            for (status, content_type, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req = Vec::new();
+                let mut buf = [0_u8; 8192];
+                let (head_end, len) = loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&req[..at]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (at + 4, len);
+                    }
+                };
+                while req.len() < head_end + len {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                }
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&req[head_end..head_end + len]).unwrap());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base_url = format!("http://{address}/v1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let app = tauri::test::mock_app();
+        let messages = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+
+        let mut p1_view = profile("custom", Some(&base_url));
+        p1_view.model = "o3-mini".into();
+        let p1 = AiProfile { view: p1_view };
+
+        let mut cancel = watch::channel(false).1;
+        // Call 1: hits 400 on reasoning_effort, silently strips and succeeds.
+        let r1 = stream_once_with_effort_fallback_inner(
+            app.handle(),
+            &db,
+            &p1,
+            "test-key",
+            None,
+            &messages,
+            "ev-1",
+            Some(64),
+            Some("low"),
+            false,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+            &mut cancel,
+        )
+        .await;
+        assert!(r1.is_ok(), "{r1:?}");
+
+        // Call 2: same (base_url, o3-mini) skips reasoning_effort immediately (0 extra 400s).
+        let r2 = stream_once_with_effort_fallback_inner(
+            app.handle(),
+            &db,
+            &p1,
+            "test-key",
+            None,
+            &messages,
+            "ev-2",
+            Some(64),
+            Some("low"),
+            false,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+            &mut cancel,
+        )
+        .await;
+        assert!(r2.is_ok(), "{r2:?}");
+
+        // Call 3: sibling model qwen3-32b on same base_url is unaffected by o3-mini's cache,
+        // sends enable_thinking, gets 422, silently strips & retries.
+        let mut p2_view = profile("custom", Some(&base_url));
+        p2_view.model = "qwen3-32b".into();
+        let p2 = AiProfile { view: p2_view };
+        let r3 = stream_once_with_effort_fallback_inner(
+            app.handle(),
+            &db,
+            &p2,
+            "test-key",
+            None,
+            &messages,
+            "ev-3",
+            Some(64),
+            Some("none"),
+            false,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+            &mut cancel,
+        )
+        .await;
+        assert!(r3.is_ok(), "{r3:?}");
+
+        let sent = bodies.lock().unwrap();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[0]["reasoning_effort"], "low");
+        assert!(sent[1].get("reasoning_effort").is_none());
+        assert!(sent[2].get("reasoning_effort").is_none(), "cached rejection must skip on attempt 1");
+        assert_eq!(sent[3]["enable_thinking"], false);
+        assert!(sent[4].get("enable_thinking").is_none());
+    }
+
+    #[tokio::test]
+    async fn ollama_model_list_probes_show_capabilities_for_thinking() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let (head_end, len) = loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&req[..at]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (at + 4, len);
+                    }
+                };
+                while req.len() < head_end + len {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&req[..head_end]);
+                let body = if head.starts_with("GET /api/tags") {
+                    r#"{"models":[{"model":"custom-thinker:8b"},{"model":"custom-plain:7b"}]}"#
+                } else {
+                    let payload: serde_json::Value =
+                        serde_json::from_slice(&req[head_end..head_end + len]).unwrap();
+                    if payload["model"] == "custom-thinker:8b" {
+                        r#"{"capabilities":["completion","thinking"]}"#
+                    } else {
+                        r#"{"capabilities":["completion"]}"#
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base_url = format!("http://{address}");
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let created = create_profile(
+            &db,
+            "Ollama".into(),
+            "ollama".into(),
+            "api_key".into(),
+            Some(base_url.clone()),
+            "custom-thinker:8b".into(),
+            0.3,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+
+        let models = list_models(
+            &db,
+            &secrets,
+            &created.id,
+            "ollama".into(),
+            "api_key".into(),
+            Some(base_url.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(models, vec!["custom-plain:7b", "custom-thinker:8b"]);
+
+        let thinker = reasoning_effort_options(&db, "ollama", Some(&base_url), "custom-thinker:8b").unwrap();
+        assert_eq!(thinker.source, EffortSource::Service);
+        assert!(thinker.supported);
+        assert_eq!(thinker.options, vec!["none", "enabled"]);
+
+        let plain = reasoning_effort_options(&db, "ollama", Some(&base_url), "custom-plain:7b").unwrap();
+        assert_eq!(plain.source, EffortSource::Service);
+        assert!(!plain.supported);
+        assert!(plain.options.is_empty());
     }
 }
