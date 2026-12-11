@@ -174,32 +174,57 @@ In paginated mode (`animated` + `turn-style="cover" | "slide" | "curl" | "light"
 - **P1 `slide`**: 1:1 GPU `translate3d` with a subtle `#seam-shadow`, 35%
   threshold or flick > 0.35 px/ms, velocity-matched 240–340ms release settle,
   and a single continuous 300ms curve for tap/keyboard turns (zero mid-turn pause).
-- **2B `curl` (Apple Books style realistic page curl)**: Reuses the inert
-  `#cover-layer` mirror and integer `#lockedStride` box to drive a 3-layer
-  GPU-composited paper peel at 120Hz (`computeCurlGeometry`,
-  `computeCurlPaperPalette`, `easeOutCurl`):
+- **2B `curl` (Apple Books / WeChat Read full-screen whole-sheet page curl)**:
+  Spans the entire `#top` viewport (`y = 0` to `y = 100%`, full sheet width
+  including safe-area top/bottom marginal bands configured via
+  `--lantern-sheet-inset-top` / `--lantern-sheet-inset-bottom` and
+  `setSheetMarginals()`) while reusing the inert `#cover-layer` mirror and
+  integer `#lockedStride` box to drive a GPU-composited bidirectional paper
+  peel at 120Hz (`computeCurlGeometry`, `computeCurlReflectionMatrix`,
+  `computeCurlContentClipPath`, `computeCurlPaperPalette`, `easeOutCurl`):
   1. Stationary revealed under-page (`#view.element` isolated with
-     `computeCoverUnderlayClip`) with a fold-aligned dynamic cast shadow
-     (`#curl-under-shadow` / `#curl-under-shadow-bar`) that tapers to `0` at
-     both ends.
-  2. Peeling top page (`#cover-layer`) clipped along the dynamic fold line via
-     a non-self-intersecting convex `clip-path: polygon(...)` (with
-     `-webkit-clip-path` for Safari 15).
-  3. Isometrically reflected curled back-face flap (`#curl-flap` /
-     `#curl-flap-surface`) plus a lifted-edge drop shadow
-     (`#curl-flap-shadow-wrap` / `#curl-flap-shadow`), tinted automatically from
-     the active reader paper color (`#F6F2EA` warm ivory on white, warm sepia
+     `computeCoverUnderlayClip`) plus its printed top/bottom running marginals
+     (`#curl-under-marginals`) and a full-height dynamic cast shadow
+     (`#curl-under-shadow` / `#curl-under-shadow-bar`) whose width and opacity
+     modulate with the peel arc and taper to `0` at both ends.
+  2. Full-screen opaque top paper sheet (`#curl-sheet-top` with printed
+     `#curl-top-marginals`), the 1:1 mirrored chapter content (`#cover-layer`
+     clipped along the exact same fold line via `computeCurlContentClipPath`),
+     and a restrained inner paper-bend crease shadow (`#curl-inner-crease` /
+     `#curl-inner-crease-bar`) — all clipped along the dynamic fold line via
+     non-self-intersecting convex `clip-path: polygon(...)` (with
+     `-webkit-clip-path` for Safari 15). On frame 0 of any curl drag/turn,
+     `Paginator` dispatches a synchronous `curl-state` event (`data-curl-active`)
+     so `Reader.tsx` hides the interactive outer silent header/footer in the
+     same paint frame without React re-render lag or double-rendered text.
+  3. Curled back-face flap (`#curl-flap`) combining `#curl-flap-surface`
+     (theme-derived paper stock: `#F6F2EA` warm ivory on white, warm sepia
      back-tint on sepia, subtle charcoal `#1B1C21` in dark mode so dark themes
-     never flash white) with a cylindrical curvature specular gradient.
-  Touch drags track both horizontal peel progress and cached vertical grab
-  position (`yRatio ∈ [0.15, 0.85]`, zero `getBoundingClientRect` in
+     never flash white), `#curl-flap-bleed` (inert transparent-background
+     `#curlBleedIframe` + running header/footer mirrored in exact 1:1
+     registration via a single GPU `matrix(a, b, c, d, e, f)` reflection at
+     ~`0.11` opacity in light/sepia/eye-care and ~`0.068` in dark with gentle
+     optical blur — zero `html2canvas`), `#curl-flap-lighting` (cylindrical
+     specular crest & crease valley shading), and `#curl-flap-shadow-wrap` /
+     `#curl-flap-shadow` (lifted-edge drop shadow on forward peels).
+  - **True bidirectional book physics**: forward turns (`direction="forward"`,
+    right→left) peel current page `N` from the right edge (`x = W → 0`) with
+    the curled back-face left of the fold revealing stationary page `N + 1`;
+    backward turns (`direction="backward"`, left→right) keep current page `N`
+    stationary underneath while pulling previous page `N - 1` back from the
+    left spine (`x = 0 → W`) with the curled back-face right of the fold
+    casting a soft shadow onto page `N` (so pulling `1%` right keeps ~`98%` of
+    current page `N` untouched and eliminates frame-0 screen snaps).
+  Touch drags track horizontal peel progress and cached full-sheet vertical
+  grab position (`yRatio ∈ [0.15, 0.85]`, zero `getBoundingClientRect` in
   `touchmove`) so bottom/top corner pulls tilt the fold line naturally
-  (`~8°–16°`) while middle pulls keep a gentle vertical roll; tap/keyboard
+  (`~8°–16°`) while middle pulls keep a clean vertical roll; tap/keyboard
   turns animate along a `340ms` lower-corner arc (`DEFAULT_CURL_Y_RATIO = 0.72`,
-  threshold 30% or flick > 0.32 px/ms) in both forward and backward directions,
-  degrade cleanly under `prefers-reduced-motion: reduce`, and reset all curl
-  layers on settle, `snapToAlignedPage()`, `turn-style` switch, and `destroy()`.
-  Tested in `tests/feat-realistic-page-curl.test.ts`.
+  threshold 30% or flick > 0.32 px/ms) in both directions, degrade cleanly
+  under `prefers-reduced-motion: reduce`, and reset all curl layers and
+  `#curlBleedIframe` on settle, `snapToAlignedPage()`, `turn-style` switch,
+  and `destroy()`. Tested in `tests/feat-realistic-page-curl.test.ts` and
+  `tests/feat-fullscreen-sheet-curl.test.ts`.
 - **P3 `light`**: 1:1 GPU `translate3d` without shadow or dim, 22% threshold or
   flick > 0.25 px/ms, 180ms fast settle.
 

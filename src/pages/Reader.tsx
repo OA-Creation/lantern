@@ -663,6 +663,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   }, [bookId]);
 
   const settingsAnchorRef = useRef<HTMLButtonElement>(null);
+  const silentHeaderRef = useRef<HTMLDivElement>(null);
+  const silentFooterRef = useRef<HTMLElement>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
   const readerViewportRef = useRef<HTMLElement>(null);
   // The same node as `readerViewportRef`, kept in state so effects can wait for
@@ -1902,11 +1904,16 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // text and nothing else. A paginated EPUB keeps foliate's own top and bottom
   // margin (48px, `--_margin` in `paginator.js`) and caps the text block at
   // 1440px (`--_max-block-size`); every other layout fills the viewport.
+  const isFullscreenCurlSheet = !isTextBook
+    && capabilities.supportsReflowSettings
+    && readerSettings.readingMode === "paginated"
+    && readerSettings.pageTurnAnimation === "curl";
+
   const spineTextBox = useMemo(
     () => (supportsScrubber && readerSettings.readingMode === "paginated"
-      ? { margin: 48, maxHeight: 1440 }
+      ? { margin: isFullscreenCurlSheet && !isNarrow ? 64 : 48, maxHeight: 1440 }
       : { margin: 16 }),
-    [supportsScrubber, readerSettings.readingMode],
+    [isFullscreenCurlSheet, isNarrow, supportsScrubber, readerSettings.readingMode],
   );
   const [scrubberTicks, setScrubberTicks] = useState<ScrubberTick[]>([]);
   // Keyed to `supportsScrubber`: the phone's raised chrome carries the
@@ -2919,6 +2926,128 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     onExport: openExport,
   }), [bookId, closeNarrowPanels, navigateToCfi, openExport, resolveExportChapter, selectedNoteAnchor]);
 
+  // Full-screen sheet curl synchronization: hide the static interactive outer
+  // header/footer synchronously on frame 0 of any curl drag/turn (avoiding
+  // React re-render latency or double-rendered text) while the paper sheet's
+  // own running header & footer peel seamlessly from y=0 to y=100%.
+  useEffect(() => {
+    const setOuterChromeHidden = (active: boolean) => {
+      if (silentHeaderRef.current) {
+        silentHeaderRef.current.style.visibility = active ? "hidden" : "";
+      }
+      if (silentFooterRef.current) {
+        silentFooterRef.current.style.visibility = active ? "hidden" : "";
+      }
+    };
+    if (!bookReady || !isFullscreenCurlSheet) {
+      setOuterChromeHidden(false);
+      return;
+    }
+    const renderer = viewRef.current?.renderer as EventTarget | undefined;
+    if (!renderer || typeof renderer.addEventListener !== "function") return;
+    const onCurlState = (event: Event) => {
+      const active = Boolean((event as CustomEvent<{ active?: boolean }>).detail?.active);
+      setOuterChromeHidden(active);
+    };
+    renderer.addEventListener("curl-state", onCurlState);
+    return () => {
+      renderer.removeEventListener("curl-state", onCurlState);
+      setOuterChromeHidden(false);
+    };
+  }, [bookReady, isFullscreenCurlSheet]);
+
+  const curlReadAloudBarVisible = continuousReadAloudAvailable
+    && continuousReadAloud.state.status !== "idle"
+    && !continuousReadAloud.state.collapsed;
+
+  useEffect(() => {
+    if (!bookReady || !isFullscreenCurlSheet) return;
+    const renderer = viewRef.current?.renderer as {
+      setSheetMarginals?: (config: {
+        header?: string;
+        footerCurrent?: string;
+        footerNext?: string;
+        footerPrev?: string;
+        narrow?: boolean;
+        topSafe?: string;
+        bottomSafe?: string;
+        textColor?: string;
+        hidden?: boolean;
+      }) => void;
+    } | undefined;
+    if (!renderer || typeof renderer.setSheetMarginals !== "function") return;
+
+    const headerText = isNarrow
+      ? (chromeOpen ? "" : (currentChapterTitle ?? ""))
+      : (chromeFaded ? "" : (currentChapterTitle || book?.title || ""));
+
+    const hideFooter = isNarrow && (chromeOpen || curlReadAloudBarVisible);
+    let footerCurrent = "";
+    let footerNext = "";
+    let footerPrev = "";
+    if (!hideFooter && supportsScrubber && progressReadoutText) {
+      footerCurrent = progressReadoutText;
+      footerNext = progressReadoutText;
+      footerPrev = progressReadoutText;
+      if (effectiveProgressReadoutMode === "bookProgress" && pageInfo) {
+        const safeProgress = sanitizeProgressPercent(progress);
+        const curEnd = pageInfo.visibleEnd ?? pageInfo.current;
+        const nextLeft = Math.max(0, pageInfo.total - (curEnd + 1));
+        const prevLeft = Math.max(0, pageInfo.total - Math.max(1, pageInfo.current - 1));
+        footerNext = nextLeft > 0
+          ? t("reader.progressReadout.bookAndChapterLeft", { progress: safeProgress, count: nextLeft })
+          : t("reader.bookProgress", { progress: safeProgress });
+        footerPrev = prevLeft > 0
+          ? t("reader.progressReadout.bookAndChapterLeft", { progress: safeProgress, count: prevLeft })
+          : t("reader.bookProgress", { progress: safeProgress });
+      } else if (effectiveProgressReadoutMode === "page" && pageInfo) {
+        footerNext = t("reader.chapterPageOf", {
+          current: Math.min(pageInfo.total, pageInfo.current + 1),
+          total: pageInfo.total,
+        });
+        footerPrev = t("reader.chapterPageOf", {
+          current: Math.max(1, pageInfo.current - 1),
+          total: pageInfo.total,
+        });
+      }
+    }
+
+    const themeVars = getReaderThemeVars(readerSettings.theme, readerSettings.customTheme);
+    const topSafe = (isNarrow || isStandaloneWindow)
+      ? (platform.hasTitleBarInset ? "var(--spacing-titlebar-slim)" : "var(--spacing-safe-top)")
+      : "0px";
+    const bottomSafe = "max(0.5rem, var(--spacing-safe-bottom))";
+
+    renderer.setSheetMarginals({
+      header: headerText,
+      footerCurrent,
+      footerNext,
+      footerPrev,
+      narrow: isNarrow,
+      topSafe,
+      bottomSafe,
+      textColor: themeVars?.["--color-text-muted"] ?? "",
+      hidden: isNarrow && chromeOpen,
+    });
+  }, [
+    book?.title,
+    bookReady,
+    chromeFaded,
+    chromeOpen,
+    curlReadAloudBarVisible,
+    currentChapterTitle,
+    effectiveProgressReadoutMode,
+    isFullscreenCurlSheet,
+    isNarrow,
+    pageInfo,
+    progress,
+    progressReadoutText,
+    readerSettings.customTheme,
+    readerSettings.theme,
+    supportsScrubber,
+    t,
+  ]);
+
   if (isAwaitingRoutedBook(loading && book?.id !== bookId, bookId, book?.id, failedBookId)) {
     return (
       <div className="flex flex-col items-center justify-center h-screen gap-3">
@@ -3359,8 +3488,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         title={t("reader.progressReadout.toggleLabel")}
         aria-label={progressReadoutText ? undefined : t("reader.progressReadout.toggleLabel")}
         className={compact
-          ? `inline-flex h-6 cursor-pointer items-center justify-center px-4 ${progressReadoutText ? "" : "min-w-11"}`
-          : `inline-flex h-8 cursor-pointer items-center text-left hover:opacity-100 touch:h-11 ${progressReadoutText ? "" : "min-w-16"}`}
+          ? `pointer-events-auto inline-flex h-6 cursor-pointer items-center justify-center px-4 ${progressReadoutText ? "" : "min-w-11"}`
+          : `pointer-events-auto inline-flex h-8 cursor-pointer items-center text-left hover:opacity-100 touch:h-11 ${progressReadoutText ? "" : "min-w-16"}`}
       >
         {progressReadoutText}
       </button>
@@ -3549,15 +3678,24 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       {/* Wide, the bar fades and goes inert after two page turns but keeps its
           height. Its pointer events then land on this wrapper, which brings
           it back. */}
-      <div className="shrink-0" {...chromeHoverHandlers}>
+      <div
+        ref={silentHeaderRef}
+        className={isFullscreenCurlSheet
+          ? `${isNarrow ? "pointer-events-none" : ""} absolute inset-x-0 top-0 z-20`
+          : "shrink-0"}
+        {...chromeHoverHandlers}
+      >
       <header
         className={isNarrow
           // Narrow, the strip is part of the page: its colour, no rule under
           // it. The controls that need a surface float above it in glass.
           ? `flex shrink-0 relative select-none ${TOP_INSET}`
-          : `flex items-center justify-between gap-1 ${wideHeaderBox} shrink-0 relative select-none transition-opacity duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${chromeFaded ? "opacity-0" : ""} ${inFlowChromeClass}`}
+          : `flex items-center justify-between gap-1 ${wideHeaderBox} shrink-0 relative select-none transition-opacity duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${chromeFaded ? "opacity-0" : ""} ${isFullscreenCurlSheet ? "" : inFlowChromeClass}`}
         inert={chromeFaded}
-        style={isStandaloneWindow ? {
+        style={isFullscreenCurlSheet ? {
+          backgroundColor: "transparent",
+          ...(isStandaloneWindow ? { color: themeColors.text } : null),
+        } : isStandaloneWindow ? {
           backgroundColor: pageColor,
           color: themeColors.text,
         } : isNarrow ? { backgroundColor: pageColor } : undefined}
@@ -3570,7 +3708,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           // Its controls step aside while the raised capsules sit over them —
           // glass shows what is underneath, and two back arrows a few points
           // apart read as a rendering fault. The box keeps its height.
-          <div className={`flex h-10 min-w-0 flex-1 items-center gap-1 px-1 ${chromeOpen ? "invisible" : ""}`}>
+          <div className={`flex h-10 min-w-0 flex-1 items-center gap-1 px-1 ${chromeOpen ? "invisible" : isFullscreenCurlSheet ? "pointer-events-auto" : ""}`}>
             {/* A standalone reader cannot route to its own shelf without
                 replacing the book, so the book mark reveals the main window's
                 library instead. */}
@@ -3929,7 +4067,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           </ReaderLeftSide>
         )}
         <div
-          className="flex-1 flex flex-col min-w-0 transition-[translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none"
+          className="relative flex-1 flex flex-col min-w-0 transition-[translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none"
           style={{
             backgroundColor: pageColor,
             // The text stepping aside for a floating right card: a translation,
@@ -3939,8 +4077,21 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         >
           <main
             ref={attachReaderViewport}
+            data-reader-fullscreen-sheet={isFullscreenCurlSheet ? "true" : undefined}
             className="reader-page-viewport flex-1 relative overflow-hidden"
-            style={{ backgroundColor: pageColor }}
+            style={{
+              backgroundColor: pageColor,
+              ...(isFullscreenCurlSheet ? {
+                "--lantern-sheet-inset-top": isNarrow
+                  ? (platform.hasTitleBarInset
+                    ? "calc(var(--spacing-titlebar-slim) + 56px)"
+                    : "calc(var(--spacing-safe-top) + 56px)")
+                  : "64px",
+                "--lantern-sheet-inset-bottom": isNarrow
+                  ? "calc(max(0.5rem, var(--spacing-safe-bottom)) + 40px)"
+                  : "56px",
+              } : null),
+            } as React.CSSProperties}
             onClick={() => {
               setSettingsOpen(false);
               // Clicks inside the iframe (text content) don't bubble out
@@ -4176,14 +4327,22 @@ function ReaderSession({ bookId }: { bookId?: string }) {
 
           {/* Bottom progress bar */}
           <footer
+            ref={silentFooterRef}
             // The 8px bottom gutter is a floor, not the value. This footer is
             // the last thing on the screen, so on a phone its 8px lands inside
             // the home indicator's 34pt and the progress readout sits under the
             // bar — and because it is a `shrink-0` sibling of <main>, whatever
             // it fails to reserve is room the text above it keeps and then has
             // clipped. `max()` so desktop is untouched: no inset, no change.
-            className={`${isNarrow ? "" : "px-page"} pb-[max(0.5rem,var(--spacing-safe-bottom))] pt-0 shrink-0 ${isStandaloneWindow || backgroundPicture || isNarrow ? "" : "bg-bg-surface"}`}
-            style={isStandaloneWindow ? {
+            className={`${isNarrow ? "" : "px-page"} pb-[max(0.5rem,var(--spacing-safe-bottom))] pt-0 ${
+              isFullscreenCurlSheet
+                ? "pointer-events-none absolute inset-x-0 bottom-0 z-20"
+                : `shrink-0 ${isStandaloneWindow || backgroundPicture || isNarrow ? "" : "bg-bg-surface"}`
+            }`}
+            style={isFullscreenCurlSheet ? {
+              backgroundColor: "transparent",
+              ...(isStandaloneWindow ? { color: themeColors.text } : null),
+            } : isStandaloneWindow ? {
               backgroundColor: pageColor,
               color: themeColors.text,
             } : isNarrow ? { backgroundColor: pageColor } : undefined}
