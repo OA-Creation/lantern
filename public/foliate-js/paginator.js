@@ -111,6 +111,120 @@ export const computeColumnizeWidth = ({ width, gap, columnWidth, singleImage, ve
     return Math.trunc(columnWidth)
 }
 
+// LANTERN: Phone landscape single-column guard & exact integer-pixel stride lock.
+// Fractional column-width / gap / scrollLeft offsets accumulate 2-15px drift across
+// pages in WebKit/Blink multi-column layout so previous/next page text bleeds into
+// the viewport. Quantizing halfGap, gap (even int), columnWidth (int), and stride
+// = divisor * (columnWidth + gap) locks every column boundary to exact CSS pixels.
+export const PHONE_LANDSCAPE_SHORT_EDGE_MAX = 600
+
+export const isPhoneLandscapeViewport = ({
+    viewportWidth,
+    viewportHeight,
+    coarsePointer = false,
+}) => {
+    if (!coarsePointer) return false
+    if (!Number.isFinite(viewportWidth) || !Number.isFinite(viewportHeight)) return false
+    const w = Math.max(0, viewportWidth)
+    const h = Math.max(0, viewportHeight)
+    return w > h && Math.min(w, h) < PHONE_LANDSCAPE_SHORT_EDGE_MAX
+}
+
+export const computeIntegerPaginatedLayout = ({
+    rawWidth,
+    rawHeight,
+    gapFraction = 0,
+    maxInlineSize = 720,
+    maxColumnCount = 1,
+    vertical = false,
+    coarsePointer = false,
+    viewportWidth = rawWidth,
+    viewportHeight = rawHeight,
+}) => {
+    const safeRawWidth = Number.isFinite(rawWidth) && rawWidth > 0 ? Math.floor(rawWidth) : 1
+    const safeRawHeight = Number.isFinite(rawHeight) && rawHeight > 0 ? Math.floor(rawHeight) : 1
+    const rawPrimary = vertical ? safeRawHeight : safeRawWidth
+    const rawCross = vertical ? safeRawWidth : safeRawHeight
+    const effectiveMaxCols = !vertical && isPhoneLandscapeViewport({
+        viewportWidth,
+        viewportHeight,
+        coarsePointer,
+    })
+        ? 1
+        : Math.max(1, Number.isFinite(maxColumnCount) ? Math.floor(maxColumnCount) : 1)
+    const safeMaxInline = Number.isFinite(maxInlineSize) && maxInlineSize > 0
+        ? maxInlineSize
+        : rawPrimary
+    const divisor = Math.min(effectiveMaxCols, Math.max(1, Math.ceil(rawPrimary / safeMaxInline)))
+    const g = Number.isFinite(gapFraction) && gapFraction > 0 && gapFraction < 0.9 ? gapFraction : 0
+    const rawGap = g > 0 ? (-g / (g - 1)) * rawPrimary : 0
+    const slotBudget = Math.max(1, Math.floor(rawPrimary / divisor))
+    const maxHalfGap = Math.max(0, Math.floor((slotBudget - 1) / 2))
+    const halfGap = Math.min(maxHalfGap, Math.max(0, Math.round(rawGap / 2)))
+    const gap = halfGap * 2
+    const columnWidth = Math.max(1, slotBudget - gap)
+    const stride = divisor * (columnWidth + gap)
+    return {
+        width: vertical ? rawCross : stride,
+        height: vertical ? stride : rawCross,
+        stride,
+        gap,
+        halfGap,
+        columnWidth,
+        divisor,
+    }
+}
+
+// LANTERN: Hard page-snap invariant for Issue #475. Every idle paginated state
+// must rest on an exact integer content-page multiple of `stride` (never mid-page
+// and never stranded on a blank leading/trailing buffer page).
+export const resolveAlignedPageOffset = ({ scrollOffset, stride, pages, rtl = false }) => {
+    const safeStride = Number.isFinite(stride) && stride > 0 ? Math.trunc(stride) : 0
+    if (!(safeStride > 0)) return { page: 0, offset: 0, aligned: true }
+    const rawScroll = Number.isFinite(scrollOffset) ? scrollOffset : 0
+    const absScroll = Math.abs(rawScroll)
+    const rawPage = Math.round(absScroll / safeStride)
+    const hasContentPages = Number.isFinite(pages) && pages > 2
+    const minValidPage = hasContentPages ? 1 : 0
+    const maxValidPage = hasContentPages ? Math.trunc(pages) - 2 : 1
+    const page = Math.max(minValidPage, Math.min(maxValidPage, rawPage))
+    const offset = page === 0 ? 0 : page * safeStride * (rtl ? -1 : 1)
+    const aligned = Math.abs(rawScroll - offset) <= 0.5
+    return { page, offset, aligned }
+}
+
+// LANTERN: 120Hz follow-finger touch axis lock. Requires movement past 8px slop
+// with >= 1.15x primary-axis dominance before claiming the gesture so taps and
+// vertical/selection gestures never shift the page or trigger WebView pointercancel.
+export const TOUCH_DRAG_SLOP_PX = 8
+export const TOUCH_AXIS_LOCK_RATIO = 1.15
+
+export const classifyTouchDragAxis = ({
+    totalPrimary,
+    totalCross,
+    slop = TOUCH_DRAG_SLOP_PX,
+    ratio = TOUCH_AXIS_LOCK_RATIO,
+}) => {
+    const absPrimary = Number.isFinite(totalPrimary) ? Math.abs(totalPrimary) : 0
+    const absCross = Number.isFinite(totalCross) ? Math.abs(totalCross) : 0
+    if (absPrimary < slop && absCross < slop) return 'pending'
+    if (absPrimary > absCross * ratio) return 'page'
+    if (absCross > absPrimary * ratio) return 'cross'
+    if (Math.max(absPrimary, absCross) >= slop * 1.5) {
+        return absPrimary >= absCross ? 'page' : 'cross'
+    }
+    return 'pending'
+}
+
+export const updateTouchVelocity = ({ prevVelocity = 0, delta = 0, dt = 0 }) => {
+    const prev = Number.isFinite(prevVelocity) ? prevVelocity : 0
+    if (!Number.isFinite(delta) || !Number.isFinite(dt) || dt <= 0) return prev
+    if (dt > 120) return 0
+    const instant = delta / dt
+    if (!Number.isFinite(instant)) return prev
+    return prev === 0 ? instant : prev * 0.35 + instant * 0.65
+}
+
 // LANTERN: page-turn motion profiles chosen with maple (2026-12-08):
 //   cover (P2, default): 280ms critical-damping dual-layer cover + warm paper shadow + 5% parallax/dim, 32% threshold
 //   slide (P1): 240–340ms velocity-matched smooth GPU slide (300ms single-segment for tap/key) + seam shadow, 35% threshold
@@ -664,9 +778,8 @@ class View {
             'column-width': `${effectiveColumnWidth}px`,
             'column-gap': `${gap}px`,
             'column-fill': 'auto',
-            ...(vertical
-                ? { 'width': `${width}px` }
-                : { 'height': `${height}px` }),
+            'width': `${width}px`,
+            'height': `${height}px`,
             'padding': vertical ? `${gap / 2}px 0` : `0 ${gap / 2}px`,
             'overflow': 'hidden',
             // force wrap long words
@@ -788,6 +901,10 @@ export class Paginator extends HTMLElement {
     #resizeTimeout = 0
     #settleScrollAnim = null
     #dragOffset = 0
+    #pendingDragRaf = 0
+    #pendingDragOffset = null
+    #lockedStride = 0
+    #programmaticScroll = false
     #pendingAfterScrollRaf = 0
     #pendingAfterScrollReason = null
     #sectionSrc = null
@@ -805,16 +922,25 @@ export class Paginator extends HTMLElement {
     #boundTouchMove = null
     #touchMovePassive = false
     #touchMoveDocs = new Set()
+    #onWindowBlur = null
+    #onVisibilityChange = null
+    #onPointerCancelBound = null
     #observer = new ResizeObserver(() => {
         // During panel drag resize, skip intermediate renders entirely;
         // we'll get one final render when the drag ends via attributeChangedCallback.
         if (this.hasAttribute('resize-dragging')) return
+        // Cancel any active drag/animation immediately on viewport resize or
+        // orientation change so a half-turned page never lingers during debounce.
+        if (!this.scrolled && (this.#touchScrolled || this.#dragOffset !== 0 || this.#settleScrollAnim)) {
+            this.snapToAlignedPage()
+        }
         // Debounce: wait until resizing settles before re-rendering
         clearTimeout(this.#resizeTimeout)
         this.#resizeTimeout = setTimeout(() => this.render(), 150)
     })
     #top
     #background
+    #containerWrap
     #container
     #header
     #footer
@@ -909,6 +1035,7 @@ export class Paginator extends HTMLElement {
             width: 100%;
             height: 100%;
             overflow: hidden;
+            overscroll-behavior-x: none;
         }
         :host([flow="scrolled"]) #container-wrap {
             grid-column: 1 / -1;
@@ -1018,6 +1145,7 @@ export class Paginator extends HTMLElement {
 
         this.#top = this.#root.getElementById('top')
         this.#background = this.#root.getElementById('background')
+        this.#containerWrap = this.#root.getElementById('container-wrap')
         this.#container = this.#root.getElementById('container')
         this.#coverLayer = this.#root.getElementById('cover-layer')
         this.#coverClip = this.#root.getElementById('cover-clip')
@@ -1027,8 +1155,13 @@ export class Paginator extends HTMLElement {
         this.#header = this.#root.getElementById('header')
         this.#footer = this.#root.getElementById('footer')
 
-        this.#observer.observe(this.#container)
-        this.#container.addEventListener('scroll', () => this.dispatchEvent(new Event('scroll')))
+        this.#observer.observe(this.#containerWrap)
+        this.#container.addEventListener('scroll', () => {
+            this.dispatchEvent(new Event('scroll'))
+            if (!this.scrolled && !this.#programmaticScroll && !this.#locked && !this.#settleScrollAnim && !this.#touchScrolled) {
+                this.#healMisalignedScroll()
+            }
+        })
         this.#container.addEventListener('scroll', debounce(() => {
             if (this.scrolled) {
                 if (performance.now() - this.#justAnchored < 600)
@@ -1044,12 +1177,22 @@ export class Paginator extends HTMLElement {
         const onTouchStart = this.#onTouchStart.bind(this)
         const onTouchEnd = this.#onTouchEnd.bind(this)
         const onTouchCancel = this.#onTouchCancel.bind(this)
+        this.#onPointerCancelBound = this.#onPointerCancel.bind(this)
         this.#boundTouchMove = this.#onTouchMove.bind(this)
         this.#touchMovePassive = this.scrolled
         this.addEventListener('touchstart', onTouchStart, { passive: true })
         this.addEventListener('touchmove', this.#boundTouchMove, { passive: this.#touchMovePassive })
         this.addEventListener('touchend', onTouchEnd)
         this.addEventListener('touchcancel', onTouchCancel)
+        this.addEventListener('pointercancel', this.#onPointerCancelBound)
+        this.#onWindowBlur = () => {
+            if (!this.scrolled) this.snapToAlignedPage()
+        }
+        this.#onVisibilityChange = () => {
+            if (document.hidden && !this.scrolled) this.snapToAlignedPage()
+        }
+        globalThis.addEventListener?.('blur', this.#onWindowBlur)
+        document.addEventListener('visibilitychange', this.#onVisibilityChange)
         this.addEventListener('load', ({ detail: { doc } }) => {
             this.#touchMoveDocs.clear()
             this.#touchMoveDocs.add(doc)
@@ -1057,6 +1200,7 @@ export class Paginator extends HTMLElement {
             doc.addEventListener('touchmove', this.#boundTouchMove, { passive: this.#touchMovePassive })
             doc.addEventListener('touchend', onTouchEnd)
             doc.addEventListener('touchcancel', onTouchCancel)
+            doc.addEventListener('pointercancel', this.#onPointerCancelBound)
         })
 
         this.addEventListener('relocate', ({ detail }) => {
@@ -1182,7 +1326,8 @@ export class Paginator extends HTMLElement {
             'column-width': `${effectiveColumnWidth}px`,
             'column-gap': `${gap}px`,
             'column-fill': 'auto',
-            ...(this.#vertical ? { width: `${width}px` } : { height: `${height}px` }),
+            'width': `${width}px`,
+            'height': `${height}px`,
             'padding': this.#vertical ? `${gap / 2}px 0` : `0 ${gap / 2}px`,
             'overflow': 'hidden',
             'overflow-wrap': 'break-word',
@@ -1324,8 +1469,8 @@ export class Paginator extends HTMLElement {
             this.#coverClip.style.background = background
         }
 
-        const { width, height } = this.#container.getBoundingClientRect()
-        const size = vertical ? height : width
+        const { width: rawWidth, height: rawHeight } = this.#containerWrap.getBoundingClientRect()
+        const rawSize = vertical ? rawHeight : rawWidth
 
         const style = getComputedStyle(this.#top)
         const maxInlineSize = parseFloat(style.getPropertyValue('--_max-inline-size'))
@@ -1334,30 +1479,23 @@ export class Paginator extends HTMLElement {
         this.#margin = margin
 
         const g = parseFloat(style.getPropertyValue('--_gap')) / 100
-        // The gap will be a percentage of the #container, not the whole view.
-        // This means the outer padding will be bigger than the column gap. Let
-        // `a` be the gap percentage. The actual percentage for the column gap
-        // will be (1 - a) * a. Let us call this `b`.
-        //
-        // To make them the same, we start by shrinking the outer padding
-        // setting to `b`, but keep the column gap setting the same at `a`. Then
-        // the actual size for the column gap will be (1 - b) * a. Repeating the
-        // process again and again, we get the sequence
-        //     x₁ = (1 - b) * a
-        //     x₂ = (1 - x₁) * a
-        //     ...
-        // which converges to x = (1 - x) * a. Solving for x, x = a / (1 + a).
-        // So to make the spacing even, we must shrink the outer padding with
-        //     f(x) = x / (1 + x).
-        // But we want to keep the outer padding, and make the inner gap bigger.
-        // So we apply the inverse, f⁻¹ = -x / (x - 1) to the column gap.
-        const gap = -g / (g - 1) * size
-
         const flow = this.getAttribute('flow')
         if (flow === 'scrolled') {
+            this.#lockedStride = 0
+            this.#container.style.width = ''
+            this.#container.style.height = ''
+            this.#container.style.marginInline = ''
+            this.#container.style.overflowX = ''
+            this.#container.style.overflowY = ''
+            this.#coverLayer.style.width = ''
+            this.#coverLayer.style.height = ''
+            this.#coverLayer.style.left = ''
+            this.#coverLayer.style.right = ''
+            this.#coverLayer.style.marginInline = ''
             // FIXME: vertical-rl only, not -lr
             this.setAttribute('dir', vertical ? 'rtl' : 'ltr')
             this.#top.style.padding = '0'
+            const gap = -g / (g - 1) * rawSize
             const columnWidth = maxInlineSize
 
             this.heads = null
@@ -1365,11 +1503,43 @@ export class Paginator extends HTMLElement {
             this.#header.replaceChildren()
             this.#footer.replaceChildren()
 
-            return { flow, margin, gap, columnWidth, width, height }
+            return { flow, margin, gap, columnWidth, width: rawWidth, height: rawHeight }
         }
 
-        const divisor = Math.min(maxColumnCount, Math.ceil(size / maxInlineSize))
-        const columnWidth = (size / divisor) - gap
+        const coarsePointer = Boolean(globalThis.matchMedia?.('(pointer: coarse)')?.matches)
+        const viewportWidth = Number.isFinite(globalThis.innerWidth) && globalThis.innerWidth > 0
+            ? globalThis.innerWidth
+            : rawWidth
+        const viewportHeight = Number.isFinite(globalThis.innerHeight) && globalThis.innerHeight > 0
+            ? globalThis.innerHeight
+            : rawHeight
+        const quantized = computeIntegerPaginatedLayout({
+            rawWidth,
+            rawHeight,
+            gapFraction: g,
+            maxInlineSize,
+            maxColumnCount,
+            vertical,
+            coarsePointer,
+            viewportWidth,
+            viewportHeight,
+        })
+        const { width, height, stride, gap, columnWidth, divisor } = quantized
+        if (rawWidth >= 1 && rawHeight >= 1) {
+            this.#lockedStride = stride
+            this.#container.style.width = `${width}px`
+            this.#container.style.height = `${height}px`
+            this.#container.style.marginInline = 'auto'
+            this.#container.style.overflowX = 'hidden'
+            this.#container.style.overflowY = 'hidden'
+            this.#coverLayer.style.width = `${width}px`
+            this.#coverLayer.style.height = `${height}px`
+            this.#coverLayer.style.left = '0'
+            this.#coverLayer.style.right = '0'
+            this.#coverLayer.style.marginInline = 'auto'
+        } else {
+            this.#lockedStride = 0
+        }
         this.setAttribute('dir', rtl ? 'rtl' : 'ltr')
 
         const marginalDivisor = vertical
@@ -1420,6 +1590,7 @@ export class Paginator extends HTMLElement {
             : scrolled ? 'height' : 'width'
     }
     get size() {
+        if (!this.scrolled && this.#lockedStride > 0) return this.#lockedStride
         return this.#container.getBoundingClientRect()[this.sideProp]
     }
     // LANTERN: viewport rect of the page area. The #top grid flanks the
@@ -1467,7 +1638,77 @@ export class Paginator extends HTMLElement {
             if (r != null) this.#afterScroll(r)
         })
     }
+    #writeScrollOffset(offset) {
+        const element = this.#container
+        if (!element) return
+        const target = !this.scrolled && Number.isFinite(offset) ? Math.round(offset) : offset
+        this.#programmaticScroll = true
+        element[this.scrollProp] = target
+        this.#programmaticScroll = false
+    }
+    #healMisalignedScroll() {
+        if (this.scrolled || !this.#view || !(this.#lockedStride > 0)) return
+        const element = this.#container
+        const stride = this.#lockedStride
+        const cur = element[this.scrollProp]
+        const { offset, aligned } = resolveAlignedPageOffset({
+            scrollOffset: cur,
+            stride,
+            pages: this.pages,
+            rtl: this.#rtl,
+        })
+        if (aligned) return
+        this.#writeScrollOffset(offset)
+        this.#scrollBounds = [offset, this.atStart ? 0 : stride, this.atEnd ? 0 : stride]
+    }
+    // LANTERN: Authoritative hard page-snap guard (Issue #475 killer).
+    // Immediately cancels any in-flight drag or turn animation and locks the
+    // container onto the exact nearest valid integer page boundary.
+    snapToAlignedPage({ emitRelocate = false } = {}) {
+        if (this.scrolled || !this.#view) return false
+        const hadActiveAnim = Boolean(this.#settleScrollAnim)
+        const hadDrag = this.#touchScrolled || this.#dragOffset !== 0 || this.#pendingDragOffset !== null
+        this.#touchScrolled = false
+        this.#touchState = null
+        if (hadActiveAnim) this.#settleScrollAnim?.()
+        this.#clearDragTransform()
+        const stride = this.size
+        if (!(stride > 0)) return hadActiveAnim || hadDrag
+        const cur = this.#container[this.scrollProp]
+        const { offset, aligned } = resolveAlignedPageOffset({
+            scrollOffset: cur,
+            stride,
+            pages: this.pages,
+            rtl: this.#rtl,
+        })
+        if (!aligned || hadDrag || hadActiveAnim) {
+            this.#writeScrollOffset(offset)
+            this.#scrollBounds = [offset, this.atStart ? 0 : stride, this.atEnd ? 0 : stride]
+            if (emitRelocate && !aligned) this.#afterScroll('snap')
+            return true
+        }
+        return false
+    }
+    #cancelPendingDragFrame() {
+        if (this.#pendingDragRaf) {
+            cancelAnimationFrame(this.#pendingDragRaf)
+            this.#pendingDragRaf = 0
+        }
+        this.#pendingDragOffset = null
+    }
+    #flushPendingDragFrame() {
+        if (this.#pendingDragRaf) {
+            cancelAnimationFrame(this.#pendingDragRaf)
+            this.#pendingDragRaf = 0
+        }
+        if (this.#pendingDragOffset !== null) {
+            const nextOffset = this.#pendingDragOffset
+            this.#pendingDragOffset = null
+            this.#renderDragOffset(nextOffset)
+        }
+    }
     #clearDragTransform() {
+        this.#cancelPendingDragFrame()
         this.#dragOffset = 0
         const moved = this.#view?.element
         if (moved) {
@@ -1502,6 +1743,27 @@ export class Paginator extends HTMLElement {
     }
     #applyDragOffset(nextOffset) {
         this.#dragOffset = nextOffset
+        if (!nextOffset) {
+            this.#clearDragTransform()
+            return
+        }
+        if (typeof requestAnimationFrame !== 'function') {
+            this.#renderDragOffset(nextOffset)
+            return
+        }
+        this.#pendingDragOffset = nextOffset
+        if (!this.#pendingDragRaf) {
+            this.#pendingDragRaf = requestAnimationFrame(() => {
+                this.#pendingDragRaf = 0
+                if (this.#pendingDragOffset !== null) {
+                    const value = this.#pendingDragOffset
+                    this.#pendingDragOffset = null
+                    this.#renderDragOffset(value)
+                }
+            })
+        }
+    }
+    #renderDragOffset(nextOffset) {
         const moved = this.#view?.element
         if (!moved) return
         if (!nextOffset) {
@@ -1510,7 +1772,7 @@ export class Paginator extends HTMLElement {
         }
         const size = Math.max(1, this.size)
         if (this.#canUseCoverLayer()) {
-            const curScroll = this.#container.scrollLeft
+            const curScroll = Math.round(this.#container.scrollLeft)
             const dir = nextOffset > 0 ? 1 : -1
             const p = Math.min(1, Math.abs(nextOffset) / size)
             const topPageOffset = dir > 0 ? curScroll : curScroll - size
@@ -1572,15 +1834,21 @@ export class Paginator extends HTMLElement {
         this.#applyDragOffset(clamped - element[scrollProp])
     }
     #cancelTouchDrag() {
+        this.#cancelPendingDragFrame()
         const hadDrag = this.#touchScrolled || this.#dragOffset !== 0
-        this.#touchScrolled = false
-        if (!hadDrag) return
         const targetPage = Number.isFinite(this.#touchState?.startPage)
             ? this.#touchState.startPage
             : this.page
+        this.#touchScrolled = false
+        this.#touchState = null
+        if (!hadDrag) {
+            this.#healMisalignedScroll()
+            return
+        }
         void this.#scrollToPage(targetPage, 'snap')
     }
     snap(vx, vy) {
+        this.#flushPendingDragFrame()
         const velocity = this.#vertical ? vy : vx
         const [offset, a, b] = this.#scrollBounds ?? [this.#container[this.scrollProp], this.atStart ? 0 : this.size, this.atEnd ? 0 : this.size]
         const { start, end, pages, size } = this
@@ -1598,6 +1866,7 @@ export class Paginator extends HTMLElement {
             startPage: this.#touchState?.startPage,
             turnStyle: this.#turnStyle,
         })
+        this.#touchState = null
 
         this.#scrollToPage(page, 'snap', false, velocity).then(() => {
             const dir = page <= 0 ? -1 : page >= pages - 1 ? 1 : null
@@ -1641,11 +1910,17 @@ export class Paginator extends HTMLElement {
         }
         const touch = e.changedTouches[0]
         if (!touch) return
+        const sel = this.#view?.document?.getSelection?.()
+        const selecting = Boolean(sel && !sel.isCollapsed)
         this.#touchState = {
             id: touch.identifier,
+            startX: touch.screenX,
+            startY: touch.screenY,
             x: touch.screenX, y: touch.screenY,
             t: e.timeStamp,
             vx: 0, vy: 0,
+            axisLock: null,
+            selecting,
             pinched: isViewportZoomed(globalThis.visualViewport?.scale),
             // Lantern: the page the swipe starts from (see snap()).
             startPage: this.scrolled ? null : this.page,
@@ -1653,7 +1928,7 @@ export class Paginator extends HTMLElement {
     }
     #onTouchMove(e) {
         const state = this.#touchState
-        if (!state || state.pinched) return
+        if (!state || state.pinched || state.selecting || state.axisLock === 'cross') return
         if (isViewportZoomed(globalThis.visualViewport?.scale)) {
             state.pinched = true
             if (!this.scrolled) this.#cancelTouchDrag()
@@ -1685,23 +1960,44 @@ export class Paginator extends HTMLElement {
         }
         const touch = Array.from(e.changedTouches).find(t => t.identifier === state.id) ?? e.changedTouches[0]
         if (!touch) return
-        e.preventDefault()
         const x = touch.screenX, y = touch.screenY
+        if (state.axisLock === null) {
+            const totalDx = state.startX - x
+            const totalDy = state.startY - y
+            const decision = classifyTouchDragAxis({
+                totalPrimary: this.#vertical ? totalDy : totalDx,
+                totalCross: this.#vertical ? totalDx : totalDy,
+            })
+            if (decision === 'pending') return
+            if (decision === 'cross') {
+                state.axisLock = 'cross'
+                return
+            }
+            // Lock onto page-turn axis and re-anchor at the lock point so the
+            // page begins gliding smoothly from 0px without an 8px jump.
+            state.axisLock = 'page'
+            state.x = x
+            state.y = y
+            state.t = e.timeStamp
+            e.preventDefault()
+            this.#touchScrolled = true
+            return
+        }
+        e.preventDefault()
         const dx = state.x - x, dy = state.y - y
         const dt = e.timeStamp - state.t
         state.x = x
         state.y = y
         state.t = e.timeStamp
-        if (dt > 0) {
-            state.vx = dx / dt
-            state.vy = dy / dt
-        }
+        state.vx = updateTouchVelocity({ prevVelocity: state.vx, delta: dx, dt })
+        state.vy = updateTouchVelocity({ prevVelocity: state.vy, delta: dy, dt })
         this.#touchScrolled = true
         this.scrollBy(dx, dy)
     }
     #onTouchEnd(e) {
         if (this.scrolled) {
             this.#touchScrolled = false
+            this.#touchState = null
             return
         }
         // Wait until the primary dragged finger lifts (or no fingers remain).
@@ -1712,11 +2008,15 @@ export class Paginator extends HTMLElement {
         // LANTERN: a plain tap (no drag) must NOT call snap(0, 0) — that used
         // to trigger getVisibleRange() + relocate on every tap and cancel
         // in-flight turn animations.
-        if (!hadDrag) return
+        if (!hadDrag) {
+            this.#touchState = null
+            return
+        }
         // Always settle a started drag back to an aligned page, even if
         // visualViewport.scale drifted slightly during the gesture.
         if (state?.pinched || isViewportZoomed(globalThis.visualViewport?.scale)) {
             const targetPage = Number.isFinite(state?.startPage) ? state.startPage : this.page
+            this.#touchState = null
             void this.#scrollToPage(targetPage, 'snap')
             return
         }
@@ -1727,9 +2027,16 @@ export class Paginator extends HTMLElement {
     #onTouchCancel() {
         if (this.scrolled) {
             this.#touchScrolled = false
+            this.#touchState = null
             return
         }
         this.#cancelTouchDrag()
+    }
+    #onPointerCancel() {
+        if (this.scrolled) return
+        if (this.#touchScrolled || this.#dragOffset !== 0 || this.#settleScrollAnim) {
+            this.#cancelTouchDrag()
+        }
     }
     // allows one to process rects as if they were LTR and horizontal
     #getRectMapper() {
@@ -1761,23 +2068,24 @@ export class Paginator extends HTMLElement {
         this.#flushPendingAfterScroll()
         const element = this.#container
         const { scrollProp, size } = this
-        if (element[scrollProp] === offset && !this.#dragOffset) {
-            this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+        const targetOffset = !this.scrolled && Number.isFinite(offset) ? Math.round(offset) : offset
+        if (element[scrollProp] === targetOffset && !this.#dragOffset) {
+            this.#scrollBounds = [targetOffset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             this.#afterScroll(reason)
             return
         }
         // FIXME: vertical-rl only, not -lr
-        if (this.scrolled && this.#vertical) offset = -offset
+        const finalOffset = this.scrolled && this.#vertical ? -targetOffset : targetOffset
         if ((reason === 'snap' || smooth) && this.hasAttribute('animated'))
-            return this.#animateScrollTo(offset, reason, velocity)
+            return this.#animateScrollTo(finalOffset, reason, velocity)
         else {
             // LANTERN: same as scrollBy — land any in-flight turn animation
             // before the direct write, or the leftover transform displaces
             // the freshly scrolled content until its fill is removed.
             this.#settleScrollAnim?.()
             this.#clearDragTransform()
-            element[scrollProp] = offset
-            this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+            this.#writeScrollOffset(finalOffset)
+            this.#scrollBounds = [finalOffset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             this.#afterScroll(reason)
         }
     }
@@ -1795,14 +2103,16 @@ export class Paginator extends HTMLElement {
         // A turn arriving mid-flight settles the previous one at its target,
         // bookkeeping included, so two turns never fight over the same frame.
         this.#settleScrollAnim?.()
+        this.#cancelPendingDragFrame()
         const startDrag = this.#dragOffset
-        const curScroll = element[scrollProp]
-        const delta = offset - curScroll
+        const curScroll = !this.scrolled ? Math.round(element[scrollProp]) : element[scrollProp]
+        const targetOffset = !this.scrolled && Number.isFinite(offset) ? Math.round(offset) : offset
+        const delta = targetOffset - curScroll
         const deferAfterScroll = reason === 'page' || reason === 'snap'
         const land = () => {
             this.#clearDragTransform()
-            element[scrollProp] = offset
-            this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+            this.#writeScrollOffset(targetOffset)
+            this.#scrollBounds = [targetOffset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             if (deferAfterScroll) this.#scheduleAfterScroll(reason)
             else this.#afterScroll(reason)
         }
@@ -2184,12 +2494,16 @@ export class Paginator extends HTMLElement {
         this.#view.document.defaultView.focus()
     }
     destroy() {
+        clearTimeout(this.#resizeTimeout)
         this.#settleScrollAnim?.()
         this.#flushPendingAfterScroll()
         this.#clearDragTransform()
         this.#teardownCoverMirror()
         this.#touchMoveDocs.clear()
-        this.#observer.unobserve(this)
+        if (this.#onWindowBlur) globalThis.removeEventListener?.('blur', this.#onWindowBlur)
+        if (this.#onVisibilityChange) document.removeEventListener('visibilitychange', this.#onVisibilityChange)
+        if (this.#onPointerCancelBound) this.removeEventListener('pointercancel', this.#onPointerCancelBound)
+        this.#observer.disconnect()
         this.#view?.destroy()
         this.#view = null
         this.sections[this.#index]?.unload?.()

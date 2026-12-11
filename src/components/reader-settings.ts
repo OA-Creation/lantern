@@ -163,15 +163,38 @@ export interface ReaderCapabilities {
  */
 export const MIN_TWO_COLUMN_SLOT = 480;
 
+/**
+ * Short-edge ceiling (CSS px) for handheld phones in landscape: a phone held
+ * sideways (e.g. 852×393 or 980×440) has a coarse touch pointer and a short
+ * edge well under 600px, whereas iPads/tablets stay >= 600px.
+ */
+export const PHONE_LANDSCAPE_SHORT_EDGE_MAX = 600;
+
+export function isPhoneLandscapeViewport(
+  viewportWidth: number,
+  viewportHeight: number,
+  coarsePointer: boolean = typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(pointer: coarse)").matches,
+): boolean {
+  if (!coarsePointer) return false;
+  const width = Math.max(0, viewportWidth);
+  const height = Math.max(0, viewportHeight);
+  return width > height && Math.min(width, height) < PHONE_LANDSCAPE_SHORT_EDGE_MAX;
+}
+
 export function getEffectivePageColumns(
   settings: Pick<ReaderSettingsState, "readingMode" | "pageColumns">,
   viewportWidth: number,
   viewportHeight: number,
+  options?: { coarsePointer?: boolean },
 ): PageColumns {
   if (settings.readingMode !== "paginated" || settings.pageColumns !== 2) return 1;
   const width = Math.max(1, viewportWidth);
+  const height = Math.max(1, viewportHeight);
+  if (isPhoneLandscapeViewport(width, height, options?.coarsePointer)) return 1;
   if (width / 2 < MIN_TWO_COLUMN_SLOT) return 1;
-  return width > Math.max(1, viewportHeight) ? 2 : 1;
+  return width > height ? 2 : 1;
 }
 
 /**

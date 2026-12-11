@@ -25,6 +25,37 @@ import { createPageTurnDispatcher } from "../../components/page-turn-dispatcher"
 import type { PageTurnDispatcher } from "../../components/page-turn-dispatcher";
 import { createWheelPageTurnHandler } from "../../components/wheel-page-turn";
 import type { WheelPageTurnHandler } from "../../components/wheel-page-turn";
+import { OPEN_SETTINGS_EVENT } from "../../components/settings-open";
+
+export interface PaginatorAlignmentTarget {
+  localName?: string;
+  snapToAlignedPage?: (options?: { emitRelocate?: boolean }) => boolean;
+}
+
+export function findActivePaginator(viewport: HTMLElement | null): PaginatorAlignmentTarget | null {
+  if (!viewport || typeof viewport.querySelector !== "function") return null;
+  const view = viewport.querySelector("foliate-view") as (Element & {
+    renderer?: PaginatorAlignmentTarget | null;
+  }) | null;
+  const renderer = view?.renderer;
+  if (!renderer || renderer.localName !== "foliate-paginator") return null;
+  return renderer;
+}
+
+export function snapActivePaginatorToPage(viewport: HTMLElement | null): boolean {
+  const paginator = findActivePaginator(viewport);
+  if (!paginator || typeof paginator.snapToAlignedPage !== "function") return false;
+  return paginator.snapToAlignedPage();
+}
+
+export function hasDialogNode(node: Node): boolean {
+  if (node.nodeType !== 1) return false;
+  const el = node as Element;
+  if (el.getAttribute?.("role") === "dialog" || el.getAttribute?.("aria-modal") === "true") {
+    return true;
+  }
+  return el.childElementCount > 0 && Boolean(el.querySelector?.('[role="dialog"], [aria-modal="true"]'));
+}
 
 type PageDirection = "previous" | "next";
 
@@ -86,7 +117,49 @@ export function usePageTurnInput({
 
   useEffect(() => {
     overlayOpenRef.current = overlayOpen;
-  }, [overlayOpen]);
+    if (overlayOpen && settingsRef.current.readingMode === "paginated") {
+      snapActivePaginatorToPage(readerViewportRef.current);
+    }
+  }, [overlayOpen, readerViewportRef, settingsRef]);
+
+  // Issue #475 self-healing guard: opening Settings, mounting any modal dialog,
+  // window blur, or hiding the tab must immediately cancel any in-flight drag /
+  // animation and snap the paginated viewport to an exact integer page boundary.
+  useEffect(() => {
+    const snapIfPaginated = () => {
+      if (settingsRef.current.readingMode !== "paginated") return;
+      snapActivePaginatorToPage(readerViewportRef.current);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) snapIfPaginated();
+    };
+    window.addEventListener(OPEN_SETTINGS_EVENT, snapIfPaginated);
+    window.addEventListener("blur", snapIfPaginated);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    let dialogObserver: MutationObserver | null = null;
+    if (typeof MutationObserver === "function" && document.body) {
+      dialogObserver = new MutationObserver((mutations) => {
+        if (settingsRef.current.readingMode !== "paginated") return;
+        for (const mutation of mutations) {
+          for (const node of Array.from(mutation.addedNodes)) {
+            if (hasDialogNode(node)) {
+              snapActivePaginatorToPage(readerViewportRef.current);
+              return;
+            }
+          }
+        }
+      });
+      dialogObserver.observe(document.body, { childList: true, subtree: true });
+    }
+
+    return () => {
+      window.removeEventListener(OPEN_SETTINGS_EVENT, snapIfPaginated);
+      window.removeEventListener("blur", snapIfPaginated);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      dialogObserver?.disconnect();
+    };
+  }, [readerViewportRef, settingsRef]);
 
   useEffect(() => {
     if (!sidePanelOpen) keyboardBlockedRef.current = false;
