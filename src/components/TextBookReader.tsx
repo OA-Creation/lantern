@@ -56,9 +56,14 @@ import {
 } from "./text-book-location";
 import { getTextBookParagraphStyle, isCjkText } from "./text-book-typography";
 import { resolveLineSpacing } from "./reader-paragraph-settings";
-import { classifyReaderTapInBox, type TapZone } from "../pages/reader/tap-zones";
+import {
+  classifyEdgePageTurnZone,
+  classifyReaderTapInBox,
+  createMobileTapGestureController,
+  isMobileTouchReaderNow,
+  type TapZone,
+} from "../pages/reader/tap-zones";
 import { aidSignature, loadSectionAid } from "../pages/reader/section-aids";
-import { isNarrowNow } from "../hooks/useIsNarrow";
 import { isCoarsePointer } from "../hooks/useCoarsePointer";
 import {
   PREGLOSS_CHANGED_EVENT,
@@ -199,6 +204,8 @@ interface TextBookReaderProps {
    */
   onTapZone?: (zone: TapZone) => void;
   chromeOpenRef?: MutableRefObject<boolean>;
+  transientOverlayOpenRef?: MutableRefObject<boolean>;
+  onDismissOverlay?: () => boolean;
   oneHandModeRef?: MutableRefObject<boolean>;
   /** English-book pregloss (an auto-analysis job, default on). */
   preglossEnabled?: boolean;
@@ -1586,6 +1593,8 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
   onReaderBinding,
   onTapZone,
   chromeOpenRef,
+  transientOverlayOpenRef,
+  onDismissOverlay,
   oneHandModeRef,
   preglossEnabled = false,
   onPreglossTap,
@@ -2767,113 +2776,158 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     }
   }, []);
 
+  const [mobileTap] = useState(() => createMobileTapGestureController());
+  useEffect(() => () => {
+    mobileTap.reset();
+  }, [mobileTap]);
+
+  // Strict Overlay-Dismiss Shield (capture phase): runs before `<mark>`
+  // highlight clicks, links, and `handleTextClick` so tapping anywhere on the
+  // page while chrome or any card/popover/sheet is open ONLY dismisses it.
+  const handleTextClickCapture = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (Date.now() < forceClickSuppressedUntilRef.current) return;
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    const chromeIsOpen = Boolean(chromeOpenRef?.current);
+    const overlayRefOpen = Boolean(transientOverlayOpenRef?.current);
+    const outcome = mobileTap.handleActiveShield({
+      x: event.clientX,
+      y: event.clientY,
+      now: performance.now(),
+      chromeOpen: chromeIsOpen,
+      transientOverlayOpen: overlayRefOpen || Boolean(onDismissOverlay),
+      onTapZone: (zone) => onTapZone?.(zone),
+      onDismissOverlay: () => {
+        if (onDismissOverlay) return onDismissOverlay();
+        return overlayRefOpen;
+      },
+    });
+    if (outcome) {
+      cancelSelectionMenu();
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, [cancelSelectionMenu, chromeOpenRef, mobileTap, onDismissOverlay, onTapZone, transientOverlayOpenRef]);
+
   const handleTextClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     if (Date.now() < forceClickSuppressedUntilRef.current) return;
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-    if (isInteractiveReaderTarget(event.target) || (event.target as Element | null)?.closest?.("mark")) return;
+    if (isInteractiveReaderTarget(event.target) || (event.target as Element | null)?.closest?.("mark")) {
+      mobileTap.cancelPendingWordLookup();
+      return;
+    }
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed) return;
-    // A pregloss gloss opens its own small card instead of the word menu, on
-    // every width — the same call the EPUB reader makes for the same tap.
-    // The container holds pointer capture during a press, and Chromium (the
-    // Windows webview) then aims the click at the container rather than at
-    // the word, so look at what is under the pointer as well.
-    const pointed = window.document.elementFromPoint(event.clientX, event.clientY);
-    const tapped = (selector: string) => (event.target as Element | null)?.closest?.(selector)
-      ?? (pointed && containerRef.current?.contains(pointed) ? pointed.closest(selector) : null);
-    // A translation line opens its card the same way, with the sentence
-    // under it as the interaction's text and place.
-    const sentenceTarget = tapped(`[${SENTENCE_GLOSS_ATTRIBUTE}]`);
-    const sentenceData = sentenceTarget?.getAttribute(SENTENCE_GLOSS_ATTRIBUTE);
-    if (sentenceTarget && sentenceData && onSentenceGlossTap) {
-      const { sentence } = JSON.parse(sentenceData) as SentenceGlossCardItem;
-      const range = sentenceRangeAfter(sentenceTarget, sentence);
-      const interaction = range ? interactionFromRange(range, "selection-menu") : null;
-      if (interaction) {
-        doubleClickSelectionRef.current = null;
-        onSentenceGlossTap(
-          { ...interaction, anchorRect: serializableRect(sentenceTarget.getBoundingClientRect()) },
-          sentenceData,
-        );
-        return;
-      }
-    }
-    const weaveTarget = tapped(`[${WEAVE_DATA_ATTRIBUTE}]`);
-    const weaveData = weaveTarget?.getAttribute(WEAVE_DATA_ATTRIBUTE);
-    const weaveEnglish = weaveTarget?.querySelector(`[${WEAVE_EN_ATTRIBUTE}]`);
-    if (weaveTarget && weaveData && weaveEnglish && onWeaveTap) {
-      // Same as the EPUB reader: a swapped word or phrase is looked up whole,
-      // in a swapped sentence the tapped word is.
-      const tapped = wordRangeAtPoint(window.document, event.clientX, event.clientY, "en");
-      const tappedWord = tapped && weaveEnglish.contains(tapped.commonAncestorContainer) ? tapped : null;
-      let range: Range | null = tappedWord;
-      if (!weaveTarget.hasAttribute(WEAVE_SENTENCE_ATTRIBUTE)) {
-        range = window.document.createRange();
-        range.selectNodeContents(weaveEnglish);
-      }
-      const interaction = range ? interactionFromRange(range, "word-menu") : null;
-      if (interaction) {
-        doubleClickSelectionRef.current = null;
-        onWeaveTap(interaction, weaveData, tappedWord?.toString().trim() || undefined);
-        return;
-      }
-    }
-    const preglossTarget = tapped("[data-pregloss]");
-    const preglossData = preglossTarget?.getAttribute("data-pregloss");
-    if (preglossTarget && preglossData && onPreglossTap) {
-      const range = window.document.createRange();
-      range.selectNodeContents(preglossTarget);
-      const interaction = interactionFromRange(range, "word-menu");
-      if (interaction) {
-        doubleClickSelectionRef.current = null;
-        onPreglossTap(interaction, preglossData, {
-          saved: preglossTarget.getAttribute("data-passive-vocab-kind") === "saved",
-          tappedWord: wordRangeAtPoint(window.document, event.clientX, event.clientY)?.toString() || undefined,
-        });
-        return;
-      }
-    }
-    // Below the breakpoint a tap that lands on a word opens it, and only a
-    // tap that misses every word falls back to the three tap zones — the same
-    // trade the foliate reader makes in `useReaderInteractions`, for the same
-    // reason: the lookup is the primary reading gesture on a phone, and any
-    // wait between finger and response reads as lag. Both answers fire
-    // immediately; the accepted cost is that a page-turn tap aimed at the
-    // text looks a word up instead, leaving paging the blank space, the
-    // margins, and the swipe.
-    //
-    // Placed after everything that already claimed the click (a link, an
-    // annotation, a live selection). Long press never reaches here.
-    if (isNarrowNow() && onTapZone) {
-      if (chromeOpenRef?.current) {
-        // With the chrome up, every tap means "put it away", and it goes away
-        // now: no second tap could change the answer, and a visible lag on a
-        // dismiss reads as a control that did not register the press.
-        onTapZone("menu");
-        return;
-      }
-      const wordRange = wordRangeAtPoint(window.document, event.clientX, event.clientY);
-      if (wordRange && containerRef.current?.contains(wordRange.startContainer)) {
-        const wordInteraction = interactionFromRange(wordRange, "word-menu");
-        if (wordInteraction?.normalizedText) {
-          // No document selection is painted here, and the snapshot is dropped
-          // with it — same call as the foliate reader makes on this path, for
-          // the same reason: a real selection is what makes iOS draw its blue
-          // handles, dragging one would not widen a card already built from
-          // this range, and phrase selection belongs to the long press. See
-          // `useReaderInteractions` for the full argument.
-          doubleClickSelectionRef.current = null;
-          onInteraction(wordInteraction);
-          return;
+
+    const resolveAidLookupAction = (): (() => void) | null => {
+      // The container holds pointer capture during a press, and Chromium (the
+      // Windows webview) then aims the click at the container rather than at
+      // the word, so look at what is under the pointer as well.
+      const pointed = window.document.elementFromPoint(event.clientX, event.clientY);
+      const tapped = (selector: string) => (event.target as Element | null)?.closest?.(selector)
+        ?? (pointed && containerRef.current?.contains(pointed) ? pointed.closest(selector) : null);
+      const sentenceTarget = tapped(`[${SENTENCE_GLOSS_ATTRIBUTE}]`);
+      const sentenceData = sentenceTarget?.getAttribute(SENTENCE_GLOSS_ATTRIBUTE);
+      if (sentenceTarget && sentenceData && onSentenceGlossTap) {
+        const { sentence } = JSON.parse(sentenceData) as SentenceGlossCardItem;
+        const range = sentenceRangeAfter(sentenceTarget, sentence);
+        const interaction = range ? interactionFromRange(range, "selection-menu") : null;
+        if (interaction) {
+          const anchoredInteraction = {
+            ...interaction,
+            anchorRect: serializableRect(sentenceTarget.getBoundingClientRect()),
+          };
+          return () => {
+            doubleClickSelectionRef.current = null;
+            onSentenceGlossTap(anchoredInteraction, sentenceData);
+          };
         }
       }
-      const box = containerRef.current?.getBoundingClientRect();
-      const zone = classifyReaderTapInBox(
-        event.clientX,
-        box ?? { left: 0, width: 0 },
-        oneHandModeRef?.current ?? false,
-      );
-      onTapZone(zone);
+      const weaveTarget = tapped(`[${WEAVE_DATA_ATTRIBUTE}]`);
+      const weaveData = weaveTarget?.getAttribute(WEAVE_DATA_ATTRIBUTE);
+      const weaveEnglish = weaveTarget?.querySelector(`[${WEAVE_EN_ATTRIBUTE}]`);
+      if (weaveTarget && weaveData && weaveEnglish && onWeaveTap) {
+        const tappedWordRange = wordRangeAtPoint(window.document, event.clientX, event.clientY, "en");
+        const tappedWord = tappedWordRange && weaveEnglish.contains(tappedWordRange.commonAncestorContainer)
+          ? tappedWordRange
+          : null;
+        let range: Range | null = tappedWord;
+        if (!weaveTarget.hasAttribute(WEAVE_SENTENCE_ATTRIBUTE)) {
+          range = window.document.createRange();
+          range.selectNodeContents(weaveEnglish);
+        }
+        const interaction = range ? interactionFromRange(range, "word-menu") : null;
+        if (interaction) {
+          const tappedText = tappedWord?.toString().trim() || undefined;
+          return () => {
+            doubleClickSelectionRef.current = null;
+            onWeaveTap(interaction, weaveData, tappedText);
+          };
+        }
+      }
+      const preglossTarget = tapped("[data-pregloss]");
+      const preglossData = preglossTarget?.getAttribute("data-pregloss");
+      if (preglossTarget && preglossData && onPreglossTap) {
+        const range = window.document.createRange();
+        range.selectNodeContents(preglossTarget);
+        const interaction = interactionFromRange(range, "word-menu");
+        if (interaction) {
+          const saved = preglossTarget.getAttribute("data-passive-vocab-kind") === "saved";
+          const tappedWord = wordRangeAtPoint(window.document, event.clientX, event.clientY)?.toString() || undefined;
+          return () => {
+            doubleClickSelectionRef.current = null;
+            onPreglossTap(interaction, preglossData, { saved, tappedWord });
+          };
+        }
+      }
+      return null;
+    };
+
+    // Mobile touch reader (portrait AND phone landscape via top-level host
+    // window dimensions): mirrors EPUB's `1A` state machine identically.
+    if (isMobileTouchReaderNow() && onTapZone) {
+      const box = containerRef.current?.getBoundingClientRect() ?? { left: 0, width: 0 };
+      const oneHand = oneHandModeRef?.current ?? false;
+      const zone = classifyReaderTapInBox(event.clientX, box, oneHand);
+      const edgeZone = classifyEdgePageTurnZone(event.clientX, box, oneHand);
+
+      let lookupAction: (() => void) | null = null;
+      if (edgeZone === null) {
+        const aidAction = resolveAidLookupAction();
+        if (aidAction) {
+          lookupAction = aidAction;
+        } else {
+          const wordRange = wordRangeAtPoint(window.document, event.clientX, event.clientY);
+          if (wordRange && containerRef.current?.contains(wordRange.startContainer)) {
+            const wordInteraction = interactionFromRange(wordRange, "word-menu");
+            if (wordInteraction?.normalizedText) {
+              lookupAction = () => {
+                doubleClickSelectionRef.current = null;
+                onInteraction(wordInteraction);
+              };
+            }
+          }
+        }
+      }
+
+      mobileTap.handleContentTap({
+        x: event.clientX,
+        y: event.clientY,
+        now: performance.now(),
+        zone,
+        edgeZone,
+        hasWordTarget: Boolean(lookupAction),
+        onTapZone,
+        onWordLookup: () => {
+          lookupAction?.();
+        },
+        canFireDeferredLookup: () => !chromeOpenRef?.current && !transientOverlayOpenRef?.current,
+      });
+      return;
+    }
+
+    const aidAction = resolveAidLookupAction();
+    if (aidAction) {
+      aidAction();
       return;
     }
     const selectionRange = rangeFromSelectionSnapshotAtPoint(
@@ -2900,14 +2954,13 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     // repaints the card mid-flight, the accepted cost of a first click that
     // never waits. Mirrors the foliate reader.
     onInteraction(interaction);
-  }, [chromeOpenRef, interactionFromRange, onInteraction, onPreglossTap, onSentenceGlossTap, onWeaveTap, oneHandModeRef, onTapZone]);
+  }, [chromeOpenRef, interactionFromRange, mobileTap, onInteraction, onPreglossTap, onSentenceGlossTap, onWeaveTap, oneHandModeRef, onTapZone, transientOverlayOpenRef]);
 
   const handleTextDoubleClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     cancelSelectionMenu();
-    // Below the breakpoint each of the two taps already got its own immediate
-    // answer from the click handler — a third answer here would only reopen
-    // the same card over itself.
-    if (isNarrowNow()) return;
+    // On mobile touch readers, center double-tap toggles the chrome menu in
+    // the click handler — dblclick must never reopen a word card on top.
+    if (isMobileTouchReaderNow()) return;
     if (event.button !== 0 || isInteractiveReaderTarget(event.target)) return;
     // Quick lookup always targets the word under the cursor; sentences and
     // phrases go through the selection menu. See useReaderInteractions.
@@ -3026,12 +3079,13 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       ? expandRangeToWordBoundaries(range, window.document.documentElement.lang || undefined)
       : null;
     if (expanded) {
+      mobileTap.reset();
       selectionNormalizationUntilRef.current = Date.now() + 80;
       replaceDocumentSelection(window.document, expanded);
       doubleClickSelectionRef.current = snapshotSelectionRange(expanded);
       scheduleSelectionMenu(30, true);
     } else cancelSelectionMenu();
-  }, [cancelSelectionMenu, scheduleSelectionMenu]);
+  }, [cancelSelectionMenu, mobileTap, scheduleSelectionMenu]);
 
   const handleSelectionPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -3308,6 +3362,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
         ? "overflow-x-auto overflow-y-hidden [&::-webkit-scrollbar]:hidden"
         : "overflow-y-auto overflow-x-hidden"}`}
       style={typography}
+      onClickCapture={handleTextClickCapture}
       onClick={handleTextClick}
       onDoubleClick={handleTextDoubleClick}
       onMouseDownCapture={() => {

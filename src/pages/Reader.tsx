@@ -174,7 +174,11 @@ import { confirmsLeave, escapeStep } from "./reader/reader-escape";
 import { isSystemBack } from "../services/android-shell";
 import { useChromeFade } from "./reader/useChromeFade";
 import { closesOnNavigate, narrowPanel, type ReaderPanelId } from "./reader/narrow-panels";
-import { resolveNarrowHostTapZone, type TapZone } from "./reader/tap-zones";
+import {
+  isMobileTouchReaderNow,
+  resolveNarrowHostTapZone,
+  type TapZone,
+} from "./reader/tap-zones";
 import { isNarrowNow, useIsNarrow } from "../hooks/useIsNarrow";
 import { isCoarsePointer } from "../hooks/useCoarsePointer";
 import type { PanelSelectionSource } from "../hooks/usePanelTextSelection";
@@ -457,7 +461,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       unlisten?.();
     };
   }, [progressWriter]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     chromeOpenRef.current = chromeOpen;
   }, [chromeOpen]);
   // The one-time tap-zone guide's stored flag. Starts as "true" (= already
@@ -1717,6 +1721,82 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     });
   }, [isTextBook, readerSettingsRef, noteChromeTurn]);
 
+  const learningCardsRef = useRef(learningCards);
+  useLayoutEffect(() => {
+    learningCardsRef.current = learningCards;
+  }, [learningCards]);
+
+  // Authoritative transient-overlay flag for the strict overlay-dismiss shield.
+  // On narrow/mobile touch viewports, learning cards and covering sheets also
+  // count as transient overlays; on wide desktop screens, learning cards dock
+  // beside the page so readers can keep them open while reading.
+  const hasTransientOverlay = Boolean(
+    contextMenu
+    || sentenceGlossCard
+    || translation
+    || customAction
+    || footnote
+    || settingsOpen
+    || chapterPaletteOpen
+    || exportOpen
+    || diagnosticsPanelOpen
+    || ((isNarrow || isMobileTouchReaderNow()) && Boolean(
+      learningCards.length > 0 || tocOpen || searchOpen || sidePanel,
+    )),
+  );
+  const transientOverlayOpenRef = useRef(hasTransientOverlay);
+  useLayoutEffect(() => {
+    transientOverlayOpenRef.current = hasTransientOverlay;
+  }, [hasTransientOverlay]);
+
+  // Capture whether any transient overlay was open when a pointer press began
+  // inside the book surface (`<main>`). Popovers such as ReaderContextMenu and
+  // SentenceGlossCard close on outside `pointerdown` before `click` fires, so
+  // this latch ensures the trailing `click` is still absorbed as a dismiss tap
+  // and never retriggers a new word lookup or page turn.
+  const dismissedOverlayOnPointerDownRef = useRef(false);
+  useEffect(() => {
+    const onPointerDownCapture = (event: PointerEvent) => {
+      if (event.button !== 0) {
+        dismissedOverlayOnPointerDownRef.current = false;
+        return;
+      }
+      const target = event.target as Node | null;
+      const onReaderSurface = Boolean(target && readerViewportRef.current?.contains(target));
+      dismissedOverlayOnPointerDownRef.current = onReaderSurface && transientOverlayOpenRef.current;
+    };
+    window.addEventListener("pointerdown", onPointerDownCapture, true);
+    return () => window.removeEventListener("pointerdown", onPointerDownCapture, true);
+  }, []);
+
+  const dismissTransientOverlay = useCallback((): boolean => {
+    const wasDismissedOnPointerDown = dismissedOverlayOnPointerDownRef.current;
+    dismissedOverlayOnPointerDownRef.current = false;
+    if (!transientOverlayOpenRef.current && !wasDismissedOnPointerDown) return false;
+    transientOverlayOpenRef.current = false;
+    bumpContextMenuRequest();
+    setContextMenu(null);
+    setMenuGloss(null);
+    setSentenceGlossCard(null);
+    setTranslation(null);
+    setCustomAction(null);
+    setFootnote(null);
+    setSettingsOpen(false);
+    setChapterPaletteOpen(false);
+    setExportOpen(false);
+    setDiagnosticsPanelOpen(false);
+    if (isNarrowNow() || isMobileTouchReaderNow()) {
+      for (const card of learningCardsRef.current) {
+        closeLearningCard(card.id);
+      }
+      setTocOpen(false);
+      setSearchOpen(false);
+      setSidePanel(null);
+    }
+    clearReaderSelection();
+    return true;
+  }, [bumpContextMenuRequest, clearReaderSelection, closeLearningCard, setSearchOpen, setSidePanel, setTocOpen]);
+
   const {
     blockPageTurnKeyboard,
     handlePageTurnContextMenu,
@@ -1729,8 +1809,17 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     settingsRef: readerSettingsRef,
     readerViewportRef,
     panelRef,
-    // Cards are meant to stay open while reading, so they do not block paging.
-    overlayOpen: Boolean(settingsOpen || contextMenu || translation || customAction || chapterPaletteOpen),
+    // Cards stay open while reading on desktop; on mobile they are modal sheets.
+    overlayOpen: Boolean(
+      settingsOpen
+      || contextMenu
+      || sentenceGlossCard
+      || translation
+      || customAction
+      || footnote
+      || chapterPaletteOpen
+      || ((isNarrow || isMobileTouchReaderNow()) && learningCards.length > 0),
+    ),
     sidePanelOpen: Boolean(sidePanel),
     turnPage: turnReaderPage,
     onPdfZoom: handleZoom,
@@ -1738,8 +1827,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   });
 
   /**
-   * What a tap on the page does below the breakpoint (`tap-zones.ts` decides
-   * which zone it landed in).
+   * What a tap on the page does on mobile touch viewports (`tap-zones.ts`
+   * decides which zone it landed in, including phone landscape).
    *
    * The two paging zones go through `handleSwipePageTurn`, not through
    * `turnReaderPage` directly, so a tap inherits everything the swipe already
@@ -1747,23 +1836,32 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    * and the paginated-flow gate — in continuous flow there is no page to turn
    * and the outer zones simply do nothing, while the middle one still raises
    * the chrome.
-   *
-   * Taps commit immediately: whether a tap is a lookup or a turn is decided
-   * by where it lands — on a word it looks the word up, on blank space it
-   * pages (the narrow branch in `useReaderInteractions`) — not by a timing
-   * window. With no double-click grace, fast tap-paging never stalls; the
-   * accepted cost is the occasional page-turn tap that grazes a word and
-   * opens its card instead.
    */
   const handleTapZone = useCallback((zone: TapZone) => {
     if (zone === "menu") {
-      setChromeOpen((open) => !open);
+      setChromeOpen((open) => {
+        const next = !open;
+        chromeOpenRef.current = next;
+        return next;
+      });
       return;
     }
     handleSwipePageTurn(zone);
   }, [handleSwipePageTurn]);
 
   const handleViewerHostClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    if (
+      event.button === 0
+      && !event.metaKey
+      && !event.ctrlKey
+      && !event.altKey
+      && !event.shiftKey
+      && dismissTransientOverlay()
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const view = viewRef.current;
     const contents = (view?.renderer?.getContents?.() ?? []) as Array<{ doc?: Document }>;
     const hasActiveSelection = contents.some(({ doc }) => {
@@ -1771,11 +1869,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       return Boolean(sel && !sel.isCollapsed);
     });
     const zone = resolveNarrowHostTapZone({
-      narrow: isNarrowNow(),
+      narrow: isMobileTouchReaderNow(),
       bookReady,
       chromeOpen: chromeOpenRef.current,
       hasActiveSelection,
-      hasOpenOverlay: Boolean(settingsOpen || contextMenu || translation || customAction || chapterPaletteOpen),
+      hasOpenOverlay: transientOverlayOpenRef.current,
       button: event.button,
       hasModifierKey: event.metaKey || event.ctrlKey || event.altKey || event.shiftKey,
       defaultPrevented: event.defaultPrevented,
@@ -1785,7 +1883,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       oneHand: oneHandModeRef.current,
     });
     if (zone) handleTapZone(zone);
-  }, [bookReady, chapterPaletteOpen, contextMenu, customAction, handleTapZone, settingsOpen, translation]);
+  }, [bookReady, dismissTransientOverlay, handleTapZone]);
 
   const tocChapters = useMemo(() => chapters.map((chapter, i) => ({
     title: chapter.title,
@@ -2365,6 +2463,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     tripleClickQuickSelectRef,
     tripleClickScopeRef,
     chromeOpenRef,
+    transientOverlayOpenRef,
+    onDismissOverlay: dismissTransientOverlay,
     oneHandModeRef,
     onTapZone: handleTapZone,
     cancelPendingSelectionMenu,
@@ -3875,6 +3975,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   // the phone's three zones have to come in through the component.
                   onTapZone={handleTapZone}
                   chromeOpenRef={chromeOpenRef}
+                  transientOverlayOpenRef={transientOverlayOpenRef}
+                  onDismissOverlay={dismissTransientOverlay}
                   oneHandModeRef={oneHandModeRef}
                   preglossEnabled={preglossEnabled}
                   onPreglossTap={openPreglossCard}
