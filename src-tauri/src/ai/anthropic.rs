@@ -11,14 +11,6 @@ use crate::error::{AppError, AppResult};
 
 const MIN_CACHEABLE_STABLE_TOKENS: usize = 1_024;
 
-/// Anthropic spells the levels without a separator (`xhigh`), while the
-/// OpenAI-compatible world uses `x-high`. Lantern stores whatever the user
-/// typed, so translate at the wire boundary instead of forcing one spelling on
-/// the settings UI.
-fn anthropic_effort(effort: &str) -> String {
-    effort.replace('-', "")
-}
-
 /// Rewrites a plain-string `"content"` field into the array form carrying an
 /// `ephemeral` `cache_control` breakpoint. Anthropic reads a breakpoint as
 /// "cache everything up to and including this block," so each call site
@@ -169,26 +161,7 @@ fn request_body(
         // only accepts 0..=1 and rejects the whole request otherwise.
         body["temperature"] = serde_json::json!(temperature.clamp(0.0, 1.0));
     }
-    match effort {
-        // Anthropic has no `none` effort level. Older models turn thinking
-        // off outright; the newest refuse that, so `none` becomes the nearest
-        // request each one accepts.
-        Some("none") => match crate::ai::claude_no_thinking(model) {
-            crate::ai::ClaudeNoThinking::Disabled => {
-                body["thinking"] = serde_json::json!({ "type": "disabled" });
-            }
-            crate::ai::ClaudeNoThinking::BetweenTools => {
-                body["thinking"] = serde_json::json!({ "type": "between_tools" });
-            }
-            crate::ai::ClaudeNoThinking::LowestEffort => {
-                body["output_config"] = serde_json::json!({ "effort": "low" });
-            }
-        },
-        Some(effort) => {
-            body["output_config"] = serde_json::json!({ "effort": anthropic_effort(effort) });
-        }
-        None => {}
-    }
+    crate::ai::reasoning::apply_anthropic_reasoning(&mut body, model, effort);
     body
 }
 

@@ -31,9 +31,35 @@ fn request_body(
     )
 }
 
+#[cfg(test)]
+fn continuing_request_body(
+    model: &str,
+    temperature: f64,
+    messages: &[ChatMessage],
+    keep_alive: Option<&str>,
+    max_tokens_override: Option<u32>,
+    effort: Option<&str>,
+    prefix: bool,
+) -> serde_json::Value {
+    continuing_request_body_for(
+        "openai",
+        "https://api.openai.com",
+        model,
+        temperature,
+        messages,
+        keep_alive,
+        max_tokens_override,
+        effort,
+        prefix,
+    )
+}
+
 /// `request_body`, with a continuation's text (`continuation::ASSISTANT_PREFIX`)
 /// sent for prefix completion when `prefix`, or in the prompt form otherwise.
-fn continuing_request_body(
+#[allow(clippy::too_many_arguments)]
+fn continuing_request_body_for(
+    provider: &str,
+    base_url: &str,
     model: &str,
     temperature: f64,
     messages: &[ChatMessage],
@@ -123,15 +149,16 @@ fn continuing_request_body(
     if let Some(max_tokens) = max_tokens_override {
         body["max_tokens"] = serde_json::json!(max_tokens);
     }
-    if let Some(effort) = effort {
-        body["reasoning_effort"] = serde_json::json!(effort);
-    }
+    crate::ai::reasoning::apply_openai_compat_reasoning(
+        &mut body, provider, base_url, model, effort,
+    );
     body
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_chat<R: Runtime>(
     app: &AppHandle<R>,
+    provider: &str,
     base_url: &str,
     api_key: &str,
     model: &str,
@@ -175,7 +202,9 @@ pub async fn stream_chat<R: Runtime>(
         .then(|| crate::ai::continuation::prefix_endpoint(base_url))
         .flatten();
     let response = loop {
-        let mut body = continuing_request_body(
+        let mut body = continuing_request_body_for(
+            provider,
+            base_url,
             model,
             temperature,
             messages,
@@ -291,6 +320,7 @@ struct ChatStreamState {
     saw_text: bool,
     saw_tool_call: bool,
     finish_reason: Option<String>,
+    think_splitter: crate::ai::reasoning::ThinkTagSplitter,
 }
 
 fn chat_content(value: &serde_json::Value) -> String {
@@ -343,16 +373,36 @@ fn emit_chat_response<R: Runtime>(
         crate::ai::usage::merge_into(usage, value.clone());
     }
     let choice = &payload["choices"][0];
-    let text = chat_content(&choice["message"]["content"]);
+    let raw_text = chat_content(&choice["message"]["content"]);
+    let mut splitter = crate::ai::reasoning::ThinkTagSplitter::default();
+    let mut split = splitter.push(&raw_text);
+    let tail = splitter.finish();
+    split.reasoning.push_str(&tail.reasoning);
+    split.content.push_str(&tail.content);
+    let text = split.content;
     let state = ChatStreamState {
         saw_text: !text.trim().is_empty(),
         saw_tool_call: choice["message"]["tool_calls"]
             .as_array()
             .is_some_and(|calls| !calls.is_empty()),
         finish_reason: choice["finish_reason"].as_str().map(str::to_string),
+        think_splitter: crate::ai::reasoning::ThinkTagSplitter::default(),
     };
     validate_chat_completion(&state)?;
     emitted.store(true, Ordering::Relaxed);
+    if !split.reasoning.is_empty() {
+        emit_chunk(
+            app,
+            event_name,
+            AiStreamChunk {
+                delta: String::new(),
+                reasoning_delta: Some(split.reasoning),
+                sources: None,
+                done: false,
+                error: None,
+            },
+        );
+    }
     emit_chunk(
         app,
         event_name,
@@ -407,6 +457,38 @@ fn process_data<R: Runtime>(
     state: &mut ChatStreamState,
 ) -> AppResult<bool> {
     if data == "[DONE]" {
+        let tail = state.think_splitter.finish();
+        if !tail.reasoning.is_empty() {
+            emitted.store(true, Ordering::Relaxed);
+            emit_chunk(
+                app,
+                event_name,
+                AiStreamChunk {
+                    delta: String::new(),
+                    reasoning_delta: Some(tail.reasoning),
+                    sources: None,
+                    done: false,
+                    error: None,
+                },
+            );
+        }
+        if !tail.content.is_empty() {
+            if !tail.content.trim().is_empty() {
+                state.saw_text = true;
+            }
+            emitted.store(true, Ordering::Relaxed);
+            emit_chunk(
+                app,
+                event_name,
+                AiStreamChunk {
+                    delta: tail.content,
+                    reasoning_delta: None,
+                    sources: None,
+                    done: false,
+                    error: None,
+                },
+            );
+        }
         validate_chat_completion(state)?;
         emit_chunk(
             app,
@@ -464,21 +546,38 @@ fn process_data<R: Runtime>(
         );
     }
     if let Some(delta) = content {
-        if !delta.trim().is_empty() {
-            state.saw_text = true;
+        let split = state.think_splitter.push(delta);
+        if !split.reasoning.is_empty() {
+            emitted.store(true, Ordering::Relaxed);
+            emit_chunk(
+                app,
+                event_name,
+                AiStreamChunk {
+                    delta: String::new(),
+                    reasoning_delta: Some(split.reasoning),
+                    sources: None,
+                    done: false,
+                    error: None,
+                },
+            );
         }
-        emitted.store(true, Ordering::Relaxed);
-        emit_chunk(
-            app,
-            event_name,
-            AiStreamChunk {
-                delta: delta.to_string(),
-                reasoning_delta: None,
-                sources: None,
-                done: false,
-                error: None,
-            },
-        );
+        if !split.content.is_empty() {
+            if !split.content.trim().is_empty() {
+                state.saw_text = true;
+            }
+            emitted.store(true, Ordering::Relaxed);
+            emit_chunk(
+                app,
+                event_name,
+                AiStreamChunk {
+                    delta: split.content,
+                    reasoning_delta: None,
+                    sources: None,
+                    done: false,
+                    error: None,
+                },
+            );
+        }
     }
     Ok(false)
 }
@@ -877,5 +976,44 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("type=rate_limit_error"));
         assert!(message.contains("code=rate_limited"));
+    }
+
+    #[test]
+    fn inline_think_tags_route_to_reasoning_delta_and_never_pollute_json() {
+        let app = tauri::test::mock_app();
+        let emitted = AtomicBool::new(false);
+        let usage = Mutex::new(None);
+        let mut state = ChatStreamState::default();
+        let event_name = format!("think-split-test-{}", uuid::Uuid::new_v4());
+        let content_out = Arc::new(Mutex::new(String::new()));
+        let reasoning_out = Arc::new(Mutex::new(String::new()));
+        let c_clone = Arc::clone(&content_out);
+        let r_clone = Arc::clone(&reasoning_out);
+        let _guard = crate::ai::chunk_sink::collect(&event_name, move |chunk| {
+            if !chunk.delta.is_empty() {
+                c_clone.lock().unwrap().push_str(&chunk.delta);
+            }
+            if let Some(r) = &chunk.reasoning_delta {
+                r_clone.lock().unwrap().push_str(r);
+            }
+        });
+
+        let chunks = [
+            r#"{"choices":[{"delta":{"content":"<thi"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"nk>{\"noise\":true}</th"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"ink>\n{\"gloss\":\"灯笼\"}"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ];
+        for data in chunks {
+            let done = process_data(app.handle(), &event_name, data, &emitted, &usage, &mut state).unwrap();
+            assert!(!done);
+        }
+        let done = process_data(app.handle(), &event_name, "[DONE]", &emitted, &usage, &mut state).unwrap();
+        assert!(done);
+
+        assert_eq!(reasoning_out.lock().unwrap().as_str(), "{\"noise\":true}");
+        let json_text = content_out.lock().unwrap().clone();
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(parsed["gloss"], "灯笼");
     }
 }

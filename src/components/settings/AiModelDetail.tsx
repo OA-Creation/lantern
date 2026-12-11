@@ -9,6 +9,8 @@ import Slider from "../ui/Slider";
 import Spinner from "../ui/Spinner";
 import Toggle from "../ui/Toggle";
 import { modelDisplayName } from "./ai-prices";
+import type { AiRole } from "./ai-roles";
+import { buildEffortControl, toStoredEffort } from "./ai-reasoning";
 import {
   profileHealth,
   useCountdown,
@@ -22,6 +24,8 @@ interface AiModelDetailProps {
   /** Whether the service it comes from can authenticate on this device. */
   connected: boolean;
   learnedEfforts: AiEffortHints;
+  /** Roles this model currently serves (`discussion`, `lookup`, `background`). */
+  roles?: readonly AiRole[];
   testResult?: AiConnectionTestResult;
   healthStale: boolean;
   hasFallback: boolean;
@@ -42,6 +46,7 @@ export default function AiModelDetail({
   profile,
   connected,
   learnedEfforts,
+  roles = [],
   testResult,
   healthStale,
   hasFallback,
@@ -57,22 +62,21 @@ export default function AiModelDetail({
   const remaining = useCountdown(profile.cooldown_until);
   const health = profileHealth(profile, connected, null, testing, testResult, healthStale, remaining, hasFallback, t);
   const latency = healthStale ? null : (testResult?.total_ms ?? profile.last_latency_ms);
-  // Only the levels this model takes (`ai_reasoning_effort_options`): what
-  // its service states, what a refusal named, or the plain three. A level
-  // saved before and no longer listed stays shown, so nothing changes under
-  // the reader without their saying so.
-  const effortOptions = useMemo(() => {
-    const levels = learnedEfforts.options.filter((level) => level !== "");
-    const current = profile.reasoning_effort?.trim();
-    if (current && !levels.includes(current)) levels.push(current);
-    const label = (level: string) => t(`settings.models.effortLevel.${level}`, { defaultValue: level });
-    return [
-      { value: "", label: t("settings.models.effortLevel.default") },
-      ...levels.map((level) => ({ value: level, label: label(level) })),
-    ];
-  }, [learnedEfforts.options, profile.reasoning_effort, t]);
-  const showEffort = learnedEfforts.supported || Boolean(profile.reasoning_effort);
-  const setEffort = (value: string) => onChange({ reasoning_effort: value || null });
+  // Adaptive thinking-depth control: 0 placeholder for non-reasoning / fixed
+  // models, real supported levels + reading-scenario recommendation otherwise.
+  const effortControl = useMemo(
+    () => buildEffortControl({
+      hints: learnedEfforts,
+      currentEffort: profile.reasoning_effort,
+      roles,
+      t,
+    }),
+    [learnedEfforts, profile.reasoning_effort, roles, t],
+  );
+  const showEffort = effortControl.visible;
+  const setEffort = (value: string) => onChange({
+    reasoning_effort: toStoredEffort(value, effortControl.recommended),
+  });
 
   return (
     <div className="flex flex-col gap-3" data-ai-model-detail={profile.id}>
@@ -87,24 +91,29 @@ export default function AiModelDetail({
       </div>
 
       {showEffort && (
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2" data-ai-effort={learnedEfforts.source}>
+        <div
+          className="flex flex-col gap-2"
+          data-ai-effort={learnedEfforts.source}
+          data-ai-effort-recommended={effortControl.recommended ?? ""}
+        >
           <span className="min-w-0">
             <span className="block text-caption font-medium text-text-primary">{t("settings.models.thinkingDepth")}</span>
             <span className="block text-caption text-text-muted">{t("settings.models.thinkingDepthHint")}</span>
           </span>
-          {effortOptions.length <= 5 ? (
+          {effortControl.options.length <= 5 ? (
             <Segmented
+              fill
               label={t("settings.models.thinkingDepth")}
-              value={profile.reasoning_effort ?? ""}
+              value={effortControl.value}
               onChange={setEffort}
-              options={effortOptions}
+              options={effortControl.options}
             />
           ) : (
             <Select
               className="w-[180px] shrink-0"
-              value={profile.reasoning_effort ?? ""}
+              value={effortControl.value}
               onChange={setEffort}
-              options={effortOptions}
+              options={effortControl.options}
             />
           )}
         </div>

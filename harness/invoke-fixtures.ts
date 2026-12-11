@@ -12,6 +12,7 @@
  * throw".
  */
 import type { AiCredential, AiProfile } from "../src/components/settings/ai-profile";
+import { inferOfflineEffortHints } from "../src/components/settings/ai-reasoning";
 import {
   AUTO_HIGHLIGHTS,
   BOOKMARKS,
@@ -1061,7 +1062,7 @@ export const FIXTURES: Record<string, Fixture> = {
   // A desktop with Calibre installed, so the converted-books switch in
   // Settings › Advanced › Search model is on screen to look at.
   book_conversion_available: true,
-  ai_reasoning_effort_options: () => harnessEffortHints(),
+  ai_reasoning_effort_options: (a: Args) => harnessEffortHints(a),
   // The alias shots show a taught description alias (matched by meaning), which
   // only works with an embedding model behind it — so the promo shelf has one.
   ai_vector_retrieval_status: isShooting()
@@ -2102,14 +2103,18 @@ function harnessListFailure(): Record<string, unknown> | null {
 }
 
 /** `?aieffort=service`: an Anthropic model's own levels; `off`: a model with none. */
-function harnessEffortHints(): Record<string, unknown> {
+function harnessEffortHints(a?: Args): Record<string, unknown> {
   switch (harnessParam("aieffort")) {
     case "service":
       return { options: ["none", "low", "medium", "high", "x-high", "max"], updated_at: nowMs(), source: "service", supported: true };
     case "off":
       return { options: ["none"], updated_at: nowMs(), source: "service", supported: false };
-    default:
-      return { options: ["low", "medium", "high"], updated_at: null, source: "generic", supported: true };
+    default: {
+      const provider = typeof a?.provider === "string" ? a.provider : "custom";
+      const baseUrl = typeof a?.baseUrl === "string" ? a.baseUrl : null;
+      const model = typeof a?.model === "string" ? a.model : "";
+      return { ...inferOfflineEffortHints(provider, baseUrl, model) };
+    }
   }
 }
 
