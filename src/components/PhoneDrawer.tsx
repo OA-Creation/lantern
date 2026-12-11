@@ -27,21 +27,24 @@ import {
   type DrawerRelayState,
 } from "./settings-open";
 import {
-  DRAWER_SPRING_OMEGA_CLOSE,
-  DRAWER_SPRING_OMEGA_OPEN,
   drawerDeskRightPadding,
   drawerDeskScrimOpacity,
   drawerDeskTransform,
   drawerStageTransform,
   drawerTravelWidth,
-  stepCriticallyDampedSpring,
 } from "./phone-drawer-motion";
+import { DRAWER_EDGE_ZONE_PX } from "../hooks/useDrawerGesture";
 import {
-  useDrawerGesture,
-  DRAWER_EDGE_ZONE_PX,
-  type DrawerGestureState,
-  type DrawerPointerInput,
-} from "../hooks/useDrawerGesture";
+  acquireDrawerDragging,
+  HorizontalSwipeController,
+  isSwipeIgnoredTarget,
+  PHONE_SPRING_MAX_DT_SEC,
+  PHONE_SPRING_OMEGA,
+  stepAnalyticalSpring,
+  SWIPE_HORIZONTAL_DOMINANCE,
+  SWIPE_STAGE_HORIZONTAL_DOMINANCE,
+  type SwipePointInput,
+} from "./phone-swipe-engine";
 
 interface PhoneDrawerProps {
   rootRef: RefObject<HTMLDivElement | null>;
@@ -56,7 +59,6 @@ interface DeskSummaryState {
 }
 
 const EDGE_ZONE_STYLE = { width: DRAWER_EDGE_ZONE_PX } as const;
-const INTERACTIVE_SWIPE_IGNORE = 'input, textarea, select, [contenteditable="true"], [data-no-drawer-swipe]';
 const TOUCH_POINTER_SUPPRESS_MS = 400;
 
 function isPaneAvailable(pane: SettingsPane): boolean {
@@ -66,35 +68,28 @@ function isPaneAvailable(pane: SettingsPane): boolean {
 }
 
 /**
- * Checks once at gesture start whether `target` sits inside a horizontally
- * scrollable container (such as `ShelfChips`) so full-stage drawer swipes never
- * steal horizontal scrolls. Never called during move frames.
- */
-function hasHorizontalScrollAncestor(target: Element, stopAt: Element | null): boolean {
-  let node: Element | null = target;
-  while (node && node !== stopAt) {
-    if (node.scrollWidth > node.clientWidth + 1) {
-      const overflowX = window.getComputedStyle(node).overflowX;
-      if (overflowX === "auto" || overflowX === "scroll") return true;
-    }
-    node = node.parentElement;
-  }
-  return false;
-}
-
-/**
  * Scheme 1 「推页桌面 · 满屏接力」 — the phone's push-page settings drawer on Home.
  *
  * Swiping right from the left edge or anywhere on Home (outside horizontal
- * scrollers) — or tapping the Home avatar button — pushes the Home stage right
- * as a rounded 0.92× paper card, revealing the `.settings-scope` Settings Desk
- * underneath. Dragging and velocity-preserving critically damped springs drive
- * compositor-only properties (`transform: translate3d(...) scale(...)` and
- * scrim `opacity`), with zero per-frame `filter`, `border-radius`, or layout
- * writes and zero mid-drag React re-renders.
+ * scrollers, inputs, sliders, or book-drag handles) — or tapping the Home
+ * avatar button — pushes the Home stage right as a rounded 0.92× paper card,
+ * revealing the `.settings-scope` Settings Desk underneath.
  *
- * Under `prefers-reduced-motion: reduce`, the Home stage stays still (no scale
- * or translate) and the Settings Desk fades in over `--motion-instant`.
+ * 120Hz Compositor Architecture:
+ * - Unified `HorizontalSwipeController` (`IDLE -> PENDING -> HORIZONTAL | VERTICAL`)
+ *   with `touchmove` (`{ passive: false }`) registered on the drawer root from
+ *   mount so iOS WKWebView never hijacks or `pointercancel`s mid-swipe, while
+ *   vertical scrolls bail out immediately with zero JS overhead.
+ * - Initial `8px` slop is compensated (`originX = touch.clientX`) for a 0.0px
+ *   first-frame glide; touching mid-spring catches the live `translate3d`
+ *   position with zero jump.
+ * - Real rAF frame-delta (`dt <= 0.032s`) closed-form critically-damped spring
+ *   (`ω₀ = 28 rad/s`) seeded with exponentially-weighted finger velocity
+ *   (decayed to 0 when held still > 70ms).
+ * - Reference-counted `data-drawer-dragging="true"` freezes background stage
+ *   `backdrop-filter`, hover transitions, and hit-testing during drag/spring
+ *   frames while mutating ONLY `transform: translate3d(...) scale(...)` and
+ *   `opacity` with zero React `setState` per frame.
  */
 const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: PhoneDrawerProps) {
   const { t, i18n } = useTranslation();
@@ -104,6 +99,8 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
   const edgeRef = useRef<HTMLDivElement>(null);
   const closeAreaRef = useRef<HTMLButtonElement>(null);
 
+  const [open, setOpenState] = useState(false);
+  const openRef = useRef(false);
   const [subPageOpen, setSubPageOpen] = useState(false);
   const subPageOpenRef = useRef(false);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -122,8 +119,9 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
   const reducedMotionRef = useRef(prefersReducedMotion());
   const relayRef = useRef<DrawerRelayState>({ mode: "idle" });
 
-  // Live compositor state refs (mutated on 60/120Hz frames with zero React renders).
+  // Live compositor refs mutated on 120Hz frames with zero React renders.
   const liveFractionRef = useRef(0);
+  const liveRelayProgressRef = useRef(0);
   const activeDomRef = useRef(false);
   const stageWillChangeRef = useRef(false);
   const stageInertRef = useRef(false);
@@ -132,23 +130,35 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
   const deskScrimOpacityRef = useRef("0");
   const openerFocusRef = useRef<HTMLElement | null>(null);
 
-  const dragRafRef = useRef<number | null>(null);
-  const pendingDragFractionRef = useRef<number | null>(null);
   const springRafRef = useRef<number | null>(null);
+  const relaySpringRafRef = useRef<number | null>(null);
   const closeCleanupTimerRef = useRef<number | null>(null);
+  const releaseDraggingRef = useRef<(() => void) | null>(null);
 
-  const drawer = useDrawerGesture({ width: () => travelRef.current });
-  const { open, setOpen } = drawer;
+  const [swipe] = useState(() => new HorizontalSwipeController({ width: () => 1 }));
+
+  const holdDraggingIsolation = useCallback(() => {
+    if (!releaseDraggingRef.current) {
+      releaseDraggingRef.current = acquireDrawerDragging();
+    }
+  }, []);
+
+  const releaseDraggingIsolation = useCallback(() => {
+    const release = releaseDraggingRef.current;
+    if (release) {
+      releaseDraggingRef.current = null;
+      release();
+    }
+  }, []);
 
   const cancelAnimations = useCallback(() => {
-    if (dragRafRef.current !== null) {
-      window.cancelAnimationFrame(dragRafRef.current);
-      dragRafRef.current = null;
-    }
-    pendingDragFractionRef.current = null;
     if (springRafRef.current !== null) {
       window.cancelAnimationFrame(springRafRef.current);
       springRafRef.current = null;
+    }
+    if (relaySpringRafRef.current !== null) {
+      window.cancelAnimationFrame(relaySpringRafRef.current);
+      relaySpringRafRef.current = null;
     }
     if (closeCleanupTimerRef.current !== null) {
       window.clearTimeout(closeCleanupTimerRef.current);
@@ -177,6 +187,17 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     if (closeArea) closeArea.style.pointerEvents = interactive ? "auto" : "none";
   }, []);
 
+  const setEdgeInteractive = useCallback((interactive: boolean) => {
+    const edge = edgeRef.current;
+    if (edge) edge.style.pointerEvents = interactive ? "auto" : "none";
+  }, []);
+
+  const commitOpenState = useCallback((nextOpen: boolean) => {
+    if (openRef.current === nextOpen) return;
+    openRef.current = nextOpen;
+    setOpenState(nextOpen);
+  }, []);
+
   const syncStaticLayoutMetrics = useCallback(() => {
     const vw = window.innerWidth || 393;
     const travel = drawerTravelWidth(vw);
@@ -196,14 +217,17 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
 
   const resetDomToRest = useCallback(() => {
     cancelAnimations();
+    releaseDraggingIsolation();
     activeDomRef.current = false;
     liveFractionRef.current = 0;
+    liveRelayProgressRef.current = 0;
     relayRef.current = { mode: "idle" };
     stageWillChangeRef.current = false;
     stageInertRef.current = false;
     closeInteractiveRef.current = false;
     stageTransitionRef.current = "";
     deskScrimOpacityRef.current = "0";
+    setEdgeInteractive(true);
 
     const root = rootRef.current;
     const stage = stageRef.current;
@@ -238,7 +262,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       closeArea.style.transition = "";
       closeArea.style.opacity = "0";
     }
-  }, [cancelAnimations, rootRef, stageRef]);
+  }, [cancelAnimations, releaseDraggingIsolation, rootRef, setEdgeInteractive, stageRef]);
 
   const ensureActiveDom = useCallback((reduced: boolean) => {
     const root = rootRef.current;
@@ -276,11 +300,13 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
 
   const onOpenSettled = useCallback(() => {
     setStageWillChange(false);
+    releaseDraggingIsolation();
     const desk = deskRef.current;
     if (desk) desk.style.willChange = "";
-    const deskActive = drawer.getState().open && !subPageOpenRef.current && relayRef.current.mode === "idle";
+    const deskActive = openRef.current && !subPageOpenRef.current && relayRef.current.mode === "idle";
     setStageInert(deskActive);
     setCloseInteractive(deskActive);
+    setEdgeInteractive(!deskActive);
     if (deskActive) {
       // Defer chunk preload and focus measurement until after the opening spring
       // lands so neither parses JS nor calls getClientRects() mid-animation.
@@ -290,14 +316,14 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
         focusFirstElement(desk);
       }
     }
-  }, [drawer, setCloseInteractive, setStageInert, setStageWillChange]);
+  }, [releaseDraggingIsolation, setCloseInteractive, setEdgeInteractive, setStageInert, setStageWillChange]);
 
   /**
    * Hot path for drag & spring frames: mutates ONLY compositor properties
-   * (`transform` on stage, plus `transform` on desk & `opacity` on deskScrim
-   * when relaying a sub-page). Zero layout writes, zero `borderRadius`, zero `filter`.
+   * (`transform: translate3d(...) scale(...)` on stage/desk and `opacity` on
+   * deskScrim). Zero layout reads/writes, zero `borderRadius`, zero `filter`.
    */
-  const paintCompositorFrame = useCallback((fraction: number, relay: DrawerRelayState, moving: boolean) => {
+  const paintCompositorFrame = useCallback((fraction: number, relayProgress: number, moving: boolean) => {
     const stage = stageRef.current;
     const desk = deskRef.current;
     const deskScrim = deskScrimRef.current;
@@ -317,13 +343,6 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       return;
     }
 
-    const relayProgress =
-      relay.mode === "pushed"
-        ? 1
-        : relay.mode === "dragging"
-          ? 1 - relay.fraction
-          : 0;
-
     setStageWillChange(moving);
     if (stageTransitionRef.current !== "none") {
       stageTransitionRef.current = "none";
@@ -331,8 +350,9 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     }
     stage.style.transform = drawerStageTransform(fraction, relayProgress, viewportWidthRef.current, false);
 
-    if (relay.mode !== "idle" || desk.style.transform !== "") {
+    if (relayProgress > 0 || desk.style.transform !== "") {
       desk.style.transition = "none";
+      desk.style.willChange = moving && relayProgress > 0 ? "transform" : "";
       desk.style.transform = drawerDeskTransform(fraction, relayProgress, false);
     }
     if (deskScrim) {
@@ -348,14 +368,15 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
   const paintRelay = useCallback((relay: DrawerRelayState) => {
     const stage = stageRef.current;
     const desk = deskRef.current;
-    const deskScrim = deskScrimRef.current;
     if (!stage || !desk) return;
 
     const reduced = reducedMotionRef.current;
     if (reduced) {
       if (relay.mode === "idle") {
-        setStageInert(drawer.getState().open && !subPageOpenRef.current);
-        setCloseInteractive(drawer.getState().open && !subPageOpenRef.current);
+        const deskOnTop = openRef.current && !subPageOpenRef.current;
+        setStageInert(deskOnTop);
+        setCloseInteractive(deskOnTop);
+        setEdgeInteractive(!deskOnTop);
       } else {
         setStageInert(false);
         setCloseInteractive(false);
@@ -363,61 +384,103 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       return;
     }
 
-    // Cancel any open/close spring so sub-page relay owns the transform cleanly.
     if (springRafRef.current !== null) {
       window.cancelAnimationFrame(springRafRef.current);
       springRafRef.current = null;
     }
+    if (relaySpringRafRef.current !== null) {
+      window.cancelAnimationFrame(relaySpringRafRef.current);
+      relaySpringRafRef.current = null;
+    }
+
     liveFractionRef.current = 1;
     ensureActiveDom(false);
 
-    const relayProgress =
-      relay.mode === "pushed"
-        ? 1
-        : relay.mode === "dragging"
-          ? 1 - relay.fraction
-          : 0;
-
-    let stageTransition = "none";
-    let deskTransition = "none";
-    let scrimTransition = "none";
-    if (relay.mode === "pushed" && relay.animate) {
-      stageTransition = "transform var(--motion-travel) var(--spring-smooth)";
-      deskTransition = "transform var(--motion-travel) var(--spring-smooth)";
-      scrimTransition = "opacity var(--motion-travel) linear";
-    } else if (relay.mode === "returning" && relay.animate) {
-      stageTransition = "transform var(--motion-base) var(--spring-smooth)";
-      deskTransition = "transform var(--motion-base) var(--spring-smooth)";
-      scrimTransition = "opacity var(--motion-base) linear";
+    if (relay.mode === "dragging") {
+      holdDraggingIsolation();
+      const progress = Math.max(0, Math.min(1, 1 - relay.fraction));
+      liveRelayProgressRef.current = progress;
+      paintCompositorFrame(1, progress, true);
+      setStageInert(false);
+      setCloseInteractive(false);
+      return;
     }
 
-    desk.style.willChange = relay.mode === "idle" ? "" : "transform";
-    desk.style.transition = deskTransition;
-    desk.style.transform = drawerDeskTransform(1, relayProgress, false);
+    const targetProgress = relay.mode === "pushed" ? 1 : 0;
+    const shouldAnimate =
+      (relay.mode === "pushed" || relay.mode === "returning") &&
+      Boolean(relay.animate) &&
+      Math.abs(liveRelayProgressRef.current - targetProgress) > 0.001;
 
-    if (deskScrim) {
-      const nextScrim = String(drawerDeskScrimOpacity(relayProgress, false));
-      deskScrimOpacityRef.current = nextScrim;
-      deskScrim.style.transition = scrimTransition;
-      deskScrim.style.opacity = nextScrim;
+    if (!shouldAnimate) {
+      liveRelayProgressRef.current = targetProgress;
+      paintCompositorFrame(1, targetProgress, false);
+      desk.style.willChange = "";
+      releaseDraggingIsolation();
+      const deskOnTop = openRef.current && !subPageOpenRef.current && relay.mode === "idle";
+      setStageInert(deskOnTop);
+      setCloseInteractive(deskOnTop);
+      setEdgeInteractive(!deskOnTop);
+      return;
     }
 
-    setStageWillChange(relay.mode === "dragging");
-    stageTransitionRef.current = stageTransition;
-    stage.style.transition = stageTransition;
-    stage.style.transform = drawerStageTransform(1, relayProgress, viewportWidthRef.current, false);
+    holdDraggingIsolation();
+    setStageInert(false);
+    setCloseInteractive(false);
 
-    const deskOnTop = drawer.getState().open && !subPageOpenRef.current && relay.mode === "idle";
-    setStageInert(deskOnTop);
-    setCloseInteractive(deskOnTop);
-  }, [drawer, ensureActiveDom, setCloseInteractive, setStageInert, setStageWillChange, stageRef]);
+    let pos = liveRelayProgressRef.current;
+    let vel = 0;
+    let lastTime: number | null = null;
 
-  const startSpringSettle = useCallback((targetOpen: boolean, releaseVelocityPxPerMs: number) => {
+    const tick = (now: number) => {
+      const dtSec =
+        lastTime === null
+          ? 1 / 120
+          : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
+      lastTime = now;
+      const step = stepAnalyticalSpring(pos, targetProgress, vel, dtSec, PHONE_SPRING_OMEGA);
+      pos = step.position;
+      vel = step.velocity;
+      liveRelayProgressRef.current = pos;
+
+      if (step.settled) {
+        relaySpringRafRef.current = null;
+        liveRelayProgressRef.current = targetProgress;
+        paintCompositorFrame(1, targetProgress, false);
+        desk.style.willChange = "";
+        releaseDraggingIsolation();
+        const deskOnTop = openRef.current && !subPageOpenRef.current && relayRef.current.mode === "idle";
+        setStageInert(deskOnTop);
+        setCloseInteractive(deskOnTop);
+        setEdgeInteractive(!deskOnTop);
+        return;
+      }
+
+      paintCompositorFrame(1, pos, true);
+      relaySpringRafRef.current = window.requestAnimationFrame(tick);
+    };
+
+    paintCompositorFrame(1, pos, true);
+    relaySpringRafRef.current = window.requestAnimationFrame(tick);
+  }, [
+    ensureActiveDom,
+    holdDraggingIsolation,
+    paintCompositorFrame,
+    releaseDraggingIsolation,
+    setCloseInteractive,
+    setEdgeInteractive,
+    setStageInert,
+    stageRef,
+  ]);
+
+  const startSpringSettle = useCallback((targetOpen: boolean, releaseVelocityPxPerSec: number) => {
     cancelAnimations();
+    commitOpenState(targetOpen);
     const targetFraction = targetOpen ? 1 : 0;
     const reduced = reducedMotionRef.current;
 
     if (reduced) {
+      releaseDraggingIsolation();
       if (!targetOpen) {
         if (!activeDomRef.current) {
           resetDomToRest();
@@ -425,6 +488,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
         }
         setStageInert(false);
         setCloseInteractive(false);
+        setEdgeInteractive(true);
         const desk = deskRef.current;
         const closeArea = closeAreaRef.current;
         if (desk) {
@@ -436,25 +500,25 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
           closeArea.style.opacity = "0";
         }
         closeCleanupTimerRef.current = window.setTimeout(() => {
-          if (!drawer.getState().open && !drawer.getState().dragging) resetDomToRest();
+          if (!openRef.current && swipe.getPhase() !== "HORIZONTAL") resetDomToRest();
         }, motionDuration("instant") + 20);
         return;
       }
       liveFractionRef.current = 1;
-      paintCompositorFrame(1, relayRef.current, false);
+      paintCompositorFrame(1, 0, false);
       onOpenSettled();
       return;
     }
 
-    const startFraction = liveFractionRef.current;
     const travel = Math.max(1, travelRef.current);
-    const v0PerSec = (releaseVelocityPxPerMs * 1000) / travel;
+    let pos = liveFractionRef.current;
+    let vel = releaseVelocityPxPerSec / travel;
 
-    // Already at rest target with negligible velocity: settle synchronously.
-    if (Math.abs(startFraction - targetFraction) <= 0.001 && Math.abs(v0PerSec) < 0.05) {
+    // Already at target with negligible momentum: settle synchronously.
+    if (Math.abs(pos - targetFraction) <= 0.0008 && Math.abs(vel) < 0.05) {
       if (targetOpen) {
         liveFractionRef.current = 1;
-        paintCompositorFrame(1, relayRef.current, false);
+        paintCompositorFrame(1, 0, false);
         onOpenSettled();
       } else {
         resetDomToRest();
@@ -462,21 +526,31 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       return;
     }
 
+    holdDraggingIsolation();
     setCloseInteractive(false);
-    if (!targetOpen) setStageInert(false);
+    if (!targetOpen) {
+      setStageInert(false);
+      setEdgeInteractive(true);
+    }
 
-    const omega = targetOpen ? DRAWER_SPRING_OMEGA_OPEN : DRAWER_SPRING_OMEGA_CLOSE;
-    const startTime = performance.now();
-
+    let lastTime: number | null = null;
     const tick = (now: number) => {
-      const elapsedSec = Math.max(0, (now - startTime) / 1000);
-      const step = stepCriticallyDampedSpring(startFraction, targetFraction, v0PerSec, elapsedSec, omega);
-      liveFractionRef.current = step.fraction;
+      const dtSec =
+        lastTime === null
+          ? 1 / 120
+          : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
+      lastTime = now;
+
+      const step = stepAnalyticalSpring(pos, targetFraction, vel, dtSec, PHONE_SPRING_OMEGA);
+      pos = step.position;
+      vel = step.velocity;
+      liveFractionRef.current = pos;
 
       if (step.settled) {
         springRafRef.current = null;
         if (targetOpen) {
-          paintCompositorFrame(1, relayRef.current, false);
+          liveFractionRef.current = 1;
+          paintCompositorFrame(1, 0, false);
           onOpenSettled();
         } else {
           resetDomToRest();
@@ -484,77 +558,50 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
         return;
       }
 
-      paintCompositorFrame(step.fraction, relayRef.current, true);
+      paintCompositorFrame(pos, 0, true);
       springRafRef.current = window.requestAnimationFrame(tick);
     };
 
-    // Paint the first spring frame immediately if starting from rest (e.g. avatar tap)
-    // so there is zero 16ms dead delay before motion begins.
-    paintCompositorFrame(startFraction, relayRef.current, true);
+    paintCompositorFrame(pos, 0, true);
     springRafRef.current = window.requestAnimationFrame(tick);
   }, [
     cancelAnimations,
-    drawer,
+    commitOpenState,
+    holdDraggingIsolation,
     onOpenSettled,
     paintCompositorFrame,
+    releaseDraggingIsolation,
     resetDomToRest,
     setCloseInteractive,
+    setEdgeInteractive,
     setStageInert,
+    swipe,
   ]);
 
-  const handleGestureFrame = useCallback((state: DrawerGestureState) => {
-    if (state.dragging) {
-      if (relayRef.current.mode !== "idle") relayRef.current = { mode: "idle" };
-      if (springRafRef.current !== null) {
-        window.cancelAnimationFrame(springRafRef.current);
-        springRafRef.current = null;
-      }
-      if (closeCleanupTimerRef.current !== null) {
-        window.clearTimeout(closeCleanupTimerRef.current);
-        closeCleanupTimerRef.current = null;
-      }
-      setCloseInteractive(false);
-      liveFractionRef.current = state.fraction;
-      pendingDragFractionRef.current = state.fraction;
-      // Coalesce multiple high-rate touch/pointer events to one compositor write per vsync.
-      if (dragRafRef.current === null) {
-        dragRafRef.current = window.requestAnimationFrame(() => {
-          dragRafRef.current = null;
-          const fraction = pendingDragFractionRef.current;
-          if (fraction === null) return;
-          pendingDragFractionRef.current = null;
-          paintCompositorFrame(fraction, relayRef.current, true);
-        });
-      }
-      return;
-    }
+  const setOpen = useCallback((nextOpen: boolean) => {
+    swipe.reset();
+    startSpringSettle(nextOpen, 0);
+  }, [startSpringSettle, swipe]);
 
-    // Gesture released or programmatic `setOpen`: hand off to the velocity-preserving spring.
-    startSpringSettle(state.open, state.velocity);
-  }, [paintCompositorFrame, setCloseInteractive, startSpringSettle]);
-
-  // Wire gesture frames, viewport resize, and reduced-motion preference once.
+  // Wire layout metrics, viewport resize, and reduced-motion preference once.
   useLayoutEffect(() => {
     syncStaticLayoutMetrics();
-    const state = drawer.getState();
-    if (state.open) {
+    if (openRef.current) {
       liveFractionRef.current = 1;
-      paintCompositorFrame(1, relayRef.current, false);
+      paintCompositorFrame(1, liveRelayProgressRef.current, false);
       onOpenSettled();
     } else {
       resetDomToRest();
     }
 
-    const unsubscribe = drawer.subscribe(handleGestureFrame);
-
     const onResize = () => {
       syncStaticLayoutMetrics();
-      if (activeDomRef.current && springRafRef.current === null) {
-        if (relayRef.current.mode !== "idle") {
-          paintRelay(relayRef.current);
-        } else {
-          paintCompositorFrame(liveFractionRef.current, relayRef.current, drawer.getState().dragging);
-        }
+      if (activeDomRef.current && springRafRef.current === null && relaySpringRafRef.current === null) {
+        paintCompositorFrame(
+          liveFractionRef.current,
+          liveRelayProgressRef.current,
+          swipe.getPhase() === "HORIZONTAL",
+        );
       }
     };
 
@@ -566,9 +613,9 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       reducedMotionRef.current = motionQuery ? motionQuery.matches : false;
       activeDomRef.current = false;
       syncStaticLayoutMetrics();
-      if (drawer.getState().open) {
+      if (openRef.current) {
         liveFractionRef.current = 1;
-        paintCompositorFrame(1, relayRef.current, false);
+        paintCompositorFrame(1, liveRelayProgressRef.current, false);
         onOpenSettled();
       } else {
         resetDomToRest();
@@ -578,26 +625,18 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     window.addEventListener("resize", onResize);
     motionQuery?.addEventListener("change", onMotionChange);
     return () => {
-      unsubscribe();
       window.removeEventListener("resize", onResize);
       motionQuery?.removeEventListener("change", onMotionChange);
       resetDomToRest();
     };
-  }, [
-    drawer,
-    handleGestureFrame,
-    onOpenSettled,
-    paintCompositorFrame,
-    paintRelay,
-    resetDomToRest,
-    syncStaticLayoutMetrics,
-  ]);
+  }, [onOpenSettled, paintCompositorFrame, resetDomToRest, swipe, syncStaticLayoutMetrics]);
 
   // Register this drawer as the narrow Home `"root"` settings surface + relay receiver.
   useEffect(() => {
     return registerSettingsDrawer({
       open: () => {
         relayRef.current = { mode: "idle" };
+        liveRelayProgressRef.current = 0;
         subPageOpenRef.current = false;
         setSubPageOpen(false);
         setOpen(true);
@@ -606,7 +645,9 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
         subPageOpenRef.current = false;
         setSubPageOpen(false);
         relayRef.current = { mode: "idle" };
-        setOpen(false);
+        liveRelayProgressRef.current = 0;
+        swipe.reset();
+        commitOpenState(false);
         resetDomToRest();
       },
       setRelay: (next) => {
@@ -618,11 +659,12 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
         subPageOpenRef.current = false;
         setSubPageOpen(false);
         relayRef.current = { mode: "idle" };
+        liveRelayProgressRef.current = 0;
         paintRelay({ mode: "idle" });
         setRefreshTick((n) => n + 1);
       },
     });
-  }, [paintRelay, resetDomToRest, setOpen]);
+  }, [commitOpenState, paintRelay, resetDomToRest, setOpen, swipe]);
 
   // Pre-warm settings summaries once on mount (and refresh after returning from
   // a sub-page) in a single batched commit so opening the drawer never triggers
@@ -660,20 +702,21 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     };
   }, [subPageOpen, refreshTick]);
 
-  // Touch-first hybrid gesture tracking:
-  // - Real mobile touch uses `touchstart` (passive) + dynamically attached
-  //   `touchmove` ({ passive: false }) ONLY while a candidate/active drawer
-  //   touch is live. Once horizontal drag claims, `preventDefault()` prevents
-  //   iOS WKWebView rubber-banding and `touchcancel`; once vertical scroll
-  //   wins, `touchmove` detaches immediately so vertical scrolling pays zero
-  //   non-passive cost.
-  // - Mid-flight spring animations can be caught anywhere on screen with zero
-  //   jump via `drawer.interruptAt(liveFraction)`.
-  // - Mouse and synthetic PointerEvents (including headless E2E tests) flow
-  //   through the fallback pointer listeners while duplicate touch-originated
-  //   pointer events are suppressed.
+  // Unified 120Hz Touch + Pointer Gesture Wiring:
+  // - Touch listeners live directly on `rootRef` from mount with
+  //   `touchmove` `{ passive: false }` so iOS WKWebView registers the event
+  //   region before the finger lands and never fires `touchcancel`/`pointercancel`
+  //   mid-swipe once `HORIZONTAL` locks and calls `event.preventDefault()`.
+  // - Before direction lock (`PENDING`) or once `VERTICAL` locks, `touchmove`
+  //   never blocks scrolling and bails in O(1) so native 120Hz momentum scroll
+  //   has zero JS overhead.
+  // - Synthetic PointerEvents (including headless E2E tests and narrow desktop
+  //   windows) route through the exact same state machine while duplicate
+  //   touch-originated pointer events are suppressed.
   useEffect(() => {
-    let swallowClick = false;
+    swipe.configure({ width: () => travelRef.current });
+
+    let swallowClickUntil = 0;
     let activeTouchId: number | null = null;
     let touchActive = false;
     let lastTouchEndAt = 0;
@@ -685,17 +728,15 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       if (!(target instanceof Element)) return false;
       const stage = stageRef.current;
       if (!stage || !stage.contains(target)) return false;
-      if (target.closest(INTERACTIVE_SWIPE_IGNORE)) return false;
-      if (hasHorizontalScrollAncestor(target, stage)) return false;
-      return true;
+      return !isSwipeIgnoredTarget(target, stage);
     };
 
-    const beginCandidate = (input: DrawerPointerInput, target: EventTarget | null): boolean => {
-      swallowClick = false;
+    const beginCandidate = (input: SwipePointInput, target: EventTarget | null): boolean => {
+      swallowClickUntil = 0;
       if (subPageOpenRef.current) return false;
 
-      // Mid-flight catch: stop the running spring in place and hand its live
-      // fraction directly to the gesture controller with zero jump.
+      // Mid-flight spring catch: freeze at the exact live `translate3d` fraction
+      // and hand off to finger control with 0.0px jump in either direction.
       if (
         springRafRef.current !== null &&
         liveFractionRef.current > 0 &&
@@ -704,26 +745,66 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       ) {
         window.cancelAnimationFrame(springRafRef.current);
         springRafRef.current = null;
-        drawer.interruptAt(liveFractionRef.current);
-        return drawer.onPointerDown(input, { allowAnywhere: true });
+        return swipe.begin(input, {
+          baseFraction: liveFractionRef.current,
+          allowBothDirections: true,
+          horizontalDominance: SWIPE_HORIZONTAL_DOMINANCE,
+        });
       }
 
-      if (drawer.getState().open) {
+      if (openRef.current) {
         if (isIn(deskRef.current, target) || isIn(closeAreaRef.current, target) || isIn(stageRef.current, target)) {
-          return drawer.onPointerDown(input);
+          return swipe.begin(input, {
+            baseFraction: 1,
+            horizontalDominance: SWIPE_HORIZONTAL_DOMINANCE,
+          });
         }
         return false;
       }
 
       if (isIn(edgeRef.current, target)) {
-        return drawer.onPointerDown(input);
+        return swipe.begin(input, {
+          baseFraction: 0,
+          horizontalDominance: SWIPE_HORIZONTAL_DOMINANCE,
+        });
       }
 
       if (canStartFromStage(target)) {
-        return drawer.onPointerDown(input, { allowAnywhere: true });
+        return swipe.begin(input, {
+          baseFraction: 0,
+          horizontalDominance: SWIPE_STAGE_HORIZONTAL_DOMINANCE,
+        });
       }
 
       return false;
+    };
+
+    const applyMove = (input: SwipePointInput): boolean => {
+      const result = swipe.move(input);
+      if (result.phase !== "HORIZONTAL") return false;
+      swallowClickUntil = performance.now() + 80;
+      if (relayRef.current.mode !== "idle") {
+        relayRef.current = { mode: "idle" };
+        liveRelayProgressRef.current = 0;
+      }
+      if (closeCleanupTimerRef.current !== null) {
+        window.clearTimeout(closeCleanupTimerRef.current);
+        closeCleanupTimerRef.current = null;
+      }
+      holdDraggingIsolation();
+      setCloseInteractive(false);
+      liveFractionRef.current = result.fraction;
+      // Direct synchronous compositor write on the input frame (zero 1-frame rAF lag).
+      paintCompositorFrame(result.fraction, 0, true);
+      return true;
+    };
+
+    const finishGesture = (result: ReturnType<HorizontalSwipeController["end"]>) => {
+      if (!result) return;
+      if (result.wasHorizontal) swallowClickUntil = performance.now() + 80;
+      if (!result.wasHorizontal && !result.wasInterruptedCatch) return;
+      liveFractionRef.current = result.fraction;
+      startSpringSettle(result.target === 1, result.velocityPxPerSec);
     };
 
     const findTouch = (list: TouchList, id: number): Touch | null => {
@@ -733,34 +814,26 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       return null;
     };
 
-    const detachActiveTouch = () => {
-      window.removeEventListener("touchmove", onTouchMove);
-      window.removeEventListener("touchend", onTouchEnd);
-      window.removeEventListener("touchcancel", onTouchCancel);
-      activeTouchId = null;
-      touchActive = false;
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1 || activeTouchId !== null) return;
+      const touch = event.touches[0];
+      const accepted = beginCandidate(
+        { id: touch.identifier, x: touch.clientX, y: touch.clientY },
+        event.target,
+      );
+      if (!accepted) return;
+      activeTouchId = touch.identifier;
+      touchActive = true;
     };
 
     const onTouchMove = (event: TouchEvent) => {
-      if (activeTouchId === null || subPageOpenRef.current) {
-        detachActiveTouch();
-        return;
-      }
+      if (activeTouchId === null || subPageOpenRef.current) return;
+      if (swipe.getPhase() === "VERTICAL") return;
       const touch = findTouch(event.touches, activeTouchId);
       if (!touch) return;
-      drawer.onPointerMove({
-        pointerId: activeTouchId,
-        clientX: touch.clientX,
-        clientY: touch.clientY,
-      });
-      const phase = drawer.getPhase();
-      if (phase === "dragging") {
-        swallowClick = true;
-        if (event.cancelable) event.preventDefault();
-      } else if (phase === "rejected") {
-        // Vertical scroll won: remove non-passive listener immediately so the
-        // rest of the scroll runs on the compositor with zero JS blocking.
-        window.removeEventListener("touchmove", onTouchMove);
+      const horizontal = applyMove({ id: activeTouchId, x: touch.clientX, y: touch.clientY });
+      if (horizontal && event.cancelable) {
+        event.preventDefault();
       }
     };
 
@@ -769,10 +842,13 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       const touch = findTouch(event.changedTouches, activeTouchId);
       if (!touch) return;
       const id = activeTouchId;
-      detachActiveTouch();
+      activeTouchId = null;
+      touchActive = false;
       lastTouchEndAt = performance.now();
       if (!subPageOpenRef.current) {
-        drawer.onPointerUp({ pointerId: id, clientX: touch.clientX, clientY: touch.clientY });
+        finishGesture(swipe.end({ id, x: touch.clientX, y: touch.clientY }));
+      } else {
+        swipe.reset();
       }
     };
 
@@ -780,81 +856,71 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       if (activeTouchId === null) return;
       const touch = findTouch(event.changedTouches, activeTouchId);
       const id = activeTouchId;
-      detachActiveTouch();
+      activeTouchId = null;
+      touchActive = false;
       lastTouchEndAt = performance.now();
       if (!subPageOpenRef.current) {
-        drawer.onPointerCancel({
-          pointerId: id,
-          clientX: touch?.clientX ?? 0,
-          clientY: touch?.clientY ?? 0,
-        });
+        finishGesture(swipe.cancel(touch ? touch.identifier : id));
+      } else {
+        swipe.reset();
       }
-    };
-
-    const onTouchStart = (event: TouchEvent) => {
-      if (event.touches.length !== 1 || activeTouchId !== null) return;
-      const touch = event.touches[0];
-      const accepted = beginCandidate(
-        { pointerId: touch.identifier, clientX: touch.clientX, clientY: touch.clientY },
-        event.target,
-      );
-      if (!accepted) return;
-      activeTouchId = touch.identifier;
-      touchActive = true;
-      window.addEventListener("touchmove", onTouchMove, { passive: false });
-      window.addEventListener("touchend", onTouchEnd, { passive: true });
-      window.addEventListener("touchcancel", onTouchCancel, { passive: true });
     };
 
     const shouldSkipPointer = (event: PointerEvent) =>
       touchActive || (event.pointerType === "touch" && performance.now() - lastTouchEndAt < TOUCH_POINTER_SUPPRESS_MS);
 
-    const pointerInput = (event: PointerEvent): DrawerPointerInput => ({
-      pointerId: event.pointerId,
-      clientX: event.clientX,
-      clientY: event.clientY,
-    });
-
     const onPointerDown = (event: PointerEvent) => {
       if (shouldSkipPointer(event)) return;
-      beginCandidate(pointerInput(event), event.target);
+      beginCandidate({ id: event.pointerId, x: event.clientX, y: event.clientY }, event.target);
     };
     const onPointerMove = (event: PointerEvent) => {
       if (shouldSkipPointer(event) || subPageOpenRef.current) return;
-      drawer.onPointerMove(pointerInput(event));
-      if (drawer.getState().dragging) swallowClick = true;
+      if (swipe.getActiveId() !== event.pointerId) return;
+      applyMove({ id: event.pointerId, x: event.clientX, y: event.clientY });
     };
     const onPointerUp = (event: PointerEvent) => {
       if (shouldSkipPointer(event) || subPageOpenRef.current) return;
-      drawer.onPointerUp(pointerInput(event));
+      if (swipe.getActiveId() !== event.pointerId) return;
+      finishGesture(swipe.end({ id: event.pointerId, x: event.clientX, y: event.clientY }));
     };
     const onPointerCancel = (event: PointerEvent) => {
       if (shouldSkipPointer(event) || subPageOpenRef.current) return;
-      drawer.onPointerCancel(pointerInput(event));
+      if (swipe.getActiveId() !== event.pointerId) return;
+      finishGesture(swipe.cancel(event.pointerId));
     };
     const onClick = (event: MouseEvent) => {
-      if (!swallowClick) return;
-      swallowClick = false;
+      if (swallowClickUntil === 0) return;
+      const now = performance.now();
+      const shouldSwallow = now <= swallowClickUntil;
+      swallowClickUntil = 0;
+      if (!shouldSwallow) return;
       event.stopPropagation();
       event.preventDefault();
     };
 
-    window.addEventListener("touchstart", onTouchStart, { passive: true });
+    const touchHost: EventTarget = rootRef.current ?? window;
+    touchHost.addEventListener("touchstart", onTouchStart as EventListener, { passive: true });
+    touchHost.addEventListener("touchmove", onTouchMove as EventListener, { passive: false });
+    touchHost.addEventListener("touchend", onTouchEnd as EventListener, { passive: true });
+    touchHost.addEventListener("touchcancel", onTouchCancel as EventListener, { passive: true });
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerCancel);
     window.addEventListener("click", onClick, true);
     return () => {
-      detachActiveTouch();
-      window.removeEventListener("touchstart", onTouchStart);
+      swipe.reset();
+      touchHost.removeEventListener("touchstart", onTouchStart as EventListener);
+      touchHost.removeEventListener("touchmove", onTouchMove as EventListener);
+      touchHost.removeEventListener("touchend", onTouchEnd as EventListener);
+      touchHost.removeEventListener("touchcancel", onTouchCancel as EventListener);
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerCancel);
       window.removeEventListener("click", onClick, true);
     };
-  }, [drawer, rootRef, stageRef]);
+  }, [holdDraggingIsolation, paintCompositorFrame, rootRef, setCloseInteractive, stageRef, startSpringSettle, swipe]);
 
   // Keyboard layer when the Settings Desk itself is on top (suspended while a
   // SettingsModal sub-page sits above it so Escape steps back inside the modal).
