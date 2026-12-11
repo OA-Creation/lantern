@@ -2,7 +2,7 @@ import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type P
 import { createPortal } from "react-dom";
 import { pushKeyLayer } from "../layer-stack";
 import { focusFirstElement, trapTabKey } from "../focus-trap";
-import { motionDuration } from "../motion";
+import { COMPOSITOR_CURVES, COMPOSITOR_TIMING, prefersReducedMotion } from "../motion";
 import { presencePortal } from "../presence";
 import { HALF_FRACTION, resolveSheetRelease, sheetDetentZone, sheetRecedeProgress, type SheetDetent } from "./bottom-sheet-drag";
 import { triggerHaptic } from "../../services/haptics";
@@ -112,12 +112,26 @@ export default function BottomSheet({
     if (open) {
       setPresent(true);
       setDetent(initialDetent);
-      const frame = requestAnimationFrame(() => requestAnimationFrame(() => setRaised(true)));
-      return () => cancelAnimationFrame(frame);
+      if (prefersReducedMotion()) {
+        setRaised(true);
+        return;
+      }
+      let innerFrame = 0;
+      const outerFrame = requestAnimationFrame(() => {
+        innerFrame = requestAnimationFrame(() => setRaised(true));
+      });
+      return () => {
+        cancelAnimationFrame(outerFrame);
+        cancelAnimationFrame(innerFrame);
+      };
     }
     setRaised(false);
     setDrag(null);
-    const timer = window.setTimeout(() => setPresent(false), motionDuration("travel"));
+    if (prefersReducedMotion()) {
+      setPresent(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setPresent(false), COMPOSITOR_TIMING.sheetExitMs);
     return () => window.clearTimeout(timer);
   }, [open, initialDetent]);
 
@@ -228,20 +242,38 @@ export default function BottomSheet({
   const dragHeight = geometry && detents ? geometry.height : undefined;
   const dragShift = geometry?.shift ?? 0;
 
+  const closing = !open && present;
   const heightClass = detents
     ? detent === "full" ? "h-[calc(100%-var(--spacing-safe-top)-12px)]" : "h-[55%]"
     : "max-h-[85vh]";
-  const transitionClass = drag
-    ? ""
-    : "transition-[translate,height] duration-[var(--motion-travel)] ease-[var(--spring-smooth)] motion-reduce:transition-none";
+  const scrimStyle = visible
+    ? {
+        backfaceVisibility: "hidden" as const,
+        transitionDuration: `${open ? COMPOSITOR_TIMING.scrimEnterMs : COMPOSITOR_TIMING.scrimExitMs}ms`,
+        transitionTimingFunction: COMPOSITOR_CURVES.linear,
+      }
+    : undefined;
+  const sheetStyle = {
+    height: dragHeight,
+    transform: `translate3d(0, ${raised ? `${dragShift}px` : "100%"}, 0)`,
+    backfaceVisibility: "hidden" as const,
+    transitionProperty: drag ? "none" : detents && open && raised ? "transform, height" : "transform",
+    transitionDuration: drag ? undefined : `${open ? COMPOSITOR_TIMING.sheetEnterMs : COMPOSITOR_TIMING.sheetExitMs}ms`,
+    transitionTimingFunction: drag ? undefined : open ? COMPOSITOR_CURVES.enter : COMPOSITOR_CURVES.exit,
+  };
 
   const sheet = (
     <div
       ref={scrimRef}
+      inert={closing}
+      style={scrimStyle}
       className={visible
-        ? `fixed inset-0 z-(--layer-popover) bg-overlay transition-opacity duration-[var(--motion-travel)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${raised ? "opacity-100" : "opacity-0"}`
+        ? `fixed inset-0 z-(--layer-popover) bg-overlay transition-opacity motion-reduce:transition-none ${closing ? "pointer-events-none" : ""} ${raised ? "opacity-100" : "opacity-0"}`
         : "hidden"}
-      onPointerDown={(event) => event.target === event.currentTarget && onClose()}
+      onPointerDown={(event) => {
+        if (!open) return;
+        if (event.target === event.currentTarget) onClose();
+      }}
     >
       <div
         ref={(node) => {
@@ -261,11 +293,8 @@ export default function BottomSheet({
         // the same defensive stopPropagation OptionMenu uses for the same reason,
         // now on `pointerdown` to match what those ancestors listen for.
         onPointerDown={(event) => event.stopPropagation()}
-        style={{
-          height: dragHeight,
-          translate: `0 ${raised ? `${dragShift}px` : "100%"}`,
-        }}
-        className={`absolute inset-x-0 bottom-0 flex ${heightClass} flex-col rounded-t-[20px] bg-bg-surface shadow-context ${transitionClass}${
+        style={sheetStyle}
+        className={`absolute inset-x-0 bottom-0 flex ${heightClass} flex-col rounded-t-[20px] bg-bg-surface shadow-context motion-reduce:transition-none${
           scroll ? "" : " overflow-hidden pb-[calc(var(--spacing-safe-bottom)+8px)]"
         }`}
       >

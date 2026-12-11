@@ -9,9 +9,30 @@ import {
   type RefObject,
 } from "react";
 import { pushKeyLayer } from "../layer-stack";
-import { presencePortal } from "../presence";
+import {
+  COMPOSITOR_CURVES,
+  COMPOSITOR_TIMING,
+  popoverEnterKeyframes,
+  popoverExitKeyframes,
+  type CompositorPresenceSpec,
+} from "../motion";
+import { presencePortal, usePresenceMotion, usePresenceState } from "../presence";
 import { schemeScopeOf, type SchemeScope } from "../color-scheme-scope";
 import { Check } from "../icons.ts";
+
+const POPOVER_MOTION: CompositorPresenceSpec = {
+  enter: {
+    keyframes: popoverEnterKeyframes(false),
+    reducedKeyframes: popoverEnterKeyframes(true),
+    durationMs: COMPOSITOR_TIMING.popoverEnterMs,
+    easing: COMPOSITOR_CURVES.enter,
+  },
+  exit: {
+    keyframes: popoverExitKeyframes(),
+    durationMs: COMPOSITOR_TIMING.popoverExitMs,
+    easing: COMPOSITOR_CURVES.exit,
+  },
+};
 
 export interface OptionMenuItem {
   value: string;
@@ -84,6 +105,8 @@ function menuBounds(anchor: HTMLElement, rect: DOMRect): { top: number; bottom: 
 export default function OptionMenu({ anchorRef, items, value, onSelect, onClose, minWidth = 0 }: OptionMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [menuStyle, setMenuStyle] = useState<CSSProperties>();
+  const closing = usePresenceState() === "closing";
+  usePresenceMotion(menuRef, POPOVER_MOTION, Boolean(menuStyle));
   // The trigger's colour scheme, class and colours together (see color-scheme-scope.ts).
   const [scope, setScope] = useState<SchemeScope>({ className: "", style: {} });
   const groupCount = new Set(items.map((item) => item.group).filter(Boolean)).size;
@@ -171,7 +194,7 @@ export default function OptionMenu({ anchorRef, items, value, onSelect, onClose,
       // sends after it. Stopping only the later event would leave the ancestor's
       // listener seeing the pointerdown first and closing before this fires.
       onPointerDown={(event) => event.stopPropagation()}
-      className={`motion-pop fixed z-(--layer-popover) surface-menu overflow-y-auto ${scope.className}`}
+      className={`fixed z-(--layer-popover) surface-menu overflow-y-auto ${closing ? "pointer-events-none" : ""} ${scope.className}`}
     >
       {items.map((item, index) => {
         const isActive = item.value === value;
@@ -190,7 +213,7 @@ export default function OptionMenu({ anchorRef, items, value, onSelect, onClose,
                 onClose();
               }}
               style={{ height: item.description ? OPTION_HEIGHT_DESCRIBED : OPTION_HEIGHT }}
-              className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-item)] px-2.5 text-body transition-colors ${
+              className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-item)] px-2.5 text-body transition-colors duration-[var(--motion-instant)] motion-reduce:transition-none ${
                 isActive ? "bg-accent-bg text-accent-text" : "text-text-primary hover:bg-bg-input"
               }`}
             >

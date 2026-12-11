@@ -21,7 +21,7 @@ export function ToggleTrack({ checked, size = "md" }: { checked: boolean; size?:
   return (
     <span
       aria-hidden="true"
-      className={`relative block shrink-0 overflow-hidden rounded-full transition-colors duration-[var(--motion-fast)] ${s.track} ${checked ? "bg-accent" : "bg-border"}`}
+      className={`relative block shrink-0 overflow-hidden rounded-full transition-colors duration-[var(--motion-fast)] motion-reduce:transition-none ${s.track} ${checked ? "bg-accent" : "bg-border"}`}
     >
       <span
         className={`absolute left-0.5 top-0.5 rounded-full bg-white shadow transition-transform duration-[var(--motion-fast)] ease-[var(--spring-bouncy)] motion-reduce:transition-none ${s.knob} ${

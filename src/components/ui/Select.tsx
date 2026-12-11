@@ -53,11 +53,11 @@ export default function Select({ label, value, onChange, options, className = ""
         className={
           variant === "toolbar"
             ? "toolbar-search w-full justify-between text-body font-medium text-text-primary cursor-pointer"
-            : "w-full h-9 bg-bg-input rounded-full px-3.5 text-body font-medium text-text-primary flex items-center justify-between cursor-pointer border border-transparent hover:border-border transition-colors"
+            : "w-full h-9 bg-bg-input rounded-full px-3.5 text-body font-medium text-text-primary flex items-center justify-between cursor-pointer border border-transparent hover:border-border transition-colors duration-[var(--motion-instant)] motion-reduce:transition-none"
         }
       >
         <span className="min-w-0 truncate text-left">{selected?.label ?? placeholder}</span>
-        <ChevronDown size={16} className={`shrink-0 text-text-muted transition-transform ${open ? "rotate-180" : ""}`} />
+        <ChevronDown size={16} className={`shrink-0 text-text-muted transition-transform duration-[var(--motion-instant)] motion-reduce:transition-none ${open ? "rotate-180" : ""}`} />
       </button>
 
       {isTouch ? (
