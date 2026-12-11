@@ -24,6 +24,7 @@ import DensityHelpDialog from "./DensityHelpDialog";
 import SelectionMenuSettings from "./SelectionMenuSettings";
 import MarkerStyleSettings from "./MarkerStyleSettings";
 import ReaderBindingsSettings from "./ReaderBindingsSettings";
+import TouchGesturesSettings from "./TouchGesturesSettings";
 import ConfirmDialog from "./ConfirmDialog";
 import Row, { SettingsGroup } from "./SettingsRow";
 import DetailedHint from "../ui/DetailedHint";
@@ -46,6 +47,7 @@ import {
 import { notifyReadingAssistanceSettingsChanged } from "../reading-assistance-events";
 import { openSettings } from "../settings-open";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
+import { useIsMobileShell } from "../../hooks/useIsMobileShell";
 import {
   addPendingWrites,
   appliedSnapshot,
@@ -155,6 +157,19 @@ const REHYDRATION_GROUPS: readonly RehydrationGroup[] = [
 
 const REHYDRATION_KEYS = REHYDRATION_GROUPS.flatMap((group) => [...group.keys]);
 
+const MOBILE_INTERACTION_COPY = {
+  zh: {
+    groupLabel: "点词",
+    tapLookupLabel: "轻点查词",
+    privacyHint: "轻点单词后会向有道词典查释义；同一个词这次运行只查一次。",
+  },
+  en: {
+    groupLabel: "Tapping a word",
+    tapLookupLabel: "Tap to look up",
+    privacyHint: "Tapping a word sends a request to Youdao Dictionary for its definition; the same word is only requested once per session.",
+  },
+} as const;
+
 function resolveFollowingSources(config: CardDesignConfigV1): CardDesignConfigV1 {
   const cards = { ...config.cards };
   for (const kind of ["word", "phrase", "passage"] as LearningCardKind[]) {
@@ -195,6 +210,9 @@ export default function ToolsSettings({
 }: ToolsSettingsProps) {
   const { t, i18n } = useTranslation();
   const isNarrow = useIsNarrow();
+  const isMobileTouch = useIsMobileShell();
+  const isZh = (i18n.language || "").toLowerCase().startsWith("zh");
+  const mobileInteractionCopy = isZh ? MOBILE_INTERACTION_COPY.zh : MOBILE_INTERACTION_COPY.en;
   // The card and menu designers open with their preview beside them; the
   // other panes have none. Reset whenever Settings moves to another pane.
   const [previewOpen, setPreviewOpen] = useState(view === "cards" || view === "menu");
@@ -491,15 +509,23 @@ export default function ToolsSettings({
       {view === "interaction" && (
         <div className="w-full">
           <SettingsGroup
-            label={t("settings.lookup.groupClick")}
-            footnote={<DetailedHint detail={[t("dictionary.privacyToggleHint"), t("settings.tools.interaction.tripleClickHint")].join("\n")} />}
+            label={isMobileTouch ? mobileInteractionCopy.groupLabel : t("settings.lookup.groupClick")}
+            footnote={(
+              <DetailedHint
+                detail={
+                  isMobileTouch
+                    ? mobileInteractionCopy.privacyHint
+                    : [t("dictionary.privacyToggleHint"), t("settings.tools.interaction.tripleClickHint")].join("\n")
+                }
+              />
+            )}
           >
             <Row
-              title={t("dictionary.privacyToggleLabel")}
+              title={isMobileTouch ? mobileInteractionCopy.tapLookupLabel : t("dictionary.privacyToggleLabel")}
               hint={t("settings.lookup.clickHint")}
               control={
                 <Toggle
-                  label={t("dictionary.privacyToggleLabel")}
+                  label={isMobileTouch ? mobileInteractionCopy.tapLookupLabel : t("dictionary.privacyToggleLabel")}
                   checked={dictionaryLookupEnabled}
                   onChange={(enabled) => {
                     setDictionaryLookupEnabled(enabled);
@@ -508,11 +534,10 @@ export default function ToolsSettings({
                 />
               }
             />
-            {/* Below the breakpoint the reader ignores dblclick outright (each tap
-                already got its own answer from the single-tap handler), so this
-                row would be a switch that changes nothing. Same width test as the
-                guard in the reader, so the two can't drift apart. */}
-            {!isNarrow && (
+            {/* Below the breakpoint (or on mobile touch handhelds) the reader
+                uses touch gestures rather than mouse double/triple clicks and
+                has no desktop keyboard shortcuts in the selection menu. */}
+            {!isNarrow && !isMobileTouch && (
               <Row
                 title={t("settings.lookup.doubleClick")}
                 hint={t("settings.lookup.doubleClickHint")}
@@ -533,53 +558,58 @@ export default function ToolsSettings({
               />
             )}
             {/* One dropdown for the two keys it always was: 关闭 writes the
-                switch off and leaves the scope as it was. */}
-            <Row
-              title={t("settings.lookup.tripleClick")}
-              control={
-                <Select
-                  className={ROW_CONTROL_WIDTH}
-                  value={tripleClickQuickSelect ? tripleClickScope : "off"}
-                  onChange={(choice) => {
-                    if (choice === "off") {
-                      setTripleClickQuickSelect(false);
-                      persistLegacy("triple_click_quick_select", "false");
-                      return;
-                    }
-                    if (!tripleClickQuickSelect && readerBindings.some((binding) => binding.trigger === "mouse:triple")) {
-                      showSavedToast(t("settings.tools.bindings.tripleClickConflictReverse"));
-                      return;
-                    }
-                    setTripleClickScope(parseTripleClickScope(choice));
-                    persistLegacy("triple_click_scope", choice);
-                    if (!tripleClickQuickSelect) {
-                      setTripleClickQuickSelect(true);
-                      persistLegacy("triple_click_quick_select", "true");
-                    }
-                  }}
-                  options={[
-                    ...TRIPLE_CLICK_SCOPES.map((scope) => ({
-                      value: scope as string,
-                      label: t(`settings.tools.interaction.tripleClickScope.${scope}`),
-                    })),
-                    { value: "off", label: t("settings.lookup.tripleClickOff") },
-                  ]}
-                />
-              }
-            />
-            <Row
-              title={t("settings.lookup.menuShortcuts")}
-              control={
-                <Toggle
-                  label={t("settings.lookup.menuShortcuts")}
-                  checked={showMenuShortcuts}
-                  onChange={(enabled) => {
-                    setShowMenuShortcuts(enabled);
-                    persistLegacy(SHOW_MENU_SHORTCUTS_SETTING_KEY, String(enabled));
-                  }}
-                />
-              }
-            />
+                switch off and leaves the scope as it was. Desktop-only: touch
+                handhelds use long-press selection rather than mouse triple-click. */}
+            {!isMobileTouch && (
+              <Row
+                title={t("settings.lookup.tripleClick")}
+                control={
+                  <Select
+                    className={ROW_CONTROL_WIDTH}
+                    value={tripleClickQuickSelect ? tripleClickScope : "off"}
+                    onChange={(choice) => {
+                      if (choice === "off") {
+                        setTripleClickQuickSelect(false);
+                        persistLegacy("triple_click_quick_select", "false");
+                        return;
+                      }
+                      if (!tripleClickQuickSelect && readerBindings.some((binding) => binding.trigger === "mouse:triple")) {
+                        showSavedToast(t("settings.tools.bindings.tripleClickConflictReverse"));
+                        return;
+                      }
+                      setTripleClickScope(parseTripleClickScope(choice));
+                      persistLegacy("triple_click_scope", choice);
+                      if (!tripleClickQuickSelect) {
+                        setTripleClickQuickSelect(true);
+                        persistLegacy("triple_click_quick_select", "true");
+                      }
+                    }}
+                    options={[
+                      ...TRIPLE_CLICK_SCOPES.map((scope) => ({
+                        value: scope as string,
+                        label: t(`settings.tools.interaction.tripleClickScope.${scope}`),
+                      })),
+                      { value: "off", label: t("settings.lookup.tripleClickOff") },
+                    ]}
+                  />
+                }
+              />
+            )}
+            {!isMobileTouch && (
+              <Row
+                title={t("settings.lookup.menuShortcuts")}
+                control={
+                  <Toggle
+                    label={t("settings.lookup.menuShortcuts")}
+                    checked={showMenuShortcuts}
+                    onChange={(enabled) => {
+                      setShowMenuShortcuts(enabled);
+                      persistLegacy(SHOW_MENU_SHORTCUTS_SETTING_KEY, String(enabled));
+                    }}
+                  />
+                }
+              />
+            )}
           </SettingsGroup>
           {dictionaryLookupEnabled && <OfflineDictionarySettings />}
         </div>
@@ -587,21 +617,25 @@ export default function ToolsSettings({
 
       {view === "bindings" && (
         <div>
-          <ReaderBindingsSettings
-            value={readerBindings}
-            config={config}
-            doubleClickEnabled={doubleClickQuickLookup}
-            tripleClickEnabled={tripleClickQuickSelect}
-            previousPageBinding={settings.previous_page_binding || "key:ArrowLeft"}
-            nextPageBinding={settings.next_page_binding || "key:ArrowRight"}
-            onChange={(bindings) => {
-              setReaderBindings(bindings);
-              queueSave(
-                { [READER_BINDINGS_SETTING_KEY]: JSON.stringify({ version: 1, bindings }) },
-                t("settings.tools.bindings.savedToast"),
-              );
-            }}
-          />
+          {isMobileTouch ? (
+            <TouchGesturesSettings />
+          ) : (
+            <ReaderBindingsSettings
+              value={readerBindings}
+              config={config}
+              doubleClickEnabled={doubleClickQuickLookup}
+              tripleClickEnabled={tripleClickQuickSelect}
+              previousPageBinding={settings.previous_page_binding || "key:ArrowLeft"}
+              nextPageBinding={settings.next_page_binding || "key:ArrowRight"}
+              onChange={(bindings) => {
+                setReaderBindings(bindings);
+                queueSave(
+                  { [READER_BINDINGS_SETTING_KEY]: JSON.stringify({ version: 1, bindings }) },
+                  t("settings.tools.bindings.savedToast"),
+                );
+              }}
+            />
+          )}
         </div>
       )}
 
@@ -617,7 +651,7 @@ export default function ToolsSettings({
                 label: t(`settings.tools.cardKind.${kind}`),
               }))}
             />
-            {!previewOpen && (
+            {!isMobileTouch && !isNarrow && !previewOpen && (
               <button
                 type="button"
                 onClick={() => setPreviewOpen(true)}
@@ -670,7 +704,7 @@ export default function ToolsSettings({
                 label: t(`settings.tools.cardKind.${kind}`),
               }))}
             />
-            {!previewOpen && (
+            {!isMobileTouch && !isNarrow && !previewOpen && (
               <button
                 type="button"
                 onClick={() => setPreviewOpen(true)}
