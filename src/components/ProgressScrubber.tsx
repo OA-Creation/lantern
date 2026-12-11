@@ -161,8 +161,12 @@ export default function ProgressScrubber({
       className="group relative w-full cursor-pointer touch-none py-1.5 touch:py-5"
     >
       <div
-        className={`relative w-full rounded-full transition-[height] duration-150 motion-reduce:transition-none ${
-          isDragging || raised ? "h-1.5" : "h-px touch:h-1.5 group-hover:h-1.5 group-focus-visible:h-1.5"
+        className={`relative w-full rounded-full ${
+          raised
+            ? "h-1.5"
+            : `transition-[height] duration-150 motion-reduce:transition-none ${
+                isDragging ? "h-1.5" : "h-px touch:h-1.5 group-hover:h-1.5 group-focus-visible:h-1.5"
+              }`
         } bg-progress-track`}
       >
         <div
@@ -179,8 +183,12 @@ export default function ProgressScrubber({
         ))}
         <div
           aria-hidden="true"
-          className={`absolute top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full opacity-0 transition-opacity duration-150 motion-reduce:transition-none touch:opacity-100 group-hover:opacity-100 group-focus-visible:opacity-100 ${
-            isDragging || raised ? "opacity-100" : ""
+          className={`absolute top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full ${
+            raised
+              ? "opacity-100"
+              : `transition-opacity duration-150 motion-reduce:transition-none touch:opacity-100 group-hover:opacity-100 group-focus-visible:opacity-100 ${
+                  isDragging ? "opacity-100" : "opacity-0"
+                }`
           }`}
           style={{
             left: `${clampPercent(currentFraction * 100)}%`,
