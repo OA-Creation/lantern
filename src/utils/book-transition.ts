@@ -18,6 +18,12 @@ export const BOOK_TRANSITION_TARGET: CSSProperties = { viewTransitionName: BOOK_
 
 export type BookCoverSource = "continue" | "grid" | "list";
 
+export interface BookCoverSnapshot {
+  coverSrc: string | null;
+  title: string;
+  borderRadius: string;
+}
+
 export interface BookOpenOrigin {
   bookId: string;
   source: BookCoverSource | null;
@@ -25,6 +31,8 @@ export interface BookOpenOrigin {
 
 let namedElement: HTMLElement | null = null;
 let lastOpenedOrigin: BookOpenOrigin | null = null;
+const coverSnapshotCache = new Map<string, BookCoverSnapshot>();
+let warmedCoverImage: HTMLImageElement | null = null;
 
 function parseCoverSource(raw: string | undefined): BookCoverSource | null {
   return raw === "continue" || raw === "grid" || raw === "list" ? raw : null;
@@ -34,6 +42,34 @@ function assignTransitionName(element: HTMLElement | null, name: string): void {
   if (namedElement && namedElement !== element) namedElement.style.viewTransitionName = "";
   namedElement = element;
   if (element) element.style.viewTransitionName = name;
+}
+
+function warmCoverImage(src: string | null): void {
+  if (!src || typeof Image === "undefined") return;
+  try {
+    const img = new Image();
+    img.decoding = "sync";
+    img.src = src;
+    warmedCoverImage = img;
+  } catch {
+    warmedCoverImage = null;
+  }
+}
+
+export function setBookCoverSnapshot(bookId: string, snapshot: BookCoverSnapshot): void {
+  if (!bookId) return;
+  coverSnapshotCache.set(bookId, snapshot);
+  warmCoverImage(snapshot.coverSrc);
+}
+
+export function getBookCoverSnapshot(bookId: string): BookCoverSnapshot | null {
+  if (!bookId) return null;
+  return coverSnapshotCache.get(bookId) ?? null;
+}
+
+/** Diagnostic / test helper: references the most recently pre-warmed cover image. */
+export function getWarmedCoverImageSrc(): string | null {
+  return warmedCoverImage?.src ?? null;
 }
 
 export function setLastOpenedBookOrigin(bookId: string, source: BookCoverSource | null): void {
@@ -93,6 +129,11 @@ export function nameBookCover(cover: HTMLElement | null): void {
       bookId,
       source: parseCoverSource(cover.dataset.coverSource),
     };
+    const img = cover.querySelector<HTMLImageElement>("img");
+    const coverSrc = img?.currentSrc || img?.getAttribute("src") || null;
+    const title = img?.alt || cover.textContent?.trim() || "";
+    const borderRadius = typeof getComputedStyle === "function" ? getComputedStyle(cover).borderRadius : "";
+    setBookCoverSnapshot(bookId, { coverSrc, title, borderRadius });
   }
   assignTransitionName(cover, BOOK_COVER_LIFT_NAME);
 }
@@ -110,11 +151,12 @@ export function nameReaderPage(): void {
 }
 
 /**
- * Name the cover of `bookId` that is on screen now, for `book-close` to land
- * on. Respects the origin card the book was opened from (Q3). Returns whether
- * a visible target cover was found.
+ * Finds the visible shelf/continue cover element for `bookId`, respecting the
+ * exact origin card the book was opened from (Q3). Returns `null` when that
+ * origin is scrolled off-screen or not mounted on this route.
  */
-export function nameCoverOf(bookId: string): boolean {
+export function findCloseCoverElement(bookId: string): HTMLElement | null {
+  if (!bookId || typeof document === "undefined") return null;
   const covers = Array.from(
     document.querySelectorAll<HTMLElement>(`[data-book-cover="${CSS.escape(bookId)}"]`),
   );
@@ -124,9 +166,18 @@ export function nameCoverOf(bookId: string): boolean {
     source: el.dataset.coverSource ?? null,
     visible: isRectInViewport(el.getBoundingClientRect(), window.innerWidth, window.innerHeight),
   }));
-  const target = pickCloseCoverTarget(candidates, preferredSource);
+  return pickCloseCoverTarget(candidates, preferredSource)?.el ?? null;
+}
+
+/**
+ * Name the cover of `bookId` that is on screen now, for `book-close` to land
+ * on. Respects the origin card the book was opened from (Q3). Returns whether
+ * a visible target cover was found.
+ */
+export function nameCoverOf(bookId: string): boolean {
+  const target = findCloseCoverElement(bookId);
   if (target) {
-    assignTransitionName(target.el, BOOK_TRANSITION_NAME);
+    assignTransitionName(target, BOOK_TRANSITION_NAME);
     return true;
   }
   assignTransitionName(null, "");

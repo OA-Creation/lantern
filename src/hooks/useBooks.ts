@@ -62,7 +62,13 @@ interface BookPage {
   total: number;
 }
 
-export function useBooks(filter?: string, search?: string, collectionId?: string, sort?: "recent" | "manual") {
+export function useBooks(
+  filter?: string,
+  search?: string,
+  collectionId?: string,
+  sort?: "recent" | "manual",
+  options?: { deferCachedRefresh?: boolean },
+) {
   // Stale-while-revalidate cache attached to the hook itself (so single-window
   // returns from `/reader/:id` render the shelf and target cover on the very
   // first commit instead of freezing `book-close` behind an async `list_books`
@@ -154,9 +160,12 @@ export function useBooks(filter?: string, search?: string, collectionId?: string
     });
   }, [queryKey]);
 
+  const deferCachedRefresh = Boolean(options?.deferCachedRefresh);
   useEffect(() => {
+    const hasCached = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache)?.has(queryKey) ?? false;
+    if (deferCachedRefresh && hasCached) return;
     void refresh();
-  }, [refresh]);
+  }, [refresh, deferCachedRefresh, queryKey]);
 
   useCoverThumbsReady((ready) => setBooks((current) => {
     const next = withCoverThumbs(current, ready);

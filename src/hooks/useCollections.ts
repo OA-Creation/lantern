@@ -10,12 +10,16 @@ export interface Collection {
   updated_at: number;
 }
 
-export function useCollections() {
-  const [collections, setCollections] = useState<Collection[]>([]);
+let cachedCollections: Collection[] | null = null;
+
+export function useCollections(options?: { deferInitialRefresh?: boolean }) {
+  const [collections, setCollections] = useState<Collection[]>(() => cachedCollections ?? []);
+  const deferInitialRefresh = Boolean(options?.deferInitialRefresh);
 
   const refresh = useCallback(async () => {
     try {
       const result = await invoke<Collection[]>("list_collections");
+      cachedCollections = result;
       setCollections(result);
     } catch (err) {
       console.error("Failed to load collections:", err);
@@ -23,23 +27,36 @@ export function useCollections() {
   }, []);
 
   useEffect(() => {
+    if (deferInitialRefresh) return;
     refresh();
-  }, [refresh]);
+  }, [refresh, deferInitialRefresh]);
 
   const create = useCallback(async (name: string) => {
     const collection = await invoke<Collection>("create_collection", { name });
-    setCollections((prev) => [...prev, collection]);
+    setCollections((prev) => {
+      const next = [...prev, collection];
+      cachedCollections = next;
+      return next;
+    });
     return collection;
   }, []);
 
   const rename = useCallback(async (id: string, name: string) => {
     await invoke("rename_collection", { id, name });
-    setCollections((prev) => prev.map((c) => c.id === id ? { ...c, name } : c));
+    setCollections((prev) => {
+      const next = prev.map((c) => c.id === id ? { ...c, name } : c);
+      cachedCollections = next;
+      return next;
+    });
   }, []);
 
   const remove = useCallback(async (id: string) => {
     await invoke("delete_collection", { id });
-    setCollections((prev) => prev.filter((c) => c.id !== id));
+    setCollections((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      cachedCollections = next;
+      return next;
+    });
   }, []);
 
   const addBook = useCallback(async (collectionId: string, bookId: string) => {
@@ -56,7 +73,9 @@ export function useCollections() {
     await invoke("reorder_collections", { ids });
     setCollections((prev) => {
       const map = new Map(prev.map((c) => [c.id, c]));
-      return ids.map((id, i) => ({ ...map.get(id)!, sort_order: i }));
+      const next = ids.map((id, i) => ({ ...map.get(id)!, sort_order: i }));
+      cachedCollections = next;
+      return next;
     });
   }, []);
 
