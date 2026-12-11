@@ -11,6 +11,8 @@ import {
 } from "../reader-bindings";
 import type { CardDesignConfigV1 } from "../learning-card";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
+import { useIsMobileShell } from "../../hooks/useIsMobileShell";
+import TouchGesturesSettings from "./TouchGesturesSettings";
 import Button from "../ui/Button";
 import Select from "../ui/Select";
 
@@ -35,6 +37,7 @@ export default function ReaderBindingsSettings({
 }: ReaderBindingsSettingsProps) {
   const { t, i18n } = useTranslation();
   const isNarrow = useIsNarrow();
+  const isMobileTouch = useIsMobileShell();
   const [recording, setRecording] = useState<number | null>(null);
   const [errors, setErrors] = useState<Record<number, string>>({});
   const [draftAction, setDraftAction] = useState<ReaderActionId>("translate");
@@ -51,7 +54,7 @@ export default function ReaderBindingsSettings({
   }, [config.selectionMenus, t]);
 
   useEffect(() => {
-    if (recording === null) return;
+    if (isMobileTouch || recording === null) return;
     const handler = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -83,7 +86,11 @@ export default function ReaderBindingsSettings({
     };
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [nextPageBinding, onChange, previousPageBinding, recording, t, value]);
+  }, [isMobileTouch, nextPageBinding, onChange, previousPageBinding, recording, t, value]);
+
+  if (isMobileTouch) {
+    return <TouchGesturesSettings />;
+  }
 
   // Both click gestures have a built-in meaning that has to be turned off before
   // they can carry an action, so the button, the guard and the error read the
