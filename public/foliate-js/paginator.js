@@ -544,6 +544,354 @@ export const computeCurlGeometry = ({
     }
 }
 
+// LANTERN: 1:1 inert cover/curl mirror synchronization helpers.
+// The live chapter document is mutated after initial load by Lantern's reader
+// typography, font-face installers, dark-media guard, word marks, pregloss
+// ruby wrappers, Chinese sentence-gloss `::before` lines, dual-track weave,
+// and potentially CSSOM `insertRule()` / `adoptedStyleSheets`. Mirroring all
+// active stylesheets (preserving cascade order and keeping loaded `<link>` and
+// `@font-face` `<style>` nodes in place), `<html>`/`<body>` attributes, and
+// live body DOM keeps `#cover-layer` 0.00px pixel-identical to the live iframe.
+const hashMirrorString = str => {
+    let h = 2166136261
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i)
+        h = Math.imul(h, 16777619)
+    }
+    return (h >>> 0).toString(36)
+}
+
+export const serializeStyleSheetRules = sheet => {
+    if (!sheet) return null
+    try {
+        const rules = sheet.cssRules
+        if (!rules) return null
+        const parts = []
+        for (let i = 0; i < rules.length; i++) {
+            const text = rules[i]?.cssText
+            if (text) parts.push(text)
+        }
+        return parts.join('\n')
+    } catch {
+        return null
+    }
+}
+
+export const serializeStyleElementCss = styleEl => {
+    if (!styleEl) return ''
+    const rawText = typeof styleEl.textContent === 'string' ? styleEl.textContent : ''
+    let sheet = null
+    try {
+        sheet = styleEl.sheet ?? null
+    } catch {
+        sheet = null
+    }
+    const cssomText = serializeStyleSheetRules(sheet)
+    if (cssomText !== null) {
+        if (cssomText.length > 0 || rawText.trim().length === 0) return cssomText
+    }
+    return rawText
+}
+
+export const syncElementAttributes = (sourceEl, targetEl) => {
+    if (!sourceEl || !targetEl) return
+    const keep = new Set()
+    const attrs = sourceEl.attributes
+    if (attrs) {
+        for (let i = 0; i < attrs.length; i++) {
+            const attr = attrs[i]
+            if (!attr) continue
+            const ns = attr.namespaceURI || null
+            const key = ns ? `${ns}\0${attr.localName || attr.name}` : attr.name
+            keep.add(key)
+            try {
+                if (ns && typeof targetEl.setAttributeNS === 'function') {
+                    const cur = typeof targetEl.getAttributeNS === 'function'
+                        ? targetEl.getAttributeNS(ns, attr.localName || attr.name)
+                        : null
+                    if (cur !== attr.value) targetEl.setAttributeNS(ns, attr.name, attr.value)
+                } else if (targetEl.getAttribute(attr.name) !== attr.value) {
+                    targetEl.setAttribute(attr.name, attr.value)
+                }
+            } catch {
+                // Ignore read-only XML namespace declarations on XHTML roots.
+            }
+        }
+    }
+    const targetAttrs = targetEl.attributes ? Array.from(targetEl.attributes) : []
+    for (let i = 0; i < targetAttrs.length; i++) {
+        const attr = targetAttrs[i]
+        if (!attr) continue
+        const ns = attr.namespaceURI || null
+        const key = ns ? `${ns}\0${attr.localName || attr.name}` : attr.name
+        if (!keep.has(key)) {
+            try {
+                if (ns && typeof targetEl.removeAttributeNS === 'function') {
+                    targetEl.removeAttributeNS(ns, attr.localName || attr.name)
+                } else {
+                    targetEl.removeAttribute(attr.name)
+                }
+            } catch {}
+        }
+    }
+}
+
+const elementAttrSignature = el => {
+    const attrs = el?.attributes
+    if (!attrs || attrs.length === 0) return ''
+    const pairs = []
+    for (let i = 0; i < attrs.length; i++) {
+        const a = attrs[i]
+        if (!a) continue
+        pairs.push(`${a.name}=${a.value}`)
+    }
+    pairs.sort()
+    return pairs.join('\0')
+}
+
+const isStylesheetLink = el =>
+    el?.nodeType === 1
+    && String(el.localName || el.tagName || '').toLowerCase() === 'link'
+    && /\bstylesheet\b/i.test(el.getAttribute?.('rel') || '')
+
+const isStyleElement = el =>
+    el?.nodeType === 1
+    && String(el.localName || el.tagName || '').toLowerCase() === 'style'
+
+const stylesheetLinkKey = el =>
+    `${el.getAttribute?.('href') || ''}\0${el.getAttribute?.('media') || ''}`
+
+const precedesInDocument = (a, b) =>
+    typeof a?.compareDocumentPosition === 'function'
+    && Boolean(a.compareDocumentPosition(b) & 4)
+
+export const syncDocumentStyles = (liveDoc, mirrorDoc) => {
+    if (!liveDoc || !mirrorDoc) return
+
+    // 1. Reconcile <head> <link rel="stylesheet"> and <style> in exact cascade order,
+    //    keeping already-loaded <link> and unchanged @font-face <style> nodes in place.
+    if (liveDoc.head && mirrorDoc.head) {
+        const mirrorHead = mirrorDoc.head
+        const existingLinks = new Map()
+        const existingStylesByExact = new Map()
+        const existingStylesById = new Map()
+        const allExisting = []
+
+        const mirrorChildren = mirrorHead.children || []
+        for (let i = 0; i < mirrorChildren.length; i++) {
+            const el = mirrorChildren[i]
+            if (isStylesheetLink(el)) {
+                allExisting.push(el)
+                const k = stylesheetLinkKey(el)
+                const bucket = existingLinks.get(k)
+                if (bucket) bucket.push(el)
+                else existingLinks.set(k, [el])
+            } else if (isStyleElement(el)) {
+                allExisting.push(el)
+                const exactKey = `${serializeStyleElementCss(el)}\0${elementAttrSignature(el)}`
+                const bucket = existingStylesByExact.get(exactKey)
+                if (bucket) bucket.push(el)
+                else existingStylesByExact.set(exactKey, [el])
+                const id = el.getAttribute?.('id')
+                if (id && !existingStylesById.has(id)) existingStylesById.set(id, el)
+            }
+        }
+
+        const claimed = new Set()
+        const takeFrom = (map, key) => {
+            const bucket = map.get(key)
+            if (!bucket) return null
+            while (bucket.length > 0) {
+                const candidate = bucket.shift()
+                if (!claimed.has(candidate)) {
+                    claimed.add(candidate)
+                    return candidate
+                }
+            }
+            return null
+        }
+
+        const desired = []
+        const liveChildren = liveDoc.head.children || []
+        for (let i = 0; i < liveChildren.length; i++) {
+            const el = liveChildren[i]
+            if (isStylesheetLink(el)) {
+                let target = takeFrom(existingLinks, stylesheetLinkKey(el))
+                if (!target) target = mirrorDoc.createElement('link')
+                syncElementAttributes(el, target)
+                target.disabled = Boolean(el.disabled || el.sheet?.disabled)
+                desired.push(target)
+            } else if (isStyleElement(el)) {
+                const css = serializeStyleElementCss(el)
+                const exactKey = `${css}\0${elementAttrSignature(el)}`
+                let target = takeFrom(existingStylesByExact, exactKey)
+                if (!target) {
+                    const id = el.getAttribute?.('id')
+                    const byId = id ? existingStylesById.get(id) : null
+                    if (byId && !claimed.has(byId)) {
+                        claimed.add(byId)
+                        target = byId
+                    } else {
+                        target = mirrorDoc.createElement('style')
+                    }
+                    syncElementAttributes(el, target)
+                    if (target.textContent !== css) target.textContent = css
+                }
+                target.disabled = Boolean(el.disabled || el.sheet?.disabled)
+                desired.push(target)
+            }
+        }
+
+        const desiredSet = new Set(desired)
+        for (let i = 0; i < allExisting.length; i++) {
+            if (!desiredSet.has(allExisting[i])) allExisting[i].remove()
+        }
+
+        for (let i = desired.length - 1; i >= 0; i--) {
+            const node = desired[i]
+            const next = i + 1 < desired.length ? desired[i + 1] : null
+            const alreadyInOrder = node.parentNode === mirrorHead
+                && (next === null || precedesInDocument(node, next))
+            if (!alreadyInOrder) mirrorHead.insertBefore(node, next)
+        }
+    }
+
+    // 2. Mirror <style> nodes placed directly under documentElement (when head was
+    //    absent) and liveDoc.adoptedStyleSheets (author-origin rules after document CSS).
+    if (liveDoc.documentElement && mirrorDoc.documentElement) {
+        const root = mirrorDoc.documentElement
+        const extraStyles = []
+        const liveRootChildren = liveDoc.documentElement.children || []
+        for (let i = 0; i < liveRootChildren.length; i++) {
+            const el = liveRootChildren[i]
+            if (!isStyleElement(el) || el.disabled || el.sheet?.disabled) continue
+            const css = serializeStyleElementCss(el)
+            if (css) extraStyles.push({ marker: 'root', css, media: el.getAttribute?.('media') || '' })
+        }
+        const adopted = liveDoc.adoptedStyleSheets
+        if (adopted && adopted.length > 0) {
+            for (let i = 0; i < adopted.length; i++) {
+                const sheet = adopted[i]
+                if (!sheet || sheet.disabled) continue
+                const css = serializeStyleSheetRules(sheet)
+                if (css) extraStyles.push({ marker: 'adopted', css, media: sheet.media?.mediaText || '' })
+            }
+        }
+
+        const existingExtras = Array.from(root.children || []).filter(
+            el => isStyleElement(el) && el.hasAttribute?.('data-lantern-cover-extra-style'),
+        )
+        const reused = new Set()
+        const desiredExtras = []
+        for (let i = 0; i < extraStyles.length; i++) {
+            const entry = extraStyles[i]
+            let target = existingExtras.find(
+                el => !reused.has(el)
+                    && el.getAttribute('data-lantern-cover-extra-style') === entry.marker
+                    && (el.getAttribute('media') || '') === entry.media
+                    && el.textContent === entry.css,
+            )
+            if (target) {
+                reused.add(target)
+            } else {
+                target = mirrorDoc.createElement('style')
+                target.setAttribute('data-lantern-cover-extra-style', entry.marker)
+                if (entry.media) target.setAttribute('media', entry.media)
+                target.textContent = entry.css
+            }
+            desiredExtras.push(target)
+        }
+
+        const desiredExtraSet = new Set(desiredExtras)
+        for (let i = 0; i < existingExtras.length; i++) {
+            if (!desiredExtraSet.has(existingExtras[i])) existingExtras[i].remove()
+        }
+        for (let i = desiredExtras.length - 1; i >= 0; i--) {
+            const node = desiredExtras[i]
+            const next = i + 1 < desiredExtras.length ? desiredExtras[i + 1] : null
+            const afterBody = !mirrorDoc.body || precedesInDocument(mirrorDoc.body, node)
+            const alreadyInOrder = node.parentNode === root
+                && afterBody
+                && (next === null || precedesInDocument(node, next))
+            if (!alreadyInOrder) root.insertBefore(node, next)
+        }
+    }
+}
+
+export const syncDocumentBody = (liveDoc, mirrorDoc) => {
+    if (!liveDoc?.body || !mirrorDoc?.body) return
+    syncElementAttributes(liveDoc.body, mirrorDoc.body)
+    const frag = mirrorDoc.createDocumentFragment()
+    const children = liveDoc.body.childNodes || []
+    for (let i = 0; i < children.length; i++) {
+        const child = children[i]
+        if (child.nodeType === 1 && String(child.localName || child.tagName || '').toLowerCase() === 'script') {
+            continue
+        }
+        frag.appendChild(
+            typeof mirrorDoc.importNode === 'function'
+                ? mirrorDoc.importNode(child, true)
+                : child.cloneNode(true),
+        )
+    }
+    mirrorDoc.body.replaceChildren(frag)
+    // Capture CSSOM insertRule() mutations on any <style> nested inside <body>.
+    const liveBodyStyles = typeof liveDoc.body.querySelectorAll === 'function'
+        ? liveDoc.body.querySelectorAll('style')
+        : []
+    if (liveBodyStyles.length > 0 && typeof mirrorDoc.body.querySelectorAll === 'function') {
+        const mirrorBodyStyles = mirrorDoc.body.querySelectorAll('style')
+        const count = Math.min(liveBodyStyles.length, mirrorBodyStyles.length)
+        for (let i = 0; i < count; i++) {
+            const liveStyle = liveBodyStyles[i]
+            const mirrorStyle = mirrorBodyStyles[i]
+            const css = serializeStyleElementCss(liveStyle)
+            if (mirrorStyle.textContent !== css) mirrorStyle.textContent = css
+            mirrorStyle.disabled = Boolean(liveStyle.disabled || liveStyle.sheet?.disabled)
+        }
+    }
+}
+
+export const syncCoverMirrorDocument = (liveDoc, mirrorDoc) => {
+    if (!liveDoc || !mirrorDoc) return
+    syncElementAttributes(liveDoc.documentElement, mirrorDoc.documentElement)
+    syncDocumentStyles(liveDoc, mirrorDoc)
+    syncDocumentBody(liveDoc, mirrorDoc)
+}
+
+export const computeMirrorStyleFingerprint = (liveDoc, pageCount = 0, expandedSize = 0) => {
+    if (!liveDoc) return ''
+    const parts = [`p:${pageCount}`, `w:${expandedSize}`]
+    const appendSheetToken = sheet => {
+        if (!sheet) {
+            parts.push('0:0:0')
+            return
+        }
+        const disabled = sheet.disabled ? 1 : 0
+        const css = serializeStyleSheetRules(sheet)
+        if (css === null) {
+            parts.push(`x:0:${disabled}`)
+            return
+        }
+        parts.push(`${sheet.cssRules?.length ?? 0}:${hashMirrorString(css)}:${disabled}`)
+    }
+    try {
+        const sheets = liveDoc.styleSheets
+        if (sheets) {
+            parts.push(`s:${sheets.length}`)
+            for (let i = 0; i < sheets.length; i++) appendSheetToken(sheets[i])
+        }
+    } catch {}
+    try {
+        const adopted = liveDoc.adoptedStyleSheets
+        if (adopted) {
+            parts.push(`a:${adopted.length}`)
+            for (let i = 0; i < adopted.length; i++) appendSheetToken(adopted[i])
+        }
+    } catch {}
+    return parts.join('|')
+}
+
 // LANTERN: pure page-snap resolution shared by `Paginator#snap` and tests.
 // Accounts for any compositor drag offset (`dragOffset`, positive = forward),
 // honors the active turn profile's distance threshold & flick velocity,
@@ -1172,6 +1520,12 @@ export class Paginator extends HTMLElement {
     #coverIframe = null
     #coverIframeSrc = null
     #coverReady = false
+    #coverDirty = true
+    #coverFingerprint = ''
+    #coverOverlayer = null
+    #coverOverlayerToken = ''
+    #coverObserver = null
+    #coverObservedDoc = null
     #coverSyncToken = 0
     #coverSyncRaf = 0
     #boundTouchMove = null
@@ -1632,14 +1986,52 @@ export class Paginator extends HTMLElement {
             doc.addEventListener('touchmove', this.#boundTouchMove, { passive: wantPassive })
         }
     }
+    #disconnectCoverObserver() {
+        if (this.#coverObserver) {
+            this.#coverObserver.disconnect()
+            this.#coverObserver = null
+        }
+        this.#coverObservedDoc = null
+    }
+    #observeLiveDocForCover() {
+        const liveDoc = this.#view?.document
+        const root = liveDoc?.documentElement
+        if (!root || !this.#needsCoverMirror() || this.scrolled || this.#vertical || this.#rtl) {
+            this.#disconnectCoverObserver()
+            return
+        }
+        if (this.#coverObservedDoc === liveDoc && this.#coverObserver) return
+        this.#disconnectCoverObserver()
+        if (typeof MutationObserver !== 'function') return
+        const observer = new MutationObserver(() => {
+            this.#coverDirty = true
+            this.#scheduleCoverSync()
+        })
+        observer.observe(root, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            characterData: true,
+        })
+        this.#coverObserver = observer
+        this.#coverObservedDoc = liveDoc
+    }
     #teardownCoverMirror() {
         this.#coverSyncToken += 1
+        this.#disconnectCoverObserver()
         if (this.#coverSyncRaf) {
             cancelAnimationFrame(this.#coverSyncRaf)
             this.#coverSyncRaf = 0
         }
         this.#coverReady = false
+        this.#coverDirty = true
+        this.#coverFingerprint = ''
         this.#coverIframeSrc = null
+        if (this.#coverOverlayer) {
+            this.#coverOverlayer.remove()
+            this.#coverOverlayer = null
+        }
+        this.#coverOverlayerToken = ''
         if (this.#coverIframe) {
             this.#coverIframe.remove()
             this.#coverIframe = null
@@ -1675,6 +2067,50 @@ export class Paginator extends HTMLElement {
             this.#curlFlapSurface.style.background = ''
         }
     }
+    #liveExpandedSize() {
+        const size = this.#lastLayout ? (this.#vertical ? this.#lastLayout.height : this.#lastLayout.width) : this.size
+        const side = this.#vertical ? 'height' : 'width'
+        const liveFrame = this.#view?.document?.defaultView?.frameElement
+        const fromFrame = liveFrame ? Number.parseFloat(liveFrame.style?.[side]) : NaN
+        if (Number.isFinite(fromFrame) && fromFrame >= size && size > 0) return fromFrame
+        return Math.max(size || 0, (this.pages - 2) * (size || 0))
+    }
+    #computeLiveOverlayerToken(expandedSize) {
+        const liveOverlayerEl = this.#view?.overlayer?.element
+        if (!liveOverlayerEl || liveOverlayerEl.childNodes.length === 0) return ''
+        const rawHtml = liveOverlayerEl.innerHTML ?? ''
+        return `${liveOverlayerEl.childNodes.length}:${expandedSize}:${hashMirrorString(rawHtml)}`
+    }
+    #syncCoverOverlayer(size, expandedSize) {
+        if (!this.#coverTrack) return
+        const liveOverlayerEl = this.#view?.overlayer?.element
+        const token = this.#computeLiveOverlayerToken(expandedSize)
+        if (!token || !liveOverlayerEl) {
+            if (this.#coverOverlayer) {
+                this.#coverOverlayer.remove()
+                this.#coverOverlayer = null
+            }
+            this.#coverOverlayerToken = ''
+            return
+        }
+        if (this.#coverOverlayer && this.#coverOverlayerToken === token && this.#coverOverlayer.parentNode === this.#coverTrack) {
+            return
+        }
+        const clone = liveOverlayerEl.cloneNode(true)
+        clone.setAttribute('data-lantern-cover-overlayer', '1')
+        clone.setAttribute('aria-hidden', 'true')
+        clone.style.pointerEvents = 'none'
+        clone.style.position = 'absolute'
+        clone.style.top = this.#vertical ? `${size}px` : '0'
+        clone.style.left = this.#vertical ? '0' : `${size}px`
+        clone.style.margin = '0'
+        clone.style[this.#vertical ? 'height' : 'width'] = `${expandedSize}px`
+        clone.style[this.#vertical ? 'width' : 'height'] = '100%'
+        if (this.#coverOverlayer) this.#coverOverlayer.replaceWith(clone)
+        else this.#coverTrack.appendChild(clone)
+        this.#coverOverlayer = clone
+        this.#coverOverlayerToken = token
+    }
     #applyCoverMirrorLayout() {
         const iframe = this.#coverIframe
         const doc = iframe?.contentDocument
@@ -1684,17 +2120,11 @@ export class Paginator extends HTMLElement {
             this.#coverReady = false
             return
         }
-        // Mirror head <style> nodes (theme, custom fonts, CJK faces, chapter breaks)
-        // without installing any interaction listeners or live Ranges.
-        if (doc.head && liveDoc.head) {
-            for (const old of Array.from(doc.head.querySelectorAll('style[data-lantern-cover-mirror]'))) old.remove()
-            for (const styleEl of Array.from(liveDoc.head.querySelectorAll('style'))) {
-                const clone = doc.createElement('style')
-                clone.setAttribute('data-lantern-cover-mirror', '1')
-                clone.textContent = styleEl.textContent
-                doc.head.appendChild(clone)
-            }
-        }
+        // Mirror full live chapter state (head/root/adopted/CSSOM stylesheets,
+        // html/body attributes & CSS variables, and all annotated body DOM such
+        // as sentence glosses, ruby preglosses, weave, word marks, typography
+        // classes, and dark-media flags) with zero listeners or live Ranges.
+        syncCoverMirrorDocument(liveDoc, doc)
         const { width, height, gap, columnWidth } = layout
         const size = this.#vertical ? height : width
         const singleImage = !this.#vertical && liveDoc.documentElement.hasAttribute(SINGLE_IMAGE_ATTR)
@@ -1727,7 +2157,7 @@ export class Paginator extends HTMLElement {
             'max-width': 'none',
             'margin': '0',
         })
-        const expandedSize = Math.max(size, (this.pages - 2) * size)
+        const expandedSize = this.#liveExpandedSize()
         const side = this.#vertical ? 'height' : 'width'
         const otherSide = this.#vertical ? 'width' : 'height'
         iframe.style[side] = `${expandedSize}px`
@@ -1739,13 +2169,55 @@ export class Paginator extends HTMLElement {
         iframe.style.overflow = 'hidden'
         iframe.style.pointerEvents = 'none'
         doc.documentElement.style[side] = `${size}px`
+        doc.documentElement.scrollLeft = 0
+        doc.documentElement.scrollTop = 0
         this.#coverTrack.style[side] = `${expandedSize + size * 2}px`
         this.#coverTrack.style[otherSide] = '100%'
+        const bg = getBackground(liveDoc)
+        if (bg) {
+            this.#coverClip.style.background = bg
+            this.#refreshCurlPalette(bg)
+        }
+        this.#syncCoverOverlayer(size, expandedSize)
+        this.#coverDirty = false
+        this.#coverFingerprint = computeMirrorStyleFingerprint(liveDoc, this.pages, expandedSize)
         this.#coverReady = true
+    }
+    #syncCoverMirrorNow() {
+        if (this.scrolled || !this.#needsCoverMirror() || this.#vertical || this.#rtl) return
+        if (!this.#coverIframe || this.#coverIframeSrc !== this.#sectionSrc) return
+        const liveDoc = this.#view?.document
+        const mirrorDoc = this.#coverIframe.contentDocument
+        if (!liveDoc?.body || !mirrorDoc?.body || !this.#lastLayout) return
+        if (!isTargetFrameDocument(mirrorDoc, this.#coverIframe.src)) return
+        const expandedSize = this.#liveExpandedSize()
+        const fp = computeMirrorStyleFingerprint(liveDoc, this.pages, expandedSize)
+        const overlayerToken = this.#computeLiveOverlayerToken(expandedSize)
+        if (!this.#coverReady || this.#coverDirty || fp !== this.#coverFingerprint || overlayerToken !== this.#coverOverlayerToken) {
+            if (this.#coverSyncRaf) {
+                cancelAnimationFrame(this.#coverSyncRaf)
+                this.#coverSyncRaf = 0
+            }
+            this.#applyCoverMirrorLayout()
+        }
+    }
+    syncCoverMirror() {
+        this.#coverDirty = true
+        if (this.#coverIframe && this.#coverIframeSrc === this.#sectionSrc && isTargetFrameDocument(this.#coverIframe.contentDocument, this.#coverIframe.src)) {
+            this.#syncCoverMirrorNow()
+        } else {
+            this.#scheduleCoverSync()
+        }
     }
     #scheduleCoverSync() {
         if (this.scrolled || !this.#needsCoverMirror() || !this.#sectionSrc || !this.#lastLayout || this.#vertical || this.#rtl) {
             this.#teardownCoverMirror()
+            return
+        }
+        this.#observeLiveDocForCover()
+        // Never mutate the mirror mid-drag or mid-turn animation; defer until settle.
+        if (this.#touchScrolled || this.#dragOffset !== 0 || this.#settleScrollAnim) {
+            this.#coverDirty = true
             return
         }
         const token = ++this.#coverSyncToken
@@ -1757,11 +2229,24 @@ export class Paginator extends HTMLElement {
                 this.#teardownCoverMirror()
                 return
             }
-            if (this.#coverIframe && this.#coverIframeSrc === this.#sectionSrc && this.#coverIframe.contentDocument?.body) {
-                this.#applyCoverMirrorLayout()
+            if (this.#touchScrolled || this.#dragOffset !== 0 || this.#settleScrollAnim) {
+                this.#coverDirty = true
+                return
+            }
+            if (this.#coverIframe && this.#coverIframeSrc === this.#sectionSrc) {
+                if (isTargetFrameDocument(this.#coverIframe.contentDocument, this.#coverIframe.src) && this.#coverIframe.contentDocument?.body) {
+                    this.#applyCoverMirrorLayout()
+                }
                 return
             }
             this.#coverReady = false
+            this.#coverDirty = true
+            this.#coverFingerprint = ''
+            if (this.#coverOverlayer) {
+                this.#coverOverlayer.remove()
+                this.#coverOverlayer = null
+            }
+            this.#coverOverlayerToken = ''
             if (this.#coverIframe) this.#coverIframe.remove()
             const iframe = document.createElement('iframe')
             iframe.setAttribute('sandbox', 'allow-same-origin')
@@ -1771,7 +2256,7 @@ export class Paginator extends HTMLElement {
             this.#coverIframe = iframe
             this.#coverIframeSrc = this.#sectionSrc
             const onLoad = () => {
-                if (token !== this.#coverSyncToken || this.#coverIframe !== iframe) return
+                if (this.#coverIframe !== iframe || this.#coverIframeSrc !== this.#sectionSrc) return
                 if (!isTargetFrameDocument(iframe.contentDocument, iframe.src)) return
                 iframe.removeEventListener('load', onLoad)
                 this.#applyCoverMirrorLayout()
@@ -1790,7 +2275,10 @@ export class Paginator extends HTMLElement {
             case 'turn-style':
                 this.#settleScrollAnim?.()
                 this.#clearDragTransform()
-                if (this.#needsCoverMirror()) this.#scheduleCoverSync()
+                if (this.#needsCoverMirror()) {
+                    this.#coverDirty = true
+                    this.#scheduleCoverSync()
+                }
                 else this.#teardownCoverMirror()
                 break
             case 'gap':
@@ -1841,7 +2329,13 @@ export class Paginator extends HTMLElement {
         }
         this.#view = new View({
             container: this,
-            onExpand: () => this.#scrollToAnchor(this.#anchor),
+            onExpand: () => {
+                this.#scrollToAnchor(this.#anchor)
+                if (this.#needsCoverMirror() && !this.scrolled) {
+                    this.#coverDirty = true
+                    this.#scheduleCoverSync()
+                }
+            },
         })
         return this.#view
     }
@@ -1955,6 +2449,7 @@ export class Paginator extends HTMLElement {
         this.#lastLayout = layout
         this.#view.render(layout)
         this.#scrollToAnchor(this.#anchor)
+        this.#coverDirty = true
         this.#scheduleCoverSync()
     }
     get scrolled() {
@@ -2115,6 +2610,9 @@ export class Paginator extends HTMLElement {
             this.#seamShadow.style.transform = ''
         }
         this.#clearCurlLayers()
+        if (this.#coverDirty && this.#needsCoverMirror() && !this.scrolled && !this.#touchScrolled && !this.#settleScrollAnim) {
+            this.#scheduleCoverSync()
+        }
     }
     #canUseCoverLayer() {
         return (
@@ -2296,6 +2794,7 @@ export class Paginator extends HTMLElement {
         // settle it — its forwards-fill transform is still displacing the view,
         // and adding a drag transform under it would move the content twice.
         this.#settleScrollAnim?.()
+        if (this.#dragOffset === 0) this.#syncCoverMirrorNow()
         const delta = this.#vertical ? dy : dx
         const element = this.#container
         const { scrollProp, size } = this
@@ -2474,6 +2973,7 @@ export class Paginator extends HTMLElement {
                 state.curlYRatio = clampCurlYRatio((touch.clientY - state.curlTop) / state.curlHeight)
             }
             this.#activeCurlYRatio = state.curlYRatio
+            this.#syncCoverMirrorNow()
             e.preventDefault()
             this.#touchScrolled = true
             return
@@ -2604,6 +3104,7 @@ export class Paginator extends HTMLElement {
         this.#settleScrollAnim?.()
         this.#cancelPendingDragFrame()
         const startDrag = this.#dragOffset
+        if (startDrag === 0) this.#syncCoverMirrorNow()
         const curScroll = !this.scrolled ? Math.round(element[scrollProp]) : element[scrollProp]
         const targetOffset = !this.scrolled && Number.isFinite(offset) ? Math.round(offset) : offset
         const delta = targetOffset - curScroll
@@ -2872,6 +3373,8 @@ export class Paginator extends HTMLElement {
         if (src) {
             this.#sectionSrc = src
             this.#coverReady = false
+            this.#coverDirty = true
+            this.#disconnectCoverObserver()
             const view = this.#createView()
             const afterLoad = doc => {
                 if (doc.head) {
@@ -3027,6 +3530,7 @@ export class Paginator extends HTMLElement {
             this.#background.style.background = bg
             this.#coverClip.style.background = bg
             this.#refreshCurlPalette(bg)
+            this.#coverDirty = true
             this.#scheduleCoverSync()
         })
 
