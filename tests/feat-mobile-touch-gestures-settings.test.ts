@@ -352,6 +352,20 @@ describe("[3A] Separation in ToolsSettings and ReaderBindingsSettings", () => {
     assert.ok(!/三击|快捷键/.test(mobileInteraction.zh.privacyHint));
   });
 
+  it("renders touch icon and touch subtitle on mobile Advanced bindings row while keeping desktop unchanged", () => {
+    const settingsModalSource = readFileSync("src/components/SettingsModal.tsx", "utf8");
+    const zh = JSON.parse(readFileSync("src/i18n/zh.json", "utf8")) as Record<string, string>;
+    const en = JSON.parse(readFileSync("src/i18n/en.json", "utf8")) as Record<string, string>;
+    assert.match(settingsModalSource, /import\s+\{\s*useIsMobileShell\s*\}\s+from\s+"\.\.\/hooks\/useIsMobileShell"/);
+    assert.match(settingsModalSource, /Hand\s*\}\s*from\s+"\.\/icons\.ts"/);
+    assert.match(settingsModalSource, /settings\.advanced\.touchGesturesSubtitle/);
+    assert.match(settingsModalSource, /isMobileTouchBindingsPane\(pane\)\s*\?\s*Hand\s*:\s*pane\.icon/);
+    assert.ok(zh["settings.advanced.touchGesturesSubtitle"], "zh touchGesturesSubtitle must exist");
+    assert.ok(en["settings.advanced.touchGesturesSubtitle"], "en touchGesturesSubtitle must exist");
+    assert.ok(!/按键|键盘|鼠标/.test(zh["settings.advanced.touchGesturesSubtitle"]));
+    assert.ok(!/key|click|mouse/i.test(en["settings.advanced.touchGesturesSubtitle"]));
+  });
+
   it("keeps all touched and created source files 100% clean under check-design rules", () => {
     for (const file of [
       TOUCH_GESTURES_PATH,

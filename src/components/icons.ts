@@ -85,6 +85,7 @@ import {
   GlobeIcon,
   GraduationCapIcon,
   GridFourIcon,
+  HandPointingIcon,
   HardDriveIcon,
   HighlighterIcon,
   HouseIcon,
@@ -285,6 +286,7 @@ export const GraduationCap = ink(GraduationCapIcon);
 export const Grid2x2 = ink(GridFourIcon);
 export const GripHorizontal = ink(DotsSixIcon);
 export const GripVertical = ink(DotsSixVerticalIcon);
+export const Hand = ink(HandPointingIcon);
 export const HardDrive = ink(HardDriveIcon);
 export const Highlighter = ink(HighlighterIcon);
 export const History = ink(ClockCounterClockwiseIcon);

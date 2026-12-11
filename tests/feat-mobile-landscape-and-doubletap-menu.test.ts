@@ -685,6 +685,181 @@ describe("3. Option 1A — Center double-tap menu (zero word-card flash) + singl
     timers.advanceBy(CENTER_WORD_LOOKUP_DELAY_MS + 10);
     assert.equal(wordLookups, 0);
   });
+
+  it("absorbs the trailing 2nd tap of a rapid double-tap over a dense word when dismissing open chrome (zero word lookup)", () => {
+    const timers = createFakeTimers();
+    const controller = createMobileTapGestureController(timers);
+    let chromeOpen = true;
+    let wordLookups = 0;
+    const toggleChrome = (zone: TapZone) => {
+      if (zone === "menu") chromeOpen = !chromeOpen;
+    };
+
+    // Tap 1 at (232, 198) while chrome is open -> dismisses chrome & arms absorb window
+    const tap1 = controller.handleActiveShield({
+      x: 232,
+      y: 198,
+      now: timers.now(),
+      chromeOpen,
+      transientOverlayOpen: false,
+      onTapZone: toggleChrome,
+      onDismissOverlay: () => false,
+    });
+    assert.equal(tap1, "dismissed-chrome");
+    assert.equal(chromeOpen, false);
+    assert.equal(controller.hasPendingShieldAbsorb(), true);
+
+    // Tap 2 on the same word 90ms later (within 280ms & 28px) -> absorbed inside handleActiveShield
+    timers.advanceBy(90);
+    const tap2 = controller.handleActiveShield({
+      x: 234,
+      y: 200,
+      now: timers.now(),
+      chromeOpen,
+      transientOverlayOpen: false,
+      onTapZone: toggleChrome,
+      onDismissOverlay: () => false,
+    });
+    assert.equal(tap2, "absorbed-chrome-dismiss-double-tap");
+    assert.equal(chromeOpen, false, "chrome must stay closed");
+    assert.equal(controller.hasPendingShieldAbsorb(), false, "absorb window clears after consuming tap 2");
+
+    // Even after waiting > 1s, zero word lookups fired
+    timers.advanceBy(1_000);
+    assert.equal(wordLookups, 0);
+
+    // A fresh single-tap 350ms later on a word works normally (not swallowed)
+    timers.advanceBy(350);
+    const freshShield = controller.handleActiveShield({
+      x: 232,
+      y: 198,
+      now: timers.now(),
+      chromeOpen,
+      transientOverlayOpen: false,
+      onTapZone: toggleChrome,
+      onDismissOverlay: () => false,
+    });
+    assert.equal(freshShield, null);
+    const freshTap = controller.handleContentTap({
+      x: 232,
+      y: 198,
+      now: timers.now(),
+      zone: "menu",
+      edgeZone: null,
+      hasWordTarget: true,
+      onTapZone: toggleChrome,
+      onWordLookup: () => { wordLookups += 1; },
+    });
+    assert.equal(freshTap, "word-lookup-deferred");
+    timers.advanceBy(CENTER_WORD_LOOKUP_DELAY_MS);
+    assert.equal(wordLookups, 1);
+  });
+
+  it("does not absorb a tap after chrome dismiss when past 280ms or > 28px away, and never traps a triple-tap", () => {
+    const timers = createFakeTimers();
+    const controller = createMobileTapGestureController(timers);
+    let chromeOpen = true;
+    const toggleChrome = (zone: TapZone) => {
+      if (zone === "menu") chromeOpen = !chromeOpen;
+    };
+
+    // Case A: > 280ms after chrome dismiss -> not absorbed
+    assert.equal(
+      controller.handleActiveShield({
+        x: 200,
+        y: 200,
+        now: timers.now(),
+        chromeOpen,
+        transientOverlayOpen: false,
+        onTapZone: toggleChrome,
+        onDismissOverlay: () => false,
+      }),
+      "dismissed-chrome",
+    );
+    timers.advanceBy(CENTER_WHITESPACE_DOUBLE_TAP_ABSORB_MS + 70);
+    assert.equal(
+      controller.handleActiveShield({
+        x: 200,
+        y: 200,
+        now: timers.now(),
+        chromeOpen,
+        transientOverlayOpen: false,
+        onTapZone: toggleChrome,
+        onDismissOverlay: () => false,
+      }),
+      null,
+    );
+    assert.equal(controller.hasPendingShieldAbsorb(), false);
+
+    // Case B: > 28px away within 280ms -> not absorbed
+    chromeOpen = true;
+    assert.equal(
+      controller.handleActiveShield({
+        x: 200,
+        y: 200,
+        now: timers.now(),
+        chromeOpen,
+        transientOverlayOpen: false,
+        onTapZone: toggleChrome,
+        onDismissOverlay: () => false,
+      }),
+      "dismissed-chrome",
+    );
+    timers.advanceBy(90);
+    assert.equal(
+      controller.handleActiveShield({
+        x: 200 + CENTER_DOUBLE_TAP_MAX_DISTANCE_PX + 20,
+        y: 200,
+        now: timers.now(),
+        chromeOpen,
+        transientOverlayOpen: false,
+        onTapZone: toggleChrome,
+        onDismissOverlay: () => false,
+      }),
+      null,
+    );
+
+    // Case C: rapid triple-tap at same spot -> tap 1 dismisses, tap 2 absorbs, tap 3 is not trapped
+    chromeOpen = true;
+    assert.equal(
+      controller.handleActiveShield({
+        x: 200,
+        y: 200,
+        now: timers.now(),
+        chromeOpen,
+        transientOverlayOpen: false,
+        onTapZone: toggleChrome,
+        onDismissOverlay: () => false,
+      }),
+      "dismissed-chrome",
+    );
+    timers.advanceBy(80);
+    assert.equal(
+      controller.handleActiveShield({
+        x: 200,
+        y: 200,
+        now: timers.now(),
+        chromeOpen,
+        transientOverlayOpen: false,
+        onTapZone: toggleChrome,
+        onDismissOverlay: () => false,
+      }),
+      "absorbed-chrome-dismiss-double-tap",
+    );
+    timers.advanceBy(80);
+    assert.equal(
+      controller.handleActiveShield({
+        x: 200,
+        y: 200,
+        now: timers.now(),
+        chromeOpen,
+        transientOverlayOpen: false,
+        onTapZone: toggleChrome,
+        onDismissOverlay: () => false,
+      }),
+      null,
+    );
+  });
 });
 
 describe("4. Wiring contracts across EPUB (useReaderInteractions), TXT (TextBookReader), and Reader.tsx", () => {
@@ -696,6 +871,7 @@ describe("4. Wiring contracts across EPUB (useReaderInteractions), TXT (TextBook
     assert.match(src, /createMobileTapGestureController\(/);
     assert.match(src, /transientOverlayOpenRef\?:/);
     assert.match(src, /onDismissOverlay\?\(\): boolean/);
+    assert.match(src, /hasPendingShieldAbsorb\(\)/);
     assert.match(src, /handleActiveShield\(/);
     assert.match(src, /handleContentTap\(/);
     // Preserves PR #471 media double-tap lightbox ahead of menu toggling
