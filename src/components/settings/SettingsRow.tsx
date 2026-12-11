@@ -35,7 +35,7 @@ export default function SettingsRow({ title, hint, control, stacked = false, cla
       <div id={id} className={`${SETTINGS_ROW_STACKED} ${className}`}>
         <div className="flex min-w-0 flex-col">
           <p className="settings-title">{title}</p>
-          {hint && <p className="settings-hint">{hint}</p>}
+          {hint && <p className="settings-hint leading-[1.45]! pb-0.5">{hint}</p>}
         </div>
         {control}
         {children}
@@ -46,7 +46,7 @@ export default function SettingsRow({ title, hint, control, stacked = false, cla
     <div id={id} className={`${SETTINGS_ROW} ${className}`}>
       <p className="settings-title max-md:flex-[1_1_10rem]">{title}</p>
       {control}
-      {hint && <p className="settings-hint">{hint}</p>}
+      {hint && <p className="settings-hint leading-[1.45]! pb-0.5">{hint}</p>}
       {children}
     </div>
   );

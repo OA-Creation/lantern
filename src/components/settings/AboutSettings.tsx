@@ -7,7 +7,6 @@ import {
   BookText,
   Scale,
   ExternalLink,
-  GitFork,
   Bug,
   Check,
   Copy,
@@ -18,7 +17,7 @@ import LanternLogo from "../LanternLogo";
 import { platform as platformCaps, platformLabel } from "../../services/platform";
 import { useUpdater } from "../../hooks/useUpdater";
 import Button from "../ui/Button";
-import { SETTINGS_ROW } from "./types";
+import SettingsRow from "./SettingsRow";
 import Spinner from "../ui/Spinner";
 import ProgressBar from "../ui/ProgressBar";
 
@@ -26,20 +25,17 @@ const CURRENT_REPOSITORY_URL = "https://github.com/OA-Creation/lantern";
 const CURRENT_RELEASES_URL = `${CURRENT_REPOSITORY_URL}/releases`;
 const CURRENT_ISSUES_URL = `${CURRENT_REPOSITORY_URL}/issues`;
 const CURRENT_DOCS_URL = `${CURRENT_REPOSITORY_URL}#readme`;
-const UPSTREAM_REPOSITORY_URL = "https://github.com/yicheng47/quill";
 // The word-frequency table ships under CC BY 3.0, which requires naming the
 // source. This row is that attribution, not a nicety.
 const WORD_FREQUENCY_SOURCE_URL = "https://github.com/orgtre/google-books-ngram-frequency";
 
 interface BuildInfo {
   version: string;
-  upstream_baseline: string;
   commit: string;
   built_at: string;
   channel: string;
   bundle_identifier: string;
   repository: string;
-  upstream_repository: string;
 }
 
 export default function AboutSettings() {
@@ -67,7 +63,6 @@ export default function AboutSettings() {
     if (!buildInfo) return;
     const details = [
       `Lantern ${buildInfo.version}`,
-      `Upstream baseline: ${buildInfo.upstream_baseline}`,
       `Commit: ${buildInfo.commit}`,
       `Built: ${buildInfo.built_at}`,
       `Channel: ${buildInfo.channel}`,
@@ -113,7 +108,10 @@ export default function AboutSettings() {
   })();
 
   return (
-    <div className="flex flex-col min-h-full pb-2">
+    // Normal block flow (not `flex-col`) so `.settings-row + .settings-row`'s
+    // upward box-shadow paints in the background layer under the preceding row's
+    // text instead of atomically painting on top of its bottom descenders.
+    <div className="min-h-full pb-2">
       {/* Identity */}
       <div className="flex flex-col items-center gap-3.5 pt-4 pb-6">
         {/* design-exempt: the app's logo, not an icon */}
@@ -141,56 +139,51 @@ export default function AboutSettings() {
       {/* Check for Updates — sits right under the version badge above, since
           that's the number it's answering. The Mac menu bar carries the same
           manual check (Lantern → Check for Updates…); this is that entry
-          point for every platform, Windows included. No per-row divider:
-          this file's own link rows below use one height, `GeneralSettings`'s
-          rows use another with no divider between them — this copies the
-          latter, since it needs the two-line title+hint layout. */}
+          point for every platform, Windows included. Built with SettingsRow
+          so the hint spans the row cleanly with descender-safe line-height. */}
       {platformCaps.hasUpdater && (
-        <div className={SETTINGS_ROW}>
-          <div className="min-w-0 flex-1 pr-4">
-            <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
-              {t("settings.about.checkForUpdates")}
-            </p>
-            <p className="text-caption text-text-muted mt-0.5">{updateHint}</p>
-            {/* The bar is the only place this row can show progress; the
-                button is busy saying what happens next. */}
-            {update.kind === "downloading" && (
-              <ProgressBar
-                className="mt-2 w-full max-w-[220px]"
-                delay={0}
-                value={update.progress === null ? null : update.progress / 100}
-                label={t("update.toast.downloadingIndeterminate")}
-              />
-            )}
-          </div>
-          <Button
-            variant={updateAction === "check" ? "secondary" : "primary"}
-            size="sm"
-            className="shrink-0 justify-center gap-1.5"
-            disabled={updateBusy}
-            onClick={() => {
-              if (updateAction === "restart") void install();
-              else if (updateAction === "update") void download();
-              else void check(true);
-            }}
-          >
-            {updateBusy && <Spinner size="md" />}
-            {updateAction === "restart"
-              ? t("update.toast.restartNow")
-              : updateAction === "update"
-                ? platformCaps.hasInAppInstall
-                  ? t("update.toast.update")
-                  : t("update.toast.downloadInstaller")
-                : t("settings.about.checkForUpdatesButton")}
-          </Button>
-        </div>
+        <SettingsRow
+          title={t("settings.about.checkForUpdates")}
+          hint={updateHint}
+          control={(
+            <Button
+              variant={updateAction === "check" ? "secondary" : "primary"}
+              size="sm"
+              className="shrink-0 justify-center gap-1.5"
+              disabled={updateBusy}
+              onClick={() => {
+                if (updateAction === "restart") void install();
+                else if (updateAction === "update") void download();
+                else void check(true);
+              }}
+            >
+              {updateBusy && <Spinner size="md" />}
+              {updateAction === "restart"
+                ? t("update.toast.restartNow")
+                : updateAction === "update"
+                  ? platformCaps.hasInAppInstall
+                    ? t("update.toast.update")
+                    : t("update.toast.downloadInstaller")
+                  : t("settings.about.checkForUpdatesButton")}
+            </Button>
+          )}
+        >
+          {/* The bar is the only place this row can show progress; the
+              button is busy saying what happens next. */}
+          {update.kind === "downloading" && (
+            <ProgressBar
+              className="settings-row-extra mt-2 w-full max-w-[220px]"
+              delay={0}
+              value={update.progress === null ? null : update.progress / 100}
+              label={t("update.toast.downloadingIndeterminate")}
+            />
+          )}
+        </SettingsRow>
       )}
 
       {buildInfo && (
         <div className="settings-row mb-4 border-y border-border-light py-3">
           <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-caption">
-            <span className="text-text-muted">{t("settings.about.upstreamBaseline")}</span>
-            <span className="font-mono text-text-secondary text-right truncate">v{buildInfo.upstream_baseline}</span>
             <span className="text-text-muted">{t("settings.about.commit")}</span>
             <span className="font-mono text-text-secondary text-right truncate">{buildInfo.commit}</span>
             <span className="text-text-muted">{t("settings.about.channel")}</span>
@@ -210,12 +203,13 @@ export default function AboutSettings() {
         </div>
       )}
 
-      <p className="text-caption font-semibold text-text-muted tracking-[0.6px] mb-1">
+      <p className="text-caption font-semibold text-text-muted tracking-[0.6px] mt-4 mb-1">
         {t("settings.about.currentVersion").toUpperCase()}
       </p>
       <button
+        type="button"
         onClick={() => open(buildInfo?.repository ?? CURRENT_REPOSITORY_URL)}
-        className="settings-row group flex items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
+        className="settings-row group flex w-full items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
       >
         <div className="flex items-center gap-3">
           <Github size={16} className="text-text-muted" />
@@ -225,8 +219,9 @@ export default function AboutSettings() {
       </button>
 
       <button
+        type="button"
         onClick={() => open(CURRENT_RELEASES_URL)}
-        className="settings-row group flex items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
+        className="settings-row group flex w-full items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
       >
         <div className="flex items-center gap-3">
           <BookText size={16} className="text-text-muted" />
@@ -236,8 +231,9 @@ export default function AboutSettings() {
       </button>
 
       <button
+        type="button"
         onClick={() => open(CURRENT_ISSUES_URL)}
-        className="settings-row group flex items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
+        className="settings-row group flex w-full items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
       >
         <div className="flex items-center gap-3">
           <Bug size={16} className="text-text-muted" />
@@ -246,26 +242,13 @@ export default function AboutSettings() {
         <ExternalLink size={14} className="text-text-muted" />
       </button>
       <button
+        type="button"
         onClick={() => open(CURRENT_DOCS_URL)}
-        className="settings-row group flex items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
+        className="settings-row group flex w-full items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
       >
         <div className="flex items-center gap-3">
           <BookText size={16} className="text-text-muted" />
           <span className="text-callout text-text-primary tracking-[-0.15px]">{t("settings.about.documentation")}</span>
-        </div>
-        <ExternalLink size={14} className="text-text-muted" />
-      </button>
-
-      <p className="text-caption font-semibold text-text-muted tracking-[0.6px] mb-1">
-        {t("settings.about.upstreamProject").toUpperCase()}
-      </p>
-      <button
-        onClick={() => open(buildInfo?.upstream_repository ?? UPSTREAM_REPOSITORY_URL)}
-        className="settings-row group flex items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
-      >
-        <div className="flex items-center gap-3">
-          <GitFork size={16} className="text-text-muted" />
-          <span className="text-callout text-text-primary tracking-[-0.15px]">{t("settings.about.originalRepository")}</span>
         </div>
         <ExternalLink size={14} className="text-text-muted" />
       </button>
@@ -274,15 +257,16 @@ export default function AboutSettings() {
           <Scale size={16} className="text-text-muted" />
           <span className="text-callout text-text-primary tracking-[-0.15px]">{t("settings.about.license")}</span>
         </div>
-        <span className="text-caption text-text-muted">MIT · yicheng47/quill</span>
+        <span className="text-caption text-text-muted">MIT</span>
       </div>
 
-      <p className="text-caption font-semibold text-text-muted tracking-[0.6px] mb-1">
+      <p className="text-caption font-semibold text-text-muted tracking-[0.6px] mt-4 mb-1">
         {t("settings.about.dataSources").toUpperCase()}
       </p>
       <button
+        type="button"
         onClick={() => open(WORD_FREQUENCY_SOURCE_URL)}
-        className="settings-row group flex items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
+        className="settings-row group flex w-full items-center justify-between h-[57px] md:h-[54px] cursor-pointer"
       >
         <div className="flex items-center gap-3">
           <Database size={16} className="text-text-muted" />
