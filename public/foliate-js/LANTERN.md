@@ -195,8 +195,13 @@ In paginated mode (`animated` + `turn-style="cover" | "slide" | "curl" | "light"
      non-self-intersecting convex `clip-path: polygon(...)` (with
      `-webkit-clip-path` for Safari 15). On frame 0 of any curl drag/turn,
      `Paginator` dispatches a synchronous `curl-state` event (`data-curl-active`)
-     so `Reader.tsx` hides the interactive outer silent header/footer in the
-     same paint frame without React re-render lag or double-rendered text.
+     so `Reader.tsx` hides the interactive outer silent chrome in the same paint
+     frame without React re-render lag or double-rendered text: on narrow phones
+     both the overlaid top strip (including exact 20×20 light `ArrowLeft`/`BookOpen`
+     and `AiMark` SVGs in 40×40 slots for zero frame-0 icon blink) and bottom
+     readout curl with the sheet; on desktop the window toolbar stays in-flow
+     above `ReaderLeftSide`/`AiPanel` while the center-column bottom footer
+     overlays and curls with the sheet.
   3. Curled back-face flap (`#curl-flap`) combining `#curl-flap-surface`
      (theme-derived paper stock: `#F6F2EA` warm ivory on white, warm sepia
      back-tint on sepia, subtle charcoal `#1B1C21` in dark mode so dark themes

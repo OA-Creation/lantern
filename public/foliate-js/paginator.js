@@ -1619,13 +1619,19 @@ export class Paginator extends HTMLElement {
     #coverShadow
     #seamShadow
     #curlUnderMarginals
+    #curlUnderHeaderRow
     #curlUnderHeader
+    #curlUnderLeftIcon
+    #curlUnderRightIcon
     #curlUnderFooter
     #curlUnderShadow
     #curlUnderShadowBar
     #curlSheetTop
     #curlTopMarginals
+    #curlTopHeaderRow
     #curlTopHeader
+    #curlTopLeftIcon
+    #curlTopRightIcon
     #curlTopFooter
     #curlInnerCrease
     #curlInnerCreaseBar
@@ -1634,7 +1640,10 @@ export class Paginator extends HTMLElement {
     #curlFlap
     #curlFlapSurface
     #curlFlapBleed
+    #curlBleedHeaderRow
     #curlBleedHeader
+    #curlBleedLeftIcon
+    #curlBleedRightIcon
     #curlBleedContentBox
     #curlBleedTrack
     #curlBleedFooter
@@ -1652,6 +1661,12 @@ export class Paginator extends HTMLElement {
         footerNext: '',
         footerPrev: '',
         narrow: false,
+        showIcons: false,
+        leftIconKind: 'arrow',
+        aiActive: false,
+        accentColor: '',
+        accentBgColor: '',
+        onAccentColor: '',
         topSafe: '',
         bottomSafe: '',
         textColor: '',
@@ -1975,10 +1990,27 @@ export class Paginator extends HTMLElement {
             top: 0;
             justify-content: center;
             text-align: center;
+            gap: 4px;
             padding-top: var(--_sheet-safe-top, 0px);
-            padding-left: 48px;
-            padding-right: 48px;
+            padding-left: 4px;
+            padding-right: 4px;
             height: calc(var(--_sheet-safe-top, 0px) + var(--_sheet-header-row, 40px));
+        }
+        .curl-sheet-header-icon {
+            display: none;
+            place-items: center;
+            width: 40px;
+            height: 40px;
+            flex: 0 0 40px;
+            border-radius: 9999px;
+        }
+        .curl-sheet-header[data-show-icons="1"] .curl-sheet-header-icon {
+            display: grid;
+        }
+        .curl-sheet-header-icon svg {
+            display: block;
+            width: 20px;
+            height: 20px;
         }
         .curl-sheet-footer {
             bottom: 0;
@@ -1990,7 +2022,16 @@ export class Paginator extends HTMLElement {
             padding-right: var(--_sheet-footer-pad-x, 16px);
             height: calc(var(--_sheet-safe-bottom, 8px) + var(--_sheet-footer-row, 24px));
         }
-        .curl-sheet-header-text,
+        .curl-sheet-header-text {
+            display: block;
+            flex: 1 1 0%;
+            min-width: 0;
+            padding: 0 4px;
+            overflow: hidden;
+            white-space: nowrap;
+            text-overflow: ellipsis;
+            text-align: center;
+        }
         .curl-sheet-footer-text {
             display: block;
             max-width: 100%;
@@ -2034,7 +2075,11 @@ export class Paginator extends HTMLElement {
             <div id="background" part="filter"></div>
             <div id="header"></div>
             <div id="curl-under-marginals" aria-hidden="true">
-                <div class="curl-sheet-header"><span id="curl-under-header" class="curl-sheet-header-text"></span></div>
+                <div id="curl-under-header-row" class="curl-sheet-header">
+                    <span id="curl-under-left-icon" class="curl-sheet-header-icon"></span>
+                    <span id="curl-under-header" class="curl-sheet-header-text"></span>
+                    <span id="curl-under-right-icon" class="curl-sheet-header-icon"></span>
+                </div>
                 <div class="curl-sheet-footer"><span id="curl-under-footer" class="curl-sheet-footer-text"></span></div>
             </div>
             <div id="curl-under-shadow" aria-hidden="true">
@@ -2042,7 +2087,11 @@ export class Paginator extends HTMLElement {
             </div>
             <div id="curl-sheet-top" aria-hidden="true">
                 <div id="curl-top-marginals">
-                    <div class="curl-sheet-header"><span id="curl-top-header" class="curl-sheet-header-text"></span></div>
+                    <div id="curl-top-header-row" class="curl-sheet-header">
+                        <span id="curl-top-left-icon" class="curl-sheet-header-icon"></span>
+                        <span id="curl-top-header" class="curl-sheet-header-text"></span>
+                        <span id="curl-top-right-icon" class="curl-sheet-header-icon"></span>
+                    </div>
                     <div class="curl-sheet-footer"><span id="curl-top-footer" class="curl-sheet-footer-text"></span></div>
                 </div>
             </div>
@@ -2065,7 +2114,11 @@ export class Paginator extends HTMLElement {
             <div id="curl-flap" aria-hidden="true">
                 <div id="curl-flap-surface"></div>
                 <div id="curl-flap-bleed">
-                    <div class="curl-sheet-header"><span id="curl-bleed-header" class="curl-sheet-header-text"></span></div>
+                    <div id="curl-bleed-header-row" class="curl-sheet-header">
+                        <span id="curl-bleed-left-icon" class="curl-sheet-header-icon"></span>
+                        <span id="curl-bleed-header" class="curl-sheet-header-text"></span>
+                        <span id="curl-bleed-right-icon" class="curl-sheet-header-icon"></span>
+                    </div>
                     <div id="curl-bleed-content-box">
                         <div id="curl-bleed-track"></div>
                     </div>
@@ -2087,13 +2140,19 @@ export class Paginator extends HTMLElement {
         this.#coverShadow = this.#root.getElementById('cover-shadow')
         this.#seamShadow = this.#root.getElementById('seam-shadow')
         this.#curlUnderMarginals = this.#root.getElementById('curl-under-marginals')
+        this.#curlUnderHeaderRow = this.#root.getElementById('curl-under-header-row')
         this.#curlUnderHeader = this.#root.getElementById('curl-under-header')
+        this.#curlUnderLeftIcon = this.#root.getElementById('curl-under-left-icon')
+        this.#curlUnderRightIcon = this.#root.getElementById('curl-under-right-icon')
         this.#curlUnderFooter = this.#root.getElementById('curl-under-footer')
         this.#curlUnderShadow = this.#root.getElementById('curl-under-shadow')
         this.#curlUnderShadowBar = this.#root.getElementById('curl-under-shadow-bar')
         this.#curlSheetTop = this.#root.getElementById('curl-sheet-top')
         this.#curlTopMarginals = this.#root.getElementById('curl-top-marginals')
+        this.#curlTopHeaderRow = this.#root.getElementById('curl-top-header-row')
         this.#curlTopHeader = this.#root.getElementById('curl-top-header')
+        this.#curlTopLeftIcon = this.#root.getElementById('curl-top-left-icon')
+        this.#curlTopRightIcon = this.#root.getElementById('curl-top-right-icon')
         this.#curlTopFooter = this.#root.getElementById('curl-top-footer')
         this.#curlInnerCrease = this.#root.getElementById('curl-inner-crease')
         this.#curlInnerCreaseBar = this.#root.getElementById('curl-inner-crease-bar')
@@ -2102,13 +2161,17 @@ export class Paginator extends HTMLElement {
         this.#curlFlap = this.#root.getElementById('curl-flap')
         this.#curlFlapSurface = this.#root.getElementById('curl-flap-surface')
         this.#curlFlapBleed = this.#root.getElementById('curl-flap-bleed')
+        this.#curlBleedHeaderRow = this.#root.getElementById('curl-bleed-header-row')
         this.#curlBleedHeader = this.#root.getElementById('curl-bleed-header')
+        this.#curlBleedLeftIcon = this.#root.getElementById('curl-bleed-left-icon')
+        this.#curlBleedRightIcon = this.#root.getElementById('curl-bleed-right-icon')
         this.#curlBleedContentBox = this.#root.getElementById('curl-bleed-content-box')
         this.#curlBleedTrack = this.#root.getElementById('curl-bleed-track')
         this.#curlBleedFooter = this.#root.getElementById('curl-bleed-footer')
         this.#curlFlapLighting = this.#root.getElementById('curl-flap-lighting')
         this.#header = this.#root.getElementById('header')
         this.#footer = this.#root.getElementById('footer')
+        this.#installCurlHeaderIcons()
 
         this.#observer.observe(this.#containerWrap)
         this.#container.addEventListener('scroll', () => {
@@ -2244,6 +2307,25 @@ export class Paginator extends HTMLElement {
         this.toggleAttribute('data-curl-active', next)
         this.dispatchEvent(new CustomEvent('curl-state', { detail: { active: next } }))
     }
+    #installCurlHeaderIcons() {
+        // Exact 20x20 light-weight Phosphor ArrowLeft / BookOpen and Lantern AiMark
+        // SVGs matching `src/components/icons.ts` so frame-0 curl handoff has zero icon blink.
+        const arrowSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="currentColor" viewBox="0 0 256 256"><path d="M222,128a6,6,0,0,1-6,6H54.49l61.75,61.76a6,6,0,1,1-8.48,8.48l-72-72a6,6,0,0,1,0-8.48l72-72a6,6,0,0,1,8.48,8.48L54.49,122H216A6,6,0,0,1,222,128Z"></path></svg>'
+        const bookSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="currentColor" viewBox="0 0 256 256"><path d="M232,50H160a38,38,0,0,0-32,17.55A38,38,0,0,0,96,50H24a6,6,0,0,0-6,6V200a6,6,0,0,0,6,6H96a26,26,0,0,1,26,26,6,6,0,0,0,12,0,26,26,0,0,1,26-26h72a6,6,0,0,0,6-6V56A6,6,0,0,0,232,50ZM96,194H30V62H96a26,26,0,0,1,26,26V204.31A37.86,37.86,0,0,0,96,194Zm130,0H160a37.87,37.87,0,0,0-26,10.32V88a26,26,0,0,1,26-26h66Z"></path></svg>'
+        const aiSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.125" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M12.3 2.6c.6 3.4 5.2 5.9 5.2 10.6a5.5 5.5 0 0 1-11 .1c0-2.4 1.2-4.1 2.6-5.2.3 1.6 1.1 2.5 2.1 2.8-.6-3-.2-5.9 1.1-8.3Z"></path><path d="M8.2 21.4c2.5.3 5.1.3 7.6 0"></path></svg>'
+        const leftSvg = this.#sheetMarginals.leftIconKind === 'book' ? bookSvg : arrowSvg
+        for (const el of [this.#curlUnderLeftIcon, this.#curlTopLeftIcon, this.#curlBleedLeftIcon]) {
+            if (!el) continue
+            if (el.getAttribute('data-kind') !== this.#sheetMarginals.leftIconKind) {
+                el.setAttribute('data-kind', this.#sheetMarginals.leftIconKind)
+                el.innerHTML = leftSvg
+            }
+        }
+        for (const el of [this.#curlUnderRightIcon, this.#curlTopRightIcon, this.#curlBleedRightIcon]) {
+            if (!el) continue
+            if (!el.firstChild) el.innerHTML = aiSvg
+        }
+    }
     setSheetMarginals(config = {}) {
         const prev = this.#sheetMarginals
         this.#sheetMarginals = {
@@ -2252,11 +2334,18 @@ export class Paginator extends HTMLElement {
             footerNext: typeof config.footerNext === 'string' ? config.footerNext : prev.footerNext,
             footerPrev: typeof config.footerPrev === 'string' ? config.footerPrev : prev.footerPrev,
             narrow: typeof config.narrow === 'boolean' ? config.narrow : prev.narrow,
+            showIcons: typeof config.showIcons === 'boolean' ? config.showIcons : prev.showIcons,
+            leftIconKind: config.leftIconKind === 'book' || config.leftIconKind === 'arrow' ? config.leftIconKind : prev.leftIconKind,
+            aiActive: typeof config.aiActive === 'boolean' ? config.aiActive : prev.aiActive,
+            accentColor: typeof config.accentColor === 'string' ? config.accentColor : prev.accentColor,
+            accentBgColor: typeof config.accentBgColor === 'string' ? config.accentBgColor : prev.accentBgColor,
+            onAccentColor: typeof config.onAccentColor === 'string' ? config.onAccentColor : prev.onAccentColor,
             topSafe: typeof config.topSafe === 'string' ? config.topSafe : prev.topSafe,
             bottomSafe: typeof config.bottomSafe === 'string' ? config.bottomSafe : prev.bottomSafe,
             textColor: typeof config.textColor === 'string' ? config.textColor : prev.textColor,
             hidden: typeof config.hidden === 'boolean' ? config.hidden : prev.hidden,
         }
+        this.#installCurlHeaderIcons()
         this.#applySheetMarginalStyles()
     }
     #applySheetMarginalStyles() {
@@ -2266,16 +2355,30 @@ export class Paginator extends HTMLElement {
         this.#top.style.setProperty('--_sheet-safe-bottom', m.bottomSafe || '8px')
         this.#top.style.setProperty('--_sheet-header-row', m.narrow ? '40px' : '44px')
         this.#top.style.setProperty('--_sheet-footer-row', m.narrow ? '24px' : '32px')
-        this.#top.style.setProperty('--_sheet-footer-pad-x', m.narrow ? '16px' : '24px')
-        const targets = [
-            this.#curlUnderHeader,
-            this.#curlUnderFooter,
-            this.#curlTopHeader,
-            this.#curlTopFooter,
-            this.#curlBleedHeader,
-            this.#curlBleedFooter,
-        ]
-        for (const el of targets) {
+        this.#top.style.setProperty('--_sheet-footer-pad-x', m.narrow ? '16px' : 'var(--spacing-page, 24px)')
+        const showIcons = Boolean(m.narrow && m.showIcons && !m.hidden)
+        const showHeaderRow = !m.hidden && (showIcons || Boolean(m.header))
+        for (const row of [this.#curlUnderHeaderRow, this.#curlTopHeaderRow, this.#curlBleedHeaderRow]) {
+            if (!row) continue
+            row.style.display = showHeaderRow ? 'flex' : 'none'
+            row.setAttribute('data-show-icons', showIcons ? '1' : '0')
+            row.style.color = m.textColor || ''
+        }
+        for (const el of [this.#curlUnderLeftIcon, this.#curlTopLeftIcon, this.#curlBleedLeftIcon]) {
+            if (!el) continue
+            if (m.leftIconKind === 'book') {
+                el.style.backgroundColor = m.accentBgColor || ''
+                el.style.color = m.onAccentColor || ''
+            } else {
+                el.style.backgroundColor = ''
+                el.style.color = ''
+            }
+        }
+        for (const el of [this.#curlUnderRightIcon, this.#curlTopRightIcon, this.#curlBleedRightIcon]) {
+            if (!el) continue
+            el.style.color = m.aiActive && m.accentColor ? m.accentColor : ''
+        }
+        for (const el of [this.#curlUnderFooter, this.#curlTopFooter, this.#curlBleedFooter]) {
             if (!el?.parentElement) continue
             el.parentElement.style.color = m.textColor || ''
         }
@@ -3155,7 +3258,7 @@ export class Paginator extends HTMLElement {
         const m = this.#sheetMarginals
         const topFooterText = dir > 0 ? m.footerCurrent : (m.footerPrev || m.footerCurrent)
         const underFooterText = dir > 0 ? (m.footerNext || m.footerCurrent) : m.footerCurrent
-        const showMarginals = !m.hidden && Boolean(m.header || topFooterText || underFooterText)
+        const showMarginals = !m.hidden && Boolean(m.header || (m.narrow && m.showIcons) || topFooterText || underFooterText)
         if (showMarginals) {
             if (this.#curlUnderHeader && this.#curlUnderHeader.textContent !== m.header) {
                 this.#curlUnderHeader.textContent = m.header

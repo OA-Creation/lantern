@@ -309,15 +309,23 @@ test("Reader.tsx and paginator.js wire full-screen sheet curl without touching o
   const paginatorSrc = readFileSync(path.join(REPO_ROOT, "public/foliate-js/paginator.js"), "utf8");
 
   assert.match(readerSrc, /isFullscreenCurlSheet/);
+  assert.match(readerSrc, /isFullscreenCurlHeaderOverlay\s*=\s*isFullscreenCurlSheet\s*&&\s*isNarrow/);
   assert.match(readerSrc, /--lantern-sheet-inset-top/);
   assert.match(readerSrc, /--lantern-sheet-inset-bottom/);
   assert.match(readerSrc, /addEventListener\("curl-state"/);
   assert.match(readerSrc, /setSheetMarginals/);
+  assert.match(readerSrc, /showIcons:\s*isNarrow\s*&&\s*!chromeOpen/);
+  // Desktop (!isNarrow) keeps outer header in-flow (`shrink-0`) and never hides it on curl-state.
+  assert.match(readerSrc, /isFullscreenCurlHeaderOverlay\s*&&\s*active\s*\?\s*"hidden"\s*:\s*""/);
   assert.match(readerSrc, /data-reader-chrome="narrow"/);
   assert.match(readerSrc, /data-reader-chrome-tray=""/);
 
   // Curl layers live directly under #top (full-screen sheet), not trapped inside #container-wrap.
   assert.match(paginatorSrc, /id="curl-under-marginals"/);
+  assert.match(paginatorSrc, /id="curl-top-left-icon"/);
+  assert.match(paginatorSrc, /id="curl-top-right-icon"/);
+  assert.match(paginatorSrc, /id="curl-bleed-right-icon"/);
+  assert.match(paginatorSrc, /#installCurlHeaderIcons\(/);
   assert.match(paginatorSrc, /id="curl-sheet-top"/);
   assert.match(paginatorSrc, /id="curl-inner-crease"/);
   assert.match(paginatorSrc, /id="curl-flap-bleed"/);
@@ -441,7 +449,9 @@ function buildFullscreenHarnessHtml(): string {
 <style>
   html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; background: #F2E9D8; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
   #shell { position: relative; width: 100vw; height: 100vh; overflow: hidden; background: #F2E9D8; }
-  #outer-header { position: absolute; top: 0; left: 0; right: 0; height: 40px; z-index: 20; display: flex; align-items: center; justify-content: space-between; padding: 0 8px; box-sizing: border-box; color: #8A7C63; font-size: 12px; pointer-events: none; }
+  #outer-header { position: absolute; top: 0; left: 0; right: 0; height: 40px; z-index: 20; display: flex; align-items: center; gap: 4px; padding: 0 4px; box-sizing: border-box; color: #8A7C63; font-size: 12px; pointer-events: none; }
+  #outer-header .slot { width: 40px; height: 40px; flex: 0 0 40px; display: grid; place-items: center; }
+  #outer-header .title { flex: 1; min-width: 0; padding: 0 4px; text-align: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   #outer-footer { position: absolute; bottom: 0; left: 0; right: 0; height: 32px; z-index: 20; display: flex; align-items: flex-start; padding: 0 16px 8px; box-sizing: border-box; color: #8A7C63; font-size: 12px; pointer-events: none; }
   #viewport { position: relative; width: 100%; height: 100%; --lantern-sheet-inset-top: 56px; --lantern-sheet-inset-bottom: 48px; }
   foliate-paginator { display: block; width: 100%; height: 100%; }
@@ -449,7 +459,11 @@ function buildFullscreenHarnessHtml(): string {
 </head>
 <body>
 <div id="shell">
-  <div id="outer-header"><span>←</span><span id="outer-header-title">Chapter 3 · The Sea Wall</span><span>AI</span></div>
+  <div id="outer-header">
+    <span id="outer-left-slot" class="slot"><svg width="20" height="20" viewBox="0 0 256 256" fill="currentColor"><path d="M222,128a6,6,0,0,1-6,6H54.49l61.75,61.76a6,6,0,1,1-8.48,8.48l-72-72a6,6,0,0,1,0-8.48l72-72a6,6,0,0,1,8.48,8.48L54.49,122H216A6,6,0,0,1,222,128Z"></path></svg></span>
+    <span id="outer-header-title" class="title">Chapter 3 · The Sea Wall</span>
+    <span id="outer-right-slot" class="slot"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.125"><path d="M12.3 2.6c.6 3.4 5.2 5.9 5.2 10.6a5.5 5.5 0 0 1-11 .1c0-2.4 1.2-4.1 2.6-5.2.3 1.6 1.1 2.5 2.1 2.8-.6-3-.2-5.9 1.1-8.3Z"></path><path d="M8.2 21.4c2.5.3 5.1.3 7.6 0"></path></svg></span>
+  </div>
   <main id="viewport"></main>
   <footer id="outer-footer"><span id="outer-footer-text">全书 4% · 本章还剩 7 页</span></footer>
 </div>
@@ -505,6 +519,8 @@ function buildFullscreenHarnessHtml(): string {
     footerNext: '全书 4% · 本章还剩 6 页',
     footerPrev: '全书 4% · 本章还剩 8 页',
     narrow: true,
+    showIcons: true,
+    leftIconKind: 'arrow',
     topSafe: '0px',
     bottomSafe: '8px',
     textColor: '#8A7C63',
@@ -548,12 +564,19 @@ function buildFullscreenHarnessHtml(): string {
       const bleedTrack = sr.getElementById('curl-bleed-track');
       const innerCrease = sr.getElementById('curl-inner-crease');
       const topHeader = sr.getElementById('curl-top-header');
+      const topLeftIcon = sr.getElementById('curl-top-left-icon');
+      const topRightIcon = sr.getElementById('curl-top-right-icon');
+      const bleedRightIcon = sr.getElementById('curl-bleed-right-icon');
       const topFooter = sr.getElementById('curl-top-footer');
       const underFooter = sr.getElementById('curl-under-footer');
 
       const sheetRect = sheetTop.getBoundingClientRect();
       const shadowRect = underShadow.getBoundingClientRect();
       const flapRect = flap.getBoundingClientRect();
+      const outerLeftRect = document.getElementById('outer-left-slot').getBoundingClientRect();
+      const outerRightRect = document.getElementById('outer-right-slot').getBoundingClientRect();
+      const sheetLeftRect = topLeftIcon.getBoundingClientRect();
+      const sheetRightRect = topRightIcon.getBoundingClientRect();
       const bleedIframe = bleedTrack.querySelector('iframe');
       const bleedDoc = bleedIframe?.contentDocument;
 
@@ -578,6 +601,21 @@ function buildFullscreenHarnessHtml(): string {
         topHeaderText: topHeader.textContent,
         topFooterText: topFooter.textContent,
         underFooterText: underFooter.textContent,
+        leftIconHasSvg: Boolean(topLeftIcon.querySelector('svg')),
+        rightIconHasSvg: Boolean(topRightIcon.querySelector('svg')),
+        bleedRightIconHasSvg: Boolean(bleedRightIcon.querySelector('svg')),
+        leftIconDriftPx: Math.max(
+          Math.abs(sheetLeftRect.left - outerLeftRect.left),
+          Math.abs(sheetLeftRect.top - outerLeftRect.top),
+          Math.abs(sheetLeftRect.width - outerLeftRect.width),
+          Math.abs(sheetLeftRect.height - outerLeftRect.height),
+        ),
+        rightIconDriftPx: Math.max(
+          Math.abs(sheetRightRect.left - outerRightRect.left),
+          Math.abs(sheetRightRect.top - outerRightRect.top),
+          Math.abs(sheetRightRect.width - outerRightRect.width),
+          Math.abs(sheetRightRect.height - outerRightRect.height),
+        ),
       };
     },
     async resetAndInspect() {
@@ -704,6 +742,11 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
       topHeaderText: string;
       topFooterText: string;
       underFooterText: string;
+      leftIconHasSvg: boolean;
+      rightIconHasSvg: boolean;
+      bleedRightIconHasSvg: boolean;
+      leftIconDriftPx: number;
+      rightIconDriftPx: number;
     }>(`window.__CURL_TEST__.inspectAtDrag(0.35)`);
 
     assert.equal(fwd.curlActiveAttr, true);
@@ -724,6 +767,11 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
     assert.equal(fwd.topHeaderText, "Chapter 3 · The Sea Wall");
     assert.equal(fwd.topFooterText, "全书 4% · 本章还剩 7 页");
     assert.equal(fwd.underFooterText, "全书 4% · 本章还剩 6 页");
+    assert.equal(fwd.leftIconHasSvg, true, "narrow sheet top header must render ArrowLeft SVG");
+    assert.equal(fwd.rightIconHasSvg, true, "narrow sheet top header must render AiMark SVG");
+    assert.equal(fwd.bleedRightIconHasSvg, true, "narrow bleed layer must include AiMark SVG");
+    assert.equal(fwd.leftIconDriftPx, 0, `ArrowLeft icon drifted ${fwd.leftIconDriftPx}px on frame-0 handoff`);
+    assert.equal(fwd.rightIconDriftPx, 0, `AiMark icon drifted ${fwd.rightIconDriftPx}px on frame-0 handoff`);
 
     const afterFwdReset = await cdp.eval<{
       curlActiveAttr: boolean;

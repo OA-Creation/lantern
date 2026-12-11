@@ -1908,12 +1908,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     && capabilities.supportsReflowSettings
     && readerSettings.readingMode === "paginated"
     && readerSettings.pageTurnAnimation === "curl";
+  const isFullscreenCurlHeaderOverlay = isFullscreenCurlSheet && isNarrow;
 
   const spineTextBox = useMemo(
     () => (supportsScrubber && readerSettings.readingMode === "paginated"
-      ? { margin: isFullscreenCurlSheet && !isNarrow ? 64 : 48, maxHeight: 1440 }
+      ? { margin: 48, maxHeight: 1440 }
       : { margin: 16 }),
-    [isFullscreenCurlSheet, isNarrow, supportsScrubber, readerSettings.readingMode],
+    [supportsScrubber, readerSettings.readingMode],
   );
   const [scrubberTicks, setScrubberTicks] = useState<ScrubberTick[]>([]);
   // Keyed to `supportsScrubber`: the phone's raised chrome carries the
@@ -2927,13 +2928,15 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   }), [bookId, closeNarrowPanels, navigateToCfi, openExport, resolveExportChapter, selectedNoteAnchor]);
 
   // Full-screen sheet curl synchronization: hide the static interactive outer
-  // header/footer synchronously on frame 0 of any curl drag/turn (avoiding
-  // React re-render latency or double-rendered text) while the paper sheet's
-  // own running header & footer peel seamlessly from y=0 to y=100%.
+  // chrome synchronously on frame 0 of any curl drag/turn (avoiding React
+  // re-render latency or double-rendered text). On narrow phones both the
+  // overlaid silent top strip and bottom readout hand off to the sheet; on
+  // desktop the window toolbar stays in-flow above ReaderLeftSide / AiPanel
+  // and only the center-column bottom footer hands off to the sheet.
   useEffect(() => {
     const setOuterChromeHidden = (active: boolean) => {
       if (silentHeaderRef.current) {
-        silentHeaderRef.current.style.visibility = active ? "hidden" : "";
+        silentHeaderRef.current.style.visibility = isFullscreenCurlHeaderOverlay && active ? "hidden" : "";
       }
       if (silentFooterRef.current) {
         silentFooterRef.current.style.visibility = active ? "hidden" : "";
@@ -2954,7 +2957,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       renderer.removeEventListener("curl-state", onCurlState);
       setOuterChromeHidden(false);
     };
-  }, [bookReady, isFullscreenCurlSheet]);
+  }, [bookReady, isFullscreenCurlHeaderOverlay, isFullscreenCurlSheet]);
 
   const curlReadAloudBarVisible = continuousReadAloudAvailable
     && continuousReadAloud.state.status !== "idle"
@@ -2969,6 +2972,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         footerNext?: string;
         footerPrev?: string;
         narrow?: boolean;
+        showIcons?: boolean;
+        leftIconKind?: "arrow" | "book";
+        aiActive?: boolean;
+        accentColor?: string;
+        accentBgColor?: string;
+        onAccentColor?: string;
         topSafe?: string;
         bottomSafe?: string;
         textColor?: string;
@@ -2979,7 +2988,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
 
     const headerText = isNarrow
       ? (chromeOpen ? "" : (currentChapterTitle ?? ""))
-      : (chromeFaded ? "" : (currentChapterTitle || book?.title || ""));
+      : "";
 
     const hideFooter = isNarrow && (chromeOpen || curlReadAloudBarVisible);
     let footerCurrent = "";
@@ -3013,7 +3022,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }
 
     const themeVars = getReaderThemeVars(readerSettings.theme, readerSettings.customTheme);
-    const topSafe = (isNarrow || isStandaloneWindow)
+    const topSafe = isNarrow
       ? (platform.hasTitleBarInset ? "var(--spacing-titlebar-slim)" : "var(--spacing-safe-top)")
       : "0px";
     const bottomSafe = "max(0.5rem, var(--spacing-safe-bottom))";
@@ -3024,15 +3033,19 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       footerNext,
       footerPrev,
       narrow: isNarrow,
+      showIcons: isNarrow && !chromeOpen,
+      leftIconKind: isStandaloneWindow ? "book" : "arrow",
+      aiActive: sidePanel === "ai",
+      accentColor: themeVars?.["--color-accent-text"] ?? "var(--color-accent-text)",
+      accentBgColor: themeVars?.["--color-accent"] ?? "var(--color-accent)",
+      onAccentColor: themeVars?.["--color-on-accent"] ?? "var(--color-on-accent)",
       topSafe,
       bottomSafe,
       textColor: themeVars?.["--color-text-muted"] ?? "",
       hidden: isNarrow && chromeOpen,
     });
   }, [
-    book?.title,
     bookReady,
-    chromeFaded,
     chromeOpen,
     curlReadAloudBarVisible,
     currentChapterTitle,
@@ -3044,6 +3057,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     progressReadoutText,
     readerSettings.customTheme,
     readerSettings.theme,
+    sidePanel,
     supportsScrubber,
     t,
   ]);
@@ -3680,8 +3694,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           it back. */}
       <div
         ref={silentHeaderRef}
-        className={isFullscreenCurlSheet
-          ? `${isNarrow ? "pointer-events-none" : ""} absolute inset-x-0 top-0 z-20`
+        className={isFullscreenCurlHeaderOverlay
+          ? "pointer-events-none absolute inset-x-0 top-0 z-20"
           : "shrink-0"}
         {...chromeHoverHandlers}
       >
@@ -3690,9 +3704,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           // Narrow, the strip is part of the page: its colour, no rule under
           // it. The controls that need a surface float above it in glass.
           ? `flex shrink-0 relative select-none ${TOP_INSET}`
-          : `flex items-center justify-between gap-1 ${wideHeaderBox} shrink-0 relative select-none transition-opacity duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${chromeFaded ? "opacity-0" : ""} ${isFullscreenCurlSheet ? "" : inFlowChromeClass}`}
+          : `flex items-center justify-between gap-1 ${wideHeaderBox} shrink-0 relative select-none transition-opacity duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${chromeFaded ? "opacity-0" : ""} ${inFlowChromeClass}`}
         inert={chromeFaded}
-        style={isFullscreenCurlSheet ? {
+        style={isFullscreenCurlHeaderOverlay ? {
           backgroundColor: "transparent",
           ...(isStandaloneWindow ? { color: themeColors.text } : null),
         } : isStandaloneWindow ? {
@@ -3708,7 +3722,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           // Its controls step aside while the raised capsules sit over them —
           // glass shows what is underneath, and two back arrows a few points
           // apart read as a rendering fault. The box keeps its height.
-          <div className={`flex h-10 min-w-0 flex-1 items-center gap-1 px-1 ${chromeOpen ? "invisible" : isFullscreenCurlSheet ? "pointer-events-auto" : ""}`}>
+          <div className={`flex h-10 min-w-0 flex-1 items-center gap-1 px-1 ${chromeOpen ? "invisible" : isFullscreenCurlHeaderOverlay ? "pointer-events-auto" : ""}`}>
             {/* A standalone reader cannot route to its own shelf without
                 replacing the book, so the book mark reveals the main window's
                 library instead. */}
@@ -4086,7 +4100,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   ? (platform.hasTitleBarInset
                     ? "calc(var(--spacing-titlebar-slim) + 56px)"
                     : "calc(var(--spacing-safe-top) + 56px)")
-                  : "64px",
+                  : "48px",
                 "--lantern-sheet-inset-bottom": isNarrow
                   ? "calc(max(0.5rem, var(--spacing-safe-bottom)) + 40px)"
                   : "56px",
