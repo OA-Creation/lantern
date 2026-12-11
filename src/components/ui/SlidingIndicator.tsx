@@ -1,5 +1,13 @@
 import { useLayoutEffect, useRef } from "react";
-import { motionDuration, prefersReducedMotion } from "../motion";
+import {
+  animateCompositor,
+  cancelCompositorAnimation,
+  COMPOSITOR_CURVES,
+  COMPOSITOR_TIMING,
+  prefersReducedMotion,
+  slidingIndicatorFlipFrames,
+  type IndicatorRect,
+} from "../motion";
 
 interface SlidingIndicatorProps {
   /** Finds the selected item inside the container, e.g. `[aria-current="page"]`. */
@@ -10,20 +18,15 @@ interface SlidingIndicatorProps {
   className?: string;
 }
 
-/** `--motion-fast` × 1.15, a little longer than a menu so the travel reads. */
-const slideMs = () => Math.round(motionDuration("fast") * 1.15);
-
 /**
  * The selection background of a nav, tab strip or segmented control, drawn
  * once and moved from item to item rather than repainted on each.
  *
- * It measures the selected item's offset box and moves there with `transform`
- * (plus `width`/`height`, since neighbours rarely share a size) on the bouncy
- * spring. The first placement, a resize, and reduced motion place it without
- * a transition. A resize that lands mid-slide (a label re-measured by
- * `FitLabel`, the weight change of the newly selected item) retargets the
- * running slide instead of cutting it short. Clicking again mid-slide simply
- * starts from wherever it is.
+ * Sets final `width`/`height` once and animates purely on the GPU compositor
+ * (`transform: translate3d(...)` + `scale3d(...)` FLIP via Web Animations),
+ * eliminating per-frame layout reflows. The first placement, a resize, and
+ * reduced motion place it immediately without animating. Clicking mid-slide
+ * captures the live visual box and smoothly retargets from there.
  *
  * Render it as the first child of the positioned (`relative`) element the
  * items sit in; that element is where it looks for the selected item. The
@@ -33,8 +36,10 @@ const slideMs = () => Math.round(motionDuration("fast") * 1.15);
  */
 export default function SlidingIndicator({ activeSelector, watch, className = "" }: SlidingIndicatorProps) {
   const ref = useRef<HTMLDivElement>(null);
-  const placed = useRef(false);
+  const lastRect = useRef<IndicatorRect | null>(null);
   const slidingUntil = useRef(0);
+
+  useLayoutEffect(() => () => cancelCompositorAnimation(ref.current), []);
 
   useLayoutEffect(() => {
     // The parent rather than a ref handed in: a child's layout effect runs
@@ -44,26 +49,59 @@ export default function SlidingIndicator({ activeSelector, watch, className = ""
     const container = indicator?.parentElement;
     if (!container || !indicator) return;
 
+    const readVisualRect = (): IndicatorRect | null => {
+      if (!lastRect.current) return null;
+      const indBox = indicator.getBoundingClientRect();
+      const parentBox = container.getBoundingClientRect();
+      if (indBox.width > 0 && indBox.height > 0 && parentBox.width > 0 && parentBox.height > 0) {
+        return {
+          left: indBox.left - parentBox.left,
+          top: indBox.top - parentBox.top,
+          width: indBox.width,
+          height: indBox.height,
+        };
+      }
+      return lastRect.current;
+    };
+
     const place = (animate: boolean) => {
       const target = container.querySelector<HTMLElement>(activeSelector);
       if (!target) {
+        cancelCompositorAnimation(indicator);
         indicator.style.opacity = "0";
-        placed.current = false;
+        lastRect.current = null;
         return;
       }
-      const slide = animate && placed.current && !prefersReducedMotion();
-      const ms = slideMs();
-      indicator.style.transition = slide
-        ? `transform ${ms}ms var(--spring-bouncy), width ${ms}ms var(--spring-bouncy), height ${ms}ms var(--spring-bouncy)`
-        : "none";
-      indicator.style.transform = `translate(${target.offsetLeft}px, ${target.offsetTop}px)`;
-      indicator.style.width = `${target.offsetWidth}px`;
-      indicator.style.height = `${target.offsetHeight}px`;
+      const to: IndicatorRect = {
+        left: target.offsetLeft,
+        top: target.offsetTop,
+        width: target.offsetWidth,
+        height: target.offsetHeight,
+      };
+      const slide = animate && lastRect.current !== null && !prefersReducedMotion();
+      const from = slide ? readVisualRect() : null;
+
+      cancelCompositorAnimation(indicator);
+      indicator.style.transformOrigin = "0 0";
+      indicator.style.width = `${to.width}px`;
+      indicator.style.height = `${to.height}px`;
+      indicator.style.transform = `translate3d(${to.left}px, ${to.top}px, 0)`;
       indicator.style.opacity = "1";
-      placed.current = true;
+      lastRect.current = to;
+
+      if (slide && from) {
+        const frames = slidingIndicatorFlipFrames(from, to);
+        if (frames) {
+          animateCompositor(indicator, frames, {
+            durationMs: COMPOSITOR_TIMING.indicatorMs,
+            easing: COMPOSITOR_CURVES.enter,
+            fill: "none",
+          });
+        }
+      }
     };
 
-    slidingUntil.current = performance.now() + slideMs();
+    slidingUntil.current = performance.now() + COMPOSITOR_TIMING.indicatorMs;
     place(true);
 
     const observer = new ResizeObserver(() => place(performance.now() < slidingUntil.current));

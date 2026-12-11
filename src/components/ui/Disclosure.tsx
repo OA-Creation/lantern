@@ -15,7 +15,7 @@ import { ChevronRight } from "../icons.ts";
 export default function DisclosureSummary({ children, className = "" }: { children: ReactNode; className?: string }) {
   return (
     <summary className={`inline-flex cursor-pointer list-none items-center gap-1 [&::-webkit-details-marker]:hidden ${className}`}>
-      <ChevronRight size={12} aria-hidden="true" className="shrink-0 transition-transform group-open:rotate-90 motion-reduce:transition-none" />
+      <ChevronRight size={12} aria-hidden="true" className="shrink-0 transition-transform duration-[var(--motion-instant)] group-open:rotate-90 motion-reduce:transition-none" />
       {children}
     </summary>
   );

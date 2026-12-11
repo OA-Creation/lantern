@@ -83,7 +83,7 @@ export default function NavRail({ activeFilter, onFilterChange, dueForReviewCoun
             aria-label={badge !== null ? `${label} · ${t("sidebar.dueForReviewBadge", { count: badge })}` : undefined}
             title={badge !== null ? t("sidebar.dueForReviewBadge", { count: badge }) : undefined}
             onClick={() => onFilterChange(filter)}
-            className={`relative flex h-12 w-[60px] cursor-pointer flex-col items-center justify-center gap-[3px] rounded-[9px] text-micro font-semibold transition-colors duration-[var(--motion-instant)] ${
+            className={`relative flex h-12 w-[60px] cursor-pointer flex-col items-center justify-center gap-[3px] rounded-[9px] text-micro font-semibold transition-colors duration-[var(--motion-instant)] motion-reduce:transition-none ${
               current
                 ? "text-accent-text"
                 : "text-text-secondary hover:bg-bg-surface/70 hover:text-text-primary"
@@ -107,7 +107,7 @@ export default function NavRail({ activeFilter, onFilterChange, dueForReviewCoun
         onClick={openCommandPalette}
         aria-label={t("nav.search")}
         title={t("nav.search")}
-        className="flex h-11 w-[60px] cursor-pointer flex-col items-center justify-center gap-[3px] rounded-[9px] text-micro text-text-secondary transition-colors duration-[var(--motion-instant)] hover:bg-bg-surface/70 hover:text-text-primary"
+        className="flex h-11 w-[60px] cursor-pointer flex-col items-center justify-center gap-[3px] rounded-[9px] text-micro text-text-secondary transition-colors duration-[var(--motion-instant)] motion-reduce:transition-none hover:bg-bg-surface/70 hover:text-text-primary"
       >
         <Search size={20} aria-hidden="true" />
         {searchShortcut && <span>{searchShortcut}</span>}
@@ -117,7 +117,8 @@ export default function NavRail({ activeFilter, onFilterChange, dueForReviewCoun
         onClick={onOpenSettings}
         aria-label={t("settings.title")}
         title={userName ? `${userName} · ${t("settings.title")}` : t("settings.title")}
-        className="mt-1.5 flex size-[30px] cursor-pointer items-center justify-center rounded-full bg-text-primary font-serif text-caption font-semibold text-bg-page transition-transform duration-[var(--motion-instant)] hover:scale-105"
+        style={{ backfaceVisibility: "hidden" }}
+        className="mt-1.5 flex size-[30px] cursor-pointer items-center justify-center rounded-full bg-text-primary font-serif text-caption font-semibold text-bg-page transition-transform duration-[var(--motion-instant)] motion-reduce:transition-none hover:scale-105 active:scale-95 motion-reduce:hover:scale-100 motion-reduce:active:scale-100"
       >
         {initials}
       </button>

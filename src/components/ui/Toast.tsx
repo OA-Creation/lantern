@@ -1,7 +1,42 @@
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { Check } from "../icons.ts";
+import {
+  COMPOSITOR_CURVES,
+  COMPOSITOR_TIMING,
+  toastEnterKeyframes,
+  toastExitKeyframes,
+  type CompositorPresenceSpec,
+} from "../motion";
 import { useToastStack } from "../toast-stack";
-import { presencePortal } from "../presence";
+import { presencePortal, usePresenceMotion, usePresenceState } from "../presence";
+
+const TOAST_UP_MOTION: CompositorPresenceSpec = {
+  enter: {
+    keyframes: toastEnterKeyframes("up", false),
+    reducedKeyframes: toastEnterKeyframes("up", true),
+    durationMs: COMPOSITOR_TIMING.toastEnterMs,
+    easing: COMPOSITOR_CURVES.enter,
+  },
+  exit: {
+    keyframes: toastExitKeyframes("up"),
+    durationMs: COMPOSITOR_TIMING.toastExitMs,
+    easing: COMPOSITOR_CURVES.exit,
+  },
+};
+
+const TOAST_DOWN_MOTION: CompositorPresenceSpec = {
+  enter: {
+    keyframes: toastEnterKeyframes("down", false),
+    reducedKeyframes: toastEnterKeyframes("down", true),
+    durationMs: COMPOSITOR_TIMING.toastEnterMs,
+    easing: COMPOSITOR_CURVES.enter,
+  },
+  exit: {
+    keyframes: toastExitKeyframes("down"),
+    durationMs: COMPOSITOR_TIMING.toastExitMs,
+    easing: COMPOSITOR_CURVES.exit,
+  },
+};
 
 interface ToastProps {
   children: ReactNode;
@@ -27,13 +62,14 @@ const SURFACE =
 
 export default function Toast({ children, icon, className = "", variant = "row" }: ToastProps) {
   const stack = useToastStack();
-  // Rises from the bottom edge in the stack, drops from the top one alone.
-  const surface = `${stack ? "motion-toast-in" : "motion-drop-in"} ${SURFACE}`;
+  const surfaceRef = useRef<HTMLDivElement>(null);
+  const closing = usePresenceState() === "closing";
+  usePresenceMotion(surfaceRef, stack ? TOAST_UP_MOTION : TOAST_DOWN_MOTION);
   const body =
     variant === "panel" ? (
-      <div className={`overflow-hidden ${surface}`}>{children}</div>
+      <div ref={surfaceRef} className={`overflow-hidden ${SURFACE}`}>{children}</div>
     ) : (
-      <div className={`flex min-w-[260px] max-w-full items-center gap-3 py-2.5 pl-4 pr-3 ${surface}`}>
+      <div ref={surfaceRef} className={`flex min-w-[260px] max-w-full items-center gap-3 py-2.5 pl-4 pr-3 ${SURFACE}`}>
         {icon ?? <Check size={14} className="shrink-0 text-success-text" />}
         <span className="flex-1 break-words text-body font-normal tracking-[-0.08px] text-text-secondary md:whitespace-nowrap">
           {children}
@@ -43,7 +79,7 @@ export default function Toast({ children, icon, className = "", variant = "row" 
 
   if (stack) {
     return presencePortal(
-      <div role="status" aria-live="polite" className={`pointer-events-auto max-w-full ${className}`}>
+      <div role="status" aria-live="polite" className={`${closing ? "pointer-events-none" : "pointer-events-auto"} max-w-full ${className}`}>
         {body}
       </div>,
       stack,
@@ -58,7 +94,7 @@ export default function Toast({ children, icon, className = "", variant = "row" 
     <div
       role="status"
       aria-live="polite"
-      className={`fixed top-[calc(var(--spacing-safe-top)+1.25rem)] left-1/2 z-(--layer-toast) max-w-[calc(100vw-2rem)] -translate-x-1/2 ${className}`}
+      className={`fixed top-[calc(var(--spacing-safe-top)+1.25rem)] left-1/2 z-(--layer-toast) max-w-[calc(100vw-2rem)] -translate-x-1/2 ${closing ? "pointer-events-none" : ""} ${className}`}
     >
       {body}
     </div>

@@ -1,10 +1,46 @@
 import { useId, useRef, type FormEvent, type ReactNode, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "../icons.ts";
-import { Presence, presencePortal } from "../presence";
+import {
+  COMPOSITOR_CURVES,
+  COMPOSITOR_TIMING,
+  dialogEnterKeyframes,
+  dialogExitKeyframes,
+  scrimEnterKeyframes,
+  scrimExitKeyframes,
+  type CompositorPresenceSpec,
+} from "../motion";
+import { Presence, presencePortal, usePresenceMotion, usePresenceState } from "../presence";
 import { useModalKeys } from "../use-modal-keys";
 import Button from "./Button";
 import { backdropCloses } from "./dialog-backdrop";
+
+const SCRIM_MOTION: CompositorPresenceSpec = {
+  enter: {
+    keyframes: scrimEnterKeyframes(),
+    durationMs: COMPOSITOR_TIMING.scrimEnterMs,
+    easing: COMPOSITOR_CURVES.linear,
+  },
+  exit: {
+    keyframes: scrimExitKeyframes(),
+    durationMs: COMPOSITOR_TIMING.scrimExitMs,
+    easing: COMPOSITOR_CURVES.linear,
+  },
+};
+
+const DIALOG_MOTION: CompositorPresenceSpec = {
+  enter: {
+    keyframes: dialogEnterKeyframes(false),
+    reducedKeyframes: dialogEnterKeyframes(true),
+    durationMs: COMPOSITOR_TIMING.dialogEnterMs,
+    easing: COMPOSITOR_CURVES.enter,
+  },
+  exit: {
+    keyframes: dialogExitKeyframes(),
+    durationMs: COMPOSITOR_TIMING.dialogExitMs,
+    easing: COMPOSITOR_CURVES.exit,
+  },
+};
 
 /**
  * Every dialog: one shell, three widths (docs/design/ui.md, «Dialogs»).
@@ -108,7 +144,12 @@ function DialogLayer({
   const { t } = useTranslation();
   const titleId = useId();
   const descriptionId = useId();
+  const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const closing = usePresenceState() === "closing";
+
+  usePresenceMotion(scrimRef, SCRIM_MOTION);
+  usePresenceMotion(panelRef, DIALOG_MOTION);
 
   useModalKeys(panelRef, () => dismissible && onClose(), {
     // It can open over a settings section that runs its own Tab logic.
@@ -133,11 +174,13 @@ function DialogLayer({
 
   return presencePortal(
     <div
-      className={`motion-scrim fixed inset-0 flex items-center justify-center bg-overlay p-4 ${
+      ref={scrimRef}
+      className={`fixed inset-0 flex items-center justify-center bg-overlay p-4 ${
         layer === "system" ? "z-(--layer-system)" : "z-(--layer-dialog)"
-      } ${fullScreenOnPhone ? "max-md:p-0" : ""}`}
+      } ${fullScreenOnPhone ? "max-md:p-0" : ""} ${closing ? "pointer-events-none" : ""}`}
       data-dialog-scrim=""
       onPointerDown={(event) => {
+        if (closing) return;
         if (backdropCloses({ onBackdrop: event.target === event.currentTarget, dirty, dismissible })) onClose();
       }}
     >
@@ -150,7 +193,7 @@ function DialogLayer({
         aria-busy={ariaBusy}
         tabIndex={-1}
         data-dialog-size={size}
-        className={`motion-dialog surface-dialog relative flex max-h-[calc(100dvh-32px)] flex-col p-5 outline-none ${WIDTH[size]} ${
+        className={`surface-dialog relative flex max-h-[calc(100dvh-32px)] flex-col p-5 outline-none ${WIDTH[size]} ${
           fullScreenOnPhone ? PHONE_FULL_SCREEN : ""
         } ${className}`}
       >

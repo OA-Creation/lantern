@@ -112,3 +112,200 @@ export function anchorTransformOrigin(
   const originY = Math.min(Math.max(anchor.y, box.top), box.top + element.offsetHeight) - box.top;
   element.style.transformOrigin = `${originX}px ${originY}px`;
 }
+
+/**
+ * Apple-native compositor curves for desktop & shared UI primitives.
+ *
+ * - `enter`: high initial velocity, crisp settle without floaty overshoot.
+ * - `exit`: fast, decisive acceleration so closing layers clear immediately.
+ * - `linear`: pure opacity fades on backdrops and scrims.
+ */
+export const COMPOSITOR_CURVES = {
+  enter: "cubic-bezier(0.22, 1, 0.36, 1)",
+  exit: "cubic-bezier(0.32, 0, 0.67, 0)",
+  linear: "linear",
+} as const;
+
+/** Snappy GPU-composited durations (ms) for overlays, popovers, sheets, and tab indicators. */
+export const COMPOSITOR_TIMING = {
+  dialogEnterMs: 195,
+  dialogExitMs: 135,
+  scrimEnterMs: 180,
+  scrimExitMs: 130,
+  popoverEnterMs: 185,
+  popoverExitMs: 130,
+  toastEnterMs: 195,
+  toastExitMs: 135,
+  sheetEnterMs: 210,
+  sheetExitMs: 140,
+  indicatorMs: 200,
+} as const;
+
+export interface CompositorMotionOptions {
+  durationMs: number;
+  easing: string;
+  fill?: FillMode;
+}
+
+export interface CompositorPresenceSpec {
+  enter: {
+    keyframes: Keyframe[];
+    reducedKeyframes?: Keyframe[];
+    durationMs: number;
+    easing: string;
+  };
+  exit: {
+    keyframes: Keyframe[];
+    durationMs: number;
+    easing: string;
+  };
+}
+
+export interface IndicatorRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** Pure GPU-compositor entrance keyframes for modal dialog panels (no filter/layout props). */
+export function dialogEnterKeyframes(reducedMotion = false): Keyframe[] {
+  if (reducedMotion) return [{ opacity: 0 }, { opacity: 1 }];
+  return [
+    { opacity: 0, transform: "translate3d(0, 4px, 0) scale(0.975)" },
+    { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+  ];
+}
+
+/** Pure GPU-compositor exit keyframes for modal dialog panels. */
+export function dialogExitKeyframes(): Keyframe[] {
+  return [
+    { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+    { opacity: 0, transform: "translate3d(0, 4px, 0) scale(0.975)" },
+  ];
+}
+
+/** Pure opacity entrance keyframes for backdrops/scrims (never interpolates backdrop-filter). */
+export function scrimEnterKeyframes(): Keyframe[] {
+  return [{ opacity: 0 }, { opacity: 1 }];
+}
+
+/** Pure opacity exit keyframes for backdrops/scrims. */
+export function scrimExitKeyframes(): Keyframe[] {
+  return [{ opacity: 1 }, { opacity: 0 }];
+}
+
+/**
+ * Pure GPU-compositor entrance keyframes for anchored popovers and translucent menus.
+ * Keeps `.surface-menu`'s backdrop-filter static while animating only transform + opacity,
+ * avoiding per-frame blur radius stalls on macOS Retina WKWebView.
+ */
+export function popoverEnterKeyframes(reducedMotion = false): Keyframe[] {
+  if (reducedMotion) return [{ opacity: 0 }, { opacity: 1 }];
+  return [
+    { opacity: 0, transform: "translate3d(0, 4px, 0) scale(0.975)" },
+    { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+  ];
+}
+
+/** Pure GPU-compositor exit keyframes for anchored popovers and menus. */
+export function popoverExitKeyframes(): Keyframe[] {
+  return [
+    { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+    { opacity: 0, transform: "translate3d(0, 2px, 0) scale(0.975)" },
+  ];
+}
+
+/** Pure GPU-compositor entrance keyframes for bottom-stacked (`up`) or top-dropped (`down`) toasts. */
+export function toastEnterKeyframes(direction: "up" | "down", reducedMotion = false): Keyframe[] {
+  if (reducedMotion) return [{ opacity: 0 }, { opacity: 1 }];
+  const offset = direction === "up" ? "8px" : "-8px";
+  return [
+    { opacity: 0, transform: `translate3d(0, ${offset}, 0) scale(0.975)` },
+    { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+  ];
+}
+
+/** Pure GPU-compositor exit keyframes for toasts. */
+export function toastExitKeyframes(direction: "up" | "down"): Keyframe[] {
+  const offset = direction === "up" ? "6px" : "-6px";
+  return [
+    { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+    { opacity: 0, transform: `translate3d(0, ${offset}, 0) scale(0.98)` },
+  ];
+}
+
+/**
+ * Pure GPU-compositor FLIP keyframes (`translate3d` + optional `scale3d`) for
+ * `SlidingIndicator`, eliminating per-frame `width`/`height` layout reflows.
+ * Returns `null` when either box is degenerate or already at the destination.
+ */
+export function slidingIndicatorFlipFrames(from: IndicatorRect, to: IndicatorRect): Keyframe[] | null {
+  if (from.width <= 0 || from.height <= 0 || to.width <= 0 || to.height <= 0) return null;
+  const samePos = Math.abs(from.left - to.left) < 0.5 && Math.abs(from.top - to.top) < 0.5;
+  const sameSize = Math.abs(from.width - to.width) < 0.5 && Math.abs(from.height - to.height) < 0.5;
+  if (samePos && sameSize) return null;
+  if (sameSize) {
+    return [
+      { transform: `translate3d(${from.left}px, ${from.top}px, 0)` },
+      { transform: `translate3d(${to.left}px, ${to.top}px, 0)` },
+    ];
+  }
+  const sx = from.width / to.width;
+  const sy = from.height / to.height;
+  return [
+    { transform: `translate3d(${from.left}px, ${from.top}px, 0) scale3d(${sx}, ${sy}, 1)` },
+    { transform: `translate3d(${to.left}px, ${to.top}px, 0) scale3d(1, 1, 1)` },
+  ];
+}
+
+const activeCompositorAnimations = new WeakMap<HTMLElement, { animation: Animation; prevBackface: string }>();
+
+/** Cancel any in-flight compositor animation previously started via `animateCompositor`. */
+export function cancelCompositorAnimation(element: HTMLElement | null): void {
+  if (!element) return;
+  const entry = activeCompositorAnimations.get(element);
+  if (!entry) return;
+  activeCompositorAnimations.delete(element);
+  // Web Animations rejects `finished` with AbortError on cancel; swallow it so
+  // cancelling a `fill: "forwards"` exit mid-flight never surfaces as an unhandled rejection.
+  void entry.animation.finished.catch(() => undefined);
+  entry.animation.cancel();
+  element.style.backfaceVisibility = entry.prevBackface;
+}
+
+/**
+ * Run a GPU-composited Web Animation on `element`.
+ *
+ * - Cancels any prior animation on the same element so rapid open/close/reopen never fights.
+ * - Sets `backface-visibility: hidden` during animation for crisp Retina compositing, and
+ *   restores it once non-forwards animations settle so `position: fixed` descendants are never trapped.
+ */
+export function animateCompositor(
+  element: HTMLElement | null,
+  keyframes: Keyframe[],
+  { durationMs, easing, fill = "backwards" }: CompositorMotionOptions,
+): Animation | null {
+  if (!element || typeof element.animate !== "function") return null;
+  cancelCompositorAnimation(element);
+  const prevBackface = element.style.backfaceVisibility;
+  element.style.backfaceVisibility = "hidden";
+  const animation = element.animate(keyframes, {
+    duration: durationMs,
+    easing,
+    fill,
+  });
+  const record = { animation, prevBackface };
+  activeCompositorAnimations.set(element, record);
+  if (fill !== "forwards") {
+    void animation.finished
+      .catch(() => undefined)
+      .then(() => {
+        if (activeCompositorAnimations.get(element) === record) {
+          activeCompositorAnimations.delete(element);
+          element.style.backfaceVisibility = prevBackface;
+        }
+      });
+  }
+  return animation;
+}

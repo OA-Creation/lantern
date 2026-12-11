@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { findLargeTitle, isTitleCollapsed } from "./large-title";
@@ -16,10 +16,16 @@ export default function LargeTitleBar() {
   const coarse = useCoarsePointer();
   const { pathname } = useLocation();
   const [title, setTitle] = useState<string | null>(null);
+  const [displayTitle, setDisplayTitle] = useState<string | null>(null);
   const [scrolled, setScrolled] = useState(false);
+  const scrolledRef = useRef(false);
+
+  if (title !== null && title !== displayTitle) setDisplayTitle(title);
 
   useEffect(() => {
     setTitle(null);
+    setDisplayTitle(null);
+    scrolledRef.current = false;
     setScrolled(false);
     if (!coarse || typeof IntersectionObserver === "undefined") return;
     let target: Element | null = null;
@@ -74,7 +80,11 @@ export default function LargeTitleBar() {
     const onScroll = (event: Event) => {
       const scroller = event.target;
       if (!(scroller instanceof Element) || !target || !scroller.contains(target)) return;
-      setScrolled(scroller.scrollTop > 0);
+      const next = scroller.scrollTop > 0;
+      if (next !== scrolledRef.current) {
+        scrolledRef.current = next;
+        setScrolled(next);
+      }
     };
     document.addEventListener("scroll", onScroll, { capture: true, passive: true });
     return () => {
@@ -89,16 +99,17 @@ export default function LargeTitleBar() {
   return (
     <div
       aria-hidden="true"
-      className={`edge-fade-top fixed inset-x-0 top-0 z-40 flex h-[calc(var(--spacing-safe-top)+71px)] items-start justify-center px-16 pt-[calc(var(--spacing-safe-top)+10px)] transition-opacity duration-[var(--motion-fast)] ease-[var(--ease-in-out-soft)] [--edge-fade-solid:calc(var(--spacing-safe-top)+22px)] ${
+      className={`edge-fade-top pointer-events-none fixed inset-x-0 top-0 z-40 flex h-[calc(var(--spacing-safe-top)+71px)] items-start justify-center px-16 pt-[calc(var(--spacing-safe-top)+10px)] transition-opacity duration-[var(--motion-fast)] ease-[var(--ease-in-out-soft)] motion-reduce:transition-none [--edge-fade-solid:calc(var(--spacing-safe-top)+22px)] ${
         shown ? "opacity-100" : "opacity-0"
       }`}
     >
       <span
-        className={`truncate text-subhead font-semibold text-text-primary transition-[opacity,transform] duration-[var(--motion-fast)] ease-[var(--ease-in-out-soft)] ${
+        style={{ backfaceVisibility: "hidden" }}
+        className={`truncate text-subhead font-semibold text-text-primary transition-[opacity,transform] duration-[var(--motion-fast)] ease-[var(--ease-in-out-soft)] motion-reduce:transition-none ${
           title ? "translate-y-0 opacity-100" : "-translate-y-1 opacity-0"
         }`}
       >
-        {title}
+        {displayTitle}
       </span>
     </div>
   );

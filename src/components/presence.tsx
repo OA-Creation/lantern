@@ -10,9 +10,17 @@ import {
   type Key,
   type ReactElement,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { motionDuration, prefersReducedMotion } from "./motion";
+import {
+  animateCompositor,
+  cancelCompositorAnimation,
+  COMPOSITOR_CURVES,
+  motionDuration,
+  prefersReducedMotion,
+  type CompositorPresenceSpec,
+} from "./motion";
 import { waitForExit } from "./presence-exit";
 
 /**
@@ -118,9 +126,15 @@ export function usePresence(
 export function PresenceLayer({ presence, children }: { presence: ReturnType<typeof usePresence>; children: ReactNode }) {
   const { state, register, ref } = presence;
   const context = useMemo<PresenceContextValue>(() => ({ state, register }), [state, register]);
+  const closing = state === "closing";
   return (
     <PresenceContext.Provider value={context}>
-      <div ref={ref} data-presence={state} inert={state === "closing"} style={{ display: "contents" }}>
+      <div
+        ref={ref}
+        data-presence={state}
+        inert={closing}
+        style={{ display: "contents", pointerEvents: closing ? "none" : undefined }}
+      >
         {children}
       </div>
     </PresenceContext.Provider>
@@ -227,10 +241,68 @@ function PortalMark({ children }: { children: ReactNode }) {
   if (!context) return <>{children}</>;
   const closing = context.state === "closing";
   return (
-    <div ref={ref} data-presence={context.state} inert={closing} style={{ display: "contents" }}>
+    <div
+      ref={ref}
+      data-presence={context.state}
+      inert={closing}
+      style={{ display: "contents", pointerEvents: closing ? "none" : undefined }}
+    >
       {children}
     </div>
   );
+}
+
+/**
+ * Drive an overlay's GPU-composited entrance and exit from the enclosing
+ * `<Presence>` state (`open` vs `closing`).
+ *
+ * Runs in `useLayoutEffect` (before the parent `usePresence` calls
+ * `waitForExit`), so `Element.getAnimations({ subtree: true })` sees the WAAPI
+ * exit animation immediately. Under `prefers-reduced-motion: reduce`, entrances
+ * degrade to a short opacity-only fade and exits skip animation so `<Presence>`
+ * unmounts on the first frame.
+ */
+export function usePresenceMotion(
+  ref: RefObject<HTMLElement | null>,
+  spec: CompositorPresenceSpec,
+  ready = true,
+): void {
+  const state = usePresenceState();
+  const specRef = useRef(spec);
+  useLayoutEffect(() => {
+    specRef.current = spec;
+  });
+
+  useLayoutEffect(() => {
+    if (!ready) return;
+    const element = ref.current;
+    if (!element) return;
+    const reduced = prefersReducedMotion();
+    if (state === "open") {
+      if (reduced) {
+        animateCompositor(
+          element,
+          specRef.current.enter.reducedKeyframes ?? [{ opacity: 0 }, { opacity: 1 }],
+          { durationMs: motionDuration("instant"), easing: COMPOSITOR_CURVES.linear, fill: "backwards" },
+        );
+      } else {
+        animateCompositor(element, specRef.current.enter.keyframes, {
+          durationMs: specRef.current.enter.durationMs,
+          easing: specRef.current.enter.easing,
+          fill: "backwards",
+        });
+      }
+    } else if (reduced) {
+      cancelCompositorAnimation(element);
+    } else {
+      animateCompositor(element, specRef.current.exit.keyframes, {
+        durationMs: specRef.current.exit.durationMs,
+        easing: specRef.current.exit.easing,
+        fill: "forwards",
+      });
+    }
+    return () => cancelCompositorAnimation(element);
+  }, [ref, state, ready]);
 }
 
 /**
