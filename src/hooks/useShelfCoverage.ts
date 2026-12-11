@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 import { listShelfCoverage, type ShelfCoverage } from "./useBookCoverage";
 import { useSettings } from "./useSettings";
+import { afterBookReturnMorph, isBookReturnMorphActive } from "../utils/book-return-morph";
 import {
   countFamiliarFrom,
   shelfCoverageFrom,
@@ -31,13 +32,18 @@ export function useShelfCoverage(): (bookId: string) => string | null {
       return;
     }
     let alive = true;
-    listShelfCoverage()
-      .then((list) => {
-        if (alive) setRows(new Map(list.map((row) => [row.bookId, row])));
-      })
-      .catch(() => {});
+    const run = () => {
+      listShelfCoverage()
+        .then((list) => {
+          if (alive) setRows(new Map(list.map((row) => [row.bookId, row])));
+        })
+        .catch(() => {});
+    };
+    const cancel = isBookReturnMorphActive() ? afterBookReturnMorph(() => { if (alive) run(); }) : null;
+    if (!cancel) run();
     return () => {
       alive = false;
+      cancel?.();
     };
   }, [enabled]);
 

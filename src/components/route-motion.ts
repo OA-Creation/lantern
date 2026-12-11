@@ -17,6 +17,7 @@
  * — the touch slide of `routeKeyframes`, or a desktop slide.
  */
 import { prefersReducedMotion } from "./motion.ts";
+import { isBookReturnMorphActive } from "../utils/book-return-morph.ts";
 
 export type RouteMotion = "peer" | "push" | "pop" | "book-open" | "book-close" | "book-close-fallback";
 
@@ -103,7 +104,7 @@ export function viewTransitionsAvailable(): boolean {
 
 /** Whether a page change is being played right now (the new page's own entrance should stand down). */
 export function routeTransitionRunning(): boolean {
-  return active !== null;
+  return active !== null || isBookReturnMorphActive();
 }
 
 /**

@@ -50,6 +50,7 @@ import { useCollections } from "../hooks/useCollections";
 import { useIsNarrow } from "../hooks/useIsNarrow";
 import { platform } from "../services/platform";
 import { bookFormatList } from "../utils/book-formats";
+import { afterBookReturnMorph, isBookReturnMorphActive } from "../utils/book-return-morph";
 import { TOP_INSET } from "../utils/top-inset";
 import Spinner from "../components/ui/Spinner";
 
@@ -153,6 +154,9 @@ function readStoredFilter(): string {
  * without jumping back to the top.
  */
 let savedShelfScrollTop = 0;
+let cachedUserName = "";
+let cachedBookCounts = { all: 0, reading: 0, finished: 0 };
+let cachedDueForReviewCount = 0;
 
 export default function Home() {
   const { t } = useTranslation();
@@ -192,10 +196,16 @@ export default function Home() {
   // How many books were listed when the search last asked for a page.
   const locateAskedAt = useRef<number | null>(null);
   const [syncProgress, setSyncProgress] = useState<{ applied: number; total: number } | null>(null);
-  const [userName, setUserName] = useState("");
+  const [userName, setUserName] = useState(() => cachedUserName);
+  const [deferMountRefresh, setDeferMountRefresh] = useState(() => isBookReturnMorphActive());
   const drawerRootRef = useRef<HTMLDivElement>(null);
   const drawerStageRef = useRef<HTMLDivElement>(null);
-  const collections = useCollections();
+  const collections = useCollections({ deferInitialRefresh: deferMountRefresh });
+
+  useEffect(() => {
+    if (!deferMountRefresh) return;
+    return afterBookReturnMorph(() => setDeferMountRefresh(false));
+  }, [deferMountRefresh]);
 
   const isNarrow = useIsNarrow();
   const shelfScrollRef = useRef<HTMLDivElement>(null);
@@ -231,14 +241,24 @@ export default function Home() {
   // the settings modal closing keeps it correct wherever the edit came from —
   // the modal itself is mounted above this page now and never reports back.
   useEffect(() => {
-    getAllSettings()
-      .then((s) => setUserName(s.user_name ?? ""))
-      .catch(() => {});
+    if (!deferMountRefresh) {
+      getAllSettings()
+        .then((s) => {
+          const next = s.user_name ?? "";
+          cachedUserName = next;
+          setUserName(next);
+        })
+        .catch(() => {});
+    }
     const unlisten = listenForSettingsChanged((values) => {
-      if ("user_name" in values) setUserName(values.user_name ?? "");
+      if ("user_name" in values) {
+        const next = values.user_name ?? "";
+        cachedUserName = next;
+        setUserName(next);
+      }
     });
     return () => { unlisten.then((stop) => stop()).catch(() => {}); };
-  }, []);
+  }, [deferMountRefresh]);
 
   useEffect(() => {
     const unlisten = getCurrentWebview().listen<string>("open-library-filter", (event) => {
@@ -283,14 +303,14 @@ export default function Home() {
 
   const searchParam = debouncedSearchQuery || undefined;
 
-  const { books, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode);
+  const { books, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode, { deferCachedRefresh: deferMountRefresh });
   // The listed books as of the last render, for an import's report to be
   // compared with.
   const listedRef = useRef(books);
   useEffect(() => { listedRef.current = books; }, [books]);
 
   // Book counts for sidebar badges — lightweight, no book data loaded.
-  const [bookCounts, setBookCounts] = useState({ all: 0, reading: 0, finished: 0 });
+  const [bookCounts, setBookCounts] = useState(() => cachedBookCounts);
   // The dashboard re-reads whenever the counts do — every import, delete and
   // sync tick calls `refreshCounts` — and when the window regains focus, which
   // is how a session in a reader window ends from this window's point of view.
@@ -298,6 +318,7 @@ export default function Home() {
   const loadCounts = useCallback(async () => {
     try {
       const counts = await invoke<{ all: number; reading: number; finished: number }>("get_book_counts");
+      cachedBookCounts = counts;
       setBookCounts(counts);
     } catch (err) {
       console.error("Failed to load book counts:", err);
@@ -309,7 +330,12 @@ export default function Home() {
   }, [loadCounts]);
   // On mount only the counts: the dashboard is mounting too and reads its own
   // data once. Bumping its key here as well read all of it a second time.
-  useEffect(() => { loadCounts(); }, [loadCounts]);
+  // Deferred while a book-cover return morph is flying so zero IPC re-renders
+  // interrupt the compositor frames.
+  useEffect(() => {
+    if (deferMountRefresh) return;
+    loadCounts();
+  }, [loadCounts, deferMountRefresh]);
   useEffect(() => {
     const bump = () => setDashboardKey((key) => key + 1);
     window.addEventListener("focus", bump);
@@ -320,16 +346,20 @@ export default function Home() {
   // `get_vocab_stats` rather than `list_vocab_due_for_review` — the badge only
   // needs a number, and the stats command returns just that over IPC instead
   // of every column of every due word.
-  const [dueForReviewCount, setDueForReviewCount] = useState(0);
+  const [dueForReviewCount, setDueForReviewCount] = useState(() => cachedDueForReviewCount);
   const refreshDueForReviewCount = useCallback(async () => {
     try {
       const stats = await invoke<{ due_for_review: number }>("get_vocab_stats");
+      cachedDueForReviewCount = stats.due_for_review;
       setDueForReviewCount(stats.due_for_review);
     } catch (err) {
       console.error("Failed to load vocab stats:", err);
     }
   }, []);
-  useEffect(() => { refreshDueForReviewCount(); }, [refreshDueForReviewCount]);
+  useEffect(() => {
+    if (deferMountRefresh) return;
+    refreshDueForReviewCount();
+  }, [refreshDueForReviewCount, deferMountRefresh]);
   // `vocab-changed` covers saves, mastery updates and recorded reviews (see
   // useDictionary.ts); `focus` catches anything that happened while another
   // window — or the OS review-in-background flow — had the reader's attention.
@@ -917,6 +947,7 @@ export default function Home() {
               userName={userName}
               dueForReviewCount={dueForReviewCount}
               refreshKey={dashboardKey}
+              deferRefresh={deferMountRefresh}
               onImport={handleImport}
               onReview={handleOpenReview}
               onOpenFilter={handleFilterChange}

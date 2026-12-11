@@ -1,9 +1,22 @@
 import { UNSAFE_createBrowserHistory as createBrowserHistory } from "react-router";
-import { routeMotion, runRouteTransition, setRouteMotion, shouldSkipRouteTransition, viewTransitionsAvailable, waitForRouteCommit } from "../components/route-motion";
-import { nameBookCover, nameCoverOf, nameReaderPage } from "./book-transition";
+import { routeMotion, runRouteTransition, shouldSkipRouteTransition, viewTransitionsAvailable, waitForRouteCommit } from "../components/route-motion";
+import { getCachedBook } from "../hooks/useBooks";
+import { bookCoverSrc } from "./book-cover";
+import { acquireBookMorphIsolation, cancelBookReturnMorph, runBookReturnMorph } from "./book-return-morph";
+import { nameBookCover, type BookCoverSnapshot } from "./book-transition";
 
 type BrowserHistory = ReturnType<typeof createBrowserHistory>;
 type Listener = Parameters<BrowserHistory["listen"]>[0];
+
+function fallbackCoverSnapshot(bookId: string): BookCoverSnapshot | null {
+  const book = getCachedBook(bookId);
+  if (!book) return null;
+  return {
+    coverSrc: bookCoverSrc(book),
+    title: book.title,
+    borderRadius: "",
+  };
+}
 
 /**
  * The router's history, with every location change played as a page
@@ -12,12 +25,13 @@ type Listener = Parameters<BrowserHistory["listen"]>[0];
  * Wrapping `listen` is the one place every navigation passes through — a
  * `navigate()` anywhere in the app, `navigate(-1)`, the mouse's back button —
  * and it runs before the router has re-rendered anything, which is what a
- * view transition needs: the old page is snapshotted first, then the router's
- * own listener is called inside the transition's update.
+ * view transition or pure-GPU cover return morph needs.
  *
  * Under a finger, push and pop stay the touch slide `App` plays with
- * `element.animate` (unchanged from before this file existed); only the cover
- * transitions go through here.
+ * `element.animate` (unchanged from before this file existed); `book-open`
+ * uses O3 View Transition with frozen glass backdrop, and `book-close` runs
+ * the pure-GPU compositor cover-return flight (`book-return-morph.ts`) without
+ * `startViewTransition` full-screen snapshot stalls.
  */
 export function createTransitionHistory({ standalone }: { standalone: boolean }): BrowserHistory {
   const history = createBrowserHistory({ window, v5Compat: true });
@@ -25,6 +39,7 @@ export function createTransitionHistory({ standalone }: { standalone: boolean })
   let lastPath = history.location.pathname;
 
   history.listen = (listener: Listener) => listen((update) => {
+    cancelBookReturnMorph();
     const from = lastPath;
     const to = update.location.pathname;
     lastPath = to;
@@ -34,38 +49,49 @@ export function createTransitionHistory({ standalone }: { standalone: boolean })
       listener(update);
       return;
     }
-    // No view transitions (macOS 12), or book open/close under reduced motion:
-    // cut immediately with zero animation.
-    if (!viewTransitionsAvailable() || shouldSkipRouteTransition(kind)) {
+    // Book open/close under reduced motion cuts immediately with zero animation.
+    if (shouldSkipRouteTransition(kind)) {
       nameBookCover(null);
       listener(update);
       return;
     }
-    if (kind === "book-close") nameReaderPage();
-    const bookId = kind === "book-close" ? decodeURIComponent(from.split("/")[2] ?? "") : "";
+    // Book close runs as a pure-GPU cached cover flight (works even without
+    // View Transitions and avoids full-page iframe snapshot freezes).
+    if (kind === "book-close") {
+      const bookId = decodeURIComponent(from.split("/")[2] ?? "");
+      runBookReturnMorph({
+        bookId,
+        fallbackCover: fallbackCoverSnapshot(bookId),
+        updateRoute: async () => {
+          const committed = waitForRouteCommit();
+          listener(update);
+          await committed;
+        },
+        onFinish: () => nameBookCover(null),
+      });
+      return;
+    }
+    // No view transitions (macOS 12): cut immediately for non-book-close routes.
+    if (!viewTransitionsAvailable()) {
+      nameBookCover(null);
+      listener(update);
+      return;
+    }
+    const releaseMorphIsolation = kind === "book-open" ? acquireBookMorphIsolation() : null;
     runRouteTransition(
       kind,
       async () => {
         const committed = waitForRouteCommit();
         listener(update);
         await committed;
-        // Landing on the cover the reader came from. If the origin cover is
-        // off-screen (or not mounted on this route), fall back to an in-place
-        // centered shrink-and-fade instead of flying to a wrong spot.
-        if (kind === "book-close" && !(await coverAppears(bookId))) setRouteMotion("book-close-fallback");
       },
-      { onFinish: () => nameBookCover(null) },
+      {
+        onFinish: () => {
+          releaseMorphIsolation?.();
+          nameBookCover(null);
+        },
+      },
     );
   });
   return history;
-}
-
-/** Look for the cover for up to a few frames while the transition holds the old page on screen. */
-async function coverAppears(bookId: string): Promise<boolean> {
-  if (nameCoverOf(bookId)) return true;
-  for (let tries = 0; tries < 6; tries += 1) {
-    await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
-    if (nameCoverOf(bookId)) return true;
-  }
-  return false;
 }

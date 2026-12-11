@@ -2618,3 +2618,100 @@ html[data-route-motion="reduced"]::view-transition-new(*) {
 .phone-drawer-close-area[data-reduced="true"] {
   background-color: var(--color-overlay);
 }
+
+/* Book open/close morph background compositor isolation (120Hz GPU budget):
+ * While a book cover is opening into or flying back to the shelf, freeze
+ * underlying glass-bar and edge-fade backdrop-filter recalculations so
+ * WebKit/WKWebView never re-blurs full-width layers every frame. */
+:root[data-book-morph="true"] :is(.glass-bar, .toolbar-group, .toolbar-search) {
+  background-color: var(--glass-solid);
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+:root[data-book-morph="true"] .edge-fade-top::before,
+:root[data-book-morph="true"] .edge-fade-bottom::before {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* Pure GPU-compositor book-cover return flight overlay (`book-return-morph.ts`).
+ * Animates exclusively via `transform: translate3d(...) scale3d(...)` and
+ * `opacity`; fixed layout dimensions and pre-scaled corner radii prevent any
+ * per-frame layout reflow or mask re-rasterization. */
+.book-return-morph-layer {
+  --book-return-spine: linear-gradient(90deg, rgba(0, 0, 0, 0.22) 0, rgba(0, 0, 0, 0.06) 6px, rgba(255, 255, 255, 0.08) 8px, transparent 12px);
+  position: fixed;
+  inset: 0;
+  z-index: var(--layer-screen);
+  pointer-events: none;
+  overflow: hidden;
+  overflow: clip;
+  contain: layout paint style;
+}
+
+.book-return-morph-veil {
+  position: absolute;
+  inset: 0;
+  will-change: opacity;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.book-return-morph-card {
+  position: fixed;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  overflow: hidden;
+  overflow: clip;
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-popover);
+  background-color: var(--color-bg-muted);
+  will-change: transform, opacity;
+  contain: layout paint style;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.book-return-morph-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.book-return-morph-spine {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--book-return-spine);
+}
+
+.book-return-morph-placeholder {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  padding: 12%;
+  background-color: var(--color-bg-muted);
+}
+
+.book-return-morph-title {
+  overflow: hidden;
+  text-align: center;
+  font-family: var(--font-serif);
+  font-size: var(--text-title);
+  line-height: 1.3;
+  color: var(--color-text-secondary);
+}
+
+.book-return-morph-page {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  will-change: opacity;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}

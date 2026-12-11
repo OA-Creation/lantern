@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useSettings } from "./useSettings.ts";
 import { backgroundHold, type HoldableModel } from "../utils/backgroundHold.ts";
 import type { AiServiceFailure } from "../utils/aiFailure.ts";
+import { afterBookReturnMorph, isBookReturnMorphActive } from "../utils/book-return-morph.ts";
 
 /** Mirrors the backend's `AutoState` (`commands/shelf_auto_status.rs`). */
 export type ShelfAutoState = "queued" | "running" | "done" | "failed";
@@ -232,6 +233,12 @@ export function useShelfAutoStatus(): {
     if (!backgroundId) {
       setRows(new Map());
       return;
+    }
+    if (isBookReturnMorphActive()) {
+      return afterBookReturnMorph(() => {
+        reloadAll();
+        reloadHold();
+      });
     }
     reloadAll();
     reloadHold();

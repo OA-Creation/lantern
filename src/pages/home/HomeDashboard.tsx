@@ -34,6 +34,8 @@ interface HomeDashboardProps {
   dueForReviewCount: number;
   /** Bumped by the page whenever the library changes, so the hero re-reads. */
   refreshKey: number;
+  /** Defers background IPC revalidation while a book-cover return morph is flying. */
+  deferRefresh?: boolean;
   onImport: () => void;
   onReview: () => void;
   onOpenFilter: (filter: string) => void;
@@ -48,6 +50,8 @@ interface WeekNumbers {
 
 let cachedContinueBook: Book | null = null;
 let cachedWeekNumbers: WeekNumbers | null = null;
+const cachedChapterWords = new Map<string, ReturnType<typeof latestChapterWords>>();
+const cachedLeftMinutes = new Map<string, number | null>();
 
 /**
  * The top of the library: a greeting, the book you were reading, and today
@@ -60,13 +64,14 @@ let cachedWeekNumbers: WeekNumbers | null = null;
  * for), tucks the chapter's words out of the 接着读 card, and stands the three
  * 今日 tiles on end so they fit one row.
  */
-const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount, refreshKey, onImport, onReview, onOpenFilter }: HomeDashboardProps) {
+const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount, refreshKey, deferRefresh = false, onImport, onReview, onOpenFilter }: HomeDashboardProps) {
   const { t, i18n } = useTranslation();
   const [now] = useState(() => new Date());
   const [book, setBook] = useState<Book | null>(() => cachedContinueBook);
   const [week, setWeek] = useState<WeekNumbers | null>(() => cachedWeekNumbers);
 
   useEffect(() => {
+    if (deferRefresh) return;
     let alive = true;
     invoke<{ books: Book[] }>("list_books", {
       filter: "reading",
@@ -84,7 +89,7 @@ const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount,
       })
       .catch(() => { if (alive) setBook(null); });
     return () => { alive = false; };
-  }, [refreshKey]);
+  }, [refreshKey, deferRefresh]);
   useCoverThumbsReady((ready) => setBook((current) => {
     const next = current ? withCoverThumbs([current], ready)[0] : current;
     if (next) cachedContinueBook = next;
@@ -92,6 +97,7 @@ const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount,
   }));
 
   useEffect(() => {
+    if (deferRefresh) return;
     let alive = true;
     const { start, end, days } = lastSevenDays(new Date());
     const query = { periodStart: start, periodEnd: end, scopeBookId: null, timezoneOffsetMinutes: new Date().getTimezoneOffset() };
@@ -113,7 +119,7 @@ const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount,
       })
       .catch(() => { if (alive) setWeek(null); });
     return () => { alive = false; };
-  }, [refreshKey]);
+  }, [refreshKey, deferRefresh]);
 
   const isNarrow = useIsNarrow();
   const greeting = t(`home.greeting.${greetingFor(now.getHours())}`);
@@ -169,7 +175,7 @@ const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount,
         </TitlebarActions>
       </header>
 
-      {book && <ContinueCard book={book} now={now} />}
+      {book && <ContinueCard book={book} now={now} deferRefresh={deferRefresh} />}
 
       <section aria-label={t("home.today.label")} className="grid grid-cols-3 gap-2 md:gap-3">
         <TodayTile
@@ -205,30 +211,40 @@ function weekTitle(t: (key: string, options?: Record<string, unknown>) => string
   return minutes === 0 ? t("home.today.weekHoursOnly", { hours }) : t("home.today.weekHours", { hours, minutes });
 }
 
-function ContinueCard({ book, now }: { book: Book; now: Date }) {
+function ContinueCard({ book, now, deferRefresh = false }: { book: Book; now: Date; deferRefresh?: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const openInReader = useOpenBook();
-  const pace = useReadingPace(book.id);
-  const { difficulty } = useBookDifficulty(book.id);
-  const [chapterWords, setChapterWords] = useState<ReturnType<typeof latestChapterWords>>(null);
+  const pace = useReadingPace(deferRefresh ? null : book.id);
+  const { difficulty } = useBookDifficulty(deferRefresh ? undefined : book.id);
+  const [chapterWords, setChapterWords] = useState<ReturnType<typeof latestChapterWords>>(() => cachedChapterWords.get(book.id) ?? null);
 
   useEffect(() => {
+    if (deferRefresh) return;
     let alive = true;
     // The newest page only: the chapter comes from the newest lookup, and its
     // words are the ones looked up last.
     invoke<{ records: LookupRecord[] }>("list_all_lookup_records", { search: null, bookId: book.id, cursor: null, limit: 40 })
-      .then((page) => { if (alive) setChapterWords(latestChapterWords(page.records)); })
+      .then((page) => {
+        if (!alive) return;
+        const next = latestChapterWords(page.records);
+        cachedChapterWords.set(book.id, next);
+        setChapterWords(next);
+      })
       .catch(() => { if (alive) setChapterWords(null); });
     return () => { alive = false; };
-  }, [book.id]);
+  }, [book.id, deferRefresh]);
 
   const progress = Math.round(book.progress);
-  const left = minutesLeft(
+  const liveLeft = minutesLeft(
     difficulty?.totalTokens,
     book.progress,
     pace.value?.bookWordsPerMinute ?? pace.value?.overallWordsPerMinute,
   );
+  useEffect(() => {
+    if (!deferRefresh && liveLeft !== null) cachedLeftMinutes.set(book.id, liveLeft);
+  }, [book.id, deferRefresh, liveLeft]);
+  const left = deferRefresh ? (cachedLeftMinutes.get(book.id) ?? null) : liveLeft;
   const leftLabel = left === null
     ? null
     : left >= 60
