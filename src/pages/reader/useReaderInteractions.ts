@@ -32,12 +32,17 @@ import { clickCountGraceMs } from "./click-grace";
 import { createLongPressTracker, LONG_PRESS } from "../../utils/long-press";
 import { createSwipeTracker } from "./swipe-page-turn";
 import {
+  classifyEdgePageTurnZone,
   classifyReaderTapInBox,
+  createMobileTapGestureController,
   frameClientXToHost,
+  frameClientYToHost,
+  frameLayoutHeight,
+  frameLayoutWidth,
+  isMobileTouchReaderNow,
   isReaderMediaTapTarget,
   type TapZone,
 } from "./tap-zones";
-import { isNarrowNow } from "../../hooks/useIsNarrow";
 import { triggerHaptic } from "../../services/haptics";
 import { SENTENCE_GLOSS_ATTRIBUTE, sentenceRangeAfter, type SentenceGlossCardItem } from "../../components/sentence-gloss";
 import type { PreglossTap } from "../../components/pregloss";
@@ -243,6 +248,19 @@ interface ReaderInteractionsOptions {
    * the chapter loaded.
    */
   chromeOpenRef: MutableRefObject<boolean>;
+  /**
+   * Whether any transient reader overlay (word/selection menu, sentence gloss,
+   * footnote, translation/explain popover, settings, or mobile card/sheet) is
+   * currently open. Read by the overlay-dismiss shield so a tap on the page
+   * dismisses that overlay instead of triggering another lookup or page turn.
+   */
+  transientOverlayOpenRef?: MutableRefObject<boolean>;
+  /**
+   * Dismisses whichever transient overlay is open (or was just dismissed on
+   * this tap's pointerdown). Returns `true` when the tap was consumed as an
+   * overlay dismissal.
+   */
+  onDismissOverlay?(): boolean;
   /** One-handed mode ("both margins advance") — a ref for the same reason as `chromeOpenRef`. */
   oneHandModeRef: MutableRefObject<boolean>;
   /**
@@ -341,6 +359,8 @@ export function useReaderInteractions({
   tripleClickQuickSelectRef,
   tripleClickScopeRef,
   chromeOpenRef,
+  transientOverlayOpenRef,
+  onDismissOverlay,
   oneHandModeRef,
   onTapZone,
   cancelPendingSelectionMenu,
@@ -508,6 +528,8 @@ export function useReaderInteractions({
      */
     const swipe = createSwipeTracker();
     const mediaDoubleTap = createMediaDoubleTapTracker();
+    const mobileTap = createMobileTapGestureController();
+    let overlayOpenAtPointerDown = false;
     let lastPointerType = "mouse";
     let pendingMediaMenuTapTimer: number | null = null;
     let lastLightboxOpenedAt = 0;
@@ -518,6 +540,7 @@ export function useReaderInteractions({
       }
     };
     const openLightboxForMedia = (media: LightboxMediaTarget) => {
+      mobileTap.reset();
       cancelPendingMediaMenuTap();
       cancelPendingWordClick();
       cancelPendingSelectionMenu();
@@ -594,6 +617,7 @@ export function useReaderInteractions({
         ? expandRangeToWordBoundaries(range, doc.documentElement.lang || undefined)
         : null;
       if (expanded) {
+        mobileTap.reset();
         selectionNormalizationUntil = Date.now() + 80;
         replaceDocumentSelection(doc, expanded);
         selectionSnapshot = snapshotSelectionRange(expanded);
@@ -612,6 +636,7 @@ export function useReaderInteractions({
      */
     const openLongPressMenu = (x: number, y: number, target: EventTarget | null) => {
       if (!supportsSelection || isInteractiveReaderTarget(target)) return;
+      mobileTap.reset();
       cancelPendingWordClick();
       cancelPendingSelectionMenu();
       const selectionRange = rangeFromSelectionSnapshotAtPoint(longPressSnapshot, x, y);
@@ -642,6 +667,13 @@ export function useReaderInteractions({
       triggerHaptic("light");
       openLearningInteraction(interaction);
     };
+
+    // Snapshot whether a transient overlay was open when the press started
+    // inside this chapter iframe, ahead of any host blur/focus dismiss that
+    // could clear React state before `click` fires.
+    doc.addEventListener("pointerdown", (event: PointerEvent) => {
+      overlayOpenAtPointerDown = event.button === 0 && Boolean(transientOverlayOpenRef?.current);
+    }, true);
 
     doc.addEventListener("pointerdown", (event: PointerEvent) => {
       if (event.button !== 0) return;
@@ -712,7 +744,10 @@ export function useReaderInteractions({
       // that still has to call the hold off.
       if (longPress.move(event.pointerId, event.clientX, event.clientY)) cancelLongPress();
       const turn = swipe.move(event.pointerId, event.clientX, event.clientY, performance.now());
-      if (turn) handleSwipePageTurn(turn);
+      if (turn) {
+        mobileTap.reset();
+        handleSwipePageTurn(turn);
+      }
       if (event.pointerId !== activePointerId || !pointerStart) return;
       if (Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) >= 5) {
         pointerMoved = true;
@@ -766,6 +801,7 @@ export function useReaderInteractions({
       window.addEventListener("pointercancel", handleHostPointerCancel);
       window.addEventListener("blur", handleHostBlur);
       contentWindow?.addEventListener("unload", () => {
+        mobileTap.reset();
         cancelPendingMediaMenuTap();
         window.removeEventListener("pointerup", handleHostPointerUp);
         window.removeEventListener("pointercancel", handleHostPointerCancel);
@@ -884,44 +920,28 @@ export function useReaderInteractions({
       if (isReaderMediaTapTarget(event.target)) event.preventDefault();
     });
 
-    doc.addEventListener("click", (event: MouseEvent) => {
-      if (annotationClickDocumentRef.current === doc) return;
-      // The synthetic click that trails a long press. Answered before anything
-      // else, because the first thing this handler does is clear the menu the
-      // press just opened — and because letting it through would also queue a
-      // word lookup, i.e. the reader would finish a long press and get a page
-      // of card they never asked for.
-      if (longPress.consumeClick(Date.now())) return;
-      // A third click the triple-click handler already answered at mousedown,
-      // menu included. Clearing the context menu here would close the one that
-      // gesture just opened, since a press held longer than the menu's own 30ms
-      // delay puts this event after it. A third click that handler passed on
-      // still comes through, and still clears.
-      if (event.detail === 3 && tripleClickOwnsClick) {
-        tripleClickOwnsClick = false;
-        return;
+    const resolveHostPoint = (event: MouseEvent) => {
+      const frameElement = doc.defaultView?.frameElement ?? null;
+      const frameRect = frameElement?.getBoundingClientRect();
+      if (!frameRect) {
+        return { x: event.clientX, y: event.clientY, hasFrame: false };
       }
-      setContextMenu(null);
-      cancelPendingWordClick();
-      if (Date.now() < forceClickSuppressedUntilRef.current) return;
-      if (
-        event.button !== 0
-        || event.metaKey
-        || event.ctrlKey
-        || event.altKey
-        || event.shiftKey
-      ) return;
-      if (isInteractiveReaderTarget(event.target)) return;
-      const selection = doc.getSelection?.();
-      if (selection && !selection.isCollapsed) return;
-      // A pregloss gloss opens its own small card instead of the word menu:
-      // the meaning is already on hand, and the card is where the reader says
-      // "这个我会". Same on every width — it is a direct tap on a word either way.
-      // A swapped word opens its card the same way.
-      // A swap's English is real text: a tap opens the ordinary word menu on
-      // it, with the Chinese it replaced as the menu's gloss line. A swapped
-      // word or phrase is looked up whole (the tapped word is the fallback);
-      // in a swapped sentence the tapped word is the lookup.
+      return {
+        x: frameClientXToHost(event.clientX, frameRect, frameLayoutWidth(doc, frameElement)),
+        y: frameClientYToHost(event.clientY, frameRect, frameLayoutHeight(doc, frameElement)),
+        hasFrame: true,
+      };
+    };
+
+    const resolveReaderBox = () => {
+      const box = view.getBoundingClientRect();
+      if (box.width > 0) return box;
+      const width = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : 0;
+      return { left: 0, right: width, width };
+    };
+
+    const resolveAidLookupAction = (event: MouseEvent): (() => void) | null => {
+      // A swapped word opens its card with the Chinese it replaced as the gloss line.
       const weaveTarget = (event.target as Element | null)?.closest?.("[data-weave]");
       const weaveData = weaveTarget?.getAttribute("data-weave");
       const weaveEnglish = weaveTarget?.querySelector("[data-weave-en]");
@@ -935,9 +955,8 @@ export function useReaderInteractions({
         }
         const interaction = range ? interactionForRange(range, false) : null;
         if (interaction) {
-          event.preventDefault();
-          openWeaveCard(interaction, weaveData, tappedWord?.toString().trim() || undefined);
-          return;
+          const tappedText = tappedWord?.toString().trim() || undefined;
+          return () => openWeaveCard(interaction, weaveData, tappedText);
         }
       }
       const preglossTarget = (event.target as Element | null)?.closest?.("[data-pregloss]");
@@ -947,17 +966,17 @@ export function useReaderInteractions({
         range.selectNodeContents(preglossTarget);
         const interaction = interactionForRange(range, false);
         if (interaction) {
-          event.preventDefault();
-          openPreglossCard(interaction, preglossData, {
-            saved: preglossTarget.getAttribute("data-passive-vocab-kind") === "saved",
-            tappedWord: wordRangeAtPoint(doc, event.clientX, event.clientY, doc.documentElement.lang || undefined)
-              ?.toString() || undefined,
-          });
-          return;
+          const saved = preglossTarget.getAttribute("data-passive-vocab-kind") === "saved";
+          const tappedWord = wordRangeAtPoint(
+            doc,
+            event.clientX,
+            event.clientY,
+            doc.documentElement.lang || undefined,
+          )?.toString() || undefined;
+          return () => openPreglossCard(interaction, preglossData, { saved, tappedWord });
         }
       }
-      // A sentence's translation line opens its card. The interaction is the
-      // sentence itself (what 详细讲讲 explains), anchored at the line.
+      // A sentence's translation line opens its card, anchored at the line.
       const sentenceLine = (event.target as Element | null)?.closest?.(`[${SENTENCE_GLOSS_ATTRIBUTE}]`);
       const sentenceData = sentenceLine?.getAttribute(SENTENCE_GLOSS_ATTRIBUTE);
       if (sentenceLine && sentenceData && openSentenceGlossCard) {
@@ -972,79 +991,100 @@ export function useReaderInteractions({
         if (interaction) {
           const lineRange = doc.createRange();
           lineRange.selectNode(sentenceLine);
-          event.preventDefault();
-          openSentenceGlossCard({ ...interaction, anchorRect: viewportRectForRange(lineRange) }, sentenceData);
-          return;
+          const anchoredInteraction = { ...interaction, anchorRect: viewportRectForRange(lineRange) };
+          return () => openSentenceGlossCard(anchoredInteraction, sentenceData);
         }
       }
-      // Below the breakpoint a tap that lands on a word opens it, and only a
-      // tap that misses every word falls back to the three tap zones. Both
-      // answers fire immediately — no double-click grace: the lookup is the
-      // primary reading gesture on a phone, and any wait between finger and
-      // response reads as lag. The cost, accepted as a product call, is that a
-      // page-turn tap aimed at the text looks a word up instead; paging keeps
-      // the blank space, the margins, and the swipe.
-      //
-      // Placed after everything that already claimed the click — an
-      // annotation, the synthetic click trailing a long press, a link, a live
-      // selection. A book with no selectable text (fb2/cbz, or mobi on a
-      // platform without conversion, or a scanned PDF) skips the word test:
-      // there is no word to open, and the tap zones are its only way to
-      // summon the chrome at all on a phone.
-      //
-      // `clientX` is in the iframe's coordinate system, and in paginated flow
-      // that iframe is the whole chapter laid out side by side — not the page
-      // on screen. Map the tap back to host coordinates through the frame's
-      // own box (its rect already carries the page scroll) and cut the thirds
-      // from the view element, the box the reader actually sees — the same box
-      // the zone guide draws its columns over.
-      if (isNarrowNow()) {
-        if (chromeOpenRef.current) {
-          // With the chrome up, every tap means "put it away", and it goes
-          // away now: no second tap could change the answer, and a visible lag
-          // on a dismiss reads as a control that did not register the press.
-          cancelPendingMediaMenuTap();
-          mediaDoubleTap.reset();
-          onTapZone("menu");
-          return;
-        }
-        if (supportsSelection && !isReaderMediaTapTarget(event.target)) {
-          const wordRange = wordRangeAtPoint(
-            doc,
-            event.clientX,
-            event.clientY,
-            doc.documentElement.lang || undefined,
-          );
-          const wordInteraction = wordRange ? interactionForRange(wordRange, false) : null;
-          if (wordRange && wordInteraction) {
-            // No document selection is painted, unlike every other lookup path
-            // here. A real selection is what makes iOS draw its two blue
-            // handles, and on this path they are a lie twice over: dragging
-            // one does not widen the lookup (the card is already built from
-            // the range this tap produced), and extending to a phrase is the
-            // long press's job, which answers with the app's own menu. What
-            // they do accomplish is leaving grab handles lying on the page
-            // after every single tap of the primary reading gesture.
-            //
-            // Nothing downstream misses it — `wordInteraction` already carries
-            // the text, the CFI and the anchor rect, so 标记 / 收藏 / 复制 read
-            // from it, never from the live selection. Clearing the snapshot
-            // keeps that honest: it describes a selection, and there is none.
-            cancelPendingMediaMenuTap();
-            mediaDoubleTap.reset();
-            selectionSnapshot = null;
-            openLearningInteraction(wordInteraction);
-            return;
-          }
-        }
-        const frameRect = doc.defaultView?.frameElement?.getBoundingClientRect();
-        const zone = frameRect
-          ? classifyReaderTapInBox(
-            frameClientXToHost(event.clientX, frameRect, doc.documentElement.clientWidth),
-            view.getBoundingClientRect(),
-            oneHandModeRef.current,
-          )
+      return null;
+    };
+
+    // Strict Overlay-Dismiss Shield (capture phase): runs ahead of Foliate's
+    // link handlers, `show-annotation` highlights, and word hit-testing so a
+    // tap anywhere on the page while chrome or any card/popover/sheet is open
+    // ONLY dismisses it — zero word lookup, zero page turn, zero link jump.
+    doc.addEventListener("click", (event: MouseEvent) => {
+      if (
+        event.button !== 0
+        || event.metaKey
+        || event.ctrlKey
+        || event.altKey
+        || event.shiftKey
+      ) return;
+      // Swallow synthetic clicks trailing a long-press or triple-click BEFORE
+      // the shield so a gesture that just opened a menu never closes it.
+      if (longPress.consumeClick(Date.now())) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (event.detail === 3 && tripleClickOwnsClick) {
+        tripleClickOwnsClick = false;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      const overlayWasOpen = Boolean(transientOverlayOpenRef?.current || overlayOpenAtPointerDown);
+      overlayOpenAtPointerDown = false;
+      const chromeIsOpen = Boolean(chromeOpenRef.current);
+      if (!chromeIsOpen && !overlayWasOpen) return;
+
+      const hostPoint = resolveHostPoint(event);
+      const outcome = mobileTap.handleActiveShield({
+        x: hostPoint.x,
+        y: hostPoint.y,
+        now: performance.now(),
+        chromeOpen: chromeIsOpen,
+        transientOverlayOpen: overlayWasOpen,
+        onTapZone,
+        onDismissOverlay: () => {
+          if (onDismissOverlay) return onDismissOverlay() || overlayWasOpen;
+          setContextMenu(null);
+          return overlayWasOpen;
+        },
+      });
+      if (outcome) {
+        cancelPendingMediaMenuTap();
+        mediaDoubleTap.reset();
+        cancelPendingWordClick();
+        cancelPendingSelectionMenu();
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }, true);
+
+    doc.addEventListener("click", (event: MouseEvent) => {
+      if (annotationClickDocumentRef.current === doc) return;
+      if (longPress.consumeClick(Date.now())) return;
+      if (event.detail === 3 && tripleClickOwnsClick) {
+        tripleClickOwnsClick = false;
+        return;
+      }
+      cancelPendingWordClick();
+      if (Date.now() < forceClickSuppressedUntilRef.current) return;
+      if (
+        event.button !== 0
+        || event.metaKey
+        || event.ctrlKey
+        || event.altKey
+        || event.shiftKey
+      ) return;
+      const selection = doc.getSelection?.();
+      if (selection && !selection.isCollapsed) return;
+
+      // Mobile touch reader (portrait AND phone landscape via top-level host
+      // window dimensions): `1A` center double-tap menu without word-card
+      // flash, immediate single-tap whitespace menu with double-tap absorb,
+      // dedicated outer left/right edge page-turn strips, and immediate word
+      // lookup outside the center double-tap zone.
+      if (isMobileTouchReaderNow()) {
+        const hostPoint = resolveHostPoint(event);
+        const box = resolveReaderBox();
+        const zone = hostPoint.hasFrame
+          ? classifyReaderTapInBox(hostPoint.x, box, oneHandModeRef.current)
           : "menu";
+        const edgeZone = hostPoint.hasFrame
+          ? classifyEdgePageTurnZone(hostPoint.x, box, oneHandModeRef.current)
+          : null;
         const media = bookFormat !== "pdf"
           ? resolveLightboxMediaTarget(event.target)
           : null;
@@ -1054,6 +1094,7 @@ export function useReaderInteractions({
             openLightboxForMedia(media);
             return;
           }
+          mobileTap.reset();
           if (zone === "menu") {
             cancelPendingMediaMenuTap();
             pendingMediaMenuTapTimer = window.setTimeout(() => {
@@ -1068,9 +1109,64 @@ export function useReaderInteractions({
           onTapZone(zone);
           return;
         }
+        if (isInteractiveReaderTarget(event.target)) {
+          mobileTap.cancelPendingWordLookup();
+          return;
+        }
+
+        let lookupAction: (() => void) | null = null;
+        if (edgeZone === null) {
+          const aidAction = resolveAidLookupAction(event);
+          if (aidAction) {
+            event.preventDefault();
+            lookupAction = aidAction;
+          } else if (supportsSelection && !isReaderMediaTapTarget(event.target)) {
+            const wordRange = wordRangeAtPoint(
+              doc,
+              event.clientX,
+              event.clientY,
+              doc.documentElement.lang || undefined,
+            );
+            const wordInteraction = wordRange ? interactionForRange(wordRange, false) : null;
+            if (wordRange && wordInteraction) {
+              // No document selection is painted on touch word taps so iOS
+              // never leaves blue grab handles lying on the page.
+              lookupAction = () => {
+                selectionSnapshot = null;
+                openLearningInteraction(wordInteraction);
+              };
+            }
+          }
+        }
+
         cancelPendingMediaMenuTap();
         mediaDoubleTap.reset();
-        onTapZone(zone);
+        mobileTap.handleContentTap({
+          x: hostPoint.x,
+          y: hostPoint.y,
+          now: performance.now(),
+          zone,
+          edgeZone,
+          hasWordTarget: Boolean(lookupAction),
+          onTapZone,
+          onWordLookup: () => {
+            lookupAction?.();
+          },
+          canFireDeferredLookup: () => (
+            readerInteractionGenerationRef.current === interactionGeneration
+            && !chromeOpenRef.current
+            && !transientOverlayOpenRef?.current
+          ),
+        });
+        return;
+      }
+
+      setContextMenu(null);
+      if (isInteractiveReaderTarget(event.target)) return;
+      const aidAction = resolveAidLookupAction(event);
+      if (aidAction) {
+        event.preventDefault();
+        aidAction();
         return;
       }
       if (lastPointerType === "touch" && bookFormat !== "pdf") {
@@ -1118,7 +1214,7 @@ export function useReaderInteractions({
       cancelPendingSelectionMenu();
       if (
         bookFormat !== "pdf"
-        && !isNarrowNow()
+        && !isMobileTouchReaderNow()
         && !isInteractiveReaderTarget(event.target)
         && performance.now() - lastLightboxOpenedAt > 350
       ) {
@@ -1130,10 +1226,9 @@ export function useReaderInteractions({
           return;
         }
       }
-      // Below the breakpoint each of the two taps already got its own
-      // immediate answer from the click handler — a third answer here would
-      // only reopen the same card over itself.
-      if (isNarrowNow()) return;
+      // On mobile touch readers, center double-tap toggles the chrome menu in
+      // the click handler — dblclick must never reopen a word card on top.
+      if (isMobileTouchReaderNow()) return;
       if (!supportsSelection || isInteractiveReaderTarget(event.target)) return;
       if (showMissingPdfTextIntent()) {
         event.preventDefault();
@@ -1299,11 +1394,12 @@ export function useReaderInteractions({
       // Same mapping as the tap zones above: in paginated flow the chapter
       // document's edge is pages away from the finger, so the edges that turn
       // the page are the visible box's.
-      const frameRect = doc.defaultView?.frameElement?.getBoundingClientRect();
+      const frameElement = doc.defaultView?.frameElement ?? null;
+      const frameRect = frameElement?.getBoundingClientRect();
       if (!frameRect) return;
       const box = view.getBoundingClientRect();
       if (!(box.width > 0)) return;
-      const hostX = frameClientXToHost(event.clientX, frameRect, doc.documentElement.clientWidth);
+      const hostX = frameClientXToHost(event.clientX, frameRect, frameLayoutWidth(doc, frameElement));
       const direction = hostX >= box.right - EDGE_TURN_MARGIN_PX
         ? "next"
         : hostX <= box.left + EDGE_TURN_MARGIN_PX
@@ -1328,6 +1424,8 @@ export function useReaderInteractions({
     cancelPendingSelectionMenu,
     cancelPendingWordClick,
     chromeOpenRef,
+    transientOverlayOpenRef,
+    onDismissOverlay,
     oneHandModeRef,
     onTapZone,
     doubleClickQuickLookupRef,
