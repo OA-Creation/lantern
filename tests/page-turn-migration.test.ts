@@ -15,14 +15,15 @@ test("new installs default to paginated reading with P2 cover turn animation", (
   assert.equal(defaults.readingMode, "paginated");
   assert.equal(defaults.pageTurnAnimation, "cover");
   assert.equal(DEFAULT_PAGE_TURN_ANIMATION, "cover");
-  assert.deepEqual([...PAGE_TURN_ANIMATIONS], ["cover", "slide", "light"]);
+  assert.deepEqual([...PAGE_TURN_ANIMATIONS], ["cover", "slide", "curl", "light"]);
 });
 
-test("picker exposes only the three current styles (P2 cover / P1 slide / P3 light) in order", () => {
+test("picker exposes the four current styles (P2 cover / P1 slide / 2B curl / P3 light) in order", () => {
   const options = pageTurnAnimationOptions((key) => key);
   assert.deepEqual(options, [
     { value: "cover", label: "readerSettings.animationCover" },
     { value: "slide", label: "readerSettings.animationSlide" },
+    { value: "curl", label: "readerSettings.animationCurl" },
     { value: "light", label: "readerSettings.animationLight" },
   ]);
   for (const retired of ["book", "vertical", "fade", "none"]) {
@@ -33,6 +34,7 @@ test("picker exposes only the three current styles (P2 cover / P1 slide / P3 lig
 test("migratePageTurnAnimation keeps all active styles verbatim", () => {
   assert.equal(migratePageTurnAnimation("cover"), "cover");
   assert.equal(migratePageTurnAnimation("slide"), "slide");
+  assert.equal(migratePageTurnAnimation("curl"), "curl");
   assert.equal(migratePageTurnAnimation("light"), "light");
 });
 
@@ -51,7 +53,7 @@ test("migratePageTurnAnimation never throws on unknown, empty, or malformed valu
     "   ",
     "3d",
     "flip",
-    "curl",
+    "CURL",
     "COVER",
     "Slide",
     "book ",
@@ -75,6 +77,7 @@ test("resolveReaderSettings migrates stored legacy and unknown page_turn_animati
   // Every active value survives.
   assert.equal(resolveReaderSettings(previous, { page_turn_animation: "cover" }, {}).pageTurnAnimation, "cover");
   assert.equal(resolveReaderSettings(previous, { page_turn_animation: "slide" }, {}).pageTurnAnimation, "slide");
+  assert.equal(resolveReaderSettings(previous, { page_turn_animation: "curl" }, {}).pageTurnAnimation, "curl");
   assert.equal(resolveReaderSettings(previous, { page_turn_animation: "light" }, {}).pageTurnAnimation, "light");
 
   // Every retired legacy value maps cleanly.
@@ -84,7 +87,7 @@ test("resolveReaderSettings migrates stored legacy and unknown page_turn_animati
   assert.equal(resolveReaderSettings(previous, { page_turn_animation: "none" }, {}).pageTurnAnimation, "light");
 
   // Unknown or blank stored values fall back to default P2 cover without throwing.
-  for (const raw of ["", "3d", "curl", "COVER", "unknown-style"]) {
+  for (const raw of ["", "3d", "CURL", "COVER", "unknown-style"]) {
     assert.equal(
       resolveReaderSettings(previous, { page_turn_animation: raw }, {}).pageTurnAnimation,
       "cover",
