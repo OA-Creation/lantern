@@ -8,11 +8,8 @@ import {
   Scale,
   ExternalLink,
   Bug,
-  Check,
-  Copy,
   Database,
 } from "../icons.ts";
-import { COPIED_FEEDBACK_MS } from "../../utils/clipboard";
 import LanternLogo from "../LanternLogo";
 import { platform as platformCaps, platformLabel } from "../../services/platform";
 import { useUpdater } from "../../hooks/useUpdater";
@@ -31,17 +28,12 @@ const WORD_FREQUENCY_SOURCE_URL = "https://github.com/orgtre/google-books-ngram-
 
 interface BuildInfo {
   version: string;
-  commit: string;
-  built_at: string;
-  channel: string;
-  bundle_identifier: string;
   repository: string;
 }
 
 export default function AboutSettings() {
   const { t } = useTranslation();
   const [buildInfo, setBuildInfo] = useState<BuildInfo | null>(null);
-  const [copied, setCopied] = useState(false);
   const platform = platformLabel();
   // Windows has no app menu, so this row is the only manual "check for
   // updates" entry point it gets — and it has to be able to finish the job,
@@ -57,25 +49,6 @@ export default function AboutSettings() {
 
   const open = (url: string) => {
     openUrl(url).catch(() => {});
-  };
-
-  const copyDiagnostics = async () => {
-    if (!buildInfo) return;
-    const details = [
-      `Lantern ${buildInfo.version}`,
-      `Commit: ${buildInfo.commit}`,
-      `Built: ${buildInfo.built_at}`,
-      `Channel: ${buildInfo.channel}`,
-      `Platform: ${platform || "unknown"}`,
-      `Bundle ID: ${buildInfo.bundle_identifier}`,
-    ].join("\n");
-    try {
-      await navigator.clipboard.writeText(details);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), COPIED_FEEDBACK_MS);
-    } catch {
-      setCopied(false);
-    }
   };
 
   // What the row says, and what its one button does about it. Derived rather
@@ -113,17 +86,12 @@ export default function AboutSettings() {
     // text instead of atomically painting on top of its bottom descenders.
     <div className="min-h-full pb-2">
       {/* Identity */}
-      <div className="flex flex-col items-center gap-3.5 pt-4 pb-6">
+      <div className="flex flex-col items-center gap-3 pt-4 pb-6">
         {/* design-exempt: the app's logo, not an icon */}
         <LanternLogo size={56} className="rounded-2xl" />
-        <div className="flex flex-col items-center gap-1.5">
-          <span className="text-headline font-semibold text-text-primary tracking-[0.5px]">
-            Lantern
-          </span>
-          <span className="max-w-[280px] text-balance text-center text-caption leading-[1.6] text-text-muted">
-            {t("settings.about.description")}
-          </span>
-        </div>
+        <span className="text-headline font-semibold text-text-primary tracking-[0.5px]">
+          Lantern
+        </span>
         <div className="flex items-center gap-2">
           <span className="bg-bg-page dark:bg-bg-input text-text-secondary text-caption font-mono px-2 py-0.5 rounded-lg">
             v{buildInfo?.version ?? "..."}
@@ -179,28 +147,6 @@ export default function AboutSettings() {
             />
           )}
         </SettingsRow>
-      )}
-
-      {buildInfo && (
-        <div className="settings-row mb-4 border-y border-border-light py-3">
-          <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-caption">
-            <span className="text-text-muted">{t("settings.about.commit")}</span>
-            <span className="font-mono text-text-secondary text-right truncate">{buildInfo.commit}</span>
-            <span className="text-text-muted">{t("settings.about.channel")}</span>
-            <span className="font-mono text-text-secondary text-right truncate">{buildInfo.channel}</span>
-            <span className="text-text-muted">{t("settings.about.buildDate")}</span>
-            <span className="font-mono text-text-secondary text-right truncate">{buildInfo.built_at}</span>
-          </div>
-          <button
-            type="button"
-            title={t("settings.about.copyDiagnostics")}
-            onClick={copyDiagnostics}
-            className="mt-3 h-8 w-full flex items-center justify-center gap-2 rounded-full border border-border text-caption text-text-secondary hover:bg-bg-input cursor-pointer touch:h-11"
-          >
-            {copied ? <Check size={14} className="motion-check-pop" /> : <Copy size={14} />}
-            {copied ? t("settings.about.copied") : t("settings.about.copyDiagnostics")}
-          </button>
-        </div>
       )}
 
       <p className="text-caption font-semibold text-text-muted tracking-[0.6px] mt-4 mb-1">
