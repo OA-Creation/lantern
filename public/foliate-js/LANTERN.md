@@ -143,11 +143,11 @@ Standard Ebooks imprint logo (both SVG) as broken images. The Blob now gets
 exported only so `tests/foliate-kf8-resource-type.test.ts` can reach
 `loadResourceBlob`.
 
-## Touch drag, alignment, and page-turn profiles (P1 / P2 / P3)
+## Touch drag, alignment, and page-turn profiles (P1 / P2 / 2B / P3)
 
-In paginated mode (`animated` + `turn-style="cover" | "slide" | "light"`),
-`paginator.js` drives all three page-turn styles on the GPU compositor with zero
-`document.startViewTransition` screenshots:
+In paginated mode (`animated` + `turn-style="cover" | "slide" | "curl" | "light"`),
+`paginator.js` drives all four page-turn styles on the GPU compositor with zero
+`document.startViewTransition` screenshots or `html2canvas` stalls:
 
 - **P2 `cover` (default)**: 280ms critically-damped (`cubic-bezier(0.16, 1, 0.3, 1)`)
   dual-layer sheet using an inert mirrored `#cover-layer` (zero live Ranges,
@@ -158,6 +158,32 @@ In paginated mode (`animated` + `turn-style="cover" | "slide" | "light"`),
 - **P1 `slide`**: 1:1 GPU `translate3d` with a subtle `#seam-shadow`, 35%
   threshold or flick > 0.35 px/ms, velocity-matched 240–340ms release settle,
   and a single continuous 300ms curve for tap/keyboard turns (zero mid-turn pause).
+- **2B `curl` (Apple Books style realistic page curl)**: Reuses the inert
+  `#cover-layer` mirror and integer `#lockedStride` box to drive a 3-layer
+  GPU-composited paper peel at 120Hz (`computeCurlGeometry`,
+  `computeCurlPaperPalette`, `easeOutCurl`):
+  1. Stationary revealed under-page (`#view.element` isolated with
+     `computeCoverUnderlayClip`) with a fold-aligned dynamic cast shadow
+     (`#curl-under-shadow` / `#curl-under-shadow-bar`) that tapers to `0` at
+     both ends.
+  2. Peeling top page (`#cover-layer`) clipped along the dynamic fold line via
+     a non-self-intersecting convex `clip-path: polygon(...)` (with
+     `-webkit-clip-path` for Safari 15).
+  3. Isometrically reflected curled back-face flap (`#curl-flap` /
+     `#curl-flap-surface`) plus a lifted-edge drop shadow
+     (`#curl-flap-shadow-wrap` / `#curl-flap-shadow`), tinted automatically from
+     the active reader paper color (`#F6F2EA` warm ivory on white, warm sepia
+     back-tint on sepia, subtle charcoal `#1B1C21` in dark mode so dark themes
+     never flash white) with a cylindrical curvature specular gradient.
+  Touch drags track both horizontal peel progress and cached vertical grab
+  position (`yRatio ∈ [0.15, 0.85]`, zero `getBoundingClientRect` in
+  `touchmove`) so bottom/top corner pulls tilt the fold line naturally
+  (`~8°–16°`) while middle pulls keep a gentle vertical roll; tap/keyboard
+  turns animate along a `340ms` lower-corner arc (`DEFAULT_CURL_Y_RATIO = 0.72`,
+  threshold 30% or flick > 0.32 px/ms) in both forward and backward directions,
+  degrade cleanly under `prefers-reduced-motion: reduce`, and reset all curl
+  layers on settle, `snapToAlignedPage()`, `turn-style` switch, and `destroy()`.
+  Tested in `tests/feat-realistic-page-curl.test.ts`.
 - **P3 `light`**: 1:1 GPU `translate3d` without shadow or dim, 22% threshold or
   flick > 0.25 px/ms, 180ms fast settle.
 

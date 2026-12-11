@@ -865,6 +865,7 @@
   "readerSettings.animationSlide": "Slide",
   "readerSettings.animationFade": "Fade",
   "readerSettings.animationCover": "Cover",
+  "readerSettings.animationCurl": "Page curl",
   "readerSettings.animationLight": "Quick slide",
   "readerSettings.animationNone": "No animation",
   "readerSettings.animationBook": "Page flip",

@@ -225,9 +225,10 @@ export const updateTouchVelocity = ({ prevVelocity = 0, delta = 0, dt = 0 }) => 
     return prev === 0 ? instant : prev * 0.35 + instant * 0.65
 }
 
-// LANTERN: page-turn motion profiles chosen with maple (2026-12-08):
+// LANTERN: page-turn motion profiles chosen with maple (2026-12-08, curl added 2026-12-11):
 //   cover (P2, default): 280ms critical-damping dual-layer cover + warm paper shadow + 5% parallax/dim, 32% threshold
 //   slide (P1): 240–340ms velocity-matched smooth GPU slide (300ms single-segment for tap/key) + seam shadow, 35% threshold
+//   curl (2B): 340ms Apple Books style 3-layer realistic paper curl with interactive corner tilt + theme paper back-face, 30% threshold
 //   light (P3): 180ms crisp flat GPU slide without shadow or dim, 22% threshold
 export const PAGE_TURN_PROFILES = {
     cover: {
@@ -247,6 +248,16 @@ export const PAGE_TURN_PROFILES = {
         minDurationMs: 240,
         maxDurationMs: 340,
         easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+        shadow: true,
+        parallax: false,
+    },
+    curl: {
+        threshold: 0.30,
+        flickVelocity: 0.32,
+        durationMs: 340,
+        minDurationMs: 180,
+        maxDurationMs: 380,
+        easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
         shadow: true,
         parallax: false,
     },
@@ -295,6 +306,242 @@ export const computeCoverUnderlayClip = ({ curScroll, size, viewSize, dir }) => 
     const left = Math.max(0, pageStart)
     const right = Math.max(0, viewSize - (pageStart + size))
     return `inset(0 ${right}px 0 ${left}px)`
+}
+
+// LANTERN: 120Hz Apple Books style realistic page-curl geometry & theme paper
+// palette. Pure DOM-free math so both Paginator and unit tests verify the exact
+// fold-line polygons, isometric reflection, and dark-mode safe back-face tints.
+export const DEFAULT_CURL_Y_RATIO = 0.72
+export const CURL_Y_RATIO_MIN = 0.15
+export const CURL_Y_RATIO_MAX = 0.85
+
+export const clampCurlYRatio = yRatio => {
+    if (!Number.isFinite(yRatio)) return DEFAULT_CURL_Y_RATIO
+    return Math.max(CURL_Y_RATIO_MIN, Math.min(CURL_Y_RATIO_MAX, yRatio))
+}
+
+export const easeOutCurl = t => {
+    const x = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 1))
+    const inv = 1 - x
+    return 1 - inv * inv * inv
+}
+
+const clampByte = n => Math.max(0, Math.min(255, Math.round(n)))
+
+const rgbToHex = (r, g, b) =>
+    `#${[r, g, b].map(c => clampByte(c).toString(16).padStart(2, '0')).join('')}`.toUpperCase()
+
+const parseCssRgb = css => {
+    if (typeof css !== 'string' || !css.trim()) return null
+    const hex6 = css.match(/#([0-9a-f]{6})\b/i)
+    if (hex6) {
+        const n = parseInt(hex6[1], 16)
+        return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255, a: 1 }
+    }
+    const hex3 = css.match(/#([0-9a-f]{3})\b/i)
+    if (hex3) {
+        const s = hex3[1]
+        return {
+            r: parseInt(s[0] + s[0], 16),
+            g: parseInt(s[1] + s[1], 16),
+            b: parseInt(s[2] + s[2], 16),
+            a: 1,
+        }
+    }
+    const fn = css.match(/rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)/i)
+    if (fn) {
+        const a = fn[4] !== undefined ? Number(fn[4]) : 1
+        if (!(a > 0)) return null
+        return {
+            r: clampByte(Number(fn[1])),
+            g: clampByte(Number(fn[2])),
+            b: clampByte(Number(fn[3])),
+            a,
+        }
+    }
+    return null
+}
+
+export const computeCurlPaperPalette = (backgroundCss, prefersDark = false) => {
+    const parsed = parseCssRgb(backgroundCss)
+    const r = parsed ? parsed.r : (prefersDark ? 18 : 246)
+    const g = parsed ? parsed.g : (prefersDark ? 18 : 242)
+    const b = parsed ? parsed.b : (prefersDark ? 22 : 234)
+    const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+    const isDark = luminance < 0.45
+    if (isDark) {
+        return {
+            isDark: true,
+            base: rgbToHex(r + 9, g + 10, b + 11),
+            highlight: rgbToHex(r + 24, g + 26, b + 30),
+            shade: rgbToHex(r * 0.72, g * 0.72, b * 0.74),
+            edge: rgbToHex(r + 16, g + 17, b + 19),
+            shadowRgb: '0, 0, 0',
+            underShadowAlpha: 0.50,
+            flapShadowAlpha: 0.34,
+        }
+    }
+    if (r >= 250 && g >= 250 && b >= 250) {
+        return {
+            isDark: false,
+            base: '#F6F2EA',
+            highlight: '#FFFDF9',
+            shade: '#E1DBD0',
+            edge: '#ECE7DD',
+            shadowRgb: '42, 30, 14',
+            underShadowAlpha: 0.24,
+            flapShadowAlpha: 0.16,
+        }
+    }
+    return {
+        isDark: false,
+        base: rgbToHex(r * 0.95, g * 0.945, b * 0.93),
+        highlight: rgbToHex(r + (255 - r) * 0.42, g + (255 - g) * 0.42, b + (255 - b) * 0.42),
+        shade: rgbToHex(r * 0.87, g * 0.86, b * 0.84),
+        edge: rgbToHex(r * 0.93, g * 0.925, b * 0.91),
+        shadowRgb: '42, 30, 14',
+        underShadowAlpha: 0.24,
+        flapShadowAlpha: 0.16,
+    }
+}
+
+const clipConvexHalfPlane = (poly, evalFn) => {
+    const out = []
+    const len = poly.length
+    for (let i = 0; i < len; i++) {
+        const a = poly[i]
+        const b = poly[(i + 1) % len]
+        const da = evalFn(a[0], a[1])
+        const db = evalFn(b[0], b[1])
+        const aIn = da >= -1e-6
+        const bIn = db >= -1e-6
+        if (aIn) out.push(a)
+        if (aIn !== bIn) {
+            const denom = da - db
+            if (Math.abs(denom) > 1e-9) {
+                const t = da / denom
+                out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+            }
+        }
+    }
+    const dedup = []
+    for (let i = 0; i < out.length; i++) {
+        const p = out[i]
+        const prev = dedup.length > 0 ? dedup[dedup.length - 1] : null
+        if (!prev || Math.abs(p[0] - prev[0]) > 0.05 || Math.abs(p[1] - prev[1]) > 0.05) {
+            dedup.push(p)
+        }
+    }
+    if (dedup.length > 1) {
+        const first = dedup[0]
+        const last = dedup[dedup.length - 1]
+        if (Math.abs(first[0] - last[0]) <= 0.05 && Math.abs(first[1] - last[1]) <= 0.05) {
+            dedup.pop()
+        }
+    }
+    return dedup
+}
+
+const formatClipPolygon = pts =>
+    `polygon(${pts.map(([x, y]) => `${x.toFixed(2)}px ${y.toFixed(2)}px`).join(', ')})`
+
+export const computeCurlGeometry = ({
+    width,
+    height,
+    progress = 0,
+    yRatio = DEFAULT_CURL_Y_RATIO,
+}) => {
+    const W = Number.isFinite(width) && width > 0 ? width : 1
+    const H = Number.isFinite(height) && height > 0 ? height : 1
+    const u = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0))
+    const safeY = clampCurlYRatio(yRatio)
+    const foldCenterX = W * (1 - u)
+    const active = u > 0.001 && u < 0.999
+    const verticalBias = (safeY - 0.5) * 2
+    const sinArc = active ? Math.sin(Math.PI * u) : 0
+    const tiltEnvelope = sinArc > 0 ? Math.pow(sinArc, 0.75) : 0
+    const rawTiltDeg = verticalBias * 20 * tiltEnvelope
+    const rawDxHalf = (H / 2) * Math.tan((rawTiltDeg * Math.PI) / 180)
+    const maxDxHalf = W * 0.42
+    const dxHalf = Math.max(-maxDxHalf, Math.min(maxDxHalf, rawDxHalf))
+    const tiltRad = Math.atan2(dxHalf * 2, H)
+    const tiltDeg = (tiltRad * 180) / Math.PI
+    const xTop = foldCenterX + dxHalf
+    const xBot = foldCenterX - dxHalf
+    const xFoldAt = y => xTop + (xBot - xTop) * (y / H)
+    const rect = [[0, 0], [W, 0], [W, H], [0, H]]
+    const unpeeled = clipConvexHalfPlane(rect, (x, y) => xFoldAt(y) - x)
+    const peeled = clipConvexHalfPlane(rect, (x, y) => x - xFoldAt(y))
+    const nx = Math.cos(tiltRad)
+    const ny = Math.sin(tiltRad)
+    const cy = H / 2
+    const reflect = ([x, y]) => {
+        const d = (x - foldCenterX) * nx + (y - cy) * ny
+        return [x - 2 * d * nx, y - 2 * d * ny]
+    }
+    const flapPoly = peeled.map(reflect)
+    let flapWidth = 0
+    for (let i = 0; i < peeled.length; i++) {
+        const [px, py] = peeled[i]
+        const d = (px - foldCenterX) * nx + (py - cy) * ny
+        if (d > flapWidth) flapWidth = d
+    }
+    const rollWidth = Math.min(flapWidth, Math.max(36, W * 0.24))
+
+    let yA = 0
+    let yB = 0
+    if (xTop < W || xBot < W) {
+        const denom = xBot - xTop
+        const yCross = Math.abs(denom) > 1e-6 ? H * (W - xTop) / denom : 0
+        yA = xTop < W ? 0 : Math.max(0, Math.min(H, yCross))
+        yB = xBot < W ? H : Math.max(0, Math.min(H, yCross))
+        if (yA > yB) {
+            const tmp = yA
+            yA = yB
+            yB = tmp
+        }
+    }
+    const flapEdgeLength = Math.max(0, yB - yA)
+    const flapEdgeStart = flapEdgeLength > 0.5 ? reflect([W, yA]) : null
+    const flapEdgeAngleDeg = tiltDeg * 2
+
+    const shadowEnvelope = Math.min(1, Math.max(0, sinArc) * 1.45)
+    const underShadowWidth = Math.round(Math.max(24, Math.min(64, W * 0.12)))
+    const underShadowOpacity = active ? shadowEnvelope : 0
+    const flapShadowOpacity = active && flapEdgeLength > 0.5 ? shadowEnvelope : 0
+
+    let topClipPath = ''
+    if (u > 0.001) {
+        topClipPath = unpeeled.length >= 3
+            ? formatClipPolygon(unpeeled)
+            : 'polygon(0px 0px, 0px 0px, 0px 0px)'
+    }
+    const flapClipPath = active && flapPoly.length >= 3
+        ? formatClipPolygon(flapPoly)
+        : ''
+
+    return {
+        progress: u,
+        yRatio: safeY,
+        foldCenterX,
+        tiltDeg,
+        xTop,
+        xBot,
+        unpeeled,
+        peeled,
+        flapPoly,
+        topClipPath,
+        flapClipPath,
+        flapWidth,
+        rollWidth,
+        underShadowWidth,
+        underShadowOpacity,
+        flapShadowOpacity,
+        flapEdgeStart,
+        flapEdgeLength,
+        flapEdgeAngleDeg,
+        diag: Math.ceil(Math.hypot(W, H)) + 16,
+    }
 }
 
 // LANTERN: pure page-snap resolution shared by `Paginator#snap` and tests.
@@ -914,6 +1161,14 @@ export class Paginator extends HTMLElement {
     #coverTrack
     #coverShadow
     #seamShadow
+    #curlUnderShadow
+    #curlUnderShadowBar
+    #curlFlapShadowWrap
+    #curlFlapShadow
+    #curlFlap
+    #curlFlapSurface
+    #curlPalette = null
+    #activeCurlYRatio = null
     #coverIframe = null
     #coverIframeSrc = null
     #coverReady = false
@@ -1094,6 +1349,51 @@ export class Paginator extends HTMLElement {
             will-change: opacity;
             background: linear-gradient(to right, rgba(45, 32, 14, 0.18), transparent);
         }
+        #curl-under-shadow,
+        #curl-flap-shadow-wrap,
+        #curl-flap {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            left: 0;
+            right: 0;
+            pointer-events: none;
+            visibility: hidden;
+            overflow: hidden;
+        }
+        #curl-under-shadow {
+            z-index: 2;
+        }
+        #curl-under-shadow-bar {
+            position: absolute;
+            top: 0;
+            left: 0;
+            transform-origin: 0 50%;
+            opacity: 0;
+            will-change: transform, opacity;
+        }
+        #curl-flap-shadow-wrap {
+            z-index: 4;
+        }
+        #curl-flap-shadow {
+            position: absolute;
+            top: 0;
+            left: 0;
+            transform-origin: 100% 0%;
+            opacity: 0;
+            will-change: transform, opacity;
+        }
+        #curl-flap {
+            z-index: 5;
+            will-change: clip-path;
+        }
+        #curl-flap-surface {
+            position: absolute;
+            top: 0;
+            left: 0;
+            transform-origin: 100% 50%;
+            will-change: transform;
+        }
         ::-webkit-scrollbar { width: 12px; height: 12px; }
         ::-webkit-scrollbar-track { background: transparent; }
         ::-webkit-scrollbar-thumb { background: rgba(128,128,128,0.3); border-radius: 9999px; border: 3px solid transparent; background-clip: padding-box; }
@@ -1132,11 +1432,20 @@ export class Paginator extends HTMLElement {
             <div id="container-wrap">
                 <div id="container"></div>
                 <div id="seam-shadow" aria-hidden="true"></div>
+                <div id="curl-under-shadow" aria-hidden="true">
+                    <div id="curl-under-shadow-bar"></div>
+                </div>
                 <div id="cover-layer" aria-hidden="true">
                     <div id="cover-clip">
                         <div id="cover-track"></div>
                     </div>
                     <div id="cover-shadow"></div>
+                </div>
+                <div id="curl-flap-shadow-wrap" aria-hidden="true">
+                    <div id="curl-flap-shadow"></div>
+                </div>
+                <div id="curl-flap" aria-hidden="true">
+                    <div id="curl-flap-surface"></div>
                 </div>
             </div>
             <div id="footer"></div>
@@ -1152,6 +1461,12 @@ export class Paginator extends HTMLElement {
         this.#coverTrack = this.#root.getElementById('cover-track')
         this.#coverShadow = this.#root.getElementById('cover-shadow')
         this.#seamShadow = this.#root.getElementById('seam-shadow')
+        this.#curlUnderShadow = this.#root.getElementById('curl-under-shadow')
+        this.#curlUnderShadowBar = this.#root.getElementById('curl-under-shadow-bar')
+        this.#curlFlapShadowWrap = this.#root.getElementById('curl-flap-shadow-wrap')
+        this.#curlFlapShadow = this.#root.getElementById('curl-flap-shadow')
+        this.#curlFlap = this.#root.getElementById('curl-flap')
+        this.#curlFlapSurface = this.#root.getElementById('curl-flap-surface')
         this.#header = this.#root.getElementById('header')
         this.#footer = this.#root.getElementById('footer')
 
@@ -1253,12 +1568,58 @@ export class Paginator extends HTMLElement {
             const bg = getBackground(this.#view.document)
             this.#background.style.background = bg
             this.#coverClip.style.background = bg
+            this.#refreshCurlPalette(bg)
         }
         this.#mediaQuery.addEventListener('change', this.#mediaQueryListener)
     }
     get #turnStyle() {
         const raw = this.getAttribute('turn-style')
         return raw && raw in PAGE_TURN_PROFILES ? raw : 'cover'
+    }
+    #needsCoverMirror() {
+        const style = this.#turnStyle
+        return style === 'cover' || style === 'curl'
+    }
+    #refreshCurlPalette(backgroundCss) {
+        let bg = backgroundCss
+            || this.#coverClip?.style.background
+            || this.#background?.style.background
+            || ''
+        let darkHint = Boolean(this.#mediaQuery?.matches)
+        if (!parseCssRgb(bg) && typeof getComputedStyle === 'function') {
+            const hostStyle = getComputedStyle(this)
+            bg = hostStyle.getPropertyValue('--color-bg-surface').trim() || hostStyle.backgroundColor || bg
+            const docEl = this.#view?.document?.documentElement
+            const docScheme = docEl ? getComputedStyle(docEl).colorScheme : ''
+            if (docScheme.includes('dark')) darkHint = true
+            else if (docScheme.includes('light')) darkHint = false
+        }
+        this.#curlPalette = computeCurlPaperPalette(bg, darkHint)
+        return this.#curlPalette
+    }
+    #syncOverlayLayerBoxes(width, height) {
+        const layers = [
+            this.#coverLayer,
+            this.#curlUnderShadow,
+            this.#curlFlapShadowWrap,
+            this.#curlFlap,
+        ]
+        for (const el of layers) {
+            if (!el) continue
+            if (width && height) {
+                el.style.width = `${width}px`
+                el.style.height = `${height}px`
+                el.style.left = '0'
+                el.style.right = '0'
+                el.style.marginInline = 'auto'
+            } else {
+                el.style.width = ''
+                el.style.height = ''
+                el.style.left = ''
+                el.style.right = ''
+                el.style.marginInline = ''
+            }
+        }
     }
     #syncTouchMovePassive() {
         const wantPassive = this.scrolled
@@ -1286,8 +1647,33 @@ export class Paginator extends HTMLElement {
         if (this.#coverLayer) {
             this.#coverLayer.style.visibility = 'hidden'
             this.#coverLayer.style.transform = ''
+            this.#coverLayer.style.clipPath = ''
+            this.#coverLayer.style.webkitClipPath = ''
         }
         if (this.#coverShadow) this.#coverShadow.style.opacity = '0'
+        this.#clearCurlLayers()
+    }
+    #clearCurlLayers() {
+        this.#activeCurlYRatio = null
+        if (this.#curlUnderShadow) this.#curlUnderShadow.style.visibility = 'hidden'
+        if (this.#curlUnderShadowBar) {
+            this.#curlUnderShadowBar.style.opacity = '0'
+            this.#curlUnderShadowBar.style.transform = ''
+        }
+        if (this.#curlFlapShadowWrap) this.#curlFlapShadowWrap.style.visibility = 'hidden'
+        if (this.#curlFlapShadow) {
+            this.#curlFlapShadow.style.opacity = '0'
+            this.#curlFlapShadow.style.transform = ''
+        }
+        if (this.#curlFlap) {
+            this.#curlFlap.style.visibility = 'hidden'
+            this.#curlFlap.style.clipPath = ''
+            this.#curlFlap.style.webkitClipPath = ''
+        }
+        if (this.#curlFlapSurface) {
+            this.#curlFlapSurface.style.transform = ''
+            this.#curlFlapSurface.style.background = ''
+        }
     }
     #applyCoverMirrorLayout() {
         const iframe = this.#coverIframe
@@ -1358,7 +1744,7 @@ export class Paginator extends HTMLElement {
         this.#coverReady = true
     }
     #scheduleCoverSync() {
-        if (this.scrolled || this.#turnStyle !== 'cover' || !this.#sectionSrc || !this.#lastLayout || this.#vertical || this.#rtl) {
+        if (this.scrolled || !this.#needsCoverMirror() || !this.#sectionSrc || !this.#lastLayout || this.#vertical || this.#rtl) {
             this.#teardownCoverMirror()
             return
         }
@@ -1367,7 +1753,7 @@ export class Paginator extends HTMLElement {
         this.#coverSyncRaf = requestAnimationFrame(() => {
             this.#coverSyncRaf = 0
             if (token !== this.#coverSyncToken) return
-            if (this.scrolled || this.#turnStyle !== 'cover' || !this.#sectionSrc || !this.#view?.document?.body) {
+            if (this.scrolled || !this.#needsCoverMirror() || !this.#sectionSrc || !this.#view?.document?.body) {
                 this.#teardownCoverMirror()
                 return
             }
@@ -1402,7 +1788,9 @@ export class Paginator extends HTMLElement {
                 this.render()
                 break
             case 'turn-style':
-                if (this.#turnStyle === 'cover') this.#scheduleCoverSync()
+                this.#settleScrollAnim?.()
+                this.#clearDragTransform()
+                if (this.#needsCoverMirror()) this.#scheduleCoverSync()
                 else this.#teardownCoverMirror()
                 break
             case 'gap':
@@ -1467,6 +1855,7 @@ export class Paginator extends HTMLElement {
         if (background) {
             this.#background.style.background = background
             this.#coverClip.style.background = background
+            this.#refreshCurlPalette(background)
         }
 
         const { width: rawWidth, height: rawHeight } = this.#containerWrap.getBoundingClientRect()
@@ -1487,11 +1876,7 @@ export class Paginator extends HTMLElement {
             this.#container.style.marginInline = ''
             this.#container.style.overflowX = ''
             this.#container.style.overflowY = ''
-            this.#coverLayer.style.width = ''
-            this.#coverLayer.style.height = ''
-            this.#coverLayer.style.left = ''
-            this.#coverLayer.style.right = ''
-            this.#coverLayer.style.marginInline = ''
+            this.#syncOverlayLayerBoxes(0, 0)
             // FIXME: vertical-rl only, not -lr
             this.setAttribute('dir', vertical ? 'rtl' : 'ltr')
             this.#top.style.padding = '0'
@@ -1532,11 +1917,7 @@ export class Paginator extends HTMLElement {
             this.#container.style.marginInline = 'auto'
             this.#container.style.overflowX = 'hidden'
             this.#container.style.overflowY = 'hidden'
-            this.#coverLayer.style.width = `${width}px`
-            this.#coverLayer.style.height = `${height}px`
-            this.#coverLayer.style.left = '0'
-            this.#coverLayer.style.right = '0'
-            this.#coverLayer.style.marginInline = 'auto'
+            this.#syncOverlayLayerBoxes(width, height)
         } else {
             this.#lockedStride = 0
         }
@@ -1725,12 +2106,15 @@ export class Paginator extends HTMLElement {
         if (this.#coverLayer) {
             this.#coverLayer.style.visibility = 'hidden'
             this.#coverLayer.style.transform = ''
+            this.#coverLayer.style.clipPath = ''
+            this.#coverLayer.style.webkitClipPath = ''
         }
         if (this.#coverShadow) this.#coverShadow.style.opacity = '0'
         if (this.#seamShadow) {
             this.#seamShadow.style.opacity = '0'
             this.#seamShadow.style.transform = ''
         }
+        this.#clearCurlLayers()
     }
     #canUseCoverLayer() {
         return (
@@ -1740,6 +2124,87 @@ export class Paginator extends HTMLElement {
             && !this.#rtl
             && this.scrollProp === 'scrollLeft'
         )
+    }
+    #canUseCurlLayer() {
+        return (
+            this.#turnStyle === 'curl'
+            && this.#coverReady
+            && !this.#vertical
+            && !this.#rtl
+            && this.scrollProp === 'scrollLeft'
+        )
+    }
+    #renderCurlFrame({ curScroll, size, dir, u, yRatio }) {
+        const moved = this.#view?.element
+        if (!moved) return
+        const height = this.#lastLayout?.height || this.#container.clientHeight || 1
+        const geom = computeCurlGeometry({ width: size, height, progress: u, yRatio })
+        const pal = this.#curlPalette ?? this.#refreshCurlPalette()
+        const topPageOffset = dir > 0 ? curScroll : curScroll - size
+        const viewWidth = Number.parseFloat(moved.style.width) || this.#container.scrollWidth
+
+        // Layer 1: stationary revealed under-page (isolated so page N+2 never bleeds).
+        moved.style.willChange = 'transform'
+        moved.style.filter = ''
+        moved.style.clipPath = computeCoverUnderlayClip({ curScroll, size, viewSize: viewWidth, dir })
+        moved.style.transform = dir > 0 ? `translate3d(${-size}px, 0, 0)` : 'translate3d(0px, 0, 0)'
+        this.#container.style.background = this.#coverClip.style.background || this.#background.style.background
+        this.#container.style.filter = ''
+
+        // Layer 1b: dynamic fold-line cast shadow falling onto the revealed under-page.
+        if (geom.underShadowOpacity > 0.001) {
+            this.#curlUnderShadow.style.visibility = 'visible'
+            this.#curlUnderShadowBar.style.width = `${geom.underShadowWidth}px`
+            this.#curlUnderShadowBar.style.height = `${geom.diag}px`
+            this.#curlUnderShadowBar.style.transform = `translate3d(${geom.foldCenterX.toFixed(2)}px, ${(height / 2 - geom.diag / 2).toFixed(2)}px, 0) rotate(${geom.tiltDeg.toFixed(3)}deg)`
+            this.#curlUnderShadowBar.style.opacity = geom.underShadowOpacity.toFixed(3)
+            this.#curlUnderShadowBar.style.background = `linear-gradient(to right, rgba(${pal.shadowRgb}, ${pal.underShadowAlpha}), rgba(${pal.shadowRgb}, ${(pal.underShadowAlpha * 0.38).toFixed(3)}) 34%, transparent)`
+        } else {
+            this.#curlUnderShadow.style.visibility = 'hidden'
+            this.#curlUnderShadowBar.style.opacity = '0'
+        }
+
+        // Layer 2: top peeling page clipped cleanly along the dynamic fold line.
+        this.#coverTrack.style.transform = `translate3d(${-topPageOffset}px, 0, 0)`
+        this.#coverLayer.style.visibility = 'visible'
+        this.#coverLayer.style.transform = ''
+        this.#coverLayer.style.clipPath = geom.topClipPath
+        this.#coverLayer.style.webkitClipPath = geom.topClipPath
+        this.#coverShadow.style.opacity = '0'
+
+        // Layer 2b: subtle lifted paper-edge shadow onto the unpeeled front page.
+        if (geom.flapShadowOpacity > 0.001 && geom.flapEdgeStart) {
+            const shadowW = 18
+            this.#curlFlapShadowWrap.style.visibility = 'visible'
+            this.#curlFlapShadow.style.width = `${shadowW}px`
+            this.#curlFlapShadow.style.height = `${geom.flapEdgeLength.toFixed(2)}px`
+            this.#curlFlapShadow.style.transform = `translate3d(${(geom.flapEdgeStart[0] - shadowW).toFixed(2)}px, ${geom.flapEdgeStart[1].toFixed(2)}px, 0) rotate(${geom.flapEdgeAngleDeg.toFixed(3)}deg)`
+            this.#curlFlapShadow.style.opacity = geom.flapShadowOpacity.toFixed(3)
+            this.#curlFlapShadow.style.background = `linear-gradient(to left, rgba(${pal.shadowRgb}, ${pal.flapShadowAlpha}), transparent)`
+        } else {
+            this.#curlFlapShadowWrap.style.visibility = 'hidden'
+            this.#curlFlapShadow.style.opacity = '0'
+        }
+
+        // Layer 3: curled paper back-face flap with cylindrical paper curvature gradient.
+        if (geom.flapClipPath && geom.flapWidth > 0.5) {
+            const flapW = Math.ceil(geom.flapWidth) + 4
+            const rollPct = Math.max(18, Math.min(100, (geom.rollWidth / flapW) * 100))
+            const flatEnd = Math.max(0, 100 - rollPct)
+            const crestPos = Math.max(0, 100 - rollPct * 0.52)
+            const innerPos = Math.max(0, 100 - rollPct * 0.16)
+            this.#curlFlap.style.visibility = 'visible'
+            this.#curlFlap.style.clipPath = geom.flapClipPath
+            this.#curlFlap.style.webkitClipPath = geom.flapClipPath
+            this.#curlFlapSurface.style.width = `${flapW}px`
+            this.#curlFlapSurface.style.height = `${geom.diag}px`
+            this.#curlFlapSurface.style.transform = `translate3d(${(geom.foldCenterX - flapW).toFixed(2)}px, ${(height / 2 - geom.diag / 2).toFixed(2)}px, 0) rotate(${geom.tiltDeg.toFixed(3)}deg)`
+            this.#curlFlapSurface.style.background = `linear-gradient(to right, ${pal.edge} 0%, ${pal.base} ${flatEnd.toFixed(1)}%, ${pal.highlight} ${crestPos.toFixed(1)}%, ${pal.base} ${innerPos.toFixed(1)}%, ${pal.shade} 100%)`
+        } else {
+            this.#curlFlap.style.visibility = 'hidden'
+            this.#curlFlap.style.clipPath = ''
+            this.#curlFlap.style.webkitClipPath = ''
+        }
     }
     #applyDragOffset(nextOffset) {
         this.#dragOffset = nextOffset
@@ -1771,6 +2236,20 @@ export class Paginator extends HTMLElement {
             return
         }
         const size = Math.max(1, this.size)
+        if (this.#canUseCurlLayer()) {
+            const curScroll = Math.round(this.#container.scrollLeft)
+            const dir = nextOffset > 0 ? 1 : -1
+            const p = Math.min(1, Math.abs(nextOffset) / size)
+            const u = dir > 0 ? p : 1 - p
+            this.#renderCurlFrame({
+                curScroll,
+                size,
+                dir,
+                u,
+                yRatio: this.#activeCurlYRatio ?? DEFAULT_CURL_Y_RATIO,
+            })
+            return
+        }
         if (this.#canUseCoverLayer()) {
             const curScroll = Math.round(this.#container.scrollLeft)
             const dir = nextOffset > 0 ? 1 : -1
@@ -1912,6 +2391,15 @@ export class Paginator extends HTMLElement {
         if (!touch) return
         const sel = this.#view?.document?.getSelection?.()
         const selecting = Boolean(sel && !sel.isCollapsed)
+        const inIframe = Boolean(this.#view?.document && e.target?.ownerDocument === this.#view.document)
+        const rect = !this.scrolled && !inIframe && this.#containerWrap?.getBoundingClientRect
+            ? this.#containerWrap.getBoundingClientRect()
+            : null
+        const curlHeight = this.#lastLayout?.height || rect?.height || this.#container?.clientHeight || 1
+        const curlTop = inIframe ? 0 : (rect?.top ?? 0)
+        const initialYRatio = Number.isFinite(touch.clientY) && curlHeight > 0
+            ? clampCurlYRatio((touch.clientY - curlTop) / curlHeight)
+            : DEFAULT_CURL_Y_RATIO
         this.#touchState = {
             id: touch.identifier,
             startX: touch.screenX,
@@ -1924,6 +2412,9 @@ export class Paginator extends HTMLElement {
             pinched: isViewportZoomed(globalThis.visualViewport?.scale),
             // Lantern: the page the swipe starts from (see snap()).
             startPage: this.scrolled ? null : this.page,
+            curlTop,
+            curlHeight,
+            curlYRatio: initialYRatio,
         }
     }
     #onTouchMove(e) {
@@ -1979,6 +2470,10 @@ export class Paginator extends HTMLElement {
             state.x = x
             state.y = y
             state.t = e.timeStamp
+            if (Number.isFinite(touch.clientY) && state.curlHeight > 0) {
+                state.curlYRatio = clampCurlYRatio((touch.clientY - state.curlTop) / state.curlHeight)
+            }
+            this.#activeCurlYRatio = state.curlYRatio
             e.preventDefault()
             this.#touchScrolled = true
             return
@@ -1989,6 +2484,10 @@ export class Paginator extends HTMLElement {
         state.x = x
         state.y = y
         state.t = e.timeStamp
+        if (Number.isFinite(touch.clientY) && state.curlHeight > 0) {
+            state.curlYRatio = clampCurlYRatio((touch.clientY - state.curlTop) / state.curlHeight)
+            this.#activeCurlYRatio = state.curlYRatio
+        }
         state.vx = updateTouchVelocity({ prevVelocity: state.vx, delta: dx, dt })
         state.vy = updateTouchVelocity({ prevVelocity: state.vy, delta: dy, dt })
         this.#touchScrolled = true
@@ -2117,7 +2616,8 @@ export class Paginator extends HTMLElement {
             else this.#afterScroll(reason)
         }
         const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false
-        if ((delta === startDrag) || !moved || document.hidden || reducedMotion || typeof moved.animate !== 'function') {
+        const useCurlAnim = this.#canUseCurlLayer() && Math.abs(delta) <= Math.max(1, size) + 2
+        if ((delta === startDrag) || !moved || document.hidden || reducedMotion || (!useCurlAnim && typeof moved.animate !== 'function') || (useCurlAnim && typeof requestAnimationFrame !== 'function')) {
             land()
             return Promise.resolve()
         }
@@ -2127,9 +2627,51 @@ export class Paginator extends HTMLElement {
         const remainFraction = Math.min(1, Math.abs(delta - startDrag) / pageSize)
         const duration = computeSettleDuration({ turnStyle, remainFraction, velocity })
 
-        // Hand the current drag offset smoothly to Web Animations without a
-        // duplicate inline transform underneath it.
+        // Hand the current drag offset smoothly to the animation driver without
+        // a duplicate inline transform underneath it.
+        const curlYRatio = this.#activeCurlYRatio ?? DEFAULT_CURL_Y_RATIO
         this.#dragOffset = 0
+
+        if (useCurlAnim) {
+            const dir = delta !== 0 ? Math.sign(delta) : (startDrag !== 0 ? Math.sign(startDrag) : 1)
+            const startP = Math.max(0, Math.min(1, (startDrag * dir) / pageSize))
+            const endP = Math.max(0, Math.min(1, (delta * dir) / pageSize))
+            const startU = dir > 0 ? startP : 1 - startP
+            const endU = dir > 0 ? endP : 1 - endP
+            return new Promise(resolve => {
+                let rafId = 0
+                let startTime = null
+                let settled = false
+                const settle = () => {
+                    if (settled) return
+                    settled = true
+                    if (this.#settleScrollAnim === settle) this.#settleScrollAnim = null
+                    if (rafId) {
+                        cancelAnimationFrame(rafId)
+                        rafId = 0
+                    }
+                    land()
+                    resolve()
+                }
+                this.#settleScrollAnim = settle
+                const step = now => {
+                    if (settled) return
+                    if (document.hidden) {
+                        settle()
+                        return
+                    }
+                    if (startTime === null) startTime = now
+                    const t = duration > 0 ? Math.min(1, Math.max(0, (now - startTime) / duration)) : 1
+                    const u = startU + (endU - startU) * easeOutCurl(t)
+                    this.#renderCurlFrame({ curScroll, size: pageSize, dir, u, yRatio: curlYRatio })
+                    if (t < 1) rafId = requestAnimationFrame(step)
+                    else settle()
+                }
+                this.#renderCurlFrame({ curScroll, size: pageSize, dir, u: startU, yRatio: curlYRatio })
+                rafId = requestAnimationFrame(step)
+            })
+        }
+
         const anims = []
 
         if (this.#canUseCoverLayer() && Math.abs(delta) <= pageSize + 2) {
@@ -2484,6 +3026,7 @@ export class Paginator extends HTMLElement {
             const bg = getBackground(this.#view.document)
             this.#background.style.background = bg
             this.#coverClip.style.background = bg
+            this.#refreshCurlPalette(bg)
             this.#scheduleCoverSync()
         })
 

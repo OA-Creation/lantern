@@ -47,16 +47,16 @@ import {
   type ReaderSettingsPromotionUndo,
 } from "./reader-settings-scope.ts";
 
-/** Every page-turn animation, in the order the pickers list them (P2 default, P1, P3). */
-export const PAGE_TURN_ANIMATIONS: readonly PageTurnAnimation[] = ["cover", "slide", "light"];
+/** Every page-turn animation, in the order the pickers list them (P2 default, P1, 2B curl, P3). */
+export const PAGE_TURN_ANIMATIONS: readonly PageTurnAnimation[] = ["cover", "slide", "curl", "light"];
 
 /** Default page-turn style for new installs and unknown stored values (P2 覆盖). */
 export const DEFAULT_PAGE_TURN_ANIMATION: PageTurnAnimation = "cover";
 
 /**
  * Migrates stored `page_turn_animation` values (including retired styles from
- * older versions and any corrupt/unknown value) to one of the three current
- * styles (`cover` | `slide` | `light`), never throwing.
+ * older versions and any corrupt/unknown value) to one of the four current
+ * styles (`cover` | `slide` | `curl` | `light`), never throwing.
  */
 export function migratePageTurnAnimation(
   value: string | null | undefined,
@@ -65,6 +65,7 @@ export function migratePageTurnAnimation(
   switch (value) {
     case "cover":
     case "slide":
+    case "curl":
     case "light":
       return value;
     case "book":
