@@ -18,6 +18,7 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, ArrowRight, BookOpen, CheckCircle2, Eye, RotateCcw } from "../components/icons.ts";
 
+import AiMarkdown from "../components/ai-markdown/AiMarkdown";
 import Button from "../components/ui/Button";
 import PronounceButton from "../components/speech/PronounceButton";
 import { useSettings } from "../hooks/useSettings";
@@ -659,7 +660,7 @@ export default function FlashcardReview() {
                     <span ref={reviewPronounceRef} className="inline-flex"><PronounceButton text={reviewing.word} size="md" /></span>
                     {reviewMeaning && <button type="button" data-haptic="light" onClick={() => setReviewMeaningVisible((visible) => !visible)} className="h-7 touch:h-11 touch:px-3 rounded-full border border-border px-2 text-caption text-text-secondary hover:border-accent hover:bg-accent-bg hover:text-accent-text">{t(reviewMeaningVisible ? "vocab.hideSentenceMeaning" : "vocab.showSentenceMeaning")}</button>}
                   </div>
-                  {reviewMeaningVisible && <p className="mx-auto mt-3 max-w-md rounded-md bg-accent-bg px-3 py-2 text-body leading-5 text-text-secondary">{reviewMeaning}</p>}
+                  {reviewMeaningVisible && reviewMeaning && <AiMarkdown size="compact" highlightTerm={reviewRow?.word} className="mx-auto mt-3 max-w-md rounded-md bg-accent-bg px-3 py-2 text-body leading-5 text-text-secondary">{reviewMeaning}</AiMarkdown>}
                 </> : <>
                   <div className="mt-12 flex items-center justify-center gap-2">
                     <p className="text-display font-semibold text-text-primary">{reviewing.word}</p>
@@ -698,7 +699,7 @@ export default function FlashcardReview() {
                 {reviewAnswer && <p className="mt-4 text-center font-serif text-subhead leading-7 text-text-secondary">{reviewAnswer.before}<mark className="rounded bg-accent-bg px-0.5 font-semibold text-accent-text">{reviewAnswer.answer}</mark>{reviewAnswer.after}</p>}
                 <div className="mt-4 rounded-md bg-bg-muted p-3">
                   <p className="text-callout leading-6 text-text-secondary whitespace-pre-line">{reviewing.primary.definition}</p>
-                  {reviewMeaning && <p className="mt-3 border-t border-border pt-3 text-body leading-5 text-text-muted">{reviewMeaning}</p>}
+                  {reviewMeaning && <AiMarkdown size="compact" highlightTerm={reviewRow?.word} className="mt-3 border-t border-border pt-3 text-body leading-5 text-text-muted">{reviewMeaning}</AiMarkdown>}
                 </div>
                 {reviewError && <p role="alert" className="mt-4 text-center text-caption text-danger-text">{t("vocab.reviewSaveFailed")}</p>}
                 <div className="mt-5 grid grid-cols-4 gap-2 touch:mt-auto touch:pt-6" aria-busy={reviewSubmitting}>
