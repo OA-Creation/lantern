@@ -148,6 +148,33 @@ struct SyncProgress {
     total: usize,
 }
 
+/// Payload of `sync-applied`: how much one tick changed. Counts only; the
+/// shelf reads the library again for the rows themselves.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct SyncApplied {
+    snapshots: usize,
+    events: usize,
+}
+
+impl SyncApplied {
+    /// `None` for a tick that applied nothing from peers, so the shelf is not
+    /// reloaded for a tick that only flushed this device's own outbox.
+    fn of(report: &ReplayReport) -> Option<Self> {
+        (report.snapshots_applied > 0 || report.events_applied > 0).then_some(Self {
+            snapshots: report.snapshots_applied,
+            events: report.events_applied,
+        })
+    }
+}
+
+/// Tell the frontend a tick applied peer data (`sync-applied`). Home reloads
+/// its book list, counts and collections, debounced.
+fn emit_sync_applied<R: tauri::Runtime>(app: &tauri::AppHandle<R>, report: &ReplayReport) {
+    if let Some(payload) = SyncApplied::of(report) {
+        let _ = app.emit("sync-applied", payload);
+    }
+}
+
 pub struct ReplayEngine {
     pub shared_dir: PathBuf,
     pub self_device: String,
@@ -320,6 +347,14 @@ impl ReplayEngine {
         app_handle: Option<&tauri::AppHandle>,
     ) -> AppResult<ReplayReport> {
         let result = self.tick_inner(db, app_handle);
+        // Every tick that changed the library tells the shelf, watcher ticks
+        // included: they apply most of what peers write while the app is open,
+        // and otherwise only `sync-initial-tick-done` refreshed the book list.
+        // A notice only, sent after the tick's transactions have committed and
+        // its watermarks moved; it changes neither.
+        if let (Ok(report), Some(app)) = (&result, self.app_handle.as_ref().or(app_handle)) {
+            emit_sync_applied(app, report);
+        }
         // The app-wide sync status hears how every tick ended (watcher
         // ticks too). Recorded after the tick lock is released.
         if let Some(app) = app_handle.or(self.app_handle.as_ref()) {
@@ -2187,6 +2222,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(last.as_deref(), Some(peer_events[1].id.as_str()));
+    }
+
+    /// `sync-applied` names what a tick took from peers and stays quiet for
+    /// a tick that took nothing, even one that flushed this device's outbox.
+    #[test]
+    fn sync_applied_counts_only_peer_rows() {
+        assert_eq!(SyncApplied::of(&ReplayReport::default()), None);
+        let own_only = ReplayReport {
+            outbox_flushed: 3,
+            peers_seen: 2,
+            ..ReplayReport::default()
+        };
+        assert_eq!(SyncApplied::of(&own_only), None);
+        let snapshot_only = ReplayReport {
+            snapshots_applied: 1,
+            ..ReplayReport::default()
+        };
+        assert_eq!(
+            SyncApplied::of(&snapshot_only),
+            Some(SyncApplied { snapshots: 1, events: 0 })
+        );
+    }
+
+    /// A watcher tick (`tick`, no progress handle) that applies a peer's
+    /// events sends one `sync-applied` with the counts; the next tick over the
+    /// same log applies nothing and sends nothing.
+    #[test]
+    fn a_tick_that_applies_peer_events_emits_sync_applied() {
+        use tauri::Listener;
+
+        let env = setup("self");
+        write_peer_log(&env.shared, "peer-A", &[ev(1000, "peer-A", import("b1"))]);
+
+        let app = tauri::test::mock_app();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&seen);
+        let _listener = app.listen("sync-applied", move |event| {
+            sink.lock().unwrap().push(event.payload().to_string());
+        });
+
+        let first = env.engine.tick(&env.db).unwrap();
+        emit_sync_applied(app.handle(), &first);
+        let second = env.engine.tick(&env.db).unwrap();
+        emit_sync_applied(app.handle(), &second);
+
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 1, "only the tick that applied rows: {payloads:?}");
+        let value: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+        assert_eq!(value, serde_json::json!({ "snapshots": 0, "events": 1 }));
     }
 
     #[test]
