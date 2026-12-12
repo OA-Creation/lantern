@@ -23,7 +23,7 @@
 //! `docs/impls/archive/sync/q31-sync.md` for the apply procedure.
 
 mod apply;
-pub use apply::ReaderView;
+pub use apply::{ApplyStart, ChunkBudget, ReaderView, SnapshotApply};
 mod compact;
 mod rows;
 
