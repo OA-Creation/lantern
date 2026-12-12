@@ -604,7 +604,7 @@ pub fn schedule_pending_text_book_preparations(app: AppHandle) {
     schedule_pending_text_book_preparations_inner(app, false);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_text_book_document(
     book_id: String,
     db: State<'_, Db>,
@@ -650,7 +650,7 @@ pub fn get_text_book_document(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn retry_text_book_preparation(
     book_id: String,
     db: State<'_, Db>,
