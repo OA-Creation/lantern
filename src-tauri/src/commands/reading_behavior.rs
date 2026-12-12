@@ -331,7 +331,7 @@ fn upsert_word_exposure(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn record_reading_behavior_batch(
     screens: Vec<ScreenExposureInput>,
     db: State<'_, Db>,
