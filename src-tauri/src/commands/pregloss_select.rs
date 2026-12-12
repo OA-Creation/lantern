@@ -424,7 +424,7 @@ pub(crate) fn visible_for(
 
 /// The glosses to draw for one section, from the local cache only — never
 /// calls a model. Re-run after every piece of feedback.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn pregloss_visible(
     book_id: String,
     section_index: i64,

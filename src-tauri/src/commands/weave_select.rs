@@ -466,7 +466,7 @@ pub(crate) fn visible_for(
 
 /// The weave items to draw in one section, from the local cache only —
 /// never calls a model. Re-run after feedback or a vocabulary change.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn weave_visible(
     book_id: String,
     section_index: i64,

@@ -544,7 +544,7 @@ fn visible_for(db: &Db, book_id: &str, section_index: i64) -> AppResult<Vec<Visi
 
 /// The sentence translations to draw for one section, from the local cache
 /// only — never calls a model.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sentence_gloss_visible(
     book_id: String,
     section_index: i64,
