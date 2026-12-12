@@ -42,6 +42,11 @@ Detailed implementation plans for features and bug fixes. Numbers match the corr
   notice on a service's card (E4, 2026-12-06). Still owes two decisions it left open: the
   read-aloud custom service's `gpt-4o-mini-tts` placeholder and the OAuth login's default
   model, both retiring in 2027.
+- [Text books rendered a window at a time](text-book-window.md) — large TXT/MD/HTML books
+  render only the segments around the reading position, so a 20 MB book opens in well under a
+  second. Owes maple's decision on its three visible changes: chapters start a new page,
+  page numbers count within the chapter, untitled long stretches change column every 40,000
+  characters.
 
 Reference, not a plan: [lantern-feature-flow-map.html](lantern-feature-flow-map.html) —
 six diagrams of how the shipped features hand off to each other, the companion picture to
