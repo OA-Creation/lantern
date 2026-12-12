@@ -50,6 +50,7 @@ import { useCollections } from "../hooks/useCollections";
 import { useIsNarrow } from "../hooks/useIsNarrow";
 import { platform } from "../services/platform";
 import { bookFormatList } from "../utils/book-formats";
+import { debounce } from "../utils/debounce";
 import { afterBookReturnMorph, isBookReturnMorphActive } from "../utils/book-return-morph";
 import { TOP_INSET } from "../utils/top-inset";
 import Spinner from "../components/ui/Spinner";
@@ -65,6 +66,9 @@ const ReadingStatsContent = lazy(() => import("../components/ReadingStatsContent
 const ON_SHELF_NOTICE_MS = 5000;
 /** How long a book found on the shelf keeps its hover look, to be seen. */
 const LOCATED_HOLD_MS = 2000;
+/** Shelf reload after `sync-applied`: 500 ms after the last tick, 2 s at most. */
+const SYNC_APPLIED_DEBOUNCE_MS = 500;
+const SYNC_APPLIED_MAX_WAIT_MS = 2000;
 
 /** What the shelf says about books an import found already there, or null for none. */
 function onShelfMessage(books: readonly Book[], t: TFunction): string | null {
@@ -495,6 +499,24 @@ export default function Home() {
       if (mcpDebounce) clearTimeout(mcpDebounce);
       unlistenBooks.then((fn) => fn());
       unlistenCollections.then((fn) => fn());
+    };
+  }, []);
+
+  // A sync tick applied peer data (`sync-applied`, sent by every tick that
+  // did, the file watcher's included): another device's new books, progress
+  // or collections show up without a relaunch. Debounced like
+  // `mcp:books-changed`, with a cap so a long sync still refreshes every 2 s
+  // instead of only once it goes quiet.
+  useEffect(() => {
+    const refreshShelf = debounce(() => {
+      refreshRef.current();
+      countsRefreshRef.current();
+      collectionsRefreshRef.current();
+    }, SYNC_APPLIED_DEBOUNCE_MS, SYNC_APPLIED_MAX_WAIT_MS);
+    const unlisten = listen("sync-applied", () => refreshShelf());
+    return () => {
+      refreshShelf.cancel();
+      unlisten.then((fn) => fn());
     };
   }, []);
 
