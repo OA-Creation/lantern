@@ -55,6 +55,17 @@ import {
   type TextBookDocument,
 } from "./text-book-location";
 import { getTextBookParagraphStyle, isCjkText } from "./text-book-typography";
+import {
+  buildTextBookSegments,
+  chapterSegmentRange,
+  desiredTextBookWindow,
+  nextTextBookWindow,
+  segmentIndexAtOffset,
+  unindentedBlockStarts,
+  WINDOW_MIN_MARGIN_CHARS,
+  type TextBookSegment,
+  type TextBookWindow,
+} from "./text-book-window";
 import { resolveLineSpacing } from "./reader-paragraph-settings";
 import {
   classifyEdgePageTurnZone,
@@ -1352,10 +1363,37 @@ function lexicalSegmentsForBlock(block: TextBookBlock) {
   return segments;
 }
 
+/** Index of the first block starting at or after `sourceOffset`. */
+function firstBlockStartingAt(blocks: readonly TextBookBlock[], sourceOffset: number) {
+  let low = 0;
+  let high = blocks.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (blocks[middle].source_start < sourceOffset) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+/**
+ * The blocks `tocIndexAtOffset` puts in `section`, found by binary search
+ * rather than by classifying every block of the book.
+ */
+function sectionBlockBounds(document: TextBookDocument, blocks: readonly TextBookBlock[], section: number) {
+  const from = section === 0 ? 0 : firstBlockStartingAt(blocks, document.toc[section]?.source_offset ?? 0);
+  const nextOffset = document.toc[section + 1]?.source_offset;
+  const to = nextOffset === undefined ? blocks.length : firstBlockStartingAt(blocks, nextOffset);
+  return { from, to: Math.max(from, to) };
+}
+
+function sectionBlocks(document: TextBookDocument, blocks: readonly TextBookBlock[], section: number) {
+  const { from, to } = sectionBlockBounds(document, blocks, section);
+  return blocks.slice(from, to);
+}
+
 /** One section's blocks, as pregloss and sentence placement take them. */
 function sectionTextBlocks(document: TextBookDocument, blocks: TextBookBlock[], section: number) {
-  return blocks
-    .filter((block) => tocIndexAtOffset(document, block.source_start) === section)
+  return sectionBlocks(document, blocks, section)
     .map((block) => ({ start: block.source_start, text: block.text }));
 }
 
@@ -1399,6 +1437,19 @@ function chapterProgressAtOffset(
   const chapterEnd = chapterEndOffset(document, tocIndex, sourceEnd);
   const fraction = (sourceOffset - chapterStart) / Math.max(1, chapterEnd - chapterStart);
   return Math.min(100, Math.max(0, Math.round(fraction * 100)));
+}
+
+/** An element on screen and where it was, to scroll it back there after the window changes. */
+interface WindowAnchor {
+  blockStart: number;
+  /** Content coordinates (viewport position plus scroll offset). */
+  left: number;
+  top: number;
+  /** The scroll offsets when it was measured. */
+  scrollLeft: number;
+  scrollTop: number;
+  /** The empty lead column has been flipped once for this anchor already. */
+  flipped: boolean;
 }
 
 interface RenderedBlockEntry {
@@ -1447,9 +1498,9 @@ function sectionIsMostlyHan(
 ): boolean | null {
   const section = tocIndexAtOffset(document, sourceOffset);
   let sample = "";
-  for (const block of documentBlocks) {
-    if (tocIndexAtOffset(document, block.source_start) !== section) continue;
-    sample += block.text;
+  const { from, to } = sectionBlockBounds(document, documentBlocks, section);
+  for (let index = from; index < to; index += 1) {
+    sample += documentBlocks[index].text;
     if (sample.length >= 4000) break;
   }
   if (!sample.trim()) return null;
@@ -1606,6 +1657,20 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
   onWeaveTap,
 }: TextBookReaderProps, ref) {
   const [document, setDocument] = useState<TextBookDocument | null>(null);
+  const [textWindow, setTextWindow] = useState<TextBookWindow>({ lo: 0, hi: -1, lead: 0 });
+  const textWindowRef = useRef(textWindow);
+  /** What has to stay put on screen across the next window change, measured before it. */
+  const windowAnchorRef = useRef<WindowAnchor | null>(null);
+  /** A jump to a place outside the window, made once the window holding it is rendered. */
+  const pendingNavigationRef = useRef<{ location: string; flash: boolean } | null>(null);
+  /** A page turn that ran off the window's edge, made once the window has grown. */
+  const pendingTurnRef = useRef<-1 | 1 | null>(null);
+  /** A smooth programmatic scroll is still travelling; the window's front waits for it. */
+  const smoothScrollUntilRef = useRef(0);
+  const windowSettleTimerRef = useRef<number | null>(null);
+  const navigateToLocationRef = useRef<((location: string, flash?: boolean, behavior?: ScrollBehavior) => unknown) | null>(null);
+  const navigateByPageRef = useRef<((direction: -1 | 1) => void) | null>(null);
+  const scheduleScrollProgressRef = useRef<(() => void) | null>(null);
   const documentRef = useRef<TextBookDocument | null>(null);
   const documentBlocksRef = useRef<TextBookBlock[]>([]);
   const currentSourceOffsetRef = useRef(0);
@@ -1669,12 +1734,26 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     [documentBlocks],
   );
   const firstDocumentBlockStart = documentBlocks[0]?.source_start;
+  // Only a window of the book is in the DOM (text-book-window.ts): laying out
+  // a multi-megabyte TXT whole froze the reader for tens of seconds.
+  const segments = useMemo(() => buildTextBookSegments(documentBlocks), [documentBlocks]);
+  const segmentsRef = useRef<TextBookSegment[]>([]);
+  useLayoutEffect(() => {
+    segmentsRef.current = segments;
+  }, [segments]);
+  const changeTextWindow = useCallback((next: TextBookWindow) => {
+    textWindowRef.current = next;
+    setTextWindow(next);
+  }, []);
+  const unindentedStarts = useMemo(
+    () => unindentedBlockStarts(document?.chunks ?? []),
+    [document],
+  );
   const readerFontFamily = getFontFamily(settings.font, settings.cjkFont);
   // The paragraph renderer below depends on exactly these three fields, but
-  // `settings` is a fresh object on every reader-settings change and the
-  // article is rendered unvirtualized. Depending on the whole object would
-  // rebuild every paragraph element in the book on each frame of, say, a
-  // line-spacing drag.
+  // `settings` is a fresh object on every reader-settings change. Depending
+  // on the whole object would rebuild every paragraph element in the window
+  // on each frame of, say, a line-spacing drag.
   const paragraphSettings = useMemo(() => ({
     textJustification: settings.textJustification,
     paragraphSpacing: settings.paragraphSpacing,
@@ -1861,8 +1940,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     if (!weaveEnabled || !document) return { byBlock, anchors };
     for (const [section, items] of weaveBySection) {
       if (items.length === 0) continue;
-      const blocks = documentBlocks
-        .filter((block) => tocIndexAtOffset(document, block.source_start) === section)
+      const blocks = sectionBlocks(document, documentBlocks, section)
         .map((block) => ({
           start: block.source_start,
           text: block.text,
@@ -1961,6 +2039,13 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
         documentBlocksRef.current = result.chunks.flatMap((chunk) => chunk.blocks);
         currentSourceOffsetRef.current = parseTextLocation(initialLocationRef.current)?.start ?? 0;
         currentTocIndexRef.current = tocIndexAtOffset(result, currentSourceOffsetRef.current);
+        // The first render already holds the place the book reopens at.
+        const initialSegments = buildTextBookSegments(documentBlocksRef.current);
+        segmentsRef.current = initialSegments;
+        windowAnchorRef.current = null;
+        pendingNavigationRef.current = null;
+        pendingTurnRef.current = null;
+        changeTextWindow(desiredTextBookWindow(initialSegments, currentSourceOffsetRef.current));
         setDocument(result);
         onReady(result);
         await Promise.allSettled([refreshHighlights(), refreshWordMarks()]);
@@ -1978,7 +2063,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     });
     loadInFlightRef.current = request;
     return request;
-  }, [bookId, onError, onReady, refreshHighlights, refreshWordMarks]);
+  }, [bookId, changeTextWindow, onError, onReady, refreshHighlights, refreshWordMarks]);
 
   useEffect(() => {
     initialLocationRef.current = initialLocation;
@@ -2139,13 +2224,116 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     };
   }, [document, scheduleRenderedBlockCacheUpdate]);
 
+  /**
+   * Remembers where the block the reader is in sits on screen, before a
+   * window change that adds or drops text in front of it; the layout effect
+   * below scrolls it back there. The first capture wins until it is used:
+   * the DOM does not change in between.
+   */
+  const captureWindowAnchor = useCallback((): boolean => {
+    if (windowAnchorRef.current) return true;
+    const blocks = documentBlocksRef.current;
+    if (blocks.length === 0) return false;
+    const block = blocks[blockIndexAtOffset(blocks, currentSourceOffsetRef.current)];
+    let element = renderedElementsByStartRef.current.get(block.source_start);
+    if (!element?.isConnected) {
+      element = articleRef.current?.querySelector<HTMLElement>(
+        `[data-text-source-start="${block.source_start}"]`,
+      ) ?? undefined;
+    }
+    const container = containerRef.current;
+    if (!element || !container) return false;
+    const rect = element.getClientRects()[0] ?? element.getBoundingClientRect();
+    // In content coordinates: the browser clamps the scroll offset when the
+    // window shrinks, and that must not read as the text having moved.
+    windowAnchorRef.current = {
+      blockStart: block.source_start,
+      left: rect.left + container.scrollLeft,
+      top: rect.top + container.scrollTop,
+      scrollLeft: container.scrollLeft,
+      scrollTop: container.scrollTop,
+      flipped: false,
+    };
+    return true;
+  }, []);
+
+  /**
+   * Moves the window along with the reader at `sourceOffset`. Text after the
+   * reader can come and go at any time — nothing on screen moves. Text in
+   * front moves what is on screen, so that change waits until scrolling has
+   * settled (or the reader is about to run out of it) and is re-anchored.
+   */
+  const maintainTextWindow = useCallback((sourceOffset: number, settled: boolean) => {
+    if (pendingNavigationRef.current || pendingTurnRef.current !== null) return;
+    const segs = segmentsRef.current;
+    const current = textWindowRef.current;
+    const next = nextTextBookWindow(segs, current, sourceOffset);
+    if (!next) return;
+    if (next.lo !== current.lo) {
+      const critical = current.lo > 0 && sourceOffset - (segs[current.lo]?.start ?? 0) < WINDOW_MIN_MARGIN_CHARS / 2;
+      const scrolling = Date.now() < smoothScrollUntilRef.current;
+      if ((settled || critical) && !scrolling && captureWindowAnchor()) {
+        changeTextWindow(next);
+        return;
+      }
+      if (next.hi !== current.hi) changeTextWindow({ ...current, hi: next.hi });
+      return;
+    }
+    changeTextWindow(next);
+  }, [captureWindowAnchor, changeTextWindow]);
+
+  /**
+   * Pages are counted within the chapter, as the EPUB reader counts them
+   * within its section: only a window of the book is laid out, so the whole
+   * book's page count is never known. A chapter longer than the window is
+   * counted exactly where it is rendered and estimated, from the same pages'
+   * density, where it is not.
+   */
   const paginationInfo = useCallback(() => {
     const container = containerRef.current;
     if (!container || !isPaginated) return undefined;
     const viewportWidth = Math.max(1, container.clientWidth);
     const pageSlotWidth = viewportWidth / effectivePageColumns;
-    const total = Math.max(1, Math.ceil((container.scrollWidth - 1) / pageSlotWidth));
-    const current = Math.min(total, Math.max(1, Math.round(container.scrollLeft / pageSlotWidth) + 1));
+    const currentColumn = Math.round(container.scrollLeft / pageSlotWidth);
+    const wholeWindow = () => {
+      const total = Math.max(1, Math.ceil((container.scrollWidth - 1) / pageSlotWidth));
+      const current = Math.min(total, Math.max(1, currentColumn + 1));
+      return { current, visibleEnd: Math.min(total, current + effectivePageColumns - 1), total };
+    };
+    const segs = segmentsRef.current;
+    const win = textWindowRef.current;
+    const blocks = documentBlocksRef.current;
+    if (segs.length === 0 || win.hi < win.lo || blocks.length === 0) return wholeWindow();
+    const segmentIndex = Math.min(win.hi, Math.max(win.lo, segmentIndexAtOffset(segs, currentSourceOffsetRef.current)));
+    const { first, last } = chapterSegmentRange(segs, segmentIndex);
+    const renderedFirst = Math.max(first, win.lo);
+    const renderedLast = Math.min(last, win.hi);
+    const elementFor = (blockIndex: number) => {
+      const element = renderedElementsByStartRef.current.get(blocks[blockIndex]?.source_start ?? -1);
+      return element?.isConnected ? element : undefined;
+    };
+    const firstElement = elementFor(segs[renderedFirst].firstBlock);
+    const lastElement = elementFor(segs[renderedLast].endBlock - 1);
+    const firstRects = firstElement?.getClientRects();
+    const lastRects = lastElement?.getClientRects();
+    const firstRect = firstRects?.[0];
+    const lastRect = lastRects?.[lastRects.length - 1];
+    if (!firstRect || !lastRect) return wholeWindow();
+    const containerLeft = container.getBoundingClientRect().left;
+    const columnAt = (x: number) => Math.floor((container.scrollLeft + x - containerLeft) / pageSlotWidth);
+    const firstColumn = columnAt(firstRect.left);
+    const lastColumn = Math.max(firstColumn, columnAt(lastRect.right - 1));
+    const renderedColumns = lastColumn - firstColumn + 1;
+    const renderedChars = Math.max(1, segs[renderedLast].end - segs[renderedFirst].start);
+    const charsPerColumn = renderedChars / renderedColumns;
+    const columnsBefore = renderedFirst > first
+      ? Math.round((segs[renderedFirst].start - segs[first].start) / charsPerColumn)
+      : 0;
+    const columnsAfter = renderedLast < last
+      ? Math.round((segs[last].end - segs[renderedLast].end) / charsPerColumn)
+      : 0;
+    const total = Math.max(1, columnsBefore + renderedColumns + columnsAfter);
+    const current = Math.min(total, Math.max(1, columnsBefore + currentColumn - firstColumn + 1));
     return {
       current,
       visibleEnd: Math.min(total, current + effectivePageColumns - 1),
@@ -2161,14 +2349,13 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     const targetIndex = Math.min(maximumIndex, Math.max(0, spreadIndex));
     const targetLeft = targetIndex * viewportWidth;
     if (Math.abs(container.scrollLeft - targetLeft) >= 1) {
-      container.scrollTo({
-        left: targetLeft,
-        behavior: behavior ?? (
-          pageTurnAnimation === "slide" && !prefersReducedMotion()
-            ? "smooth"
-            : "auto"
-        ),
-      });
+      const effective = behavior ?? (
+        pageTurnAnimation === "slide" && !prefersReducedMotion()
+          ? "smooth"
+          : "auto"
+      );
+      if (effective === "smooth") smoothScrollUntilRef.current = Date.now() + 600;
+      container.scrollTo({ left: targetLeft, behavior: effective });
     }
     return targetIndex;
   }, [isPaginated, pageTurnAnimation]);
@@ -2177,16 +2364,51 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     const container = containerRef.current;
     if (!container) return;
     pinnedSpreadAnchorRef.current = null;
+    // A turn past the window's edge grows the window first and turns once it
+    // is laid out; reading normally keeps the window well ahead of this.
+    const win = textWindowRef.current;
+    const lastSegment = segmentsRef.current.length - 1;
+    const growForward = () => {
+      pendingTurnRef.current = direction;
+      changeTextWindow({ ...win, hi: Math.min(lastSegment, win.hi + 1) });
+    };
+    const growBackward = () => {
+      captureWindowAnchor();
+      pendingTurnRef.current = direction;
+      changeTextWindow({ ...win, lo: Math.max(0, win.lo - 1) });
+    };
     if (isPaginated) {
-      const currentSpread = Math.round(container.scrollLeft / Math.max(1, container.clientWidth));
-      scrollToSpread(currentSpread + direction);
+      const viewportWidth = Math.max(1, container.clientWidth);
+      const currentSpread = Math.round(container.scrollLeft / viewportWidth);
+      const maximumIndex = Math.max(0, Math.ceil(container.scrollWidth / viewportWidth) - 1);
+      const target = currentSpread + direction;
+      if (direction > 0 && target > maximumIndex && win.hi < lastSegment) {
+        growForward();
+        return;
+      }
+      // A window that starts inside the book has an empty column on spread 0.
+      if (direction < 0 && win.lo > 0 && target <= 0) {
+        growBackward();
+        return;
+      }
+      scrollToSpread(target);
+      return;
+    }
+    const step = Math.max(1, container.clientHeight - 64);
+    if (direction > 0 && win.hi < lastSegment
+      && container.scrollTop + container.clientHeight + step > container.scrollHeight) {
+      growForward();
+      return;
+    }
+    if (direction < 0 && win.lo > 0 && container.scrollTop - step < 0) {
+      growBackward();
       return;
     }
     container.scrollBy({
-      top: direction * Math.max(1, container.clientHeight - 64),
+      top: direction * step,
       behavior: pageTurnAnimation === "slide" && !prefersReducedMotion() ? "smooth" : "auto",
     });
-  }, [isPaginated, pageTurnAnimation, scrollToSpread]);
+  }, [captureWindowAnchor, changeTextWindow, isPaginated, pageTurnAnimation, scrollToSpread]);
 
   useEffect(() => {
     onRegisterPageNavigation?.({
@@ -2205,10 +2427,27 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     if (!resolved) return null;
     if (renderedElementsByStartRef.current.size === 0) updateRenderedBlockCache();
     const targetBlock = documentBlocks[blockIndexAtOffset(documentBlocks, resolved.start)];
-    const target = targetBlock
+    let target = targetBlock
       ? renderedElementsByStartRef.current.get(targetBlock.source_start)
       : undefined;
-    if (!target) return null;
+    if (target && !target.isConnected) {
+      updateRenderedBlockCache();
+      target = renderedElementsByStartRef.current.get(targetBlock.source_start);
+    }
+    if (!target) {
+      // Outside the rendered window: render the window around it, then jump
+      // (instantly — there is no laid-out path to travel along).
+      const wanted = desiredTextBookWindow(segmentsRef.current, resolved.start);
+      const current = textWindowRef.current;
+      if (!targetBlock || (wanted.lo === current.lo && wanted.hi === current.hi)) return null;
+      windowAnchorRef.current = null;
+      pendingTurnRef.current = null;
+      pendingNavigationRef.current = { location, flash };
+      pinnedSpreadAnchorRef.current = null;
+      initialLocationRef.current = textLocation(resolved.start);
+      changeTextWindow(wanted);
+      return resolved;
+    }
     const renderedOffset = targetBlock
       ? sourceOffsetToRenderedOffset(targetBlock, resolved.start)
       : 0;
@@ -2241,6 +2480,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     }
     return resolved;
   }, [
+    changeTextWindow,
     document,
     documentBlocks,
     effectivePageColumns,
@@ -2319,15 +2559,21 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
   ): PacePosition | null => {
     const container = containerRef.current;
     if (!container) return null;
+    // What is laid out is the window, so one screen's share of the book is
+    // its share of the window times the window's share of the book.
+    const win = textWindowRef.current;
+    const segs = segmentsRef.current;
+    const windowChars = (segs[win.hi]?.end ?? sourceEnd) - (segs[win.lo]?.start ?? 0);
+    const scale = windowChars > 0 && sourceEnd > 0 ? sourceEnd / windowChars : 1;
     return computeTextBookPacePosition({
       sourceOffset,
       sourceEnd,
       sectionEndOffset: chapterEndOffset(doc, tocIndex, sourceEnd),
       isPaginated,
       clientWidth: container.clientWidth,
-      scrollWidth: container.scrollWidth,
+      scrollWidth: container.scrollWidth * scale,
       clientHeight: container.clientHeight,
-      scrollHeight: container.scrollHeight,
+      scrollHeight: container.scrollHeight * scale,
     });
   }, [isPaginated]);
 
@@ -2598,15 +2844,21 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     }
 
     const sourceEnd = documentBlocks[documentBlocks.length - 1]?.source_end ?? 0;
-    const atEnd = isPaginated
+    // The scroll range is the rendered window's, not the book's.
+    const win = textWindowRef.current;
+    const segs = segmentsRef.current;
+    const windowStart = segs[win.lo]?.start ?? 0;
+    const windowEnd = segs[win.hi]?.end ?? sourceEnd;
+    const windowHasEnd = win.hi >= segs.length - 1;
+    const atEnd = windowHasEnd && (isPaginated
       ? container.scrollLeft >= container.scrollWidth - container.clientWidth - 1
-      : container.scrollTop >= container.scrollHeight - container.clientHeight - 1;
+      : container.scrollTop >= container.scrollHeight - container.clientHeight - 1);
     if (sourceOffset === null) {
       const numerator = isPaginated ? container.scrollLeft : container.scrollTop;
       const denominator = isPaginated
         ? container.scrollWidth - container.clientWidth
         : container.scrollHeight - container.clientHeight;
-      sourceOffset = Math.round((numerator / Math.max(1, denominator)) * sourceEnd);
+      sourceOffset = windowStart + Math.round((numerator / Math.max(1, denominator)) * (windowEnd - windowStart));
     }
     let preservedPinned = false;
     if (isPaginated && pinnedSpreadAnchorRef.current) {
@@ -2655,6 +2907,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     const tocIndex = tocIndexAtOffset(document, sourceOffset);
     currentSourceOffsetRef.current = sourceOffset;
     currentTocIndexRef.current = tocIndex;
+    maintainTextWindow(sourceOffset, false);
     onProgress(
       Math.min(100, Math.max(0, progress)),
       location,
@@ -2675,6 +2928,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     isPaginated,
     onProgress,
     paginationInfo,
+    maintainTextWindow,
     readViewportText,
     requestPreglossAtRef,
     requestSentenceGlossAtRef,
@@ -2691,10 +2945,84 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
   }, [reportScrollProgress]);
 
   useEffect(() => {
+    navigateToLocationRef.current = navigateToLocation;
+    navigateByPageRef.current = navigateByPage;
+    scheduleScrollProgressRef.current = scheduleScrollProgress;
+  }, [navigateByPage, navigateToLocation, scheduleScrollProgress]);
+
+  // After the window changes: scroll what was on screen back onto it, or
+  // make the jump or page turn that was waiting for the window.
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!document || !container || textWindow.hi < textWindow.lo) return;
+    updateRenderedBlockCache();
+    const pendingNavigation = pendingNavigationRef.current;
+    if (pendingNavigation) {
+      pendingNavigationRef.current = null;
+      windowAnchorRef.current = null;
+      navigateToLocationRef.current?.(pendingNavigation.location, pendingNavigation.flash, "auto");
+      scheduleScrollProgressRef.current?.();
+      return;
+    }
+    const anchor = windowAnchorRef.current;
+    if (anchor) {
+      const element = renderedElementsByStartRef.current.get(anchor.blockStart);
+      const rect = element?.isConnected
+        ? element.getClientRects()[0] ?? element.getBoundingClientRect()
+        : null;
+      if (rect && isPaginated) {
+        const viewportWidth = Math.max(1, container.clientWidth);
+        const pageSlotWidth = viewportWidth / effectivePageColumns;
+        const shift = Math.round((rect.left + container.scrollLeft - anchor.left) / pageSlotWidth);
+        if (effectivePageColumns === 2 && shift % 2 !== 0 && !anchor.flipped) {
+          // The text in front changed by an odd number of pages: one empty
+          // column more or less keeps every page on the side it was on.
+          anchor.flipped = true;
+          changeTextWindow({ ...textWindow, lead: textWindow.lead === 1 ? 0 : 1 });
+          return;
+        }
+        const targetLeft = Math.max(
+          0,
+          Math.round((anchor.scrollLeft + shift * pageSlotWidth) / viewportWidth) * viewportWidth,
+        );
+        if (Math.abs(container.scrollLeft - targetLeft) >= 1) container.scrollTo({ left: targetLeft, behavior: "auto" });
+        const pinned = pinnedSpreadAnchorRef.current;
+        if (pinned) {
+          pinnedSpreadAnchorRef.current = {
+            ...pinned,
+            spread: pinned.spread + Math.round((targetLeft - anchor.scrollLeft) / viewportWidth),
+          };
+        }
+      } else if (rect) {
+        const targetTop = anchor.scrollTop + (rect.top + container.scrollTop - anchor.top);
+        if (Math.abs(container.scrollTop - targetTop) >= 0.5) container.scrollTop = targetTop;
+      }
+      windowAnchorRef.current = null;
+    }
+    const turn = pendingTurnRef.current;
+    if (turn !== null) {
+      pendingTurnRef.current = null;
+      navigateByPageRef.current?.(turn);
+    }
+  }, [changeTextWindow, document, effectivePageColumns, isPaginated, textWindow, updateRenderedBlockCache]);
+
+  // Two-page spreads are the only layout the extra lead column is for.
+  useEffect(() => {
+    if (effectivePageColumns === 2 && isPaginated) return;
+    const current = textWindowRef.current;
+    if (current.lead !== 0) changeTextWindow({ ...current, lead: 0 });
+  }, [changeTextWindow, effectivePageColumns, isPaginated]);
+
+  useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     const handleScroll = () => {
       scheduleScrollProgress();
+      if (windowSettleTimerRef.current !== null) window.clearTimeout(windowSettleTimerRef.current);
+      windowSettleTimerRef.current = window.setTimeout(() => {
+        windowSettleTimerRef.current = null;
+        if (progressReadyRef.current) maintainTextWindow(currentSourceOffsetRef.current, true);
+      }, 200);
       if (!isPaginated) return;
       if (paginationSettleTimerRef.current !== null) {
         window.clearTimeout(paginationSettleTimerRef.current);
@@ -2716,8 +3044,12 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
         window.clearTimeout(paginationSettleTimerRef.current);
         paginationSettleTimerRef.current = null;
       }
+      if (windowSettleTimerRef.current !== null) {
+        window.clearTimeout(windowSettleTimerRef.current);
+        windowSettleTimerRef.current = null;
+      }
     };
-  }, [isPaginated, scheduleScrollProgress, scrollToSpread]);
+  }, [isPaginated, maintainTextWindow, scheduleScrollProgress, scrollToSpread]);
 
   const interactionFromRange = useCallback((
     range: Range,
@@ -2732,12 +3064,12 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       const startRange = blockRange(startBlock);
       const endRange = blockRange(endBlock);
       if (!startRange || !endRange) return null;
-      const startBlockData = documentBlocks
-        .find((block) => block.source_start === startRange.start && block.source_end === startRange.end);
+      const startCandidate = documentBlocksByStart.get(startRange.start);
+      const startBlockData = startCandidate?.source_end === startRange.end ? startCandidate : undefined;
+      const endCandidate = documentBlocksByStart.get(endRange.start);
       const endBlockData = startBlock === endBlock
         ? startBlockData
-        : documentBlocks
-          .find((block) => block.source_start === endRange.start && block.source_end === endRange.end);
+        : endCandidate?.source_end === endRange.end ? endCandidate : undefined;
       if (!startBlockData || !endBlockData) return null;
       const start = renderedOffsetToSourceOffset(
         startBlockData,
@@ -2767,7 +3099,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
         locale,
         weaveQuote: weaveQuoteOfRange(range),
       };
-  }, [documentBlocks]);
+  }, [documentBlocksByStart]);
 
   const cancelSelectionMenu = useCallback(() => {
     if (selectionMenuTimerRef.current !== null) {
@@ -3146,101 +3478,130 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     lineHeight: resolveLineSpacing(settings.lineSpacing, false),
     letterSpacing: settings.charSpacing === 0 ? undefined : `${settings.charSpacing * 0.01}em`,
     wordSpacing: settings.wordSpacing === 0 ? undefined : `${settings.wordSpacing * 0.01}em`,
+    // The window keeps what is on screen in place itself when text in front
+    // of it is added or dropped; the browser's own scroll anchoring would
+    // move it a second time.
+    overflowAnchor: "none" as const,
   }), [measure.fontSize, settings]);
 
-  const renderedDocument = useMemo(() => document?.chunks.map((chunk, chunkIndex) => {
-    // Tracks whether a "paragraph" kind block has already been seen, so the
-    // opening paragraph of the document can skip the first-line indent like a
-    // chapter opener does in the EPUB reader -- a running flag kept across one
-    // forward pass over `chunk.blocks`, not a re-scan per paragraph.
-    //
-    // Only the first chunk may claim that exception. Chunks are not chapters:
-    // `chunk_text_blocks` splits purely on accumulated byte count against a
-    // 24,000-character target, with no heading awareness at all. Letting every
-    // chunk claim it would leave one mid-scene paragraph flush left roughly
-    // every 24,000 characters. Real chapter openers are already covered by the
-    // `previousBlock?.kind === "heading"` half of the condition below.
-    let sawParagraph = chunkIndex > 0;
-    return (
-      <section key={chunkIndex}>
-        {chunk.blocks.map((block, blockIndex, blocks) => {
-          const isFlashing = flashOffset !== null
-            && block.source_start <= flashOffset
-            && block.source_end >= flashOffset;
-          const className = `${isFlashing ? "outline outline-2 outline-purple-400 outline-offset-4" : ""} transition-colors`;
-          const content = renderHighlightedBlock(
-            block,
-            highlights,
-            onHighlightClick,
-            markerStyle,
-            readerFontFamily,
-            automaticWordSet,
-            automaticExceptionSet,
-            visibleLookupOccurrenceMarks,
-            preglossByBlock.get(block.source_start),
-            hiddenPregloss,
-            sentenceGlossByBlock.get(block.source_start),
-            weavePlan.byBlock.get(block.source_start),
-            activeSearchRange,
-          );
-          // Weave on: Chinese lines get the same uniform height, for the
-          // one-time hint above a swapped word.
-          const uniformLines = preglossEnabled || (weaveEnabled && isCjkText(block.text));
-          const attributes = {
-            "data-text-source-start": block.source_start,
-            "data-text-source-end": block.source_end,
-          };
-          if (block.kind === "heading") {
-            const startsChapterPage = isPaginated
-              && block.starts_page === true
-              && block.source_start !== firstDocumentBlockStart;
-            // With pregloss on every line is raised to fit a gloss above it,
-            // headings included, as the EPUB reader's uniform rule does.
-            const headingStyle = {
-              ...(startsChapterPage
-                ? { breakBefore: "column", pageBreakBefore: "always" } as React.CSSProperties
-                : undefined),
-              ...(uniformLines ? { lineHeight: uniformGlossLineHeight(1.375) } : undefined),
-            };
-            return block.depth === 0 ? (
-              <h2 key={block.source_start} {...attributes} style={headingStyle} className={`mb-8 mt-14 text-[1.35em] font-semibold leading-snug ${className}`}>
-                {content}
-              </h2>
-            ) : (
-              <h3 key={block.source_start} {...attributes} style={headingStyle} className={`mb-6 mt-10 text-[1.15em] font-semibold leading-snug ${className}`}>
-                {content}
-              </h3>
+  const renderedDocument = useMemo(() => {
+    if (!document || textWindow.hi < textWindow.lo) return null;
+    const out: ReactNode[] = [];
+    // Paginated, a window that starts inside the book starts with an empty
+    // column, and `lead` can add one more, which keeps a two-page spread's
+    // pages on their sides (see `TextBookWindow.lead`). Neither is ever on
+    // screen: the window always reaches further back than the page being
+    // read. A spacer is 1px tall because WebKit ignores a forced break after
+    // nothing at all.
+    const spacers = isPaginated ? (textWindow.lo > 0 ? 1 : 0) + textWindow.lead : 0;
+    for (let index = 0; index < spacers; index += 1) {
+      out.push(<div key={`lead:${index}`} aria-hidden="true" data-text-window-lead="" style={{ height: 1, breakAfter: "column" }} />);
+    }
+    // Mid-book, WebKit truncates the top margin of a block its own forced
+    // break moved to a new column; after a spacer's break it keeps it. The
+    // window's first block, when the window starts inside the book, gets the
+    // truncated margin outright, so it lays out exactly as it does mid-book.
+    const windowStartsInsideBook = isPaginated && textWindow.lo > 0;
+    for (let segmentIndex = textWindow.lo; segmentIndex <= textWindow.hi; segmentIndex += 1) {
+      const segment = segments[segmentIndex];
+      if (!segment) break;
+      const blocks = documentBlocks.slice(segment.firstBlock, segment.endBlock);
+      out.push(
+        <section key={segment.start} data-text-segment={segmentIndex}>
+          {blocks.map((block, blockIndex) => {
+            const startsSoftSegment = blockIndex === 0 && !segment.hard;
+            const isFlashing = flashOffset !== null
+              && block.source_start <= flashOffset
+              && block.source_end >= flashOffset;
+            const className = `${isFlashing ? "outline outline-2 outline-purple-400 outline-offset-4" : ""} transition-colors`;
+            const content = renderHighlightedBlock(
+              block,
+              highlights,
+              onHighlightClick,
+              markerStyle,
+              readerFontFamily,
+              automaticWordSet,
+              automaticExceptionSet,
+              visibleLookupOccurrenceMarks,
+              preglossByBlock.get(block.source_start),
+              hiddenPregloss,
+              sentenceGlossByBlock.get(block.source_start),
+              weavePlan.byBlock.get(block.source_start),
+              activeSearchRange,
             );
-          }
-          const isFirstParagraphInChunk = !sawParagraph;
-          sawParagraph = true;
-          const previousBlock = blocks[blockIndex - 1];
-          const isCjkParagraph = isCjkText(block.text);
-          const paragraphStyle = {
-            ...getTextBookParagraphStyle(paragraphSettings, {
-              isCjk: isCjkParagraph,
-              noIndent: isFirstParagraphInChunk || previousBlock?.kind === "heading",
-            }),
-            // Pregloss on: one line height for every line, whether or not it
-            // carries a gloss yet — glosses arrive a window at a time, and an
-            // uneven page would jump as they do.
-            lineHeight: uniformLines
-              ? uniformGlossLineHeight(resolveLineSpacing(settings.lineSpacing, isCjkParagraph))
-              : resolveLineSpacing(settings.lineSpacing, isCjkParagraph),
-          };
-          return (
-            <p key={block.source_start} {...attributes} style={paragraphStyle} className={`mb-5 whitespace-pre-wrap ${className}`}>
-              {content}
-            </p>
-          );
-        })}
-      </section>
-    );
-  }) ?? null, [
+            // Weave on: Chinese lines get the same uniform height, for the
+            // one-time hint above a swapped word.
+            const uniformLines = preglossEnabled || (weaveEnabled && isCjkText(block.text));
+            const attributes = {
+              "data-text-source-start": block.source_start,
+              "data-text-source-end": block.source_end,
+            };
+            if (block.kind === "heading") {
+              const startsChapterPage = isPaginated
+                && (startsSoftSegment || (block.starts_page === true
+                  && block.source_start !== firstDocumentBlockStart));
+              // With pregloss on every line is raised to fit a gloss above it,
+              // headings included, as the EPUB reader's uniform rule does.
+              // Only `break-before: column`: the legacy `page-break-before`
+              // alias would overwrite it with `page`, which WebKit ignores
+              // inside columns — chapters then ran on mid-page, and the window
+              // relies on them starting a column (text-book-window.ts).
+              const headingStyle = {
+                ...(startsChapterPage
+                  ? { breakBefore: "column" } as React.CSSProperties
+                  : undefined),
+                ...(uniformLines ? { lineHeight: uniformGlossLineHeight(1.375) } : undefined),
+                ...(windowStartsInsideBook && segmentIndex === textWindow.lo && blockIndex === 0
+                  ? { marginTop: 0 }
+                  : undefined),
+              };
+              return block.depth === 0 ? (
+                <h2 key={block.source_start} {...attributes} style={headingStyle} className={`mb-8 mt-14 text-[1.35em] font-semibold leading-snug ${className}`}>
+                  {content}
+                </h2>
+              ) : (
+                <h3 key={block.source_start} {...attributes} style={headingStyle} className={`mb-6 mt-10 text-[1.15em] font-semibold leading-snug ${className}`}>
+                  {content}
+                </h3>
+              );
+            }
+            const isCjkParagraph = isCjkText(block.text);
+            const paragraphStyle = {
+              ...getTextBookParagraphStyle(paragraphSettings, {
+                isCjk: isCjkParagraph,
+                noIndent: unindentedStarts.has(block.source_start),
+              }),
+              // A long chapter's cut into segments starts a new column, the
+              // way a chapter heading does (text-book-window.ts).
+              ...(isPaginated && startsSoftSegment
+                ? { breakBefore: "column" } as React.CSSProperties
+                : undefined),
+            ...(windowStartsInsideBook && segmentIndex === textWindow.lo && blockIndex === 0
+              ? { marginTop: 0 }
+              : undefined),
+              // Pregloss on: one line height for every line, whether or not it
+              // carries a gloss yet — glosses arrive a window at a time, and an
+              // uneven page would jump as they do.
+              lineHeight: uniformLines
+                ? uniformGlossLineHeight(resolveLineSpacing(settings.lineSpacing, isCjkParagraph))
+                : resolveLineSpacing(settings.lineSpacing, isCjkParagraph),
+            };
+            return (
+              <p key={block.source_start} {...attributes} style={paragraphStyle} className={`mb-5 whitespace-pre-wrap ${className}`}>
+                {content}
+              </p>
+            );
+          })}
+        </section>,
+      );
+    }
+    return out;
+  }, [
     activeSearchRange,
     automaticExceptionSet,
     automaticWordSet,
     document,
+    documentBlocks,
     firstDocumentBlockStart,
     flashOffset,
     hiddenPregloss,
@@ -3252,8 +3613,11 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     preglossEnabled,
     readerFontFamily,
     paragraphSettings,
+    segments,
     sentenceGlossByBlock,
     settings.lineSpacing,
+    textWindow,
+    unindentedStarts,
     visibleLookupOccurrenceMarks,
     weaveEnabled,
     weavePlan,
