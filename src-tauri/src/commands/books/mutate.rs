@@ -341,7 +341,7 @@ pub(crate) fn do_delete_book_with_note_policy(
     Ok(blobs)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_book<R: tauri::Runtime>(
     id: String,
     preserve_notes: Option<bool>,
@@ -658,12 +658,12 @@ pub fn update_book_metadata(
 
 /// The picked cover as `update_book_cover` would store it, for the edit
 /// dialog's preview: a webview outside Apple's cannot draw a HEIC file itself.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cover_image_preview(image_path: String) -> AppResult<tauri::ipc::Response> {
     validated_cover_bytes(Path::new(&image_path)).map(tauri::ipc::Response::new)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_cover(
     id: String,
     image_path: String,
