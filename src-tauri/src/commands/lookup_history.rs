@@ -142,7 +142,7 @@ pub struct LookupInput {
     pub model: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn save_lookup_record(
     book_id: String,
