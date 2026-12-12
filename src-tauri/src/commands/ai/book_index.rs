@@ -173,7 +173,7 @@ pub struct BookIndexDetails {
     chunks: Vec<IndexChunkView>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_index_details(book_id: String, db: State<'_, Db>) -> AppResult<BookIndexDetails> {
     crate::sync::validation::validate_entity_id(&book_id)?;
     let status = grounding::index::index_status(&db, &book_id)?;
