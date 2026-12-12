@@ -50,6 +50,12 @@ impl Device {
 
     /// One tick, reading at `reader`.
     fn tick(&self, reader: ReaderVersions) {
+        self.tick_in_chunks(reader, usize::MAX);
+    }
+
+    /// One tick, reading at `reader` and applying snapshots `rows` rows per
+    /// write transaction.
+    fn tick_in_chunks(&self, reader: ReaderVersions, rows: usize) {
         let log_path = self
             .shared
             .join("logs")
@@ -57,6 +63,7 @@ impl Device {
         let log = Arc::new(EventLog::open(&log_path, &self.name, false).unwrap());
         ReplayEngine::new(self.shared.clone(), self.name.clone(), log)
             .reading_at(reader)
+            .snapshot_chunk_rows(rows)
             .tick(&self.db)
             .unwrap();
     }
@@ -936,12 +943,7 @@ fn replay_sample(sample: &Path) {
     let label = sample.display().to_string();
     let manifest: Value =
         serde_json::from_slice(&fs::read(sample.join("manifest.json")).unwrap()).unwrap();
-    let (dir, shared) = setup();
-    for entry in fs::read_dir(sample.join("logs")).unwrap() {
-        let entry = entry.unwrap();
-        fs::copy(entry.path(), shared.join("logs").join(entry.file_name())).unwrap();
-    }
-    let reader = Device::new(&shared, dir.path(), "reader");
+    let (_dir, reader) = sample_reader(sample);
     reader.tick(NOW);
 
     let problem: Option<String> = reader
@@ -958,7 +960,8 @@ fn replay_sample(sample: &Path) {
     assert_eq!(problem, None, "{label}: the snapshot was not applied");
     let (last, skipped_events, skipped_snapshot) = reader.replay_state(FIXTURE_DEVICE);
     let log =
-        fs::read_to_string(shared.join("logs").join(format!("{FIXTURE_DEVICE}.jsonl"))).unwrap();
+        fs::read_to_string(reader.shared.join("logs").join(format!("{FIXTURE_DEVICE}.jsonl")))
+            .unwrap();
     let last_line: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert_eq!(
         last.as_deref(),
@@ -982,11 +985,8 @@ fn replay_sample(sample: &Path) {
     }
 }
 
-/// Every version recorded under `tests/fixtures/sync-compat/` still reads in
-/// full. Files a released build wrote stay in people's shared folders, so a
-/// change that stops reading one of these is a break, not a cleanup.
-#[test]
-fn every_recorded_version_still_reads() {
+/// The samples recorded under `tests/fixtures/sync-compat/`, oldest first.
+fn recorded_samples() -> Vec<std::path::PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sync-compat");
     let mut samples: Vec<_> = fs::read_dir(&root)
         .unwrap()
@@ -999,8 +999,99 @@ fn every_recorded_version_still_reads() {
         "expected at least the v3.3.0 sample under {}",
         root.display()
     );
-    for sample in &samples {
+    samples
+}
+
+/// Every version recorded under `tests/fixtures/sync-compat/` still reads in
+/// full. Files a released build wrote stay in people's shared folders, so a
+/// change that stops reading one of these is a break, not a cleanup.
+#[test]
+fn every_recorded_version_still_reads() {
+    for sample in &recorded_samples() {
         replay_sample(sample);
+    }
+}
+
+/// A device reading `sample`'s shared folder, nothing applied yet.
+fn sample_reader(sample: &Path) -> (TempDir, Device) {
+    let (dir, shared) = setup();
+    for entry in fs::read_dir(sample.join("logs")).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), shared.join("logs").join(entry.file_name())).unwrap();
+    }
+    let reader = Device::new(&shared, dir.path(), "reader");
+    (dir, reader)
+}
+
+/// Phase B applies a snapshot in chunks of rows, each its own transaction.
+/// Every recorded sample lands the same in one-row chunks as in one go. And
+/// when the last chunk — the one that moves the watermark — fails, every
+/// chunk before it stays committed but the peer's watermark does not move and
+/// its log waits; the next tick lands the sample whole, the same as in one go.
+#[test]
+fn every_recorded_version_reads_the_same_in_chunks_and_after_a_failed_last_chunk() {
+    use crate::sync::compat_fixture::FIXTURE_DEVICE;
+
+    for sample in &recorded_samples() {
+        let label = sample.display().to_string();
+        let (_whole_dir, whole) = sample_reader(sample);
+        whole.tick(NOW);
+
+        let (_chunked_dir, chunked) = sample_reader(sample);
+        chunked.tick_in_chunks(NOW, 1);
+        assert_eq!(chunked.state(), whole.state(), "{label}: one-row chunks");
+        assert_eq!(
+            chunked.replay_state(FIXTURE_DEVICE),
+            whole.replay_state(FIXTURE_DEVICE),
+            "{label}: one-row chunks, watermark"
+        );
+
+        let (_failed_dir, failed) = sample_reader(sample);
+        failed
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER broken_watermark
+                 BEFORE UPDATE OF last_snapshot_id ON _replay_state
+                 WHEN NEW.peer_device = '{FIXTURE_DEVICE}' AND NEW.last_snapshot_id IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;
+                 CREATE TEMP TRIGGER broken_watermark_insert
+                 BEFORE INSERT ON _replay_state
+                 WHEN NEW.peer_device = '{FIXTURE_DEVICE}' AND NEW.last_snapshot_id IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            ))
+            .unwrap();
+        failed.tick_in_chunks(NOW, 3);
+        assert_eq!(
+            failed.replay_state(FIXTURE_DEVICE),
+            (None, None, None),
+            "{label}: the watermark stays put while the last chunk fails"
+        );
+        assert!(
+            failed.count("books") + failed.count("_tombstones") > 0,
+            "{label}: the chunks before the last one committed"
+        );
+        assert_ne!(
+            failed.state(),
+            whole.state(),
+            "{label}: the log waits for the snapshot"
+        );
+        failed
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER broken_watermark; DROP TRIGGER broken_watermark_insert;")
+            .unwrap();
+        failed.tick_in_chunks(NOW, 3);
+        assert_eq!(failed.state(), whole.state(), "{label}: after the retry");
+        assert_eq!(
+            failed.replay_state(FIXTURE_DEVICE),
+            whole.replay_state(FIXTURE_DEVICE),
+            "{label}: after the retry, watermark"
+        );
     }
 }
 

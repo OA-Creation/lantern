@@ -679,7 +679,7 @@ fn perf_sync_replay() {
         );
     };
 
-    run_tick("B tick #1: apply A's snapshot (one write transaction)");
+    run_tick("B tick #1: apply A's snapshot (chunked write transactions)");
     let counts: (i64, i64) = {
         let conn = db_b.reader();
         (

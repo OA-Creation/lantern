@@ -15,8 +15,9 @@
 //!    new; read log events with id > `last_event_id` watermark. Peer log
 //!    reads have a 30s timeout so iCloud-evicted files don't block
 //!    indefinitely — timed-out peers are skipped and retried next tick.
-//! 3. **Sort + apply.** Snapshots applied per-peer first (each updates its
-//!    own watermarks). Events from every peer merged into one global vec
+//! 3. **Sort + apply.** Snapshots applied per-peer first, each in chunked
+//!    write transactions; a peer's watermarks move only with its snapshot's
+//!    last chunk. Events from every peer merged into one global vec
 //!    sorted by `(ts, device)`, then applied one per transaction via the
 //!    write connection. A failed event blocks only later events from that
 //!    same peer during the current tick, preserving its contiguous replay
@@ -160,8 +161,9 @@ pub struct ReplayEngine {
     /// the `sync-progress` modal and is `None` for watcher ticks.
     app_handle: Option<tauri::AppHandle>,
     /// Set to `true` by `cancel()` to abort an in-flight tick early.
-    /// Checked between events in Phase C so a `sync_disable` doesn't
-    /// have to wait for a long replay to finish.
+    /// Checked between snapshot chunks in Phase B and between events in
+    /// Phase C so a `sync_disable` doesn't have to wait for a long replay
+    /// to finish.
     cancelled: std::sync::atomic::AtomicBool,
     /// Ids of imported fonts whose bytes were on disk as of the last tick.
     /// Font availability is derived, non-durable state — a fact about this
@@ -174,6 +176,10 @@ pub struct ReplayEngine {
     /// Versions this engine reads at. Always `ReaderVersions::CURRENT` outside
     /// tests, which lower it to play an older build.
     reader: ReaderVersions,
+    /// Most snapshot rows one Phase B write transaction carries. Always
+    /// `REPLAY_BATCH_EVENTS` outside tests, which lower it to cut a small
+    /// snapshot into many chunks.
+    snapshot_chunk_rows: usize,
 }
 
 impl ReplayEngine {
@@ -186,7 +192,15 @@ impl ReplayEngine {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             available_fonts: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             reader: ReaderVersions::CURRENT,
+            snapshot_chunk_rows: REPLAY_BATCH_EVENTS,
         }
+    }
+
+    /// Apply snapshots in chunks of `rows` rows. Tests only.
+    #[cfg(test)]
+    pub(crate) fn snapshot_chunk_rows(mut self, rows: usize) -> Self {
+        self.snapshot_chunk_rows = rows.max(1);
+        self
     }
 
     /// Read as an older build would. Tests only.
@@ -362,8 +376,9 @@ impl ReplayEngine {
         // Peers marked to be read again from the start (migration 089, and
         // the peers `reset_skipped_peers` just marked). One without a
         // snapshot is cleared here; one with a snapshot is cleared in the
-        // transaction that applies it (Phase B), so a snapshot that cannot be
-        // read, is refused or must stop leaves the peer as it was.
+        // transaction that applies its last rows (Phase B), so a snapshot that
+        // cannot be read, is refused, must stop or stops part way leaves the
+        // peer as it was.
         let reread = reread_marked_peers(db, &self.self_device, &peers)?;
 
         // Phase 2/3/4 — read peer files (no SQL lock), then apply in
@@ -490,10 +505,10 @@ impl ReplayEngine {
     ///
     /// - **Phase A — read** (no lock): deserialize peer snapshots
     ///   and log files from disk.
-    /// - **Phase B — snapshots** (one write tx per peer, then read
-    ///   watermarks via reader): apply each peer snapshot in its own
-    ///   short-lived write tx, then read watermarks through
-    ///   `db.reader()` to filter the event list.
+    /// - **Phase B — snapshots** (chunked write txs per peer, then read
+    ///   watermarks via reader): apply each peer snapshot in write txs of
+    ///   at most 500 rows / 50 ms (`apply_snapshot`), then read watermarks
+    ///   through `db.reader()` to filter the event list.
     /// - **Phase C — events** (one tx per event): apply events one
     ///   at a time, advancing watermarks after each. Idempotent
     ///   events + per-event watermark means a crash mid-replay
@@ -669,32 +684,15 @@ impl ReplayEngine {
             peer_logs.push((device.clone(), events));
         }
 
-        // -- Phase B — apply snapshots (one write tx per peer). --
+        // -- Phase B — apply snapshots, each in chunked write transactions. --
+        // See `apply_snapshot`: a snapshot that stops part way has not moved
+        // its peer's watermark, so its log is held back exactly as for a
+        // snapshot that could not be read.
         let mut snapshots_applied = 0usize;
         let mut applied_problems: Vec<(String, Option<&'static str>)> = Vec::new();
         for (device, snap, skipped) in &snapshots {
-            let mut conn = db
-                .conn
-                .lock()
-                .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
-            let tx = conn.transaction()?;
-            // A peer marked for a re-read is cleared here, with its snapshot:
-            // if the apply fails, the rollback keeps its watermarks and mark.
-            let cleared = if reread.contains(device) {
-                ::log::info!("sync: reading peer {device} again from the start");
-                clear_for_reread(&tx, device)
-            } else {
-                Ok(())
-            };
-            let applied = cleared.and_then(|()| snap.apply_peer(&tx, device)).and_then(|outcome| {
-                if *skipped {
-                    mark_skipped(&tx, device, "skipped_snapshot_reader", self.reader.snapshot)?;
-                }
-                Ok(outcome)
-            });
-            match applied {
-                Ok(outcome) => {
-                    tx.commit()?;
+            match self.apply_snapshot(db, device, snap, *skipped, reread.contains(device))? {
+                SnapshotRun::Applied(outcome) => {
                     applied_problems.push((device.clone(), None));
                     if matches!(
                         outcome,
@@ -704,11 +702,14 @@ impl ReplayEngine {
                         snapshots_applied += 1;
                     }
                 }
-                Err(e) => {
+                SnapshotRun::Cancelled => {
+                    ::log::info!("sync: tick cancelled while applying the snapshot of peer {device}");
+                    held_back.insert(device.clone(), Some(snap.id.clone()));
+                }
+                SnapshotRun::Failed(e) => {
                     ::log::warn!(
                         "sync: skipping snapshot for peer {device} (will retry next tick): {e}"
                     );
-                    let _ = tx.rollback();
                     held_back.insert(device.clone(), Some(snap.id.clone()));
                     // Read but refused by validation: to the person this is
                     // the same as a snapshot that cannot be read. A local
@@ -719,7 +720,6 @@ impl ReplayEngine {
                     }
                 }
             }
-            drop(conn);
         }
         snapshot_problems.extend(applied_problems);
 
@@ -778,7 +778,11 @@ impl ReplayEngine {
             return Ok((snapshots_applied, 0));
         }
 
+        // `sync-progress` redraws the whole bookshelf, so it goes out at most
+        // once per `SYNC_PROGRESS_INTERVAL`; the last count always goes out.
+        let mut progress = ProgressThrottle::default();
         if let Some(handle) = app_handle {
+            progress.due(0, Instant::now());
             let _ = handle.emit(
                 "sync-progress",
                 SyncProgress {
@@ -867,13 +871,15 @@ impl ReplayEngine {
             if batch_applied > 0 {
                 events_applied += batch_applied;
                 if let Some(handle) = app_handle {
-                    let _ = handle.emit(
-                        "sync-progress",
-                        SyncProgress {
-                            applied: events_applied,
-                            total: total_events,
-                        },
-                    );
+                    if progress.due(events_applied, Instant::now()) {
+                        let _ = handle.emit(
+                            "sync-progress",
+                            SyncProgress {
+                                applied: events_applied,
+                                total: total_events,
+                            },
+                        );
+                    }
                 }
             }
             if cancelled {
@@ -881,8 +887,160 @@ impl ReplayEngine {
                 break;
             }
         }
+        if let Some(handle) = app_handle {
+            if progress.unsent(events_applied) {
+                let _ = handle.emit(
+                    "sync-progress",
+                    SyncProgress {
+                        applied: events_applied,
+                        total: total_events,
+                    },
+                );
+            }
+        }
 
         Ok((snapshots_applied, events_applied))
+    }
+
+    /// Phase B for one peer: apply its snapshot in write transactions of at
+    /// most `snapshot_chunk_rows` rows or `REPLAY_BATCH_BUDGET`, handing the
+    /// lock to a waiting UI write between them (`yield_to_waiters`), the same
+    /// budget Phase C gives a batch of events. One big snapshot used to hold
+    /// the write lock for its whole apply (549 ms for a 21,000-row library).
+    ///
+    /// Why stopping part way loses nothing: the watermark (`_replay_state`) is
+    /// written only in the transaction that applies the last rows
+    /// (`SnapshotApply::finish`), together with the re-read reset
+    /// (`clear_for_reread`) and the skipped-reader mark. Until that commits
+    /// the peer looks exactly as it did before the snapshot, so its log stays
+    /// held back and the next tick applies the whole snapshot again — which
+    /// every row merge allows, being idempotent and independent of the
+    /// snapshot's other rows. The rows already committed are each the peer's
+    /// own state of that row, merged under the same rules an event replay uses,
+    /// so the local database in between is a state replay can reach anyway.
+    ///
+    /// Errors applying rows come back as `SnapshotRun::Failed` (that chunk
+    /// rolled back, the peer retried next tick); errors taking the lock or
+    /// committing end the tick, as before.
+    fn apply_snapshot(
+        &self,
+        db: &Db,
+        device: &str,
+        snap: &Snapshot,
+        skipped: bool,
+        reread: bool,
+    ) -> AppResult<SnapshotRun> {
+        let mut rows: Option<snapshot::SnapshotApply<'_>> = None;
+        loop {
+            if self.is_cancelled() {
+                return Ok(SnapshotRun::Cancelled);
+            }
+            let mut conn = db
+                .conn
+                .lock()
+                .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+            let tx = conn.transaction()?;
+            let mut budget =
+                snapshot::ChunkBudget::new(self.snapshot_chunk_rows, REPLAY_BATCH_BUDGET);
+            let step = (|| -> AppResult<Option<snapshot::ApplyOutcome>> {
+                let job = match rows.as_mut() {
+                    Some(job) => job,
+                    None => match snap.begin_apply(&tx, device, reread)? {
+                        snapshot::ApplyStart::Done(outcome) => {
+                            if skipped {
+                                mark_skipped(
+                                    &tx,
+                                    device,
+                                    "skipped_snapshot_reader",
+                                    self.reader.snapshot,
+                                )?;
+                            }
+                            return Ok(Some(outcome));
+                        }
+                        snapshot::ApplyStart::Rows(job) => {
+                            if reread {
+                                ::log::info!("sync: reading peer {device} again from the start");
+                            }
+                            rows.insert(job)
+                        }
+                    },
+                };
+                if !job.step(&tx, &mut budget)? {
+                    return Ok(None);
+                }
+                // The last rows are in: the peer's watermarks move in this
+                // same transaction, never before.
+                if reread {
+                    clear_for_reread(&tx, device)?;
+                }
+                let outcome = rows
+                    .take()
+                    .expect("a snapshot apply in progress")
+                    .finish(&tx)?;
+                if skipped {
+                    mark_skipped(&tx, device, "skipped_snapshot_reader", self.reader.snapshot)?;
+                }
+                Ok(Some(outcome))
+            })();
+            match step {
+                Ok(done) => {
+                    tx.commit()?;
+                    drop(conn);
+                    if let Some(outcome) = done {
+                        return Ok(SnapshotRun::Applied(outcome));
+                    }
+                    db.conn.yield_to_waiters();
+                }
+                Err(e) => {
+                    let _ = tx.rollback();
+                    return Ok(SnapshotRun::Failed(e));
+                }
+            }
+        }
+    }
+}
+
+/// How applying one peer snapshot ended (Phase B, `apply_snapshot`).
+enum SnapshotRun {
+    /// Applied, or nothing to apply; the watermark is where it belongs.
+    Applied(snapshot::ApplyOutcome),
+    /// The tick was cancelled first. Whatever rows went in stay in; the
+    /// watermark has not moved, so the next tick applies the snapshot again.
+    Cancelled,
+    /// Refused or failed; the chunk that failed was rolled back and the
+    /// watermark has not moved. Retried next tick.
+    Failed(AppError),
+}
+
+/// Shortest gap between two `sync-progress` events in one tick (the first and
+/// the last count always go out). Each one re-renders the bookshelf; five a
+/// second look the same on the progress bar as the twenty a second Phase C's
+/// batches would otherwise send.
+const SYNC_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Decides which `sync-progress` counts go out. See `SYNC_PROGRESS_INTERVAL`.
+#[derive(Default)]
+struct ProgressThrottle {
+    last: Option<Instant>,
+    sent: Option<usize>,
+}
+
+impl ProgressThrottle {
+    /// Whether `applied` goes out now; if so, it is recorded as sent.
+    fn due(&mut self, applied: usize, now: Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= SYNC_PROGRESS_INTERVAL);
+        if due {
+            self.last = Some(now);
+            self.sent = Some(applied);
+        }
+        due
+    }
+
+    /// Whether the final count `applied` still has to go out.
+    fn unsent(&self, applied: usize) -> bool {
+        self.sent != Some(applied)
     }
 }
 
@@ -2539,6 +2697,254 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pending, None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase B in chunks (`ReplayEngine::apply_snapshot`)
+    // -----------------------------------------------------------------------
+
+    /// `setup`, with snapshots applied `rows` rows per write transaction.
+    fn setup_chunked(self_device: &str, rows: usize) -> Env {
+        let mut env = setup(self_device);
+        env.engine = ReplayEngine::new(
+            env.shared.clone(),
+            self_device.to_string(),
+            Arc::clone(&env.engine.own_log),
+        )
+        .snapshot_chunk_rows(rows);
+        env
+    }
+
+    /// A peer that compacted a library bigger than one chunk: nine books, the
+    /// last deleted (a tombstone), and nine highlights on the first. Its log
+    /// holds one later import that does not depend on the snapshot.
+    fn write_big_compacted_peer(shared: &Path, peer: &str) -> (Snapshot, Vec<Event>) {
+        let mut before = Vec::new();
+        for i in 1..=9 {
+            before.push(ev(1_000 + i, peer, import(&format!("b{i}"))));
+        }
+        for i in 1..=9 {
+            before.push(ev(1_100 + i, peer, highlight_body(&format!("h{i}"))));
+        }
+        before.push(ev(1_150, peer, EventBody::BookDelete { id: "b9".into() }));
+        let snap = Snapshot::from_events(peer, &before).unwrap();
+        snap.write_atomic(&shared.join("logs").join(format!("{peer}.snapshot.json")))
+            .unwrap();
+        let tail = vec![ev(1_200, peer, import("b10"))];
+        write_peer_log(shared, peer, &tail);
+        (snap, tail)
+    }
+
+    fn synced_state(env: &Env) -> crate::sync::snapshot::SnapshotState {
+        let conn = env.conn();
+        Snapshot::from_legacy_db(&conn, "probe").unwrap().state
+    }
+
+    fn watermarks(env: &Env, peer: &str) -> (Option<String>, Option<String>, Option<i64>) {
+        env.conn()
+            .query_row(
+                "SELECT last_snapshot_id, last_event_id, reread_pending
+                 FROM _replay_state WHERE peer_device = ?1",
+                [peer],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((None, None, None))
+    }
+
+    /// Make inserting highlight `id` fail, as a full disk or an I/O error
+    /// would, until `heal`. A temporary trigger: it lives on this connection
+    /// only and never touches the schema.
+    fn break_highlight(env: &Env, id: &str) {
+        env.conn()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER broken_highlight BEFORE INSERT ON highlights
+                 WHEN NEW.id = '{id}' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            ))
+            .unwrap();
+    }
+
+    fn heal(env: &Env, trigger: &str) {
+        env.conn()
+            .execute_batch(&format!("DROP TRIGGER {trigger};"))
+            .unwrap();
+    }
+
+    /// The same snapshot lands the same in two-row chunks as in one go: rows,
+    /// tombstones and watermarks.
+    #[test]
+    fn a_snapshot_applied_in_chunks_lands_the_same_as_in_one_go() {
+        let whole = setup("self");
+        let (snap, tail) = write_big_compacted_peer(&whole.shared, "peer-A");
+        whole.engine.tick(&whole.db).unwrap();
+
+        let chunked = setup_chunked("self", 2);
+        write_big_compacted_peer(&chunked.shared, "peer-A");
+        let report = chunked.engine.tick(&chunked.db).unwrap();
+        assert_eq!(report.snapshots_applied, 1);
+        assert_eq!(report.events_applied, 1);
+
+        assert_eq!(synced_state(&chunked), synced_state(&whole));
+        assert_eq!(book_count(&chunked), 9, "b1–b8 and b10; b9 deleted");
+        assert_eq!(
+            watermarks(&chunked, "peer-A"),
+            (Some(snap.id.clone()), Some(tail[0].id.clone()), None)
+        );
+        assert_eq!(watermarks(&chunked, "peer-A"), watermarks(&whole, "peer-A"));
+    }
+
+    /// A chunk fails part way through the snapshot. The chunks before it stay
+    /// committed, but the watermark does not move and the log waits, so
+    /// nothing in the snapshot can be passed over; the next tick applies the
+    /// whole snapshot again and ends where a clean apply would have.
+    #[test]
+    fn a_snapshot_that_fails_part_way_keeps_its_watermark_and_finishes_next_tick() {
+        let whole = setup("self");
+        write_big_compacted_peer(&whole.shared, "peer-A");
+        whole.engine.tick(&whole.db).unwrap();
+
+        let env = setup_chunked("self", 2);
+        let (snap, tail) = write_big_compacted_peer(&env.shared, "peer-A");
+        break_highlight(&env, "h5");
+        let report = env.engine.tick(&env.db).unwrap();
+        assert_eq!(report.snapshots_applied, 0);
+        assert_eq!(report.events_applied, 0, "the log waits for the snapshot");
+        assert_eq!(
+            book_count(&env),
+            8,
+            "the chunks before the failure committed (b1–b8, not the log's b10)"
+        );
+        assert!(!highlight_ids(&env).contains(&"h5".to_string()));
+        assert_eq!(
+            watermarks(&env, "peer-A"),
+            (None, None, None),
+            "no watermark before the last chunk commits"
+        );
+        assert_eq!(
+            snapshot_problem(&env, "peer-A"),
+            None,
+            "a local failure is not the peer's fault"
+        );
+
+        // A failure that lasts: every tick stops at the same row, and
+        // nothing moves.
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(watermarks(&env, "peer-A"), (None, None, None));
+        assert_eq!(book_count(&env), 8);
+
+        heal(&env, "broken_highlight");
+        let report = env.engine.tick(&env.db).unwrap();
+        assert_eq!(report.snapshots_applied, 1);
+        assert_eq!(report.events_applied, 1);
+        assert_eq!(synced_state(&env), synced_state(&whole));
+        assert_eq!(
+            watermarks(&env, "peer-A"),
+            (Some(snap.id.clone()), Some(tail[0].id.clone()), None)
+        );
+    }
+
+    /// The last chunk — the one that writes the watermark — fails. Every row
+    /// before it is in, yet the peer looks as it did before the snapshot,
+    /// re-read mark and old watermark included; the next tick finishes it.
+    #[test]
+    fn a_reread_whose_last_chunk_fails_keeps_its_mark_and_old_watermark() {
+        let whole = setup("self");
+        let (snap, tail) = write_big_compacted_peer(&whole.shared, "peer-A");
+        let lost = |env: &Env| {
+            // The old bug's outcome: the tail applied, the watermark past the
+            // snapshot, the peer marked for a re-read.
+            let conn = env.conn();
+            let tx = conn.unchecked_transaction().unwrap();
+            for event in &tail {
+                merge::apply_event(&tx, event).unwrap();
+            }
+            tx.execute(
+                "INSERT INTO _replay_state (peer_device, last_event_id, last_snapshot_id, updated_at, reread_pending)
+                 VALUES ('peer-A', ?1, ?1, 0, 1)",
+                params![tail.last().unwrap().id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        };
+        lost(&whole);
+        whole.engine.tick(&whole.db).unwrap();
+
+        let env = setup_chunked("self", 3);
+        write_big_compacted_peer(&env.shared, "peer-A");
+        lost(&env);
+        env.conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER broken_watermark BEFORE UPDATE OF last_snapshot_id ON _replay_state
+                 WHEN NEW.peer_device = 'peer-A' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        env.engine.tick(&env.db).unwrap();
+        // 18 rows in chunks of 3: the sixth chunk (h7–h9 and the watermark)
+        // is the one that failed.
+        assert_eq!(
+            highlight_ids(&env),
+            vec!["h1", "h2", "h3", "h4", "h5", "h6"],
+            "every chunk before the last committed"
+        );
+        assert_eq!(
+            watermarks(&env, "peer-A"),
+            (Some(tail[0].id.clone()), Some(tail[0].id.clone()), Some(1)),
+            "mark and watermarks as before the snapshot"
+        );
+
+        heal(&env, "broken_watermark");
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(synced_state(&env), synced_state(&whole));
+        assert_eq!(
+            watermarks(&env, "peer-A"),
+            (Some(snap.id.clone()), Some(tail[0].id.clone()), None)
+        );
+        assert_eq!(watermarks(&env, "peer-A"), watermarks(&whole, "peer-A"));
+    }
+
+    /// A tick cancelled before a snapshot's last chunk leaves the watermark
+    /// alone and holds the log back, as for a snapshot not read.
+    #[test]
+    fn a_cancelled_snapshot_apply_holds_its_log_back() {
+        let env = setup_chunked("self", 2);
+        let (snap, tail) = write_big_compacted_peer(&env.shared, "peer-A");
+        env.engine.cancel();
+        let peers = discover_peers(&env.shared).unwrap();
+        let (snapshots, events) = env
+            .engine
+            .apply_in_tx(&env.db, &peers, &HashSet::new(), None)
+            .unwrap();
+        assert_eq!((snapshots, events), (0, 0));
+        assert_eq!(book_count(&env), 0);
+        assert_eq!(watermarks(&env, "peer-A"), (None, None, None));
+
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(book_count(&env), 9);
+        assert_eq!(
+            watermarks(&env, "peer-A"),
+            (Some(snap.id.clone()), Some(tail[0].id.clone()), None)
+        );
+    }
+
+    /// `sync-progress` goes out at most every 200 ms, and the last count
+    /// always goes out.
+    #[test]
+    fn sync_progress_is_throttled_and_the_last_count_always_goes_out() {
+        let start = Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut progress = ProgressThrottle::default();
+        assert!(progress.due(0, at(0)), "the first count goes out");
+        let sent: Vec<u64> = (1..=20)
+            .map(|batch| batch * 50)
+            .filter(|&ms| progress.due(ms as usize, at(ms)))
+            .collect();
+        assert_eq!(sent, vec![200, 400, 600, 800, 1000], "one every 200 ms");
+        assert!(!progress.unsent(1000), "the last batch fell on a send");
+
+        let mut progress = ProgressThrottle::default();
+        progress.due(0, at(0));
+        assert!(!progress.due(500, at(50)));
+        assert!(!progress.due(731, at(90)));
+        assert!(progress.unsent(731), "a tick ending between sends still sends its last count");
     }
 
     /// A marked peer whose snapshot is there but cannot be read, or is

@@ -1,4 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::time::{Duration, Instant};
+
 use ulid::Ulid;
 
 use crate::db::CachedSql;
@@ -164,7 +166,61 @@ impl Snapshot {
     /// `self.device`, but the caller passes it explicitly so this works for
     /// the migration apply-back case (where the snapshot's `device` is the
     /// migrating device but `_replay_state` still treats it as a peer).
+    ///
+    /// All of it in `tx`. Sync replay applies a peer snapshot in several
+    /// transactions instead (`begin_apply`, `SnapshotApply`); this is the same
+    /// work run to the end in one.
     pub fn apply_peer(&self, tx: &Transaction, peer_device: &str) -> AppResult<ApplyOutcome> {
+        match self.begin_apply(tx, peer_device, false)? {
+            ApplyStart::Done(outcome) => Ok(outcome),
+            ApplyStart::Rows(mut rows) => {
+                let done = rows.step(tx, &mut ChunkBudget::unbounded())?;
+                debug_assert!(done, "an unbounded step applies every row");
+                rows.finish(tx)
+            }
+        }
+    }
+
+    /// Check the snapshot and decide what applying it means, in `tx`: nothing
+    /// (`AlreadyApplied`), only its header (`HeaderOnly`, written here), or its
+    /// rows, returned as a `SnapshotApply` to run in one or more transactions.
+    ///
+    /// Every check that can refuse the snapshot runs here, before any row is
+    /// written. `reread` reads the peer as if it had no watermark (a peer marked
+    /// to be read again from the start): the caller clears its watermark in the
+    /// transaction that finishes the apply (`SnapshotApply::finish`), not before,
+    /// so an apply that stops part way leaves the peer marked and its watermark
+    /// where it was.
+    pub fn begin_apply(
+        &self,
+        tx: &Transaction,
+        peer_device: &str,
+        reread: bool,
+    ) -> AppResult<ApplyStart<'_>> {
+        self.validate_for_apply(peer_device)?;
+        if reread {
+            return Ok(ApplyStart::Rows(SnapshotApply::new(self, peer_device)));
+        }
+        let (prior_snap, prior_event) = read_watermarks(tx, peer_device)?;
+
+        if prior_snap.as_deref() == Some(self.id.as_str()) {
+            return Ok(ApplyStart::Done(ApplyOutcome::AlreadyApplied));
+        }
+
+        // Spec step 4b: snapshot summarises events we've already individually
+        // applied — skip rows but bump last_snapshot_id so we don't re-parse.
+        if prior_event
+            .as_deref()
+            .is_some_and(|e| e >= self.id.as_str())
+        {
+            upsert_replay_state(tx, peer_device, Some(&self.id), prior_event.as_deref())?;
+            return Ok(ApplyStart::Done(ApplyOutcome::HeaderOnly));
+        }
+        Ok(ApplyStart::Rows(SnapshotApply::new(self, peer_device)))
+    }
+
+    /// The checks that refuse a snapshot as a whole. Reads nothing local.
+    fn validate_for_apply(&self, peer_device: &str) -> AppResult<()> {
         validation::validate_peer_device(peer_device)?;
         if self.device != peer_device
             || !is_supported_snapshot_schema_version(self.v)
@@ -391,353 +447,494 @@ impl Snapshot {
                 )?;
             }
         }
-        let prior: Option<(Option<String>, Option<String>)> = tx
-            .query_row(
-                "SELECT last_snapshot_id, last_event_id
-                 FROM _replay_state WHERE peer_device = ?1",
-                params![peer_device],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?;
+        Ok(())
+    }
+}
 
-        let prior_snap = prior.as_ref().and_then(|(s, _)| s.clone());
-        let prior_event = prior.as_ref().and_then(|(_, e)| e.clone());
+/// What `Snapshot::begin_apply` decided.
+pub enum ApplyStart<'a> {
+    /// Nothing left to write: the snapshot was applied before, or only its
+    /// header moved the watermark (already written in the transaction).
+    Done(ApplyOutcome),
+    /// Its rows are to be applied.
+    Rows(SnapshotApply<'a>),
+}
 
-        if prior_snap.as_deref() == Some(self.id.as_str()) {
-            return Ok(ApplyOutcome::AlreadyApplied);
+/// How much one `SnapshotApply::step` may do before it stops and lets the
+/// caller commit: a number of rows and a deadline, whichever comes first. A
+/// step always applies at least one row, so a deadline already past still
+/// moves forward.
+pub struct ChunkBudget {
+    rows: usize,
+    until: Option<Instant>,
+    used: usize,
+}
+
+impl ChunkBudget {
+    /// At most `rows` rows, for at most `time` from now.
+    pub fn new(rows: usize, time: Duration) -> Self {
+        Self {
+            rows,
+            until: Some(Instant::now() + time),
+            used: 0,
         }
+    }
 
-        // Spec step 4b: snapshot summarises events we've already individually
-        // applied — skip rows but bump last_snapshot_id so we don't re-parse.
-        if prior_event
-            .as_deref()
-            .is_some_and(|e| e >= self.id.as_str())
-        {
-            upsert_replay_state(tx, peer_device, Some(&self.id), prior_event.as_deref())?;
-            return Ok(ApplyOutcome::HeaderOnly);
+    /// No limit: the step runs to the end.
+    pub fn unbounded() -> Self {
+        Self {
+            rows: usize::MAX,
+            until: None,
+            used: 0,
         }
+    }
 
-        // Spec step 5: tombstones first. Route every entry through
-        // `merge::cascade_delete` so a snapshot ingest scrubs the same
-        // child rows that the corresponding event-path delete would have
-        // — otherwise applying a peer snapshot leaves orphan highlights
-        // for a deleted book, stranded `collection_books` joins for a
-        // removed pair, etc.
-        for (entity, list) in &self.state.tombstones {
-            for t in list {
-                if entity == merge::entity::WORD_MARK {
-                    let newer_rule_exists: bool = tx.query_row(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM word_mark_rules
-                           WHERE id = ?1 AND updated_at > ?2
-                         )",
-                        params![t.id, t.ts],
-                        |row| row.get(0),
-                    )?;
-                    if newer_rule_exists {
-                        // Unlike permanent entity deletion, the legacy word
-                        // marker tombstone can be superseded by a newer full
-                        // upsert. Do not let an old peer snapshot disable that
-                        // already-materialized newer state.
-                        continue;
+    fn spent(&self) -> bool {
+        self.used > 0
+            && (self.used >= self.rows || self.until.is_some_and(|until| Instant::now() >= until))
+    }
+}
+
+/// A snapshot's rows being applied, possibly over several transactions.
+///
+/// The rows go in the order `apply_peer` always used — tombstones, then each
+/// table — and the position is kept between steps, so a step picks up where
+/// the last one stopped. The watermark is written only by `finish`, in the
+/// transaction that applies the last rows. Until then the peer's
+/// `_replay_state` is as it was before the snapshot: if the apply stops part
+/// way (an error, a cancelled tick, the app quitting), the next tick applies
+/// the whole snapshot again. That is safe because every row merge is
+/// idempotent and does not depend on which other rows of the snapshot are
+/// already in: last writer wins per row (or per book field), inserts of
+/// history rows are `OR IGNORE`, and tombstones only ever win.
+pub struct SnapshotApply<'a> {
+    snapshot: &'a Snapshot,
+    peer: String,
+    section: usize,
+    item: usize,
+}
+
+/// Number of sections `SnapshotApply::step` walks through.
+const SECTIONS: usize = 21;
+
+impl<'a> SnapshotApply<'a> {
+    fn new(snapshot: &'a Snapshot, peer: &str) -> Self {
+        Self {
+            snapshot,
+            peer: peer.to_string(),
+            section: 0,
+            item: 0,
+        }
+    }
+
+    /// Whether every row has been applied.
+    pub fn is_done(&self) -> bool {
+        self.section >= SECTIONS
+    }
+
+    /// Apply rows in `tx` from where the last step stopped until the budget is
+    /// spent or every row is in. Returns whether every row is in. On an error
+    /// the caller rolls `tx` back; this value is then of no further use (its
+    /// position has moved past rows that did not land), so a retry starts over
+    /// with `Snapshot::begin_apply`.
+    pub fn step(&mut self, tx: &Transaction, budget: &mut ChunkBudget) -> AppResult<bool> {
+        let snapshot: &'a Snapshot = self.snapshot;
+        let s = &snapshot.state;
+        while self.section < SECTIONS {
+            let start = self.item;
+            let stopped_at = match self.section {
+                // Spec step 5: tombstones first. Route every entry through
+                // `merge::cascade_delete` so a snapshot ingest scrubs the same
+                // child rows that the corresponding event-path delete would have
+                // — otherwise applying a peer snapshot leaves orphan highlights
+                // for a deleted book, stranded `collection_books` joins for a
+                // removed pair, etc.
+                0 => run_section(
+                    s.tombstones
+                        .iter()
+                        .flat_map(|(entity, list)| list.iter().map(move |t| (entity, t))),
+                    start,
+                    budget,
+                    |(entity, t)| apply_tombstone(tx, entity, t),
+                )?,
+                1 => run_section(s.books.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::BOOK, id)? {
+                        return Ok(());
                     }
-                }
-                if entity == merge::entity::BOOK_SETTING {
-                    let Some((book_id, key)) = t.id.split_once(':') else {
-                        continue;
+                    upsert_book(tx, id, row)
+                })?,
+                2 => run_section(s.book_assets.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::BOOK_ASSET, id)?
+                        || merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)?
+                    {
+                        return Ok(());
+                    }
+                    insert_book_asset(tx, id, row)
+                })?,
+                3 => run_section(s.highlights.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::HIGHLIGHT, id)?
+                        || merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)?
+                    {
+                        return Ok(());
+                    }
+                    upsert_highlight(tx, id, row)
+                })?,
+                // Pre-065 snapshots only. The id is the note's id, so its
+                // tombstone is filed under `note` — see `merge::insert_tombstone`.
+                4 => run_section(s.bookmarks.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::NOTE, id)?
+                        || merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)?
+                    {
+                        return Ok(());
+                    }
+                    if validation::validate_entity_id(id).is_err()
+                        || validation::validate_entity_id(&row.book_id).is_err()
+                    {
+                        log::warn!("sync: skipping legacy bookmark row with an unusable id");
+                        return Ok(());
+                    }
+                    insert_legacy_bookmark_as_note(tx, id, row)
+                })?,
+                5 => run_section(s.vocab_words.iter(), start, budget, |(id, row)| {
+                    // The book check only applies to a word that has a book: a
+                    // 词卷-sourced word (migration 074) cannot be resurrected by
+                    // a deleted book because it never belonged to one.
+                    let book_deleted = match row.book_id.as_deref() {
+                        Some(book_id) => merge::is_tombstoned(tx, merge::entity::BOOK, book_id)?,
+                        None => false,
                     };
-                    let newer_setting_exists: bool = tx.query_row(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM book_settings
-                           WHERE book_id = ?1 AND key = ?2 AND updated_at > ?3
-                         )",
-                        params![book_id, key, t.ts],
-                        |row| row.get(0),
-                    )?;
-                    if newer_setting_exists {
-                        continue;
+                    if merge::is_tombstoned(tx, merge::entity::VOCAB, id)? || book_deleted {
+                        return Ok(());
                     }
-                }
-                if entity == merge::entity::SETTING {
-                    // Same clearable-tombstone rule as `book_setting`: a
-                    // strictly newer local write of the key outranks the peer's
-                    // delete, so neither the row nor the tombstone is touched.
-                    let newer_setting_exists: bool = tx.query_row(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM settings
-                           WHERE key = ?1 AND updated_at > ?2
-                         )",
-                        params![t.id, t.ts],
-                        |row| row.get(0),
-                    )?;
-                    if newer_setting_exists {
-                        continue;
+                    upsert_vocab(tx, id, row)
+                })?,
+                6 => run_section(s.vocab_review_log.iter(), start, budget, |(id, row)| {
+                    // Only the word's own tombstone is checked, not its book's.
+                    // The book check above exists to stop a deleted book's words
+                    // coming back; a review row cannot resurrect anything, and
+                    // its word is already gated by the section above.
+                    if merge::is_tombstoned(tx, merge::entity::VOCAB, &row.vocab_word_id)? {
+                        return Ok(());
                     }
-                }
-                if entity == merge::entity::CUSTOM_FONT {
-                    // A font id is the hash of its bytes, so a re-import after
-                    // this peer's delete brings the same id back with a newer
-                    // row. Like the settings above, that row outranks the
-                    // older delete: neither the font nor a tombstone beside it.
-                    let reimported: bool = tx.query_row(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM custom_fonts
-                           WHERE id = ?1 AND updated_at > ?2
-                         )",
-                        params![t.id, t.ts],
-                        |row| row.get(0),
-                    )?;
-                    if reimported {
-                        continue;
+                    insert_vocab_review_log(tx, id, row)
+                })?,
+                7 => run_section(s.notes.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::NOTE, id)? {
+                        return Ok(());
                     }
-                }
-                if entity == merge::entity::COLLECTION_BOOK {
-                    // Same clearable-tombstone rule as `book_setting`: removing
-                    // a book and adding it back is a normal edit, so a newer
-                    // local membership row outranks this peer's older removal.
-                    let Some((collection_id, book_id)) = t.id.split_once(':') else {
-                        continue;
+                    if row.scope == "book" {
+                        if let Some(book_id) = row.book_id.as_deref() {
+                            if merge::is_tombstoned(tx, merge::entity::BOOK, book_id)? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    upsert_note(tx, id, row)
+                })?,
+                8 => run_section(s.word_mark_rules.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
+                        return Ok(());
+                    }
+                    upsert_word_mark(tx, id, row)
+                })?,
+                9 => run_section(s.word_mark_exceptions.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
+                        return Ok(());
+                    }
+                    upsert_word_mark_exception(tx, id, row)
+                })?,
+                10 => run_section(s.lookup_occurrence_marks.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
+                        return Ok(());
+                    }
+                    upsert_lookup_occurrence_mark(tx, id, row)
+                })?,
+                11 => run_section(s.auto_highlight_dismissals.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
+                        return Ok(());
+                    }
+                    upsert_auto_highlight_dismissal(tx, id, row)
+                })?,
+                12 => run_section(s.pregloss_feedback.values(), start, budget, |row| {
+                    upsert_pregloss_feedback(tx, row)
+                })?,
+                13 => run_section(s.book_summaries.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
+                        return Ok(());
+                    }
+                    upsert_book_summary(tx, id, row)
+                })?,
+                14 => run_section(s.collections.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::COLLECTION, id)? {
+                        return Ok(());
+                    }
+                    upsert_collection(tx, id, row)
+                })?,
+                15 => run_section(s.collection_books.iter(), start, budget, |(key, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::COLLECTION, &row.collection_id)?
+                        || merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)?
+                    {
+                        return Ok(());
+                    }
+                    // Own membership tombstone is clearable, like
+                    // `book_setting`: a remove followed by a later re-add is a
+                    // normal edit, so a tombstone at or after this row outranks
+                    // it and only a strictly older one is superseded.
+                    if merge::tombstone_timestamp(tx, merge::entity::COLLECTION_BOOK, key)?
+                        .is_some_and(|timestamp| timestamp >= row.updated_at)
+                    {
+                        return Ok(());
+                    }
+                    tx.execute_cached(
+                        "DELETE FROM _tombstones WHERE entity = ?1 AND id = ?2",
+                        params![merge::entity::COLLECTION_BOOK, key],
+                    )?;
+                    upsert_collection_book(tx, row)
+                })?,
+                16 => run_section(s.chats.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::CHAT, id)? {
+                        return Ok(());
+                    }
+                    if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
+                        // Mirror apply_chat_create: a suppressed chat needs its
+                        // own tombstone because chat messages only carry chat_id
+                        // and cannot consult the deleted parent book.
+                        // `created_at` is the original chat.create event time
+                        // represented by the row.
+                        merge::insert_tombstone(tx, merge::entity::CHAT, id, row.created_at)?;
+                        return Ok(());
+                    }
+                    upsert_chat(tx, id, row)
+                })?,
+                17 => run_section(s.chat_messages.iter(), start, budget, |(id, row)| {
+                    if merge::is_tombstoned(tx, merge::entity::CHAT_MESSAGE, id)?
+                        || merge::is_tombstoned(tx, merge::entity::CHAT, &row.chat_id)?
+                    {
+                        return Ok(());
+                    }
+                    insert_chat_message(tx, id, row)
+                })?,
+                18 => run_section(s.custom_fonts.iter(), start, budget, |(id, row)| {
+                    // A row that fails the font check is left out on its own
+                    // rather than refusing the whole snapshot: refused, the
+                    // snapshot would hold back every change from that peer over
+                    // one font it cannot use anyway. This build never writes
+                    // such a row (`dump_state`).
+                    if let Err(e) = validation::validate_custom_font(id, &row.file_name) {
+                        ::log::warn!(
+                            "sync: leaving out custom font {id} from a peer snapshot: {e}"
+                        );
+                        return Ok(());
+                    }
+                    if merge::is_tombstoned(tx, merge::entity::CUSTOM_FONT, id)? {
+                        return Ok(());
+                    }
+                    upsert_custom_font(tx, id, row)
+                })?,
+                // Non-whitelisted keys are skipped rather than rejected: a
+                // snapshot from a newer Lantern that syncs one more key must not
+                // wedge this peer's watermark, and the value is meaningless to
+                // us anyway.
+                19 => run_section(s.settings.values(), start, budget, |row| {
+                    if !crate::sync::events::is_syncable_setting(false, &row.key) {
+                        return Ok(());
+                    }
+                    if merge::tombstone_timestamp(tx, merge::entity::SETTING, &row.key)?
+                        .is_some_and(|timestamp| timestamp >= row.updated_at)
+                    {
+                        return Ok(());
+                    }
+                    tx.execute_cached(
+                        "DELETE FROM _tombstones WHERE entity = ?1 AND id = ?2",
+                        params![merge::entity::SETTING, row.key],
+                    )?;
+                    upsert_setting(tx, None, row)
+                })?,
+                20 => run_section(s.book_settings.values(), start, budget, |row| {
+                    let Some(book_id) = row.book_id.as_deref() else {
+                        return Ok(());
                     };
-                    let readded: bool = tx.query_row(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM collection_books
-                           WHERE collection_id = ?1 AND book_id = ?2 AND updated_at > ?3
-                         )",
-                        params![collection_id, book_id, t.ts],
-                        |row| row.get(0),
+                    if !crate::sync::events::is_syncable_setting(true, &row.key)
+                        || merge::is_tombstoned(tx, merge::entity::BOOK, book_id)?
+                    {
+                        return Ok(());
+                    }
+                    let tombstone_id = format!("{book_id}:{}", row.key);
+                    if merge::tombstone_timestamp(tx, merge::entity::BOOK_SETTING, &tombstone_id)?
+                        .is_some_and(|timestamp| timestamp >= row.updated_at)
+                    {
+                        return Ok(());
+                    }
+                    tx.execute_cached(
+                        "DELETE FROM _tombstones WHERE entity = ?1 AND id = ?2",
+                        params![merge::entity::BOOK_SETTING, tombstone_id],
                     )?;
-                    if readded {
-                        continue;
-                    }
-                }
-                merge::cascade_delete(tx, entity, &t.id, t.ts)?;
-                merge::insert_tombstone(tx, entity, &t.id, t.ts)?;
-            }
-        }
-
-        for (id, row) in &self.state.books {
-            if merge::is_tombstoned(tx, merge::entity::BOOK, id)? {
-                continue;
-            }
-            upsert_book(tx, id, row)?;
-        }
-        for (id, row) in &self.state.book_assets {
-            if merge::is_tombstoned(tx, merge::entity::BOOK_ASSET, id)?
-                || merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)?
-            {
-                continue;
-            }
-            insert_book_asset(tx, id, row)?;
-        }
-        for (id, row) in &self.state.highlights {
-            if merge::is_tombstoned(tx, merge::entity::HIGHLIGHT, id)?
-                || merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)?
-            {
-                continue;
-            }
-            upsert_highlight(tx, id, row)?;
-        }
-        // Pre-065 snapshots only. The id is the note's id, so its tombstone is
-        // filed under `note` — see `merge::insert_tombstone`.
-        for (id, row) in &self.state.bookmarks {
-            if merge::is_tombstoned(tx, merge::entity::NOTE, id)?
-                || merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)?
-            {
-                continue;
-            }
-            if validation::validate_entity_id(id).is_err()
-                || validation::validate_entity_id(&row.book_id).is_err()
-            {
-                log::warn!("sync: skipping legacy bookmark row with an unusable id");
-                continue;
-            }
-            insert_legacy_bookmark_as_note(tx, id, row)?;
-        }
-        for (id, row) in &self.state.vocab_words {
-            // The book check only applies to a word that has a book: a
-            // 词卷-sourced word (migration 074) cannot be resurrected by a
-            // deleted book because it never belonged to one.
-            let book_deleted = match row.book_id.as_deref() {
-                Some(book_id) => merge::is_tombstoned(tx, merge::entity::BOOK, book_id)?,
-                None => false,
+                    upsert_setting(tx, Some(book_id), row)
+                })?,
+                _ => unreachable!("SECTIONS counts the arms above"),
             };
-            if merge::is_tombstoned(tx, merge::entity::VOCAB, id)? || book_deleted {
-                continue;
-            }
-            upsert_vocab(tx, id, row)?;
-        }
-        for (id, row) in &self.state.vocab_review_log {
-            // Only the word's own tombstone is checked, not its book's. The
-            // book check above exists to stop a deleted book's words coming
-            // back; a review row cannot resurrect anything, and its word is
-            // already gated by the loop above.
-            if merge::is_tombstoned(tx, merge::entity::VOCAB, &row.vocab_word_id)? {
-                continue;
-            }
-            insert_vocab_review_log(tx, id, row)?;
-        }
-        for (id, row) in &self.state.notes {
-            if merge::is_tombstoned(tx, merge::entity::NOTE, id)? {
-                continue;
-            }
-            if row.scope == "book" {
-                if let Some(book_id) = row.book_id.as_deref() {
-                    if merge::is_tombstoned(tx, merge::entity::BOOK, book_id)? {
-                        continue;
-                    }
+            match stopped_at {
+                Some(next) => {
+                    self.item = next;
+                    return Ok(false);
+                }
+                None => {
+                    self.section += 1;
+                    self.item = 0;
                 }
             }
-            upsert_note(tx, id, row)?;
         }
-        for (id, row) in &self.state.word_mark_rules {
-            if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
-                continue;
-            }
-            upsert_word_mark(tx, id, row)?;
-        }
-        for (id, row) in &self.state.word_mark_exceptions {
-            if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
-                continue;
-            }
-            upsert_word_mark_exception(tx, id, row)?;
-        }
-        for (id, row) in &self.state.lookup_occurrence_marks {
-            if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
-                continue;
-            }
-            upsert_lookup_occurrence_mark(tx, id, row)?;
-        }
-        for (id, row) in &self.state.auto_highlight_dismissals {
-            if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
-                continue;
-            }
-            upsert_auto_highlight_dismissal(tx, id, row)?;
-        }
-        for row in self.state.pregloss_feedback.values() {
-            upsert_pregloss_feedback(tx, row)?;
-        }
-        for (id, row) in &self.state.book_summaries {
-            if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
-                continue;
-            }
-            upsert_book_summary(tx, id, row)?;
-        }
-        for (id, row) in &self.state.collections {
-            if merge::is_tombstoned(tx, merge::entity::COLLECTION, id)? {
-                continue;
-            }
-            upsert_collection(tx, id, row)?;
-        }
-        for (key, row) in &self.state.collection_books {
-            if merge::is_tombstoned(tx, merge::entity::COLLECTION, &row.collection_id)?
-                || merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)?
-            {
-                continue;
-            }
-            // Own membership tombstone is clearable, like `book_setting`: a
-            // remove followed by a later re-add is a normal edit, so a
-            // tombstone at or after this row outranks it and only a strictly
-            // older one is superseded.
-            if merge::tombstone_timestamp(tx, merge::entity::COLLECTION_BOOK, key)?
-                .is_some_and(|timestamp| timestamp >= row.updated_at)
-            {
-                continue;
-            }
-            tx.execute_cached(
-                "DELETE FROM _tombstones WHERE entity = ?1 AND id = ?2",
-                params![merge::entity::COLLECTION_BOOK, key],
-            )?;
-            upsert_collection_book(tx, row)?;
-        }
-        for (id, row) in &self.state.chats {
-            if merge::is_tombstoned(tx, merge::entity::CHAT, id)? {
-                continue;
-            }
-            if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
-                // Mirror apply_chat_create: a suppressed chat needs its own
-                // tombstone because chat messages only carry chat_id and
-                // cannot consult the deleted parent book. `created_at` is the
-                // original chat.create event time represented by the row.
-                merge::insert_tombstone(tx, merge::entity::CHAT, id, row.created_at)?;
-                continue;
-            }
-            upsert_chat(tx, id, row)?;
-        }
-        for (id, row) in &self.state.chat_messages {
-            if merge::is_tombstoned(tx, merge::entity::CHAT_MESSAGE, id)?
-                || merge::is_tombstoned(tx, merge::entity::CHAT, &row.chat_id)?
-            {
-                continue;
-            }
-            insert_chat_message(tx, id, row)?;
-        }
-        for (id, row) in &self.state.custom_fonts {
-            // A row that fails the font check is left out on its own rather
-            // than refusing the whole snapshot: refused, the snapshot would
-            // hold back every change from that peer over one font it cannot
-            // use anyway. This build never writes such a row (`dump_state`).
-            if let Err(e) = validation::validate_custom_font(id, &row.file_name) {
-                ::log::warn!("sync: leaving out custom font {id} from a peer snapshot: {e}");
-                continue;
-            }
-            if merge::is_tombstoned(tx, merge::entity::CUSTOM_FONT, id)? {
-                continue;
-            }
-            upsert_custom_font(tx, id, row)?;
-        }
-        // Non-whitelisted keys are skipped rather than rejected: a snapshot from
-        // a newer Lantern that syncs one more key must not wedge this peer's
-        // watermark, and the value is meaningless to us anyway.
-        for row in self.state.settings.values() {
-            if !super::super::events::is_syncable_setting(false, &row.key) {
-                continue;
-            }
-            if merge::tombstone_timestamp(tx, merge::entity::SETTING, &row.key)?
-                .is_some_and(|timestamp| timestamp >= row.updated_at)
-            {
-                continue;
-            }
-            tx.execute_cached(
-                "DELETE FROM _tombstones WHERE entity = ?1 AND id = ?2",
-                params![merge::entity::SETTING, row.key],
-            )?;
-            upsert_setting(tx, None, row)?;
-        }
-        for row in self.state.book_settings.values() {
-            let Some(book_id) = row.book_id.as_deref() else {
-                continue;
-            };
-            if !super::super::events::is_syncable_setting(true, &row.key)
-                || merge::is_tombstoned(tx, merge::entity::BOOK, book_id)?
-            {
-                continue;
-            }
-            let tombstone_id = format!("{book_id}:{}", row.key);
-            if merge::tombstone_timestamp(tx, merge::entity::BOOK_SETTING, &tombstone_id)?
-                .is_some_and(|timestamp| timestamp >= row.updated_at)
-            {
-                continue;
-            }
-            tx.execute_cached(
-                "DELETE FROM _tombstones WHERE entity = ?1 AND id = ?2",
-                params![merge::entity::BOOK_SETTING, tombstone_id],
-            )?;
-            upsert_setting(tx, Some(book_id), row)?;
-        }
+        Ok(true)
+    }
 
-        // Watermarks: last_snapshot_id moves to this snapshot's id;
-        // last_event_id is monotonic — never decrease.
+    /// Move the peer's watermarks to this snapshot, in the transaction that
+    /// applied its last rows: `last_snapshot_id` to its id, `last_event_id`
+    /// to the larger of its id and the current one (it never goes back).
+    pub fn finish(self, tx: &Transaction) -> AppResult<ApplyOutcome> {
+        if !self.is_done() {
+            return Err(AppError::Other(
+                "snapshot apply finished before its last row".to_string(),
+            ));
+        }
+        let snapshot = self.snapshot;
+        let (_, prior_event) = read_watermarks(tx, &self.peer)?;
         let new_event_id = match prior_event.as_deref() {
-            Some(prev) if prev > self.id.as_str() => prior_event.clone(),
-            _ => Some(self.id.clone()),
+            Some(prev) if prev > snapshot.id.as_str() => prior_event.clone(),
+            _ => Some(snapshot.id.clone()),
         };
-        upsert_replay_state(tx, peer_device, Some(&self.id), new_event_id.as_deref())?;
+        upsert_replay_state(tx, &self.peer, Some(&snapshot.id), new_event_id.as_deref())?;
         Ok(ApplyOutcome::Applied)
     }
+}
+
+/// Apply `apply` to the items of one section from index `start` on, until the
+/// section ends (`None`) or the budget is spent (the index to resume at).
+fn run_section<T>(
+    items: impl Iterator<Item = T>,
+    start: usize,
+    budget: &mut ChunkBudget,
+    mut apply: impl FnMut(T) -> AppResult<()>,
+) -> AppResult<Option<usize>> {
+    for (index, item) in items.enumerate().skip(start) {
+        if budget.spent() {
+            return Ok(Some(index));
+        }
+        apply(item)?;
+        budget.used += 1;
+    }
+    Ok(None)
+}
+
+/// The peer's `(last_snapshot_id, last_event_id)`, both `None` for a peer
+/// never seen.
+fn read_watermarks(
+    tx: &Transaction,
+    peer_device: &str,
+) -> AppResult<(Option<String>, Option<String>)> {
+    Ok(tx
+        .query_row(
+            "SELECT last_snapshot_id, last_event_id
+             FROM _replay_state WHERE peer_device = ?1",
+            params![peer_device],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None)))
+}
+
+/// One tombstone of a peer snapshot. Some entities' tombstones can be
+/// outranked by a strictly newer local row (a re-add after a remove); those
+/// are left out. Everything else deletes the row and its children and keeps
+/// the tombstone.
+fn apply_tombstone(tx: &Transaction, entity: &str, t: &TombstoneRow) -> AppResult<()> {
+    if entity == merge::entity::WORD_MARK {
+        let newer_rule_exists: bool = tx.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM word_mark_rules
+               WHERE id = ?1 AND updated_at > ?2
+             )",
+            params![t.id, t.ts],
+            |row| row.get(0),
+        )?;
+        if newer_rule_exists {
+            // Unlike permanent entity deletion, the legacy word marker
+            // tombstone can be superseded by a newer full upsert. Do not let
+            // an old peer snapshot disable that already-materialized newer
+            // state.
+            return Ok(());
+        }
+    }
+    if entity == merge::entity::BOOK_SETTING {
+        let Some((book_id, key)) = t.id.split_once(':') else {
+            return Ok(());
+        };
+        let newer_setting_exists: bool = tx.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM book_settings
+               WHERE book_id = ?1 AND key = ?2 AND updated_at > ?3
+             )",
+            params![book_id, key, t.ts],
+            |row| row.get(0),
+        )?;
+        if newer_setting_exists {
+            return Ok(());
+        }
+    }
+    if entity == merge::entity::SETTING {
+        // Same clearable-tombstone rule as `book_setting`: a strictly newer
+        // local write of the key outranks the peer's delete, so neither the
+        // row nor the tombstone is touched.
+        let newer_setting_exists: bool = tx.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM settings
+               WHERE key = ?1 AND updated_at > ?2
+             )",
+            params![t.id, t.ts],
+            |row| row.get(0),
+        )?;
+        if newer_setting_exists {
+            return Ok(());
+        }
+    }
+    if entity == merge::entity::CUSTOM_FONT {
+        // A font id is the hash of its bytes, so a re-import after this
+        // peer's delete brings the same id back with a newer row. Like the
+        // settings above, that row outranks the older delete: neither the
+        // font nor a tombstone beside it.
+        let reimported: bool = tx.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM custom_fonts
+               WHERE id = ?1 AND updated_at > ?2
+             )",
+            params![t.id, t.ts],
+            |row| row.get(0),
+        )?;
+        if reimported {
+            return Ok(());
+        }
+    }
+    if entity == merge::entity::COLLECTION_BOOK {
+        // Same clearable-tombstone rule as `book_setting`: removing a book
+        // and adding it back is a normal edit, so a newer local membership
+        // row outranks this peer's older removal.
+        let Some((collection_id, book_id)) = t.id.split_once(':') else {
+            return Ok(());
+        };
+        let readded: bool = tx.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM collection_books
+               WHERE collection_id = ?1 AND book_id = ?2 AND updated_at > ?3
+             )",
+            params![collection_id, book_id, t.ts],
+            |row| row.get(0),
+        )?;
+        if readded {
+            return Ok(());
+        }
+    }
+    merge::cascade_delete(tx, entity, &t.id, t.ts)?;
+    merge::insert_tombstone(tx, entity, &t.id, t.ts)?;
+    Ok(())
 }
 // ---------------------------------------------------------------------------
 // Per-table upserts. INSERT … ON CONFLICT … DO UPDATE WHERE pattern: insert if

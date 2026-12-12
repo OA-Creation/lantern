@@ -3629,3 +3629,104 @@ fn a_skippable_header_with_nothing_listed_stops() {
         ReaderView::Apply { skipped: true, .. }
     ));
 }
+
+/// Sync replay applies a snapshot in chunks, and a UI write can land between
+/// two of them. Wherever it lands, the result is the same as the write landing
+/// before the whole apply or after it: each row merges on its own, so how the
+/// snapshot's rows and local writes interleave does not change where they end.
+#[test]
+fn a_local_write_between_snapshot_chunks_ends_as_before_or_after_the_apply() {
+    use std::time::Duration;
+
+    let highlight = |id: &str, book: &str| {
+        EventBody::HighlightAdd(HighlightPayload {
+            id: id.into(),
+            book_id: book.into(),
+            cfi_range: format!("epubcfi(/6/4!/4/{id})"),
+            color: "yellow".into(),
+            text_content: None,
+        })
+    };
+    let mut peer = vec![
+        ev(1_000, "dev-A", import("b1")),
+        ev(1_001, "dev-A", import("b2")),
+    ];
+    for i in 0..4 {
+        peer.push(ev(1_100 + i, "dev-A", highlight(&format!("h{i}"), "b1")));
+        peer.push(ev(1_200 + i, "dev-A", highlight(&format!("k{i}"), "b2")));
+    }
+    peer.push(ev(1_300, "dev-A", EventBody::HighlightDelete { id: "k3".into() }));
+    let snap = Snapshot::from_events("dev-A", &peer).unwrap();
+    // This device deletes b1 (and so its highlights) after the peer wrote them.
+    let local = [ev(5_000, "dev-B", EventBody::BookDelete { id: "b1".into() })];
+
+    let apply_whole = |conn: &mut Connection| {
+        let tx = conn.transaction().unwrap();
+        snap.apply_peer(&tx, "dev-A").unwrap();
+        tx.commit().unwrap();
+    };
+    let mut after = open_db();
+    apply_whole(&mut after);
+    apply_to(&mut after, &local);
+    let mut before = open_db();
+    apply_to(&mut before, &local);
+    apply_whole(&mut before);
+    assert_eq!(dump_state(&before).unwrap(), dump_state(&after).unwrap());
+
+    // 1 tombstone + 2 books + 7 highlights: cut after each row.
+    for cut in 1..10 {
+        let mut conn = open_db();
+        let tx = conn.transaction().unwrap();
+        let ApplyStart::Rows(mut rows) = snap.begin_apply(&tx, "dev-A", false).unwrap() else {
+            panic!("a fresh device applies the rows");
+        };
+        let done = rows
+            .step(&tx, &mut ChunkBudget::new(cut, Duration::from_secs(60)))
+            .unwrap();
+        assert!(!done, "cut {cut} stops before the last row");
+        tx.commit().unwrap();
+
+        apply_to(&mut conn, &local);
+
+        let tx = conn.transaction().unwrap();
+        assert!(rows.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+        assert_eq!(rows.finish(&tx).unwrap(), ApplyOutcome::Applied);
+        tx.commit().unwrap();
+        assert_eq!(
+            dump_state(&conn).unwrap(),
+            dump_state(&after).unwrap(),
+            "cut after row {cut}"
+        );
+    }
+}
+
+/// `finish` refuses to move the watermark while rows are left.
+#[test]
+fn a_snapshot_apply_cannot_finish_before_its_last_row() {
+    use std::time::Duration;
+
+    let snap = Snapshot::from_events(
+        "dev-A",
+        &[ev(1_000, "dev-A", import("b1")), ev(1_001, "dev-A", import("b2"))],
+    )
+    .unwrap();
+    let mut conn = open_db();
+    let tx = conn.transaction().unwrap();
+    let ApplyStart::Rows(mut rows) = snap.begin_apply(&tx, "dev-A", false).unwrap() else {
+        panic!("a fresh device applies the rows");
+    };
+    assert!(!rows
+        .step(&tx, &mut ChunkBudget::new(1, Duration::from_secs(60)))
+        .unwrap());
+    assert!(rows.finish(&tx).is_err());
+    let watermark: Option<String> = tx
+        .query_row(
+            "SELECT last_snapshot_id FROM _replay_state WHERE peer_device = 'dev-A'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+        .flatten();
+    assert_eq!(watermark, None);
+}
