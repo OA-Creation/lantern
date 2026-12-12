@@ -42,11 +42,6 @@ Detailed implementation plans for features and bug fixes. Numbers match the corr
   notice on a service's card (E4, 2026-12-06). Still owes two decisions it left open: the
   read-aloud custom service's `gpt-4o-mini-tts` placeholder and the OAuth login's default
   model, both retiring in 2027.
-- [Text books rendered a window at a time](text-book-window.md) — large TXT/MD/HTML books
-  render only the segments around the reading position, so a 20 MB book opens in well under a
-  second. Owes maple's decision on its three visible changes: chapters start a new page,
-  page numbers count within the chapter, untitled long stretches change column every 40,000
-  characters.
 
 Reference, not a plan: [lantern-feature-flow-map.html](lantern-feature-flow-map.html) —
 six diagrams of how the shipped features hand off to each other, the companion picture to
@@ -140,6 +135,7 @@ Not plans any more: each explains code that is live, so a change to that code up
 - [Settings redesign (2026-12-03)](settings-redesign.md) — CLAUDE.md's settings rules S1–S5 point here
 - [Keys saved on paste, forms that ask before closing](key-autosave.md) — how a pasted key is cleaned and saved, the ask-before-leaving guard for settings forms, and who sees "no key on this device" (E3, 2026-12-06)
 - [Sync channel switches: iCloud and cloud drive on Apple devices](sync-channel-switches.md) — which channel syncs on which device
+- [Text books rendered a window at a time](text-book-window.md) — how the TXT/MD/HTML reader renders only the segments around the reading position; chapters start a new page and page numbers count within the chapter (accepted by maple, 2026-12-12)
 - [全应用字号规划：实现交接（给 Opus 5.5 线程）](type-scale.md) — CLAUDE.md's font-size rule points here
 - [网盘同步的设置和登录（安卓包 2）](webdav-settings.md) — the cloud-drive settings and sign-in
 - [WebDAV transport for sync (package 1)](webdav-transport.md) — the WebDAV transport
