@@ -884,6 +884,7 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
       curlActiveAttr: boolean;
       outerHeaderVis: string;
       outerFooterVis: string;
+      paintedSheetMarginals: string[];
     }>(`window.__CURL_TEST__.resetAndInspect()`);
     assert.equal(afterFwdReset.curlActiveAttr, false);
     assert.equal(afterFwdReset.outerHeaderVis, "");
@@ -951,7 +952,7 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
     }
 
     // 3. Switching away to cover tears down #curlBleedIframe cleanly.
-    const cleanup = await cdp.eval<{ bleedIframeCount: number; curlActiveAttr: boolean }>(
+    const cleanup = await cdp.eval<{ bleedIframeCount: number; curlActiveAttr: boolean; paintedSheetMarginals: string[] }>(
       `window.__CURL_TEST__.switchToCoverAndCheckCleanup()`,
     );
     assert.equal(cleanup.bleedIframeCount, 0);
