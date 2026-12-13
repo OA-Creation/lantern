@@ -202,6 +202,15 @@ In paginated mode (`animated` + `turn-style="cover" | "slide" | "curl" | "light"
      readout curl with the sheet; on desktop the window toolbar stays in-flow
      above `ReaderLeftSide`/`AiPanel` while the center-column bottom footer
      overlays and curls with the sheet.
+     Only one copy of the readout is ever painted. `#curl-top-marginals`
+     inherits its visibility from `#curl-sheet-top` and is never set
+     `visible` itself: a `visible` child of a `hidden` box still paints, and
+     that left the last curl's numbers printed over the outer footer at rest
+     (2026-12-13). When a curl lands on another page, `curl-state` stays
+     active and the under page's printed footer (already the new page's)
+     stays up until the host answers the `relocate` with `setSheetMarginals`
+     (600 ms fallback), so the outer footer never comes back for a frame
+     still reading the old page.
   3. Curled back-face flap (`#curl-flap`) combining `#curl-flap-surface`
      (theme-derived paper stock: `#F6F2EA` warm ivory on white, warm sepia
      back-tint on sepia, subtle charcoal `#1B1C21` in dark mode so dark themes
