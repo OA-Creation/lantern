@@ -52,6 +52,17 @@ away.
   place an empty page can show is the book's very first spread, when a book
   reopened mid-way on a two-page spread is paged all the way back and keeping
   the pairing needs it there.
+- **The book's end.** The scroller is as wide as the columns, so on a two-page
+  spread after an odd number of columns it ended half a spread short and the
+  settle snap rounded that back: the last page never showed. While the window
+  holds the book's end it closes with an empty block, which on a two-page
+  spread after an odd number of columns starts a column of its own
+  (`paginatedSpreads`, `needsTailColumn`). WebKit's scroll width also stops at
+  the last column's text, a padding short of its page, so the book's last
+  spread sits a padding off a whole spread, odd or even; overflow from inside
+  the columns does not widen it. Mid-book,
+  a turn onto the window's last spread, which the scroller cannot show whole,
+  grows the window first.
 - **Jumps** (contents, search, highlights, the scrubber, restoring the saved
   place) to a place outside the window render the window around it, then jump
   without a smooth scroll — there is no laid-out path to travel along.

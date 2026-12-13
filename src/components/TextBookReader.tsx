@@ -59,7 +59,9 @@ import {
   buildTextBookSegments,
   chapterSegmentRange,
   desiredTextBookWindow,
+  needsTailColumn,
   nextTextBookWindow,
+  paginatedSpreads,
   segmentIndexAtOffset,
   unindentedBlockStarts,
   WINDOW_MIN_MARGIN_CHARS,
@@ -1694,6 +1696,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
   const weaveReanchoringRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const articleRef = useRef<HTMLElement>(null);
+  const tailColumnRef = useRef<HTMLDivElement>(null);
   const renderedBlocksRef = useRef<RenderedBlockEntry[]>([]);
   const renderedElementsByStartRef = useRef(new Map<number, HTMLElement>());
   const layoutFrameRef = useRef<number | null>(null);
@@ -2145,6 +2148,21 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     return () => window.document.removeEventListener("copy", onCopy);
   }, []);
 
+  // The empty block that closes the book (paginated): on a two-page spread
+  // after an odd number of columns it starts a column of its own, so the last
+  // spread is a whole one the scroller can reach (`paginatedSpreads`).
+  const fitTailColumn = useCallback(() => {
+    const container = containerRef.current;
+    const tail = tailColumnRef.current;
+    if (!container || !tail) return;
+    const shown = tail.style.breakBefore === "column";
+    const wanted = needsTailColumn(container.scrollWidth, container.clientWidth, effectivePageColumns, shown);
+    if (wanted === shown) return;
+    // A forced break needs something after it; without one the block takes no room.
+    tail.style.height = wanted ? "1px" : "0px";
+    tail.style.breakBefore = wanted ? "column" : "auto";
+  }, [effectivePageColumns]);
+
   const updateRenderedBlockCache = useCallback(() => {
     const container = containerRef.current;
     const article = articleRef.current;
@@ -2165,6 +2183,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       const gapValue = `${columnGap}px`;
       if (article.style.columnWidth !== widthValue) article.style.columnWidth = widthValue;
       if (article.style.columnGap !== gapValue) article.style.columnGap = gapValue;
+      fitTailColumn();
     } else {
       if (container.scrollLeft !== 0) container.scrollLeft = 0;
       article.style.removeProperty("column-width");
@@ -2193,7 +2212,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     });
     renderedElementsByStartRef.current = byStart;
     renderedBlocksRef.current = entries;
-  }, [documentBlocksByStart, effectivePageColumns, isPaginated, measureSettings]);
+  }, [documentBlocksByStart, effectivePageColumns, fitTailColumn, isPaginated, measureSettings]);
 
   const scheduleRenderedBlockCacheUpdate = useCallback(() => {
     if (layoutFrameRef.current !== null) return;
@@ -2378,11 +2397,14 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       changeTextWindow({ ...win, lo: Math.max(0, win.lo - 1) });
     };
     if (isPaginated) {
+      fitTailColumn();
       const viewportWidth = Math.max(1, container.clientWidth);
       const currentSpread = Math.round(container.scrollLeft / viewportWidth);
-      const maximumIndex = Math.max(0, Math.ceil(container.scrollWidth / viewportWidth) - 1);
+      // Mid-book the window's last spread cannot be scrolled to whole (see
+      // `paginatedSpreads`); the text after it is rendered first.
+      const { lastReachable } = paginatedSpreads(container.scrollWidth, container.clientWidth, effectivePageColumns);
       const target = currentSpread + direction;
-      if (direction > 0 && target > maximumIndex && win.hi < lastSegment) {
+      if (direction > 0 && target > lastReachable && win.hi < lastSegment) {
         growForward();
         return;
       }
@@ -2408,7 +2430,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       top: direction * step,
       behavior: pageTurnAnimation === "slide" && !prefersReducedMotion() ? "smooth" : "auto",
     });
-  }, [captureWindowAnchor, changeTextWindow, isPaginated, pageTurnAnimation, scrollToSpread]);
+  }, [captureWindowAnchor, changeTextWindow, effectivePageColumns, fitTailColumn, isPaginated, pageTurnAnimation, scrollToSpread]);
 
   useEffect(() => {
     onRegisterPageNavigation?.({
@@ -3029,6 +3051,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       }
       paginationSettleTimerRef.current = window.setTimeout(() => {
         paginationSettleTimerRef.current = null;
+        fitTailColumn();
         const spread = Math.round(container.scrollLeft / Math.max(1, container.clientWidth));
         scrollToSpread(spread);
       }, 140);
@@ -3049,7 +3072,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
         windowSettleTimerRef.current = null;
       }
     };
-  }, [isPaginated, maintainTextWindow, scheduleScrollProgress, scrollToSpread]);
+  }, [fitTailColumn, isPaginated, maintainTextWindow, scheduleScrollProgress, scrollToSpread]);
 
   const interactionFromRange = useCallback((
     range: Range,
@@ -3594,6 +3617,9 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
           })}
         </section>,
       );
+    }
+    if (isPaginated && textWindow.hi === segments.length - 1) {
+      out.push(<div key="tail" ref={tailColumnRef} aria-hidden="true" data-text-window-tail="" style={{ height: 0, breakBefore: "auto" }} />);
     }
     return out;
   }, [
