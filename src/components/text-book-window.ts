@@ -183,3 +183,39 @@ export function unindentedBlockStarts(chunks: ReadonlyArray<{ blocks: readonly T
   });
   return out;
 }
+
+/**
+ * The columns a paginated scroller holds, and the last spread it can show
+ * whole. WebKit's scroll width stops at the last column's text, a padding
+ * short of its page, and on a two-page spread an odd number of columns ends
+ * half a spread short besides: a turn or the settle snap aimed past the last
+ * whole spread lands back on it, or a padding off. The width is a column's
+ * multiple only to a pixel or so, hence the rounding.
+ */
+export function paginatedSpreads(
+  scrollWidth: number,
+  clientWidth: number,
+  pageColumns: number,
+): { columns: number; lastReachable: number } {
+  const viewport = Math.max(1, clientWidth);
+  return {
+    columns: Math.max(pageColumns, Math.round(scrollWidth / (viewport / pageColumns))),
+    lastReachable: Math.max(0, Math.floor((scrollWidth - viewport + 1) / viewport)),
+  };
+}
+
+/**
+ * Whether the block that closes the book should start a column of its own so
+ * the last spread is whole: on a two-page spread, after an odd number of
+ * columns. `tailShown` says whether `scrollWidth` already counts that column.
+ */
+export function needsTailColumn(
+  scrollWidth: number,
+  clientWidth: number,
+  pageColumns: number,
+  tailShown: boolean,
+): boolean {
+  if (pageColumns !== 2) return false;
+  const { columns } = paginatedSpreads(scrollWidth, clientWidth, pageColumns);
+  return (columns - (tailShown ? 1 : 0)) % 2 === 1;
+}

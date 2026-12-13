@@ -6,7 +6,9 @@ import {
   buildTextBookSegments,
   chapterSegmentRange,
   desiredTextBookWindow,
+  needsTailColumn,
   nextTextBookWindow,
+  paginatedSpreads,
   segmentIndexAtOffset,
   unindentedBlockStarts,
 } from "../src/components/text-book-window.ts";
@@ -127,4 +129,109 @@ test("first-line indents are decided exactly as the whole-book renderer decided 
   assert.deepEqual([...unindentedBlockStarts(chunks)].sort((a, b) => a - b), [6, 45]);
   const noHeading = [{ blocks: [block("paragraph", 0, 10), block("paragraph", 11, 10)] }];
   assert.deepEqual([...unindentedBlockStarts(noHeading)], [0]);
+});
+
+/**
+ * A two-page paginated scroller as WebKit lays it out (measured in the Tart
+ * VM: 42 columns of 720px scroll 30211px wide): the scroll width stops at the
+ * last column's text, a padding short of its page, rounded down to a whole
+ * pixel, and `scrollTo` clamps. Turns and the settle snap run as
+ * `TextBookReader` runs them. `tail` is the fix: the block that closes the
+ * book starts a column of its own when `needsTailColumn` says so.
+ */
+function twoPageScroller(contentColumns: number, tail: boolean, clientWidth = 1440) {
+  const slot = clientWidth / 2;
+  const padding = 29;
+  let tailShown = false;
+  let scrollLeft = 0;
+  const scrollWidth = () => Math.floor((contentColumns + (tailShown ? 1 : 0)) * slot - padding);
+  const scrollTo = (left: number) => {
+    scrollLeft = Math.min(Math.max(0, left), Math.max(0, scrollWidth() - clientWidth));
+  };
+  const fit = () => {
+    if (tail) tailShown = needsTailColumn(scrollWidth(), clientWidth, 2, tailShown);
+  };
+  const scrollToSpread = (spread: number) => {
+    const maximum = Math.max(0, Math.ceil(scrollWidth() / clientWidth) - 1);
+    scrollTo(Math.min(maximum, Math.max(0, spread)) * clientWidth);
+  };
+  const turn = (direction: -1 | 1) => {
+    fit();
+    scrollToSpread(Math.round(scrollLeft / clientWidth) + direction);
+    // The 140 ms settle snap.
+    fit();
+    scrollToSpread(Math.round(scrollLeft / clientWidth));
+  };
+  /** The content columns whose text is wholly on screen. */
+  const visible = () => {
+    const out: number[] = [];
+    for (let column = 0; column < contentColumns; column += 1) {
+      const left = column * slot + padding - scrollLeft;
+      if (left >= -1 && left + slot - 2 * padding <= clientWidth + 1) out.push(column);
+    }
+    return out;
+  };
+  return { turn, visible, scrollLeft: () => scrollLeft, clientWidth, padding };
+}
+
+test("two pages a screen, an odd number of columns: the last page is reached and turning back retraces", () => {
+  for (const clientWidth of [1440, 1185]) {
+    for (const columns of [3, 7, 9, 15, 23, 43]) {
+      // The bug: the scroller ends half a spread short, the snap rounds it
+      // back to the spread before, and the last column never shows.
+      const before = twoPageScroller(columns, false, clientWidth);
+      for (let step = 0; step < columns; step += 1) before.turn(1);
+      assert.ok(!before.visible().includes(columns - 1), `${columns} columns: the bug model reproduces`);
+      assert.equal(before.scrollLeft(), ((columns - 3) / 2) * clientWidth);
+
+      const scroller = twoPageScroller(columns, true, clientWidth);
+      const forward: number[][] = [scroller.visible()];
+      for (let step = 0; step < columns; step += 1) {
+        scroller.turn(1);
+        forward.push(scroller.visible());
+      }
+      const spreads = (columns + 1) / 2;
+      assert.deepEqual(forward[spreads - 1], [columns - 1], `${columns} columns: the last page shows, alone on its spread`);
+      // Where an even book's last spread lands too: a padding short of whole.
+      assert.ok(Math.abs(scroller.scrollLeft() - (spreads - 1) * clientWidth) <= scroller.padding + 1);
+      // Turning on at the end stays there.
+      assert.deepEqual(forward[forward.length - 1], [columns - 1]);
+      // Back to the start through the same spreads, each page on its side.
+      for (let spread = spreads - 2; spread >= 0; spread -= 1) {
+        scroller.turn(-1);
+        assert.deepEqual(scroller.visible(), [spread * 2, spread * 2 + 1], `${columns} columns: back to spread ${spread}`);
+        assert.equal(scroller.scrollLeft(), spread * clientWidth);
+      }
+    }
+  }
+});
+
+test("an even number of columns, or one page a screen, adds no empty page", () => {
+  for (const columns of [2, 4, 12, 42]) {
+    const before = twoPageScroller(columns, false);
+    const after = twoPageScroller(columns, true);
+    for (let step = 0; step < columns; step += 1) {
+      before.turn(1);
+      after.turn(1);
+      assert.equal(after.scrollLeft(), before.scrollLeft(), `${columns} columns: turns land where they did`);
+    }
+    assert.deepEqual(after.visible(), [columns - 2, columns - 1]);
+  }
+  assert.equal(needsTailColumn(9 * 800 - 29, 800, 1, false), false);
+  // Once shown, the empty column is counted out again: no flip-flop.
+  assert.equal(needsTailColumn(44 * 720 - 29, 1440, 2, true), true);
+  assert.equal(needsTailColumn(44 * 720 - 29, 1440, 2, false), false);
+  assert.equal(needsTailColumn(43 * 720 - 29, 1440, 2, false), true);
+});
+
+test("mid-book, a turn onto a spread the scroller cannot show whole grows the window first", () => {
+  // Measured in the Tart VM: 43 columns of 720px scroll 30931px wide.
+  assert.deepEqual(paginatedSpreads(43 * 720 - 29, 1440, 2), { columns: 43, lastReachable: 20 });
+  // Even, but a padding short: spread 20 cannot be shown whole either.
+  assert.deepEqual(paginatedSpreads(42 * 720 - 29, 1440, 2), { columns: 42, lastReachable: 19 });
+  assert.deepEqual(paginatedSpreads(42 * 720, 1440, 2), { columns: 42, lastReachable: 20 });
+  assert.deepEqual(paginatedSpreads(Math.floor(9 * (1185 / 2)), 1185, 2), { columns: 9, lastReachable: 3 });
+  // Narrower than a screen still holds one spread.
+  assert.deepEqual(paginatedSpreads(1185, 1185, 2), { columns: 2, lastReachable: 0 });
+  assert.deepEqual(paginatedSpreads(7 * 800 - 29, 800, 1), { columns: 7, lastReachable: 5 });
 });
