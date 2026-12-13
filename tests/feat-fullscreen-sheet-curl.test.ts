@@ -501,6 +501,25 @@ function buildFullscreenHarnessHtml(): string {
     outerFooter.style.visibility = active ? 'hidden' : '';
   });
 
+  // Once switched on, a host like Reader.tsx: \`relocate\` re-renders the
+  // outer footer a task later (React), then hands the sheet the new texts
+  // (its effect). The texts name the page so a stale copy is easy to tell.
+  let hostOn = false;
+  const footerFor = page => '全书 4% · 第 ' + page + ' 页';
+  const outerFooterText = document.getElementById('outer-footer-text');
+  paginator.addEventListener('relocate', () => {
+    if (!hostOn) return;
+    setTimeout(() => {
+      const page = paginator.page;
+      outerFooterText.textContent = footerFor(page);
+      paginator.setSheetMarginals({
+        footerCurrent: footerFor(page),
+        footerNext: footerFor(page + 1),
+        footerPrev: footerFor(page - 1),
+      });
+    }, 0);
+  });
+
   paginator.setSheetMarginals({
     header: 'Chapter 3 · The Sea Wall',
     footerCurrent: '全书 4% · 本章还剩 7 页',
@@ -589,6 +608,7 @@ function buildFullscreenHarnessHtml(): string {
         topHeaderText: topHeader.textContent,
         topFooterText: topFooter.textContent,
         underFooterText: underFooter.textContent,
+        topFooterPainted: getComputedStyle(topFooter).visibility === 'visible',
         leftIconHasSvg: Boolean(topLeftIcon.querySelector('svg')),
         rightIconHasSvg: Boolean(topRightIcon.querySelector('svg')),
         bleedRightIconHasSvg: Boolean(bleedRightIcon.querySelector('svg')),
@@ -606,6 +626,23 @@ function buildFullscreenHarnessHtml(): string {
         ),
       };
     },
+    // Every printed running head / foot the curl layers carry that the
+    // browser would paint right now. At rest this must be empty: the outer
+    // chrome is the only copy on screen, and a leftover sheet copy (with the
+    // text of the last curl) overprints it with stale numbers.
+    paintedSheetMarginals() {
+      const sr = window.__getShadow(paginator);
+      const ids = [
+        'curl-under-header', 'curl-under-footer',
+        'curl-top-header', 'curl-top-footer',
+        'curl-bleed-header', 'curl-bleed-footer',
+        'curl-under-left-icon', 'curl-top-left-icon',
+      ];
+      return ids.filter(id => {
+        const el = sr.getElementById(id);
+        return el && getComputedStyle(el).visibility === 'visible';
+      });
+    },
     async resetAndInspect() {
       paginator.snapToAlignedPage();
       await waitFrames(3);
@@ -614,6 +651,59 @@ function buildFullscreenHarnessHtml(): string {
         outerHeaderVis: outerHeader.style.visibility,
         outerFooterVis: outerFooter.style.visibility,
         curlEvents: [...curlEvents],
+        paintedSheetMarginals: this.paintedSheetMarginals(),
+      };
+    },
+    async startHost() {
+      hostOn = true;
+      const page = paginator.page;
+      outerFooterText.textContent = footerFor(page);
+      paginator.setSheetMarginals({
+        footerCurrent: footerFor(page),
+        footerNext: footerFor(page + 1),
+        footerPrev: footerFor(page - 1),
+      });
+      await waitFrames(2);
+    },
+    async turnAndInspect(dir) {
+      const startPage = paginator.page;
+      const sr = window.__getShadow(paginator);
+      const underFooter = sr.getElementById('curl-under-footer');
+      // What the footer corner shows on each frame of the turn and after it.
+      const frames = [];
+      let sampling = true;
+      const sample = () => {
+        if (!sampling) return;
+        const curl = paginator.hasAttribute('data-curl-active');
+        const outerShown = getComputedStyle(outerFooter).visibility === 'visible';
+        frames.push({
+          curl,
+          outer: outerShown ? outerFooterText.textContent : null,
+          under: getComputedStyle(underFooter).visibility === 'visible' ? underFooter.textContent : null,
+          sheet: this.paintedSheetMarginals(),
+        });
+        requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+      // A full animated curl turn, as a tap or key gives it.
+      await (dir > 0 ? paginator.next() : paginator.prev());
+      await waitFrames(12);
+      sampling = false;
+      const endPage = paginator.page;
+      const firstOuter = frames.findIndex((f, i) => i > 0 && f.outer !== null && frames[i - 1].outer === null);
+      return {
+        moved: endPage - startPage,
+        curlActiveAttr: paginator.hasAttribute('data-curl-active'),
+        outerFooterVis: outerFooter.style.visibility,
+        paintedSheetMarginals: this.paintedSheetMarginals(),
+        expected: footerFor(endPage),
+        // The outer footer's text on the frame it comes back.
+        outerBack: firstOuter >= 0 ? frames[firstOuter].outer : null,
+        // Frames, after the curl let go, with a sheet copy still painted.
+        doubled: frames.filter(f => !f.curl && f.sheet.length > 0).length,
+        // Frames with neither the outer footer nor the under page's showing.
+        blank: frames.filter(f => f.outer === null && f.under === null && f.curl).length,
+        frames: frames.length,
       };
     },
     async switchToCoverAndCheckCleanup() {
@@ -623,6 +713,7 @@ function buildFullscreenHarnessHtml(): string {
       return {
         bleedIframeCount: sr.getElementById('curl-bleed-track').querySelectorAll('iframe').length,
         curlActiveAttr: paginator.hasAttribute('data-curl-active'),
+        paintedSheetMarginals: this.paintedSheetMarginals(),
       };
     },
   };
@@ -756,6 +847,7 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
       topHeaderText: string;
       topFooterText: string;
       underFooterText: string;
+      topFooterPainted: boolean;
       leftIconHasSvg: boolean;
       rightIconHasSvg: boolean;
       bleedRightIconHasSvg: boolean;
@@ -781,6 +873,7 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
     assert.equal(fwd.topHeaderText, "Chapter 3 · The Sea Wall");
     assert.equal(fwd.topFooterText, "全书 4% · 本章还剩 7 页");
     assert.equal(fwd.underFooterText, "全书 4% · 本章还剩 6 页");
+    assert.equal(fwd.topFooterPainted, true, "mid-curl the top sheet carries the footer the outer one handed off");
     assert.equal(fwd.leftIconHasSvg, true, "narrow sheet top header must render ArrowLeft SVG");
     assert.equal(fwd.rightIconHasSvg, true, "narrow sheet top header must render AiMark SVG");
     assert.equal(fwd.bleedRightIconHasSvg, true, "narrow bleed layer must include AiMark SVG");
@@ -791,10 +884,16 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
       curlActiveAttr: boolean;
       outerHeaderVis: string;
       outerFooterVis: string;
+      paintedSheetMarginals: string[];
     }>(`window.__CURL_TEST__.resetAndInspect()`);
     assert.equal(afterFwdReset.curlActiveAttr, false);
     assert.equal(afterFwdReset.outerHeaderVis, "");
     assert.equal(afterFwdReset.outerFooterVis, "");
+    assert.deepEqual(
+      afterFwdReset.paintedSheetMarginals,
+      [],
+      "at rest no curl-layer running head/foot may paint over the outer chrome",
+    );
 
     // 2. Backward 40% pull from left spine: prev page footer on top sheet, current page footer stationary underneath!
     const bwd = await cdp.eval<{
@@ -813,14 +912,52 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
     assert.equal(bwd.topFooterText, "全书 4% · 本章还剩 8 页");
     assert.equal(bwd.underFooterText, "全书 4% · 本章还剩 7 页");
 
-    await cdp.eval(`window.__CURL_TEST__.resetAndInspect()`);
+    const afterBwdReset = await cdp.eval<{ paintedSheetMarginals: string[] }>(
+      `window.__CURL_TEST__.resetAndInspect()`,
+    );
+    assert.deepEqual(afterBwdReset.paintedSheetMarginals, []);
+
+    // 2b. Whole animated curl turns, forward and back: once each lands the
+    //     only footer on screen is the outer one. A leftover sheet footer
+    //     overprinted it with the numbers of the last curl (7% / 17 页
+    //     over 8% / 10 页 on maple's iPhone, 2026-12-13).
+    //     The outer footer also comes back already reading the new page:
+    //     until the host has heard `relocate` the under page's printed
+    //     footer stays up, so the corner never flicks new -> old -> new.
+    await cdp.eval(`window.__CURL_TEST__.startHost()`);
+    for (const dir of [1, 1, -1, 1, -1, -1]) {
+      const turned = await cdp.eval<{
+        moved: number;
+        curlActiveAttr: boolean;
+        outerFooterVis: string;
+        paintedSheetMarginals: string[];
+        expected: string;
+        outerBack: string | null;
+        doubled: number;
+        blank: number;
+        frames: number;
+      }>(`window.__CURL_TEST__.turnAndInspect(${dir})`);
+      const label = dir > 0 ? "forward" : "backward";
+      assert.equal(turned.moved, dir, `curl turn ${dir} should move one page`);
+      assert.equal(turned.curlActiveAttr, false);
+      assert.equal(turned.outerFooterVis, "");
+      assert.deepEqual(
+        turned.paintedSheetMarginals,
+        [],
+        `after a ${label} curl turn no sheet copy of the footer may stay painted`,
+      );
+      assert.equal(turned.doubled, 0, `${label}: a sheet footer painted beside the outer one`);
+      assert.equal(turned.outerBack, turned.expected, `${label}: the outer footer came back with stale numbers`);
+      assert.equal(turned.blank, 0, `${label}: the footer corner went blank during the handoff`);
+    }
 
     // 3. Switching away to cover tears down #curlBleedIframe cleanly.
-    const cleanup = await cdp.eval<{ bleedIframeCount: number; curlActiveAttr: boolean }>(
+    const cleanup = await cdp.eval<{ bleedIframeCount: number; curlActiveAttr: boolean; paintedSheetMarginals: string[] }>(
       `window.__CURL_TEST__.switchToCoverAndCheckCleanup()`,
     );
     assert.equal(cleanup.bleedIframeCount, 0);
     assert.equal(cleanup.curlActiveAttr, false);
+    assert.deepEqual(cleanup.paintedSheetMarginals, [], "no curl running head/foot survives a switch to cover");
   } finally {
     cdp?.close();
     if (chrome) {

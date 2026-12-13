@@ -1654,6 +1654,13 @@ export class Paginator extends HTMLElement {
     #curlPalette = null
     #activeCurlYRatio = null
     #curlActive = false
+    // LANTERN: after a curl lands on a new page the outer footer still
+    // carries the old page's numbers until the host hears `relocate` and
+    // re-renders. Until then the under page's printed footer (already the new
+    // page's) stays up and `curl-state` stays active, so the corner never
+    // flicks new -> old -> new. `{ timer, relocated }` while held.
+    #curlMarginalHold = null
+    #curlHoldOnClear = false
     #sheetMetrics = null
     #sheetMarginals = {
         header: '',
@@ -2347,6 +2354,9 @@ export class Paginator extends HTMLElement {
         }
         this.#installCurlHeaderIcons()
         this.#applySheetMarginalStyles()
+        // The host re-rendered for the page the curl landed on: its own
+        // footer now reads right, so hand the corner back in this same task.
+        if (this.#curlMarginalHold?.relocated) this.#releaseCurlMarginalHold()
     }
     #applySheetMarginalStyles() {
         if (!this.#top) return
@@ -2517,10 +2527,36 @@ export class Paginator extends HTMLElement {
         this.#teardownCurlBleedMirror()
         this.#clearCurlLayers()
     }
+    #releaseCurlMarginalHold() {
+        const hold = this.#curlMarginalHold
+        if (!hold) return
+        this.#curlMarginalHold = null
+        clearTimeout(hold.timer)
+        if (this.#curlUnderMarginals) this.#curlUnderMarginals.style.visibility = 'hidden'
+        this.#setCurlActive(false)
+    }
     #clearCurlLayers() {
         this.#activeCurlYRatio = null
-        this.#setCurlActive(false)
-        if (this.#curlUnderMarginals) this.#curlUnderMarginals.style.visibility = 'hidden'
+        const holdMarginals = this.#curlHoldOnClear && this.#curlActive
+            && this.#curlUnderMarginals?.style.visibility === 'visible'
+        this.#curlHoldOnClear = false
+        if (this.#curlMarginalHold) {
+            clearTimeout(this.#curlMarginalHold.timer)
+            this.#curlMarginalHold = null
+        }
+        if (holdMarginals) {
+            // Fallback for a host that never answers with new marginals.
+            const hold = { relocated: false, timer: 0 }
+            hold.timer = setTimeout(() => {
+                if (this.#curlMarginalHold === hold) this.#releaseCurlMarginalHold()
+            }, 600)
+            this.#curlMarginalHold = hold
+        } else {
+            this.#setCurlActive(false)
+            if (this.#curlUnderMarginals) this.#curlUnderMarginals.style.visibility = 'hidden'
+        }
+        // Inherit (hidden) from #curl-sheet-top below; never left `visible`.
+        if (this.#curlTopMarginals) this.#curlTopMarginals.style.visibility = ''
         if (this.#curlUnderShadow) this.#curlUnderShadow.style.visibility = 'hidden'
         if (this.#curlUnderShadowBar) {
             this.#curlUnderShadowBar.style.opacity = '0'
@@ -3252,6 +3288,10 @@ export class Paginator extends HTMLElement {
         const topPageOffset = dir > 0 ? curScroll : curScroll - size
         const viewWidth = Number.parseFloat(moved.style.width) || this.#container.scrollWidth
 
+        if (this.#curlMarginalHold) {
+            clearTimeout(this.#curlMarginalHold.timer)
+            this.#curlMarginalHold = null
+        }
         this.#setCurlActive(true)
 
         // Sync printed running header & footer on both full-screen sheets and bleed-through.
@@ -3279,7 +3319,13 @@ export class Paginator extends HTMLElement {
                 this.#curlBleedFooter.textContent = topFooterText
             }
             if (this.#curlUnderMarginals) this.#curlUnderMarginals.style.visibility = 'visible'
-            if (this.#curlTopMarginals) this.#curlTopMarginals.style.visibility = 'visible'
+            // LANTERN: the top sheet's running head/foot is a child of
+            // #curl-sheet-top and must only ever inherit its visibility. An
+            // explicit `visible` here beats the parent's `hidden` (CSS lets a
+            // visible child of a hidden box paint), so once #clearCurlLayers
+            // hid the sheet these kept painting the last curl's numbers over
+            // the outer footer: 7% / 17 页 over 8% / 10 页 (2026-12-13).
+            if (this.#curlTopMarginals) this.#curlTopMarginals.style.visibility = ''
         } else {
             if (this.#curlUnderMarginals) this.#curlUnderMarginals.style.visibility = 'hidden'
             if (this.#curlTopMarginals) this.#curlTopMarginals.style.visibility = 'hidden'
@@ -3876,7 +3922,12 @@ export class Paginator extends HTMLElement {
                         cancelAnimationFrame(rafId)
                         rafId = 0
                     }
+                    // A turn that lands on another page keeps the new page's
+                    // printed footer up until the host has caught up; a
+                    // snap-back lands where the outer footer already is.
+                    this.#curlHoldOnClear = targetOffset !== curScroll
                     land()
+                    this.#curlHoldOnClear = false
                     resolve()
                 }
                 this.#settleScrollAnim = settle
@@ -4090,6 +4141,7 @@ export class Paginator extends HTMLElement {
             detail.size = 1
         }
         this.#lastRelocate = { index, pages: this.pages, page: this.page }
+        if (this.#curlMarginalHold) this.#curlMarginalHold.relocated = true
         this.dispatchEvent(new CustomEvent('relocate', { detail }))
     }
     async #display(promise) {
