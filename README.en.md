@@ -4,7 +4,7 @@
 
 # Lantern
 
-**An ebook reader for English books, with AI built in**
+**An e-reader for English originals, with instant lookup, translation and AI help.**
 
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-555?style=flat-square)](#download)
 [![Release](https://img.shields.io/github/v/release/OA-Creation/lantern?style=flat-square&color=1f6feb&label=release)](https://github.com/OA-Creation/lantern/releases/latest)

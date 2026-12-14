@@ -4,7 +4,7 @@
 
 # Lantern
 
-**带 AI 的英语原著阅读器**
+**为英语原著而生的阅读器，查词、翻译、问 AI，让读原著更轻松**
 
 [![Platform](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20%7C%20Windows%20%7C%20iOS%20%7C%20Android-555?style=flat-square)](#下载)
 [![Release](https://img.shields.io/github/v/release/OA-Creation/lantern?style=flat-square&color=1f6feb&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/OA-Creation/lantern/releases/latest)
