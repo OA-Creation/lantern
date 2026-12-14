@@ -73,3 +73,54 @@ export function sheetDetentZone(visibleHeight: number, containerHeight: number):
   const half = containerHeight * HALF_FRACTION;
   return visibleHeight > (half + containerHeight) / 2 ? "full" : "half";
 }
+
+export interface SheetScrimDismissInput {
+  readonly phase: "pointerdown" | "click";
+  readonly coarsePointer: boolean;
+  readonly open: boolean;
+  readonly onScrim: boolean;
+  /** True when the press began inside the sheet panel rather than on the scrim. */
+  readonly startedInsideSheet: boolean;
+}
+
+/**
+ * Decides whether a scrim event should dismiss `BottomSheet`.
+ *
+ * On desktop (`coarsePointer: false`), pressing the scrim dismisses immediately
+ * on `pointerdown` as before. On touch (`coarsePointer: true`), dismissing on
+ * `pointerdown` lets the closing scrim go `pointer-events-none` before finger
+ * lift, so WebKit delivers the trailing `click` straight to the book text
+ * underneath; waiting for `click` consumes the tap on the scrim itself.
+ */
+export function shouldDismissSheetOnScrimEvent({
+  phase,
+  coarsePointer,
+  open,
+  onScrim,
+  startedInsideSheet,
+}: SheetScrimDismissInput): boolean {
+  if (!open || !onScrim) return false;
+  if (!coarsePointer) return phase === "pointerdown";
+  return phase === "click" && !startedInsideSheet;
+}
+
+export interface SheetCloseShieldInput {
+  readonly coarsePointer: boolean;
+  readonly closing: boolean;
+  /** True while a touch that began during `closing` has not finished its `click`. */
+  readonly shieldHolding: boolean;
+}
+
+/**
+ * On coarse pointers, keeps a transparent tap shield over the viewport while
+ * the sheet animates out (and until any press started mid-exit finishes) so no
+ * tap during dismissal falls through to the reader underneath. Fine pointers
+ * keep non-blocking exits unchanged.
+ */
+export function shouldShowSheetCloseShield({
+  coarsePointer,
+  closing,
+  shieldHolding,
+}: SheetCloseShieldInput): boolean {
+  return coarsePointer && (closing || shieldHolding);
+}

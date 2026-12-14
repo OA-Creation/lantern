@@ -161,30 +161,75 @@
       await hold("reader-turned");
 
       // 4. Tap a word: on a phone the tap opens the word menu (role="menu", with
-      // a dictionary glance); a sheet or card counts too.
-      const doc = frames().find((d) => d.body.textContent.trim().length > 0);
-      const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
-      const frameRect = doc.defaultView.frameElement.getBoundingClientRect();
+      // a dictionary glance); a sheet or card counts too. Stay clear of the
+      // outer 18% left/right edge page-turn strips (EDGE_PAGE_TURN_RATIO).
+      const readerRect = view()?.getBoundingClientRect();
+      const boxLeft = readerRect && readerRect.width > 0 ? readerRect.left : 0;
+      const boxWidth = readerRect && readerRect.width > 0 ? readerRect.width : innerWidth;
+      const minHostX = boxLeft + boxWidth * 0.22;
+      const maxHostX = boxLeft + boxWidth * 0.78;
       let picked = null;
-      for (let node = walker.nextNode(); node && !picked; node = walker.nextNode()) {
-        const re = /\b[a-z]{7,}\b/g;
-        for (let match = re.exec(node.data); match && !picked; match = re.exec(node.data)) {
-          const range = doc.createRange();
-          range.setStart(node, match.index);
-          range.setEnd(node, match.index + match[0].length);
-          const rect = range.getClientRects()[0];
-          if (!rect || rect.width === 0) continue;
-          const hostX = frameRect.left + rect.left + rect.width / 2;
-          if (hostX < innerWidth * 0.1 || hostX > innerWidth * 0.9) continue; // on this page, not the next
-          picked = { word: match[0], x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, element: node.parentElement };
+      for (const doc of frames()) {
+        if (picked || !doc.body.textContent.trim()) continue;
+        const frameEl = doc.defaultView?.frameElement;
+        if (!frameEl) continue;
+        const frameRect = frameEl.getBoundingClientRect();
+        const layoutWidth = doc.defaultView.innerWidth || doc.documentElement.clientWidth || 0;
+        const layoutHeight = doc.defaultView.innerHeight || doc.documentElement.clientHeight || 0;
+        const scaleX = frameRect.width > 0 && layoutWidth > 0 ? frameRect.width / layoutWidth : 1;
+        const scaleY = frameRect.height > 0 && layoutHeight > 0 ? frameRect.height / layoutHeight : 1;
+        const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node && !picked; node = walker.nextNode()) {
+          if (node.parentElement?.closest?.('a, button, [role="button"]')) continue;
+          const re = /\b[a-z]{7,}\b/g;
+          for (let match = re.exec(node.data); match && !picked; match = re.exec(node.data)) {
+            const range = doc.createRange();
+            range.setStart(node, match.index);
+            range.setEnd(node, match.index + match[0].length);
+            const rect = range.getClientRects()[0];
+            if (!rect || rect.width === 0 || rect.height === 0) continue;
+            const cx = rect.left + rect.width / 2;
+            const cy = rect.top + rect.height / 2;
+            const hostX = frameRect.left + cx * scaleX;
+            const hostY = frameRect.top + cy * scaleY;
+            if (hostX < minHostX || hostX > maxHostX) continue; // middle reading band, outside 18% edge turn strips
+            if (hostY < 40 || hostY > innerHeight - 40) continue;
+            picked = { doc, word: match[0], x: cx, y: cy, hostX, hostY, element: node.parentElement };
+          }
         }
       }
       report.notes.tappedWord = picked?.word ?? null;
+      report.notes.tappedPoint = picked ? { hostX: Math.round(picked.hostX), hostY: Math.round(picked.hostY) } : null;
       const before4 = document.querySelectorAll('[role="menu"], [role="dialog"], [role="region"]').length;
       if (picked) {
-        const view = doc.defaultView;
-        const at = { bubbles: true, cancelable: true, composed: true, view, clientX: picked.x, clientY: picked.y, button: 0, detail: 1 };
-        picked.element.dispatchEvent(new view.MouseEvent("click", at));
+        const frameWin = picked.doc.defaultView;
+        const pointerAt = {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: frameWin,
+          pointerId: 1,
+          pointerType: "touch",
+          isPrimary: true,
+          clientX: picked.x,
+          clientY: picked.y,
+          button: 0,
+        };
+        const clickAt = {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: frameWin,
+          clientX: picked.x,
+          clientY: picked.y,
+          button: 0,
+          detail: 1,
+        };
+        if (typeof frameWin.PointerEvent === "function") {
+          picked.element.dispatchEvent(new frameWin.PointerEvent("pointerdown", pointerAt));
+          picked.element.dispatchEvent(new frameWin.PointerEvent("pointerup", pointerAt));
+        }
+        picked.element.dispatchEvent(new frameWin.MouseEvent("click", clickAt));
       }
       const cards = () => [...document.querySelectorAll('[role="menu"], [role="dialog"], [role="region"]')];
       const card = await waitFor(() => cards().length > before4 && cards().at(-1), "the word's card", 20_000).catch(() => null);
