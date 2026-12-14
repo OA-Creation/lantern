@@ -1157,5 +1157,5 @@ function WorkspacePane({ children }: { children: ReactNode }) {
     void el.offsetWidth;
     el.classList.add("motion-workspace");
   }, []);
-  return <div ref={ref} className="flex min-w-0 flex-1">{children}</div>;
+  return <div ref={ref} data-workspace-pane className="flex min-w-0 flex-1">{children}</div>;
 }
