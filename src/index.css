@@ -1989,7 +1989,7 @@ html::view-transition-new(reader-page) {
  * from `rehypeInkReveal`; this only says what one span does.
  *
  * Opacity and filter only: no movement, so the line never jitters while the
- * next word is still sharpening beside it.
+ * next word is still sharpening beside it. Phones drop the blur (below).
  */
 .ai-ink {
   animation: ai-ink var(--motion-base) var(--ease-out-soft) backwards;
@@ -1998,6 +1998,22 @@ html::view-transition-new(reader-page) {
 @keyframes ai-ink {
   from { opacity: 0; filter: blur(4px); }
   to { opacity: 1; filter: blur(0); }
+}
+
+/*
+ * On a phone the units fade in on opacity alone. A blur filter on every word
+ * of a streaming answer is a per-frame filter pass for each one, which drops
+ * frames on a phone's GPU (motion rule: no per-frame `filter`); the fade keeps
+ * the same timing and stagger, so the answer still lands as one soft wave.
+ */
+@media (pointer: coarse) {
+  .ai-ink {
+    animation-name: ai-ink-fade;
+  }
+}
+
+@keyframes ai-ink-fade {
+  from { opacity: 0; }
 }
 
 /*

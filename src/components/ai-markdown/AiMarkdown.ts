@@ -8,7 +8,7 @@
 // sanitising pipeline — raw HTML is never parsed, URL schemes go through the
 // same transform the chat pipeline already used — and the remark plugins only
 // rearrange mdast nodes, so no marker can smuggle markup in.
-import { createContext, createElement as h, useContext, useState, type ReactNode } from "react";
+import { createContext, createElement as h, memo, useContext, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Info } from "../icons.ts";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
@@ -30,7 +30,8 @@ import {
   type LanternMarksOptions,
 } from "./plugins.ts";
 import { AI_PROSE_CHAT, AI_PROSE_COMPACT, ANSWER_LEAD_CLASS } from "./prose.ts";
-import { newInkMemory, rehypeBlockReveal, rehypeInkReveal } from "./ink-reveal.ts";
+import { newInkMemory, rehypeBlockReveal, rehypeInkReveal, type InkMemory } from "./ink-reveal.ts";
+import { newStreamBlockCache, splitStreamBlocks, type StreamBlockCache } from "./stream-blocks.ts";
 import { settleStreamingTail } from "./streaming-tail.ts";
 
 export type AiProseSize = "chat" | "compact";
@@ -168,6 +169,52 @@ export interface AiMarkdownProps {
   className?: string;
 }
 
+const REMARK_PLUGINS_BASE = [remarkGfm, remarkLanternAlerts] as const;
+
+interface MarkdownPassProps {
+  text: string;
+  size: AiProseSize;
+  inline: boolean;
+  highlightTerm?: string;
+  sources?: CitedSource[];
+  quotes?: QuotedSource[];
+  /** Ink timing for this text while it streams; absent once settled. */
+  ink?: InkMemory;
+}
+
+/** One react-markdown pass over `text`: the whole answer, or one streamed block. */
+function MarkdownPass({ text, size, inline, highlightTerm, sources, quotes, ink }: MarkdownPassProps) {
+  let source = text;
+  if (sources?.length) source = markdownWithCitationLinks(source, sources);
+  if (quotes?.length) source = markdownWithQuoteLinks(source, quotes);
+  const marksOptions: LanternMarksOptions = { highlightTerm };
+  return h(Markdown, {
+    remarkPlugins: [...REMARK_PLUGINS_BASE, [remarkLanternMarks, marksOptions]],
+    rehypePlugins: ink ? [...(inline ? [] : [rehypeBlockReveal]), [rehypeInkReveal, { memory: ink }]] : [],
+    urlTransform: citationUrlTransform,
+    components: size === "chat" ? CHAT_COMPONENTS : COMPACT_COMPONENTS,
+    ...(inline ? { allowedElements: INLINE_ELEMENTS, unwrapDisallowed: true } : {}),
+    children: source,
+  });
+}
+
+// A finished block of a streaming answer. Its props stop changing once it is
+// finished, so memo keeps React from re-running its markdown parse on every
+// streamed frame; only the tail block is parsed again.
+const StreamedBlock = memo(MarkdownPass);
+
+/** What one streaming answer keeps across its renders. */
+interface StreamState {
+  streaming: boolean;
+  /** Ink timing per block, by block position. */
+  inks: InkMemory[];
+  blocks: StreamBlockCache;
+}
+
+function newStreamState(streaming: boolean): StreamState {
+  return { streaming, inks: [], blocks: newStreamBlockCache() };
+}
+
 export default function AiMarkdown({
   children,
   size,
@@ -181,19 +228,53 @@ export default function AiMarkdown({
   quoteLabel,
   className,
 }: AiMarkdownProps) {
-  // Per-unit reveal timing for the answer now streaming; see ink-reveal.ts.
-  // A fresh list each time streaming starts, so the next answer through this
-  // surface staggers from its own first word.
-  const [ink, setInk] = useState(() => ({ streaming, memory: newInkMemory() }));
-  if (ink.streaming !== streaming) setInk({ streaming, memory: newInkMemory() });
+  // Per-unit reveal timing and the finished-block split for the answer now
+  // streaming; see ink-reveal.ts and stream-blocks.ts. Fresh each time
+  // streaming starts, so the next answer through this surface staggers from
+  // its own first word.
+  const [stream, setStream] = useState(() => newStreamState(streaming));
+  if (stream.streaming !== streaming) setStream(newStreamState(streaming));
 
-  let text = children;
-  if (streaming) text = settleStreamingTail(text);
-  if (sources?.length) text = markdownWithCitationLinks(text, sources);
-  if (quotes?.length) text = markdownWithQuoteLinks(text, quotes);
+  // Callers often pass a fresh empty array (`msg.sources ?? []`) on every chunk;
+  // normalising empty arrays to `undefined` keeps `StreamedBlock`'s memo from
+  // missing on every frame.
+  const activeSources = sources?.length ? sources : undefined;
+  const activeQuotes = quotes?.length ? quotes : undefined;
+  const context = useMemo<RenderContext>(
+    () => ({
+      size,
+      sources: activeSources,
+      onNavigateToSource,
+      quotes: activeQuotes,
+      onNavigateToQuote,
+      quoteLabel,
+    }),
+    [size, activeSources, onNavigateToSource, activeQuotes, onNavigateToQuote, quoteLabel],
+  );
+  const pass = { size, inline, highlightTerm, sources: activeSources, quotes: activeQuotes };
 
-  const marksOptions: LanternMarksOptions = { highlightTerm };
-  const context: RenderContext = { size, sources, onNavigateToSource, quotes, onNavigateToQuote, quoteLabel };
+  let body: ReactNode;
+  if (!streaming) {
+    body = h(MarkdownPass, { ...pass, text: children });
+  } else {
+    // While streaming, finished blocks render once each and only the tail is
+    // parsed again per frame. Inline fields are short and stay one pass. The
+    // blocks are siblings in one fragment, so the DOM is what one pass over
+    // the whole text would give.
+    const { blocks, tail } = inline
+      ? { blocks: [] as string[], tail: children }
+      : splitStreamBlocks(stream.blocks, children);
+    const inkFor = (index: number) => (stream.inks[index] ??= newInkMemory());
+    body = [
+      ...blocks.map((block, index) => h(StreamedBlock, { ...pass, key: index, text: block, ink: inkFor(index) })),
+      h(StreamedBlock, {
+        ...pass,
+        key: blocks.length,
+        text: settleStreamingTail(tail),
+        ink: inkFor(blocks.length),
+      }),
+    ];
+  }
 
   return h(
     "div",
@@ -202,13 +283,6 @@ export default function AiMarkdown({
         className ? ` ${className}` : ""
       }`,
     },
-    h(RenderContextProvider, { value: context }, h(Markdown, {
-      remarkPlugins: [remarkGfm, remarkLanternAlerts, [remarkLanternMarks, marksOptions]],
-      rehypePlugins: streaming ? [...(inline ? [] : [rehypeBlockReveal]), [rehypeInkReveal, { memory: ink.memory }]] : [],
-      urlTransform: citationUrlTransform,
-      components: size === "chat" ? CHAT_COMPONENTS : COMPACT_COMPONENTS,
-      ...(inline ? { allowedElements: INLINE_ELEMENTS, unwrapDisallowed: true } : {}),
-      children: text,
-    })),
+    h(RenderContextProvider, { value: context }, body),
   );
 }
