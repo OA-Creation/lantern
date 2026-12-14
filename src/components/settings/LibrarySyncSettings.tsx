@@ -14,6 +14,7 @@ import { SETTINGS_ROW_TEXT, SETTINGS_ROW, ROW_CONTROL_WIDTH, type SettingsProps 
 import { CELLULAR_CONSENT_SETTING_KEY, type CellularDownloadConsent } from "../../hooks/useBooks";
 import { createSettingsSaveFeedback, runSettingsSave } from "./settings-save-feedback";
 import { syncDataView, type UploadPausedReason } from "./sync-upload-status";
+import { relativeTime } from "../../hooks/useSyncActivity";
 import Spinner from "../ui/Spinner";
 import ProgressBar from "../ui/ProgressBar";
 
@@ -73,16 +74,13 @@ interface SyncDisableProgress {
   current: string | null;
 }
 
-function formatRelative(ts: number | null, now: number): string {
+function formatRelative(
+  ts: number | null,
+  now: number,
+  t: (key: string, values?: Record<string, unknown>) => string,
+): string {
   if (ts == null) return "—";
-  const diffSec = Math.max(0, Math.floor((now - ts) / 1000));
-  if (diffSec < 60) return `${diffSec}s ago`;
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  const diffDay = Math.floor(diffHr / 24);
-  return `${diffDay}d ago`;
+  return relativeTime(ts, now, t);
 }
 
 function platformIcon(platform: string) {
@@ -410,7 +408,7 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
           <>
             <p className="pt-2 text-caption text-text-muted">
               {t("settings.librarySync.lastSyncAt", {
-                time: formatRelative(status?.last_replay_at ?? null, now),
+                time: formatRelative(status?.last_replay_at ?? null, now, t),
               })}
             </p>
 
@@ -438,7 +436,7 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
                           </p>
                           <p className="text-caption text-text-muted">
                             {t("settings.librarySync.lastSeen", {
-                              time: formatRelative(p.last_seen, now),
+                              time: formatRelative(p.last_seen, now, t),
                             })}
                           </p>
                         </div>
