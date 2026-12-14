@@ -5,7 +5,10 @@ import { listenForSettingsChanged } from "../components/settings-events.ts";
 /**
  * Taptic feedback (H1 「克制纸感 · 关键节点轻触」):
  * - Markup opt-in via `data-haptic="light" | "medium" | "select" | "success" | "warning" | "error"`
- *   fires on primary `pointerdown` so feedback lands without waiting for lift + `click`.
+ *   fires on the primary `click`, i.e. when the tap commits. WebKit sends `click` only
+ *   after it has decided the touch was a tap, so a finger that lands on a book cover and
+ *   then scrolls the shelf, or a press that becomes a long-press, never buzzes. Never
+ *   fire on `pointerdown`: at that moment the touch may still turn into a scroll.
  * - Programmatic state crossings (sheet detent crossing, scrubber chapter ticks,
  *   500 ms long-press menu, vocab save & highlight toggle)
  *   call `triggerHaptic(kind)` directly.
@@ -41,8 +44,8 @@ export function hapticCommand(kind: string | null | undefined): { cmd: string; a
   }
 }
 
-/** Only a primary-button, primary-pointer press should fire a haptic pulse. */
-export function shouldFireHapticPointerDown(event: {
+/** Only a committed primary-button, primary-pointer tap should fire a haptic pulse. */
+export function shouldFireHapticOnCommit(event: {
   isPrimary?: boolean;
   button?: number;
 }): boolean {
@@ -85,9 +88,9 @@ export function installHaptics(): void {
   }).catch(() => {});
 
   document.addEventListener(
-    "pointerdown",
+    "click",
     (event) => {
-      if (!hapticsEnabled || !shouldFireHapticPointerDown(event)) return;
+      if (!hapticsEnabled || !shouldFireHapticOnCommit(event)) return;
       const command = hapticCommand(hapticTarget(event)?.dataset.haptic);
       // Feedback is garnish: a failed call must never surface or block the tap.
       if (command) invoke(command.cmd, command.args).catch(() => {});

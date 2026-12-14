@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { hapticCommand, hapticsEnabledFrom, shouldFireHapticPointerDown } from "../src/services/haptics.ts";
+import { hapticCommand, hapticsEnabledFrom, shouldFireHapticOnCommit } from "../src/services/haptics.ts";
 import { sheetDetentZone } from "../src/components/ui/bottom-sheet-drag.ts";
 import { chapterTickIndexAtFraction } from "../src/pages/reader/progress-scrubber-math.ts";
 
@@ -37,12 +37,21 @@ test("haptics are on unless the switch was turned off", () => {
   assert.equal(hapticsEnabledFrom("false"), false);
 });
 
-test("haptics trigger on primary pointerdown rather than waiting for click", () => {
-  assert.equal(shouldFireHapticPointerDown({ isPrimary: true, button: 0 }), true);
-  assert.equal(shouldFireHapticPointerDown({ isPrimary: false, button: 0 }), false);
-  assert.equal(shouldFireHapticPointerDown({ isPrimary: true, button: 2 }), false);
+test("haptics trigger when a primary tap commits (click), not on pointerdown", () => {
+  assert.equal(shouldFireHapticOnCommit({ isPrimary: true, button: 0 }), true);
+  assert.equal(shouldFireHapticOnCommit({ isPrimary: false, button: 0 }), false);
+  assert.equal(shouldFireHapticOnCommit({ isPrimary: true, button: 2 }), false);
   const source = readFileSync("src/services/haptics.ts", "utf8");
-  assert.match(source, /addEventListener\(\s*"pointerdown"/);
+  assert.match(source, /addEventListener\(\s*"click"/);
+});
+
+test("the start of a scroll never fires a haptic", () => {
+  // A touch that lands on a book cover and then scrolls the shelf sends pointerdown,
+  // touchstart and pointercancel, but never click. Haptics must not listen to any of them.
+  const source = readFileSync("src/services/haptics.ts", "utf8");
+  for (const type of ["pointerdown", "touchstart", "pointermove", "touchmove", "pointercancel", "scroll"]) {
+    assert.doesNotMatch(source, new RegExp(`addEventListener\\(\\s*"${type}"`), `haptics must not fire on ${type}`);
+  }
 });
 
 test("sheetDetentZone tracks half/full crossing for H1 bottom-sheet detent haptic", () => {
