@@ -8,6 +8,7 @@
 | [Mobile — iOS (archived)](archive/mobile-ios.md) | Reading-focused iOS companion, iCloud-synced | Shipped (TestFlight) |
 | [Sync snapshot chunking](sync-snapshot-chunking.md) | Split the sync snapshot once real data nears 20 MB | Deferred |
 | [After the performance round](after-performance-round.md) | Nine items the 2026-12 performance round left for after v4.0.0 (sync clock first) | Deferred |
+| [Mobile motion upgrade](mobile-motion-upgrade.md) | iPhone drawer, sheet, page-turn and pinch feel; first round shipped in v4.1.7, days 2–7 planned | Paused |
 
 ## Research notes
 
