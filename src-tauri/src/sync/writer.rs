@@ -398,41 +398,7 @@ impl SyncWriter {
         std::thread::Builder::new()
             .name("sync-flush".into())
             .spawn(move || {
-                log::info!("sync: flush worker started");
-                // Block for a signal, collapse any that piled up while we
-                // were draining, then drain once. `flush_outbox` is
-                // exactly-once (FLUSH_OUTBOX_MUTEX + delete-after-append),
-                // so a coalesced extra drain is a cheap no-op.
-                while rx.recv().is_ok() {
-                    let coalesced = {
-                        let mut n = 0usize;
-                        while rx.try_recv().is_ok() {
-                            n += 1;
-                        }
-                        n
-                    };
-                    // Held across the whole drain, not per event: this is
-                    // the SQLite write connection plus an append into the
-                    // event log, and a suspension landing between the
-                    // append and the outbox delete is exactly the tear
-                    // `crate::lifecycle` exists to prevent. Signals are not
-                    // lost while parked — they are already in `rx`.
-                    let _permit = crate::lifecycle::gate().permit();
-                    match replay::flush_outbox(&db, &log) {
-                        Ok(0) => {}
-                        Ok(n) => {
-                            log::debug!(
-                                "sync: flush worker drained {n} event(s) ({coalesced} signal(s) coalesced)"
-                            );
-                            let hook = on_published.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            if let Some(hook) = hook {
-                                hook();
-                            }
-                        }
-                        Err(e) => log::warn!("sync: flush worker drain failed: {e}"),
-                    }
-                }
-                log::info!("sync: flush worker stopped (channel closed)");
+                run_flush_worker(rx, db, log, on_published, crate::lifecycle::gate(), |_| {});
             })
             .ok();
         self.set_flush_tx(Some(tx));
@@ -646,9 +612,10 @@ impl SyncWriter {
     /// timestamp order the same — across threads, because the `db.conn`
     /// mutex serializes them, and across processes (`lantern mcp`), because
     /// the transaction is `BEGIN IMMEDIATE` and so holds SQLite's write lock
-    /// before the timestamp is taken. Each process has its own logical clock;
-    /// the order between processes then rests on the wall clock not going
-    /// backwards.
+    /// before the timestamp is taken. Persisting the high-water mark in
+    /// `_sync_clock` inside that same transaction ensures two processes
+    /// sharing one database (`app` and `lantern mcp`), or a restart after a
+    /// wall-clock rollback, never reuse a `(timestamp, device)` pair.
     ///
     /// Returns whatever the closure returns. Errors from `f`, the SQL
     /// commit, or the outbox insert all roll the transaction back — both
@@ -861,6 +828,52 @@ fn record_sync_clock(tx: &Transaction, ts: i64) -> AppResult<()> {
         rusqlite::params![ts],
     )?;
     Ok(())
+}
+
+/// Long-lived loop for the `sync-flush` worker thread. Extracted so tests can
+/// drive it against an isolated [`crate::lifecycle::SuspensionGate`].
+fn run_flush_worker(
+    rx: mpsc::Receiver<()>,
+    db: Db,
+    log: Arc<EventLog>,
+    on_published: Arc<Mutex<Option<OnPublished>>>,
+    gate: &crate::lifecycle::SuspensionGate,
+    mut on_batch_done: impl FnMut(usize),
+) {
+    log::info!("sync: flush worker started");
+    // Block for a signal, collapse any that piled up while we were draining,
+    // then drain once. `flush_outbox_with_gate` is exactly-once per batch
+    // (FLUSH_OUTBOX_MUTEX + delete-after-append) and takes a `crate::lifecycle`
+    // permit per batch rather than across the whole drain, so iOS suspension
+    // can land cleanly between batches instead of waiting out a large upload
+    // and its compactions. Signals are not lost while parked — they stay in
+    // `rx`, and any undrained rows stay in `_pending_publish`.
+    while rx.recv().is_ok() {
+        let coalesced = {
+            let mut n = 0usize;
+            while rx.try_recv().is_ok() {
+                n += 1;
+            }
+            n
+        };
+        match replay::flush_outbox_with_gate(&db, &log, gate, None, &mut on_batch_done) {
+            Ok(0) => {}
+            Ok(n) => {
+                log::debug!(
+                    "sync: flush worker drained {n} event(s) ({coalesced} signal(s) coalesced)"
+                );
+                let hook = on_published
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            Err(e) => log::warn!("sync: flush worker drain failed: {e}"),
+        }
+    }
+    log::info!("sync: flush worker stopped (channel closed)");
 }
 
 #[cfg(test)]
@@ -1726,5 +1739,257 @@ mod tests {
             2,
             "both the page-turn and the mark-finished progress events must reach peers"
         );
+    }
+
+    /// Two separate database connections (`Db::init` + `Db::open_readwrite`, as
+    /// the desktop app and `lantern mcp` open the same SQLite file) sharing one
+    /// device id update the same field of the same book back-to-back inside the
+    /// same wall-clock millisecond. Because `_sync_clock` is persisted inside
+    /// the `BEGIN IMMEDIATE` transaction, every write gets a strictly higher
+    /// timestamp and a peer replaying the device log converges on the exact
+    /// same final value.
+    #[test]
+    fn two_processes_same_ms_same_field_writes_converge_on_peer() {
+        let dir = TempDir::new().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(shared.join("logs")).unwrap();
+        let a_dir = dir.path().join("a");
+        let b_dir = dir.path().join("b");
+
+        let app_db = Db::init(&a_dir).unwrap();
+        let mcp_db = Db::open_readwrite(&a_dir.join(crate::db::DB_FILE_NAME)).unwrap();
+        let peer_db = Db::init(&b_dir).unwrap();
+
+        let app_writer = SyncWriter::new("dev-a".into());
+        let mcp_writer = SyncWriter::new("dev-a".into());
+        app_writer.set_should_queue(true);
+        mcp_writer.set_should_queue(true);
+
+        // Seed the book through the app connection.
+        app_writer
+            .with_tx_now(&app_db, |tx, now, events| {
+                insert_book_row(tx, "b1", now, "dev-a")?;
+                events.push(import_body("b1"));
+                Ok(())
+            })
+            .unwrap();
+
+        // Alternate updates to the exact same field (`title`) across the two
+        // connections in a tight loop so consecutive pairs land in the same
+        // millisecond.
+        const ROUNDS: usize = 60;
+        let mut stamps = Vec::with_capacity(ROUNDS);
+        for i in 0..ROUNDS {
+            let title = format!("title-{i}");
+            let (writer, db) = if i % 2 == 0 {
+                (&app_writer, &app_db)
+            } else {
+                (&mcp_writer, &mcp_db)
+            };
+            let ts = writer
+                .with_tx_now(db, |tx, now, events| {
+                    tx.execute(
+                        "UPDATE books SET title = ?1, updated_at = ?2, updated_by_device = 'dev-a' WHERE id = 'b1'",
+                        params![title, now],
+                    )?;
+                    events.push(EventBody::BookMetadataSet {
+                        book: "b1".into(),
+                        field: "title".into(),
+                        value: serde_json::Value::String(title.clone()),
+                    });
+                    Ok(now)
+                })
+                .unwrap();
+            stamps.push(ts);
+        }
+
+        assert!(
+            stamps.windows(2).all(|w| w[0] < w[1]),
+            "two processes writing the same field must never share a timestamp: {stamps:?}"
+        );
+
+        let own_log =
+            Arc::new(EventLog::open(&shared.join("logs/dev-a.jsonl"), "dev-a", false).unwrap());
+        let flushed = replay::flush_outbox(&app_db, &own_log).unwrap();
+        assert_eq!(flushed, 1 + ROUNDS);
+
+        let peer_log =
+            Arc::new(EventLog::open(&shared.join("logs/dev-b.jsonl"), "dev-b", false).unwrap());
+        let peer_engine = replay::ReplayEngine::new(shared, "dev-b".into(), peer_log);
+        peer_engine.tick(&peer_db).unwrap();
+
+        let expected = format!("title-{}", ROUNDS - 1);
+        let local_title: String = app_db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT title FROM books WHERE id = 'b1'", [], |r| r.get(0))
+            .unwrap();
+        let peer_title: String = peer_db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT title FROM books WHERE id = 'b1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(local_title, expected);
+        assert_eq!(
+            peer_title, expected,
+            "peer must converge to the latest write"
+        );
+    }
+
+    /// When the wall clock jumps backwards (both within a running process and
+    /// across restarts), subsequent writes keep strictly increasing timestamps
+    /// and advance `_sync_clock` monotonically.
+    #[test]
+    fn clock_rollback_keeps_timestamps_strictly_increasing() {
+        let (_dir, db) = setup_db();
+        let ahead = crate::time::now_ms() + 60_000;
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO _sync_clock (id, last_ts) VALUES (1, ?1)",
+                [ahead],
+            )
+            .unwrap();
+
+        // First restart after the wall clock rolled back by 60 seconds.
+        let after_first_restart = SyncWriter::new("dev-a".into());
+        let t1 = after_first_restart
+            .with_tx_now(&db, |_, now, _| Ok(now))
+            .unwrap();
+        let t2 = after_first_restart
+            .with_tx_now(&db, |_, now, _| Ok(now))
+            .unwrap();
+
+        // Second restart while wall clock is still behind the persisted mark.
+        let after_second_restart = SyncWriter::new("dev-a".into());
+        let t3 = after_second_restart
+            .with_tx_now(&db, |_, now, _| Ok(now))
+            .unwrap();
+
+        assert!(
+            ahead < t1 && t1 < t2 && t2 < t3,
+            "{ahead} < {t1} < {t2} < {t3}"
+        );
+        let stored: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT last_ts FROM _sync_clock WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, t3);
+    }
+
+    /// The `sync-flush` worker releases its lifecycle permit between batches:
+    /// suspending after batch 1 completes immediately without waiting out the
+    /// remaining batches, pauses the worker at the batch boundary, and resumes
+    /// from the checkpoint without losing or duplicating any event.
+    #[test]
+    fn flush_worker_releases_permit_between_batches_and_resumes_after_suspend() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        const EVENTS: usize = 2_500; // 3 batches: 1000 + 1000 + 500
+        let (dir, db) = setup_db();
+        let log_path = dir.path().join("logs/dev-a.jsonl");
+        let log = Arc::new(EventLog::open(&log_path, "dev-a", false).unwrap());
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..EVENTS {
+                let body = EventBody::BookStatusSet {
+                    book: format!("b{i}"),
+                    status: "reading".into(),
+                };
+                tx.execute(
+                    "INSERT INTO _pending_publish (id, ts, body_json, created_at) VALUES (?1, ?2, ?3, 0)",
+                    params![
+                        uuid::Uuid::new_v4().to_string(),
+                        1_000 + i as i64,
+                        serde_json::to_string(&body).unwrap(),
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let gate = Arc::new(crate::lifecycle::SuspensionGate::new());
+        let published_hooks = Arc::new(AtomicUsize::new(0));
+        let hook: OnPublished = {
+            let published_hooks = Arc::clone(&published_hooks);
+            Arc::new(move || {
+                published_hooks.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let on_published = Arc::new(Mutex::new(Some(hook)));
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+
+        let worker = {
+            let db = db.clone();
+            let log = Arc::clone(&log);
+            let gate = Arc::clone(&gate);
+            let on_published = Arc::clone(&on_published);
+            std::thread::spawn(move || {
+                run_flush_worker(rx, db, log, on_published, &gate, |batch| {
+                    if batch == 1 {
+                        // Runs right after batch 1 dropped its permit: if the
+                        // worker still held an outer permit across the drain,
+                        // `suspend()` would time out and return false.
+                        assert!(
+                            gate.suspend(),
+                            "flush worker must release its lifecycle permit between batches"
+                        );
+                        let _ = paused_tx.send(());
+                    }
+                });
+            })
+        };
+
+        tx.send(()).unwrap();
+        paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker should finish batch 1 and suspend");
+
+        // Give the worker time to hit batch 2's `gate.permit()` and confirm it
+        // stays parked while suspended.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            outbox_count(&db.conn.lock().unwrap()),
+            (EVENTS - crate::sync::snapshot::MAX_APPEND_BATCH_EVENTS) as i64,
+            "remaining batches must stay in the outbox while suspended"
+        );
+        assert_eq!(
+            log.read_all().unwrap().len(),
+            crate::sync::snapshot::MAX_APPEND_BATCH_EVENTS,
+            "only batch 1 should be in the log while suspended"
+        );
+        assert_eq!(published_hooks.load(Ordering::SeqCst), 0);
+
+        gate.resume();
+        drop(tx);
+        worker.join().expect("flush worker panicked");
+
+        assert_eq!(outbox_count(&db.conn.lock().unwrap()), 0);
+        assert_eq!(published_hooks.load(Ordering::SeqCst), 1);
+
+        let logged = log.read_all().unwrap();
+        let books: Vec<String> = logged
+            .iter()
+            .map(|e| match &e.body {
+                EventBody::BookStatusSet { book, .. } => book.clone(),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        let expected: Vec<String> = (0..EVENTS).map(|i| format!("b{i}")).collect();
+        assert_eq!(books, expected, "every event published once in order");
+        assert!(logged.windows(2).all(|w| w[0].id < w[1].id));
     }
 }

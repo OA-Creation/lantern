@@ -81,7 +81,7 @@ impl Drop for Permit<'_> {
 }
 
 impl SuspensionGate {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(State::default()),
             resumed: Condvar::new(),
