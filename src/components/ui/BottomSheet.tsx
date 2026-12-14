@@ -4,8 +4,17 @@ import { pushKeyLayer } from "../layer-stack";
 import { focusFirstElement, trapTabKey } from "../focus-trap";
 import { COMPOSITOR_CURVES, COMPOSITOR_TIMING, prefersReducedMotion } from "../motion";
 import { presencePortal } from "../presence";
-import { HALF_FRACTION, resolveSheetRelease, sheetDetentZone, sheetRecedeProgress, type SheetDetent } from "./bottom-sheet-drag";
+import {
+  HALF_FRACTION,
+  resolveSheetRelease,
+  sheetDetentZone,
+  sheetRecedeProgress,
+  shouldDismissSheetOnScrimEvent,
+  shouldShowSheetCloseShield,
+  type SheetDetent,
+} from "./bottom-sheet-drag";
 import { triggerHaptic } from "../../services/haptics";
+import { useCoarsePointer } from "../../hooks/useCoarsePointer";
 import { runCompositorSpring, type CompositorSpring } from "../compositor-spring";
 import { setSheetRecede, SheetHostContext } from "./sheet-recede";
 
@@ -96,6 +105,7 @@ export default function BottomSheet({
   const titleId = useId();
   const descriptionId = useId();
   const host = useContext(SheetHostContext);
+  const coarsePointer = useCoarsePointer();
 
   // `present`: in the DOM and visible (open, or still falling away).
   // `raised`: at its resting place rather than below the edge. The two are
@@ -104,6 +114,25 @@ export default function BottomSheet({
   const [present, setPresent] = useState(open);
   const [raised, setRaised] = useState(false);
   const [detent, setDetent] = useState<SheetDetent>(initialDetent);
+  // On coarse pointers, a press that started on the close shield outlives the
+  // exit timer until its `click` lands (or a short cap), so a late finger-up
+  // cannot fall through to the page underneath.
+  const [shieldHolding, setShieldHolding] = useState(false);
+  const shieldReleaseTimerRef = useRef<number | null>(null);
+  const scrimPressStartedInsideRef = useRef(false);
+  const clearShieldTimer = () => {
+    if (shieldReleaseTimerRef.current !== null) {
+      window.clearTimeout(shieldReleaseTimerRef.current);
+      shieldReleaseTimerRef.current = null;
+    }
+  };
+  const scheduleShieldRelease = (delayMs: number) => {
+    clearShieldTimer();
+    shieldReleaseTimerRef.current = window.setTimeout(() => {
+      shieldReleaseTimerRef.current = null;
+      setShieldHolding(false);
+    }, delayMs);
+  };
   // The stop the sheet is at or settling to (ahead of `detent` while a settle
   // toward a lower stop is still running).
   const detentRef = useRef<SheetDetent>(initialDetent);
@@ -117,7 +146,10 @@ export default function BottomSheet({
   const dragDetentZoneRef = useRef<SheetDetent | null>(null);
 
   useEffect(() => {
+    scrimPressStartedInsideRef.current = false;
     if (open) {
+      clearShieldTimer();
+      setShieldHolding(false);
       setPresent(true);
       setDetent(initialDetent);
       detentRef.current = initialDetent;
@@ -181,6 +213,7 @@ export default function BottomSheet({
   useEffect(() => () => {
     settleRef.current?.stop();
     settleRef.current = null;
+    clearShieldTimer();
   }, []);
   const receding = recede !== null;
   useEffect(() => {
@@ -188,7 +221,7 @@ export default function BottomSheet({
     return () => setSheetRecede(recedeOwner, null);
   }, [recedeOwner, receding]);
 
-  if (!present && !keepMounted) return null;
+  if (!present && !keepMounted && !shieldHolding) return null;
 
   const visible = open || present;
 
@@ -330,6 +363,7 @@ export default function BottomSheet({
   };
 
   const closing = !open && present;
+  const showCloseShield = shouldShowSheetCloseShield({ coarsePointer, closing, shieldHolding });
   const heightClass = detents
     ? detent === "full" ? "h-[calc(100%-var(--spacing-safe-top)-12px)]" : "h-[55%]"
     : "max-h-[85vh]";
@@ -356,11 +390,43 @@ export default function BottomSheet({
       inert={closing}
       style={scrimStyle}
       className={visible
-        ? `fixed inset-0 z-(--layer-popover) bg-overlay transition-opacity motion-reduce:transition-none ${closing ? "pointer-events-none" : ""} ${raised ? "opacity-100" : "opacity-0"}`
+        ? `fixed inset-0 z-(--layer-popover) bg-overlay transition-opacity motion-reduce:transition-none ${closing ? "pointer-events-none" : ""} ${coarsePointer && open ? "cursor-pointer" : ""} ${raised ? "opacity-100" : "opacity-0"}`
         : "hidden"}
       onPointerDown={(event) => {
         if (!open) return;
-        if (event.target === event.currentTarget) onClose();
+        const onScrim = event.target === event.currentTarget;
+        if (coarsePointer) {
+          scrimPressStartedInsideRef.current = !onScrim;
+          return;
+        }
+        if (shouldDismissSheetOnScrimEvent({
+          phase: "pointerdown",
+          coarsePointer,
+          open,
+          onScrim,
+          startedInsideSheet: false,
+        })) {
+          onClose();
+        }
+      }}
+      onPointerCancel={() => {
+        scrimPressStartedInsideRef.current = false;
+      }}
+      onClick={(event) => {
+        if (!coarsePointer || !open) return;
+        const startedInsideSheet = scrimPressStartedInsideRef.current;
+        scrimPressStartedInsideRef.current = false;
+        if (shouldDismissSheetOnScrimEvent({
+          phase: "click",
+          coarsePointer,
+          open,
+          onScrim: event.target === event.currentTarget,
+          startedInsideSheet,
+        })) {
+          event.stopPropagation();
+          event.preventDefault();
+          onClose();
+        }
       }}
     >
       <div
@@ -380,7 +446,10 @@ export default function BottomSheet({
         // ancestor popover it happens to be portaled past (e.g. ReaderSettings) —
         // the same defensive stopPropagation OptionMenu uses for the same reason,
         // now on `pointerdown` to match what those ancestors listen for.
-        onPointerDown={(event) => event.stopPropagation()}
+        onPointerDown={(event) => {
+          event.stopPropagation();
+          if (coarsePointer) scrimPressStartedInsideRef.current = true;
+        }}
         style={sheetStyle}
         className={`absolute inset-x-0 bottom-0 flex ${heightClass} flex-col rounded-t-[20px] bg-bg-surface shadow-context motion-reduce:transition-none${
           scroll ? "" : " overflow-hidden pb-[calc(var(--spacing-safe-bottom)+8px)]"
@@ -424,8 +493,47 @@ export default function BottomSheet({
     </div>
   );
 
-  if (!inline) return createPortal(sheet, document.body);
-  return host ? presencePortal(sheet, host) : sheet;
+  const closeShield = showCloseShield ? (
+    <div
+      aria-hidden="true"
+      data-sheet-close-shield=""
+      className="fixed inset-0 z-(--layer-popover) cursor-pointer touch-none"
+      onTouchStart={(event) => event.stopPropagation()}
+      onTouchEnd={(event) => event.stopPropagation()}
+      onPointerDown={(event) => {
+        event.stopPropagation();
+        event.preventDefault();
+        setShieldHolding(true);
+        scheduleShieldRelease(400);
+      }}
+      onPointerUp={(event) => {
+        event.stopPropagation();
+        event.preventDefault();
+        scheduleShieldRelease(80);
+      }}
+      onPointerCancel={(event) => {
+        event.stopPropagation();
+        event.preventDefault();
+        scheduleShieldRelease(0);
+      }}
+      onClick={(event) => {
+        event.stopPropagation();
+        event.preventDefault();
+        clearShieldTimer();
+        setShieldHolding(false);
+      }}
+    />
+  ) : null;
+
+  const content = closeShield ? (
+    <>
+      {sheet}
+      {closeShield}
+    </>
+  ) : sheet;
+
+  if (!inline) return createPortal(content, document.body);
+  return host ? presencePortal(content, host) : content;
 }
 
 /**
