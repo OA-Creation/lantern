@@ -7,6 +7,8 @@
  * Pure module, no DOM, so every frame and reduced-motion rule is unit-tested.
  */
 
+/** Width of the left-edge strip that starts the drawer from anywhere on Home. */
+export const DRAWER_EDGE_ZONE_PX = 20;
 /** How much of the pushed Home card stays peeking on the right edge (393 - 312 = 81px). */
 export const DRAWER_PEEK_PX = 81;
 /** Minimum and maximum drawer travel widths across narrow viewports (< 768px). */
@@ -61,51 +63,6 @@ export function drawerTravelWidth(viewportWidth: number): number {
 export function drawerDeskRightPadding(viewportWidth: number): number {
   const travel = drawerTravelWidth(viewportWidth);
   return Math.max(16, viewportWidth - travel + DRAWER_DESK_GAP_PX);
-}
-
-export interface DrawerStageFrame {
-  /** True while the drawer is open or mid-drag (raises the Home stacking context). */
-  readonly active: boolean;
-  /** Inline `transform` for the Home stage; empty at rest or under reduced motion. */
-  readonly transform: string;
-  /** Inline `borderRadius` for the Home stage; empty at rest or under reduced motion. */
-  readonly borderRadius: string;
-  /** True when the Home card floats over the Settings Desk with rounded shadow. */
-  readonly elevated: boolean;
-}
-
-/**
- * Home stage geometry for a given drawer open fraction (0 = closed, 1 = open)
- * and sub-page relay progress (0 = on Settings Desk, 1 = sub-page full screen).
- *
- * Under reduced motion the stage never scales or translates — the Settings Desk
- * fades in instead (docs/design/motion.md).
- */
-export function drawerStageFrame(
-  openFraction: number,
-  relayProgress: number,
-  viewportWidth: number,
-  reducedMotion: boolean,
-): DrawerStageFrame {
-  const open = clamp01(openFraction);
-  const relay = clamp01(relayProgress);
-  if (open <= 0) {
-    return { active: false, transform: "", borderRadius: "", elevated: false };
-  }
-  if (reducedMotion) {
-    return { active: true, transform: "", borderRadius: "", elevated: false };
-  }
-  const travel = drawerTravelWidth(viewportWidth);
-  const offscreenX = viewportWidth + DRAWER_OFFSCREEN_MARGIN_PX;
-  const x = open * travel + relay * Math.max(0, offscreenX - travel);
-  const scale = 1 - (1 - DRAWER_STAGE_SCALE) * open;
-  const radius = DRAWER_STAGE_RADIUS_PX * open;
-  return {
-    active: true,
-    transform: `translate3d(${Math.round(x * 100) / 100}px, 0, 0) scale(${Math.round(scale * 10000) / 10000})`,
-    borderRadius: `${Math.round(radius * 100) / 100}px`,
-    elevated: true,
-  };
 }
 
 export interface DrawerDeskFrame {

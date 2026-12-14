@@ -27,20 +27,18 @@ import {
   type DrawerRelayState,
 } from "./settings-open";
 import {
+  DRAWER_EDGE_ZONE_PX,
   drawerDeskRightPadding,
   drawerDeskScrimOpacity,
   drawerDeskTransform,
   drawerStageTransform,
   drawerTravelWidth,
 } from "./phone-drawer-motion";
-import { DRAWER_EDGE_ZONE_PX } from "../hooks/useDrawerGesture";
+import { runCompositorSpring, type CompositorSpring, type SpringTrack } from "./compositor-spring";
 import {
   acquireDrawerDragging,
   HorizontalSwipeController,
   isSwipeIgnoredTarget,
-  PHONE_SPRING_MAX_DT_SEC,
-  PHONE_SPRING_OMEGA,
-  stepAnalyticalSpring,
   SWIPE_HORIZONTAL_DOMINANCE,
   SWIPE_STAGE_HORIZONTAL_DOMINANCE,
   type SwipePointInput,
@@ -76,16 +74,17 @@ function isPaneAvailable(pane: SettingsPane): boolean {
  * revealing the `.settings-scope` Settings Desk underneath.
  *
  * 120Hz Compositor Architecture:
- * - Unified `HorizontalSwipeController` (`IDLE -> PENDING -> HORIZONTAL | VERTICAL`)
- *   with `touchmove` (`{ passive: false }`) registered on the drawer root from
- *   mount so iOS WKWebView never hijacks or `pointercancel`s mid-swipe, while
- *   vertical scrolls bail out immediately with zero JS overhead.
+ * - Unified `HorizontalSwipeController` (`IDLE -> PENDING -> HORIZONTAL | VERTICAL`).
+ *   Touch listeners on the Home root are all passive, so shelf scrolling never
+ *   waits on JS; only the left-edge strip and the peeking-card close area (both
+ *   `touch-action: none`) carry a non-passive `touchmove`.
  * - Initial `8px` slop is compensated (`originX = touch.clientX`) for a 0.0px
- *   first-frame glide; touching mid-spring catches the live `translate3d`
+ *   first-frame glide; touching mid-settle catches the drawn `translate3d`
  *   position with zero jump.
- * - Real rAF frame-delta (`dt <= 0.032s`) closed-form critically-damped spring
- *   (`ω₀ = 28 rad/s`) seeded with exponentially-weighted finger velocity
- *   (decayed to 0 when held still > 70ms).
+ * - After release (or a tap) the closed-form critically-damped spring
+ *   (`ω₀ = 28 rad/s`), seeded with the exponentially-weighted finger velocity,
+ *   is sampled into Web Animations keyframes (`compositor-spring.ts`) so the
+ *   settle runs on the compositor, not on a main-thread rAF loop.
  * - Reference-counted `data-drawer-dragging="true"` freezes background stage
  *   `backdrop-filter`, hover transitions, and hit-testing during drag/spring
  *   frames while mutating ONLY `transform: translate3d(...) scale(...)` and
@@ -130,8 +129,8 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
   const deskScrimOpacityRef = useRef("0");
   const openerFocusRef = useRef<HTMLElement | null>(null);
 
-  const springRafRef = useRef<number | null>(null);
-  const relaySpringRafRef = useRef<number | null>(null);
+  const settleRef = useRef<CompositorSpring | null>(null);
+  const relaySettleRef = useRef<CompositorSpring | null>(null);
   const closeCleanupTimerRef = useRef<number | null>(null);
   const releaseDraggingRef = useRef<(() => void) | null>(null);
 
@@ -151,20 +150,23 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     }
   }, []);
 
+  /** Freezes any settle where it is drawn and records that position as live. */
+  const stopSettles = useCallback(() => {
+    const settle = settleRef.current;
+    settleRef.current = null;
+    if (settle?.running()) liveFractionRef.current = settle.stop();
+    const relaySettle = relaySettleRef.current;
+    relaySettleRef.current = null;
+    if (relaySettle?.running()) liveRelayProgressRef.current = relaySettle.stop();
+  }, []);
+
   const cancelAnimations = useCallback(() => {
-    if (springRafRef.current !== null) {
-      window.cancelAnimationFrame(springRafRef.current);
-      springRafRef.current = null;
-    }
-    if (relaySpringRafRef.current !== null) {
-      window.cancelAnimationFrame(relaySpringRafRef.current);
-      relaySpringRafRef.current = null;
-    }
+    stopSettles();
     if (closeCleanupTimerRef.current !== null) {
       window.clearTimeout(closeCleanupTimerRef.current);
       closeCleanupTimerRef.current = null;
     }
-  }, []);
+  }, [stopSettles]);
 
   const setStageWillChange = useCallback((enabled: boolean) => {
     if (stageWillChangeRef.current === enabled) return;
@@ -365,6 +367,26 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     }
   }, [ensureActiveDom, setStageWillChange, stageRef]);
 
+  /**
+   * The relay layers (Home card, desk, desk scrim) as compositor-spring tracks,
+   * keyed on relay progress (0 = on the desk, 1 = sub-page full screen).
+   */
+  const relayTracks = useCallback((): SpringTrack[] => {
+    const stage = stageRef.current;
+    const desk = deskRef.current;
+    const deskScrim = deskScrimRef.current;
+    if (!stage || !desk || reducedMotionRef.current) return [];
+    const vw = viewportWidthRef.current;
+    // The scrim's inline opacity is about to change under the cache: repaint it next time.
+    deskScrimOpacityRef.current = "";
+    const tracks: SpringTrack[] = [
+      { el: stage, frame: (p) => ({ transform: drawerStageTransform(1, p, vw, false) }) },
+      { el: desk, frame: (p) => ({ transform: drawerDeskTransform(1, p, false) }) },
+    ];
+    if (deskScrim) tracks.push({ el: deskScrim, frame: (p) => ({ opacity: drawerDeskScrimOpacity(p, false) }) });
+    return tracks;
+  }, [stageRef]);
+
   const paintRelay = useCallback((relay: DrawerRelayState) => {
     const stage = stageRef.current;
     const desk = deskRef.current;
@@ -384,14 +406,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       return;
     }
 
-    if (springRafRef.current !== null) {
-      window.cancelAnimationFrame(springRafRef.current);
-      springRafRef.current = null;
-    }
-    if (relaySpringRafRef.current !== null) {
-      window.cancelAnimationFrame(relaySpringRafRef.current);
-      relaySpringRafRef.current = null;
-    }
+    stopSettles();
 
     liveFractionRef.current = 1;
     ensureActiveDom(false);
@@ -428,23 +443,15 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     setStageInert(false);
     setCloseInteractive(false);
 
-    let pos = liveRelayProgressRef.current;
-    let vel = 0;
-    let lastTime: number | null = null;
-
-    const tick = (now: number) => {
-      const dtSec =
-        lastTime === null
-          ? 1 / 120
-          : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
-      lastTime = now;
-      const step = stepAnalyticalSpring(pos, targetProgress, vel, dtSec, PHONE_SPRING_OMEGA);
-      pos = step.position;
-      vel = step.velocity;
-      liveRelayProgressRef.current = pos;
-
-      if (step.settled) {
-        relaySpringRafRef.current = null;
+    const pos = liveRelayProgressRef.current;
+    paintCompositorFrame(1, pos, true);
+    const settle = runCompositorSpring({
+      tracks: relayTracks(),
+      from: pos,
+      to: targetProgress,
+      reducedMotion: false,
+      onFinish: () => {
+        relaySettleRef.current = null;
         liveRelayProgressRef.current = targetProgress;
         paintCompositorFrame(1, targetProgress, false);
         desk.style.willChange = "";
@@ -453,24 +460,20 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
         setStageInert(deskOnTop);
         setCloseInteractive(deskOnTop);
         setEdgeInteractive(!deskOnTop);
-        return;
-      }
-
-      paintCompositorFrame(1, pos, true);
-      relaySpringRafRef.current = window.requestAnimationFrame(tick);
-    };
-
-    paintCompositorFrame(1, pos, true);
-    relaySpringRafRef.current = window.requestAnimationFrame(tick);
+      },
+    });
+    relaySettleRef.current = settle.running() ? settle : null;
   }, [
     ensureActiveDom,
     holdDraggingIsolation,
     paintCompositorFrame,
+    relayTracks,
     releaseDraggingIsolation,
     setCloseInteractive,
     setEdgeInteractive,
     setStageInert,
     stageRef,
+    stopSettles,
   ]);
 
   const startSpringSettle = useCallback((targetOpen: boolean, releaseVelocityPxPerSec: number) => {
@@ -511,8 +514,8 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     }
 
     const travel = Math.max(1, travelRef.current);
-    let pos = liveFractionRef.current;
-    let vel = releaseVelocityPxPerSec / travel;
+    const pos = liveFractionRef.current;
+    const vel = releaseVelocityPxPerSec / travel;
 
     // Already at target with negligible momentum: settle synchronously.
     if (Math.abs(pos - targetFraction) <= 0.0008 && Math.abs(vel) < 0.05) {
@@ -533,37 +536,28 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       setEdgeInteractive(true);
     }
 
-    let lastTime: number | null = null;
-    const tick = (now: number) => {
-      const dtSec =
-        lastTime === null
-          ? 1 / 120
-          : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
-      lastTime = now;
-
-      const step = stepAnalyticalSpring(pos, targetFraction, vel, dtSec, PHONE_SPRING_OMEGA);
-      pos = step.position;
-      vel = step.velocity;
-      liveFractionRef.current = pos;
-
-      if (step.settled) {
-        springRafRef.current = null;
+    paintCompositorFrame(pos, 0, true);
+    const stage = stageRef.current;
+    const vw = viewportWidthRef.current;
+    const settle = runCompositorSpring({
+      tracks: stage ? [{ el: stage, frame: (p) => ({ transform: drawerStageTransform(p, 0, vw, false) }) }] : [],
+      from: pos,
+      to: targetFraction,
+      velocity: vel,
+      reducedMotion: false,
+      onFinish: () => {
+        settleRef.current = null;
         if (targetOpen) {
           liveFractionRef.current = 1;
           paintCompositorFrame(1, 0, false);
           onOpenSettled();
         } else {
+          liveFractionRef.current = 0;
           resetDomToRest();
         }
-        return;
-      }
-
-      paintCompositorFrame(pos, 0, true);
-      springRafRef.current = window.requestAnimationFrame(tick);
-    };
-
-    paintCompositorFrame(pos, 0, true);
-    springRafRef.current = window.requestAnimationFrame(tick);
+      },
+    });
+    settleRef.current = settle.running() ? settle : null;
   }, [
     cancelAnimations,
     commitOpenState,
@@ -575,6 +569,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     setCloseInteractive,
     setEdgeInteractive,
     setStageInert,
+    stageRef,
     swipe,
   ]);
 
@@ -596,7 +591,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
 
     const onResize = () => {
       syncStaticLayoutMetrics();
-      if (activeDomRef.current && springRafRef.current === null && relaySpringRafRef.current === null) {
+      if (activeDomRef.current && settleRef.current === null && relaySettleRef.current === null) {
         paintCompositorFrame(
           liveFractionRef.current,
           liveRelayProgressRef.current,
@@ -655,6 +650,14 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
         relayRef.current = next;
         paintRelay(next);
       },
+      // Keyed on the settings screen's fraction, like `setRelay({ mode: "dragging" })`.
+      relayTracks: () =>
+        subPageOpenRef.current
+          ? relayTracks().map((track) => ({
+              el: track.el,
+              frame: (fraction: number) => track.frame(Math.max(0, Math.min(1, 1 - fraction))),
+            }))
+          : [],
       notifySubPageClosed: () => {
         subPageOpenRef.current = false;
         setSubPageOpen(false);
@@ -664,7 +667,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
         setRefreshTick((n) => n + 1);
       },
     });
-  }, [commitOpenState, paintRelay, resetDomToRest, setOpen, swipe]);
+  }, [commitOpenState, paintRelay, relayTracks, resetDomToRest, setOpen, swipe]);
 
   // Pre-warm settings summaries once on mount (and refresh after returning from
   // a sub-page) in a single batched commit so opening the drawer never triggers
@@ -703,13 +706,16 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
   }, [subPageOpen, refreshTick]);
 
   // Unified 120Hz Touch + Pointer Gesture Wiring:
-  // - Touch listeners live directly on `rootRef` from mount with
-  //   `touchmove` `{ passive: false }` so iOS WKWebView registers the event
-  //   region before the finger lands and never fires `touchcancel`/`pointercancel`
-  //   mid-swipe once `HORIZONTAL` locks and calls `event.preventDefault()`.
+  // - Every touch listener on `rootRef` (the whole Home, shelf scroller
+  //   included) is passive, so WebKit never holds a scroll for JS.
+  // - The non-passive `touchmove` lives only on the left-edge strip and the
+  //   peeking-card close area. WebKit decides at touchstart, from the listener
+  //   regions under the finger, whether that touch's moves wait for JS; a
+  //   listener added during touchstart would come too late, so these two small
+  //   strips (both `touch-action: none`) carry it from mount. A touch that
+  //   starts there can `preventDefault()` once `HORIZONTAL` locks.
   // - Before direction lock (`PENDING`) or once `VERTICAL` locks, `touchmove`
-  //   never blocks scrolling and bails in O(1) so native 120Hz momentum scroll
-  //   has zero JS overhead.
+  //   bails in O(1).
   // - Synthetic PointerEvents (including headless E2E tests and narrow desktop
   //   windows) route through the exact same state machine while duplicate
   //   touch-originated pointer events are suppressed.
@@ -737,14 +743,11 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
 
       // Mid-flight spring catch: freeze at the exact live `translate3d` fraction
       // and hand off to finger control with 0.0px jump in either direction.
-      if (
-        springRafRef.current !== null &&
-        liveFractionRef.current > 0 &&
-        liveFractionRef.current < 1 &&
-        isIn(rootRef.current, target)
-      ) {
-        window.cancelAnimationFrame(springRafRef.current);
-        springRafRef.current = null;
+      const settle = settleRef.current;
+      const settlePosition = settle?.running() ? settle.position() : -1;
+      if (settle && settlePosition > 0 && settlePosition < 1 && isIn(rootRef.current, target)) {
+        settleRef.current = null;
+        liveFractionRef.current = settle.stop();
         return swipe.begin(input, {
           baseFraction: liveFractionRef.current,
           allowBothDirections: true,
@@ -826,7 +829,12 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       touchActive = true;
     };
 
+    // The edge strip's non-passive listener runs first; the root's passive one
+    // then sees the same event and must not apply the move twice.
+    let handledMove: TouchEvent | null = null;
     const onTouchMove = (event: TouchEvent) => {
+      if (event === handledMove) return;
+      handledMove = event;
       if (activeTouchId === null || subPageOpenRef.current) return;
       if (swipe.getPhase() === "VERTICAL") return;
       const touch = findTouch(event.touches, activeTouchId);
@@ -899,8 +907,12 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     };
 
     const touchHost: EventTarget = rootRef.current ?? window;
+    const edgeHosts: HTMLElement[] = [];
+    if (edgeRef.current) edgeHosts.push(edgeRef.current);
+    if (closeAreaRef.current) edgeHosts.push(closeAreaRef.current);
     touchHost.addEventListener("touchstart", onTouchStart as EventListener, { passive: true });
-    touchHost.addEventListener("touchmove", onTouchMove as EventListener, { passive: false });
+    touchHost.addEventListener("touchmove", onTouchMove as EventListener, { passive: true });
+    for (const el of edgeHosts) el.addEventListener("touchmove", onTouchMove, { passive: false });
     touchHost.addEventListener("touchend", onTouchEnd as EventListener, { passive: true });
     touchHost.addEventListener("touchcancel", onTouchCancel as EventListener, { passive: true });
     window.addEventListener("pointerdown", onPointerDown);
@@ -912,6 +924,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       swipe.reset();
       touchHost.removeEventListener("touchstart", onTouchStart as EventListener);
       touchHost.removeEventListener("touchmove", onTouchMove as EventListener);
+      for (const el of edgeHosts) el.removeEventListener("touchmove", onTouchMove);
       touchHost.removeEventListener("touchend", onTouchEnd as EventListener);
       touchHost.removeEventListener("touchcancel", onTouchCancel as EventListener);
       window.removeEventListener("pointerdown", onPointerDown);

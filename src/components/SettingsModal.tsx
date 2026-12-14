@@ -62,13 +62,11 @@ import { DRAWER_DESK_SCRIM_MAX_OPACITY, isDeepNarrowSettingsLevel } from "./phon
 import {
   acquireDrawerDragging,
   HorizontalSwipeController,
-  PHONE_SPRING_MAX_DT_SEC,
-  PHONE_SPRING_OMEGA,
   SETTINGS_BACK_EDGE_ZONE_PX,
-  stepAnalyticalSpring,
   SWIPE_HORIZONTAL_DOMINANCE,
   type SwipePointInput,
 } from "./phone-swipe-engine";
+import { runCompositorSpring, type CompositorSpring, type SpringTrack } from "./compositor-spring";
 import Block from "./ui/Block";
 
 export type { SettingsSection } from "./settings-destination";
@@ -76,6 +74,16 @@ export type { SettingsSection } from "./settings-destination";
 const XL_PREVIEW_QUERY = "(min-width: 1280px)";
 const SWIPE_BACK_IGNORE_SELECTOR = 'input, textarea, select, [contenteditable="true"], [role="slider"]';
 const TOUCH_POINTER_SUPPRESS_MS = 400;
+
+/** The settings screen slid right by `fraction` of `travel` (0 = in place). */
+function screenSlideTrack(el: HTMLElement, travel: number): SpringTrack {
+  return {
+    el,
+    frame: (fraction) => ({
+      transform: fraction > 0 ? `translate3d(${Math.round(fraction * travel * 100) / 100}px, 0, 0)` : "",
+    }),
+  };
+}
 
 interface SettingsModalProps {
   open: boolean;
@@ -210,8 +218,10 @@ export default function SettingsModal({
   const swipedBackRef = useRef(false);
   const dragUnderRef = useRef<HTMLElement | null>(null);
   const openedWithRef = useRef<string | null>(null);
-  const stackSpringRafRef = useRef<number | null>(null);
-  const swipeSpringRafRef = useRef<number | null>(null);
+  // Compositor settles (compositor-spring.ts): a tap-driven push, pop or
+  // return to the drawer, and the end of a swipe back.
+  const stackSettleRef = useRef<CompositorSpring | null>(null);
+  const swipeSettleRef = useRef<CompositorSpring | null>(null);
   const liveSwipeFractionRef = useRef(0);
   const releaseStackDraggingRef = useRef<(() => void) | null>(null);
   const [swipeBackCtrl] = useState(() => new HorizontalSwipeController({ width: () => 1 }));
@@ -228,14 +238,10 @@ export default function SettingsModal({
     }
   }, []);
   const cancelPhoneSprings = useCallback(() => {
-    if (stackSpringRafRef.current !== null) {
-      window.cancelAnimationFrame(stackSpringRafRef.current);
-      stackSpringRafRef.current = null;
-    }
-    if (swipeSpringRafRef.current !== null) {
-      window.cancelAnimationFrame(swipeSpringRafRef.current);
-      swipeSpringRafRef.current = null;
-    }
+    stackSettleRef.current?.stop();
+    stackSettleRef.current = null;
+    swipeSettleRef.current?.stop();
+    swipeSettleRef.current = null;
   }, []);
   const resetPhoneLayers = useCallback(() => {
     const screen = screenRef.current;
@@ -358,32 +364,21 @@ export default function SettingsModal({
         screen.style.borderBottomLeftRadius = "var(--radius-dialog)";
         screen.style.boxShadow = "var(--shadow-context)";
 
-        let pos = 0;
-        let vel = 0;
-        let lastTime: number | null = null;
-        const tick = (now: number) => {
-          const dtSec =
-            lastTime === null
-              ? 1 / 120
-              : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
-          lastTime = now;
-          const step = stepAnalyticalSpring(pos, 1, vel, dtSec, PHONE_SPRING_OMEGA);
-          pos = step.position;
-          vel = step.velocity;
-          screen.style.transform = `translate3d(${Math.round(pos * travel * 100) / 100}px, 0, 0)`;
-          getSettingsDrawer()?.setRelay({ mode: "dragging", fraction: pos });
-
-          if (step.settled) {
-            stackSpringRafRef.current = null;
+        const drawer = getSettingsDrawer();
+        drawer?.setRelay({ mode: "dragging", fraction: 0 });
+        const settle = runCompositorSpring({
+          tracks: [screenSlideTrack(screen, travel), ...(drawer?.relayTracks() ?? [])],
+          from: 0,
+          to: 1,
+          onFinish: () => {
+            stackSettleRef.current = null;
             exitingToDrawerRef.current = false;
             resetPhoneLayers();
             getSettingsDrawer()?.setRelay({ mode: "idle" });
             onCloseRef.current("back");
-            return;
-          }
-          stackSpringRafRef.current = window.requestAnimationFrame(tick);
-        };
-        stackSpringRafRef.current = window.requestAnimationFrame(tick);
+          },
+        });
+        stackSettleRef.current = settle.running() ? settle : null;
         return;
       }
       setDrawerCloseInstant(false);
@@ -424,13 +419,14 @@ export default function SettingsModal({
 
   // 120Hz Left-Edge Swipe-Back on the phone settings stack:
   // - Uses `HorizontalSwipeController` (`IDLE -> PENDING -> HORIZONTAL | VERTICAL`)
-  //   with `{ passive: false }` `touchmove` directly on `screenNode` so iOS
-  //   WKWebView never cancels or rubber-bands mid-swipe.
+  //   with a passive `touchmove` on `screenNode`; a `{ passive: false }` one is
+  //   added only while an edge-zone touch is down.
   // - Compensates 8px slop (`originX = clientX`) for a 0.0px first-frame glide,
-  //   supports mid-flight spring catch, and drives ONLY GPU `translate3d` +
-  //   scrim `opacity` (zero `filter: brightness(...)`, zero `box-shadow` transition).
+  //   supports mid-flight catch, and drives ONLY GPU `translate3d` + scrim
+  //   `opacity` (zero `filter: brightness(...)`, zero `box-shadow` transition).
+  //   After release the spring runs on the compositor (`compositor-spring.ts`).
   // - Accepts synthetic PointerEvents so headless E2E tests exercise the exact
-  //   same state machine and analytical spring.
+  //   same state machine and spring.
   const paintSwipeBackFrame = useCallback((fraction: number, moving: boolean) => {
     const screen = screenRef.current;
     if (!screen) return;
@@ -512,10 +508,8 @@ export default function SettingsModal({
     };
 
     const startSwipeSettle = (targetBack: boolean, releaseVelocityPxPerSec: number) => {
-      if (swipeSpringRafRef.current !== null) {
-        window.cancelAnimationFrame(swipeSpringRafRef.current);
-        swipeSpringRafRef.current = null;
-      }
+      swipeSettleRef.current?.stop();
+      swipeSettleRef.current = null;
       const target = targetBack ? 1 : 0;
       const finish = () => {
         pendingBackFinish = null;
@@ -538,53 +532,62 @@ export default function SettingsModal({
       }
 
       holdStackDragging();
-      let pos = liveSwipeFractionRef.current;
-      let vel = releaseVelocityPxPerSec / Math.max(1, travelWidth);
+      const pos = liveSwipeFractionRef.current;
+      const vel = releaseVelocityPxPerSec / Math.max(1, travelWidth);
       if (targetBack) pendingBackFinish = finish;
 
-      let lastTime: number | null = null;
-      const tick = (now: number) => {
-        const dtSec =
-          lastTime === null
-            ? 1 / 120
-            : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
-        lastTime = now;
-        const step = stepAnalyticalSpring(pos, target, vel, dtSec, PHONE_SPRING_OMEGA);
-        pos = step.position;
-        vel = step.velocity;
-
-        if (step.settled) {
-          swipeSpringRafRef.current = null;
+      // Sets up the layers (rounded edge and relay, or the page underneath) at
+      // the release point; the compositor animates them from there.
+      paintSwipeBackFrame(pos, true);
+      const tracks: SpringTrack[] = [];
+      if (screenRef.current) tracks.push(screenSlideTrack(screenRef.current, travelWidth));
+      if (isAtDrawerChildRef.current) {
+        tracks.push(...(getSettingsDrawer()?.relayTracks() ?? []));
+      } else {
+        const under = dragUnderRef.current;
+        const scrim = underlayScrimRef.current;
+        if (under) {
+          tracks.push({
+            el: under,
+            frame: (f) => ({ transform: `translate3d(${Math.round(-UNDER_SHIFT * (1 - f) * 10000) / 100}%, 0, 0)` }),
+          });
+        }
+        if (under && scrim) {
+          tracks.push({
+            el: scrim,
+            frame: (f) => ({ opacity: Math.round(DRAWER_DESK_SCRIM_MAX_OPACITY * (1 - f) * 10000) / 10000 }),
+          });
+        }
+      }
+      const settle = runCompositorSpring({
+        tracks,
+        from: pos,
+        to: target,
+        velocity: vel,
+        reducedMotion: false,
+        onFinish: () => {
+          swipeSettleRef.current = null;
           paintSwipeBackFrame(target, false);
           finish();
-          return;
-        }
-        paintSwipeBackFrame(pos, true);
-        swipeSpringRafRef.current = window.requestAnimationFrame(tick);
-      };
-
-      paintSwipeBackFrame(pos, true);
-      swipeSpringRafRef.current = window.requestAnimationFrame(tick);
+        },
+      });
+      swipeSettleRef.current = settle.running() ? settle : null;
     };
 
     const canStartSwipeBack = (input: SwipePointInput, target: EventTarget | null): boolean => {
       swallowClickUntil = 0;
       if (target instanceof Element && target.closest(SWIPE_BACK_IGNORE_SELECTOR)) return false;
 
-      // Mid-flight catch of a swipe-back spring (either returning to 0 or heading to 1).
-      if (
-        swipeSpringRafRef.current !== null &&
-        liveSwipeFractionRef.current > 0 &&
-        liveSwipeFractionRef.current < 1
-      ) {
+      // Mid-flight catch of a swipe-back settle (either returning to 0 or heading to 1).
+      const settle = swipeSettleRef.current;
+      const settlePosition = settle?.running() ? settle.position() : -1;
+      if (settle && settlePosition > 0 && settlePosition < 1) {
+        swipeSettleRef.current = null;
+        liveSwipeFractionRef.current = settle.stop();
         if (pendingBackFinish && liveSwipeFractionRef.current >= 0.85) {
-          window.cancelAnimationFrame(swipeSpringRafRef.current);
-          swipeSpringRafRef.current = null;
           pendingBackFinish();
           return false;
         }
-        window.cancelAnimationFrame(swipeSpringRafRef.current);
-        swipeSpringRafRef.current = null;
         pendingBackFinish = null;
         measureWidth();
         return swipe.begin(input, {
@@ -608,10 +611,8 @@ export default function SettingsModal({
       const result = swipe.move(input);
       if (result.phase !== "HORIZONTAL") return false;
       swallowClickUntil = performance.now() + 80;
-      if (stackSpringRafRef.current !== null) {
-        window.cancelAnimationFrame(stackSpringRafRef.current);
-        stackSpringRafRef.current = null;
-      }
+      stackSettleRef.current?.stop();
+      stackSettleRef.current = null;
       holdStackDragging();
       paintSwipeBackFrame(result.fraction, true);
       return true;
@@ -632,6 +633,40 @@ export default function SettingsModal({
       return null;
     };
 
+    // Moves are read by a passive listener on the screen, so scrolling the
+    // settings never waits on JS. Only while a touch that began in the left
+    // edge zone is down does a non-passive one join it, to `preventDefault()`
+    // the swipe once it locks horizontal. (WebKit settles at touchstart whether
+    // a touch's moves wait for JS, so there the late listener may find the
+    // moves uncancelable; the swipe still tracks, it only cannot hold a native
+    // pan off.)
+    let movedEvent: TouchEvent | null = null;
+    let movedHorizontal = false;
+    const readMove = (event: TouchEvent): boolean => {
+      if (event === movedEvent) return movedHorizontal;
+      movedEvent = event;
+      movedHorizontal = false;
+      if (activeTouchId === null) return false;
+      if (swipe.getPhase() === "VERTICAL") return false;
+      const touch = findTouch(event.touches, activeTouchId);
+      if (!touch) return false;
+      movedHorizontal = applyMove({ id: activeTouchId, x: touch.clientX, y: touch.clientY });
+      return movedHorizontal;
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      readMove(event);
+    };
+    const onEdgeTouchMove = (event: TouchEvent) => {
+      if (readMove(event) && event.cancelable) event.preventDefault();
+    };
+    let edgeMoveAttached = false;
+    const setEdgeMoveAttached = (attached: boolean) => {
+      if (edgeMoveAttached === attached) return;
+      edgeMoveAttached = attached;
+      if (attached) screenNode.addEventListener("touchmove", onEdgeTouchMove, { passive: false });
+      else screenNode.removeEventListener("touchmove", onEdgeTouchMove);
+    };
+
     const onTouchStart = (event: TouchEvent) => {
       if (event.touches.length !== 1 || activeTouchId !== null) return;
       const touch = event.touches[0];
@@ -642,17 +677,7 @@ export default function SettingsModal({
       if (!accepted) return;
       activeTouchId = touch.identifier;
       touchActive = true;
-    };
-
-    const onTouchMove = (event: TouchEvent) => {
-      if (activeTouchId === null) return;
-      if (swipe.getPhase() === "VERTICAL") return;
-      const touch = findTouch(event.touches, activeTouchId);
-      if (!touch) return;
-      const horizontal = applyMove({ id: activeTouchId, x: touch.clientX, y: touch.clientY });
-      if (horizontal && event.cancelable) {
-        event.preventDefault();
-      }
+      setEdgeMoveAttached(true);
     };
 
     const onTouchEnd = (event: TouchEvent) => {
@@ -662,6 +687,7 @@ export default function SettingsModal({
       const id = activeTouchId;
       activeTouchId = null;
       touchActive = false;
+      setEdgeMoveAttached(false);
       lastTouchEndAt = performance.now();
       finishSwipe(swipe.end({ id, x: touch.clientX, y: touch.clientY }));
     };
@@ -672,6 +698,7 @@ export default function SettingsModal({
       const id = activeTouchId;
       activeTouchId = null;
       touchActive = false;
+      setEdgeMoveAttached(false);
       lastTouchEndAt = performance.now();
       finishSwipe(swipe.cancel(touch ? touch.identifier : id));
     };
@@ -706,7 +733,7 @@ export default function SettingsModal({
     };
 
     screenNode.addEventListener("touchstart", onTouchStart, { passive: true });
-    screenNode.addEventListener("touchmove", onTouchMove, { passive: false });
+    screenNode.addEventListener("touchmove", onTouchMove, { passive: true });
     screenNode.addEventListener("touchend", onTouchEnd, { passive: true });
     screenNode.addEventListener("touchcancel", onTouchCancel, { passive: true });
     screenNode.addEventListener("pointerdown", onPointerDown);
@@ -718,12 +745,11 @@ export default function SettingsModal({
 
     return () => {
       swipe.reset();
-      if (swipeSpringRafRef.current !== null) {
-        window.cancelAnimationFrame(swipeSpringRafRef.current);
-        swipeSpringRafRef.current = null;
-      }
+      swipeSettleRef.current?.stop();
+      swipeSettleRef.current = null;
       screenNode.removeEventListener("touchstart", onTouchStart);
       screenNode.removeEventListener("touchmove", onTouchMove);
+      setEdgeMoveAttached(false);
       screenNode.removeEventListener("touchend", onTouchEnd);
       screenNode.removeEventListener("touchcancel", onTouchCancel);
       screenNode.removeEventListener("pointerdown", onPointerDown);
@@ -1001,48 +1027,34 @@ export default function SettingsModal({
       }
       return;
     }
-    // Frame-locked 120Hz analytical spring driving BOTH the incoming sub-page
-    // and PhoneDrawer's background relay on the exact same rAF tick.
+    // One compositor spring drives BOTH the incoming sub-page and PhoneDrawer's
+    // background relay on the same timing.
     holdStackDragging();
     const travel = screen.offsetWidth || window.innerWidth || 393;
     screen.style.transition = "none";
     screen.style.willChange = "transform";
     screen.style.boxShadow = "var(--shadow-context)";
-    let pos = 1;
-    let vel = 0;
-    let lastTime: number | null = null;
-    const paint = (p: number) => {
-      screen.style.transform = p > 0 ? `translate3d(${Math.round(p * travel * 100) / 100}px, 0, 0)` : "";
-      getSettingsDrawer()?.setRelay({ mode: "dragging", fraction: p });
-    };
-    const tick = (now: number) => {
-      const dtSec =
-        lastTime === null
-          ? 1 / 120
-          : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
-      lastTime = now;
-      const step = stepAnalyticalSpring(pos, 0, vel, dtSec, PHONE_SPRING_OMEGA);
-      pos = step.position;
-      vel = step.velocity;
-      if (step.settled) {
-        stackSpringRafRef.current = null;
+    const drawer = getSettingsDrawer();
+    drawer?.setRelay({ mode: "dragging", fraction: 1 });
+    const settle = runCompositorSpring({
+      tracks: [screenSlideTrack(screen, travel), ...(drawer?.relayTracks() ?? [])],
+      from: 1,
+      to: 0,
+      onFinish: () => {
+        stackSettleRef.current = null;
         screen.style.transform = "";
         screen.style.willChange = "";
         screen.style.boxShadow = "";
         screen.style.transition = "";
         getSettingsDrawer()?.setRelay({ mode: "pushed", animate: false });
         releaseStackDragging();
-        return;
-      }
-      paint(pos);
-      stackSpringRafRef.current = window.requestAnimationFrame(tick);
-    };
-    paint(1);
-    stackSpringRafRef.current = window.requestAnimationFrame(tick);
+      },
+    });
+    stackSettleRef.current = settle.running() ? settle : null;
     return () => {
-      if (stackSpringRafRef.current !== null) {
-        window.cancelAnimationFrame(stackSpringRafRef.current);
-        stackSpringRafRef.current = null;
+      if (stackSettleRef.current === settle) {
+        settle.stop();
+        stackSettleRef.current = null;
       }
       releaseStackDragging();
     };
@@ -1096,47 +1108,28 @@ export default function SettingsModal({
       if (isPush) screen.style.boxShadow = "var(--shadow-context)";
       else old.style.boxShadow = "var(--shadow-context)";
 
-      let pos = 0;
-      let vel = 0;
-      let lastTime: number | null = null;
-      const paintStep = (p: number) => {
-        if (isPush) {
-          // New screen glides 100% -> 0%; old snapshot parallax shifts 0 -> -28% & dims via scrim.
-          const screenX = Math.round((1 - p) * travel * 100) / 100;
-          const underShift = Math.round(-UNDER_SHIFT * p * 10000) / 100;
-          screen.style.transform = `translate3d(${screenX}px, 0, 0)`;
-          old.style.transform = `translate3d(${underShift}%, 0, 0)`;
-          if (scrim) scrim.style.opacity = String(Math.round(DRAWER_DESK_SCRIM_MAX_OPACITY * p * 10000) / 10000);
-        } else {
-          // Old snapshot glides 0 -> 100% over top; revealed screen returns -28% -> 0% & undims.
-          const oldX = Math.round(p * travel * 100) / 100;
-          const screenShift = Math.round(-UNDER_SHIFT * (1 - p) * 10000) / 100;
-          old.style.transform = `translate3d(${oldX}px, 0, 0)`;
-          screen.style.transform = `translate3d(${screenShift}%, 0, 0)`;
-          if (scrim) scrim.style.opacity = String(Math.round(DRAWER_DESK_SCRIM_MAX_OPACITY * (1 - p) * 10000) / 10000);
-        }
-      };
-      const tick = (now: number) => {
-        const dtSec =
-          lastTime === null
-            ? 1 / 120
-            : Math.min(PHONE_SPRING_MAX_DT_SEC, Math.max(0, (now - lastTime) / 1000));
-        lastTime = now;
-        const step = stepAnalyticalSpring(pos, 1, vel, dtSec, PHONE_SPRING_OMEGA);
-        pos = step.position;
-        vel = step.velocity;
-        if (step.settled) {
-          stackSpringRafRef.current = null;
+      // Push: the new screen glides 100% -> 0% while the old snapshot shifts
+      // 0 -> -28% and dims under the scrim. Pop: the old snapshot glides
+      // 0 -> 100% over the top while the revealed screen returns -28% -> 0%.
+      const slide = (p: number) => ({ transform: `translate3d(${Math.round(p * travel * 100) / 100}px, 0, 0)` });
+      const under = (p: number) => ({ transform: `translate3d(${Math.round(-UNDER_SHIFT * p * 10000) / 100}%, 0, 0)` });
+      const dim = (p: number) => ({ opacity: Math.round(DRAWER_DESK_SCRIM_MAX_OPACITY * p * 10000) / 10000 });
+      const tracks: SpringTrack[] = isPush
+        ? [{ el: screen, frame: (p) => slide(1 - p) }, { el: old, frame: under }]
+        : [{ el: old, frame: slide }, { el: screen, frame: (p) => under(1 - p) }];
+      if (scrim) tracks.push({ el: scrim, frame: isPush ? dim : (p) => dim(1 - p) });
+      const settle = runCompositorSpring({
+        tracks,
+        from: 0,
+        to: 1,
+        onFinish: () => {
+          stackSettleRef.current = null;
           old.style.willChange = "";
           old.style.boxShadow = "";
           resetPhoneLayers();
-          return;
-        }
-        paintStep(pos);
-        stackSpringRafRef.current = window.requestAnimationFrame(tick);
-      };
-      paintStep(0);
-      stackSpringRafRef.current = window.requestAnimationFrame(tick);
+        },
+      });
+      stackSettleRef.current = settle.running() ? settle : null;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the level; the ancestors follow from it
   }, [narrowKey, open, isNarrow, initialSection, initialView, initialListHome]);

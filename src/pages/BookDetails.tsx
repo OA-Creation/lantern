@@ -116,7 +116,7 @@ export default function BookDetails() {
   // just below — same destination, same `navigate("/")`, only reachable
   // without a thumb stretching to the header. Reader is deliberately left out
   // (product call: the edge would fight the page-turn swipe there), and the
-  // shelf's own left edge already belongs to the drawer (useDrawerGesture).
+  // shelf's own left edge already belongs to the drawer (PhoneDrawer).
   // Disabled while any overlay is up: the modals are React children of <main>,
   // so their pointer events bubble (through the React tree, portals included)
   // into the handlers below — an edge-ish touch inside the edit form must not

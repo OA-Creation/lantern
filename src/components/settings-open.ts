@@ -2,6 +2,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import { normalizeSettingsDestination, type SettingsDestination } from "./settings-destination";
 import type { SettingsHomeId } from "./settings/settings-sections";
+import type { SpringTrack } from "./compositor-spring";
 
 /**
  * Asking for the settings modal (or the phone's settings drawer), from anywhere.
@@ -33,6 +34,12 @@ export interface SettingsDrawerApi {
   readonly open: () => void;
   readonly closeImmediate: () => void;
   readonly setRelay: (state: DrawerRelayState) => void;
+  /**
+   * The drawer's relay layers as compositor-spring tracks keyed on the settings
+   * screen's fraction (as in `dragging`), so a push or pop can run them on the
+   * same compositor timing as the screen. Empty under reduced motion.
+   */
+  readonly relayTracks: () => SpringTrack[];
   readonly notifySubPageClosed: () => void;
 }
 

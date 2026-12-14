@@ -2017,8 +2017,8 @@ html::view-transition-new(reader-page) {
 /*
  * The page behind a work sheet steps back: while a detented `BottomSheet` is
  * up, the screen marked `.motion-recede` scales down a little and rounds its
- * corners, by how far the sheet has risen (`--sheet-recede`, 0 to 1, from
- * `sheet-recede.ts`). It rides the sheet's own travel and curve, and follows
+ * corners, by how far the sheet has risen (`--sheet-recede`, 0 to 1, written
+ * on the element itself by `sheet-recede.ts`). It rides the sheet's own travel and curve, and follows
  * the finger with no transition while the grabber is held. At rest, with no
  * sheet up, the element carries no transform at all, so its `position: fixed`
  * children stay pinned to the window.
@@ -2030,13 +2030,13 @@ html::view-transition-new(reader-page) {
     border-radius var(--motion-travel) var(--spring-smooth);
 }
 
-:root[data-sheet-receding] .motion-recede {
+.motion-recede[data-sheet-receding] {
   overflow: hidden;
   transform: scale(calc(1 - 0.06 * var(--sheet-recede, 0)));
   border-radius: calc(var(--radius-panel) * var(--sheet-recede, 0));
 }
 
-:root[data-sheet-dragging] .motion-recede {
+.motion-recede[data-sheet-dragging] {
   transition: none;
 }
 

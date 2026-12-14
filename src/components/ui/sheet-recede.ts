@@ -3,9 +3,11 @@
 // A detented `BottomSheet` (the reader's discussion, contents, search and
 // layout sheets on a phone) reports how far it has risen, 0 to 1; the element
 // marked `.motion-recede` scales down a little and rounds its corners by that
-// much (index.css, Motion). The value lives on the document root as
-// `--sheet-recede`, so the sheet never needs a reference to the page and the
-// page never needs to know which sheet is up.
+// much (index.css, Motion). The value is written as `--sheet-recede` on the
+// receding element itself, not on the document root, so a drag frame restyles
+// that element's subtree and not the whole document; the sheet still never
+// needs a reference to the page and the page never needs to know which sheet
+// is up.
 //
 // The receding element must not contain the sheet: a transform on an ancestor
 // would scale the sheet with it and pin its `position: fixed` to the scaled
@@ -22,24 +24,32 @@ interface RecedeState {
 }
 
 const sheets = new Map<object, RecedeState>();
+/** The receding elements, found once per run of sheets rather than per drag frame. */
+let targets: HTMLElement[] | null = null;
 
 function apply() {
-  const root = document.documentElement;
   if (sheets.size === 0) {
-    root.removeAttribute("data-sheet-receding");
-    root.removeAttribute("data-sheet-dragging");
-    root.style.removeProperty("--sheet-recede");
+    for (const el of targets ?? []) {
+      el.removeAttribute("data-sheet-receding");
+      el.removeAttribute("data-sheet-dragging");
+      el.style.removeProperty("--sheet-recede");
+    }
+    targets = null;
     return;
   }
+  targets ??= Array.from(document.querySelectorAll<HTMLElement>(".motion-recede"));
   let progress = 0;
   let dragging = false;
   for (const state of sheets.values()) {
     progress = Math.max(progress, state.progress);
     dragging ||= state.dragging;
   }
-  root.setAttribute("data-sheet-receding", "");
-  root.toggleAttribute("data-sheet-dragging", dragging);
-  root.style.setProperty("--sheet-recede", progress.toFixed(4));
+  const value = progress.toFixed(4);
+  for (const el of targets) {
+    el.setAttribute("data-sheet-receding", "");
+    el.toggleAttribute("data-sheet-dragging", dragging);
+    el.style.setProperty("--sheet-recede", value);
+  }
 }
 
 /**
@@ -48,8 +58,13 @@ function apply() {
  */
 export function setSheetRecede(owner: object, state: RecedeState | null): void {
   if (typeof document === "undefined") return;
-  if (state) sheets.set(owner, state);
-  else sheets.delete(owner);
+  if (state) {
+    // A sheet newly up looks for the receding page again (it may have remounted).
+    if (!sheets.has(owner)) targets = null;
+    sheets.set(owner, state);
+  } else {
+    sheets.delete(owner);
+  }
   apply();
 }
 
