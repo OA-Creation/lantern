@@ -153,8 +153,14 @@ In paginated mode (`animated` + `turn-style="cover" | "slide" | "curl" | "light"
   dual-layer sheet using an inert mirrored `#cover-layer` (zero live Ranges,
   zero event listeners) sliding 1:1 with a warm-brown right-edge shadow while
   the live page underneath (isolated via `computeCoverUnderlayClip` so page N+2
-  never bleeds into the right margin) eases from `-5%` / `brightness(0.92)` to
-  `0%` / `1`; threshold 32% or flick > 0.35 px/ms.
+  never bleeds into the right margin) eases from `-5%` / 92% brightness to
+  `0%` / full; threshold 32% or flick > 0.35 px/ms. The dimming is a black
+  `#cover-dim` sheet (z-index 3, under `#cover-layer`) at opacity `1 - b`,
+  never a `filter` on `#container`: a filter there re-renders the whole
+  multi-page strip and the chapter iframe on every drag frame, while an
+  opacity runs on the compositor. On a coarse pointer the moved strip keeps
+  `will-change: transform` between turns (`#clearDragTransform`), so WebKit
+  does not build its layer at the first frame of a swipe (readest#4768).
 - **1:1 mirror fidelity for `#cover-layer` (`syncCoverMirrorDocument`,
   `syncDocumentStyles`, `syncDocumentBody`, `serializeStyleElementCss`,
   `computeMirrorStyleFingerprint`)**: `#cover-layer`'s inert `#coverIframe`
