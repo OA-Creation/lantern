@@ -27,15 +27,37 @@ export interface SettingsStackApi {
 /** Present only on the phone layout; the desktop dialog draws its sub-page headers itself. */
 export const SettingsStackContext = createContext<SettingsStackApi | null>(null);
 
-/** Marks the scroller inside the screen, so a snapshot can be put back at the same scroll. */
+/**
+ * Stack context given to an inactive live frame (underneath for a push/swipe,
+ * or sliding away on a pop): non-null so `SettingsSubPageHeader` stays hidden,
+ * no-op so the leaving frame cannot overwrite the active frame's sub-page.
+ */
+export const INACTIVE_STACK_API: SettingsStackApi = {
+  setSubPage: () => {},
+};
+
+/**
+ * The frame key shared by a pane and any sub-page inside it (`root`,
+ * `list:<home>`, or `pane:<section>:<view>`). Transitions between different
+ * frame keys keep the previous frame live-mounted; transitions within the same
+ * frame key (pane ↔ sub-page) still use a pre-commit snapshot.
+ */
+export function frameKeyOf(levelKey: string): string {
+  const slash = levelKey.indexOf("/");
+  return slash >= 0 ? levelKey.slice(0, slash) : levelKey;
+}
+
+/** Marks the scroller inside the screen, so a snapshot or live frame can restore scroll. */
 export const STACK_SCROLLER_ATTR = "data-settings-scroller";
 
 /**
- * A still picture of the screen as it was, to slide away while the next page
- * comes in, or to show under the page a finger is dragging back. A deep clone
- * of the DOM, not a bitmap: cheap, sharp at any scale, and it carries no
- * listeners. It is shown `inert` and `aria-hidden`, after the live screen in
- * document order, so nothing — a reader, a test, a query — ever finds it first.
+ * A still picture of the screen used ONLY for sub-page transitions inside a
+ * single pane component (service, model, 生词辅助, custom voice), where parent
+ * and sub-page share one component instance and cannot both stay live-mounted.
+ * The three modal-owned levels (设置 / list / pane) stay mounted directly and
+ * never call `takeSnapshot`. Shown `inert` and `aria-hidden`, after the live
+ * screen in document order, so nothing — a reader, a test, a query — finds it
+ * first.
  */
 export function takeSnapshot(screen: HTMLElement): ScreenSnapshot {
   const scroller = screen.querySelector<HTMLElement>(`[${STACK_SCROLLER_ATTR}]`);

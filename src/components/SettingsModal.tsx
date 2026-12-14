@@ -36,6 +36,8 @@ import {
   type SettingsPane,
 } from "./settings/settings-sections";
 import {
+  frameKeyOf,
+  INACTIVE_STACK_API,
   nextHistory,
   showSnapshot,
   SettingsStackContext,
@@ -74,6 +76,8 @@ export type { SettingsSection } from "./settings-destination";
 const XL_PREVIEW_QUERY = "(min-width: 1280px)";
 const SWIPE_BACK_IGNORE_SELECTOR = 'input, textarea, select, [contenteditable="true"], [role="slider"]';
 const TOUCH_POINTER_SUPPRESS_MS = 400;
+/** The phone page's left gutter (`px-4`): the edge strip covers it and nothing tappable. */
+const SETTINGS_BACK_EDGE_STRIP_STYLE = { width: 16 } as const;
 
 /** The settings screen slid right by `fraction` of `travel` (0 = in place). */
 function screenSlideTrack(el: HTMLElement, travel: number): SpringTrack {
@@ -83,6 +87,61 @@ function screenSlideTrack(el: HTMLElement, travel: number): SpringTrack {
       transform: fraction > 0 ? `translate3d(${Math.round(fraction * travel * 100) / 100}px, 0, 0)` : "",
     }),
   };
+}
+
+/**
+ * Animates a phone settings push or pop on the compositor between the live
+ * active `screen` and the leaving/covered `old` layer (either a live sibling
+ * frame for root/list/pane or a pre-commit snapshot for same-pane sub-pages).
+ */
+function runStackLayerSpring({
+  screen,
+  old,
+  host,
+  scrim,
+  travel,
+  isPush,
+  onFinish,
+}: {
+  screen: HTMLElement;
+  old: HTMLElement;
+  host: HTMLElement;
+  scrim: HTMLElement | null;
+  travel: number;
+  isPush: boolean;
+  onFinish: () => void;
+}): CompositorSpring {
+  delete screen.dataset.place;
+  old.style.transition = "none";
+  old.style.filter = "";
+  host.dataset.place = isPush ? "under" : "over";
+  if (scrim) {
+    scrim.style.transition = "none";
+    scrim.style.zIndex = isPush ? "5" : "15";
+  }
+  screen.style.transition = "none";
+  screen.style.willChange = "transform";
+  old.style.willChange = "transform";
+  if (isPush) screen.style.boxShadow = "var(--shadow-context)";
+  else old.style.boxShadow = "var(--shadow-context)";
+
+  const slide = (p: number) => ({ transform: `translate3d(${Math.round(p * travel * 100) / 100}px, 0, 0)` });
+  const under = (p: number) => ({ transform: `translate3d(${Math.round(-UNDER_SHIFT * p * 10000) / 100}%, 0, 0)` });
+  const dim = (p: number) => ({ opacity: Math.round(DRAWER_DESK_SCRIM_MAX_OPACITY * p * 10000) / 10000 });
+  const tracks: SpringTrack[] = isPush
+    ? [{ el: screen, frame: (p) => slide(1 - p) }, { el: old, frame: under }]
+    : [{ el: old, frame: slide }, { el: screen, frame: (p) => under(1 - p) }];
+  if (scrim) tracks.push({ el: scrim, frame: isPush ? dim : (p) => dim(1 - p) });
+  return runCompositorSpring({
+    tracks,
+    from: 0,
+    to: 1,
+    onFinish: () => {
+      old.style.willChange = "";
+      old.style.boxShadow = "";
+      onFinish();
+    },
+  });
 }
 
 interface SettingsModalProps {
@@ -150,6 +209,49 @@ const ROOT_ROW_CLASS =
 const NAV_BUTTON_CLASS =
   "pressable size-7 shrink-0 items-center justify-center rounded-full bg-bg-surface text-text-primary hover:bg-bg-input cursor-pointer touch:size-11";
 
+/** A top-level phone settings screen owned by `SettingsModal` (设置, a home's list, or a pane). */
+type StackFrameSpec =
+  | { readonly key: "root"; readonly kind: "root" }
+  | { readonly key: string; readonly kind: "list"; readonly homeId: SettingsHomeId }
+  | { readonly key: string; readonly kind: "pane"; readonly section: SettingsSection; readonly view: SettingsView | undefined };
+
+function frameSpecOf(
+  section: SettingsSection | null,
+  view: SettingsView | undefined,
+  listHome: SettingsHomeId | null,
+): StackFrameSpec {
+  if (section === null) {
+    return listHome
+      ? { key: `list:${listHome}`, kind: "list", homeId: listHome }
+      : { key: "root", kind: "root" };
+  }
+  if (section === "advanced") return { key: "list:advanced", kind: "list", homeId: "advanced" };
+  const pane = paneOf(section, view);
+  const key = `pane:${pane ? `${pane.section}:${pane.view ?? ""}` : `${section}:${view ?? ""}`}`;
+  return { key, kind: "pane", section, view };
+}
+
+/** A resting standby frame underneath the active level: always 设置 or a home's list. */
+function standbyFrameFromKey(levelKey: string): StackFrameSpec | null {
+  const base = frameKeyOf(levelKey);
+  if (base === "root") return { key: "root", kind: "root" };
+  if (base.startsWith("list:")) {
+    const homeId = base.slice(5) as SettingsHomeId;
+    return { key: `list:${homeId}`, kind: "list", homeId };
+  }
+  return null;
+}
+
+/** Only these three panes own internal sub-pages (`SettingsSubPageHeader`) that still snapshot before commit. */
+function paneHasInternalSubPages(section: SettingsSection | null, view: SettingsView | undefined): boolean {
+  if (section === "reading") return (view ?? defaultViewOf("reading")) === "aids" || view === "passiveVocab";
+  if (section === "services") {
+    const resolved = view ?? defaultViewOf("services");
+    return resolved === "models" || resolved === "speech";
+  }
+  return false;
+}
+
 /**
  * The phone's level, as a key for the stack's history, and the levels above it
  * by structure: 设置 › a home's list (when the home has several panes) › the
@@ -207,13 +309,23 @@ export default function SettingsModal({
   const [subPage, setSubPageEntry] = useState<SettingsSubPageEntry | null>(null);
   const stackApi = useMemo<SettingsStackApi>(() => ({ setSubPage: setSubPageEntry }), []);
   const screenRef = useRef<HTMLDivElement | null>(null);
-  const [screenNode, setScreenNode] = useState<HTMLDivElement | null>(null);
+  const secondaryFrameRef = useRef<HTMLDivElement | null>(null);
+  const secondaryScrollerRef = useRef<HTMLDivElement | null>(null);
+  const edgeStripRef = useRef<HTMLDivElement>(null);
+  // The screen's width, measured when a swipe back starts, so its frames never read layout.
+  const swipeTravelRef = useRef(0);
+  const [swipeHostNode, setSwipeHostNode] = useState<HTMLDivElement | null>(null);
   const underlayRef = useRef<HTMLDivElement>(null);
   const underlayScrimRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
-  // The stack's history and the picture of the screen taken just before the
-  // tap (or Escape, or back key) that changes the level; see settings-stack.ts.
+  // Phone-only: frame currently leaving during a cross-frame push/pop animation.
+  const [leavingFrame, setLeavingFrame] = useState<StackFrameSpec | null>(null);
+  const leavingFrameRef = useRef<StackFrameSpec | null>(null);
+  // The stack's history, per-level scroll positions, and pre-commit snapshot
+  // (used only for same-pane sub-page transitions); see settings-stack.ts.
   const historyRef = useRef<StackEntry[]>([]);
+  const scrollTopMapRef = useRef(new Map<string, number>());
+  const pendingTapRef = useRef<{ at: number } | null>(null);
   const pendingSnapshotRef = useRef<{ snapshot: ScreenSnapshot; at: number } | null>(null);
   const swipedBackRef = useRef(false);
   const dragUnderRef = useRef<HTMLElement | null>(null);
@@ -245,6 +357,7 @@ export default function SettingsModal({
   }, []);
   const resetPhoneLayers = useCallback(() => {
     const screen = screenRef.current;
+    const secondary = secondaryFrameRef.current;
     const layer = underlayRef.current;
     const scrim = underlayScrimRef.current;
     drawerSwipeActiveRef.current = false;
@@ -252,12 +365,21 @@ export default function SettingsModal({
     liveSwipeFractionRef.current = 0;
     dragUnderRef.current = null;
     if (screen) {
+      delete screen.dataset.place;
       screen.style.transition = "";
       screen.style.transform = "";
       screen.style.willChange = "";
       screen.style.boxShadow = "";
       screen.style.borderTopLeftRadius = "";
       screen.style.borderBottomLeftRadius = "";
+    }
+    if (secondary) {
+      delete secondary.dataset.place;
+      secondary.style.transition = "";
+      secondary.style.transform = "";
+      secondary.style.willChange = "";
+      secondary.style.boxShadow = "";
+      secondary.style.filter = "";
     }
     if (layer) {
       delete layer.dataset.place;
@@ -311,6 +433,7 @@ export default function SettingsModal({
   // A form that only counts once saved, holding something half filled in
   // (`settings/unsaved-forms.ts`): leaving asks first.
   const unsavedFormsRef = useRef(new Map<string, UnsavedForm>());
+  const inactiveUnsavedFormsRef = useRef(new Map<string, UnsavedForm>());
   const [formGuard, setFormGuard] = useState<{ form: UnsavedForm; action: () => void } | null>(null);
   const guarded = useCallback((action: () => void) => {
     if (toolsNavigationGuardRef.current) {
@@ -393,9 +516,43 @@ export default function SettingsModal({
    * past the first goes through the unsaved-changes guard.
    */
   const subPageRef = useRef<SettingsSubPageEntry | null>(null);
+  const narrowKeyRef = useRef("root");
+  const activeFrameRef = useRef<StackFrameSpec>({ key: "root", kind: "root" });
   useEffect(() => {
     subPageRef.current = subPage;
   }, [subPage]);
+  /**
+   * Capture a pre-commit DOM snapshot for sub-page transitions inside one pane
+   * (service, model, 生词辅助, custom voice), where parent and sub-page share
+   * a component instance. The three modal-owned levels never call this.
+   */
+  const captureSubPageSnapshot = useCallback(() => {
+    const screen = screenRef.current;
+    if (!screen || !isNarrowNow()) return;
+    const scroller = scrollerRef.current;
+    if (scroller) scrollTopMapRef.current.set(narrowKeyRef.current, scroller.scrollTop);
+    pendingSnapshotRef.current = { snapshot: takeSnapshot(screen), at: performance.now() };
+  }, []);
+  const handleSubPageClickCapture = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const button = target.closest("button");
+    if (!button || button.disabled) return;
+    const role = button.getAttribute("role");
+    if (role === "switch" || role === "radio" || role === "checkbox" || role === "tab" || role === "option") return;
+    captureSubPageSnapshot();
+  }, [captureSubPageSnapshot]);
+  /** Record the live frame leaving on a modal-owned level change (zero `cloneNode`). */
+  const prepareFrameTransition = useCallback(() => {
+    if (!isNarrowNow()) return;
+    const scroller = scrollerRef.current;
+    if (scroller) scrollTopMapRef.current.set(narrowKeyRef.current, scroller.scrollTop);
+    pendingSnapshotRef.current = null;
+    pendingTapRef.current = { at: performance.now() };
+    if (!swipedBackRef.current && !prefersReducedMotion()) {
+      setLeavingFrame(activeFrameRef.current);
+    }
+  }, []);
   const stepBack = useCallback(() => {
     const dismiss = previewDismissRef.current;
     const back = subPageBackRef.current ?? subPageRef.current?.onBack ?? null;
@@ -403,24 +560,19 @@ export default function SettingsModal({
     if (dismiss) {
       dismiss();
     } else if (back) {
+      if (!swipedBackRef.current && !prefersReducedMotion()) captureSubPageSnapshot();
       back();
     } else if (popLevel) {
       popLevel();
     } else {
       requestClose();
     }
-  }, [requestClose]);
-  /** Remember the screen as it is, so the level change a moment from now can slide it away. */
-  const noteScreen = useCallback(() => {
-    const screen = screenRef.current;
-    if (!screen || !isNarrowNow()) return;
-    pendingSnapshotRef.current = { snapshot: takeSnapshot(screen), at: performance.now() };
-  }, []);
+  }, [captureSubPageSnapshot, requestClose]);
 
   // 120Hz Left-Edge Swipe-Back on the phone settings stack:
   // - Uses `HorizontalSwipeController` (`IDLE -> PENDING -> HORIZONTAL | VERTICAL`)
-  //   with a passive `touchmove` on `screenNode`; a `{ passive: false }` one is
-  //   added only while an edge-zone touch is down.
+  //   with a passive `touchmove` on `swipeHostNode`; a `{ passive: false }` one
+  //   sits, from mount, on the static left-edge strip (`touch-action: none`).
   // - Compensates 8px slop (`originX = clientX`) for a 0.0px first-frame glide,
   //   supports mid-flight catch, and drives ONLY GPU `translate3d` + scrim
   //   `opacity` (zero `filter: brightness(...)`, zero `box-shadow` transition).
@@ -430,7 +582,7 @@ export default function SettingsModal({
   const paintSwipeBackFrame = useCallback((fraction: number, moving: boolean) => {
     const screen = screenRef.current;
     if (!screen) return;
-    const travel = screen.offsetWidth || window.innerWidth || 393;
+    const travel = swipeTravelRef.current || window.innerWidth || 393;
     const clamped = fraction < 0 ? 0 : fraction > 1 ? 1 : fraction;
     liveSwipeFractionRef.current = clamped;
 
@@ -452,13 +604,21 @@ export default function SettingsModal({
       return;
     }
 
+    const secondary = secondaryFrameRef.current;
     const layer = underlayRef.current;
     const scrim = underlayScrimRef.current;
-    if (!layer) return;
     if (clamped <= 0 && !moving) {
       dragUnderRef.current = null;
-      delete layer.dataset.place;
-      layer.replaceChildren();
+      if (secondary) {
+        delete secondary.dataset.place;
+        secondary.style.transform = "";
+        secondary.style.willChange = "";
+        secondary.style.transition = "";
+      }
+      if (layer) {
+        delete layer.dataset.place;
+        layer.replaceChildren();
+      }
       if (scrim) {
         scrim.style.opacity = "0";
         scrim.style.zIndex = "";
@@ -467,13 +627,26 @@ export default function SettingsModal({
     }
     if (!dragUnderRef.current) {
       const history = historyRef.current;
-      const below = history.length > 1 ? history[history.length - 2].snapshot : null;
-      if (!below) return;
-      layer.dataset.place = "under";
-      dragUnderRef.current = showSnapshot(layer, below);
+      const topEntry = history.length > 0 ? history[history.length - 1] : null;
+      const belowEntry = history.length > 1 ? history[history.length - 2] : null;
+      if (!topEntry || !belowEntry) return;
+      if (frameKeyOf(belowEntry.key) === frameKeyOf(topEntry.key)) {
+        // Sub-page inside the same pane: reveal the snapshot captured before push.
+        if (!layer || !belowEntry.snapshot) return;
+        layer.dataset.place = "under";
+        dragUnderRef.current = showSnapshot(layer, belowEntry.snapshot);
+      } else {
+        // Modal-owned level underneath: reveal the live mounted sibling frame.
+        if (!secondary) return;
+        secondary.dataset.place = "under";
+        const secScroller = secondaryScrollerRef.current;
+        if (secScroller) secScroller.scrollTop = scrollTopMapRef.current.get(belowEntry.key) ?? 0;
+        dragUnderRef.current = secondary;
+      }
     }
     const underShift = -UNDER_SHIFT * (1 - clamped) * 100;
     dragUnderRef.current.style.transition = "none";
+    dragUnderRef.current.style.willChange = moving ? "transform" : "";
     dragUnderRef.current.style.filter = "";
     dragUnderRef.current.style.transform = `translate3d(${Math.round(underShift * 100) / 100}%, 0, 0)`;
     if (scrim) {
@@ -491,21 +664,20 @@ export default function SettingsModal({
   const swipeBackEnabled = open && isNarrow && !overlayPreviewOpen;
 
   useLayoutEffect(() => {
-    if (!swipeBackEnabled || !screenNode) return;
+    if (!swipeBackEnabled || !swipeHostNode) return;
     const swipe = swipeBackCtrl;
 
-    let travelWidth = screenNode.offsetWidth || window.innerWidth || 393;
-    swipe.configure({ width: () => travelWidth });
+    const measureWidth = () => {
+      swipeTravelRef.current = screenRef.current?.offsetWidth || swipeHostNode.offsetWidth || window.innerWidth || 393;
+    };
+    measureWidth();
+    swipe.configure({ width: () => swipeTravelRef.current });
 
     let activeTouchId: number | null = null;
     let touchActive = false;
     let lastTouchEndAt = 0;
     let swallowClickUntil = 0;
     let pendingBackFinish: (() => void) | null = null;
-
-    const measureWidth = () => {
-      travelWidth = screenNode.offsetWidth || window.innerWidth || 393;
-    };
 
     const startSwipeSettle = (targetBack: boolean, releaseVelocityPxPerSec: number) => {
       swipeSettleRef.current?.stop();
@@ -517,11 +689,13 @@ export default function SettingsModal({
           swipedBackRef.current = true;
           const atDrawer = isAtDrawerChildRef.current;
           resetPhoneLayers();
+          if (leavingFrameRef.current) setLeavingFrame(null);
           if (atDrawer) getSettingsDrawer()?.setRelay({ mode: "idle" });
           stepBackRef.current();
         } else {
           const atDrawer = isAtDrawerChildRef.current;
           resetPhoneLayers();
+          if (leavingFrameRef.current) setLeavingFrame(null);
           if (atDrawer) getSettingsDrawer()?.setRelay({ mode: "pushed", animate: false });
         }
       };
@@ -533,6 +707,7 @@ export default function SettingsModal({
 
       holdStackDragging();
       const pos = liveSwipeFractionRef.current;
+      const travelWidth = swipeTravelRef.current || window.innerWidth || 393;
       const vel = releaseVelocityPxPerSec / Math.max(1, travelWidth);
       if (targetBack) pendingBackFinish = finish;
 
@@ -576,7 +751,10 @@ export default function SettingsModal({
 
     const canStartSwipeBack = (input: SwipePointInput, target: EventTarget | null): boolean => {
       swallowClickUntil = 0;
-      if (target instanceof Element && target.closest(SWIPE_BACK_IGNORE_SELECTOR)) return false;
+      if (target instanceof Element) {
+        if (target.closest(SWIPE_BACK_IGNORE_SELECTOR)) return false;
+        if (!screenRef.current?.contains(target) && target !== edgeStripRef.current) return false;
+      }
 
       // Mid-flight catch of a swipe-back settle (either returning to 0 or heading to 1).
       const settle = swipeSettleRef.current;
@@ -634,12 +812,11 @@ export default function SettingsModal({
     };
 
     // Moves are read by a passive listener on the screen, so scrolling the
-    // settings never waits on JS. Only while a touch that began in the left
-    // edge zone is down does a non-passive one join it, to `preventDefault()`
-    // the swipe once it locks horizontal. (WebKit settles at touchstart whether
-    // a touch's moves wait for JS, so there the late listener may find the
-    // moves uncancelable; the swipe still tracks, it only cannot hold a native
-    // pan off.)
+    // settings never waits on JS. The non-passive one lives on the left-edge
+    // strip from mount: WebKit decides at touchstart, from the listener regions
+    // under the finger, whether a touch's moves wait for JS, so a listener
+    // added once the touch is down would come too late. A touch that starts on
+    // the strip can `preventDefault()` once the swipe locks horizontal.
     let movedEvent: TouchEvent | null = null;
     let movedHorizontal = false;
     const readMove = (event: TouchEvent): boolean => {
@@ -659,13 +836,6 @@ export default function SettingsModal({
     const onEdgeTouchMove = (event: TouchEvent) => {
       if (readMove(event) && event.cancelable) event.preventDefault();
     };
-    let edgeMoveAttached = false;
-    const setEdgeMoveAttached = (attached: boolean) => {
-      if (edgeMoveAttached === attached) return;
-      edgeMoveAttached = attached;
-      if (attached) screenNode.addEventListener("touchmove", onEdgeTouchMove, { passive: false });
-      else screenNode.removeEventListener("touchmove", onEdgeTouchMove);
-    };
 
     const onTouchStart = (event: TouchEvent) => {
       if (event.touches.length !== 1 || activeTouchId !== null) return;
@@ -677,7 +847,6 @@ export default function SettingsModal({
       if (!accepted) return;
       activeTouchId = touch.identifier;
       touchActive = true;
-      setEdgeMoveAttached(true);
     };
 
     const onTouchEnd = (event: TouchEvent) => {
@@ -687,7 +856,6 @@ export default function SettingsModal({
       const id = activeTouchId;
       activeTouchId = null;
       touchActive = false;
-      setEdgeMoveAttached(false);
       lastTouchEndAt = performance.now();
       finishSwipe(swipe.end({ id, x: touch.clientX, y: touch.clientY }));
     };
@@ -698,7 +866,6 @@ export default function SettingsModal({
       const id = activeTouchId;
       activeTouchId = null;
       touchActive = false;
-      setEdgeMoveAttached(false);
       lastTouchEndAt = performance.now();
       finishSwipe(swipe.cancel(touch ? touch.identifier : id));
     };
@@ -732,44 +899,47 @@ export default function SettingsModal({
       event.preventDefault();
     };
 
-    screenNode.addEventListener("touchstart", onTouchStart, { passive: true });
-    screenNode.addEventListener("touchmove", onTouchMove, { passive: true });
-    screenNode.addEventListener("touchend", onTouchEnd, { passive: true });
-    screenNode.addEventListener("touchcancel", onTouchCancel, { passive: true });
-    screenNode.addEventListener("pointerdown", onPointerDown);
+    swipeHostNode.addEventListener("touchstart", onTouchStart, { passive: true });
+    swipeHostNode.addEventListener("touchmove", onTouchMove, { passive: true });
+    const edgeStrip = edgeStripRef.current;
+    edgeStrip?.addEventListener("touchmove", onEdgeTouchMove, { passive: false });
+    swipeHostNode.addEventListener("touchend", onTouchEnd, { passive: true });
+    swipeHostNode.addEventListener("touchcancel", onTouchCancel, { passive: true });
+    swipeHostNode.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerCancel);
-    screenNode.addEventListener("click", onClickCapture, true);
+    swipeHostNode.addEventListener("click", onClickCapture, true);
     window.addEventListener("resize", measureWidth);
 
     return () => {
       swipe.reset();
       swipeSettleRef.current?.stop();
       swipeSettleRef.current = null;
-      screenNode.removeEventListener("touchstart", onTouchStart);
-      screenNode.removeEventListener("touchmove", onTouchMove);
-      setEdgeMoveAttached(false);
-      screenNode.removeEventListener("touchend", onTouchEnd);
-      screenNode.removeEventListener("touchcancel", onTouchCancel);
-      screenNode.removeEventListener("pointerdown", onPointerDown);
+      swipeHostNode.removeEventListener("touchstart", onTouchStart);
+      swipeHostNode.removeEventListener("touchmove", onTouchMove);
+      edgeStrip?.removeEventListener("touchmove", onEdgeTouchMove);
+      swipeHostNode.removeEventListener("touchend", onTouchEnd);
+      swipeHostNode.removeEventListener("touchcancel", onTouchCancel);
+      swipeHostNode.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerCancel);
-      screenNode.removeEventListener("click", onClickCapture, true);
+      swipeHostNode.removeEventListener("click", onClickCapture, true);
       window.removeEventListener("resize", measureWidth);
       resetPhoneLayers();
     };
-  }, [holdStackDragging, paintSwipeBackFrame, resetPhoneLayers, screenNode, swipeBackCtrl, swipeBackEnabled]);
+  }, [holdStackDragging, paintSwipeBackFrame, resetPhoneLayers, swipeBackCtrl, swipeBackEnabled, swipeHostNode]);
 
-  const screenSwipeRef = useCallback((node: HTMLDivElement | null) => {
-    screenRef.current = node;
-    setScreenNode(node);
-  }, [setScreenNode]);
+  const narrowModalRef = useCallback((node: HTMLDivElement | null) => {
+    modalRef.current = node;
+    setSwipeHostNode(node);
+  }, []);
   /** Open a pane — a home's entry, a tab, a row of 高级. Guarded like any other navigation. */
   const requestPane = (target: { section: SettingsSection; view?: SettingsView }) => {
     if (target.section === activeSection && (target.view ?? defaultViewOf(target.section)) === (activeView ?? defaultViewOf(target.section))) return;
     guarded(() => {
+      prepareFrameTransition();
       setActiveSection(target.section);
       setActiveView(target.view);
       setListHome(null);
@@ -778,15 +948,17 @@ export default function SettingsModal({
   /** Pop back to the root list — the same guard the close button goes through. */
   const requestRoot = useCallback(() => {
     guarded(() => {
+      prepareFrameTransition();
       setActiveSection(null);
       setActiveView(undefined);
       setListHome(null);
     });
-  }, [guarded]);
+  }, [guarded, prepareFrameTransition]);
 
   /** Phone: a home's list of panes (阅读, 学习, AI). 高级's list is its own section, as on the desktop. */
   const requestList = useCallback((home: SettingsHomeId) => {
     guarded(() => {
+      prepareFrameTransition();
       if (home === "advanced") {
         setActiveSection("advanced");
       } else {
@@ -795,15 +967,16 @@ export default function SettingsModal({
       }
       setActiveView(undefined);
     });
-  }, [guarded]);
+  }, [guarded, prepareFrameTransition]);
 
   /** Back to 高级's list from one of its panes. */
   const requestAdvanced = useCallback(() => {
     guarded(() => {
+      prepareFrameTransition();
       setActiveSection("advanced");
       setActiveView(undefined);
     });
-  }, [guarded]);
+  }, [guarded, prepareFrameTransition]);
 
   // Toast state (`null` resolves to `t("settings.saved")` at render time so
   // switching interface language immediately shows the toast in the new locale).
@@ -821,6 +994,7 @@ export default function SettingsModal({
     if (!open) return;
     setActiveSection(initialListHome ? null : initialLevel(initialSection));
     setListHome(initialListHome ?? null);
+    setLeavingFrame(null);
     setDrawerCloseInstant(false);
     exitingToDrawerRef.current = false;
   }, [open, initialSection, initialListHome]);
@@ -889,7 +1063,6 @@ export default function SettingsModal({
         // sub-page, then a pushed section on the narrow layout, then the
         // modal itself. Every step past the first goes through the
         // unsaved-changes guard, which is why none of them call setState here.
-        if (!previewDismissRef.current) noteScreen();
         stepBack();
         return;
       }
@@ -904,7 +1077,7 @@ export default function SettingsModal({
       previousFocusRef.current?.focus({ preventScroll: true });
       previousFocusRef.current = null;
     };
-  }, [open, stepBack, noteScreen]);
+  }, [open, stepBack]);
 
   useEffect(() => {
     if (!overlayPreviewOpen) return;
@@ -998,6 +1171,21 @@ export default function SettingsModal({
   const narrowKey = narrowLevel.key;
   const narrowAncestors = narrowLevel.ancestors;
   const isDeepSubPage = isDeepNarrowSettingsLevel(narrowAncestors);
+  const activeFrame = frameSpecOf(activeSection, activeView, listHome);
+  const parentLevelKey = narrowAncestors.length > 0 ? narrowAncestors[narrowAncestors.length - 1] : null;
+  const standbyFrame =
+    parentLevelKey &&
+    !(fromDrawer && parentLevelKey === "root") &&
+    frameKeyOf(parentLevelKey) !== activeFrame.key
+      ? standbyFrameFromKey(parentLevelKey)
+      : null;
+  const secondaryFrame =
+    leavingFrame && leavingFrame.key !== activeFrame.key ? leavingFrame : standbyFrame;
+  useLayoutEffect(() => {
+    narrowKeyRef.current = narrowKey;
+    activeFrameRef.current = activeFrame;
+    leavingFrameRef.current = leavingFrame;
+  });
   useLayoutEffect(() => {
     const atDrawerChild = open && isNarrow && fromDrawer && narrowAncestors.length === 1 && !subPage;
     isAtDrawerChildRef.current = atDrawerChild;
@@ -1031,6 +1219,7 @@ export default function SettingsModal({
     // background relay on the same timing.
     holdStackDragging();
     const travel = screen.offsetWidth || window.innerWidth || 393;
+    swipeTravelRef.current = travel;
     screen.style.transition = "none";
     screen.style.willChange = "transform";
     screen.style.boxShadow = "var(--shadow-context)";
@@ -1062,75 +1251,89 @@ export default function SettingsModal({
   useLayoutEffect(() => {
     if (!open || !isNarrow) {
       openedWithRef.current = null;
+      pendingTapRef.current = null;
+      pendingSnapshotRef.current = null;
+      scrollTopMapRef.current.clear();
+      if (leavingFrameRef.current) setLeavingFrame(null);
       return;
     }
-    const pending = pendingSnapshotRef.current;
+    const now = performance.now();
+    const pendingTap = pendingTapRef.current;
+    pendingTapRef.current = null;
+    const pendingSnap = pendingSnapshotRef.current;
     pendingSnapshotRef.current = null;
     const swiped = swipedBackRef.current;
     swipedBackRef.current = false;
-    const fresh = pending !== null && performance.now() - pending.at < 1500;
+    const freshTap = pendingTap !== null && now - pendingTap.at < 1500;
+    const freshSnap = pendingSnap !== null && now - pendingSnap.at < 1500;
     // A new way in (opening, or a link while open): the stack starts again
     // from where it lands.
     const way = `${initialSection ?? ""}|${initialView ?? ""}|${initialListHome ?? ""}`;
     if (openedWithRef.current !== way) {
       openedWithRef.current = way;
       historyRef.current = [];
+      scrollTopMapRef.current.clear();
+      if (leavingFrameRef.current) setLeavingFrame(null);
     }
     const before = historyRef.current;
-    const { history, direction } = nextHistory(before, narrowKey, narrowAncestors, fresh || swiped);
-    // The level being covered keeps its picture, for a drag back later.
-    if (direction === "push" && pending) history[history.length - 2].snapshot = pending.snapshot;
+    const prevKey = before.length > 0 ? before[before.length - 1].key : null;
+    const { history, direction } = nextHistory(before, narrowKey, narrowAncestors, freshTap || freshSnap || swiped);
+    const sameFrame = prevKey !== null && frameKeyOf(prevKey) === frameKeyOf(narrowKey);
+    // Only a same-pane sub-page push stores a snapshot for swipe-back; the
+    // three modal-owned levels keep their previous frame live-mounted instead.
+    if (direction === "push" && sameFrame && pendingSnap) {
+      history[history.length - 2].snapshot = pendingSnap.snapshot;
+    }
     historyRef.current = history;
     // A page pushed starts at its top; a page come back to is where it was left.
     const top = history[history.length - 1];
     const cameBack = before.some((entry) => entry.key === top.key);
     const scroller = scrollerRef.current;
-    if (scroller) scroller.scrollTop = cameBack ? top.snapshot?.scrollTop ?? 0 : 0;
+    if (scroller) {
+      const targetTop = cameBack
+        ? top.snapshot?.scrollTop ?? scrollTopMapRef.current.get(top.key) ?? 0
+        : 0;
+      scroller.scrollTop = targetTop;
+      scrollTopMapRef.current.set(top.key, targetTop);
+    }
     const screen = screenRef.current;
+    const secondary = secondaryFrameRef.current;
     const layer = underlayRef.current;
     const scrim = underlayScrimRef.current;
-    if (direction && !swiped && fresh && screen && layer && !prefersReducedMotion()) {
-      cancelPhoneSprings();
-      holdStackDragging();
-      const old = showSnapshot(layer, pending.snapshot);
-      old.style.transition = "none";
-      old.style.filter = "";
-      const travel = screen.offsetWidth || window.innerWidth || 393;
-      const isPush = direction === "push";
-      layer.dataset.place = isPush ? "under" : "over";
-      if (scrim) {
-        scrim.style.transition = "none";
-        scrim.style.zIndex = isPush ? "5" : "15";
-      }
-      screen.style.transition = "none";
-      screen.style.willChange = "transform";
-      old.style.willChange = "transform";
-      if (isPush) screen.style.boxShadow = "var(--shadow-context)";
-      else old.style.boxShadow = "var(--shadow-context)";
-
-      // Push: the new screen glides 100% -> 0% while the old snapshot shifts
-      // 0 -> -28% and dims under the scrim. Pop: the old snapshot glides
-      // 0 -> 100% over the top while the revealed screen returns -28% -> 0%.
-      const slide = (p: number) => ({ transform: `translate3d(${Math.round(p * travel * 100) / 100}px, 0, 0)` });
-      const under = (p: number) => ({ transform: `translate3d(${Math.round(-UNDER_SHIFT * p * 10000) / 100}%, 0, 0)` });
-      const dim = (p: number) => ({ opacity: Math.round(DRAWER_DESK_SCRIM_MAX_OPACITY * p * 10000) / 10000 });
-      const tracks: SpringTrack[] = isPush
-        ? [{ el: screen, frame: (p) => slide(1 - p) }, { el: old, frame: under }]
-        : [{ el: old, frame: slide }, { el: screen, frame: (p) => under(1 - p) }];
-      if (scrim) tracks.push({ el: scrim, frame: isPush ? dim : (p) => dim(1 - p) });
-      const settle = runCompositorSpring({
-        tracks,
-        from: 0,
-        to: 1,
-        onFinish: () => {
-          stackSettleRef.current = null;
-          old.style.willChange = "";
-          old.style.boxShadow = "";
-          resetPhoneLayers();
-        },
-      });
-      stackSettleRef.current = settle.running() ? settle : null;
+    // Moving a keyed frame in the DOM (pop/push reorder) resets its scrollTop; restore it before paint.
+    if (secondary && prevKey && !sameFrame) {
+      const secScroller = secondaryScrollerRef.current;
+      if (secScroller) secScroller.scrollTop = scrollTopMapRef.current.get(prevKey) ?? 0;
     }
+    if (direction && !swiped && screen && !prefersReducedMotion()) {
+      const isPush = direction === "push";
+      const useSnapshot = sameFrame && freshSnap && layer;
+      const useLiveFrame = !sameFrame && freshTap && secondary;
+      if (useSnapshot || useLiveFrame) {
+        cancelPhoneSprings();
+        holdStackDragging();
+        const old = useSnapshot ? showSnapshot(layer, pendingSnap.snapshot) : secondary!;
+        const host = useSnapshot ? layer : secondary!;
+        const travel = screen.offsetWidth || window.innerWidth || 393;
+        swipeTravelRef.current = travel;
+        const settle = runStackLayerSpring({
+          screen,
+          old,
+          host,
+          scrim,
+          travel,
+          isPush,
+          onFinish: () => {
+            stackSettleRef.current = null;
+            resetPhoneLayers();
+            if (!useSnapshot) setLeavingFrame(null);
+          },
+        });
+        stackSettleRef.current = settle.running() ? settle : null;
+        return;
+      }
+    }
+    if (leavingFrameRef.current) setLeavingFrame(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the level; the ancestors follow from it
   }, [narrowKey, open, isNarrow, initialSection, initialView, initialListHome]);
 
@@ -1192,7 +1395,7 @@ export default function SettingsModal({
    * chevron. 高级's page on both layouts; on a phone also 阅读, 学习 and AI,
    * whose panes are tabs on the desktop.
    */
-  const paneList = (home: SettingsHome): ReactNode => (
+  const paneList = (home: SettingsHome, interactive = true): ReactNode => (
     // A group block like every other pane's rows (S4), not a white outlined card.
     <Block className={isNarrow ? "mb-4 px-1 touch:mb-6" : "mt-3 px-1"}>
       {home.panes.map((pane) => {
@@ -1202,8 +1405,8 @@ export default function SettingsModal({
           <button
             key={`${pane.section}:${pane.view ?? ""}`}
             type="button"
-            onClick={() => requestPane(pane)}
-            data-settings-pane={`${pane.section}:${pane.view ?? ""}`}
+            onClick={interactive ? () => requestPane(pane) : undefined}
+            data-settings-pane={interactive ? `${pane.section}:${pane.view ?? ""}` : undefined}
             data-haptic="light"
             data-press="none"
             className="flex w-full cursor-pointer items-center gap-3 rounded-lg border-b border-border-light px-3 py-2.5 text-left last:border-b-0 hover:bg-bg-input active:bg-bg-input touch:py-3"
@@ -1232,15 +1435,15 @@ export default function SettingsModal({
    * dies, and the section id as the reset key means picking another section
    * clears the failure without the user pressing anything.
    */
-  const renderContent = (section: SettingsSection): ReactNode => (
+  const renderContent = (section: SettingsSection, view: SettingsView | undefined, isActive: boolean): ReactNode => (
     <ErrorBoundary
       scope="region"
       resetKey={section}
       onDismiss={requestClose}
       dismissLabel={t("errorBoundary.closeSettings")}
     >
-      <UnsavedFormsContext.Provider value={unsavedFormsRef}>
-        {renderSection(section)}
+      <UnsavedFormsContext.Provider value={isActive ? unsavedFormsRef : inactiveUnsavedFormsRef}>
+        {renderSection(section, view, isActive)}
       </UnsavedFormsContext.Provider>
     </ErrorBoundary>
   );
@@ -1273,7 +1476,7 @@ export default function SettingsModal({
     )}</Presence>
   );
 
-  const renderSection = (section: SettingsSection): ReactNode => {
+  const renderSection = (section: SettingsSection, view: SettingsView | undefined, isActive: boolean): ReactNode => {
     switch (section) {
       case "general": return <GeneralSettings {...settingsProps} />;
       // 用户画像, a tab of AI. Renders the same full-page component it always
@@ -1282,33 +1485,33 @@ export default function SettingsModal({
       case "reading": return (
         <ReadingSettings
           {...settingsProps}
-          initialView={activeView}
-          onConfigureAi={() => requestPane({ section: "services", view: "models" })}
-          onPassiveVocabPreviewChange={setPassiveVocabPreview}
-          onSubPageChange={setSubPageBack}
+          initialView={view}
+          onConfigureAi={isActive ? () => requestPane({ section: "services", view: "models" }) : undefined}
+          onPassiveVocabPreviewChange={isActive ? setPassiveVocabPreview : undefined}
+          onSubPageChange={isActive ? setSubPageBack : undefined}
         />
       );
       case "learning": return <LearningSettings {...settingsProps} />;
       case "services": return (
         <ServicesSettings
           {...settingsProps}
-          initialView={activeView}
-          onSubPageChange={setSubPageBack}
+          initialView={view}
+          onSubPageChange={isActive ? setSubPageBack : undefined}
         />
       );
       case "autoAnalysis": return <AutoAnalysisSettings />;
       case "tools": return (
         <ToolsSettings
           {...settingsProps}
-          view={(activeView ?? defaultViewOf("tools")) as ToolsView}
-          onPreviewChange={setToolsPreview}
-          onNavigationGuardChange={setToolsNavigationGuard}
+          view={(view ?? defaultViewOf("tools")) as ToolsView}
+          onPreviewChange={isActive ? setToolsPreview : undefined}
+          onNavigationGuardChange={isActive ? setToolsNavigationGuard : undefined}
         />
       );
       case "library": return <LibrarySettings {...settingsProps} />;
       case "mcp": return <McpSettings {...settingsProps} />;
       case "about": return <AboutSettings />;
-      case "advanced": return advancedList;
+      case "advanced": return advancedHome ? paneList(advancedHome, isActive) : advancedList;
     }
   };
 
@@ -1334,25 +1537,7 @@ export default function SettingsModal({
       return undefined;
     };
 
-    // The level on screen: 设置, a home's list of panes, a pane, or a page inside one.
-    const listOf: SettingsHome | null = activeSection === "advanced"
-      ? homes.find((home) => home.id === "advanced") ?? null
-      : activeSection === null && listHome
-        ? homes.find((home) => home.id === listHome) ?? null
-        : null;
-    const atRoot = activeSection === null && listOf === null;
-    const paneHome = activeSection !== null && activeSection !== "advanced" ? currentHome : null;
-    // Each level is titled with its own name: a pane reached through its
-    // home's list with the pane's, a one-pane home with the home's.
-    const title = subPage
-      ? subPage.title
-      : listOf
-        ? t(listOf.labelKey)
-        : paneHome
-          ? hasPaneList(paneHome) && currentPane ? paneLabel(currentPane) : t(paneHome.labelKey)
-          : t("settings.title");
-
-    const homeRow = (home: SettingsHome) => {
+    const homeRow = (home: SettingsHome, interactive: boolean) => {
       // The skeleton is the finished layout with the words
       // taken out, so nothing moves when SQLite answers.
       if (loading) {
@@ -1371,10 +1556,10 @@ export default function SettingsModal({
         <button
           key={home.id}
           type="button"
-          onClick={() => (hasPaneList(home) ? requestList(home.id) : requestPane(homeEntry(home)))}
+          onClick={interactive ? () => (hasPaneList(home) ? requestList(home.id) : requestPane(homeEntry(home))) : undefined}
           data-haptic="light"
           data-press="none"
-          data-settings-home={home.id}
+          data-settings-home={interactive ? home.id : undefined}
           className={`${ROOT_ROW_CLASS} cursor-pointer hover:bg-bg-input active:bg-bg-input`}
         >
           {/* Exception to the shape scale: a coloured icon tile, cornered like
@@ -1395,97 +1580,152 @@ export default function SettingsModal({
       );
     };
 
+    const renderPhoneFrame = (spec: StackFrameSpec, isActive: boolean): ReactNode => {
+      const listOf: SettingsHome | null = spec.kind === "list"
+        ? homes.find((home) => home.id === spec.homeId) ?? null
+        : null;
+      const atRoot = spec.kind === "root";
+      const paneHome = spec.kind === "pane"
+        ? homes.find((home) => home.id === homeOf(spec.section, spec.view).id) ?? null
+        : null;
+      const framePane = spec.kind === "pane" ? paneOf(spec.section, spec.view) : undefined;
+      // Each level is titled with its own name: a pane reached through its
+      // home's list with the pane's, a one-pane home with the home's.
+      const frameTitle = isActive && subPage
+        ? subPage.title
+        : listOf
+          ? t(listOf.labelKey)
+          : paneHome
+            ? hasPaneList(paneHome) && framePane ? paneLabel(framePane) : t(paneHome.labelKey)
+            : t("settings.title");
+      const frameDeep = isActive ? isDeepSubPage : Boolean(paneHome && hasPaneList(paneHome));
+
+      return (
+        <div
+          key={spec.key}
+          ref={isActive ? screenRef : secondaryFrameRef}
+          aria-hidden={isActive ? undefined : true}
+          inert={isActive ? undefined : true}
+          className={
+            isActive
+              ? "phone-drawer-settings-screen relative z-10 flex min-h-0 flex-1 touch-pan-y flex-col bg-bg-page"
+              : "phone-drawer-settings-underlay pointer-events-none invisible absolute inset-0 z-0 flex flex-col overflow-hidden bg-bg-page pl-safe-left pr-safe-right data-[place=under]:visible data-[place=over]:visible data-[place=over]:z-20"
+          }
+        >
+          <SettingsStackContext.Provider value={isActive ? stackApi : INACTIVE_STACK_API}>
+            {/* Nav bar: the round back button, then this level's title on the left. */}
+            <div className="relative z-10 shrink-0 pt-safe-top">
+              <div className="flex items-center gap-2 px-3 pb-2.5 pt-1">
+                <button
+                  type="button"
+                  data-haptic="select"
+                  onClick={isActive ? (atRoot ? requestClose : stepBack) : undefined}
+                  aria-label={atRoot ? t("common.close") : t("common.back")}
+                  title={atRoot ? t("common.close") : t("common.back")}
+                  data-settings-back={isActive ? "" : undefined}
+                  className={`${NAV_BUTTON_CLASS} ${atRoot ? "hidden touch:flex" : "flex"}`}
+                >
+                  <ChevronLeft className="size-4 touch:size-[22px]" />
+                </button>
+                <h2 className="min-w-0 flex-1 truncate pl-1 text-title font-semibold tracking-[-0.3px] text-text-primary touch:text-headline">
+                  {frameTitle}
+                </h2>
+                <button
+                  type="button"
+                  data-haptic="select"
+                  onClick={isActive ? requestCloseToHome : undefined}
+                  aria-label={t("common.close")}
+                  title={t("common.close")}
+                  data-settings-close-home={isActive && frameDeep ? "" : undefined}
+                  className={`${NAV_BUTTON_CLASS} flex ${frameDeep ? "" : "touch:hidden"}`}
+                >
+                  <X className="size-4 touch:size-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* `touch-pan-y` (here and on the screen) leaves sideways drags to
+                the edge swipe: left to the browser, a drag that starts with a
+                little vertical wobble is taken as a pan and the swipe is
+                cancelled under the finger (the book page does the same). */}
+            {/* `overflow-x-hidden` is not decoration: a scroller that only asks
+                for vertical scrolling still computes `overflow-x: auto`, so any
+                panel that misjudges the shell's padding by a few pixels turns
+                the whole settings page into a sideways-scrolling web page. */}
+            {/* The inset alone leaves the last row of every page ending exactly
+                on the home-indicator strip — legible, but it reads as a page that
+                got cut off rather than one that finished. A gutter past the inset
+                is what makes "this is the end" visible. */}
+            <div
+              ref={isActive ? scrollerRef : secondaryScrollerRef}
+              {...{ [STACK_SCROLLER_ATTR]: "" }}
+              onScroll={
+                isActive
+                  ? (event) => { scrollTopMapRef.current.set(narrowKey, event.currentTarget.scrollTop); }
+                  : undefined
+              }
+              className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden pb-[calc(var(--spacing-safe-bottom)+1.5rem)]"
+            >
+              {atRoot ? (
+                <div className="px-4 pt-3.5">
+                  {rootGroups.map((group) => (
+                    <Block key={group[0].id} className="mb-4 touch:mb-6">
+                      {group.map((home) => homeRow(home, isActive))}
+                    </Block>
+                  ))}
+                </div>
+              ) : listOf ? (
+                <div className="px-4 pt-3.5">{paneList(listOf, isActive)}</div>
+              ) : spec.kind === "pane" ? (
+                <div
+                  className="settings-pane px-4"
+                  onClickCapture={
+                    isActive && paneHasInternalSubPages(spec.section, spec.view)
+                      ? handleSubPageClickCapture
+                      : undefined
+                  }
+                >
+                  {renderContent(spec.section, spec.view, isActive)}
+                </div>
+              ) : null}
+            </div>
+          </SettingsStackContext.Provider>
+        </div>
+      );
+    };
+
+    // Active frame always comes first in DOM order so queries, focus, and E2E
+    // selectors hit it first; the standby/leaving live frame follows behind it.
+    const phoneFrames: readonly { readonly spec: StackFrameSpec; readonly active: boolean }[] = secondaryFrame
+      ? [{ spec: activeFrame, active: true }, { spec: secondaryFrame, active: false }]
+      : [{ spec: activeFrame, active: true }];
+
     return (
       <PresenceLayer presence={presence}>
         <div
-          ref={modalRef}
+          ref={narrowModalRef}
           role="dialog"
           aria-modal="true"
           aria-label={t("settings.title")}
           tabIndex={-1}
           data-exit={drawerCloseInstant ? "none" : undefined}
-          onClickCapture={noteScreen}
           className={`settings-scope ${fromDrawer ? "bg-transparent" : "motion-scrim bg-bg-page"} overflow-clip-safe fixed inset-0 z-(--layer-screen) flex flex-col pl-safe-left pr-safe-right`}
         >
-          {/* The screen: nav bar and page, one level of the stack. The swipe
-              slides it, not the fixed root, so the level underneath can show
-              through as it goes. It paints its own ground to cover that level. */}
-          <SettingsStackContext.Provider value={stackApi}>
-            <div
-              className="phone-drawer-settings-screen relative z-10 flex min-h-0 flex-1 touch-pan-y flex-col bg-bg-page"
-              ref={screenSwipeRef}
-            >
-              {/* Nav bar: the round back button, then this level's title on the left. */}
-              <div className="shrink-0 pt-safe-top">
-                <div className="flex items-center gap-2 px-3 pb-2.5 pt-1">
-                  <button
-                    type="button"
-                    data-haptic="select"
-                    onClick={atRoot ? requestClose : stepBack}
-                    aria-label={atRoot ? t("common.close") : t("common.back")}
-                    title={atRoot ? t("common.close") : t("common.back")}
-                    data-settings-back=""
-                    className={`${NAV_BUTTON_CLASS} ${atRoot ? "hidden touch:flex" : "flex"}`}
-                  >
-                    <ChevronLeft className="size-4 touch:size-[22px]" />
-                  </button>
-                  <h2 className="min-w-0 flex-1 truncate pl-1 text-title font-semibold tracking-[-0.3px] text-text-primary touch:text-headline">
-                    {title}
-                  </h2>
-                  <button
-                    type="button"
-                    data-haptic="select"
-                    onClick={requestCloseToHome}
-                    aria-label={t("common.close")}
-                    title={t("common.close")}
-                    data-settings-close-home={isDeepSubPage ? "" : undefined}
-                    className={`${NAV_BUTTON_CLASS} flex ${isDeepSubPage ? "" : "touch:hidden"}`}
-                  >
-                    <X className="size-4 touch:size-5" />
-                  </button>
-                </div>
-              </div>
+          {/* Live frames: active first, then the standby or leaving frame. */}
+          {phoneFrames.map(({ spec, active }) => renderPhoneFrame(spec, active))}
 
-              {/* `touch-pan-y` (here and on the screen) leaves sideways drags to
-                  the edge swipe: left to the browser, a drag that starts with a
-                  little vertical wobble is taken as a pan and the swipe is
-                  cancelled under the finger (the book page does the same). */}
-              {/* `overflow-x-hidden` is not decoration: a scroller that only asks
-                  for vertical scrolling still computes `overflow-x: auto`, so any
-                  panel that misjudges the shell's padding by a few pixels turns
-                  the whole settings page into a sideways-scrolling web page. */}
-              {/* The inset alone leaves the last row of every page ending exactly
-                  on the home-indicator strip — legible, but it reads as a page that
-                  got cut off rather than one that finished. A gutter past the inset
-                  is what makes "this is the end" visible. */}
-              <div
-                ref={scrollerRef}
-                {...{ [STACK_SCROLLER_ATTR]: "" }}
-                className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden pb-[calc(var(--spacing-safe-bottom)+1.5rem)]"
-              >
-                {atRoot ? (
-                  <div className="px-4 pt-3.5">
-                    {rootGroups.map((group) => (
-                      <Block key={group[0].id} className="mb-4 touch:mb-6">
-                        {group.map(homeRow)}
-                      </Block>
-                    ))}
-                  </div>
-                ) : listOf ? (
-                  <div className="px-4 pt-3.5">{paneList(listOf)}</div>
-                ) : (
-                  <div className="settings-pane px-4">
-                    {activeSection && renderContent(activeSection)}
-                  </div>
-                )}
-              </div>
-            </div>
-          </SettingsStackContext.Provider>
+          {/* Static left-edge strip that owns swipe-back: covers only the page's
+              left gutter below the nav bar, so it never takes a tap or remounts
+              across level changes. */}
+          <div
+            ref={edgeStripRef}
+            aria-hidden="true"
+            style={SETTINGS_BACK_EDGE_STRIP_STYLE}
+            className="absolute bottom-0 left-0 top-[calc(var(--spacing-safe-top)+3.5rem)] z-10 hidden touch-none touch:block"
+          />
 
-          {/* The level underneath, or the one leaving: a still picture of it
-              (settings-stack.ts), under the screen for a push and a drag back,
-              over it for a pop. After the screen in the DOM, so nothing finds
-              the copy first. */}
+          {/* Snapshot layer used ONLY for same-pane sub-page transitions
+              (service, model, 生词辅助, custom voice), after the live frames. */}
           <div
             ref={underlayRef}
             aria-hidden="true"
@@ -1638,7 +1878,7 @@ export default function SettingsModal({
                 )}
                 {paneTabs}
 
-                {renderContent(desktopSection)}
+                {renderContent(desktopSection, activeView, true)}
               </div>
             </div>
           </div>
