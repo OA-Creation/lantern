@@ -372,6 +372,16 @@ impl ReplayEngine {
         db: &Db,
         app_handle: Option<&tauri::AppHandle>,
     ) -> AppResult<ReplayReport> {
+        self.tick_inner_with_gate(db, app_handle, crate::lifecycle::gate(), |_| {})
+    }
+
+    fn tick_inner_with_gate(
+        &self,
+        db: &Db,
+        app_handle: Option<&tauri::AppHandle>,
+        gate: &crate::lifecycle::SuspensionGate,
+        on_outbox_batch_done: impl FnMut(usize),
+    ) -> AppResult<ReplayReport> {
         let _guard = TICK_MUTEX
             .lock()
             .map_err(|e| AppError::Other(format!("replay tick mutex poisoned: {e}")))?;
@@ -390,11 +400,17 @@ impl ReplayEngine {
             );
         }
 
-        // Phase 0 — drain the outbox into the device log. Manages its
-        // own per-row locking; the slow `log.append` runs without
-        // holding `db.conn`. Failures surface to the caller; peers
-        // will see the local writes on the next successful tick.
-        let outbox_flushed = flush_outbox(db, &self.own_log)?;
+        // Phase 0 — drain the outbox into the device log. Takes a lifecycle
+        // permit per batch (released between batches) so iOS suspension does
+        // not wait out a large multi-batch upload and its compactions.
+        let outbox_flushed =
+            flush_outbox_with_gate(db, &self.own_log, gate, None, on_outbox_batch_done)?;
+
+        // Hold a lifecycle permit across peer replay, asset reconciliation,
+        // heartbeat, and own-log compaction so iOS suspension waits for this
+        // pass to settle rather than freezing mid-transaction. Taken after
+        // Phase 0 so an outbox drain can still stop cleanly between batches.
+        let _permit = gate.permit();
 
         // Phase 1 — discover peers (including self). Pure fs read.
         let peers = discover_peers(&self.shared_dir)?;
@@ -1393,92 +1409,136 @@ fn interleave_peer_logs(mut peers: Vec<Vec<LogItem>>) -> Vec<LogItem> {
 ///
 /// Returns how many events actually reached the log.
 pub fn flush_outbox(db: &Db, log: &EventLog) -> AppResult<usize> {
-    flush_outbox_batches(db, log, None)
+    flush_outbox_with_gate(db, log, crate::lifecycle::gate(), None, |_| {})
 }
 
 /// `flush_outbox`, stopping after `max_batches` appends when given. Tests use
 /// the limit to stand in for the app quitting between two batches.
+#[cfg(test)]
 fn flush_outbox_batches(db: &Db, log: &EventLog, max_batches: Option<usize>) -> AppResult<usize> {
-    let _guard = FLUSH_OUTBOX_MUTEX
-        .lock()
-        .map_err(|e| AppError::Other(format!("flush outbox mutex poisoned: {e}")))?;
+    flush_outbox_with_gate(db, log, crate::lifecycle::gate(), max_batches, |_| {})
+}
+
+enum OutboxBatch {
+    /// The outbox is empty or upload is paused (`make_room_for_append` refused).
+    Done,
+    /// One batch completed (`usize` events appended; may be 0 when only
+    /// oversized unpublishable rows were retired). More rows may remain.
+    Drained(usize),
+}
+
+/// Drain `_pending_publish` one batch at a time, taking and releasing a
+/// [`crate::lifecycle::SuspensionGate`] permit per batch (strictly outside
+/// `FLUSH_OUTBOX_MUTEX`). Releasing the permit at every batch boundary lets
+/// iOS suspension drain cleanly between batches instead of waiting out an
+/// entire multi-batch upload and its compactions, and guarantees no worker
+/// holds `FLUSH_OUTBOX_MUTEX` while parked in `gate.permit()`.
+pub(crate) fn flush_outbox_with_gate(
+    db: &Db,
+    log: &EventLog,
+    gate: &crate::lifecycle::SuspensionGate,
+    max_batches: Option<usize>,
+    mut on_batch_done: impl FnMut(usize),
+) -> AppResult<usize> {
     let mut published = 0;
     let mut batches = 0;
     while max_batches.is_none_or(|max| batches < max) {
-        let pending = {
-            let conn = db
-                .conn
+        let outcome = {
+            let _permit = gate.permit();
+            let _guard = FLUSH_OUTBOX_MUTEX
                 .lock()
-                .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
-            read_outbox(&conn, snapshot::MAX_APPEND_BATCH_EVENTS)?
+                .map_err(|e| AppError::Other(format!("flush outbox mutex poisoned: {e}")))?;
+            flush_one_outbox_batch(db, log)?
         };
-        if pending.is_empty() {
-            break;
-        }
-
-        // Rows taken this round: published ones plus retired oversized ones.
-        // A row that would push the batch past the byte cap is left for the
-        // next round, along with everything after it.
-        let mut taken = 0;
-        let mut batch: Vec<(EventBody, i64)> = Vec::with_capacity(pending.len());
-        let mut batch_bytes = 0_u64;
-        for row in &pending {
-            // Deserialize before any I/O so a malformed row fails the flush
-            // without writing. Per-event timestamps come from the outbox row.
-            let body: EventBody = serde_json::from_str(&row.body_json).map_err(|e| {
-                AppError::Other(format!("outbox row {}: malformed body_json: {e}", row.id))
-            })?;
-            // Measuring here, rather than letting `append_batch_varied`
-            // reject the whole batch, is what stops one oversized event from
-            // blocking every other event and every later tick.
-            let line_len = log.line_len(&body, row.ts)?;
-            if line_len > super::log::MAX_LOG_LINE_BYTES {
-                ::log::warn!(
-                    "sync: dropping outbox row {} (SYNC_EVENT_TOO_LARGE: {line_len} bytes, over the {}-byte log line limit)",
-                    row.id,
-                    super::log::MAX_LOG_LINE_BYTES,
-                );
-                taken += 1;
-                continue;
+        match outcome {
+            OutboxBatch::Done => break,
+            OutboxBatch::Drained(n) => {
+                published += n;
+                batches += 1;
+                on_batch_done(batches);
             }
-            let line_len = line_len as u64;
-            if !batch.is_empty() && batch_bytes + line_len > snapshot::MAX_APPEND_BATCH_BYTES {
-                break;
-            }
-            batch_bytes += line_len;
-            batch.push((body, row.ts));
-            taken += 1;
         }
+    }
 
-        if !batch.is_empty() {
-            // Logged by `make_room_for_append` when it refuses.
-            if !snapshot::make_room_for_append(log, db, batch_bytes, batch.len())? {
-                break;
-            }
-            let n = batch.len();
-            log.append_batch_varied(batch)?;
-            published += n;
-        }
+    Ok(published)
+}
 
-        // The append succeeded, so every taken row is either in the log or
-        // retired as unpublishable; deleting them prevents a re-publish.
+/// Drain a single bounded batch from `_pending_publish` into `log` and delete
+/// the taken rows. Caller must hold a lifecycle permit and `FLUSH_OUTBOX_MUTEX`.
+fn flush_one_outbox_batch(db: &Db, log: &EventLog) -> AppResult<OutboxBatch> {
+    let pending = {
         let conn = db
             .conn
             .lock()
             .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
-        let tx = conn.unchecked_transaction()?;
-        for row in &pending[..taken] {
-            tx.execute(
-                "DELETE FROM _pending_publish WHERE id = ?1",
-                params![row.id],
-            )?;
-        }
-        tx.commit()?;
-        drop(conn);
-        batches += 1;
+        read_outbox(&conn, snapshot::MAX_APPEND_BATCH_EVENTS)?
+    };
+    if pending.is_empty() {
+        return Ok(OutboxBatch::Done);
     }
 
-    Ok(published)
+    // Rows taken this round: published ones plus retired oversized ones.
+    // A row that would push the batch past the byte cap is left for the
+    // next round, along with everything after it.
+    let mut taken = 0;
+    let mut batch: Vec<(EventBody, i64)> = Vec::with_capacity(pending.len());
+    let mut batch_bytes = 0_u64;
+    for row in &pending {
+        // Deserialize before any I/O so a malformed row fails the flush
+        // without writing. Per-event timestamps come from the outbox row.
+        let body: EventBody = serde_json::from_str(&row.body_json).map_err(|e| {
+            AppError::Other(format!("outbox row {}: malformed body_json: {e}", row.id))
+        })?;
+        // Measuring here, rather than letting `append_batch_varied`
+        // reject the whole batch, is what stops one oversized event from
+        // blocking every other event and every later tick.
+        let line_len = log.line_len(&body, row.ts)?;
+        if line_len > super::log::MAX_LOG_LINE_BYTES {
+            ::log::warn!(
+                "sync: dropping outbox row {} (SYNC_EVENT_TOO_LARGE: {line_len} bytes, over the {}-byte log line limit)",
+                row.id,
+                super::log::MAX_LOG_LINE_BYTES,
+            );
+            taken += 1;
+            continue;
+        }
+        let line_len = line_len as u64;
+        if !batch.is_empty() && batch_bytes + line_len > snapshot::MAX_APPEND_BATCH_BYTES {
+            break;
+        }
+        batch_bytes += line_len;
+        batch.push((body, row.ts));
+        taken += 1;
+    }
+
+    let mut published = 0;
+    if !batch.is_empty() {
+        // Logged by `make_room_for_append` when it refuses.
+        if !snapshot::make_room_for_append(log, db, batch_bytes, batch.len())? {
+            return Ok(OutboxBatch::Done);
+        }
+        let n = batch.len();
+        log.append_batch_varied(batch)?;
+        published = n;
+    }
+
+    // The append succeeded, so every taken row is either in the log or
+    // retired as unpublishable; deleting them prevents a re-publish.
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+    let tx = conn.unchecked_transaction()?;
+    for row in &pending[..taken] {
+        tx.execute(
+            "DELETE FROM _pending_publish WHERE id = ?1",
+            params![row.id],
+        )?;
+    }
+    tx.commit()?;
+    drop(conn);
+
+    Ok(OutboxBatch::Drained(published))
 }
 
 // ---------------------------------------------------------------------------
@@ -4581,5 +4641,209 @@ mod tests {
             line_count(a.engine.own_log.path()),
             super::super::log::MAX_LOG_EVENTS
         );
+    }
+
+    /// `flush_outbox` releases its lifecycle permit between batches: when iOS
+    /// suspends after batch 1, `suspend()` returns immediately, batch 2 parks
+    /// until `resume()`, and the resumed drain finishes from the checkpoint
+    /// without losing or duplicating any event.
+    #[test]
+    fn flush_outbox_releases_permit_between_batches_and_resumes_from_checkpoint() {
+        const EVENTS: usize = 3_500; // 4 batches: 1000 + 1000 + 1000 + 500
+        let dir = TempDir::new().unwrap();
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(shared.join("logs")).unwrap();
+        let a = device_on(&shared, &dir.path().join("a"), "dev-a");
+
+        {
+            let conn = a.db.conn.lock().unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..EVENTS {
+                let body = EventBody::BookStatusSet {
+                    book: format!("b{i}"),
+                    status: "reading".into(),
+                };
+                tx.execute(
+                    "INSERT INTO _pending_publish (id, ts, body_json, created_at) VALUES (?1, ?2, ?3, 0)",
+                    params![
+                        uuid::Uuid::new_v4().to_string(),
+                        1_000 + i as i64,
+                        serde_json::to_string(&body).unwrap(),
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let gate = Arc::new(crate::lifecycle::SuspensionGate::new());
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+
+        let handle = {
+            let db = a.db.clone();
+            let log = Arc::clone(&a.engine.own_log);
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                flush_outbox_with_gate(&db, &log, &gate, None, |batch| {
+                    if batch == 1 {
+                        assert!(
+                            gate.suspend(),
+                            "permit must be released between outbox batches"
+                        );
+                        let _ = paused_tx.send(());
+                    }
+                })
+                .unwrap()
+            })
+        };
+
+        paused_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("flush should pause after batch 1");
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(
+            outbox_len(&a.db),
+            (EVENTS - snapshot::MAX_APPEND_BATCH_EVENTS) as i64,
+            "batches 2..4 must remain queued while suspended"
+        );
+        assert_eq!(
+            line_count(a.engine.own_log.path()),
+            snapshot::MAX_APPEND_BATCH_EVENTS,
+            "only batch 1 should reach the log while suspended"
+        );
+
+        gate.resume();
+        let flushed = handle.join().expect("flush thread panicked");
+        assert_eq!(flushed, EVENTS);
+        assert_eq!(outbox_len(&a.db), 0);
+
+        let logged = super::super::log::read_own_log_file(a.engine.own_log.path()).unwrap();
+        let books: Vec<String> = logged
+            .iter()
+            .map(|e| match &e.body {
+                EventBody::BookStatusSet { book, .. } => book.clone(),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        let expected: Vec<String> = (0..EVENTS).map(|i| format!("b{i}")).collect();
+        assert_eq!(books, expected, "each event published once in order");
+        assert!(logged.windows(2).all(|w| w[0].id < w[1].id));
+    }
+
+    /// `ReplayEngine::tick` also takes a per-batch permit during Phase 0 so a
+    /// large outbox drain inside a tick stops cleanly between batches on iOS
+    /// suspension, then finishes the remaining outbox batches and peer replay
+    /// once resumed.
+    #[test]
+    fn tick_releases_permit_between_outbox_batches_and_finishes_after_resume() {
+        const EVENTS: usize = 2_500; // 3 batches: 1000 + 1000 + 500
+        let dir = TempDir::new().unwrap();
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(shared.join("logs")).unwrap();
+        let a = device_on(&shared, &dir.path().join("a"), "dev-a");
+        let b = device_on(&shared, &dir.path().join("b"), "dev-b");
+
+        // Peer B publishes one book so we can verify Phase 1..4 stays parked
+        // behind Phase 0 while suspended and applies after resume.
+        record_local(&b, &[(5_000, import("peer-book"))], true);
+        assert_eq!(flush_outbox(&b.db, &b.engine.own_log).unwrap(), 1);
+
+        {
+            let conn = a.db.conn.lock().unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..EVENTS {
+                let body = EventBody::BookStatusSet {
+                    book: format!("b{i}"),
+                    status: "reading".into(),
+                };
+                tx.execute(
+                    "INSERT INTO _pending_publish (id, ts, body_json, created_at) VALUES (?1, ?2, ?3, 0)",
+                    params![
+                        uuid::Uuid::new_v4().to_string(),
+                        1_000 + i as i64,
+                        serde_json::to_string(&body).unwrap(),
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let gate = Arc::new(crate::lifecycle::SuspensionGate::new());
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let own_log_path = a.engine.own_log.path().to_path_buf();
+
+        let handle = {
+            let db = a.db.clone();
+            let engine = a.engine;
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                engine
+                    .tick_inner_with_gate(&db, None, &gate, |batch| {
+                        if batch == 1 {
+                            assert!(
+                                gate.suspend(),
+                                "tick must not hold an outer permit across Phase 0 batches"
+                            );
+                            let _ = paused_tx.send(());
+                        }
+                    })
+                    .unwrap()
+            })
+        };
+
+        paused_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("tick should pause after batch 1");
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(
+            outbox_len(&a.db),
+            (EVENTS - snapshot::MAX_APPEND_BATCH_EVENTS) as i64
+        );
+        let peer_applied_while_suspended: i64 =
+            a.db.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM books WHERE id = 'peer-book'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(
+            peer_applied_while_suspended, 0,
+            "peer replay must not run while suspended mid-outbox"
+        );
+
+        gate.resume();
+        let report = handle.join().expect("tick thread panicked");
+        assert_eq!(report.outbox_flushed, EVENTS);
+        assert_eq!(report.events_applied, EVENTS + 1);
+        assert_eq!(outbox_len(&a.db), 0);
+
+        let logged = super::super::log::read_own_log_file(&own_log_path).unwrap();
+        let books: Vec<String> = logged
+            .iter()
+            .map(|e| match &e.body {
+                EventBody::BookStatusSet { book, .. } => book.clone(),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        let expected: Vec<String> = (0..EVENTS).map(|i| format!("b{i}")).collect();
+        assert_eq!(books, expected, "every event published once in order");
+
+        let peer_applied_after_resume: i64 =
+            a.db.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM books WHERE id = 'peer-book'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(peer_applied_after_resume, 1);
     }
 }

@@ -8,19 +8,23 @@ Evidence paths below are in the project folder `/mnt/project-files/perf-review-2
 
 ### 1. Sync clock: persist it, then follow other devices
 
+**Status:** first half (**persist the clock**) shipped in #262 (`_sync_clock`, migration 090); second half (**follow other devices**) remains deferred with [snapshot chunking](sync-snapshot-chunking.md).
+
 **Problem.** Each process keeps its logical clock in memory only. The app and `lantern mcp` share one device id but each has its own clock, so two writes to the same field of the same row in the same millisecond, one from each process, get an identical (timestamp, device) pair. The merge treats an identical pair as already applied, so this device keeps the later write and other devices keep the earlier one, and they never converge. Two rarer cases of "a later write gets a smaller timestamp": the wall clock is set back after a restart, and a peer's clock runs well ahead.
 
 **Order.** Do it in two halves. First **persist the clock**: when a timestamp is taken under the write lock, raise it above the highest one stored in the database. That half does not change how devices settle conflicts and can ship on its own; it is the first item to do after v4.0.0. The second half, **follow other devices' time** during replay, changes conflict resolution and belongs with the snapshot-chunking work.
 
-**When.** First half: the first batch after v4.0.0. Second half: together with [snapshot chunking](sync-snapshot-chunking.md).
+**When.** First half: done (#262). Second half: together with [snapshot chunking](sync-snapshot-chunking.md).
 
 **Evidence.** `执行包.md` package 9 ruling and package 12 ruling (independent review finding); `results/9.md` "剩下的墙上时钟"; `results/12-4-5.md`.
 
 ### 2. iOS: stop a large upload between batches when going to background
 
+**Status:** done (`flush_outbox` takes and releases `lifecycle::gate().permit()` per batch; `spawn_flush_worker` and `watcher` no longer hold an outer permit across the whole drain).
+
 **Problem.** The flush thread and the tick hold the lifecycle permit (`lifecycle::gate().permit()`) around a whole outbox drain. Since package 10 a large drain is many batches with compactions in between, while iOS gives the app about 2 seconds after it goes to background. The batch boundaries are natural stopping points; the permit should be taken per batch. Old behaviour, not caused by the batching.
 
-**When.** When a sync change touches `sync/writer.rs` next, or on a report of uploads cut off on iPhone.
+**When.** Done.
 
 **Evidence.** `results/10.md` "记下没做"; `执行包.md` package 10, follow-up item 4.
 
