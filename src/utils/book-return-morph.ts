@@ -301,7 +301,8 @@ function isVisibleBackground(bg: string): boolean {
   return true;
 }
 
-function readReaderBackground(): string {
+/** The reader's paper colour if it is on screen, else the page colour (shared with `book-open-morph.ts`). */
+export function readReaderBackground(): string {
   const candidates: Array<HTMLElement | null> = [
     document.querySelector<HTMLElement>("[data-reader-shell]"),
     document.querySelector<HTMLElement>("[data-reader-transition-target]"),
@@ -315,7 +316,8 @@ function readReaderBackground(): string {
   return "var(--color-bg-page)";
 }
 
-function resolveCoverFromDom(targetEl: HTMLElement | null): BookCoverSnapshot | null {
+/** A cover snapshot read off a mounted shelf cover (shared with `book-open-morph.ts`). */
+export function resolveCoverFromDom(targetEl: HTMLElement | null): BookCoverSnapshot | null {
   if (!targetEl) return null;
   const img = targetEl.querySelector<HTMLImageElement>("img");
   const coverSrc = img?.currentSrc || img?.getAttribute("src") || null;
@@ -324,7 +326,8 @@ function resolveCoverFromDom(targetEl: HTMLElement | null): BookCoverSnapshot | 
   return { coverSrc, title, borderRadius };
 }
 
-function buildFlyingCard(
+/** Builds the flying cover card for a flight plan (shared with `book-open-morph.ts`). */
+export function buildFlyingCard(
   plan: BookReturnFlightPlan,
   snapshot: BookCoverSnapshot,
   readerBg: string,

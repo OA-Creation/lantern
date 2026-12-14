@@ -9,7 +9,13 @@
  * | `book-open`  | into `/reader/*`: the cover grows into the page   |
  * | `book-close` | out of `/reader/*`: the page shrinks into its cover |
  *
- * `runRouteTransition` plays one as a view transition where the webview has
+ * Under a finger (`pointer: coarse`) none of these is a view transition any
+ * more: `peer` cuts straight to the new workspace (its pane plays the light
+ * `motion-workspace` rise), push/pop are `App`'s slide, `book-open` is the
+ * compositor flight in `book-open-morph.ts` and `book-close` its reverse in
+ * `book-return-morph.ts`. A full-page snapshot costs a phone a visible hitch.
+ *
+ * On desktop `runRouteTransition` plays one as a view transition where the webview has
  * them: the old page stays on screen as a snapshot and leaves while the new one
  * arrives. The keyframes are in `index.css`, keyed on `data-route-motion` on
  * the root. Without view transitions (macOS 12's Safari 15) the update simply
@@ -18,6 +24,8 @@
  */
 import { prefersReducedMotion } from "./motion.ts";
 import { isBookReturnMorphActive } from "../utils/book-return-morph.ts";
+import { isBookOpenMorphActive } from "../utils/book-open-morph.ts";
+import { isCoarsePointer } from "../hooks/useCoarsePointer.ts";
 
 export type RouteMotion = "peer" | "push" | "pop" | "book-open" | "book-close" | "book-close-fallback";
 
@@ -26,8 +34,17 @@ export function isBookRouteMotion(kind: RouteMotion): boolean {
   return kind === "book-open" || kind === "book-close" || kind === "book-close-fallback";
 }
 
-/** Whether a route transition should skip View Transitions and cut immediately. */
-export function shouldSkipRouteTransition(kind: RouteMotion, reducedMotion = prefersReducedMotion()): boolean {
+/**
+ * Whether a route transition should skip View Transitions and cut immediately:
+ * book open/close under reduced motion, and a workspace (`peer`) switch under a
+ * finger, where a full-page snapshot per tab tap is a visible hitch.
+ */
+export function shouldSkipRouteTransition(
+  kind: RouteMotion,
+  reducedMotion = prefersReducedMotion(),
+  coarse = isCoarsePointer(),
+): boolean {
+  if (coarse && kind === "peer") return true;
   return reducedMotion && isBookRouteMotion(kind);
 }
 
@@ -104,7 +121,7 @@ export function viewTransitionsAvailable(): boolean {
 
 /** Whether a page change is being played right now (the new page's own entrance should stand down). */
 export function routeTransitionRunning(): boolean {
-  return active !== null || isBookReturnMorphActive();
+  return active !== null || isBookReturnMorphActive() || isBookOpenMorphActive();
 }
 
 /**

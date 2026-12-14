@@ -2,6 +2,7 @@ import { UNSAFE_createBrowserHistory as createBrowserHistory } from "react-route
 import { routeMotion, runRouteTransition, shouldSkipRouteTransition, viewTransitionsAvailable, waitForRouteCommit } from "../components/route-motion";
 import { getCachedBook } from "../hooks/useBooks";
 import { bookCoverSrc } from "./book-cover";
+import { cancelBookOpenMorph, runBookOpenMorph } from "./book-open-morph";
 import { acquireBookMorphIsolation, cancelBookReturnMorph, runBookReturnMorph } from "./book-return-morph";
 import { nameBookCover, type BookCoverSnapshot } from "./book-transition";
 
@@ -29,7 +30,8 @@ function fallbackCoverSnapshot(bookId: string): BookCoverSnapshot | null {
  *
  * Under a finger, push and pop stay the touch slide `App` plays with
  * `element.animate` (unchanged from before this file existed); `book-open`
- * uses O3 View Transition with frozen glass backdrop, and `book-close` runs
+ * is the compositor cover flight of `book-open-morph.ts` (desktop keeps the O3
+ * View Transition with frozen glass backdrop), and `book-close` runs
  * the pure-GPU compositor cover-return flight (`book-return-morph.ts`) without
  * `startViewTransition` full-screen snapshot stalls.
  */
@@ -39,6 +41,8 @@ export function createTransitionHistory({ standalone }: { standalone: boolean })
   let lastPath = history.location.pathname;
 
   history.listen = (listener: Listener) => listen((update) => {
+    // Applies a route change a running open flight still held back, before this one.
+    cancelBookOpenMorph();
     cancelBookReturnMorph();
     const from = lastPath;
     const to = update.location.pathname;
@@ -60,6 +64,23 @@ export function createTransitionHistory({ standalone }: { standalone: boolean })
     if (kind === "book-close") {
       const bookId = decodeURIComponent(from.split("/")[2] ?? "");
       runBookReturnMorph({
+        bookId,
+        fallbackCover: fallbackCoverSnapshot(bookId),
+        updateRoute: async () => {
+          const committed = waitForRouteCommit();
+          listener(update);
+          await committed;
+        },
+        onFinish: () => nameBookCover(null),
+      });
+      return;
+    }
+    // Book open under a finger: the reverse cover flight, pure WAAPI on the
+    // compositor. No full-page snapshot and nothing frozen while the reader
+    // route commits; works on WebKit builds without view transitions too.
+    if (kind === "book-open" && coarse) {
+      const bookId = decodeURIComponent(to.split("/")[2] ?? "");
+      runBookOpenMorph({
         bookId,
         fallbackCover: fallbackCoverSnapshot(bookId),
         updateRoute: async () => {
