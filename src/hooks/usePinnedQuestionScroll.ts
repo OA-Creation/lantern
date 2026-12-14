@@ -62,7 +62,42 @@ export function usePinnedQuestionScroll(
     if (plan.scrollBy !== null) scroller.scrollTop += plan.scrollBy;
   }, []);
 
-  useLayoutEffect(apply, [apply, messages, chatId]);
+  // Keep the list's ResizeObserver attached to whichever element `listRef`
+  // holds now: both callers render an empty state when there are no messages,
+  // so the list node mounts after the first send and is replaced whenever a
+  // chat empties and refills.
+  const listObserverRef = useRef<ResizeObserver | null>(null);
+  const observedListRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const raw = listRef.current;
+    const list = raw && raw.isConnected !== false ? raw : null;
+    if (list === observedListRef.current) return;
+    listObserverRef.current?.disconnect();
+    listObserverRef.current = null;
+    observedListRef.current = null;
+    if (list && typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(apply);
+      observer.observe(list);
+      listObserverRef.current = observer;
+      observedListRef.current = list;
+    }
+  });
+
+  useLayoutEffect(() => () => {
+    listObserverRef.current?.disconnect();
+    listObserverRef.current = null;
+    observedListRef.current = null;
+  }, []);
+
+  // A pin has to land before paint, so an armed pin measures here. Otherwise —
+  // every streamed frame of an answer — measuring here would force a
+  // synchronous layout per frame: the list's ResizeObserver above re-plans
+  // instead, once layout has run anyway, still before paint. Without
+  // ResizeObserver there is nothing to defer to, so measure here as before.
+  useLayoutEffect(() => {
+    if (pinQuestionRef.current || observedListRef.current === null) apply();
+  }, [apply, messages, chatId]);
 
   // Messages can load while the panel is still hidden (a cold start restores
   // the chat before it is first opened); pin once it gets a size.
