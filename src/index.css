@@ -1473,6 +1473,9 @@ body {
   margin: 0;
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
+  /* WebKit's grey flash on every tapped link and button. The app draws its
+     own press state (the press scale, row highlights), as native iOS does. */
+  -webkit-tap-highlight-color: transparent;
 }
 
 .text-book-reader::selection,

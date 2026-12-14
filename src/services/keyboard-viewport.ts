@@ -87,6 +87,16 @@ export function installKeyboardViewport(): void {
 
   const root = document.documentElement;
   let frame: number | undefined;
+  // Every write to a custom property on the root restyles the whole app, and
+  // this runs on each frame a pinch or a keyboard moves the viewport. Write
+  // only what changed.
+  const written = new Map<string, string | null>();
+  const setVar = (name: string, value: string | null) => {
+    if (written.get(name) === value) return;
+    written.set(name, value);
+    if (value === null) root.style.removeProperty(name);
+    else root.style.setProperty(name, value);
+  };
   /** The field to keep in view, from `focusin` until the matching `focusout`. */
   let reveal: HTMLElement | null = null;
 
@@ -96,9 +106,9 @@ export function installKeyboardViewport(): void {
     if (viewport.scale > 1 + SCALE_EPSILON) {
       // Pinch-zoomed. Hand the shells back to `100dvh` and let the browser's
       // own zoom behaviour have the page.
-      root.style.removeProperty("--app-viewport-height");
-      root.style.removeProperty("--spacing-keyboard-inset");
-      root.style.removeProperty("--spacing-safe-bottom");
+      setVar("--app-viewport-height", null);
+      setVar("--spacing-keyboard-inset", null);
+      setVar("--spacing-safe-bottom", null);
       return;
     }
 
@@ -106,8 +116,8 @@ export function installKeyboardViewport(): void {
     const height = Math.round(viewport.height);
     const covered = Math.max(0, Math.round(window.innerHeight - viewport.height));
 
-    root.style.setProperty("--app-viewport-height", `${height}px`);
-    root.style.setProperty("--spacing-keyboard-inset", `${covered}px`);
+    setVar("--app-viewport-height", `${height}px`);
+    setVar("--spacing-keyboard-inset", `${covered}px`);
     // The home indicator is behind the keyboard; reserving 34pt above the keys
     // is a gap, not a margin. Not where a native shell reports the insets
     // (Android): it zeroes the bottom one while the keys are up and restores
@@ -115,8 +125,8 @@ export function installKeyboardViewport(): void {
     // keyboard and leaves the field focused.
     if (root.dataset.nativeInsets === "true") {
       // Nothing to do; see above.
-    } else if (typing) root.style.setProperty("--spacing-safe-bottom", "0px");
-    else root.style.removeProperty("--spacing-safe-bottom");
+    } else if (typing) setVar("--spacing-safe-bottom", "0px");
+    else setVar("--spacing-safe-bottom", null);
 
     // Half the fix. See the note at the top: WebKit scrolled to reveal the
     // field and never clamps it back once the shell no longer overflows.
