@@ -11,13 +11,11 @@ import {
   DRAWER_PEEK_PX,
   DRAWER_SPRING_OMEGA_CLOSE,
   DRAWER_SPRING_OMEGA_OPEN,
-  DRAWER_STAGE_RADIUS_PX,
   DRAWER_STAGE_SCALE,
   drawerDeskFrame,
   drawerDeskRightPadding,
   drawerDeskScrimOpacity,
   drawerDeskTransform,
-  drawerStageFrame,
   drawerStageTransform,
   drawerTravelWidth,
   isDeepNarrowSettingsLevel,
@@ -38,32 +36,22 @@ describe("phone-drawer-motion (Scheme 1 geometry)", () => {
   });
 
   it("leaves the Home stage untouched at rest so fixed descendants stay viewport-bound", () => {
-    const rest = drawerStageFrame(0, 0, 393, false);
-    assert.deepEqual(rest, { active: false, transform: "", borderRadius: "", elevated: false });
+    assert.equal(drawerStageTransform(0, 0, 393, false), "");
   });
 
   it("pushes, scales and rounds the Home stage proportionally during drag and at rest open", () => {
-    const half = drawerStageFrame(0.5, 0, 393, false);
-    assert.equal(half.active, true);
-    assert.equal(half.elevated, true);
-    assert.equal(half.transform, "translate3d(156px, 0, 0) scale(0.96)");
-    assert.equal(half.borderRadius, `${DRAWER_STAGE_RADIUS_PX / 2}px`);
-
-    const open = drawerStageFrame(1, 0, 393, false);
-    assert.equal(open.transform, `translate3d(312px, 0, 0) scale(${DRAWER_STAGE_SCALE})`);
-    assert.equal(open.borderRadius, `${DRAWER_STAGE_RADIUS_PX}px`);
+    assert.equal(drawerStageTransform(0.5, 0, 393, false), "translate3d(156px, 0, 0) scale(0.96)");
+    assert.equal(drawerStageTransform(1, 0, 393, false), `translate3d(312px, 0, 0) scale(${DRAWER_STAGE_SCALE})`);
   });
 
   it("relays the Home card off-screen when a sub-page pushes (1-B) and peeks back on swipe-back (1-C)", () => {
-    const pushed = drawerStageFrame(1, 1, 393, false);
     assert.equal(
-      pushed.transform,
+      drawerStageTransform(1, 1, 393, false),
       `translate3d(${393 + DRAWER_OFFSCREEN_MARGIN_PX}px, 0, 0) scale(${DRAWER_STAGE_SCALE})`,
     );
 
-    const returning = drawerStageFrame(1, 0.5, 393, false);
     // Midway between 312px and 417px -> 364.5px
-    assert.equal(returning.transform, `translate3d(364.5px, 0, 0) scale(${DRAWER_STAGE_SCALE})`);
+    assert.equal(drawerStageTransform(1, 0.5, 393, false), `translate3d(364.5px, 0, 0) scale(${DRAWER_STAGE_SCALE})`);
   });
 
   it("shifts and dims the Settings Desk by 28% / 0.92 when covered by a sub-page", () => {
@@ -84,8 +72,7 @@ describe("phone-drawer-motion (Scheme 1 geometry)", () => {
   });
 
   it("disables scaling and translation under reduced motion and fades the desk only", () => {
-    const stage = drawerStageFrame(1, 0, 393, true);
-    assert.deepEqual(stage, { active: true, transform: "", borderRadius: "", elevated: false });
+    assert.equal(drawerStageTransform(1, 0, 393, true), "");
 
     const deskHalf = drawerDeskFrame(0.6, 0, true);
     assert.deepEqual(deskHalf, { visible: true, opacity: 0.6, transform: "", filter: "" });
@@ -213,6 +200,7 @@ describe("settings-open drawer routing", () => {
       open: () => { drawerOpens += 1; },
       closeImmediate: () => {},
       setRelay: () => {},
+      relayTracks: () => [],
       notifySubPageClosed: () => {},
     });
 

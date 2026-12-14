@@ -254,15 +254,18 @@ describe("PhoneDrawer + SettingsModal + index.css compositor architecture invari
     const modalSrc = readFileSync("src/components/SettingsModal.tsx", "utf8");
     const cssSrc = readFileSync("src/index.css", "utf8");
 
-    // PhoneDrawer: direct non-passive touchmove + analytical spring + dragging isolation
+    // PhoneDrawer: non-passive touchmove only on the edge strips + compositor spring settle + dragging isolation
     assert.match(drawerSrc, /addEventListener\("touchmove",[\s\S]*?passive:\s*false/);
-    assert.match(drawerSrc, /stepAnalyticalSpring/);
+    assert.match(drawerSrc, /touchHost\.addEventListener\("touchmove", onTouchMove as EventListener, \{ passive: true \}\)/);
+    assert.match(drawerSrc, /runCompositorSpring/);
+    assert.doesNotMatch(drawerSrc, /requestAnimationFrame\(tick\)/);
     assert.match(drawerSrc, /acquireDrawerDragging/);
     assert.doesNotMatch(drawerSrc, /filter\s*=\s*`brightness/);
 
-    // SettingsModal: direct non-passive touchmove + analytical spring + zero filter:brightness + 3A mobile label
+    // SettingsModal: edge-only non-passive touchmove + compositor spring settle + zero filter:brightness + 3A mobile label
     assert.match(modalSrc, /addEventListener\("touchmove",[\s\S]*?passive:\s*false/);
-    assert.match(modalSrc, /stepAnalyticalSpring/);
+    assert.match(modalSrc, /runCompositorSpring/);
+    assert.doesNotMatch(modalSrc, /requestAnimationFrame\(tick\)/);
     assert.match(modalSrc, /acquireDrawerDragging/);
     assert.ok(SETTINGS_BACK_EDGE_ZONE_PX >= 32, "generous edge swipe-back zone expected");
     assert.doesNotMatch(modalSrc, /underlayFrame/);
