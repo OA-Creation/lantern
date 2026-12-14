@@ -1618,6 +1618,7 @@ export class Paginator extends HTMLElement {
     #coverTrack
     #coverShadow
     #seamShadow
+    #coverDim
     #curlUnderMarginals
     #curlUnderHeaderRow
     #curlUnderHeader
@@ -1835,6 +1836,19 @@ export class Paginator extends HTMLElement {
             z-index: 2;
             will-change: transform, opacity;
             background: linear-gradient(to right, rgba(45, 32, 14, 0.14), transparent);
+        }
+        /* LANTERN: the under-page's dimming during a cover turn. A black sheet
+           whose opacity is 1 - b draws exactly what brightness(b) drew on
+           #container, but as an opacity on its own small layer: WebKit
+           animates it on the compositor instead of re-filtering the whole
+           multi-page column strip on every frame. */
+        #cover-dim {
+            position: absolute;
+            inset: 0;
+            background: #000;
+            opacity: 0;
+            pointer-events: none;
+            z-index: 3;
         }
         #cover-layer {
             position: absolute;
@@ -2105,6 +2119,7 @@ export class Paginator extends HTMLElement {
             <div id="container-wrap">
                 <div id="container"></div>
                 <div id="seam-shadow" aria-hidden="true"></div>
+                <div id="cover-dim" aria-hidden="true"></div>
                 <div id="cover-layer" aria-hidden="true">
                     <div id="cover-clip">
                         <div id="cover-track"></div>
@@ -2146,6 +2161,7 @@ export class Paginator extends HTMLElement {
         this.#coverTrack = this.#root.getElementById('cover-track')
         this.#coverShadow = this.#root.getElementById('cover-shadow')
         this.#seamShadow = this.#root.getElementById('seam-shadow')
+        this.#coverDim = this.#root.getElementById('cover-dim')
         this.#curlUnderMarginals = this.#root.getElementById('curl-under-marginals')
         this.#curlUnderHeaderRow = this.#root.getElementById('curl-under-header-row')
         this.#curlUnderHeader = this.#root.getElementById('curl-under-header')
@@ -3230,7 +3246,13 @@ export class Paginator extends HTMLElement {
             moved.style.transform = ''
             moved.style.filter = ''
             moved.style.clipPath = ''
-            moved.style.willChange = ''
+            // LANTERN: on a touch screen the page strip stays on its own
+            // compositing layer between turns. Promoting it at the first frame
+            // of each drag (and dropping it after) made WebKit build the layer's
+            // tiles exactly when the finger started moving; Readest fixed the
+            // same intermittent first-frame stutter on iPhone this way
+            // (readest#4768).
+            moved.style.willChange = !this.scrolled && this.#coarsePointer() ? 'transform' : ''
         }
         if (this.#container) {
             this.#container.style.filter = ''
@@ -3244,6 +3266,7 @@ export class Paginator extends HTMLElement {
             this.#coverLayer.style.webkitClipPath = ''
         }
         if (this.#coverShadow) this.#coverShadow.style.opacity = '0'
+        if (this.#coverDim) this.#coverDim.style.opacity = '0'
         if (this.#seamShadow) {
             this.#seamShadow.style.opacity = '0'
             this.#seamShadow.style.transform = ''
@@ -3252,6 +3275,11 @@ export class Paginator extends HTMLElement {
         if (this.#coverDirty && this.#needsCoverMirror() && !this.scrolled && !this.#touchScrolled && !this.#settleScrollAnim) {
             this.#scheduleCoverSync()
         }
+    }
+    #coarsePointerQuery = null
+    #coarsePointer() {
+        this.#coarsePointerQuery ??= globalThis.matchMedia?.('(pointer: coarse)') ?? false
+        return Boolean(this.#coarsePointerQuery?.matches)
     }
     #canUseCoverLayer() {
         return (
@@ -3530,15 +3558,14 @@ export class Paginator extends HTMLElement {
             moved.style.filter = ''
             moved.style.clipPath = computeCoverUnderlayClip({ curScroll, size, viewSize: viewWidth, dir })
             this.#container.style.background = this.#coverClip.style.background || this.#background.style.background
-            this.#container.style.willChange = 'filter'
             if (dir > 0) {
                 const underX = -size - 0.05 * size * (1 - p)
                 moved.style.transform = `translate3d(${underX}px, 0, 0)`
-                this.#container.style.filter = `brightness(${(0.92 + 0.08 * p).toFixed(4)})`
+                this.#coverDim.style.opacity = (0.08 * (1 - p)).toFixed(4)
             } else {
                 const underX = -0.05 * size * p
                 moved.style.transform = `translate3d(${underX}px, 0, 0)`
-                this.#container.style.filter = `brightness(${(1 - 0.08 * p).toFixed(4)})`
+                this.#coverDim.style.opacity = (0.08 * p).toFixed(4)
             }
             return
         }
@@ -3989,10 +4016,10 @@ export class Paginator extends HTMLElement {
                 ],
                 timing,
             ))
-            anims.push(this.#container.animate(
+            anims.push(this.#coverDim.animate(
                 [
-                    { filter: `brightness(${underFromBri.toFixed(4)})` },
-                    { filter: `brightness(${underToBri.toFixed(4)})` },
+                    { opacity: (1 - underFromBri).toFixed(4) },
+                    { opacity: (1 - underToBri).toFixed(4) },
                 ],
                 timing,
             ))
