@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { toBackendQuery } from "../reading-stats/tauri-adapter";
+import { toBackendQuery } from "../reading-stats/query";
 
 /** What the page can say about how long this book has been read for, and how
  *  much has been written on it. Both are side facts; neither blocks a render. */

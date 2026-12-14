@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import ConfirmDialog from "../components/settings/ConfirmDialog";
+import { notifySettingsChanged } from "../components/settings-events";
 import { CELLULAR_CONSENT_SETTING_KEY, type CellularDownloadConsent } from "./useBooks";
 
 /**
@@ -50,6 +51,7 @@ export function useCellularDownloadConsent() {
     let settled: "allow" | "deny" = consent === "deny" ? "deny" : "allow";
     try {
       await invoke("set_setting", { key: CELLULAR_CONSENT_SETTING_KEY, value: consent });
+      await notifySettingsChanged({ [CELLULAR_CONSENT_SETTING_KEY]: consent }).catch(() => {});
     } catch (err) {
       console.error("Failed to remember the cellular download answer:", err);
       settled = "deny";

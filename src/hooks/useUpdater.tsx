@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { getSetting } from "./useSettings";
+import { getSetting, saveSetting } from "./useSettings";
 import { listen } from "@tauri-apps/api/event";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -192,10 +192,7 @@ export function UpdaterProvider({
     // must not throw the download away. Both manual entry points bring it
     // back, and it installs without downloading again.
     if (current.kind === "available" || current.kind === "ready") {
-      void invoke("set_setting", {
-        key: DISMISSED_UPDATE_VERSION_KEY,
-        value: current.version,
-      }).catch(() => {});
+      void saveSetting(DISMISSED_UPDATE_VERSION_KEY, current.version).catch(() => {});
     }
     setState({ kind: "idle" });
   }, []);
