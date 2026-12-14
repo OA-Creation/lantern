@@ -248,7 +248,7 @@
       "src/hooks/useProfile.ts": 1,
       "src/hooks/useUpdater.tsx": 1,
       "src/pages/Reader.tsx": 1,
-      "src/pages/reader/useFoliateAnnotations.ts": 4,
+      "src/pages/reader/useFoliateAnnotations.ts": 3,
       "src/pages/reader/useProgressReadout.ts": 1,
       "src/pages/reader/useReaderSettingsSync.ts": 4
     },

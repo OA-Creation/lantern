@@ -23,10 +23,6 @@
 //! credential — only a model name. Both are keyed by `book_id` and cleared
 //! with their book (`sync::merge::BOOK_OWNED_TABLES`), and each pass prunes
 //! the entries its book no longer refers to once it has finished.
-//!
-//! The `ai_reuse_paid_results` setting set to `false` switches both off, which
-//! is exactly the behaviour before they existed: nothing is looked up, kept or
-//! parked.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -34,8 +30,6 @@ use sha2::{Digest, Sha256};
 use crate::commands::ai::ChatMessage;
 use crate::db::Db;
 use crate::error::AppResult;
-
-const SETTING: &str = "ai_reuse_paid_results";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -52,19 +46,6 @@ impl Kind {
             Self::PersonAliases => "person_aliases",
         }
     }
-}
-
-/// On unless the reader (or a rollback) wrote `false`.
-pub(crate) fn enabled(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT value FROM settings WHERE key = ?1",
-        params![SETTING],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_none_or(|value| value.trim() != "false")
 }
 
 /// What one call is stored under.
@@ -122,9 +103,8 @@ pub(crate) fn input_sha256(messages: &[ChatMessage], max_tokens: Option<u32>) ->
     format!("{:x}", hasher.finalize())
 }
 
-/// Builds the keys for one pass's calls. `None` when reuse is off or the
-/// answering model cannot be named — either way the caller just makes its
-/// calls, as it always did.
+/// Builds the keys for one pass's calls. `None` when the answering model
+/// cannot be named — the caller just makes its calls as usual.
 pub(crate) struct Keyer {
     kind: Kind,
     model: String,
@@ -132,9 +112,6 @@ pub(crate) struct Keyer {
 
 pub(crate) fn keyer(db: &Db, kind: Kind, profile_id: Option<&str>) -> Option<Keyer> {
     let conn = db.reader();
-    if !enabled(&conn) {
-        return None;
-    }
     Some(Keyer {
         kind,
         model: pinned_model(&conn, profile_id)?,
@@ -266,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn switching_reuse_off_means_no_key_at_all() {
+    fn residual_reuse_switch_in_settings_is_ignored() {
         let (_directory, db) = database();
         db.conn
             .lock()
@@ -276,7 +253,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert!(keyer(&db, Kind::Summary, None).is_none());
+        assert!(keyer(&db, Kind::Summary, None).is_some());
     }
 
     #[test]
@@ -619,7 +596,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_different_model_or_a_switched_off_cache_asks_again() {
+        async fn a_different_model_asks_again_and_residual_switch_is_ignored() {
             let _turn = SERIAL.lock().await;
             let library = library("paid-model").await;
             build(&library).await;
@@ -669,10 +646,10 @@ mod tests {
             force_rechunk(&library);
             let (chat, embeddings) = build(&library).await;
             assert_eq!(
-                chat, chunks,
-                "switched off, every line is asked for, as before"
+                (chat, embeddings),
+                (0, 0),
+                "a residual ai_reuse_paid_results=false setting is ignored and reuse still runs"
             );
-            assert!(embeddings > 0);
         }
 
         #[tokio::test]

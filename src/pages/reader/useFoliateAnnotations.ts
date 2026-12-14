@@ -541,16 +541,6 @@ export function useFoliateAnnotations({
   const requestSentenceGlossRef = useRef<((index: number) => void) | null>(null);
   const requestWeaveRef = useRef<((index: number) => void) | null>(null);
   const wordMarkExceptionsRef = useRef(new Set<string>());
-  // `reader_incremental_decorations = "false"` sends every change down the
-  // whole-chapter path that every change took before; see
-  // docs/impls/archive/reader-incremental-decorations.md §7.4.
-  const incrementalRef = useRef(true);
-  useEffect(() => {
-    incrementalRef.current = true;
-    invoke<string | null>("get_setting", { key: "reader_incremental_decorations" })
-      .then((value) => { incrementalRef.current = value !== "false"; })
-      .catch(() => {});
-  }, [bookId]);
 
 
   // Where a saved word sits, worked out once. A CFI's section never changes;
@@ -567,8 +557,7 @@ export function useFoliateAnnotations({
 
   /** A saved location, parsed once: its section and how to find it in that section's document. */
   const resolveLocation = useCallback((cfi: string): ResolvedLocation | null => {
-    // The fallback switch reads every location afresh, as before the cache.
-    const cache = incrementalRef.current ? resolvedCacheRef.current : new Map<string, ResolvedLocation | null>();
+    const cache = resolvedCacheRef.current;
     if (cache.has(cfi)) return cache.get(cfi) ?? null;
     let resolved: ResolvedLocation | null;
     try {
@@ -602,7 +591,7 @@ export function useFoliateAnnotations({
       .find((entry: { index?: number }) => entry.index === index);
     const doc = content?.doc as Document | undefined;
     if (!doc) return null;
-    let cache = incrementalRef.current ? visibleLocationCacheRef.current.get(doc) : new Map<string, string | null>();
+    let cache = visibleLocationCacheRef.current.get(doc);
     if (!cache) visibleLocationCacheRef.current.set(doc, cache = new Map());
     const key = `${cfi}\0${word}`;
     if (cache.has(key)) return cache.get(key) ?? null;
@@ -810,7 +799,7 @@ export function useFoliateAnnotations({
 
   /** Whether a saved location resolves to a Range in this document at all; asked once per document. */
   const anchorResolves = useCallback((doc: Document, cfi: string): boolean => {
-    let cache = incrementalRef.current ? anchorResolvesRef.current.get(doc) : new Map<string, boolean>();
+    let cache = anchorResolvesRef.current.get(doc);
     if (!cache) anchorResolvesRef.current.set(doc, cache = new Map());
     const known = cache.get(cfi);
     if (known !== undefined) return known;
@@ -856,7 +845,7 @@ export function useFoliateAnnotations({
 
   const measureNewPassiveWords = useCallback((vocab: DictionaryWord[]) => {
     const renderer = viewRef.current?.renderer;
-    if (!renderer || !incrementalRef.current) return;
+    if (!renderer) return;
     if (!passiveVocab.enabled) return;
     const screenSize = Number(renderer.size) || 0;
     const alongBlockAxis = renderer.scrollProp === "scrollTop";
@@ -880,7 +869,7 @@ export function useFoliateAnnotations({
     if (!view) return;
     const contents = loaded ? [loaded] : (view.renderer?.getContents?.() ?? []);
     const vocab = markerSnapshotRef.current?.vocab ?? [];
-    const force = !!options?.force || !incrementalRef.current;
+    const force = !!options?.force;
     const unchanged = (store: WeakMap<Document, unknown[]>, doc: Document, inputs: unknown[]) => {
       const previous = store.get(doc);
       store.set(doc, inputs);
@@ -1409,9 +1398,9 @@ export function useFoliateAnnotations({
   }, []);
 
   /**
-   * The in-text word layer. A first paint of a document, `full`, or the
-   * fallback switch paints the whole chapter; otherwise only words that came,
-   * went, or (`redo`) had an exception move are touched.
+   * The in-text word layer. A first paint of a document or `full` paints the
+   * whole chapter; otherwise only words that came, went, or (`redo`) had an
+   * exception move are touched.
    */
   const applyFoliateMarkerStyles = useCallback((options?: { full?: boolean; redo?: Iterable<string>; docs?: Array<{ doc: Document; index: number }> }) => {
     const view = viewRef.current;
@@ -1442,7 +1431,7 @@ export function useFoliateAnnotations({
         "lantern-word-marks",
         {
           css,
-          full: options?.full || !incrementalRef.current,
+          full: options?.full,
           redo: options?.redo,
           includeRange: (word, range) => {
             if (!hasWeave && !wordsWithExceptions.has(word)) return true;

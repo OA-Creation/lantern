@@ -828,7 +828,7 @@ fn claim_parked_vectors(
 ) -> AppResult<std::collections::HashSet<String>> {
     let parked: HashMap<String, Vec<u8>> = {
         let conn = db.reader();
-        if chunks.is_empty() || !super::paid::enabled(&conn) {
+        if chunks.is_empty() {
             return Ok(Default::default());
         }
         let mut statement = conn.prepare(
@@ -897,7 +897,6 @@ fn claim_parked_vectors(
 /// statement pair that puts it in the pool. A vector computed before its
 /// chunk's context line changed no longer matches what that chunk would send,
 /// so it is dropped rather than parked under an input it was never built from.
-/// With reuse switched off this is the plain delete it always was.
 pub(crate) fn park_vectors(
     conn: &Connection,
     book_id: &str,
@@ -905,45 +904,43 @@ pub(crate) fn park_vectors(
 ) -> AppResult<()> {
     let ids =
         serde_json::to_string(chunk_ids).map_err(|error| AppError::Other(error.to_string()))?;
-    if super::paid::enabled(conn) {
-        let mut statement = conn.prepare(
-            "SELECT c.text, COALESCE(c.context_line, ''), e.context_sha256, e.model, e.dimensions, e.embedding
-             FROM book_chunk_embeddings e JOIN book_chunks c ON c.id = e.chunk_id
-             WHERE e.chunk_id IN (SELECT value FROM json_each(?1))",
-        )?;
-        let rows = statement
-            .query_map(params![ids], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, Vec<u8>>(5)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
-        let now = crate::time::now_ms();
-        for (text, context_line, stored_context, model, dimensions, blob) in rows {
-            if stored_context != context_sha256_hex(&context_line) {
-                continue;
-            }
-            conn.execute(
-                "INSERT INTO book_chunk_vector_pool
-                 (book_id, input_sha256, model, dimensions, embedding, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(book_id, input_sha256, model, dimensions) DO NOTHING",
-                params![
-                    book_id,
-                    input_sha256_hex(&embedding_input(&context_line, &text)),
-                    model,
-                    dimensions,
-                    blob,
-                    now
-                ],
-            )?;
+    let mut statement = conn.prepare(
+        "SELECT c.text, COALESCE(c.context_line, ''), e.context_sha256, e.model, e.dimensions, e.embedding
+         FROM book_chunk_embeddings e JOIN book_chunks c ON c.id = e.chunk_id
+         WHERE e.chunk_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = statement
+        .query_map(params![ids], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Vec<u8>>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let now = crate::time::now_ms();
+    for (text, context_line, stored_context, model, dimensions, blob) in rows {
+        if stored_context != context_sha256_hex(&context_line) {
+            continue;
         }
+        conn.execute(
+            "INSERT INTO book_chunk_vector_pool
+             (book_id, input_sha256, model, dimensions, embedding, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(book_id, input_sha256, model, dimensions) DO NOTHING",
+            params![
+                book_id,
+                input_sha256_hex(&embedding_input(&context_line, &text)),
+                model,
+                dimensions,
+                blob,
+                now
+            ],
+        )?;
     }
     conn.execute(
         "DELETE FROM book_chunk_embeddings WHERE chunk_id IN (SELECT value FROM json_each(?1))",

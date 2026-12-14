@@ -1,6 +1,9 @@
 // Incremental decorations against the whole-chapter path, side by side.
 // Two pages open the same chapter with the same saved words and rules; one runs
-// with `reader_incremental_decorations` on, the other with it off. A seeded random
+// incrementally throughout, while the reference page triggers the retained
+// whole-style repaint path (`custom-font-faces-loaded` -> new `markerStyle` ->
+// `paintMarks(..., true)`) before each comparison and verifies that existing mark
+// and gloss nodes were actually torn down and rebuilt. A seeded random
 // sequence of changes (add / remove a saved word, change its mastery, add / remove
 // a rule) goes to both, each as the notification the app sends; every few steps the
 // chapter is compared:
@@ -26,12 +29,12 @@ const { chromium, serve, sleep, openReadingBook } = require("./lib.cjs");
 const [dist, epub, stepsArg, seedArg, sectionArg] = process.argv.slice(2);
 const STEPS = Number(stepsArg || 220), SEED = Number(seedArg || 20261202);
 
-async function open(browser, base, incremental) {
+async function open(browser, base, label) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  page.on("pageerror", (e) => console.error(`pageerror (${incremental ? "incremental" : "whole"}):`, e.message));
-  await page.addInitScript((value) => {
-    globalThis.__PERF_OVERRIDES__ = { get_setting: (a) => (a.key === "reader_incremental_decorations" ? value : null) };
-  }, incremental ? "true" : "false");
+  page.on("pageerror", (e) => console.error(`pageerror (${label}):`, e.message));
+  await page.addInitScript(() => {
+    globalThis.__PERF_OVERRIDES__ = {};
+  });
   await page.goto(base + "/", { waitUntil: "load" });
   await page.waitForSelector("[data-book-cover]", { timeout: 20000 });
   await sleep(1500);
@@ -221,15 +224,43 @@ function judge(a, b) {
   return { problems, boundary, unexplained };
 }
 
+// Trigger a genuine whole-chapter repaint on the reference page through the
+// retained whole-style repaint path (`custom-font-faces-loaded` -> fresh
+// `markerStyle` -> `paintMarks(..., true)`). Capturing an existing mark and
+// gloss node before dispatching and checking that both detach proves the page
+// tore down and rebuilt the chapter rather than staying on the incremental path.
+async function repaintWhole(page) {
+  return page.evaluate(async () => {
+    const v = document.querySelector("foliate-view");
+    const { doc } = v.renderer.getContents()[0];
+    const oldMark = doc.querySelector("[data-lantern-mark]");
+    const oldGloss = doc.querySelector("[data-passive-vocab-root]");
+    window.dispatchEvent(new CustomEvent("custom-font-faces-loaded", { detail: [] }));
+    if (!oldMark && !oldGloss) {
+      await new Promise((r) => setTimeout(r, 600));
+      return false;
+    }
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if ((!oldMark || !oldMark.isConnected) && (!oldGloss || !oldGloss.isConnected)) {
+        await new Promise((r) => setTimeout(r, 300));
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`whole page did not repaint whole chapter (mark connected=${Boolean(oldMark?.isConnected)}, gloss connected=${Boolean(oldGloss?.isConnected)})`);
+  });
+}
+
 (async () => {
   const { server, base } = await serve(dist, epub);
   const browser = await chromium.launch();
-  const [inc, whole] = await Promise.all([open(browser, base, true), open(browser, base, false)]);
+  const [inc, whole] = await Promise.all([open(browser, base, "incremental"), open(browser, base, "whole")]);
   let seed = SEED;
   const random = () => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed / 2 ** 31; };
   const kinds = ["add-vocab", "add-vocab", "add-vocab", "remove-vocab", "mastery", "add-rule", "add-rule", "remove-rule"];
   const masteries = ["new", "new", "learning", "familiar", "mastered"];
-  let compared = 0, failures = 0, boundaries = 0;
+  let compared = 0, failures = 0, boundaries = 0, verifiedWhole = 0;
   const report = (label, a, b) => {
     const { problems, boundary, unexplained } = judge(a, b);
     compared++;
@@ -246,9 +277,13 @@ function judge(a, b) {
     await Promise.all([apply(inc, op), apply(whole, op)]);
     await sleep(300);
     if (step % 10 === 9 || step === STEPS - 1) {
+      if (await repaintWhole(whole)) verifiedWhole++;
       const [a, b] = await Promise.all([markup(inc), markup(whole)]);
       report(`step ${step + 1}`, a, b);
     }
+  }
+  if (verifiedWhole === 0) {
+    throw new Error("no checkpoint verified a whole-chapter teardown and rebuild");
   }
   // Reopen the chapter on both pages: a whole install from a clean layout on
   // each, after which nothing may differ at all.
