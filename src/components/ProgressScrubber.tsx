@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -9,6 +9,12 @@ import {
   type ScrubberTick,
 } from "../pages/reader/progress-scrubber-math";
 import { triggerHaptic } from "../services/haptics";
+import { isCoarsePointer } from "../hooks/useCoarsePointer";
+import {
+  paintScrubberFrame,
+  scrubberOffsetTransform,
+  scrubberPercent,
+} from "./progress-scrubber-paint";
 
 interface ProgressScrubberProps {
   /** Whole-book progress, 0-100 — used whenever the pointer isn't actively dragging. */
@@ -34,6 +40,12 @@ const KEYBOARD_PAGE_STEP = 0.1;
  * keyboard step, since there is nothing to preview there). The hit area
  * grows under `touch:` via transparent padding on the outer element, not by
  * thickening the visible track — see `touch:py-5` below.
+ *
+ * Fill, knob and tooltip move by `transform` only (`progress-scrubber-paint.ts`),
+ * and the track's rect is read once per press. On a coarse pointer the drag
+ * renders React once on press and once on release; every move in between
+ * writes the transforms straight onto the nodes (audit A-12). A mouse drag
+ * still renders per move, as before.
  */
 export default function ProgressScrubber({
   progress,
@@ -43,23 +55,83 @@ export default function ProgressScrubber({
 }: ProgressScrubberProps) {
   const { t } = useTranslation();
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const fillRef = useRef<HTMLDivElement | null>(null);
+  const knobRef = useRef<HTMLDivElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const tooltipLabelRef = useRef<HTMLDivElement | null>(null);
   const [dragFraction, setDragFraction] = useState<number | null>(null);
   const [hoverFraction, setHoverFraction] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const lastDragTickIndexRef = useRef<number>(-1);
+  // The track's rect, read once when the press lands and reused for every
+  // move of that drag (audit A-12) — the track does not move under a finger.
+  const dragRectRef = useRef<DOMRect | null>(null);
+  // Coarse pointer only: where the finger is now. While set, moves paint the
+  // DOM directly (`paintScrubberFrame`) and React renders nothing; React only
+  // knows the fraction the press landed on (`pressFraction`).
+  const liveDragRef = useRef<number | null>(null);
+  const [pressFraction, setPressFraction] = useState<number | null>(null);
+  // Set when a coarse drag ends, so the next render puts the painted nodes
+  // back in step with what React renders (React only writes what changed
+  // since its own last render, not what the drag painted over it).
+  const resyncAfterDragRef = useRef(false);
 
-  const currentFraction = dragFraction ?? clampFraction(progress / 100);
-  const previewFraction = dragFraction ?? hoverFraction;
-  const previewChapter = useMemo(
-    () => (previewFraction === null ? undefined : chapterAtFraction(ticks, previewFraction)),
-    [ticks, previewFraction],
-  );
+  const currentFraction = dragFraction ?? pressFraction ?? clampFraction(progress / 100);
+  const previewFraction = dragFraction ?? pressFraction ?? hoverFraction;
 
-  const fractionFromEvent = useCallback((event: ReactPointerEvent<HTMLDivElement>): number => {
-    const rect = trackRef.current?.getBoundingClientRect();
+  const tooltipLabelFor = useCallback((fraction: number): string => {
+    const chapter = chapterAtFraction(ticks, fraction);
+    const percent = scrubberPercent(fraction);
+    return chapter
+      ? t("reader.scrubber.tooltip", { chapter: chapter.label, progress: percent })
+      : `${percent}%`;
+  }, [t, ticks]);
+
+  const paintTargets = useCallback(() => ({
+    slider: trackRef.current,
+    fill: fillRef.current,
+    knob: knobRef.current,
+    tooltip: tooltipRef.current,
+    tooltipLabel: tooltipLabelRef.current,
+  }), []);
+
+  // Runs after every render, which during a coarse drag means only the press
+  // and the odd parent render — never once per move.
+  useLayoutEffect(() => {
+    const live = liveDragRef.current;
+    if (live !== null) {
+      // The press render (or a parent's) drew `pressFraction`; the finger may
+      // already be elsewhere, and the tooltip may have just mounted.
+      paintScrubberFrame(paintTargets(), live, tooltipLabelFor(live));
+      return;
+    }
+    if (!resyncAfterDragRef.current) return;
+    resyncAfterDragRef.current = false;
+    const settled = scrubberOffsetTransform(currentFraction);
+    if (fillRef.current) fillRef.current.style.transform = settled;
+    if (knobRef.current) knobRef.current.style.transform = settled;
+    trackRef.current?.setAttribute("aria-valuenow", String(scrubberPercent(currentFraction)));
+    trackRef.current?.setAttribute("aria-valuetext", `${scrubberPercent(currentFraction)}%`);
+    if (previewFraction !== null) {
+      paintScrubberFrame({ tooltip: tooltipRef.current, tooltipLabel: tooltipLabelRef.current }, previewFraction, tooltipLabelFor(previewFraction));
+    }
+  });
+
+  const fractionAtX = useCallback((clientX: number): number => {
+    const rect = dragRectRef.current ?? trackRef.current?.getBoundingClientRect();
     if (!rect) return currentFraction;
-    return fractionFromPointerX(event.clientX, rect);
+    return fractionFromPointerX(clientX, rect);
   }, [currentFraction]);
+
+  const endDrag = useCallback(() => {
+    if (liveDragRef.current !== null) resyncAfterDragRef.current = true;
+    liveDragRef.current = null;
+    dragRectRef.current = null;
+    lastDragTickIndexRef.current = -1;
+    setIsDragging(false);
+    setDragFraction(null);
+    setPressFraction(null);
+  }, []);
 
   const handlePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -69,40 +141,47 @@ export default function ProgressScrubber({
       // Capture can be rejected (seen on WKWebView); touch already has
       // implicit capture from pointerdown, so the drag must proceed either way.
     }
-    const startFraction = fractionFromEvent(event);
+    dragRectRef.current = trackRef.current?.getBoundingClientRect() ?? null;
+    const startFraction = fractionAtX(event.clientX);
     lastDragTickIndexRef.current = chapterTickIndexAtFraction(ticks, startFraction);
     setIsDragging(true);
-    setDragFraction(startFraction);
-  }, [fractionFromEvent, ticks]);
+    if (isCoarsePointer()) {
+      // One render for the press (tooltip up); the moves after it paint directly.
+      liveDragRef.current = startFraction;
+      setPressFraction(startFraction);
+    } else {
+      setDragFraction(startFraction);
+    }
+  }, [fractionAtX, ticks]);
 
   const handlePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    if (isDragging) {
-      const nextFraction = fractionFromEvent(event);
+    const live = liveDragRef.current !== null;
+    if (live || isDragging) {
+      const nextFraction = fractionAtX(event.clientX);
       const nextTickIndex = chapterTickIndexAtFraction(ticks, nextFraction);
       if (nextTickIndex >= 0 && lastDragTickIndexRef.current >= 0 && nextTickIndex !== lastDragTickIndexRef.current) {
         triggerHaptic("select");
       }
       lastDragTickIndexRef.current = nextTickIndex;
-      setDragFraction(nextFraction);
+      if (live) {
+        liveDragRef.current = nextFraction;
+        paintScrubberFrame(paintTargets(), nextFraction, tooltipLabelFor(nextFraction));
+      } else {
+        setDragFraction(nextFraction);
+      }
     } else {
-      setHoverFraction(fractionFromEvent(event));
+      setHoverFraction(fractionAtX(event.clientX));
     }
-  }, [fractionFromEvent, isDragging, ticks]);
+  }, [fractionAtX, isDragging, paintTargets, ticks, tooltipLabelFor]);
 
   const handlePointerUp = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isDragging) return;
-    const fraction = fractionFromEvent(event);
-    lastDragTickIndexRef.current = -1;
-    setIsDragging(false);
-    setDragFraction(null);
+    if (!isDragging && liveDragRef.current === null) return;
+    const fraction = fractionAtX(event.clientX);
+    endDrag();
     onCommit(fraction);
-  }, [fractionFromEvent, isDragging, onCommit]);
+  }, [endDrag, fractionAtX, isDragging, onCommit]);
 
-  const handlePointerCancel = useCallback(() => {
-    lastDragTickIndexRef.current = -1;
-    setIsDragging(false);
-    setDragFraction(null);
-  }, []);
+  const handlePointerCancel = endDrag;
 
   const handlePointerLeave = useCallback(() => {
     if (!isDragging) setHoverFraction(null);
@@ -138,9 +217,9 @@ export default function ProgressScrubber({
     onCommit(Math.min(1, Math.max(0, next)));
   }, [currentFraction, onCommit]);
 
-  const roundedPercent = Math.round(currentFraction * 100);
-  const tooltipPercent = Math.round((previewFraction ?? currentFraction) * 100);
+  const roundedPercent = scrubberPercent(currentFraction);
   const showTooltip = previewFraction !== null;
+  const offsetTransform = scrubberOffsetTransform(currentFraction);
 
   return (
     <div
@@ -169,10 +248,15 @@ export default function ProgressScrubber({
               }`
         } bg-progress-track`}
       >
-        <div
-          className="absolute inset-y-0 left-0 h-full rounded-full bg-progress-fill"
-          style={{ width: `${clampPercent(currentFraction * 100)}%` }}
-        />
+        {/* The fill is a full-width bar slid left by `translateX` and clipped
+            by the track, not a bar of changing width (audit A-12). */}
+        <div aria-hidden="true" className="absolute inset-0 overflow-hidden rounded-full">
+          <div
+            ref={fillRef}
+            className="absolute inset-y-0 left-0 h-full w-full rounded-full bg-progress-fill"
+            style={{ transform: offsetTransform }}
+          />
+        </div>
         {ticks.map((tick, index) => (
           <div
             key={index}
@@ -181,30 +265,38 @@ export default function ProgressScrubber({
             style={{ left: `${clampPercent(tick.fraction * 100)}%` }}
           />
         ))}
+        {/* A full-width layer whose right edge is the knob's centre. */}
         <div
+          ref={knobRef}
           aria-hidden="true"
-          className={`absolute top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full ${
-            raised
-              ? "opacity-100"
-              : `transition-opacity duration-150 motion-reduce:transition-none touch:opacity-100 group-hover:opacity-100 group-focus-visible:opacity-100 ${
-                  isDragging ? "opacity-100" : "opacity-0"
-                }`
-          }`}
-          style={{
-            left: `${clampPercent(currentFraction * 100)}%`,
-            backgroundColor: "var(--color-text-muted)",
-          }}
-        />
+          className="pointer-events-none absolute inset-0"
+          style={{ transform: offsetTransform }}
+        >
+          <div
+            className={`absolute right-0 top-1/2 size-2.5 translate-x-1/2 -translate-y-1/2 rounded-full ${
+              raised
+                ? "opacity-100"
+                : `transition-opacity duration-150 motion-reduce:transition-none touch:opacity-100 group-hover:opacity-100 group-focus-visible:opacity-100 ${
+                    isDragging ? "opacity-100" : "opacity-0"
+                  }`
+            }`}
+            style={{ backgroundColor: "var(--color-text-muted)" }}
+          />
+        </div>
       </div>
       {showTooltip && (
         <div
+          ref={tooltipRef}
           aria-hidden="true"
-          className="pointer-events-none absolute bottom-full mb-2 touch:mb-10 -translate-x-1/2 whitespace-nowrap rounded-md bg-[#18181B]/90 px-2.5 py-1.5 text-center text-caption leading-4 text-white shadow-popover"
-          style={{ left: `${clampPercent((previewFraction ?? 0) * 100)}%` }}
+          className="pointer-events-none absolute inset-x-0 bottom-full"
+          style={{ transform: scrubberOffsetTransform(previewFraction) }}
         >
-          {previewChapter
-            ? t("reader.scrubber.tooltip", { chapter: previewChapter.label, progress: tooltipPercent })
-            : `${tooltipPercent}%`}
+          <div
+            ref={tooltipLabelRef}
+            className="absolute bottom-0 right-0 mb-2 touch:mb-10 translate-x-1/2 whitespace-nowrap rounded-md bg-[#18181B]/90 px-2.5 py-1.5 text-center text-caption leading-4 text-white shadow-popover"
+          >
+            {tooltipLabelFor(previewFraction)}
+          </div>
         </div>
       )}
     </div>
