@@ -703,7 +703,31 @@ function buildFullscreenHarnessHtml(): string {
         doubled: frames.filter(f => !f.curl && f.sheet.length > 0).length,
         // Frames with neither the outer footer nor the under page's showing.
         blank: frames.filter(f => f.outer === null && f.under === null && f.curl).length,
+        // Frames during #curlMarginalHold (top sheet already hidden, outer still hidden)
+        // where #curl-under-footer showed anything other than the landed page's footer.
+        staleHold: frames.filter(
+          f => f.curl && !f.sheet.includes('curl-top-footer') && f.under !== null && f.under !== footerFor(endPage),
+        ).length,
         frames: frames.length,
+      };
+    },
+    async inspectAdjacentProgress(dir) {
+      const page = paginator.page;
+      const pctFor = p => '全书 ' + (p * 3) + '% · 第 ' + p + ' 页';
+      outerFooterText.textContent = pctFor(page);
+      paginator.setSheetMarginals({
+        footerCurrent: pctFor(page),
+        footerNext: pctFor(page + 1),
+        footerPrev: pctFor(page - 1),
+      });
+      await waitFrames(2);
+      const mid = await this.inspectAtDrag(dir > 0 ? 0.45 : -0.45);
+      await this.resetAndInspect();
+      return {
+        currentText: pctFor(page),
+        targetText: pctFor(page + dir),
+        topFooterText: mid.topFooterText,
+        underFooterText: mid.underFooterText,
       };
     },
     async switchToCoverAndCheckCleanup() {
@@ -935,6 +959,7 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
         outerBack: string | null;
         doubled: number;
         blank: number;
+        staleHold: number;
         frames: number;
       }>(`window.__CURL_TEST__.turnAndInspect(${dir})`);
       const label = dir > 0 ? "forward" : "backward";
@@ -949,7 +974,29 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
       assert.equal(turned.doubled, 0, `${label}: a sheet footer painted beside the outer one`);
       assert.equal(turned.outerBack, turned.expected, `${label}: the outer footer came back with stale numbers`);
       assert.equal(turned.blank, 0, `${label}: the footer corner went blank during the handoff`);
+      assert.equal(turned.staleHold, 0, `${label}: #curlMarginalHold flashed back to the old page's footer`);
     }
+
+    // 2c. Mid-curl percentage preview in both directions: forward under-page
+    //     shows next page's own whole-book %; backward incoming top sheet shows
+    //     previous page's own whole-book % while under-page keeps current page's.
+    const midFwdPct = await cdp.eval<{
+      currentText: string;
+      targetText: string;
+      topFooterText: string;
+      underFooterText: string;
+    }>(`window.__CURL_TEST__.inspectAdjacentProgress(1)`);
+    assert.equal(midFwdPct.topFooterText, midFwdPct.currentText);
+    assert.equal(midFwdPct.underFooterText, midFwdPct.targetText);
+
+    const midBwdPct = await cdp.eval<{
+      currentText: string;
+      targetText: string;
+      topFooterText: string;
+      underFooterText: string;
+    }>(`window.__CURL_TEST__.inspectAdjacentProgress(-1)`);
+    assert.equal(midBwdPct.topFooterText, midBwdPct.targetText);
+    assert.equal(midBwdPct.underFooterText, midBwdPct.currentText);
 
     // 3. Switching away to cover tears down #curlBleedIframe cleanly.
     const cleanup = await cdp.eval<{ bleedIframeCount: number; curlActiveAttr: boolean; paintedSheetMarginals: string[] }>(
