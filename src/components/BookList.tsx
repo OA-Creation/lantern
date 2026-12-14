@@ -126,6 +126,7 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
             onContextMenu={(e) => handleContextMenu(e, book)}
             {...longPress}
             onPointerDown={(e) => { longPressBook.current = book; longPress.onPointerDown(e); }}
+            data-press="none"
             data-haptic={book.file_missing || isPendingPreparation(book) ? undefined : "light"}
             data-located={book.id === locatedBookId ? "" : undefined}
             className={`flex w-full items-start gap-4 p-4 border border-border rounded-lg text-left hover:bg-bg-muted data-[located]:bg-bg-muted transition-colors ${sortable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${book.available === false || book.file_missing ? "opacity-60" : ""} ${isPendingPreparation(book) ? "cursor-wait" : ""}`}

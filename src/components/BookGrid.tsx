@@ -239,6 +239,7 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
             onContextMenu={(e) => handleContextMenu(e, book)}
             {...longPress}
             onPointerDown={(e) => { longPressBook.current = book; longPress.onPointerDown(e); }}
+            data-press="none"
             data-haptic={book.file_missing || isPendingPreparation(book) ? undefined : "light"}
             data-located={book.id === locatedBookId ? "" : undefined}
             className={`block w-full min-w-0 text-left group ${sortable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${staggerEntrance && index < (entranceSize ?? 0) ? "motion-stagger-in" : ""} ${isPendingPreparation(book) ? "cursor-wait" : ""}`}
