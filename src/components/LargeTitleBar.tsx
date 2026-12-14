@@ -3,14 +3,18 @@ import { useLocation } from "react-router";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { findLargeTitle, isTitleCollapsed } from "./large-title";
 
+/** Marks a Home workspace box (`WorkspacePane` in `pages/Home.tsx`), the
+ *  element React <Activity> hides and shows on a workspace switch. */
+const WORKSPACE_PANE_ATTR = "data-workspace-pane";
+
 /**
  * The compact bar half of large-title collapse (see `large-title.ts`). Touch
  * only: a desktop window has no large-title convention and its header stays put.
  *
  * No bar of its own: an edge fade (`.edge-fade-top`, page colour + a blur on
- * its upper half, ~118px with the status bar) that rises as soon as the page
- * holding the large title scrolls, so text never runs hard into the status
- * bar; the compact title joins it once the heading has gone off the top.
+ * its upper half, the gradient alone on iOS; ~118px with the status bar) that
+ * rises as soon as the page holding the large title scrolls, so text never runs
+ * hard into the status bar; the compact title joins it once the heading has gone off the top.
  */
 export default function LargeTitleBar() {
   const coarse = useCoarsePointer();
@@ -48,14 +52,17 @@ export default function LargeTitleBar() {
     };
 
     attach();
-    // Attributes too: switching back to a workspace already visited only
-    // flips its container's display (React <Activity>), no node is added.
-    // Ignore unrelated inline style mutations (e.g. 60/120Hz transform drags)
-    // so animations never trigger `findLargeTitle` / `getClientRects()` reflows.
+    // Structure anywhere (a lazily loaded page brings its heading in late),
+    // but attributes only on the workspace boxes themselves: switching back to
+    // a workspace already visited only flips its box's display (React
+    // <Activity> writes `display: none` into its style), no node is added.
+    // Nothing below a box is watched for attributes, so a 60/120Hz transform
+    // drag on the drawer stage or a sheet produces no MutationRecord at all.
     const hasDisplayNone = (style: string | null) => style !== null && /display\s*:\s*none/i.test(style);
-    const mutations = new MutationObserver((records) => {
+    const watchedPanes = new WeakSet<Element>();
+    const panes = new MutationObserver((records) => {
       for (const record of records) {
-        if (record.type === "childList" || record.attributeName === "hidden") {
+        if (record.attributeName === "hidden") {
           attach();
           return;
         }
@@ -67,13 +74,19 @@ export default function LargeTitleBar() {
         }
       }
     });
-    mutations.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeOldValue: true,
-      attributeFilter: ["style", "hidden"],
+    const watchPanes = () => {
+      for (const pane of document.querySelectorAll(`[${WORKSPACE_PANE_ATTR}]`)) {
+        if (watchedPanes.has(pane)) continue;
+        watchedPanes.add(pane);
+        panes.observe(pane, { attributes: true, attributeOldValue: true, attributeFilter: ["style", "hidden"] });
+      }
+    };
+    watchPanes();
+    const structure = new MutationObserver(() => {
+      watchPanes();
+      attach();
     });
+    structure.observe(document.body, { childList: true, subtree: true });
     // Any scroller can move, but only the one carrying the large title runs
     // under the status bar; a page whose title sits in a fixed header (notes,
     // discussions) scrolls a list below it and must not get the fade.
@@ -88,7 +101,8 @@ export default function LargeTitleBar() {
     };
     document.addEventListener("scroll", onScroll, { capture: true, passive: true });
     return () => {
-      mutations.disconnect();
+      structure.disconnect();
+      panes.disconnect();
       observer?.disconnect();
       document.removeEventListener("scroll", onScroll, { capture: true });
     };

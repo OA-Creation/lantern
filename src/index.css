@@ -696,7 +696,11 @@
      box the caller sizes and places; its children sit above both layers.
      `--edge-color` names the page colour where it is not the surface.
      Android's low tier drops every backdrop filter (`data-glass="solid"`), and
-     reduced transparency drops this one: the gradient alone remains. */
+     reduced transparency drops this one: the gradient alone remains. So does
+     iOS (`-webkit-touch-callout` is an iOS-only property): a masked blur over
+     the scrolling shelf is resampled every frame and costs frames there, and
+     the native bars (mobile motion N2/N4) will bring the real scroll-edge
+     effect. */
   .edge-fade-top,
   .edge-fade-bottom {
     pointer-events: none;
@@ -740,6 +744,14 @@
     .edge-fade-bottom::before {
       -webkit-backdrop-filter: none;
       backdrop-filter: none;
+    }
+  }
+  @supports (-webkit-touch-callout: none) {
+    @media (pointer: coarse) {
+      .edge-fade-top::before,
+      .edge-fade-bottom::before {
+        content: none;
+      }
     }
   }
   .scroll-edge-header {
