@@ -12,6 +12,7 @@ Status: **paused by maple on 2026-12-14** after the first round. Nothing below d
   - **#509** shell: `CADisableMinimumFrameDurationOnPhone` in `project.yml` / Info.plist; `keyboard-viewport.ts` writes root variables only when they change; `-webkit-tap-highlight-color: transparent` on `body`.
   - **#510** version 4.1.7 and its bilingual notes.
 - **iOS Simulator smoke** (`e2e-ios-sim.yml` on GitHub's `macos-latest`, iPhone 17 Pro, iOS 26.5): 21 of 23 checks pass. The two failures — *tapping a word opens its card* and *the card fits the screen* — fail the same way on `06ae1356`, the commit before this round, so they predate it. Not investigated yet: either the driver's synthetic `click` no longer matches the reader's word-tap path, or word tap is really broken on iPhone. Check on a real phone first.
+- **Reported by the Mac verification session on 2026-12-14** (not re-checked by the author of this file): v4.1.7 is installed on maple's Mac; on maple's iPhone an 11-step real-device gesture test passed, with one new bug — **tapping to close the drawer passes through to the page underneath and opens a word card.** Reproduce and fix this first when the work resumes.
 - **Waiting for a free Mac screen or a real iPhone** (maple uses the Mac in the daytime; never run screen-taking checks on it then):
   - install the notarized v4.1.7 DMG, open a book, turn pages in cover mode, open settings;
   - a screenshot of the phone-width drawer on the Mac;
