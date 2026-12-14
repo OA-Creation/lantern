@@ -2115,18 +2115,20 @@ html::view-transition-new(reader-page) {
  * still wins. An element that is a whole row rather than a button (a list row
  * that highlights instead) opts out with `data-press="none"`.
  *
- * Book covers never shrink: a cover card (one that is, or holds, a
- * `[data-book-cover]`) lives in a scrolling shelf, and `:active` turns on the
- * moment a finger lands, before the touch has become a scroll. A thumb that
- * starts a scroll on a cover would make it flinch. Covers answer the tap with
- * the commit haptic instead.
+ * Book covers never shrink: a cover card lives in a scrolling shelf, and
+ * `:active` turns on the moment a finger lands, before the touch has become a
+ * scroll. A thumb that starts a scroll on a cover would make it flinch. Covers
+ * answer the tap with the commit haptic instead. A button that is itself a
+ * `[data-book-cover]` is excluded here; a card button wrapping a cover
+ * (`BookGrid`, `BookList`) opts out with `data-press="none"` (avoiding `:has()`
+ * for Safari 15 compatibility).
  * ══════════════════════════════════════════════════════════════════════ */
 @layer base {
   @media (pointer: coarse) {
-    :where(button, [role="button"], [data-pressable]):where(:not(:disabled, [aria-disabled="true"], [data-press="none"], [data-book-cover], :has([data-book-cover]))) {
+    :where(button, [role="button"], [data-pressable]):where(:not(:disabled, [aria-disabled="true"], [data-press="none"], [data-book-cover])) {
       transition: scale var(--motion-fast) var(--ease-spring);
     }
-    :where(button, [role="button"], [data-pressable]):where(:not(:disabled, [aria-disabled="true"], [data-press="none"], [data-book-cover], :has([data-book-cover]))):active {
+    :where(button, [role="button"], [data-pressable]):where(:not(:disabled, [aria-disabled="true"], [data-press="none"], [data-book-cover])):active {
       scale: 0.96;
       transition-duration: var(--motion-instant);
       transition-timing-function: var(--ease-out-soft);
