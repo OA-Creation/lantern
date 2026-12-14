@@ -57,10 +57,13 @@ away.
   settle snap rounded that back: the last page never showed. While the window
   holds the book's end it closes with an empty block, which on a two-page
   spread after an odd number of columns starts a column of its own
-  (`paginatedSpreads`, `needsTailColumn`). WebKit's scroll width also stops at
-  the last column's text, a padding short of its page, so the book's last
-  spread sits a padding off a whole spread, odd or even; overflow from inside
-  the columns does not widen it. Mid-book,
+  (`paginatedSpreads`, `needsTailColumn`). In paginated mode each column spans
+  the full page slot (`column-count` with `column-gap: 0`) and the horizontal
+  gutter sits as padding inside each `<section>`, rather than on `<article>`
+  and `column-gap`: WebKit's `scrollWidth` then stops at the end of the last
+  column's slot instead of a padding short of it, so the book's last spread
+  lands at an exact integer multiple of the viewport width in both single-page
+  and two-page layouts, odd or even. Mid-book,
   a turn onto the window's last spread, which the scroller cannot show whole,
   grows the window first.
 - **Jumps** (contents, search, highlights, the scrubber, restoring the saved

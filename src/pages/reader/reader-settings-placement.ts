@@ -175,18 +175,23 @@ export function measureRenderedTextRect({
 
   // The plain-text reader scrolls its `<article>` horizontally in page mode, so
   // the article's own rect drifts with the scroll offset. The scroll port is
-  // fixed, and the article's computed padding is the gutter the layout actually
-  // applied, so the content box between them is the column.
+  // fixed, and the horizontal gutter lives on `<article>` in scroll mode or on
+  // each `<section>` in paginated mode (so WebKit's `scrollWidth` includes the
+  // trailing gutter of the last column), so their sum is the gutter applied.
   const port = viewport.querySelector<HTMLElement>(".text-book-reader");
   const article = port?.querySelector<HTMLElement>("article");
   if (port && article) {
     const style = getComputedStyle(article);
+    const section = article.querySelector<HTMLElement>("section");
+    const sectionStyle = section ? getComputedStyle(section) : null;
+    const padLeft = (parseFloat(style.paddingLeft) || 0) + (parseFloat(sectionStyle?.paddingLeft ?? "") || 0);
+    const padRight = (parseFloat(style.paddingRight) || 0) + (parseFloat(sectionStyle?.paddingRight ?? "") || 0);
     const rect = port.getBoundingClientRect();
     const column = intersect(
       {
-        left: rect.left + (parseFloat(style.paddingLeft) || 0),
+        left: rect.left + padLeft,
         top: rect.top,
-        right: rect.right - (parseFloat(style.paddingRight) || 0),
+        right: rect.right - padRight,
         bottom: rect.bottom,
       },
       bounds,
