@@ -535,8 +535,7 @@ The 2026-12 performance round ([review](../reviews/archive/performance-architect
 ### 12.1 Reader: mark store and incremental decorations
 
 - **Mark store** (`src/pages/reader/mark-store.ts`, shared through `ReaderMarkStoreContext`). Opening a book reads each mark list once (highlights, vocabulary, lookup marks, word-mark rules and exceptions). After that, a notification that names a word is answered with `reader_marks_for_word` for just that word. Changes that bypass notifications (sync, MCP, another window) are caught by comparing `reader_marks_revision` (per-book versions kept by triggers, migrations 087–088) on window focus and on a chapter load; an unchanged revision means no reads and no repaint.
-- **Incremental drawing.** A chapter is tokenized once into a word index; adding or removing a word touches only its occurrences. Gloss positions are measured before any write, and the overlay re-measures after the last write, so one change costs at most one forced layout.
-- **Fallback switch.** `reader_incremental_decorations = "false"` sends every change down the old whole-chapter repaint. A whole-style change (marker style, theme) takes that path anyway. Scheduled for removal two weeks after v4.0.0 ships without a related report ([roadmap](../roadmap/after-performance-round.md)).
+- **Incremental drawing.** A chapter is tokenized once into a word index; adding or removing a word touches only its occurrences. Gloss positions are measured before any write, and the overlay re-measures after the last write, so one change costs at most one forced layout. Whole-style changes (marker style, theme) still repaint the whole chapter.
 - **Rules:** never create a `Range` in a loop over marks (live Ranges make every later DOM mutation slower, until GC); in a chapter, do all writes before any position read, because WebKit re-lays out the whole chapter on each forced layout (84 ms on a 220,000-character chapter, against under 1 ms in Chromium). Time-slicing a chapter paint is worse on WebKit for the same reason. Design: [`docs/impls/archive/reader-incremental-decorations.md`](../impls/archive/reader-incremental-decorations.md).
 
 ### 12.2 Background work
@@ -548,7 +547,7 @@ The 2026-12 performance round ([review](../reviews/archive/performance-architect
 
 ### 12.3 Paid AI results kept by input
 
-`ai_result_cache` (migration 086, local only, never synced) stores grounding sentences, summaries and alias replies under a hash of the full request + output limit + model name. Embeddings that are still valid are parked in `book_chunk_vector_pool` during a re-chunk and moved back by input hash. A forced rebuild of unchanged text makes 0 model calls (test `paid::tests::rebuild::a_forced_rebuild_buys_nothing_twice`). Manual "regenerate" buttons still call the model. The vector index keeps one copy per chunk (`book_chunk_embeddings`, scanned per book). `ai_reuse_paid_results = "false"` switches all of it off; that switch is also scheduled for removal two weeks after v4.0.0.
+`ai_result_cache` (migration 086, local only, never synced) stores grounding sentences, summaries and alias replies under a hash of the full request + output limit + model name. Embeddings that are still valid are parked in `book_chunk_vector_pool` during a re-chunk and moved back by input hash. A forced rebuild of unchanged text makes 0 model calls (test `paid::tests::rebuild::a_forced_rebuild_buys_nothing_twice`). Manual "regenerate" buttons still call the model. The vector index keeps one copy per chunk (`book_chunk_embeddings`, scanned per book).
 
 ### 12.4 Measuring
 
