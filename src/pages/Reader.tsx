@@ -960,6 +960,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const {
     effectiveProgressReadoutMode,
     progressReadoutText,
+    nextProgressReadoutText,
+    prevProgressReadoutText,
     cycleProgressReadoutMode,
     resetProgressReadout,
     restoreProgressReadout,
@@ -2990,36 +2992,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       ? (chromeOpen ? "" : (currentChapterTitle ?? ""))
       : "";
 
+    // Re-sync after every relocate so paginator releases #curlMarginalHold
+    // immediately even when the formatted readout string did not change.
+    void pageInfo;
     const hideFooter = isNarrow && (chromeOpen || curlReadAloudBarVisible);
-    let footerCurrent = "";
-    let footerNext = "";
-    let footerPrev = "";
-    if (!hideFooter && supportsScrubber && progressReadoutText) {
-      footerCurrent = progressReadoutText;
-      footerNext = progressReadoutText;
-      footerPrev = progressReadoutText;
-      if (effectiveProgressReadoutMode === "bookProgress" && pageInfo) {
-        const safeProgress = sanitizeProgressPercent(progress);
-        const curEnd = pageInfo.visibleEnd ?? pageInfo.current;
-        const nextLeft = Math.max(0, pageInfo.total - (curEnd + 1));
-        const prevLeft = Math.max(0, pageInfo.total - Math.max(1, pageInfo.current - 1));
-        footerNext = nextLeft > 0
-          ? t("reader.progressReadout.bookAndChapterLeft", { progress: safeProgress, count: nextLeft })
-          : t("reader.bookProgress", { progress: safeProgress });
-        footerPrev = prevLeft > 0
-          ? t("reader.progressReadout.bookAndChapterLeft", { progress: safeProgress, count: prevLeft })
-          : t("reader.bookProgress", { progress: safeProgress });
-      } else if (effectiveProgressReadoutMode === "page" && pageInfo) {
-        footerNext = t("reader.chapterPageOf", {
-          current: Math.min(pageInfo.total, pageInfo.current + 1),
-          total: pageInfo.total,
-        });
-        footerPrev = t("reader.chapterPageOf", {
-          current: Math.max(1, pageInfo.current - 1),
-          total: pageInfo.total,
-        });
-      }
-    }
+    const showFooter = !hideFooter && supportsScrubber && Boolean(progressReadoutText);
+    const footerCurrent = showFooter ? (progressReadoutText ?? "") : "";
+    const footerNext = showFooter ? (nextProgressReadoutText ?? footerCurrent) : "";
+    const footerPrev = showFooter ? (prevProgressReadoutText ?? footerCurrent) : "";
 
     const themeVars = getReaderThemeVars(readerSettings.theme, readerSettings.customTheme);
     const topSafe = isNarrow
@@ -3049,17 +3029,16 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     chromeOpen,
     curlReadAloudBarVisible,
     currentChapterTitle,
-    effectiveProgressReadoutMode,
     isFullscreenCurlSheet,
     isNarrow,
+    nextProgressReadoutText,
     pageInfo,
-    progress,
+    prevProgressReadoutText,
     progressReadoutText,
     readerSettings.customTheme,
     readerSettings.theme,
     sidePanel,
     supportsScrubber,
-    t,
   ]);
 
   if (isAwaitingRoutedBook(loading && book?.id !== bookId, bookId, book?.id, failedBookId)) {

@@ -20,6 +20,7 @@ import {
   parseProgressReadoutMode,
   progressReadoutSettingKey,
   sanitizeProgressPercent,
+  stepProgressForAdjacentPage,
   type ProgressReadoutMode,
 } from "./progress-readout";
 
@@ -426,38 +427,47 @@ export function useProgressReadout({
   // which otherwise flags the nested-conditional `pageInfo` property reads
   // below as narrower than the whole-object dependency a hand-written deps
   // array would declare.
-  const progressReadoutText = (() => {
+  const secondsPerFraction = showsPace
+    ? resolveSecondsPerFraction(
+      paceWindow,
+      baselineSecondsPerFraction(persistedPace, {
+        isCjk: sampleInfo.isCjk,
+        screen: pacePosition?.screen,
+        totalChars,
+        screenChars: sampleInfo.screenChars,
+      }),
+    )
+    : null;
+
+  const formatReadout = (step: {
+    progress: number;
+    fraction: number | null;
+    pagesLeft: number;
+    page: number | null;
+    visibleEnd?: number;
+  }): string | null => {
     if (effectiveProgressReadoutMode === "hidden") return null;
-    const safeProgress = sanitizeProgressPercent(progress);
     if (effectiveProgressReadoutMode === "bookProgress") {
       // The resting readout answers both questions a reader glances down for:
       // how far into the book, and how much of this chapter is left. On the
       // chapter's last page there is nothing left to count.
-      const pagesLeft = pagesLeftInSection(pageInfo);
-      return pagesLeft > 0
-        ? t("reader.progressReadout.bookAndChapterLeft", { progress: safeProgress, count: pagesLeft })
-        : t("reader.bookProgress", { progress: safeProgress });
+      return step.pagesLeft > 0
+        ? t("reader.progressReadout.bookAndChapterLeft", { progress: step.progress, count: step.pagesLeft })
+        : t("reader.bookProgress", { progress: step.progress });
     }
     if (effectiveProgressReadoutMode === "page") {
-      if (!pageInfo) return t("reader.bookProgress", { progress: safeProgress });
+      if (!pageInfo || step.page === null) return t("reader.bookProgress", { progress: step.progress });
       // `pageInfo` counts pages within a Foliate section, which need not match
       // the book's chapter boundaries.
-      return pageInfo.visibleEnd && pageInfo.visibleEnd > pageInfo.current
-        ? t("reader.chapterPageRangeOf", { current: pageInfo.current, end: pageInfo.visibleEnd, total: pageInfo.total })
-        : t("reader.chapterPageOf", { current: pageInfo.current, total: pageInfo.total });
+      return step.visibleEnd && step.visibleEnd > step.page
+        ? t("reader.chapterPageRangeOf", { current: step.page, end: step.visibleEnd, total: pageInfo.total })
+        : t("reader.chapterPageOf", { current: step.page, total: pageInfo.total });
     }
     // Both time-left modes read the same pace: seconds per whole-book
     // fraction, applied to what is left of the section or of the book.
-    const baseline = baselineSecondsPerFraction(persistedPace, {
-      isCjk: sampleInfo.isCjk,
-      screen: pacePosition?.screen,
-      totalChars,
-      screenChars: sampleInfo.screenChars,
-    });
-    const secondsPerFraction = resolveSecondsPerFraction(paceWindow, baseline);
     if (effectiveProgressReadoutMode === "chapterTime") {
-      const minutes = pacePosition
-        ? minutesLeft(secondsPerFraction, pacePosition.sectionEnd - pacePosition.fraction)
+      const minutes = pacePosition && step.fraction !== null
+        ? minutesLeft(secondsPerFraction, pacePosition.sectionEnd - step.fraction)
         : null;
       return minutes === null
         ? t("reader.progressReadout.calculating")
@@ -466,17 +476,34 @@ export function useProgressReadout({
     // bookTime — whole-book percentage plus estimated time left.
     const minutes = minutesLeft(
       secondsPerFraction,
-      1 - (pacePosition?.fraction ?? safeProgress / 100),
+      1 - (step.fraction ?? step.progress / 100),
     );
-    const percentText = t("reader.bookProgress", { progress: safeProgress });
+    const percentText = t("reader.bookProgress", { progress: step.progress });
     return minutes === null
       ? `${percentText} · ${t("reader.progressReadout.calculating")}`
       : `${percentText} · ${t("reader.progressReadout.minutesLeft", { minutes })}`;
-  })();
+  };
+
+  const safeProgress = sanitizeProgressPercent(progress);
+  const progressReadoutText = formatReadout({
+    progress: safeProgress,
+    fraction: pacePosition?.fraction ?? null,
+    pagesLeft: pagesLeftInSection(pageInfo),
+    page: pageInfo?.current ?? null,
+    visibleEnd: pageInfo?.visibleEnd,
+  });
+  const nextProgressReadoutText = formatReadout(
+    stepProgressForAdjacentPage({ progress, pageInfo, pacePosition }, 1),
+  );
+  const prevProgressReadoutText = formatReadout(
+    stepProgressForAdjacentPage({ progress, pageInfo, pacePosition }, -1),
+  );
 
   return {
     effectiveProgressReadoutMode,
     progressReadoutText,
+    nextProgressReadoutText,
+    prevProgressReadoutText,
     cycleProgressReadoutMode,
     resetProgressReadout,
     restoreProgressReadout,

@@ -1657,11 +1657,11 @@ export class Paginator extends HTMLElement {
     #curlActive = false
     // LANTERN: after a curl lands on a new page the outer footer still
     // carries the old page's numbers until the host hears `relocate` and
-    // re-renders. Until then the under page's printed footer (already the new
-    // page's) stays up and `curl-state` stays active, so the corner never
-    // flicks new -> old -> new. `{ timer, relocated }` while held.
+    // re-renders. Until then `#curl-under-marginals` stays up holding the
+    // landed page's printed footer and `curl-state` stays active, so the
+    // corner never flicks new -> old -> new. `{ timer, relocated }` while held.
     #curlMarginalHold = null
-    #curlHoldOnClear = false
+    #curlHoldDir = 0
     #sheetMetrics = null
     #sheetMarginals = {
         header: '',
@@ -2553,14 +2553,26 @@ export class Paginator extends HTMLElement {
     }
     #clearCurlLayers() {
         this.#activeCurlYRatio = null
-        const holdMarginals = this.#curlHoldOnClear && this.#curlActive
+        const holdDir = this.#curlHoldDir
+        const holdMarginals = holdDir !== 0 && this.#curlActive
             && this.#curlUnderMarginals?.style.visibility === 'visible'
-        this.#curlHoldOnClear = false
+        this.#curlHoldDir = 0
         if (this.#curlMarginalHold) {
             clearTimeout(this.#curlMarginalHold.timer)
             this.#curlMarginalHold = null
         }
         if (holdMarginals) {
+            // On a backward curl the destination page was on #curl-sheet-top
+            // (hidden below) while #curl-under-footer still carried the old
+            // page's text — swap to the landed page's text before hiding the
+            // top sheet so the hold never flashes back to the previous page.
+            const m = this.#sheetMarginals
+            const landedFooter = holdDir > 0
+                ? (m.footerNext || m.footerCurrent)
+                : (m.footerPrev || m.footerCurrent)
+            if (this.#curlUnderFooter && this.#curlUnderFooter.textContent !== landedFooter) {
+                this.#curlUnderFooter.textContent = landedFooter
+            }
             // Fallback for a host that never answers with new marginals.
             const hold = { relocated: false, timer: 0 }
             hold.timer = setTimeout(() => {
@@ -3909,7 +3921,14 @@ export class Paginator extends HTMLElement {
         const delta = targetOffset - curScroll
         const deferAfterScroll = reason === 'page' || reason === 'snap'
         const land = () => {
+            // A curl turn that lands on another page keeps the landed page's
+            // printed footer up until the host catches up; a snap-back lands
+            // where the outer footer already is.
+            this.#curlHoldDir = !document.hidden && this.#curlActive && targetOffset !== curScroll
+                ? Math.sign(targetOffset - curScroll)
+                : 0
             this.#clearDragTransform()
+            this.#curlHoldDir = 0
             this.#writeScrollOffset(targetOffset)
             this.#scrollBounds = [targetOffset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             if (deferAfterScroll) this.#scheduleAfterScroll(reason)
@@ -3949,12 +3968,7 @@ export class Paginator extends HTMLElement {
                         cancelAnimationFrame(rafId)
                         rafId = 0
                     }
-                    // A turn that lands on another page keeps the new page's
-                    // printed footer up until the host has caught up; a
-                    // snap-back lands where the outer footer already is.
-                    this.#curlHoldOnClear = targetOffset !== curScroll
                     land()
-                    this.#curlHoldOnClear = false
                     resolve()
                 }
                 this.#settleScrollAnim = settle

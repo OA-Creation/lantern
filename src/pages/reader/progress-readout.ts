@@ -80,3 +80,75 @@ export function fractionToProgressPercent(fraction: unknown, fallback = 0): numb
   }
   return sanitizeProgressPercent(fraction * 100, fallback);
 }
+
+export interface AdjacentProgressInput {
+  progress: number;
+  pageInfo: { current: number; total: number; visibleEnd?: number } | null | undefined;
+  pacePosition: { fraction: number; sectionEnd: number; screen: number } | null | undefined;
+}
+
+export interface AdjacentProgressStep {
+  progress: number;
+  fraction: number | null;
+  pagesLeft: number;
+  page: number | null;
+}
+
+/**
+ * Projects the resting progress readout inputs one page forward (`delta = 1`)
+ * or backward (`delta = -1`) from the current page so the curl sheet's
+ * under-page and incoming top-sheet footers show that page's own whole-book
+ * percentage and remaining-page count before the turn lands.
+ */
+export function stepProgressForAdjacentPage(
+  { progress, pageInfo, pacePosition }: AdjacentProgressInput,
+  delta: 1 | -1,
+): AdjacentProgressStep {
+  const safeProgress = sanitizeProgressPercent(progress);
+  const hasPace = Boolean(
+    pacePosition
+      && Number.isFinite(pacePosition.fraction)
+      && Number.isFinite(pacePosition.sectionEnd)
+      && Number.isFinite(pacePosition.screen)
+      && pacePosition.screen > 0,
+  );
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+
+  if (!pageInfo || pageInfo.total < 1) {
+    return {
+      progress: safeProgress,
+      fraction: hasPace ? clamp01(pacePosition!.fraction) : null,
+      pagesLeft: 0,
+      page: null,
+    };
+  }
+
+  const curEnd = Math.max(pageInfo.current, pageInfo.visibleEnd ?? 0);
+  if (delta > 0) {
+    const staysInSection = curEnd < pageInfo.total;
+    const pagesLeft = Math.max(0, pageInfo.total - (curEnd + 1));
+    const page = Math.min(pageInfo.total, pageInfo.current + 1);
+    const fraction = hasPace
+      ? clamp01(staysInSection ? pacePosition!.fraction + pacePosition!.screen : pacePosition!.fraction)
+      : null;
+    return {
+      progress: fraction !== null ? fractionToProgressPercent(fraction, safeProgress) : safeProgress,
+      fraction,
+      pagesLeft,
+      page,
+    };
+  }
+
+  const staysInSection = pageInfo.current > 1;
+  const pagesLeft = staysInSection ? Math.max(0, pageInfo.total - (pageInfo.current - 1)) : 0;
+  const page = Math.max(1, pageInfo.current - 1);
+  const fraction = hasPace
+    ? clamp01(pacePosition!.fraction - pacePosition!.screen)
+    : null;
+  return {
+    progress: fraction !== null ? fractionToProgressPercent(fraction, safeProgress) : safeProgress,
+    fraction,
+    pagesLeft,
+    page,
+  };
+}
