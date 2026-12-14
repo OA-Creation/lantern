@@ -1,7 +1,6 @@
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
-import { invoke } from "@tauri-apps/api/core";
-import { getSetting } from "../hooks/useSettings";
+import { getSetting, saveSetting } from "../hooks/useSettings";
 import { withSettingsPaths } from "../components/settings/settings-paths";
 
 export const SUPPORTED_LANGUAGES = ["en", "zh"];
@@ -72,7 +71,7 @@ export async function reconcileLanguage(): Promise<void> {
       return;
     }
     const detected = detectSystemLanguage();
-    await invoke("set_setting", { key: "language", value: detected }).catch(() => {});
+    await saveSetting("language", detected).catch(() => {});
     localStorage.setItem(CACHE_KEY, detected);
   } catch {
     // Best-effort — keep the synchronously-resolved language

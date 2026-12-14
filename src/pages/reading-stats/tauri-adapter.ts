@@ -1,25 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { setAutoAnalysisJobEnabled } from "../../components/settings/auto-analysis-switch";
+import { saveSetting } from "../../hooks/useSettings";
 import type {
   AutoReviewOffer,
   CachedReadingReview,
   ReadingReviewErrorCode,
   ReadingStatsAdapter,
   ReadingStatsDashboard,
-  ReadingStatsQuery,
-  ReadingStatsRange,
   VocabLearningStats,
 } from "./types";
 import { ReadingReviewError } from "./types";
 import type { LevelObservation } from "./level-observation";
 import { parseAiFailure } from "../../utils/aiFailure";
+import { toBackendQuery, type BackendQuery } from "./query";
 
-type BackendQuery = {
-  periodStart: number;
-  periodEnd: number;
-  scopeBookId: string | null;
-  timezoneOffsetMinutes: number;
-};
+export { toBackendQuery, type BackendQuery };
 
 // `commands::vocab_learning::VocabLearningDashboard` on the Rust side — same
 // shape as `VocabLearningStats` plus the `query` it was answered for, which
@@ -50,23 +45,6 @@ type BackendDashboard = {
   cachedReview: null | { narrative: string; providerProfileId: string; provider: string; model: string; updatedAt: number; facts: ReadingStatsDashboard["facts"] };
   reviewPendingReason: string | null;
 };
-
-function rangeBounds(range: ReadingStatsRange, now = new Date()): [number, number] {
-  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
-  if (range === "last30Days") return [new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29).getTime(), end];
-  if (range === "year") return [new Date(now.getFullYear(), 0, 1).getTime(), end];
-  return [Date.UTC(2000, 0, 1), end];
-}
-
-export function toBackendQuery(query: ReadingStatsQuery): BackendQuery {
-  const [periodStart, periodEnd] = rangeBounds(query.range);
-  return {
-    periodStart,
-    periodEnd,
-    scopeBookId: query.bookId,
-    timezoneOffsetMinutes: new Date().getTimezoneOffset(),
-  };
-}
 
 const PENDING_REASON_CODES: ReadingReviewErrorCode[] = ["notConfigured", "quotaExceeded", "offline", "failed"];
 
@@ -221,7 +199,7 @@ export function createTauriReadingStatsAdapter(language = "en"): ReadingStatsAda
     async applyLevelSuggestion(level) {
       // The one write in this group the reader can feel, so unlike the reads
       // it is allowed to throw — the row reloads and shows what actually is.
-      await invoke("set_setting", { key: "cefr_level", value: level });
+      await saveSetting("cefr_level", level);
       await invoke("dismiss_level_observation", { outcome: "applied" }).catch(() => {});
     },
     async keepDeclaredLevel() {

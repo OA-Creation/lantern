@@ -100,6 +100,16 @@ export async function saveSettingsBulk(values: Record<string, string>): Promise<
   await notifySettingsChanged(values).catch(() => {});
 }
 
+/**
+ * Write one global setting from outside `useSettings`: the same write,
+ * in-flight read drop, and change broadcast as `useSettings().save`.
+ */
+export async function saveSetting(key: string, value: string): Promise<void> {
+  sharedRead = null;
+  await invoke("set_setting", { key, value });
+  await notifySettingsChanged({ [key]: value }).catch(() => {});
+}
+
 /** One global setting, `null` when unset — answered from `getAllSettings`, so it shares that read. */
 export async function getSetting(key: string): Promise<string | null> {
   const settings = await getAllSettings();

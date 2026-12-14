@@ -17,6 +17,7 @@ import {
 import type { Book } from "../../hooks/useBooks";
 import type { DictionaryWord } from "../../hooks/useDictionary";
 import { useOpenBook } from "../../hooks/useOpenBook";
+import { saveSetting } from "../../hooks/useSettings";
 import { useBookOpenGate } from "../BookOpenGateProvider";
 import { openSettings } from "../settings-open";
 import { applyThemePreference } from "../settings/theme-preference";
@@ -205,7 +206,7 @@ export default function CommandPalette() {
       case "theme":
         // Same three steps as the 通用 → 主题 row: the setting, the local
         // mirror App.tsx boots from, and the document class.
-        void invoke("set_setting", { key: "theme", value: spec.to }).catch(() => {});
+        void saveSetting("theme", spec.to).catch(() => {});
         localStorage.setItem("lantern-theme", spec.to);
         applyThemePreference(spec.to);
         break;

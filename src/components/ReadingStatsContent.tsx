@@ -12,6 +12,7 @@ import {
 } from "../pages/reading-stats/level-observation";
 import { markEmphasis } from "../i18n/emphasis";
 import { openSettings } from "./settings-open";
+import { saveSetting } from "../hooks/useSettings";
 import { compactTokens, needsUnit, tokenScaleFor } from "./settings/auto-analysis";
 
 /**
@@ -153,7 +154,7 @@ export default function ReadingStatsContent({ onOpenReview }: { onOpenReview?: (
         provider={provider}
         aiReviewDisclosureAcknowledged={acknowledged}
         aiReady={aiReady}
-        onAcknowledgeAiReviewDisclosure={() => invoke("set_setting", { key: "reading_stats_ai_disclosure_acknowledged", value: "true" }).then(() => setAcknowledged(true))}
+        onAcknowledgeAiReviewDisclosure={() => saveSetting("reading_stats_ai_disclosure_acknowledged", "true").then(() => setAcknowledged(true))}
         onOpenLevelSettings={() => openSettings("general")}
         onOpenReview={onOpenReview}
       />

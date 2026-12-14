@@ -85,7 +85,7 @@ import { highlightMutationPlan, highlightRemovalPlan } from "./reader/highlight-
 import { useLearningCards } from "./reader/useLearningCards";
 import { readerMenuAction } from "./reader/menu-actions";
 import { getBook, getCachedBook, markFinished, needsPreparation, retryPreparation, type Book } from "../hooks/useBooks";
-import { getAllSettings, getBookSettings } from "../hooks/useSettings";
+import { getAllSettings, getBookSettings, saveSetting } from "../hooks/useSettings";
 import type { Highlight } from "../hooks/useBookmarks";
 import { LearningCardController } from "../components/learning-card";
 import { customFontsLoaded } from "../components/custom-fonts";
@@ -2825,7 +2825,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     const previous = passiveVocab;
     const request = ++passiveVocabToggleRevisionRef.current;
     setPassiveVocab({ ...previous, enabled });
-    void invoke("set_setting", { key: "passive_vocab_enabled", value: String(enabled) })
+    void saveSetting("passive_vocab_enabled", String(enabled))
       .then(() => {
         void notifyReadingAssistanceSettingsChanged(["passive_vocab_enabled"]).catch((error) => {
           console.error("Failed to notify passive vocabulary settings change:", error);
