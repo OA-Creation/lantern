@@ -41,10 +41,12 @@ import {
 } from "../../components/settings-events.ts";
 import {
   diffBookOverrides,
+  diffGlobalReaderSettings,
   isPromotionUndoable,
   perBookSettingKeys,
   type PerBookReaderSettings,
   type ReaderSettingsPromotionUndo,
+  type ReaderSettingsWriteScope,
 } from "./reader-settings-scope.ts";
 
 /** Every page-turn animation, in the order the pickers list them (P2 default, P1, 2B curl, P3). */
@@ -447,6 +449,17 @@ export async function restoreBookSettingsKeys(
   return { ...deleted, ...pendingDeleted };
 }
 
+export function filterPendingSettingsChange(
+  values: SettingsChangedValues,
+  pending: Readonly<Record<string, string>>,
+): SettingsChangedValues {
+  const filtered: SettingsChangedValues = {};
+  for (const [key, value] of Object.entries(values)) {
+    if (!(key in pending)) filtered[key] = value;
+  }
+  return filtered;
+}
+
 interface ReaderSettingsController {
   readerSettings: ReaderSettingsState;
   globalReaderSettings: ReaderSettingsState;
@@ -459,7 +472,10 @@ interface ReaderSettingsController {
     perBookSettings: PerBookReaderSettings,
     bookFormat?: string | null,
   ): void;
-  handleReaderSettingsChange(next: ReaderSettingsState): void;
+  handleReaderSettingsChange(
+    next: ReaderSettingsState,
+    options?: { scope?: ReaderSettingsWriteScope },
+  ): void;
   restoreBookOverrides(keys: string[]): Promise<Record<string, string>>;
   undoRestoreBookOverrides(values: Record<string, string>): Promise<void>;
   /**
@@ -534,7 +550,7 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
   useEffect(() => () => {
     if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
     void flushReaderPreferences();
-  }, [flushReaderPreferences]);
+  }, [bookId, flushReaderPreferences]);
 
   // One `set_book_settings_bulk` per settle: an override write is a database
   // write *and*, for `font`, a sync event, so a dragged slider must not emit one
@@ -614,13 +630,14 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
     perBookSettings: PerBookReaderSettings,
     bookFormat?: string | null,
   ) => {
+    const mergedGlobals = { ...globalSettings, ...pendingPreferencesRef.current };
     formatRef.current = bookFormat ?? null;
-    globalSettingsRef.current = globalSettings;
-    setGlobalReaderSettings(resolveReaderSettings(createDefaultReaderSettings(), globalsForFormat(globalSettings, formatRef.current)));
+    globalSettingsRef.current = mergedGlobals;
+    setGlobalReaderSettings(resolveReaderSettings(createDefaultReaderSettings(), globalsForFormat(mergedGlobals, formatRef.current)));
     bookOverridesRef.current = perBookSettings;
     setBookOverrides(perBookSettings);
     setReaderSettings((previous) => {
-      const next = resolveReaderSettings(previous, globalsForFormat(globalSettings, formatRef.current), perBookSettings);
+      const next = resolveReaderSettings(previous, globalsForFormat(mergedGlobals, formatRef.current), perBookSettings);
       readerSettingsRef.current = next;
       return next;
     });
@@ -631,37 +648,58 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
     void flushBookSettings();
   }, [bookId, flushBookSettings]);
 
-  const handleReaderSettingsChange = useCallback((next: ReaderSettingsState) => {
+  const handleReaderSettingsChange = useCallback((
+    next: ReaderSettingsState,
+    options?: { scope?: ReaderSettingsWriteScope },
+  ) => {
+    const scope = options?.scope ?? "global";
     const previous = readerSettingsRef.current;
     readerSettingsRef.current = next;
     setReaderSettings(next);
-    // This callback only runs for edits made in the reader's own settings panel,
-    // so a differing value here is exactly the per-book override signal. Gated on
-    // the async load: before it finishes the merge has not run yet, so `previous`
-    // is still the defaults and every key would look changed.
+    const changed: Record<string, string> = {};
+    // Gated on the async load: before it finishes the merge has not run yet,
+    // so `previous` is still the defaults and every key would look changed.
     if (bookId && settingsLoadedBookRef.current === bookId) {
-      // Compared against the global value, not just against `previous`: a key
-      // set back to exactly what global already holds should stop overriding
-      // rather than store an identical row (see `diffBookOverrides`) — that
-      // identical row was what left the scope panel reporting a book-specific
-      // override that had nothing left to be specific about.
       const globalResolved = resolveReaderSettings(
         createDefaultReaderSettings(),
         globalsForFormat(globalSettingsRef.current, formatRef.current),
       );
-      const { toWrite, toDelete } = diffBookOverrides(previous, next, globalResolved, bookOverridesRef.current);
-      if (Object.keys(toWrite).length > 0 || toDelete.length > 0) {
-        setBookOverrides((current) => {
-          const updated = { ...current, ...toWrite };
+      if (scope === "book") {
+        const { toWrite, toDelete } = diffBookOverrides(previous, next, globalResolved, bookOverridesRef.current);
+        if (Object.keys(toWrite).length > 0 || toDelete.length > 0) {
+          const updated = { ...bookOverridesRef.current, ...toWrite };
           for (const key of toDelete) delete updated[key];
           bookOverridesRef.current = updated;
-          return updated;
-        });
+          setBookOverrides(updated);
+        }
+        scheduleBookSettingsSave(bookId, toWrite);
+        scheduleBookSettingsDelete(bookId, toDelete);
+      } else {
+        const { globalToWrite, bookToWrite, bookToDelete } = diffGlobalReaderSettings(
+          previous,
+          next,
+          globalResolved,
+          bookOverridesRef.current,
+          formatRef.current,
+        );
+        if (Object.keys(globalToWrite).length > 0) {
+          Object.assign(changed, globalToWrite);
+          globalSettingsRef.current = { ...globalSettingsRef.current, ...globalToWrite };
+          setGlobalReaderSettings(resolveReaderSettings(
+            createDefaultReaderSettings(),
+            globalsForFormat(globalSettingsRef.current, formatRef.current),
+          ));
+        }
+        if (Object.keys(bookToWrite).length > 0 || bookToDelete.length > 0) {
+          const updated = { ...bookOverridesRef.current, ...bookToWrite };
+          for (const key of bookToDelete) delete updated[key];
+          bookOverridesRef.current = updated;
+          setBookOverrides(updated);
+        }
+        scheduleBookSettingsSave(bookId, bookToWrite);
+        scheduleBookSettingsDelete(bookId, bookToDelete);
       }
-      scheduleBookSettingsSave(bookId, toWrite);
-      scheduleBookSettingsDelete(bookId, toDelete);
     }
-    const changed: Record<string, string> = {};
     if (previous.customTheme.color !== next.customTheme.color
       || previous.customTheme.opacity !== next.customTheme.opacity) {
       changed[readerPreferenceSettingKeys.customTheme] = JSON.stringify(next.customTheme);
@@ -681,6 +719,9 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
     if (previous.previousPageBinding !== next.previousPageBinding) changed[readerPreferenceSettingKeys.previousPageBinding] = next.previousPageBinding;
     if (previous.nextPageBinding !== next.nextPageBinding) changed[readerPreferenceSettingKeys.nextPageBinding] = next.nextPageBinding;
     if (previous.chapterEndReviewHint !== next.chapterEndReviewHint) changed[readerPreferenceSettingKeys.chapterEndReviewHint] = String(next.chapterEndReviewHint);
+    if (Object.keys(changed).length > 0) {
+      globalSettingsRef.current = { ...globalSettingsRef.current, ...changed };
+    }
     scheduleReaderPreferenceSave(changed);
   }, [bookId, scheduleBookSettingsSave, scheduleBookSettingsDelete, scheduleReaderPreferenceSave, settingsLoadedBookRef]);
 
@@ -776,7 +817,9 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
     let unlisten: (() => void) | undefined;
     listenForSettingsChanged((values) => {
       if (disposed) return;
-      globalSettingsRef.current = applySettingsChange(globalSettingsRef.current, values);
+      const incoming = filterPendingSettingsChange(values, pendingPreferencesRef.current);
+      if (Object.keys(incoming).length === 0) return;
+      globalSettingsRef.current = applySettingsChange(globalSettingsRef.current, incoming);
       setGlobalReaderSettings(resolveReaderSettings(
         createDefaultReaderSettings(),
         globalsForFormat(globalSettingsRef.current, formatRef.current),

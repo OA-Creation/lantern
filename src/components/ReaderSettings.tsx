@@ -54,6 +54,7 @@ import {
   type PendingReaderSettingsUndo,
   type PerBookReaderSettings,
   type ReaderSettingsPromotionUndo,
+  type ReaderSettingsWriteScope,
 } from "../pages/reader/reader-settings-scope";
 import {
   resolveReaderSettingsPlacement,
@@ -136,7 +137,10 @@ interface ReaderSettingsProps {
   anchorRef: React.RefObject<HTMLElement | null>;
   settings: ReaderSettingsState;
   globalSettings: ReaderSettingsState;
-  onSettingsChange: (settings: ReaderSettingsState) => void;
+  onSettingsChange: (
+    settings: ReaderSettingsState,
+    options?: { scope?: ReaderSettingsWriteScope },
+  ) => void;
   capabilities: ReaderCapabilities;
   onClearLookupMarks?: () => Promise<void>;
   bookId?: string;
@@ -280,6 +284,7 @@ function ReaderSettings({
   const [clearLookupBusy, setClearLookupBusy] = useState(false);
   const [clearLookupError, setClearLookupError] = useState(false);
   const [capturingBinding, setCapturingBinding] = useState<BindingDirection | null>(null);
+  const [onlyThisBook, setOnlyThisBook] = useState(false);
   const [scopeBusy, setScopeBusy] = useState(false);
   const [scopeError, setScopeError] = useState(false);
   // One slot for both undoable scope actions — see `PendingReaderSettingsUndo`.
@@ -393,13 +398,18 @@ function ReaderSettings({
     setClearLookupConfirm(false);
     setClearLookupError(false);
     setCapturingBinding(null);
+    setOnlyThisBook(false);
     setScopeError(false);
     setUndoError(null);
   }, [open]);
 
+  useEffect(() => {
+    setOnlyThisBook(false);
+  }, [bookId]);
+
   const update = useCallback((partial: Partial<ReaderSettingsState>) => {
-    onSettingsChange({ ...settings, ...partial });
-  }, [onSettingsChange, settings]);
+    onSettingsChange({ ...settings, ...partial }, { scope: onlyThisBook ? "book" : "global" });
+  }, [onSettingsChange, onlyThisBook, settings]);
 
   const overrideStateKeys = overriddenStateKeys(bookOverrides);
   const promotableKeys = promotableRows(bookOverrides);
@@ -528,6 +538,29 @@ function ReaderSettings({
 
   const mainBody = (
     <>
+      {bookId && (
+        <div
+          data-reader-scope-toggle
+          className="flex items-center justify-between gap-4 border-b border-border-light px-4 py-3"
+        >
+          <div className="min-w-0">
+            <span className="text-body font-medium text-text-primary">
+              {t("readerSettings.scope.onlyThisBook")}
+            </span>
+            <p className="mt-0.5 text-caption leading-4 text-text-muted">
+              {t(onlyThisBook
+                ? "readerSettings.scope.onlyThisBookHintOn"
+                : "readerSettings.scope.onlyThisBookHintOff")}
+            </p>
+          </div>
+          <Toggle
+            label={t("readerSettings.scope.onlyThisBook")}
+            checked={onlyThisBook}
+            onChange={setOnlyThisBook}
+          />
+        </div>
+      )}
+
       {/* How the book moves: pages or one long scroll, and under it the
           effect that suits the choice (maple, 2026-12-05: a switch first, a
           dropdown below it). Only where the renderer can scroll at all. */}
