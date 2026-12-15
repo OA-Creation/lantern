@@ -1,16 +1,18 @@
 // @browser-test
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import type { ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after, before, describe } from "node:test";
 import {
   buildHeadlessChromeArgs,
   CDP_CALL_TIMEOUT_MS,
   CHROME_STARTUP_TIMEOUT_MS,
+  findHeadlessChromium,
+  spawnHeadlessChrome,
   stopHeadlessChrome,
   waitForBrowserWsUrl,
 } from "./headless-chrome-helper.ts";
@@ -20,54 +22,6 @@ import {
 } from "../src/utils/top-inset.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-
-function findPlaywrightHeadlessShell(): string | null {
-  const cacheDir = path.join(homedir(), "Library", "Caches", "ms-playwright");
-  if (!existsSync(cacheDir)) return null;
-  let dirs: string[];
-  try {
-    dirs = readdirSync(cacheDir)
-      .filter((name) => name.startsWith("chromium_headless_shell-"))
-      .sort()
-      .reverse();
-  } catch {
-    return null;
-  }
-  for (const dir of dirs) {
-    const base = path.join(cacheDir, dir);
-    for (const sub of ["chrome-headless-shell-mac-arm64", "chrome-headless-shell-mac-x64", "chrome-linux"]) {
-      const bin = path.join(base, sub, "chrome-headless-shell");
-      if (existsSync(bin)) return bin;
-    }
-  }
-  return null;
-}
-
-function findHeadlessBrowser(): { binary: string; isHeadlessShell: boolean } {
-  const envBin = process.env.CHROME_BIN || process.env.CHROME_PATH;
-  if (envBin && existsSync(envBin)) {
-    return { binary: envBin, isHeadlessShell: path.basename(envBin).includes("headless-shell") };
-  }
-  const pwShell = findPlaywrightHeadlessShell();
-  if (pwShell) {
-    return { binary: pwShell, isHeadlessShell: true };
-  }
-  // Linux CI runners (never launch /Applications/Google Chrome.app on macOS).
-  const linuxCandidates = [
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-  ];
-  for (const candidate of linuxCandidates) {
-    if (existsSync(candidate)) {
-      return { binary: candidate, isHeadlessShell: false };
-    }
-  }
-  throw new Error(
-    "No headless Chromium binary found (checked CHROME_BIN/CHROME_PATH, Playwright chromium_headless_shell, and Linux system paths)",
-  );
-}
 
 class MinimalCdp {
   #ws: WebSocket;
@@ -243,13 +197,9 @@ describe("iPad reader top bar safe-area clearance", () => {
       assert.ok(addr && typeof addr === "object");
       port = addr.port;
 
-      const { binary, isHeadlessShell } = findHeadlessBrowser();
+      const chromeBin = findHeadlessChromium();
       userDataDir = await mkdtemp(path.join(tmpdir(), "lantern-ipad-statusbar-test-"));
-      let args = buildHeadlessChromeArgs(userDataDir);
-      if (isHeadlessShell) {
-        args = args.filter((arg) => arg !== "--headless=new");
-      }
-      chrome = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
+      chrome = spawnHeadlessChrome(chromeBin, buildHeadlessChromeArgs(userDataDir));
       const wsUrl = await waitForBrowserWsUrl(chrome, userDataDir, CHROME_STARTUP_TIMEOUT_MS);
       const ws = new WebSocket(wsUrl);
       await new Promise<void>((resolve, reject) => {
