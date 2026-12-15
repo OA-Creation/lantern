@@ -49,6 +49,21 @@ import { summarizeImportFailures } from "../hooks/import-batch";
 import { useCollections } from "../hooks/useCollections";
 import { useIsNarrow } from "../hooks/useIsNarrow";
 import { platform } from "../services/platform";
+import { isNativeChromeActive } from "../services/native-ios-chrome/core";
+import {
+  setHomeExtraTrailingItems,
+  subscribeNativeNavAction,
+} from "../services/native-ios-chrome/nav-bar";
+import {
+  buildArrangeToolbarPayload,
+  buildHomeShelfMoreNavItem,
+  dispatchHomeShelfMenuAction,
+  hideBottomToolbar,
+  resolveBottomBarMutexState,
+  subscribeNativeToolbarAction,
+  syncBottomToolbar,
+  type ShelfSortMode,
+} from "../services/native-ios-chrome/toolbar";
 import { bookFormatList } from "../utils/book-formats";
 import { debounce } from "../utils/debounce";
 import { afterBookReturnMorph, isBookReturnMorphActive } from "../utils/book-return-morph";
@@ -182,6 +197,7 @@ export default function Home() {
   const [sortMode, setSortMode] = useState<"recent" | "manual">(() => localStorage.getItem(SORT_MODE_STORAGE_KEY) === "manual" ? "manual" : "recent");
   const [sortSaving, setSortSaving] = useState(false);
   const [sortError, setSortError] = useState(false);
+  const [arranging, setArranging] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState("");
   const [isDragging, setIsDragging] = useState(false);
@@ -212,6 +228,9 @@ export default function Home() {
   }, [deferMountRefresh]);
 
   const isNarrow = useIsNarrow();
+  const nativeChrome = isNativeChromeActive();
+  const useNativePhoneShelfChrome = nativeChrome && isNarrow;
+  const currentWorkspace = workspaceOf(activeFilter);
   const shelfScrollRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const el = shelfScrollRef.current;
@@ -220,6 +239,11 @@ export default function Home() {
   const changeViewMode = useCallback((mode: ViewMode) => {
     setViewMode(mode);
     localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
+  }, []);
+  const changeSortMode = useCallback((next: ShelfSortMode) => {
+    setSortMode(next);
+    localStorage.setItem(SORT_MODE_STORAGE_KEY, next);
+    setSortError(false);
   }, []);
 
   const handleFilterChange = useCallback((filter: string) => {
@@ -650,7 +674,6 @@ export default function Home() {
   // cover until 完成. Leaving the full, unsearched shelf ends it, since there is
   // nothing to arrange anywhere else. (`sortSaving` blinks during every move,
   // so it is not part of the test.)
-  const [arranging, setArranging] = useState(false);
   const arrangeable = activeFilter === "all" && !searchQuery;
   useEffect(() => {
     if (!arrangeable) setArranging(false);
@@ -723,6 +746,127 @@ export default function Home() {
   const handleStartArrange = useCallback(() => {
     setArranging(true);
   }, []);
+
+  const bottomBarMutex = resolveBottomBarMutexState({
+    nativeChrome,
+    isNarrow,
+    isShelfWorkspace: currentWorkspace === "all",
+    arranging,
+    arrangeable,
+  });
+
+  const hasShelfBooks = displayBooks.length > 0;
+  const shelfMoreLabel = t("bookDetails.moreActions");
+  const shelfSortLabel = t("home.sortLabel");
+  const shelfSortRecentLabel = t("home.sortRecent");
+  const shelfSortManualLabel = t("home.sortManual");
+  const shelfColumnsLabel = t("home.columnsLabel");
+  const shelfColumnsThreeLabel = t("home.columnsThree");
+  const shelfColumnsTwoLabel = t("home.columnsTwo");
+  const shelfColumnsListLabel = t("home.columnsList");
+  const shelfArrangeLabel = t("bookMenu.arrange");
+  const shelfArrangeDoneLabel = t("home.arrangeDone");
+
+  // P2-1: On compact iOS with native chrome, shelf sort / view / arrange live
+  // inside Home's native top-bar `…` UIMenu (only while the shelf tab is active).
+  useEffect(() => {
+    if (!nativeChrome) return;
+    if (useNativePhoneShelfChrome && currentWorkspace === "all") {
+      setHomeExtraTrailingItems([
+        buildHomeShelfMoreNavItem({
+          sortMode,
+          viewMode,
+          arranging,
+          arrangeable,
+          hasBooks: hasShelfBooks,
+          labels: {
+            moreActions: shelfMoreLabel,
+            sortLabel: shelfSortLabel,
+            sortRecent: shelfSortRecentLabel,
+            sortManual: shelfSortManualLabel,
+            columnsLabel: shelfColumnsLabel,
+            columnsThree: shelfColumnsThreeLabel,
+            columnsTwo: shelfColumnsTwoLabel,
+            columnsList: shelfColumnsListLabel,
+            arrange: shelfArrangeLabel,
+            arrangeDone: shelfArrangeDoneLabel,
+          },
+        }),
+      ]);
+    } else {
+      setHomeExtraTrailingItems([]);
+    }
+  }, [
+    nativeChrome,
+    useNativePhoneShelfChrome,
+    currentWorkspace,
+    sortMode,
+    viewMode,
+    arranging,
+    arrangeable,
+    hasShelfBooks,
+    shelfMoreLabel,
+    shelfSortLabel,
+    shelfSortRecentLabel,
+    shelfSortManualLabel,
+    shelfColumnsLabel,
+    shelfColumnsThreeLabel,
+    shelfColumnsTwoLabel,
+    shelfColumnsListLabel,
+    shelfArrangeLabel,
+    shelfArrangeDoneLabel,
+  ]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    return () => {
+      setHomeExtraTrailingItems([]);
+    };
+  }, [nativeChrome]);
+
+  const canStartArrangeRef = useRef(false);
+  useEffect(() => {
+    canStartArrangeRef.current = arrangeable && hasShelfBooks;
+  }, [arrangeable, hasShelfBooks]);
+
+  useEffect(() => {
+    if (!useNativePhoneShelfChrome) return;
+    return subscribeNativeNavAction((event) => {
+      dispatchHomeShelfMenuAction(event, {
+        onSortChange: changeSortMode,
+        onViewModeChange: changeViewMode,
+        onStartArrange: () => {
+          if (canStartArrangeRef.current) setArranging(true);
+        },
+        onFinishArrange: () => setArranging(false),
+      });
+    });
+  }, [useNativePhoneShelfChrome, changeSortMode, changeViewMode]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    if (bottomBarMutex.showArrangeToolbar) {
+      void syncBottomToolbar(buildArrangeToolbarPayload(shelfArrangeDoneLabel));
+    } else {
+      void hideBottomToolbar("arrangeBar");
+    }
+  }, [nativeChrome, bottomBarMutex.showArrangeToolbar, shelfArrangeDoneLabel]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    return () => {
+      void hideBottomToolbar("arrangeBar");
+    };
+  }, [nativeChrome]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    return subscribeNativeToolbarAction((event) => {
+      if (event.kind === "arrangeBar") {
+        setArranging(false);
+      }
+    });
+  }, [nativeChrome]);
 
   // The command palette's requests (see `library-actions.ts`). Through a ref so
   // the listener is registered once and still calls this render's import.
@@ -804,10 +948,7 @@ export default function Home() {
       aria-label={t("home.sortLabel")}
       value={sortMode}
       onChange={(e) => {
-        const next = e.target.value === "manual" ? "manual" : "recent";
-        setSortMode(next);
-        localStorage.setItem(SORT_MODE_STORAGE_KEY, next);
-        setSortError(false);
+        changeSortMode(e.target.value === "manual" ? "manual" : "recent");
       }}
       className={`shrink-0 cursor-pointer border border-border bg-bg-surface text-text-primary ${isNarrow ? "h-9 rounded-md px-2 text-body" : "h-10 rounded-full px-4 text-body"}`}
     >
@@ -959,7 +1100,7 @@ export default function Home() {
       <div
         ref={shelfScrollRef}
         onScroll={(event) => { savedShelfScrollTop = event.currentTarget.scrollTop; }}
-        className={`flex-1 overflow-auto pb-[max(var(--tabbar-clearance),var(--spacing-safe-bottom))] ${shelfShowsNothing ? "flex flex-col" : ""}`}
+        className={`flex-1 overflow-auto pb-[max(var(--tabbar-clearance),var(--native-toolbar-clearance,0px),var(--spacing-safe-bottom))] ${shelfShowsNothing ? "flex flex-col" : ""}`}
       >
         <div className={`${TOP_INSET} mx-auto w-full max-w-[1560px] px-page`}>
           {/* Searching is about the shelf; the dashboard steps aside so the
@@ -983,14 +1124,16 @@ export default function Home() {
               <div className="order-last -mx-page min-w-0 basis-[calc(100%+2*var(--spacing-page))] px-page md:order-none md:mx-0 md:flex-1 md:basis-auto md:px-0">
                 <ShelfChips activeFilter={shelfFilter} onFilterChange={handleFilterChange} bookCounts={bookCounts} collections={collections} />
               </div>
-              <div className="ml-auto flex items-center gap-2 md:ml-0 md:gap-3">
-                {arranging ? (
-                  <span className="hidden touch:contents">{arrangeDone}</span>
-                ) : null}
-                {!isNarrow && searchInput}
-                {sortSelect}
-                <div className="flex items-center">{viewToggle}</div>
-              </div>
+              {!useNativePhoneShelfChrome && (
+                <div className="ml-auto flex items-center gap-2 md:ml-0 md:gap-3">
+                  {arranging ? (
+                    <span className="hidden touch:contents">{arrangeDone}</span>
+                  ) : null}
+                  {!isNarrow && searchInput}
+                  {sortSelect}
+                  <div className="flex items-center">{viewToggle}</div>
+                </div>
+              )}
             </div>
             {shelfNotes}
           </div>
@@ -1031,7 +1174,6 @@ export default function Home() {
   // stop and run again when it shows, so it still re-reads its data on every
   // visit and swaps it in place. Pages keep their content on screen while they
   // re-read (`LoadingNote` covers only the very first read).
-  const currentWorkspace = workspaceOf(activeFilter);
   const [visitedWorkspaces, setVisitedWorkspaces] = useState<string[]>(() => [currentWorkspace]);
   if (!visitedWorkspaces.includes(currentWorkspace)) setVisitedWorkspaces([...visitedWorkspaces, currentWorkspace]);
   const content = visitedWorkspaces.map((workspace) => (
@@ -1050,7 +1192,9 @@ export default function Home() {
         <>
           <PhoneDrawer rootRef={drawerRootRef} stageRef={drawerStageRef} userName={userName} />
           <div ref={drawerStageRef} className="relative flex min-w-0 flex-1 bg-bg-page">
-            <TabBar activeFilter={activeFilter} onFilterChange={handleFilterChange} dueForReviewCount={dueForReviewCount} />
+            {bottomBarMutex.showTabBar && (
+              <TabBar activeFilter={activeFilter} onFilterChange={handleFilterChange} dueForReviewCount={dueForReviewCount} />
+            )}
             {content}
           </div>
         </>
