@@ -8,13 +8,15 @@
  * unit-testable without a browser.
  */
 
+import { SPRING_TOKENS } from "./motion.ts";
+
 /** Snappy critically-damped angular frequency (rad/s) for 120Hz phone settles. */
-export const PHONE_SPRING_OMEGA = 28;
+export const PHONE_SPRING_OMEGA = SPRING_TOKENS.snappyOmega;
 /** Maximum integration step per frame (s) so a GC stall never teleports a layer. */
-export const PHONE_SPRING_MAX_DT_SEC = 0.032;
-export const PHONE_SPRING_POS_EPS = 0.0008;
-export const PHONE_SPRING_VEL_EPS = 0.01;
-const PHONE_SPRING_MAX_VEL = 24;
+export const PHONE_SPRING_MAX_DT_SEC = SPRING_TOKENS.maxDtSec;
+export const PHONE_SPRING_POS_EPS = SPRING_TOKENS.positionEps;
+export const PHONE_SPRING_VEL_EPS = SPRING_TOKENS.velocityEps;
+const PHONE_SPRING_MAX_VEL = SPRING_TOKENS.maxVelocity;
 
 export interface AnalyticalSpringState {
   /** Normalized progress in `[0, 1]`. */
