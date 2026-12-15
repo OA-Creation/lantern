@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Search } from "./icons.ts";
 import { platform } from "../services/platform";
+import { PAGE_HEADER_TOP_INSET } from "../utils/top-inset";
 import TitlebarActions from "./TitlebarActions";
 
 export interface PageHeaderSearch {
@@ -60,7 +61,7 @@ export default function PageHeader({ title, meta, subtitle, search, actions, chi
   );
 
   return (
-    <header className={`relative shrink-0 select-none px-page pb-3 ${platform.hasTitleBarInset ? "pt-titlebar" : "pt-4"}`}>
+    <header className={`relative shrink-0 select-none px-page pb-3 ${PAGE_HEADER_TOP_INSET}`}>
       {platform.hasTitleBarInset && <div data-tauri-drag-region className="absolute inset-x-0 top-0 h-titlebar" />}
       <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-2 pt-1.5">
         <div className="min-w-0">

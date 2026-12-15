@@ -1,4 +1,39 @@
-import { platform } from "../services/platform";
+import { platform } from "../services/platform.ts";
+
+export interface TopInsetCapabilities {
+  readonly hasTitleBarInset: boolean;
+  readonly hasNativeChrome: boolean;
+}
+
+/**
+ * Resolves the top-inset class for full-height screens.
+ *
+ * - macOS: clears the traffic lights (`pt-titlebar`).
+ * - iOS / iPadOS with native chrome: clears whichever is taller between the
+ *   system status bar / notch (`--spacing-safe-top`) and iPadOS 26's floating
+ *   top capsule tab bar (`--native-ipad-topbar-clearance`, 0px on iPhone,
+ *   compact Split View, non-home routes, and `/reader/*`).
+ * - Windows / Linux / Android: `pt-safe-top`.
+ */
+export function resolveTopInsetClass(caps: TopInsetCapabilities): string {
+  if (caps.hasTitleBarInset) return "pt-titlebar";
+  if (caps.hasNativeChrome) return "pt-[max(var(--spacing-safe-top),var(--native-ipad-topbar-clearance,0px))]";
+  return "pt-safe-top";
+}
+
+/**
+ * Resolves the top-inset class for desktop/tablet `PageHeader` (Dictionary,
+ * Notes, QA, ReadingStats, Profile).
+ *
+ * Keeps macOS (`pt-titlebar`) and Windows/Linux/Android (`pt-4`) untouched,
+ * while giving iPadOS 26 regular width measured clearance under the top
+ * floating native capsule tab bar so every workspace header clears the bar.
+ */
+export function resolvePageHeaderTopInsetClass(caps: TopInsetCapabilities): string {
+  if (caps.hasTitleBarInset) return "pt-titlebar";
+  if (caps.hasNativeChrome) return "pt-[max(1rem,var(--spacing-safe-top),var(--native-ipad-topbar-clearance,0px))]";
+  return "pt-4";
+}
 
 /**
  * How much room the top of a full-height screen has to leave empty, as a
@@ -7,7 +42,9 @@ import { platform } from "../services/platform";
  * Two unrelated things want that room and never both at once. On macOS it is
  * the traffic lights, which sit at a fixed 44px inside the window whatever the
  * screen is; on a phone it is the status bar and the notch, which
- * `env(safe-area-inset-top)` reports and which is 59pt on the current iPhones.
+ * `env(safe-area-inset-top)` reports and which is 59pt on the current iPhones;
+ * on iPad regular width it expands automatically to `--native-ipad-topbar-clearance`
+ * so scrolled content passes beneath the floating top Liquid Glass tab bar.
  * Everywhere else — Windows, Linux, a browser tab — it is nothing, and both
  * branches resolve to zero.
  *
@@ -21,7 +58,13 @@ import { platform } from "../services/platform";
  * A platform question, not a width one: a macOS window dragged to phone width
  * still has traffic lights.
  */
-export const TOP_INSET = platform.hasTitleBarInset ? "pt-titlebar" : "pt-safe-top";
+export const TOP_INSET = resolveTopInsetClass(platform);
+
+/**
+ * Top padding for `PageHeader` on wide layouts (macOS title bar, iPadOS 26
+ * floating native tab bar clearance, or plain 16px on Windows/Linux/Android).
+ */
+export const PAGE_HEADER_TOP_INSET = resolvePageHeaderTopInsetClass(platform);
 
 /**
  * The reader's variant. Its toolbar is shorter than a normal page header and
