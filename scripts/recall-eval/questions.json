@@ -1,0 +1,722 @@
+[
+  {
+    "id": "pp-01",
+    "book": "pg1342",
+    "question": "当那位高傲的绅士出人意料地吐露爱意、却又夹杂着对女方出身的鄙夷时，女子当下作何反应？",
+    "lang": "zh",
+    "gold": "She stared, coloured, doubted, and was silent. This he considered sufficient encouragement, and the avowal of all that he felt and had long felt for her immediately followed.",
+    "type": "no-name"
+  },
+  {
+    "id": "pp-02",
+    "book": "pg1342",
+    "question": "After realizing how vanity and first impressions blinded her judgment of two men, how does the heroine describe her sudden self-awakening?",
+    "lang": "en",
+    "gold": "I have courted prepossession and ignorance, and driven reason away where either were concerned. Till this moment, I never knew myself.",
+    "type": "no-name"
+  },
+  {
+    "id": "pp-03",
+    "book": "pg1342",
+    "question": "为了探望在雨中受凉病倒的姐姐，妹妹不顾泥泞独自徒步赶去，抵达时呈现出怎样的狼狈模样？",
+    "lang": "zh",
+    "gold": "jumping over stiles and springing over puddles, with impatient activity, and finding herself at last within view of the house, with weary ancles, dirty stockings, and a face glowing with the warmth of exercise.",
+    "type": "no-name"
+  },
+  {
+    "id": "pp-04",
+    "book": "pg1342",
+    "question": "Why does the heroine's friend accept a dull clergyman's proposal despite knowing he is neither sensible nor agreeable?",
+    "lang": "en",
+    "gold": "marriage had always been her object: it was the only honourable provision for well-educated young women of small fortune, and, however uncertain of giving happiness, must be their pleasantest preservative from want.",
+    "type": "no-name"
+  },
+  {
+    "id": "pp-05",
+    "book": "pg1342",
+    "question": "男方在第二次坦诚交心时，如何反省自己从小受到的家庭纵容是如何养成自私傲慢的性格的？",
+    "lang": "zh",
+    "gold": "I have been a selfish being all my life, in practice, though not in principle.",
+    "type": "no-name"
+  },
+  {
+    "id": "pp-06",
+    "book": "pg1342",
+    "question": "When a proud aristocrat storms into the family home to forbid an engagement, how does the young woman assert their social equality?",
+    "lang": "en",
+    "gold": "In marrying your nephew, I should not consider myself as quitting that sphere. He is a gentleman; I am a gentleman’s daughter; so far we are equal.",
+    "type": "no-name"
+  },
+  {
+    "id": "pp-07",
+    "book": "pg1342",
+    "question": "面对一位固执把拒绝当成矜持的求婚者，女方如何恳请对方把自己当成理性的人而非矫揉造作的淑女来认真对待？",
+    "lang": "zh",
+    "gold": "My feelings in every respect forbid it. Can I speak plainer? Do not consider me now as an elegant female intending to plague you, but as a rational creature speaking the truth from her heart.",
+    "type": "no-name"
+  },
+  {
+    "id": "pp-08",
+    "book": "pg1342",
+    "question": "What ironic ultimatum does the father deliver in his library after the mother threatens never to speak to their daughter again for refusing a marriage offer?",
+    "lang": "en",
+    "gold": "An unhappy alternative is before you, Elizabeth. From this day you must be a stranger to one of your parents.",
+    "type": "no-name"
+  },
+  {
+    "id": "pp-09",
+    "book": "pg1342",
+    "question": "男方在庄园草坪上意外重逢那位曾拒绝自己的女子时，两人目光相遇瞬间流露出怎样的窘迫神情？",
+    "lang": "zh",
+    "gold": "They were within twenty yards of each other; and so abrupt was his appearance, that it was impossible to avoid his sight. Their eyes instantly met, and the cheeks of each were overspread with the deepest blush.",
+    "type": "no-name"
+  },
+  {
+    "id": "pp-10",
+    "book": "pg1342",
+    "question": "作者在开篇是如何概括班纳特太太的性格缺陷与她毕生最关心的事情的？",
+    "lang": "zh",
+    "gold": "She was a woman of mean understanding, little information, and uncertain temper. When she was discontented, she fancied herself nervous. The business of her life was to get her daughters married: its solace was visiting and news.",
+    "type": "character"
+  },
+  {
+    "id": "pp-11",
+    "book": "pg1342",
+    "question": "How does Mr. Darcy describe his own temper and resentment as a flaw that cannot easily be forgiven or forgotten?",
+    "lang": "en",
+    "gold": "My feelings are not puffed about with every attempt to move them. My temper would perhaps be called resentful. My good opinion once lost is lost for ever.",
+    "type": "character"
+  },
+  {
+    "id": "pp-12",
+    "book": "pg1342",
+    "question": "玛丽·班纳特在客厅里为何总是急于演奏乐器，作者如何评价她的才华与虚荣心？",
+    "lang": "zh",
+    "gold": "Mary had neither genius nor taste; and though vanity had given her application, it had given her likewise a pedantic air and conceited manner, which would have injured a higher degree of excellence than she had reached.",
+    "type": "character"
+  },
+  {
+    "id": "pp-13",
+    "book": "pg1342",
+    "question": "What traits does Mrs. Reynolds, the housekeeper at Pemberley, highlight when defending Mr. Darcy against accusations of pride?",
+    "lang": "en",
+    "gold": "There is not one of his tenants or servants but what will give him a good name. Some people call him proud; but I am sure I never saw anything of it.",
+    "type": "character"
+  },
+  {
+    "id": "pp-14",
+    "book": "pg1342",
+    "question": "在梅里顿舞会上，达西先生的冷漠举止为何迅速激起在场宾客的普遍反感？",
+    "lang": "zh",
+    "gold": "Mr. Darcy danced only once with Mrs. Hurst and once with Miss Bingley, declined being introduced to any other lady, and spent the rest of the evening in walking about the room, speaking occasionally to one of his own party.",
+    "type": "character"
+  },
+  {
+    "id": "pp-15",
+    "book": "pg1342",
+    "question": "How does Mr. Bennet characterize Mr. Collins's personality right after reading his first letter of introduction?",
+    "lang": "en",
+    "gold": "I have great hopes of finding him quite the reverse. There is a mixture of servility and self-importance in his letter which promises well. I am impatient to see him.",
+    "type": "character"
+  },
+  {
+    "id": "pp-16",
+    "book": "pg1342",
+    "question": "达西在写给伊丽莎白的长信中，揭露了韦翰在去年夏天于拉姆斯盖特对乔治安娜图谋了什么阴谋？",
+    "lang": "zh",
+    "gold": "he so far recommended himself to Georgiana, whose affectionate heart retained a strong impression of his kindness to her as a child, that she was persuaded to believe herself in love and to consent to an elopement.",
+    "type": "plot"
+  },
+  {
+    "id": "pp-17",
+    "book": "pg1342",
+    "question": "How did Mrs. Bennet contrive to force Jane to stay overnight at Netherfield Park?",
+    "lang": "en",
+    "gold": "She did at last extort from her father an acknowledgment that the horses were engaged; Jane was therefore obliged to go on horseback, and her mother attended her to the door with many cheerful prognostics of a bad day.",
+    "type": "plot"
+  },
+  {
+    "id": "pp-18",
+    "book": "pg1342",
+    "question": "卡罗琳·宾利在离开尼日斐花园前写给简的信里，伊丽莎白看穿了她背后真正的意图是什么？",
+    "lang": "zh",
+    "gold": "Miss Bingley sees that her brother is in love with you and wants him to marry Miss Darcy. She follows him to town in the hope of keeping him there",
+    "type": "plot"
+  },
+  {
+    "id": "pp-19",
+    "book": "pg1342",
+    "question": "How did Mr. Darcy manage to track down Wickham and Lydia in London after their elopement?",
+    "lang": "en",
+    "gold": "This Mrs. Younge was, he knew, intimately acquainted with Wickham; and he went to her for intelligence of him, as soon as he got to town.",
+    "type": "plot"
+  },
+  {
+    "id": "pp-20",
+    "book": "pg1342",
+    "question": "为什么凯瑟琳夫人专程跑去浪博恩阻止婚事，反而促使达西鼓起勇气向伊丽莎白再次求婚？",
+    "lang": "zh",
+    "gold": "I knew enough of your disposition to be certain, that had you been absolutely, irrevocably decided against me, you would have acknowledged it to Lady Catherine frankly and openly.",
+    "type": "plot"
+  },
+  {
+    "id": "pp-21",
+    "book": "pg1342",
+    "question": "What did Mr. Darcy confess to Mr. Bingley before returning to Longbourn that finally cleared the way for Bingley's engagement to Jane?",
+    "lang": "en",
+    "gold": "I believed myself mistaken in supposing, as I had done, that your sister was indifferent to him; and as I could easily perceive that his attachment to her was unabated, I felt no doubt of their happiness together.",
+    "type": "plot"
+  },
+  {
+    "id": "pp-22",
+    "book": "pg1342",
+    "question": "班纳特先生的产业年收入有多少，为何他的五个女儿无法继承这份家产？",
+    "lang": "zh",
+    "gold": "an estate of two thousand a year, which, unfortunately for his daughters, was entailed, in default of heirs male, on a distant relation",
+    "type": "detail"
+  },
+  {
+    "id": "pp-23",
+    "book": "pg1342",
+    "question": "How much money did George Wickham accept from Mr. Darcy in exchange for resigning all claim to the family church living?",
+    "lang": "en",
+    "gold": "He resigned all claim to assistance in the church, were it possible that he could ever be in a situation to receive it, and accepted in return three thousand pounds.",
+    "type": "detail"
+  },
+  {
+    "id": "pp-24",
+    "book": "pg1342",
+    "question": "据嘉丁纳舅妈的信所述，达西为了促成莉迪亚与韦翰完婚，替韦翰还清的债务大约超过多少英镑？",
+    "lang": "zh",
+    "gold": "His debts are to be paid, amounting, I believe, to considerably more than a thousand pounds",
+    "type": "detail"
+  },
+  {
+    "id": "pp-25",
+    "book": "pg1342",
+    "question": "What exact sum did Mr. Collins boast that Lady Catherine's drawing-room chimney-piece at Rosings had cost?",
+    "lang": "en",
+    "gold": "when she had listened to the description of only one of Lady Catherine’s drawing-rooms, and found that the chimney-piece alone had cost eight hundred pounds, she felt all the force of the compliment",
+    "type": "detail"
+  },
+  {
+    "id": "pp-26",
+    "book": "pg1342",
+    "question": "What annual income was reported for Mr. Darcy within five minutes of his entrance at the Meryton assembly?",
+    "lang": "en",
+    "gold": "the report, which was in general circulation within five minutes after his entrance, of his having ten thousand a year.",
+    "type": "detail"
+  },
+  {
+    "id": "pp-27",
+    "book": "pg1342",
+    "question": "小说开篇第一句如何用反讽的口吻揭示当时英国乡村社会对富有单身汉的普遍婚姻观念？",
+    "lang": "zh",
+    "gold": "It is a truth universally acknowledged, that a single man in possession of a good fortune must be in want of a wife.",
+    "type": "theme"
+  },
+  {
+    "id": "pp-28",
+    "book": "pg1342",
+    "question": "How does Charlotte Lucas express her pragmatic, anti-romantic view that happiness in marriage is purely a matter of chance?",
+    "lang": "en",
+    "gold": "Happiness in marriage is entirely a matter of chance. If the dispositions of the parties are ever so well known to each other, or ever so similar beforehand, it does not advance their felicity in the least.",
+    "type": "theme"
+  },
+  {
+    "id": "pp-29",
+    "book": "pg1342",
+    "question": "作者在小说中如何探讨「感恩与敬重」是否能够成为真挚爱情的可靠基石？",
+    "lang": "zh",
+    "gold": "If gratitude and esteem are good foundations of affection, Elizabeth’s change of sentiment will be neither improbable nor faulty.",
+    "type": "theme"
+  },
+  {
+    "id": "pp-30",
+    "book": "pg1342",
+    "question": "How does Mr. Bennet sarcastically sum up his detached, mocking philosophy of social life when laughing at Mr. Collins's letter?",
+    "lang": "en",
+    "gold": "For what do we live, but to make sport for our neighbours, and laugh at them in our turn?",
+    "type": "theme"
+  },
+  {
+    "id": "sh-01",
+    "book": "pg1661",
+    "question": "为了逼出屋内女主人藏匿的贵重物品，侦探利用了人在突遇失火警报时的什么本能心理？",
+    "lang": "zh",
+    "gold": "When a woman thinks that her house is on fire, her instinct is at once to rush to the thing which she values most. It is a perfectly overpowering impulse, and I have more than once taken advantage of it.",
+    "type": "no-name"
+  },
+  {
+    "id": "sh-02",
+    "book": "pg1661",
+    "question": "Why did the detective inspect the shop assistant's trouser knees rather than his face when ringing the doorbell?",
+    "lang": "en",
+    "gold": "His knees were what I wished to see. You must yourself have remarked how worn, wrinkled, and stained they were. They spoke of those hours of burrowing.",
+    "type": "no-name"
+  },
+  {
+    "id": "sh-03",
+    "book": "pg1661",
+    "question": "凶案现场没有发现任何带血迹的凶器，侦探凭什么断定林中青苔上那块粗糙的石头就是致命武器？",
+    "lang": "zh",
+    "gold": "The grass was growing under it. It had only lain there a few days. There was no sign of a place whence it had been taken. It corresponds with the injuries. There is no sign of any other weapon.",
+    "type": "no-name"
+  },
+  {
+    "id": "sh-04",
+    "book": "pg1661",
+    "question": "Why did a respectable, well-educated reporter abandon journalism to earn his living disguised as a scarred street beggar?",
+    "lang": "en",
+    "gold": "It was a long fight between my pride and the money, but the dollars won at last, and I threw up reporting and sat day after day in the corner which I had first chosen",
+    "type": "no-name"
+  },
+  {
+    "id": "sh-05",
+    "book": "pg1661",
+    "question": "那名胆小的小偷在把偷来的宝石强行塞进一只白鹅喉咙后，为何最终切开带走的鹅却一无所获？",
+    "lang": "zh",
+    "gold": "there were two barred-tailed ones, and I could never tell them apart.",
+    "type": "no-name"
+  },
+  {
+    "id": "sh-06",
+    "book": "pg1661",
+    "question": "What architectural anomalies in the victim's bedroom convinced the detective that a deadly creature was being sent through the wall?",
+    "lang": "en",
+    "gold": "The discovery that this was a dummy, and that the bed was clamped to the floor, instantly gave rise to the suspicion that the rope was there as a bridge",
+    "type": "no-name"
+  },
+  {
+    "id": "sh-07",
+    "book": "pg1661",
+    "question": "工程师被反锁在不断下压的铁制液压机内，千钧一发之际是如何脱险逃出生天的？",
+    "lang": "zh",
+    "gold": "I saw a thin line of yellow light between two of the boards, which broadened and broadened as a small panel was pushed backward.",
+    "type": "no-name"
+  },
+  {
+    "id": "sh-08",
+    "book": "pg1661",
+    "question": "Why did the banker's son refuse to clear his own name even after his father caught him holding the damaged jewels?",
+    "lang": "en",
+    "gold": "He could not explain the true state of affairs without betraying one who certainly deserved little enough consideration at his hands. He took the more chivalrous view, however, and preserved her secret.",
+    "type": "no-name"
+  },
+  {
+    "id": "sh-09",
+    "book": "pg1661",
+    "question": "那位贪婪的父亲为何要逼迫女儿签下一份文件并把她软禁起来？",
+    "lang": "zh",
+    "gold": "He wanted her to sign a paper, so that whether she married or not, he could use her money.",
+    "type": "no-name"
+  },
+  {
+    "id": "sh-10",
+    "book": "pg1661",
+    "question": "华生在开篇是如何描述夏洛克·福尔摩斯对爱情与强烈情感的极端排斥态度的？",
+    "lang": "zh",
+    "gold": "All emotions, and that one particularly, were abhorrent to his cold, precise but admirably balanced mind. He was, I take it, the most perfect reasoning and observing machine that the world has seen",
+    "type": "character"
+  },
+  {
+    "id": "sh-11",
+    "book": "pg1661",
+    "question": "How does Watson summarize the unusual gaps and strengths in Sherlock Holmes's knowledge across subjects like astronomy, geology, and chemistry?",
+    "lang": "en",
+    "gold": "Philosophy, astronomy, and politics were marked at zero, I remember. Botany variable, geology profound as regards the mud-stains from any region within fifty miles of town, chemistry eccentric, anatomy unsystematic",
+    "type": "character"
+  },
+  {
+    "id": "sh-12",
+    "book": "pg1661",
+    "question": "福尔摩斯为什么说，他经常能够通过观察一个孩子的秉性来反推出其父母的真实品行？",
+    "lang": "zh",
+    "gold": "I have frequently gained my first real insight into the character of parents by studying their children.",
+    "type": "character"
+  },
+  {
+    "id": "sh-13",
+    "book": "pg1661",
+    "question": "How does Sherlock Holmes describe his own motivation for taking on bizarre cases like the Red-Headed League?",
+    "lang": "en",
+    "gold": "My life is spent in one long effort to escape from the commonplaces of existence. These little problems help me to do so.",
+    "type": "character"
+  },
+  {
+    "id": "sh-14",
+    "book": "pg1661",
+    "question": "在《扭唇男》一案中，华生观察到福尔摩斯陷入难题通宵沉思时有什么标志性的举动与习惯？",
+    "lang": "zh",
+    "gold": "when he had an unsolved problem upon his mind, would go for days, and even for a week, without rest, turning it over, rearranging his facts, looking at it from every point of view",
+    "type": "character"
+  },
+  {
+    "id": "sh-15",
+    "book": "pg1661",
+    "question": "How did Sherlock Holmes's attitude toward Miss Violet Hunter change once the mystery at the Copper Beeches was solved?",
+    "lang": "en",
+    "gold": "my friend Holmes, rather to my disappointment, manifested no further interest in her when once she had ceased to be the centre of one of his problems",
+    "type": "character"
+  },
+  {
+    "id": "sh-16",
+    "book": "pg1661",
+    "question": "在《波希米亚丑闻》中，艾琳·艾德勒在发现自己中计后是如何乔装跟踪福尔摩斯的？",
+    "lang": "zh",
+    "gold": "I sent John, the coachman, to watch you, ran upstairs, got into my walking clothes, as I call them, and came down just as you departed.",
+    "type": "plot"
+  },
+  {
+    "id": "sh-17",
+    "book": "pg1661",
+    "question": "How did Sherlock Holmes prove that James Windibank was actually the missing fiancé Hosmer Angel?",
+    "lang": "en",
+    "gold": "I wrote to the man himself at his business address asking him if he would come here. As I expected, his reply was typewritten and revealed the same trivial but characteristic defects.",
+    "type": "plot"
+  },
+  {
+    "id": "sh-18",
+    "book": "pg1661",
+    "question": "在《五个橘核》中，福尔摩斯是如何根据三封恐吓信的邮戳间隔时间推断出凶手乘坐的是帆船而非蒸汽船的？",
+    "lang": "zh",
+    "gold": "I think that those seven weeks represented the difference between the mail-boat which brought the letter and the sailing vessel which brought the writer.",
+    "type": "plot"
+  },
+  {
+    "id": "sh-19",
+    "book": "pg1661",
+    "question": "Why did Lord St. Simon's bride suddenly change her mind during the wedding ceremony in London?",
+    "lang": "en",
+    "gold": "just as I came to the altar rails, I glanced back and saw Frank standing and looking at me out of the first pew. I thought it was his ghost at first",
+    "type": "plot"
+  },
+  {
+    "id": "sh-20",
+    "book": "pg1661",
+    "question": "在《工程师大拇指案》中，福尔摩斯为什么断定假币制造团伙的巢穴就在车站附近，而不是离车站十二英里之外？",
+    "lang": "zh",
+    "gold": "Six out and six back. Nothing simpler. You say yourself that the horse was fresh and glossy when you got in. How could it be that if it had gone twelve miles over heavy roads?",
+    "type": "plot"
+  },
+  {
+    "id": "sh-21",
+    "book": "pg1661",
+    "question": "How did Dr. Grimesby Roylott meet his own death in The Adventure of the Speckled Band?",
+    "lang": "en",
+    "gold": "Some of the blows of my cane came home and roused its snakish temper, so that it flew upon the first person it saw.",
+    "type": "plot"
+  },
+  {
+    "id": "sh-22",
+    "book": "pg1661",
+    "question": "在《红发会》里，银行地下金库里究竟存放着多少法国金币，才引得约翰·克莱挖地道行窃？",
+    "lang": "zh",
+    "gold": "We had occasion some months ago to strengthen our resources and borrowed for that purpose 30,000 napoleons from the Bank of France.",
+    "type": "detail"
+  },
+  {
+    "id": "sh-23",
+    "book": "pg1661",
+    "question": "What was the real word behind Charles McCarthy's dying mutter about a rat in The Boscombe Valley Mystery?",
+    "lang": "en",
+    "gold": "That was the word the man uttered, and of which his son only caught the last two syllables. He was trying to utter the name of his murderer. So and so, of Ballarat.",
+    "type": "detail"
+  },
+  {
+    "id": "sh-24",
+    "book": "pg1661",
+    "question": "在《波希米亚丑闻》结尾，福尔摩斯打开布莱奥尼庄园的暗格后在里面找到了哪两件物品？",
+    "lang": "zh",
+    "gold": "Holmes rushed at the bell-pull, tore back a small sliding shutter, and, plunging in his hand, pulled out a photograph and a letter. The photograph was of Irene Adler herself in evening dress",
+    "type": "detail"
+  },
+  {
+    "id": "sh-25",
+    "book": "pg1661",
+    "question": "How did Sherlock Holmes deduce from a duplicate hotel bill that Francis Moulton had stayed at one of London's most expensive hotels?",
+    "lang": "en",
+    "gold": "Eight shillings for a bed and eightpence for a glass of sherry pointed to one of the most expensive hotels. There are not many in London which charge at that rate.",
+    "type": "detail"
+  },
+  {
+    "id": "sh-26",
+    "book": "pg1661",
+    "question": "What surprising tool did Sherlock Holmes pull from his Gladstone bag inside the Bow Street police cell to unmask Hugh Boone?",
+    "lang": "en",
+    "gold": "He opened the Gladstone bag as he spoke, and took out, to my astonishment, a very large bath-sponge.",
+    "type": "detail"
+  },
+  {
+    "id": "sh-27",
+    "book": "pg1661",
+    "question": "在《绿玉皇冠案》中，福尔摩斯是如何阐述他那条著名的排除法推理格言的？",
+    "lang": "zh",
+    "gold": "It is an old maxim of mine that when you have excluded the impossible, whatever remains, however improbable, must be the truth.",
+    "type": "theme"
+  },
+  {
+    "id": "sh-28",
+    "book": "pg1661",
+    "question": "Why did Sherlock Holmes decide to let the confessed thief James Ryder go free at the end of The Adventure of the Blue Carbuncle?",
+    "lang": "en",
+    "gold": "I suppose that I am commuting a felony, but it is just possible that I am saving a soul. This fellow will not go wrong again; he is too terribly frightened.",
+    "type": "theme"
+  },
+  {
+    "id": "sh-29",
+    "book": "pg1661",
+    "question": "在《斑点带子案》中，福尔摩斯如何评价受过专业训练的医生一旦走向堕落所带来的极端危险性？",
+    "lang": "zh",
+    "gold": "When a doctor does go wrong he is the first of criminals. He has nerve and he has knowledge.",
+    "type": "theme"
+  },
+  {
+    "id": "sh-30",
+    "book": "pg1661",
+    "question": "What warning does Holmes give Watson about drawing conclusions too early after misinterpreting the dying girl's mention of a 'band'?",
+    "lang": "en",
+    "gold": "come to an entirely erroneous conclusion which shows, my dear Watson, how dangerous it always is to reason from insufficient data.",
+    "type": "theme"
+  },
+  {
+    "id": "fr-01",
+    "book": "pg84",
+    "question": "在那个阴沉的雨夜，当无生命的躯体终于睁开眼睛获得生命的一瞬间，创造者看到的是一副怎样的景象？",
+    "lang": "zh",
+    "gold": "by the glimmer of the half-extinguished light, I saw the dull yellow eye of the creature open; it breathed hard, and a convulsive motion agitated its limbs.",
+    "type": "no-name"
+  },
+  {
+    "id": "fr-02",
+    "book": "pg84",
+    "question": "When the newly awakened creature discovers a smouldering campfire left by beggars, what paradoxical lesson does it learn by thrusting its hand into the embers?",
+    "lang": "en",
+    "gold": "In my joy I thrust my hand into the live embers, but quickly drew it out again with a cry of pain. How strange, I thought, that the same cause should produce such opposite effects!",
+    "type": "no-name"
+  },
+  {
+    "id": "fr-03",
+    "book": "pg84",
+    "question": "那名被众人厌弃的畸形生命冒险从急流中救起落水少女，却得到了怎样的回报，从而彻底发誓向全人类复仇？",
+    "lang": "zh",
+    "gold": "I had saved a human being from destruction, and as a recompense I now writhed under the miserable pain of a wound which shattered the flesh and bone.",
+    "type": "no-name"
+  },
+  {
+    "id": "fr-04",
+    "book": "pg84",
+    "question": "Why does the creator suddenly tear apart the half-finished female companion while working in his isolated island laboratory?",
+    "lang": "en",
+    "gold": "I was now about to form another being of whose dispositions I was alike ignorant; she might become ten thousand times more malignant than her mate and delight, for its own sake, in murder and wretchedness.",
+    "type": "no-name"
+  },
+  {
+    "id": "fr-05",
+    "book": "pg84",
+    "question": "为何那位无辜女仆在被判处死刑后反而违心承认了自己从未犯下的谋杀罪？",
+    "lang": "zh",
+    "gold": "I did confess, but I confessed a lie. I confessed, that I might obtain absolution; but now that falsehood lies heavier at my heart than all my other sins.",
+    "type": "no-name"
+  },
+  {
+    "id": "fr-06",
+    "book": "pg84",
+    "question": "Why did the outcast plan to introduce himself to the cottagers while only the blind old man was home?",
+    "lang": "en",
+    "gold": "I had sagacity enough to discover that the unnatural hideousness of my person was the chief object of horror with those who had formerly beheld me. My voice, although harsh, had nothing terrible in it",
+    "type": "no-name"
+  },
+  {
+    "id": "fr-07",
+    "book": "pg84",
+    "question": "面对创造者的厌恶与驱逐，这个被抛弃的生命如何申辩自己原本生性善良，是苦难把他变成了恶魔？",
+    "lang": "zh",
+    "gold": "Everywhere I see bliss, from which I alone am irrevocably excluded. I was benevolent and good; misery made me a fiend. Make me happy, and I shall again be virtuous.",
+    "type": "no-name"
+  },
+  {
+    "id": "fr-08",
+    "book": "pg84",
+    "question": "What chilling threat does the creature deliver before fleeing in his boat after witnessing the destruction of his promised mate?",
+    "lang": "en",
+    "gold": "It is well. I go; but remember, I shall be with you on your wedding-night.",
+    "type": "no-name"
+  },
+  {
+    "id": "fr-09",
+    "book": "pg84",
+    "question": "After his creator's death aboard the icebound ship, what final fate does the grieving monster declare he will seek at the northernmost end of the earth?",
+    "lang": "en",
+    "gold": "I shall quit your vessel on the ice raft which brought me thither and shall seek the most northern extremity of the globe; I shall collect my funeral pile and consume to ashes this miserable frame",
+    "type": "no-name"
+  },
+  {
+    "id": "fr-10",
+    "book": "pg84",
+    "question": "沃尔顿船长在给妹妹的信中，最初是如何形容被救上船的维克多·弗兰肯斯坦那充满矛盾的眼神与神态的？",
+    "lang": "zh",
+    "gold": "his eyes have generally an expression of wildness, and even madness, but there are moments when, if anyone performs an act of kindness towards him or does him any the most trifling service, his whole countenance is lighted up",
+    "type": "character"
+  },
+  {
+    "id": "fr-11",
+    "book": "pg84",
+    "question": "How does Victor Frankenstein describe Elizabeth's gentle influence on his own temperament during their childhood?",
+    "lang": "en",
+    "gold": "I might have become sullen in my study, rough through the ardour of my nature, but that she was there to subdue me to a semblance of her own gentleness.",
+    "type": "character"
+  },
+  {
+    "id": "fr-12",
+    "book": "pg84",
+    "question": "亨利·克莱瓦尔在弗兰肯斯坦创造怪物后病倒期间，展现了怎样无私的照料与友情？",
+    "lang": "zh",
+    "gold": "But I was in reality very ill, and surely nothing but the unbounded and unremitting attentions of my friend could have restored me to life.",
+    "type": "character"
+  },
+  {
+    "id": "fr-13",
+    "book": "pg84",
+    "question": "How does the creature respond to Walton's accusation of hypocrisy when mourning over Frankenstein's corpse?",
+    "lang": "en",
+    "gold": "My heart was fashioned to be susceptible of love and sympathy, and when wrenched by misery to vice and hatred, it did not endure the violence of the change without torture such as you cannot even imagine.",
+    "type": "character"
+  },
+  {
+    "id": "fr-14",
+    "book": "pg84",
+    "question": "维克多临终前如何向沃尔顿剖析自己拒绝制造女伴的道德考量，认为哪项责任高于他对怪物的义务？",
+    "lang": "zh",
+    "gold": "My duties towards the beings of my own species had greater claims to my attention because they included a greater proportion of happiness or misery.",
+    "type": "character"
+  },
+  {
+    "id": "fr-15",
+    "book": "pg84",
+    "question": "What fierce, defiant speech does the dying Frankenstein deliver to Walton's mutinous sailors to shame them out of turning back south?",
+    "lang": "en",
+    "gold": "Be steady to your purposes and firm as a rock. This ice is not made of such stuff as your hearts may be; it is mutable and cannot withstand you if you say that it shall not.",
+    "type": "character"
+  },
+  {
+    "id": "fr-16",
+    "book": "pg84",
+    "question": "维克多·弗兰肯斯坦十五岁那年在贝尔里夫目睹了一场什么自然奇观，彻底震撼了他对自然力量的认知？",
+    "lang": "zh",
+    "gold": "I beheld a stream of fire issue from an old and beautiful oak which stood about twenty yards from our house; and so soon as the dazzling light vanished, the oak had disappeared",
+    "type": "plot"
+  },
+  {
+    "id": "fr-17",
+    "book": "pg84",
+    "question": "How did the creature's attempt to win the friendship of the De Lacey family end when Felix, Agatha, and Safie returned to the cottage?",
+    "lang": "en",
+    "gold": "Agatha fainted, and Safie, unable to attend to her friend, rushed out of the cottage. Felix darted forward, and with supernatural force tore me from his father, to whose knees I clung",
+    "type": "plot"
+  },
+  {
+    "id": "fr-18",
+    "book": "pg84",
+    "question": "怪物原本并未打算伤害小威廉，是什么缘故突然激怒了他，使小威廉成为他的第一个复仇牺牲品？",
+    "lang": "zh",
+    "gold": "The child still struggled and loaded me with epithets which carried despair to my heart; I grasped his throat to silence him, and in a moment he lay dead at my feet.",
+    "type": "plot"
+  },
+  {
+    "id": "fr-19",
+    "book": "pg84",
+    "question": "How did the creature frame the innocent Justine Moritz for William's murder?",
+    "lang": "en",
+    "gold": "Thanks to the lessons of Felix and the sanguinary laws of man, I had learned now to work mischief. I bent over her and placed the portrait securely in one of the folds of her dress.",
+    "type": "plot"
+  },
+  {
+    "id": "fr-20",
+    "book": "pg84",
+    "question": "婚礼当晚在旅馆里，维克多本以为怪物会来杀害自己，结果推门后看到了怎样的惨剧？",
+    "lang": "zh",
+    "gold": "She was there, lifeless and inanimate, thrown across the bed, her head hanging down and her pale and distorted features half covered by her hair.",
+    "type": "plot"
+  },
+  {
+    "id": "fr-21",
+    "book": "pg84",
+    "question": "What happened to Victor's father soon after Victor returned to Geneva with the news of Elizabeth's murder?",
+    "lang": "en",
+    "gold": "He could not live under the horrors that were accumulated around him; the springs of existence suddenly gave way; he was unable to rise from his bed, and in a few days he died in my arms.",
+    "type": "plot"
+  },
+  {
+    "id": "fr-22",
+    "book": "pg84",
+    "question": "沃尔顿的探险船在冰海被困时，船员用望远镜在半英里外首次看见了什么奇异的身影？",
+    "lang": "zh",
+    "gold": "We perceived a low carriage, fixed on a sledge and drawn by dogs, pass on towards the north, at the distance of half a mile; a being which had the shape of a man, but apparently of gigantic stature",
+    "type": "detail"
+  },
+  {
+    "id": "fr-23",
+    "book": "pg84",
+    "question": "How did the sailors revive the nearly frozen Victor Frankenstein after he fainted upon being brought into the ship's cabin?",
+    "lang": "en",
+    "gold": "We accordingly brought him back to the deck and restored him to animation by rubbing him with brandy and forcing him to swallow a small quantity.",
+    "type": "detail"
+  },
+  {
+    "id": "fr-24",
+    "book": "pg84",
+    "question": "怪物在实验室大衣口袋里无意中翻到了什么文件，从中得知了自己令造物主厌恶的诞生经过？",
+    "lang": "zh",
+    "gold": "It was your journal of the four months that preceded my creation. You minutely described in these papers every step you took in the progress of your work; this history was mingled with accounts of domestic occurrences.",
+    "type": "detail"
+  },
+  {
+    "id": "fr-25",
+    "book": "pg84",
+    "question": "In what frightening nightmare does Victor's kiss on Elizabeth's lips transform into holding his dead mother's corpse right after the creature comes to life?",
+    "lang": "en",
+    "gold": "as I imprinted the first kiss on her lips, they became livid with the hue of death; her features appeared to change, and I thought that I held the corpse of my dead mother in my arms",
+    "type": "detail"
+  },
+  {
+    "id": "fr-26",
+    "book": "pg84",
+    "question": "维克多·弗兰肯斯坦十三岁时因恶劣天气被困在托农附近的旅馆里，偶然翻到了哪位古代学者的著作，从而点燃了他对自然哲学的狂热？",
+    "lang": "zh",
+    "gold": "I chanced to find a volume of the works of Cornelius Agrippa. I opened it with apathy; the theory which he attempts to demonstrate and the wonderful facts which he relates soon changed this feeling into enthusiasm.",
+    "type": "detail"
+  },
+  {
+    "id": "fr-27",
+    "book": "pg84",
+    "question": "维克多回顾自己沉迷创造生命、冷落亲人的经历时，提出了一项怎样的准则来界定何种对知识的追求是「不合法的」？",
+    "lang": "zh",
+    "gold": "If the study to which you apply yourself has a tendency to weaken your affections and to destroy your taste for those simple pleasures in which no alloy can possibly mix, then that study is certainly unlawful",
+    "type": "theme"
+  },
+  {
+    "id": "fr-28",
+    "book": "pg84",
+    "question": "What final warning against scientific ambition does the dying Victor Frankenstein leave to Captain Walton, and how does he immediately question it?",
+    "lang": "en",
+    "gold": "Seek happiness in tranquillity and avoid ambition, even if it be only the apparently innocent one of distinguishing yourself in science and discoveries. Yet why do I say this?",
+    "type": "theme"
+  },
+  {
+    "id": "fr-29",
+    "book": "pg84",
+    "question": "为什么怪物在读完《失乐园》之后，认为撒旦比亚当更贴合自己的处境？",
+    "lang": "zh",
+    "gold": "Many times I considered Satan as the fitter emblem of my condition, for often, like him, when I viewed the bliss of my protectors, the bitter gall of envy rose within me.",
+    "type": "theme"
+  },
+  {
+    "id": "fr-30",
+    "book": "pg84",
+    "question": "How does Victor Frankenstein contrast human sensibility with animal instinct while ascending Montanvert in despair?",
+    "lang": "en",
+    "gold": "If our impulses were confined to hunger, thirst, and desire, we might be nearly free; but now we are moved by every wind that blows and a chance word or scene that that word may convey to us.",
+    "type": "theme"
+  }
+]
