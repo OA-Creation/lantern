@@ -3,15 +3,19 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
+  authenticatesWithoutKeys,
   bookCostYuan,
   deriveIndexOptimizeProgress,
   estimateLibraryIndexCost,
+  hasUsableContextLineCredential,
   isLocalEndpoint,
   isLocalProfile,
   LIBRARY_INDEX_JOBS_WITH_CONTEXT,
   LIBRARY_INDEX_JOBS_WITHOUT_CONTEXT,
+  profilesNeedingCredentialCheck,
   resolveContextLineBackground,
   shouldNudgeBackgroundModel,
+  type ContextLineCredentialCandidate,
   type ContextLineProfileCandidate,
 } from "../src/components/settings/auto-analysis-cost.ts";
 
@@ -80,6 +84,67 @@ test("resolveContextLineBackground mirrors router::resolve_context_line_profile"
   // No enabled profiles at all -> no_profiles.
   assert.equal(resolveContextLineBackground([], undefined).kind, "no_profiles");
   assert.equal(resolveContextLineBackground([{ ...cloud, enabled: false }], undefined).kind, "no_profiles");
+});
+
+test("resolveContextLineBackground enforces credential check on non-keyless local endpoints", () => {
+  const cloud = profile({ id: "cloud", provider: "openai", auth_mode: "api_key", model: "gpt-6-luna", priority: 0 });
+  const localCustom = profile({
+    id: "local-custom",
+    provider: "custom",
+    auth_mode: "api_key",
+    base_url: "http://127.0.0.1:8080/v1",
+    model: "qwen3-8b",
+    priority: 1,
+  });
+  const ollama = profile({ id: "ollama", provider: "ollama", auth_mode: "api_key", base_url: null, priority: 2 });
+
+  assert.equal(authenticatesWithoutKeys(ollama), true);
+  assert.equal(authenticatesWithoutKeys(localCustom), false);
+  assert.equal(authenticatesWithoutKeys(profile({ provider: "openai", auth_mode: "oauth" })), true);
+  assert.deepEqual(
+    profilesNeedingCredentialCheck([cloud, localCustom, ollama]).map((p) => p.id),
+    ["local-custom"],
+  );
+
+  // Without credentials (or only disabled/invalid ones), a custom loopback profile cannot auto-pick -> cloud needs_choice.
+  const invalidOnly: ContextLineCredentialCandidate[] = [
+    { profile_id: "local-custom", enabled: false, state: "valid" },
+    { profile_id: "local-custom", enabled: true, state: "invalid" },
+  ];
+  assert.equal(hasUsableContextLineCredential(localCustom, []), false);
+  assert.equal(hasUsableContextLineCredential(localCustom, invalidOnly), false);
+  assert.equal(resolveContextLineBackground([cloud, localCustom], undefined, []).kind, "needs_choice");
+  assert.equal(resolveContextLineBackground([cloud, localCustom], undefined, invalidOnly).kind, "needs_choice");
+  assert.equal(
+    shouldNudgeBackgroundModel({
+      profiles: [cloud, localCustom],
+      backgroundProfileId: undefined,
+      contextLinesEnabled: true,
+      credentials: invalidOnly,
+    }),
+    true,
+  );
+
+  // With an enabled non-invalid credential, custom loopback auto-picks cleanly -> free local.
+  const usable: ContextLineCredentialCandidate[] = [
+    { profile_id: "local-custom", enabled: true, state: "untested" },
+  ];
+  const autoCustom = resolveContextLineBackground([cloud, localCustom], undefined, usable);
+  assert.equal(autoCustom.kind, "auto_local");
+  assert.equal(autoCustom.profile?.id, "local-custom");
+  assert.deepEqual(
+    estimateLibraryIndexCost({
+      bookCount: 3,
+      profiles: [cloud, localCustom],
+      backgroundProfileId: undefined,
+      contextLinesEnabled: true,
+      credentials: usable,
+    }),
+    { kind: "local", bookCount: 3 },
+  );
+
+  // Only a credential-less custom loopback profile (no cloud profiles) -> no_profiles, never shows cloud nudge.
+  assert.equal(resolveContextLineBackground([localCustom], undefined, []).kind, "no_profiles");
 });
 
 test("shouldNudgeBackgroundModel only prompts when cloud-only, unset, loaded, and enabled", () => {

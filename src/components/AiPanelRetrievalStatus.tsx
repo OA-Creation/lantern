@@ -8,7 +8,9 @@ import type { IndexProgress } from "./index-state";
 import { contextLinesEnabled } from "./settings/context-lines";
 import {
   deriveIndexOptimizeProgress,
+  profilesNeedingCredentialCheck,
   shouldNudgeBackgroundModel,
+  type ContextLineCredentialCandidate,
   type ContextLineProfileCandidate,
 } from "./settings/auto-analysis-cost";
 import ProgressBar from "./ui/ProgressBar";
@@ -38,18 +40,35 @@ export default function AiPanelRetrievalStatus({
   const { t } = useTranslation();
   const { settings, loading: settingsLoading } = useSettings();
   const [profiles, setProfiles] = useState<ContextLineProfileCandidate[] | null>(null);
+  const [credentials, setCredentials] = useState<ContextLineCredentialCandidate[]>([]);
   const [indexProgress, setIndexProgress] = useState<IndexProgress | null>(null);
 
   useEffect(() => {
     if (!active) return;
     let disposed = false;
-    invoke<ContextLineProfileCandidate[]>("ai_list_profiles")
-      .then((list) => {
-        if (!disposed) setProfiles(list);
-      })
-      .catch(() => {
-        if (!disposed) setProfiles([]);
-      });
+    void (async () => {
+      try {
+        const list = await invoke<ContextLineProfileCandidate[]>("ai_list_profiles");
+        const toCheck = profilesNeedingCredentialCheck(list);
+        const credLists = toCheck.length > 0
+          ? await Promise.all(
+              toCheck.map((profile) =>
+                invoke<ContextLineCredentialCandidate[]>("ai_list_credentials", { profileId: profile.id })
+                  .catch(() => [] as ContextLineCredentialCandidate[]),
+              ),
+            )
+          : [];
+        if (!disposed) {
+          setCredentials(credLists.flat());
+          setProfiles(list);
+        }
+      } catch {
+        if (!disposed) {
+          setCredentials([]);
+          setProfiles([]);
+        }
+      }
+    })();
     return () => {
       disposed = true;
     };
@@ -81,6 +100,7 @@ export default function AiPanelRetrievalStatus({
     profiles,
     backgroundProfileId: settings.ai_background_profile_id,
     contextLinesEnabled: contextLinesEnabled(settings),
+    credentials,
   });
 
   if (!indexOptimize && !showBackgroundNudge) return null;

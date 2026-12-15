@@ -13,7 +13,12 @@ import { openSettings } from "../settings-open";
 import { serviceNameFrom } from "./ai-names";
 import { formatYuan, modelDisplayName } from "./ai-prices";
 import { compactTokens, needsUnit, tokenScaleFor } from "./auto-analysis";
-import { estimateLibraryIndexCost, shouldNudgeBackgroundModel } from "./auto-analysis-cost";
+import {
+  estimateLibraryIndexCost,
+  profilesNeedingCredentialCheck,
+  shouldNudgeBackgroundModel,
+  type ContextLineCredentialCandidate,
+} from "./auto-analysis-cost";
 import { useSettings } from "../../hooks/useSettings";
 import { platform } from "../../services/platform";
 import { logIgnoredError } from "../../utils/logIgnoredError";
@@ -190,6 +195,7 @@ export default function EmbeddingSettings() {
     reason: "requires_compatible_provider",
   });
   const [profiles, setProfiles] = useState<EmbeddingCandidateProfile[]>([]);
+  const [credentials, setCredentials] = useState<ContextLineCredentialCandidate[]>([]);
   const [profilesLoaded, setProfilesLoaded] = useState(false);
   const [customFormOpen, setCustomFormOpen] = useState(false);
   const [endpoint, setEndpoint] = useState("");
@@ -225,16 +231,30 @@ export default function EmbeddingSettings() {
 
   useEffect(() => {
     let disposed = false;
-    invoke<EmbeddingCandidateProfile[]>("ai_list_profiles")
-      .then((list) => {
+    void (async () => {
+      try {
+        const list = await invoke<EmbeddingCandidateProfile[]>("ai_list_profiles");
+        const toCheck = profilesNeedingCredentialCheck(list);
+        const credLists = toCheck.length > 0
+          ? await Promise.all(
+              toCheck.map((profile) =>
+                invoke<ContextLineCredentialCandidate[]>("ai_list_credentials", { profileId: profile.id })
+                  .catch(() => [] as ContextLineCredentialCandidate[]),
+              ),
+            )
+          : [];
         if (!disposed) {
+          setCredentials(credLists.flat());
           setProfiles(list);
           setProfilesLoaded(true);
         }
-      })
-      .catch(() => {
-        if (!disposed) setProfilesLoaded(true);
-      });
+      } catch {
+        if (!disposed) {
+          setCredentials([]);
+          setProfilesLoaded(true);
+        }
+      }
+    })();
     return () => {
       disposed = true;
     };
@@ -559,6 +579,7 @@ export default function EmbeddingSettings() {
     profiles,
     backgroundProfileId: settings.ai_background_profile_id,
     contextLinesEnabled: contextLinesOn,
+    credentials,
   });
 
   const batchCostBookCount =
@@ -573,6 +594,7 @@ export default function EmbeddingSettings() {
         profiles,
         backgroundProfileId: settings.ai_background_profile_id,
         contextLinesEnabled: contextLinesOn,
+        credentials,
       })
     : null;
   const batchCostLine = (() => {

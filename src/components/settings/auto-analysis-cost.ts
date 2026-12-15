@@ -88,10 +88,17 @@ export function bookCostYuan(modelId: string, enabledJobIds: Iterable<string>): 
 export interface ContextLineProfileCandidate {
   id: string;
   provider: string;
+  auth_mode?: string;
   base_url: string | null;
   model: string;
   enabled: boolean;
   priority?: number;
+}
+
+export interface ContextLineCredentialCandidate {
+  profile_id: string;
+  enabled: boolean;
+  state: string;
 }
 
 /**
@@ -123,6 +130,48 @@ export function isLocalProfile(
   return isLocalEndpoint(profile.base_url);
 }
 
+/**
+ * Mirrors `ai::router::authenticates_without_keys` in Rust: Ollama, LM Studio,
+ * or OpenAI OAuth sessions need no stored API-key row to run.
+ */
+export function authenticatesWithoutKeys(
+  profile: Pick<ContextLineProfileCandidate, "provider" | "auth_mode">,
+): boolean {
+  const provider = profile.provider.trim().toLowerCase();
+  const authMode = (profile.auth_mode ?? "").trim().toLowerCase();
+  return provider === "ollama" || provider === "lmstudio" || (provider === "openai" && authMode === "oauth");
+}
+
+/**
+ * Mirrors the credential gate in `ai::router::resolve_context_line_profile`:
+ * `authenticates_without_keys || !credentials_for(db, id, i64::MAX).is_empty()`
+ * where `credentials_for` requires `enabled = 1 AND state != 'invalid'` (with
+ * `cutoff = i64::MAX` bypassing cooldowns).
+ */
+export function hasUsableContextLineCredential(
+  profile: Pick<ContextLineProfileCandidate, "id" | "provider" | "auth_mode">,
+  credentials?: readonly ContextLineCredentialCandidate[] | null,
+): boolean {
+  if (authenticatesWithoutKeys(profile)) return true;
+  if (!credentials) return false;
+  return credentials.some(
+    (cred) => cred.profile_id === profile.id && cred.enabled && cred.state !== "invalid",
+  );
+}
+
+/**
+ * Enabled local profiles that still require an `ai_list_credentials` lookup to
+ * confirm they have a usable key (e.g. a `custom` profile pointing at
+ * `http://127.0.0.1:...`). Ollama and LM Studio are keyless and need no call.
+ */
+export function profilesNeedingCredentialCheck(
+  profiles: readonly ContextLineProfileCandidate[],
+): ContextLineProfileCandidate[] {
+  return profiles.filter(
+    (profile) => profile.enabled && isLocalProfile(profile) && !authenticatesWithoutKeys(profile),
+  );
+}
+
 export type ContextLineBackgroundResolution =
   | { kind: "explicit"; profile: ContextLineProfileCandidate | null; local: boolean }
   | { kind: "auto_local"; profile: ContextLineProfileCandidate; local: true }
@@ -133,7 +182,9 @@ export type ContextLineBackgroundResolution =
  * Derive how context-line generation resolves its background model, matching
  * `ai::router::resolve_context_line_profile`:
  * 1. Explicit `ai_background_profile_id` always wins (even if unavailable).
- * 2. Otherwise an enabled local profile is picked automatically at zero cost.
+ * 2. Otherwise the first enabled local profile that either authenticates
+ *    without keys (Ollama / LM Studio) or has at least one enabled non-invalid
+ *    credential is picked automatically at zero cost.
  * 3. Otherwise, if at least one enabled cloud profile exists, the backend
  *    waits (`AI_BACKGROUND_NOT_CONFIGURED`) and never falls back to the main
  *    discussion model.
@@ -141,6 +192,7 @@ export type ContextLineBackgroundResolution =
 export function resolveContextLineBackground(
   profiles: readonly ContextLineProfileCandidate[],
   backgroundProfileId: string | undefined,
+  credentials?: readonly ContextLineCredentialCandidate[] | null,
 ): ContextLineBackgroundResolution {
   const ordered = [...profiles]
     .filter((profile) => profile.enabled)
@@ -157,11 +209,13 @@ export function resolveContextLineBackground(
       local: profile ? isLocalProfile(profile) : false,
     };
   }
-  const autoLocal = ordered.find((profile) => isLocalProfile(profile));
+  const autoLocal = ordered.find(
+    (profile) => isLocalProfile(profile) && hasUsableContextLineCredential(profile, credentials),
+  );
   if (autoLocal) {
     return { kind: "auto_local", profile: autoLocal, local: true };
   }
-  if (ordered.length > 0) {
+  if (ordered.some((profile) => !isLocalProfile(profile))) {
     return { kind: "needs_choice", profile: null, local: false };
   }
   return { kind: "no_profiles", profile: null, local: false };
@@ -170,16 +224,17 @@ export function resolveContextLineBackground(
 /**
  * Whether to show the light nudge asking the reader to pick a background model.
  * Only shown when context lines are enabled, profiles have loaded, no explicit
- * background model is chosen, no enabled local model is available, and at least
+ * background model is chosen, no ready local model is available, and at least
  * one cloud profile is enabled.
  */
 export function shouldNudgeBackgroundModel(input: {
   profiles: readonly ContextLineProfileCandidate[] | null;
   backgroundProfileId: string | undefined;
   contextLinesEnabled: boolean;
+  credentials?: readonly ContextLineCredentialCandidate[] | null;
 }): boolean {
   if (!input.contextLinesEnabled || !input.profiles) return false;
-  return resolveContextLineBackground(input.profiles, input.backgroundProfileId).kind === "needs_choice";
+  return resolveContextLineBackground(input.profiles, input.backgroundProfileId, input.credentials).kind === "needs_choice";
 }
 
 /** Background-model jobs run during whole-library indexing (`book_index.rs`). */
@@ -201,10 +256,11 @@ export function estimateLibraryIndexCost(input: {
   profiles: readonly ContextLineProfileCandidate[];
   backgroundProfileId: string | undefined;
   contextLinesEnabled: boolean;
+  credentials?: readonly ContextLineCredentialCandidate[] | null;
 }): LibraryIndexCostEstimate | null {
-  const { bookCount, profiles, backgroundProfileId, contextLinesEnabled } = input;
+  const { bookCount, profiles, backgroundProfileId, contextLinesEnabled, credentials } = input;
   if (bookCount <= 0) return null;
-  const resolution = resolveContextLineBackground(profiles, backgroundProfileId);
+  const resolution = resolveContextLineBackground(profiles, backgroundProfileId, credentials);
   if (resolution.kind === "no_profiles") return null;
   if (resolution.kind === "needs_choice") {
     return { kind: "needs_background", bookCount };
