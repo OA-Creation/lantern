@@ -1,11 +1,19 @@
+// @browser-test
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after, before, describe } from "node:test";
+import {
+  buildHeadlessChromeArgs,
+  CDP_CALL_TIMEOUT_MS,
+  CHROME_STARTUP_TIMEOUT_MS,
+  stopHeadlessChrome,
+  waitForBrowserWsUrl,
+} from "./headless-chrome-helper.ts";
 
 import {
   PASSIVE_VOCAB_CFI_TRANSPARENT_ATTRIBUTE,
@@ -239,7 +247,7 @@ class MinimalCdp {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
         reject(new Error(`CDP ${method} timed out`));
-      }, 20_000);
+      }, CDP_CALL_TIMEOUT_MS);
       this.#pending.set(id, {
         resolve: (value) => {
           clearTimeout(timer);
@@ -288,67 +296,44 @@ async function launchHeadlessChrome(url: string): Promise<{
   const userDataDir = await mkdtemp(path.join(tmpdir(), "lantern-mirror-test-"));
   const chrome = spawn(
     chromeBin,
-    [
-      "--headless=new",
-      "--disable-gpu",
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-background-networking",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--mute-audio",
-      "--window-size=440,760",
-      "--remote-debugging-port=0",
-      `--user-data-dir=${userDataDir}`,
-      "about:blank",
-    ],
+    buildHeadlessChromeArgs(userDataDir, ["--window-size=440,760"]),
     { stdio: ["ignore", "pipe", "pipe"] },
   );
 
-  const browserWsUrl = await new Promise<string>((resolve, reject) => {
-    let stderr = "";
-    const timer = setTimeout(() => reject(new Error(`Chrome startup timed out:\n${stderr}`)), 15_000);
-    chrome.stderr?.on("data", (chunk) => {
-      stderr += String(chunk);
-      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) {
-        clearTimeout(timer);
-        resolve(match[1]);
-      }
+  try {
+    const browserWsUrl = await waitForBrowserWsUrl(chrome, userDataDir, CHROME_STARTUP_TIMEOUT_MS);
+
+    const httpBase = browserWsUrl.replace(/^ws:\/\//, "http://").replace(/\/devtools\/.*$/, "");
+    const targets = await (await fetch(`${httpBase}/json/list`)).json() as Array<{
+      type: string;
+      webSocketDebuggerUrl?: string;
+    }>;
+    const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl, "No page target found in headless Chrome");
+
+    const cdp = await MinimalCdp.connect(pageTarget.webSocketDebuggerUrl);
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 440,
+      height: 760,
+      deviceScaleFactor: 2,
+      mobile: false,
     });
-    chrome.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome exited early (${code}):\n${stderr}`));
-    });
-  });
 
-  const httpBase = browserWsUrl.replace(/^ws:\/\//, "http://").replace(/\/devtools\/.*$/, "");
-  const targets = await (await fetch(`${httpBase}/json/list`)).json() as Array<{
-    type: string;
-    webSocketDebuggerUrl?: string;
-  }>;
-  const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-  assert.ok(pageTarget?.webSocketDebuggerUrl, "No page target found in headless Chrome");
-
-  const cdp = await MinimalCdp.connect(pageTarget.webSocketDebuggerUrl);
-  await cdp.send("Page.enable");
-  await cdp.send("Runtime.enable");
-  await cdp.send("Emulation.setDeviceMetricsOverride", {
-    width: 440,
-    height: 760,
-    deviceScaleFactor: 2,
-    mobile: false,
-  });
-
-  const navDone = cdp.send("Page.navigate", { url });
-  await navDone;
-  // Wait for document readyState === 'complete' and window.__HARNESS_READY__
-  for (let i = 0; i < 100; i += 1) {
-    const ready = await cdp.evaluate<boolean>("Boolean(window.__HARNESS_READY__)");
-    if (ready) break;
-    await new Promise((r) => setTimeout(r, 50));
+    const navDone = cdp.send("Page.navigate", { url });
+    await navDone;
+    // Wait for document readyState === 'complete' and window.__HARNESS_READY__
+    for (let i = 0; i < 100; i += 1) {
+      const ready = await cdp.evaluate<boolean>("Boolean(window.__HARNESS_READY__)");
+      if (ready) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return { chrome, cdp, userDataDir };
+  } catch (err) {
+    await stopHeadlessChrome({ chrome, userDataDir });
+    throw err;
   }
-  return { chrome, cdp, userDataDir };
 }
 
 function buildTestHarnessHtml(): string {
@@ -806,31 +791,54 @@ function assertZeroPxMirrorMatch(label: string, live: MeasuredPage, mirror: Meas
   }
 }
 
-test("headless Chromium: cover & curl #cover-layer match live iframe 0.00px on 5% forward peel, 5->4 backward settle, and same-tick CSSOM insertRule", async () => {
-  const paginatorSource = readFileSync(path.join(REPO_ROOT, "public/foliate-js/paginator.js"), "utf8");
-  const harnessHtml = buildTestHarnessHtml();
-
-  const server: Server = createServer((req, res) => {
-    if (req.url === "/public/foliate-js/paginator.js") {
-      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
-      res.end(paginatorSource);
-      return;
-    }
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.end(harnessHtml);
-  });
-
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  const url = `http://127.0.0.1:${address.port}/`;
-
+describe("headless Chromium: cover & curl mirror annotations", () => {
+  let server: Server | null = null;
   let chrome: ChildProcess | null = null;
   let cdp: MinimalCdp | null = null;
   let userDataDir = "";
 
-  try {
-    ({ chrome, cdp, userDataDir } = await launchHeadlessChrome(url));
+  const teardownBrowser = async () => {
+    const resources = { cdp, chrome, server, userDataDir };
+    cdp = null;
+    chrome = null;
+    server = null;
+    userDataDir = "";
+    await stopHeadlessChrome(resources);
+  };
+
+  before(
+    async () => {
+      const paginatorSource = readFileSync(path.join(REPO_ROOT, "public/foliate-js/paginator.js"), "utf8");
+      const harnessHtml = buildTestHarnessHtml();
+      try {
+        server = createServer((req, res) => {
+          if (req.url === "/public/foliate-js/paginator.js") {
+            res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
+            res.end(paginatorSource);
+            return;
+          }
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(harnessHtml);
+        });
+
+        await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
+        const address = server.address();
+        assert.ok(address && typeof address === "object");
+        const url = `http://127.0.0.1:${address.port}/`;
+
+        ({ chrome, cdp, userDataDir } = await launchHeadlessChrome(url));
+      } catch (err) {
+        await teardownBrowser();
+        throw err;
+      }
+    },
+    { timeout: CHROME_STARTUP_TIMEOUT_MS + 15_000 },
+  );
+
+  after(teardownBrowser);
+
+  test("headless Chromium: cover & curl #cover-layer match live iframe 0.00px on 5% forward peel, 5->4 backward settle, and same-tick CSSOM insertRule", async () => {
+    assert.ok(cdp, "headless Chrome CDP client must be connected");
 
     const preservation = await cdp.evaluate<{
       linkPreserved: boolean;
@@ -894,19 +902,5 @@ test("headless Chromium: cover & curl #cover-layer match live iframe 0.00px on 5
     assert.equal(cssomRes.livePad, "19px");
     assert.equal(cssomRes.mirrorPad, "19px");
     assertZeroPxMirrorMatch("same-tick CSSOM insertRule on Page 5", cssomRes.live5, cssomRes.mirror5);
-  } finally {
-    cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      chrome.kill("SIGKILL");
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    server.close();
-    if (userDataDir) {
-      try {
-        rmSync(userDataDir, { recursive: true, force: true });
-      } catch {
-        // ignore temp cleanup error
-      }
-    }
-  }
+  });
 });

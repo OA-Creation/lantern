@@ -1,11 +1,19 @@
+// @browser-test
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after, before, describe } from "node:test";
+import {
+  buildHeadlessChromeArgs,
+  CDP_CALL_TIMEOUT_MS,
+  CHROME_STARTUP_TIMEOUT_MS,
+  stopHeadlessChrome,
+  waitForBrowserWsUrl,
+} from "./headless-chrome-helper.ts";
 
 // DOM-free harness matching tests/feat-realistic-page-curl.test.ts.
 Object.assign(globalThis, {
@@ -378,6 +386,10 @@ class CdpClient {
         else entry.resolve(msg.result);
       }
     });
+    ws.addEventListener("close", () => {
+      for (const entry of this.pending.values()) entry.reject(new Error("CDP closed"));
+      this.pending.clear();
+    });
   }
 
   static async connect(wsUrl: string): Promise<CdpClient> {
@@ -392,9 +404,19 @@ class CdpClient {
   send<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP ${method} timed out after ${CDP_CALL_TIMEOUT_MS}ms`));
+      }, CDP_CALL_TIMEOUT_MS);
       this.pending.set(id, {
-        resolve: (v) => resolve(v as T),
-        reject,
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v as T);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
@@ -546,7 +568,33 @@ function buildFullscreenHarnessHtml(): string {
     const tick = () => (--left <= 0 ? resolve() : requestAnimationFrame(tick));
     requestAnimationFrame(tick);
   });
-  await waitFrames(10);
+  const waitForMirrorsReady = () => new Promise((resolve, reject) => {
+    const deadline = performance.now() + 10_000;
+    const check = () => {
+      const sr = window.__getShadow(paginator);
+      const coverTrack = sr?.getElementById('cover-track');
+      const bleedTrack = sr?.getElementById('curl-bleed-track');
+      const coverDoc = coverTrack?.querySelector('iframe')?.contentDocument;
+      const bleedDoc = bleedTrack?.querySelector('iframe')?.contentDocument;
+      if (
+        coverTrack?.style.width
+        && bleedTrack?.style.width
+        && coverDoc?.readyState === 'complete'
+        && bleedDoc?.readyState === 'complete'
+        && coverDoc.querySelectorAll('.gloss').length === 90
+        && bleedDoc.querySelectorAll('.gloss').length === 90
+      ) {
+        return resolve();
+      }
+      if (performance.now() > deadline) {
+        return reject(new Error('curl mirror iframes did not finish loading'));
+      }
+      requestAnimationFrame(check);
+    };
+    requestAnimationFrame(check);
+  });
+  await waitForMirrorsReady();
+  await waitFrames(2);
 
   window.__CURL_TEST__ = {
     async jumpToPage(n) {
@@ -747,89 +795,84 @@ function buildFullscreenHarnessHtml(): string {
 </html>`;
 }
 
-test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirrors bleed-through, syncs marginals, and pulls prev from left spine", async (t) => {
+describe("headless Chromium: full-screen sheet curl", () => {
   const chromeBin = findChromiumBinary();
-  if (!chromeBin) {
-    t.skip("Chromium/Chrome binary not available in this environment");
-    return;
-  }
-
-  const harnessHtml = buildFullscreenHarnessHtml();
   let server: Server | null = null;
+  let baseUrl = "";
   let chrome: ChildProcess | null = null;
   let cdp: CdpClient | null = null;
-  const userDataDir = await mkdtemp(path.join(tmpdir(), "lantern-fullscreen-curl-"));
+  let userDataDir = "";
 
-  try {
-    server = createServer((req, res) => {
-      const urlPath = (req.url || "/").split("?")[0];
-      if (urlPath === "/" || urlPath === "/harness.html") {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(harnessHtml);
-        return;
+  const teardownBrowser = async () => {
+    const resources = { cdp, chrome, server, userDataDir };
+    cdp = null;
+    chrome = null;
+    server = null;
+    userDataDir = "";
+    await stopHeadlessChrome(resources);
+  };
+
+  before(
+    async () => {
+      if (!chromeBin) return;
+      const harnessHtml = buildFullscreenHarnessHtml();
+      userDataDir = await mkdtemp(path.join(tmpdir(), "lantern-fullscreen-curl-"));
+      try {
+        server = createServer((req, res) => {
+          const urlPath = (req.url || "/").split("?")[0];
+          if (urlPath === "/" || urlPath === "/harness.html") {
+            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(harnessHtml);
+            return;
+          }
+          const filePath = path.join(REPO_ROOT, urlPath.replace(/^\/+/, ""));
+          if (filePath.startsWith(REPO_ROOT) && existsSync(filePath)) {
+            const ext = path.extname(filePath);
+            const contentType = ext === ".js" ? "application/javascript; charset=utf-8" : "text/plain";
+            res.writeHead(200, { "Content-Type": contentType });
+            res.end(readFileSync(filePath));
+            return;
+          }
+          res.writeHead(404);
+          res.end("Not Found");
+        });
+        await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+        const addr = server.address();
+        assert.ok(addr && typeof addr === "object");
+        baseUrl = `http://127.0.0.1:${addr.port}`;
+
+        chrome = spawn(chromeBin, buildHeadlessChromeArgs(userDataDir), {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        const browserWsUrl = await waitForBrowserWsUrl(chrome, userDataDir, CHROME_STARTUP_TIMEOUT_MS);
+        const httpBase = browserWsUrl.replace(/^ws:\/\//, "http://").replace(/\/devtools\/.*$/, "");
+        const targets = await (await fetch(`${httpBase}/json/list`)).json() as Array<{
+          type: string;
+          webSocketDebuggerUrl?: string;
+        }>;
+        const pageTarget = targets.find((item) => item.type === "page" && item.webSocketDebuggerUrl);
+        assert.ok(pageTarget?.webSocketDebuggerUrl, "No page target found in headless Chrome");
+
+        cdp = await CdpClient.connect(pageTarget.webSocketDebuggerUrl);
+        await cdp.send("Page.enable");
+        await cdp.send("Runtime.enable");
+      } catch (err) {
+        await teardownBrowser();
+        throw err;
       }
-      const filePath = path.join(REPO_ROOT, urlPath.replace(/^\/+/, ""));
-      if (filePath.startsWith(REPO_ROOT) && existsSync(filePath)) {
-        const ext = path.extname(filePath);
-        const contentType = ext === ".js" ? "application/javascript; charset=utf-8" : "text/plain";
-        res.writeHead(200, { "Content-Type": contentType });
-        res.end(readFileSync(filePath));
-        return;
-      }
-      res.writeHead(404);
-      res.end("Not Found");
-    });
-    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
-    const addr = server.address();
-    assert.ok(addr && typeof addr === "object");
-    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    },
+    { timeout: CHROME_STARTUP_TIMEOUT_MS + 15_000 },
+  );
 
-    chrome = spawn(
-      chromeBin,
-      [
-        "--headless=new",
-        "--disable-gpu",
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-background-networking",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--mute-audio",
-        "--remote-debugging-port=0",
-        `--user-data-dir=${userDataDir}`,
-        "about:blank",
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
+  after(teardownBrowser);
 
-    const browserWsUrl = await new Promise<string>((resolve, reject) => {
-      let stderr = "";
-      const timer = setTimeout(() => reject(new Error(`Chrome startup timed out:\n${stderr}`)), 15_000);
-      chrome!.stderr?.on("data", (chunk) => {
-        stderr += String(chunk);
-        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (match) {
-          clearTimeout(timer);
-          resolve(match[1]);
-        }
-      });
-      chrome!.once("exit", (code) => {
-        clearTimeout(timer);
-        reject(new Error(`Chrome exited early (${code}):\n${stderr}`));
-      });
-    });
+  test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirrors bleed-through, syncs marginals, and pulls prev from left spine", async (t) => {
+    if (!chromeBin || !cdp) {
+      t.skip("Chromium/Chrome binary not available in this environment");
+      return;
+    }
 
-    const httpBase = browserWsUrl.replace(/^ws:\/\//, "http://").replace(/\/devtools\/.*$/, "");
-    const targets = await (await fetch(`${httpBase}/json/list`)).json() as Array<{
-      type: string;
-      webSocketDebuggerUrl?: string;
-    }>;
-    const pageTarget = targets.find((item) => item.type === "page" && item.webSocketDebuggerUrl);
-    assert.ok(pageTarget?.webSocketDebuggerUrl, "No page target found in headless Chrome");
-
-    cdp = await CdpClient.connect(pageTarget.webSocketDebuggerUrl);
-    await cdp.send("Page.enable");
-    await cdp.send("Runtime.enable");
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 393,
       height: 852,
@@ -1005,22 +1048,5 @@ test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirr
     assert.equal(cleanup.bleedIframeCount, 0);
     assert.equal(cleanup.curlActiveAttr, false);
     assert.deepEqual(cleanup.paintedSheetMarginals, [], "no curl running head/foot survives a switch to cover");
-  } finally {
-    cdp?.close();
-    if (chrome) {
-      try {
-        chrome.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }
-    if (server) {
-      await new Promise<void>((resolve) => server!.close(() => resolve()));
-    }
-    try {
-      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    } catch {
-      // ignore Chromium temp cleanup race
-    }
-  }
+  });
 });
