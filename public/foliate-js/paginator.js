@@ -12,6 +12,13 @@ export const VIEWPORT_SCALE_EPSILON = 0.01
 export const isViewportZoomed = scale =>
     typeof scale === 'number' && Number.isFinite(scale) && scale > 1 + VIEWPORT_SCALE_EPSILON
 
+export const hasContainerWrapResized = (prev, next, epsilon = VIEWPORT_SCALE_EPSILON) => {
+    if (!prev) return true
+    if (!next || !Number.isFinite(next.width) || !Number.isFinite(next.height)) return false
+    return Math.abs(next.width - prev.width) >= epsilon
+        || Math.abs(next.height - prev.height) >= epsilon
+}
+
 // LANTERN: Reflowable books disable whole-page touch pinch-zoom (font size is
 // adjusted in reader settings). Coarse-pointer devices block browser pinch
 // gestures while desktop trackpad pinch gestures stay untouched.
@@ -1732,6 +1739,7 @@ export class Paginator extends HTMLElement {
     #pendingAfterScrollReason = null
     #sectionSrc = null
     #lastLayout = null
+    #lastRenderedWrapSize = null
     #coverLayer
     #coverClip
     #coverTrack
@@ -1820,6 +1828,15 @@ export class Paginator extends HTMLElement {
         // During panel drag resize, skip intermediate renders entirely;
         // we'll get one final render when the drag ends via attributeChangedCallback.
         if (this.hasAttribute('resize-dragging')) return
+        if (!this.#view) return
+        if (this.#lastRenderedWrapSize) {
+            const { width, height } = this.#containerWrap.getBoundingClientRect()
+            if (!hasContainerWrapResized(this.#lastRenderedWrapSize, { width, height })) {
+                clearTimeout(this.#resizeTimeout)
+                this.#resizeTimeout = 0
+                return
+            }
+        }
         // Cancel any active drag/animation immediately on viewport resize or
         // orientation change so a half-turned page never lingers during debounce.
         if (!this.scrolled && (this.#touchScrolled || this.#dragOffset !== 0 || this.#settleScrollAnim)) {
@@ -1827,7 +1844,10 @@ export class Paginator extends HTMLElement {
         }
         // Debounce: wait until resizing settles before re-rendering
         clearTimeout(this.#resizeTimeout)
-        this.#resizeTimeout = setTimeout(() => this.render(), 150)
+        this.#resizeTimeout = setTimeout(() => {
+            this.#resizeTimeout = 0
+            this.render()
+        }, 150)
     })
     #top
     #background
@@ -3717,6 +3737,9 @@ export class Paginator extends HTMLElement {
         }
 
         const { width: rawWidth, height: rawHeight } = this.#containerWrap.getBoundingClientRect()
+        clearTimeout(this.#resizeTimeout)
+        this.#resizeTimeout = 0
+        this.#lastRenderedWrapSize = { width: rawWidth, height: rawHeight }
         const rawSize = vertical ? rawHeight : rawWidth
 
         const style = getComputedStyle(this.#top)
@@ -3821,6 +3844,7 @@ export class Paginator extends HTMLElement {
         if (!this.#view) return
         this.#settleScrollAnim?.()
         this.#clearDragTransform()
+        this.#flushPendingAfterScroll()
         const layout = this.#beforeRender({
             vertical: this.#vertical,
             rtl: this.#rtl,
@@ -5315,6 +5339,8 @@ export class Paginator extends HTMLElement {
     }
     destroy() {
         clearTimeout(this.#resizeTimeout)
+        this.#resizeTimeout = 0
+        this.#lastRenderedWrapSize = null
         this.#settleScrollAnim?.()
         this.#flushPendingAfterScroll()
         this.#clearDragTransform()

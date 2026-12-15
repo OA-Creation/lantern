@@ -87,6 +87,15 @@ the same text on the same page of the same section, `#afterScroll` now emits
 nothing: no reading position is saved again and the reading-behaviour screen is
 not closed and reopened. A relayout that does move the reader still relocates.
 
+`#beforeRender` also records `#container-wrap`'s rendered size and cancels any
+pending `#resizeTimeout`, so `ResizeObserver`'s initial mount callback (or a
+no-op resize back to the already-rendered box) does not fire a redundant
+`render()` 150ms after opening a section. When a real `render()` runs while a
+deferred page-turn `#afterScroll` is still queued, `render()` flushes
+`#flushPendingAfterScroll()` before re-rendering so `#anchor` reflects the
+newly landed page instead of bouncing back to the previous page and creating
+extra live `Range`s.
+
 ## Scrolled flow across sections
 
 Upstream's scrolled flow shows one section at a time and stops at its end: the
