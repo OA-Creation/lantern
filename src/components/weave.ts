@@ -25,6 +25,7 @@ import {
   RUBY_GLOSS_SCALE,
 } from "./passive-vocab.ts";
 import { type PreglossTextBlock, type TextIndex } from "./pregloss.ts";
+import type { ReaderInteraction } from "./reader-interaction.ts";
 
 export interface VisibleWeave {
   /** The exact Chinese text as it appears in the section. */
@@ -586,8 +587,72 @@ export interface WeaveCardItem {
   level: string;
   quote: string;
   inVocab: boolean;
-  /** A whole sentence: the card shows it and its Chinese, with no word actions. */
+  /** A whole sentence: the card shows its Chinese original with sentence actions. */
   sentence?: boolean;
+}
+
+/** Extra context carried when tapping a swapped (中文替换) English span. */
+export interface WeaveTapContext {
+  /** The English word directly under the pointer, if any. */
+  tappedWord?: string;
+  /** Whole swapped sentence's selection interaction (present for swapped sentences only). */
+  sentenceInteraction?: ReaderInteraction;
+  /** True when the tap missed every word in a swapped sentence (whitespace / punctuation fallback). */
+  wholeSentence?: boolean;
+}
+
+/** Result of resolving a click/tap inside a `[data-weave]` wrapper. */
+export interface WeaveTapResolution {
+  /** Range for the menu's primary target (word, whole phrase swap, or whole sentence fallback). */
+  range: Range;
+  /** True when the primary target is the whole swapped sentence rather than a single tapped word. */
+  wholeSentence: boolean;
+  /** Range covering the whole swapped sentence, present only for `[data-weave-sentence]`. */
+  sentenceRange: Range | null;
+  /** The English word directly under the pointer, if any. */
+  tappedWord?: string;
+}
+
+/**
+ * Resolves a click/tap inside a `[data-weave]` wrapper.
+ * Single-word and phrase swaps always target the whole `[data-weave-en]` span.
+ * Swapped sentences (`[data-weave-sentence]`) target the tapped word while also
+ * returning `sentenceRange` for 「讲整句」; tapping whitespace or punctuation
+ * inside the sentence falls back to the whole sentence (`wholeSentence: true`).
+ */
+export function resolveWeaveTap(
+  doc: Document,
+  weaveTarget: Element,
+  weaveEnglish: Element,
+  tappedWordRange: Range | null,
+): WeaveTapResolution {
+  const tappedWord = tappedWordRange && weaveEnglish.contains(tappedWordRange.commonAncestorContainer)
+    ? tappedWordRange
+    : null;
+  const wholeRange = doc.createRange();
+  wholeRange.selectNodeContents(weaveEnglish);
+  if (!weaveTarget.hasAttribute(WEAVE_SENTENCE_ATTRIBUTE)) {
+    return {
+      range: wholeRange,
+      wholeSentence: false,
+      sentenceRange: null,
+      tappedWord: tappedWord?.toString().trim() || undefined,
+    };
+  }
+  if (tappedWord) {
+    return {
+      range: tappedWord,
+      wholeSentence: false,
+      sentenceRange: wholeRange,
+      tappedWord: tappedWord.toString().trim() || undefined,
+    };
+  }
+  return {
+    range: wholeRange,
+    wholeSentence: true,
+    sentenceRange: wholeRange,
+    tappedWord: undefined,
+  };
 }
 
 export function weavePayload(item: VisibleWeave) {

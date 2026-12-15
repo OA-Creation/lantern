@@ -107,9 +107,20 @@ interface ReaderContextMenuProps {
    * A tapped pregloss word: its in-sentence meaning, shown as one line under
    * the dictionary. `saved` is a vocabulary-list word, labelled 生词本 and
    * with no 「我会了」. `onKnow` says the reader knows it. `original` labels
-   * the line as the Chinese a swap (中文替换) replaced.
+   * the line as the Chinese a swap (中文替换) replaced. `sentence` switches to
+   * the swapped-sentence layout (with optional 「讲整句」 and 「这句我会了」);
+   * `wholeSentence` marks a whitespace/punctuation fallback targeting the
+   * whole sentence rather than a single word.
    */
-  gloss?: { text: string; saved: boolean; original?: boolean; onKnow?: () => void };
+  gloss?: {
+    text: string;
+    saved: boolean;
+    original?: boolean;
+    sentence?: boolean;
+    wholeSentence?: boolean;
+    onExplainSentence?: () => void;
+    onKnow?: () => void;
+  };
   /** Looked up when `text` (an idiom) is not in the dictionary: the tapped word. */
   dictionaryFallback?: string;
 }
@@ -198,7 +209,9 @@ export default function ReaderContextMenu({
   // (`cancelPendingWordClick` in useReaderInteractions.ts) has passed, so no
   // new gesture is introduced — this is one more row on a toolbar that was
   // already going to appear.
-  const dictionaryQuery = (kind === "word" || gloss) && dictionaryEnabled ? text : null;
+  const dictionaryQuery = !gloss?.wholeSentence && (kind === "word" || Boolean(gloss)) && dictionaryEnabled
+    ? text
+    : null;
   const fallbackQuery = dictionaryQuery && dictionaryFallback
     && dictionaryFallback.toLowerCase() !== dictionaryQuery.toLowerCase()
     ? dictionaryFallback
@@ -534,7 +547,7 @@ export default function ReaderContextMenu({
       ref={menuRef}
       role="menu"
       aria-label={text}
-      className={`motion-pop surface-menu fixed z-(--layer-popover) max-w-[calc(100vw-16px)] ${showDictionary ? "w-[300px]" : "w-[220px]"}`}
+      className={`motion-pop surface-menu fixed z-(--layer-popover) max-w-[calc(100vw-16px)] ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
       style={{ left: anchorRect.right, top: anchorRect.bottom + 8 }}
     >
       {showDictionary ? (
@@ -562,25 +575,64 @@ export default function ReaderContextMenu({
         />
       ) : null}
       {gloss ? (
-        <div data-menu-gloss="" className="mx-2 mb-1 flex items-start gap-2 rounded-[var(--radius-item)] bg-bg-input px-2.5 py-1.5">
-          <span className="shrink-0 pt-px text-caption text-text-muted">
-            {gloss.saved
-              ? t("contextMenu.gloss.saved")
-              : gloss.original ? t("contextMenu.gloss.original") : t("contextMenu.gloss.inSentence")}
-          </span>
-          <span className="min-w-0 flex-1 text-callout leading-5 text-text-primary">{gloss.text}</span>
-          {!gloss.saved && gloss.onKnow ? (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={gloss.onKnow}
-              className="flex shrink-0 items-center gap-1 rounded-sm px-1.5 text-caption font-medium text-text-muted hover:bg-accent-bg hover:text-accent-text"
-            >
-              <Check size={14} className="shrink-0" />
-              {t("contextMenu.gloss.know")}
-            </button>
-          ) : null}
-        </div>
+        gloss.sentence ? (
+          <div data-menu-gloss="" className="mx-2 mb-1 rounded-item bg-bg-input px-2.5 py-1.5">
+            <div className="flex items-start gap-2">
+              <span className="shrink-0 pt-px text-caption text-text-muted">
+                {t("contextMenu.gloss.original")}
+              </span>
+              <span className="min-w-0 flex-1 text-callout leading-5 text-text-primary">{gloss.text}</span>
+            </div>
+            {(gloss.onExplainSentence || (!gloss.saved && gloss.onKnow)) ? (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1 border-t border-border-light pt-1.5">
+                {gloss.onExplainSentence ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-weave-sentence-explain=""
+                    onClick={gloss.onExplainSentence}
+                    className="flex h-7 touch:h-11 shrink-0 items-center gap-1 rounded-sm px-1.5 touch:px-2 text-caption touch:text-body font-medium text-text-muted hover:bg-accent-bg hover:text-accent-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <AiMark size={14} className="shrink-0" />
+                    {t("contextMenu.gloss.explainSentence")}
+                  </button>
+                ) : null}
+                {!gloss.saved && gloss.onKnow ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-weave-sentence-know=""
+                    onClick={gloss.onKnow}
+                    className="ml-auto flex h-7 touch:h-11 shrink-0 items-center gap-1 rounded-sm px-1.5 touch:px-2 text-caption touch:text-body font-medium text-text-muted hover:bg-accent-bg hover:text-accent-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <Check size={14} className="shrink-0" />
+                    {t("contextMenu.gloss.knowSentence")}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div data-menu-gloss="" className="mx-2 mb-1 flex items-start gap-2 rounded-[var(--radius-item)] bg-bg-input px-2.5 py-1.5">
+            <span className="shrink-0 pt-px text-caption text-text-muted">
+              {gloss.saved
+                ? t("contextMenu.gloss.saved")
+                : gloss.original ? t("contextMenu.gloss.original") : t("contextMenu.gloss.inSentence")}
+            </span>
+            <span className="min-w-0 flex-1 text-callout leading-5 text-text-primary">{gloss.text}</span>
+            {!gloss.saved && gloss.onKnow ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={gloss.onKnow}
+                className="flex shrink-0 items-center gap-1 rounded-sm px-1.5 text-caption font-medium text-text-muted hover:bg-accent-bg hover:text-accent-text"
+              >
+                <Check size={14} className="shrink-0" />
+                {t("contextMenu.gloss.know")}
+              </button>
+            ) : null}
+          </div>
+        )
       ) : null}
       {layout ? (
         <>

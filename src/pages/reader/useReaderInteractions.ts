@@ -47,6 +47,12 @@ import { triggerHaptic } from "../../services/haptics";
 import { SENTENCE_GLOSS_ATTRIBUTE, sentenceRangeAfter, type SentenceGlossCardItem } from "../../components/sentence-gloss";
 import type { PreglossTap } from "../../components/pregloss";
 import {
+  WEAVE_DATA_ATTRIBUTE,
+  WEAVE_EN_ATTRIBUTE,
+  resolveWeaveTap,
+  type WeaveTapContext,
+} from "../../components/weave";
+import {
   createMediaDoubleTapTracker,
   LIGHTBOX_DOUBLE_TAP_WINDOW_MS,
   openImageLightbox,
@@ -278,9 +284,9 @@ interface ReaderInteractionsOptions {
   openSentenceGlossCard?(interaction: ReaderInteraction, data: string): void;
   /**
    * A tap on a swap's English; `data` is the wrapper's `data-weave` JSON and
-   * `tappedWord` the English word under the pointer.
+   * `tap` carries the tapped word / swapped-sentence context.
    */
-  openWeaveCard?(interaction: ReaderInteraction, data: string, tappedWord?: string): void;
+  openWeaveCard?(interaction: ReaderInteraction, data: string, tap?: WeaveTapContext): void;
   setContextMenu(value: ReaderInteraction | null): void;
   onMissingPdfTextIntent(pageIndex: number): void;
   handleZoom(delta: number): void;
@@ -941,22 +947,29 @@ export function useReaderInteractions({
     };
 
     const resolveAidLookupAction = (event: MouseEvent): (() => void) | null => {
-      // A swapped word opens its card with the Chinese it replaced as the gloss line.
-      const weaveTarget = (event.target as Element | null)?.closest?.("[data-weave]");
-      const weaveData = weaveTarget?.getAttribute("data-weave");
-      const weaveEnglish = weaveTarget?.querySelector("[data-weave-en]");
+      // A swapped word or sentence opens its card with the Chinese it replaced as the gloss line.
+      const rawTarget = event.target as Node | null;
+      const targetElement = rawTarget?.nodeType === 1
+        ? rawTarget as Element
+        : rawTarget?.parentElement ?? null;
+      const weaveTarget = targetElement?.closest?.(`[${WEAVE_DATA_ATTRIBUTE}]`)
+        ?? doc.elementFromPoint?.(event.clientX, event.clientY)?.closest?.(`[${WEAVE_DATA_ATTRIBUTE}]`)
+        ?? null;
+      const weaveData = weaveTarget?.getAttribute(WEAVE_DATA_ATTRIBUTE);
+      const weaveEnglish = weaveTarget?.querySelector(`[${WEAVE_EN_ATTRIBUTE}]`);
       if (weaveTarget && weaveData && weaveEnglish && openWeaveCard) {
         const tapped = wordRangeAtPoint(doc, event.clientX, event.clientY, "en");
-        const tappedWord = tapped && weaveEnglish.contains(tapped.commonAncestorContainer) ? tapped : null;
-        let range: Range | null = tappedWord;
-        if (!weaveTarget.hasAttribute("data-weave-sentence")) {
-          range = doc.createRange();
-          range.selectNodeContents(weaveEnglish);
-        }
-        const interaction = range ? interactionForRange(range, false) : null;
+        const resolved = resolveWeaveTap(doc, weaveTarget, weaveEnglish, tapped);
+        const interaction = interactionForRange(resolved.range, resolved.wholeSentence);
         if (interaction) {
-          const tappedText = tappedWord?.toString().trim() || undefined;
-          return () => openWeaveCard(interaction, weaveData, tappedText);
+          const sentenceInteraction = resolved.sentenceRange
+            ? (resolved.wholeSentence ? interaction : interactionForRange(resolved.sentenceRange, true) ?? undefined)
+            : undefined;
+          return () => openWeaveCard(interaction, weaveData, {
+            tappedWord: resolved.tappedWord,
+            sentenceInteraction,
+            wholeSentence: resolved.wholeSentence,
+          });
         }
       }
       const preglossTarget = (event.target as Element | null)?.closest?.("[data-pregloss]");

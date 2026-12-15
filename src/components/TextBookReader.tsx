@@ -114,18 +114,19 @@ import {
   WEAVE_DEFAULT_PERCENT,
   WEAVE_EN_ATTRIBUTE,
   WEAVE_HIDDEN_ATTRIBUTE,
-  WEAVE_SENTENCE_ATTRIBUTE,
   DEFAULT_WEAVE_STYLE,
   type WeaveStyle,
   clampWeaveGlossShift,
   isMostlyHan,
   planWeaveInBlocks,
+  resolveWeaveTap,
   weaveCss,
   weaveWrapperAttributes,
   withClaimedAnchors,
   type BlockWeave,
   type VisibleWeave,
   type WeaveAnchor,
+  type WeaveTapContext,
 } from "./weave";
 
 interface PinnedSpreadAnchor {
@@ -234,8 +235,8 @@ interface TextBookReaderProps {
   weavePercent?: number;
   /** 「整句换成英文」 and 「新词中文提示」. */
   weaveStyle?: WeaveStyle;
-  /** A tap on a swap's English; `data` is the wrapper's `data-weave` JSON, `tappedWord` the word under the pointer. */
-  onWeaveTap?: (interaction: ReaderInteraction, data: string, tappedWord?: string) => void;
+  /** A tap on a swap's English; `data` is the wrapper's `data-weave` JSON and `tap` carries word / sentence context. */
+  onWeaveTap?: (interaction: ReaderInteraction, data: string, tap?: WeaveTapContext) => void;
 }
 
 /**
@@ -3211,20 +3212,24 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       const weaveEnglish = weaveTarget?.querySelector(`[${WEAVE_EN_ATTRIBUTE}]`);
       if (weaveTarget && weaveData && weaveEnglish && onWeaveTap) {
         const tappedWordRange = wordRangeAtPoint(window.document, event.clientX, event.clientY, "en");
-        const tappedWord = tappedWordRange && weaveEnglish.contains(tappedWordRange.commonAncestorContainer)
-          ? tappedWordRange
-          : null;
-        let range: Range | null = tappedWord;
-        if (!weaveTarget.hasAttribute(WEAVE_SENTENCE_ATTRIBUTE)) {
-          range = window.document.createRange();
-          range.selectNodeContents(weaveEnglish);
-        }
-        const interaction = range ? interactionFromRange(range, "word-menu") : null;
+        const resolved = resolveWeaveTap(window.document, weaveTarget, weaveEnglish, tappedWordRange);
+        const interaction = interactionFromRange(
+          resolved.range,
+          resolved.wholeSentence ? "selection-menu" : "word-menu",
+        );
         if (interaction) {
-          const tappedText = tappedWord?.toString().trim() || undefined;
+          const sentenceInteraction = resolved.sentenceRange
+            ? (resolved.wholeSentence
+              ? interaction
+              : interactionFromRange(resolved.sentenceRange, "selection-menu") ?? undefined)
+            : undefined;
           return () => {
             doubleClickSelectionRef.current = null;
-            onWeaveTap(interaction, weaveData, tappedText);
+            onWeaveTap(interaction, weaveData, {
+              tappedWord: resolved.tappedWord,
+              sentenceInteraction,
+              wholeSentence: resolved.wholeSentence,
+            });
           };
         }
       }
