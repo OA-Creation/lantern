@@ -137,4 +137,28 @@ impl<R: Runtime> LanternIos<R> {
             .await
             .map_err(Into::into)
     }
+
+    pub async fn sync_reader_toc_sheet(&self, payload: SyncReaderTocSheetPayload) -> Result<()> {
+        self.0
+            .run_mobile_plugin_async("syncReaderTocSheet", payload)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn sync_reader_typography_sheet(
+        &self,
+        payload: SyncReaderTypographySheetPayload,
+    ) -> Result<()> {
+        self.0
+            .run_mobile_plugin_async("syncReaderTypographySheet", payload)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn sync_reader_ai_header(&self, payload: SyncReaderAiHeaderPayload) -> Result<()> {
+        self.0
+            .run_mobile_plugin_async("syncReaderAiHeader", payload)
+            .await
+            .map_err(Into::into)
+    }
 }

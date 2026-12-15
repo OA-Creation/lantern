@@ -119,3 +119,10 @@ export async function getSetting(key: string): Promise<string | null> {
 export async function getBookSettings(bookId: string): Promise<Record<string, string>> {
   return invoke<Record<string, string>>("get_book_settings", { bookId });
 }
+
+export async function saveBookSettingsBulk(
+  bookId: string,
+  settings: Record<string, string>,
+): Promise<void> {
+  await invoke("set_book_settings_bulk", { bookId, settings });
+}

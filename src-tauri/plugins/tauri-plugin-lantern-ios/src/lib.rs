@@ -73,6 +73,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::sync_settings_nav_bar,
             commands::sync_ipad_chrome,
             commands::sync_reader_chrome,
+            commands::sync_reader_toc_sheet,
+            commands::sync_reader_typography_sheet,
+            commands::sync_reader_ai_header,
         ])
         .setup(|app, api| {
             #[cfg(target_os = "ios")]

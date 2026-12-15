@@ -21,6 +21,8 @@ interface ReaderRightSideProps {
   onPin: () => void;
   onClose: () => void;
   onResizePointerDown: (event: ReactPointerEvent<HTMLDivElement>) => void;
+  /** When true (iPadOS native reader chrome), renders the card with translucent frosted glass. */
+  frosted?: boolean;
   children: ReactNode;
 }
 
@@ -47,6 +49,7 @@ export default function ReaderRightSide({
   onPin,
   onClose,
   onResizePointerDown,
+  frosted = false,
   children,
 }: ReaderRightSideProps) {
   const { t } = useTranslation();
@@ -78,9 +81,16 @@ export default function ReaderRightSide({
       <div
         ref={cardRef}
         data-reader-side="right"
-        className={`absolute top-2 right-2 bottom-2 z-30 flex flex-col overflow-hidden rounded-[var(--radius-panel)] bg-bg-muted motion-panel ${
+        data-sheet-surface={frosted ? "frosted" : undefined}
+        className={`absolute ${
+          frosted
+            ? "top-[calc(var(--spacing-safe-top)+8px)] right-[calc(var(--spacing-safe-right)+8px)] bottom-[calc(var(--spacing-safe-bottom)+8px)]"
+            : "top-2 right-2 bottom-2"
+        } z-30 flex flex-col overflow-hidden rounded-[var(--radius-panel)] ${
+          frosted ? "sheet-frosted" : "bg-bg-muted"
+        } motion-panel ${
           open ? "" : "pointer-events-none translate-x-[calc(100%+12px)] opacity-0"
-        } ${pinned ? "border border-border shadow-card" : "shadow-popover"}`}
+        } ${frosted ? "" : pinned ? "border border-border shadow-card" : "shadow-popover"}`}
         style={{ width }}
         data-open={open}
         inert={!open}
@@ -89,7 +99,9 @@ export default function ReaderRightSide({
           onPointerDown={onResizePointerDown}
           className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-col-resize touch-none hover:bg-accent/30 transition-colors"
         />
-        <div className="flex h-11 shrink-0 items-stretch gap-4 bg-bg-surface pl-4 pr-1.5">
+        <div className={`flex h-11 shrink-0 items-stretch gap-4 pl-4 pr-1.5 ${
+          frosted ? "bg-transparent border-b border-border/40" : "bg-bg-surface"
+        }`}>
           <div role="tablist" aria-label={t("reader.side.rightViews")} className="relative flex items-stretch gap-4">
             {/* The underline, sliding between the two tabs. */}
             <SlidingIndicator

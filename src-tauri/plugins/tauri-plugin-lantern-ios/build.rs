@@ -25,12 +25,13 @@ const COMMANDS: &[&str] = &[
     "sync_settings_nav_bar",
     // N9: iPadOS 26 top floating tab bar & accessory chrome.
     "sync_ipad_chrome",
-    // Reader native chrome (top bar & bottom tray).
+    // Reader native chrome (top bar, bottom tray, and native panels).
     "sync_reader_chrome",
+    "sync_reader_toc_sheet",
+    "sync_reader_typography_sheet",
+    "sync_reader_ai_header",
 ];
 
 fn main() {
-    tauri_plugin::Builder::new(COMMANDS)
-        .ios_path("ios")
-        .build();
+    tauri_plugin::Builder::new(COMMANDS).ios_path("ios").build();
 }

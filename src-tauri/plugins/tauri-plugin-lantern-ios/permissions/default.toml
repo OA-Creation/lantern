@@ -19,4 +19,7 @@ permissions = [
   "allow-sync-settings-nav-bar",
   "allow-sync-ipad-chrome",
   "allow-sync-reader-chrome",
+  "allow-sync-reader-toc-sheet",
+  "allow-sync-reader-typography-sheet",
+  "allow-sync-reader-ai-header",
 ]

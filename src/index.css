@@ -602,14 +602,15 @@
       0 0 0 0.5px var(--glass-rim),
       var(--shadow-context);
   }
-  /* Keep reading view visually identical to main: new Tier-2 sheet frost never
-     applies inside `[data-reader-shell]`, and existing reader `.surface-panel` /
-     `.surface-menu` / `.surface-palette` styles (including 30px menu blur) stay
-     untouched. */
+  /* Non-iOS readers (Mac, Windows, Linux, Android) keep Web bottom sheets as
+     solid opaque paper; iOS/iPadOS (`data-native-chrome="true"`) allows summoned
+     reader panels (AI, Search, Traces) to wear frosted glass matching the native
+     Liquid Glass reader bars (maple 2026-12-15). Existing `.surface-panel` /
+     `.surface-menu` / `.surface-palette` (30px menu blur) stay untouched. */
   [data-reader-shell] {
     --menu-filter: blur(30px) saturate(180%);
   }
-  [data-reader-shell] :is(.sheet-frosted, [data-sheet-surface]) {
+  :root:not([data-native-chrome="true"]) [data-reader-shell] :is(.sheet-frosted, [data-sheet-surface]) {
     background-color: var(--color-bg-surface);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;

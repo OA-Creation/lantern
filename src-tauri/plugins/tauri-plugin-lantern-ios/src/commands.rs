@@ -53,10 +53,7 @@ pub(crate) async fn set_overlay_suppression<R: Runtime>(
 }
 
 #[command]
-pub(crate) async fn set_pinch_enabled<R: Runtime>(
-    app: AppHandle<R>,
-    enabled: bool,
-) -> Result<()> {
+pub(crate) async fn set_pinch_enabled<R: Runtime>(app: AppHandle<R>, enabled: bool) -> Result<()> {
     app.lantern_ios()
         .set_pinch_enabled(SetPinchEnabledPayload { enabled })
         .await
@@ -293,4 +290,30 @@ pub(crate) async fn sync_reader_chrome<R: Runtime>(
             actions: actions.unwrap_or_default(),
         })
         .await
+}
+
+#[command]
+pub(crate) async fn sync_reader_toc_sheet<R: Runtime>(
+    app: AppHandle<R>,
+    payload: SyncReaderTocSheetPayload,
+) -> Result<()> {
+    app.lantern_ios().sync_reader_toc_sheet(payload).await
+}
+
+#[command]
+pub(crate) async fn sync_reader_typography_sheet<R: Runtime>(
+    app: AppHandle<R>,
+    payload: SyncReaderTypographySheetPayload,
+) -> Result<()> {
+    app.lantern_ios()
+        .sync_reader_typography_sheet(payload)
+        .await
+}
+
+#[command]
+pub(crate) async fn sync_reader_ai_header<R: Runtime>(
+    app: AppHandle<R>,
+    payload: SyncReaderAiHeaderPayload,
+) -> Result<()> {
+    app.lantern_ios().sync_reader_ai_header(payload).await
 }

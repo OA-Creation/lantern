@@ -295,10 +295,12 @@
       await hold(`${prefix}-reader-zero-glass`);
 
       check(
-        `${prefix}: reader enforces zero-glass redline (all native chrome hidden)`,
+        `${prefix}: reader enforces zero-glass while menu is hidden (all native chrome & reader bars hidden)`,
         Boolean(
           readerInspect?.mode === "reader" &&
             readerInspect?.readerZeroGlassEnforced === true &&
+            !readerInspect?.readerChromeVisible &&
+            !readerInspect?.readerSheetVisible &&
             !readerInspect?.tabBar?.visible &&
             !readerInspect?.navBar?.visible &&
             !readerInspect?.toolbar?.visible &&

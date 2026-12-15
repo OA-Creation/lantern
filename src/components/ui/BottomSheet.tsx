@@ -607,7 +607,13 @@ export default function BottomSheet({
 
   const closing = !open && present;
   const showCloseShield = shouldShowSheetCloseShield({ coarsePointer, closing, shieldHolding });
-  const surfaceKind = resolveSheetSurface({ inline, inReaderHost: host !== null });
+  const allowReaderFrost = typeof document !== "undefined"
+    && document.documentElement?.dataset?.nativeChrome === "true";
+  const surfaceKind = resolveSheetSurface({
+    inline,
+    inReaderHost: host !== null,
+    allowReaderFrost,
+  });
   const heightClass = detents
     ? detent === "full" ? "h-[calc(100%-var(--spacing-safe-top)-12px)]" : "h-[55%]"
     : "max-h-[85vh]";

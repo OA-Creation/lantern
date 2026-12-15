@@ -265,6 +265,217 @@ export interface SyncReaderChromePayload {
   actions: ReaderChromeActionPayload[];
 }
 
+export interface ReaderTocItemPayload {
+  title: string;
+  page: number;
+  depth: number;
+  disabled?: boolean;
+  hasChildren?: boolean;
+  expanded?: boolean;
+}
+
+export interface SyncReaderTocSheetPayload {
+  open: boolean;
+  title: string;
+  countLabel: string;
+  bookTitle: string;
+  chapterTitle: string;
+  progressText: string;
+  progressFraction: number;
+  currentPage: number;
+  items: ReaderTocItemPayload[];
+  closeLabel: string;
+  emptyLabel: string;
+}
+
+export interface ReaderSelectOptionPayload {
+  value: string;
+  label: string;
+  disabled?: boolean;
+}
+
+export interface ReaderThemeOptionPayload {
+  id: string;
+  label: string;
+  fillHex: string;
+  isDark?: boolean;
+}
+
+export interface SyncReaderTypographySheetPayload {
+  open: boolean;
+  title: string;
+  closeLabel: string;
+  hasBookId: boolean;
+  onlyThisBook: boolean;
+  onlyThisBookLabel: string;
+  onlyThisBookHint: string;
+  supportsContinuousScroll: boolean;
+  supportsReflowSettings: boolean;
+  supportsWordMarkers: boolean;
+  readingMode: "paginated" | "scrolling";
+  readingModeLabel: string;
+  pageTurningLabel: string;
+  scrollingLabel: string;
+  showPageColumns: boolean;
+  pageColumns: 1 | 2;
+  pageLayoutLabel: string;
+  singlePageLabel: string;
+  twoPagesLabel: string;
+  singlePageHint: string;
+  flowMenuLabel: string;
+  flowMenuValue: string;
+  flowMenuOptions: ReaderSelectOptionPayload[];
+  fontSize: number;
+  fontSizeMin: number;
+  fontSizeMax: number;
+  fontSizeStep: number;
+  theme: string;
+  themes: ReaderThemeOptionPayload[];
+  fontSectionLabel: string;
+  latinFontLabel: string;
+  latinFont: string;
+  latinFontOptions: ReaderSelectOptionPayload[];
+  cjkFontLabel: string;
+  cjkFont: string;
+  cjkFontOptions: ReaderSelectOptionPayload[];
+  layoutSectionLabel: string;
+  lineSpacingLabel: string;
+  lineSpacingAuto: boolean;
+  lineSpacingValue: number;
+  lineSpacingAutoLabel: string;
+  lineSpacingAutoHint: string;
+  charSpacingLabel: string;
+  charSpacing: number;
+  wordSpacingLabel: string;
+  wordSpacing: number;
+  marginsLabel: string;
+  margins: number;
+  paragraphSectionLabel: string;
+  justifyLabel: string;
+  justifyHint: string;
+  textJustification: boolean;
+  paragraphSpacingLabel: string;
+  paragraphSpacing: string;
+  paragraphSpacingOptions: ReaderSelectOptionPayload[];
+  firstLineIndentLabel: string;
+  firstLineIndentHint: string;
+  firstLineIndent: boolean;
+  paragraphExclusiveHint: string;
+  wordMarkersSectionLabel: string;
+  lookupMarkersLabel: string;
+  showLookupMarkers: boolean;
+  newVocabMarkersLabel: string;
+  showNewVocabMarkers: boolean;
+  learningMarkersLabel: string;
+  showLearningMarkers: boolean;
+  learningSectionLabel: string;
+  passiveVocabLabel: string;
+  passiveVocabHint: string;
+  passiveVocabEnabled: boolean;
+  passiveVocabAvailable: boolean;
+  passiveVocabSettingsLabel: string;
+  chapterEndHintLabel: string;
+  chapterEndHintDesc: string;
+  chapterEndReviewHint: boolean;
+  overrideCount: number;
+  overrideSectionLabel: string;
+  overrideManageHint: string;
+  promoteLabel: string;
+  canPromote: boolean;
+  restoreAllLabel: string;
+  canRestore: boolean;
+  scopeBusy: boolean;
+  undoLabel: string;
+  undoButtonLabel: string;
+  canClearLookupMarks: boolean;
+  clearLookupMarksLabel: string;
+  clearLookupMarksConfirm: string;
+  clearLookupMarksActionLabel: string;
+  cancelLabel: string;
+}
+
+export interface ReaderAiChatItemPayload {
+  id: string;
+  title: string;
+  subtitle?: string;
+  active?: boolean;
+}
+
+export interface SyncReaderAiHeaderPayload {
+  open: boolean;
+  title: string;
+  titling: boolean;
+  titlingLabel: string;
+  newChatLabel: string;
+  moreLabel: string;
+  closeLabel: string;
+  chats: ReaderAiChatItemPayload[];
+  noChatsLabel: string;
+  deleteChatLabel: string;
+  canRename: boolean;
+  renameLabel: string;
+  renameConfirmLabel: string;
+  cancelLabel: string;
+  scope: string;
+  scopeLabel: string;
+  scopeOptions: ReaderSelectOptionPayload[];
+  spoilerGuardLabel: string;
+  spoilerGuardEnabled: boolean;
+  canPrepareOverview: boolean;
+  prepareOverviewLabel: string;
+  prepareOverviewDisabled: boolean;
+  indexManagerLabel: string;
+  canOpenIndex: boolean;
+  showCloseButton: boolean;
+}
+
+export interface ReaderTocActionEvent {
+  kind: "navigate" | "toggleExpand" | "dismiss";
+  page?: number | null;
+}
+
+export interface ReaderSettingsActionEvent {
+  kind:
+    | "patch"
+    | "toggleScope"
+    | "passiveVocab"
+    | "openPassiveVocabSettings"
+    | "promoteOverrides"
+    | "restoreOverrides"
+    | "undoScope"
+    | "clearLookupMarks"
+    | "dismiss";
+  key?: string | null;
+  stringValue?: string | null;
+  numberValue?: number | null;
+  boolValue?: boolean | null;
+}
+
+export interface ReaderAiHeaderActionEvent {
+  kind:
+    | "selectChat"
+    | "deleteChat"
+    | "newChat"
+    | "renameChat"
+    | "setScope"
+    | "toggleSpoilerGuard"
+    | "prepareOverview"
+    | "openIndex"
+    | "close";
+  chatId?: string | null;
+  value?: string | null;
+}
+
+export interface NativeReaderSheetFrameMessage {
+  id: "ai";
+  visible: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  alpha?: number;
+}
+
 // ── Native -> JS Events ──────────────────────────────────────────────────
 
 export interface NativeChromeEventMap {
@@ -278,6 +489,9 @@ export interface NativeChromeEventMap {
   toolbarAction: { kind: string };
   readerChromeAction: { actionId: string };
   readerScrubberCommit: { fraction: number };
+  readerTocAction: ReaderTocActionEvent;
+  readerSettingsAction: ReaderSettingsActionEvent;
+  readerAiHeaderAction: ReaderAiHeaderActionEvent;
 }
 
 // ── High-Frequency 120 Hz Gesture Channel ────────────────────────────────

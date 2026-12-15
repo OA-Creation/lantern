@@ -77,6 +77,7 @@ public final class NativeChromeCoordinator: NSObject {
     "NativeSettingsNavBarModule",
     "NativeIPadChromeModule",
     "NativeReaderChromeModule",
+    "NativeReaderPanelsModule",
     "PageTurnOverlay",
     "NativeBookTransitionOverlay",
   ]

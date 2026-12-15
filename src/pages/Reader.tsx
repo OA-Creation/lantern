@@ -220,6 +220,7 @@ import { supportsContinuousReadAloud } from "../components/continuous-read-aloud
 import { platform } from "../services/platform";
 import {
   buildNativeReaderChromePayload,
+  closeAllNativeReaderPanelsImmediate,
   cssColorToHex,
   hideNativeReaderChromeImmediate,
   isNativeChromeActive,
@@ -229,6 +230,10 @@ import {
   subscribeNativeReaderScrubberCommit,
   syncNativeReaderChrome,
 } from "../services/native-ios-chrome";
+import {
+  NativeReaderTocBridge,
+  NativeReaderTypographyBridge,
+} from "./reader/NativeReaderPanelBridges";
 import { resolveWideReaderHeaderBoxClass, TOP_INSET_SLIM as TOP_INSET } from "../utils/top-inset";
 import Spinner from "../components/ui/Spinner";
 import { markShelfAutoStatusSeen } from "../hooks/useShelfAutoStatus";
@@ -362,6 +367,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    */
   const leaveReader = useCallback(() => {
     hideNativeReaderChromeImmediate();
+    closeAllNativeReaderPanelsImmediate();
     const idx = (window.history.state as { idx?: number } | null)?.idx;
     if (typeof idx === "number" && idx > 0) void navigate(-1);
     else void navigate("/");
@@ -3505,6 +3511,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       onPin={() => pinSide("right")}
       onClose={() => setSidePanel(null)}
       onResizePointerDown={handlePanelResizePointerDown}
+      frosted={useNativeReaderChrome}
     >
       {panel}
     </ReaderRightSide>
@@ -3716,11 +3723,23 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           }}
         />
       )}
-      {/* Invisible overlay to close popovers when clicking anywhere */}
+      {/* Invisible overlay to close popovers when clicking anywhere.
+          With native iOS Aa sheet (`largestUndimmedDetentIdentifier = .medium`),
+          consume touch taps on `click` so dismissing over visible prose never
+          falls through to word lookup. */}
       {settingsOpen && (
         <div
           className="fixed inset-0 z-40"
-          onPointerDown={(e) => { e.preventDefault(); setSettingsOpen(false); }}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!useNativeReaderChrome) setSettingsOpen(false);
+          }}
+          onClick={useNativeReaderChrome ? (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setSettingsOpen(false);
+          } : undefined}
         />
       )}
       {/* Header */}
@@ -4003,28 +4022,50 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         {/* Outside the width branch on purpose. Below the breakpoint the
             typography controls are a full-screen sheet reached from the raised
             chrome, so they have to stay mounted even though the toolbar that
-            anchors them on desktop is not rendered. */}
-        <ReaderSettings
-          open={settingsOpen}
-          onClose={closeReaderSettings}
-          anchorRef={settingsAnchorRef}
-          measureTextRect={measureReaderTextRect}
-          settings={readerSettings}
-          globalSettings={globalReaderSettings}
-          onSettingsChange={handleReaderSettingsChange}
-          capabilities={capabilities}
-          passiveVocab={passiveVocab}
-          passiveVocabAvailable={passiveVocabAvailable}
-          onPassiveVocabChange={handlePassiveVocabChange}
-          onOpenPassiveVocabSettings={openPassiveVocabSettings}
-          bookId={bookId}
-          bookOverrides={bookOverrides}
-          onRestoreBookOverrides={restoreBookOverrides}
-          onUndoRestoreBookOverrides={undoRestoreBookOverrides}
-          onPromoteBookOverrides={promoteBookOverrides}
-          onUndoPromoteBookOverrides={undoPromoteBookOverrides}
-          onClearLookupMarks={bookId ? clearLookupMarks : undefined}
-        />
+            anchors them on desktop is not rendered. On iOS/iPadOS with native
+            reader chrome, Swift presents the native Liquid Glass Aa sheet. */}
+        {useNativeReaderChrome ? (
+          <NativeReaderTypographyBridge
+            open={settingsOpen}
+            onClose={closeReaderSettings}
+            settings={readerSettings}
+            onSettingsChange={handleReaderSettingsChange}
+            capabilities={capabilities}
+            passiveVocab={passiveVocab}
+            passiveVocabAvailable={passiveVocabAvailable}
+            onPassiveVocabChange={handlePassiveVocabChange}
+            onOpenPassiveVocabSettings={openPassiveVocabSettings}
+            bookId={bookId}
+            bookOverrides={bookOverrides}
+            onRestoreBookOverrides={restoreBookOverrides}
+            onUndoRestoreBookOverrides={undoRestoreBookOverrides}
+            onPromoteBookOverrides={promoteBookOverrides}
+            onUndoPromoteBookOverrides={undoPromoteBookOverrides}
+            onClearLookupMarks={bookId ? clearLookupMarks : undefined}
+          />
+        ) : (
+          <ReaderSettings
+            open={settingsOpen}
+            onClose={closeReaderSettings}
+            anchorRef={settingsAnchorRef}
+            measureTextRect={measureReaderTextRect}
+            settings={readerSettings}
+            globalSettings={globalReaderSettings}
+            onSettingsChange={handleReaderSettingsChange}
+            capabilities={capabilities}
+            passiveVocab={passiveVocab}
+            passiveVocabAvailable={passiveVocabAvailable}
+            onPassiveVocabChange={handlePassiveVocabChange}
+            onOpenPassiveVocabSettings={openPassiveVocabSettings}
+            bookId={bookId}
+            bookOverrides={bookOverrides}
+            onRestoreBookOverrides={restoreBookOverrides}
+            onUndoRestoreBookOverrides={undoRestoreBookOverrides}
+            onPromoteBookOverrides={promoteBookOverrides}
+            onUndoPromoteBookOverrides={undoPromoteBookOverrides}
+            onClearLookupMarks={bookId ? clearLookupMarks : undefined}
+          />
+        )}
       </header>
       </div>
 
@@ -4045,9 +4086,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         )}
         {isNarrow ? (
           <>
-            <BottomSheet {...narrowSheetProps("toc")}>
-              <div className="min-h-0 flex-1">{tocPanel("column")}</div>
-            </BottomSheet>
+            {!useNativeReaderChrome && (
+              <BottomSheet {...narrowSheetProps("toc")}>
+                <div className="min-h-0 flex-1">{tocPanel("column")}</div>
+              </BottomSheet>
+            )}
             {supportsSearch && bookId && (
               <BottomSheet {...narrowSheetProps("search")}>
                 <div className="min-h-0 flex-1">{searchPanel("column", bookId)}</div>
@@ -4059,15 +4102,20 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             liveStore={liveStore}
             chapters={chapters}
             sectionFractions={sectionFractions}
-            side={sides.left}
+            side={useNativeReaderChrome && sides.left.view === "toc"
+              ? { mode: "closed", view: "search" }
+              : sides.left}
             textArea={readerViewportEl}
             footerArea={silentFooterEl}
             textBox={spineTextBox}
-            slotWidth={slotWidth(sides.left, LEFT_CARD_WIDTH, false)}
+            slotWidth={useNativeReaderChrome && sides.left.view === "toc"
+              ? 0
+              : slotWidth(sides.left, LEFT_CARD_WIDTH, false)}
             slotRef={leftSlotRef}
             chapterCount={tocChapterCount}
             canSearch={Boolean(supportsSearch && bookId)}
             peekOnHover={edgePeek}
+            frosted={useNativeReaderChrome}
             onPeek={peekLeftSide}
             onEndPeek={endLeftPeek}
             onPin={() => pinSide("left")}
@@ -4081,7 +4129,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             }}
           >
             {/* Both stay mounted, so a search survives a look at the TOC. */}
-            <div className={tocCardOpen ? "h-full" : "hidden"}>{tocPanel("card")}</div>
+            {!useNativeReaderChrome && (
+              <div className={tocCardOpen ? "h-full" : "hidden"}>{tocPanel("card")}</div>
+            )}
             {supportsSearch && bookId && (
               <div className={searchCardOpen ? "h-full" : "hidden"}>{searchPanel("card", bookId)}</div>
             )}
@@ -4415,6 +4465,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   onLookupWord={lookupWordInPanel}
                   onSelectText={openPanelSelectionMenu}
                   onStreamingChange={setAiStreaming}
+                  nativeHeader={useNativeReaderChrome}
+                  showNativeCloseButton={isNarrow}
+                  onNativeClose={() => setSidePanel(null)}
                 />
               </div>
             </div>
@@ -4477,30 +4530,48 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       )}
 
       {useNativeReaderChrome ? (
-        <NativeReaderChromeBridge
-          liveStore={liveStore}
-          readoutStore={readoutStore}
-          bookTitle={book.title}
-          bookFormat={book.format}
-          currentChapterTitle={currentChapterTitle}
-          sidePanel={sidePanel}
-          supportsScrubber={supportsScrubber}
-          scrubberTicks={scrubberTicks}
-          onScrubberCommit={handleScrubberCommit}
-          readingMode={readerSettings.readingMode}
-          readerSettingsFlags={progressReadoutSettings}
-          totalChars={readoutTotalChars}
-          onCycleProgressReadout={cycleProgressReadoutMode}
-          zoom={zoom}
-          onZoomIn={() => handleZoom(10)}
-          onZoomOut={() => handleZoom(-10)}
-          onZoomFit={handleZoomFit}
-          chromeActions={chromeActions}
-          openMainLibrary={openMainLibrary}
-          onLeaveReader={leaveReader}
-          onCloseChrome={() => setChromeOpen(false)}
-          onToggleAiPanel={toggleAiPanel}
-        />
+        <>
+          <NativeReaderChromeBridge
+            liveStore={liveStore}
+            readoutStore={readoutStore}
+            bookTitle={book.title}
+            bookFormat={book.format}
+            currentChapterTitle={currentChapterTitle}
+            sidePanel={sidePanel}
+            supportsScrubber={supportsScrubber}
+            scrubberTicks={scrubberTicks}
+            onScrubberCommit={handleScrubberCommit}
+            readingMode={readerSettings.readingMode}
+            readerSettingsFlags={progressReadoutSettings}
+            totalChars={readoutTotalChars}
+            onCycleProgressReadout={cycleProgressReadoutMode}
+            zoom={zoom}
+            onZoomIn={() => handleZoom(10)}
+            onZoomOut={() => handleZoom(-10)}
+            onZoomFit={handleZoomFit}
+            chromeActions={chromeActions}
+            openMainLibrary={openMainLibrary}
+            onLeaveReader={leaveReader}
+            onCloseChrome={() => setChromeOpen(false)}
+            onToggleAiPanel={toggleAiPanel}
+          />
+          <NativeReaderTocBridge
+            open={tocOpen}
+            onClose={() => setTocOpen(false)}
+            chapters={tocChapters}
+            currentPage={currentChapterIndex + 1}
+            onNavigate={handleTocNavigate}
+            bookId={bookId}
+            bookTitle={book.title}
+            currentChapterTitle={currentChapterTitle}
+            savedState={tocSavedState}
+            liveStore={liveStore}
+            readoutStore={readoutStore}
+            supportsScrubber={supportsScrubber}
+            readerSettingsFlags={progressReadoutSettings}
+            totalChars={readoutTotalChars}
+          />
+        </>
       ) : isNarrow ? (
         <NarrowRaisedChrome
           liveStore={liveStore}
@@ -5353,6 +5424,9 @@ const ReaderAiPanelSlot = memo(function ReaderAiPanelSlot({
   onLookupWord,
   onSelectText,
   onStreamingChange,
+  nativeHeader = false,
+  showNativeCloseButton = true,
+  onNativeClose,
 }: {
   liveStore: ReaderLiveStore;
   active: boolean;
@@ -5374,6 +5448,9 @@ const ReaderAiPanelSlot = memo(function ReaderAiPanelSlot({
   onLookupWord: (event: ReactMouseEvent<HTMLElement>) => void;
   onSelectText: (source: PanelSelectionSource) => void;
   onStreamingChange: (streaming: boolean) => void;
+  nativeHeader?: boolean;
+  showNativeCloseButton?: boolean;
+  onNativeClose?: () => void;
 }) {
   // While the AI panel is hidden, skip subscribing to per-page location ticks
   // so page turns never re-render the panel; opening it immediately reads the
@@ -5416,6 +5493,9 @@ const ReaderAiPanelSlot = memo(function ReaderAiPanelSlot({
       // Last page of a chapter (pages count from 1; a one-page
       // section such as a cover is not a chapter's end).
       atChapterEnd={atChapterEnd}
+      nativeHeader={nativeHeader}
+      showNativeCloseButton={showNativeCloseButton}
+      onNativeClose={onNativeClose}
     />
   );
 });
@@ -6000,6 +6080,7 @@ const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
       stopAction?.();
       stopScrubber?.();
       hideNativeReaderChromeImmediate();
+      closeAllNativeReaderPanelsImmediate();
     };
   }, []);
 
