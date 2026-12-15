@@ -769,6 +769,7 @@ pub fn run() {
             // Fill in the file hash of books imported before it was kept
             // (migration 018), so the same file opened again finds them.
             commands::books::spawn_source_hash_backfill(app.state::<Db>().inner().clone());
+            ai::grounding::index::schedule_fts_rebuild(app.handle().clone());
             credential_sync::spawn(app.handle().clone());
 
             // Boot the sync engine on a background thread. Everything

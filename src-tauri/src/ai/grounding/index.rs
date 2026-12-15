@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -6,12 +7,14 @@ use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 use super::chunk::chunk_sections;
-use super::segment::{segment_for_fts, SegmentMode};
-use super::source::{extract_source_text, is_readable_format, resolve_grounding_source, BookSource};
+use super::segment::{informative_section_title, segment_for_fts, SegmentMode};
+use super::source::{
+    extract_source_text, is_readable_format, resolve_grounding_source, BookSource,
+};
 use super::INDEX_VERSION;
 use crate::background_jobs::{BackgroundJobs, JobKind, Priority};
 use crate::commands::books::source_sha256;
-use crate::db::Db;
+use crate::db::{ConnMutex, Db};
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -230,44 +233,301 @@ fn record_state(
 /// search index is stale", and acting on it rebuilds `book_chunks_fts` from
 /// the chunks already on disk: no extraction, no network, no spend. Reach
 /// for this one whenever the chunk text itself is still good.
-const FTS_VERSION: i64 = 1;
+const FTS_VERSION: i64 = 2;
 
-/// Re-segment `book_chunks_fts` from `book_chunks` when the index shape has
-/// moved on. Reads `book_chunks`; never writes it.
-///
-/// The steady-state cost is one primary-key lookup — the version matches and
-/// the function returns. It runs the rebuild once per schema bump, on the
-/// first retrieval after it, for the whole library at once rather than book
-/// by book: `book_id` is UNINDEXED in FTS5, so "does this book have rows?"
-/// is a full scan of the index, and asking it per book would cost more than
-/// the one-time rebuild it is trying to avoid.
-pub(crate) fn ensure_fts_current(conn: &mut Connection) -> AppResult<()> {
-    let stored: Option<i64> = conn
+/// Database instances whose `fts_rebuild_state` is already confirmed at
+/// `FTS_VERSION`. Keeping `Weak<ConnMutex>` guarantees an address cannot be
+/// reused while its entry lives here (no ABA across dropped test DBs), and
+/// steady-state lookups never touch SQLite or the write lock.
+static FTS_CURRENT_DBS: RwLock<Vec<Weak<ConnMutex>>> = RwLock::new(Vec::new());
+
+/// Per-book locks serializing on-demand (`ensure_book_fts_current`) and
+/// background (`ensure_fts_current_for_db`) FTS rebuilds of the same book.
+/// Different books never wait on each other, so a foreground question on one
+/// book never blocks behind a whole-library rebuild working on other books.
+static FTS_BOOK_LOCKS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
+
+fn is_db_fts_cached_current(db: &Db) -> bool {
+    let entries = FTS_CURRENT_DBS
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let target = Arc::as_ptr(&db.conn);
+    entries
+        .iter()
+        .any(|weak| weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), target))
+}
+
+fn mark_db_fts_current(db: &Db) {
+    let mut entries = FTS_CURRENT_DBS
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner());
+    entries.retain(|weak| weak.strong_count() > 0);
+    let target = Arc::as_ptr(&db.conn);
+    if !entries
+        .iter()
+        .any(|weak| std::ptr::eq(weak.as_ptr(), target))
+    {
+        entries.push(Arc::downgrade(&db.conn));
+    }
+}
+
+fn book_fts_lock(book_id: &str) -> Arc<Mutex<()>> {
+    let mut map = FTS_BOOK_LOCKS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    Arc::clone(
+        map.get_or_insert_with(HashMap::new)
+            .entry(book_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+fn stored_fts_version(conn: &Connection) -> AppResult<Option<i64>> {
+    conn.query_row(
+        "SELECT fts_version FROM fts_rebuild_state WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(AppError::from)
+}
+
+fn book_title_for(conn: &Connection, book_id: &str) -> AppResult<String> {
+    Ok(conn
         .query_row(
-            "SELECT fts_version FROM fts_rebuild_state WHERE id = 1",
-            [],
-            |row| row.get(0),
+            "SELECT title FROM books WHERE id = ?1",
+            params![book_id],
+            |row| row.get::<_, String>(0),
         )
-        .optional()?;
-    if stored == Some(FTS_VERSION) {
+        .optional()?
+        .unwrap_or_default())
+}
+
+fn segmented_title(section_title: Option<&str>, book_title: &str) -> String {
+    informative_section_title(section_title, book_title)
+        .map(|title| segment_for_fts(&title, SegmentMode::Index))
+        .unwrap_or_default()
+}
+
+struct FtsRebuildChunk {
+    id: String,
+    book_id: String,
+    text: String,
+    context_line: Option<String>,
+    section_title: Option<String>,
+    book_title: String,
+}
+
+/// Rebuild only the chunks of `book_id` whose `fts_rowid IS NULL`, segmenting
+/// outside the write lock and committing in `WRITE_BATCH`-sized transactions
+/// with `yield_to_waiters` between batches.
+fn rebuild_book_fts_missing(db: &Db, book_id: &str) -> AppResult<usize> {
+    let book_lock = book_fts_lock(book_id);
+    let _guard = book_lock
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+
+    let missing: Vec<FtsRebuildChunk> = {
+        let conn = db.reader();
+        let book_title = book_title_for(&conn, book_id)?;
+        let mut statement = conn.prepare(
+            "SELECT id, text, context_line, section_title
+             FROM book_chunks
+             WHERE book_id = ?1 AND fts_rowid IS NULL
+             ORDER BY chunk_index",
+        )?;
+        let rows = statement
+            .query_map(params![book_id], |row| {
+                Ok(FtsRebuildChunk {
+                    id: row.get(0)?,
+                    book_id: book_id.to_string(),
+                    text: row.get(1)?,
+                    context_line: row.get(2)?,
+                    section_title: row.get(3)?,
+                    book_title: book_title.clone(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    if missing.is_empty() {
+        return Ok(0);
+    }
+
+    let prepared: Vec<(String, String, String, String)> = missing
+        .iter()
+        .map(|chunk| {
+            (
+                chunk.id.clone(),
+                segment_for_fts(&chunk.text, SegmentMode::Index),
+                chunk
+                    .context_line
+                    .as_deref()
+                    .map(|context| segment_for_fts(context, SegmentMode::Index))
+                    .unwrap_or_default(),
+                segmented_title(chunk.section_title.as_deref(), &chunk.book_title),
+            )
+        })
+        .collect();
+
+    let mut rebuilt = 0usize;
+    for batch in prepared.chunks(WRITE_BATCH) {
+        in_write_batch(db, |transaction| {
+            for (id, seg_text, seg_context, seg_title) in batch {
+                let rowid =
+                    insert_fts_row(transaction, id, book_id, seg_text, seg_context, seg_title)?;
+                let updated = transaction.execute(
+                    "UPDATE book_chunks SET fts_rowid = ?1 WHERE id = ?2 AND fts_rowid IS NULL",
+                    params![rowid, id],
+                )?;
+                if updated == 0 {
+                    // Chunk was deleted or indexed concurrently; undo the insert
+                    // so `book_chunks_fts` never accumulates duplicate or orphan rows.
+                    transaction.execute(
+                        "DELETE FROM book_chunks_fts WHERE rowid = ?1",
+                        params![rowid],
+                    )?;
+                } else {
+                    rebuilt += 1;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(rebuilt)
+}
+
+/// Ensure this one book has current FTS rows before a foreground query reads
+/// it. Steady-state cost is an in-memory check (no DB lock). During an
+/// upgrade window before the startup background rebuild finishes, this
+/// rebuilds only `book_id` (~tens of milliseconds) so the reader never sees a
+/// 0-hit window and never waits for the rest of the library.
+pub(crate) fn ensure_book_fts_current(db: &Db, book_id: &str) -> AppResult<()> {
+    if is_db_fts_cached_current(db) {
+        return Ok(());
+    }
+    if stored_fts_version(&db.reader())? == Some(FTS_VERSION) {
+        mark_db_fts_current(db);
+        return Ok(());
+    }
+    rebuild_book_fts_missing(db, book_id)?;
+    Ok(())
+}
+
+/// Ensure the whole library's FTS index is rebuilt at `FTS_VERSION`, reading
+/// one book at a time and committing in `WRITE_BATCH` chunks with
+/// `yield_to_waiters` between batches. Safe to run concurrently with
+/// `ensure_book_fts_current` and `ensure_index`.
+pub(crate) fn ensure_fts_current_for_db(db: &Db) -> AppResult<()> {
+    if is_db_fts_cached_current(db) {
+        return Ok(());
+    }
+    if stored_fts_version(&db.reader())? == Some(FTS_VERSION) {
+        mark_db_fts_current(db);
         return Ok(());
     }
 
     log::info!("grounding: rebuilding the full-text index at version {FTS_VERSION}");
-    let chunks: Vec<(String, String, String, Option<String>)> = conn
-        .prepare("SELECT id, book_id, text, context_line FROM book_chunks")?
+    let book_ids: Vec<String> = {
+        let conn = db.reader();
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT book_id FROM book_chunks WHERE fts_rowid IS NULL ORDER BY book_id",
+        )?;
+        let rows = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    let mut total_rebuilt = 0usize;
+    for book_id in &book_ids {
+        total_rebuilt += rebuild_book_fts_missing(db, book_id)?;
+    }
+
+    let mut completed = false;
+    in_write_batch(db, |transaction| {
+        let remaining: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM book_chunks WHERE fts_rowid IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if remaining == 0 {
+            transaction.execute(
+                "INSERT INTO fts_rebuild_state (id, fts_version) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET fts_version = excluded.fts_version",
+                params![FTS_VERSION],
+            )?;
+            completed = true;
+        }
+        Ok(())
+    })?;
+
+    if completed {
+        mark_db_fts_current(db);
+        if let Some(map) = FTS_BOOK_LOCKS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_mut()
+        {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        log::info!(
+            "grounding: full-text index rebuilt over {total_rebuilt} chunks across {} books",
+            book_ids.len()
+        );
+    }
+    Ok(())
+}
+
+/// Re-segment `book_chunks_fts` from `book_chunks` on a single connection when
+/// the index shape has moved on. Reads `book_chunks` (preserving paid
+/// `context_line` values) and updates `fts_rowid`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn ensure_fts_current(conn: &mut Connection) -> AppResult<()> {
+    if stored_fts_version(conn)? == Some(FTS_VERSION) {
+        return Ok(());
+    }
+
+    log::info!("grounding: rebuilding the full-text index at version {FTS_VERSION}");
+    let chunks: Vec<FtsRebuildChunk> = conn
+        .prepare(
+            "SELECT c.id, c.book_id, c.text, c.context_line, c.section_title, COALESCE(b.title, '')
+             FROM book_chunks c
+             LEFT JOIN books b ON b.id = c.book_id",
+        )?
         .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok(FtsRebuildChunk {
+                id: row.get(0)?,
+                book_id: row.get(1)?,
+                text: row.get(2)?,
+                context_line: row.get(3)?,
+                section_title: row.get(4)?,
+                book_title: row.get(5)?,
+            })
         })?
         .collect::<Result<_, _>>()?;
 
     let transaction = conn.transaction()?;
     transaction.execute("DELETE FROM book_chunks_fts", [])?;
-    for (id, book_id, text, context_line) in &chunks {
-        let rowid = insert_fts_row(&transaction, id, book_id, text, context_line.as_deref())?;
+    for chunk in &chunks {
+        let seg_text = segment_for_fts(&chunk.text, SegmentMode::Index);
+        let seg_context = chunk
+            .context_line
+            .as_deref()
+            .map(|context| segment_for_fts(context, SegmentMode::Index))
+            .unwrap_or_default();
+        let seg_title = segmented_title(chunk.section_title.as_deref(), &chunk.book_title);
+        let rowid = insert_fts_row(
+            &transaction,
+            &chunk.id,
+            &chunk.book_id,
+            &seg_text,
+            &seg_context,
+            &seg_title,
+        )?;
         transaction.execute(
             "UPDATE book_chunks SET fts_rowid = ?1 WHERE id = ?2",
-            params![rowid, id],
+            params![rowid, &chunk.id],
         )?;
     }
     transaction.execute(
@@ -283,25 +543,20 @@ pub(crate) fn ensure_fts_current(conn: &mut Connection) -> AppResult<()> {
     Ok(())
 }
 
-/// Write one chunk's row into the full-text index and hand back its rowid,
-/// which is how `book_chunks` addresses it later. A chunk with no context
-/// line yet indexes an empty second column, which simply never matches.
+/// Write one chunk's pre-segmented row into the full-text index and hand back
+/// its rowid, which is how `book_chunks` addresses it later.
 fn insert_fts_row(
     conn: &Connection,
     chunk_id: &str,
     book_id: &str,
-    text: &str,
-    context_line: Option<&str>,
+    seg_text: &str,
+    seg_context: &str,
+    seg_title: &str,
 ) -> AppResult<i64> {
-    let context = context_line.unwrap_or("");
     conn.execute(
-        "INSERT INTO book_chunks_fts (seg_text, seg_context, chunk_id, book_id) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            segment_for_fts(text, SegmentMode::Index),
-            segment_for_fts(context, SegmentMode::Index),
-            chunk_id,
-            book_id
-        ],
+        "INSERT INTO book_chunks_fts (seg_text, seg_context, seg_title, chunk_id, book_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![seg_text, seg_context, seg_title, chunk_id, book_id],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -447,13 +702,7 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
     let Some(_build) = BuildGuard::claim(book_id) else {
         return Ok(IndexStatus::Building);
     };
-    {
-        let mut conn = db
-            .conn
-            .lock()
-            .map_err(|error| AppError::Other(error.to_string()))?;
-        ensure_fts_current(&mut conn)?;
-    }
+    ensure_book_fts_current(db, book_id)?;
     let source = match resolve_grounding_source(db, book_id)? {
         BookSource::Missing => return Ok(IndexStatus::Missing),
         BookSource::Unsupported { stored_sha256 } => {
@@ -548,12 +797,14 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
 
     // Segmenting for the full-text index is the slow part of writing a chunk
     // and needs nothing from the database, so it is done before any lock.
-    let prepared: Vec<(String, String)> = chunks
+    let book_title = book_title_for(&db.reader(), book_id)?;
+    let prepared: Vec<(String, String, String)> = chunks
         .iter()
         .map(|chunk| {
             (
                 Uuid::new_v4().to_string(),
                 segment_for_fts(&chunk.text, SegmentMode::Index),
+                segmented_title(chunk.section_title.as_deref(), &book_title),
             )
         })
         .collect();
@@ -570,14 +821,14 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
     let now = crate::time::now_ms();
     for (offset, batch) in prepared.chunks(WRITE_BATCH).enumerate() {
         in_write_batch(db, |transaction| {
-            for (position, (id, segmented)) in batch.iter().enumerate() {
+            for (position, (id, segmented, seg_title)) in batch.iter().enumerate() {
                 let chunk_index = offset * WRITE_BATCH + position;
                 let chunk = &chunks[chunk_index];
                 // A freshly built chunk has no context line yet — the pass that
                 // writes them runs later and patches its own FTS row by rowid.
                 transaction.execute(
-                    "INSERT INTO book_chunks_fts (seg_text, seg_context, chunk_id, book_id) VALUES (?1, '', ?2, ?3)",
-                    params![segmented, id, book_id],
+                    "INSERT INTO book_chunks_fts (seg_text, seg_context, seg_title, chunk_id, book_id) VALUES (?1, '', ?2, ?3, ?4)",
+                    params![segmented, seg_title, id, book_id],
                 )?;
                 let fts_rowid = transaction.last_insert_rowid();
                 transaction.execute(
@@ -618,9 +869,8 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
 /// The book's chunks as they stand, by id and full-text row.
 fn stored_chunks(db: &Db, book_id: &str) -> AppResult<Vec<(String, Option<i64>)>> {
     let conn = db.reader();
-    let mut statement = conn.prepare(
-        "SELECT id, fts_rowid FROM book_chunks WHERE book_id = ?1 ORDER BY chunk_index",
-    )?;
+    let mut statement = conn
+        .prepare("SELECT id, fts_rowid FROM book_chunks WHERE book_id = ?1 ORDER BY chunk_index")?;
     let rows = statement
         .query_map(params![book_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
@@ -702,6 +952,24 @@ pub fn schedule_index<R: tauri::Runtime>(app: AppHandle<R>, book_id: String, pri
             log::warn!("grounding index failed for {book_id}: {error}");
         }
     });
+}
+
+/// Queue the one-time library-wide FTS rebuild on launch after an FTS schema
+/// bump. Steady-state cost on an already-current library is one read-pool
+/// primary-key lookup.
+pub fn schedule_fts_rebuild<R: tauri::Runtime>(app: AppHandle<R>) {
+    let db = app.state::<Db>().inner().clone();
+    let jobs = app.state::<BackgroundJobs>();
+    jobs.submit(
+        JobKind::Index,
+        "__fts_rebuild__",
+        Priority::Batch,
+        move || {
+            if let Err(error) = ensure_fts_current_for_db(&db) {
+                log::warn!("grounding: startup full-text index rebuild failed: {error}");
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -1050,7 +1318,10 @@ mod tests {
         let db = Db::init(directory.path()).unwrap();
         let converted = seed_conversion_book(&db, "converted");
 
-        assert_eq!(ensure_index(&db, "converted").unwrap(), IndexStatus::Unsupported);
+        assert_eq!(
+            ensure_index(&db, "converted").unwrap(),
+            IndexStatus::Unsupported
+        );
         assert_eq!(chunk_rows(&db, "converted"), (0, 0));
         assert_eq!(ready_source_sha256(&db, "converted").unwrap(), None);
 
@@ -1105,11 +1376,239 @@ mod tests {
             None,
             "with the switch off the converted build is no longer the current source"
         );
-        assert_eq!(ensure_index(&db, "converted").unwrap(), IndexStatus::Unsupported);
+        assert_eq!(
+            ensure_index(&db, "converted").unwrap(),
+            IndexStatus::Unsupported
+        );
         assert_eq!(chunk_rows(&db, "converted"), (0, 0));
         let conn = db.reader();
         assert!(retrieve(&conn, "converted", "lighthouse", 400, None)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn migration_095_is_reentrant_preserves_context_line_and_rebuilds_per_book_without_duplicates()
+    {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (id, title) in [
+                ("book-a", "The Adventures of Sherlock Holmes"),
+                ("book-b", "Pride and Prejudice"),
+            ] {
+                conn.execute(
+                    "INSERT INTO books (
+                         id, title, author, file_path, source_format, render_format,
+                         status, progress, created_at, updated_at
+                     ) VALUES (?1, ?2, 'Author', 'books/x.epub', 'epub', 'epub', 'reading', 50, 1, 1)",
+                    params![id, title],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO book_chunks (
+                     id, book_id, chunk_index, section_index, section_href, section_title,
+                     char_start, char_end, text, snippet, token_estimate, created_at, context_line, fts_rowid
+                 ) VALUES
+                 ('a0', 'book-a', 0, 0, 's0.xhtml', 'VII. THE ADVENTURE OF THE BLUE CARBUNCLE',
+                  NULL, NULL, 'He inspected the battered felt hat closely.', 'He inspected', 10, 1,
+                  'Sherlock Holmes examining a lost goose', 99),
+                 ('a1', 'book-a', 1, 1, 's1.xhtml', 'Chapter 1',
+                  NULL, NULL, 'The detective was running across Baker Street.', 'The detective', 10, 1,
+                  NULL, 100),
+                 ('b0', 'book-b', 0, 0, 'b0.xhtml', '“Engaged by the river.” CHAPTER XLV.',
+                  NULL, NULL, 'Elizabeth read the letter in silence.', 'Elizabeth read', 10, 1,
+                  'Elizabeth Bennet reading Darcy''s letter', 101)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO fts_rebuild_state (id, fts_version) VALUES (1, 2)
+                 ON CONFLICT(id) DO UPDATE SET fts_version = 2",
+                [],
+            )
+            .unwrap();
+
+            // Re-run migration 095 SQL twice to prove full re-entrancy.
+            let migration_sql = include_str!("../../../migrations/095_fts_porter_and_title.sql");
+            conn.execute_batch(migration_sql).unwrap();
+            conn.execute_batch(migration_sql).unwrap();
+
+            // `context_line` is intact, `fts_rowid` is cleared, and watermark is reset.
+            let ctx_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM book_chunks WHERE context_line IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(ctx_count, 2);
+            assert_eq!(stored_fts_version(&conn).unwrap(), None);
+        }
+
+        // Foreground query on book-a rebuilds only book-a, not book-b.
+        ensure_book_fts_current(&db, "book-a").unwrap();
+        assert_eq!(chunk_rows(&db, "book-a"), (2, 2));
+        assert_eq!(chunk_rows(&db, "book-b"), (1, 0));
+
+        {
+            let conn = db.reader();
+            // Porter stemming ("runs" -> "running")
+            let stem_hits =
+                super::super::retrieve::lexical_ranks_with_limit(&conn, "book-a", "runs", 10, None)
+                    .unwrap();
+            assert_eq!(stem_hits.first().map(|h| h.0.as_str()), Some("a1"));
+
+            // Context line preserved & indexed
+            let ctx_hits = super::super::retrieve::lexical_ranks_with_limit(
+                &conn, "book-a", "goose", 10, None,
+            )
+            .unwrap();
+            assert_eq!(ctx_hits.first().map(|h| h.0.as_str()), Some("a0"));
+
+            // Informative section title indexed into seg_title
+            let title_hits = super::super::retrieve::lexical_ranks_with_limit(
+                &conn,
+                "book-a",
+                "blue carbuncle",
+                10,
+                None,
+            )
+            .unwrap();
+            assert_eq!(title_hits.first().map(|h| h.0.as_str()), Some("a0"));
+        }
+
+        // Background full-library rebuild finishes book-b without duplicating book-a.
+        ensure_fts_current_for_db(&db).unwrap();
+        assert_eq!(chunk_rows(&db, "book-a"), (2, 2));
+        assert_eq!(chunk_rows(&db, "book-b"), (1, 1));
+        assert_eq!(stored_fts_version(&db.reader()).unwrap(), Some(FTS_VERSION));
+
+        {
+            let conn = db.reader();
+            // Quoted illustration caption title on book-b was filtered out of seg_title.
+            let caption_hits = super::super::retrieve::lexical_ranks_with_limit(
+                &conn, "book-b", "river", 10, None,
+            )
+            .unwrap();
+            assert!(
+                caption_hits.is_empty(),
+                "quoted illustration pseudo-title must not enter seg_title: {caption_hits:?}"
+            );
+            // Possessive query matches preserved context_line ("Darcy's").
+            let possessive_hits = super::super::retrieve::lexical_ranks_with_limit(
+                &conn,
+                "book-b",
+                "Darcy’s",
+                10,
+                None,
+            )
+            .unwrap();
+            assert_eq!(possessive_hits.first().map(|h| h.0.as_str()), Some("b0"));
+        }
+    }
+
+    #[test]
+    fn upgrading_from_v94_four_column_fts_preserves_context_line_and_supports_concurrent_rebuild() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (
+                     id, title, author, file_path, source_format, render_format,
+                     status, progress, created_at, updated_at
+                 ) VALUES ('legacy', 'Sherlock Holmes', 'Doyle', 'books/legacy.epub', 'epub', 'epub',
+                           'reading', 50, 1, 1)",
+                [],
+            )
+            .unwrap();
+            // Recreate the pre-095 (v94) 4-column unicode61 FTS table and seed
+            // existing rows as an older Lantern build would have left them.
+            conn.execute_batch(
+                "DROP TABLE book_chunks_fts;
+                 CREATE VIRTUAL TABLE book_chunks_fts USING fts5(
+                   seg_text,
+                   seg_context,
+                   chunk_id UNINDEXED,
+                   book_id UNINDEXED,
+                   tokenize = 'unicode61 remove_diacritics 2'
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO book_chunks_fts (seg_text, seg_context, chunk_id, book_id)
+                 VALUES ('She was running fast.', 'Irene Adler fleeing London', 'legacy-0', 'legacy')",
+                [],
+            )
+            .unwrap();
+            let old_rowid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO book_chunks (
+                     id, book_id, chunk_index, section_index, section_href, section_title,
+                     char_start, char_end, text, snippet, token_estimate, created_at,
+                     context_line, fts_rowid
+                 ) VALUES (
+                     'legacy-0', 'legacy', 0, 0, 's0.xhtml', 'I. A SCANDAL IN BOHEMIA',
+                     NULL, NULL, 'She was running fast.', 'She was running fast.', 10, 1,
+                     'Irene Adler fleeing London', ?1
+                 )",
+                params![old_rowid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO fts_rebuild_state (id, fts_version) VALUES (1, 1)
+                 ON CONFLICT(id) DO UPDATE SET fts_version = 1",
+                [],
+            )
+            .unwrap();
+
+            // Apply migration 095 on top of the v94 state.
+            conn.execute_batch(include_str!(
+                "../../../migrations/095_fts_porter_and_title.sql"
+            ))
+            .unwrap();
+        }
+
+        // Race on-demand per-book rebuild against background whole-library rebuild.
+        let bg_db = db.clone();
+        let handle = std::thread::spawn(move || ensure_fts_current_for_db(&bg_db).unwrap());
+        ensure_book_fts_current(&db, "legacy").unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(chunk_rows(&db, "legacy"), (1, 1));
+        let conn = db.reader();
+        let preserved_ctx: Option<String> = conn
+            .query_row(
+                "SELECT context_line FROM book_chunks WHERE id = 'legacy-0'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved_ctx.as_deref(), Some("Irene Adler fleeing London"));
+        // Verify Porter stemmer, context_line, and seg_title all work after upgrade.
+        assert_eq!(
+            super::super::retrieve::lexical_ranks_with_limit(&conn, "legacy", "runs", 10, None)
+                .unwrap()
+                .first()
+                .map(|h| h.0.as_str()),
+            Some("legacy-0")
+        );
+        assert_eq!(
+            super::super::retrieve::lexical_ranks_with_limit(&conn, "legacy", "Bohemia", 10, None)
+                .unwrap()
+                .first()
+                .map(|h| h.0.as_str()),
+            Some("legacy-0")
+        );
+        assert_eq!(
+            super::super::retrieve::lexical_ranks_with_limit(&conn, "legacy", "Adler", 10, None)
+                .unwrap()
+                .first()
+                .map(|h| h.0.as_str()),
+            Some("legacy-0")
+        );
     }
 }

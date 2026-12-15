@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::chunk::estimate_tokens;
-use super::segment::{segment_for_fts, SegmentMode};
+use super::segment::{is_cjk, segment_for_fts, SegmentMode};
 use super::{CHUNK_TARGET_TOKENS, RETRIEVAL_TOP_K};
 use crate::error::AppResult;
 
@@ -127,13 +127,58 @@ impl RetrievedChunk {
     }
 }
 
+fn strip_english_possessives(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    let mut out = String::with_capacity(token.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let is_apos = matches!(ch, '\'' | '\u{2019}' | '\u{2018}');
+        if is_apos && i > 0 && chars[i - 1].is_alphanumeric() {
+            if i + 1 < chars.len()
+                && matches!(chars[i + 1], 's' | 'S')
+                && (i + 2 == chars.len() || !chars[i + 2].is_alphanumeric())
+            {
+                // Drop `'s` / `’s` possessive suffix and replace with a token boundary.
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            if i + 1 == chars.len() || !chars[i + 1].is_alphanumeric() {
+                // Drop trailing plural possessive apostrophe (e.g. `sailors'`).
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 fn fts_query(query_text: &str) -> String {
-    segment_for_fts(query_text, SegmentMode::Query)
-        .split_whitespace()
-        .filter(|token| token.len() >= 2)
-        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" OR ")
+    let segmented = segment_for_fts(query_text, SegmentMode::Query);
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for ws_token in segmented.split_whitespace() {
+        if ws_token.chars().any(is_cjk) {
+            // CJK characters are multi-byte in UTF-8, so a lone CJK character
+            // (e.g. "梦") has len >= 3 and intentionally survives while a lone
+            // ASCII letter is dropped below.
+            if ws_token.len() >= 2 && seen.insert(ws_token.to_lowercase()) {
+                unique.push(format!("\"{}\"", ws_token.replace('"', "\"\"")));
+            }
+            continue;
+        }
+        let stripped = strip_english_possessives(ws_token);
+        for piece in stripped.split(|c: char| !c.is_alphanumeric()) {
+            if piece.chars().count() >= 2 && seen.insert(piece.to_lowercase()) {
+                unique.push(format!("\"{}\"", piece.replace('"', "\"\"")));
+            }
+        }
+    }
+    unique.join(" OR ")
 }
 
 /// The `book_chunks` columns `row_to_chunk` reads, named once so the four
@@ -188,14 +233,12 @@ pub(crate) fn lexical_ranks_with_limit(
     let hits = conn
         .prepare(
             // Weights are positional over every column, UNINDEXED ones
-            // included: text, context, chunk_id, book_id. The context line
-            // scores at 0.3 because it is a description of the passage, not
-            // the passage — it should break a tie between two chunks the
-            // book's own words rank equally, and never outrank a chunk that
-            // actually says the words. The two UNINDEXED columns take 0.0;
-            // they hold identifiers, and a UUID that happens to tokenise
-            // like a query term is noise.
-            "SELECT book_chunks_fts.chunk_id, bm25(book_chunks_fts, 1.0, 0.3, 0.0, 0.0) AS score
+            // included: text, context, title, chunk_id, book_id. Context lines
+            // and cleaned section titles score at 0.3 so they assist matches
+            // without outranking a chunk whose own prose says the words. The
+            // two UNINDEXED columns take 0.0; they hold identifiers, and a
+            // UUID that happens to tokenise like a query term is noise.
+            "SELECT book_chunks_fts.chunk_id, bm25(book_chunks_fts, 1.0, 0.3, 0.3, 0.0, 0.0) AS score
              FROM book_chunks_fts
              JOIN book_chunks ON book_chunks.id = book_chunks_fts.chunk_id
                AND book_chunks.book_id = book_chunks_fts.book_id
@@ -1043,5 +1086,93 @@ mod tests {
         // Sections after the boundary section are excluded entirely.
         let later = retrieve(&conn, "book", "Theta", 500, cutoff).unwrap();
         assert!(later.is_empty());
+    }
+
+    #[test]
+    fn fts_query_strips_possessives_splits_punctuation_dedups_and_keeps_cjk() {
+        assert_eq!(
+            fts_query("Collins's letter, Darcy’s estate, and sailors' ship?"),
+            "\"Collins\" OR \"letter\" OR \"Darcy\" OR \"estate\" OR \"and\" OR \"sailors\" OR \"ship\""
+        );
+        assert_eq!(fts_query("Darcy darcy DARCY's"), "\"Darcy\"");
+        assert_eq!(
+            fts_query("宝玉和黛玉"),
+            "\"宝玉\" OR \"玉和\" OR \"和黛\" OR \"黛玉\""
+        );
+        assert_eq!(fts_query("梦"), "\"梦\"");
+        assert_eq!(fts_query("a I !?"), "");
+    }
+
+    #[test]
+    fn porter_tokenizer_matches_english_stems_and_preserves_cjk_bigrams() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE book_chunks (
+                 id TEXT PRIMARY KEY, book_id TEXT, chunk_index INTEGER, section_index INTEGER,
+                 section_href TEXT, section_title TEXT, char_start INTEGER, char_end INTEGER,
+                 text TEXT, snippet TEXT, token_estimate INTEGER
+             );
+             CREATE VIRTUAL TABLE book_chunks_fts USING fts5(
+                 seg_text, seg_context, seg_title, chunk_id UNINDEXED, book_id UNINDEXED,
+                 tokenize = 'porter unicode61 remove_diacritics 2'
+             );",
+        )
+        .unwrap();
+        let rows = [
+            (
+                "c0",
+                0_i64,
+                "She was running rapidly along the corridor.",
+                "",
+                "",
+            ),
+            ("c1", 1_i64, "贾宝玉在怡红院中读书。", "", ""),
+            (
+                "c2",
+                2_i64,
+                "An ordinary hallway with no mention of the jewel.",
+                "",
+                "VII. THE ADVENTURE OF THE BLUE CARBUNCLE",
+            ),
+            (
+                "c3",
+                3_i64,
+                "The blue carbuncle glittered inside the goose.",
+                "",
+                "",
+            ),
+        ];
+        for (id, idx, text, ctx, title) in rows {
+            conn.execute(
+                "INSERT INTO book_chunks VALUES (?1, 'book', ?2, ?2, NULL, ?3, ?2, ?2, ?4, ?4, 20)",
+                params![id, idx, title, text],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO book_chunks_fts (seg_text, seg_context, seg_title, chunk_id, book_id)
+                 VALUES (?1, ?2, ?3, ?4, 'book')",
+                params![
+                    segment_for_fts(text, SegmentMode::Index),
+                    segment_for_fts(ctx, SegmentMode::Index),
+                    segment_for_fts(title, SegmentMode::Index),
+                    id
+                ],
+            )
+            .unwrap();
+        }
+
+        // Porter stemmer: "runs" matches "running"
+        let stem_hits = lexical_ranks_with_limit(&conn, "book", "runs", 10, None).unwrap();
+        assert_eq!(stem_hits.first().map(|h| h.0.as_str()), Some("c0"));
+
+        // CJK 2-grams work losslessly under porter unicode61
+        let cjk_hits = lexical_ranks_with_limit(&conn, "book", "怡红院", 10, None).unwrap();
+        assert_eq!(cjk_hits.first().map(|h| h.0.as_str()), Some("c1"));
+
+        // seg_title finds c2, while c3 (prose match) outranks c2 (title-only match)
+        let title_hits =
+            lexical_ranks_with_limit(&conn, "book", "blue carbuncle", 10, None).unwrap();
+        let ids: Vec<&str> = title_hits.iter().map(|h| h.0.as_str()).collect();
+        assert_eq!(ids, vec!["c3", "c2"]);
     }
 }

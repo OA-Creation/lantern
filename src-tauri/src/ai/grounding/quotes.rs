@@ -464,16 +464,17 @@ fn matching_chunks_all_books(
         return Ok(Vec::new());
     }
     let mut statement = conn.prepare(
-        // Same weights as `retrieve::lexical_ranks_with_limit`: the book's
-        // own words (seg_text) at 1.0, the context line at 0.3, the two
-        // UNINDEXED identifier columns at 0.0.
+        // Weights over all 5 columns (seg_text, seg_context, seg_title,
+        // chunk_id, book_id): prose at 1.0, context line at 0.3, section title
+        // at 0.0 (verbatim quote lookup searches prose, not chapter headings),
+        // and the two UNINDEXED identifier columns at 0.0.
         "SELECT book_chunks.book_id, book_chunks.section_href, book_chunks.char_start,
                 book_chunks.section_index, book_chunks.char_end, book_chunks.text
          FROM book_chunks_fts
          JOIN book_chunks ON book_chunks.id = book_chunks_fts.chunk_id
            AND book_chunks.book_id = book_chunks_fts.book_id
          WHERE book_chunks_fts MATCH ?1
-         ORDER BY bm25(book_chunks_fts, 1.0, 0.3, 0.0, 0.0)",
+         ORDER BY bm25(book_chunks_fts, 1.0, 0.3, 0.0, 0.0, 0.0)",
     )?;
     let mut rows = statement.query(params![expression])?;
 
@@ -624,13 +625,7 @@ pub fn find_quotes(
     current_book_id: &str,
     current_position: Option<&str>,
 ) -> AppResult<Vec<QuoteCandidate>> {
-    {
-        let mut conn = db
-            .conn
-            .lock()
-            .map_err(|error| AppError::Other(error.to_string()))?;
-        super::index::ensure_fts_current(&mut conn)?;
-    }
+    super::index::ensure_fts_current_for_db(db)?;
 
     let forms = forms_for_word(db, word)?;
     if forms.is_empty() {
@@ -1289,5 +1284,52 @@ mod tests {
             "book-thin has real matching sentences and must not be crowded out of the global \
              candidate window by book-flood's 520 higher-ranked short hits from a single other book"
         );
+    }
+
+    #[test]
+    fn quote_search_ignores_section_title_only_matches_and_ranks_prose_first() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO word_forms (normalized_word, forms, updated_at) VALUES ('carbuncle', '[]', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO books (
+                     id, title, author, file_path, source_format, render_format,
+                     status, progress, current_cfi, created_at, updated_at
+                 ) VALUES ('book-sh', 'Sherlock Holmes', 'Doyle', 'books/sh.epub', 'epub', 'epub',
+                           'reading', 50, 'epubcfi(/6/8!/4/2:0)', 1, 1)",
+                [],
+            )
+            .unwrap();
+            for index in 0..25_i64 {
+                conn.execute(
+                    "INSERT INTO book_chunks (
+                         id, book_id, chunk_index, section_index, section_href, section_title,
+                         char_start, char_end, text, snippet, token_estimate, created_at
+                     ) VALUES (?1, 'book-sh', ?2, 0, 's0.xhtml', 'VII. THE ADVENTURE OF THE BLUE CARBUNCLE',
+                               NULL, NULL, 'Holmes smoked his pipe in quiet reflection.', 'Holmes smoked', 10, 1)",
+                    params![format!("title-only-{index}"), index],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO book_chunks (
+                     id, book_id, chunk_index, section_index, section_href, section_title,
+                     char_start, char_end, text, snippet, token_estimate, created_at
+                 ) VALUES ('prose-hit', 'book-sh', 25, 0, 's0.xhtml', 'Chapter 1',
+                           NULL, NULL, 'The blue carbuncle sparkled in the lamplight.', 'The blue carbuncle', 10, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let results = find_quotes(&db, "carbuncle", "book-sh", None).unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].text.contains("sparkled in the lamplight"));
     }
 }
