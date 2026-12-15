@@ -118,6 +118,15 @@ import { buildReadingDefaultSettings } from "./reading-defaults";
 import Stepper from "../ui/Stepper";
 import { createDefaultReaderSettings } from "../../pages/reader/useReaderSettingsSync";
 import {
+  getReaderPageTurnEngine,
+  READER_PAGE_TURN_ENGINE_EVENT,
+  READER_PAGE_TURN_ENGINE_STORAGE_KEY,
+  READER_SCROLL_SNAP_EVENT,
+  READER_SCROLL_SNAP_STORAGE_KEY,
+  setReaderPageTurnEngine,
+  type ReaderPageTurnEngine,
+} from "../../pages/reader/useFoliateView";
+import {
   addPendingWrites,
   appliedSnapshot,
   groupsToRehydrate,
@@ -250,6 +259,9 @@ export default function ReadingSettings({
   );
   const [scrollChapterJoin, setScrollChapterJoin] = useState<ScrollChapterJoin>("continuous");
   const [oneHandMode, setOneHandMode] = useState(false);
+  const [experimentalPageTurnEngine, setExperimentalPageTurnEngine] = useState<ReaderPageTurnEngine>(
+    () => getReaderPageTurnEngine(),
+  );
   const [edgePeek, setEdgePeek] = useState(true);
   const [showChapterProgress, setShowChapterProgress] = useState(true);
   const [showBookProgress, setShowBookProgress] = useState(() => createDefaultReaderSettings().showBookProgress);
@@ -395,6 +407,28 @@ export default function ReadingSettings({
           break;
       }
     }
+  }, []);
+
+  useEffect(() => {
+    if (!platform.isMobile) return;
+    const syncEngine = () => setExperimentalPageTurnEngine(getReaderPageTurnEngine());
+    const onStorage = (event: StorageEvent) => {
+      if (
+        event.key === null
+        || event.key === READER_PAGE_TURN_ENGINE_STORAGE_KEY
+        || event.key === READER_SCROLL_SNAP_STORAGE_KEY
+      ) {
+        syncEngine();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(READER_PAGE_TURN_ENGINE_EVENT, syncEngine);
+    window.addEventListener(READER_SCROLL_SNAP_EVENT, syncEngine);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(READER_PAGE_TURN_ENGINE_EVENT, syncEngine);
+      window.removeEventListener(READER_SCROLL_SNAP_EVENT, syncEngine);
+    };
   }, []);
 
   useEffect(() => {
@@ -666,6 +700,29 @@ export default function ReadingSettings({
                     setOneHandMode(v);
                     void persist({ one_hand_mode: String(v) }, { toast: true });
                   }}
+                />
+              )}
+            />
+          )}
+          {platform.isMobile && (
+            <Row
+              title={t("settings.layout.experimentalPageTurnEngine")}
+              hint={t("settings.layout.experimentalPageTurnEngineHint")}
+              control={(
+                <Select
+                  className={ROW_CONTROL_WIDTH}
+                  value={experimentalPageTurnEngine}
+                  onChange={(value) => {
+                    const next = value as ReaderPageTurnEngine;
+                    const active = setReaderPageTurnEngine(next);
+                    setExperimentalPageTurnEngine(active);
+                    showSavedToast();
+                  }}
+                  options={[
+                    { value: "default", label: t("settings.layout.pageTurnEngine.default") },
+                    { value: "scroll-snap", label: t("settings.layout.pageTurnEngine.scrollSnap") },
+                    { value: "native-overlay", label: t("settings.layout.pageTurnEngine.nativeOverlay") },
+                  ]}
                 />
               )}
             />
