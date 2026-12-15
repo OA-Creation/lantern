@@ -676,6 +676,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const settingsAnchorRef = useRef<HTMLButtonElement>(null);
   const silentHeaderRef = useRef<HTMLDivElement>(null);
   const silentFooterRef = useRef<HTMLElement>(null);
+  const [silentFooterEl, setSilentFooterEl] = useState<HTMLElement | null>(null);
+  const attachSilentFooter = useCallback((node: HTMLElement | null) => {
+    silentFooterRef.current = node;
+    setSilentFooterEl(node);
+  }, []);
   const viewerRef = useRef<HTMLDivElement>(null);
   const readerViewportRef = useRef<HTMLElement>(null);
   // The same node as `readerViewportRef`, kept in state so effects can wait for
@@ -3953,6 +3958,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             sectionFractions={sectionFractions}
             side={sides.left}
             textArea={readerViewportEl}
+            footerArea={silentFooterEl}
             textBox={spineTextBox}
             slotWidth={slotWidth(sides.left, LEFT_CARD_WIDTH, false)}
             slotRef={leftSlotRef}
@@ -4001,7 +4007,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   : "48px",
                 "--lantern-sheet-inset-bottom": isNarrow
                   ? "calc(max(0.5rem, var(--spacing-safe-bottom)) + 40px)"
-                  : "56px",
+                  : "max(56px, calc(max(0.5rem, var(--spacing-safe-bottom)) + 48px))",
               } : null),
             } as React.CSSProperties}
             onClick={() => {
@@ -4183,7 +4189,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
 
           {/* Bottom progress bar */}
           <footer
-            ref={silentFooterRef}
+            ref={attachSilentFooter}
+            data-reader-footer=""
             // The 8px bottom gutter is a floor, not the value. This footer is
             // the last thing on the screen, so on a phone its 8px lands inside
             // the home indicator's 34pt and the progress readout sits under the
