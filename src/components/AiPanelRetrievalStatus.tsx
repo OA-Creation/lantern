@@ -4,7 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import { useSettings } from "../hooks/useSettings";
 import { openAiSettings } from "../utils/openAiSettings";
-import type { IndexProgress } from "./index-state";
+import { deriveBookIndexNotice, type IndexDetails, type IndexProgress } from "./index-state";
 import { contextLinesEnabled } from "./settings/context-lines";
 import {
   deriveIndexOptimizeProgress,
@@ -21,15 +21,26 @@ interface AiPanelRetrievalStatusProps {
   onOpenIndex: () => void;
 }
 
+interface BookAiIndexState {
+  indexStatus: IndexDetails["status"];
+}
+
+interface IndexReadyEvent {
+  status: IndexDetails["status"];
+}
+
 /**
  * Slim status strip inside the AI discussion panel:
- * 1. P3 background search-index optimization progress (`ai-index-progress-{bookId}`
+ * 1. Local text-index readiness (`missing` / `building` / `failed` /
+ *    `unsupported`) so the reader knows when whole-book retrieval is not ready
+ *    and can start indexing in one tap.
+ * 2. P3 background search-index optimization progress (`ai-index-progress-{bookId}`
  *    for `context` / `embed` phases), clickable to open the index manager.
- * 2. P2 light nudge when the reader only has cloud AI profiles configured and
+ * 3. P2 light nudge when the reader only has cloud AI profiles configured and
  *    has not chosen a background model yet (never falls back to the main chat
  *    model silently).
  *
- * Returns `null` when neither applies so it takes zero space and never crowds
+ * Returns `null` when none apply so it takes zero space and never crowds
  * the message stream.
  */
 export default function AiPanelRetrievalStatus({
@@ -42,6 +53,8 @@ export default function AiPanelRetrievalStatus({
   const [profiles, setProfiles] = useState<ContextLineProfileCandidate[] | null>(null);
   const [credentials, setCredentials] = useState<ContextLineCredentialCandidate[]>([]);
   const [indexProgress, setIndexProgress] = useState<IndexProgress | null>(null);
+  const [indexStatus, setIndexStatus] = useState<IndexDetails["status"] | undefined>(undefined);
+  const [startingIndex, setStartingIndex] = useState(false);
 
   useEffect(() => {
     if (!active) return;
@@ -76,26 +89,68 @@ export default function AiPanelRetrievalStatus({
 
   useEffect(() => {
     setIndexProgress(null);
+    setIndexStatus(undefined);
+    setStartingIndex(false);
     if (!bookId) return;
     let disposed = false;
-    let stop: UnlistenFn | undefined;
-    listen<IndexProgress>(`ai-index-progress-${bookId}`, (event) => {
+    const stops: UnlistenFn[] = [];
+    const track = (pending: Promise<UnlistenFn>) => {
+      pending
+        .then((unlisten) => {
+          if (disposed) unlisten();
+          else stops.push(unlisten);
+        })
+        .catch(() => {});
+    };
+    const refreshStatus = () => {
+      invoke<BookAiIndexState>("get_book_ai_state", { bookId })
+        .then((next) => {
+          if (!disposed) setIndexStatus(next.indexStatus);
+        })
+        .catch(() => {});
+    };
+    refreshStatus();
+    track(listen<IndexProgress>(`ai-index-progress-${bookId}`, (event) => {
       if (disposed) return;
       const next = event.payload;
       setIndexProgress(next.state === "running" ? next : null);
-    })
-      .then((unlisten) => {
-        if (disposed) unlisten();
-        else stop = unlisten;
-      })
-      .catch(() => {});
+      if (next.state !== "running") {
+        setStartingIndex(false);
+        refreshStatus();
+      }
+    }));
+    track(listen<IndexReadyEvent>(`ai-index-ready-${bookId}`, (event) => {
+      if (disposed) return;
+      setIndexStatus(event.payload.status);
+      if (event.payload.status !== "building") setStartingIndex(false);
+    }));
     return () => {
       disposed = true;
-      stop?.();
+      for (const stop of stops) stop();
     };
-  }, [bookId]);
+  }, [bookId, active]);
+
+  useEffect(() => {
+    if (indexStatus === "ready" || indexStatus === "building" || indexStatus === "unsupported") {
+      setStartingIndex(false);
+    }
+  }, [indexStatus]);
+
+  const handleBuildIndex = () => {
+    if (!bookId) {
+      onOpenIndex();
+      return;
+    }
+    setStartingIndex(true);
+    invoke("ai_update_book_index", { bookId }).catch(() => {
+      setStartingIndex(false);
+      onOpenIndex();
+    });
+  };
 
   const indexOptimize = deriveIndexOptimizeProgress(indexProgress);
+  const effectiveIndexStatus = startingIndex ? "building" : indexStatus;
+  const indexNotice = deriveBookIndexNotice(effectiveIndexStatus, indexProgress);
   const showBackgroundNudge = !settingsLoading && shouldNudgeBackgroundModel({
     profiles,
     backgroundProfileId: settings.ai_background_profile_id,
@@ -103,10 +158,54 @@ export default function AiPanelRetrievalStatus({
     credentials,
   });
 
-  if (!indexOptimize && !showBackgroundNudge) return null;
+  if (!indexOptimize && !indexNotice && !showBackgroundNudge) return null;
 
   return (
     <div className="flex shrink-0 flex-col gap-1.5 px-4 pb-1.5">
+      {indexNotice === "building" && (
+        <div role="status" data-ai-index-status="building">
+          <button
+            type="button"
+            onClick={onOpenIndex}
+            className="w-full cursor-pointer text-left text-caption text-text-muted transition-colors hover:text-text-secondary"
+          >
+            <span className="block truncate">{t("ai.indexStatus.building")}</span>
+            <ProgressBar
+              className="mt-1 w-full"
+              value={null}
+              label={t("ai.indexStatus.building")}
+            />
+          </button>
+        </div>
+      )}
+      {(indexNotice === "missing" || indexNotice === "failed") && (
+        <p
+          role="status"
+          data-ai-index-status={indexNotice}
+          className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-caption text-text-muted"
+        >
+          <span className="min-w-0">
+            {t(indexNotice === "failed" ? "ai.indexStatus.failed" : "ai.indexStatus.missing")}
+          </span>
+          <button
+            type="button"
+            onClick={handleBuildIndex}
+            disabled={startingIndex}
+            className="shrink-0 cursor-pointer font-medium text-accent-text hover:opacity-75 disabled:cursor-default disabled:opacity-50"
+          >
+            {t(indexNotice === "failed" ? "ai.indexStatus.retryAction" : "ai.indexStatus.buildAction")}
+          </button>
+        </p>
+      )}
+      {indexNotice === "unsupported" && (
+        <p
+          role="status"
+          data-ai-index-status="unsupported"
+          className="text-caption text-text-muted"
+        >
+          {t("ai.indexStatus.unsupported")}
+        </p>
+      )}
       {indexOptimize && (
         <div role="status" data-ai-index-progress={indexOptimize.phase}>
           <button

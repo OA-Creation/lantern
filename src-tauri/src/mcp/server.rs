@@ -1325,7 +1325,8 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO settings (key, value) VALUES ('book_spoiler_guard_b1', 'off')",
+                "INSERT INTO settings (key, value) VALUES ('ai_spoiler_guard', 'false')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [],
             )
             .unwrap();

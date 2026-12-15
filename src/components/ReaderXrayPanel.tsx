@@ -12,6 +12,8 @@ import {
 import { useTranslation } from "react-i18next";
 
 import type { CitedSource } from "../hooks/useAiChat";
+import { effectiveSpoilerGuardEnabled } from "../hooks/aiChatRouting";
+import { useSettings } from "../hooks/useSettings";
 import AiFailureNotice from "./AiFailureNotice";
 import { createUuid } from "../utils/randomUuid";
 import { fetchAiConfigured } from "./onboarding/ai-configured";
@@ -79,6 +81,8 @@ export default function ReaderXrayPanel({
   onNavigateCurrent,
 }: ReaderXrayPanelProps) {
   const { t } = useTranslation();
+  const { settings } = useSettings();
+  const spoilerGuardEnabled = effectiveSpoilerGuardEnabled(settings);
   const [result, setResult] = useState<XrayCardResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorDetail, setErrorDetail] = useState<string | null>(null);
@@ -129,12 +133,13 @@ export default function ReaderXrayPanel({
       setLoading(false);
       return;
     }
-    const key = xrayCacheKey(bookId, interaction.text);
+    const key = xrayCacheKey(bookId, interaction.text, spoilerGuardEnabled);
     const safeLocation = getCurrentLocation() || interaction.location;
     const cached = !wholeBook && !ignoreCache ? safeCache.get(key) : undefined;
     // A result generated farther ahead must never be reused after the reader
-    // jumps backward. Exact-location reuse is intentionally conservative.
-    if (cached && canReuseXrayCache(cached.location, safeLocation)) {
+    // jumps backward, and a spoiler-guarded ("safe") card must never be reused
+    // once spoiler protection is turned off (or vice versa).
+    if (cached && canReuseXrayCache(cached.location, safeLocation, cached.result.scope, spoilerGuardEnabled)) {
       setBoundedCacheEntry(safeCache, key, cached, SAFE_CACHE_LIMIT);
       setResult(cached.result);
       setFromCache(true);
@@ -186,7 +191,7 @@ export default function ReaderXrayPanel({
         setLoading(false);
       }
     }
-  }, [applyErrorDetail, bookId, checkAiConfigured, currentChapter, getCurrentLocation, interaction, invalidateActiveRequest, progress]);
+  }, [applyErrorDetail, bookId, checkAiConfigured, currentChapter, getCurrentLocation, interaction, invalidateActiveRequest, progress, spoilerGuardEnabled]);
 
   // Stable reference to the latest `load` for effects (the index-building
   // poll and the settings-focus re-check below) that must not restart their
@@ -199,7 +204,7 @@ export default function ReaderXrayPanel({
 
   useEffect(() => {
     const identity = interaction
-      ? `${xrayCacheKey(bookId, interaction.text)}\u0000${interaction.location}`
+      ? `${xrayCacheKey(bookId, interaction.text, spoilerGuardEnabled)}\u0000${interaction.location}`
       : `${bookId}\u0000entry`;
     if (loadedIdentityRef.current === identity) return;
     loadedIdentityRef.current = identity;
@@ -211,7 +216,7 @@ export default function ReaderXrayPanel({
       invalidateActiveRequest();
       setLoading(false);
     }
-  }, [bookId, interaction, invalidateActiveRequest, load]);
+  }, [bookId, interaction, invalidateActiveRequest, load, spoilerGuardEnabled]);
 
   // Auto-retry while the entity index is still building: poll quietly and
   // replace the "index building" hint the moment results come back, with no

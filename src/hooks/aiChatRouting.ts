@@ -43,3 +43,14 @@ export function passageRoute(
   if (panelWasActive && !preferences.newPassageStartsNewChatWhileOpen) return "current";
   return "new";
 }
+
+/**
+ * Effective spoiler-guard state, matching Rust's `spoiler::guard_enabled`:
+ * a single global `ai_spoiler_guard` setting (defaulting to on when absent).
+ * Legacy `book_spoiler_guard_*` keys are ignored so they can never shadow it.
+ */
+export function effectiveSpoilerGuardEnabled(
+  settings: Readonly<Record<string, string | undefined>>,
+): boolean {
+  return settings.ai_spoiler_guard !== "false";
+}

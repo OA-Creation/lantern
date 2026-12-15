@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use super::chunk::chunk_sections;
@@ -950,13 +950,40 @@ pub fn force_reindex(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
 /// Queue an opportunistic local rebuild (`background_jobs`). Import and reader
 /// preparation must never wait for extraction, and a failure only affects
 /// grounding. `Priority::Waiting` when a reader is asking about this book now.
+///
+/// Emits `ai-index-ready-{book_id}` with `{ status }` when local indexing
+/// starts (`building`) and finishes (`ready` / `failed` / `unsupported`) so
+/// open AI panels refresh `bookAiState` and can kick off auto-summaries or
+/// enable "answer again with book".
 pub fn schedule_index<R: tauri::Runtime>(app: AppHandle<R>, book_id: String, priority: Priority) {
-    let db = app.state::<Db>().inner().clone();
-    let jobs = app.state::<BackgroundJobs>();
+    let Some(db) = app.try_state::<Db>().map(|state| state.inner().clone()) else {
+        return;
+    };
+    let Some(jobs) = app.try_state::<BackgroundJobs>() else {
+        return;
+    };
     let id = book_id.clone();
+    let emit_app = app.clone();
     jobs.submit(JobKind::Index, &id, priority, move || {
-        if let Err(error) = ensure_index(&db, &book_id) {
-            log::warn!("grounding index failed for {book_id}: {error}");
+        let event_name = format!("ai-index-ready-{book_id}");
+        let _ = emit_app.emit(
+            &event_name,
+            serde_json::json!({ "status": IndexStatus::Building.as_db() }),
+        );
+        match ensure_index(&db, &book_id) {
+            Ok(status) => {
+                let _ = emit_app.emit(
+                    &event_name,
+                    serde_json::json!({ "status": status.as_db() }),
+                );
+            }
+            Err(error) => {
+                log::warn!("grounding index failed for {book_id}: {error}");
+                let _ = emit_app.emit(
+                    &event_name,
+                    serde_json::json!({ "status": IndexStatus::Failed.as_db() }),
+                );
+            }
         }
     });
 }
@@ -1617,5 +1644,64 @@ mod tests {
                 .map(|h| h.0.as_str()),
             Some("legacy-0")
         );
+    }
+
+    #[tokio::test]
+    async fn schedule_index_emits_building_and_ready_events_for_synced_book() {
+        use tauri::Listener;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let book_id = "synced-open-book";
+        let epub_rel = "books/synced-open-book.epub";
+        let epub_abs = dir.path().join(epub_rel);
+        std::fs::create_dir_all(epub_abs.parent().unwrap()).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/e2e/pregloss-usher.epub");
+        std::fs::copy(&fixture, &epub_abs).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (
+                     id, title, author, file_path, format, source_format, render_format,
+                     source_file_path, source_sha256, status, progress, created_at, updated_at
+                 ) VALUES (?1, 'The House of Usher', 'Edgar Allan Poe', ?2, 'epub', 'epub', 'epub',
+                           ?2, 'sha-synced', 'reading', 0, 0, 0)",
+                params![book_id, epub_rel],
+            )
+            .unwrap();
+        }
+        assert_eq!(index_status(&db, book_id).unwrap(), IndexStatus::Missing);
+
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(BackgroundJobs::new(2));
+
+        let statuses = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = std::sync::Arc::clone(&statuses);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(done_tx)));
+        app.listen(format!("ai-index-ready-{book_id}"), move |event| {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                if let Some(status) = value["status"].as_str() {
+                    captured.lock().unwrap().push(status.to_string());
+                    if status != "building" {
+                        if let Some(tx) = done_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+            }
+        });
+
+        schedule_index(app.handle().clone(), book_id.to_string(), Priority::Batch);
+        tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+            .await
+            .expect("schedule_index must emit terminal status event")
+            .unwrap();
+
+        assert_eq!(index_status(&db, book_id).unwrap(), IndexStatus::Ready);
+        let seen = statuses.lock().unwrap().clone();
+        assert_eq!(seen, vec!["building".to_string(), "ready".to_string()]);
     }
 }

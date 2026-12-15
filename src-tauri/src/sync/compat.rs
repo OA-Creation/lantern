@@ -45,12 +45,14 @@
 //! | --- | --- | --- | --- |
 //! | `setting.set` / `settings.<key>` for the weave style keys | event 17, snapshot 13 | 16, 12 | one settings key, its own clock |
 //! | `tombstones.setting` while it names a weave style key | snapshot 13 | 12 | each id is one key's clock |
+//! | `setting.set` / `settings.ai_spoiler_guard` | event 18, snapshot 14 | 16, 12 | one settings key, its own clock |
+//! | `tombstones.setting` while it names `ai_spoiler_guard` | snapshot 14 | 12 | each id is one key's clock |
 
 // The interface lands first so the WebDAV transport and export/import can
 // build against it; the replay engine and the writers adopt it next.
 #![allow(dead_code)]
 
-use super::events::{is_weave_style_key, EventBody, EVENT_SCHEMA_VERSION};
+use super::events::{is_ai_spoiler_guard_key, is_weave_style_key, EventBody, EVENT_SCHEMA_VERSION};
 use super::snapshot::{SnapshotState, TombstoneRow, SNAPSHOT_SCHEMA_VERSION};
 
 /// Event reader version of this build.
@@ -216,6 +218,9 @@ pub fn setting_requirement(per_book: bool, key: &str) -> Requirement {
     if !per_book && is_weave_style_key(key) {
         return Requirement::skippable(WEAVE_STYLE_EVENT_V, EVENT_BASELINE);
     }
+    if !per_book && is_ai_spoiler_guard_key(key) {
+        return Requirement::skippable(SPOILER_GUARD_EVENT_V, EVENT_BASELINE);
+    }
     Requirement::stop_below(EVENT_BASELINE)
 }
 
@@ -223,9 +228,15 @@ pub fn setting_requirement(per_book: bool, key: &str) -> Requirement {
 const WEAVE_STYLE_EVENT_V: u32 = 17;
 /// Snapshot version that first carries the weave style keys.
 const WEAVE_STYLE_SNAPSHOT_V: u32 = 13;
+/// Event version that first syncs `ai_spoiler_guard`.
+const SPOILER_GUARD_EVENT_V: u32 = 18;
+/// Snapshot version that first carries `ai_spoiler_guard`.
+const SPOILER_GUARD_SNAPSHOT_V: u32 = 14;
 
 const _: () = assert!(READER_EVENT_VERSION >= WEAVE_STYLE_EVENT_V);
 const _: () = assert!(READER_SNAPSHOT_VERSION >= WEAVE_STYLE_SNAPSHOT_V);
+const _: () = assert!(READER_EVENT_VERSION >= SPOILER_GUARD_EVENT_V);
+const _: () = assert!(READER_SNAPSHOT_VERSION >= SPOILER_GUARD_SNAPSHOT_V);
 
 /// One snapshot section and what it requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,6 +357,9 @@ pub fn snapshot_wire_sections(state: &SnapshotState) -> Vec<(String, Requirement
 pub fn snapshot_setting_requirement(per_book: bool, key: &str) -> Requirement {
     if !per_book && is_weave_style_key(key) {
         return Requirement::skippable(WEAVE_STYLE_SNAPSHOT_V, SNAPSHOT_BASELINE);
+    }
+    if !per_book && is_ai_spoiler_guard_key(key) {
+        return Requirement::skippable(SPOILER_GUARD_SNAPSHOT_V, SNAPSHOT_BASELINE);
     }
     Requirement::stop_below(SNAPSHOT_BASELINE)
 }
@@ -488,6 +502,26 @@ mod tests {
         for key in ["auto_analysis_enabled_weave", "weave_cache", "weave_anchor"] {
             assert!(!crate::sync::events::is_syncable_setting(false, key));
         }
+    }
+
+    #[test]
+    fn ai_spoiler_guard_is_a_skippable_global_setting_at_18_and_14() {
+        let ev_req = setting_requirement(false, "ai_spoiler_guard");
+        let snap_req = snapshot_setting_requirement(false, "ai_spoiler_guard");
+        assert_eq!(ev_req, Requirement::skippable(18, 16));
+        assert_eq!(snap_req, Requirement::skippable(14, 12));
+        assert_eq!(decide(ev_req, 15), Decision::Stop);
+        assert_eq!(decide(ev_req, 16), Decision::Skip);
+        assert_eq!(decide(ev_req, 17), Decision::Skip);
+        assert_eq!(decide(ev_req, 18), Decision::Apply);
+        assert_eq!(decide(snap_req, 11), Decision::Stop);
+        assert_eq!(decide(snap_req, 12), Decision::Skip);
+        assert_eq!(decide(snap_req, 13), Decision::Skip);
+        assert_eq!(decide(snap_req, 14), Decision::Apply);
+        assert_eq!(
+            setting_requirement(true, "ai_spoiler_guard"),
+            Requirement::stop_below(EVENT_BASELINE)
+        );
     }
 
     #[test]

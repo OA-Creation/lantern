@@ -146,3 +146,52 @@ export function visibleCounters(
   }
   return null;
 }
+
+export type BookIndexNoticeKind = "building" | "missing" | "failed" | "unsupported";
+
+/**
+ * Quiet top-of-panel status for a book whose local text index is not ready yet.
+ * Returns `null` once the book is ready, or while a `context` / `embed`
+ * optimization bar is already being shown for the same run.
+ */
+export function deriveBookIndexNotice(
+  indexStatus?: IndexDetails["status"] | null,
+  indexProgress?: Pick<IndexProgress, "state" | "phase"> | null,
+): BookIndexNoticeKind | null {
+  if (
+    indexProgress?.state === "running"
+    && (indexProgress.phase === "context" || indexProgress.phase === "embed")
+  ) {
+    return null;
+  }
+  if (
+    (indexProgress?.state === "running" && indexProgress.phase === "chunk")
+    || indexStatus === "building"
+  ) {
+    return "building";
+  }
+  if (indexStatus === "missing") return "missing";
+  if (indexStatus === "failed") return "failed";
+  if (indexStatus === "unsupported") return "unsupported";
+  return null;
+}
+
+/**
+ * Subtle trailing status shown on the "Book index" menu row while the local
+ * index is absent or building; hidden once ready so the menu stays quiet.
+ */
+export function deriveIndexMenuStatus(
+  indexStatus?: IndexDetails["status"] | null,
+  indexProgress?: Pick<IndexProgress, "state" | "phase"> | null,
+): "building" | "missing" | null {
+  if (
+    (indexProgress?.state === "running" && indexProgress.phase === "chunk")
+    || indexStatus === "building"
+  ) {
+    return "building";
+  }
+  if (indexStatus === "missing" || indexStatus === "failed") {
+    return "missing";
+  }
+  return null;
+}

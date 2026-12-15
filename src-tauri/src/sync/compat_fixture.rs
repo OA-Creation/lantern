@@ -39,7 +39,7 @@ pub(super) const FIXTURE_DEVICE: &str = "5a3c0000-0000-4000-8000-00000000f1f1";
 const FIXTURE_EPOCH_MS: i64 = 1_767_225_600_000;
 
 /// Events before this index go into the snapshot, the rest stay in the log.
-const SNAPSHOT_COVERS: usize = 31;
+const SNAPSHOT_COVERS: usize = 32;
 
 fn ts(i: usize) -> i64 {
     FIXTURE_EPOCH_MS + (i as i64) * 1_000
@@ -346,6 +346,8 @@ fn fixture_bodies() -> Vec<EventBody> {
         setting(None, "font_family", "serif"),
         // Event 17 / snapshot 13: a reader at 16 / 12 may skip it.
         setting(None, "weave_mode", "stretch"),
+        // Event 18 / snapshot 14: a reader at 16–17 / 12–13 may skip it.
+        setting(None, "ai_spoiler_guard", "false"),
         setting(Some("b1"), "font", "Georgia"),
         // Log part.
         highlight("h2"),

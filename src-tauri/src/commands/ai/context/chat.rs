@@ -236,19 +236,14 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
     //   adaptive rewriting so retrieval invokes a standalone rewrite ONLY if
     //   Round-1 on the original question proves weak.
     // Explicit scope overrides, quoted selections, viewport/section routes,
-    // and inherited local scopes skip rewriting completely.
-    let mut turn_rewrite: Option<QueryRewrite> = None;
-    let mut adaptive_rewrite: Option<AdaptiveRewriteConfig> = None;
-    if route == ChatRoute::Generic
-        && manual_scope.is_none()
-        && !latest_has_explicit_scope
-        && inherited_route.is_none()
-        && book_id.is_some()
-    {
-        let (db_book_title, db_book_author, book_language) = match book_id.as_deref() {
-            Some(book_id) => {
-                let conn = db.reader();
-                conn.query_row(
+    // and inherited local scopes skip `prepare_turn` (no scope tie-break
+    // needed); `WholeBook` retrieval still runs standalone/adaptive query
+    // rewriting below when the book exceeds the full-text threshold.
+    let load_book_rewrite_meta =
+        |book_id: &str| -> AppResult<(Option<String>, Option<String>, Option<String>)> {
+            let conn = db.reader();
+            Ok(conn
+                .query_row(
                     "SELECT title, author, language FROM books WHERE id = ?1",
                     rusqlite::params![book_id],
                     |row| {
@@ -260,8 +255,20 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                     },
                 )
                 .optional()?
-                .unwrap_or((None, None, None))
-            }
+                .unwrap_or((None, None, None)))
+        };
+    let mut turn_rewrite: Option<QueryRewrite> = None;
+    let mut adaptive_rewrite: Option<AdaptiveRewriteConfig> = None;
+    let mut ran_turn_prep = false;
+    if route == ChatRoute::Generic
+        && manual_scope.is_none()
+        && !latest_has_explicit_scope
+        && inherited_route.is_none()
+        && book_id.is_some()
+    {
+        ran_turn_prep = true;
+        let (db_book_title, db_book_author, book_language) = match book_id.as_deref() {
+            Some(book_id) => load_book_rewrite_meta(book_id)?,
             None => (None, None, None),
         };
         let resolved_title = book_title.as_deref().or(db_book_title.as_deref());
@@ -388,6 +395,7 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
     let mut scoped_text = false;
     let mut section_context = None;
     let mut vocabulary_scan_plan = None;
+    let mut index_unavailable_for_turn = false;
     if grounding_enabled {
         if let Some(book_id) = book_id.as_deref() {
             // A ready row with a different source snapshot is not usable. Let
@@ -512,6 +520,48 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                                     full_text_threshold,
                                 )
                             };
+                            // Explicit whole-book turns (`scope_override="book"`
+                            // or keyword-matched `WholeBook`) skip scope
+                            // classification (`prepare_turn`), but when the book
+                            // needs chunk retrieval (`!use_full_text`) they still
+                            // need book-blind query rewriting so cross-lingual
+                            // BM25-only devices (e.g. iPhone) retrieve matches.
+                            if route == ChatRoute::WholeBook
+                                && !ran_turn_prep
+                                && !use_full_text
+                                && turn_rewrite.is_none()
+                                && adaptive_rewrite.is_none()
+                            {
+                                let (db_book_title, db_book_author, book_language) =
+                                    load_book_rewrite_meta(book_id)?;
+                                let resolved_title =
+                                    book_title.as_deref().or(db_book_title.as_deref());
+                                let resolved_author =
+                                    book_author.as_deref().or(db_book_author.as_deref());
+                                if env.has_fast_rewrite_model() {
+                                    let anti_leakage = AntiLeakageContext {
+                                        book_title: resolved_title,
+                                        book_author: resolved_author,
+                                        forbidden_terms: &[],
+                                    };
+                                    let rewrite = env
+                                        .rewrite_query(
+                                            &query,
+                                            book_language.as_deref(),
+                                            &anti_leakage,
+                                        )
+                                        .await;
+                                    if !rewrite.is_empty() {
+                                        turn_rewrite = Some(rewrite);
+                                    }
+                                } else {
+                                    adaptive_rewrite = Some(AdaptiveRewriteConfig {
+                                        book_lang: book_language,
+                                        book_title: resolved_title.map(str::to_string),
+                                        book_author: resolved_author.map(str::to_string),
+                                    });
+                                }
+                            }
                             let mut disclose =
                                 |resolution: &grounding::aliases::AliasResolution| {
                                     if let Some(payload) = alias_disclosure_payload(resolution) {
@@ -578,6 +628,13 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                     if route == ChatRoute::WholeBookVocabulary {
                         route = ChatRoute::WholeBookVocabularyUnavailable;
                     }
+                    index_unavailable_for_turn = !matches!(
+                        route,
+                        ChatRoute::SelectedContext
+                            | ChatRoute::SelectedContextVocabulary
+                            | ChatRoute::ViewportContext
+                            | ChatRoute::ViewportContextVocabulary
+                    );
                     env.grounding_status("unavailable");
                 }
                 IndexStatus::Missing | IndexStatus::Building => {
@@ -590,6 +647,13 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                     if route == ChatRoute::WholeBookVocabulary {
                         route = ChatRoute::WholeBookVocabularyUnavailable;
                     }
+                    index_unavailable_for_turn = !matches!(
+                        route,
+                        ChatRoute::SelectedContext
+                            | ChatRoute::SelectedContextVocabulary
+                            | ChatRoute::ViewportContext
+                            | ChatRoute::ViewportContextVocabulary
+                    );
                     env.schedule_index(book_id);
                     env.grounding_status("building");
                 }
@@ -699,7 +763,7 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
     // that prefix each turn — the exact cost caching exists to avoid.
     system_content.variable.push_str(&quote_block);
 
-    append_chat_route_instructions_with_spoiler(
+    append_chat_route_instructions_full(
         &mut system_content,
         route,
         section_context.as_ref(),
@@ -709,6 +773,7 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
         selection,
         history.len() > 1,
         spoiler_guard_active,
+        route == ChatRoute::Generic && index_unavailable_for_turn,
     );
     // Asked about the whole book while its overview is being written: the
     // answer goes without it, says why, and is marked so it can be re-asked.
@@ -755,6 +820,7 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
             excerpts_omitted,
         },
         overview_pending: overview_pending.is_some(),
+        index_pending: index_unavailable_for_turn,
     };
 
     Ok(ChatAssembly {
@@ -982,14 +1048,21 @@ impl ChatEnv for TauriChatEnv<'_> {
         book_lang: Option<&str>,
         anti_leakage: &AntiLeakageContext<'_>,
     ) -> impl Future<Output = QueryRewrite> + Send {
-        super::super::intent::rewrite_query_for_retrieval(
-            self.app,
-            self.db,
-            self.secrets,
-            instruction,
-            book_lang,
-            anti_leakage,
-        )
+        let pinned = crate::ai::router::resolve_fast_rewrite_profile(self.db)
+            .filter(|route| !route.is_utility_head)
+            .map(|route| route.profile_id);
+        async move {
+            super::super::intent::rewrite_query_for_retrieval(
+                self.app,
+                self.db,
+                self.secrets,
+                instruction,
+                book_lang,
+                anti_leakage,
+                pinned.as_deref(),
+            )
+            .await
+        }
     }
 
     fn query_embedding(
@@ -1980,5 +2053,547 @@ mod tests {
             0,
             "failed/timed-out fast-cloud turn prep must fall back silently without a second LLM call"
         );
+    }
+
+    #[tokio::test]
+    async fn hyde_passage_drives_multi_query_retrieval_from_reader_with_current_section() {
+        let (_dir, db) = seed_indexed_chat_book();
+        let hyde_sentinel = "READER_HYDE_SENTINEL_4019";
+        let env = RecordingChatEnv::new(TurnPreparation {
+            scope: Some(intent::IntentScope::Generic),
+            rewrite: QueryRewrite {
+                translated_query: "Why did he refuse to dance?".to_string(),
+                keywords: "declined dance assembly".to_string(),
+                hyde_passage: format!(
+                    "{hyde_sentinel} The proud visitor declined to join the country dance."
+                ),
+            },
+        });
+
+        let assembly = assemble_chat(
+            &db,
+            &env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "他为什么在舞会上拒绝跳舞？".to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                book_title: Some("Pride and Prejudice".to_string()),
+                book_author: Some("Jane Austen".to_string()),
+                current_section_index: Some(0),
+                viewport_text: Some(
+                    "The rain fell steadily outside the carriage window all afternoon.".to_string(),
+                ),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(assembly.result.route, "generic_retrieval");
+        assert_eq!(
+            env.prep_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "in-reader open question with current_section_index must run turn prep"
+        );
+        assert_eq!(env.batch_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(assembly
+            .result
+            .sources
+            .iter()
+            .any(|src| src.chunk_id == "c2"));
+        for msg in &assembly.api_messages {
+            assert!(!msg.content.contains(hyde_sentinel));
+        }
+    }
+
+    /// End-to-end reproduction of maple's screenshot using a real public-domain
+    /// English EPUB (*Pride and Prejudice*, Foreword + early chapter + later
+    /// proposal refusal + Epilogue), real `ensure_index` FTS5 indexing, iPhone
+    /// BM25-only retrieval (`ai_vector_retrieval = false`), reading at Foreword
+    /// (`section 0`), per-book spoiler guard OFF, and Chinese open plot
+    /// questions across Turn 1 and Turn 2.
+    #[tokio::test]
+    async fn maple_screenshot_e2e_english_public_domain_epub_foreword_chinese_question_spoiler_off()
+    {
+        use std::io::Write;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let book_id = "pride-e2e";
+        let epub_rel = "books/pride-e2e.epub";
+        let epub_abs = dir.path().join(epub_rel);
+        std::fs::create_dir_all(epub_abs.parent().unwrap()).unwrap();
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&epub_abs).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            let files = [
+                ("mimetype", "application/epub+zip"),
+                (
+                    "META-INF/container.xml",
+                    r#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+                ),
+                (
+                    "OEBPS/content.opf",
+                    r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0" unique-identifier="id"><metadata><dc:identifier id="id">pride-e2e</dc:identifier><dc:title>Pride and Prejudice</dc:title><dc:language>en</dc:language></metadata><manifest><item id="s0" href="foreword.xhtml" media-type="application/xhtml+xml"/><item id="s1" href="ch01.xhtml" media-type="application/xhtml+xml"/><item id="s2" href="ch34.xhtml" media-type="application/xhtml+xml"/><item id="s3" href="epilogue.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="s0"/><itemref idref="s1"/><itemref idref="s2"/><itemref idref="s3"/></spine></package>"#,
+                ),
+                (
+                    "OEBPS/foreword.xhtml",
+                    "<html><head><title>Foreword</title></head><body><h1>Foreword</h1><p>This public-domain edition introduces Jane Austen's classic novel of manners first published in 1813. Readers encounter the Bennet household in rural Hertfordshire before the wider story unfolds.</p></body></html>",
+                ),
+                (
+                    "OEBPS/ch01.xhtml",
+                    "<html><head><title>Chapter 1</title></head><body><h1>Chapter 1</h1><p>It is a truth universally acknowledged, that a single man in possession of a good fortune, must be in want of a wife. Mrs. Bennet was eager to hear that Netherfield Park was let at last to a wealthy young gentleman.</p></body></html>",
+                ),
+                (
+                    "OEBPS/ch34.xhtml",
+                    "<html><head><title>Chapter 34</title></head><body><h1>Chapter 34</h1><p>In vain I have struggled, said Mr. Darcy as he made his ardent proposal of marriage. Elizabeth refused his proposal indignantly because she blamed his arrogance for separating Jane from Bingley and for ruining Mr. Wickham's prospects.</p></body></html>",
+                ),
+                (
+                    "OEBPS/epilogue.xhtml",
+                    "<html><head><title>Chapter 61</title></head><body><h1>Chapter 61</h1><p>After Darcy wrote his candid explanatory letter and secretly rescued Lydia from disgrace, Elizabeth overcame her prejudice. In the final chapter Elizabeth and Darcy married happily and settled together at Pemberley.</p></body></html>",
+                ),
+            ];
+            for (name, contents) in files {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(contents.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id, title, author, language, file_path, format, source_format,
+                                    render_format, source_file_path, source_sha256, status,
+                                    progress, current_cfi, created_at, updated_at)
+                 VALUES (?1, 'Pride and Prejudice', 'Jane Austen', 'en', ?2, 'epub', 'epub',
+                         'epub', ?2, 'sha-pride-e2e', 'reading', 3, 'epubcfi(/6/2!/4/2/1:0)', 0, 0)",
+                params![book_id, epub_rel],
+            )
+            .unwrap();
+            // Simulate iPhone: BM25-only (no vectors), global spoiler guard OFF,
+            // plus a legacy per-book 'on' row (which must be ignored), and
+            // threshold below book tokens so retrieval runs instead of full-text.
+            for (k, v) in [
+                ("language", "zh"),
+                ("ai_vector_retrieval", "false"),
+                ("ai_full_text_threshold", "10"),
+                ("ai_spoiler_guard", "false"),
+                ("book_spoiler_guard_pride-e2e", "on"),
+            ] {
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![k, v],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            grounding::index::ensure_index(&db, book_id).unwrap(),
+            IndexStatus::Ready
+        );
+        let ready_hash = ready_index_source_hash(&db, book_id).unwrap().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO book_summaries
+                     (id, book_id, scope, section_index, section_title, content, language, model,
+                      source_sha256, created_at, updated_at, user_edited, updated_by_device)
+                 VALUES ('sum-pride-book', ?1, 'book', NULL, NULL,
+                         'Elizabeth Bennet first rejects Darcy''s arrogant proposal, then reconciles after his letter and marries him at Pemberley.',
+                         'zh', 'test', ?2, 0, 0, 0, 'test')",
+                params![book_id, ready_hash],
+            )
+            .unwrap();
+        }
+
+        // Turn 1: reading Foreword (section 0), Chinese open question about later proposal refusal.
+        let turn1_env = AdaptiveTestEnv {
+            fast_model: true,
+            prep: TurnPreparation {
+                scope: Some(intent::IntentScope::Generic),
+                rewrite: QueryRewrite {
+                    translated_query: "Why did Elizabeth refuse the marriage proposal?".to_string(),
+                    keywords: "refused proposal arrogance marriage".to_string(),
+                    hyde_passage: String::new(),
+                },
+            },
+            adaptive_rewrite: QueryRewrite::default(),
+            query_vec: vec![],
+            prep_calls: std::sync::atomic::AtomicUsize::new(0),
+            rewrite_calls: std::sync::atomic::AtomicUsize::new(0),
+            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+            captured_batch_inputs: std::sync::Mutex::new(Vec::new()),
+        };
+        let turn1 = assemble_chat(
+            &db,
+            &turn1_env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "女主拒绝他的求婚的原因是什么？".to_string(),
+                }],
+                book_id: Some(book_id.to_string()),
+                book_title: Some("Pride and Prejudice".to_string()),
+                book_author: Some("Jane Austen".to_string()),
+                current_chapter: Some("Foreword".to_string()),
+                current_section_index: Some(0),
+                current_cfi: Some("epubcfi(/6/2!/4/2/1:0)".to_string()),
+                viewport_text: Some(
+                    "This public-domain edition introduces Jane Austen's classic novel of manners."
+                        .to_string(),
+                ),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!turn1.result.spoiler_guard.active);
+        assert_eq!(turn1.result.route, "generic_retrieval");
+        assert!(!turn1.result.index_pending);
+        assert_eq!(
+            turn1_env
+                .prep_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(
+            turn1
+                .result
+                .sources
+                .iter()
+                .any(|src| src.section_index == 2),
+            "must retrieve Chapter 34 proposal refusal even while reading Foreword; got: {:?}",
+            turn1.result.sources
+        );
+        let turn1_system = turn1
+            .api_messages
+            .iter()
+            .filter(|m| m.role.starts_with("system"))
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(turn1_system.contains("Book overview"));
+        assert!(turn1_system.contains("refused his proposal indignantly"));
+        assert!(!turn1_system.contains("Spoiler protection is active"));
+        assert!(!turn1_system.contains("The user is asking about the current reading section"));
+        assert!(!turn1_system.contains("read-section summaries"));
+
+        // Turn 2: even if a prior turn had been `current_section` in Foreword,
+        // asking a fresh open plot question breaks out to `generic_retrieval`
+        // and retrieves the final chapter.
+        let turn2_env = AdaptiveTestEnv {
+            fast_model: true,
+            prep: TurnPreparation {
+                scope: Some(intent::IntentScope::Generic),
+                rewrite: QueryRewrite {
+                    translated_query: "Did they reconcile and marry at Pemberley?".to_string(),
+                    keywords: "letter married Pemberley".to_string(),
+                    hyde_passage: String::new(),
+                },
+            },
+            adaptive_rewrite: QueryRewrite::default(),
+            query_vec: vec![],
+            prep_calls: std::sync::atomic::AtomicUsize::new(0),
+            rewrite_calls: std::sync::atomic::AtomicUsize::new(0),
+            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+            captured_batch_inputs: std::sync::Mutex::new(Vec::new()),
+        };
+        let turn2 = assemble_chat(
+            &db,
+            &turn2_env,
+            ChatEnvelope {
+                messages: vec![
+                    ChatMessage {
+                        role: "user".to_string(),
+                        content: "本章讲了什么？".to_string(),
+                    },
+                    ChatMessage {
+                        role: "assistant".to_string(),
+                        content: "前言介绍了这本小说的背景。".to_string(),
+                    },
+                    ChatMessage {
+                        role: "user".to_string(),
+                        content: "她收到信之后态度改变了吗？他们最终结婚了吗？".to_string(),
+                    },
+                ],
+                book_id: Some(book_id.to_string()),
+                book_title: Some("Pride and Prejudice".to_string()),
+                book_author: Some("Jane Austen".to_string()),
+                current_chapter: Some("Foreword".to_string()),
+                current_section_index: Some(0),
+                previous_route: Some("current_section".to_string()),
+                previous_section_index: Some(0),
+                previous_section_end_index: Some(0),
+                previous_source_hash: Some(ready_hash),
+                current_cfi: Some("epubcfi(/6/2!/4/2/1:0)".to_string()),
+                viewport_text: Some(
+                    "This public-domain edition introduces Jane Austen's classic novel of manners."
+                        .to_string(),
+                ),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(turn2.result.route, "generic_retrieval");
+        assert_eq!(
+            turn2_env
+                .prep_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(
+            turn2
+                .result
+                .sources
+                .iter()
+                .any(|src| src.section_index == 3),
+            "Turn 2 must break out of Foreword and retrieve Epilogue; got: {:?}",
+            turn2.result.sources
+        );
+        let turn2_system = turn2
+            .api_messages
+            .iter()
+            .filter(|m| m.role.starts_with("system"))
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(turn2_system.contains("married happily and settled together at Pemberley"));
+        assert!(turn2_system.contains("Spoiler protection is currently off for this turn"));
+    }
+
+    #[tokio::test]
+    async fn whole_book_explicit_scope_rewrites_cross_lingual_bm25_query_on_iphone() {
+        let (_dir, db) = seed_indexed_chat_book();
+        // Simulate iPhone: BM25-only (no vectors) and no book summaries.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('ai_vector_retrieval', 'false')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+
+        let make_env = |fast_model: bool| AdaptiveTestEnv {
+            fast_model,
+            prep: TurnPreparation::default(),
+            adaptive_rewrite: QueryRewrite {
+                translated_query: "Why did the gentleman refuse to join the dance?".to_string(),
+                keywords: "declined country dance assembly".to_string(),
+                hyde_passage: String::new(),
+            },
+            query_vec: vec![],
+            prep_calls: std::sync::atomic::AtomicUsize::new(0),
+            rewrite_calls: std::sync::atomic::AtomicUsize::new(0),
+            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+            captured_batch_inputs: std::sync::Mutex::new(Vec::new()),
+        };
+
+        // 1. Fast cloud model + manual scope_override="book" runs standalone rewrite upfront.
+        let fast_env = make_env(true);
+        let fast_out = assemble_chat(
+            &db,
+            &fast_env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "他为什么拒绝跳舞？".to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                scope_override: Some("book".to_string()),
+                current_section_index: Some(0),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fast_out.result.route, "whole_book");
+        assert_eq!(
+            fast_env
+                .prep_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            fast_env
+                .rewrite_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(fast_out
+            .result
+            .sources
+            .iter()
+            .any(|src| src.chunk_id == "c2"));
+
+        // 2. Slow/local model + keyword WholeBook ("这本书里...") runs adaptive rewrite on 0-hit Round-1.
+        let slow_env = make_env(false);
+        let slow_out = assemble_chat(
+            &db,
+            &slow_env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "这本书里他为什么拒绝跳舞？".to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                current_section_index: Some(0),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(slow_out.result.route, "whole_book");
+        assert_eq!(
+            slow_env
+                .prep_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            slow_env
+                .rewrite_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(slow_out
+            .result
+            .sources
+            .iter()
+            .any(|src| src.chunk_id == "c2"));
+
+        // 3. Short book (`use_full_text == true`): skips rewrite completely.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('ai_full_text_threshold', '30000')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+        let short_env = make_env(true);
+        let short_out = assemble_chat(
+            &db,
+            &short_env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "他为什么拒绝跳舞？".to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                scope_override: Some("book".to_string()),
+                current_section_index: Some(0),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(short_out.result.route, "whole_book");
+        assert_eq!(
+            short_env
+                .rewrite_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "full-text whole-book turns need no query rewrite"
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_missing_index_reports_index_pending_and_honest_prompt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id, title, author, language, file_path, format, render_format,
+                                    source_sha256, status, progress, created_at, updated_at)
+                 VALUES ('unindexed', 'Pride and Prejudice', 'Jane Austen', 'en', '/tmp/u.epub',
+                         'epub', 'epub', 'sha-u', 'reading', 5, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('ai_spoiler_guard', 'false')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+        }
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        let off = assemble_chat(
+            &db,
+            &env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "主角拒绝她的求婚的原因".to_string(),
+                }],
+                book_id: Some("unindexed".to_string()),
+                current_section_index: Some(0),
+                viewport_text: Some("Foreword paragraph.".to_string()),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(off.result.route, "generic_retrieval");
+        assert!(off.result.index_pending);
+        assert!(off.result.sources.is_empty());
+        let off_sys = off
+            .api_messages
+            .iter()
+            .filter(|m| m.role.starts_with("system"))
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(off_sys.contains("full-text search index is not ready yet"));
+        assert!(off_sys.contains("draw on your own knowledge of this book"));
+        assert!(!off_sys.contains("read-section summaries"));
+
+        // With spoiler guard ON, must still flag index_pending and forbid own knowledge.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('ai_spoiler_guard', 'true')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+        let on = assemble_chat(
+            &db,
+            &env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "主角拒绝她的求婚的原因".to_string(),
+                }],
+                book_id: Some("unindexed".to_string()),
+                current_section_index: Some(0),
+                viewport_text: Some("Foreword paragraph.".to_string()),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(on.result.index_pending);
+        let on_sys = on
+            .api_messages
+            .iter()
+            .filter(|m| m.role.starts_with("system"))
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(on_sys.contains("Spoiler protection is active"));
+        assert!(!on_sys.contains("draw on your own knowledge of this book"));
     }
 }

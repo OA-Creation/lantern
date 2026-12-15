@@ -590,6 +590,10 @@ fn clear_setting(key: &str) -> EventBody {
 /// applying the rest of the peer's log, and takes the keys after upgrading.
 #[test]
 fn weave_style_keys_in_the_log_are_skipped_by_a_16_reader_and_arrive_after_upgrade() {
+    let reader_16_12 = ReaderVersions {
+        event: crate::sync::compat::EVENT_BASELINE,
+        snapshot: crate::sync::compat::SNAPSHOT_BASELINE,
+    };
     let (dir, shared) = setup();
     let log = EventLog::open(
         &shared.join("logs").join(format!("{PEER}.jsonl")),
@@ -612,7 +616,7 @@ fn weave_style_keys_in_the_log_are_skipped_by_a_16_reader_and_arrive_after_upgra
     drop(log);
 
     let old = Device::new(&shared, &dir.path().join("old"), "dev-O");
-    old.tick(OLD);
+    old.tick(reader_16_12);
     for key in [
         "weave_mode",
         "weave_max_percent",
@@ -628,7 +632,7 @@ fn weave_style_keys_in_the_log_are_skipped_by_a_16_reader_and_arrive_after_upgra
     assert_eq!(old.count("highlights"), 1);
     let (watermark, skipped_event, _) = old.replay_state(PEER);
     assert_eq!(watermark.as_deref(), Some(last.id.as_str()));
-    assert_eq!(skipped_event, Some(i64::from(OLD.event)));
+    assert_eq!(skipped_event, Some(i64::from(reader_16_12.event)));
 
     old.tick(NOW);
     assert_eq!(
@@ -654,6 +658,10 @@ fn weave_style_keys_in_the_log_are_skipped_by_a_16_reader_and_arrive_after_upgra
 /// whitelist, and after upgrading ends equal to the in-order device.
 #[test]
 fn weave_style_keys_in_a_snapshot_are_skipped_by_a_12_reader_and_arrive_after_upgrade() {
+    let reader_16_12 = ReaderVersions {
+        event: crate::sync::compat::EVENT_BASELINE,
+        snapshot: crate::sync::compat::SNAPSHOT_BASELINE,
+    };
     let (dir, shared) = setup();
     let events = [
         ev(1_000, import("b1")),
@@ -682,14 +690,17 @@ fn weave_style_keys_in_a_snapshot_are_skipped_by_a_12_reader_and_arrive_after_up
     );
 
     let old = Device::new(&shared, &dir.path().join("old"), "dev-O");
-    old.tick(OLD);
+    old.tick(reader_16_12);
     assert_eq!(setting_value(&old, "weave_mode"), None);
     assert_eq!(
         old.count("highlights"),
         1,
         "the rest of the snapshot applies"
     );
-    assert_eq!(old.replay_state(PEER).2, Some(i64::from(OLD.snapshot)));
+    assert_eq!(
+        old.replay_state(PEER).2,
+        Some(i64::from(reader_16_12.snapshot))
+    );
 
     old.tick(NOW);
     assert_eq!(
@@ -700,6 +711,150 @@ fn weave_style_keys_in_a_snapshot_are_skipped_by_a_12_reader_and_arrive_after_up
     assert_eq!(setting_value(&old, "font_family"), None);
     assert_eq!(old.replay_state(PEER).2, None);
     assert_eq!(old.state(), in_order(&shared, dir.path()));
+}
+
+// ---------------------------------------------------------------------------
+// Global `ai_spoiler_guard` (event 18 / snapshot 14): v4.1.7 (17/13) and
+// v4.0 (16/12) skip it without losing other settings, then converge on upgrade.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ai_spoiler_guard_in_the_log_is_skipped_by_v4_1_7_reader_and_arrives_after_upgrade() {
+    let v4_1_7 = ReaderVersions {
+        event: 17,
+        snapshot: 13,
+    };
+    let (dir, shared) = setup();
+    let log = EventLog::open(
+        &shared.join("logs").join(format!("{PEER}.jsonl")),
+        PEER,
+        false,
+    )
+    .unwrap();
+    log.append(import("b1"), 1_000).unwrap();
+    let spoiler = log
+        .append(setting("ai_spoiler_guard", "false"), 1_100)
+        .unwrap();
+    log.append(setting("weave_mode", "stretch"), 1_150).unwrap();
+    log.append(setting("font_family", "Literata"), 1_180)
+        .unwrap();
+    let last = log.append(highlight("h1"), 1_200).unwrap();
+    assert_eq!(spoiler.v, 18);
+    assert_eq!(spoiler.min_reader(), Some(16));
+    drop(log);
+
+    // v4.1.7 (17/13) skips ai_spoiler_guard without crashing or losing other settings.
+    let old = Device::new(&shared, &dir.path().join("old"), "dev-O");
+    old.tick(v4_1_7);
+    assert_eq!(setting_value(&old, "ai_spoiler_guard"), None);
+    assert_eq!(
+        setting_value(&old, "weave_mode").as_deref(),
+        Some("stretch"),
+        "v4.1.7 still applies v17 settings in the same log"
+    );
+    assert_eq!(
+        setting_value(&old, "font_family").as_deref(),
+        Some("Literata"),
+        "v4.1.7 still applies baseline settings in the same log"
+    );
+    assert_eq!(old.count("highlights"), 1);
+    let (watermark, skipped_event, _) = old.replay_state(PEER);
+    assert_eq!(watermark.as_deref(), Some(last.id.as_str()));
+    assert_eq!(skipped_event, Some(17));
+
+    // After upgrading to 4.2.0 (18/14), ai_spoiler_guard arrives and state converges.
+    old.tick(NOW);
+    assert_eq!(
+        setting_value(&old, "ai_spoiler_guard").as_deref(),
+        Some("false")
+    );
+    assert_eq!(old.replay_state(PEER).1, None);
+    assert_eq!(old.state(), in_order(&shared, dir.path()));
+}
+
+#[test]
+fn ai_spoiler_guard_in_a_snapshot_is_skipped_by_v4_1_7_reader_and_arrives_after_upgrade() {
+    let v4_1_7 = ReaderVersions {
+        event: 17,
+        snapshot: 13,
+    };
+    let (dir, shared) = setup();
+    let events = [
+        ev(1_000, import("b1")),
+        ev(1_050, setting("font_family", "Literata")),
+        ev(1_080, setting("weave_mode", "stretch")),
+        ev(1_100, setting("ai_spoiler_guard", "false")),
+        ev(1_200, highlight("h1")),
+    ];
+    let path = shared.join("logs").join(format!("{PEER}.snapshot.json"));
+    Snapshot::from_events(PEER, &events)
+        .unwrap()
+        .write_atomic(&path)
+        .unwrap();
+    let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["v"], json!(14));
+    assert_eq!(raw["min_reader"], json!(12));
+    assert_eq!(
+        raw["sections"]["settings.ai_spoiler_guard"],
+        json!({"v": 14, "min_reader": 12})
+    );
+
+    // v4.1.7 (17/13) skips settings.ai_spoiler_guard and applies every other setting/row.
+    let old = Device::new(&shared, &dir.path().join("old"), "dev-O");
+    old.tick(v4_1_7);
+    assert_eq!(setting_value(&old, "ai_spoiler_guard"), None);
+    assert_eq!(
+        setting_value(&old, "font_family").as_deref(),
+        Some("Literata")
+    );
+    assert_eq!(
+        setting_value(&old, "weave_mode").as_deref(),
+        Some("stretch")
+    );
+    assert_eq!(old.count("highlights"), 1);
+    assert_eq!(old.replay_state(PEER).2, Some(13));
+
+    // After upgrading to 4.2.0 (18/14), ai_spoiler_guard lands and state converges.
+    old.tick(NOW);
+    assert_eq!(
+        setting_value(&old, "ai_spoiler_guard").as_deref(),
+        Some("false")
+    );
+    assert_eq!(old.replay_state(PEER).2, None);
+    assert_eq!(old.state(), in_order(&shared, dir.path()));
+
+    // A snapshot carrying a tombstone for ai_spoiler_guard marks tombstones.setting as 14/12
+    // so v4.1.7 skips it instead of rejecting an unwhitelisted tombstone id.
+    let (dir2, shared2) = setup();
+    let tomb_events = [
+        ev(1_000, import("b1")),
+        ev(1_050, setting("font_family", "Literata")),
+        ev(1_100, setting("ai_spoiler_guard", "false")),
+        ev(1_150, clear_setting("ai_spoiler_guard")),
+        ev(1_200, highlight("h1")),
+    ];
+    let tomb_path = shared2.join("logs").join(format!("{PEER}.snapshot.json"));
+    Snapshot::from_events(PEER, &tomb_events)
+        .unwrap()
+        .write_atomic(&tomb_path)
+        .unwrap();
+    let tomb_raw: Value = serde_json::from_slice(&fs::read(&tomb_path).unwrap()).unwrap();
+    assert_eq!(
+        tomb_raw["sections"]["tombstones.setting"],
+        json!({"v": 14, "min_reader": 12})
+    );
+    let old2 = Device::new(&shared2, &dir2.path().join("old2"), "dev-O");
+    old2.tick(v4_1_7);
+    assert_eq!(
+        setting_value(&old2, "font_family").as_deref(),
+        Some("Literata")
+    );
+    assert_eq!(old2.count("highlights"), 1);
+    assert_eq!(old2.replay_state(PEER).2, Some(13));
+    old2.tick(NOW);
+    assert_eq!(setting_value(&old2, "ai_spoiler_guard"), None);
+    assert_eq!(old2.replay_state(PEER).2, None);
+    assert_eq!(old2.state(), in_order(&shared2, dir2.path()));
 }
 
 /// Without a weave key, nothing this build writes asks more than G1's

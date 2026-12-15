@@ -491,8 +491,9 @@ pub(super) fn enrich_bare_selection_from_viewport(
         .replace_range(body_start..body_end, &replacement);
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn append_chat_route_instructions_with_spoiler(
+fn append_chat_route_instructions_with_spoiler(
     system_content: &mut SystemContent,
     route: ChatRoute,
     section_context: Option<&SectionContextMetadata>,
@@ -503,11 +504,43 @@ pub(super) fn append_chat_route_instructions_with_spoiler(
     has_history: bool,
     spoiler_guard_active: bool,
 ) {
+    append_chat_route_instructions_full(
+        system_content,
+        route,
+        section_context,
+        viewport_text,
+        live_scope_ambiguous,
+        quoted_reply,
+        selection,
+        has_history,
+        spoiler_guard_active,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_chat_route_instructions_full(
+    system_content: &mut SystemContent,
+    route: ChatRoute,
+    section_context: Option<&SectionContextMetadata>,
+    viewport_text: Option<&str>,
+    live_scope_ambiguous: bool,
+    quoted_reply: bool,
+    selection: SelectionState,
+    has_history: bool,
+    spoiler_guard_active: bool,
+    generic_index_unavailable: bool,
+) {
     // Route-specific instructions change every turn (different scope, different
     // section stats, presence/absence of history) and must stay out of `stable`
     // so the stable cache key stays byte-identical across turns for the same book.
     if has_history {
         system_content.variable.push_str(HISTORY_IS_NOT_EVIDENCE);
+        if !spoiler_guard_active {
+            system_content.variable.push_str(
+                "\n\nSpoiler protection is currently off for this turn: you may freely discuss events from any part of the book using the supplied excerpts and overview, even if an earlier turn in this conversation declined to discuss unread sections.",
+            );
+        }
     }
     if quoted_reply {
         system_content.variable.push_str(
@@ -670,10 +703,28 @@ pub(super) fn append_chat_route_instructions_with_spoiler(
             append_viewport_evidence(system_content, viewport_text);
         }
     } else if route == ChatRoute::Generic {
-        if let Some(viewport_text) = viewport_text {
-            system_content.variable.push_str(
-                "\n\nThe visible reading area below shows the page currently open in the user's reader as location context; use it if the question refers to what is on screen, while relying on the retrieved book excerpts and read-section summaries for broader book facts.",
-            );
+        if generic_index_unavailable {
+            if spoiler_guard_active {
+                system_content.variable.push_str(
+                    "\n\nThis book's full-text search index is not ready yet (it may still be building, or this book's format does not support indexing), so no retrieved book excerpts or summaries are supplied for this turn. Do not claim to have searched the book. Spoiler protection is active: answer only from any evidence supplied in this conversation (such as the visible reading area or a quoted selection), and do not speculate about, infer, or reveal unread parts of the book. Open your answer with one brief sentence disclosing that the book's index is not ready yet. Never invent plot details or quotes.",
+                );
+            } else {
+                system_content.variable.push_str(
+                    "\n\nThis book's full-text search index is not ready yet (it may still be building, or this book's format does not support indexing), so no retrieved book excerpts or summaries are supplied for this turn. Do not pretend to quote or search the book's indexed text. Still answer as helpfully as you can: prefer any evidence supplied in this conversation (such as the visible reading area), and beyond that draw on your own knowledge of this book if you are confident you know it. You MUST open your answer with one brief sentence disclosing that this answer is not checked against the book's full-text index yet. If you do not know this book well enough, say so plainly — never invent plot details or quotes.",
+                );
+            }
+            if let Some(viewport_text) = viewport_text {
+                append_viewport_evidence(system_content, viewport_text);
+            }
+        } else if let Some(viewport_text) = viewport_text {
+            let summary_scope = if spoiler_guard_active {
+                "read-section summaries"
+            } else {
+                "book/section summaries"
+            };
+            system_content.variable.push_str(&format!(
+                "\n\nThe visible reading area below shows the page currently open in the user's reader as location context; use it if the question refers to what is on screen, while relying on the retrieved book excerpts and {summary_scope} for broader book facts.",
+            ));
             append_viewport_evidence(system_content, viewport_text);
         }
     }
@@ -773,6 +824,11 @@ pub struct AiChatResult {
     /// answer again once the overview is ready.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub overview_pending: bool,
+    /// The book's local search index was not ready for this turn, so the answer
+    /// went without indexed excerpts. Once the index becomes ready, the bubble
+    /// offers to answer again using the whole book.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub index_pending: bool,
 }
 
 /// What the request budget had to leave out. Reported rather than applied
@@ -1184,13 +1240,29 @@ pub(super) fn resolve_turn_inheritance(
     let (structured_previous_route, inherited_route) = if drop_stale_inheritance {
         (None, None)
     } else {
-        resolve_inherited_route(
+        let (structured, inherited) = resolve_inherited_route(
             previous_route,
             scope_snapshot_matches,
             messages,
             latest_user_index,
             current_scope_start_index,
-        )
+        );
+        // Only carry `CurrentSection*` into the next turn when the reader is
+        // explicitly continuing or pointing back to that section; a fresh open
+        // book/plot question in the same chapter breaks out to `Generic`.
+        let drop_section_inheritance = matches!(
+            inherited,
+            Some(
+                ChatRoute::CurrentSection
+                    | ChatRoute::CurrentSectionVocabulary
+                    | ChatRoute::CurrentSectionUnavailable
+            )
+        ) && !is_section_continuation_followup(latest_instruction);
+        if drop_section_inheritance {
+            (None, None)
+        } else {
+            (structured, inherited)
+        }
     };
 
     let inherits_section_range = |route: &ChatRoute| {
@@ -1454,6 +1526,7 @@ fn continuation_result() -> AiChatResult {
         source_hash: None,
         context_budget: ContextBudgetMetadata::default(),
         overview_pending: false,
+        index_pending: false,
     }
 }
 
@@ -1523,6 +1596,10 @@ fn answer_metadata(
     put(
         "overviewPending",
         result.overview_pending.then_some(Value::Bool(true)),
+    );
+    put(
+        "indexPending",
+        result.index_pending.then_some(Value::Bool(true)),
     );
     metadata
 }
@@ -2797,5 +2874,140 @@ mod tests {
             !cut.ends_with("speaki"),
             "word-boundary fallback must not split a word mid-token: {cut}"
         );
+    }
+
+    #[test]
+    fn resolve_turn_inheritance_drops_current_section_for_fresh_open_plot_question() {
+        let messages = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "本章讲了什么？".into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "前言介绍了作者与故事缘起。".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "他成功找到宝藏了吗？有没有分享财富？".into(),
+            },
+        ];
+        let inheritance = resolve_turn_inheritance(
+            Some("current_section"),
+            Some(0),
+            Some(0),
+            true,
+            &messages,
+            Some(2),
+            "他成功找到宝藏了吗？有没有分享财富？",
+            "他成功找到宝藏了吗？有没有分享财富？",
+            None,
+            Some(0),
+            Some(0),
+            false,
+        );
+        assert_eq!(inheritance.inherited_route, None);
+        assert_eq!(
+            classify_chat_route(
+                "他成功找到宝藏了吗？有没有分享财富？",
+                inheritance.effective_section_index,
+                inheritance.inherited_route,
+                true,
+            ),
+            ChatRoute::Generic
+        );
+
+        let followup = resolve_turn_inheritance(
+            Some("current_section"),
+            Some(0),
+            Some(0),
+            true,
+            &messages,
+            Some(2),
+            "再展开说说",
+            "再展开说说",
+            None,
+            Some(0),
+            Some(0),
+            false,
+        );
+        assert_eq!(followup.inherited_route, Some(ChatRoute::CurrentSection));
+    }
+
+    #[test]
+    fn generic_route_prompt_reflects_spoiler_off_and_index_unavailable() {
+        // Indexed generic turn with spoiler guard OFF must not say "read-section summaries".
+        let mut ready_off = SystemContent {
+            stable: String::new(),
+            variable: String::new(),
+        };
+        append_chat_route_instructions_full(
+            &mut ready_off,
+            ChatRoute::Generic,
+            None,
+            Some("Foreword page text."),
+            false,
+            false,
+            SelectionState::Missing,
+            true,
+            false,
+            false,
+        );
+        assert!(ready_off.variable.contains("book/section summaries"));
+        assert!(!ready_off.variable.contains("read-section summaries"));
+        assert!(ready_off
+            .variable
+            .contains("Spoiler protection is currently off for this turn"));
+
+        // Unindexed generic turn with spoiler guard OFF discloses index is not ready
+        // and allows own knowledge without falsely claiming retrieved excerpts exist.
+        let mut missing_off = SystemContent {
+            stable: String::new(),
+            variable: String::new(),
+        };
+        append_chat_route_instructions_full(
+            &mut missing_off,
+            ChatRoute::Generic,
+            None,
+            Some("Foreword page text."),
+            false,
+            false,
+            SelectionState::Missing,
+            false,
+            false,
+            true,
+        );
+        assert!(missing_off
+            .variable
+            .contains("full-text search index is not ready yet"));
+        assert!(missing_off
+            .variable
+            .contains("draw on your own knowledge of this book"));
+        assert!(!missing_off.variable.contains("read-section summaries"));
+
+        // Unindexed generic turn with spoiler guard ON must forbid own knowledge.
+        let mut missing_on = SystemContent {
+            stable: String::new(),
+            variable: String::new(),
+        };
+        append_chat_route_instructions_full(
+            &mut missing_on,
+            ChatRoute::Generic,
+            None,
+            Some("Foreword page text."),
+            false,
+            false,
+            SelectionState::Missing,
+            false,
+            true,
+            true,
+        );
+        assert!(missing_on
+            .variable
+            .contains("full-text search index is not ready yet"));
+        assert!(missing_on.variable.contains("Spoiler protection is active"));
+        assert!(!missing_on
+            .variable
+            .contains("draw on your own knowledge of this book"));
     }
 }

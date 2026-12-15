@@ -33,11 +33,21 @@ export function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, l
   }
 }
 
-export function xrayCacheKey(bookId: string, entity: string): string {
-  return `${bookId}\u0000${entity.trim().toLocaleLowerCase()}`;
+export function xrayCacheKey(bookId: string, entity: string, spoilerGuardEnabled = true): string {
+  const mode: XrayScope = spoilerGuardEnabled ? "safe" : "wholeBook";
+  return `${bookId}\u0000${entity.trim().toLocaleLowerCase()}\u0000${mode}`;
 }
 
-export function canReuseXrayCache(cachedLocation: string, currentLocation: string): boolean {
+export function canReuseXrayCache(
+  cachedLocation: string,
+  currentLocation: string,
+  cachedScope?: XrayScope,
+  spoilerGuardEnabled?: boolean,
+): boolean {
+  if (cachedScope !== undefined && spoilerGuardEnabled !== undefined) {
+    const expectedScope: XrayScope = spoilerGuardEnabled ? "safe" : "wholeBook";
+    if (cachedScope !== expectedScope) return false;
+  }
   return cachedLocation === currentLocation;
 }
 

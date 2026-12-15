@@ -1058,7 +1058,7 @@ mod tests {
                 .find(|hit| hit.text.contains("most deserving daughters"))
                 .map(|hit| hit.section_index)
         };
-        set_setting(&app, &format!("book_spoiler_guard_{id}"), "off");
+        set_setting(&app, "ai_spoiler_guard", "false");
         let open = grounding::spoiler::resolve_chat_cutoff(&db, &id, None).unwrap();
         assert!(!open.active);
         let hits = grounding::retrieve(
@@ -1082,7 +1082,7 @@ mod tests {
         // Spoiler protection on, read as far as the fourth spine item: the
         // same question finds nothing beyond it, and neither does the
         // whole-book text a short book would be sent in full.
-        set_setting(&app, &format!("book_spoiler_guard_{id}"), "on");
+        set_setting(&app, "ai_spoiler_guard", "true");
         db.conn
             .lock()
             .unwrap()

@@ -52,7 +52,7 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
     [chat.book_title, bookMeta],
   );
   const {
-    messages, streaming, send, retryWithWholeBook, retryFailed, reanswerWithOverview,
+    messages, streaming, send, retryWithWholeBook, retryFailed, reanswerWithOverview, reanswerWithIndex,
     cancel, continueAnswer, initialize, swapAlias, bookAiState,
     chatId, chats, titling, initializing, loadChat, deleteChat, renameChat,
   } = useAiChat(chat.book_id, bookContext);
@@ -324,6 +324,8 @@ export default function ChatDetailView({ chat, onBack, onChatDeleted }: ChatDeta
                     onRetry={retryFailed}
                     overviewReady={overviewReady}
                     onReanswerWithOverview={reanswerWithOverview}
+                    indexReady={bookAiState?.indexStatus === "ready"}
+                    onReanswerWithIndex={reanswerWithIndex}
                     onSwapAlias={swapAlias}
                     onContinue={continueAnswer}
                     onQuoteReply={quoteReply}
