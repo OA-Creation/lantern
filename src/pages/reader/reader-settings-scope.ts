@@ -21,8 +21,31 @@ export const perBookSettingKeys = {
 export type PerBookOverrideKey = keyof typeof perBookSettingKeys;
 export type PerBookSettingRowKey = (typeof perBookSettingKeys)[PerBookOverrideKey];
 export type PerBookReaderSettings = Record<string, string>;
+export type ReaderSettingsWriteScope = "global" | "book";
 
 export const perBookOverrideKeys = Object.keys(perBookSettingKeys) as PerBookOverrideKey[];
+
+/**
+ * The global `settings` table key for each overridable Aa reader setting.
+ * Mirrors `reader_global_key()` in `src-tauri/src/commands/settings.rs`.
+ */
+export const globalSettingKeys: Record<PerBookOverrideKey, string> = {
+  theme: "reader_theme",
+  font: "font_family",
+  fontSize: "font_size",
+  lineSpacing: "line_spacing",
+  wordSpacing: "word_spacing",
+  charSpacing: "char_spacing",
+  textJustification: "text_justification",
+  paragraphSpacing: "paragraph_spacing",
+  firstLineIndent: "first_line_indent",
+  readingMode: "reading_mode",
+  pageColumns: "page_columns",
+  margins: "margins",
+  showLookupMarkers: "show_lookup_markers",
+  showNewVocabMarkers: "show_new_vocab_markers",
+  showLearningMarkers: "show_learning_markers",
+};
 
 /**
  * The per-book keys 「设为全局默认」 can lift into the global `settings` table —
@@ -186,6 +209,51 @@ export function diffBookOverrides(
     }
   }
   return { toWrite, toDelete };
+}
+
+/**
+ * What one global-mode Aa panel edit should persist:
+ * - Every changed overridable key writes into its global `settings` row.
+ * - If the open book already had a per-book override for that same key, that
+ *   `book_settings` row is deleted so the global edit takes effect on the open
+ *   book right away instead of staying shadowed by the old override. Untouched
+ *   overrides on other keys remain intact.
+ * - On a PDF (`bookFormat === "pdf"`), `globalsForFormat` fixes the effective
+ *   global `reading_mode` to `"scrolling"`, so changing `readingMode` routes
+ *   through `book_settings` instead of writing a global row that the PDF would
+ *   immediately ignore.
+ */
+export function diffGlobalReaderSettings(
+  previous: ReaderSettingsState,
+  next: ReaderSettingsState,
+  globalSettings: ReaderSettingsState,
+  currentOverrides: PerBookReaderSettings,
+  bookFormat?: string | null,
+): {
+  globalToWrite: Record<string, string>;
+  bookToWrite: Record<string, string>;
+  bookToDelete: string[];
+} {
+  const globalToWrite: Record<string, string> = {};
+  const bookToWrite: Record<string, string> = {};
+  const bookToDelete: string[] = [];
+  for (const key of perBookOverrideKeys) {
+    if (previous[key] === next[key]) continue;
+    const rowKey = perBookSettingKeys[key];
+    if (bookFormat === "pdf" && key === "readingMode") {
+      if (next[key] === globalSettings[key]) {
+        if (currentOverrides[rowKey] !== undefined) bookToDelete.push(rowKey);
+      } else {
+        bookToWrite[rowKey] = encodeReaderSetting(key, next);
+      }
+      continue;
+    }
+    globalToWrite[globalSettingKeys[key]] = encodeReaderSetting(key, next);
+    if (currentOverrides[rowKey] !== undefined) {
+      bookToDelete.push(rowKey);
+    }
+  }
+  return { globalToWrite, bookToWrite, bookToDelete };
 }
 
 export interface ReaderSettingConflict {

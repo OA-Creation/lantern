@@ -2067,6 +2067,160 @@ mod tests {
         assert!(super::settings_destination_payload("services", Some("nope")).is_err());
         assert!(super::settings_destination_payload("tools", Some("models")).is_err());
     }
+
+    /// End-to-end sync roundtrip for the global-default Aa workflow:
+    /// 1. Device A writes global typography & marker defaults (`font_family`,
+    ///    `show_lookup_markers`) and then opts `book1` into per-book overrides
+    ///    (`font`, `show_lookup_markers`).
+    /// 2. Device B replays the event log (and Device C applies a snapshot):
+    ///    both receive the global defaults and `book1`'s overrides.
+    /// 3. Device A edits `font` in global mode on `book1` (writing global
+    ///    `font_family` + deleting `book1`'s `font` override while keeping its
+    ///    untouched `show_lookup_markers` override): Device B & snapshot peers
+    ///    converge with `book1`'s `font` override gone and `show_lookup_markers`
+    ///    still intact.
+    #[test]
+    fn global_default_and_per_book_override_sync_and_clear_on_global_edit() {
+        let (_dir, db) = setup();
+        let sync = SyncWriter::new("dev-A".into());
+        sync.set_should_queue(true);
+
+        // Step 1: global Aa edit (default mode)
+        set_settings_bulk_inner(
+            &HashMap::from([
+                ("font_family".to_string(), "georgia".to_string()),
+                ("show_lookup_markers".to_string(), "false".to_string()),
+                ("font_size".to_string(), "24".to_string()),
+            ]),
+            &db,
+            &sync,
+        )
+        .unwrap();
+
+        // Step 2: opt-in per-book override on book1
+        do_set_book_settings_bulk(
+            "book1",
+            &HashMap::from([
+                ("font".to_string(), "literata".to_string()),
+                ("show_lookup_markers".to_string(), "true".to_string()),
+                ("font_size".to_string(), "18".to_string()),
+            ]),
+            &db,
+            &sync,
+        )
+        .unwrap();
+
+        let peer_book = |conn: &Connection, book_id: &str, key: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT value FROM book_settings WHERE book_id = ?1 AND key = ?2",
+                params![book_id, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+
+        let first_events = published_events(&db, "dev-A");
+        let mut peer_log = peer_db();
+        {
+            let tx = peer_log.transaction().unwrap();
+            for event in &first_events {
+                crate::sync::merge::apply_event(&tx, event).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            peer_global(&peer_log, "font_family").as_deref(),
+            Some("georgia")
+        );
+        assert_eq!(
+            peer_global(&peer_log, "show_lookup_markers").as_deref(),
+            Some("false")
+        );
+        assert_eq!(peer_global(&peer_log, "font_size"), None);
+        assert_eq!(
+            peer_book(&peer_log, "book1", "font").as_deref(),
+            Some("literata")
+        );
+        assert_eq!(
+            peer_book(&peer_log, "book1", "show_lookup_markers").as_deref(),
+            Some("true")
+        );
+        assert_eq!(peer_book(&peer_log, "book1", "font_size"), None);
+
+        let first_snapshot = Snapshot::from_events("dev-A", &first_events).unwrap();
+        let mut peer_snap = peer_db();
+        {
+            let tx = peer_snap.transaction().unwrap();
+            first_snapshot.apply_peer(&tx, "dev-A").unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            peer_global(&peer_snap, "font_family").as_deref(),
+            Some("georgia")
+        );
+        assert_eq!(
+            peer_book(&peer_snap, "book1", "font").as_deref(),
+            Some("literata")
+        );
+        assert_eq!(
+            peer_book(&peer_snap, "book1", "show_lookup_markers").as_deref(),
+            Some("true")
+        );
+
+        // Step 3: global-mode Aa edit of `font` while reading book1 writes global
+        // `font_family` and deletes only book1's `font` override.
+        set_settings_bulk_inner(
+            &HashMap::from([("font_family".to_string(), "palatino".to_string())]),
+            &db,
+            &sync,
+        )
+        .unwrap();
+        do_delete_book_settings("book1", &["font".to_string()], &db, &sync).unwrap();
+
+        let all_events = published_events(&db, "dev-A");
+        {
+            let tx = peer_log.transaction().unwrap();
+            for event in &all_events[first_events.len()..] {
+                crate::sync::merge::apply_event(&tx, event).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            peer_global(&peer_log, "font_family").as_deref(),
+            Some("palatino")
+        );
+        assert_eq!(peer_book(&peer_log, "book1", "font"), None);
+        assert_eq!(
+            peer_book(&peer_log, "book1", "show_lookup_markers").as_deref(),
+            Some("true")
+        );
+
+        // Re-applying the earlier snapshot cannot resurrect the deleted override.
+        {
+            let tx = peer_log.transaction().unwrap();
+            first_snapshot.apply_peer(&tx, "dev-A").unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(peer_book(&peer_log, "book1", "font"), None);
+
+        let second_snapshot = Snapshot::from_events("dev-A", &all_events).unwrap();
+        let mut fresh_snap_peer = peer_db();
+        {
+            let tx = fresh_snap_peer.transaction().unwrap();
+            second_snapshot.apply_peer(&tx, "dev-A").unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            peer_global(&fresh_snap_peer, "font_family").as_deref(),
+            Some("palatino")
+        );
+        assert_eq!(peer_book(&fresh_snap_peer, "book1", "font"), None);
+        assert_eq!(
+            peer_book(&fresh_snap_peer, "book1", "show_lookup_markers").as_deref(),
+            Some("true")
+        );
+    }
 }
 
 /// Tabs inside the services section that other windows may deep-link to.
