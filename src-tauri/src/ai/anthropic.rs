@@ -134,17 +134,20 @@ fn request_body(
                 .map(|(index, _)| index)
             {
                 mark_cache_control(&mut api_messages[index]);
+                mark_cache_control(&mut api_messages[len - 1]);
             } else if len > 1
                 && api_messages[len - 2]["role"] == "user"
                 && api_messages[len - 1]["role"] == "user"
             {
                 // Chunk-grounding requests have a fixed chapter-prefix user
                 // message followed by a variable passage user message. With
-                // no shared assistant turn, the preceding user message is
-                // their shared-prefix boundary.
+                // no shared assistant turn, only the preceding user message is
+                // the shared-prefix boundary; marking the unique passage at
+                // `len - 1` would pay cache-write overhead on text never reread.
                 mark_cache_control(&mut api_messages[len - 2]);
+            } else {
+                mark_cache_control(&mut api_messages[len - 1]);
             }
-            mark_cache_control(&mut api_messages[len - 1]);
         }
     }
     let mut body = serde_json::json!({
@@ -652,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_user_chunks_cache_the_shared_chapter_prefix_and_each_passage() {
+    fn consecutive_user_chunks_cache_only_the_shared_chapter_prefix() {
         let make_body = |passage: &str| {
             request_body(
                 "model",
@@ -680,9 +683,9 @@ mod tests {
                 messages[1]["content"][0]["cache_control"]["type"],
                 "ephemeral"
             );
-            assert_eq!(
-                messages[2]["content"][0]["cache_control"]["type"],
-                "ephemeral"
+            assert!(
+                messages[2]["content"].is_string(),
+                "variable passage turn must stay plain text without a cache breakpoint"
             );
             let breakpoint_count = body["system"]
                 .as_array()
@@ -695,11 +698,39 @@ mod tests {
                     .flat_map(|message| message["content"].as_array().into_iter().flatten())
                     .filter(|block| !block["cache_control"].is_null())
                     .count();
-            assert!(breakpoint_count <= 3);
+            assert!(breakpoint_count <= 2);
         }
         assert_eq!(first["messages"][1], second["messages"][1]);
-        assert_eq!(first["messages"][2]["content"][0]["text"], "passage one");
-        assert_eq!(second["messages"][2]["content"][0]["text"], "passage two");
+        assert_eq!(first["messages"][2]["content"], "passage one");
+        assert_eq!(second["messages"][2]["content"], "passage two");
+    }
+
+    #[test]
+    fn two_user_chunk_request_marks_only_chapter_prefix_not_passage() {
+        let body = request_body(
+            "model",
+            0.2,
+            &[
+                system("system rules".into(), "system"),
+                system("Book · Section\n\nFull chapter prefix".into(), "user"),
+                system("Passage to describe:\nSingle chunk".into(), "user"),
+            ],
+            Some(120),
+            None,
+            true,
+        );
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0]["content"][0]["text"],
+            "Book · Section\n\nFull chapter prefix"
+        );
+        assert_eq!(
+            messages[0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(messages[1]["content"], "Passage to describe:\nSingle chunk");
     }
 
     #[test]

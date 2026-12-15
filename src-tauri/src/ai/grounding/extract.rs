@@ -91,8 +91,8 @@ const VOID_ELEMENTS: &[&str] = &[
 /// chapter's loose text into blocks.
 const INLINE_ELEMENTS: &[&str] = &[
     "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "del", "dfn", "em", "font", "i", "ins",
-    "kbd", "mark", "q", "rb", "rp", "rt", "ruby", "s", "samp", "small", "span", "strike",
-    "strong", "sub", "sup", "time", "tt", "u", "var",
+    "kbd", "mark", "q", "rb", "rp", "rt", "ruby", "s", "samp", "small", "span", "strike", "strong",
+    "sub", "sup", "time", "tt", "u", "var",
 ];
 
 /// Turn `<title/>` into `<title></title>` (and likewise for every other
@@ -210,7 +210,9 @@ fn normalize_archive_path(path: &Path) -> String {
 
 /// The current spine item's raw bytes, trying the normalized path first and
 /// the crate's own lookup (which also tries percent-decoding) second.
-fn current_chapter_bytes<R: std::io::Read + std::io::Seek>(doc: &mut EpubDoc<R>) -> Option<Vec<u8>> {
+fn current_chapter_bytes<R: std::io::Read + std::io::Seek>(
+    doc: &mut EpubDoc<R>,
+) -> Option<Vec<u8>> {
     if let Some(path) = doc.get_current_path() {
         if let Some(bytes) = doc.get_resource_by_path(normalize_archive_path(&path)) {
             return Some(bytes);
@@ -219,8 +221,26 @@ fn current_chapter_bytes<R: std::io::Read + std::io::Seek>(doc: &mut EpubDoc<R>)
     doc.get_current().map(|(bytes, _mime)| bytes)
 }
 
+/// An element's text as a reader sees it. Inline markup joins its text to
+/// its neighbours with nothing in between — a drop cap such as
+/// `<span class="letra">I</span>T is a truth` reads "IT", not "I T" — and
+/// only the edges of a block element (or a `<br>`) stand for a space. The
+/// source's own whitespace between words is kept and then collapsed.
 fn element_text(element: scraper::ElementRef<'_>) -> String {
-    normalize_whitespace(&element.text().collect::<Vec<_>>().join(" "))
+    let mut text = String::new();
+    for edge in element.traverse() {
+        let node = match edge {
+            ego_tree::iter::Edge::Open(node) | ego_tree::iter::Edge::Close(node) => node,
+        };
+        if let (ego_tree::iter::Edge::Open(_), Some(fragment)) = (&edge, node.value().as_text()) {
+            text.push_str(fragment);
+        } else if let Some(child) = node.value().as_element() {
+            if !INLINE_ELEMENTS.contains(&child.name()) {
+                text.push(' ');
+            }
+        }
+    }
+    normalize_whitespace(&text)
 }
 
 /// The chapter's text grouped by its nearest non-inline element, for the
@@ -337,13 +357,16 @@ fn has_encrypted_content<R: std::io::Read + std::io::Seek>(doc: &mut EpubDoc<R>)
     let spine_paths: Vec<String> = (0..doc.spine.len())
         .filter_map(|index| {
             doc.set_current_chapter(index);
-            doc.get_current_path().map(|path| normalize_archive_path(&path))
+            doc.get_current_path()
+                .map(|path| normalize_archive_path(&path))
         })
         .collect();
     doc.set_current_chapter(0);
     encrypted_uris.iter().any(|uri| {
         let uri = percent_encoding::percent_decode_str(uri).decode_utf8_lossy();
-        spine_paths.iter().any(|path| path == uri.trim_start_matches('/'))
+        spine_paths
+            .iter()
+            .any(|path| path == uri.trim_start_matches('/'))
     })
 }
 
@@ -555,7 +578,6 @@ mod tests {
         document.save(path).unwrap();
     }
 
-
     /// One-chapter EPUB with the OPF at `opf_path` and the chapter stored at
     /// `chapter_zip_path`, referenced from the manifest as `chapter_href`.
     fn write_epub_with(
@@ -607,22 +629,50 @@ mod tests {
     #[test]
     fn a_self_closing_title_does_not_swallow_the_chapter() {
         let xhtml = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title/><link rel=\"stylesheet\" href=\"a.css\"/></head><body>{BODY}</body></html>");
-        assert!(extract_one("OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", xhtml.as_bytes()) > 5);
+        assert!(
+            extract_one(
+                "OEBPS/content.opf",
+                "one.xhtml",
+                "OEBPS/one.xhtml",
+                xhtml.as_bytes()
+            ) > 5
+        );
     }
     #[test]
     fn a_self_closing_script_does_not_swallow_the_chapter() {
         let xhtml = format!("<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>x</title><script src=\"a.js\"/></head><body>{BODY}</body></html>");
-        assert!(extract_one("OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", xhtml.as_bytes()) > 5);
+        assert!(
+            extract_one(
+                "OEBPS/content.opf",
+                "one.xhtml",
+                "OEBPS/one.xhtml",
+                xhtml.as_bytes()
+            ) > 5
+        );
     }
     #[test]
     fn paragraphs_marked_up_as_divs_are_still_read() {
         let xhtml = "<html><body><div class=\"para\">It was a bright cold day in April.</div><div>And the clocks were striking thirteen.</div></body></html>";
-        assert!(extract_one("OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", xhtml.as_bytes()) > 5);
+        assert!(
+            extract_one(
+                "OEBPS/content.opf",
+                "one.xhtml",
+                "OEBPS/one.xhtml",
+                xhtml.as_bytes()
+            ) > 5
+        );
     }
     #[test]
     fn a_parent_directory_href_finds_its_chapter() {
         let xhtml = format!("<html><body>{BODY}</body></html>");
-        assert!(extract_one("OEBPS/opf/content.opf", "../Text/one.xhtml", "OEBPS/Text/one.xhtml", xhtml.as_bytes()) > 5);
+        assert!(
+            extract_one(
+                "OEBPS/opf/content.opf",
+                "../Text/one.xhtml",
+                "OEBPS/Text/one.xhtml",
+                xhtml.as_bytes()
+            ) > 5
+        );
     }
     #[test]
     fn a_windows_1252_chapter_is_read() {
@@ -634,13 +684,22 @@ mod tests {
     fn a_utf16_chapter_is_read() {
         let text = format!("<html><body>{BODY}</body></html>");
         let mut bytes = vec![0xFF, 0xFE];
-        for unit in text.encode_utf16() { bytes.extend_from_slice(&unit.to_le_bytes()); }
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
         assert!(extract_one("OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", &bytes) > 5);
     }
     #[test]
     fn a_package_at_the_archive_root_is_read() {
         let xhtml = format!("<html><body>{BODY}</body></html>");
-        assert!(extract_one("content.opf", "Text/one.xhtml", "Text/one.xhtml", xhtml.as_bytes()) > 5);
+        assert!(
+            extract_one(
+                "content.opf",
+                "Text/one.xhtml",
+                "Text/one.xhtml",
+                xhtml.as_bytes()
+            ) > 5
+        );
     }
 
     #[test]
@@ -649,20 +708,36 @@ mod tests {
         let xhtml = format!("<html><body>{BODY}</body></html>");
         let drm = dir.path().join("drm.epub");
         let encryption = b"<encryption xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" xmlns:enc=\"http://www.w3.org/2001/04/xmlenc#\"><enc:EncryptedData><enc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes128-cbc\"/><enc:CipherData><enc:CipherReference URI=\"OEBPS/one.xhtml\"/></enc:CipherData></enc:EncryptedData></encryption>";
-        write_epub_with(&drm, "OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", xhtml.as_bytes(), &[("META-INF/encryption.xml", encryption)]);
+        write_epub_with(
+            &drm,
+            "OEBPS/content.opf",
+            "one.xhtml",
+            "OEBPS/one.xhtml",
+            xhtml.as_bytes(),
+            &[("META-INF/encryption.xml", encryption)],
+        );
         let error = extract_epub(&drm).unwrap_err().to_string();
         assert_eq!(error, EPUB_DRM_PROTECTED);
 
         let fonts = dir.path().join("fonts.epub");
         let obfuscation = b"<encryption xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" xmlns:enc=\"http://www.w3.org/2001/04/xmlenc#\"><enc:EncryptedData><enc:EncryptionMethod Algorithm=\"http://www.idpf.org/2008/embedding\"/><enc:CipherData><enc:CipherReference URI=\"OEBPS/font.otf\"/></enc:CipherData></enc:EncryptedData></encryption>";
-        write_epub_with(&fonts, "OEBPS/content.opf", "one.xhtml", "OEBPS/one.xhtml", xhtml.as_bytes(), &[("META-INF/encryption.xml", obfuscation)]);
+        write_epub_with(
+            &fonts,
+            "OEBPS/content.opf",
+            "one.xhtml",
+            "OEBPS/one.xhtml",
+            xhtml.as_bytes(),
+            &[("META-INF/encryption.xml", obfuscation)],
+        );
         assert!(words_in(&extract_epub(&fonts).unwrap()) > 5);
     }
 
     #[test]
     fn expanding_self_closing_tags_leaves_void_elements_and_quoted_slashes_alone() {
         assert_eq!(
-            expand_self_closing_tags("<head><title/><link href=\"a/b.css\"/></head><br/><a id=\"x\" />"),
+            expand_self_closing_tags(
+                "<head><title/><link href=\"a/b.css\"/></head><br/><a id=\"x\" />"
+            ),
             "<head><title></title><link href=\"a/b.css\"/></head><br/><a id=\"x\" ></a>"
         );
     }
@@ -700,6 +775,43 @@ mod tests {
             texts,
             ["Opening paragraph.", "Quoted passage.", "Listed passage."],
             "each paragraph must reach the index exactly once"
+        );
+    }
+
+    #[test]
+    fn inline_markup_inside_a_word_does_not_split_it() {
+        let (blocks, _) = chapter_blocks(
+            "<html><body><p class=\"nind\"><span class=\"letra\">I</span>T is a truth.</p>\
+             <p><em>Pride</em> and <b>P</b>rejudice<br/>by her</p>\
+             <ul><li>one<ul><li>two</li></ul>three</li></ul></body></html>",
+        );
+        let texts = blocks
+            .iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            vec![
+                "IT is a truth.",
+                "Pride and Prejudice by her",
+                "one two three"
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_markup_with_cjk_and_latin_keeps_word_boundaries() {
+        let (blocks, _) = chapter_blocks(
+            "<html><body><p>她<span class=\"drop\">轻</span>轻推开门，说<em>hello</em>世界<br/>下一行继续。</p>\
+             <blockquote><p>第一段</p><p>第二段</p></blockquote></body></html>",
+        );
+        let texts = blocks
+            .iter()
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            vec!["她轻轻推开门，说hello世界 下一行继续。", "第一段 第二段"]
         );
     }
 
@@ -770,9 +882,14 @@ mod tests {
         );
         assert_eq!(blocks.len(), 3);
         // EPUB BlockText keeps char_start/char_end as None for book_chunks / citation routing.
-        assert!(blocks.iter().all(|b| b.char_start.is_none() && b.char_end.is_none()));
+        assert!(blocks
+            .iter()
+            .all(|b| b.char_start.is_none() && b.char_end.is_none()));
         // "Title" (5) + 1 = 6; "First paragraph." (16) + 1 = 23.
-        assert_eq!(block_stream_starts(&blocks), vec![Some(0), Some(6), Some(23)]);
+        assert_eq!(
+            block_stream_starts(&blocks),
+            vec![Some(0), Some(6), Some(23)]
+        );
 
         let explicit = vec![
             BlockText {
@@ -791,6 +908,9 @@ mod tests {
                 char_end: Some(254),
             },
         ];
-        assert_eq!(block_stream_starts(&explicit), vec![Some(100), None, Some(250)]);
+        assert_eq!(
+            block_stream_starts(&explicit),
+            vec![Some(100), None, Some(250)]
+        );
     }
 }
