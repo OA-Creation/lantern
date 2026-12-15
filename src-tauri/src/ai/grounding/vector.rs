@@ -1,13 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use super::chunk::{build_subchunks, ParentChunkInput};
 use super::retrieve::{
     lexical_ranks_with_limit, retrieve_ranked, top_k_for_budget, RetrievedChunk, SpoilerCutoff,
 };
+use super::segment::informative_section_title;
 use crate::ai::router;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -17,6 +19,7 @@ pub const DEFAULT_EMBEDDING_MODEL: &str = "text-embedding-3-small";
 pub const DEFAULT_EMBEDDING_DIMENSIONS: usize = 1_536;
 pub const EMBEDDING_SECRET_REF: &str = "ai_embedding_api_key";
 const RRF_K: f64 = 10.0;
+const SUBCHUNK_WEIGHT: f64 = 0.65;
 const QWEN3_QUERY_INSTRUCT: &str =
     "Given a question about a book, retrieve passages from the book that answer the question";
 const EMBEDDING_BATCH_SIZE: usize = 32;
@@ -375,15 +378,175 @@ fn context_sha256_hex(context_line: &str) -> String {
     }
 }
 
-/// What actually gets embedded: the identity sentence in front of the raw
-/// chunk, when there is one. `book_chunks.text` itself is never touched —
-/// this is only ever the embedding *input*, never what a citation shows the
-/// reader.
+/// What actually gets embedded: the informative section title (when present)
+/// and identity sentence (when present) in front of the raw text.
+/// `book_chunks.text` itself is never touched — this is only ever the
+/// embedding *input*, never what a citation shows the reader.
+fn embedding_input_with_title(
+    section_title: Option<&str>,
+    context_line: &str,
+    text: &str,
+) -> String {
+    let title = section_title.map(str::trim).filter(|s| !s.is_empty());
+    let context = context_line.trim();
+    match (title, !context.is_empty()) {
+        (Some(title), true) => format!("{title} · {context} —— {text}"),
+        (Some(title), false) => format!("{title} —— {text}"),
+        (None, true) => format!("{context} —— {text}"),
+        (None, false) => text.to_string(),
+    }
+}
+
+/// Legacy two-argument form without section title — retained for tests and for
+/// computing the exact input hash of pre-migration-096 vectors.
 fn embedding_input(context_line: &str, text: &str) -> String {
-    if context_line.is_empty() {
-        text.to_string()
+    embedding_input_with_title(None, context_line, text)
+}
+
+fn join_bridge_context(left: &str, right: &str) -> String {
+    let left = left.trim();
+    let right = right.trim();
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => left.to_string(),
+        (true, false) => right.to_string(),
+        (false, false) if left == right => left.to_string(),
+        (false, false) => format!("{left}; {right}"),
+    }
+}
+
+fn subchunk_id(parent_chunk_id: &str, bridge_chunk_id: Option<&str>, sub_index: i64) -> String {
+    match bridge_chunk_id {
+        Some(bridge_id) => format!("{parent_chunk_id}:bridge:{bridge_id}"),
+        None => format!("{parent_chunk_id}:sub:{sub_index}"),
+    }
+}
+
+struct BookChunkRow {
+    id: String,
+    section_index: i64,
+    section_title: Option<String>,
+    text: String,
+    context_line: String,
+}
+
+struct ExpectedSubchunk {
+    id: String,
+    parent_chunk_id: String,
+    bridge_chunk_id: Option<String>,
+    sub_index: i64,
+    input: String,
+    input_sha256: String,
+}
+
+fn book_title_for(conn: &Connection, book_id: &str) -> AppResult<String> {
+    Ok(conn
+        .query_row(
+            "SELECT title FROM books WHERE id = ?1",
+            params![book_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+fn load_book_chunks_for_embedding(
+    conn: &Connection,
+    book_id: &str,
+) -> AppResult<(String, Vec<BookChunkRow>)> {
+    let book_title = book_title_for(conn, book_id)?;
+    let mut statement = conn.prepare(
+        "SELECT id, section_index, section_title, text, COALESCE(context_line, '')
+         FROM book_chunks WHERE book_id = ?1 ORDER BY chunk_index",
+    )?;
+    let rows = statement
+        .query_map(params![book_id], |row| {
+            Ok(BookChunkRow {
+                id: row.get(0)?,
+                section_index: row.get(1)?,
+                section_title: row.get(2)?,
+                text: row.get(3)?,
+                context_line: row.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((book_title, rows))
+}
+
+fn build_expected_subchunks(chunks: &[BookChunkRow], book_title: &str) -> Vec<ExpectedSubchunk> {
+    let parent_inputs: Vec<ParentChunkInput<'_>> = chunks
+        .iter()
+        .map(|chunk| ParentChunkInput {
+            id: &chunk.id,
+            section_index: chunk.section_index,
+            text: &chunk.text,
+        })
+        .collect();
+    let drafts = build_subchunks(&parent_inputs);
+    if drafts.is_empty() {
+        return Vec::new();
+    }
+    let by_id: HashMap<&str, &BookChunkRow> = chunks
+        .iter()
+        .map(|chunk| (chunk.id.as_str(), chunk))
+        .collect();
+    drafts
+        .into_iter()
+        .filter_map(|draft| {
+            let parent = by_id.get(draft.parent_chunk_id.as_str())?;
+            let bridge = draft
+                .bridge_chunk_id
+                .as_deref()
+                .and_then(|id| by_id.get(id).copied());
+            let raw_title = parent
+                .section_title
+                .as_deref()
+                .or_else(|| bridge.and_then(|b| b.section_title.as_deref()));
+            let info_title = informative_section_title(raw_title, book_title);
+            let context = match bridge {
+                Some(b) => join_bridge_context(&parent.context_line, &b.context_line),
+                None => parent.context_line.clone(),
+            };
+            let input = embedding_input_with_title(info_title.as_deref(), &context, &draft.text);
+            let input_sha256 = input_sha256_hex(&input);
+            let id = subchunk_id(
+                &draft.parent_chunk_id,
+                draft.bridge_chunk_id.as_deref(),
+                draft.sub_index,
+            );
+            Some(ExpectedSubchunk {
+                id,
+                parent_chunk_id: draft.parent_chunk_id,
+                bridge_chunk_id: draft.bridge_chunk_id,
+                sub_index: draft.sub_index,
+                input,
+                input_sha256,
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parent_embedding_is_current(
+    stored_model: &str,
+    stored_dimensions: i64,
+    stored_context_sha: &str,
+    stored_embed_input_sha: &str,
+    source: &EmbeddingSource,
+    has_informative_title: bool,
+    expected_context_sha: &str,
+    expected_embed_input_sha: &str,
+) -> bool {
+    if stored_model != source.model || stored_dimensions != source.dimensions as i64 {
+        return false;
+    }
+    if !stored_embed_input_sha.is_empty() {
+        stored_embed_input_sha == expected_embed_input_sha
     } else {
-        format!("{context_line} —— {text}")
+        // Legacy pre-096 row: treat as valid when the section has no
+        // informative title and the context line hash still matches, avoiding
+        // redundant re-embedding on upgrade.
+        !has_informative_title && stored_context_sha == expected_context_sha
     }
 }
 
@@ -616,48 +779,132 @@ pub fn has_complete_embeddings(
     source: &EmbeddingSource,
 ) -> AppResult<bool> {
     let conn = db.reader();
-    // `context_sha256` has to match each chunk's *own* identity sentence, so
-    // it can't sit in the JOIN as a single bound parameter the way
-    // model/dimensions can — SQLite has no built-in SHA-256 to recompute it
-    // per row. Fetch what's needed and compare in Rust instead; this stays a
-    // single query, just with the per-row check moved out of SQL.
-    let mut statement = conn.prepare(
-        "SELECT COALESCE(c.context_line, ''), e.model, e.dimensions, e.context_sha256
-         FROM book_chunks c
-         LEFT JOIN book_chunk_embeddings e ON e.chunk_id = c.id
-         WHERE c.book_id = ?1",
-    )?;
-    let rows = statement
-        .query_map(params![book_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    if rows.is_empty() {
+    let (book_title, chunks) = load_book_chunks_for_embedding(&conn, book_id)?;
+    if chunks.is_empty() {
         return Ok(false);
     }
-    Ok(rows
-        .iter()
-        .all(|(context_line, model, dimensions, context_sha256)| {
-            model.as_deref() == Some(source.model.as_str())
-                && *dimensions == Some(source.dimensions as i64)
-                && context_sha256.as_deref() == Some(context_sha256_hex(context_line).as_str())
-        }))
+
+    let existing_parents: HashMap<String, (String, i64, String, String)> = {
+        let mut statement = conn.prepare(
+            "SELECT chunk_id, model, dimensions, context_sha256, embed_input_sha256
+             FROM book_chunk_embeddings WHERE book_id = ?1",
+        )?;
+        let rows = statement
+            .query_map(params![book_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ),
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        rows
+    };
+
+    for chunk in &chunks {
+        let info_title = informative_section_title(chunk.section_title.as_deref(), &book_title);
+        let context_sha = context_sha256_hex(&chunk.context_line);
+        let input =
+            embedding_input_with_title(info_title.as_deref(), &chunk.context_line, &chunk.text);
+        let embed_input_sha = input_sha256_hex(&input);
+        let ok = existing_parents.get(&chunk.id).is_some_and(
+            |(model, dimensions, stored_context, stored_embed_input)| {
+                parent_embedding_is_current(
+                    model,
+                    *dimensions,
+                    stored_context,
+                    stored_embed_input,
+                    source,
+                    info_title.is_some(),
+                    &context_sha,
+                    &embed_input_sha,
+                )
+            },
+        );
+        if !ok {
+            return Ok(false);
+        }
+    }
+
+    let expected_subchunks = build_expected_subchunks(&chunks, &book_title);
+    if expected_subchunks.is_empty() {
+        return Ok(true);
+    }
+
+    let existing_subchunks: HashMap<String, (String, i64, String)> = {
+        let mut statement = conn.prepare(
+            "SELECT id, model, dimensions, input_sha256
+             FROM book_subchunk_embeddings WHERE book_id = ?1",
+        )?;
+        let rows = statement
+            .query_map(params![book_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ),
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        rows
+    };
+
+    Ok(expected_subchunks.iter().all(|sub| {
+        existing_subchunks
+            .get(&sub.id)
+            .is_some_and(|(model, dimensions, input_sha)| {
+                *model == source.model
+                    && *dimensions == source.dimensions as i64
+                    && *input_sha == sub.input_sha256
+            })
+    }))
 }
 
-/// Embed every chunk of `book_id` whose stored vector is missing or stale.
+enum PendingEmbedItem {
+    Parent {
+        chunk_id: String,
+        input: String,
+        context_sha256: String,
+        input_sha256: String,
+    },
+    Subchunk {
+        id: String,
+        parent_chunk_id: String,
+        bridge_chunk_id: Option<String>,
+        sub_index: i64,
+        input: String,
+        input_sha256: String,
+    },
+}
+
+impl PendingEmbedItem {
+    fn input(&self) -> &str {
+        match self {
+            Self::Parent { input, .. } | Self::Subchunk { input, .. } => input,
+        }
+    }
+
+    fn input_sha256(&self) -> &str {
+        match self {
+            Self::Parent { input_sha256, .. } | Self::Subchunk { input_sha256, .. } => input_sha256,
+        }
+    }
+}
+
+/// Embed every parent chunk and C4 subchunk of `book_id` whose stored vector
+/// is missing or stale.
 ///
 /// `progress` is called once per written batch with `(done, total)` counted in
-/// *pending* chunks, not in the book's chunks: a book that only needs thirty
-/// of its six hundred chunks re-embedded should report 30 as the work to do,
-/// because that is the work the reader is waiting on. It is called once with
-/// `(0, total)` before the first request so a caller can show the size of the
-/// job before the first batch comes back, and never at all when there is
-/// nothing pending.
+/// *pending* vectors (parent + subchunks combined), not in the book's total
+/// chunks. It is called once with `(0, total)` before the first request so a
+/// caller can show the size of the job before the first batch comes back, and
+/// never at all when there is nothing pending.
 pub async fn ensure_embeddings(
     db: &Db,
     book_id: &str,
@@ -666,97 +913,149 @@ pub async fn ensure_embeddings(
 ) -> AppResult<()> {
     let job = embedding_job(db, book_id, source);
     let _run = job.lock().await;
-    let (source_sha256, chunks) = {
+    let (source_sha256, items, stale_subchunk_ids) = {
         let conn = db.reader();
         let source_sha256: String = conn.query_row(
             "SELECT source_sha256 FROM book_index_state WHERE book_id = ?1 AND status = 'ready'",
             params![book_id],
             |row| row.get(0),
         )?;
-        // Same reasoning as `has_complete_embeddings`: `context_sha256` needs
-        // a per-row comparison, so the existing rows are loaded once and the
-        // pending set is decided in Rust rather than as a single JOIN keyed
-        // on one bound parameter.
-        let mut existing_statement = conn.prepare(
-            "SELECT chunk_id, model, source_sha256, dimensions, context_sha256
-             FROM book_chunk_embeddings WHERE book_id = ?1",
-        )?;
-        let existing: HashMap<String, (String, String, i64, String)> = existing_statement
-            .query_map(params![book_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    (
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
-                    ),
-                ))
-            })?
-            .collect::<Result<_, _>>()?;
-        let mut statement = conn.prepare(
-            "SELECT c.id, c.text, COALESCE(c.context_line, '')
-             FROM book_chunks c WHERE c.book_id = ?1 ORDER BY c.chunk_index",
-        )?;
-        let chunks = statement
-            .query_map(params![book_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<(String, String, String)>, _>>()?
-            .into_iter()
-            .filter_map(|(chunk_id, text, context_line)| {
-                let context_sha256 = context_sha256_hex(&context_line);
-                let current = existing.get(&chunk_id).is_some_and(
-                    |(model, existing_source, dimensions, existing_context)| {
-                        *model == source.model
-                            && *existing_source == source_sha256
-                            && *dimensions == source.dimensions as i64
-                            && *existing_context == context_sha256
-                    },
-                );
-                if current {
-                    return None;
-                }
-                let input = embedding_input(&context_line, &text);
-                Some((chunk_id, input, context_sha256))
-            })
-            .collect::<Vec<(String, String, String)>>();
-        (source_sha256, chunks)
+        let (book_title, chunks) = load_book_chunks_for_embedding(&conn, book_id)?;
+
+        let existing_parents: HashMap<String, (String, String, i64, String, String)> = {
+            let mut statement = conn.prepare(
+                "SELECT chunk_id, model, source_sha256, dimensions, context_sha256, embed_input_sha256
+                 FROM book_chunk_embeddings WHERE book_id = ?1",
+            )?;
+            let rows = statement
+                .query_map(params![book_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                        ),
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            rows
+        };
+
+        let existing_subchunks: HashMap<String, (String, String, i64, String)> = {
+            let mut statement = conn.prepare(
+                "SELECT id, model, source_sha256, dimensions, input_sha256
+                 FROM book_subchunk_embeddings WHERE book_id = ?1",
+            )?;
+            let rows = statement
+                .query_map(params![book_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, String>(4)?,
+                        ),
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            rows
+        };
+
+        let mut items: Vec<PendingEmbedItem> = Vec::new();
+        for chunk in &chunks {
+            let info_title = informative_section_title(chunk.section_title.as_deref(), &book_title);
+            let context_sha256 = context_sha256_hex(&chunk.context_line);
+            let input =
+                embedding_input_with_title(info_title.as_deref(), &chunk.context_line, &chunk.text);
+            let input_sha256 = input_sha256_hex(&input);
+            let current = existing_parents.get(&chunk.id).is_some_and(
+                |(model, existing_source, dimensions, existing_context, existing_embed_input)| {
+                    *existing_source == source_sha256
+                        && parent_embedding_is_current(
+                            model,
+                            *dimensions,
+                            existing_context,
+                            existing_embed_input,
+                            source,
+                            info_title.is_some(),
+                            &context_sha256,
+                            &input_sha256,
+                        )
+                },
+            );
+            if !current {
+                items.push(PendingEmbedItem::Parent {
+                    chunk_id: chunk.id.clone(),
+                    input,
+                    context_sha256,
+                    input_sha256,
+                });
+            }
+        }
+
+        let expected_subchunks = build_expected_subchunks(&chunks, &book_title);
+        let mut expected_sub_ids: HashSet<String> =
+            HashSet::with_capacity(expected_subchunks.len());
+        for sub in expected_subchunks {
+            expected_sub_ids.insert(sub.id.clone());
+            let current = existing_subchunks.get(&sub.id).is_some_and(
+                |(model, existing_source, dimensions, existing_input)| {
+                    *model == source.model
+                        && *existing_source == source_sha256
+                        && *dimensions == source.dimensions as i64
+                        && *existing_input == sub.input_sha256
+                },
+            );
+            if !current {
+                items.push(PendingEmbedItem::Subchunk {
+                    id: sub.id,
+                    parent_chunk_id: sub.parent_chunk_id,
+                    bridge_chunk_id: sub.bridge_chunk_id,
+                    sub_index: sub.sub_index,
+                    input: sub.input,
+                    input_sha256: sub.input_sha256,
+                });
+            }
+        }
+
+        let stale_subchunk_ids: Vec<String> = existing_subchunks
+            .keys()
+            .filter(|id| !expected_sub_ids.contains(*id))
+            .cloned()
+            .collect();
+
+        (source_sha256, items, stale_subchunk_ids)
     };
-    if let Some(progress) = progress.filter(|_| !chunks.is_empty()) {
-        progress(0, chunks.len());
+
+    if let Some(progress) = progress.filter(|_| !items.is_empty()) {
+        progress(0, items.len());
     }
-    let claimed = claim_parked_vectors(db, book_id, source, &source_sha256, &chunks)?;
+    let claimed = claim_parked_vectors(db, book_id, source, &source_sha256, &items)?;
     let mut done = claimed.len();
     if let Some(progress) = progress.filter(|_| done > 0) {
-        progress(done, chunks.len());
+        progress(done, items.len());
     }
-    let pending = chunks
+    let pending: Vec<&PendingEmbedItem> = items
         .iter()
-        .filter(|(chunk_id, _, _)| !claimed.contains(chunk_id))
-        .collect::<Vec<_>>();
+        .enumerate()
+        .filter(|(idx, _)| !claimed.contains(idx))
+        .map(|(_, item)| item)
+        .collect();
     for batch in pending.chunks(EMBEDDING_BATCH_SIZE) {
-        let input = batch.iter().map(|(_, text, _)| text.clone()).collect();
+        let input = batch.iter().map(|item| item.input().to_string()).collect();
         let vectors = embeddings(source, input, true).await?;
         let mut conn = db
             .conn
             .lock()
             .map_err(|error| AppError::Other(error.to_string()))?;
         let transaction = conn.transaction()?;
-        for ((chunk_id, _, context_sha256), vector) in batch.iter().zip(vectors.iter()) {
-            write_chunk_vector(
-                &transaction,
-                book_id,
-                chunk_id,
-                &embedding_blob(vector),
-                source,
-                &source_sha256,
-                context_sha256,
-            )?;
+        for (item, vector) in batch.iter().zip(vectors.iter()) {
+            let blob = embedding_blob(vector);
+            write_pending_item(&transaction, book_id, item, &blob, source, &source_sha256)?;
         }
         transaction.commit()?;
         // Before the callback, never during it. The callback is the caller's
@@ -764,26 +1063,87 @@ pub async fn ensure_embeddings(
         // should have to be audited for whether it might want this lock.
         drop(conn);
         // Counted after the commit, not after the request: a run that dies
-        // between the two picks these chunks up again next time, so reporting
+        // between the two picks these items up again next time, so reporting
         // them earlier would claim progress the next run has to redo.
         done += batch.len();
         if let Some(progress) = progress {
-            progress(done, chunks.len());
+            progress(done, items.len());
         }
     }
-    // Every chunk has its vector now, so whatever is still parked belongs to
-    // text this book no longer has.
-    db.conn
-        .lock()
-        .map_err(|error| AppError::Other(error.to_string()))?
-        .execute(
+    // Every parent and subchunk has its vector now, so prune any obsolete
+    // subchunks and whatever is still parked in the pool.
+    {
+        let mut conn = db
+            .conn
+            .lock()
+            .map_err(|error| AppError::Other(error.to_string()))?;
+        let transaction = conn.transaction()?;
+        if !stale_subchunk_ids.is_empty() {
+            let stale_json = serde_json::to_string(&stale_subchunk_ids)
+                .map_err(|error| AppError::Other(error.to_string()))?;
+            transaction.execute(
+                "DELETE FROM book_subchunk_embeddings
+                 WHERE book_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
+                params![book_id, stale_json],
+            )?;
+        }
+        transaction.execute(
             "DELETE FROM book_chunk_vector_pool WHERE book_id = ?1",
             params![book_id],
         )?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 
-/// One chunk's vector, in the one place it is stored.
+fn write_pending_item(
+    conn: &Connection,
+    book_id: &str,
+    item: &PendingEmbedItem,
+    blob: &[u8],
+    source: &EmbeddingSource,
+    source_sha256: &str,
+) -> AppResult<()> {
+    match item {
+        PendingEmbedItem::Parent {
+            chunk_id,
+            context_sha256,
+            input_sha256,
+            ..
+        } => write_chunk_vector(
+            conn,
+            book_id,
+            chunk_id,
+            blob,
+            source,
+            source_sha256,
+            context_sha256,
+            input_sha256,
+        ),
+        PendingEmbedItem::Subchunk {
+            id,
+            parent_chunk_id,
+            bridge_chunk_id,
+            sub_index,
+            input_sha256,
+            ..
+        } => write_subchunk_vector(
+            conn,
+            book_id,
+            id,
+            parent_chunk_id,
+            bridge_chunk_id.as_deref(),
+            *sub_index,
+            blob,
+            source,
+            source_sha256,
+            input_sha256,
+        ),
+    }
+}
+
+/// One parent chunk's vector, in the one place it is stored.
+#[allow(clippy::too_many_arguments)]
 fn write_chunk_vector(
     conn: &Connection,
     book_id: &str,
@@ -792,15 +1152,16 @@ fn write_chunk_vector(
     source: &EmbeddingSource,
     source_sha256: &str,
     context_sha256: &str,
+    embed_input_sha256: &str,
 ) -> AppResult<()> {
     conn.execute(
         "INSERT INTO book_chunk_embeddings
-         (chunk_id, book_id, embedding, dimensions, model, source_sha256, context_sha256, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         (chunk_id, book_id, embedding, dimensions, model, source_sha256, context_sha256, embed_input_sha256, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(chunk_id) DO UPDATE SET embedding = excluded.embedding,
              dimensions = excluded.dimensions, model = excluded.model,
              source_sha256 = excluded.source_sha256, context_sha256 = excluded.context_sha256,
-             created_at = excluded.created_at",
+             embed_input_sha256 = excluded.embed_input_sha256, created_at = excluded.created_at",
         params![
             chunk_id,
             book_id,
@@ -809,6 +1170,47 @@ fn write_chunk_vector(
             source.model,
             source_sha256,
             context_sha256,
+            embed_input_sha256,
+            crate::time::now_ms(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// One C4 subchunk or cross-chunk bridge vector.
+#[allow(clippy::too_many_arguments)]
+fn write_subchunk_vector(
+    conn: &Connection,
+    book_id: &str,
+    id: &str,
+    parent_chunk_id: &str,
+    bridge_chunk_id: Option<&str>,
+    sub_index: i64,
+    blob: &[u8],
+    source: &EmbeddingSource,
+    source_sha256: &str,
+    input_sha256: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO book_subchunk_embeddings
+         (id, book_id, parent_chunk_id, bridge_chunk_id, sub_index, embedding, dimensions, model, source_sha256, input_sha256, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(id) DO UPDATE SET parent_chunk_id = excluded.parent_chunk_id,
+             bridge_chunk_id = excluded.bridge_chunk_id, sub_index = excluded.sub_index,
+             embedding = excluded.embedding, dimensions = excluded.dimensions,
+             model = excluded.model, source_sha256 = excluded.source_sha256,
+             input_sha256 = excluded.input_sha256, created_at = excluded.created_at",
+        params![
+            id,
+            book_id,
+            parent_chunk_id,
+            bridge_chunk_id,
+            sub_index,
+            blob,
+            source.dimensions as i64,
+            source.model,
+            source_sha256,
+            input_sha256,
             crate::time::now_ms(),
         ],
     )?;
@@ -825,21 +1227,21 @@ fn input_sha256_hex(input: &str) -> String {
 /// shared with everything the reader is doing.
 const CLAIM_BATCH: usize = 200;
 
-/// Hand pending chunks the vectors parked for their exact embedding input
-/// (see [`park_vectors`]), before a single one is bought. Returns the chunks
-/// that got one.
+/// Hand pending parent and subchunk items the vectors parked for their exact
+/// embedding input (see [`park_vectors`]), before a single one is bought.
+/// Returns the indices into `items` that were satisfied from the pool.
 fn claim_parked_vectors(
     db: &Db,
     book_id: &str,
     source: &EmbeddingSource,
     source_sha256: &str,
-    chunks: &[(String, String, String)],
-) -> AppResult<std::collections::HashSet<String>> {
+    items: &[PendingEmbedItem],
+) -> AppResult<HashSet<usize>> {
+    if items.is_empty() {
+        return Ok(Default::default());
+    }
     let parked: HashMap<String, Vec<u8>> = {
         let conn = db.reader();
-        if chunks.is_empty() {
-            return Ok(Default::default());
-        }
         let mut statement = conn.prepare(
             "SELECT input_sha256, embedding FROM book_chunk_vector_pool
              WHERE book_id = ?1 AND model = ?2 AND dimensions = ?3",
@@ -855,85 +1257,156 @@ fn claim_parked_vectors(
     if parked.is_empty() {
         return Ok(Default::default());
     }
-    let hits = chunks
-        .iter()
-        .filter_map(|(chunk_id, input, context_sha256)| {
-            let input_sha256 = input_sha256_hex(input);
-            let blob = parked.get(&input_sha256)?;
-            Some((chunk_id, context_sha256, input_sha256, blob))
-        })
-        .collect::<Vec<_>>();
+    let mut hits: Vec<(usize, &PendingEmbedItem, &Vec<u8>)> = Vec::new();
+    let mut remaining_uses: HashMap<&str, usize> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        let sha = item.input_sha256();
+        if let Some(blob) = parked.get(sha) {
+            hits.push((idx, item, blob));
+            *remaining_uses.entry(sha).or_default() += 1;
+        }
+    }
+    if hits.is_empty() {
+        return Ok(Default::default());
+    }
     for batch in hits.chunks(CLAIM_BATCH) {
         let mut conn = db
             .conn
             .lock()
             .map_err(|error| AppError::Other(error.to_string()))?;
         let transaction = conn.transaction()?;
-        for (chunk_id, context_sha256, input_sha256, blob) in batch {
-            write_chunk_vector(
-                &transaction,
-                book_id,
-                chunk_id,
-                blob,
-                source,
-                source_sha256,
-                context_sha256,
-            )?;
-            transaction.execute(
-                "DELETE FROM book_chunk_vector_pool
-                 WHERE book_id = ?1 AND input_sha256 = ?2 AND model = ?3 AND dimensions = ?4",
-                params![
-                    book_id,
-                    input_sha256,
-                    source.model,
-                    source.dimensions as i64
-                ],
-            )?;
+        for &(_, item, blob) in batch {
+            write_pending_item(&transaction, book_id, item, blob, source, source_sha256)?;
+            let sha = item.input_sha256();
+            if let Some(left) = remaining_uses.get_mut(sha) {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    transaction.execute(
+                        "DELETE FROM book_chunk_vector_pool
+                         WHERE book_id = ?1 AND input_sha256 = ?2 AND model = ?3 AND dimensions = ?4",
+                        params![
+                            book_id,
+                            sha,
+                            source.model,
+                            source.dimensions as i64
+                        ],
+                    )?;
+                }
+            }
         }
         transaction.commit()?;
     }
-    Ok(hits
-        .into_iter()
-        .map(|(chunk_id, ..)| chunk_id.clone())
-        .collect())
+    Ok(hits.into_iter().map(|(idx, ..)| idx).collect())
 }
 
-/// Take the vectors off chunks that are about to be deleted, and park the
-/// ones still current under the text they were computed from, for
-/// [`claim_parked_vectors`] to hand to whichever new chunk has the same text.
+/// Take the vectors (both parent chunks and C4 subchunks) off chunks that are
+/// about to be deleted, and park the ones still current under the exact text
+/// they were computed from, for [`claim_parked_vectors`] to hand back on
+/// rebuild without paying twice.
 ///
-/// Moved, not copied: the vector leaves `book_chunk_embeddings` in the same
-/// statement pair that puts it in the pool. A vector computed before its
-/// chunk's context line changed no longer matches what that chunk would send,
-/// so it is dropped rather than parked under an input it was never built from.
+/// Moved, not copied: vectors leave `book_chunk_embeddings` and
+/// `book_subchunk_embeddings` in the same statement pair that puts them in the
+/// pool. A parent vector computed before its chunk's context line changed no
+/// longer matches what that chunk would send, so it is dropped rather than
+/// parked under an input it was never built from.
 pub(crate) fn park_vectors(
     conn: &Connection,
     book_id: &str,
     chunk_ids: &[String],
 ) -> AppResult<()> {
+    if chunk_ids.is_empty() {
+        return Ok(());
+    }
     let ids =
         serde_json::to_string(chunk_ids).map_err(|error| AppError::Other(error.to_string()))?;
+    let book_title = book_title_for(conn, book_id)?;
     let mut statement = conn.prepare(
-        "SELECT c.text, COALESCE(c.context_line, ''), e.context_sha256, e.model, e.dimensions, e.embedding
+        "SELECT c.text, COALESCE(c.context_line, ''), c.section_title,
+                e.context_sha256, e.embed_input_sha256, e.model, e.dimensions, e.embedding
          FROM book_chunk_embeddings e JOIN book_chunks c ON c.id = e.chunk_id
          WHERE e.chunk_id IN (SELECT value FROM json_each(?1))",
     )?;
-    let rows = statement
+    let parent_rows = statement
         .query_map(params![ids], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Vec<u8>>(5)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Vec<u8>>(7)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
+
     let now = crate::time::now_ms();
-    for (text, context_line, stored_context, model, dimensions, blob) in rows {
-        if stored_context != context_sha256_hex(&context_line) {
+    for (
+        text,
+        context_line,
+        section_title,
+        stored_context,
+        stored_embed_input,
+        model,
+        dimensions,
+        blob,
+    ) in parent_rows
+    {
+        let park_sha = if !stored_embed_input.is_empty() {
+            let info_title = informative_section_title(section_title.as_deref(), &book_title);
+            let expected = input_sha256_hex(&embedding_input_with_title(
+                info_title.as_deref(),
+                &context_line,
+                &text,
+            ));
+            if stored_embed_input != expected {
+                continue;
+            }
+            stored_embed_input
+        } else {
+            if stored_context != context_sha256_hex(&context_line) {
+                continue;
+            }
+            input_sha256_hex(&embedding_input(&context_line, &text))
+        };
+        conn.execute(
+            "INSERT INTO book_chunk_vector_pool
+             (book_id, input_sha256, model, dimensions, embedding, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(book_id, input_sha256, model, dimensions) DO NOTHING",
+            params![book_id, park_sha, model, dimensions, blob, now],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM book_chunk_embeddings WHERE chunk_id IN (SELECT value FROM json_each(?1))",
+        params![ids],
+    )?;
+
+    // Also park every C4 subchunk and bridge vector anchored on these chunks.
+    // Each row stores its own exact `input_sha256` from when it was embedded.
+    let mut sub_stmt = conn.prepare(
+        "SELECT input_sha256, model, dimensions, embedding
+         FROM book_subchunk_embeddings
+         WHERE book_id = ?1
+           AND (parent_chunk_id IN (SELECT value FROM json_each(?2))
+             OR bridge_chunk_id IN (SELECT value FROM json_each(?2)))",
+    )?;
+    let sub_rows = sub_stmt
+        .query_map(params![book_id, ids], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(sub_stmt);
+
+    for (input_sha256, model, dimensions, blob) in sub_rows {
+        if input_sha256.is_empty() {
             continue;
         }
         conn.execute(
@@ -941,19 +1414,15 @@ pub(crate) fn park_vectors(
              (book_id, input_sha256, model, dimensions, embedding, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(book_id, input_sha256, model, dimensions) DO NOTHING",
-            params![
-                book_id,
-                input_sha256_hex(&embedding_input(&context_line, &text)),
-                model,
-                dimensions,
-                blob,
-                now
-            ],
+            params![book_id, input_sha256, model, dimensions, blob, now],
         )?;
     }
     conn.execute(
-        "DELETE FROM book_chunk_embeddings WHERE chunk_id IN (SELECT value FROM json_each(?1))",
-        params![ids],
+        "DELETE FROM book_subchunk_embeddings
+         WHERE book_id = ?1
+           AND (parent_chunk_id IN (SELECT value FROM json_each(?2))
+             OR bridge_chunk_id IN (SELECT value FROM json_each(?2)))",
+        params![book_id, ids],
     )?;
     Ok(())
 }
@@ -1135,6 +1604,46 @@ pub fn rrf_merge(lexical: &[String], semantic: &[String]) -> Vec<(String, f64)> 
         .collect()
 }
 
+fn cosine_similarity_blob(blob: &[u8], query: &[f32], query_norm: f64) -> Option<f64> {
+    if blob.len() != query.len().checked_mul(4)? {
+        return None;
+    }
+    if query_norm == 0.0 || !query_norm.is_finite() {
+        return Some(0.0);
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_sq = 0.0_f64;
+    for (bytes, &q) in blob.as_chunks::<4>().0.iter().zip(query.iter()) {
+        let v = f32::from_le_bytes(*bytes) as f64;
+        dot += v * (q as f64);
+        norm_sq += v * v;
+    }
+    let denom = norm_sq.sqrt() * query_norm;
+    if denom == 0.0 || !denom.is_finite() {
+        Some(0.0)
+    } else {
+        Some(dot / denom)
+    }
+}
+
+fn cutoff_sql_parts(cutoff: SpoilerCutoff) -> (i64, i64, i64) {
+    match cutoff {
+        SpoilerCutoff::Character(offset) => (1_i64, offset, 0_i64),
+        SpoilerCutoff::Section(section) => (2, section, 0),
+        SpoilerCutoff::SectionPrefix {
+            section,
+            chunk_index,
+        } => (3, section, chunk_index),
+    }
+}
+
+struct ParentScore {
+    chunk_id: String,
+    parent_sim: f64,
+    max_sub: f64,
+    has_intra_sub: bool,
+}
+
 pub(crate) fn vector_ranks(
     conn: &Connection,
     book_id: &str,
@@ -1142,63 +1651,255 @@ pub(crate) fn vector_ranks(
     top_k: usize,
     cutoff: Option<SpoilerCutoff>,
 ) -> AppResult<Vec<String>> {
-    // An exhaustive scan over this one book's vectors — the same scan vec0
-    // ran, but vec0 filtered `book_id` only after reading every book's rows,
-    // and it kept a second copy of every vector to do it. L2, as vec0's
-    // default was; rows of another dimension cannot be compared at all.
+    if top_k == 0 || embedding.is_empty() {
+        return Ok(Vec::new());
+    }
     let dimensions = embedding.len() as i64;
-    let blob = embedding_blob(embedding);
-    let limit = top_k as i64;
-    let Some(cutoff) = cutoff else {
-        return Ok(conn
-            .prepare(
-                "SELECT chunk_id FROM book_chunk_embeddings
-                 WHERE book_id = ?1 AND dimensions = ?2
-                 ORDER BY vec_distance_l2(embedding, ?3), chunk_id
-                 LIMIT ?4",
-            )?
-            .query_map(params![book_id, dimensions, blob, limit], |row| row.get(0))?
-            .collect::<Result<Vec<String>, _>>()?);
-    };
-    // Push the spoiler cutoff into SQL before `ORDER BY ... LIMIT` so early
-    // reading progress (e.g. first 10% of the book) never starves on an
-    // oversampled post-filter window, while preserving chunk-precise
-    // `SectionPrefix` admission to match `lexical_ranks_with_limit` and
-    // `retrieve_ranked`.
-    let (cutoff_kind, cutoff_value, cutoff_chunk_index) = match cutoff {
-        SpoilerCutoff::Character(offset) => (1_i64, offset, 0_i64),
-        SpoilerCutoff::Section(section) => (2, section, 0),
-        SpoilerCutoff::SectionPrefix {
-            section,
-            chunk_index,
-        } => (3, section, chunk_index),
-    };
-    Ok(conn
-        .prepare(
-            "SELECT e.chunk_id
-             FROM book_chunk_embeddings e
-             JOIN book_chunks c ON c.id = e.chunk_id AND c.book_id = e.book_id
-             WHERE e.book_id = ?1 AND e.dimensions = ?2
-               AND ((?5 = 1 AND c.char_end <= ?6)
-                 OR (?5 = 2 AND c.section_index <= ?6)
-                 OR (?5 = 3 AND (c.section_index < ?6
-                     OR (c.section_index = ?6 AND c.chunk_index <= ?7))))
-             ORDER BY vec_distance_l2(e.embedding, ?3), e.chunk_id
-             LIMIT ?4",
-        )?
-        .query_map(
-            params![
+    let query_norm = embedding
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum::<f64>()
+        .sqrt();
+
+    let mut parents: Vec<ParentScore> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+
+    match cutoff {
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT chunk_id, embedding FROM book_chunk_embeddings
+                 WHERE book_id = ?1 AND dimensions = ?2",
+            )?;
+            let mut rows = stmt.query(params![book_id, dimensions])?;
+            while let Some(row) = rows.next()? {
+                let blob = row
+                    .get_ref(1)?
+                    .as_blob()
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                let Some(sim) = cosine_similarity_blob(blob, embedding, query_norm) else {
+                    continue;
+                };
+                let chunk_id: String = row.get(0)?;
+                let idx = parents.len();
+                index_by_id.insert(chunk_id.clone(), idx);
+                parents.push(ParentScore {
+                    chunk_id,
+                    parent_sim: sim,
+                    max_sub: f64::NEG_INFINITY,
+                    has_intra_sub: false,
+                });
+            }
+        }
+        Some(cutoff) => {
+            let (cutoff_kind, cutoff_value, cutoff_chunk_index) = cutoff_sql_parts(cutoff);
+            // Push the spoiler cutoff into SQL before reading blobs so early
+            // reading progress never pays for or exposes unread chunks.
+            let mut stmt = conn.prepare(
+                "SELECT e.chunk_id, e.embedding, c.section_index, c.chunk_index, c.char_end
+                 FROM book_chunk_embeddings e
+                 JOIN book_chunks c ON c.id = e.chunk_id AND c.book_id = e.book_id
+                 WHERE e.book_id = ?1 AND e.dimensions = ?2
+                   AND ((?3 = 1 AND c.char_end <= ?4)
+                     OR (?3 = 2 AND c.section_index <= ?4)
+                     OR (?3 = 3 AND (c.section_index < ?4
+                         OR (c.section_index = ?4 AND c.chunk_index <= ?5))))",
+            )?;
+            let mut rows = stmt.query(params![
                 book_id,
                 dimensions,
-                blob,
-                limit,
                 cutoff_kind,
                 cutoff_value,
                 cutoff_chunk_index
-            ],
-            |row| row.get(0),
-        )?
-        .collect::<Result<Vec<String>, _>>()?)
+            ])?;
+            while let Some(row) = rows.next()? {
+                let section_index: i64 = row.get(2)?;
+                let chunk_index: i64 = row.get(3)?;
+                let char_end: Option<i64> = row.get(4)?;
+                if !cutoff.allows_complete_chunk_at(section_index, chunk_index, char_end) {
+                    continue;
+                }
+                let blob = row
+                    .get_ref(1)?
+                    .as_blob()
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                let Some(sim) = cosine_similarity_blob(blob, embedding, query_norm) else {
+                    continue;
+                };
+                let chunk_id: String = row.get(0)?;
+                let idx = parents.len();
+                index_by_id.insert(chunk_id.clone(), idx);
+                parents.push(ParentScore {
+                    chunk_id,
+                    parent_sim: sim,
+                    max_sub: f64::NEG_INFINITY,
+                    has_intra_sub: false,
+                });
+            }
+        }
+    }
+
+    if parents.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Aggregate C4 subchunk and cross-chunk bridge similarities back onto their
+    // parent chunks. When a book has no subchunk rows yet (e.g. an upgraded
+    // book before background backfill completes), `any_subchunk` stays false
+    // and scoring falls back seamlessly to parent similarity.
+    let mut any_subchunk = false;
+    match cutoff {
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT parent_chunk_id, bridge_chunk_id, embedding
+                 FROM book_subchunk_embeddings
+                 WHERE book_id = ?1 AND dimensions = ?2",
+            )?;
+            let mut rows = stmt.query(params![book_id, dimensions])?;
+            while let Some(row) = rows.next()? {
+                let blob = row
+                    .get_ref(2)?
+                    .as_blob()
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                let Some(sim) = cosine_similarity_blob(blob, embedding, query_norm) else {
+                    continue;
+                };
+                let parent_id = row
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                let bridge_id = row
+                    .get_ref(1)?
+                    .as_str_or_null()
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                if let Some(&idx) = index_by_id.get(parent_id) {
+                    any_subchunk = true;
+                    if bridge_id.is_none() {
+                        parents[idx].has_intra_sub = true;
+                    }
+                    if sim > parents[idx].max_sub {
+                        parents[idx].max_sub = sim;
+                    }
+                }
+                if let Some(bridge_id) = bridge_id {
+                    if let Some(&idx) = index_by_id.get(bridge_id) {
+                        any_subchunk = true;
+                        if sim > parents[idx].max_sub {
+                            parents[idx].max_sub = sim;
+                        }
+                    }
+                }
+            }
+        }
+        Some(cutoff) => {
+            let (cutoff_kind, cutoff_value, cutoff_chunk_index) = cutoff_sql_parts(cutoff);
+            // Cross-chunk bridge subchunks carry text from both parent chunks,
+            // so BOTH `parent_chunk_id` and `bridge_chunk_id` must satisfy
+            // `cutoff.allows_complete_chunk_at` before the bridge can score.
+            let mut stmt = conn.prepare(
+                "SELECT s.parent_chunk_id, s.bridge_chunk_id, s.embedding,
+                        p.section_index, p.chunk_index, p.char_end,
+                        b.section_index, b.chunk_index, b.char_end
+                 FROM book_subchunk_embeddings s
+                 JOIN book_chunks p ON p.id = s.parent_chunk_id AND p.book_id = s.book_id
+                 LEFT JOIN book_chunks b ON b.id = s.bridge_chunk_id AND b.book_id = s.book_id
+                 WHERE s.book_id = ?1 AND s.dimensions = ?2
+                   AND ((?3 = 1 AND p.char_end <= ?4)
+                     OR (?3 = 2 AND p.section_index <= ?4)
+                     OR (?3 = 3 AND (p.section_index < ?4
+                         OR (p.section_index = ?4 AND p.chunk_index <= ?5))))
+                   AND (s.bridge_chunk_id IS NULL
+                     OR (b.id IS NOT NULL
+                         AND ((?3 = 1 AND b.char_end <= ?4)
+                           OR (?3 = 2 AND b.section_index <= ?4)
+                           OR (?3 = 3 AND (b.section_index < ?4
+                               OR (b.section_index = ?4 AND b.chunk_index <= ?5))))))",
+            )?;
+            let mut rows = stmt.query(params![
+                book_id,
+                dimensions,
+                cutoff_kind,
+                cutoff_value,
+                cutoff_chunk_index
+            ])?;
+            while let Some(row) = rows.next()? {
+                let p_section: i64 = row.get(3)?;
+                let p_chunk: i64 = row.get(4)?;
+                let p_end: Option<i64> = row.get(5)?;
+                if !cutoff.allows_complete_chunk_at(p_section, p_chunk, p_end) {
+                    continue;
+                }
+                let bridge_id = row
+                    .get_ref(1)?
+                    .as_str_or_null()
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                if bridge_id.is_some() {
+                    let (Some(b_section), Some(b_chunk)) =
+                        (row.get::<_, Option<i64>>(6)?, row.get::<_, Option<i64>>(7)?)
+                    else {
+                        continue;
+                    };
+                    let b_end: Option<i64> = row.get(8)?;
+                    if !cutoff.allows_complete_chunk_at(b_section, b_chunk, b_end) {
+                        continue;
+                    }
+                }
+                let blob = row
+                    .get_ref(2)?
+                    .as_blob()
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                let Some(sim) = cosine_similarity_blob(blob, embedding, query_norm) else {
+                    continue;
+                };
+                let parent_id = row
+                    .get_ref(0)?
+                    .as_str()
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                if let Some(&idx) = index_by_id.get(parent_id) {
+                    any_subchunk = true;
+                    if bridge_id.is_none() {
+                        parents[idx].has_intra_sub = true;
+                    }
+                    if sim > parents[idx].max_sub {
+                        parents[idx].max_sub = sim;
+                    }
+                }
+                if let Some(bridge_id) = bridge_id {
+                    if let Some(&idx) = index_by_id.get(bridge_id) {
+                        any_subchunk = true;
+                        if sim > parents[idx].max_sub {
+                            parents[idx].max_sub = sim;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut scored: Vec<(String, f64)> = parents
+        .into_iter()
+        .map(|p| {
+            let score = if !any_subchunk {
+                p.parent_sim
+            } else if p.has_intra_sub {
+                SUBCHUNK_WEIGHT * p.max_sub + (1.0 - SUBCHUNK_WEIGHT) * p.parent_sim
+            } else {
+                // Short parents omit redundant intra-chunk subchunks; treat
+                // their parent vector as their own intra-chunk match so a
+                // weaker cross-chunk bridge can never penalise them.
+                let effective_max_sub = p.max_sub.max(p.parent_sim);
+                SUBCHUNK_WEIGHT * effective_max_sub + (1.0 - SUBCHUNK_WEIGHT) * p.parent_sim
+            };
+            (p.chunk_id, score)
+        })
+        .collect();
+
+    scored.sort_by(|(left_id, left_score), (right_id, right_score)| {
+        right_score
+            .total_cmp(left_score)
+            .then_with(|| left_id.cmp(right_id))
+    });
+    scored.truncate(top_k);
+    Ok(scored.into_iter().map(|(chunk_id, _)| chunk_id).collect())
 }
 
 pub fn hybrid_retrieve(
@@ -2049,5 +2750,430 @@ mod tests {
             .unwrap(),
             vec!["sec1-c2-null-end", "sec1-c1", "sec0-c0"]
         );
+    }
+
+    #[test]
+    fn embedding_input_with_title_formats_c5b_prefix_and_bridge_context() {
+        assert_eq!(embedding_input_with_title(None, "", "raw text"), "raw text");
+        assert_eq!(
+            embedding_input_with_title(None, "ctx line", "raw text"),
+            "ctx line —— raw text"
+        );
+        assert_eq!(
+            embedding_input_with_title(Some("I. A SCANDAL IN BOHEMIA"), "", "raw text"),
+            "I. A SCANDAL IN BOHEMIA —— raw text"
+        );
+        assert_eq!(
+            embedding_input_with_title(
+                Some("I. A SCANDAL IN BOHEMIA"),
+                "Holmes meets the King of Bohemia.",
+                "raw text"
+            ),
+            "I. A SCANDAL IN BOHEMIA · Holmes meets the King of Bohemia. —— raw text"
+        );
+
+        assert_eq!(join_bridge_context("", ""), "");
+        assert_eq!(join_bridge_context("Left.", ""), "Left.");
+        assert_eq!(join_bridge_context("", "Right."), "Right.");
+        assert_eq!(join_bridge_context("Same.", "Same."), "Same.");
+        assert_eq!(join_bridge_context("Left.", "Right."), "Left.; Right.");
+    }
+
+    #[tokio::test]
+    async fn legacy_parent_without_informative_title_skips_reembed_while_titled_chunk_updates() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id, title, author, file_path, source_format, render_format,
+                     status, progress, created_at, updated_at)
+                 VALUES ('book', 'The Adventures of Sherlock Holmes', 'Doyle', 'books/b.epub',
+                     'epub', 'epub', 'reading', 50, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO book_index_state
+                 (book_id, source_sha256, index_version, chunk_count, status, indexed_at)
+                 VALUES ('book', 'hash', 1, 2, 'ready', 1)",
+                [],
+            )
+            .unwrap();
+            // Section 0 has a generic title -> legacy pre-096 row (embed_input_sha256 = '') stays valid.
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, section_title, text, snippet,
+                  token_estimate, context_line, created_at)
+                 VALUES ('generic', 'book', 0, 0, 'Chapter 1', 'Short generic passage.',
+                         'Short generic passage.', 5, 'Ctx A', 1)",
+                [],
+            )
+            .unwrap();
+            // Section 1 has an informative title -> legacy row must be re-embedded with title prefix.
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, section_title, text, snippet,
+                  token_estimate, context_line, created_at)
+                 VALUES ('titled', 'book', 1, 1, 'I. A SCANDAL IN BOHEMIA', 'Short titled passage.',
+                         'Short titled passage.', 5, 'Ctx B', 1)",
+                [],
+            )
+            .unwrap();
+            insert_embedding(&conn, "generic", "model", &context_sha256_hex("Ctx A"));
+            insert_embedding(&conn, "titled", "model", &context_sha256_hex("Ctx B"));
+        }
+
+        let (endpoint, captured, server) = capturing_embedding_server(1).await;
+        let mut source = test_source("model");
+        source.endpoint = endpoint;
+
+        assert!(
+            !has_complete_embeddings(&db, "book", &source).unwrap(),
+            "chunk with informative section title and empty embed_input_sha256 must be refreshed"
+        );
+        ensure_embeddings(&db, "book", &source, None).await.unwrap();
+        assert!(has_complete_embeddings(&db, "book", &source).unwrap());
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]["input"],
+            serde_json::json!(["I. A SCANDAL IN BOHEMIA · Ctx B —— Short titled passage."]),
+            "only the chunk with an informative section title should be re-embedded"
+        );
+        server.abort();
+    }
+
+    fn insert_subchunk_vector(
+        conn: &Connection,
+        id: &str,
+        parent_chunk_id: &str,
+        bridge_chunk_id: Option<&str>,
+        sub_index: i64,
+        vector: &[f32],
+    ) {
+        conn.execute(
+            "INSERT INTO book_subchunk_embeddings
+             (id, book_id, parent_chunk_id, bridge_chunk_id, sub_index, embedding,
+              dimensions, model, source_sha256, input_sha256, created_at)
+             VALUES (?1, 'book', ?2, ?3, ?4, ?5, ?6, 'model', 'hash', ?1, 1)",
+            params![
+                id,
+                parent_chunk_id,
+                bridge_chunk_id,
+                sub_index,
+                embedding_blob(vector),
+                vector.len() as i64
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn vector_ranks_falls_back_to_parent_when_subchunks_missing_and_boosts_when_present() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let query = [1.0_f32, 0.0, 0.0];
+
+        // Parent A is closer to query than Parent B.
+        insert_vector(&conn, "parent-a", &[0.8, 0.6, 0.0]); // cos = 0.80
+        insert_vector(&conn, "parent-b", &[0.5, 0.866, 0.0]); // cos ≈ 0.50
+        insert_vector(&conn, "short-c", &[0.9, 0.436, 0.0]); // cos ≈ 0.90
+
+        // 1) No subchunks at all (upgraded old book) -> seamless parent-vector fallback.
+        assert_eq!(
+            vector_ranks(&conn, "book", &query, 10, None).unwrap(),
+            vec!["short-c", "parent-a", "parent-b"]
+        );
+
+        // 2) Add intra-chunk subchunks: parent-b gets a pinpoint subchunk match (cos = 1.0),
+        //    parent-a's subchunk stays at 0.70, short-c has no intra-chunk subchunk (only a weak bridge).
+        insert_subchunk_vector(
+            &conn,
+            "parent-a:sub:0",
+            "parent-a",
+            None,
+            0,
+            &[0.7, 0.714, 0.0],
+        );
+        insert_subchunk_vector(
+            &conn,
+            "parent-b:sub:0",
+            "parent-b",
+            None,
+            0,
+            &[1.0, 0.0, 0.0],
+        );
+        insert_subchunk_vector(
+            &conn,
+            "short-c:bridge:parent-a",
+            "short-c",
+            Some("parent-a"),
+            0,
+            &[0.1, 0.995, 0.0],
+        );
+
+        // Expected scores:
+        // - short-c: no intra sub -> max(0.1, 0.90) = 0.90 -> 0.90 (not penalized by weak bridge!)
+        // - parent-b: 0.65 * 1.0 + 0.35 * 0.50 = 0.825
+        // - parent-a: 0.65 * 0.70 + 0.35 * 0.80 = 0.735
+        assert_eq!(
+            vector_ranks(&conn, "book", &query, 10, None).unwrap(),
+            vec!["short-c", "parent-b", "parent-a"]
+        );
+    }
+
+    #[test]
+    fn vector_ranks_bridge_subchunk_requires_both_parents_to_pass_spoiler_cutoff() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let query = [1.0_f32, 0.0, 0.0];
+
+        // Three chunks in section 0:
+        // - `other` (chunk 0, read): parent cos = 0.75
+        // - `c0`    (chunk 1, read): parent cos = 0.50
+        // - `c1`    (chunk 2, unread at cutoff=1 / char=100): parent cos = 0.40
+        // Bridge `(c0, c1)` has cos = 1.0 (spoiler content from c1!).
+        for (id, chunk_index, char_end, vec) in [
+            ("other", 0_i64, 50_i64, [0.75_f32, 0.661, 0.0]),
+            ("c0", 1, 100, [0.50, 0.866, 0.0]),
+            ("c1", 2, 200, [0.40, 0.916, 0.0]),
+        ] {
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, char_end, text, snippet, token_estimate, created_at)
+                 VALUES (?1, 'book', ?2, 0, ?3, ?1, ?1, 1, 1)",
+                params![id, chunk_index, char_end],
+            )
+            .unwrap();
+            insert_vector(&conn, id, &vec);
+        }
+        insert_subchunk_vector(&conn, "other:sub:0", "other", None, 0, &[0.75, 0.661, 0.0]);
+        insert_subchunk_vector(&conn, "c0:sub:0", "c0", None, 0, &[0.50, 0.866, 0.0]);
+        insert_subchunk_vector(&conn, "c1:sub:0", "c1", None, 0, &[0.40, 0.916, 0.0]);
+        insert_subchunk_vector(&conn, "c0:bridge:c1", "c0", Some("c1"), 1, &[1.0, 0.0, 0.0]);
+
+        // Under SectionPrefix(section=0, chunk_index=1), c1 is unread -> bridge (c0, c1) MUST be ignored,
+        // so c0 stays at 0.50 and ranks behind `other` (0.75).
+        assert_eq!(
+            vector_ranks(
+                &conn,
+                "book",
+                &query,
+                10,
+                Some(SpoilerCutoff::SectionPrefix {
+                    section: 0,
+                    chunk_index: 1,
+                }),
+            )
+            .unwrap(),
+            vec!["other", "c0"]
+        );
+
+        // Under Character(100), c1 (char_end=200) is unread -> bridge (c0, c1) MUST also be ignored.
+        assert_eq!(
+            vector_ranks(
+                &conn,
+                "book",
+                &query,
+                10,
+                Some(SpoilerCutoff::Character(100)),
+            )
+            .unwrap(),
+            vec!["other", "c0"]
+        );
+
+        // Once both c0 and c1 pass SectionPrefix(0, 2) or Character(200) or Section(0),
+        // the bridge scores (0.65 * 1.0 + 0.35 * 0.50 = 0.825 > 0.75), promoting c0 to #1!
+        assert_eq!(
+            vector_ranks(
+                &conn,
+                "book",
+                &query,
+                10,
+                Some(SpoilerCutoff::SectionPrefix {
+                    section: 0,
+                    chunk_index: 2,
+                }),
+            )
+            .unwrap(),
+            vec!["c0", "c1", "other"]
+        );
+        assert_eq!(
+            vector_ranks(
+                &conn,
+                "book",
+                &query,
+                10,
+                Some(SpoilerCutoff::Character(200)),
+            )
+            .unwrap(),
+            vec!["c0", "c1", "other"]
+        );
+        assert_eq!(
+            vector_ranks(&conn, "book", &query, 10, Some(SpoilerCutoff::Section(0))).unwrap(),
+            vec!["c0", "c1", "other"]
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_embeddings_populates_parents_and_subchunks_and_skips_when_current() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let long_a = (0..220)
+            .map(|i| format!("alpha{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let long_b = (0..220)
+            .map(|i| format!("beta{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO book_index_state
+                 (book_id, source_sha256, index_version, chunk_count, status, indexed_at)
+                 VALUES ('book', 'hash', 1, 2, 'ready', 1)",
+                [],
+            )
+            .unwrap();
+            for (idx, (id, text, ctx)) in [
+                ("c0", long_a.as_str(), "Context zero"),
+                ("c1", long_b.as_str(), "Context one"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO book_chunks
+                     (id, book_id, chunk_index, section_index, section_title, text, snippet,
+                      token_estimate, context_line, created_at)
+                     VALUES (?1, 'book', ?2, 0, 'II. THE RED-HEADED LEAGUE', ?3, 'snip', 300, ?4, 1)",
+                    params![id, idx as i64, text, ctx],
+                )
+                .unwrap();
+            }
+        }
+
+        // Start a tiny dynamic OpenAI-shaped server returning one 3-dim vector per input.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/embeddings", listener.local_addr().unwrap());
+        let batch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_inputs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_ref = Arc::clone(&batch_calls);
+        let inputs_ref = Arc::clone(&seen_inputs);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let calls = Arc::clone(&calls_ref);
+                let seen = Arc::clone(&inputs_ref);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body_start = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&req[..end]);
+                            let len = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap_or(0);
+                            if req.len() >= end + 4 + len {
+                                break end + 4;
+                            }
+                        }
+                    };
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&req[body_start..]).unwrap();
+                    let arr = json["input"].as_array().unwrap();
+                    {
+                        let mut guard = seen.lock().unwrap();
+                        for v in arr {
+                            guard.push(v.as_str().unwrap().to_string());
+                        }
+                    }
+                    let data: Vec<_> = (0..arr.len())
+                        .map(|i| serde_json::json!({"index": i, "embedding": [0.1, 0.2, 0.3]}))
+                        .collect();
+                    let body = serde_json::json!({"data": data}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut source = test_source("model");
+        source.endpoint = endpoint;
+
+        ensure_embeddings(&db, "book", &source, None).await.unwrap();
+        assert!(has_complete_embeddings(&db, "book", &source).unwrap());
+
+        let (parent_count, intra_count, bridge_count): (i64, i64, i64) = {
+            let conn = db.reader();
+            (
+                conn.query_row(
+                    "SELECT COUNT(*) FROM book_chunk_embeddings WHERE book_id = 'book'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+                conn.query_row(
+                    "SELECT COUNT(*) FROM book_subchunk_embeddings WHERE book_id = 'book' AND bridge_chunk_id IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+                conn.query_row(
+                    "SELECT COUNT(*) FROM book_subchunk_embeddings WHERE book_id = 'book' AND bridge_chunk_id IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(parent_count, 2);
+        assert!(
+            intra_count >= 4,
+            "two ~300-token chunks must yield >= 4 intra subchunks, got {intra_count}"
+        );
+        assert_eq!(
+            bridge_count, 1,
+            "two same-section chunks must yield 1 bridge"
+        );
+        assert_eq!(
+            batch_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "parents and subchunks share one unified batch when total <= 32"
+        );
+        // Verify bridge input carries informative title + joined context lines.
+        {
+            let inputs = seen_inputs.lock().unwrap();
+            assert!(inputs.iter().any(|s| {
+                s.starts_with("II. THE RED-HEADED LEAGUE · Context zero; Context one —— ")
+            }));
+        }
+
+        // Second run must be a no-op (0 additional requests).
+        ensure_embeddings(&db, "book", &source, None).await.unwrap();
+        assert_eq!(batch_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
     }
 }
