@@ -5,8 +5,11 @@
     <link rel="icon" type="image/png" href="/app-icon.png" />
     <!-- `viewport-fit=cover` is what makes `env(safe-area-inset-*)` report real
          numbers instead of zero; without it the notch and home-indicator
-         variables in `src/index.css` are permanently 0px. Page scaling is left
-         enabled on purpose — see `docs/impls/archive/responsive-foundation.md`. -->
+         variables in `src/index.css` are permanently 0px. Base page scaling
+         stays enabled here for non-reader screens (`responsive-foundation.md`);
+         mobile reader views lock whole-page pinch dynamically in
+         `useReaderZoom.ts` so reflowable books disable page pinch while PDFs
+         and `ImageLightbox` run compositor `scale3d()` preview + crisp commit. -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Lantern</title>
   </head>
