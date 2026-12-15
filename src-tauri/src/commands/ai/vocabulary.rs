@@ -513,10 +513,10 @@ async fn run_vocabulary_scan(
             None,
             "user",
             "vocabulary_scan",
-            // The extraction-rules system prompt is identical across every batch
-            // in the same scan; forcing a cache breakpoint lets batch 2+ read it
-            // from cache instead of paying full input cost each time.
-            true,
+            // The extraction-rules system prompt is identical across every
+            // batch in the same scan; cache only `system`, never each batch's
+            // unique `user` chunks.
+            crate::ai::router::PromptCacheMode::SystemOnly,
             None,
         )
         .await?;

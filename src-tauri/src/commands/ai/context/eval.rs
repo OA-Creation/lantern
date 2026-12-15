@@ -30,11 +30,11 @@ use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::chat::{assemble_chat, ChatEnv, ChatEnvelope};
 use super::super::xray::{assemble_xray, XrayEnvelope};
+use super::chat::{assemble_chat, ChatEnv, ChatEnvelope};
 use crate::ai::grounding::index::{ensure_index, IndexStatus};
-use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
 use crate::ai::grounding::segment::{segment_for_fts, SegmentMode};
+use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
 use crate::commands::ai::chat::{ready_index_source_hash, AliasDisclosurePayload};
 use crate::commands::ai::explain::{assemble_explain, ExplainInput};
 use crate::commands::ai::intent::IntentScope;
@@ -98,6 +98,13 @@ struct EvalRequest {
     /// Sentences from other books in the library, for a word's examples.
     #[serde(default)]
     library_quotes: Vec<LibraryQuote>,
+    /// Optional pre-seeded book overview and section summaries.
+    #[serde(default)]
+    book_summaries: Option<EvalBookSummaries>,
+    /// Optional override for `ai_full_text_threshold_tokens` so short fixtures
+    /// can exercise the medium/long-book overview + retrieval path.
+    #[serde(default)]
+    full_text_threshold_tokens: Option<usize>,
     /// The previous answer was given against this same index snapshot.
     #[serde(default)]
     previous_snapshot_matches: bool,
@@ -135,6 +142,22 @@ struct LibraryQuote {
     book_title: String,
     section_index: i64,
     text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvalSectionSummary {
+    section_index: i64,
+    title: Option<String>,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvalBookSummaries {
+    book_overview: String,
+    #[serde(default)]
+    sections: Vec<EvalSectionSummary>,
 }
 
 #[derive(Deserialize)]
@@ -206,6 +229,13 @@ fn stage_library(dir: &Path, request: &EvalRequest) -> Db {
             )
             .unwrap();
         }
+        if let Some(threshold) = request.full_text_threshold_tokens {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_full_text_threshold', ?1)",
+                params![threshold.to_string()],
+            )
+            .unwrap();
+        }
     }
     // Anything but "ready" stays unindexed: the reader has no index to
     // ground on yet, whatever the reason.
@@ -219,7 +249,49 @@ fn stage_library(dir: &Path, request: &EvalRequest) -> Db {
         );
     }
     seed_library_quotes(&db, &request.library_quotes);
+    if let Some(summaries) = &request.book_summaries {
+        seed_book_summaries(&db, &request.book.id, &request.language, summaries);
+    }
     db
+}
+
+fn seed_book_summaries(db: &Db, book_id: &str, language: &str, summaries: &EvalBookSummaries) {
+    let source_sha256 = ready_index_source_hash(db, book_id)
+        .unwrap_or(None)
+        .unwrap_or_else(|| format!("{book_id}-source"));
+    let conn = db.conn.lock().unwrap();
+    conn.execute(
+        "INSERT INTO book_summaries
+             (id, book_id, scope, section_index, section_title, content, language, model,
+              source_sha256, created_at, updated_at, user_edited, updated_by_device)
+         VALUES (?1, ?2, 'book', NULL, NULL, ?3, ?4, 'eval-mock', ?5, 0, 0, 0, 'eval')",
+        params![
+            format!("{book_id}-summary-book"),
+            book_id,
+            summaries.book_overview,
+            language,
+            source_sha256,
+        ],
+    )
+    .unwrap();
+    for section in &summaries.sections {
+        conn.execute(
+            "INSERT INTO book_summaries
+                 (id, book_id, scope, section_index, section_title, content, language, model,
+                  source_sha256, created_at, updated_at, user_edited, updated_by_device)
+             VALUES (?1, ?2, 'section', ?3, ?4, ?5, ?6, 'eval-mock', ?7, 0, 0, 0, 'eval')",
+            params![
+                format!("{book_id}-summary-sec-{}", section.section_index),
+                book_id,
+                section.section_index,
+                section.title,
+                section.content,
+                language,
+                source_sha256,
+            ],
+        )
+        .unwrap();
+    }
 }
 
 /// Copies the scenario's fixture book into a fresh library and adds it.
@@ -646,8 +718,14 @@ fn assemble_reading_aid(request: &ReadingAidRequest) -> Value {
     match request.entry.as_str() {
         "pregloss" => {
             let chunks = chunk_section(&section.blocks, pregloss::CHUNK_TOKEN_BUDGET);
-            block_on(pregloss::ensure_chunks(&db, book_id, section_index, &chunks[..1], capture))
-                .map(drop)
+            block_on(pregloss::ensure_chunks(
+                &db,
+                book_id,
+                section_index,
+                &chunks[..1],
+                capture,
+            ))
+            .map(drop)
         }
         "sentence_gloss" => {
             let chunks = chunk_section(&section.blocks, pregloss::CHUNK_TOKEN_BUDGET);

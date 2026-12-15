@@ -26,8 +26,8 @@ use tauri::{AppHandle, Runtime, State};
 
 use crate::ai::grounding::extract::SectionText;
 use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
-use crate::commands::ai::ChatMessage;
 use crate::commands::ai::learner::LearnerSettings;
+use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss::{
     chunk_section, chunks_in_window, in_variant, mostly_latin, variant_hash, PreglossChunk,
     CHUNK_TOKEN_BUDGET,
@@ -625,7 +625,9 @@ pub(crate) async fn fill_chunks<R: Runtime>(
                 // Must stay exactly `JOB_ID`: the auto-analysis console
                 // totals spend by this tag.
                 JOB_ID,
-                true,
+                // System prompt repeats across chunks; each chunk's `user`
+                // sentences are unique and must not pay cache-write overhead.
+                crate::ai::router::PromptCacheMode::SystemOnly,
                 None,
             )
             .await
@@ -945,7 +947,11 @@ mod tests {
         let run = |answer: &'static str, expect: &'static str| {
             futures::executor::block_on(ensure_chunks(&db, "book1", 0, &chunks, |messages| {
                 calls.set(calls.get() + 1);
-                assert!(messages[0].content.contains(expect), "{}", messages[0].content);
+                assert!(
+                    messages[0].content.contains(expect),
+                    "{}",
+                    messages[0].content
+                );
                 async move { Ok(answer.to_string()) }
             }))
             .unwrap();

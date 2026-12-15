@@ -22,8 +22,8 @@ use tauri::{AppHandle, Runtime, State};
 
 use crate::ai::grounding::extract::SectionText;
 use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
-use crate::commands::ai::ChatMessage;
 use crate::commands::ai::learner::LearnerSettings;
+use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss::{
     chunk_section, chunks_in_window, clean, parse_level, strip_code_fence, PreglossChunk,
 };
@@ -538,7 +538,13 @@ where
                             .conn
                             .lock()
                             .map_err(|error| AppError::Other(error.to_string()))?;
-                        backfill_char_start(&conn, book_id, section_index, &chunk.hash, char_start)?;
+                        backfill_char_start(
+                            &conn,
+                            book_id,
+                            section_index,
+                            &chunk.hash,
+                            char_start,
+                        )?;
                     }
                 }
                 items.len()
@@ -570,16 +576,17 @@ where
                         items.len()
                     }
                     None => {
-                        let parsed =
-                            match complete(prompt_for(chunk, vocab_hint, level, &learner)).await {
-                                Ok(text) => try_parse_items(&text, &chunk.text),
-                                Err(error) => {
-                                    log::warn!(
+                        let parsed = match complete(prompt_for(chunk, vocab_hint, level, &learner))
+                            .await
+                        {
+                            Ok(text) => try_parse_items(&text, &chunk.text),
+                            Err(error) => {
+                                log::warn!(
                                         "weave: chunk call failed for {book_id}#{section_index}: {error}"
                                     );
-                                    None
-                                }
-                            };
+                                None
+                            }
+                        };
                         match parsed {
                             Some(items) => {
                                 let conn = db
@@ -716,7 +723,9 @@ pub(crate) async fn fill_chunks<R: Runtime>(
                     // Must stay exactly `JOB_ID`: the auto-analysis console
                     // totals spend by this tag.
                     JOB_ID,
-                    true,
+                    // System prompt repeats across chunks; each chunk's `user`
+                    // text is unique and must not pay cache-write overhead.
+                    crate::ai::router::PromptCacheMode::SystemOnly,
                     None,
                 )
                 .await
@@ -1225,8 +1234,13 @@ mod tests {
     fn the_reader_is_described_by_their_explanation_language() {
         let (_dir, db) = setup();
         let chinese = prompt_for(&chunk(PASSAGE), &[], "B1", &LearnerSettings::load(&db));
-        assert_eq!(chinese[0].content, prompt(&chunk(PASSAGE), &[], "B1")[0].content);
-        assert!(chinese[0].content.starts_with("You help a Chinese adult who is learning English"));
+        assert_eq!(
+            chinese[0].content,
+            prompt(&chunk(PASSAGE), &[], "B1")[0].content
+        );
+        assert!(chinese[0]
+            .content
+            .starts_with("You help a Chinese adult who is learning English"));
         {
             let conn = db.conn.lock().unwrap();
             for (key, value) in [("language", "en"), ("explanation_mode", "english_by_level")] {
@@ -1238,7 +1252,9 @@ mod tests {
             }
         }
         let english = prompt_for(&chunk(PASSAGE), &[], "B1", &LearnerSettings::load(&db));
-        assert!(english[0].content.starts_with("You help an adult who is learning English (around B1)"));
+        assert!(english[0]
+            .content
+            .starts_with("You help an adult who is learning English (around B1)"));
     }
 
     #[test]

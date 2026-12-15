@@ -338,8 +338,9 @@ pub async fn run_batch<R: Runtime>(
         // Must stay exactly `JOB_ID` — the auto-analysis console totals this
         // job's spend by matching `ai_usage_records.feature` against it.
         JOB_ID,
-        // Same system prompt across all batches; cache it for calls 2+.
-        true,
+        // Same system prompt across all batches; cache only `system`, never
+        // each batch's unique `user` rows.
+        crate::ai::router::PromptCacheMode::SystemOnly,
         None,
     )
     .await?;

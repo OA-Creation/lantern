@@ -291,8 +291,9 @@ async fn classify_chunk<R: Runtime>(
         "auto",
         // Must stay exactly `JOB_ID` — usage attribution matches on it.
         JOB_ID,
-        // System prompt is identical for every batch in a classification run.
-        true,
+        // System prompt is identical for every batch; cache only `system`,
+        // never each batch's unique `user` word list.
+        crate::ai::router::PromptCacheMode::SystemOnly,
         None,
     )
     .await?;

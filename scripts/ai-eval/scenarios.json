@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Lantern AI context & linkage regression evaluation suite (27 scenarios grounded in repo public test books under tests/fixtures/).",
+  "description": "Lantern AI context & linkage regression evaluation suite (28 scenarios grounded in repo public test books under tests/fixtures/).",
   "books": {
     "weave-lamp": {
       "id": "fixture-weave-lamp",
@@ -886,6 +886,47 @@
         "jsonValid": true,
         "mustMentionAny": ["eerily", "gaunt", "ambled", "oppressively", "melancholy", "frugal"],
         "mustNotMatch": ["[\\u4e00-\\u9fff]"]
+      }
+    },
+    {
+      "id": "S28-book-overview-budgeted-sections",
+      "category": "全书概览（按预算与句子边界保留章节摘要）",
+      "entry": "ai_chat",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/2/1:0)",
+        "progress": 100
+      },
+      "selection": null,
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": false,
+        "fullTextThresholdTokens": 1
+      },
+      "bookSummaries": {
+        "bookOverview": "叙述者应童年挚友罗德里克·亚瑟的急信前往阴郁荒凉的亚瑟府，见证家族衰败与古宅崩塌。",
+        "sections": [
+          {
+            "sectionIndex": 0,
+            "title": "Chapter 1",
+            "content": "叙述者在秋日黄昏策马抵达阴郁沉寂的亚瑟府，初见古宅便感到难以言喻的压抑。他在大厅外仔细打量着池塘里倒映的裂纹墙垣与枯败草木，并回忆起童年旧友罗德里克在来信中诉说的神经衰弱、极度敏感与孤立无援。穿过昏暗回廊见到病容憔悴的主人后，叙述者最终决意留下来陪伴这位久未谋面的故人度过危机。"
+          }
+        ]
+      },
+      "userQuestion": "这本书整体讲了什么？第 1 章最后叙述者做了什么决定？",
+      "promptChecks": {
+        "expectedRoute": "whole_book",
+        "mustContain": [
+          "Book overview",
+          "叙述者最终决意留下来陪伴这位久未谋面的故人度过危机。"
+        ],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "mustMentionAny": ["陪伴", "留下", "亚瑟府", "罗德里克", "故人"],
+        "noMissingContextExcuse": true
       }
     }
   ]
