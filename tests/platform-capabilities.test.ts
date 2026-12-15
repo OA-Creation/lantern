@@ -28,6 +28,9 @@ const NOT_A_FEATURE = new Set([
   // A system back button or gesture is the OS's, not a feature the desktop
   // lacks: there is nothing on a Mac for the app to answer.
   "hasSystemBackGesture",
+  // Native UIKit & Liquid Glass chrome is iOS / iPadOS's own OS chrome layer,
+  // like `hasTitleBarInset` on macOS, not a desktop feature mobile adds.
+  "hasNativeChrome",
 ]);
 
 function featureFlags(caps: PlatformCapabilities): [string, boolean][] {
@@ -197,6 +200,13 @@ test("haptics are iOS only until Android opts in", () => {
   assert.equal(capabilitiesFor("ios").hasHaptics, true);
   for (const id of ["macos", "windows", "linux", "android", "unknown"] as PlatformId[]) {
     assert.equal(capabilitiesFor(id).hasHaptics, false, `hasHaptics should be false on ${id}`);
+  }
+});
+
+test("native UIKit chrome is iOS only", () => {
+  assert.equal(capabilitiesFor("ios").hasNativeChrome, true);
+  for (const id of ["macos", "windows", "linux", "android", "unknown"] as PlatformId[]) {
+    assert.equal(capabilitiesFor(id).hasNativeChrome, false, `hasNativeChrome should be false on ${id}`);
   }
 });
 

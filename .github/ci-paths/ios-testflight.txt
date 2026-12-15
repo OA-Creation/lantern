@@ -3,3 +3,7 @@
 .github/workflows/ios-testflight.yml
 scripts/testflight-distribute.mjs
 src-tauri/gen/apple/**
+src-tauri/capabilities/ios.json
+src-tauri/plugins/tauri-plugin-lantern-ios/**
+src-tauri/src/platform/ios_chrome.rs
+src/services/native-ios-chrome/**

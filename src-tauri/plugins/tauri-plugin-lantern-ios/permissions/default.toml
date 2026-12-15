@@ -1,0 +1,21 @@
+[default]
+description = "Default permissions for the Lantern native iOS chrome plugin (M2 N1-N9)."
+permissions = [
+  "allow-register-listener",
+  "allow-remove-listener",
+  "allow-set-chrome-mode",
+  "allow-set-theme",
+  "allow-set-overlay-suppression",
+  "allow-set-pinch-enabled",
+  "allow-get-chrome-metrics",
+  "allow-inspect-native-chrome",
+  "allow-sync-tab-bar",
+  "allow-present-context-menu",
+  "allow-present-alert",
+  "allow-sync-nav-bar",
+  "allow-sync-bottom-toolbar",
+  "allow-sync-search-results",
+  "allow-activate-search-tab",
+  "allow-sync-settings-nav-bar",
+  "allow-sync-ipad-chrome",
+]

@@ -59,6 +59,9 @@ targets:
       path: lantern_iOS/Info.plist
       properties:
         LSRequiresIPhoneOS: true
+        # Never set UIDesignRequiresCompatibility: true here — iOS 26+ Liquid
+        # Glass (UIGlassEffect / native UITabBarController / UISearchTab) stays
+        # active on Tier A devices and degrades automatically on earlier OSes.
         # Lets ProMotion iPhones draw native animations (and WebKit's
         # accelerated ones) above 60Hz; without it UIKit caps the app at 60.
         CADisableMinimumFrameDurationOnPhone: true

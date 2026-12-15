@@ -131,6 +131,7 @@ The router's pages, generated from `src/App.tsx`:
 | `icons/` | Built app icons for every platform (regenerate with `scripts/build-app-icons.mjs`) |
 | `macos/` | The Developer ID provisioning profile the Mac build embeds |
 | `migrations/` | SQL migrations, numbered; each is listed in `src/db.rs` |
+| `plugins/` | In-repo Tauri plugins (`tauri-plugin-lantern-ios`: native iOS UIKit & Liquid Glass chrome) |
 | `src/` | The Rust crate |
 | `tests/` | Integration tests and fixtures (the MCP binary, recorded sync files) |
 | `vendor/` | Patched copies of crates.io crates, wired in by `[patch.crates-io]`; each one's `LANTERN.md` says what changed and when to drop it |
@@ -217,6 +218,7 @@ The router's pages, generated from `src/App.tsx`:
 | `calibre.rs` | Where Calibre's `ebook-convert` may be installed on each OS |
 | `icloud.rs` | iCloud Drive presence checks |
 | `icloud_query.rs` | `NSMetadataQuery` as a second wake-up for the sync watcher |
+| `ios_chrome.rs` | Native iOS UIKit & Liquid Glass chrome plugin registration (`tauri-plugin-lantern-ios`) |
 | `keychain.rs` | iCloud Keychain as the AI-service record store |
 | `mod.rs` | The platform facade: ordinary functions, one per difference |
 | `network.rs` | Metered-connection detection |

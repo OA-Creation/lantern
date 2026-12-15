@@ -13,6 +13,7 @@ pub mod book_intake;
 pub mod calibre;
 pub mod icloud;
 pub mod icloud_query;
+pub mod ios_chrome;
 pub mod keychain;
 pub mod network;
 pub mod open_files;
@@ -54,6 +55,7 @@ pub fn on_setup() {
 pub fn register_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     #[cfg(target_os = "android")]
     let builder = builder.plugin(android::speech::plugin());
+    let builder = ios_chrome::register_plugins(builder);
     let builder = network::register_plugins(builder);
     book_intake::register_plugins(builder)
 }

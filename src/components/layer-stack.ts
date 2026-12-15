@@ -23,6 +23,14 @@ export interface KeyLayer {
 }
 
 const layers: KeyLayer[] = [];
+const depthSubscribers = new Set<(depth: number) => void>();
+
+function notifyDepth(): void {
+  const depth = layers.length;
+  for (const listener of [...depthSubscribers]) {
+    listener(depth);
+  }
+}
 
 function handleKeyDown(event: KeyboardEvent) {
   // Escape that ends an IME composition belongs to the input method.
@@ -44,15 +52,29 @@ export function pushKeyLayer(layer: KeyLayer): () => void {
   // Capture phase, ahead of every surface that still listens on `document`
   // itself (the settings modal, the reader): the top layer answers first.
   if (layers.length === 1) document.addEventListener("keydown", handleKeyDown, true);
+  notifyDepth();
   return () => {
     const index = layers.lastIndexOf(layer);
     if (index === -1) return;
     layers.splice(index, 1);
     if (layers.length === 0) document.removeEventListener("keydown", handleKeyDown, true);
+    notifyDepth();
   };
 }
 
 /** How many layers are open (for tests and for a layer that wants to know it is not alone). */
 export function keyLayerDepth(): number {
   return layers.length;
+}
+
+/**
+ * Subscribe to key-layer stack depth changes (`pushKeyLayer` / pop).
+ * Used by `native-ios-chrome/route-chrome.ts` to suppress covered native UIKit
+ * bars when Web overlays open, in O(1) without subtree DOM observation.
+ */
+export function subscribeKeyLayerDepth(listener: (depth: number) => void): () => void {
+  depthSubscribers.add(listener);
+  return () => {
+    depthSubscribers.delete(listener);
+  };
 }

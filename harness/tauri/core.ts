@@ -30,6 +30,11 @@ export function invoke<T = unknown>(command: string, args?: InvokeArgs): Promise
   const callArgs = args ?? {};
   recordCall(command, callArgs);
   collectBoundaryDiagnostic(command, callArgs);
+  if (command.startsWith("plugin:lantern-ios|")) {
+    return new Promise<T>((resolve) => {
+      void macrotask().then(() => resolve(stubLanternIosPluginCommand(command) as T));
+    });
+  }
   // Capture the initiating route/action, before the asynchronous response can
   // be attributed to whichever page happens to be visible next.
   if (!hasFixture(command) && !DELIBERATE_REJECTIONS[command]) {
@@ -112,8 +117,70 @@ export function transformCallback(callback?: (response: unknown) => void): numbe
   return 0;
 }
 
-export async function addPluginListener(): Promise<{ unregister: () => Promise<void> }> {
-  return { unregister: async () => {} };
+export class PluginListener {
+  readonly plugin: string;
+  readonly event: string;
+  readonly channelId: number;
+  constructor(plugin = "", event = "", channelId = 0) {
+    this.plugin = plugin;
+    this.event = event;
+    this.channelId = channelId;
+  }
+  async unregister(): Promise<void> {}
+}
+
+export async function addPluginListener<T = unknown>(
+  plugin = "",
+  event = "",
+  cb?: (payload: T) => void,
+): Promise<PluginListener> {
+  void cb;
+  return new PluginListener(plugin, event, 0);
+}
+
+function stubLanternIosPluginCommand(command: string): unknown {
+  const metrics = {
+    safeTop: 0,
+    safeRight: 0,
+    safeBottom: 0,
+    safeLeft: 0,
+    topBarClearance: 0,
+    tabBarClearance: 0,
+    toolbarClearance: 0,
+    ipadTopBarClearance: 0,
+    settingsTopBarClearance: 0,
+    keyboardHeight: 0,
+    sizeClass: "compact",
+    liquidGlassActive: false,
+    reduceTransparency: false,
+    glassTier: "opaque",
+  };
+  if (command === "plugin:lantern-ios|get_chrome_metrics") return metrics;
+  if (command === "plugin:lantern-ios|inspect_native_chrome") {
+    const hidden = { visible: false, alpha: 0, height: 0, frame: { x: 0, y: 0, width: 0, height: 0 } };
+    return {
+      mode: "home",
+      loadCount: 0,
+      liquidGlassActive: false,
+      reduceTransparency: false,
+      glassTier: "opaque",
+      sizeClass: "compact",
+      pinchEnabled: true,
+      overlaySuppressedTop: false,
+      overlaySuppressedBottom: false,
+      overlaySuppressedTabs: false,
+      overlayReason: null,
+      loadedModules: [],
+      metrics,
+      tabBar: hidden,
+      navBar: hidden,
+      toolbar: hidden,
+      settingsNavBar: hidden,
+      ipadAccessory: hidden,
+      readerZeroGlassEnforced: true,
+    };
+  }
+  return undefined;
 }
 
 export const PermissionState = {} as const;

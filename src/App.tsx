@@ -28,6 +28,7 @@ import { routeCommitted, routeKeyframes, routeMotion, routeTransitionRunning } f
 import { motionDuration, motionEasing, prefersReducedMotion } from "./components/motion";
 import { createTransitionHistory } from "./utils/route-history";
 import { installAndroidShell } from "./services/android-shell";
+import { useNativeIosRouteChrome } from "./services/native-ios-chrome";
 import { onShelfWorkspace, requestLibraryAction } from "./components/library-actions";
 import { useCoarsePointer } from "./hooks/useCoarsePointer";
 import { getAllSettings, saveSettingsBulk } from "./hooks/useSettings";
@@ -210,6 +211,8 @@ function AppContent() {
   const location = useLocation();
   const navigate = useNavigate();
   const isNarrow = useIsNarrow();
+  // Native iOS UIKit & Liquid Glass chrome bridge (inert outside iOS).
+  useNativeIosRouteChrome(location.pathname);
   // The library window's global layer (design v2 §5): ⌘K and the bottom-right
   // toast stack. Not on the reader route — where the reader runs inside this
   // window (a single-window platform), its own chrome owns those keys and
