@@ -614,6 +614,9 @@ export function passiveVocabRubyCss() {
     ruby[${PASSIVE_VOCAB_KIND_ATTRIBUTE}="pregloss"]::before {
       opacity: .38;
     }
+    ruby[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}]:empty::before {
+      content: none;
+    }
   `;
 }
 
@@ -682,7 +685,7 @@ function glossBoxes(wrappers: HTMLElement[]): PassiveVocabGlossBox[] {
     return { fontSize, width, probe: null as HTMLElement | null };
   });
   styles.forEach((style, index) => {
-    if (Number.isFinite(style.width)) return;
+    if (Number.isFinite(style.width) && style.width > 0) return;
     const label = wrappers[index].getAttribute(PASSIVE_VOCAB_RUBY_TEXT_ATTRIBUTE) ?? "";
     style.probe = glossTextProbe(wrappers[index].ownerDocument, label, style.fontSize);
   });
@@ -690,6 +693,9 @@ function glossBoxes(wrappers: HTMLElement[]): PassiveVocabGlossBox[] {
     return wrappers.map((wrapper, index) => {
       const { fontSize, probe } = styles[index];
       const rect = wrapper.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        return { left: Number.NaN, right: Number.NaN, top: Number.NaN, bottom: Number.NaN };
+      }
       const centre = (rect.left + rect.right) / 2;
       const width = probe ? probe.getBoundingClientRect().width : styles[index].width;
       const height = fontSize * RUBY_GLOSS_LINE_HEIGHT;
@@ -1028,11 +1034,60 @@ function annotationKey(annotation: PassiveVocabDomAnnotation) {
   ]);
 }
 
+const PASSIVE_VOCAB_EXISTING_SELECTOR = `[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}],[${PASSIVE_VOCAB_NOWRAP_ATTRIBUTE}]`;
+
+function closestPassiveVocab(node: Node | null | undefined): Element | null {
+  if (!node) return null;
+  const element = node.nodeType === 1 ? (node as Element) : node.parentElement;
+  return typeof element?.closest === "function"
+    ? element.closest(PASSIVE_VOCAB_EXISTING_SELECTOR)
+    : null;
+}
+
+/**
+ * True when `range` starts inside, ends inside, sits inside, or encloses any
+ * already-installed passive-vocab / pregloss wrapper. Calling
+ * `Range.extractContents()` across an existing `<ruby>` leaves an empty
+ * `<ruby>` behind in the text line and clones the inner `<ruby>` inside the
+ * new wrapper, producing duplicate/overlapping/inline glosses.
+ */
+export function rangeTouchesPassiveVocab(range: Range): boolean {
+  if (
+    closestPassiveVocab(range.startContainer)
+    || closestPassiveVocab(range.endContainer)
+    || closestPassiveVocab(range.commonAncestorContainer)
+  ) {
+    return true;
+  }
+  const common = range.commonAncestorContainer;
+  if (!common || typeof range.intersectsNode !== "function") return false;
+  const scope = common.nodeType === 1
+    ? (common as Element)
+    : common.nodeType === 9
+      ? (common as Document)
+      : common.parentElement;
+  if (!scope || typeof scope.querySelectorAll !== "function") return false;
+  for (const existing of scope.querySelectorAll(PASSIVE_VOCAB_EXISTING_SELECTOR)) {
+    try {
+      if (range.intersectsNode(existing)) return true;
+    } catch {
+      // A detached node cannot intersect a live range.
+    }
+  }
+  return false;
+}
+
+function isEmptyRealRange(range: Range): boolean {
+  if (!range.startContainer || typeof range.toString !== "function") return false;
+  return range.toString().trim().length === 0;
+}
+
 export function installPassiveVocabAnnotations(options: PassiveVocabDomInstallOptions) {
   const { doc, annotations, resolveRange, spread = false } = options;
   cleanupPassiveVocabAnnotations(doc);
   const useMargin = options.style === "margin" && !options.narrowViewport;
   const record = new Map<string, { key: string; wrapper: HTMLElement }>();
+  const seenCfis = new Set<string>();
   const rails = new Map<"left" | "right", HTMLElement>();
   const occupiedBottom = new Map<"left" | "right", number>();
   const overflow = new Map<"left" | "right", number>();
@@ -1041,8 +1096,10 @@ export function installPassiveVocabAnnotations(options: PassiveVocabDomInstallOp
   const rubies: HTMLElement[] = [];
   const rubyParents = new Set<Node>();
   for (const annotation of annotations) {
+    if (!annotation.label || seenCfis.has(annotation.cfi)) continue;
     const range = resolveRange(annotation.cfi, annotation.word);
-    if (!range || range.collapsed || !annotation.label) continue;
+    if (!range || range.collapsed || isEmptyRealRange(range) || rangeTouchesPassiveVocab(range)) continue;
+    seenCfis.add(annotation.cfi);
     const kind = annotation.kind ?? "saved";
     try {
       if (annotation.stage === "marker") {
@@ -1131,7 +1188,7 @@ export function updatePassiveVocabAnnotations(options: PassiveVocabDomInstallOpt
   for (const [cfi, annotation] of wanted) {
     if (record.has(cfi)) continue;
     const range = resolveRange(annotation.cfi, annotation.word);
-    if (!range || range.collapsed) continue;
+    if (!range || range.collapsed || isEmptyRealRange(range) || rangeTouchesPassiveVocab(range)) continue;
     try {
       const wrapper = annotation.stage === "marker"
         ? installMarker(doc, range, annotation.label)

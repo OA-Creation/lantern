@@ -150,7 +150,7 @@ const CHUNK_WINDOW_MIN_TOLERANCE = 512;
 
 function pickOrdinalForChunk(
   occurrences: number[],
-  claimed: Set<number>,
+  isUnavailable: (ordinal: number) => boolean,
   normOffsets: Int32Array,
   chunkStart: number,
   sortedChunkStarts: number[],
@@ -163,7 +163,7 @@ function pickOrdinalForChunk(
 
   // Prefer the first unclaimed occurrence inside [chunkStart, nextStart).
   for (let ordinal = 0; ordinal < occurrences.length; ordinal += 1) {
-    if (claimed.has(ordinal)) continue;
+    if (isUnavailable(ordinal)) continue;
     const pos = normOffsets[occurrences[ordinal]] ?? occurrences[ordinal];
     if (pos >= chunkStart && pos < nextStart) return ordinal;
   }
@@ -189,7 +189,7 @@ function pickOrdinalForChunk(
   let bestOrdinal: number | null = null;
   let bestDistance = Number.POSITIVE_INFINITY;
   for (let ordinal = 0; ordinal < occurrences.length; ordinal += 1) {
-    if (claimed.has(ordinal)) continue;
+    if (isUnavailable(ordinal)) continue;
     const pos = normOffsets[occurrences[ordinal]] ?? occurrences[ordinal];
     if (pos < windowStart || pos > windowEnd) continue;
     const distance = pos < chunkStart ? chunkStart - pos : pos - nextStart;
@@ -207,6 +207,9 @@ function pickOrdinalForChunk(
  * (with tolerance for DOM whitespace differences) so a rare sense late in a
  * chapter never lands on a common sense earlier; without `chunkCharStart` (or
  * if the window misses), fall back smoothly to global document order.
+ * Any occurrence whose character span overlaps one already taken is skipped,
+ * mirroring `placePreglossInBlocks` so overlapping quotes (e.g. a word and a
+ * phrase containing it) never stack or split each other's `<ruby>` wrappers.
  * Words already in the vocabulary book are marked saved: a word that
  * qualifies for both is shown as "查过的".
  */
@@ -226,6 +229,7 @@ export function placePreglossInText(
 ): PlacedPregloss[] {
   const saved = new Set([...savedWords].map((word) => word.toLowerCase()));
   const claimed = new Map<string, Set<number>>();
+  const takenSpans: Array<[number, number]> = [];
   const occurrencesCache = new Map<string, number[]>();
   const sortedChunkStarts = Array.from(
     new Set(
@@ -235,6 +239,10 @@ export function placePreglossInText(
     ),
   ).sort((a, b) => a - b);
   const normOffsets = sortedChunkStarts.length > 0 ? normalizedOffsets(text) : null;
+  const overlapsTaken = (at: number, length: number) => {
+    const end = at + length;
+    return takenSpans.some(([start, stop]) => at < stop && end > start);
+  };
   const placed: PlacedPregloss[] = [];
   for (const item of items) {
     const isSaved = saved.has(item.lemma.toLowerCase()) || saved.has(item.quote.toLowerCase());
@@ -249,6 +257,9 @@ export function placePreglossInText(
       used = new Set<number>();
       claimed.set(item.quote, used);
     }
+    const quoteLength = item.quote.length;
+    const isUnavailable = (candidate: number) =>
+      used.has(candidate) || overlapsTaken(occurrences[candidate], quoteLength);
     let ordinal: number | null = null;
     if (
       normOffsets
@@ -256,11 +267,11 @@ export function placePreglossInText(
       && Number.isFinite(item.chunkCharStart)
       && item.chunkCharStart >= 0
     ) {
-      ordinal = pickOrdinalForChunk(occurrences, used, normOffsets, item.chunkCharStart, sortedChunkStarts);
+      ordinal = pickOrdinalForChunk(occurrences, isUnavailable, normOffsets, item.chunkCharStart, sortedChunkStarts);
     }
     if (ordinal === null) {
       for (let i = 0; i < occurrences.length; i += 1) {
-        if (!used.has(i)) {
+        if (!isUnavailable(i)) {
           ordinal = i;
           break;
         }
@@ -268,6 +279,8 @@ export function placePreglossInText(
     }
     if (ordinal === null) continue;
     used.add(ordinal);
+    const at = occurrences[ordinal];
+    takenSpans.push([at, at + quoteLength]);
     placed.push({ item, ordinal, saved: isSaved || Boolean(item.lookedUp) });
   }
   return placed;

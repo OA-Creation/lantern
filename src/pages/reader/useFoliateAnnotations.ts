@@ -69,6 +69,7 @@ import {
   updatePassiveVocabAnnotations,
   isNarrowPassiveVocabViewport,
   passiveVocabLabel,
+  rangeTouchesPassiveVocab,
   selectPassiveVocab,
   type PassiveVocabDomAnnotation,
   type PassiveVocabSettings,
@@ -235,6 +236,23 @@ function rangeTouchesSelector(range: Range, selector: string): boolean {
   for (const node of [range.startContainer, range.endContainer, range.commonAncestorContainer]) {
     const element = node.nodeType === 1 ? node as Element : node.parentElement;
     if (element?.closest(selector)) return true;
+  }
+  const common = range.commonAncestorContainer;
+  if (common && typeof range.intersectsNode === "function") {
+    const scope = common.nodeType === 1
+      ? common as Element
+      : common.nodeType === 9
+        ? common as Document
+        : common.parentElement;
+    if (scope && typeof scope.querySelectorAll === "function") {
+      for (const existing of scope.querySelectorAll(selector)) {
+        try {
+          if (range.intersectsNode(existing)) return true;
+        } catch {
+          // A detached node cannot intersect a live range.
+        }
+      }
+    }
   }
   return false;
 }
@@ -1107,6 +1125,18 @@ export function useFoliateAnnotations({
         screenSize,
         alongBlockAxis,
         layerSettings.lineSpacing,
+        layerSettings.fontSize,
+        layerSettings.narrowFontShrink,
+        layerSettings.font,
+        layerSettings.cjkFont,
+        layerSettings.margins,
+        layerSettings.pageColumns,
+        layerSettings.paragraphSpacing,
+        layerSettings.charSpacing,
+        layerSettings.wordSpacing,
+        layerSettings.textJustification,
+        layerSettings.firstLineIndent,
+        layerSettings.readingMode,
         isNarrowPassiveVocabViewport(window.innerWidth),
         renderer?.getAttribute?.("max-column-count"),
       ]);
@@ -1241,11 +1271,9 @@ export function useFoliateAnnotations({
           const entry = preglossById.get(cfi);
           if (!entry) return resolveRange(cfi, word);
           const range = preglossRange(doc, entry.item.quote, entry.ordinal);
-          // Never wrap inside a gloss or weave span that is already there.
+          // Never wrap inside or across an existing gloss or weave span.
           if (!range || rangeTouchesSelector(range, WEAVE_ANY_SELECTOR)) return null;
-          const container = range.commonAncestorContainer;
-          const element = container.nodeType === 1 ? container as Element : container.parentElement;
-          return element?.closest("[data-passive-vocab-root]") ? null : range;
+          return rangeTouchesPassiveVocab(range) ? null : range;
         },
         style: passiveVocab.style,
         narrowViewport: isNarrowPassiveVocabViewport(window.innerWidth),
@@ -1821,6 +1849,64 @@ export function useFoliateAnnotations({
     passiveVocabSignature,
     viewRef,
   ]);
+
+  // Reflow changes (Aa font size/face/margins/columns/mode) move line wraps and
+  // screen buckets without changing which words are glossed. Re-run after one
+  // frame (once `useFoliateView` has applied the new stylesheet and columnize)
+  // so gloss horizontal shifts and per-screen caps match the new layout.
+  const reflowTypographySignature = [
+    readerSettings.fontSize,
+    readerSettings.narrowFontShrink,
+    readerSettings.font,
+    readerSettings.cjkFont,
+    readerSettings.margins,
+    readerSettings.pageColumns,
+    readerSettings.paragraphSpacing,
+    readerSettings.charSpacing,
+    readerSettings.wordSpacing,
+    readerSettings.textJustification,
+    readerSettings.firstLineIndent,
+    readerSettings.readingMode,
+  ].join(":");
+  const lastReflowTypographyRef = useRef(reflowTypographySignature);
+  useEffect(() => {
+    if (lastReflowTypographyRef.current === reflowTypographySignature) return;
+    lastReflowTypographyRef.current = reflowTypographySignature;
+    if (isTextBook || !bookId || !bookReady || !supportsReflowSettings) return;
+    let frame = window.requestAnimationFrame(() => {
+      frame = 0;
+      applyPassiveVocabRef.current?.();
+    });
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  }, [bookId, bookReady, isTextBook, reflowTypographySignature, supportsReflowSettings]);
+
+  // A viewport resize that stays on the same side of the narrow-viewport line
+  // still changes column width and line wraps; re-sync after `useFoliateView`'s
+  // single-rAF ResizeObserver reflow settles (no-op when `screenSize` is unchanged).
+  useEffect(() => {
+    if (isTextBook || !bookId || !bookReady || !supportsReflowSettings) return;
+    let outerFrame = 0;
+    let innerFrame = 0;
+    const onResize = () => {
+      if (outerFrame) window.cancelAnimationFrame(outerFrame);
+      if (innerFrame) window.cancelAnimationFrame(innerFrame);
+      outerFrame = window.requestAnimationFrame(() => {
+        outerFrame = 0;
+        innerFrame = window.requestAnimationFrame(() => {
+          innerFrame = 0;
+          applyPassiveVocabRef.current?.();
+        });
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      if (outerFrame) window.cancelAnimationFrame(outerFrame);
+      if (innerFrame) window.cancelAnimationFrame(innerFrame);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [bookId, bookReady, isTextBook, supportsReflowSettings]);
 
   // Rules changed shape without a rule changing: the word-form scope, or the
   // forms themselves. Only the words the in-text layer paints move.
