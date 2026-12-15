@@ -67,6 +67,9 @@ pub(in crate::commands::ai) trait ChatEnv: Sync {
     fn grounding_status(&self, status: &str);
     /// The index is missing: start building it.
     fn schedule_index(&self, book_id: &str);
+    /// Queue a non-blocking background context-line upgrade for an indexed
+    /// book when vector retrieval is disabled (no-op in offline eval/tests).
+    fn maybe_upgrade_context_lines(&self, _book_id: &str) {}
 }
 
 /// One assembled turn: the provider messages and what the reader is told.
@@ -423,12 +426,13 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                                     full_text_threshold,
                                 )
                             };
-                            let mut disclose = |resolution: &grounding::aliases::AliasResolution| {
-                                if let Some(payload) = alias_disclosure_payload(resolution) {
-                                    env.alias_disclosed(&payload);
-                                    alias_disclosure = Some(payload);
-                                }
-                            };
+                            let mut disclose =
+                                |resolution: &grounding::aliases::AliasResolution| {
+                                    if let Some(payload) = alias_disclosure_payload(resolution) {
+                                        env.alias_disclosed(&payload);
+                                        alias_disclosure = Some(payload);
+                                    }
+                                };
                             let (next_excerpts, _) = retrieve_for_question(
                                 db,
                                 env,
@@ -684,6 +688,86 @@ pub(in crate::commands::ai) struct TauriChatEnv<'a> {
     pub request_id: &'a str,
 }
 
+/// Compute the current turn's query vector (without downgrading or blocking
+/// when an upgraded book already has compatible parent vectors) and kick off
+/// a deduplicated background retrieval upgrade when context lines or parent /
+/// C4 subchunk vectors are missing or stale (P3).
+async fn resolve_query_embedding_and_upgrade<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    query: String,
+) -> Option<Vec<f32>> {
+    let needs_context = super::super::book_index::needs_context_line_backfill(db, book_id)
+        .unwrap_or_else(|error| {
+            log::warn!("grounding context state check failed: {error}");
+            false
+        });
+    match grounding::vector::source(db, secrets) {
+        Ok(Some(source)) => {
+            let complete = match grounding::vector::has_complete_embeddings(db, book_id, &source) {
+                Ok(complete) => complete,
+                Err(error) => {
+                    log::warn!("grounding vector state check failed: {error}");
+                    return None;
+                }
+            };
+            let usable = if complete {
+                true
+            } else {
+                match grounding::vector::has_usable_parent_embeddings(db, book_id, &source) {
+                    Ok(usable) => usable,
+                    Err(error) => {
+                        log::warn!("grounding parent vector check failed: {error}");
+                        false
+                    }
+                }
+            };
+            // Compute the foreground query vector BEFORE spawning background
+            // embedding batches so a single-GPU local embedding server does
+            // not stall this question behind the backfill we are about to start.
+            let query_vector = if usable {
+                match grounding::vector::query_embedding(&source, query).await {
+                    Ok(embedding) => Some(embedding),
+                    Err(error) => {
+                        log::warn!("grounding vector query embedding failed: {error}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if !complete || needs_context {
+                super::super::book_index::spawn_retrieval_upgrade(
+                    app.clone(),
+                    db.clone(),
+                    secrets.clone(),
+                    book_id.to_string(),
+                    Some(source),
+                );
+            }
+            query_vector
+        }
+        Ok(None) => {
+            if needs_context {
+                super::super::book_index::spawn_retrieval_upgrade(
+                    app.clone(),
+                    db.clone(),
+                    secrets.clone(),
+                    book_id.to_string(),
+                    None,
+                );
+            }
+            None
+        }
+        Err(error) => {
+            log::warn!("grounding vector source unavailable: {error}");
+            None
+        }
+    }
+}
+
 impl ChatEnv for TauriChatEnv<'_> {
     fn classify_intent(
         &self,
@@ -704,70 +788,25 @@ impl ChatEnv for TauriChatEnv<'_> {
     ) -> impl Future<Output = Option<Vec<f32>>> + Send {
         let book_id = book_id.to_string();
         async move {
-            match grounding::vector::source(self.db, self.secrets) {
-                Ok(Some(source)) => {
-                    match grounding::vector::has_complete_embeddings(self.db, &book_id, &source) {
-                        Ok(true) => {
-                            match grounding::vector::query_embedding(&source, query).await {
-                                Ok(embedding) => Some(embedding),
-                                Err(error) => {
-                                    log::warn!("grounding vector query embedding failed: {error}");
-                                    None
-                                }
-                            }
-                        }
-                        Ok(false) => {
-                            let index_app = self.app.clone();
-                            let index_db = self.db.clone();
-                            let index_secrets = self.secrets.clone();
-                            let index_book_id = book_id.clone();
-                            tauri::async_runtime::spawn(async move {
-                                // Stage ② before stage ③, same as the
-                                // manual reindex path — but its failure
-                                // must not skip the embedding backfill:
-                                // this book still needs to become
-                                // searchable even with no identity
-                                // sentences.
-                                if let Err(error) = grounding::context::ensure_context_lines(
-                                    &index_app,
-                                    &index_db,
-                                    &index_secrets,
-                                    &index_book_id,
-                                    // Nothing is watching: this backfill
-                                    // is a side effect of asking a
-                                    // question, not a job the reader
-                                    // started and is waiting on.
-                                    None,
-                                )
-                                .await
-                                {
-                                    log::warn!("grounding context line backfill failed: {error}");
-                                }
-                                if let Err(error) = grounding::vector::ensure_embeddings(
-                                    &index_db,
-                                    &index_book_id,
-                                    &source,
-                                    None,
-                                )
-                                .await
-                                {
-                                    log::warn!("grounding vector backfill failed: {error}");
-                                }
-                            });
-                            None
-                        }
-                        Err(error) => {
-                            log::warn!("grounding vector state check failed: {error}");
-                            None
-                        }
-                    }
-                }
-                Ok(None) => None,
-                Err(error) => {
-                    log::warn!("grounding vector source unavailable: {error}");
-                    None
-                }
-            }
+            resolve_query_embedding_and_upgrade(self.app, self.db, self.secrets, &book_id, query)
+                .await
+        }
+    }
+
+    fn maybe_upgrade_context_lines(&self, book_id: &str) {
+        if super::super::book_index::needs_context_line_backfill(self.db, book_id).unwrap_or_else(
+            |error| {
+                log::warn!("grounding context state check failed: {error}");
+                false
+            },
+        ) {
+            super::super::book_index::spawn_retrieval_upgrade(
+                self.app.clone(),
+                self.db.clone(),
+                self.secrets.clone(),
+                book_id.to_string(),
+                None,
+            );
         }
     }
 
@@ -789,5 +828,178 @@ impl ChatEnv for TauriChatEnv<'_> {
             book_id.to_string(),
             crate::background_jobs::Priority::Waiting,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+    use tauri::Listener;
+
+    #[tokio::test]
+    async fn legacy_book_missing_subchunks_keeps_hybrid_query_and_upgrades_in_background() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let book_id = format!("legacy-hybrid-{}", uuid::Uuid::new_v4());
+        let long_text = (0..260)
+            .map(|i| format!("passage{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        // Start a local OpenAI-compatible mock embedding server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/embeddings", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body_start = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&req[..end]);
+                            let len = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap_or(0);
+                            if req.len() >= end + 4 + len {
+                                break end + 4;
+                            }
+                        }
+                    };
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&req[body_start..]).unwrap();
+                    let arr = json["input"].as_array().unwrap();
+                    let data: Vec<_> = (0..arr.len())
+                        .map(|i| serde_json::json!({"index": i, "embedding": [1.0, 0.0, 0.0]}))
+                        .collect();
+                    let body = serde_json::json!({ "data": data }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Seed an upgraded book: ready index + legacy parent vector, NO C4 subchunks,
+        // NO context_line, NO background LLM configured.
+        {
+            let conn = db.conn.lock().unwrap();
+            for (k, v) in [
+                ("ai_embedding_configured", "true"),
+                ("ai_embedding_endpoint", endpoint.as_str()),
+                ("ai_embedding_model", "qwen3-embedding-0.6b"),
+                ("ai_embedding_dimensions", "3"),
+            ] {
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![k, v],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO books (id, title, author, file_path, format, render_format,
+                                    progress, created_at, updated_at)
+                 VALUES (?1, 'Legacy Book', 'Author', '/tmp/legacy.epub', 'epub', 'epub', 0, 0, 0)",
+                params![book_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO book_index_state
+                 (book_id, status, source_sha256, index_version, chunk_count, indexed_at)
+                 VALUES (?1, 'ready', 'sha-legacy', 1, 1, 1)",
+                params![book_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, section_title, text, snippet,
+                  token_estimate, created_at)
+                 VALUES ('c0', ?1, 0, 0, 'Chapter 1', ?2, 'snip', 300, 1)",
+                params![book_id, long_text],
+            )
+            .unwrap();
+            let mut blob = Vec::with_capacity(12);
+            for v in [1.0_f32, 0.0, 0.0] {
+                blob.extend_from_slice(&v.to_le_bytes());
+            }
+            conn.execute(
+                "INSERT INTO book_chunk_embeddings
+                 (chunk_id, book_id, embedding, dimensions, model, source_sha256, context_sha256, embed_input_sha256, created_at)
+                 VALUES ('c0', ?1, ?2, 3, 'qwen3-embedding-0.6b', 'sha-legacy',
+                         'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', '', 1)",
+                params![book_id, blob],
+            )
+            .unwrap();
+        }
+
+        let source = grounding::vector::source(&db, &secrets)
+            .unwrap()
+            .expect("embedding source configured");
+        assert!(!grounding::vector::has_complete_embeddings(&db, &book_id, &source).unwrap());
+        assert!(grounding::vector::has_usable_parent_embeddings(&db, &book_id, &source).unwrap());
+
+        let app = tauri::test::mock_app();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured = std::sync::Arc::clone(&events);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(done_tx)));
+        app.listen(format!("ai-index-progress-{book_id}"), move |event| {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                let is_terminal = value["state"].as_str() != Some("running");
+                captured.lock().unwrap().push(value);
+                if is_terminal {
+                    if let Some(tx) = done_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        });
+
+        // Current turn must immediately receive a query embedding (hybrid retrieval, no downgrade).
+        let vec = resolve_query_embedding_and_upgrade(
+            app.handle(),
+            &db,
+            &secrets,
+            &book_id,
+            "who walked in?".to_string(),
+        )
+        .await;
+        assert_eq!(vec, Some(vec![1.0, 0.0, 0.0]));
+
+        // Wait for the spawned background upgrade to finish and emit terminal `done`.
+        tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+            .await
+            .expect("background retrieval upgrade must emit terminal event")
+            .unwrap();
+        assert!(grounding::vector::has_complete_embeddings(&db, &book_id, &source).unwrap());
+
+        let emitted = events.lock().unwrap();
+        assert!(emitted
+            .iter()
+            .any(|ev| ev["state"] == "running" && ev["phase"] == "embed"));
+        assert_eq!(
+            emitted.last().map(|ev| ev["state"].as_str()),
+            Some(Some("done"))
+        );
+        server.abort();
     }
 }

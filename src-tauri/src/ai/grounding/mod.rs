@@ -22,11 +22,21 @@ pub mod vocabulary;
 
 pub const INDEX_VERSION: i64 = 1;
 pub const RETRIEVAL_TOP_K: usize = 12;
-/// Chat re-retrieves on every message and shares the provider's context
-/// window with growing conversation history, so it stays well below
-/// ai_xray's retrieval budget (`XRAY_RETRIEVAL_BUDGET_TOKENS` in
-/// `commands/ai/xray.rs`), which spends a whole request on one entity.
-pub const RETRIEVAL_BUDGET_TOKENS: usize = 24_000;
+/// Per-channel (lexical FTS and semantic vector) candidate pool size fetched
+/// before RRF fusion in question retrieval. Aligned with the 90-question
+/// recall gate (`E5(rrf10)`).
+pub const HYBRID_CANDIDATE_POOL: usize = 50;
+/// Maximum number of top-ranked hits kept after fusion for a question (chat
+/// and X-Ray), cutting low-rank tail noise while preserving 95.6% R@20.
+pub const CHAT_RETRIEVAL_MAX_HITS: usize = 20;
+/// Under the P1 policy, the top 5 ranked hits expand to include their
+/// immediate `±1` same-section neighbors while hits 6–20 are sent as single
+/// chunks (consecutive hits in the same section still merge).
+pub const CHAT_NEIGHBOR_EXPAND_TOP_N: usize = 5;
+/// Token ceiling for retrieved question excerpts sent to the model (P1:
+/// tightened from 24k to 14k alongside the top-20 cap and top-5 neighbor
+/// expansion). Shared by chat and X-Ray (`XRAY_RETRIEVAL_BUDGET_TOKENS`).
+pub const RETRIEVAL_BUDGET_TOKENS: usize = 14_000;
 pub const OVERVIEW_BUDGET_TOKENS: usize = 1_500;
 pub const CHUNK_TARGET_TOKENS: usize = 350;
 pub const CHUNK_MAX_TOKENS: usize = 500;
@@ -53,7 +63,9 @@ pub type ProgressFn<'a> = &'a (dyn Fn(usize, usize) + Sync);
 
 pub use extract::{BlockText, SectionText};
 pub use index::IndexStatus;
-pub use retrieve::{retrieve, CitedSource, RetrievedChunk};
+#[cfg(test)]
+pub use retrieve::retrieve;
+pub use retrieve::{CitedSource, RetrievedChunk};
 
 /// Shared by the live runs in `context.rs` and `aliases.rs`: both need the
 /// reader's own database, and neither may open it.

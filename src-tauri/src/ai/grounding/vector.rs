@@ -7,9 +7,10 @@ use sha2::{Digest, Sha256};
 
 use super::chunk::{build_subchunks, ParentChunkInput};
 use super::retrieve::{
-    lexical_ranks_with_limit, retrieve_ranked, top_k_for_budget, RetrievedChunk, SpoilerCutoff,
+    lexical_ranks_with_limit, retrieve_ranked_with_neighbors, RetrievedChunk, SpoilerCutoff,
 };
 use super::segment::informative_section_title;
+use super::{CHAT_NEIGHBOR_EXPAND_TOP_N, CHAT_RETRIEVAL_MAX_HITS, HYBRID_CANDIDATE_POOL};
 use crate::ai::router;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -771,6 +772,29 @@ pub async fn enable(db: &Db, secrets: &Secrets) -> AppResult<()> {
 
 pub fn source(db: &Db, secrets: &Secrets) -> AppResult<Option<EmbeddingSource>> {
     router::embedding_source(db, secrets)
+}
+
+/// Whether `book_id` already has at least one parent chunk embedding matching
+/// `source`'s model and dimensions for its current chunks.
+///
+/// Lets an upgraded book (missing C4 subchunks, C5b title re-embeds, or fresh
+/// context lines) keep running hybrid retrieval immediately on its existing
+/// parent vectors while the background pass fills in the rest.
+pub fn has_usable_parent_embeddings(
+    db: &Db,
+    book_id: &str,
+    source: &EmbeddingSource,
+) -> AppResult<bool> {
+    let conn = db.reader();
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM book_chunk_embeddings e
+         JOIN book_chunks c ON c.id = e.chunk_id AND c.book_id = e.book_id
+         WHERE e.book_id = ?1 AND e.model = ?2 AND e.dimensions = ?3",
+        params![book_id, source.model, source.dimensions as i64],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
 }
 
 pub fn has_complete_embeddings(
@@ -1902,6 +1926,50 @@ pub(crate) fn vector_ranks(
     Ok(scored.into_iter().map(|(chunk_id, _)| chunk_id).collect())
 }
 
+/// Hybrid retrieval with explicit candidate-pool, fused hit cap, and P1
+/// selective neighbor-expansion policy.
+#[allow(clippy::too_many_arguments)]
+pub fn hybrid_retrieve_with_policy(
+    conn: &Connection,
+    book_id: &str,
+    query_text: &str,
+    query_vector: &[f32],
+    candidate_pool: usize,
+    max_hits: usize,
+    budget_tokens: usize,
+    cutoff: Option<SpoilerCutoff>,
+    neighbor_expand_top_n: usize,
+) -> AppResult<Vec<RetrievedChunk>> {
+    let lexical = lexical_ranks_with_limit(conn, book_id, query_text, candidate_pool, cutoff)?;
+    let semantic = vector_ranks(conn, book_id, query_vector, candidate_pool, cutoff)?;
+    if semantic.is_empty() {
+        let mut lexical = lexical;
+        lexical.truncate(max_hits);
+        return retrieve_ranked_with_neighbors(
+            conn,
+            book_id,
+            &lexical,
+            budget_tokens,
+            cutoff,
+            neighbor_expand_top_n,
+        );
+    }
+    let lexical_ids = lexical
+        .iter()
+        .map(|(chunk_id, _)| chunk_id.clone())
+        .collect::<Vec<_>>();
+    let mut ranked = rrf_merge(&lexical_ids, &semantic);
+    ranked.truncate(max_hits);
+    retrieve_ranked_with_neighbors(
+        conn,
+        book_id,
+        &ranked,
+        budget_tokens,
+        cutoff,
+        neighbor_expand_top_n,
+    )
+}
+
 pub fn hybrid_retrieve(
     conn: &Connection,
     book_id: &str,
@@ -1910,21 +1978,21 @@ pub fn hybrid_retrieve(
     budget_tokens: usize,
     cutoff: Option<SpoilerCutoff>,
 ) -> AppResult<Vec<RetrievedChunk>> {
-    // Candidate counts scale with the caller's token budget, mirroring the
-    // lexical-only path — a fixed top-k here would silently cap what a raised
-    // budget can actually pull in.
-    let top_k = top_k_for_budget(budget_tokens);
-    let lexical = lexical_ranks_with_limit(conn, book_id, query_text, top_k, cutoff)?;
-    let semantic = vector_ranks(conn, book_id, query_vector, top_k, cutoff)?;
-    if semantic.is_empty() {
-        return retrieve_ranked(conn, book_id, &lexical, budget_tokens, cutoff);
-    }
-    let lexical_ids = lexical
-        .iter()
-        .map(|(chunk_id, _)| chunk_id.clone())
-        .collect::<Vec<_>>();
-    let ranked = rrf_merge(&lexical_ids, &semantic);
-    retrieve_ranked(conn, book_id, &ranked, budget_tokens, cutoff)
+    // Decouple per-channel candidate pooling (50 per channel, matching the
+    // 90-question recall benchmark) from the fused hit cap (top 20) and P1
+    // neighbor expansion (top 5 ±1, 6–20 standalone) so low-rank tail hits do
+    // not crowd the model prompt.
+    hybrid_retrieve_with_policy(
+        conn,
+        book_id,
+        query_text,
+        query_vector,
+        HYBRID_CANDIDATE_POOL,
+        CHAT_RETRIEVAL_MAX_HITS,
+        budget_tokens,
+        cutoff,
+        CHAT_NEIGHBOR_EXPAND_TOP_N,
+    )
 }
 
 #[cfg(test)]
@@ -3175,5 +3243,192 @@ mod tests {
         ensure_embeddings(&db, "book", &source, None).await.unwrap();
         assert_eq!(batch_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[test]
+    fn has_usable_parent_embeddings_allows_old_book_missing_subchunks_and_checks_model_and_dim() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let long_text = (0..260)
+            .map(|i| format!("token{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id, title, author, file_path, format, render_format,
+                                    progress, created_at, updated_at)
+                 VALUES ('book', 'Book', 'Author', '/tmp/b.epub', 'epub', 'epub', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, section_title, text, snippet,
+                  token_estimate, created_at)
+                 VALUES ('c0', 'book', 0, 0, 'Chapter 1', ?1, 'snip', 300, 1)",
+                params![long_text],
+            )
+            .unwrap();
+        }
+        let source = EmbeddingSource {
+            profile_id: "p".to_string(),
+            endpoint: "http://127.0.0.1:9/v1/embeddings".to_string(),
+            model: "qwen3-embedding-0.6b".to_string(),
+            api_key: None,
+            dimensions: 4,
+        };
+        assert!(!has_usable_parent_embeddings(&db, "book", &source).unwrap());
+        assert!(!has_complete_embeddings(&db, "book", &source).unwrap());
+
+        // Insert only a legacy parent embedding (no C4 subchunks yet).
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO book_chunk_embeddings
+                 (chunk_id, book_id, embedding, dimensions, model, source_sha256, context_sha256, embed_input_sha256, created_at)
+                 VALUES ('c0', 'book', ?1, 4, 'qwen3-embedding-0.6b', 'sha', ?2, '', 1)",
+                params![embedding_blob(&[1.0, 0.0, 0.0, 0.0]), context_sha256_hex("")],
+            )
+            .unwrap();
+        }
+        assert!(
+            !has_complete_embeddings(&db, "book", &source).unwrap(),
+            "missing C4 subchunks must keep has_complete_embeddings false"
+        );
+        assert!(
+            has_usable_parent_embeddings(&db, "book", &source).unwrap(),
+            "existing matching parent vector must keep current turn on hybrid retrieval"
+        );
+
+        let other_model = EmbeddingSource {
+            model: "text-embedding-3-small".to_string(),
+            ..source.clone()
+        };
+        assert!(!has_usable_parent_embeddings(&db, "book", &other_model).unwrap());
+
+        let other_dim = EmbeddingSource {
+            dimensions: 8,
+            ..source
+        };
+        assert!(!has_usable_parent_embeddings(&db, "book", &other_dim).unwrap());
+    }
+
+    #[test]
+    fn hybrid_retrieve_pools_50_per_channel_fuses_and_truncates_to_top_20_with_p1_neighbors() {
+        use crate::ai::grounding::segment::{segment_for_fts, SegmentMode};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO books (id, title, author, file_path, format, render_format,
+                                progress, created_at, updated_at)
+             VALUES ('book', 'Book', 'Author', '/tmp/b.epub', 'epub', 'epub', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        // Build 60 spaced candidate chunks (each with -1/+1 non-matching neighbors):
+        // - `lex-0..35`: high lexical match, low semantic match (vec=[0, 1, 0, 0])
+        // - `sem-0..35`: no lexical match, high semantic match (vec=[1, 0, 0, 0])
+        // - `bridge-both`: appears at lexical rank ~36 (inside pool=50, outside top 20)
+        //   AND semantic rank ~36 (inside pool=50, outside top 20). Under RRF k=10:
+        //   single-channel rank #15 gets 1/25 = 0.040, while dual-channel rank #36
+        //   gets 2/46 = 0.0435 — proving BOTH channels pooled past top-20 (pool=50)
+        //   before RRF truncation to top-20!
+        let mut next_idx = 1_i64;
+        let insert_with_neighbors = |conn: &Connection,
+                                     id: &str,
+                                     center: i64,
+                                     text: &str,
+                                     vec: Option<&[f32]>| {
+            for (offset, cid, body) in [
+                (-1_i64, format!("{id}-L"), format!("LEFT_{id}")),
+                (0_i64, id.to_string(), text.to_string()),
+                (1_i64, format!("{id}-R"), format!("RIGHT_{id}")),
+            ] {
+                let cidx = center + offset;
+                conn.execute(
+                    "INSERT INTO book_chunks
+                     (id, book_id, chunk_index, section_index, section_title, text, snippet,
+                      token_estimate, created_at)
+                     VALUES (?1, 'book', ?2, 0, 'Chapter 1', ?3, 'snip', 100, 1)",
+                    params![cid, cidx, body],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO book_chunks_fts (seg_text, seg_context, seg_title, chunk_id, book_id)
+                     VALUES (?1, '', '', ?2, 'book')",
+                    params![segment_for_fts(&body, SegmentMode::Index), cid],
+                )
+                .unwrap();
+            }
+            if let Some(v) = vec {
+                conn.execute(
+                    "INSERT INTO book_chunk_embeddings
+                     (chunk_id, book_id, embedding, dimensions, model, source_sha256, context_sha256, embed_input_sha256, created_at)
+                     VALUES (?1, 'book', ?2, 4, 'm', 'sha', '', '', 1)",
+                    params![id, embedding_blob(v)],
+                )
+                .unwrap();
+            }
+        };
+
+        // 25 lexical-only chunks with high term frequency (ranks 1..=25 in FTS, no vector).
+        for i in 0..25 {
+            let text = format!("lantern lantern lantern lexical only {i}");
+            insert_with_neighbors(&conn, &format!("lex-{i:02}"), next_idx, &text, None);
+            next_idx += 5;
+        }
+        // 25 semantic-only chunks with high cosine similarity (ranks 1..=25 in vector).
+        for i in 0..25 {
+            let text = format!("pure semantic passage number {i}");
+            let score = 0.99 - (i as f32) * 0.01;
+            insert_with_neighbors(
+                &conn,
+                &format!("sem-{i:02}"),
+                next_idx,
+                &text,
+                Some(&[score, (1.0 - score * score).max(0.0).sqrt(), 0.0, 0.0]),
+            );
+            next_idx += 5;
+        }
+        // Dual-channel chunk placed at rank 26 in FTS (outside top 20, inside pool=50)
+        // AND rank 26 in vector (cosine 0.50 < all 25 sem-* chunks >= 0.75).
+        // Under RRF k=10: dual score = 2/36 = 0.0556, beating single-channel rank #8+
+        // (1/18 = 0.0556), so it lands at fused rank #15 inside top 20.
+        insert_with_neighbors(
+            &conn,
+            "dual-rank-26",
+            next_idx,
+            "lantern with extra filler words so its bm25 score sits behind every repeated lexical hit",
+            Some(&[0.50, 0.866, 0.0, 0.0]),
+        );
+
+        let excerpts = hybrid_retrieve(
+            &conn,
+            "book",
+            "lantern",
+            &[1.0, 0.0, 0.0, 0.0],
+            crate::ai::grounding::RETRIEVAL_BUDGET_TOKENS,
+            None,
+        )
+        .unwrap();
+
+        // Must be capped at CHAT_RETRIEVAL_MAX_HITS (20), NOT 51!
+        assert_eq!(excerpts.len(), CHAT_RETRIEVAL_MAX_HITS);
+        // `dual-rank-26` (rank 26 in both channels -> inside pool=50, outside top 20)
+        // must survive RRF fusion into the top 20!
+        assert!(
+            excerpts.iter().any(|c| c.text.contains("filler words")),
+            "dual-channel rank-26 chunk must survive via pool=50 RRF fusion"
+        );
+        // P1: only the top 5 fused hits expand ±1 neighbors; ranks 6–20 stay single chunks.
+        let expanded = excerpts
+            .iter()
+            .filter(|c| c.text.contains("LEFT_") && c.text.contains("RIGHT_"))
+            .count();
+        assert_eq!(expanded, CHAT_NEIGHBOR_EXPAND_TOP_N);
     }
 }
