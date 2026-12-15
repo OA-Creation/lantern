@@ -1,12 +1,20 @@
+// @browser-test
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { build } from "esbuild";
+import {
+  buildHeadlessChromeArgs,
+  CDP_CALL_TIMEOUT_MS,
+  CHROME_STARTUP_TIMEOUT_MS,
+  stopHeadlessChrome,
+  waitForBrowserWsUrl,
+} from "./headless-chrome-helper.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -323,6 +331,10 @@ class CdpClient {
         }
       }
     });
+    ws.addEventListener("close", () => {
+      for (const entry of this.#pending.values()) entry.reject(new Error("CDP closed"));
+      this.#pending.clear();
+    });
   }
 
   static async connect(wsUrl: string): Promise<CdpClient> {
@@ -337,7 +349,20 @@ class CdpClient {
   send<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     const id = this.#nextId++;
     return new Promise<T>((resolve, reject) => {
-      this.#pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new Error(`CDP ${method} timed out after ${CDP_CALL_TIMEOUT_MS}ms`));
+      }, CDP_CALL_TIMEOUT_MS);
+      this.#pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v as T);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
       this.#ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -621,40 +646,11 @@ test("headless Chromium: native CSS scroll-snap activates cleanly, enforces Rang
     assert.ok(addr && typeof addr === "object");
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    chrome = spawn(
-      chromeBin,
-      [
-        "--headless=new",
-        "--disable-gpu",
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-background-networking",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--mute-audio",
-        "--remote-debugging-port=0",
-        `--user-data-dir=${userDataDir}`,
-        "about:blank",
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
-
-    const browserWsUrl = await new Promise<string>((resolve, reject) => {
-      let stderr = "";
-      const timer = setTimeout(() => reject(new Error(`Chrome startup timed out:\n${stderr}`)), 15_000);
-      chrome!.stderr?.on("data", (chunk) => {
-        stderr += String(chunk);
-        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (match) {
-          clearTimeout(timer);
-          resolve(match[1]);
-        }
-      });
-      chrome!.once("exit", (code) => {
-        clearTimeout(timer);
-        reject(new Error(`Chrome exited early (${code}):\n${stderr}`));
-      });
+    chrome = spawn(chromeBin, buildHeadlessChromeArgs(userDataDir), {
+      stdio: ["ignore", "pipe", "pipe"],
     });
+
+    const browserWsUrl = await waitForBrowserWsUrl(chrome, userDataDir, CHROME_STARTUP_TIMEOUT_MS);
 
     const httpBase = browserWsUrl.replace(/^ws:\/\//, "http://").replace(/\/devtools\/.*$/, "");
     const targets = await (await fetch(`${httpBase}/json/list`)).json() as Array<{
@@ -794,13 +790,6 @@ test("headless Chromium: native CSS scroll-snap activates cleanly, enforces Rang
     assert.equal(slideBack.overflowX, "auto");
     assert.equal(slideBack.docTouchAction, "pan-x");
   } finally {
-    cdp?.close();
-    if (chrome && !chrome.killed) {
-      try { chrome.kill("SIGKILL"); } catch { /* noop */ }
-    }
-    if (server) {
-      await new Promise<void>((resolve) => server!.close(() => resolve()));
-    }
-    await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+    await stopHeadlessChrome({ cdp, chrome, server, userDataDir });
   }
 });
