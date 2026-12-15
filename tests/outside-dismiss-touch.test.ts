@@ -274,15 +274,42 @@ describe("headless Chromium touch simulation: AI panel menus inside BottomSheet"
     return res.result?.value as T;
   };
 
+  const waitForPaint = () =>
+    evalJson<void>("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+
+  const waitForReady = async () => {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const ready = await evalJson<boolean>(`Boolean(
+        document.readyState === "complete"
+        && window.__TEST_STATE__
+        && document.querySelector('button[aria-label="More"]')?.getBoundingClientRect().width > 0
+      )`);
+      if (ready) break;
+      if (Date.now() > deadline) throw new Error("Timed out waiting for touch fixture to mount");
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await waitForPaint();
+  };
+
   const touchTap = async (x: number, y: number) => {
-    await cdp!.send("Input.synthesizeTapGesture", {
-      x: Math.round(x),
-      y: Math.round(y),
-      duration: 40,
-      tapCount: 1,
-      gestureSourceType: "touch",
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    // Use `Input.dispatchTouchEvent` rather than `Input.synthesizeTapGesture`:
+    // on Linux `--headless=new` (full Chrome) with mobile device emulation,
+    // `synthesizeTapGesture` routes through the Aura window's synthetic gesture
+    // target and can drop/misalign taps against the emulated viewport, whereas
+    // `dispatchTouchEvent` feeds Blink's GestureRecognizer directly in CSS
+    // viewport coordinates across both `chrome-headless-shell` and full Chrome.
+    await cdp!.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x: rx, y: ry, radiusX: 10, radiusY: 10, force: 1, id: 1 }],
     }, sessionId);
-    await new Promise((r) => setTimeout(r, 150));
+    await cdp!.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    }, sessionId);
+    await waitForPaint();
   };
 
   const tapSelector = async (selector: string) => {
@@ -298,7 +325,7 @@ describe("headless Chromium touch simulation: AI panel menus inside BottomSheet"
 
   before(async () => {
     const bundleJs = await bundleTouchFixture();
-    const html = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0"><div id="root"></div><script>${bundleJs}</script></body></html>`;
+    const html = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><style>html,body,button{touch-action:manipulation}</style></head><body style="margin:0"><div id="root"></div><script>${bundleJs}</script></body></html>`;
 
     server = createServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -311,7 +338,7 @@ describe("headless Chromium touch simulation: AI panel menus inside BottomSheet"
 
     const chromeBin = findHeadlessChromium();
     userDataDir = await mkdtemp(path.join(tmpdir(), "lantern-outside-dismiss-"));
-    chrome = spawnHeadlessChrome(chromeBin, buildHeadlessChromeArgs(userDataDir, ["--window-size=390,844"]));
+    chrome = spawnHeadlessChrome(chromeBin, buildHeadlessChromeArgs(userDataDir, ["--window-size=500,900"]));
     const wsUrl = await waitForBrowserWsUrl(chrome, userDataDir, CHROME_STARTUP_TIMEOUT_MS);
 
     const ws = new WebSocket(wsUrl);
@@ -327,6 +354,7 @@ describe("headless Chromium touch simulation: AI panel menus inside BottomSheet"
 
     await cdp.send("Page.enable", {}, sessionId);
     await cdp.send("Runtime.enable", {}, sessionId);
+    await cdp.send("Page.bringToFront", {}, sessionId);
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 390,
       height: 844,
@@ -335,7 +363,7 @@ describe("headless Chromium touch simulation: AI panel menus inside BottomSheet"
     }, sessionId);
     await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }, sessionId);
     await cdp.send("Page.navigate", { url }, sessionId);
-    await new Promise((r) => setTimeout(r, 350));
+    await waitForReady();
   });
 
   after(async () => {
@@ -407,7 +435,7 @@ describe("headless Chromium touch simulation: AI panel menus inside BottomSheet"
     await tapSelector('button[aria-label="More"]');
     await evalJson("document.activeElement?.blur?.()");
     await cdp!.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape" }, sessionId);
-    await new Promise((r) => setTimeout(r, 100));
+    await waitForPaint();
     state = await getState();
     assert.equal(state.menuCount, 0, "Escape must close … menu even when focus is on body");
     assert.equal(state.sheetOpen, true);
