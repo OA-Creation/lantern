@@ -31,7 +31,9 @@ use super::context::CONTEXT_LINE_MAX_CHARS;
 use super::index::{ensure_fts_current, ensure_index, IndexStatus};
 use super::query_rewrite::{self, AntiLeakageContext, QueryRewrite};
 use super::retrieve::lexical_ranks_with_limit;
-use super::vector::{ensure_embeddings, query_embedding, rrf_merge, vector_ranks, EmbeddingSource};
+use super::vector::{
+    ensure_embeddings, query_embedding, rrf_merge, vector_ranks_scored, EmbeddingSource,
+};
 use crate::ai::{compat_endpoint, http_client, FIRST_BYTE_TIMEOUT, TOTAL_REQUEST_TIMEOUT};
 use crate::db::Db;
 use crate::epub;
@@ -72,6 +74,7 @@ struct CandidatesOutput {
     context_cache_model: Option<String>,
     context_lines_injected: usize,
     rewrite_cache_model: Option<String>,
+    adaptive_rewrite: bool,
     rewrites_applied: usize,
     chunk_counts: BTreeMap<String, usize>,
     timings_ms: GateTimingsMs,
@@ -89,6 +92,8 @@ struct QuestionCandidates {
     gold: String,
     gold_found: bool,
     gold_chunk_ids: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    adaptive_triggered: bool,
     candidates: Vec<CandidateEntry>,
 }
 
@@ -98,6 +103,8 @@ struct CandidateEntry {
     text: String,
     fts_rank: Option<usize>,
     vector_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vector_score: Option<f64>,
     fused_rank: usize,
     fused_score: f64,
 }
@@ -649,6 +656,7 @@ async fn run_pipeline(
     embed_dim: Option<usize>,
     context_cache: Option<ParsedContextCache>,
     rewrite_cache: Option<ParsedRewriteCache>,
+    adaptive_rewrite: bool,
 ) -> CandidatesOutput {
     let total_started = Instant::now();
 
@@ -808,78 +816,248 @@ async fn run_pipeline(
             })
             .filter(|rw| !rw.is_empty());
 
-        let (lexical_ids, semantic_lists, fused) = if let Some(rewrite) = active_rewrite {
-            rewrites_applied += 1;
-            let effective_lexical = rewrite.fts_query_text(&question.question);
-            let vector_inputs = rewrite.vector_inputs(&question.question);
-            let embed_t0 = Instant::now();
-            let weighted_vectors = match &embedding_source {
-                Some(source) => query_rewrite::query_embeddings_batch(source, &vector_inputs)
-                    .await
-                    .unwrap_or_else(|error| {
-                        panic!("query_embeddings_batch failed for {}: {error}", question.id)
-                    }),
-                None => Vec::new(),
-            };
-            embed_query_ns += embed_t0.elapsed().as_nanos();
+        let (lexical_ids, semantic_lists, vector_score_by_id, fused, adaptive_triggered) =
+            if !adaptive_rewrite {
+                if let Some(rewrite) = active_rewrite {
+                    rewrites_applied += 1;
+                    let effective_lexical = rewrite.fts_query_text(&question.question);
+                    let vector_inputs = rewrite.vector_inputs(&question.question);
+                    let embed_t0 = Instant::now();
+                    let weighted_vectors = match &embedding_source {
+                        Some(source) => {
+                            query_rewrite::query_embeddings_batch(source, &vector_inputs)
+                                .await
+                                .unwrap_or_else(|error| {
+                                    panic!(
+                                        "query_embeddings_batch failed for {}: {error}",
+                                        question.id
+                                    )
+                                })
+                        }
+                        None => Vec::new(),
+                    };
+                    embed_query_ns += embed_t0.elapsed().as_nanos();
 
-            let ret_t0 = Instant::now();
-            let ranking = {
-                let conn = db.reader();
-                query_rewrite::rank_hybrid_multi(
-                    &conn,
-                    &question.book,
-                    &effective_lexical,
-                    rewrite.lexical_weight(),
-                    &weighted_vectors,
-                    pool,
-                    None,
-                )
-                .unwrap_or_else(|error| {
-                    panic!("rank_hybrid_multi failed for {}: {error}", question.id)
-                })
-            };
-            retrieve_ns += ret_t0.elapsed().as_nanos();
-            (ranking.lexical_ids, ranking.semantic_lists, ranking.ranked)
-        } else {
-            let embed_t0 = Instant::now();
-            let query_vector = match &embedding_source {
-                Some(source) => Some(
-                    query_embedding(source, question.question.clone())
-                        .await
+                    let ret_t0 = Instant::now();
+                    let ranking = {
+                        let conn = db.reader();
+                        query_rewrite::rank_hybrid_multi(
+                            &conn,
+                            &question.book,
+                            &effective_lexical,
+                            rewrite.lexical_weight(),
+                            &weighted_vectors,
+                            pool,
+                            None,
+                        )
                         .unwrap_or_else(|error| {
-                            panic!("query_embedding failed for {}: {error}", question.id)
-                        }),
-                ),
-                None => None,
-            };
-            embed_query_ns += embed_t0.elapsed().as_nanos();
+                            panic!("rank_hybrid_multi failed for {}: {error}", question.id)
+                        })
+                    };
+                    retrieve_ns += ret_t0.elapsed().as_nanos();
+                    (
+                        ranking.lexical_ids,
+                        ranking.semantic_lists,
+                        HashMap::new(),
+                        ranking.ranked,
+                        false,
+                    )
+                } else {
+                    let embed_t0 = Instant::now();
+                    let query_vector = match &embedding_source {
+                        Some(source) => Some(
+                            query_embedding(source, question.question.clone())
+                                .await
+                                .unwrap_or_else(|error| {
+                                    panic!("query_embedding failed for {}: {error}", question.id)
+                                }),
+                        ),
+                        None => None,
+                    };
+                    embed_query_ns += embed_t0.elapsed().as_nanos();
 
-            let ret_t0 = Instant::now();
-            let (lexical, semantic) = {
-                let conn = db.reader();
-                let lexical =
-                    lexical_ranks_with_limit(&conn, &question.book, &question.question, pool, None)
+                    let ret_t0 = Instant::now();
+                    let (lexical, semantic_scored) = {
+                        let conn = db.reader();
+                        let lexical = lexical_ranks_with_limit(
+                            &conn,
+                            &question.book,
+                            &question.question,
+                            pool,
+                            None,
+                        )
                         .unwrap_or_else(|error| {
                             panic!(
                                 "lexical_ranks_with_limit failed for {}: {error}",
                                 question.id
                             )
                         });
-                let semantic = match query_vector.as_deref() {
-                    Some(vector) => vector_ranks(&conn, &question.book, vector, pool, None)
-                        .unwrap_or_else(|error| {
-                            panic!("vector_ranks failed for {}: {error}", question.id)
-                        }),
-                    None => Vec::new(),
+                        let semantic_scored = match query_vector.as_deref() {
+                            Some(vector) => {
+                                vector_ranks_scored(&conn, &question.book, vector, pool, None)
+                                    .unwrap_or_else(|error| {
+                                        panic!(
+                                            "vector_ranks_scored failed for {}: {error}",
+                                            question.id
+                                        )
+                                    })
+                            }
+                            None => Vec::new(),
+                        };
+                        (lexical, semantic_scored)
+                    };
+                    let lexical_ids: Vec<String> =
+                        lexical.iter().map(|(id, _)| id.clone()).collect();
+                    let semantic: Vec<String> =
+                        semantic_scored.iter().map(|(id, _)| id.clone()).collect();
+                    let vector_score_by_id: HashMap<String, f64> =
+                        semantic_scored.into_iter().collect();
+                    let fused = rrf_merge(&lexical_ids, &semantic);
+                    retrieve_ns += ret_t0.elapsed().as_nanos();
+                    (
+                        lexical_ids,
+                        vec![semantic],
+                        vector_score_by_id,
+                        fused,
+                        false,
+                    )
+                }
+            } else {
+                // Adaptive mode: run Round-1 on the original question first, evaluate
+                // `first_pass_signal` + `is_first_pass_retrieval_weak`, and only apply
+                // the cached book-blind rewrite when Round-1 is weak.
+                let embed_t0 = Instant::now();
+                let query_vector = match &embedding_source {
+                    Some(source) => Some(
+                        query_embedding(source, question.question.clone())
+                            .await
+                            .unwrap_or_else(|error| {
+                                panic!("query_embedding failed for {}: {error}", question.id)
+                            }),
+                    ),
+                    None => None,
                 };
-                (lexical, semantic)
+                embed_query_ns += embed_t0.elapsed().as_nanos();
+
+                let ret_t0 = Instant::now();
+                let (lexical, semantic_scored) = {
+                    let conn = db.reader();
+                    let lexical = lexical_ranks_with_limit(
+                        &conn,
+                        &question.book,
+                        &question.question,
+                        pool,
+                        None,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "lexical_ranks_with_limit failed for {}: {error}",
+                            question.id
+                        )
+                    });
+                    let semantic_scored = match query_vector.as_deref() {
+                        Some(vector) => {
+                            vector_ranks_scored(&conn, &question.book, vector, pool, None)
+                                .unwrap_or_else(|error| {
+                                    panic!(
+                                        "vector_ranks_scored failed for {}: {error}",
+                                        question.id
+                                    )
+                                })
+                        }
+                        None => Vec::new(),
+                    };
+                    (lexical, semantic_scored)
+                };
+                let lexical_ids: Vec<String> = lexical.iter().map(|(id, _)| id.clone()).collect();
+                let semantic: Vec<String> =
+                    semantic_scored.iter().map(|(id, _)| id.clone()).collect();
+                let fused = if semantic.is_empty() {
+                    lexical
+                } else {
+                    rrf_merge(&lexical_ids, &semantic)
+                };
+                let signal = query_rewrite::first_pass_signal(&fused, &semantic_scored);
+                let weak = query_rewrite::is_first_pass_retrieval_weak(signal);
+                retrieve_ns += ret_t0.elapsed().as_nanos();
+
+                if weak {
+                    if let Some(rewrite) = active_rewrite {
+                        rewrites_applied += 1;
+                        let effective_lexical = rewrite.fts_query_text(&question.question);
+                        let extra_inputs = rewrite.extra_vector_inputs();
+                        let embed_t1 = Instant::now();
+                        let weighted_vectors = match (&embedding_source, query_vector) {
+                            (Some(source), Some(orig_vec)) => {
+                                let extra_vecs = if extra_inputs.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    query_rewrite::query_embeddings_batch(source, &extra_inputs)
+                                        .await
+                                        .unwrap_or_else(|error| {
+                                            panic!(
+                                                "query_embeddings_batch failed for {}: {error}",
+                                                question.id
+                                            )
+                                        })
+                                };
+                                let mut combined = Vec::with_capacity(1 + extra_vecs.len());
+                                combined.push(query_rewrite::WeightedQueryVector {
+                                    vector: orig_vec,
+                                    weight: if extra_vecs.is_empty() {
+                                        1.0
+                                    } else {
+                                        rewrite.original_vector_weight()
+                                    },
+                                });
+                                combined.extend(extra_vecs);
+                                combined
+                            }
+                            _ => Vec::new(),
+                        };
+                        embed_query_ns += embed_t1.elapsed().as_nanos();
+
+                        let ret_t1 = Instant::now();
+                        let ranking = {
+                            let conn = db.reader();
+                            query_rewrite::rank_hybrid_multi(
+                                &conn,
+                                &question.book,
+                                &effective_lexical,
+                                rewrite.lexical_weight(),
+                                &weighted_vectors,
+                                pool,
+                                None,
+                            )
+                            .unwrap_or_else(|error| {
+                                panic!("rank_hybrid_multi failed for {}: {error}", question.id)
+                            })
+                        };
+                        retrieve_ns += ret_t1.elapsed().as_nanos();
+                        (
+                            ranking.lexical_ids,
+                            ranking.semantic_lists,
+                            HashMap::new(),
+                            ranking.ranked,
+                            true,
+                        )
+                    } else {
+                        let vector_score_by_id: HashMap<String, f64> =
+                            semantic_scored.into_iter().collect();
+                        (lexical_ids, vec![semantic], vector_score_by_id, fused, true)
+                    }
+                } else {
+                    let vector_score_by_id: HashMap<String, f64> =
+                        semantic_scored.into_iter().collect();
+                    (
+                        lexical_ids,
+                        vec![semantic],
+                        vector_score_by_id,
+                        fused,
+                        false,
+                    )
+                }
             };
-            let lexical_ids: Vec<String> = lexical.iter().map(|(id, _)| id.clone()).collect();
-            let fused = rrf_merge(&lexical_ids, &semantic);
-            retrieve_ns += ret_t0.elapsed().as_nanos();
-            (lexical_ids, vec![semantic], fused)
-        };
 
         let fts_rank_by_id: HashMap<&str, usize> = lexical_ids
             .iter()
@@ -912,11 +1090,13 @@ async fn run_pipeline(
                     .unwrap_or_else(|| panic!("missing chunk text for {chunk_id}"));
                 let fts_rank = fts_rank_by_id.get(chunk_id.as_str()).copied();
                 let vector_rank = vector_rank_by_id.get(chunk_id.as_str()).copied();
+                let vector_score = vector_score_by_id.get(chunk_id.as_str()).copied();
                 CandidateEntry {
                     chunk_id,
                     text,
                     fts_rank,
                     vector_rank,
+                    vector_score,
                     fused_rank: rank + 1,
                     fused_score: positive_rrf_score(neg_score),
                 }
@@ -950,6 +1130,7 @@ async fn run_pipeline(
             gold: question.gold.clone(),
             gold_found,
             gold_chunk_ids,
+            adaptive_triggered,
             candidates,
         });
     }
@@ -968,6 +1149,7 @@ async fn run_pipeline(
         context_cache_model,
         context_lines_injected,
         rewrite_cache_model,
+        adaptive_rewrite,
         rewrites_applied,
         chunk_counts,
         timings_ms: GateTimingsMs {
@@ -1044,6 +1226,9 @@ fn run_recall_gate() {
         })
     });
 
+    let adaptive_rewrite = non_empty_env("RECALL_GATE_ADAPTIVE_REWRITE")
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
     let questions_json = std::fs::read_to_string(&questions_path).unwrap_or_else(|error| {
         panic!(
             "read RECALL_GATE_QUESTIONS ({}): {error}",
@@ -1062,6 +1247,7 @@ fn run_recall_gate() {
         embed_dim,
         context_cache,
         rewrite_cache,
+        adaptive_rewrite,
     ));
 
     if let Some(parent) = out_path.parent() {
@@ -1077,12 +1263,13 @@ fn run_recall_gate() {
 
     let gold_hits = output.questions.iter().filter(|q| q.gold_found).count();
     eprintln!(
-        "[recall_gate] done: eval_mode={} mode={} embed_model={:?} pool={} context_injected={} rewrites_applied={} questions={} gold_found={}/{} embed_query_ms={} retrieve_ms={} total_ms={} out={}",
+        "[recall_gate] done: eval_mode={} mode={} embed_model={:?} pool={} context_injected={} adaptive={} rewrites_applied={} questions={} gold_found={}/{} embed_query_ms={} retrieve_ms={} total_ms={} out={}",
         output.eval_mode,
         output.mode,
         output.embed_model,
         output.pool,
         output.context_lines_injected,
+        output.adaptive_rewrite,
         output.rewrites_applied,
         output.questions.len(),
         gold_hits,

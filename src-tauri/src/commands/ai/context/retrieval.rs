@@ -6,11 +6,27 @@
 use super::super::chat::retrieval_queries;
 use super::chat::ChatEnv;
 use crate::ai::grounding::{
-    self, aliases::AliasResolution, query_rewrite::QueryRewrite, retrieve::SpoilerCutoff,
+    self,
+    aliases::AliasResolution,
+    query_rewrite::{
+        AntiLeakageContext, FirstPassRetrievalSignal, QueryRewrite, WeightedQueryVector,
+    },
+    retrieve::SpoilerCutoff,
     RetrievedChunk,
 };
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+
+/// Owned book metadata enabling adaptive Round-2 book-blind query rewriting
+/// when no fast cloud model is configured and Round-1 retrieval proves weak.
+/// Never passed into the rewrite prompt — used strictly for target language
+/// selection and post-generation anti-leakage scrubbing.
+#[derive(Debug, Clone, Default)]
+pub(in crate::commands::ai) struct AdaptiveRewriteConfig {
+    pub book_lang: Option<String>,
+    pub book_title: Option<String>,
+    pub book_author: Option<String>,
+}
 
 /// How one question is searched.
 #[derive(Debug, Clone)]
@@ -23,9 +39,13 @@ pub(in crate::commands::ai) struct RetrievalPlan {
     pub vector_enabled: bool,
     /// Inject the whole book (up to the cutoff) instead of searching.
     pub full_text: bool,
-    /// Optional book-blind `T+K+H` query rewrite for multi-query RRF retrieval.
-    /// `None` or empty keeps the single-query path unchanged.
+    /// Optional upfront book-blind `T+K+H` query rewrite (fast cloud model path).
+    /// `None` or empty keeps Round-1 on the single-query path.
     pub rewrite: Option<QueryRewrite>,
+    /// When `Some` and `rewrite` is absent, runs Round-1 retrieval on the
+    /// original question first and invokes a standalone book-blind rewrite
+    /// only if Round-1 proves weak (`is_first_pass_retrieval_weak`).
+    pub adaptive_rewrite: Option<AdaptiveRewriteConfig>,
 }
 
 /// Find the excerpts that answer `question`, and who its names were taken to
@@ -46,6 +66,7 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
         vector_enabled,
         full_text,
         rewrite,
+        adaptive_rewrite,
     } = plan;
     let active_rewrite = rewrite.filter(|rw| !rw.is_empty());
     // Zero-model-call, so it runs whatever strategy this turn uses: the reader
@@ -114,60 +135,158 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
     }
     let (effective_lexical_query, lexical_weight) = match active_rewrite.as_ref() {
         Some(rw) => (rw.fts_query_text(&lexical_query), rw.lexical_weight()),
-        None => (lexical_query, grounding::query_rewrite::WEIGHT_LEXICAL),
+        None => (
+            lexical_query.clone(),
+            grounding::query_rewrite::WEIGHT_LEXICAL,
+        ),
     };
-    let db = db.clone();
-    let book_id = book_id.to_string();
-    let excerpts = tauri::async_runtime::spawn_blocking(move || {
+    let round1_db = db.clone();
+    let round1_book_id = book_id.to_string();
+    let round1_query_vector = query_vector.clone();
+    let (mut excerpts, first_pass_signal) = tauri::async_runtime::spawn_blocking(move || {
         if !full_text {
-            grounding::index::ensure_book_fts_current(&db, &book_id)?;
+            grounding::index::ensure_book_fts_current(&round1_db, &round1_book_id)?;
         }
-        let conn = db.reader();
+        let conn = round1_db.reader();
         if full_text {
-            return grounding::retrieve::retrieve_all(&conn, &book_id, cutoff);
+            return Ok::<(Vec<RetrievedChunk>, Option<FirstPassRetrievalSignal>), AppError>((
+                grounding::retrieve::retrieve_all(&conn, &round1_book_id, cutoff)?,
+                None,
+            ));
         }
         if let Some(weighted_vectors) = weighted_vectors {
             match grounding::query_rewrite::hybrid_retrieve_multi_with_lexical_weight(
                 &conn,
-                &book_id,
+                &round1_book_id,
                 &effective_lexical_query,
                 lexical_weight,
                 &weighted_vectors,
                 budget,
                 cutoff,
             ) {
-                Ok(excerpts) => return Ok(excerpts),
+                Ok(excerpts) => return Ok((excerpts, None)),
                 Err(error) => {
                     log::warn!("grounding multi-query retrieval failed, using BM25: {error}");
                 }
             }
-        } else if let Some(query_vector) = query_vector {
-            match grounding::vector::hybrid_retrieve(
+        } else if let Some(query_vector) = round1_query_vector {
+            match grounding::vector::hybrid_retrieve_with_signal(
                 &conn,
-                &book_id,
+                &round1_book_id,
                 &effective_lexical_query,
                 &query_vector,
                 budget,
                 cutoff,
             ) {
-                Ok(excerpts) => return Ok(excerpts),
+                Ok((excerpts, signal)) => return Ok((excerpts, Some(signal))),
                 Err(error) => {
                     log::warn!("grounding hybrid retrieval failed, using BM25: {error}");
                 }
             }
         }
-        grounding::retrieve::retrieve_with_policy(
+        let lexical = grounding::retrieve::lexical_ranks_with_limit(
             &conn,
-            &book_id,
+            &round1_book_id,
             &effective_lexical_query,
             grounding::CHAT_RETRIEVAL_MAX_HITS,
+            cutoff,
+        )?;
+        let signal = grounding::query_rewrite::first_pass_signal(&lexical, &[]);
+        let excerpts = grounding::retrieve::retrieve_ranked_with_neighbors(
+            &conn,
+            &round1_book_id,
+            &lexical,
             budget,
             cutoff,
             grounding::CHAT_NEIGHBOR_EXPAND_TOP_N,
-        )
+        )?;
+        Ok((excerpts, Some(signal)))
     })
     .await
     .map_err(|error| AppError::Other(error.to_string()))??;
+
+    // Adaptive fallback when no fast cloud model was configured: invoke a
+    // standalone book-blind rewrite ONLY when Round-1 retrieval was weak, then
+    // re-rank with Multi-Query RRF reusing Round-1's original query embedding.
+    if active_rewrite.is_none() && !full_text {
+        if let (Some(adaptive_cfg), Some(signal)) = (adaptive_rewrite, first_pass_signal) {
+            if grounding::query_rewrite::is_first_pass_retrieval_weak(signal) {
+                let anti_leakage = AntiLeakageContext {
+                    book_title: adaptive_cfg.book_title.as_deref(),
+                    book_author: adaptive_cfg.book_author.as_deref(),
+                    forbidden_terms: &[],
+                };
+                let rewrite = env
+                    .rewrite_query(question, adaptive_cfg.book_lang.as_deref(), &anti_leakage)
+                    .await;
+                if !rewrite.is_empty() {
+                    let rw_lexical_query = rewrite.fts_query_text(&lexical_query);
+                    let rw_lexical_weight = rewrite.lexical_weight();
+                    let round2_vectors = if let Some(orig_vector) = query_vector {
+                        let extra_inputs = rewrite.extra_vector_inputs();
+                        let extra_vectors = if extra_inputs.is_empty() {
+                            None
+                        } else {
+                            env.query_embeddings_batch(book_id, extra_inputs).await
+                        };
+                        let mut combined =
+                            Vec::with_capacity(1 + extra_vectors.as_ref().map_or(0, Vec::len));
+                        combined.push(WeightedQueryVector {
+                            vector: orig_vector,
+                            weight: if extra_vectors.as_ref().is_some_and(|v| !v.is_empty()) {
+                                rewrite.original_vector_weight()
+                            } else {
+                                1.0
+                            },
+                        });
+                        if let Some(extra) = extra_vectors {
+                            combined.extend(extra);
+                        }
+                        Some(combined)
+                    } else {
+                        None
+                    };
+                    let round2_db = db.clone();
+                    let round2_book_id = book_id.to_string();
+                    let round2 = tauri::async_runtime::spawn_blocking(move || {
+                        let conn = round2_db.reader();
+                        if let Some(weighted_vectors) = round2_vectors {
+                            grounding::query_rewrite::hybrid_retrieve_multi_with_lexical_weight(
+                                &conn,
+                                &round2_book_id,
+                                &rw_lexical_query,
+                                rw_lexical_weight,
+                                &weighted_vectors,
+                                budget,
+                                cutoff,
+                            )
+                        } else {
+                            grounding::retrieve::retrieve_with_policy(
+                                &conn,
+                                &round2_book_id,
+                                &rw_lexical_query,
+                                grounding::CHAT_RETRIEVAL_MAX_HITS,
+                                budget,
+                                cutoff,
+                                grounding::CHAT_NEIGHBOR_EXPAND_TOP_N,
+                            )
+                        }
+                    })
+                    .await
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                    match round2 {
+                        Ok(next) if !next.is_empty() => excerpts = next,
+                        Ok(_) => {}
+                        Err(error) => {
+                            log::warn!(
+                                "adaptive second-pass retrieval failed, keeping first-pass results: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok((excerpts, alias_resolution))
 }
 
@@ -262,6 +381,7 @@ mod tests {
             vector_enabled: true,
             full_text: false,
             rewrite: None,
+            adaptive_rewrite: None,
         }
     }
 

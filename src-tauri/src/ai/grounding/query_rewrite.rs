@@ -33,11 +33,88 @@ use crate::commands::ai::ChatMessage;
 use crate::error::{AppError, AppResult};
 
 /// Default completion token budget for standalone book-blind `T+K+H` rewrite.
-#[cfg(test)]
 pub const BLIND_REWRITE_MAX_TOKENS: u32 = 180;
 /// Default completion token budget when intent routing and blind `T+K+H`
 /// rewrite share one `Utility` turn.
 pub const UNIFIED_INTENT_REWRITE_MAX_TOKENS: u32 = 180;
+
+/// Minimum ranked hit count below which a Round-1 single-query retrieval is
+/// considered too sparse and triggers adaptive book-blind query rewriting.
+pub const ADAPTIVE_MIN_HITS: usize = 3;
+/// Positive top-1 RRF fused score threshold (`RRF_K = 10.0`). A single-channel
+/// rank-1 hit scores `1/11 ≈ 0.0909`, whereas any rank-1 hit corroborated by
+/// both lexical FTS5 and semantic vectors scores `>= 1/11 + 1/60 ≈ 0.1076`.
+pub const ADAPTIVE_WEAK_FUSED_SCORE: f64 = 0.10;
+/// Top-1 minus top-5 vector score spread (`top1 - top5`). When Round-1 lacks
+/// cross-channel corroboration (`top1_fused < 0.10`), a flat top-5 vector
+/// plateau (`margin < 0.040`) triggers adaptive rewriting, whereas a sharp
+/// peak (`>= 0.040`) keeps Round-1 directly. Calibrated on the 90-question
+/// recall gate across both `local` and `full` modes (0 R@12 regressions).
+pub const ADAPTIVE_WEAK_VECTOR_MARGIN: f64 = 0.040;
+
+/// Signals observed after Round-1 (original-query) retrieval, used by
+/// [`is_first_pass_retrieval_weak`] to decide whether to invoke an adaptive
+/// book-blind rewrite when no fast cloud model is configured.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FirstPassRetrievalSignal {
+    /// Total ranked hits returned by Round-1 retrieval (hybrid fused or BM25-only).
+    pub hit_count: usize,
+    /// Positive top-1 RRF fused score when hybrid retrieval ran (`None` in BM25-only mode).
+    pub top1_fused_score: Option<f64>,
+    /// Score drop `top1 - top5` across Round-1 semantic vector candidates when
+    /// at least 5 vector candidates were scored.
+    pub vector_top5_margin: Option<f64>,
+}
+
+/// Build a [`FirstPassRetrievalSignal`] directly from Round-1 fused scores
+/// (negated best-first) and scored semantic vector hits (descending best-first).
+pub fn first_pass_signal(
+    fused_negated: &[(String, f64)],
+    semantic_scored: &[(String, f64)],
+) -> FirstPassRetrievalSignal {
+    let hit_count = fused_negated.len();
+    if semantic_scored.is_empty() {
+        return FirstPassRetrievalSignal {
+            hit_count,
+            top1_fused_score: None,
+            vector_top5_margin: None,
+        };
+    }
+    let top1_fused_score = fused_negated
+        .first()
+        .map(|(_, neg)| -neg)
+        .filter(|score| score.is_finite());
+    let vector_top5_margin = if semantic_scored.len() >= 5 {
+        let margin = semantic_scored[0].1 - semantic_scored[4].1;
+        margin.is_finite().then_some(margin)
+    } else {
+        None
+    };
+    FirstPassRetrievalSignal {
+        hit_count,
+        top1_fused_score,
+        vector_top5_margin,
+    }
+}
+
+/// Whether Round-1 (original-query) retrieval is weak enough to warrant a
+/// second-pass book-blind query rewrite when no fast cloud model is configured.
+pub fn is_first_pass_retrieval_weak(signal: FirstPassRetrievalSignal) -> bool {
+    if signal.hit_count < ADAPTIVE_MIN_HITS {
+        return true;
+    }
+    let Some(top1_fused) = signal.top1_fused_score else {
+        // BM25-only mode with enough lexical hits keeps Round-1 directly.
+        return false;
+    };
+    if !top1_fused.is_finite() || top1_fused >= ADAPTIVE_WEAK_FUSED_SCORE {
+        return false;
+    }
+    match signal.vector_top5_margin {
+        Some(margin) if margin.is_finite() => margin < ADAPTIVE_WEAK_VECTOR_MARGIN,
+        _ => true,
+    }
+}
 
 /// RRF smoothing constant matching single-query hybrid retrieval.
 pub const MULTI_RRF_K: f64 = 10.0;
@@ -130,6 +207,43 @@ impl QueryRewrite {
         }
     }
 
+    /// Channel weight for the reader's original query vector in Multi-Query RRF.
+    pub fn original_vector_weight(&self) -> f64 {
+        let has_translation = !self.translated_query.trim().is_empty();
+        let has_hyde = !self.hyde_passage.trim().is_empty();
+        if has_translation {
+            WEIGHT_ORIG_WITH_TRANSLATION
+        } else if has_hyde {
+            WEIGHT_ORIG_WITHOUT_TRANSLATION
+        } else {
+            1.0
+        }
+    }
+
+    /// Only the synthetic embedding inputs (`translated_query` and/or
+    /// `hyde_passage`) without the original query. Used by adaptive Round-2
+    /// retrieval to reuse the original query vector already computed in Round 1.
+    pub fn extra_vector_inputs(&self) -> Vec<WeightedQueryInput> {
+        let translated = self.translated_query.trim();
+        let hyde = self.hyde_passage.trim();
+        let mut inputs = Vec::with_capacity(2);
+        if !translated.is_empty() {
+            inputs.push(WeightedQueryInput {
+                text: translated.to_string(),
+                kind: EmbeddingTextKind::Query,
+                weight: WEIGHT_TRANSLATION,
+            });
+        }
+        if !hyde.is_empty() {
+            inputs.push(WeightedQueryInput {
+                text: hyde.to_string(),
+                kind: EmbeddingTextKind::Document,
+                weight: WEIGHT_HYDE,
+            });
+        }
+        inputs
+    }
+
     /// Build the ordered batch of weighted embedding inputs for this turn.
     ///
     /// - Original query and `translated_query` use [`EmbeddingTextKind::Query`]
@@ -141,41 +255,15 @@ impl QueryRewrite {
     ///   cleanly to the standard single-query path.
     pub fn vector_inputs(&self, base_vector_query: &str) -> Vec<WeightedQueryInput> {
         let base = base_vector_query.trim();
-        let translated = self.translated_query.trim();
-        let hyde = self.hyde_passage.trim();
-
-        let has_translation = !translated.is_empty();
-        let has_hyde = !hyde.is_empty();
-
         let mut inputs = Vec::with_capacity(3);
         if !base.is_empty() {
-            let orig_weight = if has_translation {
-                WEIGHT_ORIG_WITH_TRANSLATION
-            } else if has_hyde {
-                WEIGHT_ORIG_WITHOUT_TRANSLATION
-            } else {
-                1.0
-            };
             inputs.push(WeightedQueryInput {
                 text: base.to_string(),
                 kind: EmbeddingTextKind::Query,
-                weight: orig_weight,
+                weight: self.original_vector_weight(),
             });
         }
-        if has_translation {
-            inputs.push(WeightedQueryInput {
-                text: translated.to_string(),
-                kind: EmbeddingTextKind::Query,
-                weight: WEIGHT_TRANSLATION,
-            });
-        }
-        if has_hyde {
-            inputs.push(WeightedQueryInput {
-                text: hyde.to_string(),
-                kind: EmbeddingTextKind::Document,
-                weight: WEIGHT_HYDE,
-            });
-        }
+        inputs.extend(self.extra_vector_inputs());
         inputs
     }
 }
@@ -355,7 +443,6 @@ fn target_language_label(book_lang: &str) -> String {
 /// Intentionally takes ONLY `(question, book_lang)` — never book title, author,
 /// or excerpts — so classic-book pretraining memory cannot leak unseen names
 /// or unread plot facts.
-#[cfg(test)]
 pub fn blind_rewrite_messages(question: &str, book_lang: &str) -> Vec<ChatMessage> {
     let target = target_language_label(book_lang);
     vec![
@@ -671,7 +758,6 @@ fn rewrite_from_map(map: &serde_json::Map<String, serde_json::Value>) -> QueryRe
 /// Tolerates `<think>...</think>` blocks, Markdown code fences, leading/trailing
 /// chatter, array-typed `k` fields, long/short key names, and `max_tokens`
 /// truncation.
-#[cfg(test)]
 pub fn parse_query_rewrite(raw: &str) -> Option<QueryRewrite> {
     let no_think = strip_think_blocks(raw);
     let cleaned = strip_markdown_fences(&no_think);
@@ -1009,7 +1095,6 @@ pub fn sanitize_rewrite(
 
 /// Parse and sanitize a standalone blind rewrite reply, silently degrading to
 /// an empty [`QueryRewrite`] on any parse error.
-#[cfg(test)]
 pub fn parse_and_sanitize_rewrite(
     raw: &str,
     original_question: &str,
@@ -2660,5 +2745,91 @@ mod tests {
                 "unexpected cross-lingual decision for {id} ({lang}): {q}"
             );
         }
+    }
+
+    #[test]
+    fn adaptive_weak_retrieval_gate_checks_hit_count_corroboration_and_vector_margin() {
+        // 1. Too few hits (including BM25-only 0 hits) -> weak.
+        assert!(is_first_pass_retrieval_weak(FirstPassRetrievalSignal {
+            hit_count: 0,
+            top1_fused_score: None,
+            vector_top5_margin: None,
+        }));
+        assert!(is_first_pass_retrieval_weak(FirstPassRetrievalSignal {
+            hit_count: ADAPTIVE_MIN_HITS - 1,
+            top1_fused_score: Some(0.1818),
+            vector_top5_margin: Some(0.12),
+        }));
+
+        // 2. BM25-only with enough lexical hits -> strong (skip rewrite).
+        assert!(!is_first_pass_retrieval_weak(FirstPassRetrievalSignal {
+            hit_count: ADAPTIVE_MIN_HITS,
+            top1_fused_score: None,
+            vector_top5_margin: None,
+        }));
+
+        // 3. Hybrid with cross-channel lexical+vector corroboration (>= 0.10) -> strong.
+        assert!(!is_first_pass_retrieval_weak(FirstPassRetrievalSignal {
+            hit_count: 50,
+            top1_fused_score: Some(1.0 / 11.0 + 1.0 / 60.0),
+            vector_top5_margin: Some(0.01),
+        }));
+
+        // 4. Hybrid without lexical corroboration (< 0.10) + sharp vector peak (>= 0.040) -> strong.
+        assert!(!is_first_pass_retrieval_weak(FirstPassRetrievalSignal {
+            hit_count: 50,
+            top1_fused_score: Some(1.0 / 11.0),
+            vector_top5_margin: Some(0.045),
+        }));
+
+        // 5. Hybrid without lexical corroboration (< 0.10) + flat vector plateau (< 0.040) -> weak.
+        assert!(is_first_pass_retrieval_weak(FirstPassRetrievalSignal {
+            hit_count: 50,
+            top1_fused_score: Some(1.0 / 11.0),
+            vector_top5_margin: Some(0.025),
+        }));
+
+        // 6. Hybrid without lexical corroboration and < 5 scored vectors (no margin) -> weak.
+        assert!(is_first_pass_retrieval_weak(FirstPassRetrievalSignal {
+            hit_count: 4,
+            top1_fused_score: Some(1.0 / 11.0),
+            vector_top5_margin: None,
+        }));
+
+        // 7. `first_pass_signal` translates negated RRF scores and top1-top5 vector spread.
+        let fused = vec![
+            ("c1".to_string(), -(1.0 / 11.0)),
+            ("c2".to_string(), -(1.0 / 12.0)),
+            ("c3".to_string(), -(1.0 / 13.0)),
+            ("c4".to_string(), -(1.0 / 14.0)),
+            ("c5".to_string(), -(1.0 / 15.0)),
+        ];
+        let sem = vec![
+            ("c1".to_string(), 0.62),
+            ("c2".to_string(), 0.61),
+            ("c3".to_string(), 0.605),
+            ("c4".to_string(), 0.60),
+            ("c5".to_string(), 0.595),
+        ];
+        let sig = first_pass_signal(&fused, &sem);
+        assert_eq!(sig.hit_count, 5);
+        assert!((sig.top1_fused_score.unwrap() - (1.0 / 11.0)).abs() < 1e-9);
+        assert!((sig.vector_top5_margin.unwrap() - 0.025).abs() < 1e-9);
+        assert!(is_first_pass_retrieval_weak(sig));
+    }
+
+    #[test]
+    fn extra_vector_inputs_matches_vector_inputs_tail() {
+        let rw = QueryRewrite {
+            translated_query: "Why did he refuse to dance?".to_string(),
+            keywords: "refuse dance ball".to_string(),
+            hyde_passage: "The gentleman declined to join the dance.".to_string(),
+        };
+        let all = rw.vector_inputs("他为什么拒绝跳舞？");
+        let extra = rw.extra_vector_inputs();
+        assert_eq!(all.len(), 3);
+        assert_eq!(extra.len(), 2);
+        assert_eq!(all[0].weight, rw.original_vector_weight());
+        assert_eq!(&all[1..], extra.as_slice());
     }
 }

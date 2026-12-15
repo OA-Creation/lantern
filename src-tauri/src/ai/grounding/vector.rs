@@ -1672,13 +1672,13 @@ struct ParentScore {
     has_intra_sub: bool,
 }
 
-pub(crate) fn vector_ranks(
+pub(crate) fn vector_ranks_scored(
     conn: &Connection,
     book_id: &str,
     embedding: &[f32],
     top_k: usize,
     cutoff: Option<SpoilerCutoff>,
-) -> AppResult<Vec<String>> {
+) -> AppResult<Vec<(String, f64)>> {
     if top_k == 0 || embedding.is_empty() {
         return Ok(Vec::new());
     }
@@ -1968,11 +1968,83 @@ pub(crate) fn vector_ranks(
             .then_with(|| left_id.cmp(right_id))
     });
     scored.truncate(top_k);
-    Ok(scored.into_iter().map(|(chunk_id, _)| chunk_id).collect())
+    Ok(scored)
+}
+
+pub(crate) fn vector_ranks(
+    conn: &Connection,
+    book_id: &str,
+    embedding: &[f32],
+    top_k: usize,
+    cutoff: Option<SpoilerCutoff>,
+) -> AppResult<Vec<String>> {
+    Ok(
+        vector_ranks_scored(conn, book_id, embedding, top_k, cutoff)?
+            .into_iter()
+            .map(|(chunk_id, _)| chunk_id)
+            .collect(),
+    )
+}
+
+/// Hybrid retrieval with explicit candidate-pool, fused hit cap, and P1
+/// selective neighbor-expansion policy, also returning the Round-1
+/// [`super::query_rewrite::FirstPassRetrievalSignal`] for adaptive rewrite gating.
+#[allow(clippy::too_many_arguments)]
+pub fn hybrid_retrieve_with_policy_and_signal(
+    conn: &Connection,
+    book_id: &str,
+    query_text: &str,
+    query_vector: &[f32],
+    candidate_pool: usize,
+    max_hits: usize,
+    budget_tokens: usize,
+    cutoff: Option<SpoilerCutoff>,
+    neighbor_expand_top_n: usize,
+) -> AppResult<(
+    Vec<RetrievedChunk>,
+    super::query_rewrite::FirstPassRetrievalSignal,
+)> {
+    let lexical = lexical_ranks_with_limit(conn, book_id, query_text, candidate_pool, cutoff)?;
+    let semantic_scored = vector_ranks_scored(conn, book_id, query_vector, candidate_pool, cutoff)?;
+    if semantic_scored.is_empty() {
+        let signal = super::query_rewrite::first_pass_signal(&lexical, &[]);
+        let mut lexical = lexical;
+        lexical.truncate(max_hits);
+        let excerpts = retrieve_ranked_with_neighbors(
+            conn,
+            book_id,
+            &lexical,
+            budget_tokens,
+            cutoff,
+            neighbor_expand_top_n,
+        )?;
+        return Ok((excerpts, signal));
+    }
+    let lexical_ids = lexical
+        .iter()
+        .map(|(chunk_id, _)| chunk_id.clone())
+        .collect::<Vec<_>>();
+    let semantic_ids = semantic_scored
+        .iter()
+        .map(|(chunk_id, _)| chunk_id.clone())
+        .collect::<Vec<_>>();
+    let mut ranked = rrf_merge(&lexical_ids, &semantic_ids);
+    let signal = super::query_rewrite::first_pass_signal(&ranked, &semantic_scored);
+    ranked.truncate(max_hits);
+    let excerpts = retrieve_ranked_with_neighbors(
+        conn,
+        book_id,
+        &ranked,
+        budget_tokens,
+        cutoff,
+        neighbor_expand_top_n,
+    )?;
+    Ok((excerpts, signal))
 }
 
 /// Hybrid retrieval with explicit candidate-pool, fused hit cap, and P1
 /// selective neighbor-expansion policy.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn hybrid_retrieve_with_policy(
     conn: &Connection,
@@ -1985,36 +2057,45 @@ pub fn hybrid_retrieve_with_policy(
     cutoff: Option<SpoilerCutoff>,
     neighbor_expand_top_n: usize,
 ) -> AppResult<Vec<RetrievedChunk>> {
-    let lexical = lexical_ranks_with_limit(conn, book_id, query_text, candidate_pool, cutoff)?;
-    let semantic = vector_ranks(conn, book_id, query_vector, candidate_pool, cutoff)?;
-    if semantic.is_empty() {
-        let mut lexical = lexical;
-        lexical.truncate(max_hits);
-        return retrieve_ranked_with_neighbors(
-            conn,
-            book_id,
-            &lexical,
-            budget_tokens,
-            cutoff,
-            neighbor_expand_top_n,
-        );
-    }
-    let lexical_ids = lexical
-        .iter()
-        .map(|(chunk_id, _)| chunk_id.clone())
-        .collect::<Vec<_>>();
-    let mut ranked = rrf_merge(&lexical_ids, &semantic);
-    ranked.truncate(max_hits);
-    retrieve_ranked_with_neighbors(
+    Ok(hybrid_retrieve_with_policy_and_signal(
         conn,
         book_id,
-        &ranked,
+        query_text,
+        query_vector,
+        candidate_pool,
+        max_hits,
         budget_tokens,
         cutoff,
         neighbor_expand_top_n,
+    )?
+    .0)
+}
+
+pub fn hybrid_retrieve_with_signal(
+    conn: &Connection,
+    book_id: &str,
+    query_text: &str,
+    query_vector: &[f32],
+    budget_tokens: usize,
+    cutoff: Option<SpoilerCutoff>,
+) -> AppResult<(
+    Vec<RetrievedChunk>,
+    super::query_rewrite::FirstPassRetrievalSignal,
+)> {
+    hybrid_retrieve_with_policy_and_signal(
+        conn,
+        book_id,
+        query_text,
+        query_vector,
+        HYBRID_CANDIDATE_POOL,
+        CHAT_RETRIEVAL_MAX_HITS,
+        budget_tokens,
+        cutoff,
+        CHAT_NEIGHBOR_EXPAND_TOP_N,
     )
 }
 
+#[cfg(test)]
 pub fn hybrid_retrieve(
     conn: &Connection,
     book_id: &str,
@@ -2027,17 +2108,15 @@ pub fn hybrid_retrieve(
     // 90-question recall benchmark) from the fused hit cap (top 20) and P1
     // neighbor expansion (top 5 ±1, 6–20 standalone) so low-rank tail hits do
     // not crowd the model prompt.
-    hybrid_retrieve_with_policy(
+    Ok(hybrid_retrieve_with_signal(
         conn,
         book_id,
         query_text,
         query_vector,
-        HYBRID_CANDIDATE_POOL,
-        CHAT_RETRIEVAL_MAX_HITS,
         budget_tokens,
         cutoff,
-        CHAT_NEIGHBOR_EXPAND_TOP_N,
-    )
+    )?
+    .0)
 }
 
 #[cfg(test)]

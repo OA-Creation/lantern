@@ -240,6 +240,227 @@ fn uses_local_model(profile: &AiProfileView) -> bool {
     is_local_endpoint(address)
 }
 
+/// Resolved fast low-latency cloud profile eligible for upfront merged
+/// intent-routing + book-blind `T+K+H` query rewriting (zero extra RTT).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FastRewriteRoute {
+    pub profile_id: String,
+    /// `true` when this profile is already the head of `AiRequestPurpose::Utility`
+    /// (so `pinned_profile_id = None` preserves normal failover with zero extra RTT).
+    /// `false` when the fast cloud model sits in another slot (such as the
+    /// background model or a secondary enabled profile), so callers pin it.
+    pub is_utility_head: bool,
+}
+
+fn is_local_rewrite_endpoint(provider: &str, base_url: Option<&str>, model: &str) -> bool {
+    let provider_lower = provider.trim().to_ascii_lowercase();
+    if is_keyless_local_provider(&provider_lower)
+        || matches!(
+            provider_lower.as_str(),
+            "llama" | "llama.cpp" | "llama-server" | "mlx" | "mlx_lm" | "vllm"
+        )
+    {
+        return true;
+    }
+    let effective_url = base_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| provider_default_base_url(&provider_lower));
+    if let Some(url) = effective_url {
+        if is_local_endpoint(url) || is_local_site(url) {
+            return true;
+        }
+    }
+    let model_lower = model.trim().to_ascii_lowercase();
+    model_lower.is_empty()
+        || model_lower.contains(".gguf")
+        || model_lower.starts_with("mlx-community/")
+}
+
+fn matches_fast_cloud_model_family(norm: &str) -> bool {
+    // Anthropic Haiku (both modern `claude-haiku-4-5` / `5-5` and legacy `claude-3-5-haiku`).
+    if crate::ai::claude_model(norm).is_some_and(|claude| claude.family == "haiku")
+        || (norm.starts_with("claude-") && norm.contains("-haiku"))
+    {
+        return true;
+    }
+    // OpenAI fast/mini/nano/luna tier (non-reasoning; `o1/o3/o4-mini` and
+    // `gpt-5*` are already rejected by `reasoning::classify_model_offline`).
+    if norm == "gpt-6-luna"
+        || norm.starts_with("gpt-6-luna-")
+        || norm == "gpt-4o-mini"
+        || norm.starts_with("gpt-4o-mini-")
+        || norm == "gpt-4.1-mini"
+        || norm.starts_with("gpt-4.1-mini-")
+        || norm == "gpt-4.1-nano"
+        || norm.starts_with("gpt-4.1-nano-")
+        || norm.starts_with("gpt-3.5-turbo")
+    {
+        return true;
+    }
+    // Google Gemini Flash / Flash-Lite (non-thinking; `*-thinking` already
+    // rejected as `FixedReasoning`).
+    if norm.starts_with("gemini-") && norm.contains("-flash") {
+        return true;
+    }
+    // DeepSeek Flash & Chat (excludes `deepseek-v4-pro`, `deepseek-pro`,
+    // `deepseek-reasoner`, `deepseek-r1`).
+    if norm == "deepseek-flash"
+        || norm.starts_with("deepseek-flash-")
+        || norm == "deepseek-v4-flash"
+        || norm.starts_with("deepseek-v4-flash-")
+        || norm == "deepseek-chat"
+        || norm.starts_with("deepseek-chat-")
+    {
+        return true;
+    }
+    // Alibaba Qwen Turbo / Flash (cloud endpoints only; local rejected above).
+    if norm == "qwen-turbo"
+        || norm.starts_with("qwen-turbo-")
+        || norm == "qwen-flash"
+        || norm.starts_with("qwen-flash-")
+        || norm == "qwen3-flash"
+        || norm.starts_with("qwen3-flash-")
+    {
+        return true;
+    }
+    // Zhipu GLM Flash / Air, ByteDance Doubao Lite, Mistral Small / Ministral,
+    // xAI Grok Fast, Amazon Nova Micro / Lite.
+    (norm.starts_with("glm-") && (norm.contains("-flash") || norm.contains("-air")))
+        || (norm.starts_with("doubao-") && norm.contains("-lite"))
+        || norm.starts_with("mistral-small")
+        || norm.starts_with("ministral-")
+        || (norm.starts_with("grok-") && norm.contains("-fast"))
+        || norm.starts_with("nova-micro")
+        || norm.starts_with("nova-lite")
+}
+
+/// Whether `(provider, base_url, model)` qualifies as a low-latency cloud model
+/// suitable for upfront merged intent + book-blind query rewriting.
+///
+/// Resolution order (reusing Lantern's existing endpoint & reasoning tables):
+/// 1. Local/LAN providers, local endpoints (`localhost`/`127.0.0.1`/private LAN),
+///    and local runtime model markers (`mlx-community/*`, `*.gguf`) are never fast.
+/// 2. Models classified as mandatory-thinking (`PureReasoning` or `FixedReasoning`)
+///    in `ai::reasoning::classify_model_offline` are excluded.
+/// 3. Known fast low-latency cloud tiers (Claude Haiku, OpenAI `gpt-6-luna` /
+///    `gpt-4o-mini` / `gpt-4.1-mini` / `gpt-4.1-nano`, Gemini Flash, DeepSeek
+///    Flash/Chat, Qwen Turbo/Flash, GLM Flash/Air, Doubao Lite, Mistral Small,
+///    Grok Fast, Nova Micro/Lite) qualify; flagship/slow and unknown models do not.
+pub(crate) fn is_fast_cloud_rewrite_model(
+    provider: &str,
+    base_url: Option<&str>,
+    model: &str,
+) -> bool {
+    if is_local_rewrite_endpoint(provider, base_url, model) {
+        return false;
+    }
+    let offline = crate::ai::reasoning::classify_model_offline(provider, base_url, model);
+    if matches!(
+        offline.category,
+        crate::ai::reasoning::ReasoningCategory::PureReasoning
+            | crate::ai::reasoning::ReasoningCategory::FixedReasoning
+    ) {
+        return false;
+    }
+    let norm = crate::ai::reasoning::normalize_model_id(model);
+    matches_fast_cloud_model_family(&norm)
+}
+
+/// Profile-level fast-cloud check combining [`is_fast_cloud_rewrite_model`] with
+/// the profile's own thinking settings and any cached service capability hints.
+pub(crate) fn is_fast_cloud_rewrite_profile(db: Option<&Db>, profile: &AiProfileView) -> bool {
+    if !profile.enabled || uses_local_model(profile) {
+        return false;
+    }
+    if service_site(profile).as_deref().is_some_and(is_local_site) {
+        return false;
+    }
+    if !is_fast_cloud_rewrite_model(
+        &profile.provider,
+        profile.base_url.as_deref(),
+        &profile.model,
+    ) {
+        return false;
+    }
+    // If the reader opted `Utility` calls into explicit thinking (`reasoning_effort_all_features`),
+    // this profile will spend thinking tokens on turn prep and is no longer low-latency.
+    if profile.reasoning_effort_all_features
+        && profile
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|effort| !effort.is_empty() && effort != "none" && effort != "default")
+    {
+        return false;
+    }
+    // Honor cached Level-1 service metadata when the endpoint itself reports
+    // mandatory reasoning (no `"none"` option).
+    if let Some(db) = db {
+        if let Ok(hints) = reasoning_effort_options(
+            db,
+            &profile.provider,
+            profile.base_url.as_deref(),
+            &profile.model,
+        ) {
+            if hints.source != EffortSource::Generic
+                && hints.supported
+                && !hints.options.is_empty()
+                && profile.provider != "anthropic"
+                && !hints.options.iter().any(|opt| opt == "none")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Resolve an enabled, currently routable fast cloud model for upfront merged
+/// intent + book-blind query rewriting.
+///
+/// Order:
+/// 1. Head of the `Utility` route (`lookup` -> `discussion` -> priority list).
+/// 2. Explicit `background` profile (when enabled and routable).
+/// 3. Any other enabled, routable fast cloud profile in `Utility` route order.
+///
+/// Returns `None` when only local models or slow/flagship/reasoning models are
+/// configured (or when every fast cloud model is disabled, missing keys, or
+/// cooling down), putting chat retrieval into adaptive weak-first-pass mode.
+pub(crate) fn resolve_fast_rewrite_profile(db: &Db) -> Option<FastRewriteRoute> {
+    let enabled = request_profiles(db, AiRequestPurpose::Utility, None).ok()?;
+    let routable = routable_profiles(db, enabled, now_ms()).ok()?;
+    if routable.is_empty() {
+        return None;
+    }
+    if let Some(head) = routable.first() {
+        if is_fast_cloud_rewrite_profile(Some(db), &head.view) {
+            return Some(FastRewriteRoute {
+                profile_id: head.view.id.clone(),
+                is_utility_head: true,
+            });
+        }
+    }
+    if let Ok(Some(bg_id)) = chosen_profile_id(db, BACKGROUND_PROFILE_KEY) {
+        if let Some(bg) = routable.iter().find(|p| p.view.id == bg_id) {
+            if is_fast_cloud_rewrite_profile(Some(db), &bg.view) {
+                return Some(FastRewriteRoute {
+                    profile_id: bg.view.id.clone(),
+                    is_utility_head: false,
+                });
+            }
+        }
+    }
+    routable
+        .iter()
+        .skip(1)
+        .find(|profile| is_fast_cloud_rewrite_profile(Some(db), &profile.view))
+        .map(|profile| FastRewriteRoute {
+            profile_id: profile.view.id.clone(),
+            is_utility_head: false,
+        })
+}
+
 #[cfg(test)]
 fn test_cloud_authorities() -> &'static Mutex<HashSet<String>> {
     static AUTHORITIES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -10777,5 +10998,325 @@ mod tests {
         set_choice(&db, BACKGROUND_PROFILE_KEY, &cloud.id);
         let err = resolve_context_line_profile(&db).unwrap_err().to_string();
         assert!(err.contains("AI_PROFILE_NOT_AVAILABLE"), "{err}");
+    }
+
+    #[test]
+    fn fast_cloud_rewrite_model_classifies_cloud_fast_vs_slow_and_local() {
+        // Fast low-latency cloud models qualify (including vendor/gateway prefixes & dates).
+        for (provider, base_url, model) in [
+            ("anthropic", None, "claude-haiku-4-5"),
+            ("anthropic", None, "claude-haiku-4-5-20251001"),
+            ("anthropic", None, "claude-haiku-5-5"),
+            ("anthropic", None, "claude-3-5-haiku-20241022"),
+            (
+                "custom",
+                Some("https://openrouter.ai/api/v1"),
+                "anthropic/claude-haiku-4-5",
+            ),
+            ("openai", None, "gpt-6-luna"),
+            ("openai", None, "gpt-4o-mini"),
+            ("openai", None, "gpt-4o-mini-2024-07-18"),
+            ("openai", None, "gpt-4.1-mini"),
+            ("openai", None, "gpt-4.1-nano"),
+            (
+                "custom",
+                Some("https://openrouter.ai/api/v1"),
+                "openai/gpt-4o-mini",
+            ),
+            (
+                "custom",
+                Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+                "models/gemini-2.5-flash",
+            ),
+            (
+                "custom",
+                Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+                "gemini-3-flash",
+            ),
+            ("deepseek", None, "deepseek-flash"),
+            ("deepseek", None, "deepseek-v4-flash"),
+            ("deepseek", None, "deepseek-chat"),
+            (
+                "custom",
+                Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+                "qwen-turbo",
+            ),
+            (
+                "custom",
+                Some("https://open.bigmodel.cn/api/paas/v4"),
+                "glm-4-flash",
+            ),
+            (
+                "custom",
+                Some("https://ark.cn-beijing.volces.com/api/v3"),
+                "doubao-1-5-lite",
+            ),
+        ] {
+            assert!(
+                is_fast_cloud_rewrite_model(provider, base_url, model),
+                "expected fast cloud model: provider={provider} base_url={base_url:?} model={model}"
+            );
+        }
+
+        // Local endpoints, local providers, and local artifacts NEVER qualify,
+        // even if the model name mimics a fast cloud model.
+        for (provider, base_url, model) in [
+            ("ollama", Some("http://localhost:11434"), "qwen3:8b"),
+            ("ollama", Some("http://localhost:11434"), "deepseek-flash"),
+            ("lmstudio", Some("http://127.0.0.1:1234"), "qwen3-8b"),
+            (
+                "custom",
+                Some("http://127.0.0.1:8094/v1"),
+                "mlx-community/Qwen4-35B-A3B-4bit",
+            ),
+            ("custom", Some("http://localhost:8094/v1"), "gpt-4o-mini"),
+            ("custom", Some("http://[::1]:8080/v1"), "claude-haiku-4-5"),
+            ("custom", Some("http://192.168.1.50:8094/v1"), "qwen-turbo"),
+            (
+                "custom",
+                Some("http://mac-studio.local:8094/v1"),
+                "deepseek-flash",
+            ),
+            ("llama", None, "gpt-4o-mini"),
+            ("mlx", None, "gpt-4o-mini"),
+            (
+                "custom",
+                Some("https://relay.example.com/v1"),
+                "mlx-community/Qwen4-35B-A3B-4bit",
+            ),
+            (
+                "custom",
+                Some("https://relay.example.com/v1"),
+                "Qwen3-8B-Q8_0.gguf",
+            ),
+        ] {
+            assert!(
+                !is_fast_cloud_rewrite_model(provider, base_url, model),
+                "local model/endpoint must NOT qualify: provider={provider} base_url={base_url:?} model={model}"
+            );
+        }
+
+        // Flagship, slow, mandatory-reasoning, and unknown models do NOT qualify.
+        for (provider, base_url, model) in [
+            ("anthropic", None, "claude-sonnet-5-5"),
+            ("anthropic", None, "claude-opus-4-7"),
+            ("anthropic", None, "claude-fable-1-0"),
+            ("openai", None, "gpt-4o"),
+            ("openai", None, "gpt-4.1"),
+            ("openai", None, "gpt-5"),
+            ("openai", None, "gpt-5-mini"),
+            ("openai", None, "gpt-6.1-terra"),
+            ("openai", None, "gpt-6.2-sol"),
+            ("openai", None, "o1-mini"),
+            ("openai", None, "o3-mini"),
+            ("openai", None, "o4-mini"),
+            (
+                "custom",
+                Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+                "gemini-2.5-pro",
+            ),
+            (
+                "custom",
+                Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+                "gemini-2.0-flash-thinking-exp",
+            ),
+            ("deepseek", None, "deepseek-v4-pro"),
+            ("deepseek", None, "deepseek-reasoner"),
+            ("deepseek", None, "deepseek-r1"),
+            (
+                "custom",
+                Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+                "qwen-max",
+            ),
+            ("custom", Some("https://api.x.ai/v1"), "grok-3-mini"),
+            ("custom", Some("https://api.x.ai/v1"), "grok-4"),
+            (
+                "custom",
+                Some("https://relay.example.com/v1"),
+                "my-unknown-custom-model",
+            ),
+            ("openai", None, ""),
+        ] {
+            assert!(
+                !is_fast_cloud_rewrite_model(provider, base_url, model),
+                "slow/reasoning/unknown model must NOT qualify: provider={provider} base_url={base_url:?} model={model}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_fast_rewrite_profile_honors_roles_keys_thinking_override_and_local_fallback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+
+        // 1. Local-only setup -> None (adaptive weak-first-pass mode).
+        let local = create_profile(
+            &db,
+            "Local 35B".into(),
+            "custom".into(),
+            "api_key".into(),
+            Some("http://127.0.0.1:8094/v1".into()),
+            "mlx-community/Qwen4-35B-A3B-4bit".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        add_credential(
+            &db,
+            &secrets,
+            local.id.clone(),
+            "Local".into(),
+            "local".into(),
+        )
+        .unwrap();
+        set_choice(&db, DISCUSSION_PROFILE_KEY, &local.id);
+        assert_eq!(resolve_fast_rewrite_profile(&db), None);
+
+        // 2. Adding a slow flagship cloud model still yields None.
+        let opus = create_profile(
+            &db,
+            "Opus".into(),
+            "anthropic".into(),
+            "api_key".into(),
+            None,
+            "claude-opus-4-7".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        add_credential(
+            &db,
+            &secrets,
+            opus.id.clone(),
+            "Key".into(),
+            "sk-opus".into(),
+        )
+        .unwrap();
+        set_choice(&db, DISCUSSION_PROFILE_KEY, &opus.id);
+        assert_eq!(resolve_fast_rewrite_profile(&db), None);
+
+        // 3. Adding a fast cloud model WITHOUT a credential is not routable -> None.
+        let haiku = create_profile(
+            &db,
+            "Haiku".into(),
+            "anthropic".into(),
+            "api_key".into(),
+            None,
+            "claude-haiku-4-5".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        set_choice(&db, BACKGROUND_PROFILE_KEY, &haiku.id);
+        assert_eq!(resolve_fast_rewrite_profile(&db), None);
+
+        // 4. Giving Haiku a valid key makes it routable as a pinned non-head fast route.
+        add_credential(
+            &db,
+            &secrets,
+            haiku.id.clone(),
+            "Key".into(),
+            "sk-haiku".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_fast_rewrite_profile(&db),
+            Some(FastRewriteRoute {
+                profile_id: haiku.id.clone(),
+                is_utility_head: false,
+            })
+        );
+
+        // 5. Setting Haiku as the lookup model makes it the Utility head (zero extra RTT).
+        set_choice(&db, LOOKUP_PROFILE_KEY, &haiku.id);
+        assert_eq!(
+            resolve_fast_rewrite_profile(&db),
+            Some(FastRewriteRoute {
+                profile_id: haiku.id.clone(),
+                is_utility_head: true,
+            })
+        );
+
+        // 6. Forcing thinking on all Utility features disqualifies Haiku from fast rewrite.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE ai_profiles SET reasoning_effort = 'medium', reasoning_effort_all_features = 1 WHERE id = ?1",
+                params![haiku.id],
+            )
+            .unwrap();
+        }
+        assert_eq!(resolve_fast_rewrite_profile(&db), None);
+
+        // 7. Restoring `reasoning_effort = 'none'` re-qualifies Haiku.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE ai_profiles SET reasoning_effort = 'none' WHERE id = ?1",
+                params![haiku.id],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            resolve_fast_rewrite_profile(&db),
+            Some(FastRewriteRoute {
+                profile_id: haiku.id.clone(),
+                is_utility_head: true,
+            })
+        );
+
+        // 8. A cached Level-1 service capability hint reporting mandatory thinking disqualifies a fast model.
+        let mini = create_profile(
+            &db,
+            "Mini".into(),
+            "openai".into(),
+            "api_key".into(),
+            None,
+            "gpt-4o-mini".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        add_credential(
+            &db,
+            &secrets,
+            mini.id.clone(),
+            "Key".into(),
+            "sk-mini".into(),
+        )
+        .unwrap();
+        set_profile_enabled(&db, &haiku.id, false).unwrap();
+        set_choice(&db, LOOKUP_PROFILE_KEY, &mini.id);
+        assert_eq!(
+            resolve_fast_rewrite_profile(&db),
+            Some(FastRewriteRoute {
+                profile_id: mini.id.clone(),
+                is_utility_head: true,
+            })
+        );
+        let (hint_base, hint_model) =
+            effort_hint_key(&mini.provider, mini.base_url.as_deref(), &mini.model);
+        store_effort_hints(
+            &db,
+            &hint_base,
+            &hint_model,
+            &["low".to_string(), "high".to_string()],
+            EffortSource::Service,
+            true,
+        );
+        assert_eq!(resolve_fast_rewrite_profile(&db), None);
     }
 }

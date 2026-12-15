@@ -12,12 +12,14 @@ use tauri::AppHandle;
 
 use super::ChatMessage;
 use crate::ai::grounding::query_rewrite::{
-    self, AntiLeakageContext, QueryRewrite, UNIFIED_INTENT_REWRITE_MAX_TOKENS,
+    self, AntiLeakageContext, QueryRewrite, BLIND_REWRITE_MAX_TOKENS,
+    UNIFIED_INTENT_REWRITE_MAX_TOKENS,
 };
 use crate::db::Db;
 use crate::error::AppResult;
 use crate::secrets::Secrets;
 
+const INTENT_MAX_TOKENS: u32 = 8;
 const TURN_PREP_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +36,6 @@ pub(super) struct TurnPreparation {
     pub rewrite: QueryRewrite,
 }
 
-#[cfg(test)]
 pub(super) fn intent_messages(question: &str) -> Vec<ChatMessage> {
     vec![
         ChatMessage {
@@ -112,11 +113,102 @@ where
     }
 }
 
-/// Ask the provider to classify an ambiguous in-book question and produce a
-/// book-blind `T+K+H` retrieval rewrite in one `Utility` call (thinking off
-/// via `reasoning.rs`). Any error, timeout, or malformed JSON degrades
-/// silently to `TurnPreparation::default()` so routing and retrieval keep the
-/// keyword route and original question.
+async fn classify_intent_only_with<F, Fut>(
+    question: &str,
+    timeout: Duration,
+    complete: F,
+) -> TurnPreparation
+where
+    F: FnOnce(Vec<ChatMessage>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    let question = question.trim();
+    if question.is_empty() {
+        return TurnPreparation::default();
+    }
+    let messages = intent_messages(question);
+    match tokio::time::timeout(timeout, complete(messages)).await {
+        Ok(Ok(text)) => TurnPreparation {
+            scope: parse_intent_label(&text),
+            rewrite: QueryRewrite::default(),
+        },
+        Ok(Err(error)) => {
+            log::warn!("intent tie-break failed, keeping keyword route: {error}");
+            TurnPreparation::default()
+        }
+        Err(_) => {
+            log::warn!("intent tie-break timed out, keeping keyword route");
+            TurnPreparation::default()
+        }
+    }
+}
+
+async fn rewrite_query_with<F, Fut>(
+    question: &str,
+    book_lang: Option<&str>,
+    anti_leakage: &AntiLeakageContext<'_>,
+    timeout: Duration,
+    complete: F,
+) -> QueryRewrite
+where
+    F: FnOnce(Vec<ChatMessage>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    let question = question.trim();
+    if question.is_empty() {
+        return QueryRewrite::default();
+    }
+    let messages = query_rewrite::blind_rewrite_messages(question, book_lang.unwrap_or_default());
+    match tokio::time::timeout(timeout, complete(messages)).await {
+        Ok(Ok(text)) => {
+            query_rewrite::parse_and_sanitize_rewrite(&text, question, book_lang, anti_leakage)
+        }
+        Ok(Err(error)) => {
+            log::warn!("adaptive query rewrite failed, keeping first-pass results: {error}");
+            QueryRewrite::default()
+        }
+        Err(_) => {
+            log::warn!("adaptive query rewrite timed out, keeping first-pass results");
+            QueryRewrite::default()
+        }
+    }
+}
+
+/// Lightweight 1-word scope tie-break used when no fast cloud model is
+/// configured, avoiding ~100-token upfront query rewriting on every turn.
+pub(super) async fn classify_intent_only(
+    app: &AppHandle,
+    db: &Db,
+    secrets: &Secrets,
+    question: &str,
+) -> TurnPreparation {
+    classify_intent_only_with(question, TURN_PREP_TIMEOUT, |messages| async move {
+        crate::ai::router::complete_with_failover_cached(
+            app,
+            db,
+            secrets,
+            &messages,
+            Some(INTENT_MAX_TOKENS),
+            crate::ai::router::AiRequestPurpose::Utility,
+            crate::ai::router::AiRetryMode::Automatic,
+            None,
+            None,
+            "user",
+            "intent",
+            crate::ai::router::PromptCacheMode::SystemOnly,
+            None,
+        )
+        .await
+        .map(|completion| completion.text)
+    })
+    .await
+}
+
+/// Ask a fast cloud model to classify an ambiguous in-book question and produce
+/// a book-blind `T+K+H` retrieval rewrite in one `Utility` call (zero extra
+/// RTT, thinking off via `reasoning.rs`). Any error, timeout, or malformed JSON
+/// degrades silently to `TurnPreparation::default()` so routing and retrieval
+/// keep the keyword route and original question.
 pub(super) async fn classify_and_prepare_turn(
     app: &AppHandle,
     db: &Db,
@@ -124,7 +216,9 @@ pub(super) async fn classify_and_prepare_turn(
     question: &str,
     book_lang: Option<&str>,
     anti_leakage: &AntiLeakageContext<'_>,
+    pinned_profile_id: Option<&str>,
 ) -> TurnPreparation {
+    let pinned = pinned_profile_id.map(str::to_string);
     classify_and_prepare_turn_with(
         question,
         book_lang,
@@ -146,6 +240,46 @@ pub(super) async fn classify_and_prepare_turn(
                 // The unified router+rewrite system prompt is identical for
                 // every turn and every book; cache only `system`, never each
                 // turn's unique `user` question.
+                crate::ai::router::PromptCacheMode::SystemOnly,
+                pinned.as_deref(),
+            )
+            .await
+            .map(|completion| completion.text)
+        },
+    )
+    .await
+}
+
+/// Standalone book-blind `T+K+H` rewrite invoked only by adaptive retrieval
+/// when no fast cloud model is configured AND Round-1 retrieval was weak.
+/// Shares the same 4s hard timeout, disabled thinking (`Utility`), and silent
+/// fallback to `QueryRewrite::default()`.
+pub(super) async fn rewrite_query_for_retrieval(
+    app: &AppHandle,
+    db: &Db,
+    secrets: &Secrets,
+    question: &str,
+    book_lang: Option<&str>,
+    anti_leakage: &AntiLeakageContext<'_>,
+) -> QueryRewrite {
+    rewrite_query_with(
+        question,
+        book_lang,
+        anti_leakage,
+        TURN_PREP_TIMEOUT,
+        |messages| async move {
+            crate::ai::router::complete_with_failover_cached(
+                app,
+                db,
+                secrets,
+                &messages,
+                Some(BLIND_REWRITE_MAX_TOKENS),
+                crate::ai::router::AiRequestPurpose::Utility,
+                crate::ai::router::AiRetryMode::Automatic,
+                None,
+                None,
+                "user",
+                "query_rewrite",
                 crate::ai::router::PromptCacheMode::SystemOnly,
                 None,
             )
@@ -355,5 +489,76 @@ mod tests {
         assert!(!prep.rewrite.keywords.contains("Wickham"));
         assert!(!prep.rewrite.hyde_passage.contains("Jane Austen"));
         assert!(!prep.rewrite.hyde_passage.contains("Wickham"));
+    }
+
+    #[tokio::test]
+    async fn intent_only_and_adaptive_rewrite_fall_back_silently_on_error_and_timeout() {
+        let intent_ok =
+            classify_intent_only_with("达西是谁？", Duration::from_secs(1), |_| async {
+                Ok("generic".to_string())
+            })
+            .await;
+        assert_eq!(intent_ok.scope, Some(IntentScope::Generic));
+        assert!(intent_ok.rewrite.is_empty());
+
+        let intent_timeout =
+            classify_intent_only_with("达西是谁？", Duration::from_millis(20), |_| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok("book".to_string())
+            })
+            .await;
+        assert_eq!(intent_timeout, TurnPreparation::default());
+
+        let anti = AntiLeakageContext {
+            book_title: Some("Pride and Prejudice"),
+            book_author: Some("Jane Austen"),
+            forbidden_terms: &[],
+        };
+        let rw_err = rewrite_query_with(
+            "他为什么拒绝跳舞？",
+            Some("en"),
+            &anti,
+            Duration::from_secs(1),
+            |_| async { Err(crate::error::AppError::Ai("provider 503".to_string())) },
+        )
+        .await;
+        assert!(rw_err.is_empty());
+
+        let rw_timeout = rewrite_query_with(
+            "他为什么拒绝跳舞？",
+            Some("en"),
+            &anti,
+            Duration::from_millis(20),
+            |_| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(r#"{"t":"Why did he refuse to dance?","k":"dance","h":"He declined the dance."}"#
+                    .to_string())
+            },
+        )
+        .await;
+        assert!(rw_timeout.is_empty());
+
+        let rw_ok = rewrite_query_with(
+            "他为什么拒绝跳舞？",
+            Some("en"),
+            &anti,
+            Duration::from_secs(1),
+            |messages| {
+                let combined: String = messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(!combined.contains("Pride and Prejudice"));
+                assert!(!combined.contains("Jane Austen"));
+                async {
+                    Ok(r#"{"t":"Why did he refuse to dance in Pride and Prejudice?","k":"refuse dance ball Austen","h":"The gentleman stood aloof and declined to join the country dance."}"#.to_string())
+                }
+            },
+        )
+        .await;
+        assert!(!rw_ok.translated_query.contains("Pride and Prejudice"));
+        assert!(!rw_ok.keywords.contains("Austen"));
+        assert!(!rw_ok.hyde_passage.is_empty());
     }
 }

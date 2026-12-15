@@ -59,6 +59,7 @@ function usage() {
       "  --mode local|full            Gate mode (default: local)",
       "  --context-cache <path>       Cached context_line JSON (required for --mode full unless --candidates is set)",
       "  --rewrite-cache <path>       Optional cached book-blind T+K+H query rewrite JSON (enables Multi-Query RRF)",
+      "  --adaptive-rewrite           Only apply cached rewrite when Round-1 retrieval is weak (mirrors no-fast-cloud mode)",
       "",
       "Books & Embedding:",
       `  --books-dir <dir>            EPUB cache dir (default: ${DEFAULT_BOOKS_DIR})`,
@@ -91,6 +92,7 @@ function parseArgs(argv) {
     mode: "local",
     contextCache: process.env.RECALL_GATE_CONTEXT_CACHE || "",
     rewriteCache: process.env.RECALL_GATE_REWRITE_CACHE || "",
+    adaptiveRewrite: process.env.RECALL_GATE_ADAPTIVE_REWRITE === "1" || process.env.RECALL_GATE_ADAPTIVE_REWRITE === "true",
     booksDir: DEFAULT_BOOKS_DIR,
     localBooks: process.env.RECALL_EVAL_LOCAL_BOOKS || "",
     offline: false,
@@ -119,6 +121,8 @@ function parseArgs(argv) {
       opts.contextCache = argv[++i];
     } else if (arg === "--rewrite-cache" && i + 1 < argv.length) {
       opts.rewriteCache = argv[++i];
+    } else if (arg === "--adaptive-rewrite") {
+      opts.adaptiveRewrite = true;
     } else if (arg === "--books-dir" && i + 1 < argv.length) {
       opts.booksDir = argv[++i];
     } else if (arg === "--local-books" && i + 1 < argv.length) {
@@ -342,6 +346,7 @@ function runRustGate({
   embedDim,
   contextCache,
   rewriteCache,
+  adaptiveRewrite,
   useMacCiTurn,
 }) {
   const cargoArgs = [
@@ -380,6 +385,11 @@ function runRustGate({
     env.RECALL_GATE_REWRITE_CACHE = rewriteCache;
   } else {
     delete env.RECALL_GATE_REWRITE_CACHE;
+  }
+  if (adaptiveRewrite) {
+    env.RECALL_GATE_ADAPTIVE_REWRITE = "1";
+  } else {
+    delete env.RECALL_GATE_ADAPTIVE_REWRITE;
   }
 
   const wrap = useMacCiTurn && process.platform === "darwin" && commandExists("mac-ci-turn");
@@ -461,8 +471,9 @@ function renderGateReport({
 }) {
   const fmtList = (list) =>
     list.map((r) => `\`${r.id}\`(#${r.base_rank ?? ">50"}→#${r.exp_rank ?? ">50"})`).join(", ") || "无";
+  const rewriteModeTag = candidatesDoc?.adaptive_rewrite ? "adaptive-rewrite" : "rewrite";
   const rewriteLabel = candidatesDoc?.rewrite_cache_model
-    ? ` + rewrite:${candidatesDoc.rewrite_cache_model} (${candidatesDoc.rewrites_applied ?? 0}/90)`
+    ? ` + ${rewriteModeTag}:${candidatesDoc.rewrite_cache_model} (${candidatesDoc.rewrites_applied ?? 0}/90)`
     : "";
   const lines = [
     renderSummaryMarkdown(fullSummary, `Recall Gate (${opts.mode}${rewriteLabel})`),
@@ -610,6 +621,7 @@ async function main() {
         embedDim: server.dim,
         contextCache: opts.mode === "full" ? path.resolve(opts.contextCache) : "",
         rewriteCache: opts.rewriteCache ? path.resolve(opts.rewriteCache) : "",
+        adaptiveRewrite: opts.adaptiveRewrite,
         useMacCiTurn: opts.useMacCiTurn,
       });
     } finally {
@@ -620,8 +632,9 @@ async function main() {
   const candidatesDoc = JSON.parse(fs.readFileSync(candidatesPath, "utf8"));
   const baselines = JSON.parse(fs.readFileSync(opts.baselinePath, "utf8"));
   const hasRewrite = Boolean(opts.rewriteCache || candidatesDoc.rewrite_cache_model);
+  const isAdaptive = Boolean(opts.adaptiveRewrite || candidatesDoc.adaptive_rewrite);
   const autoProfile =
-    hasRewrite && baselines.modes?.[`${opts.mode}_rewrite`]
+    hasRewrite && !isAdaptive && baselines.modes?.[`${opts.mode}_rewrite`]
       ? `${opts.mode}_rewrite`
       : opts.mode;
   const profileKey = opts.profile || autoProfile;
@@ -659,6 +672,7 @@ async function main() {
     profile: profileKey,
     gate_label: gateLabel,
     rewrite_cache_model: candidatesDoc.rewrite_cache_model || null,
+    adaptive_rewrite: Boolean(candidatesDoc.adaptive_rewrite),
     rewrites_applied: candidatesDoc.rewrites_applied ?? 0,
     candidates_path: candidatesPath,
     timings_ms: candidatesDoc.timings_ms || null,
