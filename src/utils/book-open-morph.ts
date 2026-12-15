@@ -33,6 +33,12 @@ import {
   type MorphRect,
   type ViewportSize,
 } from "./book-return-morph.ts";
+import {
+  cancelNativeBookOpen,
+  isNativeBookOpenActive,
+  notifyNativeBookOpenReady,
+  syncNativeBookOpenPaperColor,
+} from "../services/native-ios-chrome/book-transition.ts";
 import { findCloseCoverElement, getBookCoverSnapshot, type BookCoverSnapshot } from "./book-transition.ts";
 
 /** Share of the flight the veil takes to cover the shelf; the route changes once it has. */
@@ -44,8 +50,11 @@ const OPEN_COMMIT_CAP_MS = 400;
 /** The longest the cover holds after route mount while waiting for the first page to render. */
 export const OPEN_READY_CAP_MS = 2500;
 const READER_PAPER_BG_STORAGE_KEY = "lantern-reader-paper-bg";
+const READER_BOOK_PAPER_BG_STORAGE_KEY = "lantern-reader-book-paper-bg";
+const MAX_CACHED_BOOK_PAPER_COLORS = 64;
 
 let cachedReaderPaperBg: string | null = null;
+let cachedBookPaperColors: Map<string, string> | null = null;
 
 function isUsableColor(color: string | null | undefined): color is string {
   if (typeof color !== "string") return false;
@@ -53,6 +62,42 @@ function isUsableColor(color: string | null | undefined): color is string {
   if (!trimmed || trimmed === "transparent") return false;
   if (trimmed.endsWith(", 0)") || trimmed.endsWith("/ 0)")) return false;
   return true;
+}
+
+function loadBookPaperColorMap(): Map<string, string> {
+  if (cachedBookPaperColors) return cachedBookPaperColors;
+  const map = new Map<string, string>();
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(READER_BOOK_PAPER_BG_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof value === "string" && isUsableColor(value)) {
+              map.set(key, value.trim());
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore restricted or malformed storage.
+  }
+  cachedBookPaperColors = map;
+  return map;
+}
+
+function persistBookPaperColorMap(map: Map<string, string>): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const obj: Record<string, string> = {};
+      for (const [k, v] of map.entries()) obj[k] = v;
+      localStorage.setItem(READER_BOOK_PAPER_BG_STORAGE_KEY, JSON.stringify(obj));
+    }
+  } catch {
+    // Ignore restricted storage environments.
+  }
 }
 
 /**
@@ -74,17 +119,44 @@ export function rememberReaderPaperBackground(color: string | null | undefined):
 }
 
 /**
+ * Caches a specific book's resolved paper colour (for per-book theme overrides)
+ * alongside the global fallback so frame 0 matches that book immediately.
+ */
+export function rememberBookPaperBackground(bookId: string, color: string | null | undefined): void {
+  if (!isUsableColor(color)) return;
+  const normalized = color.trim();
+  if (!isUsableColor(cachedReaderPaperBg)) {
+    rememberReaderPaperBackground(normalized);
+  }
+  if (!bookId) return;
+  const map = loadBookPaperColorMap();
+  if (map.has(bookId)) map.delete(bookId);
+  map.set(bookId, normalized);
+  while (map.size > MAX_CACHED_BOOK_PAPER_COLORS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  persistBookPaperColorMap(map);
+}
+
+/**
  * Resolves the paper colour for the opening veil: prefers a mounted reader
- * shell, then the cached reader theme colour (memory or `localStorage`), and
+ * shell, then the per-book cached paper colour (if `bookId` is provided),
+ * then the global cached reader theme colour (memory or `localStorage`), and
  * falls back to `readReaderBackground()` only when no reader theme is known.
  */
-export function readBookOpenBackground(): string {
+export function readBookOpenBackground(bookId?: string): string {
   if (typeof document !== "undefined") {
     const shell = document.querySelector<HTMLElement>("[data-reader-shell]");
     if (shell && typeof getComputedStyle === "function") {
       const bg = getComputedStyle(shell).backgroundColor;
       if (isUsableColor(bg)) return bg;
     }
+  }
+  if (bookId) {
+    const perBook = loadBookPaperColorMap().get(bookId);
+    if (isUsableColor(perBook)) return perBook;
   }
   if (isUsableColor(cachedReaderPaperBg)) return cachedReaderPaperBg;
   try {
@@ -104,9 +176,11 @@ export function readBookOpenBackground(): string {
 /** Resets cached reader paper colour state (unit tests only). */
 export function resetReaderPaperBackgroundForTests(): void {
   cachedReaderPaperBg = null;
+  cachedBookPaperColors = null;
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.removeItem(READER_PAPER_BG_STORAGE_KEY);
+      localStorage.removeItem(READER_BOOK_PAPER_BG_STORAGE_KEY);
     }
   } catch {
     // Ignore restricted storage environments.
@@ -149,7 +223,7 @@ let activeOpenFlight: ActiveOpenFlight | null = null;
 
 /** Whether a book-open flight is on screen. */
 export function isBookOpenMorphActive(): boolean {
-  return activeOpenFlight !== null;
+  return activeOpenFlight !== null || isNativeBookOpenActive();
 }
 
 /**
@@ -157,9 +231,13 @@ export function isBookOpenMorphActive(): boolean {
  * global and per-book theme settings (and persists it for subsequent opens).
  */
 export function syncBookOpenBackground(bookId: string, color: string | null | undefined): void {
-  rememberReaderPaperBackground(color);
-  if (activeOpenFlight && activeOpenFlight.bookId === bookId && isUsableColor(color)) {
-    activeOpenFlight.setBackgroundColor(color.trim());
+  rememberBookPaperBackground(bookId, color);
+  if (isUsableColor(color)) {
+    const normalized = color.trim();
+    if (activeOpenFlight && activeOpenFlight.bookId === bookId) {
+      activeOpenFlight.setBackgroundColor(normalized);
+    }
+    syncNativeBookOpenPaperColor(bookId, normalized);
   }
 }
 
@@ -173,11 +251,12 @@ export function notifyBookOpenReady(
   options?: { backgroundColor?: string | null },
 ): void {
   if (options?.backgroundColor) {
-    rememberReaderPaperBackground(options.backgroundColor);
+    rememberBookPaperBackground(bookId, options.backgroundColor);
   }
   if (activeOpenFlight && activeOpenFlight.bookId === bookId) {
     activeOpenFlight.markReady(options?.backgroundColor);
   }
+  notifyNativeBookOpenReady(bookId, options?.backgroundColor);
 }
 
 /**
@@ -187,6 +266,7 @@ export function notifyBookOpenReady(
 export function cancelBookOpenMorph(): void {
   activeOpenFlight?.cancel();
   activeOpenFlight = null;
+  cancelNativeBookOpen();
 }
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -238,7 +318,7 @@ export function runBookOpenMorph({
   });
 
   const releaseIsolation = acquireBookMorphIsolation();
-  const pageColor = readBookOpenBackground();
+  const pageColor = readBookOpenBackground(bookId);
 
   const overlay = document.createElement("div");
   overlay.dataset.bookOpenMorph = "active";
