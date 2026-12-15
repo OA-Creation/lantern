@@ -87,6 +87,9 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
     let db = db.clone();
     let book_id = book_id.to_string();
     let excerpts = tauri::async_runtime::spawn_blocking(move || {
+        if !full_text {
+            grounding::index::ensure_book_fts_current(&db, &book_id)?;
+        }
         let conn = db.reader();
         if full_text {
             return grounding::retrieve::retrieve_all(&conn, &book_id, cutoff);
@@ -236,5 +239,89 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(excerpts.len(), 2);
+    }
+
+    #[test]
+    fn post_migration_question_rebuilds_only_queried_book_before_background_fts_finishes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (id, title) in [("b1", "Pride and Prejudice"), ("b2", "Frankenstein")] {
+                conn.execute(
+                    "INSERT INTO books (id, title, author, file_path, format, render_format,
+                                        progress, created_at, updated_at)
+                     VALUES (?1, ?2, 'Author', '/tmp/book', 'epub', 'epub', 0, 0, 0)",
+                    params![id, title],
+                )
+                .unwrap();
+            }
+            // Simulate an upgraded DB right after migration 095: `book_chunks_fts`
+            // is empty, `fts_rowid` is NULL, `fts_rebuild_state` is empty, and
+            // `book_chunks` retains its paid `context_line` values.
+            conn.execute(
+                "INSERT INTO book_chunks
+                     (id, book_id, chunk_index, section_index, section_title, text, snippet,
+                      token_estimate, created_at, context_line, fts_rowid)
+                 VALUES
+                 ('c1', 'b1', 0, 0, 'Chapter 1',
+                  'He was walking through the gardens of Pemberley.', 'He was walking', 20, 0,
+                  'Mr. Darcy reflecting on Elizabeth''s refusal', NULL),
+                 ('c2', 'b2', 0, 0, 'Chapter 1',
+                  'The monster vanished across the frozen glacier.', 'The monster', 20, 0,
+                  'Victor Frankenstein chasing his creation', NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM book_chunks_fts", []).unwrap();
+            conn.execute("DELETE FROM fts_rebuild_state", []).unwrap();
+        }
+
+        // Question arrives before the background whole-library rebuild finishes:
+        // must not return 0 hits, and must rebuild only `b1` (leaving `b2` for
+        // the background job).
+        let (excerpts, _) = tauri::async_runtime::block_on(retrieve_for_question(
+            &db,
+            &Offline,
+            "b1",
+            "Darcy’s Pemberley",
+            plan(None),
+            &mut |_| {},
+        ))
+        .unwrap();
+        assert_eq!(excerpts.len(), 1);
+        assert_eq!(excerpts[0].chunk_id, "c1");
+
+        let conn = db.reader();
+        let b1_fts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM book_chunks_fts WHERE book_id = 'b1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let b2_fts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM book_chunks_fts WHERE book_id = 'b2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let preserved_ctx: Option<String> = conn
+            .query_row(
+                "SELECT context_line FROM book_chunks WHERE id = 'c1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(b1_fts, 1);
+        assert_eq!(
+            b2_fts, 0,
+            "foreground retrieval must rebuild only the queried book, not block on the whole library"
+        );
+        assert_eq!(
+            preserved_ctx.as_deref(),
+            Some("Mr. Darcy reflecting on Elizabeth's refusal")
+        );
     }
 }
