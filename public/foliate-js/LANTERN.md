@@ -260,7 +260,14 @@ and `isViewportZoomed` replaces the asymmetric `scale > 1` / `scale === 1` check
 In scrolled mode, `touchstart`/`touchmove` bind `{ passive: true }`, the edge-fade
 mask lives on the non-scrolling `#container-wrap`, and `#pullAtEdge` reads
 `scrollTop`/`clientHeight`/`scrollHeight` without forcing `getBoundingClientRect()`
-reflows. Tested in `tests/paginator-touch-align.test.ts`.
+reflows. On coarse-pointer devices (`isCoarseTouchPointer` /
+`shouldBlockReflowPinch`), reflowable books disable whole-page touch pinch-zoom
+(font size is controlled via reader settings): `:host`/`#top`/`#container` and
+loaded chapter documents apply `touch-action: pan-x pan-y`, `gesturestart`/
+`gesturechange` are prevented on the host and chapter iframe, and multi-touch
+`touchmove` cancels any in-flight drag and prevents pinch scaling while leaving
+desktop trackpad gestures untouched. Tested in `tests/paginator-touch-align.test.ts`
+and `tests/reader-pinch-zoom.test.ts`.
 
 ## Integer-pixel stride lock, hard page-snap guard, and 120Hz follow-finger drag
 

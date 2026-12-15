@@ -12,6 +12,15 @@ export const VIEWPORT_SCALE_EPSILON = 0.01
 export const isViewportZoomed = scale =>
     typeof scale === 'number' && Number.isFinite(scale) && scale > 1 + VIEWPORT_SCALE_EPSILON
 
+// LANTERN: Reflowable books disable whole-page touch pinch-zoom (font size is
+// adjusted in reader settings). Coarse-pointer devices block browser pinch
+// gestures while desktop trackpad pinch gestures stay untouched.
+export const isCoarseTouchPointer = (matchMediaFn = globalThis.matchMedia) =>
+    typeof matchMediaFn === 'function' && Boolean(matchMediaFn('(pointer: coarse)')?.matches)
+
+export const shouldBlockReflowPinch = ({ coarsePointer, touchCount = 0, isGestureEvent = false } = {}) =>
+    Boolean(coarsePointer) && (Boolean(isGestureEvent) || touchCount > 1)
+
 // LANTERN: a loaded section always occupies at least one page, even when its
 // `#contentRange` reports zero size (e.g. a full-page illustration drawn via
 // `body { background-image }`, out-of-flow positioning, or an image/SVG still
@@ -1697,6 +1706,7 @@ export class Paginator extends HTMLElement {
     #onWindowBlur = null
     #onVisibilityChange = null
     #onPointerCancelBound = null
+    #onPinchGestureBound = null
     #observer = new ResizeObserver(() => {
         // During panel drag resize, skip intermediate renders entirely;
         // we'll get one final render when the drag ends via attributeChangedCallback.
@@ -1810,6 +1820,11 @@ export class Paginator extends HTMLElement {
             height: 100%;
             overflow: hidden;
             overscroll-behavior-x: none;
+        }
+        @media (pointer: coarse) {
+            :host, #top, #container {
+                touch-action: pan-x pan-y;
+            }
         }
         :host([flow="scrolled"]) #container-wrap {
             grid-column: 1 / -1;
@@ -2219,6 +2234,7 @@ export class Paginator extends HTMLElement {
         const onTouchEnd = this.#onTouchEnd.bind(this)
         const onTouchCancel = this.#onTouchCancel.bind(this)
         this.#onPointerCancelBound = this.#onPointerCancel.bind(this)
+        this.#onPinchGestureBound = this.#onPinchGesture.bind(this)
         this.#boundTouchMove = this.#onTouchMove.bind(this)
         this.#touchMovePassive = this.scrolled
         this.addEventListener('touchstart', onTouchStart, { passive: true })
@@ -2226,6 +2242,8 @@ export class Paginator extends HTMLElement {
         this.addEventListener('touchend', onTouchEnd)
         this.addEventListener('touchcancel', onTouchCancel)
         this.addEventListener('pointercancel', this.#onPointerCancelBound)
+        this.addEventListener('gesturestart', this.#onPinchGestureBound, { passive: false })
+        this.addEventListener('gesturechange', this.#onPinchGestureBound, { passive: false })
         this.#onWindowBlur = () => {
             if (!this.scrolled) this.snapToAlignedPage()
         }
@@ -2237,11 +2255,16 @@ export class Paginator extends HTMLElement {
         this.addEventListener('load', ({ detail: { doc } }) => {
             this.#touchMoveDocs.clear()
             this.#touchMoveDocs.add(doc)
+            if (isCoarseTouchPointer() && doc.documentElement?.style && !doc.documentElement.style.touchAction) {
+                doc.documentElement.style.touchAction = 'pan-x pan-y'
+            }
             doc.addEventListener('touchstart', onTouchStart, { passive: true })
             doc.addEventListener('touchmove', this.#boundTouchMove, { passive: this.#touchMovePassive })
             doc.addEventListener('touchend', onTouchEnd)
             doc.addEventListener('touchcancel', onTouchCancel)
             doc.addEventListener('pointercancel', this.#onPointerCancelBound)
+            doc.addEventListener('gesturestart', this.#onPinchGestureBound, { passive: false })
+            doc.addEventListener('gesturechange', this.#onPinchGestureBound, { passive: false })
         })
 
         this.addEventListener('relocate', ({ detail }) => {
@@ -3727,8 +3750,23 @@ export class Paginator extends HTMLElement {
             curlYRatio: initialYRatio,
         }
     }
+    #onPinchGesture(e) {
+        if (!shouldBlockReflowPinch({ coarsePointer: isCoarseTouchPointer(), isGestureEvent: true })) return
+        if (e.cancelable) e.preventDefault()
+        if (this.#touchState) this.#touchState.pinched = true
+        if (!this.scrolled) this.#cancelTouchDrag()
+    }
     #onTouchMove(e) {
         const state = this.#touchState
+        const touchCount = e.touches?.length ?? 0
+        if (touchCount > 1) {
+            if (state) state.pinched = true
+            if (shouldBlockReflowPinch({ coarsePointer: isCoarseTouchPointer(), touchCount }) && e.cancelable) {
+                e.preventDefault()
+            }
+            if (!this.scrolled) this.#cancelTouchDrag()
+            return
+        }
         if (!state || state.pinched || state.selecting || state.axisLock === 'cross') return
         if (isViewportZoomed(globalThis.visualViewport?.scale)) {
             state.pinched = true
@@ -3751,14 +3789,6 @@ export class Paginator extends HTMLElement {
         // running paginator drag on top of them causes double turns and fighting
         // snapshots.
         if (!this.hasAttribute('animated') || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return
-        if (e.touches.length > 1) {
-            state.pinched = true
-            if (this.#touchScrolled) {
-                e.preventDefault()
-                this.#cancelTouchDrag()
-            }
-            return
-        }
         const touch = Array.from(e.changedTouches).find(t => t.identifier === state.id) ?? e.changedTouches[0]
         if (!touch) return
         const x = touch.screenX, y = touch.screenY
@@ -4368,6 +4398,10 @@ export class Paginator extends HTMLElement {
         if (this.#onWindowBlur) globalThis.removeEventListener?.('blur', this.#onWindowBlur)
         if (this.#onVisibilityChange) document.removeEventListener('visibilitychange', this.#onVisibilityChange)
         if (this.#onPointerCancelBound) this.removeEventListener('pointercancel', this.#onPointerCancelBound)
+        if (this.#onPinchGestureBound) {
+            this.removeEventListener('gesturestart', this.#onPinchGestureBound)
+            this.removeEventListener('gesturechange', this.#onPinchGestureBound)
+        }
         this.#observer.disconnect()
         this.#view?.destroy()
         this.#view = null

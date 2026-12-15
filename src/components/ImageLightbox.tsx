@@ -44,9 +44,84 @@ const XLINK_NS = "http://www.w3.org/1999/xlink";
 const FILENAME_LIKE_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|tiff?|avif|ico)$/i;
 const GENERIC_ALT_RE = /^(?:img|image|pic|picture|photo|fig|figure|cover|illustration|graphic|untitled|dsc|pxl|screenshot)?[\s_#-]*\d*$/i;
 
+export interface LightboxTransform {
+  scale: number;
+  x: number;
+  y: number;
+}
+
+export interface LightboxPinchInput {
+  startScale: number;
+  startOffsetX: number;
+  startOffsetY: number;
+  startDistance: number;
+  currentDistance: number;
+  startMidX: number;
+  startMidY: number;
+  currentMidX: number;
+  currentMidY: number;
+  centerX: number;
+  centerY: number;
+}
+
 export function clampLightboxScale(scale: number): number {
   if (!Number.isFinite(scale)) return LIGHTBOX_MIN_SCALE;
   return Math.min(LIGHTBOX_MAX_SCALE, Math.max(LIGHTBOX_MIN_SCALE, scale));
+}
+
+export function formatLightboxTransform({ scale, x, y }: LightboxTransform): string {
+  const safeScale = clampLightboxScale(scale);
+  const safeX = Number.isFinite(x) ? x : 0;
+  const safeY = Number.isFinite(y) ? y : 0;
+  return `translate3d(${safeX}px, ${safeY}px, 0) scale3d(${safeScale}, ${safeScale}, 1)`;
+}
+
+/**
+ * Focal-point-anchored two-finger pinch transform for the lightbox image.
+ * Keeps the image point under the starting midpoint pinned under the current
+ * midpoint as scale changes, and resets pan to (0, 0) when clamped back to 1×.
+ */
+export function computeLightboxPinchTransform(input: LightboxPinchInput): LightboxTransform {
+  const safeStartDist = Number.isFinite(input.startDistance) && input.startDistance > 0
+    ? input.startDistance
+    : 1;
+  const safeCurrentDist = Number.isFinite(input.currentDistance) && input.currentDistance > 0
+    ? input.currentDistance
+    : safeStartDist;
+  const safeStartScale = clampLightboxScale(input.startScale);
+  const nextScale = clampLightboxScale(safeStartScale * (safeCurrentDist / safeStartDist));
+  if (nextScale <= LIGHTBOX_MIN_SCALE + 0.01) {
+    return { scale: LIGHTBOX_MIN_SCALE, x: 0, y: 0 };
+  }
+  const ratio = nextScale / safeStartScale;
+  const x = input.startOffsetX * ratio
+    + (input.currentMidX - input.centerX)
+    - (input.startMidX - input.centerX) * ratio;
+  const y = input.startOffsetY * ratio
+    + (input.currentMidY - input.centerY)
+    - (input.startMidY - input.centerY) * ratio;
+  return {
+    scale: nextScale,
+    x: Number.isFinite(x) ? x : 0,
+    y: Number.isFinite(y) ? y : 0,
+  };
+}
+
+/**
+ * Normalizes a live gesture preview transform into the single committed state
+ * applied on finger lift so WebKit drops the preview bitmap and re-rasterizes
+ * crisply at the final scale.
+ */
+export function settleLightboxTransform(transform: LightboxTransform): LightboxTransform {
+  const scale = clampLightboxScale(transform.scale);
+  if (scale <= LIGHTBOX_MIN_SCALE + 0.01) {
+    return { scale: LIGHTBOX_MIN_SCALE, x: 0, y: 0 };
+  }
+  return {
+    scale: Math.round(scale * 1000) / 1000,
+    x: Number.isFinite(transform.x) ? Math.round(transform.x * 100) / 100 : 0,
+    y: Number.isFinite(transform.y) ? Math.round(transform.y * 100) / 100 : 0,
+  };
 }
 
 export function computeDoubleTapScale(currentScale: number): number {
@@ -351,25 +426,110 @@ export function ImageLightbox({
 
   const scaleRef = useRef(scale);
   const offsetRef = useRef(offset);
+  const liveTransformRef = useRef<LightboxTransform>({ scale, x: offset.x, y: offset.y });
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const previewRafRef = useRef(0);
+
   useLayoutEffect(() => {
     scaleRef.current = scale;
     offsetRef.current = offset;
+    liveTransformRef.current = { scale, x: offset.x, y: offset.y };
   }, [scale, offset]);
 
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const dragStartRef = useRef<{ pointerId: number; x: number; y: number; offsetX: number; offsetY: number } | null>(null);
-  const pinchStartRef = useRef<{ distance: number; scale: number; midX: number; midY: number; offsetX: number; offsetY: number } | null>(null);
+  const dragStartRef = useRef<{
+    pointerId: number;
+    pointerType: string;
+    x: number;
+    y: number;
+    offsetX: number;
+    offsetY: number;
+    captured: boolean;
+  } | null>(null);
+  const pinchStartRef = useRef<{
+    distance: number;
+    scale: number;
+    midX: number;
+    midY: number;
+    offsetX: number;
+    offsetY: number;
+    centerX: number;
+    centerY: number;
+  } | null>(null);
   const movedDuringGestureRef = useRef(false);
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
 
   const labels = getLightboxLabels();
 
+  const cancelPreviewFrame = useCallback(() => {
+    if (previewRafRef.current) {
+      cancelAnimationFrame(previewRafRef.current);
+      previewRafRef.current = 0;
+    }
+  }, []);
+
+  const flushPreviewTransform = useCallback(() => {
+    previewRafRef.current = 0;
+    const img = imgRef.current;
+    if (!img) return;
+    img.style.transition = "none";
+    img.style.willChange = "transform";
+    img.style.transform = formatLightboxTransform(liveTransformRef.current);
+  }, []);
+
+  const schedulePreviewTransform = useCallback((next: LightboxTransform) => {
+    liveTransformRef.current = next;
+    if (!previewRafRef.current) {
+      previewRafRef.current = requestAnimationFrame(flushPreviewTransform);
+    }
+  }, [flushPreviewTransform]);
+
+  const commitLiveTransform = useCallback(() => {
+    cancelPreviewFrame();
+    const settled = settleLightboxTransform(liveTransformRef.current);
+    liveTransformRef.current = settled;
+    scaleRef.current = settled.scale;
+    offsetRef.current = { x: settled.x, y: settled.y };
+    const img = imgRef.current;
+    if (img) {
+      // Remove `will-change: transform` on release so WebKit drops the 1×
+      // preview texture and re-rasterizes the illustration crisply.
+      img.style.transition = "";
+      img.style.willChange = "";
+      img.style.transform = formatLightboxTransform(settled);
+    }
+    setScale(settled.scale);
+    setOffset({ x: settled.x, y: settled.y });
+  }, [cancelPreviewFrame]);
+
+  useEffect(() => cancelPreviewFrame, [cancelPreviewFrame]);
+
+  // Prevent Safari/WKWebView native page pinch inside the lightbox on touch
+  // devices while leaving desktop trackpad `wheel` zooming untouched.
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || typeof window === "undefined") return;
+    if (window.matchMedia?.("(pointer: coarse)").matches !== true) return;
+    const blockGesture = (event: Event) => {
+      if (event.cancelable) event.preventDefault();
+    };
+    dialog.addEventListener("gesturestart", blockGesture, { passive: false });
+    dialog.addEventListener("gesturechange", blockGesture, { passive: false });
+    return () => {
+      dialog.removeEventListener("gesturestart", blockGesture);
+      dialog.removeEventListener("gesturechange", blockGesture);
+    };
+  }, []);
+
   // Reset transform when image source changes.
   useEffect(() => {
+    cancelPreviewFrame();
+    liveTransformRef.current = { scale: LIGHTBOX_MIN_SCALE, x: 0, y: 0 };
     setScale(LIGHTBOX_MIN_SCALE);
     setOffset({ x: 0, y: 0 });
     setDimmed(isDarkTheme);
-  }, [src, isDarkTheme]);
+  }, [cancelPreviewFrame, src, isDarkTheme]);
 
   // Escape dismissal integrated with Lantern's key layer stack.
   useEffect(() => pushKeyLayer({ onEscape: onClose }), [onClose]);
@@ -435,63 +595,104 @@ export function ImageLightbox({
     applyScale(scaleRef.current * factor);
   }, [applyScale]);
 
-  const handlePointerDown = useCallback((event: ReactPointerEvent<HTMLImageElement>) => {
-    if (event.button !== 0 && event.pointerType === "mouse") return;
-    event.stopPropagation();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+  const handlePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const targetEl = event.target as Element | null;
+    if (targetEl?.closest?.("[data-lantern-lightbox-controls='1'], [data-lantern-lightbox-caption='1']")) {
+      return;
+    }
+    if (event.pointerType === "mouse") {
+      if (event.button !== 0) return;
+      if (event.target !== imgRef.current) {
+        movedDuringGestureRef.current = false;
+        return;
+      }
+    }
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    movedDuringGestureRef.current = false;
+    if (pointersRef.current.size === 1) {
+      movedDuringGestureRef.current = false;
+    }
 
     if (pointersRef.current.size === 2) {
-      const pts = Array.from(pointersRef.current.values());
+      const entries = Array.from(pointersRef.current.entries());
+      for (const [id] of entries) {
+        try {
+          event.currentTarget.setPointerCapture?.(id);
+        } catch {
+          // Ignore synthetic or already-released pointers.
+        }
+      }
+      const pts = entries.map(([, pt]) => pt);
       const distance = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+      const current = liveTransformRef.current;
+      // Measure the image's layout center once at pinch start — never during move.
+      const imgRect = imgRef.current?.getBoundingClientRect();
+      const centerX = imgRect && imgRect.width > 0
+        ? imgRect.left + imgRect.width / 2 - current.x
+        : (typeof window !== "undefined" ? window.innerWidth / 2 : 0);
+      const centerY = imgRect && imgRect.height > 0
+        ? imgRect.top + imgRect.height / 2 - current.y
+        : (typeof window !== "undefined" ? window.innerHeight / 2 : 0);
+
       pinchStartRef.current = {
         distance,
-        scale: scaleRef.current,
+        scale: current.scale,
         midX: (pts[0].x + pts[1].x) / 2,
         midY: (pts[0].y + pts[1].y) / 2,
-        offsetX: offsetRef.current.x,
-        offsetY: offsetRef.current.y,
+        offsetX: current.x,
+        offsetY: current.y,
+        centerX,
+        centerY,
       };
       dragStartRef.current = null;
-      setDragging(false);
+      movedDuringGestureRef.current = true;
+      const img = imgRef.current;
+      if (img) {
+        img.style.transition = "none";
+        img.style.willChange = "transform";
+      }
       return;
     }
 
-    if (scaleRef.current > LIGHTBOX_MIN_SCALE + 0.01) {
+    if (liveTransformRef.current.scale > LIGHTBOX_MIN_SCALE + 0.01) {
       dragStartRef.current = {
         pointerId: event.pointerId,
+        pointerType: event.pointerType,
         x: event.clientX,
         y: event.clientY,
-        offsetX: offsetRef.current.x,
-        offsetY: offsetRef.current.y,
+        offsetX: liveTransformRef.current.x,
+        offsetY: liveTransformRef.current.y,
+        captured: false,
       };
-      setDragging(true);
+      if (event.pointerType === "mouse") {
+        setDragging(true);
+      }
     }
   }, []);
 
-  const handlePointerMove = useCallback((event: ReactPointerEvent<HTMLImageElement>) => {
+  const handlePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (!pointersRef.current.has(event.pointerId)) return;
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
 
     if (pointersRef.current.size === 2 && pinchStartRef.current) {
       const pts = Array.from(pointersRef.current.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-      const midX = (pts[0].x + pts[1].x) / 2;
-      const midY = (pts[0].y + pts[1].y) / 2;
-      const nextScale = clampLightboxScale(
-        pinchStartRef.current.scale * (dist / pinchStartRef.current.distance),
-      );
+      const currentDistance = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+      const currentMidX = (pts[0].x + pts[1].x) / 2;
+      const currentMidY = (pts[0].y + pts[1].y) / 2;
+      const start = pinchStartRef.current;
       movedDuringGestureRef.current = true;
-      setScale(nextScale);
-      if (nextScale <= LIGHTBOX_MIN_SCALE + 0.01) {
-        setOffset({ x: 0, y: 0 });
-      } else {
-        setOffset({
-          x: pinchStartRef.current.offsetX + (midX - pinchStartRef.current.midX),
-          y: pinchStartRef.current.offsetY + (midY - pinchStartRef.current.midY),
-        });
-      }
+      schedulePreviewTransform(computeLightboxPinchTransform({
+        startScale: start.scale,
+        startOffsetX: start.offsetX,
+        startOffsetY: start.offsetY,
+        startDistance: start.distance,
+        currentDistance,
+        startMidX: start.midX,
+        startMidY: start.midY,
+        currentMidX,
+        currentMidY,
+        centerX: start.centerX,
+        centerY: start.centerY,
+      }));
       return;
     }
 
@@ -499,26 +700,62 @@ export function ImageLightbox({
     if (drag && drag.pointerId === event.pointerId) {
       const dx = event.clientX - drag.x;
       const dy = event.clientY - drag.y;
-      if (Math.hypot(dx, dy) > 3) movedDuringGestureRef.current = true;
-      setOffset({
+      if (Math.hypot(dx, dy) > 3) {
+        movedDuringGestureRef.current = true;
+        if (!drag.captured) {
+          drag.captured = true;
+          try {
+            event.currentTarget.setPointerCapture?.(event.pointerId);
+          } catch {
+            // Ignore synthetic pointers.
+          }
+        }
+      }
+      schedulePreviewTransform({
+        scale: liveTransformRef.current.scale,
         x: drag.offsetX + dx,
         y: drag.offsetY + dy,
       });
     }
-  }, []);
+  }, [schedulePreviewTransform]);
 
-  const handlePointerUpOrCancel = useCallback((event: ReactPointerEvent<HTMLImageElement>) => {
+  const handlePointerUpOrCancel = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!pointersRef.current.has(event.pointerId)) return;
     pointersRef.current.delete(event.pointerId);
-    if (pointersRef.current.size < 2) {
+
+    const wasPinching = pinchStartRef.current !== null;
+    if (wasPinching && pointersRef.current.size < 2) {
       pinchStartRef.current = null;
+      commitLiveTransform();
+      if (pointersRef.current.size === 1 && liveTransformRef.current.scale > LIGHTBOX_MIN_SCALE + 0.01) {
+        const [[remainingId, remainingPt]] = Array.from(pointersRef.current.entries());
+        dragStartRef.current = {
+          pointerId: remainingId,
+          pointerType: event.pointerType,
+          x: remainingPt.x,
+          y: remainingPt.y,
+          offsetX: liveTransformRef.current.x,
+          offsetY: liveTransformRef.current.y,
+          captured: false,
+        };
+      }
+      if (dragging) setDragging(false);
+      return;
     }
+
     if (dragStartRef.current?.pointerId === event.pointerId) {
+      const wasMouse = dragStartRef.current.pointerType === "mouse";
       dragStartRef.current = null;
-      setDragging(false);
+      if (movedDuringGestureRef.current) {
+        commitLiveTransform();
+      }
+      if (wasMouse) setDragging(false);
     }
+
     if (
       event.type === "pointerup"
       && event.pointerType === "touch"
+      && event.target === imgRef.current
       && !movedDuringGestureRef.current
       && pointersRef.current.size === 0
     ) {
@@ -535,7 +772,7 @@ export function ImageLightbox({
         lastTapRef.current = { time: now, x: event.clientX, y: event.clientY };
       }
     }
-  }, [toggleDoubleZoom]);
+  }, [commitLiveTransform, dragging, toggleDoubleZoom]);
 
   const handleImageDoubleClick = useCallback((event: ReactMouseEvent<HTMLImageElement>) => {
     event.stopPropagation();
@@ -552,7 +789,7 @@ export function ImageLightbox({
 
   const imageFilter = resolveLightboxImageFilter(isDarkTheme, dimmed, darkMediaKind);
   const imageStyle: CSSProperties = {
-    transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+    transform: formatLightboxTransform({ scale, x: offset.x, y: offset.y }),
     transformOrigin: "center center",
     filter: imageFilter,
     touchAction: "none",
@@ -562,12 +799,17 @@ export function ImageLightbox({
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-label={caption || alt || labels.close}
       data-lantern-lightbox="1"
-      className="fixed inset-0 z-(--layer-dialog) flex flex-col items-center justify-center select-none"
+      className="fixed inset-0 z-(--layer-dialog) flex flex-col items-center justify-center select-none touch-none"
       onWheel={handleWheel}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUpOrCancel}
+      onPointerCancel={handlePointerUpOrCancel}
     >
       {/* Separate scrim so backdrop clicks dismiss cleanly without swallowing toolbar clicks */}
       <div
@@ -578,6 +820,7 @@ export function ImageLightbox({
 
       {/* Top-right floating controls */}
       <div
+        data-lantern-lightbox-controls="1"
         className="fixed top-4 right-4 z-20 flex items-center gap-1.5"
         onClick={(e) => e.stopPropagation()}
       >
@@ -651,16 +894,13 @@ export function ImageLightbox({
         onClick={handleBackdropClick}
       >
         <img
+          ref={imgRef}
           src={src}
           alt={alt ?? caption ?? ""}
           draggable={false}
           style={imageStyle}
           onClick={(e) => e.stopPropagation()}
           onDoubleClick={handleImageDoubleClick}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUpOrCancel}
-          onPointerCancel={handlePointerUpOrCancel}
           className={[
             "max-h-[80vh] max-w-[90vw] object-contain rounded-item shadow-context",
             dragging ? "cursor-grabbing" : scale > LIGHTBOX_MIN_SCALE + 0.05 ? "cursor-grab" : "cursor-zoom-in",
