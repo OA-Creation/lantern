@@ -58,6 +58,33 @@ export const shouldUseNativeScrollSnap = ({
     return true
 }
 
+// LANTERN: Experimental M1 Day 4 native UIKit 120Hz page-turn overlay prototype
+// (default OFF, iPhone-only via `native-overlay` attr + WebKit message handler).
+// Automatically falls back to the existing compositor paginator for unsupported
+// combinations: missing native bridge, scrolled flow, vertical writing, RTL,
+// `turn-style="curl"`, `!animated`, or `prefers-reduced-motion: reduce`.
+export const shouldUseNativePageTurnOverlay = ({
+    enabled = false,
+    bridgeAvailable = false,
+    scrolled = false,
+    vertical = false,
+    rtl = false,
+    animated = true,
+    turnStyle = 'cover',
+    reducedMotion = false,
+} = {}) => {
+    if (!enabled || !bridgeAvailable) return false
+    if (scrolled || vertical || rtl) return false
+    if (!animated || reducedMotion) return false
+    if (turnStyle === 'curl') return false
+    return true
+}
+
+export const resolveNativeOverlayPageKey = ({ index = -1, page = 1, pages = 0, stride = 0 } = {}) => {
+    if (!(index >= 0) || !(stride > 0) || !(pages > 0)) return ''
+    return `${index}:${page}:${pages}:${Math.trunc(stride)}`
+}
+
 export const resolveScrollSnapSettlement = ({
     scrollLeft = 0,
     stride = 0,
@@ -1675,7 +1702,7 @@ export class Paginator extends HTMLElement {
     static observedAttributes = [
         'flow', 'gap', 'margin',
         'max-inline-size', 'max-block-size', 'max-column-count',
-        'resize-dragging', 'turn-style', 'scroll-snap', 'animated',
+        'resize-dragging', 'turn-style', 'scroll-snap', 'native-overlay', 'animated',
     ]
     #root = this.attachShadow({ mode: 'closed' })
     #resizeTimeout = 0
@@ -1694,6 +1721,13 @@ export class Paginator extends HTMLElement {
     #snapProgrammaticAnim = false
     #snapExpectedOffset = null
     #snapIgnoreUntil = -Infinity
+    #nativeOverlayActive = false
+    #nativeOverlayToken = 0
+    #nativeOverlayPreviewDir = 0
+    #nativeOverlaySelecting = false
+    #nativeOverlayLastPageKey = ''
+    #nativeOverlayBridge = null
+    #nativeOverlayPending = null
     #pendingAfterScrollRaf = 0
     #pendingAfterScrollReason = null
     #sectionSrc = null
@@ -2440,6 +2474,13 @@ export class Paginator extends HTMLElement {
                     const hasRange = Boolean(sel && !sel.isCollapsed && sel.type === 'Range')
                     this.toggleAttribute('data-scroll-snap-selecting', hasRange)
                 }
+                if (this.#isNativeOverlayActive()) {
+                    const hasRange = Boolean(sel && !sel.isCollapsed && sel.type === 'Range')
+                    if (hasRange !== this.#nativeOverlaySelecting) {
+                        this.#nativeOverlaySelecting = hasRange
+                        this.#postNativeOverlay({ t: 'selection', active: hasRange })
+                    }
+                }
                 const range = this.#lastVisibleRange
                 if (!range) return
                 if (!sel?.rangeCount) return
@@ -2479,6 +2520,279 @@ export class Paginator extends HTMLElement {
             animated: this.hasAttribute('animated'),
             turnStyle: this.#turnStyle,
             reducedMotion: Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches),
+        })
+    }
+    #getNativeOverlayHandler() {
+        const handler = globalThis.webkit?.messageHandlers?.lanternPageTurn
+        return handler && typeof handler.postMessage === 'function' ? handler : null
+    }
+    #postNativeOverlay(payload) {
+        const handler = this.#getNativeOverlayHandler()
+        if (!handler) return false
+        try {
+            handler.postMessage(payload)
+            return true
+        } catch {
+            return false
+        }
+    }
+    #isNativeOverlayActive() {
+        return shouldUseNativePageTurnOverlay({
+            enabled: this.hasAttribute('native-overlay') && !this.hasAttribute('scroll-snap'),
+            bridgeAvailable: Boolean(this.#getNativeOverlayHandler()),
+            scrolled: this.scrolled,
+            vertical: this.#vertical,
+            rtl: this.#rtl,
+            animated: this.hasAttribute('animated'),
+            turnStyle: this.#turnStyle,
+            reducedMotion: Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches),
+        })
+    }
+    #measureNativeOverlayRect() {
+        const r = this.#container?.getBoundingClientRect?.()
+        if (!r || !(r.width > 1) || !(r.height > 1)) return null
+        return { x: r.left, y: r.top, width: r.width, height: r.height }
+    }
+    #buildNativeOverlaySnapshotMeta() {
+        const page = this.page
+        const pages = this.pages
+        const stride = this.size
+        const index = this.#index
+        const hasPrevSection = this.#adjacentIndex(-1) != null
+        const hasNextSection = this.#adjacentIndex(1) != null
+        const prevIsCrossChapter = page <= 1 && hasPrevSection
+        const nextIsCrossChapter = page >= pages - 2 && hasNextSection
+        const pageKey = resolveNativeOverlayPageKey({ index, page, pages, stride })
+        const prevKey = !prevIsCrossChapter && page > 1
+            ? resolveNativeOverlayPageKey({ index, page: page - 1, pages, stride })
+            : ''
+        const nextKey = !nextIsCrossChapter && page < pages - 2
+            ? resolveNativeOverlayPageKey({ index, page: page + 1, pages, stride })
+            : ''
+        const bgHex = this.#background?.style?.background
+            || this.#coverClip?.style?.background
+            || ''
+        return {
+            canPrev: !this.atStart,
+            canNext: !this.atEnd,
+            prevIsCrossChapter,
+            nextIsCrossChapter,
+            pageKey,
+            prevKey,
+            nextKey,
+            bgHex,
+            isDark: Boolean(this.#mediaQuery?.matches),
+        }
+    }
+    #clearNativeOverlayPreview() {
+        if (this.#nativeOverlayPreviewDir !== 0) {
+            this.#nativeOverlayPreviewDir = 0
+            if (this.#view?.element && this.#dragOffset === 0) {
+                this.#view.element.style.transform = ''
+            }
+        }
+    }
+    #resolvePendingNativeOverlayTurn(token = null) {
+        const pending = this.#nativeOverlayPending
+        if (!pending) return
+        if (token !== null && pending.token !== token) return
+        this.#nativeOverlayPending = null
+        if (pending.timer) clearTimeout(pending.timer)
+        pending.resolve()
+    }
+    #installNativeOverlayBridge() {
+        if (this.#nativeOverlayBridge && globalThis.__lanternPageTurnOverlay === this.#nativeOverlayBridge) {
+            return
+        }
+        const bridge = {
+            onPrepare: (token, dir) => this.#onNativeOverlayPrepare(token, dir),
+            onCommit: (token, dir) => { void this.#onNativeOverlayCommit(token, dir) },
+            onCancel: (token) => this.#onNativeOverlayCancel(token),
+        }
+        this.#nativeOverlayBridge = bridge
+        globalThis.__lanternPageTurnOverlay = bridge
+    }
+    #uninstallNativeOverlayBridge() {
+        if (this.#nativeOverlayBridge && globalThis.__lanternPageTurnOverlay === this.#nativeOverlayBridge) {
+            delete globalThis.__lanternPageTurnOverlay
+        }
+        this.#nativeOverlayBridge = null
+    }
+    #syncNativeOverlayMode() {
+        const active = this.#isNativeOverlayActive()
+        const changed = active !== this.#nativeOverlayActive
+        this.#nativeOverlayActive = active
+        this.toggleAttribute('data-native-overlay-active', active)
+        if (!active) {
+            this.#nativeOverlaySelecting = false
+            this.#nativeOverlayLastPageKey = ''
+            this.#clearNativeOverlayPreview()
+            this.#resolvePendingNativeOverlayTurn()
+            this.#uninstallNativeOverlayBridge()
+            if (changed) {
+                this.#postNativeOverlay({ t: 'config', enabled: false })
+            }
+        } else {
+            this.#teardownCoverMirror()
+            this.#installNativeOverlayBridge()
+            const meta = this.#buildNativeOverlaySnapshotMeta()
+            this.#nativeOverlayLastPageKey = meta.pageKey
+            this.#postNativeOverlay({
+                t: 'config',
+                enabled: true,
+                turnStyle: this.#turnStyle,
+                selectionActive: this.#nativeOverlaySelecting,
+                pageKey: meta.pageKey,
+                pageRect: this.#measureNativeOverlayRect(),
+                bgHex: meta.bgHex,
+                isDark: meta.isDark,
+            })
+        }
+        if (changed) {
+            this.#syncTouchAction()
+            if (!active && this.#needsCoverMirror() && !this.scrolled) {
+                this.#coverDirty = true
+                this.#scheduleCoverSync()
+            }
+            if (this.#view?.element) {
+                this.#view.element.style.willChange = !this.scrolled
+                    && !this.#scrollSnapActive
+                    && !active
+                    && this.#coarsePointer()
+                    ? 'transform'
+                    : ''
+            }
+        }
+    }
+    #teardownNativeOverlay() {
+        const wasActive = this.#nativeOverlayActive
+        this.#nativeOverlayActive = false
+        this.#nativeOverlaySelecting = false
+        this.#nativeOverlayLastPageKey = ''
+        this.#clearNativeOverlayPreview()
+        this.#resolvePendingNativeOverlayTurn()
+        this.#uninstallNativeOverlayBridge()
+        this.removeAttribute('data-native-overlay-active')
+        if (wasActive) {
+            this.#postNativeOverlay({ t: 'config', enabled: false })
+        }
+    }
+    #onNativeOverlayPrepare(token, dir) {
+        if (!this.#isNativeOverlayActive() || !this.#view?.element || this.#locked) return
+        const step = dir >= 0 ? 1 : -1
+        const stride = this.size
+        if (!(stride > 0)) return
+        const targetPage = this.page + step
+        if (targetPage <= 0 || targetPage >= this.pages - 1) return
+        this.#nativeOverlayPreviewDir = step
+        this.#view.element.style.transform = `translate3d(${-step * stride}px, 0, 0)`
+        const targetKey = resolveNativeOverlayPageKey({
+            index: this.#index,
+            page: targetPage,
+            pages: this.pages,
+            stride,
+        })
+        requestAnimationFrame(() => {
+            if (!this.#isNativeOverlayActive() || this.#nativeOverlayPreviewDir !== step) return
+            this.#postNativeOverlay({
+                t: 'neighborReady',
+                token,
+                targetKey,
+                pageRect: this.#measureNativeOverlayRect(),
+            })
+        })
+    }
+    #onNativeOverlayCancel(token) {
+        this.#clearNativeOverlayPreview()
+        this.#postNativeOverlay({ t: 'cancelled', token })
+        this.#resolvePendingNativeOverlayTurn(token)
+    }
+    async #onNativeOverlayCommit(token, dir) {
+        const step = dir >= 0 ? 1 : -1
+        this.#clearNativeOverlayPreview()
+        if (!this.#view) {
+            this.#postNativeOverlay({ t: 'landed', token, pageKey: '' })
+            this.#resolvePendingNativeOverlayTurn(token)
+            return
+        }
+        await this.#turnQueue.run(async () => {
+            this.#locked = true
+            try {
+                const stride = this.size
+                const pages = this.pages
+                const targetPage = this.page + step
+                if (targetPage <= 0 || targetPage >= pages - 1) {
+                    const nextIndex = this.#adjacentIndex(step)
+                    if (nextIndex != null) {
+                        await this.#goTo({
+                            index: nextIndex,
+                            anchor: step < 0 ? () => 1 : () => 0,
+                        })
+                    }
+                } else if (stride > 0) {
+                    const targetOffset = Math.round(targetPage * stride)
+                    this.#writeScrollOffset(targetOffset)
+                    this.#scrollBounds = [targetOffset, this.atStart ? 0 : stride, this.atEnd ? 0 : stride]
+                    this.#scheduleAfterScroll('snap')
+                }
+            } finally {
+                this.#locked = false
+            }
+        })
+        const finish = () => {
+            const meta = this.#buildNativeOverlaySnapshotMeta()
+            this.#nativeOverlayLastPageKey = meta.pageKey
+            this.#postNativeOverlay({
+                t: 'landed',
+                token,
+                pageKey: meta.pageKey,
+                pageRect: this.#measureNativeOverlayRect(),
+            })
+            this.#resolvePendingNativeOverlayTurn(token)
+        }
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(finish)
+        } else {
+            finish()
+        }
+    }
+    #requestNativeOverlayTurn(dir) {
+        const step = dir >= 0 ? 1 : -1
+        if ((step < 0 && this.atStart) || (step > 0 && this.atEnd)) {
+            return Promise.resolve()
+        }
+        const rect = this.#measureNativeOverlayRect()
+        if (!rect) return null
+        const token = ++this.#nativeOverlayToken
+        const meta = this.#buildNativeOverlaySnapshotMeta()
+        this.#resolvePendingNativeOverlayTurn()
+        return new Promise(resolve => {
+            let settled = false
+            const done = () => {
+                if (settled) return
+                settled = true
+                resolve()
+            }
+            const timer = setTimeout(() => {
+                if (this.#nativeOverlayPending?.token !== token) return
+                this.#nativeOverlayPending = null
+                // Fallback if native side never invokes `onCommit`.
+                void this.#onNativeOverlayCommit(token, step).finally(done)
+            }, 650)
+            this.#nativeOverlayPending = { token, timer, resolve: done }
+            const sent = this.#postNativeOverlay({
+                t: 'turn',
+                token,
+                dir: step,
+                turnStyle: this.#turnStyle,
+                pageRect: rect,
+                ...meta,
+            })
+            if (!sent) {
+                clearTimeout(timer)
+                this.#nativeOverlayPending = null
+                void this.#onNativeOverlayCommit(token, step).finally(done)
+            }
         })
     }
     #clearSnapSettleTimer() {
@@ -2653,7 +2967,7 @@ export class Paginator extends HTMLElement {
         }
     }
     #needsCoverMirror() {
-        if (this.#isScrollSnapActive()) return false
+        if (this.#isScrollSnapActive() || this.#isNativeOverlayActive()) return false
         const style = this.#turnStyle
         return style === 'cover' || style === 'curl'
     }
@@ -3291,12 +3605,14 @@ export class Paginator extends HTMLElement {
             case 'flow':
                 this.#syncTouchAction()
                 this.#syncScrollSnapMode()
+                this.#syncNativeOverlayMode()
                 this.render()
                 break
             case 'turn-style':
                 this.#settleScrollAnim?.()
                 this.#clearDragTransform()
                 this.#syncScrollSnapMode()
+                this.#syncNativeOverlayMode()
                 if (this.#turnStyle !== 'curl') this.#teardownCurlBleedMirror()
                 if (this.#needsCoverMirror()) {
                     this.#coverDirty = true
@@ -3308,12 +3624,23 @@ export class Paginator extends HTMLElement {
                 this.#settleScrollAnim?.()
                 this.#clearDragTransform()
                 this.#syncScrollSnapMode()
+                this.#syncNativeOverlayMode()
+                break
+            case 'native-overlay':
+                this.#settleScrollAnim?.()
+                this.#clearDragTransform()
+                this.#syncNativeOverlayMode()
                 break
             case 'animated':
                 if (this.hasAttribute('scroll-snap') || this.#scrollSnapActive) {
                     this.#settleScrollAnim?.()
                     this.#clearDragTransform()
                     this.#syncScrollSnapMode()
+                }
+                if (this.hasAttribute('native-overlay') || this.#nativeOverlayActive) {
+                    this.#settleScrollAnim?.()
+                    this.#clearDragTransform()
+                    this.#syncNativeOverlayMode()
                 }
                 break
             case 'gap':
@@ -3403,6 +3730,7 @@ export class Paginator extends HTMLElement {
         if (flow === 'scrolled') {
             this.#lockedStride = 0
             this.#syncScrollSnapMode()
+            this.#syncNativeOverlayMode()
             this.#container.style.width = ''
             this.#container.style.height = ''
             this.#container.style.marginInline = ''
@@ -3451,6 +3779,18 @@ export class Paginator extends HTMLElement {
             this.#container.style.overflowY = 'hidden'
             this.#syncOverlayLayerBoxes(width, height)
             this.#syncScrollSnapMode()
+            this.#syncNativeOverlayMode()
+            if (this.#nativeOverlayActive) {
+                this.#postNativeOverlay({
+                    t: 'invalidateCache',
+                    pageKey: resolveNativeOverlayPageKey({
+                        index: this.#index,
+                        page: this.page,
+                        pages: this.pages,
+                        stride,
+                    }),
+                })
+            }
         } else {
             this.#lockedStride = 0
         }
@@ -3589,6 +3929,10 @@ export class Paginator extends HTMLElement {
         this.#snapTouchActive = false
         this.#snapScrollDirty = false
         this.removeAttribute('data-scroll-snap-selecting')
+        if (this.#nativeOverlayActive) {
+            this.#clearNativeOverlayPreview()
+            this.#postNativeOverlay({ t: 'touchDisarm' })
+        }
         const hadActiveAnim = Boolean(this.#settleScrollAnim)
         const hadDrag = this.#touchScrolled || this.#dragOffset !== 0 || this.#pendingDragOffset !== null
         this.#touchScrolled = false
@@ -4072,6 +4416,9 @@ export class Paginator extends HTMLElement {
     #onTouchStart(e) {
         if (e.touches.length > 1) {
             if (this.#touchState) this.#touchState.pinched = true
+            if (this.#isNativeOverlayActive()) {
+                this.#postNativeOverlay({ t: 'touchDisarm' })
+            }
             if (!this.scrolled) this.#cancelTouchDrag()
             return
         }
@@ -4079,6 +4426,46 @@ export class Paginator extends HTMLElement {
         if (!touch) return
         const sel = this.#view?.document?.getSelection?.()
         const selecting = Boolean(sel && !sel.isCollapsed)
+        if (this.#isNativeOverlayActive()) {
+            const pinched = isViewportZoomed(globalThis.visualViewport?.scale)
+            if (!selecting && !pinched && !this.#locked) {
+                const rect = this.#measureNativeOverlayRect()
+                if (rect) {
+                    const token = ++this.#nativeOverlayToken
+                    const meta = this.#buildNativeOverlaySnapshotMeta()
+                    this.#postNativeOverlay({
+                        t: 'touchArm',
+                        token,
+                        turnStyle: this.#turnStyle,
+                        pageRect: rect,
+                        ...meta,
+                    })
+                }
+            } else {
+                this.#postNativeOverlay({ t: 'touchDisarm' })
+            }
+            this.#touchState = {
+                id: touch.identifier,
+                startX: touch.screenX,
+                startY: touch.screenY,
+                x: touch.screenX, y: touch.screenY,
+                t: e.timeStamp,
+                vx: 0, vy: 0,
+                axisLock: null,
+                selecting,
+                pinched,
+                startPage: this.page,
+                nativeOverlay: true,
+            }
+            return
+        }
+        if (this.#isNativeOverlayActive()) {
+            const state = this.#touchState
+            if (e?.touches?.length > 0 && state && Array.from(e.touches).some(t => t.identifier === state.id)) return
+            this.#touchScrolled = false
+            this.#touchState = null
+            return
+        }
         if (this.#isScrollSnapActive()) {
             this.#settleScrollAnim?.()
             this.#clearSnapSettleTimer()
@@ -4131,6 +4518,7 @@ export class Paginator extends HTMLElement {
         if (!shouldBlockReflowPinch({ coarsePointer: isCoarseTouchPointer(), isGestureEvent: true })) return
         if (e.cancelable) e.preventDefault()
         if (this.#touchState) this.#touchState.pinched = true
+        if (this.#isNativeOverlayActive()) this.#postNativeOverlay({ t: 'touchDisarm' })
         if (!this.scrolled) this.#cancelTouchDrag()
     }
     #onTouchMove(e) {
@@ -4138,12 +4526,14 @@ export class Paginator extends HTMLElement {
         const touchCount = e.touches?.length ?? 0
         if (touchCount > 1) {
             if (state) state.pinched = true
+            if (this.#isNativeOverlayActive()) this.#postNativeOverlay({ t: 'touchDisarm' })
             if (!this.scrolled) this.#cancelTouchDrag()
             return
         }
         if (!state || state.pinched || state.selecting || state.axisLock === 'cross') return
         if (isViewportZoomed(globalThis.visualViewport?.scale)) {
             state.pinched = true
+            if (this.#isNativeOverlayActive()) this.#postNativeOverlay({ t: 'touchDisarm' })
             if (!this.scrolled) this.#cancelTouchDrag()
             return
         }
@@ -4158,10 +4548,10 @@ export class Paginator extends HTMLElement {
             }
             return
         }
-        // LANTERN: when experimental CSS `scroll-snap` is active, the browser's
-        // UI-process compositor drives horizontal scrolling at 120Hz directly;
+        // LANTERN: when experimental CSS `scroll-snap` or iOS native UIKit
+        // `PageTurnOverlay` is active, the UI process drives 120Hz dragging;
         // JS performs zero per-frame touchmove work.
-        if (this.#isScrollSnapActive()) return
+        if (this.#isScrollSnapActive() || this.#isNativeOverlayActive()) return
         // LANTERN: non-slide animations (cover/book/vertical/fade/none) are
         // driven by `useReaderInteractions`'s swipe tracker + `page-turn-transition`;
         // running paginator drag on top of them causes double turns and fighting
@@ -4216,6 +4606,13 @@ export class Paginator extends HTMLElement {
             this.#touchState = null
             return
         }
+        if (this.#isNativeOverlayActive()) {
+            const state = this.#touchState
+            if (e?.touches?.length > 0 && state && Array.from(e.touches).some(t => t.identifier === state.id)) return
+            this.#touchScrolled = false
+            this.#touchState = null
+            return
+        }
         if (this.#isScrollSnapActive()) {
             const state = this.#touchState
             if (e?.touches?.length > 0 && state && Array.from(e.touches).some(t => t.identifier === state.id)) return
@@ -4259,6 +4656,12 @@ export class Paginator extends HTMLElement {
         if (this.scrolled) {
             this.#touchScrolled = false
             this.#touchState = null
+            return
+        }
+        if (this.#isNativeOverlayActive()) {
+            this.#touchScrolled = false
+            this.#touchState = null
+            this.#postNativeOverlay({ t: 'touchDisarm' })
             return
         }
         if (this.#isScrollSnapActive()) {
@@ -4687,6 +5090,22 @@ export class Paginator extends HTMLElement {
             detail.size = 1
         }
         this.#lastRelocate = { index, pages: this.pages, page: this.page }
+        if (this.#nativeOverlayActive) {
+            const meta = this.#buildNativeOverlaySnapshotMeta()
+            if (meta.pageKey && meta.pageKey !== this.#nativeOverlayLastPageKey) {
+                this.#nativeOverlayLastPageKey = meta.pageKey
+                this.#postNativeOverlay({
+                    t: 'config',
+                    enabled: true,
+                    turnStyle: this.#turnStyle,
+                    selectionActive: this.#nativeOverlaySelecting,
+                    pageKey: meta.pageKey,
+                    pageRect: this.#measureNativeOverlayRect(),
+                    bgHex: meta.bgHex,
+                    isDark: meta.isDark,
+                })
+            }
+        }
         if (this.#curlMarginalHold) this.#curlMarginalHold.relocated = true
         this.dispatchEvent(new CustomEvent('relocate', { detail }))
     }
@@ -4726,6 +5145,12 @@ export class Paginator extends HTMLElement {
         }
         this.#index = index
         this.removeAttribute('data-scroll-snap-selecting')
+        if (this.#nativeOverlaySelecting) {
+            this.#nativeOverlaySelecting = false
+            if (this.#nativeOverlayActive) {
+                this.#postNativeOverlay({ t: 'selection', active: false })
+            }
+        }
         this.#syncSnapTrack()
         const target = anchorTarget(anchor, this.#view.document, error =>
             this.dispatchEvent(new CustomEvent('stale-anchor', { detail: { index, error } })))
@@ -4788,6 +5213,10 @@ export class Paginator extends HTMLElement {
             if (this.sections[index]?.linear !== 'no') return index
     }
     async #turnPage(dir, distance) {
+        if (!this.scrolled && distance == null && this.#isNativeOverlayActive()) {
+            const turnPromise = this.#requestNativeOverlayTurn(dir)
+            if (turnPromise) return turnPromise
+        }
         return this.#turnQueue.run(async () => {
             this.#locked = true
             try {
@@ -4857,6 +5286,23 @@ export class Paginator extends HTMLElement {
             this.#refreshCurlPalette(bg)
             this.#coverDirty = true
             this.#scheduleCoverSync()
+            if (this.#nativeOverlayActive) {
+                const meta = this.#buildNativeOverlaySnapshotMeta()
+                this.#postNativeOverlay({
+                    t: 'invalidateCache',
+                    pageKey: meta.pageKey,
+                })
+                this.#postNativeOverlay({
+                    t: 'config',
+                    enabled: true,
+                    turnStyle: this.#turnStyle,
+                    selectionActive: this.#nativeOverlaySelecting,
+                    pageKey: meta.pageKey,
+                    pageRect: this.#measureNativeOverlayRect(),
+                    bgHex: meta.bgHex,
+                    isDark: meta.isDark,
+                })
+            }
         })
 
         // needed because the resize observer doesn't work in Firefox
@@ -4871,6 +5317,7 @@ export class Paginator extends HTMLElement {
         this.#flushPendingAfterScroll()
         this.#clearDragTransform()
         this.#teardownSnapTrack()
+        this.#teardownNativeOverlay()
         this.removeAttribute('data-scroll-snap-active')
         this.removeAttribute('data-scroll-snap-selecting')
         this.#teardownCoverMirror()
