@@ -830,6 +830,7 @@ async fn run_pipeline(
                     &conn,
                     &question.book,
                     &effective_lexical,
+                    rewrite.lexical_weight(),
                     &weighted_vectors,
                     pool,
                     None,

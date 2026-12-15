@@ -112,9 +112,9 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
         lexical_query = retrieval_queries(question, &alias_resolution).1;
         on_aliases(&alias_resolution);
     }
-    let effective_lexical_query = match active_rewrite.as_ref() {
-        Some(rw) => rw.fts_query_text(&lexical_query),
-        None => lexical_query,
+    let (effective_lexical_query, lexical_weight) = match active_rewrite.as_ref() {
+        Some(rw) => (rw.fts_query_text(&lexical_query), rw.lexical_weight()),
+        None => (lexical_query, grounding::query_rewrite::WEIGHT_LEXICAL),
     };
     let db = db.clone();
     let book_id = book_id.to_string();
@@ -127,10 +127,11 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
             return grounding::retrieve::retrieve_all(&conn, &book_id, cutoff);
         }
         if let Some(weighted_vectors) = weighted_vectors {
-            match grounding::query_rewrite::hybrid_retrieve_multi(
+            match grounding::query_rewrite::hybrid_retrieve_multi_with_lexical_weight(
                 &conn,
                 &book_id,
                 &effective_lexical_query,
+                lexical_weight,
                 &weighted_vectors,
                 budget,
                 cutoff,

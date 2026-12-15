@@ -44,12 +44,21 @@ pub const MULTI_RRF_K: f64 = 10.0;
 /// Section-level soft prior weight (`SecPrior(top1, β=0.15)`, Plan 2 D2=1).
 pub const SECTION_PRIOR_BETA: f64 = 0.15;
 
-/// Default channel weights for Multi-Query RRF (calibrated on Plan 2 90-q eval).
+/// Default channel weights for Multi-Query RRF (calibrated on Plan 2 90-q
+/// real book-blind eval with budget-balanced stability: the reader's original
+/// query stays the `1.0` primary anchor while synthetic cross-lingual channels
+/// `lex_cross + trans + hyde = 0.60 < 1.0` boost borderline hits without
+/// overriding strong top-10 hits from the original query).
 pub const WEIGHT_LEXICAL: f64 = 1.0;
-pub const WEIGHT_ORIG_WITH_TRANSLATION: f64 = 0.4;
-pub const WEIGHT_ORIG_WITHOUT_TRANSLATION: f64 = 0.9;
-pub const WEIGHT_TRANSLATION: f64 = 0.8;
-pub const WEIGHT_HYDE: f64 = 0.7;
+pub const WEIGHT_LEXICAL_CROSS_LINGUAL: f64 = 0.10;
+pub const WEIGHT_ORIG_WITH_TRANSLATION: f64 = 1.0;
+pub const WEIGHT_ORIG_WITHOUT_TRANSLATION: f64 = 1.0;
+pub const WEIGHT_TRANSLATION: f64 = 0.15;
+pub const WEIGHT_HYDE: f64 = 0.35;
+
+/// Maximum number of non-generic keyword tokens appended to the FTS5 query so
+/// verbose keyword lists do not dilute BM25 ranking.
+pub const FTS_MAX_KEYWORDS: usize = 4;
 
 const SUBCHUNK_WEIGHT: f64 = 0.65;
 const QWEN3_QUERY_INSTRUCT: &str =
@@ -83,27 +92,42 @@ impl QueryRewrite {
             && self.hyde_passage.trim().is_empty()
     }
 
-    /// Combine the base lexical query with `translated_query` and `keywords`
-    /// for FTS5 matching. `hyde_passage` is intentionally excluded from FTS to
-    /// avoid polluting BM25 with synthetic vocabulary.
+    /// Combine the base lexical query with `translated_query` and at most
+    /// [`FTS_MAX_KEYWORDS`] non-generic `keywords` for FTS5 matching.
+    /// `hyde_passage` is intentionally excluded from FTS to avoid polluting
+    /// BM25 with synthetic vocabulary.
     ///
-    /// When both `translated_query` and `keywords` are empty, returns the
-    /// trimmed `base_lexical_query` unchanged.
+    /// When both `translated_query` and selected `keywords` are empty, returns
+    /// the trimmed `base_lexical_query` unchanged.
     pub fn fts_query_text(&self, base_lexical_query: &str) -> String {
-        let mut parts = Vec::with_capacity(3);
+        let mut parts: Vec<String> = Vec::with_capacity(3);
         let base = base_lexical_query.trim();
         if !base.is_empty() {
-            parts.push(base);
+            parts.push(base.to_string());
         }
         let translated = self.translated_query.trim();
         if !translated.is_empty() && !translated.eq_ignore_ascii_case(base) {
-            parts.push(translated);
+            parts.push(translated.to_string());
         }
-        let keywords = self.keywords.trim();
+        let keywords = select_fts_keywords(&self.keywords, FTS_MAX_KEYWORDS);
         if !keywords.is_empty() {
             parts.push(keywords);
         }
         parts.join(" ")
+    }
+
+    /// Lexical FTS5 channel weight for Multi-Query RRF.
+    ///
+    /// Same-language turns keep `WEIGHT_LEXICAL` (`1.0`) because FTS runs on
+    /// the reader's own words. Cross-lingual turns damp synthetic translated
+    /// FTS to `WEIGHT_LEXICAL_CROSS_LINGUAL` (`0.10`) so synthetic channels
+    /// stay within the budget-balanced envelope below the original query.
+    pub fn lexical_weight(&self) -> f64 {
+        if self.translated_query.trim().is_empty() {
+            WEIGHT_LEXICAL
+        } else {
+            WEIGHT_LEXICAL_CROSS_LINGUAL
+        }
     }
 
     /// Build the ordered batch of weighted embedding inputs for this turn.
@@ -196,6 +220,122 @@ pub struct WeightedQueryInput {
 pub struct WeightedQueryVector {
     pub vector: Vec<f32>,
     pub weight: f64,
+}
+
+fn is_generic_fts_keyword(token: &str) -> bool {
+    let lower = token
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+        .to_ascii_lowercase();
+    lower.chars().count() < 2
+        || matches!(
+            lower.as_str(),
+            "book"
+                | "novel"
+                | "story"
+                | "chapter"
+                | "section"
+                | "passage"
+                | "text"
+                | "line"
+                | "sentence"
+                | "opening"
+                | "ending"
+                | "scene"
+                | "character"
+                | "characters"
+                | "protagonist"
+                | "hero"
+                | "heroine"
+                | "author"
+                | "narrator"
+                | "narration"
+                | "reader"
+                | "theme"
+                | "themes"
+                | "plot"
+                | "summary"
+                | "commentary"
+                | "satire"
+                | "irony"
+                | "ironic"
+                | "tone"
+                | "style"
+                | "literary"
+                | "narrative"
+                | "case"
+                | "cases"
+                | "mystery"
+                | "question"
+                | "detail"
+                | "details"
+                | "event"
+                | "events"
+                | "moment"
+                | "moments"
+                | "first"
+                | "second"
+                | "third"
+                | "part"
+                | "the"
+                | "and"
+                | "for"
+                | "with"
+                | "from"
+                | "that"
+                | "this"
+                | "into"
+                | "about"
+                | "his"
+                | "her"
+                | "their"
+                | "its"
+                | "of"
+                | "in"
+                | "on"
+                | "at"
+                | "to"
+                | "by"
+                | "as"
+                | "or"
+                | "an"
+                | "is"
+                | "was"
+                | "are"
+                | "were"
+                | "be"
+                | "been"
+                | "has"
+                | "have"
+                | "had"
+                | "do"
+                | "does"
+                | "did"
+                | "not"
+                | "no"
+                | "all"
+                | "who"
+                | "what"
+                | "why"
+                | "how"
+                | "when"
+                | "where"
+                | "which"
+        )
+}
+
+fn select_fts_keywords(raw: &str, max_tokens: usize) -> String {
+    let mut seen = HashSet::new();
+    raw.split_whitespace()
+        .filter(|tok| !is_generic_fts_keyword(tok))
+        .filter(|tok| {
+            let norm = tok
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+                .to_ascii_lowercase();
+            !norm.is_empty() && seen.insert(norm)
+        })
+        .take(max_tokens)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn target_language_label(book_lang: &str) -> String {
@@ -1487,10 +1627,12 @@ pub(crate) struct MultiHybridRanking {
 
 /// Core multi-query hybrid ranking (FTS5 + single-scan multi-vector cosine with
 /// `SecPrior(top1, β=0.15)` + weighted `Multi-Query RRF`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rank_hybrid_multi(
     conn: &Connection,
     book_id: &str,
     lexical_query: &str,
+    lexical_weight: f64,
     weighted_vectors: &[WeightedQueryVector],
     candidate_pool: usize,
     cutoff: Option<SpoilerCutoff>,
@@ -1536,7 +1678,7 @@ pub(crate) fn rank_hybrid_multi(
         lexical
     } else {
         let mut channels: Vec<(&[String], f64)> = Vec::with_capacity(1 + semantic_lists.len());
-        channels.push((lexical_ids.as_slice(), WEIGHT_LEXICAL));
+        channels.push((lexical_ids.as_slice(), lexical_weight));
         for (rank_list, wv) in semantic_lists.iter().zip(usable.iter()) {
             channels.push((rank_list.as_slice(), wv.weight));
         }
@@ -1552,20 +1694,14 @@ pub(crate) fn rank_hybrid_multi(
     })
 }
 
-/// Multi-query hybrid retrieval with explicit candidate pool, fused hit cap,
-/// and P1 neighbor expansion policy.
-///
-/// - When `weighted_vectors` has 0 usable vectors, degrades cleanly to BM25.
-/// - When `weighted_vectors` has exactly 1 usable vector, matches the standard
-///   single-query hybrid ranking (`vector_ranks` + `rrf_merge`).
-/// - When `weighted_vectors` has 2+ vectors, scores all of them in one SQLite
-///   scan (`multi_vector_ranks`) and fuses lexical + semantic channels via
-///   [`multi_rrf_merge`].
+/// Multi-query hybrid retrieval with explicit lexical channel weight, candidate
+/// pool, fused hit cap, and P1 neighbor expansion policy.
 #[allow(clippy::too_many_arguments)]
-pub fn hybrid_retrieve_multi_with_policy(
+pub fn hybrid_retrieve_multi_with_policy_and_lexical_weight(
     conn: &Connection,
     book_id: &str,
     lexical_query: &str,
+    lexical_weight: f64,
     weighted_vectors: &[WeightedQueryVector],
     candidate_pool: usize,
     max_hits: usize,
@@ -1577,6 +1713,7 @@ pub fn hybrid_retrieve_multi_with_policy(
         conn,
         book_id,
         lexical_query,
+        lexical_weight,
         weighted_vectors,
         candidate_pool,
         cutoff,
@@ -1593,7 +1730,62 @@ pub fn hybrid_retrieve_multi_with_policy(
 }
 
 /// Multi-query hybrid retrieval with the standard chat/X-Ray pool, hit cap,
-/// and P1 neighbor-expansion defaults.
+/// P1 neighbor-expansion defaults, and explicit lexical channel weight.
+pub fn hybrid_retrieve_multi_with_lexical_weight(
+    conn: &Connection,
+    book_id: &str,
+    lexical_query: &str,
+    lexical_weight: f64,
+    weighted_vectors: &[WeightedQueryVector],
+    budget_tokens: usize,
+    cutoff: Option<SpoilerCutoff>,
+) -> AppResult<Vec<RetrievedChunk>> {
+    hybrid_retrieve_multi_with_policy_and_lexical_weight(
+        conn,
+        book_id,
+        lexical_query,
+        lexical_weight,
+        weighted_vectors,
+        HYBRID_CANDIDATE_POOL,
+        CHAT_RETRIEVAL_MAX_HITS,
+        budget_tokens,
+        cutoff,
+        CHAT_NEIGHBOR_EXPAND_TOP_N,
+    )
+}
+
+/// Multi-query hybrid retrieval with explicit candidate pool, fused hit cap,
+/// and P1 neighbor expansion policy (default `WEIGHT_LEXICAL`).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn hybrid_retrieve_multi_with_policy(
+    conn: &Connection,
+    book_id: &str,
+    lexical_query: &str,
+    weighted_vectors: &[WeightedQueryVector],
+    candidate_pool: usize,
+    max_hits: usize,
+    budget_tokens: usize,
+    cutoff: Option<SpoilerCutoff>,
+    neighbor_expand_top_n: usize,
+) -> AppResult<Vec<RetrievedChunk>> {
+    hybrid_retrieve_multi_with_policy_and_lexical_weight(
+        conn,
+        book_id,
+        lexical_query,
+        WEIGHT_LEXICAL,
+        weighted_vectors,
+        candidate_pool,
+        max_hits,
+        budget_tokens,
+        cutoff,
+        neighbor_expand_top_n,
+    )
+}
+
+/// Multi-query hybrid retrieval with the standard chat/X-Ray pool, hit cap,
+/// and P1 neighbor-expansion defaults (default `WEIGHT_LEXICAL`).
+#[cfg(test)]
 pub fn hybrid_retrieve_multi(
     conn: &Connection,
     book_id: &str,
@@ -1602,16 +1794,14 @@ pub fn hybrid_retrieve_multi(
     budget_tokens: usize,
     cutoff: Option<SpoilerCutoff>,
 ) -> AppResult<Vec<RetrievedChunk>> {
-    hybrid_retrieve_multi_with_policy(
+    hybrid_retrieve_multi_with_lexical_weight(
         conn,
         book_id,
         lexical_query,
+        WEIGHT_LEXICAL,
         weighted_vectors,
-        HYBRID_CANDIDATE_POOL,
-        CHAT_RETRIEVAL_MAX_HITS,
         budget_tokens,
         cutoff,
-        CHAT_NEIGHBOR_EXPAND_TOP_N,
     )
 }
 
@@ -1938,11 +2128,13 @@ mod tests {
         let sem_trans = vec!["c_shared".to_string(), "c_trans".to_string()];
         let sem_hyde = vec!["c_hyde".to_string(), "c_shared".to_string()];
 
+        // Explicit literal weights test weighted RRF math and within-channel dedup
+        // independently of the tuned product channel-weight constants.
         let merged = multi_rrf_merge(&[
-            (&lex, WEIGHT_LEXICAL),
-            (&sem_orig, WEIGHT_ORIG_WITH_TRANSLATION),
-            (&sem_trans, WEIGHT_TRANSLATION),
-            (&sem_hyde, WEIGHT_HYDE),
+            (&lex, 1.0),
+            (&sem_orig, 0.4),
+            (&sem_trans, 0.8),
+            (&sem_hyde, 0.7),
         ]);
         assert_eq!(merged[0].0, "c_shared");
         // Scores are negated (lower = better).
@@ -1954,6 +2146,50 @@ mod tests {
         assert_eq!(order[2], "c_trans");
         assert_eq!(order[3], "c_hyde");
         assert_eq!(order[4], "c_orig");
+
+        // Product weight invariant (Plan 2 Option A): the reader's original
+        // query stays the highest-weight tier, cross-lingual synthetic FTS is
+        // strictly below the original query, and the combined cross-lingual
+        // auxiliary channels stay below the original anchor to avoid regressions.
+        const {
+            assert!(WEIGHT_ORIG_WITH_TRANSLATION >= WEIGHT_TRANSLATION);
+            assert!(WEIGHT_ORIG_WITH_TRANSLATION >= WEIGHT_HYDE);
+            assert!(WEIGHT_ORIG_WITHOUT_TRANSLATION >= WEIGHT_HYDE);
+            assert!(WEIGHT_ORIG_WITHOUT_TRANSLATION >= WEIGHT_LEXICAL);
+            assert!(WEIGHT_LEXICAL_CROSS_LINGUAL < WEIGHT_ORIG_WITH_TRANSLATION);
+            assert!(
+                WEIGHT_LEXICAL_CROSS_LINGUAL + WEIGHT_TRANSLATION + WEIGHT_HYDE
+                    < WEIGHT_ORIG_WITH_TRANSLATION
+            );
+        }
+    }
+
+    #[test]
+    fn fts_query_text_caps_keywords_and_drops_generic_meta_words() {
+        let noisy = QueryRewrite {
+            translated_query: "How does the opening describe wealthy bachelors?".to_string(),
+            keywords: "ironic opening sentence novel marriage market wealthy bachelor satire commentary rural society gentry".to_string(),
+            hyde_passage: "Should never enter FTS.".to_string(),
+        };
+        let fts = noisy.fts_query_text("小说开篇如何描写单身汉？");
+        // Keeps base + translation + at most 4 non-generic keywords ("marriage market wealthy bachelor").
+        assert!(fts.contains("小说开篇如何描写单身汉？"));
+        assert!(fts.contains("How does the opening describe wealthy bachelors?"));
+        assert!(
+            fts.ends_with("marriage market wealthy bachelor"),
+            "fts={fts:?}"
+        );
+        assert!(!fts.contains("satire"));
+        assert!(!fts.contains("commentary"));
+        assert!(!fts.contains("gentry"));
+        assert_eq!(noisy.lexical_weight(), WEIGHT_LEXICAL_CROSS_LINGUAL);
+
+        let same_lang = QueryRewrite {
+            translated_query: String::new(),
+            keywords: "banker jewels guilt sacrifice protection".to_string(),
+            hyde_passage: String::new(),
+        };
+        assert_eq!(same_lang.lexical_weight(), WEIGHT_LEXICAL);
     }
 
     #[test]

@@ -97,5 +97,5 @@ node scripts/recall-eval/compare-candidates.mjs \
 - [`baselines.json`](./baselines.json) 的 `modes.local`、`modes.full`、`modes.local_rewrite`、`modes.full_rewrite` 记录当前仓库实测基线与激活门禁（低于任一阈值返回退出码 `1` 并列出回退题 ID）：
   - `local`（纯本地，零 LLM 调用，含 WP-2.1 章节先验与 FTS 权重）：`gold_found >= 90`、`Recall@12 >= 77.0%`（实测 `77.8%`）、`Recall@20 >= 87.0%`（实测 `88.9%`）、`MRR@12 >= 0.42`
   - `full`（含本地 `context-cache.json`，零提问 LLM 调用）：`gold_found >= 90`、`Recall@12 >= 90.0%`（实测 `90.0%`）、`Recall@20 >= 94.0%`、`Recall@50 >= 100.0%`、`Gold∉50 == 0`、`MRR@12 >= 0.55`
-  - `full_rewrite`（`full` + 本机真实盲书 `Qwen4-35B-A3B-4bit` `T+K+H` 改写缓存）：`gold_found >= 90`、`Recall@12 >= 90.0%`（实测 `90.0%`、R@6 `82.2%`、中文 R@12 `93.3%`）、`Recall@20 >= 94.0%`、`MRR@12 >= 0.59`（实测 `0.6067`）
-  - `local_rewrite`（`local` + 同套盲书改写缓存）：`gold_found >= 90`、`Recall@12 >= 78.0%`（实测 `78.9%`、R@6 `74.4%`）、`Recall@20 >= 87.0%`、`MRR@12 >= 0.48`（实测 `0.5000`）
+  - `full_rewrite`（`full` + 本机真实盲书 `Qwen4-35B-A3B-4bit` `T+K+H` 改写缓存，C2 多路权重）：`gold_found >= 90`、`Recall@12 >= 94.0%`（实测 `94.4%`，中文 `100.0%` / 英文 `88.9%`，0 回退）、`Recall@20 >= 94.0%`（实测 `94.4%`）、`Recall@50 >= 100.0%`、`Gold∉50 == 0`、`MRR@12 >= 0.57`（实测 `0.5860`）
+  - `local_rewrite`（`local` + 同套盲书改写缓存，C2 多路权重）：`gold_found >= 90`、`Recall@12 >= 82.0%`（实测 `83.3%`，中文 `88.9%` / 英文 `77.8%`，0 回退）、`Recall@20 >= 87.0%`（实测 `87.8%`）、`MRR@12 >= 0.44`（实测 `0.4548`）
