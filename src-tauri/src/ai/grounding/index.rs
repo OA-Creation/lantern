@@ -849,6 +849,13 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
                AND chunk_id NOT IN (SELECT id FROM book_chunks WHERE book_id = ?1)",
             params![book_id],
         )?;
+        transaction.execute(
+            "DELETE FROM book_subchunk_embeddings WHERE book_id = ?1
+               AND (parent_chunk_id NOT IN (SELECT id FROM book_chunks WHERE book_id = ?1)
+                 OR (bridge_chunk_id IS NOT NULL
+                     AND bridge_chunk_id NOT IN (SELECT id FROM book_chunks WHERE book_id = ?1)))",
+            params![book_id],
+        )?;
         fill_missing_language(transaction, book_id, &chunks)?;
         transaction.execute(
             "UPDATE book_index_state SET source_sha256 = ?2, index_version = ?3, chunk_count = ?4,

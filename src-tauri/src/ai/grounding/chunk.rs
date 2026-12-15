@@ -312,6 +312,275 @@ pub fn chunk_sections(sections: Vec<SectionText>) -> Vec<ChunkDraft> {
     chunks
 }
 
+/// Target window, stride, and single-side bridge sizes for C4 parent-child and
+/// cross-chunk bridge subchunk embeddings (measured by `estimate_tokens`).
+pub const SUBCHUNK_WINDOW_TOKENS: usize = 160;
+pub const SUBCHUNK_STEP_TOKENS: usize = 105;
+pub const SUBCHUNK_BRIDGE_HALF_TOKENS: usize = 65;
+
+/// Cap a single non-CJK whitespace-free run so pathological tokens (e.g. long
+/// URLs) still allow sliding windows to advance cleanly.
+const MAX_NON_CJK_ATOM_BYTES: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ParentChunkInput<'a> {
+    pub id: &'a str,
+    pub section_index: i64,
+    pub text: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubchunkDraft {
+    pub parent_chunk_id: String,
+    pub bridge_chunk_id: Option<String>,
+    pub sub_index: i64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SubchunkAtom {
+    start: usize,
+    end: usize,
+    cum_cjk_start: usize,
+    cum_non_cjk_start: usize,
+    cum_cjk_end: usize,
+    cum_non_cjk_end: usize,
+}
+
+fn is_cjk_trailing_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '！'
+            | '？'
+            | '；'
+            | '：'
+            | '、'
+            | '·'
+            | '…'
+            | '—'
+            | '」'
+            | '』'
+            | '）'
+            | '】'
+            | '》'
+            | '〉'
+            | '〕'
+            | '｝'
+            | '”'
+            | '’'
+    )
+}
+
+fn tokenize_for_subchunks(normalized: &str) -> Vec<SubchunkAtom> {
+    let mut atoms: Vec<SubchunkAtom> = Vec::new();
+    let mut cjk_so_far = 0usize;
+    let mut non_cjk_so_far = 0usize;
+    let mut open_non_cjk: Option<SubchunkAtom> = None;
+
+    for (byte_idx, ch) in normalized.char_indices() {
+        let ch_len = ch.len_utf8();
+        let ch_end = byte_idx + ch_len;
+        let ch_is_cjk = is_cjk(ch);
+        let next_cjk = cjk_so_far + usize::from(ch_is_cjk);
+        let next_non_cjk = non_cjk_so_far + if ch_is_cjk { 0 } else { ch_len };
+
+        if ch.is_whitespace() {
+            if let Some(atom) = open_non_cjk.take() {
+                atoms.push(atom);
+            }
+        } else if ch_is_cjk {
+            if let Some(atom) = open_non_cjk.take() {
+                atoms.push(atom);
+            }
+            atoms.push(SubchunkAtom {
+                start: byte_idx,
+                end: ch_end,
+                cum_cjk_start: cjk_so_far,
+                cum_non_cjk_start: non_cjk_so_far,
+                cum_cjk_end: next_cjk,
+                cum_non_cjk_end: next_non_cjk,
+            });
+        } else if open_non_cjk.is_none()
+            && is_cjk_trailing_punct(ch)
+            && atoms
+                .last()
+                .is_some_and(|a| a.end == byte_idx && a.cum_cjk_end > a.cum_cjk_start)
+        {
+            if let Some(last) = atoms.last_mut() {
+                last.end = ch_end;
+                last.cum_cjk_end = next_cjk;
+                last.cum_non_cjk_end = next_non_cjk;
+            }
+        } else if let Some(atom) = open_non_cjk.as_mut() {
+            if ch_end - atom.start > MAX_NON_CJK_ATOM_BYTES {
+                let finished = *atom;
+                atoms.push(finished);
+                *atom = SubchunkAtom {
+                    start: byte_idx,
+                    end: ch_end,
+                    cum_cjk_start: cjk_so_far,
+                    cum_non_cjk_start: non_cjk_so_far,
+                    cum_cjk_end: next_cjk,
+                    cum_non_cjk_end: next_non_cjk,
+                };
+            } else {
+                atom.end = ch_end;
+                atom.cum_cjk_end = next_cjk;
+                atom.cum_non_cjk_end = next_non_cjk;
+            }
+        } else {
+            open_non_cjk = Some(SubchunkAtom {
+                start: byte_idx,
+                end: ch_end,
+                cum_cjk_start: cjk_so_far,
+                cum_non_cjk_start: non_cjk_so_far,
+                cum_cjk_end: next_cjk,
+                cum_non_cjk_end: next_non_cjk,
+            });
+        }
+
+        cjk_so_far = next_cjk;
+        non_cjk_so_far = next_non_cjk;
+    }
+
+    if let Some(atom) = open_non_cjk.take() {
+        atoms.push(atom);
+    }
+    atoms
+}
+
+fn slice_tokens(atoms: &[SubchunkAtom], start: usize, end: usize) -> usize {
+    let cjk = atoms[end].cum_cjk_end - atoms[start].cum_cjk_start;
+    let non_cjk = atoms[end].cum_non_cjk_end - atoms[start].cum_non_cjk_start;
+    cjk + non_cjk.div_ceil(4)
+}
+
+/// Build C4 intra-chunk sliding-window subchunks and same-section cross-chunk
+/// bridge subchunks from an ordered list of parent chunks.
+///
+/// Short parent chunks (`<= SUBCHUNK_WINDOW_TOKENS`) omit redundant intra-chunk
+/// subchunks because the parent vector already represents them at the same
+/// granularity, while still participating in cross-chunk bridges with adjacent
+/// same-section parents.
+pub fn build_subchunks(parents: &[ParentChunkInput<'_>]) -> Vec<SubchunkDraft> {
+    build_subchunks_with_params(
+        parents,
+        SUBCHUNK_WINDOW_TOKENS,
+        SUBCHUNK_STEP_TOKENS,
+        SUBCHUNK_BRIDGE_HALF_TOKENS,
+    )
+}
+
+fn build_subchunks_with_params(
+    parents: &[ParentChunkInput<'_>],
+    window_tokens: usize,
+    step_tokens: usize,
+    bridge_half_tokens: usize,
+) -> Vec<SubchunkDraft> {
+    let mut subchunks = Vec::new();
+    let prepared: Vec<(String, Vec<SubchunkAtom>)> = parents
+        .iter()
+        .map(|parent| {
+            let normalized = normalize_whitespace(parent.text);
+            let atoms = tokenize_for_subchunks(&normalized);
+            (normalized, atoms)
+        })
+        .collect();
+    let mut next_index_by_parent = vec![0_i64; parents.len()];
+
+    for (idx, parent) in parents.iter().enumerate() {
+        let (normalized, atoms) = &prepared[idx];
+        let n = atoms.len();
+        if n == 0 {
+            continue;
+        }
+        // Short parent chunks stay covered by their own parent vector.
+        if slice_tokens(atoms, 0, n - 1) <= window_tokens {
+            continue;
+        }
+        let mut start = 0usize;
+        let mut prev_start: Option<usize> = None;
+        loop {
+            let actual_start = if slice_tokens(atoms, start, n - 1) <= window_tokens {
+                let mut back = start;
+                while back > 0 && slice_tokens(atoms, back - 1, n - 1) <= window_tokens {
+                    back -= 1;
+                }
+                back
+            } else {
+                start
+            };
+            if prev_start.is_some_and(|prev| actual_start <= prev) {
+                break;
+            }
+            let mut end = actual_start;
+            while end + 1 < n && slice_tokens(atoms, actual_start, end + 1) <= window_tokens {
+                end += 1;
+            }
+            let sub_index = next_index_by_parent[idx];
+            next_index_by_parent[idx] += 1;
+            subchunks.push(SubchunkDraft {
+                parent_chunk_id: parent.id.to_string(),
+                bridge_chunk_id: None,
+                sub_index,
+                text: normalized[atoms[actual_start].start..atoms[end].end].to_string(),
+            });
+            prev_start = Some(actual_start);
+            if end + 1 >= n {
+                break;
+            }
+            let mut next_start = actual_start + 1;
+            while next_start < n && slice_tokens(atoms, actual_start, next_start - 1) < step_tokens
+            {
+                next_start += 1;
+            }
+            if next_start >= n {
+                break;
+            }
+            start = next_start;
+        }
+    }
+
+    for idx in 0..parents.len().saturating_sub(1) {
+        if parents[idx].section_index != parents[idx + 1].section_index {
+            continue;
+        }
+        let (left_norm, left_atoms) = &prepared[idx];
+        let (right_norm, right_atoms) = &prepared[idx + 1];
+        if left_atoms.is_empty() || right_atoms.is_empty() {
+            continue;
+        }
+        let mut left_start = left_atoms.len() - 1;
+        while left_start > 0
+            && slice_tokens(left_atoms, left_start - 1, left_atoms.len() - 1) <= bridge_half_tokens
+        {
+            left_start -= 1;
+        }
+        let left_text =
+            &left_norm[left_atoms[left_start].start..left_atoms[left_atoms.len() - 1].end];
+
+        let mut right_end = 0usize;
+        while right_end + 1 < right_atoms.len()
+            && slice_tokens(right_atoms, 0, right_end + 1) <= bridge_half_tokens
+        {
+            right_end += 1;
+        }
+        let right_text = &right_norm[right_atoms[0].start..right_atoms[right_end].end];
+
+        let sub_index = next_index_by_parent[idx];
+        next_index_by_parent[idx] += 1;
+        subchunks.push(SubchunkDraft {
+            parent_chunk_id: parents[idx].id.to_string(),
+            bridge_chunk_id: Some(parents[idx + 1].id.to_string()),
+            sub_index,
+            text: format!("{left_text} {right_text}"),
+        });
+    }
+
+    subchunks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,6 +893,187 @@ mod tests {
         assert_eq!(
             sentence_split("One. Two. Three."),
             ["One.", " Two.", " Three."]
+        );
+    }
+
+    #[test]
+    fn build_subchunks_slices_long_english_with_overlap_and_same_section_bridges() {
+        let ch0_a = (0..220)
+            .map(|i| format!("word{i:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ch0_b = (0..220)
+            .map(|i| format!("next{i:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ch1_a = (0..220)
+            .map(|i| format!("chap{i:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let parents = [
+            ParentChunkInput {
+                id: "c0",
+                section_index: 0,
+                text: &ch0_a,
+            },
+            ParentChunkInput {
+                id: "c1",
+                section_index: 0,
+                text: &ch0_b,
+            },
+            ParentChunkInput {
+                id: "c2",
+                section_index: 1,
+                text: &ch1_a,
+            },
+        ];
+
+        let subs = build_subchunks(&parents);
+        let c0_intra: Vec<&SubchunkDraft> = subs
+            .iter()
+            .filter(|s| s.parent_chunk_id == "c0" && s.bridge_chunk_id.is_none())
+            .collect();
+        assert!(
+            c0_intra.len() >= 2,
+            "long English parent must produce multiple sliding windows, got {}",
+            c0_intra.len()
+        );
+        for sub in &c0_intra {
+            assert!(
+                estimate_tokens(&sub.text) <= SUBCHUNK_WINDOW_TOKENS,
+                "subchunk exceeded window budget: {}",
+                estimate_tokens(&sub.text)
+            );
+            // Whole words only — never sliced mid-word.
+            for word in sub.text.split_whitespace() {
+                assert!(
+                    word.starts_with("word") && word.len() == 7,
+                    "broken word: {word:?}"
+                );
+            }
+        }
+        assert!(c0_intra.first().unwrap().text.starts_with("word000"));
+        assert!(c0_intra.last().unwrap().text.ends_with("word219"));
+        // Adjacent windows overlap.
+        let first_words: std::collections::HashSet<&str> =
+            c0_intra[0].text.split_whitespace().collect();
+        assert!(
+            c0_intra[1]
+                .text
+                .split_whitespace()
+                .any(|w| first_words.contains(w)),
+            "consecutive sliding windows must overlap"
+        );
+
+        let bridges: Vec<&SubchunkDraft> = subs
+            .iter()
+            .filter(|s| s.bridge_chunk_id.is_some())
+            .collect();
+        assert_eq!(
+            bridges.len(),
+            1,
+            "only same-section adjacent chunks get a bridge"
+        );
+        assert_eq!(bridges[0].parent_chunk_id, "c0");
+        assert_eq!(bridges[0].bridge_chunk_id.as_deref(), Some("c1"));
+        assert!(bridges[0].text.contains("word219"));
+        assert!(bridges[0].text.contains("next000"));
+        assert!(
+            estimate_tokens(&bridges[0].text) <= SUBCHUNK_BRIDGE_HALF_TOKENS * 2 + 2,
+            "bridge exceeded budget: {}",
+            estimate_tokens(&bridges[0].text)
+        );
+    }
+
+    #[test]
+    fn build_subchunks_slices_spaceless_cjk_without_inserting_spaces() {
+        let cjk_a: String = (0..45).map(|_| "林黛玉进了贾府，见了贾母众人。").collect();
+        let cjk_b: String = (0..45).map(|_| "贾宝玉摔玉发痴，众人连忙劝慰。").collect();
+        assert!(!cjk_a.contains(' ') && !cjk_b.contains(' '));
+
+        let parents = [
+            ParentChunkInput {
+                id: "zh0",
+                section_index: 0,
+                text: &cjk_a,
+            },
+            ParentChunkInput {
+                id: "zh1",
+                section_index: 0,
+                text: &cjk_b,
+            },
+        ];
+        let subs = build_subchunks(&parents);
+        let intra: Vec<&SubchunkDraft> = subs
+            .iter()
+            .filter(|s| s.parent_chunk_id == "zh0" && s.bridge_chunk_id.is_none())
+            .collect();
+        assert!(
+            intra.len() >= 4,
+            "~675-char spaceless CJK parent must yield multiple subchunks, got {}",
+            intra.len()
+        );
+        for sub in &intra {
+            assert!(
+                estimate_tokens(&sub.text) <= SUBCHUNK_WINDOW_TOKENS,
+                "CJK subchunk exceeded window: {}",
+                estimate_tokens(&sub.text)
+            );
+            assert!(
+                !sub.text.contains(' '),
+                "spaceless CJK intra-chunk subchunk must not insert spaces"
+            );
+            let first_char = sub.text.chars().next().unwrap();
+            assert!(
+                !is_cjk_trailing_punct(first_char),
+                "CJK subchunk must not open with orphaned punctuation: {first_char:?}"
+            );
+        }
+        assert!(intra.first().unwrap().text.starts_with("林黛玉"));
+        assert!(intra.last().unwrap().text.ends_with("众人。"));
+
+        let bridges: Vec<&SubchunkDraft> = subs
+            .iter()
+            .filter(|s| s.bridge_chunk_id.is_some())
+            .collect();
+        assert_eq!(bridges.len(), 1);
+        assert!(bridges[0].text.contains("众人。"));
+        assert!(bridges[0].text.contains("贾宝玉"));
+        assert!(estimate_tokens(&bridges[0].text) <= SUBCHUNK_BRIDGE_HALF_TOKENS * 2 + 2);
+    }
+
+    #[test]
+    fn build_subchunks_skips_redundant_intra_windows_for_short_parents_but_keeps_bridges() {
+        let parents = [
+            ParentChunkInput {
+                id: "short-0",
+                section_index: 0,
+                text: "A brief opening paragraph in chapter one.",
+            },
+            ParentChunkInput {
+                id: "short-1",
+                section_index: 0,
+                text: "A second brief paragraph still inside chapter one.",
+            },
+            ParentChunkInput {
+                id: "short-2",
+                section_index: 1,
+                text: "Chapter two opens with another short paragraph.",
+            },
+        ];
+
+        let subs = build_subchunks(&parents);
+        let intra_count = subs.iter().filter(|s| s.bridge_chunk_id.is_none()).count();
+        assert_eq!(
+            intra_count, 0,
+            "parents <= SUBCHUNK_WINDOW_TOKENS must not emit duplicate intra-chunk subchunks"
+        );
+        assert_eq!(subs.len(), 1, "only the same-section pair gets a bridge");
+        assert_eq!(subs[0].parent_chunk_id, "short-0");
+        assert_eq!(subs[0].bridge_chunk_id.as_deref(), Some("short-1"));
+        assert_eq!(
+            subs[0].text,
+            "A brief opening paragraph in chapter one. A second brief paragraph still inside chapter one."
         );
     }
 }

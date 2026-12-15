@@ -209,7 +209,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (84, include_str!("../migrations/084_weave.sql")),
     (85, include_str!("../migrations/085_vocab_confirmed_at.sql")),
     (86, include_str!("../migrations/086_paid_ai_results.sql")),
-    (87, include_str!("../migrations/087_reader_mark_versions.sql")),
+    (
+        87,
+        include_str!("../migrations/087_reader_mark_versions.sql"),
+    ),
     (
         88,
         include_str!("../migrations/088_reader_mark_versions_upkeep.sql"),
@@ -222,10 +225,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         90,
         include_str!("../migrations/090_replay_skipped_marks.sql"),
     ),
-    (
-        91,
-        include_str!("../migrations/091_chat_answer_drafts.sql"),
-    ),
+    (91, include_str!("../migrations/091_chat_answer_drafts.sql")),
     (92, include_str!("../migrations/092_ai_rate_limits.sql")),
     (
         93,
@@ -235,6 +235,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         95,
         include_str!("../migrations/095_fts_porter_and_title.sql"),
+    ),
+    (
+        96,
+        include_str!("../migrations/096_subchunk_embeddings.sql"),
     ),
 ];
 
@@ -891,7 +895,7 @@ impl Db {
         let result = (|| -> AppResult<()> {
             let tx = conn.unchecked_transaction()?;
             if let Err(error) = tx.execute_batch(sql) {
-                let duplicate_legacy_column = matches!(version, 4 | 5 | 13)
+                let duplicate_legacy_column = matches!(version, 4 | 5 | 13 | 96)
                     && error.to_string().contains("duplicate column name");
                 if !duplicate_legacy_column {
                     log::error!("db: migration {version} failed: {error}");
@@ -2734,5 +2738,86 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mode, "chat_completions");
+    }
+
+    #[test]
+    fn test_migration_096_is_reentrant_and_preserves_existing_vectors_and_paid_cache() {
+        let dir = TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join(DB_FILE_NAME)).unwrap();
+        Db::run_migrations_up_to(&conn, 95).unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+               VALUES ('b1', 'Test Book', 'Author', 'books/b1.epub', 'reading', 10, 1, 1);
+             INSERT INTO book_chunks (id, book_id, chunk_index, section_index, text, snippet,
+                 token_estimate, context_line, created_at)
+               VALUES ('c1', 'b1', 0, 0, 'body text', 'body', 4, 'Saved context line', 1);
+             INSERT INTO book_chunk_embeddings (chunk_id, book_id, embedding, dimensions, model,
+                 source_sha256, context_sha256, created_at)
+               VALUES ('c1', 'b1', X'0000803F0000000000000000', 3, 'embed-m', 'src-1', 'ctx-1', 1);
+             INSERT INTO ai_result_cache (book_id, kind, input_sha256, model, output, created_at)
+               VALUES ('b1', 'context_line', 'in-1', 'chat-m', 'Saved context line', 1);",
+        )
+        .unwrap();
+
+        Db::run_migrations_on(&conn).unwrap();
+
+        // Existing rows preserved and new column defaults to ''.
+        let (embed_sha, ctx_line, cache_rows): (String, String, i64) = (
+            conn.query_row(
+                "SELECT embed_input_sha256 FROM book_chunk_embeddings WHERE chunk_id = 'c1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            conn.query_row(
+                "SELECT context_line FROM book_chunks WHERE id = 'c1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            conn.query_row(
+                "SELECT COUNT(*) FROM ai_result_cache WHERE book_id = 'b1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        );
+        assert_eq!(embed_sha, "");
+        assert_eq!(ctx_line, "Saved context line");
+        assert_eq!(cache_rows, 1);
+
+        // Seed a subchunk row, roll schema_version back to 95, and re-run migration 096
+        // to prove re-entrancy preserves both existing parent and subchunk vectors.
+        conn.execute(
+            "INSERT INTO book_subchunk_embeddings
+             (id, book_id, parent_chunk_id, bridge_chunk_id, sub_index, embedding,
+              dimensions, model, source_sha256, input_sha256, created_at)
+             VALUES ('c1:sub:0', 'b1', 'c1', NULL, 0, X'0000803F0000000000000000',
+                     3, 'embed-m', 'src-1', 'sub-in-1', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE schema_version SET version = 95", [])
+            .unwrap();
+
+        Db::run_migrations_on(&conn).unwrap();
+
+        let sub_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM book_subchunk_embeddings WHERE id = 'c1:sub:0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sub_count, 1);
+        let parent_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM book_chunk_embeddings WHERE chunk_id = 'c1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent_count, 1);
     }
 }

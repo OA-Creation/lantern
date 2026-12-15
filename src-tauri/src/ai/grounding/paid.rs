@@ -700,5 +700,68 @@ mod tests {
                 );
             }
         }
+
+        #[tokio::test]
+        async fn a_forced_rebuild_buys_neither_parent_nor_subchunk_vectors_twice() {
+            let _turn = SERIAL.lock().await;
+            let library = library("paid-subchunk-rebuild").await;
+            let (chat, embeddings) = build(&library).await;
+            let chunks = count(&library.db, "SELECT COUNT(*) FROM book_chunks");
+            let subchunks = count(&library.db, "SELECT COUNT(*) FROM book_subchunk_embeddings");
+            let intra = count(
+                &library.db,
+                "SELECT COUNT(*) FROM book_subchunk_embeddings WHERE bridge_chunk_id IS NULL",
+            );
+            let bridges = count(
+                &library.db,
+                "SELECT COUNT(*) FROM book_subchunk_embeddings WHERE bridge_chunk_id IS NOT NULL",
+            );
+            assert!(chunks >= 4, "expected >= 4 parent chunks, got {chunks}");
+            assert_eq!(chat as i64, chunks);
+            assert!(embeddings > 0);
+            assert!(intra > 0, "expected intra-chunk subchunks, got {intra}");
+            assert!(bridges > 0, "expected cross-chunk bridges, got {bridges}");
+
+            force_rechunk(&library);
+            assert_eq!(
+                build(&library).await,
+                (0, 0),
+                "forced rebuild must buy neither parent nor subchunk vectors twice"
+            );
+            assert_eq!(
+                count(&library.db, "SELECT COUNT(*) FROM book_chunk_embeddings"),
+                chunks
+            );
+            assert_eq!(
+                count(&library.db, "SELECT COUNT(*) FROM book_subchunk_embeddings"),
+                subchunks
+            );
+            assert_eq!(
+                count(
+                    &library.db,
+                    "SELECT COUNT(*) FROM book_subchunk_embeddings s
+                     JOIN book_chunks p ON p.id = s.parent_chunk_id
+                     LEFT JOIN book_chunks b ON b.id = s.bridge_chunk_id
+                     WHERE s.bridge_chunk_id IS NULL OR b.id IS NOT NULL"
+                ),
+                subchunks,
+                "every rebuilt subchunk and bridge must point to current book_chunks rows"
+            );
+            assert_eq!(
+                count(&library.db, "SELECT COUNT(*) FROM book_chunk_vector_pool"),
+                0
+            );
+
+            // Cascade delete clears `book_subchunk_embeddings` alongside the book.
+            let mut conn = library.db.conn.lock().unwrap();
+            let transaction = conn.transaction().unwrap();
+            crate::sync::merge::cascade_delete(&transaction, "book", library.book, 1).unwrap();
+            transaction.commit().unwrap();
+            drop(conn);
+            assert_eq!(
+                count(&library.db, "SELECT COUNT(*) FROM book_subchunk_embeddings"),
+                0
+            );
+        }
     }
 }

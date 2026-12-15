@@ -403,6 +403,7 @@ pub fn cascade_delete(tx: &Transaction, entity: &str, id: &str, ts: i64) -> AppR
 const BOOK_OWNED_TABLES: &[(&str, &str)] = &[
     ("ocr_jobs", "book_id"),
     ("book_chunk_embeddings", "book_id"),
+    ("book_subchunk_embeddings", "book_id"),
     ("book_chunks", "book_id"),
     ("book_index_state", "book_id"),
     ("book_difficulty", "book_id"),
