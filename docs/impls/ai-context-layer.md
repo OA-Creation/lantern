@@ -17,9 +17,9 @@ stayed broken in the others.
 - `context/learner.rs` — `LearnerSettings::load` / `from_conn`: explanation mode, CEFR level,
   style, translation language and app language, normalized once, plus `explains_in_english()`
   and `reader()`. Shared by the learning card, explain, custom actions and background reading
-  aids (`pregloss`, `sentence_gloss`, `weave`). Explain and custom actions also carry the
-  reader profile (`profile::injection_block`); `pregloss` and `sentence_gloss` key their local
-  cache by variant so Chinese/English glosses and sub-B1 supersets stay cached apart.
+  aids (`pregloss`, `sentence_gloss`, `weave`). Learning card, explain and custom actions also
+  carry the reader profile (`profile::injection_block`); `pregloss` and `sentence_gloss` key
+  their local cache by variant so Chinese/English glosses and sub-B1 supersets stay cached apart.
 - `context/retrieval.rs` — shared reading-protection cutoff and excerpt retrieval used by
   `chat.rs` and `xray.rs`.
 - Each entry keeps its own `assemble_<entry>` next to its command (`learning_card.rs`,

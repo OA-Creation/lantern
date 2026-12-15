@@ -222,6 +222,7 @@ export function chatRequestFor(books, scenario) {
     libraryQuotes: scenario.libraryQuotes ?? [],
     bookSummaries: scenario.bookSummaries ?? null,
     fullTextThresholdTokens: scenario.settings?.fullTextThresholdTokens ?? null,
+    profile: scenario.settings?.profile ?? null,
     progress: scenario.location?.progress ?? null,
     previousSnapshotMatches: Boolean(prevAssistant) && f.indexStatus === "ready",
     chat: {

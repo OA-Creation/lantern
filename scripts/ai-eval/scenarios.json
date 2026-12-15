@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Lantern AI context & linkage regression evaluation suite (28 scenarios grounded in repo public test books under tests/fixtures/).",
+  "description": "Lantern AI context & linkage regression evaluation suite (29 scenarios grounded in repo public test books under tests/fixtures/).",
   "books": {
     "weave-lamp": {
       "id": "fixture-weave-lamp",
@@ -926,6 +926,49 @@
       },
       "responseChecks": {
         "mustMentionAny": ["陪伴", "留下", "亚瑟府", "罗德里克", "故人"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S29-word-card-with-learner-profile",
+      "category": "查词卡（带学习者画像）",
+      "entry": "learning_card",
+      "cardKind": "word",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/4/1:70)",
+        "progress": 45
+      },
+      "selection": {
+        "text": "insufferable",
+        "sentence": "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit."
+      },
+      "settings": {
+        "language": "zh",
+        "cefr": "B2",
+        "explanationMode": "adaptive_bilingual",
+        "explanationStyle": "thorough",
+        "translationLanguage": "zh",
+        "profile": "我读英文小说偏爱哥特氛围，查词时希望点出词根和语气色彩。"
+      },
+      "userQuestion": "查词卡：点击 insufferable（带学习者画像，画像应注入稳定前缀并保持卡片 JSON 契约）",
+      "promptChecks": {
+        "mustContain": [
+          "\"selectedText\":\"insufferable\"",
+          "a sense of insufferable gloom pervaded my spirit",
+          "The House of Usher",
+          "[Reader profile]",
+          "我读英文小说偏爱哥特氛围，查词时希望点出词根和语气色彩。",
+          "[/Reader profile]"
+        ],
+        "mustNotContain": []
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "requiredJsonKeys": ["version", "kind", "modules"],
+        "mustMentionAny": ["难以忍受", "窒息", "压抑", "沉重", "suffer", "阴郁"],
         "noMissingContextExcuse": true
       }
     }

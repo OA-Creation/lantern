@@ -105,6 +105,9 @@ struct EvalRequest {
     /// can exercise the medium/long-book overview + retrieval path.
     #[serde(default)]
     full_text_threshold_tokens: Option<usize>,
+    /// Optional reader profile text (`profile.user_text`) for chat scenarios.
+    #[serde(default)]
+    profile: Option<String>,
     /// The previous answer was given against this same index snapshot.
     #[serde(default)]
     previous_snapshot_matches: bool,
@@ -233,6 +236,13 @@ fn stage_library(dir: &Path, request: &EvalRequest) -> Db {
             conn.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_full_text_threshold', ?1)",
                 params![threshold.to_string()],
+            )
+            .unwrap();
+        }
+        if let Some(profile) = request.profile.as_deref() {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('profile.user_text', ?1)",
+                params![profile],
             )
             .unwrap();
         }
@@ -830,4 +840,116 @@ fn dump_eval_prompts() {
         out.insert(id, prompt);
     }
     std::fs::write(&out_path, serde_json::to_string_pretty(&out).unwrap()).unwrap();
+}
+
+#[test]
+fn learning_card_eval_injects_profile_in_stable_prefix_and_omits_when_empty() {
+    let base = EvalLearningCardRequest {
+        id: "eval-card-profile".to_string(),
+        learner: EvalLearner {
+            language: Some("zh".to_string()),
+            cefr: Some("B2".to_string()),
+            explanation_mode: Some("adaptive_bilingual".to_string()),
+            explanation_style: Some("thorough".to_string()),
+            translation_language: Some("zh".to_string()),
+            profile: Some("我读英文小说偏爱哥特氛围，查词时希望点出词根和语气色彩。".to_string()),
+        },
+        lookup_memory: Some(EvalLookupMemory {
+            looked_up_times: 2,
+            days_since_last_lookup: 3,
+            previous_definition: Some("难以忍受的".to_string()),
+            mastery: Some("learning".to_string()),
+            reviews: Some(1),
+        }),
+        text: "insufferable".to_string(),
+        context: Some(
+            "I know not how it was, but, with the first glimpse of the building, a sense of insufferable gloom pervaded my spirit."
+                .to_string(),
+        ),
+        kind: "word".to_string(),
+        book_title: Some("The House of Usher".to_string()),
+        book_author: Some("Edgar Allan Poe".to_string()),
+        chapter: Some("Chapter 1".to_string()),
+        card_config: String::new(),
+    };
+
+    let with_profile = assemble_learning_card_request(&base);
+    let system_with = with_profile["messages"][0]["content"].as_str().unwrap();
+    let profile_end = system_with
+        .find("[/Reader profile]")
+        .expect("profile block must be injected")
+        + "[/Reader profile]".len();
+    let book_at = system_with
+        .find("The House of Usher")
+        .expect("book reference must be present");
+    let memory_at = system_with
+        .find("\"looked_up_times\":2")
+        .expect("lookup memory must be present");
+    assert!(system_with.contains("我读英文小说偏爱哥特氛围，查词时希望点出词根和语气色彩。"));
+    assert!(profile_end < book_at && book_at < memory_at);
+
+    let without_profile = assemble_learning_card_request(&EvalLearningCardRequest {
+        learner: EvalLearner {
+            profile: None,
+            ..base.learner
+        },
+        ..base
+    });
+    let system_without = without_profile["messages"][0]["content"].as_str().unwrap();
+    assert!(!system_without.contains("[Reader profile]"));
+}
+
+#[test]
+fn free_chat_eval_keeps_profile_and_cefr_out_even_when_configured() {
+    let request = EvalRequest {
+        id: "eval-free-chat-no-profile".to_string(),
+        entry: "chat".to_string(),
+        book: EvalBook {
+            id: "fixture-pregloss-usher".to_string(),
+            title: "The House of Usher".to_string(),
+            author: Some("Edgar Allan Poe".to_string()),
+            format: "epub".to_string(),
+            fixture_path: "tests/fixtures/e2e/pregloss-usher.txt".to_string(),
+            epub_path: Some("tests/fixtures/e2e/pregloss-usher.epub".to_string()),
+        },
+        index_status: "ready".to_string(),
+        language: "zh".to_string(),
+        spoiler_guard: true,
+        reading_section_index: Some(0),
+        reading_cfi: None,
+        progress: Some(30),
+        library_quotes: Vec::new(),
+        book_summaries: None,
+        full_text_threshold_tokens: None,
+        profile: Some("我偏好结合词根和语气色彩理解英文词。".to_string()),
+        previous_snapshot_matches: false,
+        chat: Some(EvalChat {
+            messages: vec![EvalMessage {
+                role: "user".to_string(),
+                content: "这一段营造了怎样的气氛？".to_string(),
+            }],
+            book_title: Some("The House of Usher".to_string()),
+            book_author: Some("Edgar Allan Poe".to_string()),
+            current_chapter: Some("Chapter 1".to_string()),
+            current_section_index: Some(0),
+            previous_route: None,
+            previous_section_index: None,
+            previous_section_end_index: None,
+            spoiler_override: None,
+            viewport_text: Some(
+                "During the whole of a dull, dark, and soundless day in the autumn of the year."
+                    .to_string(),
+            ),
+            focus_word: None,
+        }),
+        translation: None,
+        xray: None,
+    };
+
+    let assembled = tauri::async_runtime::block_on(assemble(&request));
+    let system = assembled["messages"][0]["content"].as_str().unwrap();
+    assert!(!system.contains("[Reader profile]"));
+    assert!(!system.contains("我偏好结合词根和语气色彩理解英文词。"));
+    assert!(!system.contains("Learner level:"));
+    assert!(!system.contains("CEFR"));
 }
