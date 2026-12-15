@@ -75,6 +75,35 @@ export const PAGE_HEADER_TOP_INSET = resolvePageHeaderTopInsetClass(platform);
 export const TOP_INSET_SLIM = platform.hasTitleBarInset ? "pt-titlebar-slim" : "pt-safe-top";
 
 /**
+ * Resolves the padding/height box classes for the wide (`!isNarrow`) reader
+ * `<header>`.
+ *
+ * - Standalone reader window (desktop multi-window): keeps the slimmer strip
+ *   (`pt-titlebar-slim` on macOS, `pt-safe-top` elsewhere) + `pb-2`.
+ * - macOS main window (`hasTitleBarInset`): fixed `h-titlebar` row clear of
+ *   the traffic lights on the left (`pl-lights-clear`).
+ * - Everywhere else (iPadOS full-screen / wide Split View, Android tablets,
+ *   Windows / Linux main window): uses `max(0.5rem, var(--spacing-safe-top))`
+ *   so the Web toolbar capsules clear the system status bar while resolving to
+ *   an identical `8px` (`0.5rem`) on Windows and Linux where `--spacing-safe-top`
+ *   is `0px`. Deliberately never reads `--native-ipad-topbar-clearance` so
+ *   `/reader/*` stays zero-glass.
+ */
+export function resolveWideReaderHeaderBoxClass(
+  caps: Pick<TopInsetCapabilities, "hasTitleBarInset">,
+  isStandaloneWindow: boolean,
+): string {
+  if (isStandaloneWindow) {
+    const slimTop = caps.hasTitleBarInset ? "pt-titlebar-slim" : "pt-safe-top";
+    return `px-3 md:gap-0 md:px-section ${slimTop} pb-2`;
+  }
+  if (caps.hasTitleBarInset) {
+    return "h-titlebar pl-lights-clear pr-section";
+  }
+  return "pl-[max(var(--spacing-section),var(--spacing-safe-left))] pr-[max(var(--spacing-section),var(--spacing-safe-right))] pt-[max(0.5rem,var(--spacing-safe-top))] pb-2";
+}
+
+/**
  * The top row of a desktop page with no rail (a book's page, review): on
  * macOS it is the window's own row, as tall as the lights' row and clear of
  * the lights on the left (`--spacing-lights-clear`, from window-chrome.ts);

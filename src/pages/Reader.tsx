@@ -218,7 +218,7 @@ import ContinuousReadAloudToolbar from "../components/ContinuousReadAloudToolbar
 import { useContinuousReadAloud } from "../hooks/useContinuousReadAloud";
 import { supportsContinuousReadAloud } from "../components/continuous-read-aloud";
 import { platform } from "../services/platform";
-import { TOP_INSET_SLIM as TOP_INSET } from "../utils/top-inset";
+import { resolveWideReaderHeaderBoxClass, TOP_INSET_SLIM as TOP_INSET } from "../utils/top-inset";
 import Spinner from "../components/ui/Spinner";
 import { markShelfAutoStatusSeen } from "../hooks/useShelfAutoStatus";
 
@@ -3633,11 +3633,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // row: as tall as the lights' row and clear of them on the left, the way
   // the library pages put their tools level with the lights. A standalone
   // reader keeps the system's default lights and its slimmer strip.
-  const wideHeaderBox = isStandaloneWindow
-    ? `px-3 md:gap-0 md:px-section ${TOP_INSET} pb-2`
-    : platform.hasTitleBarInset
-      ? "h-titlebar pl-lights-clear pr-section"
-      : "px-section py-2";
+  const wideHeaderBox = resolveWideReaderHeaderBoxClass(platform, isStandaloneWindow);
   const toolSize = isStandaloneWindow ? "md" : "toolbar";
 
 
