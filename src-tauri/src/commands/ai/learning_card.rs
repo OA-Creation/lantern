@@ -1014,9 +1014,9 @@ pub(super) struct LearningCardInput<'a> {
 }
 
 /// The messages `ai_learning_card` sends, and the module shape its answer is
-/// checked against. Reads the reader's settings and, for a word, their own
-/// record of it as of `now_ms`; no network. The AI eval runs this too
-/// (`context/eval.rs`).
+/// checked against. Reads the reader's settings, reader profile, and — for a
+/// word — their own record of it as of `now_ms`; no network. The AI eval runs
+/// this too (`context/eval.rs`).
 pub(super) fn assemble_learning_card(
     db: &Db,
     input: &LearningCardInput<'_>,
@@ -1044,6 +1044,15 @@ pub(super) fn assemble_learning_card(
         &learner.style,
         &learner.translation_language,
     )?;
+    // Keep the reader profile in the stable prefix ahead of book/chapter
+    // metadata and per-word lookup memory so prompt caches stay warm across
+    // consecutive lookups, chapter turns, and books.
+    if let Some(profile) =
+        crate::commands::profile::injection_block(db, &learner.language).unwrap_or(None)
+    {
+        // The block opens with its own blank line.
+        system_prompt.push_str(&profile);
+    }
     if let Some(reference) =
         book_reference_block(input.book_title, input.book_author, input.chapter)
     {
@@ -1769,7 +1778,8 @@ mod tests {
         )
         .unwrap();
 
-        assert!(word_prompt.contains("phrasal verb, separable phrasal verb, idiom, or fixed collocation"));
+        assert!(word_prompt
+            .contains("phrasal verb, separable phrasal verb, idiom, or fixed collocation"));
         assert!(word_prompt.contains("`put up with`"));
         assert!(word_prompt.contains("`take ... into account`"));
         assert!(word_prompt.contains("put that complete expression in `heading`"));
@@ -1818,6 +1828,250 @@ mod tests {
             parsed.modules["collocations"].items[0].title,
             "`put up with`"
         );
+    }
+
+    fn library_with_settings(settings: &[(&str, &str)]) -> (tempfile::TempDir, Db) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (key, value) in settings {
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                    rusqlite::params![key, value],
+                )
+                .unwrap();
+            }
+        }
+        (dir, db)
+    }
+
+    #[test]
+    fn learning_card_injects_reader_profile_in_stable_prefix_ahead_of_book_and_memory() {
+        let (_dir, db) = library_with_settings(&[
+            ("language", "zh-CN"),
+            ("cefr_level", "B2"),
+            ("explanation_mode", "adaptive_bilingual"),
+            ("explanation_style", "thorough"),
+            ("profile.user_text", "我偏好结合词根和语气色彩理解英文词。"),
+        ]);
+        const NOW_MS: i64 = 1_800_000_000_000;
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO profile_cards (slot, conclusion, evidence, status, created_at, updated_at)
+                 VALUES ('lookup_pattern', '经常查哥特文学中的抽象情绪词。', '', 'active', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO books (id, title, author, file_path, format, status, progress, created_at, updated_at)
+                 VALUES ('b1', 'The House of Usher', 'Edgar Allan Poe', '/nonexistent', 'epub', 'reading', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO lookup_records
+                 (id, book_id, lookup_text, normalized_text, cfi, definition, created_at, last_looked_up_at, lookup_count)
+                 VALUES ('l1', 'b1', 'insufferable', 'insufferable', 'epubcfi(/6/2!/4/2/1:0)', '难以忍受的', ?1, ?1, 2)",
+                rusqlite::params![NOW_MS - 86_400_000],
+            )
+            .unwrap();
+        }
+
+        let expected_profile = crate::commands::profile::injection_block(&db, "zh")
+            .unwrap()
+            .expect("profile block must exist");
+
+        let (word_with_memory, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "insufferable",
+                context: Some("A sense of insufferable gloom pervaded my spirit."),
+                kind: "word",
+                book_title: Some("The House of Usher"),
+                book_author: Some("Edgar Allan Poe"),
+                chapter: Some("Chapter 1"),
+                card_config: "",
+            },
+            NOW_MS,
+        )
+        .unwrap();
+
+        assert_eq!(word_with_memory.len(), 2);
+        assert_eq!(word_with_memory[0].role, "system");
+        let sys_a = &word_with_memory[0].content;
+        assert!(sys_a.contains(&expected_profile));
+        assert!(sys_a.contains("我偏好结合词根和语气色彩理解英文词。"));
+        assert!(sys_a.contains("经常查哥特文学中的抽象情绪词。"));
+
+        let profile_at = sys_a.find("[Reader profile]").unwrap();
+        let profile_end = sys_a.find("[/Reader profile]").unwrap() + "[/Reader profile]".len();
+        let book_at = sys_a.find("The House of Usher").unwrap();
+        let memory_at = sys_a.find("\"looked_up_times\":2").unwrap();
+        assert!(
+            profile_end < book_at && book_at < memory_at,
+            "profile must sit in the stable prefix ahead of book/chapter reference and lookup memory"
+        );
+        assert!(profile_at > 0);
+
+        // A second word in another chapter with no lookup memory shares the
+        // exact byte-identical stable prefix up through `[/Reader profile]`.
+        let (word_other_chapter, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "melancholy",
+                context: Some("Within view of the melancholy House of Usher."),
+                kind: "word",
+                book_title: Some("Another Novel"),
+                book_author: Some("Another Author"),
+                chapter: Some("Chapter 9"),
+                card_config: "",
+            },
+            NOW_MS,
+        )
+        .unwrap();
+        let sys_b = &word_other_chapter[0].content;
+        assert_eq!(&sys_a[..profile_end], &sys_b[..profile_end]);
+
+        // Two first-time lookups in the same chapter keep the entire system
+        // message byte-identical so Anthropic/OpenAI/DeepSeek caches hit 100%.
+        let (word_same_chapter_1, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "gloom",
+                context: Some("A sense of insufferable gloom pervaded my spirit."),
+                kind: "word",
+                book_title: Some("The House of Usher"),
+                book_author: Some("Edgar Allan Poe"),
+                chapter: Some("Chapter 1"),
+                card_config: "",
+            },
+            NOW_MS,
+        )
+        .unwrap();
+        let (word_same_chapter_2, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "pervaded",
+                context: Some("A sense of insufferable gloom pervaded my spirit."),
+                kind: "word",
+                book_title: Some("The House of Usher"),
+                book_author: Some("Edgar Allan Poe"),
+                chapter: Some("Chapter 1"),
+                card_config: "",
+            },
+            NOW_MS,
+        )
+        .unwrap();
+        assert_eq!(
+            word_same_chapter_1[0].content,
+            word_same_chapter_2[0].content
+        );
+
+        // Phrase and passage cards also receive the same profile block.
+        for kind in ["phrase", "passage"] {
+            let (messages, _) = assemble_learning_card(
+                &db,
+                &LearningCardInput {
+                    text: "insufferable gloom",
+                    context: Some("A sense of insufferable gloom pervaded my spirit."),
+                    kind,
+                    book_title: Some("The House of Usher"),
+                    book_author: Some("Edgar Allan Poe"),
+                    chapter: Some("Chapter 1"),
+                    card_config: "",
+                },
+                NOW_MS,
+            )
+            .unwrap();
+            assert!(
+                messages[0].content.contains(&expected_profile),
+                "kind={kind} should include the reader profile"
+            );
+        }
+    }
+
+    #[test]
+    fn learning_card_leaves_prompt_unchanged_when_profile_is_empty_or_disabled() {
+        let (_dir_empty, db_empty) = library_with_settings(&[("language", "zh")]);
+        let (_dir_blank, db_blank) =
+            library_with_settings(&[("language", "zh"), ("profile.user_text", "   \n  ")]);
+        let (_dir_off, db_off) = library_with_settings(&[
+            ("language", "zh"),
+            ("profile.user_text", "Prefer etymology and literary nuance."),
+            ("profile.enabled", "false"),
+        ]);
+
+        let input = LearningCardInput {
+            text: "wry",
+            context: Some("The woman at the counter gave him a wry smile."),
+            kind: "word",
+            book_title: Some("A Plain Day"),
+            book_author: Some("Lantern"),
+            chapter: Some("Chapter 1"),
+            card_config: "",
+        };
+
+        let (empty_msgs, _) = assemble_learning_card(&db_empty, &input, 0).unwrap();
+        let (blank_msgs, _) = assemble_learning_card(&db_blank, &input, 0).unwrap();
+        let (off_msgs, _) = assemble_learning_card(&db_off, &input, 0).unwrap();
+
+        assert_eq!(empty_msgs[0].content, blank_msgs[0].content);
+        assert_eq!(empty_msgs[0].content, off_msgs[0].content);
+        assert!(!empty_msgs[0].content.contains("[Reader profile]"));
+        assert!(!empty_msgs[0].content.contains("Prefer etymology"));
+    }
+
+    #[test]
+    fn learning_card_profile_block_matches_explain_injection_verbatim() {
+        let (_dir, db) = library_with_settings(&[
+            ("language", "en-US"),
+            (
+                "profile.user_text",
+                "I like concise contrasts with near-synonyms.",
+            ),
+        ]);
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO profile_cards (slot, conclusion, evidence, status, created_at, updated_at)
+                 VALUES ('lookup_pattern', 'Often checks formal adjectives.', '', 'active', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let expected = crate::commands::profile::injection_block(&db, "en")
+            .unwrap()
+            .expect("profile block");
+
+        let (card_msgs, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "dreary",
+                context: Some("Through a singularly dreary tract of country."),
+                kind: "word",
+                book_title: Some("The House of Usher"),
+                book_author: Some("Edgar Allan Poe"),
+                chapter: Some("Chapter 1"),
+                card_config: "",
+            },
+            0,
+        )
+        .unwrap();
+        let explain_msgs = crate::commands::ai::explain::assemble_explain(
+            &db,
+            &crate::commands::ai::explain::ExplainInput {
+                passage: "a singularly dreary tract of country",
+                surrounding: None,
+                book_title: Some("The House of Usher"),
+                book_author: Some("Edgar Allan Poe"),
+                chapter: Some("Chapter 1"),
+            },
+        );
+
+        assert!(card_msgs[0].content.contains(&expected));
+        assert!(explain_msgs[0].content.contains(&expected));
     }
 
     /// Seeds the app's data dir for the real-app dock-morph check
