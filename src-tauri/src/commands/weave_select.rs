@@ -41,6 +41,7 @@ use tauri::State;
 use crate::commands::pregloss_select::{
     lemma_key, level_rank, load_estimate, overrides, probability_known, Estimate,
 };
+use crate::commands::sentence_gloss::{sentence_key, FEEDBACK_SENSE};
 use crate::commands::weave::{WeaveItem, PROMPT_VERSION};
 use crate::db::Db;
 use crate::error::AppResult;
@@ -157,6 +158,13 @@ fn priority(
 ) -> Option<u8> {
     let mode = context.mode;
     if item.sentence {
+        if context
+            .overrides
+            .get(&(sentence_key(&item.english), FEEDBACK_SENSE.to_string()))
+            == Some(&true)
+        {
+            return None;
+        }
         return (mode != WeaveMode::Stretch).then_some(5);
     }
     if in_vocab {
@@ -1038,5 +1046,72 @@ mod tests {
         let claimed = world.run(vec![item("灯笼", "lantern", "C1", 3)], 0);
         assert_eq!(claimed[0].gloss_ordinal, Some(2));
         assert!(!claimed[0].needs_anchor);
+    }
+
+    #[test]
+    fn sentence_known_override_hides_only_that_swapped_sentence() {
+        let mut world = World::new();
+        world.overrides.insert(
+            (
+                sentence_key("The door was locked."),
+                FEEDBACK_SENSE.to_string(),
+            ),
+            true,
+        );
+        world.overrides.insert(
+            (
+                sentence_key("She opened the window."),
+                FEEDBACK_SENSE.to_string(),
+            ),
+            false,
+        );
+        let visible = world.run(
+            vec![
+                sentence("门锁上了。", "The door was locked."),
+                sentence("她推开了窗户。", "She opened the window."),
+                item("门", "door", "A1", 1),
+            ],
+            0,
+        );
+        let quotes: Vec<&str> = visible.iter().map(|entry| entry.quote.as_str()).collect();
+        assert_eq!(quotes, vec!["她推开了窗户。", "门"]);
+    }
+
+    #[test]
+    fn visible_for_hides_sentence_after_sentence_feedback() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let now = crate::time::now_ms();
+        let items_json = serde_json::to_string(&vec![
+            sentence("门锁上了。", "The door was locked."),
+            sentence("她推开了窗户。", "She opened the window."),
+            item("门", "door", "A1", 1),
+        ])
+        .unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES ('book1', 'Test', 'Author', 'books/test.epub', 'reading', 0, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO weave_cache (book_id, section_index, chunk_hash, prompt_version, chunk_char_start, items_json, created_at)
+                 VALUES ('book1', 0, 'h1', ?1, 0, ?2, ?3)",
+                params![PROMPT_VERSION, items_json, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pregloss_feedback (lemma, sense, known, source, book_id, difficulty, updated_at, updated_by_device)
+                 VALUES (?1, ?2, 1, 'know_button', 'book1', 2.0, ?3, 'dev-1')",
+                params![sentence_key("The door was locked."), FEEDBACK_SENSE, now],
+            )
+            .unwrap();
+        }
+        let visible = visible_for(&db, "book1", 0).unwrap();
+        assert!(visible.iter().all(|entry| entry.quote != "门锁上了。"));
+        assert!(visible.iter().any(|entry| entry.quote == "她推开了窗户。"));
+        assert!(visible.iter().any(|entry| entry.quote == "门"));
     }
 }
