@@ -15,7 +15,9 @@ import {
   useSyncActivity,
   type SyncActivity,
   type SyncPhase,
+  type SyncState,
 } from "../hooks/useSyncActivity";
+import { syncStateSfSymbol } from "../services/native-ios-chrome/nav-bar";
 
 /** Re-render once a minute so "3 分钟前" stays true. */
 function useMinuteClock(): number {
@@ -197,26 +199,65 @@ export function SyncStatusRailButton() {
   );
 }
 
+export interface SyncButtonState {
+  visible: boolean;
+  state: SyncState;
+  sfSymbol: string;
+  badgeDot: boolean;
+  label: string;
+  activity: SyncActivity;
+}
+
+/** Shared sync-button state for Web glass buttons and iOS native top chrome. */
+export function useSyncButtonState(): SyncButtonState {
+  const { t } = useTranslation();
+  const activity = useSyncActivity();
+  const state: SyncState = activity.snapshot?.state ?? "idle";
+  return {
+    visible: activity.icloud || activity.drive,
+    state,
+    sfSymbol: syncStateSfSymbol(state),
+    badgeDot: state === "failed",
+    label: `${t("syncActivity.button")} · ${statusTitle(activity, t)}`,
+    activity,
+  };
+}
+
+/** Shared bottom sheet showing sync progress & actions on phone/iOS. */
+export function SyncStatusSheet({
+  activity,
+  open,
+  onClose,
+}: {
+  activity: SyncActivity;
+  open: boolean;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <BottomSheet open={open} onClose={onClose} title={t("syncActivity.button")}>
+      <div className="flex flex-col gap-5 px-5 pb-[calc(var(--spacing-safe-bottom)+1rem)]">
+        <SyncActivityBody a={activity} />
+        <ActionButton a={activity} full />
+      </div>
+    </BottomSheet>
+  );
+}
+
 /** The phone shelf's round button (top right) and its bottom sheet. */
 export function SyncStatusCircleButton() {
-  const { t } = useTranslation();
-  const a = useSyncActivity();
+  const sync = useSyncButtonState();
   const [open, setOpen] = useState(false);
-  if (!a.icloud && !a.drive) return null;
+  if (!sync.visible) return null;
   return (
     <>
       <GlassCircleButton
         data-haptic="light"
         onClick={() => setOpen(true)}
-        label={`${t("syncActivity.button")} · ${statusTitle(a, t)}`}
-        icon={<StatusIcon a={a} size={20} />}
+        label={sync.label}
+        icon={<StatusIcon a={sync.activity} size={20} />}
       />
-      <BottomSheet open={open} onClose={() => setOpen(false)} title={t("syncActivity.button")}>
-        <div className="flex flex-col gap-5 px-5 pb-[calc(var(--spacing-safe-bottom)+1rem)]">
-          <SyncActivityBody a={a} />
-          <ActionButton a={a} full />
-        </div>
-      </BottomSheet>
+      <SyncStatusSheet activity={sync.activity} open={open} onClose={() => setOpen(false)} />
     </>
   );
 }

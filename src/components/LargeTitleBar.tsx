@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
+import { useIsNarrow } from "../hooks/useIsNarrow";
+import { isNativeChromeActive } from "../services/native-ios-chrome/core";
+import { setLargeTitleNavState } from "../services/native-ios-chrome/nav-bar";
 import { findLargeTitle, isTitleCollapsed } from "./large-title";
 
 /** Marks a Home workspace box (`WorkspacePane` in `pages/Home.tsx`), the
@@ -11,14 +14,19 @@ const WORKSPACE_PANE_ATTR = "data-workspace-pane";
  * The compact bar half of large-title collapse (see `large-title.ts`). Touch
  * only: a desktop window has no large-title convention and its header stays put.
  *
- * No bar of its own: an edge fade (`.edge-fade-top`, page colour + a blur on
- * its upper half, the gradient alone on iOS; ~118px with the status bar) that
- * rises as soon as the page holding the large title scrolls, so text never runs
- * hard into the status bar; the compact title joins it once the heading has gone off the top.
+ * On iOS with native Liquid Glass chrome (`isNativeChromeActive()`), this
+ * component runs headless: it keeps the `data-workspace-pane` observer and
+ * emits a single `collapsed` transition to `NativeNavBarModule` across the
+ * threshold without rendering any Web `.edge-fade-top` DOM.
+ *
+ * Elsewhere (Android / narrow desktop), it renders `.edge-fade-top` and the
+ * compact Web title once the heading scrolls off the top.
  */
 export default function LargeTitleBar() {
   const coarse = useCoarsePointer();
+  const isNarrow = useIsNarrow();
   const { pathname } = useLocation();
+  const nativeChrome = isNativeChromeActive();
   const [title, setTitle] = useState<string | null>(null);
   const [displayTitle, setDisplayTitle] = useState<string | null>(null);
   const [scrolled, setScrolled] = useState(false);
@@ -31,22 +39,68 @@ export default function LargeTitleBar() {
     setDisplayTitle(null);
     scrolledRef.current = false;
     setScrolled(false);
-    if (!coarse || typeof IntersectionObserver === "undefined") return;
+
+    if (nativeChrome) {
+      const active = isNarrow && pathname === "/";
+      if (!active || typeof IntersectionObserver === "undefined") {
+        setLargeTitleNavState({ active: false, collapsed: false, title: "" });
+        return;
+      }
+    } else if (!coarse || typeof IntersectionObserver === "undefined") {
+      return;
+    }
+
     let target: Element | null = null;
     let observer: IntersectionObserver | null = null;
+    let nativeCollapsed = false;
+    let nativeTitle = "";
+
+    const pushNativeState = (collapsed: boolean, nextTitle: string) => {
+      if (!nativeChrome) return;
+      if (collapsed === nativeCollapsed && nextTitle === nativeTitle) return;
+      nativeCollapsed = collapsed;
+      nativeTitle = nextTitle;
+      setLargeTitleNavState({ active: true, collapsed, title: nextTitle });
+    };
+
+    if (nativeChrome) {
+      setLargeTitleNavState({ active: true, collapsed: false, title: "" });
+    }
 
     const attach = () => {
       const next = findLargeTitle(document);
       if (next === target) return;
       observer?.disconnect();
       target = next;
-      if (!next) { setTitle(null); return; }
+      if (!next) {
+        if (nativeChrome) {
+          pushNativeState(false, "");
+        } else {
+          setTitle(null);
+        }
+        return;
+      }
+      if (nativeChrome) {
+        // Switching `<Activity>` workspaces resets collapse until the new
+        // heading actually crosses the top edge.
+        pushNativeState(false, (next.textContent ?? "").trim());
+      }
       observer = new IntersectionObserver(([entry]) => {
         if (!entry) return;
         const rect = entry.boundingClientRect;
-        setTitle(isTitleCollapsed({ isIntersecting: entry.isIntersecting, top: rect.top, bottom: rect.bottom })
-          ? (next.textContent ?? "").trim() || null
-          : null);
+        const collapsed = isTitleCollapsed({
+          isIntersecting: entry.isIntersecting,
+          top: rect.top,
+          bottom: rect.bottom,
+        });
+        const heading = (next.textContent ?? "").trim();
+        if (nativeChrome) {
+          if (collapsed !== nativeCollapsed || (collapsed && heading !== nativeTitle)) {
+            pushNativeState(collapsed, heading);
+          }
+        } else {
+          setTitle(collapsed ? heading || null : null);
+        }
       });
       observer.observe(next);
     };
@@ -90,6 +144,8 @@ export default function LargeTitleBar() {
     // Any scroller can move, but only the one carrying the large title runs
     // under the status bar; a page whose title sits in a fixed header (notes,
     // discussions) scrolls a list below it and must not get the fade.
+    // Native iOS uses `UIScrollEdgeElementContainerInteraction`, so skip the
+    // Web scroll listener when headless.
     const onScroll = (event: Event) => {
       const scroller = event.target;
       if (!(scroller instanceof Element) || !target || !scroller.contains(target)) return;
@@ -99,16 +155,20 @@ export default function LargeTitleBar() {
         setScrolled(next);
       }
     };
-    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    if (!nativeChrome) {
+      document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    }
     return () => {
       structure.disconnect();
       panes.disconnect();
       observer?.disconnect();
-      document.removeEventListener("scroll", onScroll, { capture: true });
+      if (!nativeChrome) {
+        document.removeEventListener("scroll", onScroll, { capture: true });
+      }
     };
-  }, [coarse, pathname]);
+  }, [coarse, isNarrow, nativeChrome, pathname]);
 
-  if (!coarse) return null;
+  if (nativeChrome || !coarse) return null;
   const shown = scrolled || title !== null;
   return (
     <div
