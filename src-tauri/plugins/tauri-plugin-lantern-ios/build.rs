@@ -25,6 +25,8 @@ const COMMANDS: &[&str] = &[
     "sync_settings_nav_bar",
     // N9: iPadOS 26 top floating tab bar & accessory chrome.
     "sync_ipad_chrome",
+    // Reader native chrome (top bar & bottom tray).
+    "sync_reader_chrome",
 ];
 
 fn main() {

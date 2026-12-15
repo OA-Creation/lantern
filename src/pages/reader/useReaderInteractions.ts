@@ -248,6 +248,12 @@ interface ReaderInteractionsOptions {
   tripleClickQuickSelectRef: MutableRefObject<boolean>;
   tripleClickScopeRef: MutableRefObject<TripleClickScope>;
   /**
+   * Whether native iOS/iPadOS reader chrome is active on this surface. Enables
+   * center double-tap menu summoning, outer edge page-turn strips, and active
+   * overlay-dismiss shield on iPad wide layouts as well as iPhone.
+   */
+  nativeReaderChrome?: boolean;
+  /**
    * Whether the phone's chrome is currently raised. A ref rather than a value
    * because the listeners below are installed once per chapter document and
    * outlive every re-render — a captured boolean would be whatever it was when
@@ -365,6 +371,7 @@ export function useReaderInteractions({
   tripleClickQuickSelectRef,
   tripleClickScopeRef,
   chromeOpenRef,
+  nativeReaderChrome = false,
   transientOverlayOpenRef,
   onDismissOverlay,
   oneHandModeRef,
@@ -1089,7 +1096,7 @@ export function useReaderInteractions({
       // flash, immediate single-tap whitespace menu with double-tap absorb,
       // dedicated outer left/right edge page-turn strips, and immediate word
       // lookup outside the center double-tap zone.
-      if (isMobileTouchReaderNow()) {
+      if (isMobileTouchReaderNow() || nativeReaderChrome) {
         const hostPoint = resolveHostPoint(event);
         const box = resolveReaderBox();
         const zone = hostPoint.hasFrame
@@ -1227,7 +1234,7 @@ export function useReaderInteractions({
       cancelPendingSelectionMenu();
       if (
         bookFormat !== "pdf"
-        && !isMobileTouchReaderNow()
+        && !(isMobileTouchReaderNow() || nativeReaderChrome)
         && !isInteractiveReaderTarget(event.target)
         && performance.now() - lastLightboxOpenedAt > 350
       ) {
@@ -1241,7 +1248,7 @@ export function useReaderInteractions({
       }
       // On mobile touch readers, center double-tap toggles the chrome menu in
       // the click handler — dblclick must never reopen a word card on top.
-      if (isMobileTouchReaderNow()) return;
+      if (isMobileTouchReaderNow() || nativeReaderChrome) return;
       if (!supportsSelection || isInteractiveReaderTarget(event.target)) return;
       if (showMissingPdfTextIntent()) {
         event.preventDefault();
@@ -1437,6 +1444,7 @@ export function useReaderInteractions({
     cancelPendingSelectionMenu,
     cancelPendingWordClick,
     chromeOpenRef,
+    nativeReaderChrome,
     transientOverlayOpenRef,
     onDismissOverlay,
     oneHandModeRef,

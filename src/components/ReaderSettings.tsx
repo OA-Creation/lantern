@@ -307,9 +307,18 @@ function ReaderSettings({
     // out from under the slider the user is dragging.
     textRectRef.current = measureTextRect?.() ?? null;
     const updatePosition = () => {
-      if (!anchorRef.current) return;
+      const anchor = anchorRef.current
+        ? anchorRef.current.getBoundingClientRect()
+        : {
+          left: Math.max(16, window.innerWidth - 64),
+          right: Math.max(60, window.innerWidth - 20),
+          top: 56,
+          bottom: 100,
+          width: 44,
+          height: 44,
+        };
       const { top, right, maxHeight } = resolveReaderSettingsPlacement({
-        anchor: anchorRef.current.getBoundingClientRect(),
+        anchor,
         text: textRectRef.current,
         viewportWidth: window.innerWidth,
         viewportHeight: window.innerHeight,

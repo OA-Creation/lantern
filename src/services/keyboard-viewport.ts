@@ -118,6 +118,14 @@ export function installKeyboardViewport(): void {
 
     const typing = isTextEntry(document.activeElement);
     const height = Math.round(viewport.height);
+    // WebKit on iPadOS can report `visualViewport.height === 0` during landscape
+    // launch or mid-rotation while `100dvh` / `window.innerHeight` already holds
+    // the real viewport height; writing `0px` collapses every `h-screen` shell.
+    if (!Number.isFinite(height) || height <= 0) {
+      setVar("--app-viewport-height", null);
+      setVar("--spacing-keyboard-inset", null);
+      return;
+    }
     const covered = Math.max(0, Math.round(window.innerHeight - viewport.height));
 
     setVar("--app-viewport-height", `${height}px`);

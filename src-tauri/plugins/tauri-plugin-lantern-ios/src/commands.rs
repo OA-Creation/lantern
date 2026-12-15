@@ -253,3 +253,44 @@ pub(crate) async fn sync_ipad_chrome<R: Runtime>(
         })
         .await
 }
+
+#[allow(clippy::too_many_arguments)]
+#[command]
+pub(crate) async fn sync_reader_chrome<R: Runtime>(
+    app: AppHandle<R>,
+    visible: bool,
+    animated: Option<bool>,
+    book_title: Option<String>,
+    location_label: Option<String>,
+    back_label: Option<String>,
+    ai_label: Option<String>,
+    ai_active: Option<bool>,
+    supports_scrubber: Option<bool>,
+    progress: Option<f64>,
+    readout_text: Option<String>,
+    readout_interactive: Option<bool>,
+    readout_accessibility_label: Option<String>,
+    scrubber_ticks: Option<Vec<ReaderScrubberTickPayload>>,
+    pdf_zoom: Option<ReaderPdfZoomPayload>,
+    actions: Option<Vec<ReaderChromeActionPayload>>,
+) -> Result<()> {
+    app.lantern_ios()
+        .sync_reader_chrome(SyncReaderChromePayload {
+            visible,
+            animated: animated.unwrap_or(true),
+            book_title: book_title.unwrap_or_default(),
+            location_label: location_label.unwrap_or_default(),
+            back_label: back_label.unwrap_or_default(),
+            ai_label: ai_label.unwrap_or_default(),
+            ai_active: ai_active.unwrap_or(false),
+            supports_scrubber: supports_scrubber.unwrap_or(false),
+            progress: progress.unwrap_or(0.0),
+            readout_text: readout_text.unwrap_or_default(),
+            readout_interactive: readout_interactive.unwrap_or(false),
+            readout_accessibility_label: readout_accessibility_label.unwrap_or_default(),
+            scrubber_ticks: scrubber_ticks.unwrap_or_default(),
+            pdf_zoom,
+            actions: actions.unwrap_or_default(),
+        })
+        .await
+}
