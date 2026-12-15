@@ -416,6 +416,7 @@ mod flow {
 
     #[tokio::test]
     async fn a_refused_key_stops_the_book_and_a_retry_runs_it_through() {
+        let _turn = context::lock_context_run_for_test().await;
         let directory = TempDir::new().unwrap();
         write_book(directory.path());
         let db = Db::init(directory.path()).unwrap();

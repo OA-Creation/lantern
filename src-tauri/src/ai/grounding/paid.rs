@@ -426,10 +426,6 @@ mod tests {
             calls: Arc<Calls>,
         }
 
-        /// `context::ensure_context_lines` holds one process-wide run slot and
-        /// quietly backs off when it is taken, so these tests take turns.
-        static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
         async fn library(book: &'static str) -> Library {
             let directory = tempfile::TempDir::new().unwrap();
             write_book(directory.path());
@@ -536,7 +532,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_forced_rebuild_buys_nothing_twice() {
-            let _turn = SERIAL.lock().await;
+            let _turn = context::lock_context_run_for_test().await;
             let library = library("paid-rebuild").await;
             let (chat, embeddings) = build(&library).await;
             let chunks = count(&library.db, "SELECT COUNT(*) FROM book_chunks");
@@ -597,7 +593,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_different_model_asks_again_and_residual_switch_is_ignored() {
-            let _turn = SERIAL.lock().await;
+            let _turn = context::lock_context_run_for_test().await;
             let library = library("paid-model").await;
             build(&library).await;
             let chunks = count(&library.db, "SELECT COUNT(*) FROM book_chunks") as usize;
@@ -654,7 +650,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_changed_prompt_is_a_new_question() {
-            let _turn = SERIAL.lock().await;
+            let _turn = context::lock_context_run_for_test().await;
             let library = library("paid-prompt").await;
             build(&library).await;
             let chunks = count(&library.db, "SELECT COUNT(*) FROM book_chunks") as usize;
@@ -673,7 +669,7 @@ mod tests {
 
         #[tokio::test]
         async fn deleting_the_book_clears_what_only_it_paid_for() {
-            let _turn = SERIAL.lock().await;
+            let _turn = context::lock_context_run_for_test().await;
             let library = library("paid-delete").await;
             build(&library).await;
             force_rechunk(&library);
@@ -703,7 +699,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_forced_rebuild_buys_neither_parent_nor_subchunk_vectors_twice() {
-            let _turn = SERIAL.lock().await;
+            let _turn = context::lock_context_run_for_test().await;
             let library = library("paid-subchunk-rebuild").await;
             let (chat, embeddings) = build(&library).await;
             let chunks = count(&library.db, "SELECT COUNT(*) FROM book_chunks");
