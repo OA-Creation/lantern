@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronRight, Trash2 } from "../icons.ts";
 import { useTranslation } from "react-i18next";
@@ -10,6 +10,7 @@ import Slider from "../ui/Slider";
 import Toggle from "../ui/Toggle";
 import Segmented from "../ui/Segmented";
 import Row, { SettingsGroup, SettingsNotice, SettingsSubPageHeader } from "./SettingsRow";
+import { SettingsStackContext } from "./settings-stack";
 import { keepNamesWhole } from "./keep-names-whole";
 import { useKeyCommit } from "../../hooks/useKeyCommit";
 import { retirementDateLabel, speechModelNotice } from "../../utils/modelCheck";
@@ -90,11 +91,20 @@ export default function SpeechSettings({
   onSubPageChange?: (back: (() => void) | null) => void;
 }) {
   const { t } = useTranslation();
-  const [customOpen, setCustomOpen] = useState(false);
+  const stack = useContext(SettingsStackContext);
+  const [localCustomOpen, setLocalCustomOpen] = useState(false);
+  const customOpen = stack ? stack.subPageRoute?.kind === "speechCustom" : localCustomOpen;
+  const setCustomOpen = useCallback((open: boolean) => {
+    if (stack) stack.navigateSubPage(open ? { kind: "speechCustom" } : null);
+    else setLocalCustomOpen(open);
+  }, [stack]);
   useEffect(() => {
+    if (stack && !stack.isActive) return;
     onSubPageChange?.(customOpen ? () => setCustomOpen(false) : null);
-  }, [customOpen, onSubPageChange]);
-  useEffect(() => () => onSubPageChange?.(null), [onSubPageChange]);
+  }, [customOpen, onSubPageChange, setCustomOpen, stack]);
+  useEffect(() => () => {
+    if (!stack || stack.isActive) onSubPageChange?.(null);
+  }, [onSubPageChange, stack]);
   const [settings, setSettings] = useState(speechSettings);
   const [rate, setRate] = useState(() => speechSettings().rate);
   const [custom, setCustom] = useState(() => speechSettings().custom);
