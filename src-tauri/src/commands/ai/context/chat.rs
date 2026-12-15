@@ -18,7 +18,7 @@ use super::super::routing::*;
 use super::super::vocabulary::{vocabulary_context_metadata, VocabularyScanPlan};
 use super::super::ChatMessage;
 use super::language::normalize_language;
-use super::retrieval::{retrieve_for_question, RetrievalPlan};
+use super::retrieval::{retrieve_for_question, AdaptiveRewriteConfig, RetrievalPlan};
 use crate::ai::grounding::query_rewrite::{
     AntiLeakageContext, QueryRewrite, WeightedQueryInput, WeightedQueryVector,
 };
@@ -53,16 +53,36 @@ pub(in crate::commands::ai) struct ChatEnvelope {
 
 /// The parts of assembling a turn that reach outside the database.
 pub(in crate::commands::ai) trait ChatEnv: Sync {
-    /// Combined scope tie-break and book-blind `T+K+H` query rewrite for an
-    /// in-book question keyword routing could not place. `anti_leakage` is
-    /// used strictly for post-generation scrubbing and is never placed into
-    /// the prompt. Any failure returns `TurnPreparation::default()`.
+    /// Whether a low-latency cloud model is configured and routable for
+    /// upfront merged intent + book-blind query rewriting (zero extra RTT).
+    /// When `false` (local-only or slow/reasoning models), `prepare_turn`
+    /// classifies scope only and retrieval falls back to adaptive rewriting
+    /// only when Round-1 proves weak.
+    fn has_fast_rewrite_model(&self) -> bool {
+        true
+    }
+    /// Combined scope tie-break (and, when `has_fast_rewrite_model` is true,
+    /// book-blind `T+K+H` query rewrite) for an in-book question keyword
+    /// routing could not place. `anti_leakage` is used strictly for
+    /// post-generation scrubbing and is never placed into the prompt. Any
+    /// failure returns `TurnPreparation::default()`.
     fn prepare_turn(
         &self,
         instruction: &str,
         book_lang: Option<&str>,
         anti_leakage: &AntiLeakageContext<'_>,
     ) -> impl Future<Output = TurnPreparation> + Send;
+    /// Standalone book-blind `T+K+H` rewrite invoked only on the adaptive
+    /// fallback path when no fast cloud model is configured and Round-1
+    /// retrieval was weak. Defaults to an empty rewrite for offline/eval envs.
+    fn rewrite_query(
+        &self,
+        _instruction: &str,
+        _book_lang: Option<&str>,
+        _anti_leakage: &AntiLeakageContext<'_>,
+    ) -> impl Future<Output = QueryRewrite> + Send {
+        std::future::ready(QueryRewrite::default())
+    }
     /// The query vector for hybrid retrieval, when this book has one.
     fn query_embedding(
         &self,
@@ -209,11 +229,16 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                 has_viewport,
             )
         });
-    // Keyword routing came up empty-handed on an in-book question: let one
-    // `Utility` call classify scope and produce a book-blind `T+K+H` rewrite.
+    // Keyword routing came up empty-handed on an in-book question:
+    // - With a fast cloud model configured: one merged `Utility` call classifies
+    //   scope and produces the book-blind `T+K+H` rewrite (zero extra RTT).
+    // - Otherwise (local-only or slow models): classify scope only here and arm
+    //   adaptive rewriting so retrieval invokes a standalone rewrite ONLY if
+    //   Round-1 on the original question proves weak.
     // Explicit scope overrides, quoted selections, viewport/section routes,
     // and inherited local scopes skip rewriting completely.
     let mut turn_rewrite: Option<QueryRewrite> = None;
+    let mut adaptive_rewrite: Option<AdaptiveRewriteConfig> = None;
     if route == ChatRoute::Generic
         && manual_scope.is_none()
         && !latest_has_explicit_scope
@@ -239,11 +264,14 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
             }
             None => (None, None, None),
         };
+        let resolved_title = book_title.as_deref().or(db_book_title.as_deref());
+        let resolved_author = book_author.as_deref().or(db_book_author.as_deref());
         let anti_leakage = AntiLeakageContext {
-            book_title: book_title.as_deref().or(db_book_title.as_deref()),
-            book_author: book_author.as_deref().or(db_book_author.as_deref()),
+            book_title: resolved_title,
+            book_author: resolved_author,
             forbidden_terms: &[],
         };
+        let has_fast_rewrite = env.has_fast_rewrite_model();
         let prep = env
             .prepare_turn(&latest_instruction, book_language.as_deref(), &anti_leakage)
             .await;
@@ -259,8 +287,16 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
             Some(intent::IntentScope::Book) => ChatRoute::WholeBook,
             _ => ChatRoute::Generic,
         };
-        if matches!(route, ChatRoute::Generic | ChatRoute::WholeBook) && !prep.rewrite.is_empty() {
-            turn_rewrite = Some(prep.rewrite);
+        if matches!(route, ChatRoute::Generic | ChatRoute::WholeBook) {
+            if !prep.rewrite.is_empty() {
+                turn_rewrite = Some(prep.rewrite);
+            } else if !has_fast_rewrite {
+                adaptive_rewrite = Some(AdaptiveRewriteConfig {
+                    book_lang: book_language,
+                    book_title: resolved_title.map(str::to_string),
+                    book_author: resolved_author.map(str::to_string),
+                });
+            }
         }
     }
     let whole_book_intent = has_whole_book_intent(&latest_instruction)
@@ -494,6 +530,7 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                                     vector_enabled: vector_retrieval_enabled,
                                     full_text: use_full_text,
                                     rewrite: turn_rewrite,
+                                    adaptive_rewrite,
                                 },
                                 &mut disclose,
                             )
@@ -900,13 +937,52 @@ async fn resolve_query_embeddings_batch_and_upgrade<R: tauri::Runtime>(
 }
 
 impl ChatEnv for TauriChatEnv<'_> {
+    fn has_fast_rewrite_model(&self) -> bool {
+        crate::ai::router::resolve_fast_rewrite_profile(self.db).is_some()
+    }
+
     fn prepare_turn(
         &self,
         instruction: &str,
         book_lang: Option<&str>,
         anti_leakage: &AntiLeakageContext<'_>,
     ) -> impl Future<Output = TurnPreparation> + Send {
-        super::super::intent::classify_and_prepare_turn(
+        let fast_route = crate::ai::router::resolve_fast_rewrite_profile(self.db);
+        async move {
+            match fast_route {
+                Some(route) => {
+                    let pinned = (!route.is_utility_head).then_some(route.profile_id.as_str());
+                    super::super::intent::classify_and_prepare_turn(
+                        self.app,
+                        self.db,
+                        self.secrets,
+                        instruction,
+                        book_lang,
+                        anti_leakage,
+                        pinned,
+                    )
+                    .await
+                }
+                None => {
+                    super::super::intent::classify_intent_only(
+                        self.app,
+                        self.db,
+                        self.secrets,
+                        instruction,
+                    )
+                    .await
+                }
+            }
+        }
+    }
+
+    fn rewrite_query(
+        &self,
+        instruction: &str,
+        book_lang: Option<&str>,
+        anti_leakage: &AntiLeakageContext<'_>,
+    ) -> impl Future<Output = QueryRewrite> + Send {
+        super::super::intent::rewrite_query_for_retrieval(
             self.app,
             self.db,
             self.secrets,
@@ -1500,6 +1576,409 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             0,
             "current-section route must skip query rewrite"
+        );
+    }
+
+    struct AdaptiveTestEnv {
+        fast_model: bool,
+        prep: TurnPreparation,
+        adaptive_rewrite: QueryRewrite,
+        query_vec: Vec<f32>,
+        prep_calls: std::sync::atomic::AtomicUsize,
+        rewrite_calls: std::sync::atomic::AtomicUsize,
+        batch_calls: std::sync::atomic::AtomicUsize,
+        captured_batch_inputs: std::sync::Mutex<Vec<WeightedQueryInput>>,
+    }
+
+    impl ChatEnv for AdaptiveTestEnv {
+        fn has_fast_rewrite_model(&self) -> bool {
+            self.fast_model
+        }
+
+        fn prepare_turn(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &AntiLeakageContext<'_>,
+        ) -> impl Future<Output = TurnPreparation> + Send {
+            self.prep_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(self.prep.clone())
+        }
+
+        fn rewrite_query(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &AntiLeakageContext<'_>,
+        ) -> impl Future<Output = QueryRewrite> + Send {
+            self.rewrite_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(self.adaptive_rewrite.clone())
+        }
+
+        fn query_embedding(
+            &self,
+            _: &str,
+            _: String,
+        ) -> impl Future<Output = Option<Vec<f32>>> + Send {
+            std::future::ready(Some(self.query_vec.clone()))
+        }
+
+        fn query_embeddings_batch(
+            &self,
+            _: &str,
+            inputs: Vec<WeightedQueryInput>,
+        ) -> impl Future<Output = Option<Vec<WeightedQueryVector>>> + Send {
+            self.batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let vectors = inputs
+                .iter()
+                .map(|input| WeightedQueryVector {
+                    vector: vec![0.0, 1.0, 0.0],
+                    weight: input.weight,
+                })
+                .collect();
+            *self.captured_batch_inputs.lock().unwrap() = inputs;
+            std::future::ready(Some(vectors))
+        }
+
+        fn alias_disclosed(&self, _: &AliasDisclosurePayload) {}
+        fn grounding_status(&self, _: &str) {}
+        fn schedule_index(&self, _: &str) {}
+    }
+
+    fn seed_multi_chunk_book() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        for (k, v) in [
+            ("ai_vector_retrieval", "true"),
+            ("ai_full_text_threshold", "10"),
+            ("ai_spoiler_guard", "false"),
+        ] {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO books (id, title, author, language, file_path, format, render_format,
+                                source_sha256, status, progress, created_at, updated_at)
+             VALUES ('b1', 'Pride and Prejudice', 'Jane Austen', 'en', '/tmp/b1.epub',
+                     'epub', 'epub', 'sha-b1', 'finished', 100, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO book_index_state
+             (book_id, status, source_sha256, index_version, chunk_count, indexed_at)
+             VALUES ('b1', 'ready', 'sha-b1', 1, 6, 1)",
+            [],
+        )
+        .unwrap();
+        // 6 chunks: 5 cluster near [1.0, 0.0, 0.0] (flat plateau when queried with [1,0,0]),
+        // while chunk c10 is the dance refusal scene at [0.0, 1.0, 0.0].
+        let rows: &[(i64, i64, &str, [f32; 3])] = &[
+            (
+                0,
+                0,
+                "The rain fell steadily outside the carriage window near Netherfield.",
+                [0.99, 0.14, 0.0],
+            ),
+            (
+                2,
+                0,
+                "Carriage wheels rattled along the muddy lane toward Netherfield park.",
+                [0.985, 0.17, 0.0],
+            ),
+            (
+                4,
+                0,
+                "Mist lingered above the carriage road as dusk settled over Netherfield.",
+                [0.98, 0.20, 0.0],
+            ),
+            (
+                6,
+                0,
+                "The coachman checked the carriage lamps outside Netherfield manor.",
+                [0.975, 0.22, 0.0],
+            ),
+            (
+                8,
+                0,
+                "Guests stepped from the carriage into the warm hall at Netherfield.",
+                [0.97, 0.24, 0.0],
+            ),
+            (
+                10,
+                1,
+                "The gentleman declined to join the country dance, calling the assembly tedious.",
+                [0.0, 1.0, 0.0],
+            ),
+        ];
+        for &(idx, section, text, vec) in rows {
+            let id = format!("c{idx}");
+            conn.execute(
+                "INSERT INTO book_chunks_fts (seg_text, seg_context, seg_title, chunk_id, book_id)
+                 VALUES (?1, '', 'Chapter', ?2, 'b1')",
+                params![
+                    crate::ai::grounding::segment::segment_for_fts(
+                        text,
+                        crate::ai::grounding::segment::SegmentMode::Index
+                    ),
+                    id
+                ],
+            )
+            .unwrap();
+            let fts_rowid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, section_title, text, snippet,
+                  token_estimate, created_at, fts_rowid)
+                 VALUES (?1, 'b1', ?2, ?3, 'Chapter', ?4, ?4, 80, 1, ?5)",
+                params![id, idx, section, text, fts_rowid],
+            )
+            .unwrap();
+            let blob: Vec<u8> = vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+            conn.execute(
+                "INSERT INTO book_chunk_embeddings
+                 (chunk_id, book_id, embedding, dimensions, model, source_sha256,
+                  context_sha256, embed_input_sha256, created_at)
+                 VALUES (?1, 'b1', ?2, 3, 'qwen3-embedding-0.6b', 'sha-b1', '', '', 1)",
+                params![id, blob],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        (dir, db)
+    }
+
+    #[tokio::test]
+    async fn adaptive_mode_skips_rewrite_on_strong_first_pass_and_triggers_on_weak_first_pass() {
+        let (_dir, db) = seed_multi_chunk_book();
+
+        // 1. Strong Round-1 (English query corroborated by both FTS and vectors, top1_fused >= 0.10):
+        //    No fast model configured -> adaptive skips rewrite_query and batch embedding completely.
+        let strong_env = AdaptiveTestEnv {
+            fast_model: false,
+            prep: TurnPreparation {
+                scope: Some(intent::IntentScope::Generic),
+                rewrite: QueryRewrite::default(),
+            },
+            adaptive_rewrite: QueryRewrite {
+                translated_query: String::new(),
+                keywords: "unused".to_string(),
+                hyde_passage: "unused hypothetical passage for search".to_string(),
+            },
+            query_vec: vec![1.0, 0.0, 0.0],
+            prep_calls: std::sync::atomic::AtomicUsize::new(0),
+            rewrite_calls: std::sync::atomic::AtomicUsize::new(0),
+            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+            captured_batch_inputs: std::sync::Mutex::new(Vec::new()),
+        };
+        let strong_assembly = assemble_chat(
+            &db,
+            &strong_env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "What happened outside the carriage window near Netherfield?"
+                        .to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            strong_env
+                .prep_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            strong_env
+                .rewrite_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "strong first-pass retrieval must skip adaptive query rewrite"
+        );
+        assert_eq!(
+            strong_env
+                .batch_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "strong first-pass retrieval must not run batch multi-query embeddings"
+        );
+        assert!(
+            strong_assembly
+                .result
+                .sources
+                .iter()
+                .any(|src| src.chunk_id == "c0"),
+            "strong first-pass excerpts must be returned directly"
+        );
+
+        // 2. Weak Round-1 (cross-lingual Chinese query -> 0 FTS hits, flat top-5 vector plateau):
+        //    Adaptive triggers standalone rewrite, embeds only extra synthetic inputs, surfaces c10,
+        //    and keeps hyde_passage strictly out of api_messages.
+        let hyde_sentinel = "ADAPTIVE_HYDE_SENTINEL_8842";
+        let weak_env = AdaptiveTestEnv {
+            fast_model: false,
+            prep: TurnPreparation {
+                scope: Some(intent::IntentScope::Generic),
+                rewrite: QueryRewrite::default(),
+            },
+            adaptive_rewrite: QueryRewrite {
+                translated_query: "Why did he refuse to dance?".to_string(),
+                keywords: "declined dance assembly".to_string(),
+                hyde_passage: format!(
+                    "{hyde_sentinel} The proud gentleman declined to join the country dance."
+                ),
+            },
+            query_vec: vec![1.0, 0.0, 0.0],
+            prep_calls: std::sync::atomic::AtomicUsize::new(0),
+            rewrite_calls: std::sync::atomic::AtomicUsize::new(0),
+            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+            captured_batch_inputs: std::sync::Mutex::new(Vec::new()),
+        };
+        let weak_assembly = assemble_chat(
+            &db,
+            &weak_env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "他为什么在舞会上拒绝跳舞？".to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            weak_env
+                .rewrite_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "weak first-pass retrieval must invoke standalone adaptive rewrite once"
+        );
+        assert_eq!(
+            weak_env
+                .batch_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "adaptive Round-2 must batch-embed synthetic rewrite channels"
+        );
+        assert_eq!(
+            weak_env
+                .captured_batch_inputs
+                .lock()
+                .unwrap()
+                .len(),
+            2,
+            "adaptive Round-2 must reuse Round-1 original query vector and only embed translation + HyDE"
+        );
+        assert!(weak_assembly
+            .result
+            .sources
+            .iter()
+            .any(|src| src.chunk_id == "c10"));
+        for msg in &weak_assembly.api_messages {
+            assert!(!msg.content.contains(hyde_sentinel));
+        }
+
+        // 3. Weak Round-1 + empty rewrite (timeout/error fallback) silently keeps Round-1 excerpts.
+        let fallback_env = AdaptiveTestEnv {
+            fast_model: false,
+            prep: TurnPreparation {
+                scope: Some(intent::IntentScope::Generic),
+                rewrite: QueryRewrite::default(),
+            },
+            adaptive_rewrite: QueryRewrite::default(),
+            query_vec: vec![1.0, 0.0, 0.0],
+            prep_calls: std::sync::atomic::AtomicUsize::new(0),
+            rewrite_calls: std::sync::atomic::AtomicUsize::new(0),
+            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+            captured_batch_inputs: std::sync::Mutex::new(Vec::new()),
+        };
+        let fallback_assembly = assemble_chat(
+            &db,
+            &fallback_env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "他为什么在舞会上拒绝跳舞？".to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fallback_env
+                .rewrite_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            fallback_env
+                .batch_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(
+            !fallback_assembly.result.sources.is_empty(),
+            "empty adaptive rewrite fallback must preserve Round-1 excerpts"
+        );
+
+        // 4. Fast cloud model path where `prepare_turn` failed/timed out (empty rewrite):
+        //    must NOT trigger a redundant second LLM call in adaptive retrieval.
+        let fast_failed_env = AdaptiveTestEnv {
+            fast_model: true,
+            prep: TurnPreparation::default(),
+            adaptive_rewrite: QueryRewrite {
+                translated_query: "should not be called".to_string(),
+                keywords: "unused".to_string(),
+                hyde_passage: "unused".to_string(),
+            },
+            query_vec: vec![1.0, 0.0, 0.0],
+            prep_calls: std::sync::atomic::AtomicUsize::new(0),
+            rewrite_calls: std::sync::atomic::AtomicUsize::new(0),
+            batch_calls: std::sync::atomic::AtomicUsize::new(0),
+            captured_batch_inputs: std::sync::Mutex::new(Vec::new()),
+        };
+        assemble_chat(
+            &db,
+            &fast_failed_env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "他为什么在舞会上拒绝跳舞？".to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fast_failed_env
+                .prep_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            fast_failed_env
+                .rewrite_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "failed/timed-out fast-cloud turn prep must fall back silently without a second LLM call"
         );
     }
 }

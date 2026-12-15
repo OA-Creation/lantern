@@ -72,6 +72,13 @@ node scripts/recall-eval/run-recall-gate.mjs \
   --mode full \
   --context-cache /path/to/context-cache.json \
   --rewrite-cache /tmp/recall-eval/rewrite-cache-blind.json
+
+# 自适应模式（无云端快模型时先跑原问首轮检索，仅在首轮偏弱时触发改写再检索）
+node scripts/recall-eval/run-recall-gate.mjs \
+  --mode full \
+  --context-cache /path/to/context-cache.json \
+  --rewrite-cache /tmp/recall-eval/rewrite-cache-blind.json \
+  --adaptive-rewrite
 ```
 
 ### 4. 离线自检与两次产物配对对比
