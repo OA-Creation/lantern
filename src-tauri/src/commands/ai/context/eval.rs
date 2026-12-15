@@ -33,11 +33,12 @@ use serde_json::{json, Map, Value};
 use super::super::xray::{assemble_xray, XrayEnvelope};
 use super::chat::{assemble_chat, ChatEnv, ChatEnvelope};
 use crate::ai::grounding::index::{ensure_index, IndexStatus};
+use crate::ai::grounding::query_rewrite::AntiLeakageContext;
 use crate::ai::grounding::segment::{segment_for_fts, SegmentMode};
 use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
 use crate::commands::ai::chat::{ready_index_source_hash, AliasDisclosurePayload};
 use crate::commands::ai::explain::{assemble_explain, ExplainInput};
-use crate::commands::ai::intent::IntentScope;
+use crate::commands::ai::intent::TurnPreparation;
 use crate::commands::ai::learning_card::{assemble_learning_card, LearningCardInput};
 use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss::{self, chunk_section};
@@ -51,8 +52,13 @@ use futures::executor::block_on;
 struct OfflineEnv;
 
 impl ChatEnv for OfflineEnv {
-    fn classify_intent(&self, _: &str) -> impl Future<Output = Option<IntentScope>> + Send {
-        std::future::ready(None)
+    fn prepare_turn(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &AntiLeakageContext<'_>,
+    ) -> impl Future<Output = TurnPreparation> + Send {
+        std::future::ready(TurnPreparation::default())
     }
     fn query_embedding(&self, _: &str, _: String) -> impl Future<Output = Option<Vec<f32>>> + Send {
         std::future::ready(None)

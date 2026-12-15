@@ -10,12 +10,18 @@
  *   --mode full   Zero cloud LLM calls; injects a pre-generated local
  *                 `context-cache.json` (`--context-cache <path>`) into
  *                 `book_chunks` + real `ensure_fts_current` before embedding.
+ *   --rewrite-cache <path>
+ *                 Optional pre-generated book-blind `T+K+H` rewrite cache JSON;
+ *                 routes each question through the real product
+ *                 `query_rewrite::sanitize_rewrite` + `query_embeddings_batch`
+ *                 + `rank_hybrid_multi` (`Multi-Query RRF`) path.
  *
  * Never calls any cloud API and never reads API keys.
  *
  * Usage:
  *   node scripts/recall-eval/run-recall-gate.mjs --mode local
  *   node scripts/recall-eval/run-recall-gate.mjs --mode full --context-cache /path/to/context-cache.json
+ *   node scripts/recall-eval/run-recall-gate.mjs --mode full --context-cache /path/to/context-cache.json --rewrite-cache /path/to/rewrite-cache.json
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -52,6 +58,7 @@ function usage() {
       "Modes:",
       "  --mode local|full            Gate mode (default: local)",
       "  --context-cache <path>       Cached context_line JSON (required for --mode full unless --candidates is set)",
+      "  --rewrite-cache <path>       Optional cached book-blind T+K+H query rewrite JSON (enables Multi-Query RRF)",
       "",
       "Books & Embedding:",
       `  --books-dir <dir>            EPUB cache dir (default: ${DEFAULT_BOOKS_DIR})`,
@@ -83,6 +90,7 @@ function parseArgs(argv) {
   const opts = {
     mode: "local",
     contextCache: process.env.RECALL_GATE_CONTEXT_CACHE || "",
+    rewriteCache: process.env.RECALL_GATE_REWRITE_CACHE || "",
     booksDir: DEFAULT_BOOKS_DIR,
     localBooks: process.env.RECALL_EVAL_LOCAL_BOOKS || "",
     offline: false,
@@ -109,6 +117,8 @@ function parseArgs(argv) {
       opts.mode = argv[++i];
     } else if (arg === "--context-cache" && i + 1 < argv.length) {
       opts.contextCache = argv[++i];
+    } else if (arg === "--rewrite-cache" && i + 1 < argv.length) {
+      opts.rewriteCache = argv[++i];
     } else if (arg === "--books-dir" && i + 1 < argv.length) {
       opts.booksDir = argv[++i];
     } else if (arg === "--local-books" && i + 1 < argv.length) {
@@ -322,7 +332,18 @@ async function ensureEmbeddingServer(opts, outDir) {
   throw new Error(`Timed out waiting for llama-server at ${opts.embedUrl}. See ${logPath}`);
 }
 
-function runRustGate({ questionsPath, booksDir, outPath, pool, embedUrl, embedModel, embedDim, contextCache, useMacCiTurn }) {
+function runRustGate({
+  questionsPath,
+  booksDir,
+  outPath,
+  pool,
+  embedUrl,
+  embedModel,
+  embedDim,
+  contextCache,
+  rewriteCache,
+  useMacCiTurn,
+}) {
   const cargoArgs = [
     "test",
     "--manifest-path",
@@ -354,6 +375,11 @@ function runRustGate({ questionsPath, booksDir, outPath, pool, embedUrl, embedMo
     env.RECALL_GATE_CONTEXT_CACHE = contextCache;
   } else {
     delete env.RECALL_GATE_CONTEXT_CACHE;
+  }
+  if (rewriteCache) {
+    env.RECALL_GATE_REWRITE_CACHE = rewriteCache;
+  } else {
+    delete env.RECALL_GATE_REWRITE_CACHE;
   }
 
   const wrap = useMacCiTurn && process.platform === "darwin" && commandExists("mac-ci-turn");
@@ -422,11 +448,24 @@ function checkGate(summary, gateSpec) {
   };
 }
 
-function renderGateReport({ opts, profileKey, gateLabel, fullSummary, paired89Summary, rankDiff, gateResult, compareReport }) {
+function renderGateReport({
+  opts,
+  candidatesDoc,
+  profileKey,
+  gateLabel,
+  fullSummary,
+  paired89Summary,
+  rankDiff,
+  gateResult,
+  compareReport,
+}) {
   const fmtList = (list) =>
     list.map((r) => `\`${r.id}\`(#${r.base_rank ?? ">50"}→#${r.exp_rank ?? ">50"})`).join(", ") || "无";
+  const rewriteLabel = candidatesDoc?.rewrite_cache_model
+    ? ` + rewrite:${candidatesDoc.rewrite_cache_model} (${candidatesDoc.rewrites_applied ?? 0}/90)`
+    : "";
   const lines = [
-    renderSummaryMarkdown(fullSummary, `Recall Gate (${opts.mode})`),
+    renderSummaryMarkdown(fullSummary, `Recall Gate (${opts.mode}${rewriteLabel})`),
     "## 89 题配对口径对照（排除 `pp-27`，与 `SUMMARY-E0-E6.md` 对齐）",
     "",
     "| 口径 | 题数 | Recall@6 | Recall@12 | Recall@20 | Recall@50 | MRR@12 | nDCG@12 | Gold∉50 |",
@@ -537,6 +576,9 @@ async function main() {
   if (opts.contextCache && !fs.existsSync(opts.contextCache)) {
     throw new Error(`Context cache file not found: ${opts.contextCache}`);
   }
+  if (opts.rewriteCache && !fs.existsSync(opts.rewriteCache)) {
+    throw new Error(`Rewrite cache file not found: ${opts.rewriteCache}`);
+  }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const outDir = path.resolve(opts.outDir || path.join(os.tmpdir(), "lantern-recall-gate", `${opts.mode}-${stamp}`));
@@ -567,6 +609,7 @@ async function main() {
         embedModel: opts.ftsOnly ? "" : opts.embedModel,
         embedDim: server.dim,
         contextCache: opts.mode === "full" ? path.resolve(opts.contextCache) : "",
+        rewriteCache: opts.rewriteCache ? path.resolve(opts.rewriteCache) : "",
         useMacCiTurn: opts.useMacCiTurn,
       });
     } finally {
@@ -576,7 +619,12 @@ async function main() {
 
   const candidatesDoc = JSON.parse(fs.readFileSync(candidatesPath, "utf8"));
   const baselines = JSON.parse(fs.readFileSync(opts.baselinePath, "utf8"));
-  const profileKey = opts.profile || opts.mode;
+  const hasRewrite = Boolean(opts.rewriteCache || candidatesDoc.rewrite_cache_model);
+  const autoProfile =
+    hasRewrite && baselines.modes?.[`${opts.mode}_rewrite`]
+      ? `${opts.mode}_rewrite`
+      : opts.mode;
+  const profileKey = opts.profile || autoProfile;
   const profile = baselines.modes?.[profileKey] || null;
   const gateSpec = opts.useTargetGate
     ? baselines.post_wp5_targets?.[profileKey]
@@ -610,6 +658,8 @@ async function main() {
     mode: opts.mode,
     profile: profileKey,
     gate_label: gateLabel,
+    rewrite_cache_model: candidatesDoc.rewrite_cache_model || null,
+    rewrites_applied: candidatesDoc.rewrites_applied ?? 0,
     candidates_path: candidatesPath,
     timings_ms: candidatesDoc.timings_ms || null,
     full: fullSummary,
@@ -619,6 +669,7 @@ async function main() {
   };
   const reportMd = renderGateReport({
     opts,
+    candidatesDoc,
     profileKey,
     gateLabel,
     fullSummary,

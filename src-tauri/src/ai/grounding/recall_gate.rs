@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use super::context::CONTEXT_LINE_MAX_CHARS;
 use super::index::{ensure_fts_current, ensure_index, IndexStatus};
+use super::query_rewrite::{self, AntiLeakageContext, QueryRewrite};
 use super::retrieve::lexical_ranks_with_limit;
 use super::vector::{ensure_embeddings, query_embedding, rrf_merge, vector_ranks, EmbeddingSource};
 use crate::ai::{compat_endpoint, http_client, FIRST_BYTE_TIMEOUT, TOTAL_REQUEST_TIMEOUT};
@@ -54,6 +55,8 @@ struct GateTimingsMs {
     index: u64,
     context_inject: u64,
     embed: u64,
+    embed_query: u64,
+    retrieve: u64,
     query: u64,
     total: u64,
 }
@@ -68,6 +71,8 @@ struct CandidatesOutput {
     pool: usize,
     context_cache_model: Option<String>,
     context_lines_injected: usize,
+    rewrite_cache_model: Option<String>,
+    rewrites_applied: usize,
     chunk_counts: BTreeMap<String, usize>,
     timings_ms: GateTimingsMs,
     questions: Vec<QuestionCandidates>,
@@ -107,6 +112,17 @@ struct BookChunkRecord {
 struct ParsedContextCache {
     model: String,
     by_chunk: HashMap<(String, i64), String>,
+}
+
+struct ParsedRewriteCache {
+    model: String,
+    by_question: HashMap<String, QueryRewrite>,
+}
+
+struct BookMeta {
+    title: String,
+    author: String,
+    language: Option<String>,
 }
 
 fn repo_root() -> PathBuf {
@@ -353,6 +369,85 @@ fn parse_context_cache(json_text: &str) -> Result<ParsedContextCache, String> {
     Ok(ParsedContextCache { model, by_chunk })
 }
 
+fn json_value_to_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn parse_rewrite_cache(json_text: &str) -> Result<ParsedRewriteCache, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json_text).map_err(|error| format!("invalid JSON: {error}"))?;
+    let model = root
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cached-rewrite")
+        .to_string();
+
+    let entries_obj = root
+        .get("entries")
+        .and_then(|v| v.as_object())
+        .or_else(|| root.as_object())
+        .ok_or_else(|| "rewrite cache must be a JSON object".to_string())?;
+
+    let mut by_question = HashMap::new();
+    for (key, value) in entries_obj {
+        let Some(map) = value.as_object() else {
+            continue;
+        };
+        let qid = map
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key.as_str());
+        // Mirror production `parse_turn_prep`: local scopes (`passage`/`section`)
+        // clear the rewrite so the recall gate reflects real routing accuracy.
+        let scope = map
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        if matches!(scope.as_deref(), Some("passage" | "section")) {
+            continue;
+        }
+        let translated_query = map
+            .get("translated_query")
+            .or_else(|| map.get("t"))
+            .map(json_value_to_text)
+            .unwrap_or_default();
+        let keywords = map
+            .get("keywords")
+            .or_else(|| map.get("k"))
+            .map(json_value_to_text)
+            .unwrap_or_default();
+        let hyde_passage = map
+            .get("hyde_passage")
+            .or_else(|| map.get("h"))
+            .map(json_value_to_text)
+            .unwrap_or_default();
+        let rewrite = QueryRewrite {
+            translated_query,
+            keywords,
+            hyde_passage,
+        };
+        if !rewrite.is_empty() {
+            by_question.insert(qid.to_string(), rewrite);
+        }
+    }
+
+    Ok(ParsedRewriteCache { model, by_question })
+}
+
 fn positive_rrf_score(negated_score: f64) -> f64 {
     let score = -negated_score;
     if score == 0.0 {
@@ -413,7 +508,7 @@ async fn probe_embedding_dimensions(endpoint: &str, model: &str) -> Result<usize
     Ok(dim)
 }
 
-fn import_epub_book(db: &Db, library_dir: &Path, books_dir: &Path, book_id: &str) {
+fn import_epub_book(db: &Db, library_dir: &Path, books_dir: &Path, book_id: &str) -> BookMeta {
     let epub_path = books_dir.join(format!("{book_id}.epub"));
     assert!(
         epub_path.is_file(),
@@ -427,39 +522,45 @@ fn import_epub_book(db: &Db, library_dir: &Path, books_dir: &Path, book_id: &str
     std::fs::copy(&epub_path, library_dir.join(&staged))
         .unwrap_or_else(|error| panic!("copy {}: {error}", epub_path.display()));
 
-    let (title, author) = match epub::extract_metadata(&epub_path) {
+    let (title, author, language) = match epub::extract_metadata(&epub_path) {
         Ok(meta) => {
             let title = if meta.title.trim().is_empty() {
                 book_id.to_string()
             } else {
                 meta.title
             };
-            (title, meta.author)
+            (title, meta.author, meta.language)
         }
         Err(error) => {
             eprintln!(
                 "[recall_gate] warning: extract_metadata failed for {book_id} ({error}); falling back to id"
             );
-            (book_id.to_string(), String::new())
+            (book_id.to_string(), String::new(), None)
         }
     };
 
     let conn = db.conn.lock().expect("lock db write connection");
     conn.execute(
         "INSERT INTO books (
-             id, title, author, file_path, format, source_format, render_format,
+             id, title, author, language, file_path, format, source_format, render_format,
              source_file_path, source_sha256, status, progress, current_cfi,
              created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, 'epub', 'epub', 'epub', ?4, ?5, 'finished', 100, NULL, 0, 0)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'epub', 'epub', 'epub', ?5, ?6, 'finished', 100, NULL, 0, 0)",
         params![
             book_id,
             title,
             author,
+            language,
             staged,
             format!("{book_id}-recall-gate")
         ],
     )
     .unwrap_or_else(|error| panic!("insert book {book_id}: {error}"));
+    BookMeta {
+        title,
+        author,
+        language,
+    }
 }
 
 fn inject_cached_context_lines(
@@ -538,6 +639,7 @@ fn load_book_chunks(db: &Db, book_id: &str) -> Vec<BookChunkRecord> {
         .unwrap_or_else(|error| panic!("collect book_chunks for {book_id}: {error}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_pipeline(
     questions: Vec<EvalQuestion>,
     books_dir: PathBuf,
@@ -546,6 +648,7 @@ async fn run_pipeline(
     embed_model: Option<String>,
     embed_dim: Option<usize>,
     context_cache: Option<ParsedContextCache>,
+    rewrite_cache: Option<ParsedRewriteCache>,
 ) -> CandidatesOutput {
     let total_started = Instant::now();
 
@@ -613,12 +716,13 @@ async fn run_pipeline(
 
     let index_started = Instant::now();
     let mut book_chunks: HashMap<String, Vec<BookChunkRecord>> = HashMap::new();
+    let mut book_meta: HashMap<String, BookMeta> = HashMap::new();
     let mut chunk_texts: HashMap<String, String> = HashMap::new();
     let mut chunk_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for book_id in &unique_books {
         eprintln!("[recall_gate] importing and indexing {book_id}...");
-        import_epub_book(&db, library_dir.path(), &books_dir, book_id);
+        let mut meta = import_epub_book(&db, library_dir.path(), &books_dir, book_id);
         let status = ensure_index(&db, book_id)
             .unwrap_or_else(|error| panic!("ensure_index failed for {book_id}: {error}"));
         assert_eq!(
@@ -626,6 +730,18 @@ async fn run_pipeline(
             IndexStatus::Ready,
             "ensure_index returned {status:?} for {book_id}"
         );
+        if meta.language.is_none() {
+            let conn = db.reader();
+            meta.language = conn
+                .query_row(
+                    "SELECT language FROM books WHERE id = ?1",
+                    params![book_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten();
+        }
+        book_meta.insert(book_id.clone(), meta);
         let chunks = load_book_chunks(&db, book_id);
         eprintln!("[recall_gate] {book_id}: {} chunks indexed", chunks.len());
         chunk_counts.insert(book_id.clone(), chunks.len());
@@ -663,54 +779,128 @@ async fn run_pipeline(
     let embed_ms = embed_started.elapsed().as_millis() as u64;
 
     let query_started = Instant::now();
+    let mut embed_query_ns = 0u128;
+    let mut retrieve_ns = 0u128;
     let mut results = Vec::with_capacity(questions.len());
     let mut gold_found_count = 0usize;
+    let mut rewrites_applied = 0usize;
+    let rewrite_cache_model = rewrite_cache.as_ref().map(|cache| cache.model.clone());
 
     for (index, question) in questions.iter().enumerate() {
-        let query_vector = match &embedding_source {
-            Some(source) => Some(
-                query_embedding(source, question.question.clone())
+        let meta = book_meta.get(&question.book);
+        let active_rewrite = rewrite_cache
+            .as_ref()
+            .and_then(|cache| cache.by_question.get(&question.id))
+            .map(|raw| {
+                let anti_leakage = AntiLeakageContext {
+                    book_title: meta.map(|m| m.title.as_str()),
+                    book_author: meta
+                        .map(|m| m.author.as_str())
+                        .filter(|a| !a.trim().is_empty()),
+                    forbidden_terms: &[],
+                };
+                query_rewrite::sanitize_rewrite(
+                    raw.clone(),
+                    &question.question,
+                    meta.and_then(|m| m.language.as_deref()),
+                    &anti_leakage,
+                )
+            })
+            .filter(|rw| !rw.is_empty());
+
+        let (lexical_ids, semantic_lists, fused) = if let Some(rewrite) = active_rewrite {
+            rewrites_applied += 1;
+            let effective_lexical = rewrite.fts_query_text(&question.question);
+            let vector_inputs = rewrite.vector_inputs(&question.question);
+            let embed_t0 = Instant::now();
+            let weighted_vectors = match &embedding_source {
+                Some(source) => query_rewrite::query_embeddings_batch(source, &vector_inputs)
                     .await
                     .unwrap_or_else(|error| {
-                        panic!("query_embedding failed for {}: {error}", question.id)
-                    }),
-            ),
-            None => None,
-        };
-
-        let (lexical, semantic) = {
-            let conn = db.reader();
-            let lexical =
-                lexical_ranks_with_limit(&conn, &question.book, &question.question, pool, None)
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "lexical_ranks_with_limit failed for {}: {error}",
-                            question.id
-                        )
-                    });
-            let semantic = match query_vector.as_deref() {
-                Some(vector) => vector_ranks(&conn, &question.book, vector, pool, None)
-                    .unwrap_or_else(|error| {
-                        panic!("vector_ranks failed for {}: {error}", question.id)
+                        panic!("query_embeddings_batch failed for {}: {error}", question.id)
                     }),
                 None => Vec::new(),
             };
-            (lexical, semantic)
+            embed_query_ns += embed_t0.elapsed().as_nanos();
+
+            let ret_t0 = Instant::now();
+            let ranking = {
+                let conn = db.reader();
+                query_rewrite::rank_hybrid_multi(
+                    &conn,
+                    &question.book,
+                    &effective_lexical,
+                    rewrite.lexical_weight(),
+                    &weighted_vectors,
+                    pool,
+                    None,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("rank_hybrid_multi failed for {}: {error}", question.id)
+                })
+            };
+            retrieve_ns += ret_t0.elapsed().as_nanos();
+            (ranking.lexical_ids, ranking.semantic_lists, ranking.ranked)
+        } else {
+            let embed_t0 = Instant::now();
+            let query_vector = match &embedding_source {
+                Some(source) => Some(
+                    query_embedding(source, question.question.clone())
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("query_embedding failed for {}: {error}", question.id)
+                        }),
+                ),
+                None => None,
+            };
+            embed_query_ns += embed_t0.elapsed().as_nanos();
+
+            let ret_t0 = Instant::now();
+            let (lexical, semantic) = {
+                let conn = db.reader();
+                let lexical =
+                    lexical_ranks_with_limit(&conn, &question.book, &question.question, pool, None)
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "lexical_ranks_with_limit failed for {}: {error}",
+                                question.id
+                            )
+                        });
+                let semantic = match query_vector.as_deref() {
+                    Some(vector) => vector_ranks(&conn, &question.book, vector, pool, None)
+                        .unwrap_or_else(|error| {
+                            panic!("vector_ranks failed for {}: {error}", question.id)
+                        }),
+                    None => Vec::new(),
+                };
+                (lexical, semantic)
+            };
+            let lexical_ids: Vec<String> = lexical.iter().map(|(id, _)| id.clone()).collect();
+            let fused = rrf_merge(&lexical_ids, &semantic);
+            retrieve_ns += ret_t0.elapsed().as_nanos();
+            (lexical_ids, vec![semantic], fused)
         };
 
-        let lexical_ids: Vec<String> = lexical.iter().map(|(id, _)| id.clone()).collect();
         let fts_rank_by_id: HashMap<&str, usize> = lexical_ids
             .iter()
             .enumerate()
             .map(|(rank, id)| (id.as_str(), rank + 1))
             .collect();
-        let vector_rank_by_id: HashMap<&str, usize> = semantic
-            .iter()
-            .enumerate()
-            .map(|(rank, id)| (id.as_str(), rank + 1))
-            .collect();
+        let mut vector_rank_by_id: HashMap<&str, usize> = HashMap::new();
+        for semantic in &semantic_lists {
+            for (rank, id) in semantic.iter().enumerate() {
+                let one_based = rank + 1;
+                vector_rank_by_id
+                    .entry(id.as_str())
+                    .and_modify(|best| {
+                        if one_based < *best {
+                            *best = one_based;
+                        }
+                    })
+                    .or_insert(one_based);
+            }
+        }
 
-        let fused = rrf_merge(&lexical_ids, &semantic);
         let candidates: Vec<CandidateEntry> = fused
             .into_iter()
             .take(pool)
@@ -764,6 +954,8 @@ async fn run_pipeline(
         });
     }
     let query_ms = query_started.elapsed().as_millis() as u64;
+    let embed_query_ms = (embed_query_ns / 1_000_000) as u64;
+    let retrieve_ms = (retrieve_ns / 1_000_000) as u64;
     let total_ms = total_started.elapsed().as_millis() as u64;
 
     CandidatesOutput {
@@ -775,11 +967,15 @@ async fn run_pipeline(
         pool,
         context_cache_model,
         context_lines_injected,
+        rewrite_cache_model,
+        rewrites_applied,
         chunk_counts,
         timings_ms: GateTimingsMs {
             index: index_ms,
             context_inject: context_inject_ms,
             embed: embed_ms,
+            embed_query: embed_query_ms,
+            retrieve: retrieve_ms,
             query: query_ms,
             total: total_ms,
         },
@@ -832,6 +1028,21 @@ fn run_recall_gate() {
             )
         })
     });
+    let rewrite_cache = non_empty_env("RECALL_GATE_REWRITE_CACHE").map(|raw_path| {
+        let path = resolve_input_path(&raw_path);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "read RECALL_GATE_REWRITE_CACHE ({}): {error}",
+                path.display()
+            )
+        });
+        parse_rewrite_cache(&text).unwrap_or_else(|error| {
+            panic!(
+                "parse RECALL_GATE_REWRITE_CACHE ({}): {error}",
+                path.display()
+            )
+        })
+    });
 
     let questions_json = std::fs::read_to_string(&questions_path).unwrap_or_else(|error| {
         panic!(
@@ -850,6 +1061,7 @@ fn run_recall_gate() {
         embed_model,
         embed_dim,
         context_cache,
+        rewrite_cache,
     ));
 
     if let Some(parent) = out_path.parent() {
@@ -865,15 +1077,18 @@ fn run_recall_gate() {
 
     let gold_hits = output.questions.iter().filter(|q| q.gold_found).count();
     eprintln!(
-        "[recall_gate] done: eval_mode={} mode={} embed_model={:?} pool={} context_injected={} questions={} gold_found={}/{} total_ms={} out={}",
+        "[recall_gate] done: eval_mode={} mode={} embed_model={:?} pool={} context_injected={} rewrites_applied={} questions={} gold_found={}/{} embed_query_ms={} retrieve_ms={} total_ms={} out={}",
         output.eval_mode,
         output.mode,
         output.embed_model,
         output.pool,
         output.context_lines_injected,
+        output.rewrites_applied,
         output.questions.len(),
         gold_hits,
         output.questions.len(),
+        output.timings_ms.embed_query,
+        output.timings_ms.retrieve,
         output.timings_ms.total,
         out_path.display()
     );
@@ -993,5 +1208,47 @@ fn normalize_embedding_endpoint_handles_bare_and_v1_urls() {
     assert_eq!(
         normalize_embedding_endpoint("http://127.0.0.1:8093/v1/embeddings"),
         "http://127.0.0.1:8093/v1/embeddings"
+    );
+}
+
+#[test]
+fn rewrite_cache_parses_structured_flat_short_keys_and_drops_local_scopes() {
+    let structured = r#"{
+        "model": "mlx-community/Qwen4-35B-A3B-4bit",
+        "entries": {
+            "pp-01": {
+                "scope": "generic",
+                "translated_query": "Why did he refuse to dance?",
+                "keywords": "refuse dance ball pride",
+                "hyde_passage": "The proud gentleman stood apart at the assembly."
+            },
+            "pp-02": {
+                "scope": "passage",
+                "translated_query": "should be skipped",
+                "keywords": "skipped",
+                "hyde_passage": "skipped"
+            },
+            "pp-03": {
+                "t": "",
+                "k": ["vanity", "judgment"],
+                "h": "She realized her first impression had been mistaken."
+            }
+        }
+    }"#;
+    let parsed = parse_rewrite_cache(structured).expect("parse structured rewrite cache");
+    assert_eq!(parsed.model, "mlx-community/Qwen4-35B-A3B-4bit");
+    assert_eq!(parsed.by_question.len(), 2);
+    assert_eq!(
+        parsed.by_question["pp-01"].translated_query,
+        "Why did he refuse to dance?"
+    );
+    assert!(!parsed.by_question.contains_key("pp-02"));
+    assert_eq!(parsed.by_question["pp-03"].keywords, "vanity judgment");
+
+    let flat = r#"{ "sh-01": { "t": "fire alarm", "k": "alarm smoke", "h": "Smoke rose in the parlor." } }"#;
+    let parsed_flat = parse_rewrite_cache(flat).expect("parse flat rewrite cache");
+    assert_eq!(
+        parsed_flat.by_question["sh-01"].translated_query,
+        "fire alarm"
     );
 }

@@ -56,7 +56,6 @@ const MIN_SAME_SCRIPT_CONFIDENCE: f64 = 0.85;
 
 /// Normalize a BCP 47 / ISO 639 language tag (e.g. `"en-GB"`, `"zh_Hans"`,
 /// `"cmn"`) to a lowercase primary code matching [`detect`]'s vocabulary.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn normalize_code(raw: &str) -> Option<String> {
     let primary = raw
         .trim()
@@ -104,7 +103,6 @@ pub fn normalize_code(raw: &str) -> Option<String> {
 
 /// Human-readable English name for a normalized language code, used in
 /// book-blind query rewrite prompts.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn display_name(code: &str) -> Option<&'static str> {
     let normalized = normalize_code(code)?;
     Some(match normalized.as_str() {
@@ -247,7 +245,6 @@ fn high_confidence_differs(text: &str, book_code: &str) -> bool {
 /// same-script Latin/Cyrillic/Han-only queries fall back to `whatlang` with a
 /// strict reliability threshold so same-language questions incur zero rewrite
 /// latency.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_cross_lingual_query(query: &str, book_lang: Option<&str>) -> bool {
     let Some(book_code) = book_lang.and_then(normalize_code) else {
         return false;

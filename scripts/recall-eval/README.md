@@ -2,7 +2,7 @@
 
 用于在本机对 Lantern **真实产品检索管线**做可重复的 90 题召回率回归门禁评测，防止检索、切分、FTS、向量或融合改动引起召回回退。
 
-- **只测真实产品代码**：Rust 测试入口 [`src-tauri/src/ai/grounding/recall_gate.rs`](../../src-tauri/src/ai/grounding/recall_gate.rs)（`#[cfg(test)]` + `#[ignore]`）直接调用产品函数 `index::ensure_index` →（可选注入本地 `context_line` 缓存并调 `index::ensure_fts_current` 重建 FTS）→ `vector::ensure_embeddings` → `retrieve::lexical_ranks_with_limit(..., pool=50, None)` + `vector::query_embedding` + `vector::vector_ranks(..., pool=50, None)` + `vector::rrf_merge`，不复制检索逻辑。
+- **只测真实产品代码**：Rust 测试入口 [`src-tauri/src/ai/grounding/recall_gate.rs`](../../src-tauri/src/ai/grounding/recall_gate.rs)（`#[cfg(test)]` + `#[ignore]`）直接调用产品函数 `index::ensure_index` →（可选注入本地 `context_line` 缓存并调 `index::ensure_fts_current` 重建 FTS）→ `vector::ensure_embeddings` → 单查询路径（`retrieve::lexical_ranks_with_limit` + `vector::query_embedding` + `vector::vector_ranks` + `vector::rrf_merge`）或改写缓存路径（`query_rewrite::sanitize_rewrite` + `query_rewrite::query_embeddings_batch` + `query_rewrite::rank_hybrid_multi`），不复制检索逻辑。
 - **零云端调用、零密钥**：不调用任何云端大模型，不读取或写入任何 API Key。
 - **零仓库膨胀**：三本 Project Gutenberg 公版 EPUB（约 1.2 MB）不提交进仓库，由 [`fetch-books.mjs`](./fetch-books.mjs) 按固定 SHA-256 校验缓存到 `~/.cache/lantern-recall-eval/books/`。
 
@@ -14,8 +14,9 @@
 | [`QUESTIONS.md`](./QUESTIONS.md) | 题型比例、出题规范与 `gold` 摘录约束 |
 | [`fetch-books.mjs`](./fetch-books.mjs) | 按 SHA-256 校验从本地缓存、GitHub Release `test-assets-v1` 或 Project Gutenberg 拉取三本 EPUB |
 | [`compare-candidates.mjs`](./compare-candidates.mjs) | 计算 Recall@6/12/20/50、MRR@12、nDCG@12、按题型/语言/书目分组，以及配对 Bootstrap 95% CI |
-| [`run-recall-gate.mjs`](./run-recall-gate.mjs) | 一键门禁运行脚本（自动管理本机 `llama-server :8093` 启停、经 `mac-ci-turn` 调 Rust、校验 `baselines.json`） |
-| [`baselines.json`](./baselines.json) | 当前锁定基线、逐题基线排名，以及 WP-5 合入后目标门禁阈值 |
+| [`run-recall-gate.mjs`](./run-recall-gate.mjs) | 一键门禁运行脚本（自动管理本机 `llama-server :8093` 启停、经 `mac-ci-turn` 调 Rust、支持 `--rewrite-cache`、校验 `baselines.json`） |
+| [`generate-rewrite-cache.mjs`](./generate-rewrite-cache.mjs) | 零云端密钥的本机盲书 `T+K+H` 改写缓存生成脚本（复用生产 `unified_intent_rewrite_messages` 提示词并显式关思考，输出延迟 p50/p90 与改写缓存 JSON） |
+| [`baselines.json`](./baselines.json) | 当前锁定基线（`local` / `full` / `local_rewrite` / `full_rewrite`）、逐题基线排名与门禁阈值 |
 
 ## 快速运行
 
@@ -55,6 +56,24 @@ node scripts/recall-eval/run-recall-gate.mjs \
   --context-cache /path/to/context-cache.json
 ```
 
+### 3.1 启用盲书查询改写与 Multi-Query RRF（`--rewrite-cache`）
+
+先用本机已有的 OpenAI 兼容模型（显式关思考，如 Splash / `llama-server`，**不读取云端 API 密钥**）生成 90 题盲书 `T+K+H` 改写缓存，再传给 `--rewrite-cache`（可搭配 `--mode full` 或 `--mode local`，脚本自动匹配 `full_rewrite` / `local_rewrite` 门禁档位）：
+
+```bash
+# 生成本机盲书 T+K+H 改写缓存（严格不传书名/作者/正文）
+node scripts/recall-eval/generate-rewrite-cache.mjs \
+  --url http://127.0.0.1:8094/v1/chat/completions \
+  --model mlx-community/Qwen4-35B-A3B-4bit \
+  --out /tmp/recall-eval/rewrite-cache-blind.json
+
+# 跑完整上下文 + 盲书改写门禁（走真实 query_rewrite::rank_hybrid_multi）
+node scripts/recall-eval/run-recall-gate.mjs \
+  --mode full \
+  --context-cache /path/to/context-cache.json \
+  --rewrite-cache /tmp/recall-eval/rewrite-cache-blind.json
+```
+
 ### 4. 离线自检与两次产物配对对比
 
 ```bash
@@ -73,10 +92,10 @@ node scripts/recall-eval/compare-candidates.mjs \
   --include-newly-found
 ```
 
-## 门禁阈值与 WP-5 合入后更新说明
+## 门禁阈值说明（方案 2 锁定基线）
 
-- [`baselines.json`](./baselines.json) 的 `modes.local` / `modes.full` 记录当前仓库实测基线与当前激活门禁（低于任一阈值返回退出码 `1` 并列出回退题 ID）。
-- `post_wp5_targets` 预存完整方案 1（WP-1 ~ WP-5 全部合入）后的目标门禁线：
-  - `local`（对应 `E4b(rrf10)`）：`gold_found >= 90`、`Recall@12 >= 76.0%`、`Recall@20 >= 84.0%`、`MRR@12 >= 0.42`
-  - `full`（对应 `E5(rrf10)`）：`gold_found >= 90`、`Recall@12 >= 87.0%`、`Recall@20 >= 94.0%`、`Recall@50 >= 100.0%`、`Gold∉50 == 0`、`MRR@12 >= 0.52`
-- WP-5 合入后，重跑 `--mode local` 与 `--mode full --context-cache <path>` 并将 `modes.*.recorded` 与 `modes.*.gate` 提升至 `post_wp5_targets` 锁定。
+- [`baselines.json`](./baselines.json) 的 `modes.local`、`modes.full`、`modes.local_rewrite`、`modes.full_rewrite` 记录当前仓库实测基线与激活门禁（低于任一阈值返回退出码 `1` 并列出回退题 ID）：
+  - `local`（纯本地，零 LLM 调用，含 WP-2.1 章节先验与 FTS 权重）：`gold_found >= 90`、`Recall@12 >= 77.0%`（实测 `77.8%`）、`Recall@20 >= 87.0%`（实测 `88.9%`）、`MRR@12 >= 0.42`
+  - `full`（含本地 `context-cache.json`，零提问 LLM 调用）：`gold_found >= 90`、`Recall@12 >= 90.0%`（实测 `90.0%`）、`Recall@20 >= 94.0%`、`Recall@50 >= 100.0%`、`Gold∉50 == 0`、`MRR@12 >= 0.55`
+  - `full_rewrite`（`full` + 本机真实盲书 `Qwen4-35B-A3B-4bit` `T+K+H` 改写缓存，C2 多路权重）：`gold_found >= 90`、`Recall@12 >= 94.0%`（实测 `94.4%`，中文 `100.0%` / 英文 `88.9%`，0 回退）、`Recall@20 >= 94.0%`（实测 `94.4%`）、`Recall@50 >= 100.0%`、`Gold∉50 == 0`、`MRR@12 >= 0.57`（实测 `0.5860`）
+  - `local_rewrite`（`local` + 同套盲书改写缓存，C2 多路权重）：`gold_found >= 90`、`Recall@12 >= 82.0%`（实测 `83.3%`，中文 `88.9%` / 英文 `77.8%`，0 回退）、`Recall@20 >= 87.0%`（实测 `87.8%`）、`MRR@12 >= 0.44`（实测 `0.4548`）
