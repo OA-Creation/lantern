@@ -1124,7 +1124,8 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       <div
         ref={deskRef}
         role="dialog"
-        aria-modal="true"
+        aria-modal={open && !subPageOpen ? "true" : undefined}
+        aria-hidden={!open || subPageOpen ? "true" : undefined}
         aria-label={t("settings.title")}
         inert={!open || subPageOpen}
         style={{ visibility: "hidden" }}
