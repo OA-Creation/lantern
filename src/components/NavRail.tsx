@@ -1,14 +1,33 @@
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { Search } from "./icons.ts";
 import LanternLogo from "./LanternLogo";
 import { platform } from "../services/platform";
+import { isNativeChromeActive } from "../services/native-ios-chrome/core.ts";
+import {
+  buildNativeTabBarPayload,
+  hideNativeTabBar,
+  publishActiveWorkspaceFilter,
+  subscribeNativeTabSelect,
+  syncNativeTabBar,
+} from "../services/native-ios-chrome/tab-bar.ts";
+import { subscribeNativeNavAction } from "../services/native-ios-chrome/nav-bar.ts";
+import {
+  buildNativeIpadChromePayload,
+  dispatchIpadChromeNavAction,
+  getIpadShelfSortViewMenu,
+  hideNativeIpadChrome,
+  shouldHideNativeTabBarOnNavRailUnmount,
+  subscribeIpadShelfSortViewMenu,
+  syncNativeIpadChrome,
+} from "../services/native-ios-chrome/ipad-chrome.ts";
 import { avatarInitials } from "../utils/avatar-initials";
 import { memoRowBadgeCount } from "./sidebar-badges";
-import { openCommandPalette } from "./library-actions";
+import { isShelfFilter, openCommandPalette, requestLibraryAction } from "./library-actions";
 import { WORKSPACES } from "./workspaces";
 import FitLabel from "./ui/FitLabel";
 import SlidingIndicator from "./ui/SlidingIndicator";
-import { SyncStatusRailButton } from "./SyncStatus";
+import { SyncStatusRailButton, SyncStatusSheet, useSyncButtonState } from "./SyncStatus";
 
 interface NavRailProps {
   activeFilter: string;
@@ -31,6 +50,24 @@ interface NavRailProps {
 export default function NavRail({ activeFilter, onFilterChange, dueForReviewCount, userName, onOpenSettings }: NavRailProps) {
   const { t } = useTranslation();
   const initials = avatarInitials(userName || t("settings.general.displayNameDefault"));
+
+  // On iPadOS regular width with native chrome (M2 N9), retire the 76px Web
+  // rail and act as a headless synchronizer driving iPadOS 26's top floating
+  // Liquid Glass `UITabBar` (all 5 workspaces + `UISearchTab`) and the top-right
+  // native accessory capsule. macOS, Windows, Linux, and Android tablets keep
+  // the desktop Web rail untouched.
+  if (isNativeChromeActive()) {
+    return (
+      <NativeIPadChromeSync
+        activeFilter={activeFilter}
+        onFilterChange={onFilterChange}
+        dueForReviewCount={dueForReviewCount}
+        initials={initials}
+        onOpenSettings={onOpenSettings}
+      />
+    );
+  }
+
   const searchShortcut = platform.id === "ios" || platform.id === "android"
     ? null
     : platform.id === "macos"
@@ -123,5 +160,119 @@ export default function NavRail({ activeFilter, onFilterChange, dueForReviewCoun
         {initials}
       </button>
     </nav>
+  );
+}
+
+interface NativeIPadChromeSyncProps {
+  activeFilter: string;
+  onFilterChange: (filter: string) => void;
+  dueForReviewCount: number;
+  initials: string;
+  onOpenSettings: () => void;
+}
+
+/**
+ * Headless state synchronizer mounted in place of `NavRail` on iPadOS regular
+ * width (`isNativeChromeActive() === true`). Keeps all 5 workspaces + native
+ * `UISearchTab` synced to `NativeTabBarModule`, syncs the top-right glass
+ * accessory capsule (`sync`, `+`, optional shelf `…`, avatar) to
+ * `NativeIPadChromeModule`, and hands off cleanly to compact `<TabBar>` during
+ * iPad Split View / Stage Manager resizing without flicker.
+ */
+function NativeIPadChromeSync({
+  activeFilter,
+  onFilterChange,
+  dueForReviewCount,
+  initials,
+  onOpenSettings,
+}: NativeIPadChromeSyncProps) {
+  const { t, i18n } = useTranslation();
+  const sync = useSyncButtonState();
+  const [syncSheetOpen, setSyncSheetOpen] = useState(false);
+  const sortViewMenu = useSyncExternalStore(
+    subscribeIpadShelfSortViewMenu,
+    getIpadShelfSortViewMenu,
+    () => undefined,
+  );
+
+  const onFilterChangeRef = useRef(onFilterChange);
+  const onOpenSettingsRef = useRef(onOpenSettings);
+
+  useLayoutEffect(() => {
+    onFilterChangeRef.current = onFilterChange;
+    onOpenSettingsRef.current = onOpenSettings;
+  }, [onFilterChange, onOpenSettings]);
+
+  useLayoutEffect(() => {
+    publishActiveWorkspaceFilter(activeFilter);
+  }, [activeFilter]);
+
+  // iPad regular width shows all 5 workspaces + native `UISearchTab` in the
+  // top floating Liquid Glass capsule (`compact: false`, no scroll-minimize).
+  useEffect(() => {
+    void syncNativeTabBar(
+      buildNativeTabBarPayload({
+        visible: true,
+        activeFilter,
+        dueForReviewCount,
+        translate: t,
+        workspaces: WORKSPACES,
+        compact: false,
+        minimizeOnScroll: false,
+      }),
+    );
+  }, [activeFilter, dueForReviewCount, t, i18n.language]);
+
+  // Right-side `UIGlassContainerEffect` accessory capsule (sync / + / shelf … / avatar).
+  useEffect(() => {
+    void syncNativeIpadChrome(
+      buildNativeIpadChromePayload({
+        visible: true,
+        syncState: sync.state,
+        showSync: sync.visible,
+        avatarInitials: initials,
+        sortViewMenu,
+        showImport: true,
+        isShelfWorkspace: isShelfFilter(activeFilter),
+      }),
+    );
+  }, [sync.state, sync.visible, initials, sortViewMenu, activeFilter]);
+
+  useEffect(() => {
+    let active = true;
+    let unlistenTab: (() => void) | null = null;
+    void subscribeNativeTabSelect((tabId) => {
+      if (active) onFilterChangeRef.current(tabId);
+    }).then((stop) => {
+      if (active) unlistenTab = stop;
+      else stop();
+    });
+
+    const unlistenNav = subscribeNativeNavAction((event) => {
+      dispatchIpadChromeNavAction(event, {
+        onOpenSync: () => setSyncSheetOpen(true),
+        onImport: () => requestLibraryAction({ type: "import" }),
+        onOpenSettings: () => onOpenSettingsRef.current(),
+      });
+    });
+
+    return () => {
+      active = false;
+      unlistenTab?.();
+      unlistenNav();
+      void hideNativeIpadChrome();
+      if (shouldHideNativeTabBarOnNavRailUnmount()) {
+        void hideNativeTabBar();
+      }
+    };
+  }, []);
+
+  if (!sync.visible) return null;
+  return (
+    <SyncStatusSheet
+      activity={sync.activity}
+      open={syncSheetOpen}
+      onClose={() => setSyncSheetOpen(false)}
+    />
   );
 }
