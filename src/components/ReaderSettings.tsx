@@ -17,6 +17,7 @@ import type { PassiveVocabSettings } from "./passive-vocab";
 import Select from "./ui/Select";
 import Segmented from "./ui/Segmented";
 import { pageTurnAnimationOptions, scrollChapterJoinOptions } from "./reading-mode-options";
+import { normalizePageTurnAnimationForDevice } from "../pages/reader/useReaderSettingsSync";
 import {
   bindingFromKeyboardEvent,
   bindingFromMouseEvent,
@@ -594,7 +595,7 @@ function ReaderSettings({
           {settings.readingMode === "paginated" ? (
             <Select
               label={t("readerSettings.pageTurnAnimation")}
-              value={settings.pageTurnAnimation}
+              value={normalizePageTurnAnimationForDevice(settings.pageTurnAnimation)}
               onChange={(value) => update({ pageTurnAnimation: value as PageTurnAnimation })}
               options={pageTurnAnimationOptions(t)}
             />

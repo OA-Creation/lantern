@@ -366,6 +366,21 @@ export function isPhoneFormFactor(): boolean {
   return typeof navigator !== "undefined" && isPhoneUserAgent(navigator.userAgent);
 }
 
+export function isIosPhoneUserAgent(userAgent: string): boolean {
+  return /iPhone|iPod/.test(userAgent);
+}
+
+/**
+ * An iPhone (or iPod touch), distinct from iPad, Android, and desktop.
+ * When the platform singleton resolved to a known OS, it must be `"ios"`;
+ * in unit tests where `navigator` is mocked after import (`platform.id === "unknown"`),
+ * falls back to the live user agent.
+ */
+export function isIosPhoneFormFactor(): boolean {
+  if (platform.id !== "unknown" && !platform.isIOS) return false;
+  return typeof navigator !== "undefined" && isIosPhoneUserAgent(navigator.userAgent);
+}
+
 /** Exported for tests; prefer the frozen `platform` singleton below. */
 export function capabilitiesFor(id: PlatformId): PlatformCapabilities {
   return Object.freeze({

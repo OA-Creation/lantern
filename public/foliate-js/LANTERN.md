@@ -324,7 +324,11 @@ letting WebKit/UIKit's UI-process scroll view drive horizontal drag tracking and
 momentum natively at the display's hardware refresh rate (120Hz on ProMotion
 iPhones with `CADisableMinimumFrameDurationOnPhone = true`, 60Hz on 60Hz
 devices). iPad, Android, and desktop remain on `"default"` (the JS compositor
-paginator) unless explicitly opted in. There is no user-facing Settings row.
+paginator) unless explicitly opted in. There is no user-facing Settings row for
+the engine itself; on iPhone, the reader and Settings page-turn animation
+pickers show only `slide` (default, native `scroll-snap`) and `curl` (page
+curl), mapping any stored `cover` or `light` value to `slide` on read without
+altering the four-option picker or defaults on desktop, iPad, or Android.
 
 - **Hidden internal fallback switch**: to fall back to the legacy compositor
   paginator on iPhone (or to test alternatives), set

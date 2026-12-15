@@ -27,7 +27,7 @@ import {
   serializeReaderBackground,
 } from "../../components/reader-settings.ts";
 import { defaultReadingModeFor, globalsForFormat, readingModeDefaultRows } from "./reading-mode-default.ts";
-import { isPhoneFormFactor } from "../../services/platform.ts";
+import { isIosPhoneFormFactor, isPhoneFormFactor } from "../../services/platform.ts";
 import { parseLineSpacing } from "../../components/reader-paragraph-settings.ts";
 import {
   DEFAULT_NEXT_PAGE_BINDING,
@@ -49,37 +49,81 @@ import {
   type ReaderSettingsWriteScope,
 } from "./reader-settings-scope.ts";
 
-/** Every page-turn animation, in the order the pickers list them (P2 default, P1, 2B curl, P3). */
+/** Every page-turn animation, in the order desktop/iPad/Android pickers list them (P2 default, P1, 2B curl, P3). */
 export const PAGE_TURN_ANIMATIONS: readonly PageTurnAnimation[] = ["cover", "slide", "curl", "light"];
 
-/** Default page-turn style for new installs and unknown stored values (P2 覆盖). */
+/**
+ * Page-turn animations offered on iPhone: native scroll-snap horizontal slide
+ * (default) and realistic page curl. Cover and quick slide both route through
+ * the same native scroll-snap push on iPhone, so hiding them avoids no-op choices.
+ */
+export const IPHONE_PAGE_TURN_ANIMATIONS: readonly PageTurnAnimation[] = ["slide", "curl"];
+
+/** Default page-turn style for desktop, iPad, and Android installs and unknown stored values (P2 覆盖). */
 export const DEFAULT_PAGE_TURN_ANIMATION: PageTurnAnimation = "cover";
+
+/** Default page-turn style on iPhone (native scroll-snap slide). */
+export const IPHONE_DEFAULT_PAGE_TURN_ANIMATION: PageTurnAnimation = "slide";
+
+export function pageTurnAnimationsFor(
+  iosPhone: boolean = isIosPhoneFormFactor(),
+): readonly PageTurnAnimation[] {
+  return iosPhone ? IPHONE_PAGE_TURN_ANIMATIONS : PAGE_TURN_ANIMATIONS;
+}
+
+export function defaultPageTurnAnimationFor(
+  iosPhone: boolean = isIosPhoneFormFactor(),
+): PageTurnAnimation {
+  return iosPhone ? IPHONE_DEFAULT_PAGE_TURN_ANIMATION : DEFAULT_PAGE_TURN_ANIMATION;
+}
+
+/**
+ * Coerces a valid page-turn animation onto the options supported by the active
+ * device. On iPhone, legacy `"cover"` and `"light"` values read as `"slide"`
+ * without mutating the stored setting row.
+ */
+export function normalizePageTurnAnimationForDevice(
+  value: PageTurnAnimation,
+  iosPhone: boolean = isIosPhoneFormFactor(),
+): PageTurnAnimation {
+  if (!iosPhone) return value;
+  return value === "curl" ? "curl" : IPHONE_DEFAULT_PAGE_TURN_ANIMATION;
+}
 
 /**
  * Migrates stored `page_turn_animation` values (including retired styles from
- * older versions and any corrupt/unknown value) to one of the four current
- * styles (`cover` | `slide` | `curl` | `light`), never throwing.
+ * older versions and any corrupt/unknown value) to one of the active styles
+ * supported on this device, never throwing.
  */
 export function migratePageTurnAnimation(
   value: string | null | undefined,
-  fallback: PageTurnAnimation = DEFAULT_PAGE_TURN_ANIMATION,
+  fallback?: PageTurnAnimation,
+  iosPhone: boolean = isIosPhoneFormFactor(),
 ): PageTurnAnimation {
+  const resolvedFallback = fallback ?? defaultPageTurnAnimationFor(iosPhone);
+  let migrated: PageTurnAnimation;
   switch (value) {
     case "cover":
     case "slide":
     case "curl":
     case "light":
-      return value;
+      migrated = value;
+      break;
     case "book":
-      return "cover";
+      migrated = "cover";
+      break;
     case "vertical":
-      return "slide";
+      migrated = "slide";
+      break;
     case "fade":
     case "none":
-      return "light";
+      migrated = "light";
+      break;
     default:
-      return fallback;
+      migrated = resolvedFallback;
+      break;
   }
+  return normalizePageTurnAnimationForDevice(migrated, iosPhone);
 }
 
 // Exported so the handful of places that need to write one of these settings
@@ -151,9 +195,10 @@ function pageColumnsSetting(value: string | undefined, fallback: PageColumns): P
 function pageTurnAnimationSetting(
   value: string | undefined,
   fallback: PageTurnAnimation,
+  iosPhone: boolean = isIosPhoneFormFactor(),
 ): PageTurnAnimation {
-  if (value === undefined) return fallback;
-  return migratePageTurnAnimation(value, DEFAULT_PAGE_TURN_ANIMATION);
+  if (value === undefined) return normalizePageTurnAnimationForDevice(fallback, iosPhone);
+  return migratePageTurnAnimation(value, defaultPageTurnAnimationFor(iosPhone), iosPhone);
 }
 
 function scrollChapterJoinSetting(
@@ -199,7 +244,9 @@ export const DEFAULT_MARKER_VISIBILITY = {
  * Exported so Settings → Reading's 「restore defaults」 writes exactly these
  * rather than keeping a second copy of the same numbers.
  */
-export function createDefaultReaderSettings(): ReaderSettingsState {
+export function createDefaultReaderSettings(
+  iosPhone: boolean = isIosPhoneFormFactor(),
+): ReaderSettingsState {
   return {
     theme: getDefaultReaderTheme(),
     customTheme: parseReaderCustomTheme(null),
@@ -217,7 +264,7 @@ export function createDefaultReaderSettings(): ReaderSettingsState {
     narrowFontShrink: !isPhoneFormFactor(),
     readingMode: defaultReadingModeFor(isPhoneFormFactor()),
     pageColumns: 2,
-    pageTurnAnimation: DEFAULT_PAGE_TURN_ANIMATION,
+    pageTurnAnimation: defaultPageTurnAnimationFor(iosPhone),
     scrollChapterJoin: "continuous",
     showChapterProgress: true,
     showBookProgress: true,
