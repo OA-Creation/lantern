@@ -527,12 +527,19 @@ test("reader sheets stay zero-glass solid paper while non-reader sheets wear Tie
   assert.equal(readerPortaledDialog.props["data-sheet-surface"], "solid");
   assert.doesNotMatch(String(readerPortaledDialog.props.className), /\bsheet-frosted\b/);
 
-  // CSS contract: Tier-2 blur(24px) saturate(180%) + zero-glass reader override.
+  // CSS contract: Tier-2 blur(24px) saturate(180%) outside reader; inside reader,
+  // existing `.surface-panel`/`.surface-menu`/`.surface-palette` stay untouched (30px blur)
+  // and only the new sheet frost selectors are locked to solid paper.
   const css = readFileSync("src/index.css", "utf8");
   assert.match(css, /--menu-filter:\s*blur\(24px\)\s+saturate\(180%\);/);
   assert.match(css, /\.sheet-frosted\s*\{[\s\S]*?backdrop-filter:\s*var\(--menu-filter\);/);
+  assert.match(css, /\[data-reader-shell\]\s*\{\s*--menu-filter:\s*blur\(30px\)\s+saturate\(180%\);\s*\}/);
   assert.match(
     css,
-    /\[data-reader-shell\]\s*:is\([^)]*\.surface-panel[^)]*\.sheet-frosted[^)]*\[data-sheet-surface\][^)]*\)\s*\{[\s\S]*?background-color:\s*var\(--color-bg-surface\);[\s\S]*?backdrop-filter:\s*none;/,
+    /\[data-reader-shell\]\s*:is\(\.sheet-frosted,\s*\[data-sheet-surface\]\)\s*\{[\s\S]*?background-color:\s*var\(--color-bg-surface\);[\s\S]*?backdrop-filter:\s*none;/,
+  );
+  assert.doesNotMatch(
+    css,
+    /\[data-reader-shell\]\s*:is\([^)]*(?:\.surface-panel|\.surface-menu|\.surface-palette)/,
   );
 });

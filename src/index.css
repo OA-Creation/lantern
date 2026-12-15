@@ -602,9 +602,14 @@
       0 0 0 0.5px var(--glass-rim),
       var(--shadow-context);
   }
-  /* Reading-page red line: every panel and overlay inside `[data-reader-shell]`
-     stays zero-glass opaque paper (no backdrop blur over book prose). */
-  [data-reader-shell] :is(.surface-panel, .surface-menu, .surface-palette, .sheet-frosted, [data-sheet-surface]) {
+  /* Keep reading view visually identical to main: new Tier-2 sheet frost never
+     applies inside `[data-reader-shell]`, and existing reader `.surface-panel` /
+     `.surface-menu` / `.surface-palette` styles (including 30px menu blur) stay
+     untouched. */
+  [data-reader-shell] {
+    --menu-filter: blur(30px) saturate(180%);
+  }
+  [data-reader-shell] :is(.sheet-frosted, [data-sheet-surface]) {
     background-color: var(--color-bg-surface);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
