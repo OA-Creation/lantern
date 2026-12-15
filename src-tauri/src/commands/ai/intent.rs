@@ -86,10 +86,9 @@ pub(super) async fn classify_ambiguous_intent(
             None,
             "user",
             "intent",
-            // The classifier system prompt is the same for every turn; force a
-            // cache breakpoint so repeated calls within the same session hit
-            // the prompt cache rather than paying full input cost each time.
-            true,
+            // The classifier system prompt is the same for every turn; cache
+            // only `system`, never each turn's unique `user` question.
+            crate::ai::router::PromptCacheMode::SystemOnly,
             None,
         ),
     )

@@ -651,7 +651,9 @@ pub(crate) async fn fill_chunks<R: Runtime>(
                 // Must stay exactly `JOB_ID`: the auto-analysis console
                 // totals spend by this tag.
                 JOB_ID,
-                true,
+                // System prompt repeats across chunks; each chunk's `user`
+                // passage is unique and must not pay cache-write overhead.
+                crate::ai::router::PromptCacheMode::SystemOnly,
                 None,
             )
             .await
@@ -957,7 +959,9 @@ mod tests {
 
     fn system_for(db: &Db) -> String {
         let chunk = chunk_section(&[block(PASSAGE, 0)], CHUNK_TOKEN_BUDGET).remove(0);
-        prompt_for(&chunk, &LearnerSettings::load(db)).remove(0).content
+        prompt_for(&chunk, &LearnerSettings::load(db))
+            .remove(0)
+            .content
     }
 
     #[test]
@@ -981,7 +985,10 @@ mod tests {
         set(&db, &[("language", "zh"), ("cefr_level", "A2")]);
         let system = system_for(&db);
         assert!(system.contains("an A2-level reader"), "{system}");
-        assert!(system.contains("include anything at B1 or above"), "{system}");
+        assert!(
+            system.contains("include anything at B1 or above"),
+            "{system}"
+        );
         set(&db, &[("cefr_level", "C1")]);
         assert!(system_for(&db).contains("a B1-level reader"));
         assert!(system_for(&db).contains("anything at B2 or above"));
@@ -997,7 +1004,11 @@ mod tests {
         let run = |answer: &'static str, expect: &'static str| {
             futures::executor::block_on(ensure_chunks(&db, "book1", 0, &chunks, |messages| {
                 calls.set(calls.get() + 1);
-                assert!(messages[0].content.contains(expect), "{}", messages[0].content);
+                assert!(
+                    messages[0].content.contains(expect),
+                    "{}",
+                    messages[0].content
+                );
                 async move { Ok(answer.to_string()) }
             }))
             .unwrap()
@@ -1175,5 +1186,138 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stored_start, Some(42));
+    }
+
+    #[tokio::test]
+    async fn fill_chunks_marks_only_system_prompt_for_cache_and_skips_repeat_http_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_calls = Arc::clone(&calls);
+        let server_bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let server_calls = Arc::clone(&server_calls);
+                let server_bodies = Arc::clone(&server_bodies);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0_u8; 8192];
+                    let (head_end, length) = loop {
+                        let read = stream.read(&mut buf).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..read]);
+                        if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&request[..at]).to_ascii_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (at + 4, length);
+                        }
+                    };
+                    while request.len() < head_end + length {
+                        let read = stream.read(&mut buf).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..read]);
+                    }
+                    server_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(json) = serde_json::from_slice(&request[head_end..head_end + length])
+                    {
+                        server_bodies.lock().unwrap().push(json);
+                    }
+                    let sse = concat!(
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"{\\\"items\\\":[]}\"}}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let (_dir, db) = setup();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let profile = crate::ai::router::create_profile_with_api_mode(
+            &db,
+            "Anthropic Pregloss Mock".to_string(),
+            "anthropic".to_string(),
+            "api_key".to_string(),
+            Some(base_url),
+            "auto".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        crate::ai::router::add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".to_string(),
+            "secret".to_string(),
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_background_profile_id', ?1)",
+                [&profile.id],
+            )
+            .unwrap();
+
+        let app = tauri::test::mock_app();
+        let chunks = chunk_section(&[block(PASSAGE, 0)], CHUNK_TOKEN_BUDGET);
+
+        assert!(
+            fill_chunks(app.handle(), &db, &secrets, "book1", 1, &chunks)
+                .await
+                .unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second pass on the exact same chunk hits `pregloss_cache` with zero provider calls.
+        assert!(
+            fill_chunks(app.handle(), &db, &secrets, "book1", 1, &chunks)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "cached pregloss chunk must not send a second request"
+        );
+
+        let recorded = bodies.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0]["system"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert!(
+            recorded[0]["messages"][0]["content"].is_string(),
+            "unique chunk user turn must not carry cache_control: {}",
+            recorded[0]
+        );
     }
 }

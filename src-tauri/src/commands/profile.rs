@@ -1068,8 +1068,9 @@ async fn call_utility<R: Runtime>(
         None,
         origin,
         JOB_ID,
-        // Review batches share the same system prompt; cache it across calls.
-        true,
+        // Review batches share the same system prompt; cache only `system`,
+        // never each batch's unique `user` cards.
+        crate::ai::router::PromptCacheMode::SystemOnly,
         None,
     )
     .await

@@ -5,17 +5,15 @@
 use crate::error::{AppError, AppResult};
 
 pub(super) fn language_name(code: &str) -> String {
-    match code {
-        "en" => "English",
-        "zh" => "Chinese (Simplified)",
-        "ja" => "Japanese",
-        "ko" => "Korean",
-        "es" => "Spanish",
-        "fr" => "French",
-        "de" => "German",
-        _ => code,
+    if let Some(known) = super::context::language::known_language_name(code) {
+        return known.to_string();
     }
-    .to_string()
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        "English".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Normalize damaged or unrecognized values into the three user-visible modes.

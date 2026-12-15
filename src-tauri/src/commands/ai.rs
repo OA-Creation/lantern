@@ -10,7 +10,7 @@ mod answer;
 mod book_index;
 mod chat;
 mod complete_text;
-mod context;
+pub(crate) mod context;
 mod custom_action;
 mod explain;
 mod intent;
@@ -30,11 +30,11 @@ mod xray;
 // Command modules are re-exported whole: `#[tauri::command]` generates companion
 // items next to each function, and `tauri::generate_handler!` in lib.rs resolves
 // all of them through `commands::ai::<name>`.
-pub(crate) use context::learner;
 pub use answer::*;
 pub use book_index::*;
 pub use chat::*;
 pub use complete_text::*;
+pub(crate) use context::learner;
 pub use custom_action::*;
 pub use explain::*;
 pub use learning_card::*;

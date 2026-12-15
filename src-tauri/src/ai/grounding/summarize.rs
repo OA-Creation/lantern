@@ -166,6 +166,8 @@ pub fn short_section_summary(chunks: &[SummaryChunk]) -> String {
 }
 
 fn section_prompt(language: &str, title: Option<&str>, source: &str) -> Vec<ChatMessage> {
+    let language =
+        crate::commands::ai::context::language::known_language_name(language).unwrap_or("English");
     vec![
         ChatMessage {
             role: "system".to_string(),
@@ -181,6 +183,8 @@ fn section_prompt(language: &str, title: Option<&str>, source: &str) -> Vec<Chat
 }
 
 fn book_prompt(language: &str, sections: &[SectionOverview]) -> Vec<ChatMessage> {
+    let language =
+        crate::commands::ai::context::language::known_language_name(language).unwrap_or("English");
     let body = sections
         .iter()
         .map(|section| {
@@ -314,8 +318,8 @@ async fn complete_summary<R: Runtime>(
             origin,
             BOOK_SUMMARY_JOB_ID,
             // System prompt is the same for every batch in the same language;
-            // cache it so call 2+ within a summarisation run hit the cache.
-            true,
+            // cache only `system`, never each batch's unique `user` excerpt.
+            crate::ai::router::PromptCacheMode::SystemOnly,
             None,
         )
         .await?
@@ -516,15 +520,7 @@ pub async fn generate_book_summaries<R: Runtime>(
         read: !state.has_summaries || state.summaries_stale,
         used: Vec::new(),
     };
-    let language = {
-        let conn = db.reader();
-        conn.query_row(
-            "SELECT value FROM settings WHERE key = 'language'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or_else(|_| "en".to_string())
-    };
+    let language = crate::commands::ai::context::language::stored_locale_code(&db.reader());
     let (source_sha256, chunks) = load_summary_chunks(db, book_id)?;
     // Edited summaries stand in for their sections in the book-level prompt
     // and are never regenerated. `persist_summaries` re-reads them when it
@@ -590,7 +586,7 @@ pub async fn generate_book_summaries<R: Runtime>(
                     db,
                     secrets,
                     book_id,
-                    &section_prompt(&language, title.as_deref(), &source),
+                    &section_prompt(language, title.as_deref(), &source),
                     request_id,
                     origin,
                     &mut reuse,
@@ -608,7 +604,7 @@ pub async fn generate_book_summaries<R: Runtime>(
                     db,
                     secrets,
                     book_id,
-                    &section_prompt(&language, title.as_deref(), &source),
+                    &section_prompt(language, title.as_deref(), &source),
                     request_id,
                     origin,
                     &mut reuse,
@@ -642,7 +638,7 @@ pub async fn generate_book_summaries<R: Runtime>(
             db,
             secrets,
             book_id,
-            &book_prompt(&language, &sections),
+            &book_prompt(language, &sections),
             request_id,
             origin,
             &mut reuse,
@@ -659,7 +655,7 @@ pub async fn generate_book_summaries<R: Runtime>(
                 section_index: Some(section.section_index),
                 section_title: section.section_title.clone(),
                 content: section.content.clone(),
-                language: &language,
+                language,
                 model: models.first().cloned(),
                 source_sha256: &source_sha256,
                 now,
@@ -672,7 +668,7 @@ pub async fn generate_book_summaries<R: Runtime>(
         section_index: None,
         section_title: None,
         content: book_summary,
-        language: &language,
+        language,
         model: Some(book_model),
         source_sha256: &source_sha256,
         now,
@@ -1142,5 +1138,203 @@ mod tests {
         );
         let char_indices: Vec<i64> = by_char.iter().map(|item| item.section_index).collect();
         assert_eq!(char_indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn summary_prompts_normalize_locale_codes_to_language_names() {
+        let sample_sections = vec![SectionOverview {
+            section_index: 0,
+            section_title: Some("Ch 1".into()),
+            content: "Opening events.".into(),
+        }];
+        for (code, expected) in [
+            ("zh", "Chinese (Simplified)"),
+            ("zh-CN", "Chinese (Simplified)"),
+            ("zh_Hans", "Chinese (Simplified)"),
+            ("zh-TW", "Chinese (Traditional)"),
+            ("ja", "Japanese"),
+            ("ja-JP", "Japanese"),
+            ("ko-KR", "Korean"),
+            ("fr-FR", "French"),
+            ("de", "German"),
+            ("es-ES", "Spanish"),
+            ("en-US", "English"),
+            ("", "English"),
+            ("unknown-code", "English"),
+        ] {
+            let section_msgs = section_prompt(code, Some("Ch 1"), "Some excerpt text.");
+            assert!(
+                section_msgs[0].content.contains(&format!("in {expected}.")),
+                "section_prompt({code:?}) -> {}",
+                section_msgs[0].content
+            );
+            assert!(
+                !section_msgs[0].content.contains("in zh."),
+                "must not interpolate raw code: {}",
+                section_msgs[0].content
+            );
+
+            let book_msgs = book_prompt(code, &sample_sections);
+            assert!(
+                book_msgs[0].content.contains(&format!("in {expected},")),
+                "book_prompt({code:?}) -> {}",
+                book_msgs[0].content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_summary_reusing_hits_cache_without_repeat_call_and_caches_system_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_calls = Arc::clone(&calls);
+        let server_bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let server_calls = Arc::clone(&server_calls);
+                let server_bodies = Arc::clone(&server_bodies);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0_u8; 8192];
+                    let (head_end, length) = loop {
+                        let read = stream.read(&mut buf).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..read]);
+                        if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&request[..at]).to_ascii_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (at + 4, length);
+                        }
+                    };
+                    while request.len() < head_end + length {
+                        let read = stream.read(&mut buf).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..read]);
+                    }
+                    server_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(json) = serde_json::from_slice(&request[head_end..head_end + length])
+                    {
+                        server_bodies.lock().unwrap().push(json);
+                    }
+                    let sse = concat!(
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Concise chapter summary.\"}}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let (_dir, db, _sync) = summary_db();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let profile = crate::ai::router::create_profile_with_api_mode(
+            &db,
+            "Anthropic Summary Mock".to_string(),
+            "anthropic".to_string(),
+            "api_key".to_string(),
+            Some(base_url),
+            "auto".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        crate::ai::router::add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".to_string(),
+            "secret".to_string(),
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_background_profile_id', ?1)",
+                [&profile.id],
+            )
+            .unwrap();
+
+        let app = tauri::test::mock_app();
+        let messages = section_prompt("ja-JP", Some("Chapter 1"), "Unique chapter prose.");
+        let mut reuse = SummaryReuse {
+            keyer: paid::keyer(&db, paid::Kind::Summary, None),
+            read: true,
+            used: Vec::new(),
+        };
+
+        let (first, _) = complete_summary_reusing(
+            app.handle(),
+            &db,
+            &secrets,
+            "b1",
+            &messages,
+            "req-1",
+            "auto",
+            &mut reuse,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, "Concise chapter summary.");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second call with identical input hits the local paid cache: zero extra HTTP calls.
+        let (second, _) = complete_summary_reusing(
+            app.handle(),
+            &db,
+            &secrets,
+            "b1",
+            &messages,
+            "req-2",
+            "auto",
+            &mut reuse,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, "Concise chapter summary.");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "cache hit must not send a second request to the provider"
+        );
+
+        let recorded = bodies.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0]["system"][0]["cache_control"]["type"], "ephemeral",
+            "system prompt must carry cache_control"
+        );
+        assert!(
+            recorded[0]["messages"][0]["content"].is_string(),
+            "unique user section excerpt must not carry cache_control: {}",
+            recorded[0]
+        );
     }
 }

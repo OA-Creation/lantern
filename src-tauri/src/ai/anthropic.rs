@@ -11,6 +11,38 @@ use crate::error::{AppError, AppResult};
 
 const MIN_CACHEABLE_STABLE_TOKENS: usize = 1_024;
 
+/// How Anthropic prompt-cache `cache_control` breakpoints are placed on a call.
+///
+/// Only the Anthropic channel honors this hint; OpenAI-compatible and OAuth
+/// channels auto-cache shared prefixes on their own and ignore it by
+/// construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptCacheMode {
+    /// Auto-cache the stable `system` prompt only once it reaches
+    /// `MIN_CACHEABLE_STABLE_TOKENS`; never mark `messages`.
+    Auto,
+    /// Force a `cache_control` breakpoint on the stable `system` prompt even
+    /// below `MIN_CACHEABLE_STABLE_TOKENS`, while leaving `messages` unmarked.
+    /// Use for single-turn batched or repeated background jobs whose system
+    /// instructions repeat across calls while each `user` payload is unique.
+    SystemOnly,
+    /// Cache both the stable `system` prompt and the shared conversation
+    /// prefix in `messages` (the last assistant turn + final turn, the shared
+    /// chapter-prefix `user` message in a two-user chunk request, or the sole
+    /// turn when retries/continuations replay it verbatim).
+    ConversationPrefix,
+}
+
+impl From<bool> for PromptCacheMode {
+    fn from(cache_last_message: bool) -> Self {
+        if cache_last_message {
+            Self::ConversationPrefix
+        } else {
+            Self::Auto
+        }
+    }
+}
+
 /// Rewrites a plain-string `"content"` field into the array form carrying an
 /// `ephemeral` `cache_control` breakpoint. Anthropic reads a breakpoint as
 /// "cache everything up to and including this block," so each call site
@@ -41,27 +73,21 @@ fn request_body(
     messages: &[ChatMessage],
     max_tokens: Option<u32>,
     effort: Option<&str>,
-    // Explicit per-call cache request (quiz generation's two-phase pipeline —
-    // see docs/impls/archive/cijuan-merge.md §二.6 — and any other multi-turn caller
-    // that wants its earlier turns read from cache): marks the last message
-    // with `cache_control`, and rides along on the system prompt too when
-    // there is one, even if it is below the size-based auto-cache threshold
-    // below. Independent of that threshold — a caller can ask for this on a
-    // short system prompt, and a long system prompt still auto-caches with
-    // this left `false`.
-    //
-    // Two message-level breakpoints, not one, when there's an assistant turn
-    // to put the second one on (see below) — quiz generation's pipeline is
-    // 出题 → 明答校验（续写）→ 解析生成（分叉续写：same conversation, but the
-    // final user message differs from the 明答校验 branch's). Both forked
-    // calls need a breakpoint at the assistant message they share as their
-    // last common turn, or neither branch's cache read reaches past it — a
-    // breakpoint only on each branch's own (different) final message would
-    // cache nothing in common between them. Anthropic allows up to 4
-    // breakpoints per request; this uses at most 3 (system + shared-prefix
-    // assistant turn + final message).
-    cache_last_message: bool,
+    // Explicit per-call prompt-cache mode (see `PromptCacheMode`):
+    // - `Auto`: auto-cache `system` only once it meets `MIN_CACHEABLE_STABLE_TOKENS`.
+    // - `SystemOnly`: force a breakpoint on `system` even below the size
+    //   threshold without marking any `user`/`assistant` turn — used by
+    //   single-turn batched/repeated background jobs whose `user` text is
+    //   unique per call.
+    // - `ConversationPrefix`: mark both `system` and the shared prefix in
+    //   `messages` (last assistant turn + final turn for forked continuations
+    //   such as quiz generation, or the preceding `user` turn in a two-user
+    //   chunk-grounding request). Anthropic allows up to 4 breakpoints per
+    //   request; this uses at most 3 (system + shared-prefix assistant turn +
+    //   final message).
+    cache_mode: impl Into<PromptCacheMode>,
 ) -> serde_json::Value {
+    let cache_mode = cache_mode.into();
     let stable = messages
         .iter()
         .filter(|message| message.role == "system")
@@ -74,7 +100,10 @@ fn request_body(
         .collect::<String>();
     let cache_system = !stable.is_empty()
         && (crate::ai::grounding::chunk::estimate_tokens(&stable) >= MIN_CACHEABLE_STABLE_TOKENS
-            || cache_last_message);
+            || matches!(
+                cache_mode,
+                PromptCacheMode::SystemOnly | PromptCacheMode::ConversationPrefix
+            ));
     let system = if cache_system {
         let mut blocks = vec![
             serde_json::json!({ "type": "text", "text": stable, "cache_control": { "type": "ephemeral" } }),
@@ -117,7 +146,7 @@ fn request_body(
     // A cut-off answer carries on from the prompt form: a prefilled assistant
     // turn is refused while the model thinks.
     crate::ai::continuation::finish(&mut api_messages, false);
-    if cache_last_message {
+    if cache_mode == PromptCacheMode::ConversationPrefix {
         let len = api_messages.len();
         if len > 0 {
             // The last assistant turn *before* the final message is the
@@ -180,7 +209,7 @@ pub async fn stream_chat<R: Runtime>(
     event_name: &str,
     max_tokens_override: Option<u32>,
     effort: Option<&str>,
-    cache_last_message: bool,
+    cache_mode: impl Into<PromptCacheMode>,
     emitted: Arc<AtomicBool>,
     usage: Arc<Mutex<Option<serde_json::Value>>>,
 ) -> AppResult<()> {
@@ -193,7 +222,7 @@ pub async fn stream_chat<R: Runtime>(
         messages,
         max_tokens_override,
         effort,
-        cache_last_message,
+        cache_mode,
     );
 
     // A model id the rules in `rejects_sampling_params` do not know (a
@@ -1147,5 +1176,160 @@ mod tests {
             &serde_json::json!({ "type": "overloaded_error" }),
         );
         assert!(error.to_string().contains("type=overloaded_error"));
+    }
+
+    #[test]
+    fn system_only_cache_mode_marks_system_but_never_unique_user_turns() {
+        let system_prompt = "You classify batches of reading records into JSON categories.";
+        let batch_one = request_body(
+            "claude-sonnet-4-6",
+            0.2,
+            &[
+                system(system_prompt.into(), "system"),
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Batch 1 unique chapter excerpt that will never be re-sent.".into(),
+                },
+            ],
+            Some(256),
+            None,
+            PromptCacheMode::SystemOnly,
+        );
+        let batch_two = request_body(
+            "claude-sonnet-4-6",
+            0.2,
+            &[
+                system(system_prompt.into(), "system"),
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Batch 2 completely different chapter excerpt.".into(),
+                },
+            ],
+            Some(256),
+            None,
+            PromptCacheMode::SystemOnly,
+        );
+
+        assert_eq!(batch_one["system"], batch_two["system"]);
+        assert_eq!(
+            batch_one["system"][0]["cache_control"]["type"], "ephemeral",
+            "SystemOnly must mark the repeated system prompt for caching"
+        );
+        for body in [&batch_one, &batch_two] {
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1);
+            assert!(
+                messages[0]["content"].is_string(),
+                "SystemOnly must leave unique single-turn user content unmarked: {body}"
+            );
+        }
+
+        // Contrast: ConversationPrefix (the old `true` flag) still marks the
+        // sole message when retries/continuations intentionally replay it.
+        let replay = request_body(
+            "claude-sonnet-4-6",
+            0.2,
+            &[
+                system(system_prompt.into(), "system"),
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Replayed input on retry.".into(),
+                },
+            ],
+            Some(256),
+            None,
+            PromptCacheMode::ConversationPrefix,
+        );
+        assert_eq!(
+            replay["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+    }
+
+    #[tokio::test]
+    async fn routed_background_call_with_system_only_marks_only_system_over_wire() {
+        let (base_url, bodies) = body_capturing_server(vec![
+            ("200 OK", sse_text_answer("batch-1-ok")),
+            ("200 OK", sse_text_answer("batch-2-ok")),
+        ])
+        .await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = crate::db::Db::init(dir.path()).unwrap();
+        let secrets = crate::secrets::Secrets::init_in_memory().unwrap();
+        let profile = crate::ai::router::create_profile_with_api_mode(
+            &db,
+            "Anthropic Mock".to_string(),
+            "anthropic".to_string(),
+            "api_key".to_string(),
+            Some(base_url),
+            "auto".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        crate::ai::router::add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".to_string(),
+            "test-secret".to_string(),
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_background_profile_id', ?1)",
+                [&profile.id],
+            )
+            .unwrap();
+        let app = tauri::test::mock_app();
+        for user_text in ["Unique chunk A", "Unique chunk B"] {
+            let messages = [
+                system("Shared background system prompt".into(), "system"),
+                ChatMessage {
+                    role: "user".into(),
+                    content: user_text.into(),
+                },
+            ];
+            let completion = crate::ai::router::complete_with_failover_cached(
+                app.handle(),
+                &db,
+                &secrets,
+                &messages,
+                Some(64),
+                crate::ai::router::AiRequestPurpose::BackgroundUtility,
+                crate::ai::router::AiRetryMode::Automatic,
+                None,
+                None,
+                "auto",
+                "test_background",
+                PromptCacheMode::SystemOnly,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(completion.text.starts_with("batch-"));
+        }
+
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0]["system"], captured[1]["system"]);
+        assert_eq!(
+            captured[0]["system"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert!(
+            captured[0]["messages"][0]["content"].is_string(),
+            "first call's unique user message must not carry cache_control"
+        );
+        assert!(
+            captured[1]["messages"][0]["content"].is_string(),
+            "second call's unique user message must not carry cache_control"
+        );
     }
 }

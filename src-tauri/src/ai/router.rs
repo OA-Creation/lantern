@@ -17,6 +17,7 @@ use rusqlite::{params, OptionalExtension};
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
+pub use crate::ai::anthropic::PromptCacheMode;
 use crate::commands::ai::ChatMessage;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -472,7 +473,13 @@ struct RouteFailures(Vec<ServiceFailure>);
 impl RouteFailures {
     /// Record one failed attempt. A service tried with several keys keeps the
     /// last key's reason, the same one its health row ends up with.
-    fn record(&mut self, profile: &AiProfileView, kind: &str, status: Option<u16>, retry_at: Option<i64>) {
+    fn record(
+        &mut self,
+        profile: &AiProfileView,
+        kind: &str,
+        status: Option<u16>,
+        retry_at: Option<i64>,
+    ) {
         let failure = ServiceFailure {
             profile_id: profile.id.clone(),
             label: profile.label.clone(),
@@ -655,7 +662,10 @@ fn is_local_site(site: &str) -> bool {
     {
         return true;
     }
-    if let Some(v6) = host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+    if let Some(v6) = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
         return v6
             .parse::<std::net::Ipv6Addr>()
             .is_ok_and(|ip| ip.is_loopback());
@@ -742,7 +752,9 @@ fn status_code(message: &str) -> Option<u16> {
 }
 
 fn classify_error(error: &AppError) -> AiErrorKind {
-    if let Some(kind) = route_failure(error).and_then(|failure| AiErrorKind::from_str(&failure.kind)) {
+    if let Some(kind) =
+        route_failure(error).and_then(|failure| AiErrorKind::from_str(&failure.kind))
+    {
         return kind;
     }
     let message = error.to_string().to_ascii_lowercase();
@@ -798,8 +810,7 @@ fn classify_error(error: &AppError) -> AiErrorKind {
         || message.contains("ai_total_timeout")
     {
         AiErrorKind::Timeout
-    } else if message.contains("ai_stream_interrupted")
-        || message.contains("ai_stream_incomplete")
+    } else if message.contains("ai_stream_interrupted") || message.contains("ai_stream_incomplete")
     {
         // The answer was under way and stopped: the connection dropped, or the
         // stream ended without the provider saying it had finished.
@@ -1003,7 +1014,12 @@ pub fn request_is_cancelled(request_id: &str) -> bool {
 /// soft hyphen. `trim` keeps them.
 pub(crate) fn without_invisible(text: &str) -> String {
     text.chars()
-        .filter(|character| !matches!(character, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'))
+        .filter(|character| {
+            !matches!(
+                character,
+                '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
+            )
+        })
         .collect()
 }
 
@@ -1057,7 +1073,10 @@ pub fn clean_api_key(raw: &str) -> String {
     if let Some(rest) = strip_bearer_prefix(value) {
         value = strip_wrapping_quotes(rest);
     }
-    value.chars().filter(|character| !character.is_whitespace()).collect()
+    value
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
 }
 
 pub(crate) fn suffix(value: &str) -> String {
@@ -1658,17 +1677,16 @@ pub fn reasoning_effort_options(
         )
         .optional()?;
     if let Some((payload, updated_at)) = stored {
-        let (options, source, supported) =
-            match serde_json::from_str::<StoredEfforts>(&payload) {
-                Ok(stored) if stored.source == "service" => {
-                    (stored.options, EffortSource::Service, stored.supported)
-                }
-                _ => (
-                    serde_json::from_str::<Vec<String>>(&payload).unwrap_or_default(),
-                    EffortSource::Rejection,
-                    true,
-                ),
-            };
+        let (options, source, supported) = match serde_json::from_str::<StoredEfforts>(&payload) {
+            Ok(stored) if stored.source == "service" => {
+                (stored.options, EffortSource::Service, stored.supported)
+            }
+            _ => (
+                serde_json::from_str::<Vec<String>>(&payload).unwrap_or_default(),
+                EffortSource::Rejection,
+                true,
+            ),
+        };
         if !options.is_empty() || !supported {
             return Ok(EffortHints {
                 options,
@@ -2109,7 +2127,12 @@ fn forget_announced_problems(profile_id: &str) {
 /// reported has passed (a genuinely new outage), or there was no deadline
 /// before and there is one now. An unchanged nothing stays quiet after the
 /// first time.
-fn fallback_is_news(from_id: &str, to_id: &str, reason: Option<&str>, recovers_at: Option<i64>) -> bool {
+fn fallback_is_news(
+    from_id: &str,
+    to_id: &str,
+    reason: Option<&str>,
+    recovers_at: Option<i64>,
+) -> bool {
     if let Some(reason) = reason.filter(|reason| needs_the_reader(reason)) {
         let Ok(mut problems) = announced_problems().lock() else {
             return true;
@@ -2810,16 +2833,14 @@ async fn stream_once<R: Runtime>(
     event_name: &str,
     max_tokens: Option<u32>,
     effort: Option<&str>,
-    // Anthropic-only: mark the system prompt and the last message with
-    // `cache_control` so a multi-turn caller (quiz generation's two-phase
-    // pipeline, see docs/impls/archive/cijuan-merge.md §二.6) reads its earlier turns
-    // from Anthropic's prompt cache instead of paying for them again. Every
-    // other provider ignores it — DeepSeek and friends cache automatically.
-    cache_last_message: bool,
+    // Anthropic-only prompt-cache mode (see `PromptCacheMode`). Every other
+    // provider ignores it — OpenAI-compatible and DeepSeek cache automatically.
+    cache_mode: impl Into<PromptCacheMode>,
     emitted: Arc<AtomicBool>,
     usage: Arc<Mutex<Option<serde_json::Value>>>,
     cancel: &mut watch::Receiver<bool>,
 ) -> AppResult<()> {
+    let cache_mode = cache_mode.into();
     if *cancel.borrow() {
         return Err(AppError::Other("AI_REQUEST_CANCELLED".to_string()));
     }
@@ -2838,7 +2859,7 @@ async fn stream_once<R: Runtime>(
                 event_name,
                 max_tokens,
                 effort,
-                cache_last_message,
+                cache_mode,
                 emitted,
                 usage,
             )),
@@ -2886,11 +2907,12 @@ async fn stream_once_with_effort_fallback_inner<R: Runtime>(
     max_tokens: Option<u32>,
     effort: Option<&str>,
     persist_clear: bool,
-    cache_last_message: bool,
+    cache_mode: impl Into<PromptCacheMode>,
     emitted: Arc<AtomicBool>,
     usage: Arc<Mutex<Option<serde_json::Value>>>,
     cancel: &mut watch::Receiver<bool>,
 ) -> AppResult<()> {
+    let cache_mode = cache_mode.into();
     let effort = effort.filter(|effort| endpoint_may_accept(db, profile, effort));
     // The levels a refusal names are in the service's own words, which the
     // error itself never carries; caught on the side, read for the level names
@@ -2904,7 +2926,7 @@ async fn stream_once_with_effort_fallback_inner<R: Runtime>(
         event_name,
         max_tokens,
         effort,
-        cache_last_message,
+        cache_mode,
         Arc::clone(&emitted),
         Arc::clone(&usage),
         cancel,
@@ -2941,7 +2963,7 @@ async fn stream_once_with_effort_fallback_inner<R: Runtime>(
         event_name,
         max_tokens,
         None,
-        cache_last_message,
+        cache_mode,
         emitted,
         usage,
         cancel,
@@ -2973,12 +2995,13 @@ async fn stream_once_with_effort_fallback<R: Runtime>(
     max_tokens: Option<u32>,
     effort: Option<&str>,
     persist_clear: bool,
-    cache_last_message: bool,
+    cache_mode: impl Into<PromptCacheMode>,
     emitted: Arc<AtomicBool>,
     usage: Arc<Mutex<Option<serde_json::Value>>>,
     cancel: &mut watch::Receiver<bool>,
     background: bool,
 ) -> AppResult<()> {
+    let cache_mode = cache_mode.into();
     macro_rules! send {
         ($cancel:expr) => {
             stream_once_with_effort_fallback_inner(
@@ -2992,7 +3015,7 @@ async fn stream_once_with_effort_fallback<R: Runtime>(
                 max_tokens,
                 effort,
                 persist_clear,
-                cache_last_message,
+                cache_mode,
                 Arc::clone(&emitted),
                 Arc::clone(&usage),
                 $cancel,
@@ -3234,7 +3257,10 @@ fn models_endpoint(profile: &AiProfileView) -> AppResult<String> {
         }),
         // Anthropic pages its list, 20 models to a page unless asked for more;
         // one page of up to 1,000 keeps an older model from reading as gone.
-        "anthropic" => Ok(format!("{}?limit=1000", crate::ai::compat_endpoint(base, "models"))),
+        "anthropic" => Ok(format!(
+            "{}?limit=1000",
+            crate::ai::compat_endpoint(base, "models")
+        )),
         // LM Studio is OpenAI-shaped despite being a local, keyless provider —
         // it belongs with `custom` here, not with `ollama` above.
         "openai" | "custom" | "deepseek" | "lmstudio" => {
@@ -3613,8 +3639,9 @@ pub async fn stream_with_failover_cached<R: Runtime>(
     request_id: Option<&str>,
     origin: &str,
     feature: &str,
-    cache_last_message: bool,
+    cache_mode: impl Into<PromptCacheMode>,
 ) -> AppResult<()> {
+    let cache_mode = cache_mode.into();
     let mut cancel = request_id
         .map(subscribe_request)
         .unwrap_or_else(|| watch::channel(false).1);
@@ -3631,7 +3658,7 @@ pub async fn stream_with_failover_cached<R: Runtime>(
             retry,
             origin,
             feature,
-            cache_last_message,
+            cache_mode,
             None,
             &mut cancel,
         ),
@@ -3699,25 +3726,26 @@ pub async fn complete_with_failover_cached<R: Runtime>(
     forward_event_name: Option<&str>,
     origin: &str,
     feature: &str,
-    // Marks the last message (and the stable system prompt, if present) with
-    // Anthropic prompt-cache `cache_control` for this one call. Only the
-    // Anthropic channel honors it — OpenAI-compatible and OAuth channels
-    // auto-cache and silently ignore the flag, by construction (it is never
-    // threaded into their request builders).
-    cache_last_message: bool,
+    // Controls Anthropic prompt-cache `cache_control` breakpoints for this
+    // call (see `PromptCacheMode`). OpenAI-compatible and OAuth channels
+    // auto-cache and silently ignore it, by construction (it is never threaded
+    // into their request builders).
+    cache_mode: impl Into<PromptCacheMode>,
     // Forces this one call onto a single `ai_profiles` row instead of
     // priority+failover routing — `Some(id)` fails fast with
     // `AI_PROFILE_NOT_AVAILABLE` if `id` is not enabled. `None` is the
     // routing every caller had before this parameter existed.
     pinned_profile_id: Option<&str>,
 ) -> AppResult<AiCompletion> {
+    let cache_mode = cache_mode.into();
     let event_name = format!("ai-internal-completion-{}", uuid::Uuid::new_v4());
     let output = Arc::new(Mutex::new(String::new()));
     let first_token_ms = Arc::new(Mutex::new(None));
     let started = Instant::now();
     let listener_output = Arc::clone(&output);
     let listener_first_token = Arc::clone(&first_token_ms);
-    let _forwarded = forward_event_name.map(|forwarded| ForwardedEvent::remember(&event_name, forwarded));
+    let _forwarded =
+        forward_event_name.map(|forwarded| ForwardedEvent::remember(&event_name, forwarded));
     let forward_event_name = forward_event_name.map(str::to_string);
     let forward_app = app.clone();
     // Collected in-process, not over the event bus: see `chunk_sink`.
@@ -3752,7 +3780,7 @@ pub async fn complete_with_failover_cached<R: Runtime>(
             retry,
             origin,
             feature,
-            cache_last_message,
+            cache_mode,
             pinned_profile_id,
             &mut cancel,
         ),
@@ -4118,7 +4146,7 @@ async fn stream_with_failover_inner<R: Runtime>(
     retry: AiRetryMode,
     origin: &str,
     feature: &str,
-    cache_last_message: bool,
+    cache_mode: impl Into<PromptCacheMode>,
     // Some(id) restricts this whole call to one `ai_profiles` row — no
     // failover to any other profile, though that one profile's own
     // cooldown/credential retries below still run. See `pin_profile`.
@@ -4126,6 +4154,7 @@ async fn stream_with_failover_inner<R: Runtime>(
     pinned_profile_id: Option<&str>,
     cancel: &mut watch::Receiver<bool>,
 ) -> AppResult<AiProfileView> {
+    let cache_mode = cache_mode.into();
     let enabled_profiles = request_profiles(db, purpose, pinned_profile_id)?;
     if enabled_profiles.is_empty() {
         return Err(AppError::Other("AI_NOT_CONFIGURED".to_string()));
@@ -4267,7 +4296,7 @@ async fn stream_with_failover_inner<R: Runtime>(
                 max_tokens,
                 effective_effort.as_deref(),
                 true,
-                cache_last_message,
+                cache_mode,
                 Arc::clone(&emitted),
                 Arc::clone(&usage),
                 cancel,
@@ -5974,7 +6003,10 @@ mod tests {
             assert!(!is_local_service(&at("custom", Some(site))), "{site}");
         }
         assert!(is_local_service(&at("ollama", None)));
-        assert!(is_local_service(&at("lmstudio", Some("https://api.example.com"))));
+        assert!(is_local_service(&at(
+            "lmstudio",
+            Some("https://api.example.com")
+        )));
         assert!(!is_local_service(&at("deepseek", None)));
     }
 
@@ -6002,9 +6034,15 @@ mod tests {
     #[test]
     fn a_pasted_key_is_stored_as_the_service_expects_it() {
         assert_eq!(clean_api_key("  sk-abc123\n"), "sk-abc123");
-        assert_eq!(clean_api_key("\u{200B}sk-abc\u{FEFF}123\u{00AD}"), "sk-abc123");
+        assert_eq!(
+            clean_api_key("\u{200B}sk-abc\u{FEFF}123\u{00AD}"),
+            "sk-abc123"
+        );
         assert_eq!(clean_api_key("Bearer sk-abc123"), "sk-abc123");
-        assert_eq!(clean_api_key("Authorization: Bearer sk-abc123"), "sk-abc123");
+        assert_eq!(
+            clean_api_key("Authorization: Bearer sk-abc123"),
+            "sk-abc123"
+        );
         assert_eq!(clean_api_key("\"sk-abc123\""), "sk-abc123");
         assert_eq!(clean_api_key("'Bearer sk-abc123'"), "sk-abc123");
         assert_eq!(clean_api_key("sk-abc\r\n123"), "sk-abc123");
@@ -6020,10 +6058,16 @@ mod tests {
     #[test]
     fn clean_api_key_strips_quotes_and_bare_prefixes() {
         assert_eq!(clean_api_key("  sk-abc123\n"), "sk-abc123");
-        assert_eq!(clean_api_key("\u{200B}sk-abc\u{FEFF}123\u{00AD}"), "sk-abc123");
+        assert_eq!(
+            clean_api_key("\u{200B}sk-abc\u{FEFF}123\u{00AD}"),
+            "sk-abc123"
+        );
         assert_eq!(clean_api_key("Bearer sk-abc123"), "sk-abc123");
         assert_eq!(clean_api_key("bearer\tsk-abc123"), "sk-abc123");
-        assert_eq!(clean_api_key("Authorization: Bearer sk-abc123"), "sk-abc123");
+        assert_eq!(
+            clean_api_key("Authorization: Bearer sk-abc123"),
+            "sk-abc123"
+        );
         assert_eq!(clean_api_key("\"sk-abc123\""), "sk-abc123");
         assert_eq!(clean_api_key("'Bearer sk-abc123'"), "sk-abc123");
         assert_eq!(clean_api_key("sk-abc\r\n123"), "sk-abc123");
@@ -6035,7 +6079,10 @@ mod tests {
         assert_eq!(clean_api_key("Authorization: Bearer \"sk-abc\""), "sk-abc");
         assert_eq!(clean_api_key("Bearer \"sk-abc\""), "sk-abc");
         assert_eq!(clean_api_key("Authorization: \"Bearer sk-abc\""), "sk-abc");
-        assert_eq!(clean_api_key("'Authorization: Bearer \"sk-abc\"'"), "sk-abc");
+        assert_eq!(
+            clean_api_key("'Authorization: Bearer \"sk-abc\"'"),
+            "sk-abc"
+        );
         assert_eq!(clean_api_key("Authorization : Bearer sk-abc"), "sk-abc");
 
         assert_eq!(clean_api_key("Bearer"), "");
@@ -6079,7 +6126,10 @@ mod tests {
         .unwrap();
         // The model and the address too: a zero-width character fails every request.
         assert_eq!(profile.model, "gpt-6-luna");
-        assert_eq!(profile.base_url.as_deref(), Some("https://relay.example/v1"));
+        assert_eq!(
+            profile.base_url.as_deref(),
+            Some("https://relay.example/v1")
+        );
         let credential = add_credential(
             &db,
             &secrets,
@@ -6089,23 +6139,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(credential.masked_suffix, "c123");
-        let stored = secrets.get(&format!("ai_api_key/{}", credential.id)).unwrap();
+        let stored = secrets
+            .get(&format!("ai_api_key/{}", credential.id))
+            .unwrap();
         assert_eq!(stored.as_deref(), Some("sk-abc123"));
         replace_credential(&db, &secrets, &credential.id, "\u{200B}sk-xyz789 ").unwrap();
-        let stored = secrets.get(&format!("ai_api_key/{}", credential.id)).unwrap();
+        let stored = secrets
+            .get(&format!("ai_api_key/{}", credential.id))
+            .unwrap();
         assert_eq!(stored.as_deref(), Some("sk-xyz789"));
-        assert!(add_credential(&db, &secrets, profile.id.clone(), String::new(), " \u{200B}\n".to_string())
-            .is_err());
+        assert!(add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            String::new(),
+            " \u{200B}\n".to_string()
+        )
+        .is_err());
         // The 模型 page's one key per service goes through the same cleaning.
-        set_service_key(&db, &secrets, std::slice::from_ref(&profile.id), "Authorization: Bearer sk-svc456\u{FEFF}").unwrap();
-        let stored = secrets.get(&format!("ai_api_key/{}", credential.id)).unwrap();
+        set_service_key(
+            &db,
+            &secrets,
+            std::slice::from_ref(&profile.id),
+            "Authorization: Bearer sk-svc456\u{FEFF}",
+        )
+        .unwrap();
+        let stored = secrets
+            .get(&format!("ai_api_key/{}", credential.id))
+            .unwrap();
         assert_eq!(stored.as_deref(), Some("sk-svc456"));
-        assert!(set_service_key(&db, &secrets, std::slice::from_ref(&profile.id), "\u{200B} ").is_err());
+        assert!(set_service_key(
+            &db,
+            &secrets,
+            std::slice::from_ref(&profile.id),
+            "\u{200B} "
+        )
+        .is_err());
 
         // A row whose key is not in this device's secrets.db (a restored
         // library) is listed as not here; the rest are.
         assert!(list_credentials_here(&db, &secrets, Some(&profile.id)).unwrap()[0].on_this_device);
-        secrets.delete(&format!("ai_api_key/{}", credential.id)).unwrap();
+        secrets
+            .delete(&format!("ai_api_key/{}", credential.id))
+            .unwrap();
         let listed = list_credentials_here(&db, &secrets, Some(&profile.id)).unwrap();
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].on_this_device);
@@ -6812,10 +6888,8 @@ mod tests {
 
     #[test]
     fn a_route_that_reached_no_service_keeps_its_own_error() {
-        let error = RouteFailures::default().finish(
-            "network",
-            AppError::Other("AI_NOT_CONFIGURED".to_string()),
-        );
+        let error = RouteFailures::default()
+            .finish("network", AppError::Other("AI_NOT_CONFIGURED".to_string()));
         assert_eq!(error.to_string(), "AI_NOT_CONFIGURED");
 
         let mut failures = RouteFailures::default();
@@ -9202,8 +9276,18 @@ mod tests {
     fn a_switch_is_news_only_when_its_reason_changed() {
         let deadline = now_ms() + 60_000;
         // Two requests that failed together get one notice between them.
-        assert!(fallback_is_news("news-cooling", "to", Some("rate_limit"), Some(deadline)));
-        assert!(!fallback_is_news("news-cooling", "to", Some("rate_limit"), Some(deadline)));
+        assert!(fallback_is_news(
+            "news-cooling",
+            "to",
+            Some("rate_limit"),
+            Some(deadline)
+        ));
+        assert!(!fallback_is_news(
+            "news-cooling",
+            "to",
+            Some("rate_limit"),
+            Some(deadline)
+        ));
         // A different destination is a different piece of news.
         assert!(fallback_is_news(
             "news-cooling",
@@ -9213,8 +9297,18 @@ mod tests {
         ));
         // Once the deadline the reader was given has passed, a failure is a new
         // outage rather than the tail of the old one.
-        assert!(fallback_is_news("news-expired", "to", Some("timeout"), Some(now_ms() - 1)));
-        assert!(fallback_is_news("news-expired", "to", Some("timeout"), Some(deadline)));
+        assert!(fallback_is_news(
+            "news-expired",
+            "to",
+            Some("timeout"),
+            Some(now_ms() - 1)
+        ));
+        assert!(fallback_is_news(
+            "news-expired",
+            "to",
+            Some("timeout"),
+            Some(deadline)
+        ));
         // A model that fails without earning a cooldown loses every request
         // from now on; saying so once is enough.
         assert!(fallback_is_news("news-broken", "to", None, None));
@@ -9229,14 +9323,39 @@ mod tests {
     /// after the model has answered in between.
     #[test]
     fn a_problem_the_reader_must_fix_is_said_once_until_the_model_answers() {
-        assert!(fallback_is_news("broke-relay", "deepseek", Some("quota"), Some(now_ms() + 60_000)));
-        assert!(!fallback_is_news("broke-relay", "deepseek", Some("quota"), Some(now_ms() + 120_000)));
-        assert!(!fallback_is_news("broke-relay", "openai", Some("quota"), None));
+        assert!(fallback_is_news(
+            "broke-relay",
+            "deepseek",
+            Some("quota"),
+            Some(now_ms() + 60_000)
+        ));
+        assert!(!fallback_is_news(
+            "broke-relay",
+            "deepseek",
+            Some("quota"),
+            Some(now_ms() + 120_000)
+        ));
+        assert!(!fallback_is_news(
+            "broke-relay",
+            "openai",
+            Some("quota"),
+            None
+        ));
         // Another reason on the same model is something else to fix.
-        assert!(fallback_is_news("broke-relay", "deepseek", Some("credential_invalid"), None));
+        assert!(fallback_is_news(
+            "broke-relay",
+            "deepseek",
+            Some("credential_invalid"),
+            None
+        ));
         // It answered: the next time it runs dry is news again.
         forget_announced_problems("broke-relay");
-        assert!(fallback_is_news("broke-relay", "deepseek", Some("quota"), None));
+        assert!(fallback_is_news(
+            "broke-relay",
+            "deepseek",
+            Some("quota"),
+            None
+        ));
         assert!(needs_the_reader("still_busy") && needs_the_reader("model_not_found"));
         assert!(!needs_the_reader("rate_limit") && !needs_the_reader("provider_5xx"));
     }
@@ -9304,7 +9423,8 @@ mod tests {
     #[tokio::test]
     async fn a_switch_says_why_and_for_which_request() {
         let directory = tempfile::TempDir::new().unwrap();
-        let quota_body = r#"{"error":{"code":"insufficient_user_quota","message":"quota exhausted"}}"#;
+        let quota_body =
+            r#"{"error":{"code":"insufficient_user_quota","message":"quota exhausted"}}"#;
         let (db, secrets, _seen, base_url) = route_test_setup(
             &directory,
             vec![
@@ -9316,7 +9436,14 @@ mod tests {
         let first = model_list_test_profile(&db, base_url.clone());
         let second = model_list_test_profile(&db, base_url);
         for (profile, key) in [(&first, "dry-key"), (&second, "live-key")] {
-            add_credential(&db, &secrets, profile.id.clone(), "Key".to_string(), key.to_string()).unwrap();
+            add_credential(
+                &db,
+                &secrets,
+                profile.id.clone(),
+                "Key".to_string(),
+                key.to_string(),
+            )
+            .unwrap();
         }
 
         use tauri::Listener;
@@ -9351,11 +9478,21 @@ mod tests {
     #[test]
     fn a_forwarded_completion_is_announced_under_the_name_the_frontend_knows() {
         {
-            let _forwarded = ForwardedEvent::remember("ai-internal-completion-e2", "ai-learning-card-chunk-e2");
-            assert_eq!(public_event_name("ai-internal-completion-e2"), "ai-learning-card-chunk-e2");
+            let _forwarded =
+                ForwardedEvent::remember("ai-internal-completion-e2", "ai-learning-card-chunk-e2");
+            assert_eq!(
+                public_event_name("ai-internal-completion-e2"),
+                "ai-learning-card-chunk-e2"
+            );
         }
-        assert_eq!(public_event_name("ai-internal-completion-e2"), "ai-internal-completion-e2");
-        assert_eq!(public_event_name("ai-stream-chunk-e2"), "ai-stream-chunk-e2");
+        assert_eq!(
+            public_event_name("ai-internal-completion-e2"),
+            "ai-internal-completion-e2"
+        );
+        assert_eq!(
+            public_event_name("ai-stream-chunk-e2"),
+            "ai-stream-chunk-e2"
+        );
     }
 
     #[tokio::test]
@@ -9364,7 +9501,10 @@ mod tests {
         let (db, secrets, _seen, base_url) = route_test_setup(
             &directory,
             vec![
-                ("401 Unauthorized", r#"{"error":{"message":"invalid api key"}}"#.to_string()),
+                (
+                    "401 Unauthorized",
+                    r#"{"error":{"message":"invalid api key"}}"#.to_string(),
+                ),
                 ("200 OK", sse_answer("from the second")),
             ],
         )
@@ -9372,7 +9512,14 @@ mod tests {
         let first = model_list_test_profile(&db, base_url.clone());
         let second = model_list_test_profile(&db, base_url);
         for (profile, key) in [(&first, "bad-key"), (&second, "live-key")] {
-            add_credential(&db, &secrets, profile.id.clone(), "Key".to_string(), key.to_string()).unwrap();
+            add_credential(
+                &db,
+                &secrets,
+                profile.id.clone(),
+                "Key".to_string(),
+                key.to_string(),
+            )
+            .unwrap();
         }
 
         use tauri::Listener;
@@ -9455,22 +9602,39 @@ mod tests {
         )
         .await;
         let profile = model_list_test_profile(&db, base_url);
-        add_credential(&db, &secrets, profile.id.clone(), "Key".to_string(), "spent-key".to_string()).unwrap();
+        add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".to_string(),
+            "spent-key".to_string(),
+        )
+        .unwrap();
         let app = tauri::test::mock_app();
 
-        let first = ask_once(app.handle(), &db, &secrets, "auto", None).await.unwrap_err();
+        let first = ask_once(app.handle(), &db, &secrets, "auto", None)
+            .await
+            .unwrap_err();
         assert_eq!(route_failure_kind(&first), Some("quota"));
         assert_eq!(seen.load(Ordering::Relaxed), 1);
 
-        let held = ask_once(app.handle(), &db, &secrets, "auto", None).await.unwrap_err();
+        let held = ask_once(app.handle(), &db, &secrets, "auto", None)
+            .await
+            .unwrap_err();
         assert_eq!(route_failure_kind(&held), Some("quota"));
         assert!(stops_batch(&held), "{held}");
         let failure = route_failure(&held).unwrap();
         assert_eq!(failure.services[0].profile_id, profile.id);
         assert!(failure.services[0].retry_at.is_some_and(|at| at > now_ms()));
-        assert_eq!(seen.load(Ordering::Relaxed), 1, "nothing was sent while it waits");
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            1,
+            "nothing was sent while it waits"
+        );
 
-        let answered = ask_once(app.handle(), &db, &secrets, "manual", None).await.unwrap();
+        let answered = ask_once(app.handle(), &db, &secrets, "manual", None)
+            .await
+            .unwrap();
         assert_eq!(answered.id, profile.id);
         assert_eq!(seen.load(Ordering::Relaxed), 2);
     }
@@ -9485,7 +9649,14 @@ mod tests {
         let (db, secrets, _seen, base_url) =
             route_test_setup(&directory, vec![("200 OK", sse_answer("back"))]).await;
         let first = model_list_test_profile(&db, base_url.clone());
-        add_credential(&db, &secrets, first.id.clone(), "Key".to_string(), "shared-key".to_string()).unwrap();
+        add_credential(
+            &db,
+            &secrets,
+            first.id.clone(),
+            "Key".to_string(),
+            "shared-key".to_string(),
+        )
+        .unwrap();
         let mut siblings = add_service_models(
             &db,
             &secrets,
@@ -9496,9 +9667,22 @@ mod tests {
         let gone = siblings.pop().unwrap();
         let sibling = siblings.pop().unwrap();
         let other_account = model_list_test_profile(&db, base_url);
-        add_credential(&db, &secrets, other_account.id.clone(), "Key".to_string(), "other-key".to_string()).unwrap();
+        add_credential(
+            &db,
+            &secrets,
+            other_account.id.clone(),
+            "Key".to_string(),
+            "other-key".to_string(),
+        )
+        .unwrap();
         let rest = |id: &str, kind: AiErrorKind| {
-            update_profile_health(&db, &profile_by_id(&db, id).unwrap(), Some(kind), None, None);
+            update_profile_health(
+                &db,
+                &profile_by_id(&db, id).unwrap(),
+                Some(kind),
+                None,
+                None,
+            );
             for credential in all_credentials_for(&db, id).unwrap() {
                 update_credential_health(&db, &credential, Some(kind), None);
             }
@@ -9508,17 +9692,36 @@ mod tests {
         rest(&other_account.id, AiErrorKind::Quota);
 
         let app = tauri::test::mock_app();
-        let answered = ask_once(app.handle(), &db, &secrets, "manual", Some(&first.id)).await.unwrap();
+        let answered = ask_once(app.handle(), &db, &secrets, "manual", Some(&first.id))
+            .await
+            .unwrap();
         assert_eq!(answered.id, first.id);
 
         let back = profile_by_id(&db, &sibling.id).unwrap().view;
-        assert_eq!((back.state.as_str(), back.cooldown_until, back.last_error_kind), ("active", None, None));
+        assert_eq!(
+            (
+                back.state.as_str(),
+                back.cooldown_until,
+                back.last_error_kind
+            ),
+            ("active", None, None)
+        );
         for credential in all_credentials_for(&db, &sibling.id).unwrap() {
             assert_eq!(credential.view.state, "active");
             assert_eq!(credential.view.cooldown_until, None);
         }
-        assert_eq!(profile_by_id(&db, &gone.id).unwrap().view.last_error_kind.as_deref(), Some("model_not_found"));
-        assert_eq!(profile_by_id(&db, &other_account.id).unwrap().view.state, "quota");
+        assert_eq!(
+            profile_by_id(&db, &gone.id)
+                .unwrap()
+                .view
+                .last_error_kind
+                .as_deref(),
+            Some("model_not_found")
+        );
+        assert_eq!(
+            profile_by_id(&db, &other_account.id).unwrap().view.state,
+            "quota"
+        );
     }
 
     fn sse_delta(text: &str) -> String {
@@ -9592,7 +9795,10 @@ mod tests {
         let credentials = list_credentials(&db, Some(&profile.id)).unwrap();
         assert_eq!(credentials[0].id, first.id);
         assert_eq!(credentials[0].state, "cooldown");
-        assert_eq!(credentials[0].last_error_kind.as_deref(), Some("interrupted"));
+        assert_eq!(
+            credentials[0].last_error_kind.as_deref(),
+            Some("interrupted")
+        );
         assert!(credentials[0].last_used_at.is_some());
         assert_eq!(credentials[1].state, "active");
         assert!(credentials[1].last_used_at.is_none());
@@ -9752,7 +9958,11 @@ mod tests {
         let app = tauri::test::mock_app();
         let (_sender, mut cancel) = watch::channel(false);
         let (purpose, origin, feature) = if background {
-            (AiRequestPurpose::BackgroundUtility, "auto", "grounding_context")
+            (
+                AiRequestPurpose::BackgroundUtility,
+                "auto",
+                "grounding_context",
+            )
         } else {
             (AiRequestPurpose::Utility, "user", "lookup")
         };
@@ -9840,7 +10050,10 @@ mod tests {
                 "429 Too Many Requests",
                 r#"{"error":{"type":"insufficient_quota","code":"insufficient_quota"}}"#,
             ),
-            ("402 Payment Required", r#"{"error":{"code":"insufficient_balance"}}"#),
+            (
+                "402 Payment Required",
+                r#"{"error":{"code":"insufficient_balance"}}"#,
+            ),
         ] {
             let directory = tempfile::TempDir::new().unwrap();
             let (db, secrets, seen, _) =
@@ -9858,7 +10071,10 @@ mod tests {
         let directory = tempfile::TempDir::new().unwrap();
         let (db, secrets, seen, _) = throttled_setup(
             &directory,
-            vec![("401 Unauthorized", r#"{"error":{"code":"invalid_api_key"}}"#.to_string())],
+            vec![(
+                "401 Unauthorized",
+                r#"{"error":{"code":"invalid_api_key"}}"#.to_string(),
+            )],
         )
         .await;
         let error = throttled_route(&db, &secrets, true).await.unwrap_err();
@@ -10043,7 +10259,8 @@ mod tests {
         }
 
         // Level 2 offline catalog: hybrid vs pure reasoning
-        let claude45 = reasoning_effort_options(&db, "anthropic", None, "claude-sonnet-4-5-20250929").unwrap();
+        let claude45 =
+            reasoning_effort_options(&db, "anthropic", None, "claude-sonnet-4-5-20250929").unwrap();
         assert_eq!(claude45.source, EffortSource::Catalog);
         assert!(claude45.supported);
         assert!(claude45.options.contains(&"none".to_string()));
@@ -10125,7 +10342,8 @@ mod tests {
             Some("none")
         );
         assert_eq!(
-            resolve_effective_effort(&db, &discussion_profile, AiRequestPurpose::Utility).as_deref(),
+            resolve_effective_effort(&db, &discussion_profile, AiRequestPurpose::Utility)
+                .as_deref(),
             Some("none")
         );
         // Pure reasoning lookup model: cannot turn off → low
@@ -10310,7 +10528,10 @@ mod tests {
         assert_eq!(sent.len(), 5);
         assert_eq!(sent[0]["reasoning_effort"], "low");
         assert!(sent[1].get("reasoning_effort").is_none());
-        assert!(sent[2].get("reasoning_effort").is_none(), "cached rejection must skip on attempt 1");
+        assert!(
+            sent[2].get("reasoning_effort").is_none(),
+            "cached rejection must skip on attempt 1"
+        );
         assert_eq!(sent[3]["enable_thinking"], false);
         assert!(sent[4].get("enable_thinking").is_none());
     }
@@ -10397,12 +10618,14 @@ mod tests {
         .unwrap();
         assert_eq!(models, vec!["custom-plain:7b", "custom-thinker:8b"]);
 
-        let thinker = reasoning_effort_options(&db, "ollama", Some(&base_url), "custom-thinker:8b").unwrap();
+        let thinker =
+            reasoning_effort_options(&db, "ollama", Some(&base_url), "custom-thinker:8b").unwrap();
         assert_eq!(thinker.source, EffortSource::Service);
         assert!(thinker.supported);
         assert_eq!(thinker.options, vec!["none", "enabled"]);
 
-        let plain = reasoning_effort_options(&db, "ollama", Some(&base_url), "custom-plain:7b").unwrap();
+        let plain =
+            reasoning_effort_options(&db, "ollama", Some(&base_url), "custom-plain:7b").unwrap();
         assert_eq!(plain.source, EffortSource::Service);
         assert!(!plain.supported);
         assert!(plain.options.is_empty());

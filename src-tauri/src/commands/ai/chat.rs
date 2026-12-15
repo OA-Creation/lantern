@@ -12,9 +12,7 @@ use super::routing::*;
 use super::stream::{ensure_stream_credentials_ready, spawn_routed_stream};
 use super::vocabulary::spawn_vocabulary_scan_stream;
 use super::ChatMessage;
-use crate::ai::grounding::{
-    self, CitedSource, RetrievedChunk, OVERVIEW_BUDGET_TOKENS,
-};
+use crate::ai::grounding::{self, CitedSource, RetrievedChunk, OVERVIEW_BUDGET_TOKENS};
 use crate::db::Db;
 use crate::error::AppResult;
 use crate::secrets::Secrets;
@@ -213,7 +211,9 @@ const QUOTES_PREAMBLE: &str = "\n\nBelow are real sentences from books this read
 
 /// Render the retrieved sentences as a prompt block, and the same sentences as
 /// the metadata the frontend needs to make each marker clickable.
-pub(super) fn build_quote_block(quotes: &[grounding::quotes::QuoteCandidate]) -> (String, Vec<QuotedSource>) {
+pub(super) fn build_quote_block(
+    quotes: &[grounding::quotes::QuoteCandidate],
+) -> (String, Vec<QuotedSource>) {
     if quotes.is_empty() {
         return (String::new(), Vec::new());
     }
@@ -341,7 +341,10 @@ fn split_viewport_sentences(text: &str) -> Vec<String> {
         current.push(ch);
         if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？') {
             while let Some(&next) = chars.peek() {
-                if matches!(next, '"' | '\'' | '”' | '’' | ')' | ']' | '」' | '』' | '》') {
+                if matches!(
+                    next,
+                    '"' | '\'' | '”' | '’' | ')' | ']' | '」' | '』' | '》'
+                ) {
                     chars.next();
                     current.push(next);
                 } else {
@@ -350,9 +353,7 @@ fn split_viewport_sentences(text: &str) -> Vec<String> {
             }
             let next_breaks = match chars.peek() {
                 None => true,
-                Some(&next) => {
-                    next.is_whitespace() || matches!(ch, '。' | '！' | '？')
-                }
+                Some(&next) => next.is_whitespace() || matches!(ch, '。' | '！' | '？'),
             };
             if next_breaks {
                 let trimmed = current.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -395,18 +396,24 @@ fn contains_selection_match(sentence: &str, selected: &str) -> bool {
     }
     let haystack = sentence.to_lowercase();
     let is_ascii_word_char = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    let starts_ascii = needle.as_bytes().first().copied().is_some_and(is_ascii_word_char);
-    let ends_ascii = needle.as_bytes().last().copied().is_some_and(is_ascii_word_char);
+    let starts_ascii = needle
+        .as_bytes()
+        .first()
+        .copied()
+        .is_some_and(is_ascii_word_char);
+    let ends_ascii = needle
+        .as_bytes()
+        .last()
+        .copied()
+        .is_some_and(is_ascii_word_char);
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(&needle) {
         let abs = start + pos;
         let end = abs + needle.len();
-        let before_ok = !starts_ascii
-            || abs == 0
-            || !is_ascii_word_char(haystack.as_bytes()[abs - 1]);
-        let after_ok = !ends_ascii
-            || end == haystack.len()
-            || !is_ascii_word_char(haystack.as_bytes()[end]);
+        let before_ok =
+            !starts_ascii || abs == 0 || !is_ascii_word_char(haystack.as_bytes()[abs - 1]);
+        let after_ok =
+            !ends_ascii || end == haystack.len() || !is_ascii_word_char(haystack.as_bytes()[end]);
         if before_ok && after_ok {
             return true;
         }
@@ -418,11 +425,21 @@ fn contains_selection_match(sentence: &str, selected: &str) -> bool {
 /// Defense in depth: if the latest user turn carries a bare-word or short-phrase
 /// `[Selected passage]` without `Sentence containing selection:`, recover its
 /// sentence (and immediate neighbors) from `viewport_text` when available.
-pub(super) fn enrich_bare_selection_from_viewport(history: &mut [ChatMessage], viewport_text: Option<&str>) {
-    let Some(viewport) = viewport_text.map(str::trim).filter(|value| !value.is_empty()) else {
+pub(super) fn enrich_bare_selection_from_viewport(
+    history: &mut [ChatMessage],
+    viewport_text: Option<&str>,
+) {
+    let Some(viewport) = viewport_text
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
         return;
     };
-    let Some(latest_user) = history.iter_mut().rev().find(|message| message.role == "user") else {
+    let Some(latest_user) = history
+        .iter_mut()
+        .rev()
+        .find(|message| message.role == "user")
+    else {
         return;
     };
     let Some(open_pos) = latest_user.content.find(SELECTED_PASSAGE_OPEN) else {
@@ -439,7 +456,9 @@ pub(super) fn enrich_bare_selection_from_viewport(history: &mut [ChatMessage], v
         || body.contains("Selected text:")
         || body.contains('\n')
         || body.chars().count() > 120
-        || body.chars().any(|ch| matches!(ch, '.' | '!' | '?' | '。' | '！' | '？'))
+        || body
+            .chars()
+            .any(|ch| matches!(ch, '.' | '!' | '?' | '。' | '！' | '？'))
     {
         return;
     }
@@ -708,7 +727,11 @@ fn overview_pending_instruction(done: usize, total: usize) -> String {
 
 /// Puts the overview-pending note in with the route rules: before
 /// `ANSWER_DISCIPLINE`, which `append_chat_route_instructions` keeps last.
-pub(super) fn insert_overview_pending(system_content: &mut SystemContent, done: usize, total: usize) {
+pub(super) fn insert_overview_pending(
+    system_content: &mut SystemContent,
+    done: usize,
+    total: usize,
+) {
     let note = overview_pending_instruction(done, total);
     match system_content.variable.rfind(ANSWER_DISCIPLINE) {
         Some(at) => system_content.variable.insert_str(at, &note),
@@ -871,6 +894,11 @@ pub(super) fn ready_index_source_hash(db: &Db, book_id: &str) -> AppResult<Optio
     grounding::index::ready_source_sha256(db, book_id)
 }
 
+/// Floor when shrinking per-section summaries before dropping middle chapters:
+/// keeps enough room for a complete sentence or two per chapter even on long
+/// books while still fitting well inside `OVERVIEW_BUDGET_TOKENS`.
+const OVERVIEW_MIN_SECTION_CHARS: usize = 120;
+
 fn truncate_chars(value: &str, maximum: usize) -> String {
     value
         .chars()
@@ -880,47 +908,222 @@ fn truncate_chars(value: &str, maximum: usize) -> String {
         .to_string()
 }
 
-fn format_book_overview(overview: &grounding::summarize::BookOverview) -> String {
-    let mut book_content = overview.content.clone();
-    let mut sections = overview.sections.clone();
-    let render = |book: &str, sections: &[grounding::summarize::SectionOverview]| {
-        let section_lines = sections
-            .iter()
-            .map(|section| {
-                format!(
-                    "- [{}] {}: {}",
-                    section.section_index,
-                    section.section_title.as_deref().unwrap_or("Untitled"),
-                    truncate_chars(&section.content, 100),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if section_lines.is_empty() {
-            format!("\n\nBook overview (generated summary, not the book's own words):\n{book}")
-        } else if book.is_empty() {
-            format!("\n\nRead-section summaries (generated summaries, not the book's own words):\n{section_lines}")
-        } else {
-            format!("\n\nBook overview (generated summary, not the book's own words):\n{book}\n\nSections:\n{section_lines}")
+fn is_sentence_terminator(ch: char) -> bool {
+    matches!(ch, '。' | '．' | '.' | '!' | '?' | '！' | '？')
+}
+
+fn is_closing_quote_or_bracket(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\'' | '”' | '’' | ')' | '）' | '」' | '』' | '》' | '】'
+    )
+}
+
+/// Truncate `value` to at most `max_chars` characters, preferring the last
+/// complete sentence boundary within budget. When no usable sentence boundary
+/// fits (for instance a single very long sentence, or only an early
+/// abbreviation like `"Mr."`), falls back to a word boundary before falling
+/// back to a hard character cut so prose is never clipped mid-word if avoidable.
+fn truncate_at_sentence_boundary(value: &str, max_chars: usize) -> String {
+    let trimmed = value.trim();
+    if max_chars == 0 || trimmed.is_empty() {
+        return String::new();
+    }
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max_chars {
+        return trimmed.to_string();
+    }
+    let byte_end = trimmed
+        .char_indices()
+        .nth(max_chars)
+        .map(|(index, _)| index)
+        .unwrap_or(trimmed.len());
+    let prefix = &trimmed[..byte_end];
+    let min_sentence_chars = (max_chars / 3).min(24);
+
+    let mut best_sentence_end = None;
+    let mut char_pos = 0usize;
+    let mut iter = prefix.char_indices().peekable();
+    while let Some((index, ch)) = iter.next() {
+        char_pos += 1;
+        if !is_sentence_terminator(ch) {
+            continue;
         }
+        // Require ASCII `.` to sit at the end of the slice or precede
+        // whitespace/closing punctuation so decimals (`3.14`) and dotted tokens
+        // do not register as sentence ends.
+        let next_char = iter.peek().map(|&(_, next)| next);
+        if ch == '.'
+            && next_char.is_some_and(|c| !c.is_whitespace() && !is_closing_quote_or_bracket(c))
+        {
+            continue;
+        }
+        let mut end = index + ch.len_utf8();
+        while let Some(&(next_idx, next_ch)) = iter.peek() {
+            if is_closing_quote_or_bracket(next_ch) {
+                end = next_idx + next_ch.len_utf8();
+                iter.next();
+                char_pos += 1;
+            } else {
+                break;
+            }
+        }
+        if char_pos >= min_sentence_chars {
+            best_sentence_end = Some(end);
+        }
+    }
+    if let Some(end) = best_sentence_end {
+        return prefix[..end].trim_end().to_string();
+    }
+    if let Some((space_idx, _)) = prefix
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| ch.is_whitespace())
+    {
+        let word_bounded = prefix[..space_idx].trim_end();
+        if word_bounded.chars().count() >= min_sentence_chars {
+            return word_bounded.to_string();
+        }
+    }
+    prefix.trim_end().to_string()
+}
+
+fn render_book_overview(
+    book: &str,
+    sections: &[grounding::summarize::SectionOverview],
+    per_section_max_chars: usize,
+) -> String {
+    let book = book.trim();
+    let section_lines = sections
+        .iter()
+        .filter_map(|section| {
+            let summary = truncate_at_sentence_boundary(&section.content, per_section_max_chars);
+            if summary.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "- [{}] {}: {}",
+                section.section_index,
+                section.section_title.as_deref().unwrap_or("Untitled"),
+                summary,
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if section_lines.is_empty() && book.is_empty() {
+        String::new()
+    } else if section_lines.is_empty() {
+        format!("\n\nBook overview (generated summary, not the book's own words):\n{book}")
+    } else if book.is_empty() {
+        format!("\n\nRead-section summaries (generated summaries, not the book's own words):\n{section_lines}")
+    } else {
+        format!("\n\nBook overview (generated summary, not the book's own words):\n{book}\n\nSections:\n{section_lines}")
+    }
+}
+
+fn format_book_overview(overview: &grounding::summarize::BookOverview) -> String {
+    let mut book_content = overview.content.trim().to_string();
+    let mut sections = overview.sections.clone();
+    if book_content.is_empty() && sections.is_empty() {
+        return String::new();
+    }
+
+    let max_section_chars = sections
+        .iter()
+        .map(|section| section.content.trim().chars().count())
+        .max()
+        .unwrap_or(0);
+
+    // Fast path: the full, untruncated overview and section summaries already
+    // fit within the budget.
+    let untruncated = render_book_overview(&book_content, &sections, max_section_chars);
+    if grounding::chunk::estimate_tokens(&untruncated) <= OVERVIEW_BUDGET_TOKENS {
+        return untruncated;
+    }
+
+    // Keep book-level prose within budget before sizing per-section summaries
+    // so an unusually long whole-book summary cannot crowd out every section.
+    let book_token_ceiling = if sections.is_empty() {
+        OVERVIEW_BUDGET_TOKENS
+    } else {
+        OVERVIEW_BUDGET_TOKENS / 2
     };
-    while grounding::chunk::estimate_tokens(&render(&book_content, &sections))
-        > OVERVIEW_BUDGET_TOKENS
-        && !sections.is_empty()
+    while !book_content.is_empty()
+        && grounding::chunk::estimate_tokens(&render_book_overview(&book_content, &[], 0))
+            > book_token_ceiling
+    {
+        let current_len = book_content.chars().count();
+        let next_len = current_len.saturating_sub(100).max(1);
+        let next = truncate_at_sentence_boundary(&book_content, next_len);
+        if next.is_empty() || next == book_content {
+            let hard = truncate_chars(&book_content, next_len);
+            if hard == book_content {
+                break;
+            }
+            book_content = hard;
+        } else {
+            book_content = next;
+        }
+    }
+
+    // If even shrinking every section to `OVERVIEW_MIN_SECTION_CHARS` exceeds
+    // the budget (for very long books), thin middle sections first so opening
+    // and most-recently-read chapters stay represented.
+    while !sections.is_empty()
+        && grounding::chunk::estimate_tokens(&render_book_overview(
+            &book_content,
+            &sections,
+            OVERVIEW_MIN_SECTION_CHARS.min(max_section_chars),
+        )) > OVERVIEW_BUDGET_TOKENS
     {
         sections.remove(sections.len() / 2);
     }
-    let mut rendered = render(&book_content, &sections);
+
+    if !sections.is_empty() {
+        let remaining_max = sections
+            .iter()
+            .map(|section| section.content.trim().chars().count())
+            .max()
+            .unwrap_or(0);
+        // Binary-search the largest per-section character cap that keeps the
+        // rendered block within `OVERVIEW_BUDGET_TOKENS`.
+        let mut lo = OVERVIEW_MIN_SECTION_CHARS.min(remaining_max);
+        let mut hi = remaining_max;
+        let mut best = lo;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let candidate = render_book_overview(&book_content, &sections, mid);
+            if grounding::chunk::estimate_tokens(&candidate) <= OVERVIEW_BUDGET_TOKENS {
+                best = mid;
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let rendered = render_book_overview(&book_content, &sections, best);
+        if grounding::chunk::estimate_tokens(&rendered) <= OVERVIEW_BUDGET_TOKENS {
+            return rendered;
+        }
+    }
+
+    let mut rendered = render_book_overview(&book_content, &sections, 0);
     while grounding::chunk::estimate_tokens(&rendered) > OVERVIEW_BUDGET_TOKENS
         && !book_content.is_empty()
     {
         let next_len = book_content.chars().count().saturating_sub(100).max(1);
-        let next = truncate_chars(&book_content, next_len);
+        let next = truncate_at_sentence_boundary(&book_content, next_len);
+        let next = if next.is_empty() || next == book_content {
+            truncate_chars(&book_content, next_len)
+        } else {
+            next
+        };
         if next == book_content {
             break;
         }
         book_content = next;
-        rendered = render(&book_content, &sections);
+        rendered = render_book_overview(&book_content, &sections, 0);
     }
     rendered
 }
@@ -1327,7 +1530,6 @@ fn answer_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
-
 
     #[test]
     fn spoiler_guard_says_not_read_yet_in_the_readers_language() {
@@ -2467,6 +2669,133 @@ mod tests {
         assert_eq!(
             grounding::spoiler::select_effective_cfi(Some("  "), Some("textloc:v2:100:200")),
             Some("textloc:v2:100:200"),
+        );
+    }
+
+    #[test]
+    fn overview_keeps_full_section_summaries_past_100_chars_within_budget() {
+        let ch1 = "Elizabeth Bennet visits Netherfield Park after her sister Jane falls ill in the rain. She observes Caroline Bingley's polite hostility and Mr. Darcy's reserved attention during the evening conversation. By the next morning, Darcy notices the fine eyes of Elizabeth while Mrs. Bennet arrives unannounced to embarrass her daughters.";
+        let ch2 = "Mr. Collins arrives at Longbourn to reconcile with the family as heir to the entailed estate. He praises Lady Catherine de Bourgh incessantly and prepares to choose a wife among the Bennet sisters.";
+        assert!(ch1.chars().count() > 250);
+        assert!(ch2.chars().count() > 150);
+
+        let overview = grounding::summarize::BookOverview {
+            content: "A comedy of manners in rural Hertfordshire.".into(),
+            sections: vec![
+                grounding::summarize::SectionOverview {
+                    section_index: 0,
+                    section_title: Some("Chapter 1".into()),
+                    content: ch1.into(),
+                },
+                grounding::summarize::SectionOverview {
+                    section_index: 1,
+                    section_title: Some("Chapter 2".into()),
+                    content: ch2.into(),
+                },
+            ],
+        };
+        let rendered = format_book_overview(&overview);
+        assert!(
+            rendered.contains("Mrs. Bennet arrives unannounced to embarrass her daughters."),
+            "section summary past 100 chars must survive when within budget: {rendered}"
+        );
+        assert!(
+            rendered.contains("choose a wife among the Bennet sisters."),
+            "second section summary must also remain intact: {rendered}"
+        );
+        assert!(grounding::chunk::estimate_tokens(&rendered) <= OVERVIEW_BUDGET_TOKENS);
+    }
+
+    #[test]
+    fn overview_truncates_sections_at_sentence_boundaries_to_fit_budget() {
+        let sentence_a = "First sentence establishes the main characters in the village and their initial dilemma.";
+        let sentence_b = "Second sentence introduces the unexpected visitor who alters every plan for the autumn.";
+        let sentence_c = "Third sentence records the confrontation in the library that forces an immediate departure.";
+        let sentence_d = "Fourth sentence wraps up the chapter with a letter revealing a hidden motive behind the trip.";
+        let long_summary = format!("{sentence_a} {sentence_b} {sentence_c} {sentence_d}");
+        assert!(long_summary.chars().count() > 320);
+
+        let sections = (0..18)
+            .map(|i| grounding::summarize::SectionOverview {
+                section_index: i,
+                section_title: Some(format!("Chapter {}", i + 1)),
+                content: long_summary.clone(),
+            })
+            .collect::<Vec<_>>();
+        let overview = grounding::summarize::BookOverview {
+            content: "Overall narrative spanning eighteen chapters of intrigue and reconciliation."
+                .into(),
+            sections,
+        };
+        let rendered = format_book_overview(&overview);
+        let tokens = grounding::chunk::estimate_tokens(&rendered);
+        assert!(
+            tokens <= OVERVIEW_BUDGET_TOKENS,
+            "rendered overview exceeded budget: {tokens} > {OVERVIEW_BUDGET_TOKENS}"
+        );
+        let section_lines: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with("- ["))
+            .collect();
+        assert_eq!(
+            section_lines.len(),
+            18,
+            "all 18 sections should fit once trimmed per budget rather than dropping chapters"
+        );
+        for line in &section_lines {
+            assert!(
+                line.ends_with('.'),
+                "section line must end on a sentence boundary: {line}"
+            );
+            assert!(
+                line.contains(sentence_b),
+                "budgeted truncation should retain far more than 100 chars: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn overview_thins_very_long_books_and_never_emits_empty_header() {
+        let long_cjk = "第一章交代了故事发生的背景与主角的家族渊源。第二句描绘了雨夜来客带来的神秘信件与悬念。第三句记录了主角决定独自踏上旅程的转折。第四句埋下了后续章节将要揭晓的秘密线索。";
+        let sections = (0..70)
+            .map(|i| grounding::summarize::SectionOverview {
+                section_index: i,
+                section_title: Some(format!("第{}章", i + 1)),
+                content: long_cjk.into(),
+            })
+            .collect::<Vec<_>>();
+        let overview = grounding::summarize::BookOverview {
+            content: String::new(),
+            sections,
+        };
+        let rendered = format_book_overview(&overview);
+        assert!(grounding::chunk::estimate_tokens(&rendered) <= OVERVIEW_BUDGET_TOKENS);
+        assert!(rendered.contains("Read-section summaries"));
+        assert!(rendered.contains("- [0] 第1章:"));
+        assert!(rendered.contains("- [69] 第70章:"));
+
+        let empty = grounding::summarize::BookOverview {
+            content: String::new(),
+            sections: vec![],
+        };
+        assert_eq!(format_book_overview(&empty), "");
+    }
+
+    #[test]
+    fn sentence_boundary_truncation_handles_cjk_abbreviations_and_long_sentences() {
+        let cjk = "主角在清晨离开小镇。他在渡口遇见了久违的旧友。两人约好在山谷重逢。";
+        assert_eq!(
+            truncate_at_sentence_boundary(cjk, 25),
+            "主角在清晨离开小镇。他在渡口遇见了久违的旧友。"
+        );
+
+        // An early abbreviation like "Mr." must not cut a 90-char budget down to 3 chars.
+        let abbrev = "Mr. Darcy walked across the crowded assembly room without speaking to a single stranger in Hertfordshire";
+        let cut = truncate_at_sentence_boundary(abbrev, 60);
+        assert!(cut.chars().count() >= 40, "should not stop at 'Mr.': {cut}");
+        assert!(
+            !cut.ends_with("speaki"),
+            "word-boundary fallback must not split a word mid-token: {cut}"
         );
     }
 }
