@@ -18,4 +18,5 @@ permissions = [
   "allow-activate-search-tab",
   "allow-sync-settings-nav-bar",
   "allow-sync-ipad-chrome",
+  "allow-sync-reader-chrome",
 ]

@@ -130,4 +130,11 @@ impl<R: Runtime> LanternIos<R> {
             .await
             .map_err(Into::into)
     }
+
+    pub async fn sync_reader_chrome(&self, payload: SyncReaderChromePayload) -> Result<()> {
+        self.0
+            .run_mobile_plugin_async("syncReaderChrome", payload)
+            .await
+            .map_err(Into::into)
+    }
 }

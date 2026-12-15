@@ -59,6 +59,10 @@ public struct NativeChromeInspectionSnapshot: Encodable {
   public let toolbar: NativeChromeBarSnapshot
   public let settingsNavBar: NativeChromeBarSnapshot
   public let ipadAccessory: NativeChromeBarSnapshot
+  public let readerChromeVisible: Bool
+  public let readerTopBar: NativeChromeBarSnapshot
+  public let readerBottomBar: NativeChromeBarSnapshot
+  public let readerSheetVisible: Bool
   public let readerZeroGlassEnforced: Bool
 }
 
@@ -72,6 +76,7 @@ public final class NativeChromeCoordinator: NSObject {
     "NativeSearchResultsModule",
     "NativeSettingsNavBarModule",
     "NativeIPadChromeModule",
+    "NativeReaderChromeModule",
     "PageTurnOverlay",
     "NativeBookTransitionOverlay",
   ]
@@ -92,8 +97,9 @@ public final class NativeChromeCoordinator: NSObject {
   public let settingsNavBarContainer = PassthroughOverlayView()
   public let toolbarContainer = PassthroughOverlayView()
   public let contextMenuAnchorContainer = PassthroughOverlayView()
+  public let readerChromeContainer = PassthroughOverlayView()
 
-  // Optional clearance & snapshot providers registered by N4 / N5 / N8 / N9.
+  // Optional clearance & snapshot providers registered by N4 / N5 / N8 / N9 / Reader.
   public var navBarClearanceProvider: ((UIView) -> CGFloat)?
   public var toolbarClearanceProvider: ((UIView) -> CGFloat)?
   public var settingsTopBarClearanceProvider: ((UIView) -> CGFloat)?
@@ -101,6 +107,11 @@ public final class NativeChromeCoordinator: NSObject {
   public var toolbarSnapshotProvider: ((UIView) -> NativeChromeBarSnapshot)?
   public var settingsNavBarSnapshotProvider: ((UIView) -> NativeChromeBarSnapshot)?
   public var ipadAccessorySnapshotProvider: ((UIView) -> NativeChromeBarSnapshot)?
+  public var readerChromeActiveProvider: (() -> Bool)?
+  public var readerSheetHeaderActiveProvider: (() -> Bool)?
+  public var readerTopBarSnapshotProvider: ((UIView) -> NativeChromeBarSnapshot)?
+  public var readerBottomBarSnapshotProvider: ((UIView) -> NativeChromeBarSnapshot)?
+  public var readerSheetVisibleProvider: (() -> Bool)?
 
   public private(set) var chromeMode: String = "home"
   public private(set) var loadCount: UInt32 = 0
@@ -201,6 +212,7 @@ public final class NativeChromeCoordinator: NSObject {
         settingsNavBarContainer,
         toolbarContainer,
         contextMenuAnchorContainer,
+        readerChromeContainer,
       ]
       for slot in slots {
         slot.frame = overlayView.bounds
@@ -317,6 +329,13 @@ public final class NativeChromeCoordinator: NSObject {
     safeAreaBridge.publishMetrics()
   }
 
+  /// Called by reader chrome/panel modules when the reader's own native glass
+  /// bars or native sheet headers activate or finish dismissing, preserving
+  /// zero-glass (`overlayView.isHidden == true`) whenever reading undisturbed.
+  public func refreshReaderChromeVisibility(animated: Bool = false) {
+    applyChromeVisibility(animated: animated && !isReaderMode)
+  }
+
   private func applyPinchState() {
     webview?.scrollView.pinchGestureRecognizer?.isEnabled = pinchEnabled
   }
@@ -367,11 +386,15 @@ public final class NativeChromeCoordinator: NSObject {
       || !tabBarActive
       || (suppressedTabs && !tabBarController.isSearchActive)
       || keyboardHidesBottom
-    let hideOverlay = reader
+    let readerOverlayActive =
+      reader
+      && ((readerChromeActiveProvider?() ?? false) || (readerSheetHeaderActiveProvider?() ?? false))
+    let hideOverlay = reader && !readerOverlayActive
     let hideNavBar = reader || suppressedTop || chromeMode == "settings"
     let hideToolbar = reader || suppressedBottom || safeAreaBridge.isKeyboardVisible
     let hideSettingsBar = reader || chromeMode != "settings"
     let hideIPadAccessory = reader || suppressedTop || chromeMode != "home" || safeAreaBridge.currentSizeClass != "regular"
+    let hideReaderChrome = !readerOverlayActive
 
     let apply = {
       self.tabHostView.isHidden = hideTabHost
@@ -382,6 +405,8 @@ public final class NativeChromeCoordinator: NSObject {
       self.toolbarContainer.isHidden = hideToolbar
       self.settingsNavBarContainer.isHidden = hideSettingsBar
       self.ipadAccessoryContainer.isHidden = hideIPadAccessory
+      self.readerChromeContainer.isHidden = hideReaderChrome
+      self.readerChromeContainer.alpha = hideReaderChrome ? 0 : 1
     }
 
     if animated {
@@ -420,16 +445,28 @@ public final class NativeChromeCoordinator: NSObject {
     let toolbarSnap = isReaderMode ? .hidden : (toolbarSnapshotProvider?(rootView) ?? .hidden)
     let settingsSnap = isReaderMode ? .hidden : (settingsNavBarSnapshotProvider?(rootView) ?? .hidden)
     let ipadSnap = isReaderMode ? .hidden : (ipadAccessorySnapshotProvider?(rootView) ?? .hidden)
+    let readerTopSnap = isReaderMode ? (readerTopBarSnapshotProvider?(rootView) ?? .hidden) : .hidden
+    let readerBottomSnap = isReaderMode ? (readerBottomBarSnapshotProvider?(rootView) ?? .hidden) : .hidden
+    let readerSheetVisible = isReaderMode ? (readerSheetVisibleProvider?() ?? false) : false
+    let readerChromeVisible = isReaderMode && (readerTopSnap.visible || readerBottomSnap.visible)
 
+    // Zero-glass enforcement invariant: when in reader mode with menu hidden
+    // and no native reader sheet presented, every native overlay and glass
+    // layer must be strictly hidden. When the reader menu or sheet is raised,
+    // all non-reader chrome remains hidden while `readerZeroGlassEnforced`
+    // reflects that native reader glass is intentionally active.
     let readerZeroGlassOk = !isReaderMode || (
       tabHostView.isHidden
       && overlayView.isHidden
+      && readerChromeContainer.isHidden
       && !gestureBridge.isEnabled
       && !tabBarSnap.visible
       && !navSnap.visible
       && !toolbarSnap.visible
       && !settingsSnap.visible
       && !ipadSnap.visible
+      && !readerChromeVisible
+      && !readerSheetVisible
     )
 
     return NativeChromeInspectionSnapshot(
@@ -451,6 +488,10 @@ public final class NativeChromeCoordinator: NSObject {
       toolbar: toolbarSnap,
       settingsNavBar: settingsSnap,
       ipadAccessory: ipadSnap,
+      readerChromeVisible: readerChromeVisible,
+      readerTopBar: readerTopSnap,
+      readerBottomBar: readerBottomSnap,
+      readerSheetVisible: readerSheetVisible,
       readerZeroGlassEnforced: readerZeroGlassOk
     )
   }

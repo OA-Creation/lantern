@@ -10,8 +10,10 @@ pub enum ChromeMode {
     Details,
     Flashcards,
     Settings,
-    /// Reader route (`/reader/*`): hard zero-glass switch — hides all native
-    /// chrome layers and disables the 120 Hz gesture channel.
+    /// Reader route (`/reader/*`): hides all non-reader chrome layers and
+    /// disables the 120 Hz shelf/drawer gesture channel; keeps zero glass while
+    /// the reader menu is hidden and shows native reader Liquid Glass only when
+    /// explicitly raised.
     Reader,
 }
 
@@ -129,6 +131,14 @@ pub struct NativeChromeInspection {
     pub toolbar: ChromeBarSnapshot,
     pub settings_nav_bar: ChromeBarSnapshot,
     pub ipad_accessory: ChromeBarSnapshot,
+    #[serde(default)]
+    pub reader_chrome_visible: bool,
+    #[serde(default)]
+    pub reader_top_bar: ChromeBarSnapshot,
+    #[serde(default)]
+    pub reader_bottom_bar: ChromeBarSnapshot,
+    #[serde(default)]
+    pub reader_sheet_visible: bool,
     pub reader_zero_glass_enforced: bool,
 }
 
@@ -378,6 +388,73 @@ pub struct SyncIpadChromePayload {
     pub show_import: bool,
 }
 
+// ── Reader Native Chrome (Top Bar + Bottom Tray) ─────────────────────────
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderScrubberTickPayload {
+    pub fraction: f64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderChromeActionPayload {
+    pub id: String,
+    pub label: String,
+    pub sf_symbol: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderPdfZoomPayload {
+    pub label: String,
+    #[serde(default)]
+    pub is_fit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReaderChromePayload {
+    pub visible: bool,
+    #[serde(default = "default_true")]
+    pub animated: bool,
+    #[serde(default)]
+    pub book_title: String,
+    #[serde(default)]
+    pub location_label: String,
+    #[serde(default)]
+    pub back_label: String,
+    #[serde(default)]
+    pub ai_label: String,
+    #[serde(default)]
+    pub ai_active: bool,
+    #[serde(default)]
+    pub supports_scrubber: bool,
+    #[serde(default)]
+    pub progress: f64,
+    #[serde(default)]
+    pub readout_text: String,
+    #[serde(default)]
+    pub readout_interactive: bool,
+    #[serde(default)]
+    pub readout_accessibility_label: String,
+    #[serde(default)]
+    pub scrubber_ticks: Vec<ReaderScrubberTickPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_zoom: Option<ReaderPdfZoomPayload>,
+    #[serde(default)]
+    pub actions: Vec<ReaderChromeActionPayload>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,5 +586,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ipad.sync_state, IpadSyncState::Ok);
+
+        let reader: SyncReaderChromePayload = serde_json::from_str(
+            r#"{
+              "visible": true,
+              "animated": true,
+              "bookTitle": "Pride and Prejudice",
+              "locationLabel": "Chapter 1",
+              "backLabel": "返回书架",
+              "aiLabel": "AI 助手",
+              "aiActive": false,
+              "supportsScrubber": true,
+              "progress": 24.5,
+              "readoutText": "本章剩余 3 页 · 24%",
+              "readoutInteractive": true,
+              "readoutAccessibilityLabel": "切换进度显示",
+              "scrubberTicks": [{"fraction": 0.0, "label": "Chapter 1"}],
+              "actions": [{"id": "contents", "label": "目录", "sfSymbol": "list.bullet", "active": false, "disabled": false}]
+            }"#,
+        )
+        .unwrap();
+        assert!(reader.visible);
+        assert!(reader.supports_scrubber);
+        assert_eq!(reader.actions.len(), 1);
     }
 }

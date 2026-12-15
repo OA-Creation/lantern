@@ -77,4 +77,8 @@ impl<R: Runtime> LanternIos<R> {
     pub async fn sync_ipad_chrome(&self, _payload: SyncIpadChromePayload) -> Result<()> {
         Ok(())
     }
+
+    pub async fn sync_reader_chrome(&self, _payload: SyncReaderChromePayload) -> Result<()> {
+        Ok(())
+    }
 }

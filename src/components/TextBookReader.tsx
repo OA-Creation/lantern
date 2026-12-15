@@ -218,6 +218,7 @@ interface TextBookReaderProps {
    */
   onTapZone?: (zone: TapZone) => void;
   chromeOpenRef?: MutableRefObject<boolean>;
+  nativeReaderChrome?: boolean;
   transientOverlayOpenRef?: MutableRefObject<boolean>;
   onDismissOverlay?: () => boolean;
   oneHandModeRef?: MutableRefObject<boolean>;
@@ -1647,6 +1648,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
   onReaderBinding,
   onTapZone,
   chromeOpenRef,
+  nativeReaderChrome = false,
   transientOverlayOpenRef,
   onDismissOverlay,
   oneHandModeRef,
@@ -3253,7 +3255,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
 
     // Mobile touch reader (portrait AND phone landscape via top-level host
     // window dimensions): mirrors EPUB's `1A` state machine identically.
-    if (isMobileTouchReaderNow() && onTapZone) {
+    if ((isMobileTouchReaderNow() || nativeReaderChrome) && onTapZone) {
       const box = containerRef.current?.getBoundingClientRect() ?? { left: 0, width: 0 };
       const oneHand = oneHandModeRef?.current ?? false;
       const zone = classifyReaderTapInBox(event.clientX, box, oneHand);
@@ -3323,13 +3325,13 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     // repaints the card mid-flight, the accepted cost of a first click that
     // never waits. Mirrors the foliate reader.
     onInteraction(interaction);
-  }, [chromeOpenRef, interactionFromRange, mobileTap, onInteraction, onPreglossTap, onSentenceGlossTap, onWeaveTap, oneHandModeRef, onTapZone, transientOverlayOpenRef]);
+  }, [chromeOpenRef, interactionFromRange, mobileTap, nativeReaderChrome, onInteraction, onPreglossTap, onSentenceGlossTap, onWeaveTap, oneHandModeRef, onTapZone, transientOverlayOpenRef]);
 
   const handleTextDoubleClick = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     cancelSelectionMenu();
     // On mobile touch readers, center double-tap toggles the chrome menu in
     // the click handler — dblclick must never reopen a word card on top.
-    if (isMobileTouchReaderNow()) return;
+    if (isMobileTouchReaderNow() || nativeReaderChrome) return;
     if (event.button !== 0 || isInteractiveReaderTarget(event.target)) return;
     // Quick lookup always targets the word under the cursor; sentences and
     // phrases go through the selection menu. See useReaderInteractions.
@@ -3345,7 +3347,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     replaceDocumentSelection(window.document, range);
     doubleClickSelectionRef.current = snapshotSelectionRange(range);
     onInteraction(interaction);
-  }, [cancelSelectionMenu, doubleClickQuickLookup, interactionFromRange, onInteraction, onReaderBinding]);
+  }, [cancelSelectionMenu, doubleClickQuickLookup, interactionFromRange, nativeReaderChrome, onInteraction, onReaderBinding]);
 
   useEffect(() => {
     if (!onReaderBinding) return;

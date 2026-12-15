@@ -74,6 +74,10 @@ export interface NativeChromeInspection {
   toolbar: ChromeBarSnapshot;
   settingsNavBar: ChromeBarSnapshot;
   ipadAccessory: ChromeBarSnapshot;
+  readerChromeVisible?: boolean;
+  readerTopBar?: ChromeBarSnapshot;
+  readerBottomBar?: ChromeBarSnapshot;
+  readerSheetVisible?: boolean;
   readerZeroGlassEnforced: boolean;
 }
 
@@ -225,6 +229,42 @@ export interface SyncIpadChromePayload {
   showImport: boolean;
 }
 
+export interface ReaderScrubberTickPayload {
+  fraction: number;
+  label: string;
+}
+
+export interface ReaderChromeActionPayload {
+  id: string;
+  label: string;
+  sfSymbol: string;
+  active?: boolean;
+  disabled?: boolean;
+}
+
+export interface ReaderPdfZoomPayload {
+  label: string;
+  isFit?: boolean;
+}
+
+export interface SyncReaderChromePayload {
+  visible: boolean;
+  animated?: boolean;
+  bookTitle: string;
+  locationLabel: string;
+  backLabel: string;
+  aiLabel: string;
+  aiActive: boolean;
+  supportsScrubber: boolean;
+  progress: number;
+  readoutText: string;
+  readoutInteractive: boolean;
+  readoutAccessibilityLabel: string;
+  scrubberTicks: ReaderScrubberTickPayload[];
+  pdfZoom?: ReaderPdfZoomPayload | null;
+  actions: ReaderChromeActionPayload[];
+}
+
 // ── Native -> JS Events ──────────────────────────────────────────────────
 
 export interface NativeChromeEventMap {
@@ -236,6 +276,8 @@ export interface NativeChromeEventMap {
   settingsNavAction: { action: "back" | "closeToHome" };
   menuResult: { requestId: string; actionId: string | null; inputText?: string };
   toolbarAction: { kind: string };
+  readerChromeAction: { actionId: string };
+  readerScrubberCommit: { fraction: number };
 }
 
 // ── High-Frequency 120 Hz Gesture Channel ────────────────────────────────

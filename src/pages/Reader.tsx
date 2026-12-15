@@ -218,6 +218,17 @@ import ContinuousReadAloudToolbar from "../components/ContinuousReadAloudToolbar
 import { useContinuousReadAloud } from "../hooks/useContinuousReadAloud";
 import { supportsContinuousReadAloud } from "../components/continuous-read-aloud";
 import { platform } from "../services/platform";
+import {
+  buildNativeReaderChromePayload,
+  cssColorToHex,
+  hideNativeReaderChromeImmediate,
+  isNativeChromeActive,
+  resolveThemePayload,
+  setNativeTheme,
+  subscribeNativeReaderChromeAction,
+  subscribeNativeReaderScrubberCommit,
+  syncNativeReaderChrome,
+} from "../services/native-ios-chrome";
 import { resolveWideReaderHeaderBoxClass, TOP_INSET_SLIM as TOP_INSET } from "../utils/top-inset";
 import Spinner from "../components/ui/Spinner";
 import { markShelfAutoStatusSeen } from "../hooks/useShelfAutoStatus";
@@ -350,6 +361,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    * session — has no such entry and still lands on the shelf.
    */
   const leaveReader = useCallback(() => {
+    hideNativeReaderChromeImmediate();
     const idx = (window.history.state as { idx?: number } | null)?.idx;
     if (typeof idx === "number" && idx > 0) void navigate(-1);
     else void navigate("/");
@@ -412,6 +424,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // decisions below and the breakpoint-gated classes can never disagree about
   // where the reader changes shape.
   const isNarrow = useIsNarrow();
+  // Native iOS & iPadOS Liquid Glass reader chrome (replaces Web raised bars
+  // on iPhone and the desktop Web header on iPad wide / Split View).
+  const useNativeReaderChrome = isNativeChromeActive();
   // Both sides of the page, as the 「浮笺」 cards see them; `tocOpen`,
   // `searchOpen` and `sidePanel` are derived from it. See `useReaderSides`.
   const {
@@ -500,10 +515,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // A window dragged past the breakpoint gets the desktop header back, which
   // already carries every one of these controls — leaving the flag set would
   // mean the bars reappear the next time it is dragged narrow, over a page the
-  // reader never asked them for.
+  // reader never asked them for. On iOS/iPadOS with native reader chrome, wide
+  // iPad viewports share the same summoned chrome state, so keep it intact.
   useEffect(() => {
-    if (!isNarrow) setChromeOpen(false);
-  }, [isNarrow, setChromeOpen]);
+    if (!isNarrow && !useNativeReaderChrome) setChromeOpen(false);
+  }, [isNarrow, setChromeOpen, useNativeReaderChrome]);
   const [xrayInteraction, setXrayInteraction] = useState<ReaderInteraction | null>(null);
   useEffect(() => {
     setTracesTab("chapter");
@@ -1869,6 +1885,31 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // On narrow/mobile touch viewports, learning cards and covering sheets also
   // count as transient overlays; on wide desktop screens, learning cards dock
   // beside the page so readers can keep them open while reading.
+  // Keep Swift's native reader chrome appearance aligned with the book's
+  // reading theme (original, sepia, dark, eye-care green, custom), and restore
+  // the app-level `:root` theme when leaving the reader.
+  useEffect(() => {
+    if (!useNativeReaderChrome || typeof document === "undefined") return;
+    const rootTheme = resolveThemePayload(document);
+    const themeVars = getReaderThemeVars(readerSettings.theme, readerSettings.customTheme);
+    const colors = getThemeStyles(readerSettings.theme, readerSettings.customTheme);
+    const scheme = readerColorScheme(readerSettings.theme, readerSettings.customTheme) ?? rootTheme.scheme;
+    void setNativeTheme({
+      scheme,
+      accentHex: cssColorToHex(themeVars?.["--color-accent"] ?? "", rootTheme.accentHex),
+      surfaceHex: cssColorToHex(themeVars?.["--color-bg-surface"] ?? colors.body, rootTheme.surfaceHex),
+      textPrimaryHex: cssColorToHex(themeVars?.["--color-text-primary"] ?? colors.text, rootTheme.textPrimaryHex),
+    });
+  }, [readerSettings.customTheme, readerSettings.theme, useNativeReaderChrome]);
+
+  useEffect(() => {
+    if (!useNativeReaderChrome || typeof document === "undefined") return;
+    return () => {
+      hideNativeReaderChromeImmediate();
+      void setNativeTheme(resolveThemePayload(document));
+    };
+  }, [useNativeReaderChrome]);
+
   const hasTransientOverlay = Boolean(
     contextMenu
     || sentenceGlossCard
@@ -1881,6 +1922,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     || diagnosticsPanelOpen
     || ((isNarrow || isMobileTouchReaderNow()) && Boolean(
       learningCards.length > 0 || tocOpen || searchOpen || sidePanel,
+    ))
+    || (useNativeReaderChrome && !isNarrow && (
+      sides.left.mode === "float" || sides.right.mode === "float"
     )),
   );
   const transientOverlayOpenRef = useRef(hasTransientOverlay);
@@ -1931,10 +1975,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       setTocOpen(false);
       setSearchOpen(false);
       setSidePanel(null);
+    } else if (useNativeReaderChrome) {
+      dismissFloating("left");
+      dismissFloating("right");
     }
     clearReaderSelection();
     return true;
-  }, [bumpContextMenuRequest, clearReaderSelection, closeLearningCard, setSearchOpen, setSidePanel, setTocOpen]);
+  }, [bumpContextMenuRequest, clearReaderSelection, closeLearningCard, dismissFloating, setSearchOpen, setSidePanel, setTocOpen, useNativeReaderChrome]);
 
   const {
     blockPageTurnKeyboard,
@@ -2004,7 +2051,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       return Boolean(sel && !sel.isCollapsed);
     });
     const zone = resolveNarrowHostTapZone({
-      narrow: isMobileTouchReaderNow(),
+      narrow: isMobileTouchReaderNow() || useNativeReaderChrome,
       bookReady,
       chromeOpen: chromeOpenRef.current,
       hasActiveSelection,
@@ -2018,7 +2065,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       oneHand: oneHandModeRef.current,
     });
     if (zone) handleTapZone(zone);
-  }, [bookReady, dismissTransientOverlay, handleTapZone]);
+  }, [bookReady, dismissTransientOverlay, handleTapZone, useNativeReaderChrome]);
 
   const tocChapters = useMemo(() => chapters.map((chapter, i) => ({
     title: chapter.title,
@@ -2596,6 +2643,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     tripleClickQuickSelectRef,
     tripleClickScopeRef,
     chromeOpenRef,
+    nativeReaderChrome: useNativeReaderChrome,
     transientOverlayOpenRef,
     onDismissOverlay: dismissTransientOverlay,
     oneHandModeRef,
@@ -3697,21 +3745,26 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           // Narrow, the strip is part of the page: its colour, no rule under
           // it. The controls that need a surface float above it in glass.
           ? `flex shrink-0 relative select-none ${TOP_INSET}`
-          : `flex items-center justify-between gap-1 ${wideHeaderBox} shrink-0 relative select-none transition-opacity duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${chromeFaded ? "opacity-0" : ""} ${inFlowChromeClass}`}
-        inert={chromeFaded}
+          : useNativeReaderChrome
+            // iPad wide with native iOS reader chrome: keep a zero-glass quiet
+            // paper header that clears the status bar and yields silently to
+            // the native Liquid Glass top bar when chrome is summoned.
+            ? "flex shrink-0 relative select-none pt-[max(0.5rem,var(--spacing-safe-top))] pl-[max(var(--spacing-section),var(--spacing-safe-left))] pr-[max(var(--spacing-section),var(--spacing-safe-right))]"
+            : `flex items-center justify-between gap-1 ${wideHeaderBox} shrink-0 relative select-none transition-opacity duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${chromeFaded ? "opacity-0" : ""} ${inFlowChromeClass}`}
+        inert={!useNativeReaderChrome && chromeFaded}
         style={isFullscreenCurlHeaderOverlay ? {
           backgroundColor: "transparent",
           ...(isStandaloneWindow ? { color: themeColors.text } : null),
         } : isStandaloneWindow ? {
           backgroundColor: pageColor,
           color: themeColors.text,
-        } : isNarrow ? { backgroundColor: pageColor } : undefined}
+        } : (isNarrow || useNativeReaderChrome) ? { backgroundColor: pageColor } : undefined}
       >
         {platform.hasTitleBarInset && (
           <div data-tauri-drag-region className={`absolute top-0 left-0 right-0 ${isStandaloneWindow || isNarrow ? "h-titlebar-slim" : "h-titlebar"}`} />
         )}
 
-        {isNarrow ? (
+        {isNarrow || useNativeReaderChrome ? (
           <NarrowSilentHeader
             liveStore={liveStore}
             bookFormat={book.format}
@@ -4094,6 +4147,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   // the phone's three zones have to come in through the component.
                   onTapZone={handleTapZone}
                   chromeOpenRef={chromeOpenRef}
+                  nativeReaderChrome={useNativeReaderChrome}
                   transientOverlayOpenRef={transientOverlayOpenRef}
                   onDismissOverlay={dismissTransientOverlay}
                   oneHandModeRef={oneHandModeRef}
@@ -4250,7 +4304,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             className={`${isNarrow ? "" : "px-page"} pb-[max(0.5rem,var(--spacing-safe-bottom))] pt-0 ${
               isFullscreenCurlSheet
                 ? "pointer-events-none absolute inset-x-0 bottom-0 z-20"
-                : `shrink-0 ${isStandaloneWindow || backgroundPicture || isNarrow ? "" : "bg-bg-surface"}`
+                : `shrink-0 ${isStandaloneWindow || backgroundPicture || isNarrow || useNativeReaderChrome ? "" : "bg-bg-surface"}`
             }`}
             style={isFullscreenCurlSheet ? {
               backgroundColor: "transparent",
@@ -4258,7 +4312,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             } : isStandaloneWindow ? {
               backgroundColor: pageColor,
               color: themeColors.text,
-            } : isNarrow ? { backgroundColor: pageColor } : undefined}
+            } : (isNarrow || useNativeReaderChrome) ? { backgroundColor: pageColor } : undefined}
           >
             {isNarrow ? (
               // The silent strip: 24pt, one readout, no track. The scrubber and
@@ -4300,11 +4354,26 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             // `touch:` and a 32px row would let the PDF zoom controls hang out
             // over the progress readout.
             <div className="flex items-center justify-between h-8 touch:h-11">
-              <div className={`flex min-w-0 items-center gap-2 text-caption tabular-nums ${isStandaloneWindow ? "opacity-60" : "text-text-muted"}`}>
-                {progressReadout(false)}
-              </div>
-              {book.format === "pdf" && pdfZoomControls}
-              <span className="w-8 touch:w-11" aria-hidden="true" />
+              {useNativeReaderChrome ? (
+                <NarrowSilentFooterContent
+                  liveStore={liveStore}
+                  readAloudBarVisible={readAloudBarVisible}
+                >
+                  <div className={`flex min-w-0 items-center gap-2 text-caption tabular-nums ${isStandaloneWindow ? "opacity-60" : "text-text-muted"}`}>
+                    {progressReadout(false)}
+                  </div>
+                  {book.format === "pdf" && pdfZoomControls}
+                  <span className="w-8 touch:w-11" aria-hidden="true" />
+                </NarrowSilentFooterContent>
+              ) : (
+                <>
+                  <div className={`flex min-w-0 items-center gap-2 text-caption tabular-nums ${isStandaloneWindow ? "opacity-60" : "text-text-muted"}`}>
+                    {progressReadout(false)}
+                  </div>
+                  {book.format === "pdf" && pdfZoomControls}
+                  <span className="w-8 touch:w-11" aria-hidden="true" />
+                </>
+              )}
             </div>
             )}
           </footer>
@@ -4395,6 +4464,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           readoutStore={readoutStore}
           viewRef={viewRef}
           isNarrow={isNarrow}
+          useNativeReaderChrome={useNativeReaderChrome}
           curlReadAloudBarVisible={curlReadAloudBarVisible}
           currentChapterTitle={currentChapterTitle}
           supportsScrubber={supportsScrubber}
@@ -4406,7 +4476,32 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         />
       )}
 
-      {isNarrow && (
+      {useNativeReaderChrome ? (
+        <NativeReaderChromeBridge
+          liveStore={liveStore}
+          readoutStore={readoutStore}
+          bookTitle={book.title}
+          bookFormat={book.format}
+          currentChapterTitle={currentChapterTitle}
+          sidePanel={sidePanel}
+          supportsScrubber={supportsScrubber}
+          scrubberTicks={scrubberTicks}
+          onScrubberCommit={handleScrubberCommit}
+          readingMode={readerSettings.readingMode}
+          readerSettingsFlags={progressReadoutSettings}
+          totalChars={readoutTotalChars}
+          onCycleProgressReadout={cycleProgressReadoutMode}
+          zoom={zoom}
+          onZoomIn={() => handleZoom(10)}
+          onZoomOut={() => handleZoom(-10)}
+          onZoomFit={handleZoomFit}
+          chromeActions={chromeActions}
+          openMainLibrary={openMainLibrary}
+          onLeaveReader={leaveReader}
+          onCloseChrome={() => setChromeOpen(false)}
+          onToggleAiPanel={toggleAiPanel}
+        />
+      ) : isNarrow ? (
         <NarrowRaisedChrome
           liveStore={liveStore}
           readoutStore={readoutStore}
@@ -4428,7 +4523,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           onCloseChrome={() => setChromeOpen(false)}
           onToggleAiPanel={toggleAiPanel}
         />
-      )}
+      ) : null}
 
       {/* The one-time tap-zone guide, over everything including the raised
           bars (it portals to <body>). */}
@@ -5408,6 +5503,7 @@ const FullscreenCurlMarginalsBridge = memo(function FullscreenCurlMarginalsBridg
   readoutStore,
   viewRef,
   isNarrow,
+  useNativeReaderChrome,
   curlReadAloudBarVisible,
   currentChapterTitle,
   supportsScrubber,
@@ -5421,6 +5517,7 @@ const FullscreenCurlMarginalsBridge = memo(function FullscreenCurlMarginalsBridg
   readoutStore: ProgressReadoutStore;
   viewRef: React.RefObject<FoliateView | null>;
   isNarrow: boolean;
+  useNativeReaderChrome: boolean;
   curlReadAloudBarVisible: boolean;
   currentChapterTitle: string | null;
   supportsScrubber: boolean;
@@ -5430,7 +5527,7 @@ const FullscreenCurlMarginalsBridge = memo(function FullscreenCurlMarginalsBridg
   customTheme: ComponentProps<typeof ReaderSettings>["settings"]["customTheme"];
   sidePanel: "ai" | "traces" | null;
 }) {
-  const chromeOpen = useReaderChromeOpen(liveStore, isNarrow);
+  const chromeOpen = useReaderChromeOpen(liveStore, isNarrow || useNativeReaderChrome);
   const {
     progressReadoutText,
     nextProgressReadoutText,
@@ -5474,7 +5571,7 @@ const FullscreenCurlMarginalsBridge = memo(function FullscreenCurlMarginalsBridg
     // immediately even when the formatted readout string did not change.
     void pageInfo;
     void relocateRevision;
-    const hideFooter = isNarrow && (chromeOpen || curlReadAloudBarVisible);
+    const hideFooter = (isNarrow || useNativeReaderChrome) && (chromeOpen || curlReadAloudBarVisible);
     const showFooter = !hideFooter && supportsScrubber && Boolean(progressReadoutText);
     const footerCurrent = showFooter ? (progressReadoutText ?? "") : "";
     const footerNext = showFooter ? (nextProgressReadoutText ?? footerCurrent) : "";
@@ -5501,7 +5598,7 @@ const FullscreenCurlMarginalsBridge = memo(function FullscreenCurlMarginalsBridg
       topSafe,
       bottomSafe,
       textColor: themeVars?.["--color-text-muted"] ?? "",
-      hidden: isNarrow && chromeOpen,
+      hidden: (isNarrow || useNativeReaderChrome) && chromeOpen,
     });
   }, [
     chromeOpen,
@@ -5517,6 +5614,7 @@ const FullscreenCurlMarginalsBridge = memo(function FullscreenCurlMarginalsBridg
     sidePanel,
     supportsScrubber,
     theme,
+    useNativeReaderChrome,
     viewRef,
   ]);
 
@@ -5721,4 +5819,233 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
       </div>
     </div>
   );
+});
+
+const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
+  liveStore,
+  readoutStore,
+  bookTitle,
+  bookFormat,
+  currentChapterTitle,
+  sidePanel,
+  supportsScrubber,
+  scrubberTicks,
+  onScrubberCommit,
+  readingMode,
+  readerSettingsFlags,
+  totalChars,
+  onCycleProgressReadout,
+  zoom,
+  onZoomIn,
+  onZoomOut,
+  onZoomFit,
+  chromeActions,
+  openMainLibrary,
+  onLeaveReader,
+  onCloseChrome,
+  onToggleAiPanel,
+}: {
+  liveStore: ReaderLiveStore;
+  readoutStore: ProgressReadoutStore;
+  bookTitle: string;
+  bookFormat: string;
+  currentChapterTitle: string | null;
+  sidePanel: "ai" | "traces" | null;
+  supportsScrubber: boolean;
+  scrubberTicks: ScrubberTick[];
+  onScrubberCommit: (fraction: number) => void;
+  readingMode: string;
+  readerSettingsFlags: ProgressReadoutSettingsFlags;
+  totalChars?: number;
+  onCycleProgressReadout: (current: Parameters<ProgressReadoutStore["cycle"]>[1]) => void;
+  zoom: number | "fit";
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onZoomFit: () => void;
+  chromeActions: Array<{
+    id: string;
+    label: string;
+    icon: typeof List;
+    active: boolean;
+    disabled: boolean;
+    run: () => void;
+  }>;
+  openMainLibrary: () => void;
+  onLeaveReader: () => void;
+  onCloseChrome: () => void;
+  onToggleAiPanel: () => void;
+}) {
+  const { t } = useTranslation();
+  const chromeOpen = useReaderChromeOpen(liveStore);
+  const progress = useReaderLiveSelector(liveStore, (s) => s.progress, chromeOpen);
+  const narrowLocationLabel = useLocationLabelText(liveStore, bookFormat, currentChapterTitle, chromeOpen);
+  const {
+    effectiveProgressReadoutMode,
+    progressReadoutText,
+    chapterProgress,
+    pageInfo,
+  } = useLiveProgressReadout({
+    liveStore,
+    readoutStore,
+    readerSettings: readerSettingsFlags,
+    totalChars,
+    enabled: chromeOpen,
+  });
+
+  let readoutText = "";
+  if (supportsScrubber) {
+    readoutText = progressReadoutText ?? "";
+  } else if (bookFormat === "pdf" && pageInfo) {
+    readoutText = t("reader.pageOf", { current: pageInfo.current, total: pageInfo.total });
+  } else {
+    const parts: string[] = [];
+    if (readerSettingsFlags.showChapterProgress) {
+      parts.push(t("reader.chapterProgress", { progress: sanitizeProgressPercent(chapterProgress) }));
+    }
+    if (readerSettingsFlags.showBookProgress && bookFormat !== "pdf") {
+      parts.push(t("reader.bookProgress", { progress: sanitizeProgressPercent(progress) }));
+    }
+    if (readingMode === "paginated" && readerSettingsFlags.showPageNumbers && pageInfo && bookFormat !== "pdf") {
+      parts.push(
+        pageInfo.visibleEnd && pageInfo.visibleEnd > pageInfo.current
+          ? t("reader.pageRangeOf", { current: pageInfo.current, end: pageInfo.visibleEnd, total: pageInfo.total })
+          : t("reader.pageOf", { current: pageInfo.current, total: pageInfo.total }),
+      );
+    }
+    readoutText = parts.join(" · ");
+  }
+
+  const handlersRef = useRef({
+    chromeActions,
+    effectiveProgressReadoutMode,
+    onCloseChrome,
+    onCycleProgressReadout,
+    onLeaveReader,
+    onScrubberCommit,
+    onToggleAiPanel,
+    onZoomFit,
+    onZoomIn,
+    onZoomOut,
+    openMainLibrary,
+  });
+  useLayoutEffect(() => {
+    handlersRef.current = {
+      chromeActions,
+      effectiveProgressReadoutMode,
+      onCloseChrome,
+      onCycleProgressReadout,
+      onLeaveReader,
+      onScrubberCommit,
+      onToggleAiPanel,
+      onZoomFit,
+      onZoomIn,
+      onZoomOut,
+      openMainLibrary,
+    };
+  });
+
+  useEffect(() => {
+    let disposed = false;
+    let stopAction: (() => void) | undefined;
+    let stopScrubber: (() => void) | undefined;
+
+    void subscribeNativeReaderChromeAction(({ actionId }) => {
+      const h = handlersRef.current;
+      if (actionId === "back") {
+        h.onCloseChrome();
+        if (isStandaloneWindow) h.openMainLibrary();
+        else h.onLeaveReader();
+        return;
+      }
+      if (actionId === "ai") {
+        h.onCloseChrome();
+        h.onToggleAiPanel();
+        return;
+      }
+      if (actionId === "cycleReadout") {
+        h.onCycleProgressReadout(h.effectiveProgressReadoutMode);
+        return;
+      }
+      if (actionId === "pdfZoomIn") {
+        h.onZoomIn();
+        return;
+      }
+      if (actionId === "pdfZoomOut") {
+        h.onZoomOut();
+        return;
+      }
+      if (actionId === "pdfZoomFit") {
+        h.onZoomFit();
+        return;
+      }
+      const action = h.chromeActions.find((item) => item.id === actionId);
+      if (action && !action.disabled) {
+        h.onCloseChrome();
+        action.run();
+      }
+    }).then((stop) => {
+      if (disposed) stop();
+      else stopAction = stop;
+    });
+
+    void subscribeNativeReaderScrubberCommit(({ fraction }) => {
+      handlersRef.current.onScrubberCommit(fraction);
+    }).then((stop) => {
+      if (disposed) stop();
+      else stopScrubber = stop;
+    });
+
+    return () => {
+      disposed = true;
+      stopAction?.();
+      stopScrubber?.();
+      hideNativeReaderChromeImmediate();
+    };
+  }, []);
+
+  const wasOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = chromeOpen;
+    const payload = buildNativeReaderChromePayload({
+      visible: chromeOpen,
+      animated: chromeOpen || wasOpen,
+      bookTitle,
+      locationLabel: narrowLocationLabel,
+      backLabel: t("reader.returnToLibrary"),
+      aiLabel: t("reader.aiAssistant"),
+      aiActive: sidePanel === "ai",
+      supportsScrubber,
+      progress,
+      readoutText,
+      readoutInteractive: supportsScrubber,
+      readoutAccessibilityLabel: t("reader.progressReadout.toggleLabel"),
+      scrubberTicks,
+      pdfZoom: bookFormat === "pdf"
+        ? { label: zoom === "fit" ? t("reader.zoom.fit") : `${zoom}%`, isFit: zoom === "fit" }
+        : null,
+      actions: chromeActions.map((a) => ({
+        id: a.id,
+        label: a.label,
+        active: a.active,
+        disabled: a.disabled,
+      })),
+    });
+    void syncNativeReaderChrome(payload);
+  }, [
+    bookFormat,
+    bookTitle,
+    chromeActions,
+    chromeOpen,
+    narrowLocationLabel,
+    progress,
+    readoutText,
+    scrubberTicks,
+    sidePanel,
+    supportsScrubber,
+    t,
+    zoom,
+  ]);
+
+  return null;
 });
