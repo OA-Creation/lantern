@@ -27,6 +27,7 @@ function serveThumb(req, res) {
 (async () => {
   const { server, base } = await serve(dist, null, serveThumb);
   const browser = await chromium.launch();
+  try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.on("pageerror", (e) => console.error("pageerror:", e.message));
   const coverB64 = coverBytes.toString("base64");
@@ -54,5 +55,8 @@ function serveThumb(req, res) {
   const shelf = await page.evaluate(() => ({ ...globalThis.__SHELF__, long: globalThis.__LONG__.map((l) => Math.round(l.dur)) }));
   const sum = (a) => a.reduce((x, y) => x + y, 0);
   console.log(JSON.stringify({ label, N, coverKB: Math.round(fs.statSync(coverPath).size / 1024), firstCovers: firstCoversMs, booksLoaded: count, scrollRounds: rounds, scrollMs, listCalls: shelf.calls, pageJsonMB: +(shelf.bytes[0] / 1048576).toFixed(2), totalJsonMB: +(sum(shelf.bytes) / 1048576).toFixed(1), parseMsPerPage: +(sum(shelf.parseMs) / shelf.parseMs.length).toFixed(1), longTasks: shelf.long.length, longTaskTotalMs: sum(shelf.long), longTaskMaxMs: Math.max(0, ...shelf.long), rendererRssBeforeScrollMB: rss0, rendererRssAfterAllMB: rss1, jsHeapMB: heap === null ? null : Math.round(heap), engine: ENGINE, fileRequests, brokenImgs: await page.evaluate(() => [...document.querySelectorAll("[data-book-cover] img")].filter((img) => img.complete && img.naturalWidth === 0).length) }));
-  await browser.close(); server.close();
+  } finally {
+    await browser.close();
+    server.close();
+  }
 })().catch((e) => { console.error(e); process.exit(1); });

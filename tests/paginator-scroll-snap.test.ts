@@ -1,6 +1,6 @@
 // @browser-test
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -12,6 +12,8 @@ import {
   buildHeadlessChromeArgs,
   CDP_CALL_TIMEOUT_MS,
   CHROME_STARTUP_TIMEOUT_MS,
+  findHeadlessChromium,
+  spawnHeadlessChrome,
   stopHeadlessChrome,
   waitForBrowserWsUrl,
 } from "./headless-chrome-helper.ts";
@@ -296,22 +298,6 @@ test("paginator.js wires CSS scroll-snap rules, scrollend settle, selection lock
   assert.match(lanternDoc, /scroll-snap/);
   assert.match(lanternDoc, /lantern-exp-reader-scroll-snap/);
 });
-
-function findChromiumBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    process.env.CHROMIUM_BIN,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-  ].filter((p): p is string => Boolean(p));
-  for (const bin of candidates) {
-    if (existsSync(bin)) return bin;
-  }
-  return null;
-}
 
 class CdpClient {
   #ws: WebSocket;
@@ -609,12 +595,8 @@ function buildScrollSnapHarnessHtml(): string {
 </html>`;
 }
 
-test("headless Chromium: native CSS scroll-snap activates cleanly, enforces Ranges <= 2, crosses chapters, locks during selection, and falls back on curl", async (t) => {
-  const chromeBin = findChromiumBinary();
-  if (!chromeBin) {
-    t.skip("Chromium/Chrome binary not available in this environment");
-    return;
-  }
+test("headless Chromium: native CSS scroll-snap activates cleanly, enforces Ranges <= 2, crosses chapters, locks during selection, and falls back on curl", async () => {
+  const chromeBin = findHeadlessChromium();
 
   const harnessHtml = buildScrollSnapHarnessHtml();
   let server: Server | null = null;
@@ -646,9 +628,7 @@ test("headless Chromium: native CSS scroll-snap activates cleanly, enforces Rang
     assert.ok(addr && typeof addr === "object");
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    chrome = spawn(chromeBin, buildHeadlessChromeArgs(userDataDir), {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    chrome = spawnHeadlessChrome(chromeBin, buildHeadlessChromeArgs(userDataDir));
 
     const browserWsUrl = await waitForBrowserWsUrl(chrome, userDataDir, CHROME_STARTUP_TIMEOUT_MS);
 

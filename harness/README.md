@@ -65,8 +65,10 @@ URL knobs, all optional and additive:
 already on :1440), drives headless Chrome over the DevTools protocol with no
 dependencies, polls `window.__SMOKE_DONE__`, and writes each report to
 `dist/smoke-report-<layout>.json` — uploaded as the `smoke-report` artifact when
-the job fails. `google-chrome` is preinstalled on the runner image; locally it
-finds the macOS install, and `CHROME_BIN` overrides both.
+the job fails. `google-chrome` is preinstalled on the Linux runner image; on
+macOS it resolves Playwright's bundled Chromium (`chromium_headless_shell` /
+`chromium` under `~/Library/Caches/ms-playwright`, never `/Applications/Google Chrome.app`),
+and `CHROME_BIN` overrides both (while still rejecting macOS `Google Chrome.app`).
 
 **Each layout gets two independent passes:** a background route sweep and a
 foreground EPUB layout check, at 1280×800 and 500×900. The narrow side of

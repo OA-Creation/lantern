@@ -1,6 +1,6 @@
 // @browser-test
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -12,6 +12,8 @@ import {
   buildHeadlessChromeArgs,
   CDP_CALL_TIMEOUT_MS,
   CHROME_STARTUP_TIMEOUT_MS,
+  findHeadlessChromium,
+  spawnHeadlessChrome,
   stopHeadlessChrome,
   waitForBrowserWsUrl,
 } from "./headless-chrome-helper.ts";
@@ -310,21 +312,6 @@ test("PageTurnOverlay.swift and ReadingSettings enforce iPhone-only, zero-glass,
 
 // ── Live Headless Chromium Verification of Paginator Native-Overlay Bridge ──
 
-function findChrome(): string | null {
-  const candidates = [
-    process.env.CHROME_PATH,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-  ].filter((p): p is string => Boolean(p));
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  return null;
-}
-
 class CdpClient {
   private ws: WebSocket;
   private nextId = 1;
@@ -420,23 +407,18 @@ function startStaticServer(): Promise<{ server: Server; url: string }> {
   });
 }
 
-test("paginator native-overlay bridge handles drag/commit, cancel, cross-chapter, selection lock, Ranges <= 2 budget, and fallbacks in headless Chromium", async (t) => {
-  const chromeBin = findChrome();
-  if (!chromeBin) {
-    t.skip("Chromium binary not found");
-    return;
-  }
+test("paginator native-overlay bridge handles drag/commit, cancel, cross-chapter, selection lock, Ranges <= 2 budget, and fallbacks in headless Chromium", async () => {
+  const chromeBin = findHeadlessChromium();
 
   const { server, url } = await startStaticServer();
   const userDataDir = await mkdtemp(path.join(tmpdir(), "lantern-native-overlay-"));
-  const chrome: ChildProcess = spawn(
-    chromeBin,
-    buildHeadlessChromeArgs(userDataDir, ["--window-size=390,844"]),
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-
+  let chrome: ChildProcess | null = null;
   let cdp: CdpClient | null = null;
   try {
+    chrome = spawnHeadlessChrome(
+      chromeBin,
+      buildHeadlessChromeArgs(userDataDir, ["--window-size=390,844"]),
+    );
     const wsUrl = await waitForBrowserWsUrl(chrome, userDataDir, CHROME_STARTUP_TIMEOUT_MS);
     cdp = await CdpClient.connect(wsUrl);
     const { targetId } = (await cdp.send("Target.createTarget", { url: `${url}/harness.html` })) as { targetId: string };

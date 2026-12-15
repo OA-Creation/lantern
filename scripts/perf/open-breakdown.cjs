@@ -14,6 +14,9 @@ const diagLines = (c) => (c.command === "log_webview_warning" && c.args.scope ==
 
 async function once(base) {
   const browser = await chromium.launch();
+  let out;
+  let wall = 0;
+  try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.on("pageerror", (e) => console.error("pageerror:", e.message));
   await page.addInitScript(startAtInit, { bookId: READING_BOOK, cfi: null });
@@ -23,7 +26,7 @@ async function once(base) {
   await sleep(3500);
   const n0 = await page.evaluate(() => window.__HARNESS__.calls.length);
   const tClick = await page.evaluate(() => performance.now());
-  const wall = Date.now();
+  wall = Date.now();
   await page.click(`[data-book-cover="${READING_BOOK}"]`);
   for (let i = 0; i < 600; i++) {
     await sleep(25);
@@ -31,13 +34,15 @@ async function once(base) {
     if (done) break;
   }
   await sleep(3000);
-  const out = await page.evaluate(({ n0, tClick }) => ({
+  out = await page.evaluate(({ n0, tClick }) => ({
     calls: window.__HARNESS__.calls.slice(n0).map((c) => ({ command: c.command, at: c.at, args: c.command === "log_webview_warning" ? c.args : undefined })),
     scripts: performance.getEntriesByType("resource").filter((r) => r.startTime >= tClick && /\.(m?js|css)$/.test(r.name))
       .map((r) => ({ name: r.name.split("/").pop(), start: Math.round(r.startTime - tClick), end: Math.round(r.responseEnd - tClick) })),
     tClick,
   }), { n0, tClick });
-  await browser.close();
+  } finally {
+    await browser.close();
+  }
   const rows = [];
   const milestones = {};
   let diagCalls = 0, other = 0;
@@ -64,6 +69,7 @@ async function once(base) {
 
 (async () => {
   const { server, base } = await serve(dist, epub);
+  try {
   const all = [];
   for (let r = 0; r < RUNS; r++) {
     const res = await once(base);
@@ -78,5 +84,7 @@ async function once(base) {
   const rows = keys.map((k) => [k, med(all.map((r) => r.milestones[k]).filter((v) => v !== undefined))]).sort((a, b) => a[1] - b[1]);
   for (const [k, v] of rows) console.log(`  ${String(v).padStart(5)}  ${k}`);
   console.log(`commands: ${med(all.map((r) => r.other))}, diagnostic calls: ${med(all.map((r) => r.diagCalls))}`);
-  server.close();
+  } finally {
+    server.close();
+  }
 })().catch((e) => { console.error(e); process.exit(1); });

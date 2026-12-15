@@ -25,9 +25,22 @@ const path = require("path");
 const ENGINE = process.env.PERF_BROWSER || "chromium";
 if (!pw[ENGINE]) throw new Error(`unknown PERF_BROWSER: ${ENGINE}`);
 
-function launch(options = {}) {
+const FORBIDDEN_MAC_CHROME_APP_RE =
+  /(?:^|[\\/])Google Chrome(?: (?:Canary|Beta|Dev))?\.app(?:[\\/]|$)/i;
+const activeBrowsers = new Set();
+
+async function launch(options = {}) {
   const executablePath = ENGINE === "chromium" ? process.env.PERF_CHROME || undefined : undefined;
-  return pw[ENGINE].launch({ ...options, ...(executablePath ? { executablePath } : {}) });
+  if (executablePath && FORBIDDEN_MAC_CHROME_APP_RE.test(executablePath)) {
+    throw new Error(
+      `Refusing to use macOS system Google Chrome.app from PERF_CHROME="${executablePath}". ` +
+        "Omit PERF_CHROME to use Playwright's bundled Chromium.",
+    );
+  }
+  const browser = await pw[ENGINE].launch({ ...options, ...(executablePath ? { executablePath } : {}) });
+  activeBrowsers.add(browser);
+  browser.once("disconnected", () => activeBrowsers.delete(browser));
+  return browser;
 }
 // The probes were written against `chromium.launch()`; keep that spelling working.
 const chromium = { launch };
@@ -115,8 +128,12 @@ function rendererRssMb() {
   }
 }
 
-const watchdog = setTimeout(() => {
+const watchdog = setTimeout(async () => {
   console.error("watchdog: probe exceeded its time limit");
+  await Promise.race([
+    Promise.allSettled([...activeBrowsers].map((b) => b.close())),
+    sleep(3000),
+  ]);
   process.exit(3);
 }, Number(process.env.PERF_TIMEOUT_MS || 600000));
 watchdog.unref();

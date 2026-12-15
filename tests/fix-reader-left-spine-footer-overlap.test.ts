@@ -1,7 +1,7 @@
 // @browser-test
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import type { ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -16,6 +16,8 @@ import {
   buildHeadlessChromeArgs,
   CDP_CALL_TIMEOUT_MS,
   CHROME_STARTUP_TIMEOUT_MS,
+  findHeadlessChromium,
+  spawnHeadlessChrome,
   stopHeadlessChrome,
   waitForBrowserWsUrl,
 } from "./headless-chrome-helper.ts";
@@ -183,23 +185,6 @@ test("Reader.tsx wires silentFooterEl to ReaderLeftSideWithSpine and guards wide
 // ---------------------------------------------------------------------------
 // 2. Headless Chromium layout regression tests against the real ReaderLeftSide
 // ---------------------------------------------------------------------------
-
-function findChromiumBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    process.env.CHROMIUM_BIN,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/Chromium",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ].filter((p): p is string => Boolean(p));
-  for (const bin of candidates) {
-    if (existsSync(bin)) return bin;
-  }
-  return null;
-}
 
 class CdpClient {
   #ws: WebSocket;
@@ -418,12 +403,8 @@ const HARNESS_HTML = `<!doctype html>
 </body>
 </html>`;
 
-test("headless Chromium: left spine and edge zone never overlap bottom progress footer across all viewports and modes", async (t) => {
-  const chromeBin = findChromiumBinary();
-  if (!chromeBin) {
-    t.skip("No Chromium binary available on PATH");
-    return;
-  }
+test("headless Chromium: left spine and edge zone never overlap bottom progress footer across all viewports and modes", async () => {
+  const chromeBin = findHeadlessChromium();
 
   const bundleJs = await bundleReaderLeftSideHarness();
   const server: Server = createServer((req, res) => {
@@ -446,9 +427,7 @@ test("headless Chromium: left spine and edge zone never overlap bottom progress 
   let cdp: CdpClient | null = null;
 
   try {
-    chrome = spawn(chromeBin, buildHeadlessChromeArgs(userDataDir, ["--window-size=1280,800"]), {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    chrome = spawnHeadlessChrome(chromeBin, buildHeadlessChromeArgs(userDataDir, ["--window-size=1280,800"]));
     const browserWsUrl = await waitForBrowserWsUrl(chrome, userDataDir, CHROME_STARTUP_TIMEOUT_MS);
     const debugPort = new URL(browserWsUrl).port;
     const targets = (await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json()) as Array<{

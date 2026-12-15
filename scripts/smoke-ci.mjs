@@ -21,7 +21,7 @@
  * any promise we were holding no longer exists.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,6 +29,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gate, startupGate, STARTUP_WINDOW_MS } from "../harness/smoke-gate.mjs";
 import { decodePng, measureButton, offCentre } from "../harness/centering-pixels.mjs";
+import { findHeadlessChromium, stopBrowserProcess, trackBrowserProcess } from "./headless-browser.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 1440;
@@ -89,26 +90,11 @@ const EXIT_GRACE_MS = 5_000;
  * ------------------------------------------------------------------ */
 
 /**
- * `CHROME_BIN` wins; otherwise the macOS install, then whatever the GitHub
- * runner images ship (`google-chrome` is preinstalled on ubuntu-latest).
+ * Resolve Playwright's headless Chromium on macOS (never system Google Chrome.app),
+ * or preinstalled Chromium/Chrome on Linux CI; `CHROME_BIN` overrides both.
  */
 function findChrome() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ].filter(Boolean);
-  const found = candidates.find((path) => existsSync(path));
-  if (!found) {
-    throw new Error(
-      `No Chrome found. Tried:\n  ${candidates.join("\n  ")}\n` +
-        `Set CHROME_BIN to your Chrome executable.`,
-    );
-  }
-  return found;
+  return findHeadlessChromium();
 }
 
 /* ------------------------------------------------------------------ *
@@ -347,26 +333,16 @@ async function launchChrome(layout) {
   ];
 
   console.log(`· launching ${chromeBin}`);
-  const chrome = spawn(chromeBin, args, { stdio: ["ignore", "ignore", "pipe"] });
+  const chrome = trackBrowserProcess(spawn(chromeBin, args, { stdio: ["ignore", "ignore", "pipe"] }));
   let chromeStderr = "";
   chrome.stderr.on("data", (d) => (chromeStderr += d));
 
   let cdp = null;
   const close = async () => {
     cdp?.close();
-    chrome.kill("SIGKILL");
-    // SIGKILL is not synchronous. Deleting the profile while Chrome is still
-    // flushing it races the writes and `rmSync` fails with ENOTEMPTY even under
-    // `recursive`/`force` — which, thrown from a `finally`, replaces whatever
-    // the sweep was actually reporting. That is exactly how the first CI run
-    // failed: a finished sweep, reported as a driver crash, no report written.
-    await once(chrome, "exit", EXIT_GRACE_MS);
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch (error) {
-      // A leftover temp directory is not worth failing a build over.
-      console.warn(`! could not remove ${profile}: ${error.message}`);
-    }
+    // Wait for Chrome to exit before deleting its profile directory so
+    // flush races cannot raise ENOTEMPTY inside a `finally` block.
+    await stopBrowserProcess(chrome, { profileDir: profile, graceMs: EXIT_GRACE_MS });
   };
   try {
     const port = await readDevToolsPort(profile);
@@ -600,17 +576,6 @@ async function runStartupBudget() {
     await close();
     server.close();
   }
-}
-
-/** Resolve on the named event, or after `timeoutMs` regardless. Never rejects. */
-function once(emitter, event, timeoutMs) {
-  return new Promise((res) => {
-    const timer = setTimeout(res, timeoutMs);
-    emitter.once(event, () => {
-      clearTimeout(timer);
-      res();
-    });
-  });
 }
 
 /* ------------------------------------------------------------------ *

@@ -81,6 +81,7 @@ function cachedAidsInit() {
 (async () => {
   const { server, base } = await serve(dist, epub);
   const browser = await chromium.launch();
+  try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.on("pageerror", (e) => console.error("pageerror:", e.message));
   await page.addInitScript(startAtInit, { bookId: READING_BOOK, cfi: CFI });
@@ -168,8 +169,6 @@ function cachedAidsInit() {
     console.log(`gloss layers: ${g.installs} installs, ${g.reinstalls} of them reinstalls (glosses on the page: ${g.placed})`);
   }
   if (TURNS === 0) {
-    await browser.close();
-    server.close();
     return;
   }
 
@@ -211,7 +210,8 @@ function cachedAidsInit() {
   const med = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : null; };
   console.log(`same-chapter turns: n=${same.length} median paint=${med(same.map((t) => t.toPaint))}ms max=${Math.max(...same.map((t) => t.toPaint))}ms median ipc=${med(same.map((t) => t.ipc))}`);
   console.log(`chapter-crossing turns: n=${cross.length} median paint=${med(cross.map((t) => t.toPaint))}ms max=${Math.max(0, ...cross.map((t) => t.toPaint))}ms median ipc=${med(cross.map((t) => t.ipc))}`);
-
-  await browser.close();
-  server.close();
+  } finally {
+    await browser.close();
+    server.close();
+  }
 })().catch((e) => { console.error(e); process.exit(1); });

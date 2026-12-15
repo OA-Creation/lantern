@@ -1,11 +1,28 @@
-import type { ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import type { Server } from "node:http";
 import path from "node:path";
+import {
+  findHeadlessChromium as resolveHeadlessChromium,
+  stopBrowserProcess,
+  trackBrowserProcess,
+} from "../scripts/headless-browser.mjs";
 
 export const CHROME_STARTUP_TIMEOUT_MS = 45_000;
 export const CDP_CALL_TIMEOUT_MS = 30_000;
 export const CHROME_EXIT_GRACE_MS = 2_000;
+
+export function findHeadlessChromium(): string {
+  return resolveHeadlessChromium();
+}
+
+export function spawnHeadlessChrome(
+  chromeBin: string,
+  args: string[],
+  options: SpawnOptions = { stdio: ["ignore", "pipe", "pipe"] },
+): ChildProcess {
+  return trackBrowserProcess(spawn(chromeBin, args, options));
+}
 
 export function buildHeadlessChromeArgs(userDataDir: string, extraArgs: string[] = []): string[] {
   return [
@@ -112,32 +129,13 @@ export async function stopHeadlessChrome(opts: {
   userDataDir?: string;
 }): Promise<void> {
   opts.cdp?.close();
-  if (opts.chrome && opts.chrome.exitCode === null && opts.chrome.signalCode === null) {
-    const proc = opts.chrome;
-    const exited = new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, CHROME_EXIT_GRACE_MS);
-      proc.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // ignore
-    }
-    await exited;
-  }
+  await stopBrowserProcess(opts.chrome ?? null, {
+    profileDir: opts.userDataDir ?? "",
+    graceMs: CHROME_EXIT_GRACE_MS,
+  });
   if (opts.server) {
     const srv = opts.server;
     srv.closeAllConnections?.();
     await new Promise<void>((resolve) => srv.close(() => resolve()));
-  }
-  if (opts.userDataDir) {
-    try {
-      rmSync(opts.userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    } catch {
-      // ignore Chromium temp cleanup race
-    }
   }
 }

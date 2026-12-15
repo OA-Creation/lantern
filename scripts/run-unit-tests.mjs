@@ -14,7 +14,7 @@ const BROWSER_LAUNCH_PATTERNS = [
   /--remote-debugging-port\b/,
   /\bDevToolsActivePort\b/,
   /DevTools listening on/,
-  /\bplaywright\b/,
+  /\b(?:from|require\s*\()\s*["']playwright(?:-core)?["']/,
   /headless-chrome-helper/,
 ];
 

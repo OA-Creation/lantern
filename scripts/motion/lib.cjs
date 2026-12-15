@@ -41,8 +41,17 @@ function ensureOutDir() {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const FORBIDDEN_MAC_CHROME_APP_RE =
+  /(?:^|[\\/])Google Chrome(?: (?:Canary|Beta|Dev))?\.app(?:[\\/]|$)/i;
+
 async function launchBrowser(options = {}) {
   const executablePath = ENGINE === "chromium" ? (process.env.PERF_CHROME || undefined) : undefined;
+  if (executablePath && FORBIDDEN_MAC_CHROME_APP_RE.test(executablePath)) {
+    throw new Error(
+      `Refusing to use macOS system Google Chrome.app from PERF_CHROME="${executablePath}". ` +
+        "Omit PERF_CHROME to use Playwright's bundled Chromium.",
+    );
+  }
   return pw[ENGINE].launch({
     headless: process.env.HEADED === "1" ? false : true,
     ...options,

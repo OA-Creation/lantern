@@ -6,6 +6,7 @@ const [dist, epub] = process.argv.slice(2);
 (async () => {
   const { server, base } = await serve(dist, epub);
   const browser = await chromium.launch();
+  try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.on("pageerror", (e) => console.error("pageerror:", e.message));
   await page.addInitScript(blockRecorderInit);
@@ -48,5 +49,8 @@ const [dist, epub] = process.argv.slice(2);
     console.log(JSON.stringify({ word: target.word, ...r }));
     await page.keyboard.press("Escape"); await sleep(800);
   }
-  await browser.close(); server.close();
+  } finally {
+    await browser.close();
+    server.close();
+  }
 })().catch((e) => { console.error(e); process.exit(1); });

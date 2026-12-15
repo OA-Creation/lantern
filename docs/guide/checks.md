@@ -25,6 +25,7 @@ Generated from `scripts/check-*.mjs` (the first line of each one's header) and w
 | `scripts/check-doc-drift.mjs` | Code that a current doc explains does not change without the doc. | `docs-guard.yml` |
 | `scripts/check-doc-links.mjs` |  | imported by `check-docs.mjs` |
 | `scripts/check-docs.mjs` | The current docs say what the code does, and keep saying it. | `npm run check:docs`, `ci.yaml` |
+| `scripts/check-headless-browser.mjs` | Headless tests and scripts never hardcode macOS Google Chrome.app or Playwright channel: "chrome". | `npm run lint` |
 | `scripts/check-old-reads-new.mjs` |  | `release-candidate.yml` |
 | `scripts/check-platform-cfg.mjs` | Per-OS branches in the Rust backend live in `src-tauri/src/platform/`. | `npm run lint` |
 | `scripts/check-reader-compat.mjs` |  | `npm run check:reader-compat` |
