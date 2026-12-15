@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronRight } from "./icons.ts";
@@ -39,10 +39,22 @@ import {
   acquireDrawerDragging,
   HorizontalSwipeController,
   isSwipeIgnoredTarget,
+  PHONE_SPRING_OMEGA,
   SWIPE_HORIZONTAL_DOMINANCE,
   SWIPE_STAGE_HORIZONTAL_DOMINANCE,
   type SwipePointInput,
 } from "./phone-swipe-engine";
+import {
+  isNativeChromeActive,
+  sendDrawerGestureMessage,
+} from "../services/native-ios-chrome/core.ts";
+import {
+  drawerRelocatedWorkspace,
+  getActiveWorkspaceFilter,
+  subscribeActiveWorkspaceFilter,
+} from "../services/native-ios-chrome/tab-bar.ts";
+import { requestLibraryAction } from "./library-actions";
+import { WORKSPACES } from "./workspaces";
 
 interface PhoneDrawerProps {
   rootRef: RefObject<HTMLDivElement | null>;
@@ -133,6 +145,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
   const relaySettleRef = useRef<CompositorSpring | null>(null);
   const closeCleanupTimerRef = useRef<number | null>(null);
   const releaseDraggingRef = useRef<(() => void) | null>(null);
+  const nativeGestureDirtyRef = useRef(false);
 
   const [swipe] = useState(() => new HorizontalSwipeController({ width: () => 1 }));
 
@@ -220,6 +233,11 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
   const resetDomToRest = useCallback(() => {
     cancelAnimations();
     releaseDraggingIsolation();
+    if (isNativeChromeActive() && (nativeGestureDirtyRef.current || activeDomRef.current || openRef.current)) {
+      nativeGestureDirtyRef.current = false;
+      sendDrawerGestureMessage({ channel: "drawer", t: "cancel", to: 0 });
+      sendDrawerGestureMessage({ channel: "drawer", t: "state", open: false });
+    }
     activeDomRef.current = false;
     liveFractionRef.current = 0;
     liveRelayProgressRef.current = 0;
@@ -303,6 +321,10 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
   const onOpenSettled = useCallback(() => {
     setStageWillChange(false);
     releaseDraggingIsolation();
+    if (isNativeChromeActive() && openRef.current) {
+      nativeGestureDirtyRef.current = true;
+      sendDrawerGestureMessage({ channel: "drawer", t: "state", open: true });
+    }
     const desk = deskRef.current;
     if (desk) desk.style.willChange = "";
     const deskActive = openRef.current && !subPageOpenRef.current && relayRef.current.mode === "idle";
@@ -484,6 +506,19 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
 
     if (reduced) {
       releaseDraggingIsolation();
+      if (isNativeChromeActive()) {
+        nativeGestureDirtyRef.current = targetOpen;
+        sendDrawerGestureMessage({
+          channel: "drawer",
+          t: "settle",
+          from: liveFractionRef.current,
+          to: targetFraction,
+          velocity: 0,
+          omega: PHONE_SPRING_OMEGA,
+          reducedMotion: true,
+        });
+        sendDrawerGestureMessage({ channel: "drawer", t: "state", open: targetOpen });
+      }
       if (!targetOpen) {
         if (!activeDomRef.current) {
           resetDomToRest();
@@ -537,6 +572,18 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     }
 
     paintCompositorFrame(pos, 0, true);
+    if (isNativeChromeActive()) {
+      nativeGestureDirtyRef.current = true;
+      sendDrawerGestureMessage({
+        channel: "drawer",
+        t: "settle",
+        from: pos,
+        to: targetFraction,
+        velocity: vel,
+        omega: PHONE_SPRING_OMEGA,
+        reducedMotion: false,
+      });
+    }
     const stage = stageRef.current;
     const vw = viewportWidthRef.current;
     const settle = runCompositorSpring({
@@ -726,6 +773,8 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     let activeTouchId: number | null = null;
     let touchActive = false;
     let lastTouchEndAt = 0;
+    let nativeLocked = false;
+    let startedInEdgeZone = false;
 
     const isIn = (el: Element | null, target: EventTarget | null) =>
       target instanceof Node && Boolean(el?.contains(target));
@@ -739,6 +788,8 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
 
     const beginCandidate = (input: SwipePointInput, target: EventTarget | null): boolean => {
       swallowClickUntil = 0;
+      nativeLocked = false;
+      startedInEdgeZone = !openRef.current && input.x <= DRAWER_EDGE_ZONE_PX;
       if (subPageOpenRef.current) return false;
 
       // Mid-flight spring catch: freeze at the exact live `translate3d` fraction
@@ -748,6 +799,14 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       if (settle && settlePosition > 0 && settlePosition < 1 && isIn(rootRef.current, target)) {
         settleRef.current = null;
         liveFractionRef.current = settle.stop();
+        if (isNativeChromeActive()) {
+          nativeGestureDirtyRef.current = true;
+          sendDrawerGestureMessage({
+            channel: "drawer",
+            t: "progress",
+            value: liveFractionRef.current,
+          });
+        }
         return swipe.begin(input, {
           baseFraction: liveFractionRef.current,
           allowBothDirections: true,
@@ -782,7 +841,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       return false;
     };
 
-    const applyMove = (input: SwipePointInput): boolean => {
+    const applyMove = (input: SwipePointInput, isTouch: boolean): boolean => {
       const result = swipe.move(input);
       if (result.phase !== "HORIZONTAL") return false;
       swallowClickUntil = performance.now() + 80;
@@ -797,15 +856,52 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       holdDraggingIsolation();
       setCloseInteractive(false);
       liveFractionRef.current = result.fraction;
+      if (isNativeChromeActive()) {
+        nativeGestureDirtyRef.current = true;
+        if (isTouch) {
+          // Arm Swift's 120 Hz passive UIPanGestureRecognizer once on axis lock
+          // so the drag phase crosses JS -> Swift with zero per-frame IPC.
+          if (!nativeLocked) {
+            nativeLocked = true;
+            sendDrawerGestureMessage({
+              channel: "drawer",
+              t: "lock",
+              base: result.fraction,
+              originX: input.x,
+              travel: Math.max(1, travelRef.current),
+            });
+          }
+        } else {
+          // Synthetic PointerEvent fallback when no native UIKit touch is active.
+          sendDrawerGestureMessage({
+            channel: "drawer",
+            t: "progress",
+            value: result.fraction,
+          });
+        }
+      }
       // Direct synchronous compositor write on the input frame (zero 1-frame rAF lag).
       paintCompositorFrame(result.fraction, 0, true);
       return true;
     };
 
     const finishGesture = (result: ReturnType<HorizontalSwipeController["end"]>) => {
+      const wasNativeLocked = nativeLocked;
+      const wasEdgeStart = startedInEdgeZone;
+      nativeLocked = false;
+      startedInEdgeZone = false;
       if (!result) return;
       if (result.wasHorizontal) swallowClickUntil = performance.now() + 80;
-      if (!result.wasHorizontal && !result.wasInterruptedCatch) return;
+      if (!result.wasHorizontal && !result.wasInterruptedCatch) {
+        if (isNativeChromeActive() && (wasNativeLocked || wasEdgeStart)) {
+          sendDrawerGestureMessage({
+            channel: "drawer",
+            t: "cancel",
+            to: openRef.current ? 1 : 0,
+          });
+        }
+        return;
+      }
       liveFractionRef.current = result.fraction;
       startSpringSettle(result.target === 1, result.velocityPxPerSec);
     };
@@ -839,7 +935,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
       if (swipe.getPhase() === "VERTICAL") return;
       const touch = findTouch(event.touches, activeTouchId);
       if (!touch) return;
-      const horizontal = applyMove({ id: activeTouchId, x: touch.clientX, y: touch.clientY });
+      const horizontal = applyMove({ id: activeTouchId, x: touch.clientX, y: touch.clientY }, true);
       if (horizontal && event.cancelable) {
         event.preventDefault();
       }
@@ -884,7 +980,7 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
     const onPointerMove = (event: PointerEvent) => {
       if (shouldSkipPointer(event) || subPageOpenRef.current) return;
       if (swipe.getActiveId() !== event.pointerId) return;
-      applyMove({ id: event.pointerId, x: event.clientX, y: event.clientY });
+      applyMove({ id: event.pointerId, x: event.clientX, y: event.clientY }, false);
     };
     const onPointerUp = (event: PointerEvent) => {
       if (shouldSkipPointer(event) || subPageOpenRef.current) return;
@@ -961,6 +1057,18 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
         .filter((group) => group.length > 0),
     [homes],
   );
+  const nativeChrome = isNativeChromeActive();
+  const relocatedWorkspace = useMemo(
+    () => (nativeChrome ? drawerRelocatedWorkspace(WORKSPACES) : null),
+    [nativeChrome],
+  );
+  const activeWorkspaceFilter = useSyncExternalStore(
+    subscribeActiveWorkspaceFilter,
+    getActiveWorkspaceFilter,
+    getActiveWorkspaceFilter,
+  );
+  const isRelocatedActive = Boolean(relocatedWorkspace?.owns(activeWorkspaceFilter));
+  const RelocatedIcon = relocatedWorkspace?.icon;
 
   const displayName = userName || summary.settings.user_name || t("settings.general.displayNameDefault");
 
@@ -1046,6 +1154,52 @@ const PhoneDrawer = memo(function PhoneDrawer({ rootRef, stageRef, userName }: P
               </span>
             </button>
           </div>
+
+          {relocatedWorkspace && RelocatedIcon && (
+            <Block className="mb-3.5">
+              <button
+                type="button"
+                data-haptic="select"
+                data-press="none"
+                data-drawer-workspace={relocatedWorkspace.filter}
+                aria-current={isRelocatedActive ? "page" : undefined}
+                onClick={() => {
+                  requestLibraryAction({ type: "filter", filter: relocatedWorkspace.filter });
+                  setOpen(false);
+                }}
+                className={`flex min-h-12 w-full cursor-pointer items-center gap-3 px-3.5 py-2.5 text-left text-callout font-medium touch:text-subhead ${
+                  isRelocatedActive
+                    ? "bg-accent-bg text-accent-text"
+                    : "text-text-primary hover:bg-bg-input active:bg-bg-input"
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`flex size-7 shrink-0 items-center justify-center rounded-item ${
+                    isRelocatedActive
+                      ? "bg-bg-surface text-accent-text"
+                      : "bg-accent-bg text-accent-text"
+                  }`}
+                >
+                  <RelocatedIcon size={16} strokeWidth={2} />
+                </span>
+                <span className="min-w-0 truncate">{t(relocatedWorkspace.labelKey)}</span>
+                {isRelocatedActive && (
+                  <span
+                    aria-hidden="true"
+                    className="ml-auto size-2 shrink-0 rounded-full bg-accent"
+                  />
+                )}
+                <ChevronRight
+                  size={16}
+                  aria-hidden="true"
+                  className={`${isRelocatedActive ? "ml-1.5 " : "ml-auto "}shrink-0 ${
+                    isRelocatedActive ? "text-accent-text/70" : "text-text-muted/55"
+                  }`}
+                />
+              </button>
+            </Block>
+          )}
 
           {rootGroups.map((group) => (
             <Block key={group[0].id} divided className="mb-3.5 last:mb-0">
