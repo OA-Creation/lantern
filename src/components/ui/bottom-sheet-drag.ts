@@ -1,11 +1,18 @@
 /**
- * Where a bottom sheet settles when the finger lets go of its grabber.
+ * Where a bottom sheet settles when the finger lets go of its grabber or hands
+ * off from a scrolled-to-top content container.
  *
- * Pure so the thresholds have tests; `BottomSheet` feeds it what the pointer
- * events measured and applies the answer.
+ * Pure so the thresholds and state machine have unit tests; `BottomSheet` feeds
+ * it what the pointer/touch events measured and applies the answer.
+ *
+ * Scroll-to-dismiss handoff (`scrollTop === 0`) draws on the state-machine
+ * approach of `Temzasse/react-modal-sheet` (MIT License, Copyright (c) 2020
+ * Teemu Taskula, https://github.com/Temzasse/react-modal-sheet).
  */
 
 export type SheetDetent = "half" | "full";
+export type SheetDragSource = "handle" | "content";
+export type SheetSurfaceKind = "solid" | "frosted";
 
 export interface SheetReleaseInput {
   /** Whether the sheet has two stops, or only "open" and "closed". */
@@ -20,6 +27,12 @@ export interface SheetReleaseInput {
   velocity: number;
   /** Height of the box the sheet rises into (the viewport above the keyboard). */
   containerHeight: number;
+  /**
+   * Whether an upward drag/flick may expand a `half` sheet to `full`.
+   * True on the grabber handle; false on content scroll-handoff so canceling a
+   * pull-down returns cleanly to the starting stop.
+   */
+  allowExpand?: boolean;
 }
 
 /** A flick this fast decides on its own, however short the drag. */
@@ -28,9 +41,20 @@ export const FLICK_VELOCITY = 0.5;
 export const CLOSE_DISTANCE = 80;
 /** Mirrors the sheet's `h-[55%]`. */
 export const HALF_FRACTION = 0.55;
+/** What the tall stop leaves uncovered at the top, on top of the safe area. */
+export const FULL_TOP_GAP = 12;
+/** Critically-damped angular frequency (rad/s) for sheet entrance and detent settles. */
+export const SHEET_ENTER_SPRING_OMEGA = 28;
+/** Faster critically-damped frequency for exits: shorter than entrance, zero overshoot. */
+export const SHEET_EXIT_SPRING_OMEGA = 36;
+/** Minimum vertical pull (px) at scrollTop === 0 before content hands off to sheet drag. */
+export const SCROLL_HANDOFF_SLOP = 6;
+/** Tolerance (px) for treating subpixel scrollTop values as scrolled to top. */
+export const SCROLL_TOP_EPSILON = 0.5;
 
 export function resolveSheetRelease(input: SheetReleaseInput): SheetDetent | "close" {
-  const { detents, detent, startHeight, dy, velocity, containerHeight } = input;
+  const { detents, detent, startHeight, velocity, containerHeight, allowExpand = true } = input;
+  const dy = allowExpand ? input.dy : Math.max(0, input.dy);
   const flickDown = velocity > FLICK_VELOCITY;
   const flickUp = velocity < -FLICK_VELOCITY;
 
@@ -41,7 +65,7 @@ export function resolveSheetRelease(input: SheetReleaseInput): SheetDetent | "cl
   const half = containerHeight * HALF_FRACTION;
   const end = startHeight - dy;
 
-  if (flickUp) return "full";
+  if (flickUp) return allowExpand ? "full" : detent;
   if (flickDown) {
     // A flick down from the tall stop lands on half, not straight off-screen:
     // one gesture, one step, the same as the drag that brought it up.
@@ -50,6 +74,156 @@ export function resolveSheetRelease(input: SheetReleaseInput): SheetDetent | "cl
   if (end < half - CLOSE_DISTANCE) return "close";
   const full = containerHeight;
   return end > (half + full) / 2 ? "full" : "half";
+}
+
+/**
+ * The sheet's size under the finger: its height (detented sheets grow and
+ * shrink between their stops) and how far it has slid down past the lowest
+ * one. A sheet without detents keeps its height, so `height` is where it
+ * started. Content-handoff drags clamp upward travel at `dy = 0`.
+ */
+export function sheetDragGeometry(
+  drag: { startHeight: number; container: number; dy: number; source?: SheetDragSource },
+  detents: boolean,
+): { height: number; shift: number } {
+  const effectiveDy = drag.source === "content" ? Math.max(0, drag.dy) : drag.dy;
+  if (!detents) return { height: drag.startHeight, shift: Math.max(0, effectiveDy) };
+  const half = drag.container * HALF_FRACTION;
+  const target = Math.min(drag.container - FULL_TOP_GAP, drag.startHeight - effectiveDy);
+  const height = Math.max(Math.min(half, drag.startHeight), target);
+  return { height, shift: Math.max(0, height - target) };
+}
+
+/** Converts finger release speed (`px/ms`, down positive) to spring units/s along `travelPx`. */
+export function sheetSpringVelocity(velocityPxPerMs: number, travelPx: number): number {
+  if (!Number.isFinite(velocityPxPerMs) || Math.abs(travelPx) <= 0.5) return 0;
+  return (velocityPxPerMs * 1000) / travelPx;
+}
+
+/**
+ * Reading-page sheets stay zero-glass opaque paper; retained Web sheets on
+ * library, details, and settings screens use Tier-2 frosted glass.
+ */
+export function resolveSheetSurface({
+  inline,
+  inReaderHost,
+}: {
+  readonly inline: boolean;
+  readonly inReaderHost: boolean;
+}): SheetSurfaceKind {
+  return inline || inReaderHost ? "solid" : "frosted";
+}
+
+export type ScrollHandoffPhase = "pending" | "horizontal" | "blocked" | "dragging";
+
+export interface ScrollHandoffState {
+  phase: ScrollHandoffPhase;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  /** True when every scrollable ancestor was already at `scrollTop <= 0` on touchstart. */
+  startedAtTop: boolean;
+  /** Coordinates where `scrollTop` first reached 0 (null while scrolled down). */
+  topReachedX: number | null;
+  topReachedY: number | null;
+}
+
+export type ScrollHandoffStep =
+  | { readonly action: "pass" }
+  | { readonly action: "engage"; readonly anchorY: number }
+  | { readonly action: "drag" };
+
+export function createScrollHandoff(
+  x: number,
+  y: number,
+  scrollTop: number,
+  blocked = false,
+): ScrollHandoffState {
+  const atTop = scrollTop <= SCROLL_TOP_EPSILON;
+  return {
+    phase: blocked ? "blocked" : "pending",
+    startX: x,
+    startY: y,
+    lastX: x,
+    lastY: y,
+    startedAtTop: atTop,
+    topReachedX: atTop ? x : null,
+    topReachedY: atTop ? y : null,
+  };
+}
+
+/**
+ * Advances the content scroll-to-dismiss state machine for one touchmove frame.
+ *
+ * When `scrollTop > SCROLL_TOP_EPSILON`, returns `{ action: "pass" }` in O(1)
+ * without touching styles or preventing default scrolling. Once the scroller
+ * reaches the top and the finger continues pulling down past `SCROLL_HANDOFF_SLOP`,
+ * returns `{ action: "engage", anchorY }` so `BottomSheet` starts dragging with
+ * a 0px jump from that exact touch point.
+ */
+export function stepScrollHandoff(
+  state: ScrollHandoffState,
+  x: number,
+  y: number,
+  scrollTop: number,
+): ScrollHandoffStep {
+  if (state.phase === "blocked" || state.phase === "horizontal") {
+    state.lastX = x;
+    state.lastY = y;
+    return { action: "pass" };
+  }
+  if (state.phase === "dragging") {
+    state.lastX = x;
+    state.lastY = y;
+    return { action: "drag" };
+  }
+
+  // O(1) fast path while scrolled down: let native momentum scroll run unobstructed.
+  if (scrollTop > SCROLL_TOP_EPSILON) {
+    state.topReachedX = null;
+    state.topReachedY = null;
+    state.lastX = x;
+    state.lastY = y;
+    return { action: "pass" };
+  }
+
+  const stepDy = y - state.lastY;
+  state.lastX = x;
+  state.lastY = y;
+
+  // Lock out sheet drag if a gesture starting at top moves horizontally first.
+  if (state.startedAtTop) {
+    const totalDx = Math.abs(x - state.startX);
+    const totalDy = Math.abs(y - state.startY);
+    if (totalDx >= SCROLL_HANDOFF_SLOP && totalDx > totalDy) {
+      state.phase = "horizontal";
+      return { action: "pass" };
+    }
+  }
+
+  // Finger moving upward: scroll the content downward rather than pulling the sheet.
+  if (stepDy < 0) {
+    state.topReachedX = null;
+    state.topReachedY = null;
+    return { action: "pass" };
+  }
+
+  // Anchor the exact frame where scrollTop reached 0 so prior scroll travel never counts as pull-down.
+  if (state.topReachedY === null || state.topReachedX === null) {
+    state.topReachedX = x;
+    state.topReachedY = y;
+    return { action: "pass" };
+  }
+
+  const pullDown = y - state.topReachedY;
+  const pullSide = Math.abs(x - state.topReachedX);
+  if (pullDown >= SCROLL_HANDOFF_SLOP && pullDown >= pullSide) {
+    state.phase = "dragging";
+    return { action: "engage", anchorY: y };
+  }
+
+  return { action: "pass" };
 }
 
 /**

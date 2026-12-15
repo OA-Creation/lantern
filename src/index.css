@@ -461,7 +461,7 @@
  * get what reduced transparency gets: opaque paper, no backdrop filter. One
  * root switch rather than a copy of every glass rule; the page colour is read
  * where each surface sits, so a dark reader scope stays dark. */
-:root[data-glass="solid"] :is(.glass-bar, .toolbar-group, .toolbar-search, .surface-menu, .surface-palette) {
+:root[data-glass="solid"] :is(.glass-bar, .toolbar-group, .toolbar-search, .surface-menu, .surface-palette, .sheet-frosted) {
   background-color: var(--color-bg-surface);
 }
 :root[data-glass="solid"] * {
@@ -507,7 +507,7 @@
  * ══════════════════════════════════════════════════════════════════════ */
 :root {
   --menu-tint: rgba(253, 251, 247, 0.86);
-  --menu-filter: blur(30px) saturate(180%);
+  --menu-filter: blur(24px) saturate(180%);
   --toolbar-shadow: 0 4px 14px -8px rgba(60, 45, 20, 0.3);
   --menu-shadow: 0 14px 36px -12px rgba(60, 45, 20, 0.4);
   --palette-shadow: 0 30px 70px -20px rgba(60, 45, 20, 0.5);
@@ -591,12 +591,39 @@
       0 0 0 0.5px var(--glass-rim),
       var(--panel-shadow);
   }
+  /* Retained non-reader Web BottomSheets use Tier-2 frosted glass (blur(24px)
+     saturate(180%), max 2 translucent layers on screen). */
+  .sheet-frosted {
+    background-color: var(--menu-tint);
+    -webkit-backdrop-filter: var(--menu-filter);
+    backdrop-filter: var(--menu-filter);
+    box-shadow:
+      inset 0 0.5px 0 var(--glass-edge),
+      0 0 0 0.5px var(--glass-rim),
+      var(--shadow-context);
+  }
+  /* Keep reading view visually identical to main: new Tier-2 sheet frost never
+     applies inside `[data-reader-shell]`, and existing reader `.surface-panel` /
+     `.surface-menu` / `.surface-palette` styles (including 30px menu blur) stay
+     untouched. */
+  [data-reader-shell] {
+    --menu-filter: blur(30px) saturate(180%);
+  }
+  [data-reader-shell] :is(.sheet-frosted, [data-sheet-surface]) {
+    background-color: var(--color-bg-surface);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  [data-sheet-body] {
+    overscroll-behavior-y: contain;
+  }
 
   @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
     .toolbar-group,
     .toolbar-search,
     .surface-menu,
-    .surface-palette {
+    .surface-palette,
+    .sheet-frosted {
       background-color: var(--glass-solid);
     }
   }
@@ -605,7 +632,8 @@
     .toolbar-group,
     .toolbar-search,
     .surface-menu,
-    .surface-palette {
+    .surface-palette,
+    .sheet-frosted {
       background-color: var(--glass-solid);
       -webkit-backdrop-filter: none;
       backdrop-filter: none;
@@ -2662,7 +2690,8 @@ html[data-route-motion="reduced"]::view-transition-new(*) {
  * While a book cover is opening into or flying back to the shelf, freeze
  * underlying glass-bar and edge-fade backdrop-filter recalculations so
  * WebKit/WKWebView never re-blurs full-width layers every frame. */
-:root[data-book-morph="true"] :is(.glass-bar, .toolbar-group, .toolbar-search) {
+:root[data-book-morph="true"] :is(.glass-bar, .toolbar-group, .toolbar-search),
+:root[data-book-morph="true"] .sheet-frosted {
   background-color: var(--glass-solid);
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
