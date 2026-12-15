@@ -98,7 +98,10 @@ import {
   type ReadingMode,
   type ScrollChapterJoin,
 } from "../ReaderSettings";
-import { migratePageTurnAnimation } from "../../pages/reader/useReaderSettingsSync";
+import {
+  migratePageTurnAnimation,
+  normalizePageTurnAnimationForDevice,
+} from "../../pages/reader/useReaderSettingsSync";
 import { readingModeDefaultRows } from "../../pages/reader/reading-mode-default";
 import { pageTurnAnimationOptions, scrollChapterJoinOptions } from "../reading-mode-options";
 import { DEFAULT_NEXT_PAGE_BINDING, DEFAULT_PREVIOUS_PAGE_BINDING } from "../reader-bindings";
@@ -624,7 +627,7 @@ export default function ReadingSettings({
               control={(
                 <Select
                   className={ROW_CONTROL_WIDTH}
-                  value={pageTurnAnimation}
+                  value={normalizePageTurnAnimationForDevice(pageTurnAnimation)}
                   onChange={(value) => {
                     const next = value as PageTurnAnimation;
                     setPageTurnAnimation(next);
