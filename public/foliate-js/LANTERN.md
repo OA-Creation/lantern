@@ -316,6 +316,42 @@ between pages (Issue #475).
   smooth flick velocity with a bounded EMA immune to `dt <= 0` or pauses >
   120ms. Tested in `tests/feat-integer-paginator-snap.test.ts`.
 
+## Experimental native CSS `scroll-snap` 120Hz pagination (M1 Day 5, default OFF)
+
+To allow real-device Instruments A/B comparison against the compositor drag path
+without altering default behaviour, `Paginator` supports an opt-in `scroll-snap`
+attribute controlled by `localStorage["lantern-exp-reader-scroll-snap"] = "1"`
+(or `window.__lanternReaderScrollSnap(true)`) strictly on mobile platforms
+(`platform.isMobile` in `src/pages/reader/useFoliateView.ts`; desktop always
+ignores the flag). When the switch is off, zero scroll-snap DOM or CSS rules
+activate and all four page-turn styles (`cover`, `slide`, `curl`, `light`) run
+identically to `main`.
+
+When the switch is on, `shouldUseNativeScrollSnap` activates native horizontal
+scrolling (`overflow-x: auto`, `scroll-snap-type: x mandatory`,
+`-webkit-overflow-scrolling: touch`, `touch-action: pan-x`, hidden scrollbars)
+plus a pointer-events-none `#snap-track` with per-page `.lantern-snap-slot`
+elements (`scroll-snap-align: start; scroll-snap-stop: always`) directly inside
+`#container` for horizontal LTR paginated sections (`cover`/`slide`/`light`):
+
+- **Zero per-frame JS drag work**: `#onTouchMove` returns immediately while
+  keeping multi-touch pinch cancellation intact; UIKit/WebKit drives horizontal
+  dragging and momentum directly in the UI process at 120Hz.
+- **Settle, progress & cross-chapter**: `scrollend` (with a fallback debounce
+  timer for older WebKit) runs `resolveScrollSnapSettlement` to emit deferred
+  `relocate` updates (`<= 2` Ranges per page turn, matching the Reader marks
+  budget) and load the adjacent section when landing on the leading/trailing
+  buffer slot; at book start/end the buffer slot omits `scroll-snap-align` and
+  clamps back to page 1 / last content page.
+- **Programmatic turns & selection safety**: `next()`/`prev()` use native
+  `scrollTo({ left, behavior: 'smooth' })`; active non-collapsed `Range`
+  selections temporarily set `data-scroll-snap-selecting` (`overflow-x: hidden`)
+  so dragging selection handles cannot pan the page accidentally.
+- **Automatic fallback**: `flow="scrolled"`, `turn-style="curl"`, vertical
+  writing mode, RTL direction, `!animated` / `prefers-reduced-motion: reduce`,
+  and fixed-layout books (`fixed-layout.js`) automatically fall back to the
+  existing implementation. Tested in `tests/paginator-scroll-snap.test.ts`.
+
 ## Full-image and zero-size sections
 
 An EPUB section whose `#contentRange` measures zero width (such as a full-page

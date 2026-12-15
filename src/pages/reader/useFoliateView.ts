@@ -80,7 +80,72 @@ import {
   markTypographyMediaParagraphs,
   stampPublisherTypography,
 } from "./reader-typography";
+import { platform } from "../../services/platform";
 import type { SidePanel, TracesTab } from "./side-panel";
+
+/**
+ * Experimental M1 Day 5 toggle for native CSS `scroll-snap` 120Hz horizontal
+ * pagination in `foliate-paginator`. Default OFF and strictly gated to mobile
+ * platforms (`platform.isMobile`); desktop always stays on the standard
+ * compositor paginator even if the flag is present in `localStorage`.
+ */
+export const READER_SCROLL_SNAP_STORAGE_KEY = "lantern-exp-reader-scroll-snap";
+export const READER_SCROLL_SNAP_EVENT = "lantern-reader-scroll-snap-change";
+
+const TRUTHY_FLAG_VALUES = new Set(["1", "true", "on"]);
+
+export function isReaderScrollSnapEnabled(
+  isMobile: boolean = platform.isMobile,
+  storage?: Pick<Storage, "getItem"> | null,
+): boolean {
+  if (!isMobile) return false;
+  try {
+    const store = storage === undefined
+      ? (typeof globalThis !== "undefined" && "localStorage" in globalThis
+        ? globalThis.localStorage
+        : null)
+      : storage;
+    const raw = store?.getItem(READER_SCROLL_SNAP_STORAGE_KEY);
+    return typeof raw === "string" && TRUTHY_FLAG_VALUES.has(raw.trim().toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function setReaderScrollSnapEnabled(
+  enabled: boolean,
+  isMobile: boolean = platform.isMobile,
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
+): boolean {
+  try {
+    const store = storage === undefined
+      ? (typeof globalThis !== "undefined" && "localStorage" in globalThis
+        ? globalThis.localStorage
+        : null)
+      : storage;
+    if (enabled) store?.setItem(READER_SCROLL_SNAP_STORAGE_KEY, "1");
+    else store?.removeItem(READER_SCROLL_SNAP_STORAGE_KEY);
+  } catch {
+    // Ignore restricted storage errors.
+  }
+  const active = isReaderScrollSnapEnabled(isMobile, storage);
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    try {
+      window.dispatchEvent(new CustomEvent(READER_SCROLL_SNAP_EVENT, { detail: { enabled: active } }));
+    } catch {
+      // Ignore synthetic environments without CustomEvent.
+    }
+  }
+  return active;
+}
+
+export function syncRendererScrollSnap(
+  renderer: { toggleAttribute?(name: string, force?: boolean): boolean } | null | undefined,
+  enabled: boolean = isReaderScrollSnapEnabled(),
+): boolean {
+  if (!renderer || typeof renderer.toggleAttribute !== "function") return false;
+  return renderer.toggleAttribute("scroll-snap", Boolean(enabled));
+}
 
 export interface ReflowAnchorState {
   hold: ReflowHold | null;
@@ -758,6 +823,7 @@ export function useFoliateView({
           container.clientWidth,
           container.clientHeight,
         ).fontSize;
+        syncRendererScrollSnap(view.renderer);
       } else if (openedCapabilities.supportsSpread) {
         if (book.format === "pdf") {
           applyPdfLayout(view, readerSettings, container.clientWidth, container.clientHeight);
@@ -1222,6 +1288,7 @@ export function useFoliateView({
           appliedFontSizeRef.current = measure.fontSize;
           view.renderer.setStyles?.(getReaderCSS(readerSettings, measure.fontSize));
           applyReflowLayout(view, readerSettings, viewport.clientWidth, viewport.clientHeight);
+          syncRendererScrollSnap(view.renderer);
           const dark = isDarkReaderTheme(readerSettings.theme, readerSettings.customTheme);
           for (const { doc } of view.renderer.getContents?.() ?? []) {
             if (doc) applyDarkMediaGuard(doc, dark);
@@ -1286,6 +1353,7 @@ export function useFoliateView({
               viewer.clientWidth,
               viewer.clientHeight,
             );
+            syncRendererScrollSnap(view.renderer);
             recordReflowTiming(performance.now() - started);
           },
           goToAnchor: (anchor) => view.goTo?.(anchor, { history: false }),
@@ -1346,6 +1414,35 @@ export function useFoliateView({
       reducedMotion.removeEventListener("change", resize);
     };
   }, [bookReady, capabilities.supportsReflowSettings, currentCfiRef, readerSettingsRef, viewRef, viewerRef]);
+
+  useEffect(() => {
+    if (!bookReady || !capabilities.supportsReflowSettings) return;
+    const sync = () => {
+      syncRendererScrollSnap(viewRef.current?.renderer);
+    };
+    sync();
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === READER_SCROLL_SNAP_STORAGE_KEY) sync();
+    };
+    const hostWindow = window as Window & {
+      __lanternReaderScrollSnap?: (enabled?: boolean) => boolean;
+    };
+    const devToggle = (enabled?: boolean) => (
+      typeof enabled === "boolean"
+        ? setReaderScrollSnapEnabled(enabled)
+        : isReaderScrollSnapEnabled()
+    );
+    hostWindow.__lanternReaderScrollSnap = devToggle;
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(READER_SCROLL_SNAP_EVENT, sync);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(READER_SCROLL_SNAP_EVENT, sync);
+      if (hostWindow.__lanternReaderScrollSnap === devToggle) {
+        delete hostWindow.__lanternReaderScrollSnap;
+      }
+    };
+  }, [bookReady, capabilities.supportsReflowSettings, viewRef]);
 
   useEffect(() => {
     if (!bookReady || book?.format !== "pdf") return;
