@@ -2656,23 +2656,26 @@ html[data-route-motion="reduced"]::view-transition-new(*) {
  * While PhoneDrawer or the phone Settings stack is dragging or settling on a
  * spring, freeze background backdrop-filter recalculations (swapping glass bars
  * to solid surface fill so they never flash transparent) and disable background
- * pointer-events and hover transitions. */
-:root[data-drawer-dragging="true"] .phone-drawer-root :is(.glass-bar, .toolbar-group, .toolbar-search) {
+ * pointer-events and hover transitions using targeted class selectors (never
+ * universal `*`, which invalidates style across the whole DOM subtree on frame 0). */
+:root[data-drawer-dragging="true"] .phone-drawer-root :is(.glass-bar, .toolbar-group, .toolbar-search, .sheet-frosted) {
   background-color: var(--glass-solid);
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
+  transition: none !important;
 }
 
 :root[data-drawer-dragging="true"] .edge-fade-top::before,
 :root[data-drawer-dragging="true"] .edge-fade-bottom::before {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
+  transition: none !important;
 }
 
 :root[data-drawer-dragging="true"] .phone-drawer-stage-elevated,
-:root[data-drawer-dragging="true"] .phone-drawer-stage-elevated *,
 :root[data-drawer-dragging="true"] .phone-drawer-settings-underlay,
-:root[data-drawer-dragging="true"] .phone-drawer-settings-underlay * {
+:root[data-drawer-dragging="true"] .phone-drawer-stage-elevated :is(.glass-bar, .toolbar-group, .toolbar-search, .sheet-frosted, .pressable, .pointer-events-auto),
+:root[data-drawer-dragging="true"] .phone-drawer-settings-underlay :is(.glass-bar, .toolbar-group, .toolbar-search, .sheet-frosted, .pressable, .pointer-events-auto) {
   pointer-events: none !important;
   transition: none !important;
 }
@@ -2695,12 +2698,14 @@ html[data-route-motion="reduced"]::view-transition-new(*) {
   background-color: var(--glass-solid);
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
+  transition: none !important;
 }
 
 :root[data-book-morph="true"] .edge-fade-top::before,
 :root[data-book-morph="true"] .edge-fade-bottom::before {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
+  transition: none !important;
 }
 
 /* Pure GPU-compositor book-cover return flight overlay (`book-return-morph.ts`).
