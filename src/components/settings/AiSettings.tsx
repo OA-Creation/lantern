@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
 import Spinner from "../ui/Spinner";
 import { SettingsGroup, SettingsSubPageHeader } from "./SettingsRow";
+import { SettingsStackContext } from "./settings-stack";
 import AiServiceRows, { type ServiceStatus } from "./AiServiceRows";
 import AiModelRows from "./AiModelRows";
 import { modelDisplayName } from "./ai-prices";
@@ -128,6 +129,11 @@ function rechargePageInput(value: string): string | null {
  */
 export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, onSubPageChange }: AiSettingsProps) {
   const { t } = useTranslation();
+  const stack = useContext(SettingsStackContext);
+  const stackRef = useRef(stack);
+  useLayoutEffect(() => {
+    stackRef.current = stack;
+  });
   const { settings, save: saveSetting, saveBulk: saveSettings, refresh: refreshSettings } = useSettings();
   const settingsRef = useRef(settings);
   useEffect(() => {
@@ -144,16 +150,105 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   const [effortHints, setEffortHints] = useState<Record<string, AiEffortHints>>({});
   const [testResults, setTestResults] = useState<Record<string, AiConnectionTestResult>>({});
   const [staleHealthIds, setStaleHealthIds] = useState<Set<string>>(() => new Set());
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [expandedServiceKey, setExpandedServiceKey] = useState<string | null>(null);
+  const [localExpandedId, setLocalExpandedId] = useState<string | null>(null);
+  const [localExpandedServiceKey, setLocalExpandedServiceKey] = useState<string | null>(null);
   // 「换一把密钥」 on a check result: the service whose key field gets the cursor.
-  const [focusKeyOf, setFocusKeyOf] = useState<string | null>(null);
+  const [localFocusKeyOf, setLocalFocusKeyOf] = useState<string | null>(null);
   // Models just added, waiting for their first check.
   const [toCheck, setToCheck] = useState<string[]>([]);
   const [addStart, setAddStart] = useState<AddModelStart | null>(null);
   // 接入服务 (P2): open, on which step, and where it started.
-  const [connect, setConnect] = useState<{ kind?: NewServiceKind; query?: string; nonce: number } | null>(null);
-  const [connectStep, setConnectStep] = useState<ConnectStep>("kind");
+  const [localConnect, setLocalConnect] = useState<{ kind?: NewServiceKind; query?: string; nonce: number } | null>(null);
+  const [localConnectStep, setLocalConnectStep] = useState<ConnectStep>("kind");
+
+  const stackRoute = stack ? stack.subPageRoute : null;
+  const expandedServiceKey = stack
+    ? (stackRoute?.kind === "aiService" || stackRoute?.kind === "aiModel" ? stackRoute.serviceKey : null)
+    : localExpandedServiceKey;
+  const expandedId = stack
+    ? (stackRoute?.kind === "aiModel" ? stackRoute.profileId : null)
+    : localExpandedId;
+  const focusKeyOf = stack
+    ? (stackRoute?.kind === "aiService" && stackRoute.focusKey ? stackRoute.serviceKey : null)
+    : localFocusKeyOf;
+  const connect = stack
+    ? (stackRoute?.kind === "aiConnect"
+      ? { kind: stackRoute.serviceKind, query: stackRoute.query, nonce: stackRoute.nonce }
+      : null)
+    : localConnect;
+  const connectStep: ConnectStep = stack
+    ? (stackRoute?.kind === "aiConnect" ? stackRoute.step : "kind")
+    : localConnectStep;
+
+  const openServicePage = useCallback((serviceKey: string, title?: string, focusKey = false) => {
+    const activeStack = stackRef.current;
+    if (activeStack) {
+      activeStack.navigateSubPage({ kind: "aiService", serviceKey, title, focusKey });
+      return;
+    }
+    setLocalExpandedId(null);
+    setLocalFocusKeyOf(focusKey ? serviceKey : null);
+    setLocalExpandedServiceKey(serviceKey);
+  }, []);
+
+  const closeServicePage = useCallback(() => {
+    const activeStack = stackRef.current;
+    if (activeStack) {
+      activeStack.navigateSubPage(null);
+      return;
+    }
+    setLocalFocusKeyOf(null);
+    setLocalExpandedServiceKey(null);
+  }, []);
+
+  const openModelPage = useCallback((serviceKey: string, profileId: string, serviceTitle?: string, title?: string) => {
+    const activeStack = stackRef.current;
+    if (activeStack) {
+      activeStack.navigateSubPage({ kind: "aiModel", serviceKey, serviceTitle, profileId, title });
+      return;
+    }
+    setLocalExpandedServiceKey(serviceKey);
+    setLocalExpandedId(profileId);
+  }, []);
+
+  const closeModelPage = useCallback(() => {
+    const activeStack = stackRef.current;
+    if (activeStack) {
+      const route = activeStack.subPageRoute;
+      if (route?.kind === "aiModel") {
+        activeStack.navigateSubPage({
+          kind: "aiService",
+          serviceKey: route.serviceKey,
+          title: route.serviceTitle,
+        });
+      } else {
+        activeStack.navigateSubPage(null);
+      }
+      return;
+    }
+    setLocalExpandedId(null);
+  }, []);
+
+  const updateConnectStep = useCallback((step: ConnectStep) => {
+    const activeStack = stackRef.current;
+    if (activeStack) {
+      const route = activeStack.subPageRoute;
+      if (route?.kind === "aiConnect") {
+        activeStack.replaceSubPage({ ...route, step });
+      }
+      return;
+    }
+    setLocalConnectStep(step);
+  }, []);
+
+  const closeConnect = useCallback(() => {
+    const activeStack = stackRef.current;
+    if (activeStack) {
+      activeStack.navigateSubPage(null);
+      return;
+    }
+    setLocalConnect(null);
+  }, []);
   const [addNonce, setAddNonce] = useState(0);
   const [effortRevision, setEffortRevision] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -239,7 +334,23 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       replaceSavedProfiles(nextProfiles);
       credentialsRef.current = nextCredentials;
       setCredentials(nextCredentials);
-      setExpandedId((current) => current && nextProfiles.some((profile) => profile.id === current) ? current : null);
+      const activeStack = stackRef.current;
+      if (activeStack) {
+        const route = activeStack.subPageRoute;
+        if (
+          activeStack.isActive
+          && route?.kind === "aiModel"
+          && !nextProfiles.some((profile) => profile.id === route.profileId)
+        ) {
+          activeStack.replaceSubPage({
+            kind: "aiService",
+            serviceKey: route.serviceKey,
+            title: route.serviceTitle,
+          });
+        }
+      } else {
+        setLocalExpandedId((current) => current && nextProfiles.some((profile) => profile.id === current) ? current : null);
+      }
       try {
         setOauthStatus(await invoke<OAuthStatus>("openai_oauth_status"));
       } catch {
@@ -257,6 +368,18 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Refresh a standby frame when a swipe/pop returns it to active, so edits
+  // committed on a deeper live frame show up immediately.
+  const prevStackActiveRef = useRef(stack?.isActive ?? true);
+  useEffect(() => {
+    const isActiveNow = stack?.isActive ?? true;
+    const wasActive = prevStackActiveRef.current;
+    prevStackActiveRef.current = isActiveNow;
+    if (isActiveNow && !wasActive && dirtyIdsRef.current.size === 0) {
+      void load();
+    }
+  }, [load, stack?.isActive]);
 
   useEffect(() => {
     onDirtyChange?.(dirtyIds.size > 0);
@@ -311,26 +434,28 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   // Up one page: from a model to its service, from a service to the list.
   const pageDepth = connect ? 3 : expandedId != null ? 2 : expandedServiceKey != null ? 1 : 0;
   useEffect(() => {
+    if (stack && !stack.isActive) return;
     if (pageDepth === 0) {
       onSubPageChange?.(null);
       return;
     }
     onSubPageChange?.(() => {
       if (pageDepth === 3) {
-        if (connectStep === "models") setConnectStep(connect?.kind === "ollama" || connect?.kind === "lmstudio" ? "kind" : "key");
-        else if (connectStep === "key") setConnectStep("kind");
+        if (connectStep === "models") updateConnectStep(connect?.kind === "ollama" || connect?.kind === "lmstudio" ? "kind" : "key");
+        else if (connectStep === "key") updateConnectStep("kind");
         else {
-          setConnect(null);
+          closeConnect();
           discardDraft();
         }
-      } else if (pageDepth === 2) setExpandedId(null);
+      } else if (pageDepth === 2) closeModelPage();
       else {
-        setFocusKeyOf(null);
-        setExpandedServiceKey(null);
+        closeServicePage();
       }
     });
-  }, [onSubPageChange, pageDepth, connectStep, connect?.kind, discardDraft]);
-  useEffect(() => () => onSubPageChange?.(null), [onSubPageChange]);
+  }, [onSubPageChange, pageDepth, connectStep, connect?.kind, discardDraft, stack, updateConnectStep, closeConnect, closeModelPage, closeServicePage]);
+  useEffect(() => () => {
+    if (!stack || stack.isActive) onSubPageChange?.(null);
+  }, [onSubPageChange, stack]);
 
   const markHealthStale = useCallback((ids: string[]) => {
     setStaleHealthIds((current) => {
@@ -577,8 +702,14 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   const startConnect = useCallback((kind?: NewServiceKind, query?: string) => {
     discardDraft();
     setAddStart(null);
-    setConnect({ kind, query, nonce: Date.now() });
-    setConnectStep(!kind ? "kind" : kind === "ollama" || kind === "lmstudio" ? "models" : "key");
+    const step: ConnectStep = !kind ? "kind" : kind === "ollama" || kind === "lmstudio" ? "models" : "key";
+    const activeStack = stackRef.current;
+    if (activeStack) {
+      activeStack.navigateSubPage({ kind: "aiConnect", serviceKind: kind, query, nonce: Date.now(), step });
+      return;
+    }
+    setLocalConnect({ kind, query, nonce: Date.now() });
+    setLocalConnectStep(step);
   }, [discardDraft]);
 
   const addModels = useCallback(async (target: AddModelTarget, models: string[]) => {
@@ -587,7 +718,11 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     try {
       const added = await addServiceModels(target, models);
       setAddStart(null);
-      setConnect(null);
+      if (stackRef.current?.subPageRoute?.kind === "aiConnect") {
+        stackRef.current.navigateSubPage(null);
+      } else {
+        setLocalConnect(null);
+      }
       const loaded = await load();
       if (loaded) await autoAssignRoles(loaded.profiles, loaded.credentials);
       showSavedToast(t("settings.models.added", { count: models.length }));
@@ -633,7 +768,15 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       // Services are told apart by their key too: an open one stays open
       // under its new one rather than folding shut on the paste.
       const reopened = serviceKeyOf(service.profiles[0], first ?? []);
-      setExpandedServiceKey((current) => (current === service.key ? reopened : current));
+      const activeStack = stackRef.current;
+      if (activeStack) {
+        const route = activeStack.subPageRoute;
+        if (route?.kind === "aiService" && route.serviceKey === service.key) {
+          activeStack.replaceSubPage({ ...route, serviceKey: reopened });
+        }
+      } else {
+        setLocalExpandedServiceKey((current) => (current === service.key ? reopened : current));
+      }
       markHealthStale(ids);
       showSavedToast(t("settings.ai.keyReplaced"));
     } catch (nextError) {
@@ -652,7 +795,19 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     replaceSavedProfiles(savedProfilesRef.current.filter((profile) => !gone.has(profile.id)));
     setCredentials((current) => Object.fromEntries(Object.entries(current).filter(([id]) => !gone.has(id))));
     setTestResults((current) => Object.fromEntries(Object.entries(current).filter(([id]) => !gone.has(id))));
-    setExpandedId((current) => (current && gone.has(current) ? null : current));
+    const activeStack = stackRef.current;
+    if (activeStack) {
+      const route = activeStack.subPageRoute;
+      if (route?.kind === "aiModel" && gone.has(route.profileId)) {
+        activeStack.navigateSubPage({
+          kind: "aiService",
+          serviceKey: route.serviceKey,
+          title: route.serviceTitle,
+        });
+      }
+    } else {
+      setLocalExpandedId((current) => (current && gone.has(current) ? null : current));
+    }
   }, [replaceProfiles, replaceSavedProfiles]);
 
   const deleteService = useCallback(async (service: AiService) => {
@@ -663,7 +818,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       // Also clears every job that was pointed at one of its models.
       await invoke("ai_delete_service", { profileIds: ids });
       forgetProfiles(ids);
-      setExpandedServiceKey(null);
+      closeServicePage();
       await refreshSettings();
       showSavedToast(t("settings.models.serviceDeleted"));
     } catch (nextError) {
@@ -671,7 +826,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     } finally {
       setBusyId(null);
     }
-  }, [forgetProfiles, refreshSettings, showSavedToast, t]);
+  }, [closeServicePage, forgetProfiles, refreshSettings, showSavedToast, t]);
 
   /* ── A model ── */
 
@@ -983,12 +1138,14 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
           if (action.type === "recharge") topUp(service, action.url);
           else if (action.type === "settings") {
             // The key lives on the service's page.
-            setExpandedId(null);
-            setExpandedServiceKey(service.key);
-            setFocusKeyOf(service.key);
+            openServicePage(service.key, serviceName(service, t), true);
           } else if (action.type === "model") {
-            setExpandedServiceKey(service.key);
-            setExpandedId(profile.id);
+            openModelPage(
+              service.key,
+              profile.id,
+              serviceName(service, t),
+              profile.model ? modelDisplayName(profile.model) : t("settings.ai.modelNotSet"),
+            );
           }
         }}
         onRetry={() => void testProfile(profile)}
@@ -1063,9 +1220,9 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
           initialKind={connect.kind}
           initialQuery={connect.query}
           step={connectStep}
-          onStep={setConnectStep}
+          onStep={updateConnectStep}
           onCancel={() => {
-            setConnect(null);
+            closeConnect();
             discardDraft();
           }}
           listModels={listServiceModels}
@@ -1083,7 +1240,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
         <SettingsSubPageHeader
           backLabel={serviceName(service, t)}
           title={profile.model ? modelDisplayName(profile.model) : t("settings.ai.modelNotSet")}
-          onBack={() => setExpandedId(null)}
+          onBack={closeModelPage}
         />
         {errorBanner}
         <Shown render={() => renderNotice(profile)} />
@@ -1121,10 +1278,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
         <SettingsSubPageHeader
           backLabel={t("settings.services.views.models")}
           title={serviceName(service, t)}
-          onBack={() => {
-            setFocusKeyOf(null);
-            setExpandedServiceKey(null);
-          }}
+          onBack={closeServicePage}
         />
         {errorBanner}
         <div className="settings-block px-4 py-3">
@@ -1150,7 +1304,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
             onAddModel={() => openAdd({ serviceKey: service.key })}
             onDelete={async () => {
               await deleteService(service);
-              setExpandedServiceKey(null);
+              closeServicePage();
             }}
             onOAuthLogin={() => void loginWithOpenAi()}
             onOAuthLogout={() => void logoutFromOpenAi()}
@@ -1171,7 +1325,15 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
           <AiModelRows
             profiles={service.profiles}
             rolesOf={rolesOf}
-            onOpen={(id) => setExpandedId(id)}
+            onOpen={(id) => {
+              const target = service.profiles.find((each) => each.id === id);
+              openModelPage(
+                service.key,
+                id,
+                serviceName(service, t),
+                target?.model ? modelDisplayName(target.model) : t("settings.ai.modelNotSet"),
+              );
+            }}
             checkFact={checkFact}
             renderResult={(profile) => renderResult(profile, service)}
             renderNotice={renderNotice}
@@ -1212,8 +1374,8 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
             services={services}
             statusOf={statusOf}
             onOpen={(key) => {
-              setFocusKeyOf(null);
-              setExpandedServiceKey(key);
+              const target = services.find((each) => each.key === key);
+              openServicePage(key, target ? serviceName(target, t) : undefined, false);
             }}
             onAdd={addService}
             topUpUrl={topUpUrlOf}
@@ -1241,8 +1403,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
           })}
           rechecking={recheckingId === service.key}
           onEnterKey={() => {
-            setExpandedServiceKey(service.key);
-            setFocusKeyOf(service.key);
+            openServicePage(service.key, serviceName(service, t), true);
           }}
           onRecheck={() => void recheckService(service)}
         />

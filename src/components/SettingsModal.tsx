@@ -36,19 +36,29 @@ import {
   type SettingsPane,
 } from "./settings/settings-sections";
 import {
+  createInactiveStackApi,
   frameKeyOf,
-  INACTIVE_STACK_API,
   nextHistory,
-  showSnapshot,
   SettingsStackContext,
   STACK_SCROLLER_ATTR,
-  takeSnapshot,
+  standbySubPageRoute,
+  subPageExtraAncestors,
+  subPageFrameKey,
+  subPageLevelKey,
   UNDER_SHIFT,
-  type ScreenSnapshot,
   type SettingsStackApi,
   type SettingsSubPageEntry,
+  type SettingsSubPageRoute,
   type StackEntry,
 } from "./settings/settings-stack";
+import { isNativeChromeActive } from "../services/native-ios-chrome/core.ts";
+import {
+  createSettingsSwipeGestureBridge,
+  deriveSettingsNavBarPayload,
+  HIDDEN_SETTINGS_NAV_BAR_PAYLOAD,
+  subscribeNativeSettingsNavAction,
+  syncSettingsNavBar,
+} from "../services/native-ios-chrome/settings-nav-bar.ts";
 import { isServicesViewAvailable, type ServicesView } from "./settings/services-views";
 import type { ToolsView } from "./settings/ToolsSettings";
 import { useSettings } from "../hooks/useSettings";
@@ -90,9 +100,8 @@ function screenSlideTrack(el: HTMLElement, travel: number): SpringTrack {
 }
 
 /**
- * Animates a phone settings push or pop on the compositor between the live
- * active `screen` and the leaving/covered `old` layer (either a live sibling
- * frame for root/list/pane or a pre-commit snapshot for same-pane sub-pages).
+ * Animates a phone settings push or pop on the compositor between two live
+ * sibling frames (root, home list, pane, or lifted sub-page — zero `cloneNode`).
  */
 function runStackLayerSpring({
   screen,
@@ -209,16 +218,45 @@ const ROOT_ROW_CLASS =
 const NAV_BUTTON_CLASS =
   "pressable size-7 shrink-0 items-center justify-center rounded-full bg-bg-surface text-text-primary hover:bg-bg-input cursor-pointer touch:size-11";
 
-/** A top-level phone settings screen owned by `SettingsModal` (设置, a home's list, or a pane). */
+/** A phone settings screen owned by `SettingsModal` (设置, a home's list, a pane, or a lifted sub-page). */
 type StackFrameSpec =
   | { readonly key: "root"; readonly kind: "root" }
   | { readonly key: string; readonly kind: "list"; readonly homeId: SettingsHomeId }
-  | { readonly key: string; readonly kind: "pane"; readonly section: SettingsSection; readonly view: SettingsView | undefined };
+  | {
+      readonly key: string;
+      readonly kind: "pane";
+      readonly section: SettingsSection;
+      readonly view: SettingsView | undefined;
+      readonly subPageRoute: SettingsSubPageRoute | null;
+    };
+
+function initialSubPageRoute(
+  section: SettingsSection | undefined,
+  view: SettingsView | undefined,
+  narrow: boolean,
+): SettingsSubPageRoute | null {
+  if (narrow && section === "reading" && view === "passiveVocab") {
+    return { kind: "passiveVocab" };
+  }
+  return null;
+}
+
+function initialResolvedView(
+  section: SettingsSection | undefined,
+  view: SettingsView | undefined,
+  narrow: boolean,
+): SettingsView | undefined {
+  if (narrow && section === "reading" && view === "passiveVocab") {
+    return "aids";
+  }
+  return view;
+}
 
 function frameSpecOf(
   section: SettingsSection | null,
   view: SettingsView | undefined,
   listHome: SettingsHomeId | null,
+  subPageRoute: SettingsSubPageRoute | null,
 ): StackFrameSpec {
   if (section === null) {
     return listHome
@@ -227,13 +265,40 @@ function frameSpecOf(
   }
   if (section === "advanced") return { key: "list:advanced", kind: "list", homeId: "advanced" };
   const pane = paneOf(section, view);
-  const key = `pane:${pane ? `${pane.section}:${pane.view ?? ""}` : `${section}:${view ?? ""}`}`;
-  return { key, kind: "pane", section, view };
+  const paneKey = `pane:${pane ? `${pane.section}:${pane.view ?? ""}` : `${section}:${view ?? ""}`}`;
+  return {
+    key: subPageFrameKey(paneKey, subPageRoute),
+    kind: "pane",
+    section,
+    view,
+    subPageRoute,
+  };
 }
 
-/** A resting standby frame underneath the active level: always 设置 or a home's list. */
-function standbyFrameFromKey(levelKey: string): StackFrameSpec | null {
-  const base = frameKeyOf(levelKey);
+/** A resting standby frame underneath the active level: always live-mounted, never cloned. */
+function standbyFrameOf(
+  activeFrame: StackFrameSpec,
+  parentLevelKey: string | null,
+  fromDrawer: boolean,
+): StackFrameSpec | null {
+  if (!parentLevelKey) return null;
+  if (fromDrawer && parentLevelKey === "root") return null;
+
+  if (activeFrame.kind === "pane" && activeFrame.subPageRoute) {
+    const standbySub = standbySubPageRoute(activeFrame.subPageRoute);
+    if (standbySub === "same-frame") return null;
+    const paneKey = frameKeyOf(activeFrame.key);
+    return {
+      key: subPageFrameKey(paneKey, standbySub),
+      kind: "pane",
+      section: activeFrame.section,
+      view: activeFrame.view,
+      subPageRoute: standbySub,
+    };
+  }
+
+  const base = frameKeyOf(parentLevelKey);
+  if (base === activeFrame.key) return null;
   if (base === "root") return { key: "root", kind: "root" };
   if (base.startsWith("list:")) {
     const homeId = base.slice(5) as SettingsHomeId;
@@ -242,26 +307,17 @@ function standbyFrameFromKey(levelKey: string): StackFrameSpec | null {
   return null;
 }
 
-/** Only these three panes own internal sub-pages (`SettingsSubPageHeader`) that still snapshot before commit. */
-function paneHasInternalSubPages(section: SettingsSection | null, view: SettingsView | undefined): boolean {
-  if (section === "reading") return (view ?? defaultViewOf("reading")) === "aids" || view === "passiveVocab";
-  if (section === "services") {
-    const resolved = view ?? defaultViewOf("services");
-    return resolved === "models" || resolved === "speech";
-  }
-  return false;
-}
-
 /**
  * The phone's level, as a key for the stack's history, and the levels above it
  * by structure: 设置 › a home's list (when the home has several panes) › the
- * pane › a page inside it. A deep link to a pane lands with its list and 设置
- * already under it, so back walks up one level at a time.
+ * pane › a lifted sub-page inside it. A deep link to a pane lands with its
+ * list and 设置 already under it, so back walks up one level at a time.
  */
 function narrowLevelOf(
   section: SettingsSection | null,
   view: SettingsView | undefined,
   listHome: SettingsHomeId | null,
+  subPageRoute: SettingsSubPageRoute | null,
   subPage: SettingsSubPageEntry | null,
 ): { key: string; ancestors: string[] } {
   const root = "root";
@@ -274,6 +330,12 @@ function narrowLevelOf(
   const pane = paneOf(section, view);
   const paneKey = `pane:${pane ? `${pane.section}:${pane.view ?? ""}` : `${section}:${view ?? ""}`}`;
   const above = available && hasPaneList(available) ? [root, `list:${home.id}`] : [root];
+  if (subPageRoute) {
+    return {
+      key: subPageLevelKey(paneKey, subPageRoute),
+      ancestors: [...above, ...subPageExtraAncestors(paneKey, subPageRoute)],
+    };
+  }
   if (subPage) return { key: `${paneKey}/${subPage.id}`, ancestors: [...above, paneKey] };
   return { key: paneKey, ancestors: above };
 }
@@ -290,10 +352,17 @@ export default function SettingsModal({
   const { t, i18n } = useTranslation();
   const isNarrow = useIsNarrow();
   const isMobileShell = useIsMobileShell();
+  const useNativeSettingsBar = isNativeChromeActive();
   const [activeSection, setActiveSection] = useState<SettingsSection | null>(() =>
     initialListHome ? null : initialLevel(initialSection),
   );
-  const [activeView, setActiveView] = useState<SettingsView | undefined>(initialView);
+  const [activeView, setActiveView] = useState<SettingsView | undefined>(() =>
+    initialResolvedView(initialSection, initialView, isNarrowNow()),
+  );
+  // Phone only: lifted sub-page route for 生词辅助 / AI 服务模型 / 自定义语音.
+  const [subPageRoute, setSubPageRoute] = useState<SettingsSubPageRoute | null>(() =>
+    initialSubPageRoute(initialSection, initialView, isNarrowNow()),
+  );
   // Phone only: the home whose list of panes is on screen, while no pane is.
   const [listHome, setListHome] = useState<SettingsHomeId | null>(() => initialListHome ?? null);
   const [drawerCloseInstant, setDrawerCloseInstant] = useState(false);
@@ -304,10 +373,10 @@ export default function SettingsModal({
   const exitingToDrawerRef = useRef(false);
   const lastFocusNonceRef = useRef(0);
   const focusDisplayNamePendingRef = useRef(false);
-  // Phone only: a page inside a pane (a service, a model, 生词辅助), as its
-  // `SettingsSubPageHeader` reported it.
+  // Phone only: sub-page title & back callback as reported by `SettingsSubPageHeader`.
   const [subPage, setSubPageEntry] = useState<SettingsSubPageEntry | null>(null);
-  const stackApi = useMemo<SettingsStackApi>(() => ({ setSubPage: setSubPageEntry }), []);
+  const [settingsSwipeBridge] = useState(() => createSettingsSwipeGestureBridge());
+  const [titleByKey, setTitleByKey] = useState<Record<string, string>>({});
   const screenRef = useRef<HTMLDivElement | null>(null);
   const secondaryFrameRef = useRef<HTMLDivElement | null>(null);
   const secondaryScrollerRef = useRef<HTMLDivElement | null>(null);
@@ -315,18 +384,15 @@ export default function SettingsModal({
   // The screen's width, measured when a swipe back starts, so its frames never read layout.
   const swipeTravelRef = useRef(0);
   const [swipeHostNode, setSwipeHostNode] = useState<HTMLDivElement | null>(null);
-  const underlayRef = useRef<HTMLDivElement>(null);
   const underlayScrimRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
   // Phone-only: frame currently leaving during a cross-frame push/pop animation.
   const [leavingFrame, setLeavingFrame] = useState<StackFrameSpec | null>(null);
   const leavingFrameRef = useRef<StackFrameSpec | null>(null);
-  // The stack's history, per-level scroll positions, and pre-commit snapshot
-  // (used only for same-pane sub-page transitions); see settings-stack.ts.
+  // The stack's history and per-level scroll positions (zero `cloneNode` snapshots).
   const historyRef = useRef<StackEntry[]>([]);
   const scrollTopMapRef = useRef(new Map<string, number>());
   const pendingTapRef = useRef<{ at: number } | null>(null);
-  const pendingSnapshotRef = useRef<{ snapshot: ScreenSnapshot; at: number } | null>(null);
   const swipedBackRef = useRef(false);
   const dragUnderRef = useRef<HTMLElement | null>(null);
   const openedWithRef = useRef<string | null>(null);
@@ -358,7 +424,6 @@ export default function SettingsModal({
   const resetPhoneLayers = useCallback(() => {
     const screen = screenRef.current;
     const secondary = secondaryFrameRef.current;
-    const layer = underlayRef.current;
     const scrim = underlayScrimRef.current;
     drawerSwipeActiveRef.current = false;
     drawerSwipeRoundedRef.current = false;
@@ -381,10 +446,6 @@ export default function SettingsModal({
       secondary.style.boxShadow = "";
       secondary.style.filter = "";
     }
-    if (layer) {
-      delete layer.dataset.place;
-      layer.replaceChildren();
-    }
     if (scrim) {
       scrim.style.transition = "";
       scrim.style.opacity = "0";
@@ -395,7 +456,11 @@ export default function SettingsModal({
   useEffect(() => () => {
     cancelPhoneSprings();
     releaseStackDragging();
-  }, [cancelPhoneSprings, releaseStackDragging]);
+    if (isNativeChromeActive()) {
+      settingsSwipeBridge.cancel(0);
+      void syncSettingsNavBar(HIDDEN_SETTINGS_NAV_BAR_PAYLOAD);
+    }
+  }, [cancelPhoneSprings, releaseStackDragging, settingsSwipeBridge]);
   const [toolsPreview, setToolsPreview] = useState<ToolsPreviewState | null>(null);
   const [passiveVocabPreview, setPassiveVocabPreview] = useState<PassiveVocabPreviewState | null>(null);
   const { settings, loading, refresh, save, saveBulk } = useSettings();
@@ -489,6 +554,9 @@ export default function SettingsModal({
 
         const drawer = getSettingsDrawer();
         drawer?.setRelay({ mode: "dragging", fraction: 0 });
+        if (useNativeSettingsBar) {
+          settingsSwipeBridge.settle(0, 1, 0, false);
+        }
         const settle = runCompositorSpring({
           tracks: [screenSlideTrack(screen, travel), ...(drawer?.relayTracks() ?? [])],
           from: 0,
@@ -507,7 +575,7 @@ export default function SettingsModal({
       setDrawerCloseInstant(false);
       onCloseRef.current("back");
     });
-  }, [cancelPhoneSprings, guarded, holdStackDragging, resetPhoneLayers]);
+  }, [cancelPhoneSprings, guarded, holdStackDragging, resetPhoneLayers, settingsSwipeBridge, useNativeSettingsBar]);
   /**
    * One level back, the same from every way of asking — the nav bar's round
    * button, Escape, the left-edge swipe and Android's back key (which replays
@@ -521,37 +589,26 @@ export default function SettingsModal({
   useEffect(() => {
     subPageRef.current = subPage;
   }, [subPage]);
-  /**
-   * Capture a pre-commit DOM snapshot for sub-page transitions inside one pane
-   * (service, model, 生词辅助, custom voice), where parent and sub-page share
-   * a component instance. The three modal-owned levels never call this.
-   */
-  const captureSubPageSnapshot = useCallback(() => {
-    const screen = screenRef.current;
-    if (!screen || !isNarrowNow()) return;
-    const scroller = scrollerRef.current;
-    if (scroller) scrollTopMapRef.current.set(narrowKeyRef.current, scroller.scrollTop);
-    pendingSnapshotRef.current = { snapshot: takeSnapshot(screen), at: performance.now() };
-  }, []);
-  const handleSubPageClickCapture = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    const target = event.target;
-    if (!(target instanceof Element)) return;
-    const button = target.closest("button");
-    if (!button || button.disabled) return;
-    const role = button.getAttribute("role");
-    if (role === "switch" || role === "radio" || role === "checkbox" || role === "tab" || role === "option") return;
-    captureSubPageSnapshot();
-  }, [captureSubPageSnapshot]);
-  /** Record the live frame leaving on a modal-owned level change (zero `cloneNode`). */
-  const prepareFrameTransition = useCallback(() => {
+  /** Record the live frame leaving on a stack level change (zero `cloneNode`). */
+  const prepareFrameTransition = useCallback((animate = true) => {
     if (!isNarrowNow()) return;
     const scroller = scrollerRef.current;
     if (scroller) scrollTopMapRef.current.set(narrowKeyRef.current, scroller.scrollTop);
-    pendingSnapshotRef.current = null;
-    pendingTapRef.current = { at: performance.now() };
-    if (!swipedBackRef.current && !prefersReducedMotion()) {
+    pendingTapRef.current = animate ? { at: performance.now() } : null;
+    if (animate && !swipedBackRef.current && !prefersReducedMotion()) {
       setLeavingFrame(activeFrameRef.current);
     }
+  }, []);
+  const navigateSubPage = useCallback((next: SettingsSubPageRoute | null, options?: { animate?: boolean }) => {
+    guarded(() => {
+      prepareFrameTransition(options?.animate ?? true);
+      setSubPageRoute(next);
+      if (next === null) setSubPageEntry(null);
+    });
+  }, [guarded, prepareFrameTransition]);
+  const replaceSubPage = useCallback((next: SettingsSubPageRoute | null) => {
+    setSubPageRoute(next);
+    if (next === null) setSubPageEntry(null);
   }, []);
   const stepBack = useCallback(() => {
     const dismiss = previewDismissRef.current;
@@ -560,14 +617,13 @@ export default function SettingsModal({
     if (dismiss) {
       dismiss();
     } else if (back) {
-      if (!swipedBackRef.current && !prefersReducedMotion()) captureSubPageSnapshot();
       back();
     } else if (popLevel) {
       popLevel();
     } else {
       requestClose();
     }
-  }, [captureSubPageSnapshot, requestClose]);
+  }, [requestClose]);
 
   // 120Hz Left-Edge Swipe-Back on the phone settings stack:
   // - Uses `HorizontalSwipeController` (`IDLE -> PENDING -> HORIZONTAL | VERTICAL`)
@@ -605,7 +661,6 @@ export default function SettingsModal({
     }
 
     const secondary = secondaryFrameRef.current;
-    const layer = underlayRef.current;
     const scrim = underlayScrimRef.current;
     if (clamped <= 0 && !moving) {
       dragUnderRef.current = null;
@@ -615,10 +670,6 @@ export default function SettingsModal({
         secondary.style.willChange = "";
         secondary.style.transition = "";
       }
-      if (layer) {
-        delete layer.dataset.place;
-        layer.replaceChildren();
-      }
       if (scrim) {
         scrim.style.opacity = "0";
         scrim.style.zIndex = "";
@@ -627,22 +678,12 @@ export default function SettingsModal({
     }
     if (!dragUnderRef.current) {
       const history = historyRef.current;
-      const topEntry = history.length > 0 ? history[history.length - 1] : null;
       const belowEntry = history.length > 1 ? history[history.length - 2] : null;
-      if (!topEntry || !belowEntry) return;
-      if (frameKeyOf(belowEntry.key) === frameKeyOf(topEntry.key)) {
-        // Sub-page inside the same pane: reveal the snapshot captured before push.
-        if (!layer || !belowEntry.snapshot) return;
-        layer.dataset.place = "under";
-        dragUnderRef.current = showSnapshot(layer, belowEntry.snapshot);
-      } else {
-        // Modal-owned level underneath: reveal the live mounted sibling frame.
-        if (!secondary) return;
-        secondary.dataset.place = "under";
-        const secScroller = secondaryScrollerRef.current;
-        if (secScroller) secScroller.scrollTop = scrollTopMapRef.current.get(belowEntry.key) ?? 0;
-        dragUnderRef.current = secondary;
-      }
+      if (!secondary) return;
+      secondary.dataset.place = "under";
+      const secScroller = secondaryScrollerRef.current;
+      if (secScroller && belowEntry) secScroller.scrollTop = scrollTopMapRef.current.get(belowEntry.key) ?? 0;
+      dragUnderRef.current = secondary;
     }
     const underShift = -UNDER_SHIFT * (1 - clamped) * 100;
     dragUnderRef.current.style.transition = "none";
@@ -678,10 +719,13 @@ export default function SettingsModal({
     let lastTouchEndAt = 0;
     let swallowClickUntil = 0;
     let pendingBackFinish: (() => void) | null = null;
+    let swipePointerTrusted = true;
+    let nativeSwipeLocked = false;
 
     const startSwipeSettle = (targetBack: boolean, releaseVelocityPxPerSec: number) => {
       swipeSettleRef.current?.stop();
       swipeSettleRef.current = null;
+      nativeSwipeLocked = false;
       const target = targetBack ? 1 : 0;
       const finish = () => {
         pendingBackFinish = null;
@@ -700,16 +744,23 @@ export default function SettingsModal({
         }
       };
 
+      const pos = liveSwipeFractionRef.current;
+      const travelWidth = swipeTravelRef.current || window.innerWidth || 393;
+      const vel = releaseVelocityPxPerSec / Math.max(1, travelWidth);
+
       if (prefersReducedMotion()) {
+        if (useNativeSettingsBar) {
+          settingsSwipeBridge.settle(pos, target, vel, true);
+        }
         finish();
         return;
       }
 
       holdStackDragging();
-      const pos = liveSwipeFractionRef.current;
-      const travelWidth = swipeTravelRef.current || window.innerWidth || 393;
-      const vel = releaseVelocityPxPerSec / Math.max(1, travelWidth);
       if (targetBack) pendingBackFinish = finish;
+      if (useNativeSettingsBar) {
+        settingsSwipeBridge.settle(pos, target, vel, false);
+      }
 
       // Sets up the layers (rounded edge and relay, or the page underneath) at
       // the release point; the compositor animates them from there.
@@ -749,8 +800,10 @@ export default function SettingsModal({
       swipeSettleRef.current = settle.running() ? settle : null;
     };
 
-    const canStartSwipeBack = (input: SwipePointInput, target: EventTarget | null): boolean => {
+    const canStartSwipeBack = (input: SwipePointInput, target: EventTarget | null, isTrusted: boolean): boolean => {
       swallowClickUntil = 0;
+      swipePointerTrusted = isTrusted;
+      nativeSwipeLocked = false;
       if (target instanceof Element) {
         if (target.closest(SWIPE_BACK_IGNORE_SELECTOR)) return false;
         if (!screenRef.current?.contains(target) && target !== edgeStripRef.current) return false;
@@ -768,12 +821,22 @@ export default function SettingsModal({
         }
         pendingBackFinish = null;
         measureWidth();
-        return swipe.begin(input, {
+        const accepted = swipe.begin(input, {
           baseFraction: liveSwipeFractionRef.current,
           allowBothDirections: true,
           rightOnly: true,
           horizontalDominance: SWIPE_HORIZONTAL_DOMINANCE,
         });
+        if (accepted && useNativeSettingsBar) {
+          nativeSwipeLocked = true;
+          settingsSwipeBridge.lock(
+            liveSwipeFractionRef.current,
+            input.x,
+            swipeTravelRef.current || window.innerWidth || 393,
+            isTrusted,
+          );
+        }
+        return accepted;
       }
 
       if (input.x >= SETTINGS_BACK_EDGE_ZONE_PX) return false;
@@ -792,6 +855,19 @@ export default function SettingsModal({
       stackSettleRef.current?.stop();
       stackSettleRef.current = null;
       holdStackDragging();
+      if (useNativeSettingsBar) {
+        if (!nativeSwipeLocked) {
+          nativeSwipeLocked = true;
+          settingsSwipeBridge.lock(
+            result.fraction,
+            input.x,
+            swipeTravelRef.current || window.innerWidth || 393,
+            swipePointerTrusted,
+          );
+        } else {
+          settingsSwipeBridge.progress(result.fraction);
+        }
+      }
       paintSwipeBackFrame(result.fraction, true);
       return true;
     };
@@ -843,6 +919,7 @@ export default function SettingsModal({
       const accepted = canStartSwipeBack(
         { id: touch.identifier, x: touch.clientX, y: touch.clientY },
         event.target,
+        event.isTrusted,
       );
       if (!accepted) return;
       activeTouchId = touch.identifier;
@@ -875,7 +952,7 @@ export default function SettingsModal({
 
     const onPointerDown = (event: PointerEvent) => {
       if (event.pointerType !== "touch" || shouldSkipPointer(event)) return;
-      canStartSwipeBack({ id: event.pointerId, x: event.clientX, y: event.clientY }, event.target);
+      canStartSwipeBack({ id: event.pointerId, x: event.clientX, y: event.clientY }, event.target, event.isTrusted);
     };
     const onPointerMove = (event: PointerEvent) => {
       if (shouldSkipPointer(event) || swipe.getActiveId() !== event.pointerId) return;
@@ -929,7 +1006,7 @@ export default function SettingsModal({
       window.removeEventListener("resize", measureWidth);
       resetPhoneLayers();
     };
-  }, [holdStackDragging, paintSwipeBackFrame, resetPhoneLayers, swipeBackCtrl, swipeBackEnabled, swipeHostNode]);
+  }, [holdStackDragging, paintSwipeBackFrame, resetPhoneLayers, settingsSwipeBridge, swipeBackCtrl, swipeBackEnabled, swipeHostNode, useNativeSettingsBar]);
 
   const narrowModalRef = useCallback((node: HTMLDivElement | null) => {
     modalRef.current = node;
@@ -937,11 +1014,17 @@ export default function SettingsModal({
   }, []);
   /** Open a pane — a home's entry, a tab, a row of 高级. Guarded like any other navigation. */
   const requestPane = (target: { section: SettingsSection; view?: SettingsView }) => {
-    if (target.section === activeSection && (target.view ?? defaultViewOf(target.section)) === (activeView ?? defaultViewOf(target.section))) return;
+    if (
+      !subPageRoute
+      && target.section === activeSection
+      && (target.view ?? defaultViewOf(target.section)) === (activeView ?? defaultViewOf(target.section))
+    ) return;
     guarded(() => {
       prepareFrameTransition();
       setActiveSection(target.section);
       setActiveView(target.view);
+      setSubPageRoute(null);
+      setSubPageEntry(null);
       setListHome(null);
     });
   };
@@ -951,6 +1034,8 @@ export default function SettingsModal({
       prepareFrameTransition();
       setActiveSection(null);
       setActiveView(undefined);
+      setSubPageRoute(null);
+      setSubPageEntry(null);
       setListHome(null);
     });
   }, [guarded, prepareFrameTransition]);
@@ -966,6 +1051,8 @@ export default function SettingsModal({
         setListHome(home);
       }
       setActiveView(undefined);
+      setSubPageRoute(null);
+      setSubPageEntry(null);
     });
   }, [guarded, prepareFrameTransition]);
 
@@ -975,6 +1062,8 @@ export default function SettingsModal({
       prepareFrameTransition();
       setActiveSection("advanced");
       setActiveView(undefined);
+      setSubPageRoute(null);
+      setSubPageEntry(null);
     });
   }, [guarded, prepareFrameTransition]);
 
@@ -992,16 +1081,19 @@ export default function SettingsModal({
 
   useEffect(() => {
     if (!open) return;
+    const narrow = isNarrowNow();
     setActiveSection(initialListHome ? null : initialLevel(initialSection));
+    setSubPageRoute(initialSubPageRoute(initialSection, initialView, narrow));
+    setSubPageEntry(null);
     setListHome(initialListHome ?? null);
     setLeavingFrame(null);
     setDrawerCloseInstant(false);
     exitingToDrawerRef.current = false;
-  }, [open, initialSection, initialListHome]);
+  }, [open, initialSection, initialView, initialListHome]);
 
   useEffect(() => {
-    if (open) setActiveView(initialView);
-  }, [open, initialView]);
+    if (open) setActiveView(initialResolvedView(initialSection, initialView, isNarrowNow()));
+  }, [open, initialSection, initialView]);
 
   useEffect(() => {
     if (!open || activeSection !== "tools") setToolsPreview(null);
@@ -1167,30 +1259,167 @@ export default function SettingsModal({
 
   // The phone's stack: which level is on screen, named so that the history
   // can tell a step forward from a step back (settings-stack.ts).
-  const narrowLevel = narrowLevelOf(activeSection, activeView, listHome, subPage);
+  const narrowLevel = narrowLevelOf(activeSection, activeView, listHome, subPageRoute, subPage);
   const narrowKey = narrowLevel.key;
   const narrowAncestors = narrowLevel.ancestors;
   const isDeepSubPage = isDeepNarrowSettingsLevel(narrowAncestors);
-  const activeFrame = frameSpecOf(activeSection, activeView, listHome);
+  const activeFrame = frameSpecOf(activeSection, activeView, listHome, subPageRoute);
   const parentLevelKey = narrowAncestors.length > 0 ? narrowAncestors[narrowAncestors.length - 1] : null;
-  const standbyFrame =
-    parentLevelKey &&
-    !(fromDrawer && parentLevelKey === "root") &&
-    frameKeyOf(parentLevelKey) !== activeFrame.key
-      ? standbyFrameFromKey(parentLevelKey)
-      : null;
+  const standbyFrame = standbyFrameOf(activeFrame, parentLevelKey, fromDrawer);
   const secondaryFrame =
     leavingFrame && leavingFrame.key !== activeFrame.key ? leavingFrame : standbyFrame;
+
+  const activeFrameKeyRef = useRef(activeFrame.key);
+  const activeFrameSubPage = activeFrame.kind === "pane" ? activeFrame.subPageRoute : null;
+  const activeStackApi = useMemo<SettingsStackApi>(() => {
+    const ownedKey = activeFrame.key;
+    return {
+      isActive: true,
+      subPageRoute: activeFrameSubPage,
+      navigateSubPage,
+      replaceSubPage,
+      setSubPage: (entry) => {
+        if (activeFrameKeyRef.current !== ownedKey) return;
+        setSubPageEntry(entry);
+      },
+    };
+  }, [activeFrame.key, activeFrameSubPage, navigateSubPage, replaceSubPage]);
+
+  const secondaryFrameSubPage = secondaryFrame?.kind === "pane" ? secondaryFrame.subPageRoute : null;
+  const secondaryStackApi = createInactiveStackApi(secondaryFrameSubPage);
+
+  // Derive localized titles before the presence early-return so the native
+  // Settings nav bar stays in sync on open, close, and every stack transition.
+  const homes = availableHomes(isPaneAvailable);
+  const isMobileTouchBindingsPane = (pane: SettingsPane): boolean =>
+    isMobileShell && pane.section === "tools" && pane.view === "bindings";
+  const paneLabel = (pane: SettingsPane): string => {
+    if (isMobileTouchBindingsPane(pane)) {
+      return i18n.language.toLowerCase().startsWith("zh") ? "触控与手势" : "Touch & gestures";
+    }
+    return t(pane.labelKey);
+  };
+  const titleOfFrameSpec = (spec: StackFrameSpec): string => {
+    if (spec.kind === "root") return t("settings.title");
+    if (spec.kind === "list") {
+      const listOf = homes.find((home) => home.id === spec.homeId) ?? null;
+      return listOf ? t(listOf.labelKey) : t("settings.title");
+    }
+    if (spec.subPageRoute) {
+      switch (spec.subPageRoute.kind) {
+        case "passiveVocab":
+          return t("settings.passiveVocab.title");
+        case "speechCustom":
+          return t("settings.speech.custom.section");
+        case "aiService":
+          return spec.subPageRoute.title ?? titleByKey[spec.key] ?? t("settings.services.views.models");
+        case "aiModel":
+          return spec.subPageRoute.title ?? titleByKey[spec.key] ?? t("settings.ai.modelNotSet");
+        case "aiConnect":
+          return titleByKey[spec.key] ?? t("settings.models.addService");
+      }
+    }
+    const paneHome = homes.find((home) => home.id === homeOf(spec.section, spec.view).id) ?? null;
+    const framePane = paneOf(spec.section, spec.view);
+    return paneHome
+      ? hasPaneList(paneHome) && framePane ? paneLabel(framePane) : t(paneHome.labelKey)
+      : t("settings.title");
+  };
+
+  const activeFrameTitle = subPage ? subPage.title : titleOfFrameSpec(activeFrame);
+  const previousFrameTitle: string | null = (() => {
+    if (!parentLevelKey) return null;
+    if (standbyFrame) return titleOfFrameSpec(standbyFrame);
+    const cached = titleByKey[parentLevelKey];
+    if (cached) return cached;
+    if (parentLevelKey === "root") return t("settings.title");
+    if (parentLevelKey.startsWith("list:")) {
+      const home = homes.find((candidate) => candidate.id === parentLevelKey.slice(5));
+      return home ? t(home.labelKey) : t("settings.title");
+    }
+    return null;
+  })();
+
   useLayoutEffect(() => {
+    activeFrameKeyRef.current = activeFrame.key;
     narrowKeyRef.current = narrowKey;
     activeFrameRef.current = activeFrame;
     leavingFrameRef.current = leavingFrame;
   });
   useLayoutEffect(() => {
-    const atDrawerChild = open && isNarrow && fromDrawer && narrowAncestors.length === 1 && !subPage;
+    if (!open || !isNarrow || !activeFrameTitle) return;
+    setTitleByKey((current) => (
+      current[narrowKey] === activeFrameTitle
+        ? current
+        : { ...current, [narrowKey]: activeFrameTitle }
+    ));
+  }, [activeFrameTitle, isNarrow, narrowKey, open]);
+  useLayoutEffect(() => {
+    const atDrawerChild = open && isNarrow && fromDrawer && narrowAncestors.length === 1 && !subPage && !subPageRoute;
     isAtDrawerChildRef.current = atDrawerChild;
     if (!atDrawerChild) drawerSwipeActiveRef.current = false;
-  }, [open, isNarrow, fromDrawer, narrowAncestors.length, subPage]);
+  }, [open, isNarrow, fromDrawer, narrowAncestors.length, subPage, subPageRoute]);
+
+  // N8: Keep the native iOS Settings Liquid Glass top bar synced across all
+  // stack levels and handle native Back / Close-to-Home button taps.
+  const narrowAncestorCount = narrowAncestors.length;
+  const hasActiveSubPage = Boolean(subPage || subPageRoute);
+  useLayoutEffect(() => {
+    if (!useNativeSettingsBar) return;
+    const payload = deriveSettingsNavBarPayload({
+      open,
+      isNarrow,
+      fromDrawer,
+      currentTitle: activeFrameTitle,
+      previousTitle: previousFrameTitle,
+      ancestorCount: narrowAncestorCount,
+      hasSubPage: hasActiveSubPage,
+    });
+    void syncSettingsNavBar(payload);
+    if (!payload.visible) {
+      settingsSwipeBridge.cancel(0);
+    }
+  }, [
+    activeFrameTitle,
+    fromDrawer,
+    hasActiveSubPage,
+    isNarrow,
+    narrowAncestorCount,
+    open,
+    previousFrameTitle,
+    settingsSwipeBridge,
+    useNativeSettingsBar,
+  ]);
+
+  const atNarrowRootRef = useRef(false);
+  const requestCloseRef = useRef(requestClose);
+  const requestCloseToHomeRef = useRef(requestCloseToHome);
+  useLayoutEffect(() => {
+    atNarrowRootRef.current = activeSection === null && listHome === null && !subPageRoute && !subPage;
+    requestCloseRef.current = requestClose;
+    requestCloseToHomeRef.current = requestCloseToHome;
+  });
+  useEffect(() => {
+    if (!useNativeSettingsBar || !open || !isNarrow) return;
+    return subscribeNativeSettingsNavAction((event) => {
+      if (event.action === "closeToHome") {
+        requestCloseToHomeRef.current();
+      } else if (atNarrowRootRef.current) {
+        requestCloseRef.current();
+      } else {
+        stepBackRef.current();
+      }
+    });
+  }, [isNarrow, open, useNativeSettingsBar]);
+
+  // If a swipe-back was blocked by `UnsavedFormsContext`, snap the native bar
+  // cleanly back to the current screen's title.
+  useEffect(() => {
+    if (useNativeSettingsBar && formGuard) {
+      settingsSwipeBridge.cancel(0);
+    }
+  }, [formGuard, settingsSwipeBridge, useNativeSettingsBar]);
+
   useLayoutEffect(() => {
     if (!open || !isNarrow || !fromDrawer) return;
     const screen = screenRef.current;
@@ -1225,6 +1454,9 @@ export default function SettingsModal({
     screen.style.boxShadow = "var(--shadow-context)";
     const drawer = getSettingsDrawer();
     drawer?.setRelay({ mode: "dragging", fraction: 1 });
+    if (useNativeSettingsBar) {
+      settingsSwipeBridge.settle(1, 0, 0, false);
+    }
     const settle = runCompositorSpring({
       tracks: [screenSlideTrack(screen, travel), ...(drawer?.relayTracks() ?? [])],
       from: 1,
@@ -1247,25 +1479,22 @@ export default function SettingsModal({
       }
       releaseStackDragging();
     };
-  }, [cancelPhoneSprings, holdStackDragging, open, isNarrow, fromDrawer, initialSection, initialView, initialListHome, releaseStackDragging]);
+  }, [cancelPhoneSprings, holdStackDragging, open, isNarrow, fromDrawer, initialSection, initialView, initialListHome, releaseStackDragging, settingsSwipeBridge, useNativeSettingsBar]);
   useLayoutEffect(() => {
     if (!open || !isNarrow) {
       openedWithRef.current = null;
       pendingTapRef.current = null;
-      pendingSnapshotRef.current = null;
       scrollTopMapRef.current.clear();
+      setTitleByKey((current) => (Object.keys(current).length === 0 ? current : {}));
       if (leavingFrameRef.current) setLeavingFrame(null);
       return;
     }
     const now = performance.now();
     const pendingTap = pendingTapRef.current;
     pendingTapRef.current = null;
-    const pendingSnap = pendingSnapshotRef.current;
-    pendingSnapshotRef.current = null;
     const swiped = swipedBackRef.current;
     swipedBackRef.current = false;
     const freshTap = pendingTap !== null && now - pendingTap.at < 1500;
-    const freshSnap = pendingSnap !== null && now - pendingSnap.at < 1500;
     // A new way in (opening, or a link while open): the stack starts again
     // from where it lands.
     const way = `${initialSection ?? ""}|${initialView ?? ""}|${initialListHome ?? ""}`;
@@ -1277,61 +1506,46 @@ export default function SettingsModal({
     }
     const before = historyRef.current;
     const prevKey = before.length > 0 ? before[before.length - 1].key : null;
-    const { history, direction } = nextHistory(before, narrowKey, narrowAncestors, freshTap || freshSnap || swiped);
-    const sameFrame = prevKey !== null && frameKeyOf(prevKey) === frameKeyOf(narrowKey);
-    // Only a same-pane sub-page push stores a snapshot for swipe-back; the
-    // three modal-owned levels keep their previous frame live-mounted instead.
-    if (direction === "push" && sameFrame && pendingSnap) {
-      history[history.length - 2].snapshot = pendingSnap.snapshot;
-    }
+    const { history, direction } = nextHistory(before, narrowKey, narrowAncestors, freshTap || swiped);
     historyRef.current = history;
     // A page pushed starts at its top; a page come back to is where it was left.
     const top = history[history.length - 1];
     const cameBack = before.some((entry) => entry.key === top.key);
     const scroller = scrollerRef.current;
     if (scroller) {
-      const targetTop = cameBack
-        ? top.snapshot?.scrollTop ?? scrollTopMapRef.current.get(top.key) ?? 0
-        : 0;
+      const targetTop = cameBack ? scrollTopMapRef.current.get(top.key) ?? 0 : 0;
       scroller.scrollTop = targetTop;
       scrollTopMapRef.current.set(top.key, targetTop);
     }
     const screen = screenRef.current;
     const secondary = secondaryFrameRef.current;
-    const layer = underlayRef.current;
     const scrim = underlayScrimRef.current;
     // Moving a keyed frame in the DOM (pop/push reorder) resets its scrollTop; restore it before paint.
-    if (secondary && prevKey && !sameFrame) {
+    if (secondary && prevKey) {
       const secScroller = secondaryScrollerRef.current;
       if (secScroller) secScroller.scrollTop = scrollTopMapRef.current.get(prevKey) ?? 0;
     }
-    if (direction && !swiped && screen && !prefersReducedMotion()) {
+    if (direction && !swiped && screen && !prefersReducedMotion() && freshTap && secondary) {
       const isPush = direction === "push";
-      const useSnapshot = sameFrame && freshSnap && layer;
-      const useLiveFrame = !sameFrame && freshTap && secondary;
-      if (useSnapshot || useLiveFrame) {
-        cancelPhoneSprings();
-        holdStackDragging();
-        const old = useSnapshot ? showSnapshot(layer, pendingSnap.snapshot) : secondary!;
-        const host = useSnapshot ? layer : secondary!;
-        const travel = screen.offsetWidth || window.innerWidth || 393;
-        swipeTravelRef.current = travel;
-        const settle = runStackLayerSpring({
-          screen,
-          old,
-          host,
-          scrim,
-          travel,
-          isPush,
-          onFinish: () => {
-            stackSettleRef.current = null;
-            resetPhoneLayers();
-            if (!useSnapshot) setLeavingFrame(null);
-          },
-        });
-        stackSettleRef.current = settle.running() ? settle : null;
-        return;
-      }
+      cancelPhoneSprings();
+      holdStackDragging();
+      const travel = screen.offsetWidth || window.innerWidth || 393;
+      swipeTravelRef.current = travel;
+      const settle = runStackLayerSpring({
+        screen,
+        old: secondary,
+        host: secondary,
+        scrim,
+        travel,
+        isPush,
+        onFinish: () => {
+          stackSettleRef.current = null;
+          resetPhoneLayers();
+          setLeavingFrame(null);
+        },
+      });
+      stackSettleRef.current = settle.running() ? settle : null;
+      return;
     }
     if (leavingFrameRef.current) setLeavingFrame(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the level; the ancestors follow from it
@@ -1340,11 +1554,6 @@ export default function SettingsModal({
   const presence = usePresence(open);
   if (!presence.mounted) return null;
 
-  // One list of homes for both surfaces — the desktop sidebar and the phone's
-  // root list — read off `settings-sections`, so an entry cannot exist on one
-  // and be missing from the other. What stays here is the translation and the
-  // platform question.
-  const homes = availableHomes(isPaneAvailable);
   // Above `md:` there is always a pane; the root list is the narrow layout's
   // alone, so the desktop dialog keeps opening on 通用 with nothing asked for.
   const desktopSection: SettingsSection = activeSection ?? "general";
@@ -1372,16 +1581,6 @@ export default function SettingsModal({
       options={currentHome.panes.map((pane) => ({ value: paneKey(pane), label: t(pane.labelKey) }))}
     />
   ) : null;
-
-  const isMobileTouchBindingsPane = (pane: SettingsPane): boolean =>
-    isMobileShell && pane.section === "tools" && pane.view === "bindings";
-
-  const paneLabel = (pane: SettingsPane): string => {
-    if (isMobileTouchBindingsPane(pane)) {
-      return i18n.language.toLowerCase().startsWith("zh") ? "触控与手势" : "Touch & gestures";
-    }
-    return t(pane.labelKey);
-  };
 
   const paneSubtitle = (pane: SettingsPane): string | null => {
     if (isMobileTouchBindingsPane(pane)) {
@@ -1588,17 +1787,13 @@ export default function SettingsModal({
       const paneHome = spec.kind === "pane"
         ? homes.find((home) => home.id === homeOf(spec.section, spec.view).id) ?? null
         : null;
-      const framePane = spec.kind === "pane" ? paneOf(spec.section, spec.view) : undefined;
-      // Each level is titled with its own name: a pane reached through its
-      // home's list with the pane's, a one-pane home with the home's.
-      const frameTitle = isActive && subPage
-        ? subPage.title
-        : listOf
-          ? t(listOf.labelKey)
-          : paneHome
-            ? hasPaneList(paneHome) && framePane ? paneLabel(framePane) : t(paneHome.labelKey)
-            : t("settings.title");
-      const frameDeep = isActive ? isDeepSubPage : Boolean(paneHome && hasPaneList(paneHome));
+      const frameTitle = isActive ? activeFrameTitle : titleOfFrameSpec(spec);
+      const frameDeep = isActive
+        ? isDeepSubPage
+        : Boolean(
+            spec.kind === "pane"
+            && (spec.subPageRoute !== null || (paneHome && hasPaneList(paneHome))),
+          );
 
       return (
         <div
@@ -1612,37 +1807,39 @@ export default function SettingsModal({
               : "phone-drawer-settings-underlay pointer-events-none invisible absolute inset-0 z-0 flex flex-col overflow-hidden bg-bg-page pl-safe-left pr-safe-right data-[place=under]:visible data-[place=over]:visible data-[place=over]:z-20"
           }
         >
-          <SettingsStackContext.Provider value={isActive ? stackApi : INACTIVE_STACK_API}>
-            {/* Nav bar: the round back button, then this level's title on the left. */}
-            <div className="relative z-10 shrink-0 pt-safe-top">
-              <div className="flex items-center gap-2 px-3 pb-2.5 pt-1">
-                <button
-                  type="button"
-                  data-haptic="select"
-                  onClick={isActive ? (atRoot ? requestClose : stepBack) : undefined}
-                  aria-label={atRoot ? t("common.close") : t("common.back")}
-                  title={atRoot ? t("common.close") : t("common.back")}
-                  data-settings-back={isActive ? "" : undefined}
-                  className={`${NAV_BUTTON_CLASS} ${atRoot ? "hidden touch:flex" : "flex"}`}
-                >
-                  <ChevronLeft className="size-4 touch:size-[22px]" />
-                </button>
-                <h2 className="min-w-0 flex-1 truncate pl-1 text-title font-semibold tracking-[-0.3px] text-text-primary touch:text-headline">
-                  {frameTitle}
-                </h2>
-                <button
-                  type="button"
-                  data-haptic="select"
-                  onClick={isActive ? requestCloseToHome : undefined}
-                  aria-label={t("common.close")}
-                  title={t("common.close")}
-                  data-settings-close-home={isActive && frameDeep ? "" : undefined}
-                  className={`${NAV_BUTTON_CLASS} flex ${frameDeep ? "" : "touch:hidden"}`}
-                >
-                  <X className="size-4 touch:size-5" />
-                </button>
+          <SettingsStackContext.Provider value={isActive ? activeStackApi : secondaryStackApi}>
+            {/* Web nav bar: hidden on iOS where N8 renders the fixed native Liquid Glass top bar. */}
+            {!useNativeSettingsBar && (
+              <div className="relative z-10 shrink-0 pt-safe-top">
+                <div className="flex items-center gap-2 px-3 pb-2.5 pt-1">
+                  <button
+                    type="button"
+                    data-haptic="select"
+                    onClick={isActive ? (atRoot ? requestClose : stepBack) : undefined}
+                    aria-label={atRoot ? t("common.close") : t("common.back")}
+                    title={atRoot ? t("common.close") : t("common.back")}
+                    data-settings-back={isActive ? "" : undefined}
+                    className={`${NAV_BUTTON_CLASS} ${atRoot ? "hidden touch:flex" : "flex"}`}
+                  >
+                    <ChevronLeft className="size-4 touch:size-[22px]" />
+                  </button>
+                  <h2 className="min-w-0 flex-1 truncate pl-1 text-title font-semibold tracking-[-0.3px] text-text-primary touch:text-headline">
+                    {frameTitle}
+                  </h2>
+                  <button
+                    type="button"
+                    data-haptic="select"
+                    onClick={isActive ? requestCloseToHome : undefined}
+                    aria-label={t("common.close")}
+                    title={t("common.close")}
+                    data-settings-close-home={isActive && frameDeep ? "" : undefined}
+                    className={`${NAV_BUTTON_CLASS} flex ${frameDeep ? "" : "touch:hidden"}`}
+                  >
+                    <X className="size-4 touch:size-5" />
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
 
             {/* `touch-pan-y` (here and on the screen) leaves sideways drags to
                 the edge swipe: left to the browser, a drag that starts with a
@@ -1664,7 +1861,11 @@ export default function SettingsModal({
                   ? (event) => { scrollTopMapRef.current.set(narrowKey, event.currentTarget.scrollTop); }
                   : undefined
               }
-              className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden pb-[calc(var(--spacing-safe-bottom)+1.5rem)]"
+              className={`min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden pb-[calc(var(--spacing-safe-bottom)+1.5rem)] ${
+                useNativeSettingsBar
+                  ? "pt-[max(var(--native-settings-topbar-clearance,0px),calc(var(--spacing-safe-top)+3.25rem))]"
+                  : ""
+              }`}
             >
               {atRoot ? (
                 <div className="px-4 pt-3.5">
@@ -1677,14 +1878,7 @@ export default function SettingsModal({
               ) : listOf ? (
                 <div className="px-4 pt-3.5">{paneList(listOf, isActive)}</div>
               ) : spec.kind === "pane" ? (
-                <div
-                  className="settings-pane px-4"
-                  onClickCapture={
-                    isActive && paneHasInternalSubPages(spec.section, spec.view)
-                      ? handleSubPageClickCapture
-                      : undefined
-                  }
-                >
+                <div className="settings-pane px-4">
                   {renderContent(spec.section, spec.view, isActive)}
                 </div>
               ) : null}
@@ -1724,14 +1918,6 @@ export default function SettingsModal({
             className="absolute bottom-0 left-0 top-[calc(var(--spacing-safe-top)+3.5rem)] z-10 hidden touch-none touch:block"
           />
 
-          {/* Snapshot layer used ONLY for same-pane sub-page transitions
-              (service, model, 生词辅助, custom voice), after the live frames. */}
-          <div
-            ref={underlayRef}
-            aria-hidden="true"
-            inert
-            className="phone-drawer-settings-underlay pointer-events-none absolute inset-0 z-0 flex flex-col overflow-hidden pl-safe-left pr-safe-right data-[place=over]:z-20"
-          />
           {/* Compositor-only dimming scrim for stack push/pop/swipe-back (zero `filter: brightness`). */}
           <div
             ref={underlayScrimRef}

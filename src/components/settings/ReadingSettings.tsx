@@ -1,6 +1,6 @@
 import { createSettingsSaveFeedback, runSettingsSave } from "./settings-save-feedback";
 import { Presence } from "../presence";
-import { useCallback, useState, useEffect, useRef } from "react";
+import { useCallback, useContext, useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, ChevronRight, Download, Minus, Plus, RotateCcw, Trash2 } from "../icons.ts";
 import { invoke } from "@tauri-apps/api/core";
@@ -60,6 +60,7 @@ import { parsePreglossDensity, type PreglossDensity } from "../pregloss";
 import { SENTENCE_GLOSS_ENABLED_SETTING_KEY, SENTENCE_GLOSS_JOB_ID } from "../sentence-gloss";
 import { SETTINGS_ROW, ROW_CONTROL_WIDTH, type SettingsProps } from "./types";
 import Row, { SettingsGroup } from "./SettingsRow";
+import { SettingsStackContext } from "./settings-stack";
 import DisclosureSummary from "../ui/Disclosure";
 import { setAutoAnalysisJobEnabled } from "./auto-analysis-switch";
 import Chip from "../ui/Chip";
@@ -211,8 +212,16 @@ export default function ReadingSettings({
   onSubPageChange,
 }: ReadingSettingsProps) {
   const { t } = useTranslation();
+  const stack = useContext(SettingsStackContext);
   const tab = readingTabOf(initialView);
-  const [subPage, setSubPage] = useState<"passiveVocab" | null>(initialView === "passiveVocab" ? "passiveVocab" : null);
+  const [localSubPage, setLocalSubPage] = useState<"passiveVocab" | null>(initialView === "passiveVocab" ? "passiveVocab" : null);
+  const subPage: "passiveVocab" | null = stack
+    ? (stack.subPageRoute?.kind === "passiveVocab" ? "passiveVocab" : null)
+    : localSubPage;
+  const setSubPage = useCallback((next: "passiveVocab" | null) => {
+    if (stack) stack.navigateSubPage(next ? { kind: "passiveVocab" } : null);
+    else setLocalSubPage(next);
+  }, [stack]);
   const aiConfigured = useAiConfigured();
   const [readerTheme, setReaderTheme] = useState<ReaderTheme>(getDefaultReaderTheme());
   const [customTheme, setCustomTheme] = useState<ReaderCustomTheme>(() => parseReaderCustomTheme(null));
@@ -520,14 +529,17 @@ export default function ReadingSettings({
 
   // A deep link opens the sub-page; moving to another tab leaves it.
   useEffect(() => {
-    setSubPage(initialView === "passiveVocab" ? "passiveVocab" : null);
-  }, [initialView]);
+    if (!stack) setLocalSubPage(initialView === "passiveVocab" ? "passiveVocab" : null);
+  }, [initialView, stack]);
 
   useEffect(() => {
+    if (stack && !stack.isActive) return;
     onSubPageChange?.(subPage ? () => setSubPage(null) : null);
-  }, [onSubPageChange, subPage]);
+  }, [onSubPageChange, setSubPage, stack, subPage]);
 
-  useEffect(() => () => onSubPageChange?.(null), [onSubPageChange]);
+  useEffect(() => () => {
+    if (!stack || stack.isActive) onSubPageChange?.(null);
+  }, [onSubPageChange, stack]);
 
   if (subPage === "passiveVocab") {
     return (
