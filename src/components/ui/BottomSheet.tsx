@@ -1,21 +1,39 @@
+/**
+ * Bottom sheet with unified compositor-spring entrance/exit/settle and
+ * `scrollTop === 0` content scroll-to-dismiss handoff.
+ *
+ * Scroll-to-dismiss handoff draws on `Temzasse/react-modal-sheet`
+ * (MIT License, Copyright (c) 2020 Teemu Taskula,
+ * https://github.com/Temzasse/react-modal-sheet).
+ */
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { pushKeyLayer } from "../layer-stack";
 import { focusFirstElement, trapTabKey } from "../focus-trap";
-import { COMPOSITOR_CURVES, COMPOSITOR_TIMING, prefersReducedMotion } from "../motion";
+import { COMPOSITOR_TIMING, prefersReducedMotion } from "../motion";
 import { presencePortal } from "../presence";
 import {
+  createScrollHandoff,
+  FULL_TOP_GAP,
   HALF_FRACTION,
   resolveSheetRelease,
+  resolveSheetSurface,
+  SHEET_ENTER_SPRING_OMEGA,
+  SHEET_EXIT_SPRING_OMEGA,
   sheetDetentZone,
+  sheetDragGeometry,
   sheetRecedeProgress,
+  sheetSpringVelocity,
   shouldDismissSheetOnScrimEvent,
   shouldShowSheetCloseShield,
+  stepScrollHandoff,
+  type ScrollHandoffState,
   type SheetDetent,
+  type SheetDragSource,
 } from "./bottom-sheet-drag";
 import { triggerHaptic } from "../../services/haptics";
 import { useCoarsePointer } from "../../hooks/useCoarsePointer";
-import { runCompositorSpring, type CompositorSpring } from "../compositor-spring";
+import { runCompositorSpring, type CompositorSpring, type SpringTrack } from "../compositor-spring";
 import { setSheetRecede, SheetHostContext } from "./sheet-recede";
 
 interface BottomSheetProps {
@@ -101,6 +119,7 @@ export default function BottomSheet({
 }: BottomSheetProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
   const scrimRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
   const descriptionId = useId();
@@ -108,22 +127,28 @@ export default function BottomSheet({
   const coarsePointer = useCoarsePointer();
 
   // `present`: in the DOM and visible (open, or still falling away).
-  // `raised`: at its resting place rather than below the edge. The two are
-  // split so the sheet can mount below the edge and rise on the next frame,
-  // and fall below the edge before it unmounts.
+  // `raised`: drives `.motion-recede` on the page behind a detented sheet; the
+  // sheet itself and its scrim run on `runCompositorSpring`.
   const [present, setPresent] = useState(open);
   const [raised, setRaised] = useState(false);
   const [detent, setDetent] = useState<SheetDetent>(initialDetent);
   // On coarse pointers, a press that started on the close shield outlives the
-  // exit timer until its `click` lands (or a short cap), so a late finger-up
+  // exit animation until its `click` lands (or a short cap), so a late finger-up
   // cannot fall through to the page underneath.
   const [shieldHolding, setShieldHolding] = useState(false);
   const shieldReleaseTimerRef = useRef<number | null>(null);
+  const exitTimerRef = useRef<number | null>(null);
   const scrimPressStartedInsideRef = useRef(false);
   const clearShieldTimer = () => {
     if (shieldReleaseTimerRef.current !== null) {
       window.clearTimeout(shieldReleaseTimerRef.current);
       shieldReleaseTimerRef.current = null;
+    }
+  };
+  const clearExitTimer = () => {
+    if (exitTimerRef.current !== null) {
+      window.clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = null;
     }
   };
   const scheduleShieldRelease = (delayMs: number) => {
@@ -136,29 +161,241 @@ export default function BottomSheet({
   // The stop the sheet is at or settling to (ahead of `detent` while a settle
   // toward a lower stop is still running).
   const detentRef = useRef<SheetDetent>(initialDetent);
-  // The live drag, kept out of React so a pointermove re-renders nothing: where
-  // the finger started and how far it has come (px, down positive), and how
-  // much of the sheet showed when it started so a drag never jumps. While a
-  // finger is down the sheet is `height` tall (the tallest it can get, for a
-  // detented sheet) and only its `translateY` follows the finger.
+  // The live drag, kept out of React so a pointermove/touchmove re-renders
+  // nothing: where the finger started and how far it has come (px, down
+  // positive), and how much of the sheet showed when it started so a drag never
+  // jumps. While a finger is down the sheet is `height` tall (the tallest it
+  // can get, for a detented sheet) and only its `translateY` follows the finger.
   const dragRef = useRef<SheetDrag | null>(null);
   const settleRef = useRef<CompositorSpring | null>(null);
+  const motionRef = useRef<CompositorSpring | null>(null);
+  const exitHintRef = useRef<SheetExitHint | null>(null);
+  const prevAnimatedOpenRef = useRef(false);
   const dragDetentZoneRef = useRef<SheetDetent | null>(null);
+  const handoffRef = useRef<SheetScrollHandoff | null>(null);
+  const [recedeOwner] = useState(() => ({}));
 
-  useEffect(() => {
+  /** Puts the sheet back at its resting stop with no drag height or offset. */
+  const clearDragStyle = (el: HTMLElement) => {
+    el.style.height = "";
+    el.style.transform = "translate3d(0, 0px, 0)";
+  };
+
+  const startDrag = (clientY: number, timeStamp: number, source: SheetDragSource): boolean => {
+    const el = sheetRef.current;
+    if (!open || !el) return false;
+    // A finger landing mid-entrance or mid-settle catches the sheet where it is drawn.
+    motionRef.current?.stop();
+    motionRef.current = null;
+    settleRef.current?.stop();
+    settleRef.current = null;
+    if (scrimRef.current) scrimRef.current.style.opacity = "1";
+    const scrimRect = scrimRef.current?.getBoundingClientRect();
+    const container = scrimRect?.height ?? window.innerHeight;
+    const scrimBottom = scrimRect?.bottom ?? window.innerHeight;
+    const rect = el.getBoundingClientRect();
+    const startHeight = Math.max(0, scrimBottom - rect.top);
+    dragDetentZoneRef.current = detents ? sheetDetentZone(startHeight, container) : null;
+    // The tallest the drag can make it, laid out once now; the finger then
+    // moves only `translateY` (no layout per frame).
+    const height = detents ? Math.max(startHeight, container - FULL_TOP_GAP) : rect.height;
+    if (detents) el.style.height = `${height}px`;
+    el.style.transform = `translate3d(0, ${height - startHeight}px, 0)`;
+    dragRef.current = {
+      source,
+      startY: clientY,
+      startHeight,
+      container,
+      height,
+      dy: 0,
+      lastY: clientY,
+      lastT: timeStamp,
+      velocity: 0,
+      active: true,
+    };
+    return true;
+  };
+
+  const moveDrag = (clientY: number, timeStamp: number) => {
+    const drag = dragRef.current;
+    const el = sheetRef.current;
+    if (!drag?.active || !el) return;
+    const dt = Math.max(1, timeStamp - drag.lastT);
+    drag.dy = clientY - drag.startY;
+    drag.velocity = (clientY - drag.lastY) / dt;
+    drag.lastY = clientY;
+    drag.lastT = timeStamp;
+    const geometry = sheetDragGeometry(drag, detents);
+    const visibleHeight = geometry.height - geometry.shift;
+    el.style.transform = `translate3d(0, ${drag.height - visibleHeight}px, 0)`;
+    if (detents) {
+      const nextZone = sheetDetentZone(visibleHeight, drag.container);
+      if (dragDetentZoneRef.current !== null && nextZone !== dragDetentZoneRef.current) {
+        dragDetentZoneRef.current = nextZone;
+        triggerHaptic("select");
+      }
+      setSheetRecede(recedeOwner, {
+        progress: sheetRecedeProgress(detentRef.current, { startHeight: drag.startHeight, visibleHeight }),
+        dragging: true,
+      });
+    }
+  };
+
+  const endDrag = () => {
+    const drag = dragRef.current;
+    const el = sheetRef.current;
+    if (!drag?.active || !el) return;
+    drag.active = false;
+    const startDetent = detentRef.current;
+    const outcome = resolveSheetRelease({
+      detents,
+      detent: startDetent,
+      startHeight: drag.startHeight,
+      dy: drag.dy,
+      velocity: drag.velocity,
+      containerHeight: drag.container,
+      allowExpand: drag.source === "handle",
+    });
+    const lastZone = dragDetentZoneRef.current;
+    dragDetentZoneRef.current = null;
+    const geometry = sheetDragGeometry(drag, detents);
+    const visibleHeight = geometry.height - geometry.shift;
+    if (outcome === "close") {
+      // Carry the release position & downward speed into the exit compositor spring.
+      exitHintRef.current = {
+        fromY: drag.height - visibleHeight,
+        toY: drag.height,
+        velocity: Math.max(0, drag.velocity),
+      };
+      dragRef.current = null;
+      if (detents) setSheetRecede(recedeOwner, { progress: 0, dragging: false });
+      onClose();
+      return;
+    }
+    if (detents && outcome !== startDetent && lastZone === startDetent) triggerHaptic("select");
+    detentRef.current = outcome;
+    if (detents) setSheetRecede(recedeOwner, { progress: sheetRecedeProgress(outcome), dragging: false });
+
+    // Settle on the phone spring from the release speed, on the compositor.
+    // Growing (or staying): take the stop's height now and spring up from
+    // where the finger left the top edge. Shrinking: keep the tall box until
+    // the top edge has landed, then take the stop's height in one frame.
+    const halfHeight = drag.container * HALF_FRACTION;
+    const shrinking = detents && outcome === "half" && visibleHeight > halfHeight;
+    let fromY: number;
+    let toY: number;
+    if (shrinking) {
+      fromY = drag.height - visibleHeight;
+      toY = drag.height - halfHeight;
+    } else {
+      flushSync(() => setDetent(outcome));
+      el.style.height = "";
+      // Where the top edge rests at the new stop: its box now, less the drag offset still applied.
+      const restTop = el.getBoundingClientRect().top - (drag.height - visibleHeight);
+      const scrimBottom = scrimRef.current?.getBoundingClientRect().bottom ?? window.innerHeight;
+      fromY = Math.max(0, scrimBottom - visibleHeight - restTop);
+      toY = 0;
+    }
+    const travel = toY - fromY;
+    const settle = runCompositorSpring({
+      tracks: [{ el, frame: (p) => ({ transform: `translate3d(0, ${Math.round((fromY + travel * p) * 100) / 100}px, 0)` }) }],
+      from: 0,
+      to: 1,
+      velocity: sheetSpringVelocity(drag.velocity, travel),
+      omega: SHEET_ENTER_SPRING_OMEGA,
+      onFinish: () => {
+        settleRef.current = null;
+        if (shrinking) flushSync(() => setDetent(outcome));
+        clearDragStyle(el);
+        if (dragRef.current === drag) dragRef.current = null;
+      },
+    });
+    settleRef.current = settle.running() ? settle : null;
+  };
+
+  const dragActionsRef = useRef({ startDrag, moveDrag, endDrag });
+  useLayoutEffect(() => {
+    dragActionsRef.current = { startDrag, moveDrag, endDrag };
+  });
+
+  useLayoutEffect(() => {
     scrimPressStartedInsideRef.current = false;
     if (open) {
+      clearExitTimer();
       clearShieldTimer();
       setShieldHolding(false);
-      setPresent(true);
+      if (!present) {
+        setDetent(initialDetent);
+        detentRef.current = initialDetent;
+        setPresent(true);
+        return;
+      }
+      if (prevAnimatedOpenRef.current) return;
+      prevAnimatedOpenRef.current = true;
       setDetent(initialDetent);
       detentRef.current = initialDetent;
+      dragRef.current = null;
+      exitHintRef.current = null;
+
+      const el = sheetRef.current;
+      const scrim = scrimRef.current;
+      const wasAnimating = Boolean(motionRef.current?.running());
+      motionRef.current?.stop();
+      motionRef.current = null;
+      settleRef.current?.stop();
+      settleRef.current = null;
       // A drag that closed a kept-mounted sheet left its tall drag height inline.
-      sheetRef.current?.style.removeProperty("height");
+      el?.style.removeProperty("height");
+
       if (prefersReducedMotion()) {
+        if (el) el.style.transform = "translate3d(0, 0px, 0)";
+        if (scrim) scrim.style.opacity = "1";
         setRaised(true);
         return;
       }
+
+      if (el && typeof el.animate === "function") {
+        const scrimRect = scrim?.getBoundingClientRect();
+        const scrimBottom = scrimRect?.bottom ?? window.innerHeight;
+        const rect = el.getBoundingClientRect();
+        const boxHeight = rect.height || el.offsetHeight || window.innerHeight * HALF_FRACTION;
+        const fromY = wasAnimating
+          ? Math.max(0, rect.top - (scrimBottom - boxHeight))
+          : boxHeight;
+        const curOpacity = scrim ? Number.parseFloat(scrim.style.opacity) : 0;
+        const fromOpacity = wasAnimating && Number.isFinite(curOpacity)
+          ? Math.min(1, Math.max(0, curOpacity))
+          : 0;
+        const tracks: SpringTrack[] = [
+          {
+            el,
+            frame: (p) => ({ transform: `translate3d(0, ${Math.round(fromY * (1 - p) * 100) / 100}px, 0)` }),
+          },
+        ];
+        if (scrim) {
+          tracks.push({
+            el: scrim,
+            frame: (p) => ({ opacity: Math.min(1, Math.max(0, Math.round((fromOpacity + (1 - fromOpacity) * p) * 1000) / 1000)) }),
+          });
+        }
+        const spring = runCompositorSpring({
+          tracks,
+          from: 0,
+          to: 1,
+          velocity: 0,
+          omega: SHEET_ENTER_SPRING_OMEGA,
+          onFinish: () => {
+            if (motionRef.current === spring) motionRef.current = null;
+            el.style.transform = "translate3d(0, 0px, 0)";
+            if (scrim) scrim.style.opacity = "1";
+          },
+        });
+        motionRef.current = spring.running() ? spring : null;
+      } else {
+        if (el) el.style.transform = "translate3d(0, 0px, 0)";
+        if (scrim) scrim.style.opacity = "1";
+      }
+
       let innerFrame = 0;
       const outerFrame = requestAnimationFrame(() => {
         innerFrame = requestAnimationFrame(() => setRaised(true));
@@ -168,15 +405,78 @@ export default function BottomSheet({
         cancelAnimationFrame(innerFrame);
       };
     }
+
+    if (!present || !prevAnimatedOpenRef.current) return;
+    prevAnimatedOpenRef.current = false;
     setRaised(false);
     dragRef.current = null;
+    handoffRef.current = null;
+
+    const el = sheetRef.current;
+    const scrim = scrimRef.current;
+    settleRef.current?.stop();
+    settleRef.current = null;
+    motionRef.current?.stop();
+    motionRef.current = null;
+    const exitHint = exitHintRef.current;
+    exitHintRef.current = null;
+
     if (prefersReducedMotion()) {
+      el?.style.removeProperty("height");
       setPresent(false);
       return;
     }
-    const timer = window.setTimeout(() => setPresent(false), COMPOSITOR_TIMING.sheetExitMs);
-    return () => window.clearTimeout(timer);
-  }, [open, initialDetent]);
+
+    if (el && typeof el.animate === "function") {
+      const scrimRect = scrim?.getBoundingClientRect();
+      const scrimBottom = scrimRect?.bottom ?? window.innerHeight;
+      const rect = el.getBoundingClientRect();
+      const boxHeight = rect.height || el.offsetHeight || window.innerHeight * HALF_FRACTION;
+      const visibleHeight = Math.max(0, scrimBottom - rect.top);
+      const fromY = exitHint ? exitHint.fromY : Math.max(0, boxHeight - visibleHeight);
+      const toY = exitHint ? exitHint.toY : Math.max(boxHeight, fromY + visibleHeight);
+      const travel = toY - fromY;
+      if (travel <= 0.5) {
+        el.style.removeProperty("height");
+        setPresent(false);
+        return;
+      }
+      const curOpacity = scrim ? Number.parseFloat(scrim.style.opacity) : 1;
+      const fromOpacity = Number.isFinite(curOpacity) ? Math.min(1, Math.max(0, curOpacity)) : 1;
+      const tracks: SpringTrack[] = [
+        {
+          el,
+          frame: (p) => ({ transform: `translate3d(0, ${Math.round((fromY + travel * p) * 100) / 100}px, 0)` }),
+        },
+      ];
+      if (scrim) {
+        tracks.push({
+          el: scrim,
+          frame: (p) => ({ opacity: Math.min(1, Math.max(0, Math.round(fromOpacity * (1 - p) * 1000) / 1000)) }),
+        });
+      }
+      const spring = runCompositorSpring({
+        tracks,
+        from: 0,
+        to: 1,
+        velocity: exitHint ? sheetSpringVelocity(exitHint.velocity, travel) : 0,
+        omega: SHEET_EXIT_SPRING_OMEGA,
+        onFinish: () => {
+          if (motionRef.current === spring) motionRef.current = null;
+          el.style.removeProperty("height");
+          setPresent(false);
+        },
+      });
+      motionRef.current = spring.running() ? spring : null;
+      return;
+    }
+
+    clearExitTimer();
+    exitTimerRef.current = window.setTimeout(() => {
+      exitTimerRef.current = null;
+      setPresent(false);
+    }, COMPOSITOR_TIMING.sheetExitMs);
+  }, [open, present, initialDetent]);
 
   // Capture the trigger on open and hand focus back to it on close, the same
   // shape as ReaderExportDialog's openerRef — a cleanup function fires on both
@@ -199,12 +499,72 @@ export default function BottomSheet({
     });
   }, [open, onClose, manageFocus]);
 
+  // Content scroll-to-dismiss handoff: attached only to the sheet's own body
+  // container while open, with an O(1) fast path whenever `scrollTop > 0` so
+  // long lists scroll natively at full frame rate without calling `preventDefault()`.
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (!open || !present || !body || typeof body.addEventListener !== "function") return;
+
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1) {
+        handoffRef.current = null;
+        return;
+      }
+      const touch = event.touches[0];
+      const blocked = isBlockedSheetDragTarget(event.target);
+      const scrollers = blocked ? [] : collectVerticalScrollers(event.target, body);
+      handoffRef.current = {
+        scrollers,
+        state: createScrollHandoff(touch.clientX, touch.clientY, maxScrollTop(scrollers), blocked),
+      };
+    };
+
+    const onTouchMove = (event: TouchEvent) => {
+      const handoff = handoffRef.current;
+      if (!handoff || event.touches.length !== 1) return;
+      const { state, scrollers } = handoff;
+      if (state.phase === "blocked" || state.phase === "horizontal") return;
+      const touch = event.touches[0];
+      const scrollTop = state.phase === "dragging" ? 0 : maxScrollTop(scrollers);
+      const step = stepScrollHandoff(state, touch.clientX, touch.clientY, scrollTop);
+      if (step.action === "pass") return;
+      if (event.cancelable) event.preventDefault();
+      if (step.action === "engage") {
+        if (!dragActionsRef.current.startDrag(step.anchorY, event.timeStamp, "content")) {
+          state.phase = "blocked";
+          return;
+        }
+      }
+      dragActionsRef.current.moveDrag(touch.clientY, event.timeStamp);
+    };
+
+    const onTouchEnd = () => {
+      const handoff = handoffRef.current;
+      handoffRef.current = null;
+      if (handoff?.state.phase === "dragging") {
+        dragActionsRef.current.endDrag();
+      }
+    };
+
+    body.addEventListener("touchstart", onTouchStart, { passive: true });
+    body.addEventListener("touchmove", onTouchMove, { passive: false });
+    body.addEventListener("touchend", onTouchEnd, { passive: true });
+    body.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    return () => {
+      body.removeEventListener("touchstart", onTouchStart);
+      body.removeEventListener("touchmove", onTouchMove);
+      body.removeEventListener("touchend", onTouchEnd);
+      body.removeEventListener("touchcancel", onTouchEnd);
+      handoffRef.current = null;
+    };
+  }, [open, present]);
+
   // A detented sheet is a place to work, and the page behind it steps back
   // (`.motion-recede`): by how far the sheet has risen. At rest React reports
-  // the stop; while a finger drags, the pointer handlers report it directly.
+  // the stop; while a finger drags, the pointer/touch handlers report it directly.
   // Pickers (no detents) leave the page where it is.
   const recede = !detents || !present ? null : { progress: !raised ? 0 : sheetRecedeProgress(detent) };
-  const [recedeOwner] = useState(() => ({}));
   const recedeProgress = recede?.progress;
   useLayoutEffect(() => {
     if (recedeProgress === undefined) return;
@@ -213,6 +573,9 @@ export default function BottomSheet({
   useEffect(() => () => {
     settleRef.current?.stop();
     settleRef.current = null;
+    motionRef.current?.stop();
+    motionRef.current = null;
+    clearExitTimer();
     clearShieldTimer();
   }, []);
   const receding = recede !== null;
@@ -225,164 +588,34 @@ export default function BottomSheet({
 
   const visible = open || present;
 
-  /** Puts the sheet back under React's styles: its stop's height, no drag offset. */
-  const clearDragStyle = (el: HTMLElement, transitionProperty: string) => {
-    el.style.height = "";
-    el.style.transform = "translate3d(0, 0px, 0)";
-    el.style.transitionProperty = transitionProperty;
-  };
-
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const el = sheetRef.current;
-    if (!open || !el || (event.pointerType === "mouse" && event.button !== 0)) return;
-    // A finger landing mid-settle catches the sheet where it is drawn.
-    const settle = settleRef.current;
-    settleRef.current = null;
-    settle?.stop();
-    const scrimRect = scrimRef.current?.getBoundingClientRect();
-    const container = scrimRect?.height ?? window.innerHeight;
-    const scrimBottom = scrimRect?.bottom ?? window.innerHeight;
-    const rect = el.getBoundingClientRect();
-    const startHeight = Math.max(0, scrimBottom - rect.top);
+    if (!open || (event.pointerType === "mouse" && event.button !== 0)) return;
+    if (!startDrag(event.clientY, event.timeStamp, "handle")) return;
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
       // A pointer the browser no longer tracks; the drag still works while
       // the finger stays on the handle.
     }
-    dragDetentZoneRef.current = detents ? sheetDetentZone(startHeight, container) : null;
-    // The tallest the drag can make it, laid out once now; the finger then
-    // moves only `translateY` (no layout per frame).
-    const height = detents ? Math.max(startHeight, container - FULL_TOP_GAP) : rect.height;
-    const restTransition = settle && dragRef.current ? dragRef.current.restTransition : el.style.transitionProperty;
-    el.style.transitionProperty = "none";
-    if (detents) el.style.height = `${height}px`;
-    el.style.transform = `translate3d(0, ${height - startHeight}px, 0)`;
-    dragRef.current = {
-      startY: event.clientY,
-      startHeight,
-      container,
-      height,
-      dy: 0,
-      lastY: event.clientY,
-      lastT: event.timeStamp,
-      velocity: 0,
-      restTransition,
-      active: true,
-    };
   };
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    const el = sheetRef.current;
-    if (!drag?.active || !el) return;
-    const dt = Math.max(1, event.timeStamp - drag.lastT);
-    drag.dy = event.clientY - drag.startY;
-    drag.velocity = (event.clientY - drag.lastY) / dt;
-    drag.lastY = event.clientY;
-    drag.lastT = event.timeStamp;
-    const geometry = sheetDragGeometry(drag, detents);
-    const visible = geometry.height - geometry.shift;
-    el.style.transform = `translate3d(0, ${drag.height - visible}px, 0)`;
-    if (detents) {
-      const nextZone = sheetDetentZone(visible, drag.container);
-      if (dragDetentZoneRef.current !== null && nextZone !== dragDetentZoneRef.current) {
-        dragDetentZoneRef.current = nextZone;
-        triggerHaptic("select");
-      }
-      setSheetRecede(recedeOwner, {
-        progress: sheetRecedeProgress(detentRef.current, { startHeight: drag.startHeight, visibleHeight: visible }),
-        dragging: true,
-      });
-    }
+    moveDrag(event.clientY, event.timeStamp);
   };
   const handlePointerEnd = () => {
-    const drag = dragRef.current;
-    const el = sheetRef.current;
-    if (!drag?.active || !el) return;
-    drag.active = false;
-    const startDetent = detentRef.current;
-    const outcome = resolveSheetRelease({
-      detents,
-      detent: startDetent,
-      startHeight: drag.startHeight,
-      dy: drag.dy,
-      velocity: drag.velocity,
-      containerHeight: drag.container,
-    });
-    const lastZone = dragDetentZoneRef.current;
-    dragDetentZoneRef.current = null;
-    const geometry = sheetDragGeometry(drag, detents);
-    const visible = geometry.height - geometry.shift;
-    if (outcome === "close") {
-      // The sheet's own exit takes it from here, from where the finger left it.
-      dragRef.current = null;
-      el.style.transitionProperty = drag.restTransition;
-      if (detents) setSheetRecede(recedeOwner, { progress: 0, dragging: false });
-      onClose();
-      return;
-    }
-    if (detents && outcome !== startDetent && lastZone === startDetent) triggerHaptic("select");
-    detentRef.current = outcome;
-    if (detents) setSheetRecede(recedeOwner, { progress: sheetRecedeProgress(outcome), dragging: false });
-
-    // Settle on the phone spring from the release speed, on the compositor.
-    // Growing (or staying): take the stop's height now and spring up from
-    // where the finger left the top edge. Shrinking: keep the tall box until
-    // the top edge has landed, then take the stop's height in one frame.
-    const halfHeight = drag.container * HALF_FRACTION;
-    const shrinking = detents && outcome === "half" && visible > halfHeight;
-    let fromY: number;
-    let toY: number;
-    if (shrinking) {
-      fromY = drag.height - visible;
-      toY = drag.height - halfHeight;
-    } else {
-      flushSync(() => setDetent(outcome));
-      el.style.height = "";
-      // Where the top edge rests at the new stop: its box now, less the drag offset still applied.
-      const restTop = el.getBoundingClientRect().top - (drag.height - visible);
-      const scrimBottom = scrimRef.current?.getBoundingClientRect().bottom ?? window.innerHeight;
-      fromY = Math.max(0, scrimBottom - visible - restTop);
-      toY = 0;
-    }
-    const travel = toY - fromY;
-    const settle = runCompositorSpring({
-      tracks: [{ el, frame: (p) => ({ transform: `translate3d(0, ${Math.round((fromY + travel * p) * 100) / 100}px, 0)` }) }],
-      from: 0,
-      to: 1,
-      // px/ms down → spring units per second along this travel.
-      velocity: Math.abs(travel) > 0.5 ? (drag.velocity * 1000) / travel : 0,
-      onFinish: () => {
-        settleRef.current = null;
-        if (shrinking) flushSync(() => setDetent(outcome));
-        clearDragStyle(el, drag.restTransition);
-        if (dragRef.current === drag) dragRef.current = null;
-      },
-    });
-    settleRef.current = settle.running() ? settle : null;
+    endDrag();
   };
 
   const closing = !open && present;
   const showCloseShield = shouldShowSheetCloseShield({ coarsePointer, closing, shieldHolding });
+  const surfaceKind = resolveSheetSurface({ inline, inReaderHost: host !== null });
   const heightClass = detents
     ? detent === "full" ? "h-[calc(100%-var(--spacing-safe-top)-12px)]" : "h-[55%]"
     : "max-h-[85vh]";
-  const scrimStyle = visible
-    ? {
-        backfaceVisibility: "hidden" as const,
-        transitionDuration: `${open ? COMPOSITOR_TIMING.scrimEnterMs : COMPOSITOR_TIMING.scrimExitMs}ms`,
-        transitionTimingFunction: COMPOSITOR_CURVES.linear,
-      }
-    : undefined;
-  // While dragging, the pointer handlers own `height`, `transform` and
-  // `transitionProperty` inline (see `dragRef`); at rest these are the values.
-  const sheetStyle = {
-    transform: `translate3d(0, ${raised ? "0px" : "100%"}, 0)`,
-    backfaceVisibility: "hidden" as const,
-    transitionProperty: "transform",
-    transitionDuration: `${open ? COMPOSITOR_TIMING.sheetEnterMs : COMPOSITOR_TIMING.sheetExitMs}ms`,
-    transitionTimingFunction: open ? COMPOSITOR_CURVES.enter : COMPOSITOR_CURVES.exit,
-  };
+  const scrimStyle = visible ? { backfaceVisibility: "hidden" as const } : undefined;
+  // Entrance, exit, drag, and detent settles all write `transform` directly on
+  // `sheetRef` (compositor-only `translate3d`), so React re-renders mid-gesture
+  // never clobber live drag or spring frames.
+  const sheetStyle = { backfaceVisibility: "hidden" as const };
 
   const sheet = (
     <div
@@ -390,7 +623,7 @@ export default function BottomSheet({
       inert={closing}
       style={scrimStyle}
       className={visible
-        ? `fixed inset-0 z-(--layer-popover) bg-overlay transition-opacity motion-reduce:transition-none ${closing ? "pointer-events-none" : ""} ${coarsePointer && open ? "cursor-pointer" : ""} ${raised ? "opacity-100" : "opacity-0"}`
+        ? `fixed inset-0 z-(--layer-popover) bg-overlay ${closing ? "pointer-events-none" : ""} ${coarsePointer && open ? "cursor-pointer" : ""}`
         : "hidden"}
       onPointerDown={(event) => {
         if (!open) return;
@@ -442,6 +675,7 @@ export default function BottomSheet({
         aria-labelledby={title ? titleId : undefined}
         aria-describedby={description ? descriptionId : undefined}
         data-sheet-detent={detents ? detent : undefined}
+        data-sheet-surface={surfaceKind}
         // Stops a tap inside the sheet from reading as an outside click to an
         // ancestor popover it happens to be portaled past (e.g. ReaderSettings) —
         // the same defensive stopPropagation OptionMenu uses for the same reason,
@@ -451,7 +685,9 @@ export default function BottomSheet({
           if (coarsePointer) scrimPressStartedInsideRef.current = true;
         }}
         style={sheetStyle}
-        className={`absolute inset-x-0 bottom-0 flex ${heightClass} flex-col rounded-t-[20px] bg-bg-surface shadow-context motion-reduce:transition-none${
+        className={`absolute inset-x-0 bottom-0 flex ${heightClass} flex-col rounded-t-[20px] ${
+          surfaceKind === "solid" ? "bg-bg-surface shadow-context" : "sheet-frosted"
+        } motion-reduce:transition-none${
           scroll ? "" : " overflow-hidden pb-[calc(var(--spacing-safe-bottom)+8px)]"
         }`}
       >
@@ -481,6 +717,8 @@ export default function BottomSheet({
           </p>
         )}
         <div
+          ref={bodyRef}
+          data-sheet-body=""
           className={
             scroll
               ? "min-h-0 overflow-y-auto overscroll-contain pb-[calc(var(--spacing-safe-bottom)+8px)]"
@@ -536,27 +774,57 @@ export default function BottomSheet({
   return host ? presencePortal(content, host) : content;
 }
 
-/**
- * The sheet's size under the finger: its height (detented sheets grow and
- * shrink between their stops) and how far it has slid down past the lowest
- * one. A sheet without detents keeps its height, so `height` is where it
- * started.
- */
-function sheetDragGeometry(
-  drag: { startHeight: number; container: number; dy: number },
-  detents: boolean,
-): { height: number; shift: number } {
-  if (!detents) return { height: drag.startHeight, shift: Math.max(0, drag.dy) };
-  const half = drag.container * HALF_FRACTION;
-  const target = Math.min(drag.container - FULL_TOP_GAP, drag.startHeight - drag.dy);
-  const height = Math.max(Math.min(half, drag.startHeight), target);
-  return { height, shift: Math.max(0, height - target) };
+const SHEET_NO_DRAG_SELECTOR = 'input[type="range"], [role="slider"], [data-sheet-no-drag]';
+
+function isBlockedSheetDragTarget(target: EventTarget | null): boolean {
+  const node = target && typeof (target as Node).nodeType === "number"
+    ? ((target as Node).nodeType === 1 ? (target as HTMLElement) : (target as Node).parentElement)
+    : null;
+  return Boolean(node && typeof node.closest === "function" && node.closest(SHEET_NO_DRAG_SELECTOR));
 }
 
-/** What the tall stop leaves uncovered at the top, on top of the safe area. */
-const FULL_TOP_GAP = 12;
+function isVerticallyScrollable(el: HTMLElement): boolean {
+  if (el.scrollHeight <= el.clientHeight + 1) return false;
+  if (typeof getComputedStyle !== "function") return true;
+  const overflowY = getComputedStyle(el).overflowY;
+  return overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay";
+}
+
+function collectVerticalScrollers(target: EventTarget | null, boundary: HTMLElement): HTMLElement[] {
+  const scrollers: HTMLElement[] = [];
+  let node = target && typeof (target as Node).nodeType === "number"
+    ? ((target as Node).nodeType === 1 ? (target as HTMLElement) : (target as Node).parentElement)
+    : null;
+  while (node) {
+    if (isVerticallyScrollable(node)) scrollers.push(node);
+    if (node === boundary) break;
+    node = node.parentElement;
+  }
+  return scrollers;
+}
+
+function maxScrollTop(scrollers: readonly HTMLElement[]): number {
+  let top = 0;
+  for (let i = 0; i < scrollers.length; i += 1) {
+    if (scrollers[i].scrollTop > top) top = scrollers[i].scrollTop;
+  }
+  return top;
+}
+
+interface SheetScrollHandoff {
+  readonly scrollers: HTMLElement[];
+  readonly state: ScrollHandoffState;
+}
+
+interface SheetExitHint {
+  readonly fromY: number;
+  readonly toY: number;
+  /** px/ms, down positive. */
+  readonly velocity: number;
+}
 
 interface SheetDrag {
+  readonly source: SheetDragSource;
   readonly startY: number;
   /** How much of the sheet showed above the bottom edge when the finger landed. */
   readonly startHeight: number;
@@ -568,8 +836,6 @@ interface SheetDrag {
   lastT: number;
   /** px/ms, down positive. */
   velocity: number;
-  /** React's `transitionProperty`, put back when the drag and its settle end. */
-  readonly restTransition: string;
   /** False once the finger has lifted (a settle may still be running). */
   active: boolean;
 }
