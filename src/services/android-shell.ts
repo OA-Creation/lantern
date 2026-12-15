@@ -175,6 +175,20 @@ async function escapeAnswered(target: EventTarget, deps: SystemBackDeps): Promis
 }
 
 /**
+ * Whether a queried layer is currently active and able to answer an Esc key.
+ * Pre-mounted sheets or drawers (e.g. `PhoneDrawer` kept in the DOM at
+ * `visibility: hidden` + `inert` for 120 Hz drag wake-up) must be skipped so a
+ * system back press never lands on an inert hidden element.
+ */
+function isActiveLayer(el: Element, doc: Document): boolean {
+  if (el.hasAttribute("inert") || el.closest?.("[inert]")) return false;
+  if (el.getAttribute("aria-hidden") === "true" || el.closest?.('[aria-hidden="true"]')) return false;
+  const style = doc.defaultView?.getComputedStyle?.(el);
+  if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+  return true;
+}
+
+/**
  * Where to send Esc when no field holds focus. Not `document`: an event sent
  * there never passes through React's root, so a dialog that closes from its
  * own `onKeyDown` would not hear it. The topmost open layer does, and the
@@ -187,8 +201,10 @@ function escapeTarget(doc: Document): EventTarget {
     const layers = doc.querySelectorAll(
       '[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], [data-presence="open"]',
     );
-    const top = layers[layers.length - 1];
-    if (top) return top;
+    for (let i = layers.length - 1; i >= 0; i -= 1) {
+      const layer = layers[i];
+      if (isActiveLayer(layer, doc)) return layer;
+    }
   }
   return doc.body ?? doc;
 }
