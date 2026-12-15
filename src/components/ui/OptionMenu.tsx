@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -9,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import { pushKeyLayer } from "../layer-stack";
+import { isNodeInside, useOutsideDismiss } from "../outside-dismiss";
 import {
   COMPOSITOR_CURVES,
   COMPOSITOR_TIMING,
@@ -121,14 +121,11 @@ export default function OptionMenu({ anchorRef, items, value, onSelect, onClose,
     [items],
   );
 
-  const handleClickOutside = useCallback(
-    (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (anchorRef.current?.contains(target) || menuRef.current?.contains(target)) return;
-      onClose();
-    },
-    [anchorRef, onClose],
-  );
+  useOutsideDismiss({
+    open: true,
+    contains: (target) => isNodeInside(menuRef.current, target),
+    onDismiss: onClose,
+  });
 
   useEffect(() => {
     const handleScroll = (event: Event) => {
@@ -139,16 +136,14 @@ export default function OptionMenu({ anchorRef, items, value, onSelect, onClose,
     // goes no further, so the same keypress cannot also dismiss the popover or
     // dialog it was opened from.
     const popKeyLayer = pushKeyLayer({ onEscape: onClose });
-    document.addEventListener("pointerdown", handleClickOutside);
     window.addEventListener("scroll", handleScroll, true);
     window.addEventListener("resize", onClose);
     return () => {
-      document.removeEventListener("pointerdown", handleClickOutside);
       popKeyLayer();
       window.removeEventListener("scroll", handleScroll, true);
       window.removeEventListener("resize", onClose);
     };
-  }, [handleClickOutside, onClose]);
+  }, [onClose]);
 
   useLayoutEffect(() => {
     const anchor = anchorRef.current;

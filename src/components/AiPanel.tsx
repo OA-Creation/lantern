@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback, memo } from "react";
 import { Presence } from "./presence";
 import { pushKeyLayer } from "./layer-stack";
+import outsideDismiss from "./outside-dismiss";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -144,12 +145,23 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
   }, [chatId]);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const pickerRef = useRef<HTMLDivElement>(null);
   // The chat list is a layer of its own: Escape (and Android's back) closes it
   // before anything under it, the panel included.
   useEffect(() => {
     if (!pickerOpen) return;
     return pushKeyLayer({ onEscape: () => setPickerOpen(false) });
   }, [pickerOpen]);
+  useEffect(() => {
+    if (!pickerOpen) return;
+    return outsideDismiss.push?.({
+      contains: (target) => outsideDismiss.isNodeInside(pickerRef.current, target),
+      onDismiss: () => setPickerOpen(false),
+    });
+  }, [pickerOpen]);
+  useEffect(() => {
+    if (!active) setPickerOpen(false);
+  }, [active]);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [newChatFlash, setNewChatFlash] = useState(false);
@@ -576,6 +588,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
           <MenuButton
             label={t("ai.panel.more")}
             icon={<MoreHorizontal size={20} />}
+            active={active}
             className="size-8 touch:size-11 text-text-secondary"
           >
             {(close) => (
@@ -600,7 +613,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
 
         {/* Chat picker dropdown */}
         <Presence>{pickerOpen && (
-          <div className="motion-pop surface-menu absolute top-[62px] left-3 right-3 z-50 overflow-hidden">
+          <div ref={pickerRef} className="motion-pop surface-menu absolute top-[62px] left-3 right-3 z-50 overflow-hidden">
             <div className="max-h-[300px] overflow-auto pt-1">
               {chats.map((chat) => {
                 const isActive = chat.id === chatId;
@@ -658,7 +671,6 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       <div
         ref={messagesScrollRef}
         className="flex-1 overflow-auto px-3 py-4"
-        onClick={() => pickerOpen && setPickerOpen(false)}
         onDoubleClick={onLookupWord}
         {...selectionProps}
       >
@@ -702,6 +714,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
 
       {/* Input */}
       <ChatComposer
+        active={active}
         className="px-4 pb-4 [--edge-color:var(--color-bg-surface)] md:[--edge-color:var(--color-bg-muted)]"
         value={input}
         onChange={setInput}

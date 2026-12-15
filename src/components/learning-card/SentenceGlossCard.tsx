@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useAnchoredPlacement } from "../use-anchored-placement";
+import { pushKeyLayer } from "../layer-stack";
+import { isNodeInside, useOutsideDismiss } from "../outside-dismiss";
 import { useTranslation } from "react-i18next";
 import { X } from "../icons.ts";
 import type { ReaderInteraction } from "../reader-interaction";
@@ -28,20 +30,13 @@ export default function SentenceGlossCard({ interaction, item, onAction, onClose
   const [busy, setBusy] = useState<SentenceGlossCardAction | null>(null);
   const ref = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    const onPointer = (event: PointerEvent) => {
-      if (ref.current && !ref.current.contains(event.target as Node)) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("pointerdown", onPointer, true);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("pointerdown", onPointer, true);
-    };
-  }, [onClose]);
+  useEffect(() => pushKeyLayer({ onEscape: onClose }), [onClose]);
+
+  useOutsideDismiss({
+    open: true,
+    contains: (target) => isNodeInside(ref.current, target),
+    onDismiss: onClose,
+  });
 
   useAnchoredPlacement(ref, interaction.anchorRect);
   const width = Math.min(CARD_WIDTH, window.innerWidth - 16);

@@ -16,6 +16,8 @@ import {
 } from "./icons.ts";
 import { useTranslation } from "react-i18next";
 import { usePopoverPosition } from "./use-popover-position";
+import { pushKeyLayer } from "./layer-stack";
+import { useOutsideDismiss } from "./outside-dismiss";
 import { aiFailureOf, type AiFailure } from "../utils/aiFailure";
 import AiFailureNotice from "./AiFailureNotice";
 import AiSwitchNote from "./AiSwitchNote";
@@ -261,30 +263,18 @@ export default function TranslationPopover({
     setTimeout(() => setCopied(false), COPIED_FEEDBACK_MS);
   };
 
-  // Dismiss on Escape
+  // Desktop floating popover: layer stack owns Escape and outside-dismiss
+  // swallows outside taps. On touch, `BottomSheet` owns both.
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+    if (isTouch) return;
+    return pushKeyLayer({ onEscape: onClose });
+  }, [isTouch, onClose]);
 
-  // Dismiss on click outside
-  useEffect(() => {
-    const handler = (e: PointerEvent) => {
-      if (isOutside(e.target as Node)) {
-        onClose();
-      }
-    };
-    const id = requestAnimationFrame(() => {
-      document.addEventListener("pointerdown", handler);
-    });
-    return () => {
-      cancelAnimationFrame(id);
-      document.removeEventListener("pointerdown", handler);
-    };
-  }, [onClose, isOutside]);
+  useOutsideDismiss({
+    open: !isTouch,
+    contains: (target) => !isOutside(target as Node | null),
+    onDismiss: onClose,
+  });
 
   const langName = LANG_NAMES[targetLang] || targetLang;
 

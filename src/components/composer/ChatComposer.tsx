@@ -1,6 +1,8 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowDown, ArrowUp, Plus, Square } from "../icons.ts";
+import { pushKeyLayer } from "../layer-stack";
+import { isNodeInside, useOutsideDismiss } from "../outside-dismiss";
 import { Presence } from "../presence";
 import GlassCircleButton from "../ui/GlassCircleButton";
 
@@ -29,6 +31,8 @@ interface ChatComposerProps {
   above?: ReactNode;
   /** Shown as a round "↓" over the capsule when the reader has scrolled away from the newest message. */
   jumpToLatest?: { visible: boolean; onJump: () => void };
+  /** False while the enclosing kept-mounted panel is hidden; closes any open menu. */
+  active?: boolean;
   className?: string;
 }
 
@@ -43,7 +47,7 @@ interface ChatComposerProps {
  */
 export default function ChatComposer({
   value, onChange, onKeyDown, onFocus, placeholder, canSend, streaming, onSend, onStop,
-  textareaRef, menu, above, jumpToLatest, className = "",
+  textareaRef, menu, above, jumpToLatest, active = true, className = "",
 }: ChatComposerProps) {
   const { t } = useTranslation();
   const ownRef = useRef<HTMLTextAreaElement>(null);
@@ -91,6 +95,7 @@ export default function ChatComposer({
             icon={<Plus size={20} strokeWidth={1.8} aria-hidden="true" />}
             placement="above"
             align="left"
+            active={active}
             className="size-10 text-text-secondary"
           >
             {menu}
@@ -128,7 +133,7 @@ export default function ChatComposer({
  * A round icon button that opens a small menu: the composer's "+" and the
  * panel header's "…". `children` gets a `close` that also returns focus.
  */
-export function MenuButton({ label, icon, children, placement = "below", align = "right", className = "", disabled }: {
+export function MenuButton({ label, icon, children, placement = "below", align = "right", className = "", disabled, active = true }: {
   label: string;
   icon: ReactNode;
   children: (close: () => void) => ReactNode;
@@ -136,37 +141,35 @@ export function MenuButton({ label, icon, children, placement = "below", align =
   align?: "left" | "right";
   className?: string;
   disabled?: boolean;
+  active?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const triggerId = useId();
 
   useEffect(() => {
-    if (!open) return;
-    const closeOnOutsidePress = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", closeOnOutsidePress);
-    return () => document.removeEventListener("pointerdown", closeOnOutsidePress);
-  }, [open]);
+    if (!active) setOpen(false);
+  }, [active]);
 
   // Found by id, not a ref: `close` is handed to the menu while it renders.
-  const close = () => {
+  const close = useCallback(() => {
     setOpen(false);
     document.getElementById(triggerId)?.focus();
-  };
+  }, [triggerId]);
+
+  useOutsideDismiss({
+    open,
+    contains: (target) => isNodeInside(menuRef.current, target),
+    onDismiss: () => setOpen(false),
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    return pushKeyLayer({ onEscape: close });
+  }, [open, close]);
 
   return (
-    <div
-      ref={rootRef}
-      className="relative shrink-0"
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && open) {
-          event.stopPropagation();
-          close();
-        }
-      }}
-    >
+    <div className="relative shrink-0">
       <button
         id={triggerId}
         type="button"
@@ -182,6 +185,7 @@ export function MenuButton({ label, icon, children, placement = "below", align =
       </button>
       <Presence>{open && (
         <div
+          ref={menuRef}
           role="menu"
           aria-label={label}
           className={`motion-pop surface-menu absolute z-50 w-[272px] overflow-hidden py-1 ${
