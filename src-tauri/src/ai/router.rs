@@ -240,12 +240,26 @@ fn uses_local_model(profile: &AiProfileView) -> bool {
     is_local_endpoint(address)
 }
 
+#[cfg(test)]
+fn test_cloud_authorities() -> &'static Mutex<HashSet<String>> {
+    static AUTHORITIES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    AUTHORITIES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 fn is_local_endpoint(address: &str) -> bool {
     let authority = address
         .split_once("://")
         .map(|(_, rest)| rest.split('/').next().unwrap_or_default())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    #[cfg(test)]
+    if test_cloud_authorities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&authority)
+    {
+        return false;
+    }
     ["localhost", "127.0.0.1", "[::1]"]
         .iter()
         .any(|host| authority == *host || authority.starts_with(&format!("{host}:")))
@@ -9875,17 +9889,38 @@ mod tests {
         assert!(error.to_string().contains("AI_NO_USABLE_KEYS"));
     }
 
-    /// A server the router treats as a cloud service (not loopback's
-    /// 127.0.0.1), so requests go through the throttle. `status` may carry
-    /// extra header lines after the reason phrase.
+    /// A loopback server registered as a cloud endpoint for `is_local_endpoint`,
+    /// so requests go through the throttle on every OS (macOS's `lo0` only
+    /// binds `127.0.0.1`, not `127.0.0.2`). `status` may carry extra header
+    /// lines after the reason phrase.
     async fn cloud_server(
         responses: Vec<(&'static str, String)>,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        struct CloudAuthorityGuard(String);
+        impl Drop for CloudAuthorityGuard {
+            fn drop(&mut self) {
+                test_cloud_authorities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.0);
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let authority = address.to_string();
+        test_cloud_authorities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(authority.clone());
+        let guard = CloudAuthorityGuard(authority);
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&seen);
         tokio::spawn(async move {
+            // Drop the registration before the listener closes so the OS never
+            // reassigns this port while it is still marked as a cloud endpoint.
+            let listener = listener;
+            let _guard = guard;
             for (status, body) in responses {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
