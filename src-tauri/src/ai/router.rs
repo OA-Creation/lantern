@@ -188,15 +188,45 @@ struct AiCredential {
 /// How many context-line requests the batch keeps open. The per-service
 /// throttle (`rate_limit`) decides how many of them are actually sent; this
 /// only has to be enough to fill the most it would ever allow. A local model
-/// gets one: it is the reader's own machine doing the work.
+/// gets one: it is the reader's own machine doing the work. Only the profile
+/// context-line generation will actually use is inspected, so an unrelated
+/// local profile never throttles a cloud background model.
 pub fn index_context_concurrency(db: &Db) -> usize {
-    if profiles(db, true)
-        .is_ok_and(|items| items.iter().any(|profile| uses_local_model(&profile.view)))
-    {
+    if resolve_context_line_profile(db).is_ok_and(|profile| uses_local_model(&profile)) {
         1
     } else {
         crate::ai::rate_limit::MAX_LIMIT
     }
+}
+
+/// The profile context-line generation (`grounding::context`) runs on.
+///
+/// Honors an explicit `ai_background_profile_id` first (failing with
+/// `AI_PROFILE_NOT_AVAILABLE` if that chosen profile is disabled or deleted).
+/// When no background model is chosen yet, an enabled local model (Ollama /
+/// LM Studio / localhost endpoint — zero cloud spend) is picked automatically,
+/// while a cloud-only setup still returns `AI_BACKGROUND_NOT_CONFIGURED` so
+/// context lines never quietly fall back to the main discussion model.
+pub(crate) fn resolve_context_line_profile(db: &Db) -> AppResult<AiProfileView> {
+    let enabled = profiles(db, true)?;
+    if let Some(chosen) = chosen_profile_id(db, BACKGROUND_PROFILE_KEY)? {
+        return pin_profile(enabled, Some(&chosen))?
+            .into_iter()
+            .next()
+            .map(|profile| profile.view)
+            .ok_or_else(|| AppError::Other("AI_PROFILE_NOT_AVAILABLE".to_string()));
+    }
+    for profile in enabled {
+        if !uses_local_model(&profile.view) {
+            continue;
+        }
+        if authenticates_without_keys(&profile.view)
+            || !credentials_for(db, &profile.view.id, i64::MAX)?.is_empty()
+        {
+            return Ok(profile.view);
+        }
+    }
+    Err(AppError::Other("AI_BACKGROUND_NOT_CONFIGURED".to_string()))
 }
 
 fn uses_local_model(profile: &AiProfileView) -> bool {
@@ -10376,5 +10406,118 @@ mod tests {
         assert_eq!(plain.source, EffortSource::Service);
         assert!(!plain.supported);
         assert!(plain.options.is_empty());
+    }
+
+    #[test]
+    fn index_context_concurrency_checks_only_background_profile_not_unrelated_local() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let cloud = create_profile(
+            &db,
+            "Cloud".into(),
+            "openai".into(),
+            "api_key".into(),
+            Some("https://api.openai.com/v1".into()),
+            "gpt-5-mini".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        let local = create_profile(
+            &db,
+            "Ollama".into(),
+            "ollama".into(),
+            "api_key".into(),
+            Some("http://127.0.0.1:11434/v1".into()),
+            "qwen3:8b".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+
+        set_choice(&db, BACKGROUND_PROFILE_KEY, &cloud.id);
+        assert_eq!(
+            index_context_concurrency(&db),
+            crate::ai::rate_limit::MAX_LIMIT,
+            "an unrelated enabled local profile must not throttle a cloud background model"
+        );
+
+        set_choice(&db, BACKGROUND_PROFILE_KEY, &local.id);
+        assert_eq!(
+            index_context_concurrency(&db),
+            1,
+            "a local background model must stay serialized at concurrency 1"
+        );
+    }
+
+    #[test]
+    fn context_line_profile_auto_picks_local_when_background_unset_and_never_falls_back_to_cloud() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let cloud = create_profile(
+            &db,
+            "Cloud Chat".into(),
+            "openai".into(),
+            "api_key".into(),
+            Some("https://api.openai.com/v1".into()),
+            "gpt-5".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        add_credential(
+            &db,
+            &secrets,
+            cloud.id.clone(),
+            "Key".into(),
+            "sk-cloud".into(),
+        )
+        .unwrap();
+        set_choice(&db, DISCUSSION_PROFILE_KEY, &cloud.id);
+
+        // Cloud-only with no background choice: must not fall back to the main chat model.
+        let err = resolve_context_line_profile(&db).unwrap_err().to_string();
+        assert!(err.contains("AI_BACKGROUND_NOT_CONFIGURED"), "{err}");
+
+        // Adding an enabled local model (even at lower priority) auto-selects it for context lines.
+        let local = create_profile(
+            &db,
+            "Ollama".into(),
+            "ollama".into(),
+            "api_key".into(),
+            Some("http://127.0.0.1:11434/v1".into()),
+            "qwen3:8b".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        let resolved = resolve_context_line_profile(&db).unwrap();
+        assert_eq!(resolved.id, local.id);
+        assert_eq!(index_context_concurrency(&db), 1);
+
+        // Disabling the local model returns to waiting for a background choice.
+        set_profile_enabled(&db, &local.id, false).unwrap();
+        let err = resolve_context_line_profile(&db).unwrap_err().to_string();
+        assert!(err.contains("AI_BACKGROUND_NOT_CONFIGURED"), "{err}");
+
+        // Explicit background choice that is disabled must fail fast, not silently switch to local.
+        set_profile_enabled(&db, &local.id, true).unwrap();
+        set_profile_enabled(&db, &cloud.id, false).unwrap();
+        set_choice(&db, BACKGROUND_PROFILE_KEY, &cloud.id);
+        let err = resolve_context_line_profile(&db).unwrap_err().to_string();
+        assert!(err.contains("AI_PROFILE_NOT_AVAILABLE"), "{err}");
     }
 }

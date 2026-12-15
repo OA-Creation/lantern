@@ -43,7 +43,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
-use crate::ai::grounding::{aliases, context, index, summarize};
+use crate::ai::grounding::{aliases, context, index, summarize, vector};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
@@ -943,6 +943,9 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
             }
         })?;
         emit(app, book_id);
+        if job == context::JOB_ID && stopped.is_none() {
+            refresh_embeddings_after_context(&db, &secrets, book_id).await;
+        }
     }
 
     if entry.whole_book
@@ -994,6 +997,23 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         run_reading_aids(app, &db, &secrets, book_id, &entry).await?;
     }
     Ok(Ran::Finished)
+}
+
+/// Refresh chunk vectors once context lines finish so search immediately sees
+/// the new identity sentences. Best-effort: an unconfigured or unreachable
+/// embedding endpoint must not mark `grounding_context` failed.
+async fn refresh_embeddings_after_context(db: &Db, secrets: &Secrets, book_id: &str) {
+    let source = match vector::source(db, secrets) {
+        Ok(Some(source)) => source,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!("shelf auto status: embedding source unavailable for {book_id}: {error}");
+            return;
+        }
+    };
+    if let Err(error) = vector::ensure_embeddings(db, book_id, &source, None).await {
+        log::warn!("shelf auto status: embedding refresh failed for {book_id}: {error}");
+    }
 }
 
 /// The reading aids, section by section through the whole book.
@@ -1296,6 +1316,173 @@ mod s9_tests {
                 aliases::JOB_ID,
                 SUMMARY_JOB,
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn context_job_refreshes_embeddings_when_embedding_source_is_configured() {
+        use std::io::Write;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let embed_calls = Arc::new(AtomicUsize::new(0));
+        let embed_calls_srv = Arc::clone(&embed_calls);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let embed_calls = Arc::clone(&embed_calls_srv);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 8192];
+                    let (head, body) = loop {
+                        let read = stream.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&request[..end]).to_string();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break (head, request[end + 4..end + 4 + length].to_vec());
+                        }
+                    };
+                    let (content_type, reply) = if head.contains("/embeddings") {
+                        embed_calls.fetch_add(1, Ordering::SeqCst);
+                        let inputs = serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+                            ["input"]
+                            .as_array()
+                            .unwrap()
+                            .len();
+                        let data = (0..inputs)
+                            .map(|idx| {
+                                serde_json::json!({
+                                    "index": idx,
+                                    "embedding": [0.1, 0.2, idx as f32]
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        (
+                            "application/json",
+                            serde_json::json!({ "data": data }).to_string(),
+                        )
+                    } else {
+                        (
+                            "text/event-stream",
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Mr. Bennet at Longbourn\"}}]}\n\ndata: [DONE]\n\n".to_string(),
+                        )
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let (dir, db) = test_db();
+        let secrets = Secrets::init_in_memory().unwrap();
+        std::fs::create_dir_all(dir.path().join("books")).unwrap();
+        let epub_path = dir.path().join("books/b.epub");
+        let file = std::fs::File::create(&epub_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        let chapter = "<html><body><p>It is a truth universally acknowledged that a single man in possession of a good fortune must be in want of a wife.</p></body></html>";
+        for (name, contents) in [
+            ("mimetype", "application/epub+zip"),
+            ("META-INF/container.xml", "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"),
+            ("OEBPS/content.opf", "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"2.0\" unique-identifier=\"id\"><metadata><dc:identifier id=\"id\">test</dc:identifier><dc:title>Test</dc:title><dc:language>en</dc:language></metadata><manifest><item id=\"c1\" href=\"one.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>"),
+            ("OEBPS/one.xhtml", chapter),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let profile = crate::ai::router::create_profile_with_api_mode(
+            &db,
+            "Fake".into(),
+            "custom".into(),
+            "api_key".into(),
+            Some(base.clone()),
+            "chat_completions".into(),
+            "model-a".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        crate::ai::router::add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".into(),
+            "secret".into(),
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO books (id, title, author, language, file_path, source_format, render_format,
+                     source_file_path, status, progress, created_at, updated_at)
+                 VALUES ('embed-book', 'Test', 'Author', 'en', 'books/b.epub', 'epub', 'epub',
+                     'books/b.epub', 'unread', 0, 1, 1);
+                 INSERT INTO settings (key, value) VALUES
+                     ('ai_background_profile_id', '{}'),
+                     ('ai_embedding_configured', 'true'),
+                     ('ai_embedding_endpoint', '{base}/v1/embeddings'),
+                     ('ai_embedding_model', 'embed-a'),
+                     ('ai_embedding_dimensions', '3');",
+                profile.id
+            ))
+            .unwrap();
+        for job in [aliases::JOB_ID, "pregloss", "sentence_gloss", "weave"] {
+            crate::commands::auto_analysis::set_enabled_inner(&db, job, false).unwrap();
+        }
+        update_ledger(&db, |ledger| {
+            ledger.insert("embed-book".to_string(), Entry::default());
+        })
+        .unwrap();
+
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(secrets.clone());
+
+        for _ in 0..200 {
+            match run_book(app.handle(), "embed-book").await.unwrap() {
+                Ran::Finished => break,
+                Ran::NotReady => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+
+        assert!(
+            embed_calls.load(Ordering::SeqCst) > 0,
+            "shelf_auto_status must refresh embeddings after context lines finish"
+        );
+        let source = vector::source(&db, &secrets).unwrap().unwrap();
+        assert!(
+            vector::has_complete_embeddings(&db, "embed-book", &source).unwrap(),
+            "book embeddings must match the newly generated context lines"
         );
     }
 }

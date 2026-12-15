@@ -36,6 +36,11 @@ const CONTEXT_LINE_MAX_CHARS: usize = 200;
 /// The output cap each context-line call asks for. Part of what a cached
 /// answer is keyed on (`paid::input_sha256`), so it lives in one place.
 const CONTEXT_LINE_MAX_TOKENS: u32 = 120;
+/// Temporary output cap on blank/truncated retries so thinking or verbose
+/// models are not cut off before emitting a locator sentence. The first
+/// attempt still asks for `CONTEXT_LINE_MAX_TOKENS`, keeping `paid::Key`
+/// unchanged and compatible with existing `ai_result_cache` rows.
+const CONTEXT_LINE_RETRY_MAX_TOKENS: u32 = 512;
 /// How many chunks in a row may fail before the run gives up on the book.
 /// Only real failures count: the router waits out rate limits and retries
 /// overloads itself (`ai::rate_limit`), and stops the batch at once for a
@@ -435,23 +440,30 @@ fn write_context_lines(db: &Db, lines: &[ContextLineWrite<'_>]) -> AppResult<()>
     Ok(())
 }
 
+struct ContextLineTask {
+    section_index: i64,
+    chunk_id: String,
+    messages: Vec<ChatMessage>,
+    key: Option<paid::Key>,
+}
+
 /// Lines already paid for, written back without asking again: every pending
 /// chunk whose exact request has an answer on file. Returns how many.
 fn reuse_paid_context_lines(
     db: &Db,
     book_id: &str,
-    tasks: &mut Vec<(String, Vec<ChatMessage>, Option<paid::Key>)>,
+    tasks: &mut Vec<ContextLineTask>,
 ) -> AppResult<usize> {
     let mut found = Vec::new();
     {
         let conn = db.reader();
-        tasks.retain(|(chunk_id, _, key)| {
-            let Some(key) = key else {
+        tasks.retain(|task| {
+            let Some(key) = &task.key else {
                 return true;
             };
             match paid::lookup(&conn, book_id, key) {
                 Ok(Some(line)) => {
-                    found.push((chunk_id.clone(), line, key.clone()));
+                    found.push((task.chunk_id.clone(), line, key.clone()));
                     false
                 }
                 _ => true,
@@ -657,14 +669,23 @@ enum ContextLineOutcome {
     Skipped,
 }
 
+fn is_blank_or_truncated_error(error: &AppError) -> bool {
+    let message = error.to_string();
+    message.contains("AI_EMPTY_RESPONSE")
+        || message.contains("AI_RESPONSE_INCOMPLETE")
+        || router::route_failure_kind(error) == Some("protocol")
+}
+
 /// Ask the model for one chunk's line, retrying up to
-/// `CONTEXT_LINE_BLANK_RETRIES` times when the cleaned result is blank.
-/// `consecutive_failures` is the same counter `ensure_context_lines` uses to
-/// decide when to give up on the book: a router error feeds it exactly as it
-/// did before this function existed, and a blank that survives every retry
-/// now feeds it too (see `CONTEXT_LINE_FAILURE_BUDGET`). A call that comes
-/// back with real content — first try or on retry — resets it to zero,
-/// same as before.
+/// `CONTEXT_LINE_BLANK_RETRIES` times when the cleaned result is blank (or the
+/// provider truncated/emptied the reply). Retries temporarily raise
+/// `max_tokens` to `CONTEXT_LINE_RETRY_MAX_TOKENS` while keeping the first
+/// attempt at `CONTEXT_LINE_MAX_TOKENS`. `consecutive_failures` is the same
+/// counter `ensure_context_lines` uses to decide when to give up on the book:
+/// a router error feeds it exactly as it did before this function existed, and
+/// a blank that survives every retry now feeds it too (see
+/// `CONTEXT_LINE_FAILURE_BUDGET`). A call that comes back with real content —
+/// first try or on retry — resets it to zero, same as before.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_context_line<R: Runtime>(
     app: &AppHandle<R>,
@@ -672,16 +693,22 @@ async fn resolve_context_line<R: Runtime>(
     secrets: &Secrets,
     messages: &[ChatMessage],
     chunk_id: &str,
+    pinned_profile_id: Option<&str>,
     consecutive_failures: &mut usize,
 ) -> AppResult<ContextLineOutcome> {
     let mut blank_attempts = 0usize;
     loop {
+        let max_tokens = if blank_attempts == 0 {
+            CONTEXT_LINE_MAX_TOKENS
+        } else {
+            CONTEXT_LINE_RETRY_MAX_TOKENS
+        };
         let completion = router::complete_with_failover_cached(
             app,
             db,
             secrets,
             messages,
-            Some(CONTEXT_LINE_MAX_TOKENS),
+            Some(max_tokens),
             AiRequestPurpose::BackgroundUtility,
             AiRetryMode::Automatic,
             None,
@@ -691,12 +718,21 @@ async fn resolve_context_line<R: Runtime>(
             // Same system prompt for every chunk in the book; cache it after
             // the first call so the remainder of the run reads from cache.
             true,
-            None,
+            pinned_profile_id,
         )
         .await;
         let completion = match completion {
             Ok(completion) => completion,
             Err(error) => {
+                if is_blank_or_truncated_error(&error)
+                    && blank_attempts < CONTEXT_LINE_BLANK_RETRIES
+                {
+                    blank_attempts += 1;
+                    log::warn!(
+                        "context line for chunk {chunk_id} failed with empty/truncated output ({error}), retrying with max_tokens={CONTEXT_LINE_RETRY_MAX_TOKENS} ({blank_attempts}/{CONTEXT_LINE_BLANK_RETRIES})"
+                    );
+                    continue;
+                }
                 // No balance, a refused key, a service that stays busy: every
                 // other chunk would get the same answer. What is written stays.
                 if router::stops_batch(&error) {
@@ -741,9 +777,180 @@ async fn resolve_context_line<R: Runtime>(
         }
         blank_attempts += 1;
         log::warn!(
-            "context line for chunk {chunk_id} came back blank, retrying ({blank_attempts}/{CONTEXT_LINE_BLANK_RETRIES})"
+            "context line for chunk {chunk_id} came back blank, retrying with max_tokens={CONTEXT_LINE_RETRY_MAX_TOKENS} ({blank_attempts}/{CONTEXT_LINE_BLANK_RETRIES})"
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_task_outcome(
+    db: &Db,
+    book_id: &str,
+    chunk_id: &str,
+    key: Option<paid::Key>,
+    outcome: AppResult<ContextLineOutcome>,
+    failures: usize,
+    total: usize,
+    done: &mut usize,
+    consecutive_failures: &mut usize,
+    progress: Option<super::ProgressFn<'_>>,
+) -> AppResult<()> {
+    match outcome {
+        Ok(ContextLineOutcome::Written { cleaned, model }) => {
+            // Only a real line is kept: a blank is the "tried, got nothing"
+            // sentinel, and caching it would turn a retry the reader asks for
+            // into a replay of the same nothing.
+            let key = key.filter(|_| !cleaned.is_empty());
+            write_context_line(
+                db,
+                chunk_id,
+                &cleaned,
+                &model,
+                key.as_ref().map(|key| key.input_sha256.as_str()),
+            )?;
+            if let Some(key) = &key {
+                let conn = db
+                    .conn
+                    .lock()
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                paid::store(&conn, book_id, key, &cleaned)?;
+            }
+            *done += 1;
+            if let Some(progress) = progress {
+                progress(*done, total);
+            }
+        }
+        Ok(ContextLineOutcome::Skipped) => {}
+        Err(error) => {
+            if failures == 0 {
+                return Err(error);
+            }
+            log::warn!("context line for chunk {chunk_id} failed: {error}");
+        }
+    }
+    *consecutive_failures = if failures > 0 {
+        *consecutive_failures + 1
+    } else {
+        0
+    };
+    if *consecutive_failures >= CONTEXT_LINE_FAILURE_BUDGET {
+        return Err(AppError::Other(
+            "context line provider failed repeatedly".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Group pending chunks by `section_index` and warm each section's prompt cache
+/// with its first uncached chunk serially before running the rest of the same
+/// section concurrently at `concurrency`.
+#[allow(clippy::too_many_arguments)]
+async fn run_context_line_tasks<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    target_profile_id: &str,
+    concurrency: usize,
+    tasks: Vec<ContextLineTask>,
+    total: usize,
+    done: &mut usize,
+    progress: Option<super::ProgressFn<'_>>,
+) -> AppResult<()> {
+    // A few hundred network calls will hit a hiccup. Losing the whole book to
+    // one of them is the wrong trade: each line is written the moment it comes
+    // back, and `pending_rows` skips what is already written, so a skipped
+    // chunk costs nothing but a retry on the next pass. What must still fail
+    // fast is the other shape — a revoked key, a provider that is down — where
+    // every call will fail and retrying is just burning the reader's battery.
+    let mut consecutive_failures = 0usize;
+    let mut by_section: std::collections::BTreeMap<i64, Vec<ContextLineTask>> =
+        std::collections::BTreeMap::new();
+    for task in tasks {
+        by_section.entry(task.section_index).or_default().push(task);
+    }
+
+    'sections: for (_, section_tasks) in by_section {
+        if !context_lines_enabled(db) {
+            break 'sections;
+        }
+        let mut iter = section_tasks.into_iter();
+        let Some(first) = iter.next() else {
+            continue;
+        };
+
+        // 1) Warm the provider's prompt cache with the first uncached chunk of
+        // this section and persist it before fanning out the rest.
+        let mut failures = 0usize;
+        let outcome = resolve_context_line(
+            app,
+            db,
+            secrets,
+            &first.messages,
+            &first.chunk_id,
+            Some(target_profile_id),
+            &mut failures,
+        )
+        .await;
+        if !context_lines_enabled(db) {
+            break 'sections;
+        }
+        apply_task_outcome(
+            db,
+            book_id,
+            &first.chunk_id,
+            first.key,
+            outcome,
+            failures,
+            total,
+            done,
+            &mut consecutive_failures,
+            progress,
+        )?;
+
+        // 2) Run the remaining chunks of this section concurrently.
+        let rest: Vec<ContextLineTask> = iter.collect();
+        if rest.is_empty() {
+            continue;
+        }
+        let mut requests = futures::stream::iter(rest.into_iter().map(|task| async move {
+            if !context_lines_enabled(db) {
+                return (task.chunk_id, task.key, Ok(ContextLineOutcome::Skipped), 0);
+            }
+            let mut failures = 0usize;
+            let outcome = resolve_context_line(
+                app,
+                db,
+                secrets,
+                &task.messages,
+                &task.chunk_id,
+                Some(target_profile_id),
+                &mut failures,
+            )
+            .await;
+            (task.chunk_id, task.key, outcome, failures)
+        }))
+        .buffer_unordered(concurrency.max(1));
+
+        while let Some((chunk_id, key, outcome, failures)) = requests.next().await {
+            if !context_lines_enabled(db) {
+                break 'sections;
+            }
+            apply_task_outcome(
+                db,
+                book_id,
+                &chunk_id,
+                key,
+                outcome,
+                failures,
+                total,
+                done,
+                &mut consecutive_failures,
+                progress,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Write an identity sentence for every chunk in `book_id` that doesn't have
@@ -803,23 +1010,19 @@ pub async fn ensure_context_lines<R: Runtime>(
         .iter()
         .map(|(index, section_rows)| (*index, chapter_prefix(section_rows)))
         .collect();
-    // A few hundred network calls will hit a hiccup. Losing the
-    // whole book to one of them is the wrong trade: each line is written the
-    // moment it comes back, and `pending_rows` skips what is already written,
-    // so a skipped chunk costs nothing but a retry on the next pass. What must
-    // still fail fast is the other shape — a revoked key, a provider that is
-    // down — where every call will fail and retrying is just burning the
-    // reader's battery. Consecutive failures tell the two apart: a flaky
-    // network recovers within a call or two, a broken provider never does.
-    let mut consecutive_failures = 0usize;
     let pending = pending_rows(&rows);
     let total = rows.len();
     let mut done = total - pending.len();
     if let Some(progress) = progress.filter(|_| !pending.is_empty()) {
         progress(done, total);
     }
-    let keyer = paid::keyer(db, paid::Kind::ContextLine, None);
-    let mut tasks: Vec<(String, Vec<ChatMessage>, Option<paid::Key>)> = pending
+    let target_profile = router::resolve_context_line_profile(db);
+    let target_profile_id = target_profile
+        .as_ref()
+        .ok()
+        .map(|profile| profile.id.as_str());
+    let keyer = paid::keyer(db, paid::Kind::ContextLine, target_profile_id);
+    let mut tasks: Vec<ContextLineTask> = pending
         .into_iter()
         .map(|row| {
             let section_rows = sections.get(&row.section_index).expect("row's own section");
@@ -833,7 +1036,12 @@ pub async fn ensure_context_lines<R: Runtime>(
             let key = keyer
                 .as_ref()
                 .map(|keyer| keyer.key(&messages, Some(CONTEXT_LINE_MAX_TOKENS)));
-            (row.id.clone(), messages, key)
+            ContextLineTask {
+                section_index: row.section_index,
+                chunk_id: row.id.clone(),
+                messages,
+                key,
+            }
         })
         .collect();
     let reused = reuse_paid_context_lines(db, book_id, &mut tasks)?;
@@ -847,70 +1055,24 @@ pub async fn ensure_context_lines<R: Runtime>(
             progress(done, total);
         }
     }
-    if !tasks.is_empty() {
-        router::ensure_background_profile_configured(db)?;
+    if tasks.is_empty() {
+        return prune_unreferenced_context_lines(db, book_id);
     }
+    let target_profile = target_profile?;
     let concurrency = router::index_context_concurrency(db);
-    let mut requests = futures::stream::iter(tasks.into_iter().map(
-        |(chunk_id, messages, key)| async move {
-            if !context_lines_enabled(db) {
-                return (chunk_id, key, Ok(ContextLineOutcome::Skipped), 0);
-            }
-            let mut failures = 0;
-            let outcome =
-                resolve_context_line(app, db, secrets, &messages, &chunk_id, &mut failures).await;
-            (chunk_id, key, outcome, failures)
-        },
-    ))
-    .buffer_unordered(concurrency);
-    while let Some((chunk_id, key, outcome, failures)) = requests.next().await {
-        if !context_lines_enabled(db) {
-            break;
-        }
-        match outcome {
-            Ok(ContextLineOutcome::Written { cleaned, model }) => {
-                // Only a real line is kept: a blank is the "tried, got
-                // nothing" sentinel, and caching it would turn a retry the
-                // reader asks for into a replay of the same nothing.
-                let key = key.filter(|_| !cleaned.is_empty());
-                write_context_line(
-                    db,
-                    &chunk_id,
-                    &cleaned,
-                    &model,
-                    key.as_ref().map(|key| key.input_sha256.as_str()),
-                )?;
-                if let Some(key) = &key {
-                    let conn = db
-                        .conn
-                        .lock()
-                        .map_err(|error| AppError::Other(error.to_string()))?;
-                    paid::store(&conn, book_id, key, &cleaned)?;
-                }
-                done += 1;
-                if let Some(progress) = progress {
-                    progress(done, total);
-                }
-            }
-            Ok(ContextLineOutcome::Skipped) => {}
-            Err(error) => {
-                if failures == 0 {
-                    return Err(error);
-                }
-                log::warn!("context line for chunk {chunk_id} failed: {error}");
-            }
-        }
-        consecutive_failures = if failures > 0 {
-            consecutive_failures + 1
-        } else {
-            0
-        };
-        if consecutive_failures >= CONTEXT_LINE_FAILURE_BUDGET {
-            return Err(AppError::Other(
-                "context line provider failed repeatedly".to_string(),
-            ));
-        }
-    }
+    run_context_line_tasks(
+        app,
+        db,
+        secrets,
+        book_id,
+        &target_profile.id,
+        concurrency,
+        tasks,
+        total,
+        &mut done,
+        progress,
+    )
+    .await?;
     prune_unreferenced_context_lines(db, book_id)
 }
 
@@ -1704,8 +1866,16 @@ mod live_tests {
                     row,
                 );
                 let mut failures = 0usize;
-                match resolve_context_line(app, db, secrets, &messages, &row.id, &mut failures)
-                    .await
+                match resolve_context_line(
+                    app,
+                    db,
+                    secrets,
+                    &messages,
+                    &row.id,
+                    None,
+                    &mut failures,
+                )
+                .await
                 {
                     Ok(ContextLineOutcome::Written { cleaned, model }) => {
                         write_context_line(db, &row.id, &cleaned, &model, None).unwrap();
@@ -2236,5 +2406,618 @@ mod tests {
         let result =
             ensure_context_lines(app.handle(), &db, &secrets, "does-not-exist", None).await;
         assert!(result.is_ok());
+    }
+
+    static CONTEXT_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn wait_for_context_slot() {
+        for _ in 0..200 {
+            if running_book().is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("context line run slot did not free in time");
+    }
+
+    fn insert_test_book_and_chunks(db: &Db, book_id: &str, chunks: &[(i64, i64, &str, &str)]) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO books (id, title, author, file_path, source_format, render_format,
+                 status, progress, created_at, updated_at)
+             VALUES (?1, 'Pride and Prejudice', 'Jane Austen', 'books/pnp.epub', 'epub', 'epub',
+                 'unread', 0, 1, 1)",
+            params![book_id],
+        )
+        .unwrap();
+        for (section_index, chunk_index, id, text) in chunks {
+            conn.execute(
+                "INSERT INTO book_chunks (id, book_id, chunk_index, section_index, section_title,
+                     text, snippet, token_estimate, created_at, context_line)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 20, 1, NULL)",
+                params![
+                    id,
+                    book_id,
+                    chunk_index,
+                    section_index,
+                    format!("Chapter {}", section_index + 1),
+                    text,
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    async fn read_http_json_body(stream: &mut tokio::net::TcpStream) -> Option<serde_json::Value> {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 8192];
+        let (head_end, length) = loop {
+            let read = stream.read(&mut buffer).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                break (end + 4, length);
+            }
+        };
+        while request.len() < head_end + length {
+            let read = stream.read(&mut buffer).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        serde_json::from_slice(&request[head_end..head_end + length]).ok()
+    }
+
+    fn anthropic_sse_reply(text: &str, stop_reason: &str) -> String {
+        let mut events =
+            vec![r#"{"type":"message_start","message":{"usage":{"input_tokens":12}}}"#.to_string()];
+        if !text.is_empty() {
+            events.push(format!(
+                r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":{text:?}}}}}"#
+            ));
+        }
+        events.push(format!(
+            r#"{{"type":"message_delta","delta":{{"stop_reason":{stop_reason:?}}},"usage":{{"output_tokens":4}}}}"#
+        ));
+        events.push(r#"{"type":"message_stop"}"#.to_string());
+        events
+            .iter()
+            .map(|data| format!("data: {data}\n\n"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn first_chunk_of_each_section_persists_before_remaining_chunks_run_concurrently() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let _turn = CONTEXT_TEST_SERIAL.lock().await;
+        wait_for_context_slot().await;
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        insert_test_book_and_chunks(
+            &db,
+            "book-warm",
+            &[
+                (0, 0, "s0-c0", "S0_FIRST"),
+                (0, 1, "s0-c1", "S0_REST_A"),
+                (0, 2, "s0-c2", "S0_REST_B"),
+                (1, 3, "s1-c0", "S1_FIRST"),
+                (1, 4, "s1-c1", "S1_REST_A"),
+                (1, 5, "s1-c2", "S1_REST_B"),
+            ],
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let db_check = db.clone();
+        let s0_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let s1_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let violations = Arc::new(Mutex::new(Vec::<String>::new()));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+
+        let violations_srv = Arc::clone(&violations);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
+        let in_flight_srv = Arc::clone(&in_flight);
+        let s0_barrier_srv = Arc::clone(&s0_barrier);
+        let s1_barrier_srv = Arc::clone(&s1_barrier);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let db_check = db_check.clone();
+                let violations = Arc::clone(&violations_srv);
+                let max_in_flight = Arc::clone(&max_in_flight_srv);
+                let in_flight = Arc::clone(&in_flight_srv);
+                let s0_barrier = Arc::clone(&s0_barrier_srv);
+                let s1_barrier = Arc::clone(&s1_barrier_srv);
+                tokio::spawn(async move {
+                    let Some(body) = read_http_json_body(&mut stream).await else {
+                        return;
+                    };
+                    let now_in_flight = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(now_in_flight, Ordering::SeqCst);
+
+                    let passage = body["messages"]
+                        .as_array()
+                        .and_then(|arr| arr.last())
+                        .and_then(|msg| msg["content"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+
+                    let check_persisted = |first_id: &str| {
+                        let stored: Option<String> = db_check
+                            .reader()
+                            .query_row(
+                                "SELECT context_line FROM book_chunks WHERE id = ?1",
+                                params![first_id],
+                                |row| row.get(0),
+                            )
+                            .unwrap_or(None);
+                        if stored.as_deref() != Some("Warmup locator") {
+                            violations.lock().unwrap().push(format!(
+                                "first chunk {first_id} not persisted before concurrent request ({passage:?}): {stored:?}"
+                            ));
+                        }
+                    };
+
+                    if passage.contains("S0_FIRST") || passage.contains("S1_FIRST") {
+                        if now_in_flight != 1 {
+                            violations.lock().unwrap().push(format!(
+                                "warmup chunk ran with in_flight={now_in_flight}: {passage:?}"
+                            ));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    } else if passage.contains("S0_REST_") {
+                        check_persisted("s0-c0");
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            s0_barrier.wait(),
+                        )
+                        .await;
+                    } else if passage.contains("S1_REST_") {
+                        check_persisted("s1-c0");
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            s1_barrier.wait(),
+                        )
+                        .await;
+                    }
+
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"Warmup locator\"}}]}\n\ndata: [DONE]\n\n";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let profile = router::create_profile_with_api_mode(
+            &db,
+            "Fake".into(),
+            "custom".into(),
+            "api_key".into(),
+            Some(base),
+            "chat_completions".into(),
+            "model-a".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        router::add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".into(),
+            "secret".into(),
+        )
+        .unwrap();
+
+        let (book_title, rows) = load_chunk_rows(&db, "book-warm").unwrap();
+        let mut sections: std::collections::BTreeMap<i64, Vec<&ChunkRow>> =
+            std::collections::BTreeMap::new();
+        for row in &rows {
+            sections.entry(row.section_index).or_default().push(row);
+        }
+        let prefixes: std::collections::BTreeMap<i64, String> = sections
+            .iter()
+            .map(|(index, section_rows)| (*index, chapter_prefix(section_rows)))
+            .collect();
+        let tasks: Vec<ContextLineTask> = rows
+            .iter()
+            .map(|row| {
+                let header = section_header(&book_title, row.section_title.as_deref());
+                let messages = context_line_messages(
+                    &header,
+                    prefixes.get(&row.section_index).unwrap(),
+                    sections.get(&row.section_index).unwrap(),
+                    row,
+                );
+                ContextLineTask {
+                    section_index: row.section_index,
+                    chunk_id: row.id.clone(),
+                    messages,
+                    key: None,
+                }
+            })
+            .collect();
+
+        let app = tauri::test::mock_app();
+        let mut done = 0usize;
+        run_context_line_tasks(
+            app.handle(),
+            &db,
+            &secrets,
+            "book-warm",
+            &profile.id,
+            4,
+            tasks,
+            rows.len(),
+            &mut done,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(done, 6);
+        assert!(
+            violations.lock().unwrap().is_empty(),
+            "ordering violations: {:?}",
+            *violations.lock().unwrap()
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "post-warmup chunks in a section must run concurrently"
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_retry_raises_max_tokens_to_512_and_keeps_first_attempt_cache_key() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let _turn = CONTEXT_TEST_SERIAL.lock().await;
+        wait_for_context_slot().await;
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        insert_test_book_and_chunks(&db, "book-blank", &[(0, 0, "b0", "She walked silently.")]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen_max_tokens = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_srv = Arc::clone(&seen_max_tokens);
+        tokio::spawn(async move {
+            let mut count = 0usize;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Some(body) = read_http_json_body(&mut stream).await else {
+                    continue;
+                };
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(body["max_tokens"].as_u64().unwrap_or(0));
+                count += 1;
+                let reply = if count == 1 {
+                    // Cleans down to "" in `clean_context_line`, triggering blank retry.
+                    anthropic_sse_reply("\"\"", "end_turn")
+                } else {
+                    anthropic_sse_reply("Elizabeth walking alone at Longbourn", "end_turn")
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let profile = router::create_profile(
+            &db,
+            "Anthropic Fake".into(),
+            "anthropic".into(),
+            "api_key".into(),
+            Some(base),
+            "claude-haiku-4-5".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        router::add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".into(),
+            "sk-ant-test".into(),
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                params![router::BACKGROUND_PROFILE_KEY, &profile.id],
+            )
+            .unwrap();
+
+        let (book_title, rows) = load_chunk_rows(&db, "book-blank").unwrap();
+        let section_rows: Vec<&ChunkRow> = rows.iter().collect();
+        let expected_messages = context_line_messages(
+            &section_header(&book_title, rows[0].section_title.as_deref()),
+            &chapter_prefix(&section_rows),
+            &section_rows,
+            &rows[0],
+        );
+        let expected_first_sha =
+            paid::input_sha256(&expected_messages, Some(CONTEXT_LINE_MAX_TOKENS));
+
+        let app = tauri::test::mock_app();
+        ensure_context_lines(app.handle(), &db, &secrets, "book-blank", None)
+            .await
+            .unwrap();
+
+        assert_eq!(*seen_max_tokens.lock().unwrap(), vec![120, 512]);
+        let (stored_line, stored_sha): (String, String) = db
+            .reader()
+            .query_row(
+                "SELECT context_line, context_input_sha256 FROM book_chunks WHERE id = 'b0'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_line, "Elizabeth walking alone at Longbourn");
+        assert_eq!(
+            stored_sha, expected_first_sha,
+            "cache key must remain keyed on the first attempt's max_tokens=120"
+        );
+
+        // Clearing context_line and rerunning must reuse ai_result_cache with zero provider calls.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE book_chunks SET context_line = NULL WHERE id = 'b0'",
+                [],
+            )
+            .unwrap();
+        ensure_context_lines(app.handle(), &db, &secrets, "book-blank", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen_max_tokens.lock().unwrap().len(),
+            2,
+            "second run must hit ai_result_cache without calling the provider again"
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_anthropic_response_retries_with_512_max_tokens() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let _turn = CONTEXT_TEST_SERIAL.lock().await;
+        wait_for_context_slot().await;
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        insert_test_book_and_chunks(&db, "book-trunc", &[(0, 0, "t0", "He stood in silence.")]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen_max_tokens = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_srv = Arc::clone(&seen_max_tokens);
+        tokio::spawn(async move {
+            let mut count = 0usize;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Some(body) = read_http_json_body(&mut stream).await else {
+                    continue;
+                };
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(body["max_tokens"].as_u64().unwrap_or(0));
+                count += 1;
+                let reply = if count == 1 {
+                    anthropic_sse_reply("Darcy", "max_tokens")
+                } else {
+                    anthropic_sse_reply("Darcy awaiting Elizabeth at Pemberley", "end_turn")
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let profile = router::create_profile(
+            &db,
+            "Anthropic Fake".into(),
+            "anthropic".into(),
+            "api_key".into(),
+            Some(base),
+            "claude-haiku-4-5".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        router::add_credential(
+            &db,
+            &secrets,
+            profile.id.clone(),
+            "Key".into(),
+            "sk-ant-test".into(),
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                params![router::BACKGROUND_PROFILE_KEY, &profile.id],
+            )
+            .unwrap();
+
+        let app = tauri::test::mock_app();
+        ensure_context_lines(app.handle(), &db, &secrets, "book-trunc", None)
+            .await
+            .unwrap();
+
+        assert_eq!(*seen_max_tokens.lock().unwrap(), vec![120, 512]);
+        let stored: String = db
+            .reader()
+            .query_row(
+                "SELECT context_line FROM book_chunks WHERE id = 't0'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "Darcy awaiting Elizabeth at Pemberley");
+    }
+
+    #[tokio::test]
+    async fn ensure_context_lines_auto_uses_local_model_when_background_unset_and_skips_cloud_only()
+    {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let _turn = CONTEXT_TEST_SERIAL.lock().await;
+        wait_for_context_slot().await;
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        insert_test_book_and_chunks(&db, "book-p2", &[(0, 0, "p2-0", "He bowed politely.")]);
+
+        // Cloud chat model configured, no background model selected -> must refuse.
+        let cloud = router::create_profile(
+            &db,
+            "Cloud Chat".into(),
+            "openai".into(),
+            "api_key".into(),
+            Some("https://api.openai.com/v1".into()),
+            "gpt-5".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        router::add_credential(
+            &db,
+            &secrets,
+            cloud.id.clone(),
+            "Key".into(),
+            "sk-cloud".into(),
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                params![router::DISCUSSION_PROFILE_KEY, &cloud.id],
+            )
+            .unwrap();
+
+        let app = tauri::test::mock_app();
+        let err = ensure_context_lines(app.handle(), &db, &secrets, "book-p2", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AI_BACKGROUND_NOT_CONFIGURED"), "{err}");
+
+        // Adding an enabled local Ollama profile auto-runs C5a without touching cloud.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let local_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&local_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Some(_) = read_http_json_body(&mut stream).await else {
+                    continue;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"Mr. Bingley at Netherfield\"}}]}\n\ndata: [DONE]\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        router::create_profile(
+            &db,
+            "Local Ollama".into(),
+            "ollama".into(),
+            "api_key".into(),
+            Some(base),
+            "qwen3:8b".into(),
+            0.2,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+
+        ensure_context_lines(app.handle(), &db, &secrets, "book-p2", None)
+            .await
+            .unwrap();
+        assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+        let (stored_line, stored_model): (String, String) = db
+            .reader()
+            .query_row(
+                "SELECT context_line, context_model FROM book_chunks WHERE id = 'p2-0'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_line, "Mr. Bingley at Netherfield");
+        assert_eq!(stored_model, "qwen3:8b");
     }
 }
