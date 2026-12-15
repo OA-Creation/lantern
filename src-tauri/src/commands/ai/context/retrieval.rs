@@ -5,7 +5,9 @@
 
 use super::super::chat::retrieval_queries;
 use super::chat::ChatEnv;
-use crate::ai::grounding::{self, aliases::AliasResolution, retrieve::SpoilerCutoff, RetrievedChunk};
+use crate::ai::grounding::{
+    self, aliases::AliasResolution, retrieve::SpoilerCutoff, RetrievedChunk,
+};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
@@ -52,6 +54,9 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
     let query_vector = if vector_enabled && !full_text {
         env.query_embedding(book_id, vector_query.clone()).await
     } else {
+        if !full_text {
+            env.maybe_upgrade_context_lines(book_id);
+        }
         None
     };
     // Pass two. `kind = 'description'` rows ("那个爱占小便宜的牧师") cannot be
@@ -109,7 +114,15 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
                 }
             }
         }
-        grounding::retrieve(&conn, &book_id, &lexical_query, budget, cutoff)
+        grounding::retrieve::retrieve_with_policy(
+            &conn,
+            &book_id,
+            &lexical_query,
+            grounding::CHAT_RETRIEVAL_MAX_HITS,
+            budget,
+            cutoff,
+            grounding::CHAT_NEIGHBOR_EXPAND_TOP_N,
+        )
     })
     .await
     .map_err(|error| AppError::Other(error.to_string()))??;
@@ -220,7 +233,10 @@ mod tests {
         assert!(resolution.expanded_query.contains("Mr. Darcy"));
         let texts: Vec<&str> = excerpts.iter().map(|chunk| chunk.text.as_str()).collect();
         assert!(texts.contains(&"Mr. Darcy walked into the room and said nothing."));
-        assert!(!texts.contains(&"Mr. Darcy wrote a long letter."), "{texts:?}");
+        assert!(
+            !texts.contains(&"Mr. Darcy wrote a long letter."),
+            "{texts:?}"
+        );
     }
 
     #[test]

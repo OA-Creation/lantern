@@ -2,9 +2,9 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
-use super::prompt::{language_name, strip_single_json_fence};
 use super::context::chat::{ChatEnv, TauriChatEnv};
 use super::context::retrieval::{retrieve_for_question, RetrievalPlan};
+use super::prompt::{language_name, strip_single_json_fence};
 use super::stream::ensure_stream_credentials_ready;
 use super::ChatMessage;
 use crate::ai::grounding::{self, CitedSource, IndexStatus};
@@ -13,8 +13,9 @@ use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
 
 const XRAY_CONTEXT_MAX_CHARS: usize = 2_000;
-/// The same budget chat retrieves under: X-Ray searches the way chat does
-/// (names resolved through the alias table, hybrid when the book has
+/// The same 14k top-20 budget chat retrieves under (`RETRIEVAL_BUDGET_TOKENS`):
+/// X-Ray searches the way chat does (names resolved through the alias table,
+/// hybrid pool=50 fused to top 20 with P1 neighbor expansion when the book has
 /// vectors), so a card and an answer about the same person read the same
 /// evidence.
 const XRAY_RETRIEVAL_BUDGET_TOKENS: usize = grounding::RETRIEVAL_BUDGET_TOKENS;

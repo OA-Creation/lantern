@@ -60,11 +60,9 @@ pub async fn ai_reindex_converted_books<R: tauri::Runtime>(
             match grounding::index::ensure_index(&db, book_id) {
                 // A build already under way may have read the switch before
                 // it flipped. Queue one more behind it rather than trust it.
-                Ok(IndexStatus::Building) => grounding::index::schedule_index(
-                    app.clone(),
-                    book_id.clone(),
-                    Priority::Batch,
-                ),
+                Ok(IndexStatus::Building) => {
+                    grounding::index::schedule_index(app.clone(), book_id.clone(), Priority::Batch)
+                }
                 Ok(_) => {}
                 Err(error) => log::warn!("grounding index failed for {book_id}: {error}"),
             }
@@ -433,7 +431,11 @@ fn is_cancellation(error: &AppError) -> bool {
     error.to_string().contains("AI_REQUEST_CANCELLED")
 }
 
-fn emit_index_progress(app: &AppHandle, book_id: &str, progress: IndexProgress) {
+fn emit_index_progress<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    book_id: &str,
+    progress: IndexProgress,
+) {
     let _ = app.emit(&format!("ai-index-progress-{book_id}"), progress);
 }
 
@@ -442,7 +444,7 @@ fn emit_index_progress(app: &AppHandle, book_id: &str, progress: IndexProgress) 
 /// joined late learns which step it is on without waiting for the first unit
 /// of work to finish — which, in the two phases that call a model per chunk,
 /// can be several seconds away.
-fn enter_phase(app: &AppHandle, book_id: &str, phase: IndexPhase) {
+fn enter_phase<R: tauri::Runtime>(app: &AppHandle<R>, book_id: &str, phase: IndexPhase) {
     emit_index_progress(app, book_id, IndexProgress::running(phase, 0, 0));
 }
 
@@ -453,6 +455,7 @@ fn background_setup_failed(error: &AppError) -> bool {
 
 /// A phase that stopped the run, paired with why. Carried instead of a bare
 /// `AppError` so the terminal event can say which of the five steps died.
+#[derive(Debug)]
 struct IndexRunFailure {
     phase: IndexPhase,
     error: AppError,
@@ -594,6 +597,191 @@ fn register_book_run(
         });
     }
     BookRunGuard(run_id)
+}
+
+/// Register a run for `book_id` only if no index run is currently active on
+/// that book. Used by on-demand chat/X-Ray retrieval upgrades so repeated
+/// questions while an upgrade is in flight do not spawn duplicate tasks or
+/// interleave progress events on `ai-index-progress-{book_id}`.
+fn try_register_unique_book_run(
+    book_id: &str,
+    stop: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+) -> Option<BookRunGuard> {
+    let mut runs = BOOK_RUNS.lock().ok()?;
+    if runs.iter().any(|run| run.book_id == book_id) {
+        return None;
+    }
+    let run_id = NEXT_BOOK_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    runs.push(BookRun {
+        book_id: book_id.to_string(),
+        run_id,
+        stop,
+    });
+    Some(BookRunGuard(run_id))
+}
+
+/// Whether `book_id` still has chunks missing `context_line` AND both the
+/// `grounding_context` switch and a background model (explicitly chosen or
+/// auto-picked local model) are available.
+///
+/// Returns `Ok(false)` when no background model is configured
+/// (`AI_BACKGROUND_NOT_CONFIGURED`) so on-demand retrieval upgrades backfill
+/// vectors silently without surfacing a setup error or blocking questions.
+pub(in crate::commands::ai) fn needs_context_line_backfill(
+    db: &Db,
+    book_id: &str,
+) -> AppResult<bool> {
+    let has_missing = {
+        let conn = db.reader();
+        if !crate::commands::auto_analysis::is_enabled(&conn, grounding::context::JOB_ID) {
+            return Ok(false);
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM book_chunks WHERE book_id = ?1 AND context_line IS NULL)",
+            rusqlite::params![book_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0
+    };
+    if !has_missing {
+        return Ok(false);
+    }
+    Ok(crate::ai::router::resolve_context_line_profile(db).is_ok())
+}
+
+/// Incremental background retrieval upgrade for an already-indexed book
+/// triggered on-demand during chat or X-Ray (P3): fills missing context lines
+/// (when enabled and a background model is configured) and backfills missing
+/// or stale parent/subchunk embeddings, reporting progress on
+/// `ai-index-progress-{book_id}` using the existing `IndexProgress` payload.
+async fn run_retrieval_upgrade<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    source: Option<&grounding::vector::EmbeddingSource>,
+    stop: StopSignal<'_>,
+) -> Result<IndexUpdateResult, IndexRunFailure> {
+    let reporter = |phase: IndexPhase| {
+        move |done: usize, total: usize| {
+            emit_index_progress(
+                app,
+                book_id,
+                IndexProgress::running(phase, done as i64, total as i64),
+            )
+        }
+    };
+
+    if needs_context_line_backfill(db, book_id).map_err(IndexRunFailure::at(IndexPhase::Context))? {
+        enter_phase(app, book_id, IndexPhase::Context);
+        let report = reporter(IndexPhase::Context);
+        let fail = IndexRunFailure::at(IndexPhase::Context);
+        let context = async {
+            grounding::context::ensure_context_lines(app, db, secrets, book_id, Some(&report))
+                .await
+                .map_err(fail)
+        };
+        if let Err(failure) = race_stop(stop, IndexPhase::Context, context).await {
+            if failure.is_cancellation() {
+                return Err(failure);
+            }
+            // No background model (`AI_BACKGROUND_NOT_CONFIGURED`) or a
+            // transient context-line failure must never interrupt vector
+            // backfill or break the reader's discussion.
+            if !background_setup_failed(&failure.error) {
+                log::warn!(
+                    "grounding context line backfill failed for {book_id}: {}",
+                    failure.error
+                );
+            }
+        }
+    }
+
+    let mut embeddings_updated = false;
+    if let Some(source) = source {
+        let fail = IndexRunFailure::at(IndexPhase::Embed);
+        let complete =
+            grounding::vector::has_complete_embeddings(db, book_id, source).map_err(&fail)?;
+        if !complete {
+            enter_phase(app, book_id, IndexPhase::Embed);
+            let report = reporter(IndexPhase::Embed);
+            let embed = async {
+                grounding::vector::ensure_embeddings(db, book_id, source, Some(&report))
+                    .await
+                    .map_err(&fail)
+            };
+            race_stop(stop, IndexPhase::Embed, embed).await?;
+            embeddings_updated = true;
+            if let Err(error) =
+                grounding::vector::ensure_alias_embeddings(db, book_id, source).await
+            {
+                log::warn!("alias embeddings for {book_id} could not be filled in: {error}");
+            }
+        }
+    }
+
+    Ok(IndexUpdateResult {
+        reindexed: false,
+        embeddings_updated,
+        summaries_updated: false,
+    })
+}
+
+/// Run an on-demand retrieval upgrade and always emit a terminal
+/// `ai-index-progress-{book_id}` event (`done`, `failed`, or `cancelled`) so
+/// listeners in the AI panel and index manager never get stuck running.
+async fn run_and_report_retrieval_upgrade<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    source: Option<&grounding::vector::EmbeddingSource>,
+    stop: StopSignal<'_>,
+) -> Result<IndexUpdateResult, IndexRunFailure> {
+    let outcome = run_retrieval_upgrade(app, db, secrets, book_id, source, stop).await;
+    match &outcome {
+        Ok(result) => emit_index_progress(app, book_id, IndexProgress::finished(result.clone())),
+        Err(failure) => {
+            let progress = IndexProgress::failed(failure.phase, &failure.error);
+            if progress.state == IndexRunState::Failed {
+                log::warn!(
+                    "background retrieval upgrade for {book_id} failed in {:?}: {}",
+                    failure.phase,
+                    failure.error
+                );
+            }
+            emit_index_progress(app, book_id, progress);
+        }
+    }
+    outcome
+}
+
+/// Spawn a deduplicated, stoppable background retrieval upgrade for `book_id`.
+/// Returns `true` when a new background run was started, or `false` when an
+/// index run is already active on `book_id`.
+pub(in crate::commands::ai) fn spawn_retrieval_upgrade<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    db: Db,
+    secrets: Secrets,
+    book_id: String,
+    source: Option<grounding::vector::EmbeddingSource>,
+) -> bool {
+    let (sender, stop) = tokio::sync::watch::channel(false);
+    let Some(run) = try_register_unique_book_run(&book_id, std::sync::Arc::new(sender)) else {
+        return false;
+    };
+    tauri::async_runtime::spawn(async move {
+        let _run = run;
+        let _ = run_and_report_retrieval_upgrade(
+            &app,
+            &db,
+            &secrets,
+            &book_id,
+            source.as_ref(),
+            Some(&stop),
+        )
+        .await;
+    });
+    true
 }
 
 /// Stop whatever index run is holding this book, at the earliest point the
@@ -2062,5 +2250,331 @@ mod tests {
         .expect_err("the stop must win the race against the phase");
         assert!(failure.is_cancellation());
         assert_eq!(failure.phase, IndexPhase::Embed);
+    }
+
+    // --- P3 on-demand background retrieval upgrade ------------------------
+
+    #[test]
+    fn needs_context_line_backfill_respects_switch_null_rows_and_background_profile() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id, title, author, file_path, format, render_format,
+                                    progress, created_at, updated_at)
+                 VALUES ('b1', 'Book', 'Author', '/tmp/b1.epub', 'epub', 'epub', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, text, snippet, token_estimate, created_at)
+                 VALUES ('c0', 'b1', 0, 0, 'hello world', 'hello', 10, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // No background model configured -> false (AI_BACKGROUND_NOT_CONFIGURED).
+        assert!(!needs_context_line_backfill(&db, "b1").unwrap());
+
+        // Add an enabled local Ollama profile (auto-picked by P2).
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO ai_profiles
+                 (id, label, provider, auth_mode, base_url, model, temperature, keep_alive, enabled, priority, created_at, updated_at)
+                 VALUES ('local-1', 'Local', 'ollama', 'api_key', 'http://127.0.0.1:11434', 'qwen3:8b', 0.3, NULL, 1, 1, 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(needs_context_line_backfill(&db, "b1").unwrap());
+
+        // Turning off `grounding_context` disables backfill.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('auto_analysis_enabled_grounding_context', 'false')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(!needs_context_line_backfill(&db, "b1").unwrap());
+
+        // Re-enable switch, then mark chunk done -> false.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE settings SET value = 'true' WHERE key = 'auto_analysis_enabled_grounding_context'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE book_chunks SET context_line = 'locator' WHERE id = 'c0'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(!needs_context_line_backfill(&db, "b1").unwrap());
+    }
+
+    #[test]
+    fn try_register_unique_book_run_deduplicates_and_stays_stoppable() {
+        let book_id = format!("unique-upgrade-{}", uuid::Uuid::new_v4());
+        let (first_tx, first_rx) = tokio::sync::watch::channel(false);
+        let first_guard = try_register_unique_book_run(&book_id, std::sync::Arc::new(first_tx))
+            .expect("first registration must succeed");
+
+        let (dup_tx, _dup_rx) = tokio::sync::watch::channel(false);
+        assert!(
+            try_register_unique_book_run(&book_id, std::sync::Arc::new(dup_tx)).is_none(),
+            "second concurrent registration for same book must be skipped"
+        );
+
+        ai_stop_book_index(book_id.clone()).unwrap();
+        assert!(
+            *first_rx.borrow(),
+            "unique run must honor ai_stop_book_index"
+        );
+
+        drop(first_guard);
+        let (next_tx, _next_rx) = tokio::sync::watch::channel(false);
+        assert!(
+            try_register_unique_book_run(&book_id, std::sync::Arc::new(next_tx)).is_some(),
+            "registration must succeed again after previous guard drops"
+        );
+    }
+
+    async fn start_mock_embed_server(status_code: u16) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/embeddings", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body_start = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&req[..end]);
+                            let len = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap_or(0);
+                            if req.len() >= end + 4 + len {
+                                break end + 4;
+                            }
+                        }
+                    };
+                    if status_code != 200 {
+                        let body = r#"{"error":{"message":"embed down"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 {status_code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&req[body_start..]).unwrap();
+                    let arr = json["input"].as_array().unwrap();
+                    let data: Vec<_> = (0..arr.len())
+                        .map(|i| serde_json::json!({"index": i, "embedding": [0.25, 0.5, 0.75]}))
+                        .collect();
+                    let body = serde_json::json!({ "data": data }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (endpoint, handle)
+    }
+
+    fn seed_legacy_book_missing_subchunks(db: &Db, book_id: &str) {
+        let long_text = (0..260)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO books (id, title, author, file_path, format, render_format,
+                                progress, created_at, updated_at)
+             VALUES (?1, 'Old Book', 'Author', '/tmp/old.epub', 'epub', 'epub', 0, 0, 0)",
+            rusqlite::params![book_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO book_index_state
+             (book_id, status, source_sha256, index_version, chunk_count, indexed_at)
+             VALUES (?1, 'ready', 'sha-old', 1, 1, 1)",
+            rusqlite::params![book_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO book_chunks
+             (id, book_id, chunk_index, section_index, section_title, text, snippet,
+              token_estimate, created_at)
+             VALUES ('c0', ?1, 0, 0, 'Chapter 1', ?2, 'snip', 300, 1)",
+            rusqlite::params![book_id, long_text],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retrieval_upgrade_without_background_model_backfills_vectors_only_and_emits_done() {
+        use tauri::Listener;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let book_id = "legacy-no-bg";
+        seed_legacy_book_missing_subchunks(&db, book_id);
+
+        let (endpoint, server) = start_mock_embed_server(200).await;
+        let source = grounding::vector::EmbeddingSource {
+            profile_id: "explicit".to_string(),
+            endpoint,
+            model: "qwen3-embedding-0.6b".to_string(),
+            api_key: None,
+            dimensions: 3,
+        };
+
+        let app = tauri::test::mock_app();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured = std::sync::Arc::clone(&events);
+        app.listen(format!("ai-index-progress-{book_id}"), move |event| {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                captured.lock().unwrap().push(value);
+            }
+        });
+
+        let result = run_and_report_retrieval_upgrade(
+            app.handle(),
+            &db,
+            &secrets,
+            book_id,
+            Some(&source),
+            None,
+        )
+        .await
+        .expect("missing background model must not fail vector backfill");
+        assert!(result.embeddings_updated);
+        assert!(grounding::vector::has_complete_embeddings(&db, book_id, &source).unwrap());
+
+        let context_line: Option<String> = db
+            .reader()
+            .query_row(
+                "SELECT context_line FROM book_chunks WHERE id = 'c0'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            context_line.is_none(),
+            "without background model, context_line must stay untouched"
+        );
+
+        let emitted = events.lock().unwrap();
+        assert!(
+            emitted
+                .iter()
+                .all(|ev| ev["phase"] != "context" && ev["state"] != "failed"),
+            "no context phase or error when background model is unconfigured: {emitted:?}"
+        );
+        assert!(
+            emitted
+                .iter()
+                .any(|ev| ev["state"] == "running" && ev["phase"] == "embed"),
+            "embed progress event must be emitted: {emitted:?}"
+        );
+        assert_eq!(
+            emitted.last().map(|ev| ev["state"].as_str()),
+            Some(Some("done")),
+            "terminal done event must always close the stream: {emitted:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retrieval_upgrade_emits_terminal_failed_and_cancelled_events() {
+        use tauri::Listener;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        let book_id = "legacy-err";
+        seed_legacy_book_missing_subchunks(&db, book_id);
+
+        let (endpoint, server) = start_mock_embed_server(500).await;
+        let source = grounding::vector::EmbeddingSource {
+            profile_id: "explicit".to_string(),
+            endpoint,
+            model: "qwen3-embedding-0.6b".to_string(),
+            api_key: None,
+            dimensions: 3,
+        };
+
+        let app = tauri::test::mock_app();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured = std::sync::Arc::clone(&events);
+        app.listen(format!("ai-index-progress-{book_id}"), move |event| {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                captured.lock().unwrap().push(value);
+            }
+        });
+
+        let err = run_and_report_retrieval_upgrade(
+            app.handle(),
+            &db,
+            &secrets,
+            book_id,
+            Some(&source),
+            None,
+        )
+        .await
+        .expect_err("HTTP 500 must fail embed phase");
+        assert_eq!(err.phase, IndexPhase::Embed);
+        assert_eq!(
+            events.lock().unwrap().last().map(|ev| ev["state"].as_str()),
+            Some(Some("failed"))
+        );
+
+        // Now verify pre-cancelled stop signal emits terminal `cancelled`.
+        events.lock().unwrap().clear();
+        let (_tx, stop) = tokio::sync::watch::channel(true);
+        let cancelled = run_and_report_retrieval_upgrade(
+            app.handle(),
+            &db,
+            &secrets,
+            book_id,
+            Some(&source),
+            Some(&stop),
+        )
+        .await
+        .expect_err("pre-stopped run must cancel");
+        assert!(cancelled.is_cancellation());
+        assert_eq!(
+            events.lock().unwrap().last().map(|ev| ev["state"].as_str()),
+            Some(Some("cancelled"))
+        );
+        server.abort();
     }
 }

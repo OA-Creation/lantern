@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::chunk::estimate_tokens;
 use super::segment::{is_cjk, segment_for_fts, SegmentMode};
+#[cfg(test)]
 use super::{CHUNK_TARGET_TOKENS, RETRIEVAL_TOP_K};
 use crate::error::AppResult;
 
@@ -275,6 +276,23 @@ pub(crate) fn retrieve_ranked(
     budget_tokens: usize,
     cutoff: Option<SpoilerCutoff>,
 ) -> AppResult<Vec<RetrievedChunk>> {
+    retrieve_ranked_with_neighbors(conn, book_id, hits, budget_tokens, cutoff, usize::MAX)
+}
+
+/// Assemble retrieved excerpts from pre-ranked `(chunk_id, score)` hits
+/// ordered best-first (lower score is better).
+///
+/// Only the first `neighbor_expand_top_n` valid hits pull in their immediate
+/// `±1` same-section neighbors; later hits are included as standalone chunks
+/// (consecutive chunks in the same section still merge into one excerpt).
+pub(crate) fn retrieve_ranked_with_neighbors(
+    conn: &Connection,
+    book_id: &str,
+    hits: &[(String, f64)],
+    budget_tokens: usize,
+    cutoff: Option<SpoilerCutoff>,
+    neighbor_expand_top_n: usize,
+) -> AppResult<Vec<RetrievedChunk>> {
     if hits.is_empty() {
         return Ok(Vec::new());
     }
@@ -310,9 +328,16 @@ pub(crate) fn retrieve_ranked(
     // that chapter's opening into this one's excerpt, which is what the
     // citation then points at.
     let mut expanded_scores: BTreeMap<i64, (f64, HashSet<i64>)> = BTreeMap::new();
+    let mut valid_rank = 0usize;
     for (id, score) in hits {
         if let Some(hit) = chunks_by_id.get(id) {
-            for index in (hit.chunk_index - 1)..=(hit.chunk_index + 1) {
+            let range = if valid_rank < neighbor_expand_top_n {
+                (hit.chunk_index - 1)..=(hit.chunk_index + 1)
+            } else {
+                hit.chunk_index..=hit.chunk_index
+            };
+            valid_rank += 1;
+            for index in range {
                 if index >= 0 {
                     expanded_scores
                         .entry(index)
@@ -432,6 +457,7 @@ pub(crate) fn retrieve_ranked(
 /// SQL LIMIT safety net for `top_k_for_budget`. Real books have far fewer
 /// FTS-matching chunks than this for any single query; it only guards
 /// against a pathological budget value inflating the candidate query.
+#[cfg(test)]
 const MAX_RETRIEVAL_TOP_K: usize = 6_000;
 
 /// Convert a token budget into an FTS candidate-hit limit. `retrieve()` used
@@ -444,6 +470,7 @@ const MAX_RETRIEVAL_TOP_K: usize = 6_000;
 /// raw candidates are fetched that the budget, not this limit, ends up being
 /// the binding constraint. `RETRIEVAL_TOP_K` remains the floor so today's
 /// small budgets keep today's behavior.
+#[cfg(test)]
 pub(crate) fn top_k_for_budget(budget_tokens: usize) -> usize {
     let by_budget = budget_tokens
         .div_ceil(CHUNK_TARGET_TOKENS.max(1))
@@ -451,6 +478,7 @@ pub(crate) fn top_k_for_budget(budget_tokens: usize) -> usize {
     by_budget.clamp(RETRIEVAL_TOP_K, MAX_RETRIEVAL_TOP_K)
 }
 
+#[cfg(test)]
 pub fn retrieve(
     conn: &Connection,
     book_id: &str,
@@ -478,6 +506,28 @@ pub fn retrieve_with_limit(
 ) -> AppResult<Vec<RetrievedChunk>> {
     let hits = lexical_ranks_with_limit(conn, book_id, query_text, top_k, cutoff)?;
     retrieve_ranked(conn, book_id, &hits, budget_tokens, cutoff)
+}
+
+/// Lexical-only question retrieval honoring an explicit hit cap and selective
+/// `±1` neighbor expansion (mirroring `vector::hybrid_retrieve_with_policy`).
+pub(crate) fn retrieve_with_policy(
+    conn: &Connection,
+    book_id: &str,
+    query_text: &str,
+    max_hits: usize,
+    budget_tokens: usize,
+    cutoff: Option<SpoilerCutoff>,
+    neighbor_expand_top_n: usize,
+) -> AppResult<Vec<RetrievedChunk>> {
+    let hits = lexical_ranks_with_limit(conn, book_id, query_text, max_hits, cutoff)?;
+    retrieve_ranked_with_neighbors(
+        conn,
+        book_id,
+        &hits,
+        budget_tokens,
+        cutoff,
+        neighbor_expand_top_n,
+    )
 }
 
 pub fn total_book_tokens(conn: &Connection, book_id: &str) -> AppResult<usize> {
@@ -1174,5 +1224,142 @@ mod tests {
             lexical_ranks_with_limit(&conn, "book", "blue carbuncle", 10, None).unwrap();
         let ids: Vec<&str> = title_hits.iter().map(|h| h.0.as_str()).collect();
         assert_eq!(ids, vec!["c3", "c2"]);
+    }
+
+    #[test]
+    fn retrieve_ranked_with_neighbors_expands_only_top_five_and_merges_adjacent_tail_hits() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE book_chunks (
+                 id TEXT PRIMARY KEY, book_id TEXT, chunk_index INTEGER, section_index INTEGER,
+                 section_href TEXT, section_title TEXT, char_start INTEGER, char_end INTEGER,
+                 text TEXT, snippet TEXT, token_estimate INTEGER
+             );",
+        )
+        .unwrap();
+        // 80 consecutive chunks in section 0 so every hit has both -1 and +1 neighbors.
+        for idx in 0..80_i64 {
+            let id = format!("c{idx}");
+            let text = format!("MARKER_{idx:02} body text.");
+            conn.execute(
+                "INSERT INTO book_chunks VALUES (?1, 'book', ?2, 0, NULL, 'Chapter', ?2, ?2, ?3, ?3, 100)",
+                params![id, idx, text],
+            )
+            .unwrap();
+        }
+        // Top 5 hits at spaced indices 5, 10, 15, 20, 25 (each should pull ±1 neighbors).
+        // Ranks 6..=7 at spaced indices 30, 35 (standalone, no non-hit neighbors).
+        // Ranks 8..=9 at consecutive indices 40, 41 (no non-hit neighbors 39/42,
+        // but c40 and c41 must still merge into one excerpt).
+        let hits: Vec<(String, f64)> = [5, 10, 15, 20, 25, 30, 35, 40, 41]
+            .into_iter()
+            .enumerate()
+            .map(|(rank, idx)| (format!("c{idx}"), -(100.0 - rank as f64)))
+            .collect();
+
+        let excerpts = retrieve_ranked_with_neighbors(
+            &conn,
+            "book",
+            &hits,
+            crate::ai::grounding::RETRIEVAL_BUDGET_TOKENS,
+            None,
+            crate::ai::grounding::CHAT_NEIGHBOR_EXPAND_TOP_N,
+        )
+        .unwrap();
+        let all_text: String = excerpts
+            .iter()
+            .map(|chunk| chunk.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Top 5 hits must include both their -1 and +1 same-section neighbors.
+        for center in [5, 10, 15, 20, 25] {
+            for idx in [center - 1, center, center + 1] {
+                let marker = format!("MARKER_{idx:02}");
+                assert!(
+                    all_text.contains(&marker),
+                    "expected top-5 hit/neighbor {marker} in excerpts"
+                );
+            }
+        }
+        // Ranks 6..=9 must include the hit itself, NEVER non-hit neighbors.
+        for hit in [30, 35, 40, 41] {
+            assert!(all_text.contains(&format!("MARKER_{hit:02}")));
+        }
+        for excluded in [29, 31, 34, 36, 39, 42] {
+            let marker = format!("MARKER_{excluded:02}");
+            assert!(
+                !all_text.contains(&marker),
+                "rank >5 non-hit neighbor {marker} must not be expanded"
+            );
+        }
+        // Consecutive tail hits c40 and c41 must still merge into a single excerpt.
+        assert!(
+            excerpts
+                .iter()
+                .any(|c| c.text.contains("MARKER_40") && c.text.contains("MARKER_41")),
+            "adjacent same-section tail hits should still merge"
+        );
+    }
+
+    #[test]
+    fn retrieve_with_policy_caps_hits_at_max_hits_and_expands_top_n_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE book_chunks (
+                 id TEXT PRIMARY KEY, book_id TEXT, chunk_index INTEGER, section_index INTEGER,
+                 section_href TEXT, section_title TEXT, char_start INTEGER, char_end INTEGER,
+                 text TEXT, snippet TEXT, token_estimate INTEGER
+             );
+             CREATE VIRTUAL TABLE book_chunks_fts USING fts5(
+                 seg_text, seg_context, seg_title, chunk_id UNINDEXED, book_id UNINDEXED,
+                 tokenize = 'porter unicode61 remove_diacritics 2'
+             );",
+        )
+        .unwrap();
+        // 30 matching hits spaced by 5, each flanked by non-matching neighbor chunks.
+        for h in 0..30_i64 {
+            let center = h * 5 + 1;
+            for (offset, text) in [
+                (-1, format!("NEIGHBOR_LEFT_{h}")),
+                (0, format!("Pemberley passage number {h}.")),
+                (1, format!("NEIGHBOR_RIGHT_{h}")),
+            ] {
+                let idx = center + offset;
+                let id = format!("c{idx}");
+                conn.execute(
+                    "INSERT INTO book_chunks VALUES (?1, 'book', ?2, 0, NULL, 'Chapter', ?2, ?2, ?3, ?3, 100)",
+                    params![id, idx, text],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO book_chunks_fts (seg_text, seg_context, seg_title, chunk_id, book_id)
+                     VALUES (?1, '', '', ?2, 'book')",
+                    params![segment_for_fts(&text, SegmentMode::Index), id],
+                )
+                .unwrap();
+            }
+        }
+
+        let excerpts = retrieve_with_policy(
+            &conn,
+            "book",
+            "Pemberley",
+            crate::ai::grounding::CHAT_RETRIEVAL_MAX_HITS,
+            crate::ai::grounding::RETRIEVAL_BUDGET_TOKENS,
+            None,
+            crate::ai::grounding::CHAT_NEIGHBOR_EXPAND_TOP_N,
+        )
+        .unwrap();
+        // Exactly 20 spaced hits survive (never 30), and exactly 5 of them carry neighbors.
+        assert_eq!(
+            excerpts.len(),
+            crate::ai::grounding::CHAT_RETRIEVAL_MAX_HITS
+        );
+        let expanded = excerpts
+            .iter()
+            .filter(|c| c.text.contains("NEIGHBOR_LEFT_") && c.text.contains("NEIGHBOR_RIGHT_"))
+            .count();
+        assert_eq!(expanded, crate::ai::grounding::CHAT_NEIGHBOR_EXPAND_TOP_N);
     }
 }
