@@ -498,6 +498,22 @@ export function runNativeBookClose({
     cleanup(true);
   }, Math.max(100, hardTimeoutMs));
 
+  const waitForSettledLayout = async () => {
+    const raf = win.requestAnimationFrame;
+    if (typeof raf !== "function") return;
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(cap);
+        resolve();
+      };
+      const cap = setTimeout(finish, 40);
+      raf(() => raf(finish));
+    });
+  };
+
   const startRouteAndCommit = async () => {
     if (routeStarted) return;
     routeStarted = true;
@@ -509,6 +525,14 @@ export function runNativeBookClose({
       return;
     }
     if (disposed) return;
+
+    // Wait up to 2 animation frames (hidden inside Swift's 90 ms prose-melt phase)
+    // so any post-mount Home layout / native inset CSS variables settle before
+    // measuring the target cover's final viewport rect.
+    if (!reducedMotion) {
+      await waitForSettledLayout();
+      if (disposed) return;
+    }
 
     const resolved = reducedMotion
       ? { targetRect: null }

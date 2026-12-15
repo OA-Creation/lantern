@@ -156,12 +156,13 @@ public final class NativeBookTransitionOverlay: NSObject, ChromeOverlayModule {
 
   private static let closeReaderMeltDuration: TimeInterval = 0.09
   private static let closeShrinkDuration: TimeInterval = 0.36
-  private static let closeCoverRevealDelay: TimeInterval = 0.08
-  private static let closeCoverRevealDuration: TimeInterval = 0.20
+  private static let closeCoverRevealDelay: TimeInterval = 0.04
+  private static let closeCoverRevealDuration: TimeInterval = 0.22
   private static let closeFallbackFadeDuration: TimeInterval = 0.22
   private static let closeCommitTimeout: TimeInterval = 0.50
   private static let closeHardTimeout: TimeInterval = 1.60
-  private static let closeRevealSettleDelay: TimeInterval = 0.02
+  private static let closeRevealEarlyOffset: TimeInterval = 0.24
+  private static let closeRevealSettleDelay: TimeInterval = 0.05
 
   private static let reducedOpenFadeInDuration: TimeInterval = 0.12
   private static let reducedOpenFadeOutDuration: TimeInterval = 0.12
@@ -425,16 +426,22 @@ public final class NativeBookTransitionOverlay: NSObject, ChromeOverlayModule {
       coverContainer.isUserInteractionEnabled = false
       coverContainer.backgroundColor = .clear
 
-      let localSource = CGRect(
-        x: max(0, srcRect.origin.x - webviewOriginInHost.x),
-        y: max(0, srcRect.origin.y - webviewOriginInHost.y),
-        width: min(webview.bounds.width, srcRect.width),
-        height: min(webview.bounds.height, srcRect.height)
+      let rawLocalSource = CGRect(
+        x: srcRect.origin.x - webviewOriginInHost.x,
+        y: srcRect.origin.y - webviewOriginInHost.y,
+        width: srcRect.width,
+        height: srcRect.height
       )
+      let localSource = rawLocalSource.intersection(webview.bounds)
+      let isFullyInsideWebview =
+        rawLocalSource.minX >= -1.0
+        && rawLocalSource.minY >= -1.0
+        && rawLocalSource.maxX <= webview.bounds.width + 1.0
+        && rawLocalSource.maxY <= webview.bounds.height + 1.0
 
-      // Always cache a crisp Retina snapshot of the exact shelf cover (handles SVG covers,
-      // custom badges, and typographic covers pixel-for-pixel on symmetric close).
-      if !bookId.isEmpty, localSource.width > 2, localSource.height > 2,
+      // Cache a crisp Retina snapshot of the exact shelf cover only when the full
+      // cover rect is unobstructed inside WKWebView bounds (never cache a clipped rect).
+      if !bookId.isEmpty, isFullyInsideWebview, localSource.width > 2, localSource.height > 2,
         let cachedSnap = webview.resizableSnapshotView(
           from: localSource,
           afterScreenUpdates: false,
@@ -928,6 +935,16 @@ public final class NativeBookTransitionOverlay: NSObject, ChromeOverlayModule {
     }
 
     if let targetRect = session.closeTargetRect {
+      // Place hostView directly above WKWebView (below native Liquid Glass tab bar and
+      // nav bar) during shrink so a bottom-row cover naturally tucks behind the floating
+      // tab bar on landing with zero z-order pop when the overlay tears down.
+      if let webview = webview, let superview = webview.superview {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        superview.insertSubview(hostView, aboveSubview: webview)
+        CATransaction.commit()
+      }
+
       // Position cached Retina cover snapshot (e.g. SVG shelf cover) at full-screen
       // uniform cover scale before shrinking so it lands pixel-for-pixel at targetRect.
       if let closeSnap = session.closeSnapshotCover {
@@ -967,11 +984,19 @@ public final class NativeBookTransitionOverlay: NSObject, ChromeOverlayModule {
         }
         session.shelfDimView?.alpha = 0
       }
+      // Critically damped shrink from fullBounds to targetRect monotonically contains
+      // targetRect at every frame with opaque paperCard, so reveal the DOM cover behind
+      // paperCard ~120 ms before landing to give WebKit plenty of frames to repaint it
+      // (eliminating any 1-frame empty-slot blink on teardown).
+      session.schedule(after: Self.closeRevealEarlyOffset) { [weak self] in
+        guard let self = self, self.activeSession === session else { return }
+        self.evaluateJS("window.__lanternBookTransition?.onCloseRevealTarget(\(session.token))")
+      }
+
       shrink.addCompletion { [weak self] _ in
         Task { @MainActor in
           guard let self = self, self.activeSession === session else { return }
-          // Reveal the real DOM cover underneath first, wait 1 display frame so WebKit
-          // paints it before removing the native cover card (zero blink).
+          // Idempotent belt-and-suspenders reveal before removing the native overlay.
           self.evaluateJS("window.__lanternBookTransition?.onCloseRevealTarget(\(session.token))")
           session.schedule(after: Self.closeRevealSettleDelay) { [weak self] in
             guard let self = self, self.activeSession === session else { return }

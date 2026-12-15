@@ -418,12 +418,64 @@ describe("NativeBookTransitionOverlay JS bridge & state machine", () => {
     assert.match(swift, /UISpringTimingParameters\(dampingRatio: 1\.0\)/);
     assert.match(swift, /UIAccessibility\.isReduceMotionEnabled/);
     assert.match(swift, /hostView\.isUserInteractionEnabled = false/);
+    assert.match(swift, /insertSubview\(hostView, aboveSubview: webview\)/);
+    assert.match(swift, /isFullyInsideWebview/);
     // Zero glass invariant: never introduce UIGlassEffect or UIVisualEffectView.
     assert.doesNotMatch(swift, /UIGlassEffect|UIVisualEffectView|UIBlurEffect/);
+
+    const banner = read("src/components/onboarding/LibraryHintBanner.tsx");
+    assert.match(banner, /cachedHintReason/);
+    assert.match(banner, /cachedHintChecked/);
 
     const history = read("src/utils/route-history.ts");
     assert.match(history, /isNativeBookTransitionAvailable\(\)/);
     assert.match(history, /runNativeBookOpen\(/);
     assert.match(history, /runNativeBookClose\(/);
+  });
+
+  it("waits for settled animation frames before measuring close target rect", async () => {
+    resetNativeBookTransitionForTests();
+    const { win, posted } = createFakeBridgeWindow();
+    const rafQueue: Array<() => void> = [];
+    (win as unknown as { requestAnimationFrame?: (cb: () => void) => number }).requestAnimationFrame = (cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+
+    let measuredAtY = 636;
+    try {
+      runNativeBookClose({
+        bookId: "book-settle",
+        paperColor: "#EFE9DC",
+        updateRoute: async () => {},
+        resolveTarget: () => ({
+          targetRect: { x: 16, y: measuredAtY, width: 114, height: 152 },
+          cornerRadius: 8,
+        }),
+        targetWindow: win,
+      });
+      const token = posted[0].t === "startClose" ? posted[0].token : -1;
+      win.__lanternBookTransition?.onCloseFrozen(token);
+      await tick(10);
+
+      // Before the 2 animation frames settle, commitClose must not have measured stale y=636 yet.
+      assert.equal(posted.length, 1);
+      assert.equal(rafQueue.length, 1);
+
+      // Simulate post-mount layout settling to final y=688.75 before frame 2.
+      measuredAtY = 688.75;
+      rafQueue.shift()?.();
+      assert.equal(rafQueue.length, 1);
+      rafQueue.shift()?.();
+      await tick(10);
+
+      assert.equal(posted.length, 2);
+      assert.equal(posted[1].t, "commitClose");
+      if (posted[1].t === "commitClose") {
+        assert.deepEqual(posted[1].targetRect, { x: 16, y: 688.75, width: 114, height: 152 });
+      }
+    } finally {
+      resetNativeBookTransitionForTests();
+    }
   });
 });
