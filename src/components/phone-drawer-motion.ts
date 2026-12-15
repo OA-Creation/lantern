@@ -154,6 +154,22 @@ export function drawerDeskScrimOpacity(relayProgress: number, reducedMotion: boo
   return Math.round(DRAWER_DESK_SCRIM_MAX_OPACITY * relay * 10000) / 10000;
 }
 
+/** Fraction of drawer travel over which fixed native iOS chrome fades out (1 -> 0). */
+export const DRAWER_CHROME_FADE_SPAN = 0.3;
+
+/**
+ * Smoothstep opacity for fixed native iOS chrome (`UITabBar` / Home nav bar)
+ * while the drawer opens from `0` to `1`: completes across the first 30% of
+ * travel so fixed native bars clear before the pushed Home card shrinks away.
+ * Mirrors `DrawerGestureBridge.drawerFadeAlpha(for:)` on the Swift side.
+ */
+export function drawerChromeFadeAlpha(openFraction: number): number {
+  const open = Number.isFinite(openFraction) ? clamp01(openFraction) : 0;
+  const t = clamp01(open / DRAWER_CHROME_FADE_SPAN);
+  const smooth = t * t * (3 - 2 * t);
+  return Math.round((1 - smooth) * 10000) / 10000;
+}
+
 export interface DrawerSpringStep {
   /** Clamped drawer fraction in `[0, 1]`. */
   readonly fraction: number;

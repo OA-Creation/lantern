@@ -1,4 +1,4 @@
-import { useLayoutEffect } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import SlidingIndicator from "./ui/SlidingIndicator";
 import { useTranslation } from "react-i18next";
 import { Search } from "./icons.ts";
@@ -6,6 +6,14 @@ import { memoRowBadgeCount } from "./sidebar-badges";
 import { openCommandPalette } from "./library-actions";
 import { WORKSPACES } from "./workspaces";
 import FitLabel from "./ui/FitLabel";
+import { isNativeChromeActive } from "../services/native-ios-chrome/core.ts";
+import {
+  buildNativeTabBarPayload,
+  hideNativeTabBar,
+  publishActiveWorkspaceFilter,
+  subscribeNativeTabSelect,
+  syncNativeTabBar,
+} from "../services/native-ios-chrome/tab-bar.ts";
 
 interface TabBarProps {
   activeFilter: string;
@@ -41,13 +49,62 @@ const CLEARANCE = `calc(${BAR_BOTTOM} + ${BAR_HEIGHT_PX + BAR_GAP_PX}px)`;
  * the page's own element because toasts and menus render outside the page.
  */
 export default function TabBar({ activeFilter, onFilterChange, dueForReviewCount }: TabBarProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const nativeChrome = isNativeChromeActive();
+  const onFilterChangeRef = useRef(onFilterChange);
+
+  useLayoutEffect(() => {
+    onFilterChangeRef.current = onFilterChange;
+  }, [onFilterChange]);
 
   useLayoutEffect(() => {
     const root = document.documentElement;
-    root.style.setProperty("--tabbar-clearance", CLEARANCE);
+    root.style.setProperty(
+      "--tabbar-clearance",
+      nativeChrome ? `var(--native-tabbar-clearance, ${CLEARANCE})` : CLEARANCE,
+    );
     return () => { root.style.removeProperty("--tabbar-clearance"); };
-  }, []);
+  }, [nativeChrome]);
+
+  useLayoutEffect(() => {
+    publishActiveWorkspaceFilter(activeFilter);
+  }, [activeFilter]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    void syncNativeTabBar(
+      buildNativeTabBarPayload({
+        visible: true,
+        activeFilter,
+        dueForReviewCount,
+        translate: t,
+        workspaces: WORKSPACES,
+        compact: true,
+        minimizeOnScroll: true,
+      }),
+    );
+  }, [nativeChrome, activeFilter, dueForReviewCount, t, i18n.language]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void subscribeNativeTabSelect((tabId) => {
+      if (active) onFilterChangeRef.current(tabId);
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+      void hideNativeTabBar();
+    };
+  }, [nativeChrome]);
+
+  // On iOS, native Liquid Glass UITabBar + UISearchTab replaces both the Web bar
+  // and `.edge-fade-bottom` so scrolled content refracts directly behind UIKit glass.
+  if (nativeChrome) return null;
 
   return (
     <>

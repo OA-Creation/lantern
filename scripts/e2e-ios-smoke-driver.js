@@ -85,45 +85,129 @@
       });
       await hold("shelf");
 
-      // 1b. The floating tab bar: five workspaces on glass, a search button
-      // beside it, and a shelf whose last row scrolls clear of it.
-      const tabBar = document.querySelector("nav.glass-bar");
-      const tabs = tabBar ? [...tabBar.querySelectorAll("button")] : [];
-      const glassStyle = tabBar ? getComputedStyle(tabBar) : null;
-      const blur = glassStyle ? glassStyle.webkitBackdropFilter || glassStyle.backdropFilter || "" : "";
-      check("tab bar shows the five workspaces on glass", tabs.length === 5 && /blur/.test(blur), {
-        tabs: tabs.map((tab) => tab.textContent),
-        blur,
-        background: glassStyle?.backgroundColor ?? null,
-      });
-      const scroller = document.querySelector("main .overflow-auto");
-      if (scroller && tabBar) {
-        scroller.scrollTop = scroller.scrollHeight;
-        await sleep(800);
-        const lastBook = [...scroller.querySelectorAll("[data-book-cover]")].pop()?.closest("button");
-        const footer = [...scroller.querySelectorAll("button")].pop();
-        const barTop = tabBar.getBoundingClientRect().top;
-        check("the shelf's last row scrolls clear of the tab bar", footer && footer.getBoundingClientRect().bottom <= barTop, {
-          lastBook: lastBook?.getBoundingClientRect().toJSON() ?? null,
-          footer: footer?.getBoundingClientRect().toJSON() ?? null,
-          barTop,
+      // 1b. The floating tab bar: on iOS with native chrome (N2), inspect the
+      // native UIKit Liquid Glass 5-tab UITabBar + UISearchTab via
+      // `inspect_native_chrome` and verify the Web fallback is suppressed; on
+      // builds without native chrome, keep the Web glass-bar assertion.
+      const inspectChrome = () => invoke("plugin:lantern-ios|inspect_native_chrome").catch(() => null);
+      const initialInspect = await inspectChrome();
+      const hasNativeChrome =
+        document.documentElement.dataset.nativeChrome === "true" ||
+        Boolean(initialInspect?.loadedModules?.includes?.("NativeTabBarModule"));
+      report.notes.nativeChrome = hasNativeChrome;
+
+      if (hasNativeChrome) {
+        let nativeInspect = initialInspect;
+        const deadline = Date.now() + 10_000;
+        while (
+          Date.now() < deadline &&
+          !(nativeInspect?.tabBar?.visible && nativeInspect.tabBar.height > 0 && nativeInspect.metrics?.tabBarClearance > 0)
+        ) {
+          await sleep(250);
+          nativeInspect = await inspectChrome();
+        }
+        report.notes.nativeTabBar = nativeInspect;
+        const webTabBar = document.querySelector("nav.glass-bar");
+        const webBottomFade = document.querySelector(".edge-fade-bottom");
+        const hasTabBarModule = Boolean(nativeInspect?.loadedModules?.includes?.("NativeTabBarModule"));
+        check(
+          "native tab bar renders compact workspaces and UISearchTab without web fallback",
+          Boolean(
+            hasTabBarModule &&
+            nativeInspect?.mode === "home" &&
+            nativeInspect?.tabBar?.visible &&
+            nativeInspect.tabBar.alpha > 0.95 &&
+            nativeInspect.tabBar.height > 0 &&
+            nativeInspect.metrics?.tabBarClearance > 0 &&
+            !webTabBar &&
+            !webBottomFade,
+          ),
+          {
+            loadedModules: nativeInspect?.loadedModules ?? [],
+            mode: nativeInspect?.mode ?? null,
+            glassTier: nativeInspect?.glassTier ?? null,
+            liquidGlassActive: nativeInspect?.liquidGlassActive ?? false,
+            tabBar: nativeInspect?.tabBar ?? null,
+            tabBarClearance: nativeInspect?.metrics?.tabBarClearance ?? 0,
+            webTabBarPresent: Boolean(webTabBar),
+            webBottomFadePresent: Boolean(webBottomFade),
+          },
+        );
+        const scroller = document.querySelector("main .overflow-auto");
+        if (scroller && nativeInspect?.tabBar) {
+          scroller.scrollTop = scroller.scrollHeight;
+          await sleep(800);
+          const lastBook = [...scroller.querySelectorAll("[data-book-cover]")].pop()?.closest("button");
+          const footer = [...scroller.querySelectorAll("button")].pop();
+          const barTop =
+            nativeInspect.tabBar.frame?.y > 0
+              ? nativeInspect.tabBar.frame.y
+              : innerHeight - (nativeInspect.metrics?.tabBarClearance ?? 0);
+          check(
+            "the shelf's last row scrolls clear of the native tab bar",
+            Boolean(footer && footer.getBoundingClientRect().bottom <= barTop + 1),
+            {
+              lastBook: lastBook?.getBoundingClientRect().toJSON() ?? null,
+              footer: footer?.getBoundingClientRect().toJSON() ?? null,
+              barTop,
+              tabBarClearance: nativeInspect.metrics?.tabBarClearance ?? 0,
+            },
+          );
+          await hold("shelf-end");
+          scroller.scrollTop = 0;
+        }
+      } else {
+        const tabBar = document.querySelector("nav.glass-bar");
+        const tabs = tabBar ? [...tabBar.querySelectorAll("button")] : [];
+        const glassStyle = tabBar ? getComputedStyle(tabBar) : null;
+        const blur = glassStyle ? glassStyle.webkitBackdropFilter || glassStyle.backdropFilter || "" : "";
+        check("tab bar shows the five workspaces on glass", tabs.length === 5 && /blur/.test(blur), {
+          tabs: tabs.map((tab) => tab.textContent),
+          blur,
+          background: glassStyle?.backgroundColor ?? null,
         });
-        await hold("shelf-end");
-        scroller.scrollTop = 0;
-      }
-      if (tabs[1]) {
-        tabs[1].click();
-        await sleep(1500);
-        check("the 生词本 tab switches the page", tabs[1].getAttribute("aria-current") === "page" && tabs[0].getAttribute("aria-current") !== "page", document.querySelector("h1")?.textContent ?? null);
-        await hold("tab-learn");
-        tabs[0].click();
-        await sleep(1500);
+        const scroller = document.querySelector("main .overflow-auto");
+        if (scroller && tabBar) {
+          scroller.scrollTop = scroller.scrollHeight;
+          await sleep(800);
+          const lastBook = [...scroller.querySelectorAll("[data-book-cover]")].pop()?.closest("button");
+          const footer = [...scroller.querySelectorAll("button")].pop();
+          const barTop = tabBar.getBoundingClientRect().top;
+          check("the shelf's last row scrolls clear of the tab bar", footer && footer.getBoundingClientRect().bottom <= barTop, {
+            lastBook: lastBook?.getBoundingClientRect().toJSON() ?? null,
+            footer: footer?.getBoundingClientRect().toJSON() ?? null,
+            barTop,
+          });
+          await hold("shelf-end");
+          scroller.scrollTop = 0;
+        }
+        if (tabs[1]) {
+          tabs[1].click();
+          await sleep(1500);
+          check("the 生词本 tab switches the page", tabs[1].getAttribute("aria-current") === "page" && tabs[0].getAttribute("aria-current") !== "page", document.querySelector("h1")?.textContent ?? null);
+          await hold("tab-learn");
+          tabs[0].click();
+          await sleep(1500);
+        }
       }
 
       // 2. Open the book.
       await navigate(`/reader/${pride.id}`);
       await waitFor(() => pageText().length > 200, "the chapter text", 90_000);
       await sleep(2500);
+      if (hasNativeChrome) {
+        const readerInspect = await inspectChrome();
+        report.notes.readerChrome = readerInspect;
+        check(
+          "native tab bar disappears immediately in the reader",
+          Boolean(
+            readerInspect?.mode === "reader" &&
+            readerInspect?.readerZeroGlassEnforced &&
+            !readerInspect?.tabBar?.visible,
+          ),
+          readerInspect,
+        );
+      }
       const before = { location: where(), text: pageText().slice(0, 160) };
       report.notes.opened = before;
       check("book opens and shows text", before.text.length > 0, before.text);
