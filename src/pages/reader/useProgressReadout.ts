@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { logIgnoredError } from "../../utils/logIgnoredError";
 import type { ReaderPageInfo } from "./foliate-types";
+import { useReaderLiveState, type ReaderLiveStore } from "./reader-live-store";
 import {
   averageSecondsPerFraction,
   derivePaceStep,
@@ -253,188 +255,227 @@ export function resolveSecondsPerFraction(
   return livePartial * liveWeight + baseline * (1 - liveWeight);
 }
 
-interface ProgressReadoutOptions {
-  bookId: string | undefined;
-  /** EPUB and TXT/Markdown books — the same boundary the scrubber draws. */
-  supportsScrubber: boolean;
-  bookReady: boolean;
-  pageInfo: ReaderPageInfo | null;
-  /** Unrounded position, set on every relocate — what the pace is measured in. */
-  pacePosition: PacePosition | null;
-  progress: number;
-  readerSettings: {
-    showChapterProgress: boolean;
-    showBookProgress: boolean;
-    showPageNumbers: boolean;
-  };
-  /** Optional whole-book character count (known exactly for TXT/Markdown books). */
-  totalChars?: number;
-  /** Optional fallback script hint when visible text hasn't been sampled yet. */
-  isCjk?: boolean;
-  /** Optional lazy reader of the current screen's visible text for CPM calibration & script detection. */
-  getSampleText?: () => string | undefined;
+export interface ProgressReadoutSettingsFlags {
+  showChapterProgress: boolean;
+  showBookProgress: boolean;
+  showPageNumbers: boolean;
 }
 
-/**
- * P1.5's click-cycle progress readout, and the local reading-pace window the
- * time-left modes are computed from.
- *
- * The pace window is fed one snapshot per relocate; `derivePaceStep` keeps
- * only ordinary forward moves — page turns and scrolls alike, across section
- * boundaries too — and drops jumps, backward moves and idle gaps (see
- * `reading-pace.ts`). The readout says "calculating…" only until the first
- * few moves have been timed.
- */
-export function useProgressReadout({
-  bookId,
-  supportsScrubber,
-  bookReady,
-  pageInfo,
-  pacePosition,
-  progress,
-  readerSettings,
-  totalChars,
-  isCjk = false,
-  getSampleText,
-}: ProgressReadoutOptions) {
-  const { t } = useTranslation();
-  const [progressReadoutMode, setProgressReadoutMode] = useState<ProgressReadoutMode>("bookProgress");
-  // Whether this book has a readout mode of its own yet. Until it does, the
-  // global "progress display" toggles decide the starting mode — see
-  // `defaultProgressReadoutMode`.
-  const [progressReadoutSaved, setProgressReadoutSaved] = useState(false);
-  const paceSnapshotRef = useRef<PaceSnapshot | null>(null);
-  // The window is collected on every forward turn but only the two time-left
-  // modes read it. Keeping it in a ref and copying it into state only while
-  // one of those modes is showing spares the whole reader a second render on
-  // every page turn in the default modes.
-  const paceWindowRef = useRef<PaceSample[]>([]);
-  const [paceWindow, setPaceWindow] = useState<PaceSample[]>([]);
-  const [persistedPace, setPersistedPace] = useState<PersistedReadingPace | null>(
-    () => readPersistedReadingPace(),
-  );
-  const persistedPaceRef = useRef<PersistedReadingPace | null>(persistedPace);
-  const getSampleTextRef = useRef(getSampleText);
-  useEffect(() => {
-    getSampleTextRef.current = getSampleText;
-  }, [getSampleText]);
-  const sampleInfoRef = useRef<{ isCjk: boolean; screenChars?: number }>({ isCjk });
-  const [sampleInfo, setSampleInfo] = useState<{ isCjk: boolean; screenChars?: number }>({ isCjk });
+export interface ProgressReadoutState {
+  mode: ProgressReadoutMode;
+  saved: boolean;
+  paceWindow: readonly PaceSample[];
+  persistedPace: PersistedReadingPace | null;
+  sampleInfo: { isCjk: boolean; screenChars?: number };
+}
 
-  /** Called when the reader switches books, before the new one's rows arrive. */
-  const resetProgressReadout = useCallback(() => {
-    setProgressReadoutMode("bookProgress");
-    setProgressReadoutSaved(false);
-    paceSnapshotRef.current = null;
-    paceWindowRef.current = [];
-    setPaceWindow([]);
-  }, []);
+export interface RecordPaceInput {
+  supportsScrubber: boolean;
+  bookReady: boolean;
+  pacePosition: PacePosition | null;
+  isCjk: boolean;
+  totalChars?: number;
+  sampleText?: string;
+  now?: number;
+  /**
+   * When true, updates the store snapshot synchronously without firing
+   * readout listeners — used inside `ReaderLiveStore.setBeforeRelocateEmit` so
+   * the relocate flush drives a single combined React commit.
+   */
+  silent?: boolean;
+}
 
-  /** Called with this book's stored setting rows once they have loaded. */
-  const restoreProgressReadout = useCallback((bookSettings: Record<string, string>) => {
-    const saved = bookSettings[progressReadoutSettingKey];
-    setProgressReadoutSaved(saved !== undefined);
-    setProgressReadoutMode(parseProgressReadoutMode(saved));
-  }, []);
+export interface ProgressReadoutStore {
+  getState(): ProgressReadoutState;
+  subscribe(listener: () => void): () => void;
+  reset(isCjk?: boolean): void;
+  restore(bookSettings: Record<string, string>): void;
+  setFallbackIsCjk(isCjk: boolean): void;
+  cycle(bookId: string | undefined, current: ProgressReadoutMode): void;
+  recordPace(input: RecordPaceInput): boolean;
+}
 
-  // Persisted per book — the same one-row-per-key store as the TOC's saved UI
-  // state, written immediately since a single click (unlike TOC scroll/expand
-  // state) needs no debounce.
-  // Takes the mode being displayed rather than reading state, because until
-  // this book has a saved preference the displayed mode is the toggle-derived
-  // default, not `progressReadoutMode`.
-  const cycleProgressReadoutMode = useCallback((current: ProgressReadoutMode) => {
-    if (!bookId) return;
-    const next = nextProgressReadoutMode(current);
-    setProgressReadoutMode(next);
-    setProgressReadoutSaved(true);
-    invoke("set_book_settings_bulk", {
-      bookId,
-      settings: { [progressReadoutSettingKey]: next },
-    }).catch((error: unknown) => {
-      logIgnoredError("reader.progress-readout-mode-save", error);
-    });
-  }, [bookId]);
+export function createProgressReadoutStore(initialIsCjk = false): ProgressReadoutStore {
+  let paceSnapshot: PaceSnapshot | null = null;
+  let state: ProgressReadoutState = {
+    mode: "bookProgress",
+    saved: false,
+    paceWindow: [],
+    persistedPace: readPersistedReadingPace(),
+    sampleInfo: { isCjk: initialIsCjk },
+  };
+  const listeners = new Set<() => void>();
 
+  const emit = () => {
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  };
+
+  return {
+    getState: () => state,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    reset: (isCjk = false) => {
+      paceSnapshot = null;
+      state = {
+        mode: "bookProgress",
+        saved: false,
+        paceWindow: [],
+        persistedPace: state.persistedPace,
+        sampleInfo: { isCjk },
+      };
+      emit();
+    },
+    restore: (bookSettings) => {
+      const saved = bookSettings[progressReadoutSettingKey];
+      const nextSaved = saved !== undefined;
+      const nextMode = parseProgressReadoutMode(saved);
+      if (state.saved === nextSaved && state.mode === nextMode) return;
+      state = {
+        ...state,
+        saved: nextSaved,
+        mode: nextMode,
+      };
+      emit();
+    },
+    setFallbackIsCjk: (isCjk) => {
+      if (state.sampleInfo.isCjk === isCjk) return;
+      state = {
+        ...state,
+        sampleInfo: { ...state.sampleInfo, isCjk },
+      };
+      emit();
+    },
+    cycle: (bookId, current) => {
+      if (!bookId) return;
+      const next = nextProgressReadoutMode(current);
+      state = {
+        ...state,
+        mode: next,
+        saved: true,
+      };
+      emit();
+      // Persisted per book — the same one-row-per-key store as the TOC's saved UI
+      // state, written immediately since a single click (unlike TOC scroll/expand
+      // state) needs no debounce.
+      invoke("set_book_settings_bulk", {
+        bookId,
+        settings: { [progressReadoutSettingKey]: next },
+      }).catch((error: unknown) => {
+        logIgnoredError("reader.progress-readout-mode-save", error);
+      });
+    },
+    recordPace: ({
+      supportsScrubber,
+      bookReady,
+      pacePosition,
+      isCjk,
+      totalChars,
+      sampleText,
+      now = Date.now(),
+      silent = false,
+    }) => {
+      if (!supportsScrubber || !bookReady || !pacePosition) return false;
+      const detectedCjk = isMostlyCjkText(sampleText);
+      const effectiveIsCjk = detectedCjk ?? isCjk;
+      const screenChars = sampleText ? sampleText.replace(/\s+/g, " ").trim().length : undefined;
+
+      let nextSampleInfo = state.sampleInfo;
+      let changed = false;
+      if (nextSampleInfo.isCjk !== effectiveIsCjk || nextSampleInfo.screenChars !== screenChars) {
+        nextSampleInfo = { isCjk: effectiveIsCjk, screenChars };
+        changed = true;
+      }
+
+      let nextPaceWindow = state.paceWindow;
+      let nextPersistedPace = state.persistedPace;
+
+      const previous = paceSnapshot;
+      const next: PaceSnapshot = {
+        fraction: pacePosition.fraction,
+        screen: pacePosition.screen,
+        timestampMs: now,
+      };
+      const step = derivePaceStep(previous, next);
+      if (step.kind === "reset") {
+        paceSnapshot = next;
+      } else if (step.kind === "sample") {
+        paceSnapshot = next;
+        nextPaceWindow = pushPaceSample(state.paceWindow, step.sample);
+        changed = true;
+        const updatedBaseline = updatePersistedReadingPace(state.persistedPace, {
+          elapsedMs: step.sample.elapsedMs,
+          fractionDelta: step.sample.fractionDelta,
+          screen: Math.max(previous?.screen ?? 0, next.screen),
+          isCjk: effectiveIsCjk,
+          totalChars,
+          screenChars,
+          now: next.timestampMs,
+        });
+        if (updatedBaseline && updatedBaseline !== state.persistedPace) {
+          nextPersistedPace = updatedBaseline;
+          writePersistedReadingPace(updatedBaseline);
+        }
+      }
+
+      if (!changed) return false;
+      state = {
+        ...state,
+        paceWindow: nextPaceWindow,
+        persistedPace: nextPersistedPace,
+        sampleInfo: nextSampleInfo,
+      };
+      if (!silent) emit();
+      return true;
+    },
+  };
+}
+
+export interface ProgressReadoutOutput {
+  effectiveProgressReadoutMode: ProgressReadoutMode;
+  progressReadoutText: string | null;
+  nextProgressReadoutText: string | null;
+  prevProgressReadoutText: string | null;
+}
+
+export function formatProgressReadoutSet(
+  readoutState: ProgressReadoutState,
+  input: {
+    pageInfo: ReaderPageInfo | null;
+    pacePosition: PacePosition | null;
+    progress: number;
+    readerSettings: ProgressReadoutSettingsFlags;
+    totalChars?: number;
+    t: TFunction;
+  },
+): ProgressReadoutOutput {
+  const { pageInfo, pacePosition, progress, readerSettings, totalChars, t } = input;
   // The global progress-display toggles keep authority over the click-cycle:
   // with all three off, a book that has never had its readout clicked starts
   // hidden instead of showing the page number.
-  const effectiveProgressReadoutMode = progressReadoutSaved
-    ? progressReadoutMode
+  const effectiveProgressReadoutMode = readoutState.saved
+    ? readoutState.mode
     : defaultProgressReadoutMode(readerSettings);
   const showsPace = effectiveProgressReadoutMode === "chapterTime"
     || effectiveProgressReadoutMode === "bookTime";
-  const showsPaceRef = useRef(showsPace);
-  // Declared before the sampling effect so a commit that switches into a
-  // time-left mode and turns a page sees the new mode first.
-  useEffect(() => {
-    showsPaceRef.current = showsPace;
-    if (showsPace) {
-      setPaceWindow(paceWindowRef.current);
-      setPersistedPace(persistedPaceRef.current);
-      setSampleInfo(sampleInfoRef.current);
-    }
-  }, [showsPace]);
-
-  useEffect(() => {
-    sampleInfoRef.current = { ...sampleInfoRef.current, isCjk };
-    if (showsPaceRef.current) setSampleInfo(sampleInfoRef.current);
-  }, [isCjk]);
-
-  useEffect(() => {
-    if (!supportsScrubber || !bookReady || !pacePosition) return;
-    const sampleText = getSampleTextRef.current?.();
-    const detectedCjk = isMostlyCjkText(sampleText);
-    const effectiveIsCjk = detectedCjk ?? isCjk;
-    const screenChars = sampleText ? sampleText.replace(/\s+/g, " ").trim().length : undefined;
-    const nextSampleInfo = { isCjk: effectiveIsCjk, screenChars };
-    sampleInfoRef.current = nextSampleInfo;
-    if (showsPaceRef.current) setSampleInfo(nextSampleInfo);
-
-    const previous = paceSnapshotRef.current;
-    const next: PaceSnapshot = {
-      fraction: pacePosition.fraction,
-      screen: pacePosition.screen,
-      timestampMs: Date.now(),
-    };
-    const step = derivePaceStep(previous, next);
-    if (step.kind === "wait") return;
-    paceSnapshotRef.current = next;
-    if (step.kind === "reset") return;
-    paceWindowRef.current = pushPaceSample(paceWindowRef.current, step.sample);
-    const updatedBaseline = updatePersistedReadingPace(persistedPaceRef.current, {
-      elapsedMs: step.sample.elapsedMs,
-      fractionDelta: step.sample.fractionDelta,
-      screen: Math.max(previous?.screen ?? 0, next.screen),
-      isCjk: effectiveIsCjk,
-      totalChars,
-      screenChars,
-      now: next.timestampMs,
-    });
-    if (updatedBaseline && updatedBaseline !== persistedPaceRef.current) {
-      persistedPaceRef.current = updatedBaseline;
-      writePersistedReadingPace(updatedBaseline);
-      if (showsPaceRef.current) setPersistedPace(updatedBaseline);
-    }
-    if (showsPaceRef.current) setPaceWindow(paceWindowRef.current);
-  }, [supportsScrubber, bookReady, pacePosition, isCjk, totalChars]);
 
   // `null` means "render nothing" (hidden mode); every other mode always
   // renders *something* — a number once there are enough pace samples (or a
   // persisted baseline from prior sessions), "calculating…" otherwise, never a
-  // wrong number. A plain computation (not `useMemo`) — cheap enough not to
-  // need it, and it sidesteps the React Compiler's manual-memoization check,
-  // which otherwise flags the nested-conditional `pageInfo` property reads
-  // below as narrower than the whole-object dependency a hand-written deps
-  // array would declare.
+  // wrong number.
   const secondsPerFraction = showsPace
     ? resolveSecondsPerFraction(
-      paceWindow,
-      baselineSecondsPerFraction(persistedPace, {
-        isCjk: sampleInfo.isCjk,
+      readoutState.paceWindow,
+      baselineSecondsPerFraction(readoutState.persistedPace, {
+        isCjk: readoutState.sampleInfo.isCjk,
         screen: pacePosition?.screen,
         totalChars,
-        screenChars: sampleInfo.screenChars,
+        screenChars: readoutState.sampleInfo.screenChars,
       }),
     )
     : null;
@@ -504,6 +545,156 @@ export function useProgressReadout({
     progressReadoutText,
     nextProgressReadoutText,
     prevProgressReadoutText,
+  };
+}
+
+const NOOP_SUBSCRIBE = () => () => {};
+
+export function useProgressReadoutStoreState(
+  store: ProgressReadoutStore,
+  enabled = true,
+): ProgressReadoutState {
+  return useSyncExternalStore(
+    enabled ? store.subscribe : NOOP_SUBSCRIBE,
+    store.getState,
+    store.getState,
+  );
+}
+
+/**
+ * Leaf hook for reader progress surfaces: reads live location + pace state
+ * directly from the external stores so page turns commit once without
+ * re-rendering `<ReaderSession>` or running post-render pace `setState`s.
+ */
+export function useLiveProgressReadout(options: {
+  liveStore: ReaderLiveStore;
+  readoutStore: ProgressReadoutStore;
+  readerSettings: ProgressReadoutSettingsFlags;
+  totalChars?: number;
+  enabled?: boolean;
+}) {
+  const { liveStore, readoutStore, readerSettings, totalChars, enabled = true } = options;
+  const { t } = useTranslation();
+  const live = useReaderLiveState(liveStore, enabled);
+  const readoutState = useProgressReadoutStoreState(readoutStore, enabled);
+  const formatted = formatProgressReadoutSet(readoutState, {
+    pageInfo: live.pageInfo,
+    pacePosition: live.pacePosition,
+    progress: live.progress,
+    readerSettings,
+    totalChars,
+    t,
+  });
+  return {
+    ...formatted,
+    progress: live.progress,
+    chapterProgress: live.chapterProgress,
+    pageInfo: live.pageInfo,
+    relocateRevision: live.relocateRevision,
+  };
+}
+
+interface ProgressReadoutOptions {
+  bookId: string | undefined;
+  /** EPUB and TXT/Markdown books — the same boundary the scrubber draws. */
+  supportsScrubber: boolean;
+  bookReady: boolean;
+  pageInfo: ReaderPageInfo | null;
+  /** Unrounded position, set on every relocate — what the pace is measured in. */
+  pacePosition: PacePosition | null;
+  progress: number;
+  readerSettings: ProgressReadoutSettingsFlags;
+  /** Optional whole-book character count (known exactly for TXT/Markdown books). */
+  totalChars?: number;
+  /** Optional fallback script hint when visible text hasn't been sampled yet. */
+  isCjk?: boolean;
+  /** Optional lazy reader of the current screen's visible text for CPM calibration & script detection. */
+  getSampleText?: () => string | undefined;
+}
+
+/**
+ * P1.5's click-cycle progress readout, and the local reading-pace window the
+ * time-left modes are computed from.
+ *
+ * The pace window is fed one snapshot per relocate; `derivePaceStep` keeps
+ * only ordinary forward moves — page turns and scrolls alike, across section
+ * boundaries too — and drops jumps, backward moves and idle gaps (see
+ * `reading-pace.ts`). The readout says "calculating…" only until the first
+ * few moves have been timed.
+ */
+export function useProgressReadout({
+  bookId,
+  supportsScrubber,
+  bookReady,
+  pageInfo,
+  pacePosition,
+  progress,
+  readerSettings,
+  totalChars,
+  isCjk = false,
+  getSampleText,
+}: ProgressReadoutOptions) {
+  const { t } = useTranslation();
+  const [store] = useState(() => createProgressReadoutStore(isCjk));
+  const readoutState = useProgressReadoutStoreState(store);
+  const getSampleTextRef = useRef(getSampleText);
+  useEffect(() => {
+    getSampleTextRef.current = getSampleText;
+  }, [getSampleText]);
+
+  const effectiveMode = readoutState.saved
+    ? readoutState.mode
+    : defaultProgressReadoutMode(readerSettings);
+  const showsPace = effectiveMode === "chapterTime" || effectiveMode === "bookTime";
+  const showsPaceRef = useRef(showsPace);
+  useEffect(() => {
+    showsPaceRef.current = showsPace;
+  }, [showsPace]);
+
+  /** Called when the reader switches books, before the new one's rows arrive. */
+  const resetProgressReadout = useCallback(() => {
+    store.reset(isCjk);
+  }, [isCjk, store]);
+
+  /** Called with this book's stored setting rows once they have loaded. */
+  const restoreProgressReadout = useCallback((bookSettings: Record<string, string>) => {
+    store.restore(bookSettings);
+  }, [store]);
+
+  // Takes the mode being displayed rather than reading state, because until
+  // this book has a saved preference the displayed mode is the toggle-derived
+  // default, not `progressReadoutMode`.
+  const cycleProgressReadoutMode = useCallback((current: ProgressReadoutMode) => {
+    store.cycle(bookId, current);
+  }, [bookId, store]);
+
+  useEffect(() => {
+    store.setFallbackIsCjk(isCjk);
+  }, [isCjk, store]);
+
+  useEffect(() => {
+    store.recordPace({
+      supportsScrubber,
+      bookReady,
+      pacePosition,
+      isCjk,
+      totalChars,
+      sampleText: getSampleTextRef.current?.(),
+      silent: !showsPaceRef.current,
+    });
+  }, [supportsScrubber, bookReady, pacePosition, isCjk, totalChars, store]);
+
+  const formatted = formatProgressReadoutSet(readoutState, {
+    pageInfo,
+    pacePosition,
+    progress,
+    readerSettings,
+    totalChars,
+    t,
+  });
+
+  return {
+    ...formatted,
     cycleProgressReadoutMode,
     resetProgressReadout,
     restoreProgressReadout,
