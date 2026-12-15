@@ -47,6 +47,8 @@ interface ReaderLeftSideProps {
   onEndPeek: () => void;
   onPin: () => void;
   onShowView: (view: LeftView) => void;
+  /** When true (iPadOS native reader chrome), renders the card with translucent frosted glass. */
+  frosted?: boolean;
   children: ReactNode;
 }
 
@@ -74,6 +76,7 @@ export default function ReaderLeftSide({
   onEndPeek,
   onPin,
   onShowView,
+  frosted = false,
   children,
 }: ReaderLeftSideProps) {
   const { t } = useTranslation();
@@ -186,9 +189,16 @@ export default function ReaderLeftSide({
       )}
 
       <div
-        className={`absolute top-2 bottom-2 left-2 z-30 flex flex-col overflow-hidden rounded-[var(--radius-panel)] bg-bg-surface motion-panel ${
+        data-sheet-surface={frosted ? "frosted" : undefined}
+        className={`absolute ${
+          frosted
+            ? "top-[calc(var(--spacing-safe-top)+8px)] bottom-[calc(var(--spacing-safe-bottom)+8px)] left-[calc(var(--spacing-safe-left)+8px)]"
+            : "top-2 bottom-2 left-2"
+        } z-30 flex flex-col overflow-hidden rounded-[var(--radius-panel)] ${
+          frosted ? "sheet-frosted" : "bg-bg-surface"
+        } motion-panel ${
           open ? "" : "pointer-events-none -translate-x-[calc(100%+12px)] opacity-0"
-        } ${pinned ? "border border-border shadow-card" : "shadow-popover"}`}
+        } ${frosted ? "" : pinned ? "border border-border shadow-card" : "shadow-popover"}`}
         style={{ width: LEFT_CARD_WIDTH }}
         data-open={open}
         inert={!open}

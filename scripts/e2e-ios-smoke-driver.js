@@ -199,10 +199,12 @@
         const readerInspect = await inspectChrome();
         report.notes.readerChrome = readerInspect;
         check(
-          "native tab bar disappears immediately in the reader",
+          "native tab bar disappears immediately in the reader and hidden reading state stays zero-glass",
           Boolean(
             readerInspect?.mode === "reader" &&
             readerInspect?.readerZeroGlassEnforced &&
+            !readerInspect?.readerChromeVisible &&
+            !readerInspect?.readerSheetVisible &&
             !readerInspect?.tabBar?.visible,
           ),
           readerInspect,

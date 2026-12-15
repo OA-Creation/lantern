@@ -455,6 +455,316 @@ pub struct SyncReaderChromePayload {
     pub actions: Vec<ReaderChromeActionPayload>,
 }
 
+// ── Reader Native Panels (TOC Sheet, Aa Typography Sheet, AI Header) ─────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderTocItemPayload {
+    pub title: String,
+    pub page: i32,
+    pub depth: i32,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub has_children: bool,
+    #[serde(default)]
+    pub expanded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReaderTocSheetPayload {
+    pub open: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub count_label: String,
+    #[serde(default)]
+    pub book_title: String,
+    #[serde(default)]
+    pub chapter_title: String,
+    #[serde(default)]
+    pub progress_text: String,
+    #[serde(default)]
+    pub progress_fraction: f64,
+    #[serde(default)]
+    pub current_page: i32,
+    #[serde(default)]
+    pub items: Vec<ReaderTocItemPayload>,
+    #[serde(default)]
+    pub close_label: String,
+    #[serde(default)]
+    pub empty_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderSelectOptionPayload {
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderThemeOptionPayload {
+    pub id: String,
+    pub label: String,
+    pub fill_hex: String,
+    #[serde(default)]
+    pub is_dark: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReaderTypographySheetPayload {
+    pub open: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub close_label: String,
+    #[serde(default)]
+    pub has_book_id: bool,
+    #[serde(default)]
+    pub only_this_book: bool,
+    #[serde(default)]
+    pub only_this_book_label: String,
+    #[serde(default)]
+    pub only_this_book_hint: String,
+    #[serde(default)]
+    pub supports_continuous_scroll: bool,
+    #[serde(default)]
+    pub supports_reflow_settings: bool,
+    #[serde(default)]
+    pub supports_word_markers: bool,
+    #[serde(default)]
+    pub reading_mode: String,
+    #[serde(default)]
+    pub reading_mode_label: String,
+    #[serde(default)]
+    pub page_turning_label: String,
+    #[serde(default)]
+    pub scrolling_label: String,
+    #[serde(default)]
+    pub show_page_columns: bool,
+    #[serde(default)]
+    pub page_columns: i32,
+    #[serde(default)]
+    pub page_layout_label: String,
+    #[serde(default)]
+    pub single_page_label: String,
+    #[serde(default)]
+    pub two_pages_label: String,
+    #[serde(default)]
+    pub single_page_hint: String,
+    #[serde(default)]
+    pub flow_menu_label: String,
+    #[serde(default)]
+    pub flow_menu_value: String,
+    #[serde(default)]
+    pub flow_menu_options: Vec<ReaderSelectOptionPayload>,
+    #[serde(default)]
+    pub font_size: i32,
+    #[serde(default)]
+    pub font_size_min: i32,
+    #[serde(default)]
+    pub font_size_max: i32,
+    #[serde(default)]
+    pub font_size_step: i32,
+    #[serde(default)]
+    pub theme: String,
+    #[serde(default)]
+    pub themes: Vec<ReaderThemeOptionPayload>,
+    #[serde(default)]
+    pub font_section_label: String,
+    #[serde(default)]
+    pub latin_font_label: String,
+    #[serde(default)]
+    pub latin_font: String,
+    #[serde(default)]
+    pub latin_font_options: Vec<ReaderSelectOptionPayload>,
+    #[serde(default)]
+    pub cjk_font_label: String,
+    #[serde(default)]
+    pub cjk_font: String,
+    #[serde(default)]
+    pub cjk_font_options: Vec<ReaderSelectOptionPayload>,
+    #[serde(default)]
+    pub layout_section_label: String,
+    #[serde(default)]
+    pub line_spacing_label: String,
+    #[serde(default)]
+    pub line_spacing_auto: bool,
+    #[serde(default)]
+    pub line_spacing_value: f64,
+    #[serde(default)]
+    pub line_spacing_auto_label: String,
+    #[serde(default)]
+    pub line_spacing_auto_hint: String,
+    #[serde(default)]
+    pub char_spacing_label: String,
+    #[serde(default)]
+    pub char_spacing: i32,
+    #[serde(default)]
+    pub word_spacing_label: String,
+    #[serde(default)]
+    pub word_spacing: i32,
+    #[serde(default)]
+    pub margins_label: String,
+    #[serde(default)]
+    pub margins: i32,
+    #[serde(default)]
+    pub paragraph_section_label: String,
+    #[serde(default)]
+    pub justify_label: String,
+    #[serde(default)]
+    pub justify_hint: String,
+    #[serde(default)]
+    pub text_justification: bool,
+    #[serde(default)]
+    pub paragraph_spacing_label: String,
+    #[serde(default)]
+    pub paragraph_spacing: String,
+    #[serde(default)]
+    pub paragraph_spacing_options: Vec<ReaderSelectOptionPayload>,
+    #[serde(default)]
+    pub first_line_indent_label: String,
+    #[serde(default)]
+    pub first_line_indent_hint: String,
+    #[serde(default)]
+    pub first_line_indent: bool,
+    #[serde(default)]
+    pub paragraph_exclusive_hint: String,
+    #[serde(default)]
+    pub word_markers_section_label: String,
+    #[serde(default)]
+    pub lookup_markers_label: String,
+    #[serde(default)]
+    pub show_lookup_markers: bool,
+    #[serde(default)]
+    pub new_vocab_markers_label: String,
+    #[serde(default)]
+    pub show_new_vocab_markers: bool,
+    #[serde(default)]
+    pub learning_markers_label: String,
+    #[serde(default)]
+    pub show_learning_markers: bool,
+    #[serde(default)]
+    pub learning_section_label: String,
+    #[serde(default)]
+    pub passive_vocab_label: String,
+    #[serde(default)]
+    pub passive_vocab_hint: String,
+    #[serde(default)]
+    pub passive_vocab_enabled: bool,
+    #[serde(default)]
+    pub passive_vocab_available: bool,
+    #[serde(default)]
+    pub passive_vocab_settings_label: String,
+    #[serde(default)]
+    pub chapter_end_hint_label: String,
+    #[serde(default)]
+    pub chapter_end_hint_desc: String,
+    #[serde(default)]
+    pub chapter_end_review_hint: bool,
+    #[serde(default)]
+    pub override_count: i32,
+    #[serde(default)]
+    pub override_section_label: String,
+    #[serde(default)]
+    pub override_manage_hint: String,
+    #[serde(default)]
+    pub promote_label: String,
+    #[serde(default)]
+    pub can_promote: bool,
+    #[serde(default)]
+    pub restore_all_label: String,
+    #[serde(default)]
+    pub can_restore: bool,
+    #[serde(default)]
+    pub scope_busy: bool,
+    #[serde(default)]
+    pub undo_label: String,
+    #[serde(default)]
+    pub undo_button_label: String,
+    #[serde(default)]
+    pub can_clear_lookup_marks: bool,
+    #[serde(default)]
+    pub clear_lookup_marks_label: String,
+    #[serde(default)]
+    pub clear_lookup_marks_confirm: String,
+    #[serde(default)]
+    pub clear_lookup_marks_action_label: String,
+    #[serde(default)]
+    pub cancel_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderAiChatItemPayload {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReaderAiHeaderPayload {
+    pub open: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub titling: bool,
+    #[serde(default)]
+    pub titling_label: String,
+    #[serde(default)]
+    pub new_chat_label: String,
+    #[serde(default)]
+    pub more_label: String,
+    #[serde(default)]
+    pub close_label: String,
+    #[serde(default)]
+    pub chats: Vec<ReaderAiChatItemPayload>,
+    #[serde(default)]
+    pub no_chats_label: String,
+    #[serde(default)]
+    pub delete_chat_label: String,
+    #[serde(default)]
+    pub can_rename: bool,
+    #[serde(default)]
+    pub rename_label: String,
+    #[serde(default)]
+    pub rename_confirm_label: String,
+    #[serde(default)]
+    pub cancel_label: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub scope_label: String,
+    #[serde(default)]
+    pub scope_options: Vec<ReaderSelectOptionPayload>,
+    #[serde(default)]
+    pub spoiler_guard_label: String,
+    #[serde(default)]
+    pub spoiler_guard_enabled: bool,
+    #[serde(default)]
+    pub can_prepare_overview: bool,
+    #[serde(default)]
+    pub prepare_overview_label: String,
+    #[serde(default)]
+    pub prepare_overview_disabled: bool,
+    #[serde(default)]
+    pub index_manager_label: String,
+    #[serde(default)]
+    pub can_open_index: bool,
+    #[serde(default)]
+    pub show_close_button: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,7 +786,10 @@ mod tests {
         assert_eq!(encoded["accentHex"], "#7c5cff");
         assert_eq!(encoded["surfaceHex"], "#1c1c1e");
         assert_eq!(encoded["textPrimaryHex"], "#f5f5f7");
-        assert_eq!(serde_json::from_value::<SetThemePayload>(encoded).unwrap(), theme);
+        assert_eq!(
+            serde_json::from_value::<SetThemePayload>(encoded).unwrap(),
+            theme
+        );
 
         let suppression: SetOverlaySuppressionPayload = serde_json::from_str(
             r#"{"suppressedTop":true,"suppressedBottom":true,"suppressedTabs":true,"reason":"bottom-sheet"}"#,
@@ -609,5 +922,50 @@ mod tests {
         assert!(reader.visible);
         assert!(reader.supports_scrubber);
         assert_eq!(reader.actions.len(), 1);
+
+        let toc: SyncReaderTocSheetPayload = serde_json::from_str(
+            r#"{
+              "open": true,
+              "title": "目录",
+              "countLabel": "61 章",
+              "bookTitle": "Pride and Prejudice",
+              "chapterTitle": "Chapter I",
+              "progressText": "Book 6%",
+              "progressFraction": 0.06,
+              "currentPage": 1,
+              "items": [{"title": "Chapter I", "page": 1, "depth": 0, "hasChildren": false, "expanded": false}]
+            }"#,
+        )
+        .unwrap();
+        assert!(toc.open);
+        assert_eq!(toc.items.len(), 1);
+
+        let typo: SyncReaderTypographySheetPayload = serde_json::from_str(
+            r#"{
+              "open": true,
+              "title": "排版",
+              "readingMode": "paginated",
+              "fontSize": 18,
+              "theme": "paper",
+              "lineSpacingAuto": true,
+              "lineSpacingValue": 1.7
+            }"#,
+        )
+        .unwrap();
+        assert!(typo.open);
+        assert_eq!(typo.font_size, 18);
+
+        let ai_header: SyncReaderAiHeaderPayload = serde_json::from_str(
+            r#"{
+              "open": true,
+              "title": "New Chat",
+              "scope": "auto",
+              "chats": [{"id": "c1", "title": "Chapter I notes", "active": true}],
+              "showCloseButton": true
+            }"#,
+        )
+        .unwrap();
+        assert!(ai_header.open);
+        assert_eq!(ai_header.chats.len(), 1);
     }
 }

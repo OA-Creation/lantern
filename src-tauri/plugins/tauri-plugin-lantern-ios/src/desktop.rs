@@ -81,4 +81,19 @@ impl<R: Runtime> LanternIos<R> {
     pub async fn sync_reader_chrome(&self, _payload: SyncReaderChromePayload) -> Result<()> {
         Ok(())
     }
+
+    pub async fn sync_reader_toc_sheet(&self, _payload: SyncReaderTocSheetPayload) -> Result<()> {
+        Ok(())
+    }
+
+    pub async fn sync_reader_typography_sheet(
+        &self,
+        _payload: SyncReaderTypographySheetPayload,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub async fn sync_reader_ai_header(&self, _payload: SyncReaderAiHeaderPayload) -> Result<()> {
+        Ok(())
+    }
 }

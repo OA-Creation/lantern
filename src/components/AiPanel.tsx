@@ -35,6 +35,7 @@ import { platform } from "../services/platform";
 import { passageRoute } from "../hooks/aiChatRouting";
 import AiPanelRetrievalStatus from "./AiPanelRetrievalStatus";
 import Spinner from "./ui/Spinner";
+import nativeReaderPanels from "../services/native-ios-chrome/reader-panels.ts";
 
 interface AiPanelProps {
   active: boolean;
@@ -66,6 +67,12 @@ interface AiPanelProps {
   onStreamingChange?: (streaming: boolean) => void;
   /** The reader is on the last page of a chapter: the composer's prompt turns to the chapter just read. */
   atChapterEnd?: boolean;
+  /** When true (iOS/iPadOS native reader chrome), replaces the Web header bar with Swift's floating Liquid Glass header. */
+  nativeHeader?: boolean;
+  /** Whether the native AI header displays a circular close button (true on iPhone sheet, false on iPad side card which already has its own close). */
+  showNativeCloseButton?: boolean;
+  /** Invoked when the native AI header's close button is tapped. */
+  onNativeClose?: () => void;
 }
 
 const SCOPE_OPTIONS: AiChatScope[] = ["auto", "selection", "section", "book"];
@@ -94,7 +101,7 @@ function quoteIdentity(quote: ComposerQuote): string {
   return quote.cfi ? `passage:${quote.cfi}` : `${quote.kind ?? "passage"}:${quote.text}`;
 }
 
-function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, currentSectionIndex, currentScopeStartIndex, currentScopeEndIndex, currentScopeAmbiguous, currentCfi, getViewportText, getSelectionQuote, context, initialChatId, onContextConsumed, onNavigateToCfi, onNavigateToSource, onNavigateToQuote, onLookupWord, onSelectText, onStreamingChange, atChapterEnd = false }: AiPanelProps) {
+function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, currentSectionIndex, currentScopeStartIndex, currentScopeEndIndex, currentScopeAmbiguous, currentCfi, getViewportText, getSelectionQuote, context, initialChatId, onContextConsumed, onNavigateToCfi, onNavigateToSource, onNavigateToQuote, onLookupWord, onSelectText, onStreamingChange, atChapterEnd = false, nativeHeader = false, showNativeCloseButton = true, onNativeClose }: AiPanelProps) {
   const { t } = useTranslation();
   const coarsePointer = useCoarsePointer();
   const isNarrow = useIsNarrow();
@@ -403,6 +410,236 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     turnPrompt();
   };
 
+  // Native iOS/iPadOS floating Liquid Glass AI header sync + 120 Hz geometry tracking.
+  const nativeHeaderSlotRef = useRef<HTMLDivElement | null>(null);
+  const nativeHeaderHandlersRef = useRef({
+    handleSelectChat,
+    deleteChat,
+    handleNewChat,
+    renameChat,
+    setScope,
+    setSpoilerGuardEnabled,
+    prepareBookOverview,
+    setIndexOpen,
+    onNativeClose,
+    chatId,
+    spoilerGuardEnabled,
+  });
+  useEffect(() => {
+    nativeHeaderHandlersRef.current = {
+      handleSelectChat,
+      deleteChat,
+      handleNewChat,
+      renameChat,
+      setScope,
+      setSpoilerGuardEnabled,
+      prepareBookOverview,
+      setIndexOpen,
+      onNativeClose,
+      chatId,
+      spoilerGuardEnabled,
+    };
+  }, [
+    handleSelectChat,
+    deleteChat,
+    handleNewChat,
+    renameChat,
+    setScope,
+    setSpoilerGuardEnabled,
+    prepareBookOverview,
+    setIndexOpen,
+    onNativeClose,
+    chatId,
+    spoilerGuardEnabled,
+  ]);
+
+  useEffect(() => {
+    if (!nativeHeader) return;
+    const canPrepareOverview = Boolean(bookAiState && !bookAiState.hasSummaries && !summariesAuto);
+    const prepareDisabled = !bookAiState
+      || bookAiState.indexStatus !== "ready"
+      || summaryProgress?.phase === "sections"
+      || summaryProgress?.phase === "book";
+    void nativeReaderPanels.syncNativeReaderAiHeader?.({
+      open: active,
+      title: currentChat?.title || t("ai.newChat"),
+      titling,
+      titlingLabel: t("ai.generatingTitle"),
+      newChatLabel: t("ai.newChat"),
+      moreLabel: t("ai.panel.more"),
+      closeLabel: t("common.close"),
+      chats: active
+        ? chats.map((c) => ({
+          id: c.id,
+          title: c.title,
+          subtitle: timeAgo(c.updated_at),
+          active: c.id === chatId,
+        }))
+        : [],
+      noChatsLabel: t("ai.noChats"),
+      deleteChatLabel: t("common.delete"),
+      canRename: Boolean(chatId && !titling),
+      renameLabel: t("chats.rename"),
+      renameConfirmLabel: t("common.save"),
+      cancelLabel: t("common.cancel"),
+      scope,
+      scopeLabel: t("ai.scope.label"),
+      scopeOptions: SCOPE_OPTIONS.map((option) => ({
+        value: option,
+        label: t(`ai.scope.${option}`),
+      })),
+      spoilerGuardLabel: bookId ? t("ai.spoilerGuard.badge") : "",
+      spoilerGuardEnabled,
+      canPrepareOverview,
+      prepareOverviewLabel: t("ai.prepareOverview"),
+      prepareOverviewDisabled: prepareDisabled,
+      indexManagerLabel: bookId ? t("ai.indexEntry") : "",
+      canOpenIndex: Boolean(bookId),
+      showCloseButton: showNativeCloseButton,
+    });
+  }, [
+    active,
+    bookAiState,
+    bookId,
+    chatId,
+    chats,
+    currentChat?.title,
+    nativeHeader,
+    scope,
+    showNativeCloseButton,
+    spoilerGuardEnabled,
+    summariesAuto,
+    summaryProgress?.phase,
+    t,
+    titling,
+  ]);
+
+  useEffect(() => {
+    if (!nativeHeader) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const subscribe = nativeReaderPanels.subscribeNativeReaderAiHeaderAction;
+    if (!subscribe) return;
+    void subscribe((event) => {
+      if (disposed) return;
+      const h = nativeHeaderHandlersRef.current;
+      switch (event.kind) {
+        case "selectChat":
+          if (event.chatId) h.handleSelectChat(event.chatId);
+          break;
+        case "deleteChat":
+          if (event.chatId) h.deleteChat(event.chatId);
+          break;
+        case "newChat":
+          h.handleNewChat();
+          break;
+        case "renameChat":
+          if (h.chatId && event.value?.trim()) {
+            void h.renameChat(h.chatId, event.value.trim());
+          }
+          break;
+        case "setScope":
+          if (event.value && SCOPE_OPTIONS.includes(event.value as AiChatScope)) {
+            h.setScope(event.value as AiChatScope);
+          }
+          break;
+        case "toggleSpoilerGuard":
+          void h.setSpoilerGuardEnabled(!h.spoilerGuardEnabled);
+          break;
+        case "prepareOverview":
+          void h.prepareBookOverview();
+          break;
+        case "openIndex":
+          h.setIndexOpen(true);
+          break;
+        case "close":
+          h.onNativeClose?.();
+          break;
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [nativeHeader]);
+
+  useEffect(() => {
+    if (!nativeHeader) return;
+    if (!active) {
+      nativeReaderPanels.postNativeReaderSheetFrame?.({ id: "ai", visible: false, x: 0, y: 0, width: 0, height: 0, alpha: 0 });
+      return;
+    }
+    const slot = nativeHeaderSlotRef.current;
+    if (!slot) return;
+
+    let rafId = 0;
+    let idleFrames = 0;
+    let lastSig = "";
+
+    const publish = () => {
+      const rect = slot.getBoundingClientRect();
+      const visible = rect.width > 20 && rect.height > 20 && rect.top < window.innerHeight && rect.left < window.innerWidth;
+      const sig = `${visible ? 1 : 0}:${Math.round(rect.left * 2)}:${Math.round(rect.top * 2)}:${Math.round(rect.width * 2)}:${Math.round(rect.height * 2)}`;
+      if (sig === lastSig) {
+        return false;
+      }
+      lastSig = sig;
+      nativeReaderPanels.postNativeReaderSheetFrame?.({
+        id: "ai",
+        visible,
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+        alpha: visible ? 1 : 0,
+      });
+      return true;
+    };
+
+    const pump = () => {
+      rafId = 0;
+      const changed = publish();
+      if (changed) {
+        idleFrames = 0;
+      } else {
+        idleFrames += 1;
+      }
+      if (idleFrames < 36) {
+        rafId = requestAnimationFrame(pump);
+      }
+    };
+
+    const kick = () => {
+      idleFrames = 0;
+      if (!rafId) rafId = requestAnimationFrame(pump);
+    };
+
+    kick();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(kick) : null;
+    ro?.observe(slot);
+    window.addEventListener("resize", kick);
+    window.addEventListener("pointerdown", kick, { passive: true });
+    window.addEventListener("pointermove", kick, { passive: true });
+    window.addEventListener("pointerup", kick, { passive: true });
+    window.addEventListener("touchmove", kick, { passive: true });
+    window.addEventListener("touchend", kick, { passive: true });
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener("resize", kick);
+      window.removeEventListener("pointerdown", kick);
+      window.removeEventListener("pointermove", kick);
+      window.removeEventListener("pointerup", kick);
+      window.removeEventListener("touchmove", kick);
+      window.removeEventListener("touchend", kick);
+      nativeReaderPanels.postNativeReaderSheetFrame?.({ id: "ai", visible: false, x: 0, y: 0, width: 0, height: 0, alpha: 0 });
+    };
+  }, [active, nativeHeader]);
+
   const indexMenuStatus = bookAiState?.indexStatus === "building"
     ? "building"
     : bookAiState?.indexStatus === "missing" || bookAiState?.indexStatus === "failed"
@@ -490,8 +727,16 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
   ) : null;
 
   return (
-    <div className="flex flex-col h-full md:bg-bg-muted">
+    <div className={`flex flex-col h-full ${nativeHeader ? "bg-transparent" : "md:bg-bg-muted"}`}>
       {/* Header */}
+      {nativeHeader ? (
+        <div
+          ref={nativeHeaderSlotRef}
+          data-native-ai-header-slot=""
+          className="h-[54px] shrink-0"
+          aria-hidden="true"
+        />
+      ) : (
       <div className="flex items-center gap-2 px-4 h-[63px] shrink-0 relative">
         <div className="flex items-center gap-2.5 min-w-0">
           <AiMark size={20} className="text-text-muted shrink-0" />
@@ -644,6 +889,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
           </div>
         )}</Presence>
       </div>
+      )}
       <Presence>{indexOpen && bookId && (
         <IndexManagerModal bookId={bookId} bookTitle={bookTitle} onClose={() => setIndexOpen(false)} />
       )}</Presence>

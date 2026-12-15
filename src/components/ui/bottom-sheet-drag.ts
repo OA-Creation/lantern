@@ -103,17 +103,24 @@ export function sheetSpringVelocity(velocityPxPerMs: number, travelPx: number): 
 }
 
 /**
- * Reading-page sheets stay zero-glass opaque paper; retained Web sheets on
- * library, details, and settings screens use Tier-2 frosted glass.
+ * Non-iOS (macOS / Windows / Linux / Android) reading-page sheets stay solid
+ * opaque paper; iOS/iPadOS native-chrome reading-page sheets (when summoned
+ * from the native reader menu, maple 2026-12-15) and non-reader Web sheets
+ * wear Tier-2 frosted glass.
  */
 export function resolveSheetSurface({
   inline,
   inReaderHost,
+  allowReaderFrost = false,
 }: {
   readonly inline: boolean;
   readonly inReaderHost: boolean;
+  readonly allowReaderFrost?: boolean;
 }): SheetSurfaceKind {
-  return inline || inReaderHost ? "solid" : "frosted";
+  if (inline || inReaderHost) {
+    return allowReaderFrost ? "frosted" : "solid";
+  }
+  return "frosted";
 }
 
 export type ScrollHandoffPhase = "pending" | "horizontal" | "blocked" | "dragging";

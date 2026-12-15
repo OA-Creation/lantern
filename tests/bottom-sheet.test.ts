@@ -496,9 +496,12 @@ test("BottomSheet content scroll-to-dismiss leaves scrolled lists alone and hand
   assert.equal(sliderCloses, 0);
 });
 
-test("reader sheets stay zero-glass solid paper while non-reader sheets wear Tier-2 frosted glass", () => {
+test("non-iOS reader sheets stay solid paper while iOS native-chrome reader sheets and non-reader sheets wear frosted glass", () => {
   assert.equal(resolveSheetSurface({ inline: true, inReaderHost: false }), "solid");
   assert.equal(resolveSheetSurface({ inline: false, inReaderHost: true }), "solid");
+  assert.equal(resolveSheetSurface({ inline: true, inReaderHost: true, allowReaderFrost: false }), "solid");
+  assert.equal(resolveSheetSurface({ inline: true, inReaderHost: true, allowReaderFrost: true }), "frosted");
+  assert.equal(resolveSheetSurface({ inline: false, inReaderHost: true, allowReaderFrost: true }), "frosted");
   assert.equal(resolveSheetSurface({ inline: false, inReaderHost: false }), "frosted");
 
   // Non-reader sheet (e.g. SyncStatus, BookDetails, Settings Select).
@@ -510,7 +513,7 @@ test("reader sheets stay zero-glass solid paper while non-reader sheets wear Tie
   assert.match(String(nonReaderDialog.props.className), /\bsheet-frosted\b/);
   assert.doesNotMatch(String(nonReaderDialog.props.className), /\bbg-bg-surface\b/);
 
-  // Reader inline sheet (TOC / AI / Notes / ReaderSettings).
+  // Non-iOS reader inline sheet (Mac / Android stay solid opaque paper).
   const readerInline = createInteractiveSheetHarness({ inReaderHost: true });
   readerInline.render({ open: true, onClose: () => {}, inline: true, manageFocus: false, children: null });
   const readerInlineDialog = findNode(readerInline.tree(), (el) => el.props.role === "dialog");
@@ -519,7 +522,7 @@ test("reader sheets stay zero-glass solid paper while non-reader sheets wear Tie
   assert.match(String(readerInlineDialog.props.className), /\bbg-bg-surface\b/);
   assert.doesNotMatch(String(readerInlineDialog.props.className), /\bsheet-frosted\b/);
 
-  // Reader portaled sheet (ExplainPopover / TranslationPopover / LearningCardController).
+  // Non-iOS reader portaled sheet (ExplainPopover / TranslationPopover / LearningCardController).
   const readerPortaled = createInteractiveSheetHarness({ inReaderHost: true });
   readerPortaled.render({ open: true, onClose: () => {}, inline: false, manageFocus: false, children: null });
   const readerPortaledDialog = findNode(readerPortaled.tree(), (el) => el.props.role === "dialog");
@@ -528,15 +531,16 @@ test("reader sheets stay zero-glass solid paper while non-reader sheets wear Tie
   assert.doesNotMatch(String(readerPortaledDialog.props.className), /\bsheet-frosted\b/);
 
   // CSS contract: Tier-2 blur(24px) saturate(180%) outside reader; inside reader,
-  // existing `.surface-panel`/`.surface-menu`/`.surface-palette` stay untouched (30px blur)
-  // and only the new sheet frost selectors are locked to solid paper.
+  // existing `.surface-panel`/`.surface-menu`/`.surface-palette` stay untouched (30px blur),
+  // non-iOS reader sheets stay locked to solid paper, and iOS/iPadOS (`data-native-chrome="true"`)
+  // allows summoned reader sheets/panels to wear frosted glass (maple 2026-12-15).
   const css = readFileSync("src/index.css", "utf8");
   assert.match(css, /--menu-filter:\s*blur\(24px\)\s+saturate\(180%\);/);
   assert.match(css, /\.sheet-frosted\s*\{[\s\S]*?backdrop-filter:\s*var\(--menu-filter\);/);
   assert.match(css, /\[data-reader-shell\]\s*\{\s*--menu-filter:\s*blur\(30px\)\s+saturate\(180%\);\s*\}/);
   assert.match(
     css,
-    /\[data-reader-shell\]\s*:is\(\.sheet-frosted,\s*\[data-sheet-surface\]\)\s*\{[\s\S]*?background-color:\s*var\(--color-bg-surface\);[\s\S]*?backdrop-filter:\s*none;/,
+    /:root:not\(\[data-native-chrome="true"\]\)\s+\[data-reader-shell\]\s*:is\(\.sheet-frosted,\s*\[data-sheet-surface\]\)\s*\{[\s\S]*?background-color:\s*var\(--color-bg-surface\);[\s\S]*?backdrop-filter:\s*none;/,
   );
   assert.doesNotMatch(
     css,
