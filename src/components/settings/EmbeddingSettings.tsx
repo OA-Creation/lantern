@@ -9,7 +9,16 @@ import DisclosureSummary from "../ui/Disclosure";
 import Input from "../ui/Input";
 import Toggle from "../ui/Toggle";
 import Row, { SettingsGroup, SettingsNotice } from "./SettingsRow";
+import { openSettings } from "../settings-open";
 import { serviceNameFrom } from "./ai-names";
+import { formatYuan, modelDisplayName } from "./ai-prices";
+import { compactTokens, needsUnit, tokenScaleFor } from "./auto-analysis";
+import {
+  estimateLibraryIndexCost,
+  profilesNeedingCredentialCheck,
+  shouldNudgeBackgroundModel,
+  type ContextLineCredentialCandidate,
+} from "./auto-analysis-cost";
 import { useSettings } from "../../hooks/useSettings";
 import { platform } from "../../services/platform";
 import { logIgnoredError } from "../../utils/logIgnoredError";
@@ -180,12 +189,14 @@ function errorText(error: unknown): string {
 export default function EmbeddingSettings() {
   const { t, i18n } = useTranslation();
   const isZh = (i18n.language || "").toLowerCase().startsWith("zh");
-  const { settings, save: saveSetting } = useSettings();
+  const { settings, loading: settingsLoading, save: saveSetting } = useSettings();
   const [availability, setAvailability] = useState<VectorAvailability>({
     available: false,
     reason: "requires_compatible_provider",
   });
   const [profiles, setProfiles] = useState<EmbeddingCandidateProfile[]>([]);
+  const [credentials, setCredentials] = useState<ContextLineCredentialCandidate[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = useState(false);
   const [customFormOpen, setCustomFormOpen] = useState(false);
   const [endpoint, setEndpoint] = useState("");
   const [model, setModel] = useState("");
@@ -220,15 +231,34 @@ export default function EmbeddingSettings() {
 
   useEffect(() => {
     let disposed = false;
-    invoke<EmbeddingCandidateProfile[]>("ai_list_profiles")
-      .then((list) => {
-        if (!disposed) setProfiles(list);
-      })
-      .catch(() => {});
+    void (async () => {
+      try {
+        const list = await invoke<EmbeddingCandidateProfile[]>("ai_list_profiles");
+        const toCheck = profilesNeedingCredentialCheck(list);
+        const credLists = toCheck.length > 0
+          ? await Promise.all(
+              toCheck.map((profile) =>
+                invoke<ContextLineCredentialCandidate[]>("ai_list_credentials", { profileId: profile.id })
+                  .catch(() => [] as ContextLineCredentialCandidate[]),
+              ),
+            )
+          : [];
+        if (!disposed) {
+          setCredentials(credLists.flat());
+          setProfiles(list);
+          setProfilesLoaded(true);
+        }
+      } catch {
+        if (!disposed) {
+          setCredentials([]);
+          setProfilesLoaded(true);
+        }
+      }
+    })();
     return () => {
       disposed = true;
     };
-  }, []);
+  }, [settings.ai_background_profile_id]);
 
   // Calibre on this computer: the converted-books switch indexes the EPUB a
   // conversion made, so without Calibre there is nothing for it to do.
@@ -545,6 +575,53 @@ export default function EmbeddingSettings() {
     bookProgress?.state === "running" ? visibleCounters(bookProgress, bookSummary) : null;
   const fraction = row.kind === "running" ? overallFraction(row, innerCounters) : null;
   const batchBooks = row.kind === "running" || row.kind === "finished" ? row.books : null;
+  const showBackgroundNudge = !settingsLoading && profilesLoaded && shouldNudgeBackgroundModel({
+    profiles,
+    backgroundProfileId: settings.ai_background_profile_id,
+    contextLinesEnabled: contextLinesOn,
+    credentials,
+  });
+
+  const batchCostBookCount =
+    row.kind === "idle" && row.pending > 0
+      ? row.pending
+      : row.kind === "finished"
+        ? row.failed
+        : 0;
+  const batchCost = !settingsLoading && profilesLoaded && batchCostBookCount > 0
+    ? estimateLibraryIndexCost({
+        bookCount: batchCostBookCount,
+        profiles,
+        backgroundProfileId: settings.ai_background_profile_id,
+        contextLinesEnabled: contextLinesOn,
+        credentials,
+      })
+    : null;
+  const batchCostLine = (() => {
+    if (!batchCost) return null;
+    if (batchCost.kind === "local") {
+      return t("settings.ai.batchCostLocal", { count: batchCost.bookCount });
+    }
+    if (batchCost.kind === "yuan") {
+      return t("settings.ai.batchCostYuan", {
+        count: batchCost.bookCount,
+        yuan: formatYuan(batchCost.yuan),
+        model: modelDisplayName(batchCost.model),
+      });
+    }
+    if (batchCost.kind === "tokens") {
+      const scale = tokenScaleFor(i18n.language);
+      const tokenText = needsUnit(batchCost.tokens, scale)
+        ? t(`settings.autoAnalysis.tokens.${scale}`, { amount: compactTokens(batchCost.tokens, scale) })
+        : t("settings.autoAnalysis.tokens.plain", { amount: compactTokens(batchCost.tokens, scale) });
+      return t("settings.ai.batchCostTokens", {
+        count: batchCost.bookCount,
+        tokens: tokenText,
+        model: modelDisplayName(batchCost.model),
+      });
+    }
+    return t("settings.ai.batchCostNeedsBackground");
+  })();
 
   const batchHint = () => {
     switch (row.kind) {
@@ -776,56 +853,77 @@ export default function EmbeddingSettings() {
           indented under it while the identity sentence only ever prefixed
           what went to the embedding model; it now also feeds the full-text
           index, which works with no embedding provider configured at all. */}
-      <div className="settings-row flex min-h-[62px] items-center justify-between gap-4 py-3">
-        <div className="min-w-0">
-          <h4 className="text-body font-medium text-text-primary">{t("settings.ai.contextLines")}</h4>
-          <DetailedHint
-            className="mt-0.5"
-            hint={t("settings.ai.contextLinesHint")}
-            detail={t("settings.ai.contextLinesDetail")}
+      <div className="settings-row py-3">
+        <div className="flex min-h-[38px] items-center justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <h4 className="text-body font-medium text-text-primary">{t("settings.ai.contextLines")}</h4>
+            <DetailedHint
+              className="mt-0.5"
+              hint={t("settings.ai.contextLinesHint")}
+              detail={t("settings.ai.contextLinesDetail")}
+            />
+          </div>
+          <Toggle
+            checked={contextLinesOn}
+            onChange={(enabled) => void toggleContextLines(enabled)}
+            label={t("settings.ai.contextLines")}
           />
-          {contextLinesRunning && progress && (
-            <>
-              <p className="mt-1.5 text-caption text-text-muted">
-                {t("settings.ai.contextLinesRunning", { book: progress.book_title })}
-              </p>
-              <div className="mt-1.5 flex max-w-[210px] items-center gap-2">
-                <ProgressBar
-                  className="flex-1"
-                  value={progress.total > 0 ? progress.done / progress.total : null}
-                  label={t("settings.ai.contextLinesRunning", { book: progress.book_title })}
-                />
-                {progress.total > 0 && (
-                  <span className="shrink-0 text-caption tabular-nums text-text-muted">
-                    {t("settings.ai.contextLinesProgress", { done: progress.done, total: progress.total })}
-                  </span>
-                )}
-              </div>
-            </>
-          )}
-          {contextLinesPartial && progress && (
-            <div className="mt-2 flex items-start gap-2 rounded-md bg-bg-muted px-2.5 py-2">
-              <p className="min-w-0 flex-1 text-caption leading-[1.55] text-text-secondary">
-                {t("settings.ai.contextLinesPartial", { book: progress.book_title, count: progress.failed })}
-              </p>
+        </div>
+        {showBackgroundNudge && (
+          <SettingsNotice
+            tone="accent"
+            className="mt-2.5 mb-0! max-md:flex-wrap"
+            action={(
               <Button
                 variant="secondary"
                 size="sm"
-                className="shrink-0"
-                onClick={() => void resume()}
-                disabled={resuming}
+                onClick={() => openSettings({ section: "services", view: "models" })}
               >
-                {resuming && <Spinner size="sm" />}
-                {t("settings.ai.contextLinesResume")}
+                {t("settings.ai.contextLinesChooseBackground")}
               </Button>
+            )}
+          >
+            <span className="text-caption leading-5 text-text-primary" data-context-lines-background-nudge="">
+              {t("settings.ai.contextLinesNeedsBackground")}
+            </span>
+          </SettingsNotice>
+        )}
+        {contextLinesRunning && progress && (
+          <>
+            <p className="mt-1.5 text-caption text-text-muted">
+              {t("settings.ai.contextLinesRunning", { book: progress.book_title })}
+            </p>
+            <div className="mt-1.5 flex max-w-[210px] items-center gap-2">
+              <ProgressBar
+                className="flex-1"
+                value={progress.total > 0 ? progress.done / progress.total : null}
+                label={t("settings.ai.contextLinesRunning", { book: progress.book_title })}
+              />
+              {progress.total > 0 && (
+                <span className="shrink-0 text-caption tabular-nums text-text-muted">
+                  {t("settings.ai.contextLinesProgress", { done: progress.done, total: progress.total })}
+                </span>
+              )}
             </div>
-          )}
-        </div>
-        <Toggle
-          checked={contextLinesOn}
-          onChange={(enabled) => void toggleContextLines(enabled)}
-          label={t("settings.ai.contextLines")}
-        />
+          </>
+        )}
+        {contextLinesPartial && progress && (
+          <div className="mt-2 flex items-start gap-2 rounded-md bg-bg-muted px-2.5 py-2">
+            <p className="min-w-0 flex-1 text-caption leading-[1.55] text-text-secondary">
+              {t("settings.ai.contextLinesPartial", { book: progress.book_title, count: progress.failed })}
+            </p>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="shrink-0"
+              onClick={() => void resume()}
+              disabled={resuming}
+            >
+              {resuming && <Spinner size="sm" />}
+              {t("settings.ai.contextLinesResume")}
+            </Button>
+          </div>
+        )}
       </div>
 
       {/* Hidden where Calibre is not found, unless it is already on: then it
@@ -848,10 +946,18 @@ export default function EmbeddingSettings() {
           what a run needs configured, and this is the one control that spends
           the model. */}
       <div className="settings-row py-3">
-        <div className="flex min-h-[67px] items-center justify-between gap-4">
-          <div className="min-w-0">
+        <div className="flex min-h-[67px] items-center justify-between gap-4 max-sm:flex-wrap">
+          <div className="min-w-0 flex-1">
             <h4 className="text-body font-medium text-text-primary">{t("settings.ai.batchTitle")}</h4>
             <p className="mt-0.5 max-w-[400px] text-caption leading-[1.55] text-text-muted">{batchHint()}</p>
+            {batchCostLine && (
+              <p
+                className="mt-1 max-w-[400px] text-caption leading-[1.55] text-text-secondary"
+                data-batch-cost-estimate=""
+              >
+                {batchCostLine}
+              </p>
+            )}
           </div>
           {batchAction()}
         </div>

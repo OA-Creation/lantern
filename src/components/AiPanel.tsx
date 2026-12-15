@@ -33,6 +33,7 @@ import { chatSendHintKey, isSendKey } from "./chat-input-keys";
 import { isPaletteRowActivation } from "./command-palette/palette-model";
 import { platform } from "../services/platform";
 import { passageRoute } from "../hooks/aiChatRouting";
+import AiPanelRetrievalStatus from "./AiPanelRetrievalStatus";
 import Spinner from "./ui/Spinner";
 
 interface AiPanelProps {
@@ -635,6 +636,8 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       <Presence>{indexOpen && bookId && (
         <IndexManagerModal bookId={bookId} bookTitle={bookTitle} onClose={() => setIndexOpen(false)} />
       )}</Presence>
+
+      <AiPanelRetrievalStatus active={active} bookId={bookId} onOpenIndex={() => setIndexOpen(true)} />
 
       {isNarrow && quoteChipList && (
         <div className="flex shrink-0 flex-col gap-2 px-4 pb-1">{quoteChipList}</div>
