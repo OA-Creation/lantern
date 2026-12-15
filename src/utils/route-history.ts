@@ -2,7 +2,7 @@ import { UNSAFE_createBrowserHistory as createBrowserHistory } from "react-route
 import { routeMotion, runRouteTransition, shouldSkipRouteTransition, viewTransitionsAvailable, waitForRouteCommit } from "../components/route-motion";
 import { getCachedBook } from "../hooks/useBooks";
 import { bookCoverSrc } from "./book-cover";
-import { cancelBookOpenMorph, runBookOpenMorph } from "./book-open-morph";
+import { cancelBookOpenMorph, isBookOpenMorphActive, runBookOpenMorph } from "./book-open-morph";
 import { acquireBookMorphIsolation, cancelBookReturnMorph, runBookReturnMorph } from "./book-return-morph";
 import { nameBookCover, type BookCoverSnapshot } from "./book-transition";
 
@@ -39,14 +39,22 @@ export function createTransitionHistory({ standalone }: { standalone: boolean })
   const history = createBrowserHistory({ window, v5Compat: true });
   const listen = history.listen.bind(history);
   let lastPath = history.location.pathname;
+  let lastHref = `${history.location.pathname}${history.location.search}${history.location.hash}`;
 
   history.listen = (listener: Listener) => listen((update) => {
+    const from = lastPath;
+    const to = update.location.pathname;
+    const toHref = `${to}${update.location.search}${update.location.hash}`;
+    // A rapid second tap on the same cover while its open flight is already
+    // running must not cancel the in-flight animation into a hard flash.
+    if (toHref === lastHref && isBookOpenMorphActive()) {
+      return;
+    }
     // Applies a route change a running open flight still held back, before this one.
     cancelBookOpenMorph();
     cancelBookReturnMorph();
-    const from = lastPath;
-    const to = update.location.pathname;
     lastPath = to;
+    lastHref = toHref;
     const kind = routeMotion(update.action, from, to, { standalone });
     const coarse = window.matchMedia?.("(pointer: coarse)").matches ?? false;
     if (!kind || (coarse && (kind === "push" || kind === "pop"))) {

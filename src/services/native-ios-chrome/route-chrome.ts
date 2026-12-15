@@ -69,7 +69,7 @@ export function detectBlockingWebOverlay(
 ): OverlayInspectionResult {
   const candidates = Array.from(
     doc.querySelectorAll?.(
-      '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [data-sheet-detent][role="dialog"], [role="menu"]',
+      '[data-book-open-morph="active"], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [data-sheet-detent][role="dialog"], [role="menu"]',
     ) ?? [],
   );
 
@@ -81,6 +81,17 @@ export function detectBlockingWebOverlay(
   let suppressTabs = false;
 
   for (const el of candidates) {
+    // The book-open cover morph is decorative (`aria-hidden="true"`) yet must
+    // hide native UIKit top/bottom chrome from frame 0 so native bars never
+    // float over the expanding cover and pop off mid-flight.
+    if (el.getAttribute("data-book-open-morph") === "active") {
+      suppressTop = true;
+      suppressBottom = true;
+      suppressTabs = true;
+      blockingReason ??= "book-open";
+      continue;
+    }
+
     if (isHiddenOrClosing(el)) continue;
 
     if (isPhoneDrawerDesk(el)) {

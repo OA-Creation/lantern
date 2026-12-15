@@ -1,11 +1,18 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Presence } from "./presence";
 import { useTranslation } from "react-i18next";
 import { Check } from "./icons.ts";
 import type { Book } from "../hooks/useBooks";
 import { useOpenBook } from "../hooks/useOpenBook";
 import { useSettings } from "../hooks/useSettings";
+import { rememberReaderPaperBackground } from "../utils/book-open-morph";
 import type { ReaderTarget } from "../utils/openReaderWindow";
+import {
+  getDefaultReaderTheme,
+  getThemeStyles,
+  parseReaderCustomTheme,
+  type ReaderTheme,
+} from "./reader-settings";
 import { openSurface } from "./book-open-card-view";
 import BookOpenCard from "./BookOpenCard";
 import Toast from "./ui/Toast";
@@ -57,6 +64,15 @@ export default function BookOpenGateProvider({ children }: { children: ReactNode
 
   // On unless switched off (2026-12-03: the reading aids ship on).
   const enabled = settings[BOOK_OPEN_CARD_ENABLED_KEY] !== "false";
+
+  // Keep `book-open-morph`'s veil colour aligned with the reader's paper theme
+  // from frame 0, before `<Reader>` mounts on the first open of a session.
+  useEffect(() => {
+    if (Object.keys(settings).length === 0) return;
+    const theme = (settings.reader_theme as ReaderTheme) || getDefaultReaderTheme();
+    const customTheme = parseReaderCustomTheme(settings.reader_custom_theme);
+    rememberReaderPaperBackground(getThemeStyles(theme, customTheme).body);
+  }, [settings]);
 
   // Deliberately synchronous, with no `await` anywhere on this path: opening a
   // book is the app's most-pressed button, and every millisecond between the

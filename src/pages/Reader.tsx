@@ -101,6 +101,7 @@ import {
 } from "./reader/reader-theme";
 import { ReadingProgressWriter } from "./reader/reading-progress-writer";
 import { flushBookProgress, retainReadingProgress } from "./reader/reader-exit";
+import { notifyBookOpenReady, syncBookOpenBackground } from "../utils/book-open-morph";
 import { useBookAvailability } from "./reader/useBookAvailability";
 import { useCellularDownloadConsent } from "../hooks/useCellularDownloadConsent";
 import { usePageTurnInput } from "./reader/usePageTurnInput";
@@ -3044,7 +3045,51 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     [currentChapterTitle, liveStore, supportsScrubber, tocCardOpen],
   );
 
-  if (isAwaitingRoutedBook(loading && book?.id !== bookId, bookId, book?.id, failedBookId)) {
+  const awaitingRoutedBook = isAwaitingRoutedBook(
+    loading && book?.id !== bookId,
+    bookId,
+    book?.id,
+    failedBookId,
+  );
+  const resolvedReaderPaperBg = getThemeStyles(readerSettings.theme, readerSettings.customTheme).body;
+  // Keep `book-open-morph`'s veil aligned with this book's actual paper colour
+  // (including per-book overrides) and cache it for subsequent opens from Home.
+  useEffect(() => {
+    if (!bookId || settingsSettledBookId !== bookId) return;
+    syncBookOpenBackground(bookId, resolvedReaderPaperBg);
+  }, [bookId, resolvedReaderPaperBg, settingsSettledBookId]);
+
+  // Signal `book-open-morph` only after the first page has genuinely rendered
+  // and painted (or the reader settled on an error/download screen), so the
+  // cover never fades out onto a spinner or mid-layout main-thread stall.
+  const openVisualReady = Boolean(
+    bookId && (
+      bookReady
+      || readerError
+      || availabilityState
+      || (!awaitingRoutedBook && !book)
+    ),
+  );
+  useEffect(() => {
+    if (!bookId || !openVisualReady) return;
+    let cancelled = false;
+    let innerFrame = 0;
+    const outerFrame = window.requestAnimationFrame(() => {
+      innerFrame = window.requestAnimationFrame(() => {
+        if (cancelled) return;
+        notifyBookOpenReady(bookId, {
+          backgroundColor: settingsSettledBookId === bookId ? resolvedReaderPaperBg : undefined,
+        });
+      });
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(outerFrame);
+      if (innerFrame) window.cancelAnimationFrame(innerFrame);
+    };
+  }, [bookId, openVisualReady, resolvedReaderPaperBg, settingsSettledBookId]);
+
+  if (awaitingRoutedBook) {
     return (
       <div className="flex flex-col items-center justify-center h-screen gap-3">
         <Spinner size="lg" className="text-text-muted" />
