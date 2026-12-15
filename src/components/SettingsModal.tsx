@@ -366,6 +366,24 @@ export default function SettingsModal({
   // Phone only: the home whose list of panes is on screen, while no pane is.
   const [listHome, setListHome] = useState<SettingsHomeId | null>(() => initialListHome ?? null);
   const [drawerCloseInstant, setDrawerCloseInstant] = useState(false);
+  const [closingFromDrawer, setClosingFromDrawer] = useState(fromDrawer);
+  const openSignature = open
+    ? `${initialSection ?? ""}|${initialView ?? ""}|${initialListHome ?? ""}|${fromDrawer ? "1" : "0"}`
+    : null;
+  const [syncedOpenSignature, setSyncedOpenSignature] = useState<string | null>(openSignature);
+  if (openSignature !== syncedOpenSignature) {
+    setSyncedOpenSignature(openSignature);
+    if (open) {
+      const narrow = isNarrowNow();
+      setActiveSection(initialListHome ? null : initialLevel(initialSection));
+      setActiveView(initialResolvedView(initialSection, initialView, narrow));
+      setSubPageRoute(initialSubPageRoute(initialSection, initialView, narrow));
+      setListHome(initialListHome ?? null);
+      setDrawerCloseInstant(false);
+      setClosingFromDrawer(fromDrawer);
+    }
+  }
+  const effectiveFromDrawer = open ? fromDrawer : closingFromDrawer;
   const fromDrawerRef = useRef(fromDrawer);
   const isAtDrawerChildRef = useRef(false);
   const drawerSwipeActiveRef = useRef(false);
@@ -421,7 +439,7 @@ export default function SettingsModal({
     swipeSettleRef.current?.stop();
     swipeSettleRef.current = null;
   }, []);
-  const resetPhoneLayers = useCallback(() => {
+  const resetPhoneLayers = useCallback((options?: { keepScreenParked?: boolean }) => {
     const screen = screenRef.current;
     const secondary = secondaryFrameRef.current;
     const scrim = underlayScrimRef.current;
@@ -431,12 +449,20 @@ export default function SettingsModal({
     dragUnderRef.current = null;
     if (screen) {
       delete screen.dataset.place;
-      screen.style.transition = "";
-      screen.style.transform = "";
-      screen.style.willChange = "";
-      screen.style.boxShadow = "";
-      screen.style.borderTopLeftRadius = "";
-      screen.style.borderBottomLeftRadius = "";
+      if (options?.keepScreenParked) {
+        // Keep the outgoing screen hidden off-screen until React unmounts the
+        // modal so clearing `transform` never snaps it back to x=0 for a frame.
+        screen.style.visibility = "hidden";
+        screen.style.willChange = "";
+      } else {
+        screen.style.visibility = "";
+        screen.style.transition = "";
+        screen.style.transform = "";
+        screen.style.willChange = "";
+        screen.style.boxShadow = "";
+        screen.style.borderTopLeftRadius = "";
+        screen.style.borderBottomLeftRadius = "";
+      }
     }
     if (secondary) {
       delete secondary.dataset.place;
@@ -525,7 +551,7 @@ export default function SettingsModal({
         swipedBackRef.current = false;
         if (swipedBack || prefersReducedMotion()) {
           cancelPhoneSprings();
-          resetPhoneLayers();
+          resetPhoneLayers({ keepScreenParked: swipedBack });
           setDrawerCloseInstant(true);
           getSettingsDrawer()?.setRelay({ mode: "idle" });
           onCloseRef.current("back");
@@ -564,7 +590,7 @@ export default function SettingsModal({
           onFinish: () => {
             stackSettleRef.current = null;
             exitingToDrawerRef.current = false;
-            resetPhoneLayers();
+            resetPhoneLayers({ keepScreenParked: true });
             getSettingsDrawer()?.setRelay({ mode: "idle" });
             onCloseRef.current("back");
           },
@@ -732,9 +758,16 @@ export default function SettingsModal({
         if (targetBack) {
           swipedBackRef.current = true;
           const atDrawer = isAtDrawerChildRef.current;
-          resetPhoneLayers();
+          if (atDrawer) {
+            resetPhoneLayers({ keepScreenParked: true });
+            getSettingsDrawer()?.setRelay({ mode: "idle" });
+          } else {
+            // Defer clearing transforms until the stack `useLayoutEffect` runs
+            // after React swaps the parent frame into `screenRef`, preventing
+            // the leaving screen from snapping back to x=0 before the swap.
+            releaseStackDragging();
+          }
           if (leavingFrameRef.current) setLeavingFrame(null);
-          if (atDrawer) getSettingsDrawer()?.setRelay({ mode: "idle" });
           stepBackRef.current();
         } else {
           const atDrawer = isAtDrawerChildRef.current;
@@ -852,8 +885,19 @@ export default function SettingsModal({
       const result = swipe.move(input);
       if (result.phase !== "HORIZONTAL") return false;
       swallowClickUntil = performance.now() + 80;
-      stackSettleRef.current?.stop();
-      stackSettleRef.current = null;
+      if (stackSettleRef.current) {
+        stackSettleRef.current.stop();
+        stackSettleRef.current = null;
+        if (isAtDrawerChildRef.current) {
+          const secondary = secondaryFrameRef.current;
+          if (secondary) {
+            delete secondary.dataset.place;
+            secondary.style.transform = "";
+            secondary.style.willChange = "";
+          }
+          if (leavingFrameRef.current) setLeavingFrame(null);
+        }
+      }
       holdStackDragging();
       if (useNativeSettingsBar) {
         if (!nativeSwipeLocked) {
@@ -1006,7 +1050,7 @@ export default function SettingsModal({
       window.removeEventListener("resize", measureWidth);
       resetPhoneLayers();
     };
-  }, [holdStackDragging, paintSwipeBackFrame, resetPhoneLayers, settingsSwipeBridge, swipeBackCtrl, swipeBackEnabled, swipeHostNode, useNativeSettingsBar]);
+  }, [holdStackDragging, paintSwipeBackFrame, releaseStackDragging, resetPhoneLayers, settingsSwipeBridge, swipeBackCtrl, swipeBackEnabled, swipeHostNode, useNativeSettingsBar]);
 
   const narrowModalRef = useCallback((node: HTMLDivElement | null) => {
     modalRef.current = node;
@@ -1079,21 +1123,12 @@ export default function SettingsModal({
     toastTimeout.current = setTimeout(() => setShowToast(false), 1500);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
-    const narrow = isNarrowNow();
-    setActiveSection(initialListHome ? null : initialLevel(initialSection));
-    setSubPageRoute(initialSubPageRoute(initialSection, initialView, narrow));
     setSubPageEntry(null);
-    setListHome(initialListHome ?? null);
     setLeavingFrame(null);
-    setDrawerCloseInstant(false);
     exitingToDrawerRef.current = false;
   }, [open, initialSection, initialView, initialListHome]);
-
-  useEffect(() => {
-    if (open) setActiveView(initialResolvedView(initialSection, initialView, isNarrowNow()));
-  }, [open, initialSection, initialView]);
 
   useEffect(() => {
     if (!open || activeSection !== "tools") setToolsPreview(null);
@@ -1377,10 +1412,13 @@ export default function SettingsModal({
     });
     void syncSettingsNavBar(payload);
     if (!payload.visible) {
-      settingsSwipeBridge.cancel(0);
+      // Keep a drawer-backed bar at progress=1 (opacity 0) while the async
+      // hide IPC lands so `cancel(0)` never flashes the bar back to opacity 1.
+      settingsSwipeBridge.cancel(effectiveFromDrawer ? 1 : 0);
     }
   }, [
     activeFrameTitle,
+    effectiveFromDrawer,
     fromDrawer,
     hasActiveSubPage,
     isNarrow,
@@ -1412,13 +1450,16 @@ export default function SettingsModal({
     });
   }, [isNarrow, open, useNativeSettingsBar]);
 
-  // If a swipe-back was blocked by `UnsavedFormsContext`, snap the native bar
-  // cleanly back to the current screen's title.
+  // If a swipe-back was blocked by `UnsavedFormsContext`, restore parked layers
+  // and snap the native bar cleanly back to the current screen's title.
   useEffect(() => {
+    if (formGuard) {
+      resetPhoneLayers();
+    }
     if (useNativeSettingsBar && formGuard) {
       settingsSwipeBridge.cancel(0);
     }
-  }, [formGuard, settingsSwipeBridge, useNativeSettingsBar]);
+  }, [formGuard, resetPhoneLayers, settingsSwipeBridge, useNativeSettingsBar]);
 
   useLayoutEffect(() => {
     if (!open || !isNarrow || !fromDrawer) return;
@@ -1431,6 +1472,7 @@ export default function SettingsModal({
     if (typeof screen.getAnimations === "function") {
       for (const animation of screen.getAnimations()) animation.cancel();
     }
+    screen.style.visibility = "";
     screen.style.borderTopLeftRadius = "";
     screen.style.borderBottomLeftRadius = "";
     if (prefersReducedMotion()) {
@@ -1547,12 +1589,15 @@ export default function SettingsModal({
       stackSettleRef.current = settle.running() ? settle : null;
       return;
     }
+    if (swiped) {
+      resetPhoneLayers();
+    }
     if (leavingFrameRef.current) setLeavingFrame(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the level; the ancestors follow from it
   }, [narrowKey, open, isNarrow, initialSection, initialView, initialListHome]);
 
   const presence = usePresence(open);
-  if (!presence.mounted) return null;
+  if (!presence.mounted || (!open && drawerCloseInstant)) return null;
 
   // Above `md:` there is always a pane; the root list is the narrow layout's
   // alone, so the desktop dialog keeps opening on 通用 with nothing asked for.
@@ -1903,7 +1948,7 @@ export default function SettingsModal({
           aria-label={t("settings.title")}
           tabIndex={-1}
           data-exit={drawerCloseInstant ? "none" : undefined}
-          className={`settings-scope ${fromDrawer ? "bg-transparent" : "motion-scrim bg-bg-page"} overflow-clip-safe fixed inset-0 z-(--layer-screen) flex flex-col pl-safe-left pr-safe-right`}
+          className={`settings-scope ${effectiveFromDrawer ? "bg-transparent" : "motion-scrim bg-bg-page"} overflow-clip-safe fixed inset-0 z-(--layer-screen) flex flex-col pl-safe-left pr-safe-right`}
         >
           {/* Live frames: active first, then the standby or leaving frame. */}
           {phoneFrames.map(({ spec, active }) => renderPhoneFrame(spec, active))}

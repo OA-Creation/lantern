@@ -242,13 +242,18 @@ public final class NativeSettingsNavBarModule: NSObject, ChromeOverlayModule {
 
     let outgoingTitle = previous?.currentTitle ?? ""
 
-    // Cancel any leftover swipe/tap animations and snap resting layer geometry
-    // atomically so a post-swipe commit hands off with zero 1-frame flicker.
-    cancelTapTitleAnimations()
-    clearSwipeAnimations()
-
+    // When hiding the bar, hide `barHostView` atomically BEFORE clearing
+    // swipe/tap animations so a faded-out drawer bar never flashes back to
+    // opacity 1.0 for a frame while the hide transition commits.
     CATransaction.begin()
     CATransaction.setDisableActions(true)
+
+    if !args.visible {
+      barHostView?.isHidden = true
+    }
+
+    cancelTapTitleAnimations()
+    clearSwipeAnimations()
 
     if args.visible && !wasVisible {
       barHostView?.layer.opacity = 1.0
@@ -259,6 +264,9 @@ public final class NativeSettingsNavBarModule: NSObject, ChromeOverlayModule {
     } else if args.visible && settledFromSwipe {
       barHostView?.layer.opacity = 1.0
       barHostView?.isUserInteractionEnabled = true
+    } else if !args.visible {
+      barHostView?.layer.opacity = 1.0
+      barHostView?.isUserInteractionEnabled = false
     }
 
     leadingGlassView?.isHidden = !args.showBack
@@ -654,7 +662,28 @@ public final class NativeSettingsNavBarModule: NSObject, ChromeOverlayModule {
     previousTitleLabel?.textColor = primaryColor
     transitionTitleLabel?.textColor = primaryColor
 
+    syncWebViewBackdropColor(coordinator: coordinator)
     rebuildButtonConfigurations()
+  }
+
+  /// Keeps the WKWebView, its scrollView, under-page backdrop, and root view
+  /// painted in the active theme's opaque paper colour rather than default
+  /// transparent/black so cold-start WebKit layer commits never expose a
+  /// black frame behind the Settings transition.
+  @MainActor
+  private func syncWebViewBackdropColor(coordinator: NativeChromeCoordinator) {
+    let fallbackHex = coordinator.themeScheme == "dark" ? "#141210" : "#f0eadd"
+    let paperColor =
+      GlassSurface.color(fromHex: fallbackHex)
+      ?? coordinator.surfaceColor
+    if let webview = coordinator.webview {
+      webview.backgroundColor = paperColor
+      webview.scrollView.backgroundColor = paperColor
+      if #available(iOS 15.0, *) {
+        webview.underPageBackgroundColor = paperColor
+      }
+    }
+    coordinator.rootViewController?.view.backgroundColor = paperColor
   }
 
   @MainActor
