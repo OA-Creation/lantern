@@ -27,15 +27,16 @@ use std::time::Instant;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
+use super::context::CONTEXT_LINE_MAX_CHARS;
 use super::index::{ensure_fts_current, ensure_index, IndexStatus};
 use super::retrieve::lexical_ranks_with_limit;
 use super::vector::{ensure_embeddings, query_embedding, rrf_merge, vector_ranks, EmbeddingSource};
 use crate::ai::{compat_endpoint, http_client, FIRST_BYTE_TIMEOUT, TOTAL_REQUEST_TIMEOUT};
 use crate::db::Db;
+use crate::epub;
 
 const DEFAULT_POOL: usize = 50;
 const GOLD_PREFIX_WORDS: usize = 8;
-const CONTEXT_LINE_MAX_CHARS: usize = 200;
 
 #[derive(Debug, Deserialize)]
 struct EvalQuestion {
@@ -426,14 +427,37 @@ fn import_epub_book(db: &Db, library_dir: &Path, books_dir: &Path, book_id: &str
     std::fs::copy(&epub_path, library_dir.join(&staged))
         .unwrap_or_else(|error| panic!("copy {}: {error}", epub_path.display()));
 
+    let (title, author) = match epub::extract_metadata(&epub_path) {
+        Ok(meta) => {
+            let title = if meta.title.trim().is_empty() {
+                book_id.to_string()
+            } else {
+                meta.title
+            };
+            (title, meta.author)
+        }
+        Err(error) => {
+            eprintln!(
+                "[recall_gate] warning: extract_metadata failed for {book_id} ({error}); falling back to id"
+            );
+            (book_id.to_string(), String::new())
+        }
+    };
+
     let conn = db.conn.lock().expect("lock db write connection");
     conn.execute(
         "INSERT INTO books (
              id, title, author, file_path, format, source_format, render_format,
              source_file_path, source_sha256, status, progress, current_cfi,
              created_at, updated_at
-         ) VALUES (?1, ?2, '', ?3, 'epub', 'epub', 'epub', ?3, ?4, 'finished', 100, NULL, 0, 0)",
-        params![book_id, book_id, staged, format!("{book_id}-recall-gate")],
+         ) VALUES (?1, ?2, ?3, ?4, 'epub', 'epub', 'epub', ?4, ?5, 'finished', 100, NULL, 0, 0)",
+        params![
+            book_id,
+            title,
+            author,
+            staged,
+            format!("{book_id}-recall-gate")
+        ],
     )
     .unwrap_or_else(|error| panic!("insert book {book_id}: {error}"));
 }
@@ -939,10 +963,21 @@ fn clean_cached_context_strips_quotes_leadins_and_caps_length() {
         clean_cached_context_line("这段讲的是：达西向伊丽莎白求婚。"),
         "达西向伊丽莎白求婚。"
     );
-    let long = format!("{} destined for her daughter", "word ".repeat(45));
+    let long = format!(
+        "{} destined for her daughter",
+        "word ".repeat(CONTEXT_LINE_MAX_CHARS / 5 - 1)
+    );
     let cleaned = clean_cached_context_line(&long);
     assert!(cleaned.chars().count() <= CONTEXT_LINE_MAX_CHARS);
     assert!(cleaned.ends_with("word"), "cut mid-word: {cleaned:?}");
+}
+
+#[test]
+fn clean_cached_context_preserves_lines_up_to_shared_320_char_cap() {
+    assert_eq!(CONTEXT_LINE_MAX_CHARS, 320);
+    let line_280 = format!("{}tail", "word ".repeat(55));
+    assert_eq!(line_280.chars().count(), 279);
+    assert_eq!(clean_cached_context_line(&line_280), line_280);
 }
 
 #[test]

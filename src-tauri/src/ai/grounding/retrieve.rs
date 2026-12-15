@@ -235,11 +235,11 @@ pub(crate) fn lexical_ranks_with_limit(
         .prepare(
             // Weights are positional over every column, UNINDEXED ones
             // included: text, context, title, chunk_id, book_id. Context lines
-            // and cleaned section titles score at 0.3 so they assist matches
-            // without outranking a chunk whose own prose says the words. The
-            // two UNINDEXED columns take 0.0; they hold identifiers, and a
-            // UUID that happens to tokenise like a query term is noise.
-            "SELECT book_chunks_fts.chunk_id, bm25(book_chunks_fts, 1.0, 0.3, 0.3, 0.0, 0.0) AS score
+            // score at 0.6 and cleaned section titles at 0.3 so both assist
+            // matches without outranking a chunk whose own prose says the
+            // words. The two UNINDEXED columns take 0.0; they hold identifiers,
+            // and a UUID that happens to tokenise like a query term is noise.
+            "SELECT book_chunks_fts.chunk_id, bm25(book_chunks_fts, 1.0, 0.6, 0.3, 0.0, 0.0) AS score
              FROM book_chunks_fts
              JOIN book_chunks ON book_chunks.id = book_chunks_fts.chunk_id
                AND book_chunks.book_id = book_chunks_fts.book_id
@@ -1361,5 +1361,70 @@ mod tests {
             .filter(|c| c.text.contains("NEIGHBOR_LEFT_") && c.text.contains("NEIGHBOR_RIGHT_"))
             .count();
         assert_eq!(expanded, crate::ai::grounding::CHAT_NEIGHBOR_EXPAND_TOP_N);
+    }
+
+    #[test]
+    fn bm25_weights_rank_prose_above_context_above_section_title() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE book_chunks (
+                 id TEXT PRIMARY KEY, book_id TEXT, chunk_index INTEGER, section_index INTEGER,
+                 section_href TEXT, section_title TEXT, char_start INTEGER, char_end INTEGER,
+                 text TEXT, snippet TEXT, token_estimate INTEGER
+             );
+             CREATE VIRTUAL TABLE book_chunks_fts USING fts5(
+                 seg_text, seg_context, seg_title, chunk_id UNINDEXED, book_id UNINDEXED,
+                 tokenize = 'porter unicode61 remove_diacritics 2'
+             );",
+        )
+        .unwrap();
+
+        // Give every column the same token length (3 tokens) across all three chunks
+        // so BM25 differences come purely from the column weights (1.0, 0.6, 0.3).
+        let rows = [
+            (
+                "prose-hit",
+                0_i64,
+                "alpha amber beta",
+                "delta echo foxtrot",
+                "golf hotel india",
+            ),
+            (
+                "ctx-hit",
+                1_i64,
+                "alpha gamma beta",
+                "delta amber foxtrot",
+                "golf hotel india",
+            ),
+            (
+                "title-hit",
+                2_i64,
+                "alpha gamma beta",
+                "delta echo foxtrot",
+                "golf amber india",
+            ),
+        ];
+        for (id, idx, text, ctx, title) in rows {
+            conn.execute(
+                "INSERT INTO book_chunks VALUES (?1, 'book', ?2, ?2, NULL, ?3, ?2, ?2, ?4, ?4, 20)",
+                params![id, idx, title, text],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO book_chunks_fts (seg_text, seg_context, seg_title, chunk_id, book_id)
+                 VALUES (?1, ?2, ?3, ?4, 'book')",
+                params![
+                    segment_for_fts(text, SegmentMode::Index),
+                    segment_for_fts(ctx, SegmentMode::Index),
+                    segment_for_fts(title, SegmentMode::Index),
+                    id
+                ],
+            )
+            .unwrap();
+        }
+
+        let hits = lexical_ranks_with_limit(&conn, "book", "amber", 10, None).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["prose-hit", "ctx-hit", "title-hit"]);
     }
 }
