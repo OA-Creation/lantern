@@ -41,6 +41,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { findHeadlessChromium, stopBrowserProcess, trackBrowserProcess } from "./headless-browser.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PHONE = { width: 393, height: 852 };
@@ -58,17 +59,7 @@ for (let i = 0; i < args.length; i += 1) {
 if (outDir) mkdirSync(outDir, { recursive: true });
 
 function findChrome() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ].filter(Boolean);
-  const found = candidates.find((p) => existsSync(p));
-  if (!found) throw new Error(`No Chrome found. Tried:\n  ${candidates.join("\n  ")}`);
-  return found;
+  return findHeadlessChromium();
 }
 
 function getFreePort() {
@@ -451,7 +442,7 @@ let cdp;
 
 try {
   await waitUp(origin);
-  chrome = spawn(
+  chrome = trackBrowserProcess(spawn(
     findChrome(),
     [
       "--headless=new",
@@ -465,7 +456,7 @@ try {
       "about:blank",
     ],
     { stdio: "ignore" },
-  );
+  ));
   const devPort = await readDevToolsPort(profileDir);
   const targets = await (await fetch(`http://127.0.0.1:${devPort}/json/list`)).json();
   const page = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
@@ -1450,8 +1441,7 @@ try {
     writeFileSync(join(outDir, "chrome-verify-report.json"), JSON.stringify(report, null, 2));
   }
   cdp?.close();
-  chrome?.kill("SIGKILL");
-  await sleep(300);
+  await stopBrowserProcess(chrome, { profileDir });
   try {
     process.kill(-vite.pid, "SIGTERM");
   } catch {

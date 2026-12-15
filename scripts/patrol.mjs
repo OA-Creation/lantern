@@ -29,6 +29,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { findHeadlessChromium, stopBrowserProcess, trackBrowserProcess } from "./headless-browser.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 1440;
@@ -177,16 +178,7 @@ function run(check, logFile) {
 }
 
 function findChrome() {
-  const found = [
-    process.env.CHROME_BIN,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  ].find((p) => p && existsSync(p));
-  if (!found) throw new Error("找不到 Chrome。设 CHROME_BIN 指向 Chrome 可执行文件再跑。");
-  return found;
+  return findHeadlessChromium();
 }
 
 async function isUp() {
@@ -208,12 +200,13 @@ async function ensureHarness() {
 }
 
 async function launchChrome() {
+  const chromeBin = findChrome();
   const profile = await mkdtemp(join(tmpdir(), "lantern-patrol-"));
-  const child = spawn(findChrome(), [
+  const child = trackBrowserProcess(spawn(chromeBin, [
     "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--hide-scrollbars",
     "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--no-sandbox",
     "--disable-background-timer-throttling", "--allow-file-access-from-files", "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"] });
+  ], { stdio: ["ignore", "ignore", "pipe"] }));
   const portFile = join(profile, "DevToolsActivePort");
   for (const until = Date.now() + 20_000; Date.now() < until; await sleep(100)) {
     if (existsSync(portFile)) {
@@ -221,7 +214,7 @@ async function launchChrome() {
       if (port) return { child, profile, port };
     }
   }
-  child.kill("SIGKILL");
+  await stopBrowserProcess(child, { profileDir: profile });
   throw new Error("Chrome 没有报出调试端口");
 }
 
@@ -410,12 +403,13 @@ async function runGallery(argv, lines) {
 
   let harness = null;
   let chrome = null;
+  let cdp = null;
   const shots = new Map();
   let problems = 0;
   try {
     harness = await ensureHarness();
     chrome = await launchChrome();
-    const cdp = await connect(chrome.port);
+    cdp = await connect(chrome.port);
     for (const view of views) {
       for (const variant of VARIANTS) {
         if (view.desktopOnly && variant.phone) continue;
@@ -442,15 +436,10 @@ async function runGallery(argv, lines) {
     await sleep(300);
     const { data } = await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 82, captureBeyondViewport: true });
     writeFileSync(join(OUT, "overview.jpg"), Buffer.from(data, "base64"));
-    cdp.close();
   } finally {
+    cdp?.close();
     if (chrome) {
-      chrome.child.kill("SIGKILL");
-      try {
-        rmSync(chrome.profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-      } catch {
-        /* the OS cleans tmpdir */
-      }
+      await stopBrowserProcess(chrome.child, { profileDir: chrome.profile });
     }
     if (harness) harness.kill("SIGTERM");
   }

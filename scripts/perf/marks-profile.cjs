@@ -12,6 +12,7 @@ if (!SCENARIO) throw new Error(`unknown scenario ${scenarioName}; expected one o
   if (ENGINE !== "chromium") { console.log("skipped: the CPU profile uses the Chromium DevTools protocol"); process.exit(0); }
   const { server, base } = await serve(dist, epub);
   const browser = await chromium.launch();
+  try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.on("pageerror", (e) => console.error("pageerror:", e.message));
   await page.addInitScript(() => { globalThis.__PERF_OVERRIDES__ = {}; });
@@ -67,5 +68,8 @@ if (!SCENARIO) throw new Error(`unknown scenario ${scenarioName}; expected one o
     console.log(top.join("\n"));
     await sleep(500);
   }
-  await browser.close(); server.close();
+  } finally {
+    await browser.close();
+    server.close();
+  }
 })().catch((e) => { console.error(e); process.exit(1); });

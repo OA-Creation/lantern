@@ -1,7 +1,7 @@
 // @browser-test
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import type { ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -11,6 +11,8 @@ import {
   buildHeadlessChromeArgs,
   CDP_CALL_TIMEOUT_MS,
   CHROME_STARTUP_TIMEOUT_MS,
+  findHeadlessChromium,
+  spawnHeadlessChrome,
   stopHeadlessChrome,
   waitForBrowserWsUrl,
 } from "./headless-chrome-helper.ts";
@@ -193,16 +195,8 @@ test("computeMirrorStyleFingerprint detects silent CSSOM insertRule, adoptedStyl
 // ---------------------------------------------------------------------------
 
 function findChromeBinary(): string {
-  const candidates = [
-    process.env.CHROME_BIN,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ].filter((value): value is string => Boolean(value));
-  const found = candidates.find((candidate) => existsSync(candidate));
-  assert.ok(found, `No headless Chrome binary found (tried: ${candidates.join(", ")})`);
+  const found = findHeadlessChromium();
+  assert.ok(found, "No headless Chromium binary found");
   return found;
 }
 
@@ -294,10 +288,9 @@ async function launchHeadlessChrome(url: string): Promise<{
 }> {
   const chromeBin = findChromeBinary();
   const userDataDir = await mkdtemp(path.join(tmpdir(), "lantern-mirror-test-"));
-  const chrome = spawn(
+  const chrome = spawnHeadlessChrome(
     chromeBin,
     buildHeadlessChromeArgs(userDataDir, ["--window-size=440,760"]),
-    { stdio: ["ignore", "pipe", "pipe"] },
   );
 
   try {

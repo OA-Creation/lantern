@@ -7,6 +7,7 @@ const [dist, epub] = process.argv.slice(2);
 (async () => {
   const { server, base } = await serve(dist, epub);
   const browser = await chromium.launch();
+  try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.on("pageerror", (e) => console.error("pageerror:", e.message));
   await page.addInitScript(blockRecorderInit);
@@ -57,5 +58,8 @@ const [dist, epub] = process.argv.slice(2);
   for (let i = 0; i < Math.min(homeNav.length, 8); i++) {
     await act(`home.nav[${homeNav[i]}]`, { click: "aside button, nav button, aside a, nav a", index: i }, null);
   }
-  await browser.close(); server.close();
+  } finally {
+    await browser.close();
+    server.close();
+  }
 })().catch((e) => { console.error(e); process.exit(1); });

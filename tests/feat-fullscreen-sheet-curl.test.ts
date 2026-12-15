@@ -1,6 +1,6 @@
 // @browser-test
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -11,6 +11,8 @@ import {
   buildHeadlessChromeArgs,
   CDP_CALL_TIMEOUT_MS,
   CHROME_STARTUP_TIMEOUT_MS,
+  findHeadlessChromium,
+  spawnHeadlessChrome,
   stopHeadlessChrome,
   waitForBrowserWsUrl,
 } from "./headless-chrome-helper.ts";
@@ -346,24 +348,6 @@ test("Reader.tsx and paginator.js wire full-screen sheet curl without touching o
 // ---------------------------------------------------------------------------
 // 5. Real Headless Chromium CDP Verification (393x852, 852x393, 1280x800)
 // ---------------------------------------------------------------------------
-
-function findChromiumBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    process.env.CHROME_PATH,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ].filter((p): p is string => Boolean(p));
-  for (const p of candidates) {
-    if (existsSync(p)) return p;
-  }
-  return null;
-}
 
 class CdpClient {
   private ws: WebSocket;
@@ -796,7 +780,6 @@ function buildFullscreenHarnessHtml(): string {
 }
 
 describe("headless Chromium: full-screen sheet curl", () => {
-  const chromeBin = findChromiumBinary();
   let server: Server | null = null;
   let baseUrl = "";
   let chrome: ChildProcess | null = null;
@@ -814,7 +797,7 @@ describe("headless Chromium: full-screen sheet curl", () => {
 
   before(
     async () => {
-      if (!chromeBin) return;
+      const chromeBin = findHeadlessChromium();
       const harnessHtml = buildFullscreenHarnessHtml();
       userDataDir = await mkdtemp(path.join(tmpdir(), "lantern-fullscreen-curl-"));
       try {
@@ -841,9 +824,7 @@ describe("headless Chromium: full-screen sheet curl", () => {
         assert.ok(addr && typeof addr === "object");
         baseUrl = `http://127.0.0.1:${addr.port}`;
 
-        chrome = spawn(chromeBin, buildHeadlessChromeArgs(userDataDir), {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+        chrome = spawnHeadlessChrome(chromeBin, buildHeadlessChromeArgs(userDataDir));
 
         const browserWsUrl = await waitForBrowserWsUrl(chrome, userDataDir, CHROME_STARTUP_TIMEOUT_MS);
         const httpBase = browserWsUrl.replace(/^ws:\/\//, "http://").replace(/\/devtools\/.*$/, "");
@@ -867,11 +848,8 @@ describe("headless Chromium: full-screen sheet curl", () => {
 
   after(teardownBrowser);
 
-  test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirrors bleed-through, syncs marginals, and pulls prev from left spine", async (t) => {
-    if (!chromeBin || !cdp) {
-      t.skip("Chromium/Chrome binary not available in this environment");
-      return;
-    }
+  test("headless Chromium: full-screen sheet curl spans 100% viewport height, mirrors bleed-through, syncs marginals, and pulls prev from left spine", async () => {
+    assert.ok(cdp, "headless Chromium CDP client must be connected");
 
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 393,

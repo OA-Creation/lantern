@@ -19,11 +19,12 @@
  * 输出：assets/screenshots/<name>.png（2x）
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { findHeadlessChromium, stopBrowserProcess, trackBrowserProcess } from "./headless-browser.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 1440;
@@ -34,10 +35,6 @@ const ORIGIN = `http://localhost:${PORT}`;
  * 放弃，拍到的是一张还在加载的图。
  */
 const READY_TIMEOUT_MS = 45_000;
-
-const CHROME =
-  process.env.CHROME_BIN ??
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 /**
  * 八张图。`name` 是写出去的文件名 —— 必须和 README 里 `![](…)` 引的名字一致；
@@ -116,12 +113,10 @@ async function ensureHarness() {
  * ------------------------------------------------------------------ */
 
 async function launchChrome() {
-  if (!existsSync(CHROME)) {
-    throw new Error(`找不到 Chrome：${CHROME}\n设 CHROME_BIN 指向可执行文件。`);
-  }
+  const chromeBin = findHeadlessChromium();
   const profile = await mkdtemp(join(tmpdir(), "lantern-shot-"));
-  const child = spawn(
-    CHROME,
+  const child = trackBrowserProcess(spawn(
+    chromeBin,
     [
       "--headless=new",
       "--remote-debugging-port=0",
@@ -134,7 +129,7 @@ async function launchChrome() {
       "about:blank",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
-  );
+  ));
 
   // `--remote-debugging-port=0` 让系统分配端口，实际端口写在这个文件第一行。
   const portFile = join(profile, "DevToolsActivePort");
@@ -146,8 +141,7 @@ async function launchChrome() {
     }
     await sleep(100);
   }
-  child.kill("SIGKILL");
-  rmSync(profile, { recursive: true, force: true });
+  await stopBrowserProcess(child, { profileDir: profile });
   throw new Error("Chrome 没有报出调试端口");
 }
 
@@ -245,12 +239,13 @@ mkdirSync(OUT_DIR, { recursive: true });
 
 let harness = null;
 let chrome = null;
+let cdp = null;
 let failed = 0;
 
 try {
   harness = await ensureHarness();
   chrome = await launchChrome();
-  const cdp = await connect(chrome.port);
+  cdp = await connect(chrome.port);
 
   for (const shot of queue) {
     process.stdout.write(`· ${shot.name} … `);
@@ -267,17 +262,10 @@ try {
       console.log(`失败 — ${error instanceof Error ? error.message : error}`);
     }
   }
-  cdp.close();
 } finally {
+  cdp?.close();
   if (chrome) {
-    chrome.child.kill("SIGKILL");
-    // Chrome 被 SIGKILL 之后还在往 profile 里写，直接删会撞上 ENOTEMPTY；
-    // 重试几次还不行就留着 —— 临时目录不值得为它把整次拍摄判成失败。
-    try {
-      rmSync(chrome.profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    } catch {
-      /* 系统自己会回收 tmpdir。 */
-    }
+    await stopBrowserProcess(chrome.child, { profileDir: chrome.profile });
   }
   if (harness && !keep) harness.kill("SIGTERM");
   else if (harness) console.log(`· harness 留在 ${ORIGIN}（--keep）`);

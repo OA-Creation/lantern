@@ -21,6 +21,7 @@ const LOOKUPS = Number(lookupsArg || 3);
 (async () => {
   const { server, base } = await serve(dist, epub);
   const browser = await chromium.launch();
+  try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.on("pageerror", (e) => console.error("pageerror:", e.message));
   await page.addInitScript(blockRecorderInit);
@@ -145,8 +146,10 @@ const LOOKUPS = Number(lookupsArg || 3);
     await v.goTo(next);
   }, 3000), info.sectionIndex + 1));
   show("chapter load (goTo next section)", cross);
-  await browser.close();
-  server.close();
+  } finally {
+    await browser.close();
+    server.close();
+  }
 })().catch((e) => { console.error(e); process.exit(1); });
 
 // Page init script (every frame): count geometry reads made while DOM changes are

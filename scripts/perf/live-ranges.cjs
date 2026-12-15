@@ -7,6 +7,7 @@ const [dist, epub] = process.argv.slice(2);
 (async () => {
   const { server, base } = await serve(dist, epub);
   const browser = await chromium.launch();
+  try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   await page.goto(base + "/", { waitUntil: "load" });
   await page.waitForSelector("[data-book-cover]"); await sleep(1200);
@@ -46,5 +47,8 @@ const [dist, epub] = process.argv.slice(2);
   console.log(JSON.stringify(out));
   await page.evaluate(() => new Promise((r) => setTimeout(r, 300)));
   }
-  await browser.close(); server.close();
+  } finally {
+    await browser.close();
+    server.close();
+  }
 })().catch((e) => { console.error(e); process.exit(1); });

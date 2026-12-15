@@ -1,6 +1,6 @@
 // @browser-test
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -17,6 +17,8 @@ import {
   buildHeadlessChromeArgs,
   CDP_CALL_TIMEOUT_MS,
   CHROME_STARTUP_TIMEOUT_MS,
+  findHeadlessChromium,
+  spawnHeadlessChrome,
   stopHeadlessChrome,
   waitForBrowserWsUrl,
 } from "./headless-chrome-helper.ts";
@@ -96,23 +98,6 @@ test("useFoliateAnnotations guards all overlapping gloss ranges and re-syncs glo
   assert.match(src, /reflowTypographySignature/);
   assert.match(src, /window\.addEventListener\("resize", onResize\)/);
 });
-
-function findChromiumBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    process.env.CHROMIUM_BIN,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/Chromium",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ].filter((p): p is string => Boolean(p));
-  for (const bin of candidates) {
-    if (existsSync(bin)) return bin;
-  }
-  return null;
-}
 
 class CdpClient {
   #ws: WebSocket;
@@ -605,12 +590,8 @@ function assertCleanGlosses(state: GlossInspect, expectedWords: string[], label:
   }
 }
 
-test("headless Chromium: overlapping glosses never duplicate/nest/squeeze inline, and survive font reflow, page turns, chapter switches, and resize", async (t) => {
-  const chromeBin = findChromiumBinary();
-  if (!chromeBin) {
-    t.skip("Chromium/Chrome binary not available in this environment");
-    return;
-  }
+test("headless Chromium: overlapping glosses never duplicate/nest/squeeze inline, and survive font reflow, page turns, chapter switches, and resize", async () => {
+  const chromeBin = findHeadlessChromium();
 
   const glossBundleJs = await bundleGlossModules();
   const harnessHtml = buildGlossHarnessHtml();
@@ -648,9 +629,7 @@ test("headless Chromium: overlapping glosses never duplicate/nest/squeeze inline
     assert.ok(addr && typeof addr === "object");
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    chrome = spawn(chromeBin, buildHeadlessChromeArgs(userDataDir), {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    chrome = spawnHeadlessChrome(chromeBin, buildHeadlessChromeArgs(userDataDir));
 
     const browserWsUrl = await waitForBrowserWsUrl(chrome, userDataDir, CHROME_STARTUP_TIMEOUT_MS);
     const httpBase = browserWsUrl.replace(/^ws:\/\//, "http://").replace(/\/devtools\/.*$/, "");

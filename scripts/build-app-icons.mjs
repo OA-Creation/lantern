@@ -73,6 +73,7 @@ function page(img, px, shape, style = "") {
 }
 
 const browser = await chromium.launch();
+try {
 const tab = await browser.newPage({ deviceScaleFactor: 1 });
 async function shot(html, px, transparent) {
   await tab.setViewportSize({ width: px, height: px });
@@ -221,8 +222,9 @@ out(`${I}/android/mipmap-anydpi-v26/ic_launcher.xml`, `<?xml version="1.0" encod
 out("public/app-icon.png", await shot(page(SMALL, 256, "tile"), 256, true));
 out("public/app-icon-dark.png", await shot(page(SMALL, 256, "tile"), 256, true));
 out("assets/icon.png", await png(512, "tile"));
-
-await browser.close();
+} finally {
+  await browser.close();
+}
 
 // The manifest ties every generated file to the sources it was drawn from, so
 // scripts/check-app-icons.mjs can tell a stale or hand-edited icon apart.

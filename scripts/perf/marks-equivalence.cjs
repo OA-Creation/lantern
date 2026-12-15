@@ -255,12 +255,14 @@ async function repaintWhole(page) {
 (async () => {
   const { server, base } = await serve(dist, epub);
   const browser = await chromium.launch();
+  let failures = 0;
+  try {
   const [inc, whole] = await Promise.all([open(browser, base, "incremental"), open(browser, base, "whole")]);
   let seed = SEED;
   const random = () => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed / 2 ** 31; };
   const kinds = ["add-vocab", "add-vocab", "add-vocab", "remove-vocab", "mastery", "add-rule", "add-rule", "remove-rule"];
   const masteries = ["new", "new", "learning", "familiar", "mastered"];
-  let compared = 0, failures = 0, boundaries = 0, verifiedWhole = 0;
+  let compared = 0, boundaries = 0, verifiedWhole = 0;
   const report = (label, a, b) => {
     const { problems, boundary, unexplained } = judge(a, b);
     compared++;
@@ -302,6 +304,9 @@ async function repaintWhole(page) {
   if (!identical) failures++;
   console.log(`after reopening: ${identical ? "identical" : "DIFFERENT"} (marks ${a.marks}/${b.marks}, glosses ${a.glosses.length}/${b.glosses.length})`);
   console.log(`compared ${compared} times over ${STEPS} steps: ${failures} different beyond screen boundaries, ${boundaries} screen-boundary differences`);
-  await browser.close(); server.close();
+  } finally {
+    await browser.close();
+    server.close();
+  }
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(2); });
