@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Presence } from "../components/presence";
 import { useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -42,6 +42,22 @@ import { RAIL_LESS_TOP_ROW, TOP_INSET } from "../utils/top-inset";
 import Button from "../components/ui/Button";
 import GlassCircleButton from "../components/ui/GlassCircleButton";
 import { platform } from "../services/platform";
+import { isNativeChromeActive, type NavItemPayload } from "../services/native-ios-chrome/core";
+import {
+  createEdgeBackGestureBridge,
+  setRouteNavBarOverride,
+  subscribeNativeNavAction,
+  type EdgeBackGestureBridge,
+} from "../services/native-ios-chrome/nav-bar";
+import {
+  BOOK_DETAILS_NAV_ACTION,
+  buildBookDetailsMoreMenu,
+  buildBookDetailsToolbarPayload,
+  dispatchBookDetailsNavAction,
+  hideBottomToolbar,
+  subscribeNativeToolbarAction,
+  syncBottomToolbar,
+} from "../services/native-ios-chrome/toolbar";
 import { bookCoverSrc, withCoverThumbs } from "../utils/book-cover";
 import { useCoverThumbsReady } from "../hooks/useCoverThumbsReady";
 import ProgressBar from "../components/ui/ProgressBar";
@@ -112,6 +128,28 @@ export default function BookDetails() {
   // exists for. Delete being a tap further away is a bonus, not the reason.
   const [moreOpen, setMoreOpen] = useState(false);
   const isNarrow = useIsNarrow();
+  const nativeChrome = isNativeChromeActive();
+  const mainRef = useRef<HTMLElement | null>(null);
+  const [titleHeadingEl, setTitleHeadingEl] = useState<HTMLHeadingElement | null>(null);
+  const [titleCollapsed, setTitleCollapsed] = useState(false);
+
+  const edgeBackBridgeRef = useRef<EdgeBackGestureBridge | null>(null);
+  useEffect(() => {
+    if (!nativeChrome) return;
+    const bridge = createEdgeBackGestureBridge();
+    edgeBackBridgeRef.current = bridge;
+    return () => {
+      bridge.reset();
+      if (edgeBackBridgeRef.current === bridge) {
+        edgeBackBridgeRef.current = null;
+      }
+    };
+  }, [nativeChrome]);
+
+  const handleEdgeBackFrame = useCallback((fraction: number, dragging: boolean) => {
+    edgeBackBridgeRef.current?.onFrame(fraction, dragging);
+  }, []);
+
   // A right-swipe from the left edge is the touch spelling of the back button
   // just below — same destination, same `navigate("/")`, only reachable
   // without a thumb stretching to the header. Reader is deliberately left out
@@ -121,10 +159,39 @@ export default function BookDetails() {
   // so their pointer events bubble (through the React tree, portals included)
   // into the handlers below — an edge-ish touch inside the edit form must not
   // drag the page out from under it.
-  const { ref: swipeBackRef, pointerHandlers: swipeBackPointerHandlers } = useEdgeSwipeBack<HTMLElement>({
+  const { ref: swipeBackRef, pointerHandlers: rawSwipeBackHandlers } = useEdgeSwipeBack<HTMLElement>({
     enabled: isNarrow && !editing && !deleting && !moreOpen,
     onBack: () => navigate("/"),
+    onFrame: nativeChrome ? handleEdgeBackFrame : undefined,
   });
+
+  const swipeBackHandlers = useMemo(() => {
+    if (!nativeChrome) return rawSwipeBackHandlers;
+    return {
+      ...rawSwipeBackHandlers,
+      onPointerDown: (event: ReactPointerEvent<HTMLElement>) => {
+        if (event.pointerType === "touch") {
+          const travel = mainRef.current?.offsetWidth || window.innerWidth || 390;
+          edgeBackBridgeRef.current?.onPointerDown(event.clientX, travel, event.isTrusted);
+        }
+        rawSwipeBackHandlers.onPointerDown(event);
+      },
+      onPointerMove: (event: ReactPointerEvent<HTMLElement>) => {
+        if (event.pointerType === "touch") {
+          edgeBackBridgeRef.current?.onPointerMove(event.clientX);
+        }
+        rawSwipeBackHandlers.onPointerMove(event);
+      },
+    };
+  }, [nativeChrome, rawSwipeBackHandlers]);
+
+  const attachMainRef = useCallback(
+    (node: HTMLElement | null) => {
+      mainRef.current = node;
+      swipeBackRef(node);
+    },
+    [swipeBackRef],
+  );
 
   const { difficulty, loading, callError, compute, setOverride } = useBookDifficulty(id);
   const autoStatus = useShelfAutoStatus();
@@ -142,6 +209,164 @@ export default function BookDetails() {
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
     noticeTimerRef.current = setTimeout(() => setNotice(null), 3200);
   }, []);
+
+  const prepareLabel = prepareWholeBookLabel(t, i18n.language);
+  const handlePrepareWholeBook = useCallback(() => {
+    if (!book) return;
+    if (book.available === false) {
+      showNotice(wholeBookUnavailableNotice(t, i18n.language));
+      return;
+    }
+    if (book.file_missing) {
+      showNotice(wholeBookMissingFileNotice(t, i18n.language));
+      return;
+    }
+    const outcome = autoStatus.prepareWholeBook(book.id);
+    if (outcome === "no_background_model") {
+      showNotice(wholeBookNoModelNotice(t, i18n.language));
+    }
+  }, [autoStatus, book, i18n.language, showNotice, t]);
+
+  useEffect(() => {
+    if (!nativeChrome || !titleHeadingEl || typeof IntersectionObserver === "undefined") {
+      setTitleCollapsed(false);
+      return;
+    }
+    setTitleCollapsed(false);
+    const root = mainRef.current;
+    const rawClearance =
+      typeof window !== "undefined"
+        ? Number.parseFloat(
+            window.getComputedStyle(document.documentElement).getPropertyValue("--native-topbar-clearance"),
+          )
+        : Number.NaN;
+    const topMargin = Number.isFinite(rawClearance) && rawClearance > 0 ? Math.round(rawClearance) : 52;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry) return;
+        const rect = entry.boundingClientRect;
+        const rootTop = entry.rootBounds?.top ?? topMargin;
+        const collapsed = !entry.isIntersecting && rect.bottom <= rootTop + 1 && rect.bottom > rect.top;
+        setTitleCollapsed(collapsed);
+      },
+      {
+        root,
+        rootMargin: `-${topMargin}px 0px 0px 0px`,
+        threshold: 0,
+      },
+    );
+    observer.observe(titleHeadingEl);
+    return () => observer.disconnect();
+  }, [nativeChrome, titleHeadingEl, book?.id]);
+
+  const backLabel = t("bookDetails.backToLibrary");
+  const moreActionsLabel = t("bookDetails.moreActions");
+  const editInfoLabel = t("bookMenu.editInfo");
+  const deleteBookLabel = t("bookMenu.deleteBook");
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    const leading: NavItemPayload[] = [
+      {
+        id: BOOK_DETAILS_NAV_ACTION.BACK,
+        sfSymbol: "chevron.left",
+        accessibilityLabel: backLabel,
+      },
+    ];
+    const trailing: NavItemPayload[] =
+      book && !missing
+        ? [
+            {
+              id: BOOK_DETAILS_NAV_ACTION.MORE,
+              sfSymbol: "ellipsis",
+              accessibilityLabel: moreActionsLabel,
+              menu: buildBookDetailsMoreMenu({
+                prepareWholeBook: prepareLabel,
+                editInfo: editInfoLabel,
+                deleteBook: deleteBookLabel,
+              }),
+            },
+          ]
+        : [];
+    setRouteNavBarOverride("details", {
+      visible: true,
+      collapsed: Boolean(book && !missing && titleCollapsed),
+      title: book && !missing ? book.title : "",
+      leading,
+      trailing,
+    });
+  }, [
+    nativeChrome,
+    book,
+    missing,
+    titleCollapsed,
+    backLabel,
+    moreActionsLabel,
+    prepareLabel,
+    editInfoLabel,
+    deleteBookLabel,
+  ]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    return () => {
+      setRouteNavBarOverride("details", null);
+    };
+  }, [nativeChrome]);
+
+  const navHandlersRef = useRef({
+    onBack: () => navigate("/"),
+    onPrepareWholeBook: handlePrepareWholeBook,
+    onEditInfo: () => setEditing(true),
+    onDelete: () => setDeleting(true),
+  });
+  useEffect(() => {
+    navHandlersRef.current = {
+      onBack: () => navigate("/"),
+      onPrepareWholeBook: handlePrepareWholeBook,
+      onEditInfo: () => setEditing(true),
+      onDelete: () => setDeleting(true),
+    };
+  }, [navigate, handlePrepareWholeBook]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    return subscribeNativeNavAction((event) => {
+      dispatchBookDetailsNavAction(event, navHandlersRef.current);
+    });
+  }, [nativeChrome]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    if (book && !missing) {
+      void syncBottomToolbar(buildBookDetailsToolbarPayload(book, t));
+    } else {
+      void hideBottomToolbar("prominentCta");
+    }
+  }, [nativeChrome, book, missing, t, i18n.language]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    return () => {
+      void hideBottomToolbar("prominentCta");
+    };
+  }, [nativeChrome]);
+
+  const bookRef = useRef(book);
+  const requestOpenRef = useRef(requestOpen);
+  useEffect(() => {
+    bookRef.current = book;
+    requestOpenRef.current = requestOpen;
+  }, [book, requestOpen]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    return subscribeNativeToolbarAction((event) => {
+      if (event.kind === "prominentCta" && bookRef.current) {
+        requestOpenRef.current(bookRef.current);
+      }
+    });
+  }, [nativeChrome]);
 
   const numbers = useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language]);
   const dateTime = useMemo(
@@ -244,22 +469,7 @@ export default function BookDetails() {
     ? numbers.format(difficulty.totalTokens)
     : "—";
 
-  const prepareLabel = prepareWholeBookLabel(t, i18n.language);
   const wholeBookView = autoStatus.statusOf(book.id);
-  const handlePrepareWholeBook = () => {
-    if (book.available === false) {
-      showNotice(wholeBookUnavailableNotice(t, i18n.language));
-      return;
-    }
-    if (book.file_missing) {
-      showNotice(wholeBookMissingFileNotice(t, i18n.language));
-      return;
-    }
-    const outcome = autoStatus.prepareWholeBook(book.id);
-    if (outcome === "no_background_model") {
-      showNotice(wholeBookNoModelNotice(t, i18n.language));
-    }
-  };
 
   const metrics: Array<[string, string]> = [
     [`${Math.round(book.progress)}%`, t("bookDetails.metricProgress")],
@@ -277,11 +487,16 @@ export default function BookDetails() {
           none` additionally keeps it out of hit testing altogether. */}
       {isNarrow && <div aria-hidden="true" className="pointer-events-none fixed inset-0 -z-10 bg-bg-page" />}
       <main
-        ref={swipeBackRef}
+        ref={attachMainRef}
         className={`h-screen overflow-y-auto bg-bg-page [--edge-color:var(--color-bg-page)] text-text-primary ${isNarrow ? "touch-pan-y" : ""}`}
-        {...(isNarrow ? swipeBackPointerHandlers : null)}
+        {...(isNarrow ? swipeBackHandlers : null)}
       >
-        {isNarrow ? (
+        {nativeChrome ? (
+          <div
+            aria-hidden="true"
+            className="h-[var(--native-topbar-clearance,calc(var(--spacing-safe-top)+52px))]"
+          />
+        ) : isNarrow ? (
           /* No bar: the page fades off under the status bar and the two
              buttons float on it as glass circles. Reading itself is the one
              big button, centred at the foot of the screen (below). */
@@ -333,7 +548,7 @@ export default function BookDetails() {
         )}
 
         <BottomSheet
-          open={isNarrow && moreOpen}
+          open={!nativeChrome && isNarrow && moreOpen}
           onClose={() => setMoreOpen(false)}
           title={t("bookDetails.moreActions")}
         >
@@ -370,7 +585,13 @@ export default function BookDetails() {
             underneath the indicator — the page still scrolled to its true end,
             but it reads as one that refuses to go the last centimetre. On a
             phone it also clears the floating reading button. */}
-        <div className="mx-auto w-full max-w-[1000px] px-4 pt-1 pb-[calc(var(--spacing-safe-bottom)+6rem)] md:px-7 md:pt-6 md:pb-6">
+        <div
+          className={`mx-auto w-full max-w-[1000px] px-4 pt-1 md:px-7 md:pt-6 ${
+            nativeChrome
+              ? "pb-[var(--native-toolbar-clearance,calc(var(--spacing-safe-bottom)+6rem))]"
+              : "pb-[calc(var(--spacing-safe-bottom)+6rem)] md:pb-6"
+          }`}
+        >
           <section className="grid grid-cols-[96px_1fr] gap-4 pb-5 md:grid-cols-[120px_1fr] md:gap-[22px] md:pb-[22px]">
             <div className="aspect-[3/4] w-full overflow-hidden rounded-md bg-bg-muted shadow-card md:w-[120px]">
               {bookCoverSrc(book) ? (
@@ -382,7 +603,12 @@ export default function BookDetails() {
               )}
             </div>
             <div className="min-w-0">
-              <h1 className="mb-1.5 font-serif text-headline font-semibold leading-[1.25] md:text-display">{book.title}</h1>
+              <h1
+                ref={setTitleHeadingEl}
+                className="mb-1.5 font-serif text-headline font-semibold leading-[1.25] md:text-display"
+              >
+                {book.title}
+              </h1>
               <p className="text-body text-text-secondary">{book.author}</p>
               <div className="mt-3 flex flex-wrap gap-1.5">
                 <span className="rounded-md bg-accent-bg px-2 py-[3px] text-micro text-accent-text">{statusLabel}</span>
@@ -463,7 +689,7 @@ export default function BookDetails() {
           </section>
         </div>
 
-        {isNarrow && (
+        {!nativeChrome && isNarrow && (
           <div className="edge-fade-bottom fixed inset-x-0 bottom-0 z-20 flex justify-center px-6 pt-10 pb-[calc(var(--spacing-safe-bottom)+16px)] [--edge-fade-solid:calc(var(--spacing-safe-bottom)+16px)]">
             <button
               type="button"
