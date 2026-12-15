@@ -186,11 +186,11 @@ export function unindentedBlockStarts(chunks: ReadonlyArray<{ blocks: readonly T
 
 /**
  * The columns a paginated scroller holds, and the last spread it can show
- * whole. WebKit's scroll width stops at the last column's text, a padding
- * short of its page, and on a two-page spread an odd number of columns ends
- * half a spread short besides: a turn or the settle snap aimed past the last
- * whole spread lands back on it, or a padding off. The width is a column's
- * multiple only to a pixel or so, hence the rounding.
+ * whole. On a two-page spread an odd number of columns ends half a spread
+ * short, and any scroller whose trailing gutter sits outside the columns ends
+ * a padding short besides: a turn or the settle snap aimed past the last whole
+ * spread lands back on it, or a padding off. The width is a column's multiple
+ * only to a pixel or so, hence the rounding.
  */
 export function paginatedSpreads(
   scrollWidth: number,

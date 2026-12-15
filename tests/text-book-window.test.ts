@@ -235,3 +235,86 @@ test("mid-book, a turn onto a spread the scroller cannot show whole grows the wi
   assert.deepEqual(paginatedSpreads(1185, 1185, 2), { columns: 2, lastReachable: 0 });
   assert.deepEqual(paginatedSpreads(7 * 800 - 29, 800, 1), { columns: 7, lastReachable: 5 });
 });
+
+/**
+ * Paginated scroller where each column owns its full page slot (`column-gap: 0`
+ * and horizontal gutters inside `<section>`), so WebKit's `scrollWidth` reaches
+ * the full end of the last column slot (`Math.round(totalColumns * slot)`).
+ */
+function fullSlotScroller(
+  contentColumns: number,
+  pageColumns: 1 | 2,
+  clientWidth: number,
+  padding: number,
+) {
+  const slot = clientWidth / pageColumns;
+  let tailShown = false;
+  let scrollLeft = 0;
+  const scrollWidth = () => Math.round((contentColumns + (tailShown ? 1 : 0)) * slot);
+  const scrollTo = (left: number) => {
+    scrollLeft = Math.min(Math.max(0, left), Math.max(0, scrollWidth() - clientWidth));
+  };
+  const fit = () => {
+    tailShown = needsTailColumn(scrollWidth(), clientWidth, pageColumns, tailShown);
+  };
+  const scrollToSpread = (spread: number) => {
+    const { columns } = paginatedSpreads(scrollWidth(), clientWidth, pageColumns);
+    const maximum = Math.max(0, Math.ceil(columns / pageColumns) - 1);
+    scrollTo(Math.min(maximum, Math.max(0, spread)) * clientWidth);
+  };
+  const turn = (direction: -1 | 1) => {
+    fit();
+    scrollToSpread(Math.round(scrollLeft / clientWidth) + direction);
+    fit();
+    scrollToSpread(Math.round(scrollLeft / clientWidth));
+  };
+  const leftMarginOfFirstVisibleColumn = () => {
+    for (let column = 0; column < contentColumns; column += 1) {
+      const left = column * slot + padding - scrollLeft;
+      if (left >= -1 && left < slot) return left;
+    }
+    return null;
+  };
+  const visible = () => {
+    const out: number[] = [];
+    for (let column = 0; column < contentColumns; column += 1) {
+      const left = column * slot + padding - scrollLeft;
+      if (left >= -1 && left + slot - 2 * padding <= clientWidth + 1) out.push(column);
+    }
+    return out;
+  };
+  return { turn, visible, leftMarginOfFirstVisibleColumn, scrollLeft: () => scrollLeft, scrollWidth };
+}
+
+test("full-slot paginated layout aligns the last spread identically to earlier spreads (1-page and 2-page, odd and even)", () => {
+  for (const [clientWidth, pageColumns, padding, counts] of [
+    [1440, 2, 28.8, [2, 3, 7, 12, 42, 43]],
+    [1185, 2, 23.7, [2, 3, 9, 42, 45]],
+    [1440, 1, 346, [1, 2, 7, 15]],
+    [393, 1, 15.72, [1, 2, 9, 20]],
+  ] as const) {
+    for (const columns of counts) {
+      const scroller = fullSlotScroller(columns, pageColumns, clientWidth, padding);
+      const firstMargin = scroller.leftMarginOfFirstVisibleColumn();
+      assert.equal(firstMargin, padding);
+      const totalSpreads = Math.ceil(columns / pageColumns);
+      for (let step = 0; step < totalSpreads + 2; step += 1) {
+        scroller.turn(1);
+      }
+      assert.equal(scroller.scrollLeft(), (totalSpreads - 1) * clientWidth);
+      const lastMargin = scroller.leftMarginOfFirstVisibleColumn();
+      assert.ok(lastMargin !== null && Math.abs(lastMargin - firstMargin) < 1e-6);
+      const expectedLast = pageColumns === 2 && columns % 2 === 0
+        ? [columns - 2, columns - 1]
+        : [columns - 1];
+      assert.deepEqual(scroller.visible(), expectedLast);
+      // Turning back retraces to spread 0 with the same margin on every spread.
+      for (let spread = totalSpreads - 2; spread >= 0; spread -= 1) {
+        scroller.turn(-1);
+        assert.equal(scroller.scrollLeft(), spread * clientWidth);
+        const margin = scroller.leftMarginOfFirstVisibleColumn();
+        assert.ok(margin !== null && Math.abs(margin - firstMargin) < 1e-6);
+      }
+    }
+  }
+});

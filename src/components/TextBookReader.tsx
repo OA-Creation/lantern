@@ -2170,24 +2170,30 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
 
     if (isPaginated) {
       if (container.scrollTop !== 0) container.scrollTop = 0;
-      // The live reader viewport is the hard upper bound. A fixed minimum here
-      // would make narrow two-page layouts wider than their allocated slot.
+      // Each column spans one full page slot (`column-count` + `column-gap: 0`)
+      // and the horizontal gutter lives as padding inside each `<section>`, so
+      // WebKit's `scrollWidth` reaches the end of the last column's slot
+      // instead of stopping a padding short of the last spread.
       const measure = getTextReaderMeasure(
         measureSettings,
         container.clientWidth,
         effectivePageColumns,
       );
-      const columnWidth = Math.max(1, measure.columnWidth);
-      const columnGap = measure.padding * 2;
-      const widthValue = `${columnWidth}px`;
-      const gapValue = `${columnGap}px`;
-      if (article.style.columnWidth !== widthValue) article.style.columnWidth = widthValue;
-      if (article.style.columnGap !== gapValue) article.style.columnGap = gapValue;
+      const countValue = String(effectivePageColumns);
+      const padValue = `${measure.padding}px`;
+      if (article.style.columnCount !== countValue) article.style.columnCount = countValue;
+      if (article.style.columnGap !== "0px") article.style.columnGap = "0px";
+      article.style.removeProperty("column-width");
+      if (article.style.getPropertyValue("--text-column-padding") !== padValue) {
+        article.style.setProperty("--text-column-padding", padValue);
+      }
       fitTailColumn();
     } else {
       if (container.scrollLeft !== 0) container.scrollLeft = 0;
+      article.style.removeProperty("column-count");
       article.style.removeProperty("column-width");
       article.style.removeProperty("column-gap");
+      article.style.removeProperty("--text-column-padding");
     }
 
     const elements = Array.from(article.querySelectorAll<HTMLElement>(
@@ -2364,7 +2370,8 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     const container = containerRef.current;
     if (!container || !isPaginated) return null;
     const viewportWidth = Math.max(1, container.clientWidth);
-    const maximumIndex = Math.max(0, Math.ceil(container.scrollWidth / viewportWidth) - 1);
+    const { columns } = paginatedSpreads(container.scrollWidth, viewportWidth, effectivePageColumns);
+    const maximumIndex = Math.max(0, Math.ceil(columns / effectivePageColumns) - 1);
     const targetIndex = Math.min(maximumIndex, Math.max(0, spreadIndex));
     const targetLeft = targetIndex * viewportWidth;
     if (Math.abs(container.scrollLeft - targetLeft) >= 1) {
@@ -2377,7 +2384,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       container.scrollTo({ left: targetLeft, behavior: effective });
     }
     return targetIndex;
-  }, [isPaginated, pageTurnAnimation]);
+  }, [effectivePageColumns, isPaginated, pageTurnAnimation]);
 
   const navigateByPage = useCallback((direction: -1 | 1) => {
     const container = containerRef.current;
@@ -2476,6 +2483,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     initialLocationRef.current = textLocation(resolved.start);
     const effectiveBehavior = behavior === "smooth" && prefersReducedMotion() ? "auto" : behavior;
     if (isPaginated) {
+      fitTailColumn();
       const targetRect = rectAtRenderedOffset(target, renderedOffset) ?? target.getBoundingClientRect();
       const containerRect = containerRef.current.getBoundingClientRect();
       const viewportWidth = Math.max(1, containerRef.current.clientWidth);
@@ -2506,6 +2514,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     document,
     documentBlocks,
     effectivePageColumns,
+    fitTailColumn,
     isPaginated,
     scrollToSpread,
     updateRenderedBlockCache,
@@ -3530,7 +3539,13 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       if (!segment) break;
       const blocks = documentBlocks.slice(segment.firstBlock, segment.endBlock);
       out.push(
-        <section key={segment.start} data-text-segment={segmentIndex}>
+        <section
+          key={segment.start}
+          data-text-segment={segmentIndex}
+          style={isPaginated
+            ? { paddingLeft: "var(--text-column-padding)", paddingRight: "var(--text-column-padding)" }
+            : undefined}
+        >
           {blocks.map((block, blockIndex) => {
             const startsSoftSegment = blockIndex === 0 && !segment.hard;
             const isFlashing = flashOffset !== null
@@ -3770,10 +3785,13 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
           ref={articleRef}
           className={`w-full py-12 ${isPaginated ? "h-full" : "min-h-full"}`}
           style={{
-            paddingLeft: `${measure.padding}px`,
-            paddingRight: `${measure.padding}px`,
+            paddingLeft: isPaginated ? 0 : `${measure.padding}px`,
+            paddingRight: isPaginated ? 0 : `${measure.padding}px`,
+            columnCount: isPaginated ? effectivePageColumns : undefined,
+            columnGap: isPaginated ? "0px" : undefined,
             columnFill: isPaginated ? "auto" : undefined,
-          }}
+            ...(isPaginated ? { "--text-column-padding": `${measure.padding}px` } : undefined),
+          } as React.CSSProperties}
         >
           {hasPregloss && (
             // The shared ruby rules, plus the uniform line height's one change
