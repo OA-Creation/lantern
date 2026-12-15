@@ -641,6 +641,22 @@ pub fn get_book_counts(db: State<'_, Db>) -> AppResult<BookCounts> {
     })
 }
 
+/// Books synced from another device arrive without running the local import
+/// pipeline, so `book_index_state` starts out `missing`. Queue zero-token local
+/// chunking the moment the file is actually available on disk and opened.
+fn schedule_index_if_missing(db: &Db, app: &AppHandle, book_id: &str) {
+    if matches!(
+        crate::ai::grounding::index::index_status(db, book_id),
+        Ok(crate::ai::grounding::IndexStatus::Missing)
+    ) {
+        crate::ai::grounding::index::schedule_index(
+            app.clone(),
+            book_id.to_string(),
+            crate::background_jobs::Priority::Batch,
+        );
+    }
+}
+
 #[tauri::command(async)]
 pub fn get_book(
     id: String,
@@ -652,6 +668,9 @@ pub fn get_book(
     let missing = thumbs::attach(std::slice::from_mut(&mut book), &db);
     thumbs::schedule_backfill(&app, missing);
     resolve_book_paths(&mut book, &db, Some(&app))?;
+    if book.available {
+        schedule_index_if_missing(&db, &app, &book.id);
+    }
     Ok(book)
 }
 
@@ -784,8 +803,14 @@ pub(super) fn probe_book_availability_watched(
             _ => icloud::trigger_download_file(&abs_path),
         }
     }
+    let available = availability == icloud::FileAvailability::Available;
+    if available {
+        if let Some(app) = app {
+            schedule_index_if_missing(db, app, id);
+        }
+    }
     Ok(BookAvailability {
         status: availability.as_str().to_string(),
-        available: availability == icloud::FileAvailability::Available,
+        available,
     })
 }

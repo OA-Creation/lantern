@@ -109,3 +109,21 @@ test("re-inserting an existing key refreshes its recency instead of duplicating 
   // "a" was most-recently touched, so "b" (now the oldest) is evicted, not "a".
   assert.deepEqual([...cache.keys()], ["a", "c"]);
 });
+
+test("xrayCacheKey separates spoiler-guarded and whole-book entries for the same entity", () => {
+  assert.notEqual(
+    xrayCacheKey("book", "Santiago", true),
+    xrayCacheKey("book", "Santiago", false),
+  );
+  assert.equal(
+    xrayCacheKey("book", " Santiago ", false),
+    xrayCacheKey("book", "santiago", false),
+  );
+});
+
+test("canReuseXrayCache rejects a safe cached card once spoiler guard is turned off", () => {
+  assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "safe", true), true);
+  assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "safe", false), false);
+  assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "wholeBook", false), true);
+  assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "wholeBook", true), false);
+});

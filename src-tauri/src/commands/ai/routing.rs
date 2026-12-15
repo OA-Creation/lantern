@@ -31,7 +31,7 @@ pub(super) enum ScopeOverride {
 
 pub(super) fn parse_scope_override(value: &str) -> Option<ScopeOverride> {
     match value {
-        "selection" => Some(ScopeOverride::Selection),
+        "selection" | "passage" => Some(ScopeOverride::Selection),
         "section" => Some(ScopeOverride::Section),
         "book" => Some(ScopeOverride::Book),
         _ => None,
@@ -84,6 +84,61 @@ pub(super) fn route_for_override(
     }
 }
 
+/// Explicit singular references to a word or pair of words right in front of
+/// the reader ("这个单词", "这个词", "the word"). Anchors word-meaning lookups
+/// locally without pulling broader book-wide comparisons ("对比两个角色") into
+/// `CurrentSection`.
+fn is_local_word_reference(lower: &str) -> bool {
+    if [
+        "这个单词",
+        "这个英文单词",
+        "这个英语单词",
+        "这个英文词",
+        "这个英语词",
+        "这个词",
+        "这个生词",
+        "这个难词",
+        "这个词语",
+        "那个单词",
+        "那个英文单词",
+        "那个英语单词",
+        "那个英文词",
+        "那个英语词",
+        "那个词",
+        "那个生词",
+        "那个难词",
+        "该词",
+        "该单词",
+        "此词",
+        "此单词",
+        "这两个词",
+        "这两个单词",
+        "两个词",
+        "两个单词",
+        "these two words",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+    {
+        return true;
+    }
+    // English singular references: "the word", "this word", "that word" —
+    // but "the words"/plural forms keep list semantics.
+    ["this word", "that word", "the word"]
+        .iter()
+        .any(|pattern| {
+            let mut search_start = 0;
+            while let Some(position) = lower[search_start..].find(pattern) {
+                let after = search_start + position + pattern.len();
+                if !lower[after..].starts_with('s') {
+                    return true;
+                }
+                search_start = after;
+            }
+            false
+        })
+}
+
 /// Detect a lookup of one specific word ("这个单词是什么意思", "what does the
 /// word X mean") or a comparison between specific words ("A 和 B 有什么区别").
 /// Such questions mention vocabulary keywords but must not trigger a list-style
@@ -112,32 +167,10 @@ pub(super) fn is_single_word_lookup(lower: &str) -> bool {
     if list_intent {
         return false;
     }
-    if [
-        "这个单词",
-        "这个英文单词",
-        "这个英语单词",
-        "这个英文词",
-        "这个英语词",
-        "这个词",
-        "这个生词",
-        "这个难词",
-        "这个词语",
-        "那个单词",
-        "那个英文单词",
-        "那个英语单词",
-        "那个英文词",
-        "那个英语词",
-        "那个词",
-        "那个生词",
-        "那个难词",
-        "该词",
-        "该单词",
-        "此词",
-        "此单词",
-        "这两个词",
-        "这两个单词",
-        "两个词",
-        "两个单词",
+    if is_local_word_reference(lower) {
+        return true;
+    }
+    [
         "有什么区别",
         "的区别",
         "有什么不同",
@@ -152,28 +185,9 @@ pub(super) fn is_single_word_lookup(lower: &str) -> bool {
         "compare",
         " vs ",
         "vs.",
-        "these two words",
     ]
     .iter()
     .any(|pattern| lower.contains(pattern))
-    {
-        return true;
-    }
-    // English singular references: "the word", "this word", "that word" —
-    // but "the words"/plural forms keep list semantics.
-    ["this word", "that word", "the word"]
-        .iter()
-        .any(|pattern| {
-            let mut search_start = 0;
-            while let Some(position) = lower[search_start..].find(pattern) {
-                let after = search_start + position + pattern.len();
-                if !lower[after..].starts_with('s') {
-                    return true;
-                }
-                search_start = after;
-            }
-            false
-        })
 }
 
 pub(super) fn is_vocabulary_request(value: &str) -> bool {
@@ -568,6 +582,79 @@ fn is_open_book_question(value: &str) -> bool {
         .any(|pattern| lower.contains(pattern))
 }
 
+/// Whether the current turn explicitly continues or points back to a
+/// section-scoped previous turn ("继续解释", "再展开说说", "上面那段",
+/// "继续列出难词"). Fresh open plot/character questions asked in the same
+/// chapter must not stay locked inside `CurrentSection`.
+pub(super) fn is_section_continuation_followup(instruction: &str) -> bool {
+    let lower = instruction.to_lowercase();
+    let trimmed = lower.trim_matches(|character: char| {
+        character.is_whitespace() || "？?!！。.,，;；".contains(character)
+    });
+    if trimmed.is_empty() {
+        return true;
+    }
+    if references_earlier_turn(instruction)
+        || is_local_deictic_reference(instruction)
+        || is_current_passage_request(instruction)
+        || is_vocabulary_request(instruction)
+        || is_local_word_reference(&lower)
+    {
+        return true;
+    }
+    let compact: String = lower
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    [
+        "继续",
+        "接着",
+        "再展开",
+        "展开说说",
+        "展开讲",
+        "详细说说",
+        "详细点",
+        "详细解释",
+        "具体说说",
+        "具体讲",
+        "再说说",
+        "再讲讲",
+        "再解释",
+        "举个例子",
+        "再举",
+        "还有吗",
+        "还有哪些",
+        "还有什么",
+        "换个说法",
+        "为什么这么说",
+        "这是什么意思",
+        "什么意思",
+        "怎么理解",
+    ]
+    .iter()
+    .any(|pattern| compact.contains(pattern))
+        || [
+            "continue",
+            "go on",
+            "keep going",
+            "elaborate",
+            "more detail",
+            "in more detail",
+            "tell me more",
+            "explain more",
+            "explain further",
+            "expand on",
+            "for example",
+            "give an example",
+            "what else",
+            "any more",
+            "what does that mean",
+            "why do you say",
+        ]
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+}
+
 pub(super) fn classify_chat_route(
     question: &str,
     current_section_index: Option<i64>,
@@ -633,22 +720,15 @@ pub(super) fn classify_chat_route(
                     ChatRoute::SelectedContext
                 }
             }
-            (ChatRoute::CurrentSection, Some(_)) => {
-                if is_vocabulary_request(&instruction) {
-                    ChatRoute::CurrentSectionVocabulary
-                } else {
-                    ChatRoute::CurrentSection
-                }
-            }
-            (ChatRoute::CurrentSectionVocabulary, Some(_)) => {
-                if is_vocabulary_request(&instruction) {
-                    ChatRoute::CurrentSectionVocabulary
-                } else {
-                    ChatRoute::CurrentSection
-                }
-            }
-            (ChatRoute::CurrentSectionUnavailable, Some(_)) => {
-                if is_vocabulary_request(&instruction) {
+            (
+                ChatRoute::CurrentSection
+                | ChatRoute::CurrentSectionVocabulary
+                | ChatRoute::CurrentSectionUnavailable,
+                Some(_),
+            ) => {
+                if !is_section_continuation_followup(&instruction) {
+                    ChatRoute::Generic
+                } else if is_vocabulary_request(&instruction) {
                     ChatRoute::CurrentSectionVocabulary
                 } else {
                     ChatRoute::CurrentSection
@@ -693,17 +773,25 @@ pub(super) fn classify_chat_route(
             ChatRoute::Generic
         };
     }
-    // No explicit scope, no selection, no inherited route: anchor to the
-    // current section when reading inside one, or the visible area; with
-    // neither (e.g. continuing a chat from the discussions page), fall back
-    // to generic book retrieval rather than CurrentSectionUnavailable.
-    if current_section_index.is_some() {
-        ChatRoute::CurrentSection
-    } else if has_viewport {
-        ChatRoute::ViewportContext
-    } else {
-        ChatRoute::Generic
+    // Explicit eye-level pointers ("这里", "这句", "这页"), single-word
+    // lookups ("这个单词是什么意思"), and learning-card follow-ups stay
+    // anchored locally.
+    if is_local_deictic_reference(&instruction)
+        || is_local_word_reference(&instruction.to_lowercase())
+        || question.contains("[Existing learning-card analysis]")
+    {
+        return if current_section_index.is_some() {
+            ChatRoute::CurrentSection
+        } else if has_viewport {
+            ChatRoute::ViewportContext
+        } else {
+            ChatRoute::Generic
+        };
     }
+    // Ambiguous / open book questions ("主角为什么拒绝求婚", "他找到宝藏了吗")
+    // fall through to `Generic` so `prepare_turn` (intent + query rewrite) and
+    // book-wide retrieval (under spoiler_cutoff when active) can handle them.
+    ChatRoute::Generic
 }
 
 /// Decide which scope, if any, a vague follow-up inherits from the previous
@@ -1824,7 +1912,12 @@ mod tests {
             ChatRoute::Generic
         );
         assert_eq!(
-            classify_chat_route("继续聊聊这个主题", None, Some(ChatRoute::CurrentSection), false),
+            classify_chat_route(
+                "继续聊聊这个主题",
+                None,
+                Some(ChatRoute::CurrentSection),
+                false
+            ),
             ChatRoute::Generic
         );
         // Explicitly asking for the current chapter without one still discloses unavailability.
@@ -1849,7 +1942,8 @@ mod tests {
                 "{question}"
             );
         }
-        for list_question in ["列出本章生词", "挑出本章难词", "找出本章生词", "本章生词表"] {
+        for list_question in ["列出本章生词", "挑出本章难词", "找出本章生词", "本章生词表"]
+        {
             assert_eq!(
                 classify_chat_route(list_question, Some(3), None, false),
                 ChatRoute::CurrentSectionVocabulary,
@@ -1880,6 +1974,54 @@ mod tests {
         }
         assert_eq!(
             classify_chat_route("翻译这页全文", Some(3), None, false),
+            ChatRoute::CurrentSection
+        );
+    }
+
+    #[test]
+    fn open_plot_and_motivation_questions_in_reader_route_to_generic() {
+        for question in [
+            "主角拒绝她的求婚的原因",
+            "他成功找到宝藏了吗？有没有分享财富？他是怎么找到的？",
+            "Why did Santiago sell his sheep?",
+            "对比一下主角和水晶店老板的命运",
+        ] {
+            assert_eq!(
+                classify_chat_route(question, Some(1), None, true),
+                ChatRoute::Generic,
+                "with viewport: {question}"
+            );
+            assert_eq!(
+                classify_chat_route(question, Some(1), None, false),
+                ChatRoute::Generic,
+                "without viewport: {question}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_turn_open_plot_question_breaks_out_of_current_section_inheritance() {
+        assert_eq!(
+            classify_chat_route(
+                "他成功找到宝藏了吗？有没有分享财富？他是怎么找到的？",
+                Some(0),
+                Some(ChatRoute::CurrentSection),
+                true,
+            ),
+            ChatRoute::Generic
+        );
+        assert_eq!(
+            classify_chat_route(
+                "主角拒绝她的求婚的原因",
+                Some(0),
+                Some(ChatRoute::CurrentSection),
+                true,
+            ),
+            ChatRoute::Generic
+        );
+        // Explicit continuation still stays in the chapter scope.
+        assert_eq!(
+            classify_chat_route("再展开说说", Some(0), Some(ChatRoute::CurrentSection), true,),
             ChatRoute::CurrentSection
         );
     }

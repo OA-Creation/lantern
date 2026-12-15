@@ -240,6 +240,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         96,
         include_str!("../migrations/096_subchunk_embeddings.sql"),
     ),
+    (
+        97,
+        include_str!("../migrations/097_spoiler_guard_global_sync.sql"),
+    ),
 ];
 
 fn register_sqlite_vec() {
@@ -2819,5 +2823,105 @@ mod tests {
             )
             .unwrap();
         assert_eq!(parent_count, 1);
+    }
+
+    #[test]
+    fn migration_097_cleans_legacy_per_book_spoiler_overrides_preserves_user_edits_and_is_idempotent(
+    ) {
+        use rusqlite::OptionalExtension;
+
+        let conn = Connection::open_in_memory().unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+
+        // After a fresh migration 097, the untouched 026 seed row is absent,
+        // while reading ai_spoiler_guard still defaults to enabled (true).
+        let fresh_row: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'ai_spoiler_guard'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(fresh_row, None);
+
+        // Simulate a v4.1.7 DB before migration 097 with:
+        // 1. legacy per-book overrides
+        // 2. untouched 026 default seed row ('true', 0, '')
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value, updated_at, updated_by_device)
+             VALUES ('book_spoiler_guard_b1', 'off', 0, ''),
+                    ('book_spoiler_guard_b2', 'on', 123, 'dev-a'),
+                    ('ai_spoiler_guard', 'true', 0, '')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE schema_version SET version = 96", [])
+            .unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+
+        let legacy_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE 'book_spoiler_guard_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_count, 0, "legacy per-book overrides must be removed");
+        let after_default: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'ai_spoiler_guard'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            after_default, None,
+            "untouched 026 default seed row must be cleared"
+        );
+
+        // User-edited 'false' (even with updated_at = 0 from pre-4.2.0) must survive.
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value, updated_at, updated_by_device)
+             VALUES ('ai_spoiler_guard', 'false', 0, '')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE schema_version SET version = 96", [])
+            .unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        let preserved_false: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'ai_spoiler_guard'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(preserved_false.as_deref(), Some("false"));
+
+        // Explicitly synced 'true' (non-zero clock / device) must survive re-running 097 (idempotent).
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value, updated_at, updated_by_device)
+             VALUES ('ai_spoiler_guard', 'true', 1700000000000, 'dev-mac')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE schema_version SET version = 96", [])
+            .unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        let preserved_true: Option<(String, i64, String)> = conn
+            .query_row(
+                "SELECT value, updated_at, updated_by_device FROM settings WHERE key = 'ai_spoiler_guard'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            preserved_true,
+            Some(("true".to_string(), 1700000000000, "dev-mac".to_string()))
+        );
     }
 }

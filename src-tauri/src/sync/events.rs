@@ -37,7 +37,9 @@ use sha2::{Digest, Sha256};
 // Version 15 arbitrates mutable book fields independently.
 // Version 17 syncs the weave style settings keys, each skippable by readers at
 // 16 (`compat::setting_requirement`) because each key has its own clock.
-pub const EVENT_SCHEMA_VERSION: u32 = 17;
+// Version 18 syncs the global `ai_spoiler_guard` setting, skippable by readers
+// at 16–17 (`compat::setting_requirement`) because it has its own clock.
+pub const EVENT_SCHEMA_VERSION: u32 = 18;
 pub const MIN_SUPPORTED_EVENT_SCHEMA_VERSION: u32 = 1;
 
 pub fn is_supported_event_schema_version(version: u32) -> bool {
@@ -75,6 +77,10 @@ pub fn is_supported_event_schema_version(version: u32) -> bool {
 /// a family that each device keeps, because turning it on starts whole-book AI
 /// work on that device. The weave cache and anchors stay local too.
 ///
+/// Whether AI answers avoid spoilers (`ai_spoiler_guard`) is the sixth (event
+/// schema 18). It is one global reading-discussion preference across Mac,
+/// iPhone and iPad, with its own LWW clock.
+///
 /// So the gate is a key whitelist, not a table. The writer (which decides
 /// whether to emit at all), the reader (`apply_setting_set`), and `dump_state`
 /// (which selects the rows a snapshot carries) all consult it. So do
@@ -93,6 +99,7 @@ pub fn is_syncable_setting(per_book: bool, key: &str) -> bool {
             || key == BOOK_SOURCES_KEY
             || AI_CHAT_ROUTING_KEYS.contains(&key)
             || WEAVE_STYLE_KEYS.contains(&key)
+            || key == AI_SPOILER_GUARD_KEY
     }
 }
 
@@ -140,6 +147,15 @@ const WEAVE_STYLE_KEYS: &[&str] = &[
 /// Whether `key` is one of the weave style keys (global settings only).
 pub(crate) fn is_weave_style_key(key: &str) -> bool {
     WEAVE_STYLE_KEYS.contains(&key)
+}
+
+/// Global spoiler-guard switch (`"true"` / `"false"`). Global only; has its own
+/// LWW clock, so `compat` declares it skippable for readers below schema 18.
+const AI_SPOILER_GUARD_KEY: &str = "ai_spoiler_guard";
+
+/// Whether `key` is the global spoiler-guard setting.
+pub(crate) fn is_ai_spoiler_guard_key(key: &str) -> bool {
+    key == AI_SPOILER_GUARD_KEY
 }
 
 /// The four marker toggles, spelled the same in `settings` and `book_settings`
@@ -1421,5 +1437,12 @@ mod tests {
         // per-user key's clothes.
         assert!(!is_syncable_setting(false, "book_sources_seeded"));
         assert!(!is_syncable_setting(true, "book_sources_seeded"));
+    }
+
+    #[test]
+    fn ai_spoiler_guard_is_syncable_globally_only() {
+        assert!(is_syncable_setting(false, "ai_spoiler_guard"));
+        assert!(!is_syncable_setting(true, "ai_spoiler_guard"));
+        assert!(!is_syncable_setting(false, "book_spoiler_guard_b1"));
     }
 }

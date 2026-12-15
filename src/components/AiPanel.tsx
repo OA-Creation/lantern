@@ -100,7 +100,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
   const isNarrow = useIsNarrow();
 
   const {
-    messages, streaming, send, retryWithWholeBook, retryFailed, reanswerWithOverview, continueAnswer, swapAlias, cancel, initialize,
+    messages, streaming, send, retryWithWholeBook, retryFailed, reanswerWithOverview, reanswerWithIndex, continueAnswer, swapAlias, cancel, initialize,
     chatId, chats, titling, initializing, groundingStatus, summaryProgress, bookAiState,
     newPassageStartsNewChat, newPassageStartsNewChatWhileOpen, resumeChatAtSamePassage,
     summariesAuto, spoilerGuardEnabled, setSpoilerGuardEnabled, prepareBookOverview, loadChat, findChatIdByContextCfi, deleteChat, renameChat, reset,
@@ -403,6 +403,12 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     turnPrompt();
   };
 
+  const indexMenuStatus = bookAiState?.indexStatus === "building"
+    ? "building"
+    : bookAiState?.indexStatus === "missing" || bookAiState?.indexStatus === "failed"
+      ? "missing"
+      : null;
+
   // "Don't give away what comes next" and the book index: in the header's "…"
   // and the composer's "+", the same two rows.
   const toolRows = (close: () => void) => (
@@ -420,6 +426,11 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
         disabled={!bookId}
         icon={<Database size={14} />}
         label={t("ai.indexEntry")}
+        trailing={indexMenuStatus ? (
+          <span className="shrink-0 text-caption text-text-muted">
+            {t(`ai.indexMenu.${indexMenuStatus}`)}
+          </span>
+        ) : undefined}
         onSelect={() => { close(); setIndexOpen(true); }}
       />
     </>
@@ -679,7 +690,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
             <div ref={messageListRef} className="flex flex-col gap-3">
               {messages.map((msg, index) => (
                 <div key={msg.id} ref={index === lastQuestionIndex ? questionAnchorRef : undefined}>
-                  <MessageBubble msg={msg} messages={messages} streaming={streaming} onNavigateToCfi={onNavigateToCfi} onNavigateToSource={onNavigateToSource} onNavigateToQuote={onNavigateToQuote} onRetryWithWholeBook={retryWithWholeBook} onRetry={retryFailed} overviewReady={Boolean(bookAiState?.hasSummaries && !bookAiState.summariesStale)} onReanswerWithOverview={reanswerWithOverview} onContinue={continueAnswer} onQuoteReply={quoteReply} onSwapAlias={swapAlias} />
+                  <MessageBubble msg={msg} messages={messages} streaming={streaming} onNavigateToCfi={onNavigateToCfi} onNavigateToSource={onNavigateToSource} onNavigateToQuote={onNavigateToQuote} onRetryWithWholeBook={retryWithWholeBook} onRetry={retryFailed} overviewReady={Boolean(bookAiState?.hasSummaries && !bookAiState.summariesStale)} onReanswerWithOverview={reanswerWithOverview} indexReady={bookAiState?.indexStatus === "ready"} onReanswerWithIndex={reanswerWithIndex} onContinue={continueAnswer} onQuoteReply={quoteReply} onSwapAlias={swapAlias} />
                 </div>
               ))}
             </div>

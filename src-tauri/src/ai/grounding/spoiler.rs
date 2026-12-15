@@ -63,7 +63,10 @@ pub(crate) fn cutoff_for_position(render_format: &str, current_cfi: Option<&str>
     }
 }
 
-pub(crate) fn cutoff_for_chat_position(render_format: &str, current_cfi: Option<&str>) -> SpoilerCutoff {
+pub(crate) fn cutoff_for_chat_position(
+    render_format: &str,
+    current_cfi: Option<&str>,
+) -> SpoilerCutoff {
     let current_cfi = current_cfi.unwrap_or_default();
     if render_format == "text" {
         SpoilerCutoff::Character(parse_text_offset_end(current_cfi).unwrap_or(0).max(0))
@@ -531,11 +534,11 @@ fn read_book_position(conn: &Connection, book_id: &str) -> AppResult<Option<Book
         .optional()?)
 }
 
-/// Whether the spoiler guard applies to `book_id`: the global
-/// `ai_spoiler_guard` setting, overridable per book. Shared by
-/// `resolve_cutoff` and `resolve_chat_cutoff` so their enablement rule can't
-/// drift apart.
-fn guard_enabled(conn: &Connection, book_id: &str) -> AppResult<bool> {
+/// Whether the spoiler guard is enabled: the single global `ai_spoiler_guard`
+/// setting (defaulting to enabled when absent). Legacy per-book
+/// `book_spoiler_guard_*` rows are cleaned by migration 097 and ignored here so
+/// they can never shadow the global toggle.
+fn guard_enabled(conn: &Connection) -> AppResult<bool> {
     let global_enabled = conn
         .query_row(
             "SELECT value FROM settings WHERE key = 'ai_spoiler_guard'",
@@ -545,24 +548,12 @@ fn guard_enabled(conn: &Connection, book_id: &str) -> AppResult<bool> {
         .optional()?
         .map(|value| value != "false")
         .unwrap_or(true);
-    let override_key = format!("book_spoiler_guard_{book_id}");
-    let book_override = conn
-        .query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            params![override_key],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    Ok(match book_override.as_deref() {
-        Some("on") => true,
-        Some("off") => false,
-        _ => global_enabled,
-    })
+    Ok(global_enabled)
 }
 
 pub fn resolve_cutoff(db: &Db, book_id: &str) -> AppResult<SpoilerResolution> {
     let conn = db.reader();
-    let enabled = guard_enabled(&conn, book_id)?;
+    let enabled = guard_enabled(&conn)?;
     Ok(match read_book_position(&conn, book_id)? {
         Some(position) if enabled => SpoilerResolution {
             active: true,
@@ -634,7 +625,7 @@ fn resolve_chat_cutoff_inner(
     use_text_end: bool,
 ) -> AppResult<SpoilerResolution> {
     let conn = db.reader();
-    let enabled = guard_enabled(&conn, book_id)?;
+    let enabled = guard_enabled(&conn)?;
     let Some(position) = read_book_position(&conn, book_id)? else {
         return Ok(SpoilerResolution {
             active: false,
@@ -883,6 +874,45 @@ mod tests {
     }
 
     #[test]
+    fn guard_defaults_on_when_absent_and_ignores_legacy_per_book_overrides() {
+        let (_dir, db) = test_db();
+        insert_book(&db, "book", "epub", Some("epubcfi(/6/8!/4/2:9)"));
+        // Migration 097 leaves `ai_spoiler_guard` absent for untouched installs;
+        // missing row must default to ON (`active == true`).
+        assert!(resolve_cutoff(&db, "book").unwrap().active);
+
+        // Even if a legacy `book_spoiler_guard_<id>` row is present, it must not
+        // override the global setting in either direction.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('book_spoiler_guard_book', 'off')",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            resolve_cutoff(&db, "book").unwrap().active,
+            "legacy per-book 'off' must not override default-on global guard"
+        );
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value)
+                 VALUES ('ai_spoiler_guard', 'false'), ('book_spoiler_guard_book', 'on')",
+                [],
+            )
+            .unwrap();
+        }
+        let off = resolve_cutoff(&db, "book").unwrap();
+        assert!(
+            !off.active,
+            "legacy per-book 'on' must not override global 'false'"
+        );
+        assert_eq!(off.cutoff, None);
+    }
+
+    #[test]
     fn locate_visible_context_end_chunk_anchors_to_match_end_across_chunks() {
         let chunks = vec![
             (0_i64, "...she stepped into the room.".to_string()),
@@ -995,13 +1025,9 @@ mod tests {
     fn chat_cutoff_with_cfi_uses_textloc_v2_end_offset_for_text_books() {
         let (_dir, db) = test_db();
         insert_book(&db, "text-book", "text", Some("textloc:v2:100:105"));
-        let resolution = resolve_chat_cutoff_with_cfi(
-            &db,
-            "text-book",
-            Some("textloc:v2:200:350"),
-            None,
-        )
-        .unwrap();
+        let resolution =
+            resolve_chat_cutoff_with_cfi(&db, "text-book", Some("textloc:v2:200:350"), None)
+                .unwrap();
         assert!(resolution.active);
         assert_eq!(resolution.cutoff, Some(SpoilerCutoff::Character(350)));
     }
@@ -1036,8 +1062,13 @@ mod tests {
         );
         // Not located: nothing of the current section (fails closed).
         assert_eq!(
-            live_position_cutoff(&conn, "ep", Some("epubcfi(/6/8!/4/2:9)"), Some("never indexed"))
-                .unwrap(),
+            live_position_cutoff(
+                &conn,
+                "ep",
+                Some("epubcfi(/6/8!/4/2:9)"),
+                Some("never indexed")
+            )
+            .unwrap(),
             SpoilerCutoff::SectionPrefix {
                 section: 3,
                 chunk_index: -1

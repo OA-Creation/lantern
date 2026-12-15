@@ -64,6 +64,10 @@ interface MessageBubbleProps {
    *  an answer marked `overviewPending` offers to be asked again with it. */
   overviewReady?: boolean;
   onReanswerWithOverview?: (assistantId: string) => void;
+  /** The book's local search index is ready. With `onReanswerWithIndex`,
+   *  an answer marked `indexPending` offers to be asked again using the whole book. */
+  indexReady?: boolean;
+  onReanswerWithIndex?: (assistantId: string) => void;
   /** 接着写: carry a cut-off answer on from where it stops. */
   onContinue?: (assistantId: string) => void;
   onQuoteReply?: (text: string) => void;
@@ -92,9 +96,11 @@ function isViewportRoute(route?: AiChatRoute): boolean {
 function SectionContextNotice({
   route,
   context,
+  hideUnavailable = false,
 }: {
   route?: AiChatRoute;
   context?: SectionContextMetadata;
+  hideUnavailable?: boolean;
 }) {
   const { t } = useTranslation();
   if (isViewportRoute(route)) {
@@ -105,6 +111,7 @@ function SectionContextNotice({
     );
   }
   if (!isSectionRoute(route) && !isUnavailableRoute(route)) return null;
+  if (hideUnavailable && isUnavailableRoute(route)) return null;
   if (!isUnavailableRoute(route) && !context) return null;
   const unavailableNotice = (
     <div
@@ -164,7 +171,7 @@ function SectionContextNotice({
   );
 }
 
-function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateToSource, onNavigateToQuote, onRetryWithWholeBook, onRetry, overviewReady, onReanswerWithOverview, onContinue, onQuoteReply, onSwapAlias }: MessageBubbleProps) {
+function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateToSource, onNavigateToQuote, onRetryWithWholeBook, onRetry, overviewReady, onReanswerWithOverview, indexReady, onReanswerWithIndex, onContinue, onQuoteReply, onSwapAlias }: MessageBubbleProps) {
   const { t } = useTranslation();
   const isLast = msg === messages[messages.length - 1];
   const [reasoningExpanded, setReasoningExpanded] = useState<boolean | null>(null);
@@ -388,7 +395,7 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
           </div>
         )}
         {!(streaming && isLast) && (
-          <SectionContextNotice route={msg.route} context={msg.sectionContext} />
+          <SectionContextNotice route={msg.route} context={msg.sectionContext} hideUnavailable={Boolean(msg.indexPending)} />
         )}
         {/* A conversation that quietly loses its opening reads as the
             assistant forgetting; if the budget had to drop turns, say so. */}
@@ -419,6 +426,26 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
               {t("ai.spoilerGuard.badge")}
             </span>
           )
+        )}
+        {/* Written while the book's local search index was not ready yet; once
+            it is ready, offer to answer again using the whole book. */}
+        {msg.indexPending && !(streaming && isLast) && (
+          <div
+            role="status"
+            data-ai-index-pending=""
+            className="mt-3 flex flex-wrap items-center justify-between gap-2 text-caption text-text-muted"
+          >
+            <span>{t("ai.indexPending.notice")}</span>
+            {indexReady && onReanswerWithIndex && msg.dbId && isLast && !streaming && (
+              <button
+                type="button"
+                onClick={() => onReanswerWithIndex(msg.id)}
+                className="cursor-pointer font-medium text-accent-text hover:opacity-75"
+              >
+                {t("ai.indexPending.reanswer")}
+              </button>
+            )}
+          </div>
         )}
         {/* Written while the overview was still being prepared; the answer's
             own first line said so. Once it is ready, offer the better answer. */}

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Lantern AI context & linkage regression evaluation suite (29 scenarios grounded in repo public test books under tests/fixtures/).",
+  "description": "Lantern AI context & linkage regression evaluation suite (31 scenarios grounded in repo public test books under tests/fixtures/).",
   "books": {
     "weave-lamp": {
       "id": "fixture-weave-lamp",
@@ -969,6 +969,74 @@
         "jsonValid": true,
         "requiredJsonKeys": ["version", "kind", "modules"],
         "mustMentionAny": ["难以忍受", "窒息", "压抑", "沉重", "suffer", "阴郁"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S30-spoiler-off-open-plot-question-from-ch1",
+      "category": "防剧透问题",
+      "entry": "ai_chat",
+      "book": "pregloss-usher",
+      "location": {
+        "chapter": "Chapter 1",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/2/1:0)",
+        "progress": 10
+      },
+      "selection": null,
+      "viewportText": "During the whole of a dull, dark, and soundless day in the autumn of the year, when the clouds hung oppressively low in the heavens, I had been passing alone, on horseback, through a singularly dreary tract of country.",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": false
+      },
+      "userQuestion": "叙述者凝视古宅窗户与枯树时产生了怎样的绝望感，他把它比作什么？",
+      "promptChecks": {
+        "expectedRoute": "generic_retrieval",
+        "mustNotRouteTo": ["current_section", "current_section_unavailable"],
+        "mustContain": ["vacant eye-like windows", "reveller upon opium"],
+        "mustNotContain": [
+          "Spoiler protection is active",
+          "The user is asking about the current reading section",
+          "read-section summaries"
+        ]
+      },
+      "responseChecks": {
+        "mustMentionAny": ["鸦片", "opium", "狂欢者", "空洞", "眼睛", "绝望"],
+        "noMissingContextExcuse": true
+      }
+    },
+    {
+      "id": "S31-spoiler-off-xray-whole-book-prompt",
+      "category": "防剧透问题",
+      "entry": "xray",
+      "book": "weave-lamp",
+      "location": {
+        "chapter": "第一章 雨夜",
+        "sectionIndex": 0,
+        "cfi": "epubcfi(/6/2!/4/2/1:12)",
+        "progress": 35
+      },
+      "selection": {
+        "text": "林舟",
+        "sentence": "那天晚上的雨下得很大。林舟站在门口，犹豫了一下，还是推开了那扇沉重的木门。"
+      },
+      "viewportText": "那天晚上的雨下得很大。林舟站在门口，犹豫了一下，还是推开了那扇沉重的木门。",
+      "settings": {
+        "language": "zh",
+        "spoilerGuard": false
+      },
+      "userQuestion": "关闭不提前透露后文后在第一章对林舟触发 X-Ray，应覆盖全书并移除防剧透提示词",
+      "promptChecks": {
+        "mustContain": ["\"scope\":\"wholeBook\"", "书桌最下面的抽屉", "铜灯"],
+        "mustNotContain": [
+          "spoiler channel this card exists to close",
+          "\"scope\":\"safe\"",
+          "the read scope has insufficient evidence"
+        ]
+      },
+      "responseChecks": {
+        "jsonValid": true,
+        "mustMentionAny": ["抽屉", "铜灯", "外婆", "生病", "讲故事"],
         "noMissingContextExcuse": true
       }
     }

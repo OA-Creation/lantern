@@ -250,10 +250,10 @@ pub(super) async fn classify_and_prepare_turn(
     .await
 }
 
-/// Standalone book-blind `T+K+H` rewrite invoked only by adaptive retrieval
-/// when no fast cloud model is configured AND Round-1 retrieval was weak.
-/// Shares the same 4s hard timeout, disabled thinking (`Utility`), and silent
-/// fallback to `QueryRewrite::default()`.
+/// Standalone book-blind `T+K+H` rewrite invoked for explicit whole-book
+/// retrieval or adaptive fallback when Round-1 retrieval was weak. Shares the
+/// same 4s hard timeout, disabled thinking (`Utility`), and silent fallback to
+/// `QueryRewrite::default()`.
 pub(super) async fn rewrite_query_for_retrieval(
     app: &AppHandle,
     db: &Db,
@@ -261,7 +261,9 @@ pub(super) async fn rewrite_query_for_retrieval(
     question: &str,
     book_lang: Option<&str>,
     anti_leakage: &AntiLeakageContext<'_>,
+    pinned_profile_id: Option<&str>,
 ) -> QueryRewrite {
+    let pinned = pinned_profile_id.map(str::to_string);
     rewrite_query_with(
         question,
         book_lang,
@@ -281,7 +283,7 @@ pub(super) async fn rewrite_query_for_retrieval(
                 "user",
                 "query_rewrite",
                 crate::ai::router::PromptCacheMode::SystemOnly,
-                None,
+                pinned.as_deref(),
             )
             .await
             .map(|completion| completion.text)

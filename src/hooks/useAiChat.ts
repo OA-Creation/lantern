@@ -6,7 +6,8 @@ import { claimRouteSwitch, type AiRouteSwitch } from "../utils/aiSwitch";
 import { createUuid } from "../utils/randomUuid";
 import { useSettings } from "./useSettings";
 import { bookSummaryAutoEnabled } from "../components/settings/book-summary-auto";
-import { previousAssistantBeforeLatestUser } from "./aiChatRouting";
+import { effectiveSpoilerGuardEnabled, previousAssistantBeforeLatestUser } from "./aiChatRouting";
+import type { IndexProgress } from "../components/index-state";
 import { quotedContextBlock, type QuotedContext } from "../services/aiHandoff";
 
 /** How long an answer keeps its claim on a switch line after it ends. */
@@ -47,6 +48,10 @@ export interface ChatMessage {
    *  so the answer went without it. Once the overview is ready the bubble
    *  offers to answer again with it. */
   overviewPending?: boolean;
+  /** The book's local search index was not ready when this answer was written,
+   *  so it could not retrieve book excerpts. Once the index becomes ready, the
+   *  bubble offers to answer again using the whole book. */
+  indexPending?: boolean;
   /** Another model wrote this answer because the first needs the reader:
    *  the line under it says why. For this session only, never stored. */
   routeSwitch?: AiRouteSwitch;
@@ -174,6 +179,7 @@ interface AiChatResult {
   sourceHash?: string;
   contextBudget?: ContextBudgetMetadata;
   overviewPending?: boolean;
+  indexPending?: boolean;
 }
 
 export interface CitedSource {
@@ -302,10 +308,14 @@ interface SummaryProgressEvent {
   phase: "sections" | "book" | "done" | "error";
 }
 
-interface BookAiState {
+export interface BookAiState {
   indexStatus: "ready" | "building" | "failed" | "unsupported" | "missing";
   hasSummaries: boolean;
   summariesStale: boolean;
+}
+
+interface IndexReadyEvent {
+  status: BookAiState["indexStatus"];
 }
 
 interface ChatMessageMetadata {
@@ -328,6 +338,7 @@ interface ChatMessageMetadata {
   contextBudget?: ContextBudgetMetadata;
   aliasResolution?: AliasResolutionMetadata;
   overviewPending?: boolean;
+  indexPending?: boolean;
   incomplete?: AnswerIncomplete;
 }
 
@@ -569,6 +580,7 @@ function parseMessageMetadata(metadata: string | null): ChatMessageMetadata {
       contextBudget: parseContextBudget(value.contextBudget),
       aliasResolution: parseAliasResolution(value.aliasResolution),
       overviewPending: value.overviewPending === true ? true : undefined,
+      indexPending: value.indexPending === true ? true : undefined,
       incomplete: parseIncomplete(value.incomplete),
     };
   } catch {
@@ -600,6 +612,7 @@ export function serializeMessageMetadata(metadata: ChatMessageMetadata): string 
   if (metadata.contextBudget) compact.contextBudget = metadata.contextBudget;
   if (metadata.aliasResolution) compact.aliasResolution = metadata.aliasResolution;
   if (metadata.overviewPending) compact.overviewPending = true;
+  if (metadata.indexPending) compact.indexPending = true;
   if (metadata.incomplete) compact.incomplete = metadata.incomplete;
   return Object.keys(compact).length > 0 ? JSON.stringify(compact) : null;
 }
@@ -621,6 +634,7 @@ export function serializeAnswerMetadata(message: ChatMessage): string | null {
     contextBudget: message.contextBudget,
     aliasResolution: message.aliasResolution,
     overviewPending: message.overviewPending,
+    indexPending: message.indexPending,
     incomplete: message.incomplete,
   });
 }
@@ -643,6 +657,7 @@ function withAnswerMetadata(message: ChatMessage, content: string, metadata: str
     contextBudget: parsed.contextBudget,
     aliasResolution: parsed.aliasResolution,
     overviewPending: parsed.overviewPending,
+    indexPending: parsed.indexPending,
     incomplete: parsed.incomplete,
   };
 }
@@ -673,6 +688,7 @@ function messageFromRecord(record: ChatMsgRecord, bookId: string | undefined): C
     contextBudget: metadata.contextBudget,
     aliasResolution: metadata.aliasResolution,
     overviewPending: metadata.overviewPending,
+    indexPending: metadata.indexPending,
     incomplete: metadata.incomplete,
     bookId,
     dbId: record.id,
@@ -964,16 +980,17 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
   const { settings, save: saveSetting } = useSettings();
   const summariesAuto = bookSummaryAutoEnabled(settings);
   const getViewportText = bookContext?.getViewportText;
-  const spoilerSettingKey = bookId ? `book_spoiler_guard_${bookId}` : null;
-  const spoilerGuardEnabled = spoilerSettingKey
-    ? settings[spoilerSettingKey] === "on"
-      || (settings[spoilerSettingKey] !== "off" && settings.ai_spoiler_guard !== "false")
-    : settings.ai_spoiler_guard !== "false";
+  const spoilerGuardEnabled = effectiveSpoilerGuardEnabled(settings);
 
   const unlistenRef = useRef<UnlistenFn | null>(null);
   const groundingUnlistenRef = useRef<UnlistenFn | null>(null);
   const aliasResolutionUnlistenRef = useRef<UnlistenFn | null>(null);
   const summaryRequestIdRef = useRef<string | null>(null);
+  const overviewWantedAfterIndexRef = useRef(false);
+  const summariesAutoRef = useRef(summariesAuto);
+  useEffect(() => {
+    summariesAutoRef.current = summariesAuto;
+  }, [summariesAuto]);
   const initializedBookRef = useRef<string | null>(null);
   const messagesRef = useRef<ChatMessage[]>([]);
   const chatIdRef = useRef<string | null>(null);
@@ -1086,37 +1103,16 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
     }
   }, [bookId]);
 
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: UnlistenFn | undefined;
-    void refreshBookAiState();
-    if (!bookId) return () => { disposed = true; };
-    listen<SummaryProgressEvent>(`ai-summary-progress-${bookId}`, (event) => {
-      if (disposed) return;
-      setSummaryProgress(event.payload);
-      if (event.payload.phase === "done" || event.payload.phase === "error") {
-        summaryRequestIdRef.current = null;
-        void refreshBookAiState();
-      }
-    }).then((stop) => {
-      if (disposed) stop();
-      else unlisten = stop;
-    }).catch(() => {});
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [bookId, refreshBookAiState]);
-
-  /**
-   * Writes the book's overview and section summaries. `automatic` is the
-   * first discussion asking on its own: the backend runs it only while the
-   * `book_summary` automatic-analysis switch is on, and bills it as automatic.
-   */
   const prepareBookOverview = useCallback(async (automatic = false) => {
     if (!bookId || summaryRequestIdRef.current) return;
     const state = await refreshBookAiState();
-    if (!state || state.indexStatus !== "ready" || (state.hasSummaries && !state.summariesStale)) return;
+    if (!state) return;
+    if (state.indexStatus !== "ready") {
+      if (automatic) overviewWantedAfterIndexRef.current = true;
+      return;
+    }
+    if (state.hasSummaries && !state.summariesStale) return;
+    overviewWantedAfterIndexRef.current = false;
     const requestId = `summary-${createUuid()}`;
     summaryRequestIdRef.current = requestId;
     setSummaryProgress({ done: 0, total: 0, phase: "sections" });
@@ -1128,6 +1124,78 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       if (String(error).includes("BOOK_SUMMARY_AUTO_DISABLED")) setSummaryProgress(null);
       else setSummaryProgress({ done: 0, total: 0, phase: "error" });
     }
+  }, [bookId, refreshBookAiState]);
+
+  const prepareBookOverviewRef = useRef(prepareBookOverview);
+  useEffect(() => {
+    prepareBookOverviewRef.current = prepareBookOverview;
+  }, [prepareBookOverview]);
+
+  useEffect(() => {
+    let disposed = false;
+    const stops: UnlistenFn[] = [];
+    const track = (pending: Promise<UnlistenFn>) => {
+      pending.then((stop) => {
+        if (disposed) stop();
+        else stops.push(stop);
+      }).catch(() => {});
+    };
+    overviewWantedAfterIndexRef.current = false;
+    void refreshBookAiState();
+    if (!bookId) return () => { disposed = true; };
+
+    const handleIndexSettled = () => {
+      void refreshBookAiState().then((next) => {
+        if (disposed || !next || next.indexStatus !== "ready") return;
+        if (
+          summariesAutoRef.current
+          && !next.hasSummaries
+          && (overviewWantedAfterIndexRef.current || messagesRef.current.length > 0)
+        ) {
+          overviewWantedAfterIndexRef.current = false;
+          void prepareBookOverviewRef.current(true);
+        }
+      });
+    };
+
+    track(listen<SummaryProgressEvent>(`ai-summary-progress-${bookId}`, (event) => {
+      if (disposed) return;
+      setSummaryProgress(event.payload);
+      if (event.payload.phase === "done" || event.payload.phase === "error") {
+        summaryRequestIdRef.current = null;
+        void refreshBookAiState();
+      }
+    }));
+    track(listen<IndexReadyEvent>(`ai-index-ready-${bookId}`, (event) => {
+      if (disposed) return;
+      if (event.payload.status === "building") {
+        setBookAiState((prev) => (
+          prev
+            ? { ...prev, indexStatus: "building" }
+            : { indexStatus: "building", hasSummaries: false, summariesStale: false }
+        ));
+        return;
+      }
+      handleIndexSettled();
+    }));
+    track(listen<IndexProgress>(`ai-index-progress-${bookId}`, (event) => {
+      if (disposed) return;
+      if (event.payload.state === "running") {
+        if (event.payload.phase === "chunk") {
+          setBookAiState((prev) => (
+            prev
+              ? { ...prev, indexStatus: "building" }
+              : { indexStatus: "building", hasSummaries: false, summariesStale: false }
+          ));
+        }
+        return;
+      }
+      handleIndexSettled();
+    }));
+    return () => {
+      disposed = true;
+      for (const stop of stops) stop();
+    };
   }, [bookId, refreshBookAiState]);
 
   const updateMessages = (updater: ChatMessage[] | ((prev: ChatMessage[]) => ChatMessage[])) => {
@@ -1793,6 +1861,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
                   sourceHash: result.sourceHash,
                   contextBudget: result.contextBudget,
                   overviewPending: result.overviewPending,
+                  indexPending: result.indexPending,
                 }
               : message
           )));
@@ -1901,10 +1970,10 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
   }, [send]);
 
   /**
-   * The book's overview finished after this answer was written without it:
-   * asks the same question again, in place, now that the overview is there.
+   * The book's overview or local text index finished after this answer was
+   * written without it: asks the same question again, in place.
    */
-  const reanswerWithOverview = useCallback((assistantId: string) => {
+  const reanswerInPlace = useCallback((assistantId: string) => {
     const assistantIndex = messagesRef.current.findIndex((message) => message.id === assistantId);
     const userMessage = assistantIndex > 0 ? messagesRef.current[assistantIndex - 1] : undefined;
     if (!userMessage || userMessage.role !== "user") return;
@@ -1924,10 +1993,12 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
     );
   }, [send]);
 
+  const reanswerWithOverview = reanswerInPlace;
+  const reanswerWithIndex = reanswerInPlace;
+
   const setSpoilerGuardEnabled = useCallback(async (enabled: boolean) => {
-    if (!spoilerSettingKey) return;
-    await saveSetting(spoilerSettingKey, enabled ? "on" : "off");
-  }, [saveSetting, spoilerSettingKey]);
+    await saveSetting("ai_spoiler_guard", enabled ? "true" : "false");
+  }, [saveSetting]);
 
   /**
    * 接着写: carries a cut-off answer on from where it stops, in place. Marked
@@ -2066,6 +2137,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
     retryWithWholeBook,
     retryFailed,
     reanswerWithOverview,
+    reanswerWithIndex,
     continueAnswer,
     swapAlias,
     reset,
