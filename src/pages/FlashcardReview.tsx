@@ -12,7 +12,7 @@
  * - `?pile=<pileKey>`（回顾板堆卡，范围新增）：只翻这一堆的词，不看是否
  *   到期 —— 堆本身就是行为触发的理由，不是到期状态。页头标题带上堆名。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
@@ -41,6 +41,13 @@ import { reviewKeyAction } from "./flashcards/review-keyboard";
 import { isCoarsePointer } from "../hooks/useCoarsePointer";
 import { RAIL_LESS_TOP_ROW, TOP_INSET } from "../utils/top-inset";
 import { platform } from "../services/platform";
+import { isNativeChromeActive, type NavItemPayload } from "../services/native-ios-chrome/core";
+import {
+  createEdgeBackGestureBridge,
+  setRouteNavBarOverride,
+  subscribeNativeNavAction,
+  type EdgeBackGestureBridge,
+} from "../services/native-ios-chrome/nav-bar";
 
 type Rating = "again" | "hard" | "good" | "easy";
 
@@ -353,10 +360,107 @@ export default function FlashcardReview() {
 
   // 左滑返回 = 页头返回按钮的触屏拼法；goBack 自带「评分提交中不退出」的闸。
   const isNarrow = useIsNarrow();
-  const { ref: swipeBackRef, pointerHandlers: swipeBackHandlers } = useEdgeSwipeBack<HTMLElement>({
+  const nativeChrome = isNativeChromeActive();
+  const goBackRef = useRef(goBack);
+  useEffect(() => {
+    goBackRef.current = goBack;
+  }, [goBack]);
+
+  const edgeBackBridgeRef = useRef<EdgeBackGestureBridge | null>(null);
+  useEffect(() => {
+    if (!nativeChrome) return;
+    const bridge = createEdgeBackGestureBridge();
+    edgeBackBridgeRef.current = bridge;
+    return () => {
+      bridge.reset();
+      if (edgeBackBridgeRef.current === bridge) {
+        edgeBackBridgeRef.current = null;
+      }
+    };
+  }, [nativeChrome]);
+
+  const handleEdgeBackFrame = useCallback(
+    (fraction: number, dragging: boolean) => {
+      edgeBackBridgeRef.current?.onFrame(fraction, dragging);
+    },
+    [],
+  );
+
+  const { ref: swipeBackRef, pointerHandlers: rawSwipeBackHandlers } = useEdgeSwipeBack<HTMLElement>({
     enabled: isNarrow,
     onBack: goBack,
+    onFrame: nativeChrome ? handleEdgeBackFrame : undefined,
   });
+
+  const swipeBackHandlers = useMemo(() => {
+    if (!nativeChrome) return rawSwipeBackHandlers;
+    return {
+      ...rawSwipeBackHandlers,
+      onPointerDown: (event: ReactPointerEvent<HTMLElement>) => {
+        if (event.pointerType === "touch") {
+          const travel = mainRef.current?.offsetWidth || window.innerWidth || 390;
+          edgeBackBridgeRef.current?.onPointerDown(event.clientX, travel, event.isTrusted);
+        }
+        rawSwipeBackHandlers.onPointerDown(event);
+      },
+      onPointerMove: (event: ReactPointerEvent<HTMLElement>) => {
+        if (event.pointerType === "touch") {
+          edgeBackBridgeRef.current?.onPointerMove(event.clientX);
+        }
+        rawSwipeBackHandlers.onPointerMove(event);
+      },
+    };
+  }, [nativeChrome, rawSwipeBackHandlers]);
+
+  const progressText = !done && queue ? `${reviewProgress.position} / ${reviewProgress.total}` : "";
+  const navTitle = t("flashcards.title");
+  const backLabel = t("common.back");
+  const progressA11yLabel = t("vocab.reviewProgressLabel", {
+    position: reviewProgress.position,
+    total: reviewProgress.total,
+  });
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    const leading: NavItemPayload[] = [
+      {
+        id: "back",
+        sfSymbol: "chevron.left",
+        accessibilityLabel: backLabel,
+        disabled: reviewSubmitting,
+      },
+    ];
+    const trailing: NavItemPayload[] = progressText
+      ? [{
+          id: "progress",
+          title: progressText,
+          disabled: true,
+          accessibilityLabel: progressA11yLabel,
+        }]
+      : [];
+    setRouteNavBarOverride("flashcards", {
+      visible: true,
+      collapsed: true,
+      title: navTitle,
+      subtitle: pileSuffix ?? undefined,
+      leading,
+      trailing,
+    });
+  }, [nativeChrome, navTitle, pileSuffix, backLabel, reviewSubmitting, progressText, progressA11yLabel]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    return () => {
+      setRouteNavBarOverride("flashcards", null);
+    };
+  }, [nativeChrome]);
+
+  useEffect(() => {
+    if (!nativeChrome) return;
+    return subscribeNativeNavAction(({ actionId }) => {
+      if (actionId === "back") goBackRef.current();
+    });
+  }, [nativeChrome]);
 
   const recordReview = useCallback(async (id: string, rating: Rating) => {
     const reviewed = await invoke<DictionaryWord>("record_vocab_review", { id, rating });
@@ -482,7 +586,14 @@ export default function FlashcardReview() {
       className="flex h-screen flex-col bg-bg-page text-text-primary outline-none"
       {...swipeBackHandlers}
     >
-      {isNarrow ? (
+      {nativeChrome ? (
+        <div className="shrink-0 pt-[var(--native-topbar-clearance,calc(var(--spacing-safe-top)+48px))]">
+          <h1 className="sr-only">
+            {t("flashcards.title")}
+            {pileSuffix ? ` · ${pileSuffix}` : ""}
+          </h1>
+        </div>
+      ) : isNarrow ? (
         <header className={`sticky top-0 z-10 flex min-h-[52px] shrink-0 items-center gap-3 border-b border-border bg-bg-surface/95 px-4 backdrop-blur ${TOP_INSET}`}>
           <button
             type="button"

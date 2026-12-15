@@ -1,8 +1,8 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { invoke } from "@tauri-apps/api/core";
-import { BarChart3, BookA, GraduationCap, Plus, Search, AiMark } from "../../components/icons.ts";
+import { BarChart3, BookA, ChevronRight, GraduationCap, Plus, Search, AiMark } from "../../components/icons.ts";
 import type { Book } from "../../hooks/useBooks";
 import type { LookupRecord } from "../../hooks/useDictionary";
 import { useOpenBook } from "../../hooks/useOpenBook";
@@ -11,9 +11,20 @@ import { useBookDifficulty } from "../../hooks/useBookDifficulty";
 import { openCommandPalette } from "../../components/library-actions";
 import TitlebarActions from "../../components/TitlebarActions";
 import GlassCircleButton from "../../components/ui/GlassCircleButton";
-import { SyncStatusCircleButton } from "../../components/SyncStatus";
+import {
+  SyncStatusCircleButton,
+  SyncStatusSheet,
+  useSyncButtonState,
+} from "../../components/SyncStatus";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import { platform } from "../../services/platform";
+import { isNativeChromeActive, type NavItemPayload } from "../../services/native-ios-chrome/core";
+import {
+  buildSyncNavItem,
+  setHomeDashboardTrailingItems,
+  subscribeNativeNavAction,
+  useNativeHomeTrailingWidth,
+} from "../../services/native-ios-chrome/nav-bar";
 import { openSettings } from "../../components/settings-open";
 import { avatarInitials } from "../../utils/avatar-initials";
 import { nameBookCover } from "../../utils/book-transition";
@@ -122,46 +133,58 @@ const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount,
   }, [refreshKey, deferRefresh]);
 
   const isNarrow = useIsNarrow();
+  const nativeChrome = isNativeChromeActive();
+  const nativeTrailingWidth = useNativeHomeTrailingWidth();
   const greeting = t(`home.greeting.${greetingFor(now.getHours())}`);
   const date = new Intl.DateTimeFormat(i18n.language, { month: "long", day: "numeric", weekday: "short" }).format(now);
+  const reserveNativeTrailing = nativeChrome && isNarrow && nativeTrailingWidth > 0;
 
   return (
     <div className="flex flex-col gap-5 pb-8 pt-3 md:pt-0">
       <header className="flex items-end justify-between gap-3 md:flex-wrap md:items-center">
-        <div className="flex min-w-0 flex-col-reverse gap-0.5 md:flex-row md:items-baseline md:gap-2.5">
+        <div
+          className="flex min-w-0 flex-1 flex-col-reverse gap-0.5 md:flex-none md:flex-row md:items-baseline md:gap-2.5"
+          style={reserveNativeTrailing ? { paddingRight: nativeTrailingWidth } : undefined}
+        >
           <h1 data-large-title className="truncate font-serif text-display font-semibold leading-tight tracking-[0.01em] text-text-primary md:text-display">
             {userName ? t("home.greeting.withName", { greeting, name: userName }) : greeting}
           </h1>
           <span className="shrink-0 text-body font-medium text-text-muted md:font-normal">{date}</span>
         </div>
         <TitlebarActions className="flex shrink-0 items-center gap-2">
-          <button
-            type="button"
-            onClick={openCommandPalette}
-            className="toolbar-search hidden w-[260px] cursor-pointer md:flex text-left text-body text-text-muted"
-          >
-            <Search size={14} className="shrink-0" />
-            <span className="flex-1 truncate">{t("palette.placeholder")}</span>
-            <kbd className="rounded border border-border bg-bg-page px-1.5 font-sans text-micro text-text-muted">
-              {platform.id === "macos" ? "⌘K" : "Ctrl K"}
-            </kbd>
-          </button>
+          {!nativeChrome && (
+            <button
+              type="button"
+              onClick={openCommandPalette}
+              className="toolbar-search hidden w-[260px] cursor-pointer md:flex text-left text-body text-text-muted"
+            >
+              <Search size={14} className="shrink-0" />
+              <span className="flex-1 truncate">{t("palette.placeholder")}</span>
+              <kbd className="rounded border border-border bg-bg-page px-1.5 font-sans text-micro text-text-muted">
+                {platform.id === "macos" ? "⌘K" : "Ctrl K"}
+              </kbd>
+            </button>
+          )}
           {isNarrow ? (
-            <>
-              <SyncStatusCircleButton />
-              <GlassCircleButton
-                data-haptic="light"
-                onClick={onImport}
-                label={t("home.import")}
-                icon={<Plus size={20} strokeWidth={2} aria-hidden="true" />}
-              />
-              <GlassCircleButton
-                data-haptic="light"
-                onClick={() => openSettings()}
-                label={t("settings.title")}
-                icon={<span aria-hidden="true" className="font-serif text-callout font-semibold leading-none">{avatarInitials(userName || t("settings.general.displayNameDefault"))}</span>}
-              />
-            </>
+            nativeChrome ? (
+              <NativeHomeNavBarSync userName={userName} onImport={onImport} />
+            ) : (
+              <>
+                <SyncStatusCircleButton />
+                <GlassCircleButton
+                  data-haptic="light"
+                  onClick={onImport}
+                  label={t("home.import")}
+                  icon={<Plus size={20} strokeWidth={2} aria-hidden="true" />}
+                />
+                <GlassCircleButton
+                  data-haptic="light"
+                  onClick={() => openSettings()}
+                  label={t("settings.title")}
+                  icon={<span aria-hidden="true" className="font-serif text-callout font-semibold leading-none">{avatarInitials(userName || t("settings.general.displayNameDefault"))}</span>}
+                />
+              </>
+            )
           ) : (
             <button
               type="button"
@@ -177,32 +200,123 @@ const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount,
 
       {book && <ContinueCard book={book} now={now} deferRefresh={deferRefresh} />}
 
-      <section aria-label={t("home.today.label")} className="grid grid-cols-3 gap-2 md:gap-3">
-        <TodayTile
-          icon={<GraduationCap size={16} />}
-          onClick={onReview}
-          title={dueForReviewCount > 0 ? t("home.today.due", { count: dueForReviewCount }) : t("home.today.noneDue")}
-          detail={dueForReviewCount > 0 ? t("home.today.dueAction") : t("home.today.noneDueDetail")}
-          accent={dueForReviewCount > 0}
-        />
-        <TodayTile
-          icon={<BarChart3 size={16} />}
-          onClick={() => onOpenFilter("stats")}
-          title={week ? weekTitle(t, week.totalSeconds) : "—"}
-          detail={week ? <WeekBars perDay={week.perDay} label={t("home.today.weekBars")} /> : null}
-        />
-        <TodayTile
-          icon={<BookA size={16} />}
-          onClick={() => onOpenFilter("vocab")}
-          title={week ? t("home.today.words", { count: week.newWords }) : "—"}
-          detail={week ? t("home.today.lookups", { count: week.lookups }) : null}
-        />
+      <section aria-label={t("home.today.label")} className="flex flex-col gap-2">
+        {nativeChrome && isNarrow && (
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-subhead font-semibold text-text-primary">
+              {t("home.today.label")}
+            </h2>
+            <button
+              type="button"
+              data-haptic="light"
+              data-native-stats-entry
+              onClick={() => onOpenFilter("stats")}
+              className="tap-44 inline-flex cursor-pointer items-center gap-0.5 text-body font-medium text-accent-text transition-opacity duration-[var(--motion-instant)] active:opacity-60"
+            >
+              <span>{t("nav.stats")}</span>
+              <ChevronRight size={14} strokeWidth={2} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        <div className="grid grid-cols-3 gap-2 md:gap-3">
+          <TodayTile
+            icon={<GraduationCap size={16} />}
+            onClick={onReview}
+            title={dueForReviewCount > 0 ? t("home.today.due", { count: dueForReviewCount }) : t("home.today.noneDue")}
+            detail={dueForReviewCount > 0 ? t("home.today.dueAction") : t("home.today.noneDueDetail")}
+            accent={dueForReviewCount > 0}
+          />
+          <TodayTile
+            icon={<BarChart3 size={16} />}
+            onClick={() => onOpenFilter("stats")}
+            title={week ? weekTitle(t, week.totalSeconds) : "—"}
+            detail={week ? <WeekBars perDay={week.perDay} label={t("home.today.weekBars")} /> : null}
+          />
+          <TodayTile
+            icon={<BookA size={16} />}
+            onClick={() => onOpenFilter("vocab")}
+            title={week ? t("home.today.words", { count: week.newWords }) : "—"}
+            detail={week ? t("home.today.lookups", { count: week.lookups }) : null}
+          />
+        </div>
       </section>
     </div>
   );
 });
 
 export default HomeDashboard;
+
+/**
+ * Headless bridge mounted only on compact iOS (`isNativeChromeActive() && isNarrow`):
+ * mirrors sync / import / avatar actions into `NativeNavBarModule`'s top-right
+ * Liquid Glass circle buttons and opens the Web sync sheet when tapped.
+ * Unmounting (or `<Activity mode="hidden">` on workspace switch) clears them.
+ */
+function NativeHomeNavBarSync({
+  userName,
+  onImport,
+}: {
+  userName: string;
+  onImport: () => void;
+}) {
+  const { t } = useTranslation();
+  const sync = useSyncButtonState();
+  const [syncSheetOpen, setSyncSheetOpen] = useState(false);
+  const onImportRef = useRef(onImport);
+
+  useEffect(() => {
+    onImportRef.current = onImport;
+  }, [onImport]);
+
+  const initials = avatarInitials(userName || t("settings.general.displayNameDefault"));
+  const importLabel = t("home.import");
+  const settingsLabel = t("settings.title");
+
+  const trailingItems = useMemo<NavItemPayload[]>(() => {
+    const items: NavItemPayload[] = [];
+    if (sync.visible) {
+      items.push(buildSyncNavItem(sync.state, sync.label));
+    }
+    items.push({
+      id: "import",
+      sfSymbol: "plus",
+      accessibilityLabel: importLabel,
+    });
+    items.push({
+      id: "avatar",
+      title: initials,
+      accessibilityLabel: settingsLabel,
+    });
+    return items;
+  }, [sync.visible, sync.state, sync.label, importLabel, initials, settingsLabel]);
+
+  useEffect(() => {
+    setHomeDashboardTrailingItems(trailingItems);
+  }, [trailingItems]);
+
+  useEffect(() => {
+    return () => {
+      setHomeDashboardTrailingItems([]);
+    };
+  }, []);
+
+  useEffect(() => {
+    return subscribeNativeNavAction(({ actionId }) => {
+      if (actionId === "sync") setSyncSheetOpen(true);
+      else if (actionId === "import") onImportRef.current();
+      else if (actionId === "avatar") openSettings();
+    });
+  }, []);
+
+  if (!sync.visible) return null;
+  return (
+    <SyncStatusSheet
+      activity={sync.activity}
+      open={syncSheetOpen}
+      onClose={() => setSyncSheetOpen(false)}
+    />
+  );
+}
 
 function weekTitle(t: (key: string, options?: Record<string, unknown>) => string, seconds: number): string {
   const { hours, minutes } = splitDuration(seconds);
