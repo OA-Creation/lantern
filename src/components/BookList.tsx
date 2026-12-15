@@ -23,6 +23,8 @@ import { wantsNewWindow } from "../utils/reader-open-mode";
 import { nameBookCover } from "../utils/book-transition";
 import { bookCoverSrc } from "../utils/book-cover";
 import Spinner from "./ui/Spinner";
+import type { ChromeRect } from "../services/native-ios-chrome/core";
+import { measureElementRect } from "../services/native-ios-chrome/menus";
 
 /** The cover, loaded lazily by address, or the title when there is none yet
  * (or it fails to load). No title when the cover shows a state of its own. */
@@ -72,22 +74,30 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
     x: number;
     y: number;
     book: Book;
+    anchorRect?: ChromeRect;
   } | null>(null);
   const [editBook, setEditBook] = useState<Book | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Book | null>(null);
   const [indexBookId, setIndexBookId] = useState<string | null>(null);
 
-  const handleContextMenu = (e: React.MouseEvent, book: Book) => {
+  const handleContextMenu = (e: React.MouseEvent<HTMLElement>, book: Book) => {
     e.preventDefault();
-    setContextMenu({ x: e.clientX, y: e.clientY, book });
+    const anchorRect = measureElementRect(
+      e.currentTarget.querySelector<HTMLElement>("[data-book-cover]"),
+      { x: e.clientX, y: e.clientY },
+    );
+    setContextMenu({ x: e.clientX, y: e.clientY, book, anchorRect });
   };
 
   // The finger's spelling of the same gesture. Without it the nine actions in
   // `BookContextMenu` have no entry point at all on a phone.
   const longPressBook = useRef<Book | null>(null);
+  const longPressCover = useRef<HTMLElement | null>(null);
   const longPress = useLongPress((x, y) => {
     const book = longPressBook.current;
-    if (book) setContextMenu({ x, y, book });
+    if (!book) return;
+    const anchorRect = measureElementRect(longPressCover.current, { x, y });
+    setContextMenu({ x, y, book, anchorRect });
   });
 
   // An unavailable book still opens: the reader owns the iCloud download and
@@ -125,7 +135,11 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
             onClick={(event) => clickBook(event, book)}
             onContextMenu={(e) => handleContextMenu(e, book)}
             {...longPress}
-            onPointerDown={(e) => { longPressBook.current = book; longPress.onPointerDown(e); }}
+            onPointerDown={(e) => {
+              longPressBook.current = book;
+              longPressCover.current = e.currentTarget.querySelector<HTMLElement>("[data-book-cover]");
+              longPress.onPointerDown(e);
+            }}
             data-press="none"
             data-haptic={book.file_missing || isPendingPreparation(book) ? undefined : "light"}
             data-located={book.id === locatedBookId ? "" : undefined}
@@ -243,6 +257,10 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
           y={contextMenu.y}
           bookId={contextMenu.book.id}
           bookStatus={contextMenu.book.status}
+          anchorRect={contextMenu.anchorRect}
+          coverPath={contextMenu.book.cover_thumb ?? contextMenu.book.cover_data ?? null}
+          bookTitle={contextMenu.book.title}
+          bookAuthor={contextMenu.book.author}
           activeCollectionId={activeCollectionId}
           onClose={() => setContextMenu(null)}
           onOpenInNewWindow={() => {

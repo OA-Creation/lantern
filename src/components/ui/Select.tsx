@@ -1,9 +1,16 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Presence } from "../presence";
 import { Check, ChevronDown } from "../icons.ts";
 import OptionMenu, { type OptionMenuItem } from "./OptionMenu";
 import BottomSheet from "./BottomSheet";
 import { useCoarsePointer } from "../../hooks/useCoarsePointer";
+import {
+  buildSelectMenuNodes,
+  isSimpleNativeSelect,
+  measureElementRect,
+  presentNativeContextMenu,
+  shouldUseNativeMenus,
+} from "../../services/native-ios-chrome/menus";
 
 interface SelectProps {
   label?: string;
@@ -23,12 +30,21 @@ interface SelectProps {
 
 export default function Select({ label, value, onChange, options, className = "", placeholder = "", variant = "field", menuMinWidth }: SelectProps) {
   const [open, setOpen] = useState(false);
+  const [nativeOpen, setNativeOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const close = useCallback(() => setOpen(false), []);
   // Presentation follows the input device, not the window width — a mouse-driven
   // window narrowed to phone width keeps the dropdown, and a large iPad under a
   // finger gets the sheet. See docs/impls/archive/mobile-settings-mockup.html "sheet".
   const isTouch = useCoarsePointer();
+  const useNativeMenu = shouldUseNativeMenus() && isSimpleNativeSelect(options);
 
   const selected = options.find((o) => o.value === value);
   const select = useCallback(
@@ -38,6 +54,25 @@ export default function Select({ label, value, onChange, options, className = ""
     },
     [onChange, close],
   );
+
+  const handleTriggerClick = useCallback(() => {
+    if (useNativeMenu) {
+      if (nativeOpen) return;
+      const { nodes, valueById } = buildSelectMenuNodes(options, value);
+      if (nodes.length === 0) return;
+      const anchorRect = measureElementRect(buttonRef.current);
+      setNativeOpen(true);
+      void presentNativeContextMenu({ anchorRect, nodes }).then((result) => {
+        if (!mountedRef.current) return;
+        setNativeOpen(false);
+        if (result.actionId !== null && valueById.has(result.actionId)) {
+          onChange(valueById.get(result.actionId)!);
+        }
+      });
+      return;
+    }
+    setOpen((v) => !v);
+  }, [nativeOpen, onChange, options, useNativeMenu, value]);
 
   return (
     <div className={`relative ${className}`}>
@@ -49,7 +84,7 @@ export default function Select({ label, value, onChange, options, className = ""
       <button
         ref={buttonRef}
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={handleTriggerClick}
         className={
           variant === "toolbar"
             ? "toolbar-search w-full justify-between text-body font-medium text-text-primary cursor-pointer"
@@ -57,10 +92,10 @@ export default function Select({ label, value, onChange, options, className = ""
         }
       >
         <span className="min-w-0 truncate text-left">{selected?.label ?? placeholder}</span>
-        <ChevronDown size={16} className={`shrink-0 text-text-muted transition-transform duration-[var(--motion-instant)] motion-reduce:transition-none ${open ? "rotate-180" : ""}`} />
+        <ChevronDown size={16} className={`shrink-0 text-text-muted transition-transform duration-[var(--motion-instant)] motion-reduce:transition-none ${open || nativeOpen ? "rotate-180" : ""}`} />
       </button>
 
-      {isTouch ? (
+      {useNativeMenu ? null : isTouch ? (
         <BottomSheet open={open} onClose={close} title={label || placeholder || undefined}>
           {options.map((item, index) => {
             const isActive = item.value === value;

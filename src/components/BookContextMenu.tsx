@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Presence } from "./presence";
+import { Presence, usePresenceState } from "./presence";
 import {
   AppWindow,
   ArrowUpDown,
@@ -18,7 +18,7 @@ import {
   Check,
 } from "./icons.ts";
 import { invoke } from "@tauri-apps/api/core";
-import { useCollections } from "../hooks/useCollections";
+import { useCollections, type Collection } from "../hooks/useCollections";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { useTranslation } from "react-i18next";
 import { deriveBookIndexState, type BookIndexState, type IndexDetails } from "./index-state";
@@ -26,6 +26,14 @@ import { anchorTransformOrigin } from "./motion";
 import { isPaletteRowActivation } from "./command-palette/palette-model";
 import { platform } from "../services/platform";
 import { prepareWholeBookLabel } from "../hooks/useShelfAutoStatus";
+import type { ChromeRect } from "../services/native-ios-chrome/core";
+import {
+  buildBookContextMenuNodes,
+  dispatchBookContextMenuAction,
+  presentNativeContextMenu,
+  promptNewCollectionName,
+  shouldUseNativeMenus,
+} from "../services/native-ios-chrome/menus";
 
 /** Fixed width of the collections submenu — it is set on the element too. */
 const SUBMENU_WIDTH = 200;
@@ -38,6 +46,12 @@ interface BookContextMenuProps {
   y: number;
   bookId: string;
   bookStatus: string;
+  /** Static viewport rect of the book cover for native iOS lift preview. */
+  anchorRect?: ChromeRect;
+  /** Local cover path or data URI for native iOS P5-1 cover lift preview. */
+  coverPath?: string | null;
+  bookTitle?: string;
+  bookAuthor?: string;
   activeCollectionId?: string;
   onClose: () => void;
   /** Shown only where a second window can exist. */
@@ -65,6 +79,10 @@ export default function BookContextMenu({
   y,
   bookId,
   bookStatus,
+  anchorRect,
+  coverPath,
+  bookTitle,
+  bookAuthor,
   activeCollectionId,
   onClose,
   onOpenInNewWindow,
@@ -85,6 +103,8 @@ export default function BookContextMenu({
   const [creatingNew, setCreatingNew] = useState(false);
   const { collections, create, addBook, removeBook } = useCollections();
   const { t, i18n } = useTranslation();
+  const useNative = shouldUseNativeMenus();
+  const presenceState = usePresenceState();
   // A finger has no hover, so the collections row cannot be a hover trigger on
   // a phone — and it cannot be *both* either: WebKit's post-tap compatibility
   // burst fires `mouseover` and `click` at the same element, so a row that
@@ -115,6 +135,7 @@ export default function BookContextMenu({
   }, [bookId]);
 
   useEffect(() => {
+    if (useNative) return;
     // `pointerdown`, not `mousedown`, and the difference is the whole gesture
     // on a phone. This menu opens from a long press while the finger is still
     // down; the press ends with a `touchend`, and WebKit answers that with a
@@ -139,7 +160,7 @@ export default function BookContextMenu({
       document.removeEventListener("pointerdown", handlePressOutside);
       document.removeEventListener("keydown", handleEscape);
     };
-  }, [onClose]);
+  }, [onClose, useNative]);
 
   // Clamp main menu position to viewport, then grow it out of the cursor.
   // Layout size rather than the rendered rect: the menu is mid-scale on the
@@ -169,6 +190,177 @@ export default function BookContextMenu({
       : bookStatus === "finished"
         ? t("bookMenu.finished")
         : t("bookMenu.notStarted");
+
+  const nativeDepsRef = useRef({
+    x,
+    y,
+    bookId,
+    bookStatus,
+    statusLabel,
+    anchorRect,
+    coverPath,
+    bookTitle,
+    bookAuthor,
+    activeCollectionId,
+    collections,
+    indexState,
+    t,
+    language: i18n.language,
+    onClose,
+    onOpenInNewWindow,
+    onViewDetails,
+    onPrepareWholeBook,
+    onMarkFinished,
+    onMarkReading,
+    onMarkUnread,
+    onEditInfo,
+    onManageIndex,
+    onDelete,
+    onBooksChanged,
+    onArrange,
+    create,
+    addBook,
+    removeBook,
+  });
+  useLayoutEffect(() => {
+    nativeDepsRef.current = {
+      x,
+      y,
+      bookId,
+      bookStatus,
+      statusLabel,
+      anchorRect,
+      coverPath,
+      bookTitle,
+      bookAuthor,
+      activeCollectionId,
+      collections,
+      indexState,
+      t,
+      language: i18n.language,
+      onClose,
+      onOpenInNewWindow,
+      onViewDetails,
+      onPrepareWholeBook,
+      onMarkFinished,
+      onMarkReading,
+      onMarkUnread,
+      onEditInfo,
+      onManageIndex,
+      onDelete,
+      onBooksChanged,
+      onArrange,
+      create,
+      addBook,
+      removeBook,
+    };
+  });
+
+  useEffect(() => {
+    if (!useNative || presenceState === "closing") return;
+    let disposed = false;
+
+    void (async () => {
+      const current = nativeDepsRef.current;
+      let activeCollections = current.collections;
+      if (activeCollections.length === 0) {
+        try {
+          activeCollections = await invoke<Collection[]>("list_collections");
+        } catch {
+          activeCollections = [];
+        }
+      }
+      if (disposed) return;
+
+      const nodes = buildBookContextMenuNodes({
+        bookStatus: current.bookStatus,
+        statusLabel: current.statusLabel,
+        collections: activeCollections,
+        activeCollectionId: current.activeCollectionId,
+        hasOpenInNewWindow: Boolean(platform.hasWindow && current.onOpenInNewWindow),
+        hasPrepareWholeBook: Boolean(current.onPrepareWholeBook),
+        hasArrange: Boolean(current.onArrange),
+        hasEmbeddingIndex: platform.hasEmbeddingIndex,
+        labels: {
+          openInNewWindow: current.t("bookMenu.openInNewWindow"),
+          viewDetails: current.t("bookMenu.viewDetails"),
+          prepareWholeBook: current.onPrepareWholeBook
+            ? prepareWholeBookLabel(current.t, current.language)
+            : undefined,
+          arrange: current.t("bookMenu.arrange"),
+          currentlyReading: current.t("bookMenu.currentlyReading"),
+          markFinished: current.t("bookMenu.markFinished"),
+          markUnread: current.t("bookMenu.markUnread"),
+          editInfo: current.t("bookMenu.editInfo"),
+          aiIndex: current.indexState
+            ? current.t("bookMenu.aiIndexWithState", {
+                state: current.t(`indexManager.stateShort.${current.indexState}`),
+              })
+            : current.t("bookMenu.aiIndex"),
+          addToCollection: current.t("bookMenu.addToCollection"),
+          noCollections: current.t("bookMenu.noCollections"),
+          newCollection: current.t("bookMenu.newCollection"),
+          removeFromCollection: current.t("bookMenu.removeFromCollection"),
+          deleteBook: current.t("bookMenu.deleteBook"),
+        },
+      });
+
+      const result = await presentNativeContextMenu({
+        anchorRect: current.anchorRect ?? { x: current.x, y: current.y, width: 1, height: 1 },
+        coverPath: current.coverPath ?? null,
+        title: current.bookTitle,
+        author: current.bookAuthor,
+        nodes,
+      });
+      if (disposed) return;
+
+      const latest = nativeDepsRef.current;
+      await dispatchBookContextMenuAction(result.actionId, {
+        onClose: latest.onClose,
+        onOpenInNewWindow: latest.onOpenInNewWindow,
+        onViewDetails: latest.onViewDetails,
+        onPrepareWholeBook: latest.onPrepareWholeBook,
+        onArrange: latest.onArrange,
+        onMarkReading: latest.onMarkReading,
+        onMarkFinished: latest.onMarkFinished,
+        onMarkUnread: latest.onMarkUnread,
+        onEditInfo: latest.onEditInfo,
+        onManageIndex: latest.onManageIndex,
+        onAddToCollection: async (collectionId) => {
+          await latest.addBook(collectionId, latest.bookId);
+          latest.onBooksChanged?.();
+          latest.onClose();
+        },
+        onCreateCollection: async (name) => {
+          const collection = await latest.create(name);
+          await latest.addBook(collection.id, latest.bookId);
+          latest.onBooksChanged?.();
+          latest.onClose();
+        },
+        onRemoveFromCollection: async () => {
+          if (!latest.activeCollectionId) {
+            latest.onClose();
+            return;
+          }
+          await latest.removeBook(latest.activeCollectionId, latest.bookId);
+          latest.onBooksChanged?.();
+          latest.onClose();
+        },
+        onDelete: latest.onDelete,
+        promptNewCollection: () =>
+          promptNewCollectionName({
+            title: latest.t("bookMenu.newCollection"),
+            placeholder: latest.t("bookMenu.collectionPlaceholder"),
+            cancel: latest.t("common.cancel"),
+            confirm: latest.t("common.confirm"),
+          }),
+      });
+    })();
+
+    return () => {
+      disposed = true;
+    };
+  }, [useNative, presenceState, bookId, x, y]);
 
   const handleAddToCollection = async (collectionId: string) => {
     await addBook(collectionId, bookId);
@@ -222,6 +414,8 @@ export default function BookContextMenu({
       transformOrigin: opensLeft ? "right top" : "left top",
     });
   }, [showCollections, x, y]);
+
+  if (useNative) return null;
 
   return (
     <>
