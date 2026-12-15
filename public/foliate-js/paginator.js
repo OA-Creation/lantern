@@ -24,13 +24,68 @@ export const shouldBlockReflowPinch = ({ coarsePointer, touchCount = 0, isGestur
 // LANTERN: Declare allowed touch-pan axis via CSS `touch-action` so `touchmove`
 // binds `{ passive: true }` in both scrolled and paginated flows without
 // calling `preventDefault()` on the compositor hot path:
-// - horizontal paginated: `pan-y` (JS owns horizontal drag; browser yields X)
+// - horizontal paginated: `pan-y` (JS owns horizontal drag; browser yields X),
+//   or `pan-x` when experimental native CSS `scroll-snap` owns horizontal drag
 // - vertical paginated: `pan-x` (JS owns vertical drag; browser yields Y)
 // - scrolled: `pan-x pan-y` on coarse pointers (native scroll + wide tables,
 //   pinch-zoom blocked), or empty (`auto`) on fine pointers.
-export const resolvePaginatorTouchAction = ({ scrolled = false, vertical = false, coarsePointer = false } = {}) => {
-    if (!scrolled) return vertical ? 'pan-x' : 'pan-y'
+export const resolvePaginatorTouchAction = ({ scrolled = false, vertical = false, coarsePointer = false, scrollSnap = false } = {}) => {
+    if (!scrolled) {
+        if (vertical) return 'pan-x'
+        return scrollSnap ? 'pan-x' : 'pan-y'
+    }
     return coarsePointer ? 'pan-x pan-y' : ''
+}
+
+// LANTERN: Experimental M1 Day 5 native CSS `scroll-snap` 120Hz horizontal
+// pagination prototype (default OFF, gated on mobile via `scroll-snap` attr).
+// Automatically falls back to the existing compositor paginator for unsupported
+// combinations: scrolled flow, vertical writing, RTL, `turn-style="curl"`,
+// `!animated`, or `prefers-reduced-motion: reduce`.
+export const shouldUseNativeScrollSnap = ({
+    enabled = false,
+    scrolled = false,
+    vertical = false,
+    rtl = false,
+    animated = true,
+    turnStyle = 'cover',
+    reducedMotion = false,
+} = {}) => {
+    if (!enabled) return false
+    if (scrolled || vertical || rtl) return false
+    if (!animated || reducedMotion) return false
+    if (turnStyle === 'curl') return false
+    return true
+}
+
+export const resolveScrollSnapSettlement = ({
+    scrollLeft = 0,
+    stride = 0,
+    pages = 0,
+    hasPrev = false,
+    hasNext = false,
+} = {}) => {
+    const safeStride = Number.isFinite(stride) && stride > 0 ? Math.trunc(stride) : 0
+    const safePages = Number.isFinite(pages) && pages > 0 ? Math.trunc(pages) : 0
+    if (!(safeStride > 0) || safePages <= 2) {
+        return { action: 'stay', page: 1, offset: safeStride, aligned: true }
+    }
+    const rawScroll = Number.isFinite(scrollLeft) ? scrollLeft : 0
+    const rawPage = Math.round(rawScroll / safeStride)
+    const lastContentPage = safePages - 2
+    if (rawPage <= 0) {
+        if (hasPrev) return { action: 'prev-section', page: 0, offset: 0, aligned: true }
+        const offset = safeStride
+        return { action: 'clamp', page: 1, offset, aligned: Math.abs(rawScroll - offset) <= 0.5 }
+    }
+    if (rawPage >= safePages - 1) {
+        if (hasNext) return { action: 'next-section', page: safePages - 1, offset: (safePages - 1) * safeStride, aligned: true }
+        const offset = lastContentPage * safeStride
+        return { action: 'clamp', page: lastContentPage, offset, aligned: Math.abs(rawScroll - offset) <= 0.5 }
+    }
+    const page = Math.max(1, Math.min(lastContentPage, rawPage))
+    const offset = page * safeStride
+    return { action: 'page', page, offset, aligned: Math.abs(rawScroll - offset) <= 0.5 }
 }
 
 // LANTERN: a loaded section always occupies at least one page, even when its
@@ -1620,7 +1675,7 @@ export class Paginator extends HTMLElement {
     static observedAttributes = [
         'flow', 'gap', 'margin',
         'max-inline-size', 'max-block-size', 'max-column-count',
-        'resize-dragging', 'turn-style',
+        'resize-dragging', 'turn-style', 'scroll-snap', 'animated',
     ]
     #root = this.attachShadow({ mode: 'closed' })
     #resizeTimeout = 0
@@ -1630,6 +1685,15 @@ export class Paginator extends HTMLElement {
     #pendingDragOffset = null
     #lockedStride = 0
     #programmaticScroll = false
+    #scrollSnapActive = false
+    #snapTrack = null
+    #snapTrackKey = ''
+    #snapSettleTimer = 0
+    #snapTouchActive = false
+    #snapScrollDirty = false
+    #snapProgrammaticAnim = false
+    #snapExpectedOffset = null
+    #snapIgnoreUntil = -Infinity
     #pendingAfterScrollRaf = 0
     #pendingAfterScrollReason = null
     #sectionSrc = null
@@ -1866,6 +1930,52 @@ export class Paginator extends HTMLElement {
         :host([flow="scrolled"]) #container {
             overflow: auto;
             -webkit-overflow-scrolling: touch;
+        }
+        :host([data-scroll-snap-active]) #top,
+        :host([data-scroll-snap-active]) #top #container {
+            touch-action: pan-x;
+        }
+        :host([data-scroll-snap-active]) #container {
+            position: relative;
+            overflow-x: auto;
+            overflow-y: hidden;
+            scroll-snap-type: x mandatory;
+            -webkit-overflow-scrolling: touch;
+            overscroll-behavior-x: none;
+            scrollbar-width: none;
+            -ms-overflow-style: none;
+        }
+        :host([data-scroll-snap-active]) #container::-webkit-scrollbar {
+            display: none;
+            width: 0;
+            height: 0;
+        }
+        :host([data-scroll-snap-active][data-scroll-snap-selecting]) #container {
+            overflow-x: hidden;
+            scroll-snap-type: none;
+        }
+        #snap-track {
+            display: none;
+        }
+        :host([data-scroll-snap-active]) #snap-track {
+            position: absolute;
+            top: 0;
+            left: 0;
+            height: 100%;
+            display: flex;
+            flex-direction: row;
+            pointer-events: none;
+            z-index: 0;
+            contain: layout style;
+        }
+        .lantern-snap-slot {
+            flex: 0 0 auto;
+            height: 100%;
+            pointer-events: none;
+        }
+        .lantern-snap-slot[data-snap="1"] {
+            scroll-snap-align: start;
+            scroll-snap-stop: always;
         }
         #seam-shadow {
             position: absolute;
@@ -2241,9 +2351,16 @@ export class Paginator extends HTMLElement {
         this.#observer.observe(this.#containerWrap)
         this.#container.addEventListener('scroll', () => {
             this.dispatchEvent(new Event('scroll'))
+            if (this.#isScrollSnapActive()) {
+                this.#onNativeScrollSnapScroll()
+                return
+            }
             if (!this.scrolled && !this.#programmaticScroll && !this.#locked && !this.#settleScrollAnim && !this.#touchScrolled) {
                 this.#healMisalignedScroll()
             }
+        })
+        this.#container.addEventListener('scrollend', () => {
+            if (this.#isScrollSnapActive()) this.#onNativeScrollSnapScrollEnd()
         })
         this.#container.addEventListener('scroll', debounce(() => {
             if (this.scrolled) {
@@ -2318,10 +2435,14 @@ export class Paginator extends HTMLElement {
             doc.addEventListener('keyup', () => isKeyboardSelecting = false)
             doc.addEventListener('selectionchange', () => {
                 if (this.scrolled) return
+                const sel = doc.getSelection()
+                if (this.#isScrollSnapActive()) {
+                    const hasRange = Boolean(sel && !sel.isCollapsed && sel.type === 'Range')
+                    this.toggleAttribute('data-scroll-snap-selecting', hasRange)
+                }
                 const range = this.#lastVisibleRange
                 if (!range) return
-                const sel = doc.getSelection()
-                if (!sel.rangeCount) return
+                if (!sel?.rangeCount) return
                 if (isPointerSelecting && sel.type === 'Range')
                     checkPointerSelection(range, sel)
                 else if (isKeyboardSelecting) {
@@ -2349,7 +2470,190 @@ export class Paginator extends HTMLElement {
         const raw = this.getAttribute('turn-style')
         return raw && raw in PAGE_TURN_PROFILES ? raw : 'cover'
     }
+    #isScrollSnapActive() {
+        return shouldUseNativeScrollSnap({
+            enabled: this.hasAttribute('scroll-snap'),
+            scrolled: this.scrolled,
+            vertical: this.#vertical,
+            rtl: this.#rtl,
+            animated: this.hasAttribute('animated'),
+            turnStyle: this.#turnStyle,
+            reducedMotion: Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches),
+        })
+    }
+    #clearSnapSettleTimer() {
+        if (this.#snapSettleTimer) {
+            clearTimeout(this.#snapSettleTimer)
+            this.#snapSettleTimer = 0
+        }
+    }
+    #teardownSnapTrack() {
+        this.#clearSnapSettleTimer()
+        this.#snapTouchActive = false
+        this.#snapScrollDirty = false
+        this.#snapProgrammaticAnim = false
+        this.#snapExpectedOffset = null
+        this.#snapIgnoreUntil = -Infinity
+        this.#snapTrackKey = ''
+        if (this.#snapTrack) {
+            this.#snapTrack.remove()
+            this.#snapTrack = null
+        }
+    }
+    #syncSnapTrack() {
+        if (!this.#isScrollSnapActive() || !this.#view || !(this.size > 0)) {
+            this.#teardownSnapTrack()
+            return
+        }
+        const stride = Math.trunc(this.size)
+        const pages = Math.max(0, this.pages)
+        if (!(stride > 0) || pages <= 0) {
+            this.#teardownSnapTrack()
+            return
+        }
+        const hasPrev = this.#adjacentIndex(-1) != null
+        const hasNext = this.#adjacentIndex(1) != null
+        const key = `${stride}:${pages}:${hasPrev ? 1 : 0}:${hasNext ? 1 : 0}`
+        if (key === this.#snapTrackKey && this.#snapTrack?.parentNode === this.#container) return
+        let track = this.#snapTrack
+        if (!track) {
+            track = document.createElement('div')
+            track.id = 'snap-track'
+            track.setAttribute('aria-hidden', 'true')
+            this.#snapTrack = track
+        }
+        if (track.parentNode !== this.#container) {
+            this.#container.prepend(track)
+        }
+        track.style.width = `${pages * stride}px`
+        const existing = track.children
+        if (existing.length === pages) {
+            for (let i = 0; i < pages; i++) {
+                const slot = existing[i]
+                slot.style.width = `${stride}px`
+                const snappable = (i > 0 && i < pages - 1) || (i === 0 && hasPrev) || (i === pages - 1 && hasNext)
+                slot.setAttribute('data-snap', snappable ? '1' : '0')
+            }
+        } else {
+            const frag = document.createDocumentFragment()
+            for (let i = 0; i < pages; i++) {
+                const slot = document.createElement('div')
+                slot.className = 'lantern-snap-slot'
+                slot.style.width = `${stride}px`
+                const snappable = (i > 0 && i < pages - 1) || (i === 0 && hasPrev) || (i === pages - 1 && hasNext)
+                slot.setAttribute('data-snap', snappable ? '1' : '0')
+                frag.append(slot)
+            }
+            track.replaceChildren(frag)
+        }
+        this.#snapTrackKey = key
+    }
+    #syncScrollSnapMode() {
+        const active = this.#isScrollSnapActive()
+        const changed = active !== this.#scrollSnapActive
+        this.#scrollSnapActive = active
+        this.toggleAttribute('data-scroll-snap-active', active)
+        if (!active) {
+            this.removeAttribute('data-scroll-snap-selecting')
+            this.#teardownSnapTrack()
+            if (!this.scrolled && this.#lockedStride > 0 && this.#container) {
+                this.#container.style.overflowX = 'hidden'
+            }
+        } else {
+            if (this.#container) this.#container.style.overflowX = ''
+            this.#teardownCoverMirror()
+            this.#syncSnapTrack()
+        }
+        if (changed) {
+            this.#syncTouchAction()
+            if (!active && this.#needsCoverMirror() && !this.scrolled) {
+                this.#coverDirty = true
+                this.#scheduleCoverSync()
+            }
+            if (this.#view?.element) {
+                this.#view.element.style.willChange = !this.scrolled && !active && this.#coarsePointer() ? 'transform' : ''
+            }
+        }
+    }
+    #onNativeScrollSnapScroll() {
+        if (this.#programmaticScroll || this.#snapProgrammaticAnim || this.#locked || !this.#view) return
+        const curScroll = this.#container.scrollLeft
+        if (
+            this.#snapExpectedOffset !== null
+            && performance.now() < this.#snapIgnoreUntil
+            && Math.abs(curScroll - this.#snapExpectedOffset) <= 1
+        ) {
+            return
+        }
+        this.#snapExpectedOffset = null
+        this.#snapScrollDirty = true
+        if (this.#snapTouchActive) return
+        this.#clearSnapSettleTimer()
+        const stride = this.size
+        const nearBoundary = stride > 0 && Math.abs(curScroll - Math.round(curScroll / stride) * stride) <= 1
+        const delay = nearBoundary ? 80 : 140
+        this.#snapSettleTimer = setTimeout(() => {
+            this.#snapSettleTimer = 0
+            this.#onNativeScrollSnapSettled()
+        }, delay)
+    }
+    #onNativeScrollSnapScrollEnd() {
+        if (this.#snapProgrammaticAnim || this.#locked) return
+        const curScroll = this.#container.scrollLeft
+        if (
+            this.#snapExpectedOffset !== null
+            && performance.now() < this.#snapIgnoreUntil
+            && Math.abs(curScroll - this.#snapExpectedOffset) <= 1
+        ) {
+            this.#snapExpectedOffset = null
+            this.#snapScrollDirty = false
+            this.#clearSnapSettleTimer()
+            return
+        }
+        this.#clearSnapSettleTimer()
+        if (!this.#snapTouchActive) this.#onNativeScrollSnapSettled()
+    }
+    #onNativeScrollSnapSettled() {
+        this.#clearSnapSettleTimer()
+        this.#snapScrollDirty = false
+        if (!this.#isScrollSnapActive() || !this.#view || this.#locked || this.#snapProgrammaticAnim) return
+        const stride = this.size
+        const pages = this.pages
+        if (!(stride > 0) || !(pages > 0)) return
+        const res = resolveScrollSnapSettlement({
+            scrollLeft: this.#container.scrollLeft,
+            stride,
+            pages,
+            hasPrev: this.#adjacentIndex(-1) != null,
+            hasNext: this.#adjacentIndex(1) != null,
+        })
+        if (res.action === 'prev-section' || res.action === 'next-section') {
+            const dir = res.action === 'prev-section' ? -1 : 1
+            const nextIndex = this.#adjacentIndex(dir)
+            if (nextIndex == null) return
+            void this.#turnQueue.run(async () => {
+                this.#locked = true
+                try {
+                    await this.#goTo({
+                        index: nextIndex,
+                        anchor: dir < 0 ? () => 1 : () => 0,
+                    })
+                } finally {
+                    this.#locked = false
+                }
+            })
+            return
+        }
+        if (res.action === 'clamp' || !res.aligned) {
+            this.#writeScrollOffset(res.offset)
+        }
+        this.#scrollBounds = [res.offset, this.atStart ? 0 : stride, this.atEnd ? 0 : stride]
+        if (this.#lastRelocate?.page !== res.page || this.#lastRelocate?.index !== this.#index) {
+            this.#scheduleAfterScroll('snap')
+        }
+    }
     #needsCoverMirror() {
+        if (this.#isScrollSnapActive()) return false
         const style = this.#turnStyle
         return style === 'cover' || style === 'curl'
     }
@@ -2512,6 +2816,7 @@ export class Paginator extends HTMLElement {
             scrolled: this.scrolled,
             vertical: this.#vertical,
             coarsePointer: isCoarseTouchPointer(),
+            scrollSnap: this.#isScrollSnapActive(),
         })
         const targets = doc ? [doc] : this.#touchMoveDocs
         for (const target of targets) {
@@ -2985,17 +3290,31 @@ export class Paginator extends HTMLElement {
         switch (name) {
             case 'flow':
                 this.#syncTouchAction()
+                this.#syncScrollSnapMode()
                 this.render()
                 break
             case 'turn-style':
                 this.#settleScrollAnim?.()
                 this.#clearDragTransform()
+                this.#syncScrollSnapMode()
                 if (this.#turnStyle !== 'curl') this.#teardownCurlBleedMirror()
                 if (this.#needsCoverMirror()) {
                     this.#coverDirty = true
                     this.#scheduleCoverSync()
                 }
                 else this.#teardownCoverMirror()
+                break
+            case 'scroll-snap':
+                this.#settleScrollAnim?.()
+                this.#clearDragTransform()
+                this.#syncScrollSnapMode()
+                break
+            case 'animated':
+                if (this.hasAttribute('scroll-snap') || this.#scrollSnapActive) {
+                    this.#settleScrollAnim?.()
+                    this.#clearDragTransform()
+                    this.#syncScrollSnapMode()
+                }
                 break
             case 'gap':
             case 'margin':
@@ -3046,6 +3365,7 @@ export class Paginator extends HTMLElement {
         this.#view = new View({
             container: this,
             onExpand: () => {
+                this.#syncSnapTrack()
                 this.#scrollToAnchor(this.#anchor)
                 if (this.#needsCoverMirror() && !this.scrolled) {
                     this.#coverDirty = true
@@ -3082,6 +3402,7 @@ export class Paginator extends HTMLElement {
         const flow = this.getAttribute('flow')
         if (flow === 'scrolled') {
             this.#lockedStride = 0
+            this.#syncScrollSnapMode()
             this.#container.style.width = ''
             this.#container.style.height = ''
             this.#container.style.marginInline = ''
@@ -3126,9 +3447,10 @@ export class Paginator extends HTMLElement {
             this.#container.style.width = `${width}px`
             this.#container.style.height = `${height}px`
             this.#container.style.marginInline = 'auto'
-            this.#container.style.overflowX = 'hidden'
+            this.#container.style.overflowX = this.#isScrollSnapActive() ? '' : 'hidden'
             this.#container.style.overflowY = 'hidden'
             this.#syncOverlayLayerBoxes(width, height)
+            this.#syncScrollSnapMode()
         } else {
             this.#lockedStride = 0
         }
@@ -3236,6 +3558,10 @@ export class Paginator extends HTMLElement {
         if (!element) return
         const target = !this.scrolled && Number.isFinite(offset) ? Math.round(offset) : offset
         this.#programmaticScroll = true
+        if (this.#isScrollSnapActive()) {
+            this.#snapExpectedOffset = target
+            this.#snapIgnoreUntil = performance.now() + 250
+        }
         element[this.scrollProp] = target
         this.#programmaticScroll = false
     }
@@ -3259,6 +3585,10 @@ export class Paginator extends HTMLElement {
     // container onto the exact nearest valid integer page boundary.
     snapToAlignedPage({ emitRelocate = false } = {}) {
         if (this.scrolled || !this.#view) return false
+        this.#clearSnapSettleTimer()
+        this.#snapTouchActive = false
+        this.#snapScrollDirty = false
+        this.removeAttribute('data-scroll-snap-selecting')
         const hadActiveAnim = Boolean(this.#settleScrollAnim)
         const hadDrag = this.#touchScrolled || this.#dragOffset !== 0 || this.#pendingDragOffset !== null
         this.#touchScrolled = false
@@ -3314,7 +3644,7 @@ export class Paginator extends HTMLElement {
             // tiles exactly when the finger started moving; Readest fixed the
             // same intermittent first-frame stutter on iPhone this way
             // (readest#4768).
-            moved.style.willChange = !this.scrolled && this.#coarsePointer() ? 'transform' : ''
+            moved.style.willChange = !this.scrolled && !this.#isScrollSnapActive() && this.#coarsePointer() ? 'transform' : ''
         }
         if (this.#container) {
             this.#container.style.filter = ''
@@ -3749,6 +4079,26 @@ export class Paginator extends HTMLElement {
         if (!touch) return
         const sel = this.#view?.document?.getSelection?.()
         const selecting = Boolean(sel && !sel.isCollapsed)
+        if (this.#isScrollSnapActive()) {
+            this.#settleScrollAnim?.()
+            this.#clearSnapSettleTimer()
+            this.#snapTouchActive = true
+            this.#snapExpectedOffset = null
+            this.#touchState = {
+                id: touch.identifier,
+                startX: touch.screenX,
+                startY: touch.screenY,
+                x: touch.screenX, y: touch.screenY,
+                t: e.timeStamp,
+                vx: 0, vy: 0,
+                axisLock: null,
+                selecting,
+                pinched: isViewportZoomed(globalThis.visualViewport?.scale),
+                startPage: this.page,
+                scrollSnap: true,
+            }
+            return
+        }
         const inIframe = Boolean(this.#view?.document && e.target?.ownerDocument === this.#view.document)
         const metrics = !this.scrolled ? this.#updateSheetMetrics() : null
         const topRect = !this.scrolled && !inIframe && this.#top?.getBoundingClientRect
@@ -3808,6 +4158,10 @@ export class Paginator extends HTMLElement {
             }
             return
         }
+        // LANTERN: when experimental CSS `scroll-snap` is active, the browser's
+        // UI-process compositor drives horizontal scrolling at 120Hz directly;
+        // JS performs zero per-frame touchmove work.
+        if (this.#isScrollSnapActive()) return
         // LANTERN: non-slide animations (cover/book/vertical/fade/none) are
         // driven by `useReaderInteractions`'s swipe tracker + `page-turn-transition`;
         // running paginator drag on top of them causes double turns and fighting
@@ -3862,6 +4216,21 @@ export class Paginator extends HTMLElement {
             this.#touchState = null
             return
         }
+        if (this.#isScrollSnapActive()) {
+            const state = this.#touchState
+            if (e?.touches?.length > 0 && state && Array.from(e.touches).some(t => t.identifier === state.id)) return
+            this.#snapTouchActive = false
+            this.#touchScrolled = false
+            this.#touchState = null
+            if (this.#snapScrollDirty) {
+                this.#clearSnapSettleTimer()
+                this.#snapSettleTimer = setTimeout(() => {
+                    this.#snapSettleTimer = 0
+                    this.#onNativeScrollSnapSettled()
+                }, 120)
+            }
+            return
+        }
         // Wait until the primary dragged finger lifts (or no fingers remain).
         const state = this.#touchState
         if (e?.touches?.length > 0 && state && Array.from(e.touches).some(t => t.identifier === state.id)) return
@@ -3890,6 +4259,19 @@ export class Paginator extends HTMLElement {
         if (this.scrolled) {
             this.#touchScrolled = false
             this.#touchState = null
+            return
+        }
+        if (this.#isScrollSnapActive()) {
+            this.#snapTouchActive = false
+            this.#touchScrolled = false
+            this.#touchState = null
+            if (this.#snapScrollDirty) {
+                this.#clearSnapSettleTimer()
+                this.#snapSettleTimer = setTimeout(() => {
+                    this.#snapSettleTimer = 0
+                    this.#onNativeScrollSnapSettled()
+                }, 120)
+            }
             return
         }
         this.#cancelTouchDrag()
@@ -3938,6 +4320,17 @@ export class Paginator extends HTMLElement {
         }
         // FIXME: vertical-rl only, not -lr
         const finalOffset = this.scrolled && this.#vertical ? -targetOffset : targetOffset
+        if (this.#isScrollSnapActive()) {
+            if ((reason === 'snap' || smooth) && this.hasAttribute('animated'))
+                return this.#animateNativeScrollSnapTo(finalOffset, reason)
+            this.#settleScrollAnim?.()
+            this.#clearSnapSettleTimer()
+            this.#clearDragTransform()
+            this.#writeScrollOffset(finalOffset)
+            this.#scrollBounds = [finalOffset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+            this.#afterScroll(reason)
+            return
+        }
         if ((reason === 'snap' || smooth) && this.hasAttribute('animated'))
             return this.#animateScrollTo(finalOffset, reason, velocity)
         else {
@@ -3950,6 +4343,66 @@ export class Paginator extends HTMLElement {
             this.#scrollBounds = [finalOffset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             this.#afterScroll(reason)
         }
+    }
+    // LANTERN: Native 120Hz smooth scroll for programmatic turns (tap-zone,
+    // keyboard, next/prev) while experimental CSS `scroll-snap` is active.
+    #animateNativeScrollSnapTo(offset, reason) {
+        const element = this.#container
+        const { scrollProp, size } = this
+        this.#settleScrollAnim?.()
+        this.#clearSnapSettleTimer()
+        const targetOffset = Number.isFinite(offset) ? Math.round(offset) : offset
+        const curScroll = Math.round(element[scrollProp])
+        const deferAfterScroll = reason === 'page' || reason === 'snap'
+        const land = () => {
+            this.#snapProgrammaticAnim = false
+            this.#writeScrollOffset(targetOffset)
+            this.#scrollBounds = [targetOffset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+            if (deferAfterScroll) this.#scheduleAfterScroll(reason)
+            else this.#afterScroll(reason)
+        }
+        const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false
+        if (curScroll === targetOffset || document.hidden || reducedMotion || typeof element.scrollTo !== 'function') {
+            land()
+            return Promise.resolve()
+        }
+        this.#snapProgrammaticAnim = true
+        return new Promise(resolve => {
+            let settled = false
+            let timer = 0
+            const cleanup = () => {
+                element.removeEventListener('scrollend', onScrollEnd)
+                element.removeEventListener('scroll', onScroll)
+                if (timer) {
+                    clearTimeout(timer)
+                    timer = 0
+                }
+            }
+            const settle = () => {
+                if (settled) return
+                settled = true
+                if (this.#settleScrollAnim === settle) this.#settleScrollAnim = null
+                cleanup()
+                land()
+                resolve()
+            }
+            const onScrollEnd = () => settle()
+            const onScroll = () => {
+                if (Math.abs(element[scrollProp] - targetOffset) <= 1) {
+                    if (timer) clearTimeout(timer)
+                    timer = setTimeout(settle, 32)
+                }
+            }
+            this.#settleScrollAnim = settle
+            element.addEventListener('scrollend', onScrollEnd, { once: true })
+            element.addEventListener('scroll', onScroll, { passive: true })
+            timer = setTimeout(settle, 420)
+            try {
+                element.scrollTo({ left: targetOffset, behavior: 'smooth' })
+            } catch {
+                settle()
+            }
+        })
     }
     // LANTERN: GPU-composited page turns for P2 (cover), P1 (slide), and P3
     // (light). Always a single continuous Web Animation from the live drag
@@ -4272,6 +4725,8 @@ export class Paginator extends HTMLElement {
             this.#view = view
         }
         this.#index = index
+        this.removeAttribute('data-scroll-snap-selecting')
+        this.#syncSnapTrack()
         const target = anchorTarget(anchor, this.#view.document, error =>
             this.dispatchEvent(new CustomEvent('stale-anchor', { detail: { index, error } })))
         await this.scrollToAnchor(target, select)
@@ -4415,6 +4870,9 @@ export class Paginator extends HTMLElement {
         this.#settleScrollAnim?.()
         this.#flushPendingAfterScroll()
         this.#clearDragTransform()
+        this.#teardownSnapTrack()
+        this.removeAttribute('data-scroll-snap-active')
+        this.removeAttribute('data-scroll-snap-selecting')
         this.#teardownCoverMirror()
         this.#touchMoveDocs.clear()
         if (this.#onWindowBlur) globalThis.removeEventListener?.('blur', this.#onWindowBlur)
