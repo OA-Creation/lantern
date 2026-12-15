@@ -40,11 +40,11 @@
  */
 @utility pressable {
   transition-property: color, background-color, border-color, outline-color, opacity, box-shadow, scale;
-  transition-duration: 150ms, 150ms, 150ms, 150ms, 150ms, 150ms, 260ms;
+  transition-duration: var(--press-color-duration), var(--press-color-duration), var(--press-color-duration), var(--press-color-duration), var(--press-color-duration), var(--press-color-duration), var(--press-scale-duration);
   transition-timing-function: var(--ease-in-out-soft), var(--ease-in-out-soft), var(--ease-in-out-soft), var(--ease-in-out-soft), var(--ease-in-out-soft), var(--ease-in-out-soft), var(--spring-bouncy);
   &:active:not(:disabled, [aria-disabled="true"], [data-press="none"]) {
     scale: 0.97;
-    transition-duration: 150ms, 150ms, 150ms, 150ms, 150ms, 150ms, var(--motion-instant);
+    transition-duration: var(--press-color-duration), var(--press-color-duration), var(--press-color-duration), var(--press-color-duration), var(--press-color-duration), var(--press-color-duration), var(--motion-instant);
     transition-timing-function: var(--ease-in-out-soft), var(--ease-in-out-soft), var(--ease-in-out-soft), var(--ease-in-out-soft), var(--ease-in-out-soft), var(--ease-in-out-soft), var(--ease-out-soft);
   }
   @media (prefers-reduced-motion: reduce) {
@@ -1566,6 +1566,8 @@ html::view-transition-new(reader-page) {
   --page-turn-cover: 280ms;
   --page-turn-light: 180ms;
   --book-close-duration: 340ms;
+  --reader-panel-enter: 380ms;
+  --reader-panel-exit: 240ms;
 }
 
 .reader-page-cover-next {
@@ -1692,6 +1694,21 @@ html::view-transition-new(reader-page) {
   --ease-spring: var(--spring-bouncy);
   /* The strong one, for a tick that should feel snapped into place. */
   --ease-spring-strong: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  /* Surface & route CSS timings, mirrored 1:1 with `MOTION_CSS_VARS` in `src/components/motion.ts`. */
+  --press-color-duration: 150ms;
+  --press-scale-duration: 260ms;
+  --stagger-duration: 260ms;
+  --stagger-step: 30ms;
+  --scrim-enter-duration: 200ms;
+  --scrim-exit-duration: 180ms;
+  --palette-enter-duration: 300ms;
+  --pop-exit-duration: 140ms;
+  --dialog-exit-duration: 180ms;
+  --toast-exit-duration: 200ms;
+  --route-peer-out-duration: 110ms;
+  --route-peer-in-duration: 260ms;
+  --route-stack-out-duration: 300ms;
 }
 
 @supports (transition-timing-function: linear(0, 1)) {
@@ -1817,8 +1834,8 @@ html::view-transition-new(reader-page) {
  * see `BookGrid`. The delay is supplied per card as `--motion-stagger-index`.
  */
 .motion-stagger-in {
-  animation: motion-stagger-in 260ms var(--ease-out-soft) backwards;
-  animation-delay: calc(var(--motion-stagger-index, 0) * 30ms);
+  animation: motion-stagger-in var(--stagger-duration) var(--ease-out-soft) backwards;
+  animation-delay: calc(var(--motion-stagger-index, 0) * var(--stagger-step));
 }
 
 @keyframes motion-stagger-in {
@@ -1839,7 +1856,7 @@ html::view-transition-new(reader-page) {
  * flex centring that put it there.
  */
 .motion-scrim {
-  animation: motion-fade-in 200ms linear backwards;
+  animation: motion-fade-in var(--scrim-enter-duration) linear backwards;
 }
 
 .motion-dialog {
@@ -1878,7 +1895,7 @@ html::view-transition-new(reader-page) {
  * arrival animates — the new page's half of the `peer` page change below.
  */
 .motion-workspace {
-  animation: motion-workspace-in 260ms var(--spring-smooth) backwards;
+  animation: motion-workspace-in var(--route-peer-in-duration) var(--spring-smooth) backwards;
 }
 
 @keyframes motion-workspace-in {
@@ -1900,7 +1917,7 @@ html::view-transition-new(reader-page) {
 /* The command palette, opening downward from where the eye already is. */
 .motion-palette {
   transform-origin: 50% 0;
-  animation: motion-palette-in 300ms var(--spring-bouncy) backwards;
+  animation: motion-palette-in var(--palette-enter-duration) var(--spring-bouncy) backwards;
 }
 
 @keyframes motion-palette-in {
@@ -1920,7 +1937,7 @@ html::view-transition-new(reader-page) {
  */
 [data-presence="closing"] .motion-pop,
 [data-presence="closing"].motion-pop {
-  animation: motion-pop-out 140ms var(--ease-exit) forwards;
+  animation: motion-pop-out var(--pop-exit-duration) var(--ease-exit) forwards;
 }
 
 [data-presence="closing"] .motion-palette {
@@ -1928,19 +1945,19 @@ html::view-transition-new(reader-page) {
 }
 
 [data-presence="closing"] .motion-dialog {
-  animation: motion-dialog-out 180ms var(--ease-exit) forwards;
+  animation: motion-dialog-out var(--dialog-exit-duration) var(--ease-exit) forwards;
 }
 
 [data-presence="closing"] .motion-scrim {
-  animation: motion-fade-out 180ms linear forwards;
+  animation: motion-fade-out var(--scrim-exit-duration) linear forwards;
 }
 
 [data-presence="closing"] .motion-toast-in {
-  animation: motion-toast-out 200ms var(--ease-exit) forwards;
+  animation: motion-toast-out var(--toast-exit-duration) var(--ease-exit) forwards;
 }
 
 [data-presence="closing"] .motion-drop-in {
-  animation: motion-drop-out 200ms var(--ease-exit) forwards;
+  animation: motion-drop-out var(--toast-exit-duration) var(--ease-exit) forwards;
 }
 
 @keyframes motion-pop-out {
@@ -1983,19 +2000,19 @@ html::view-transition-new(reader-page) {
  */
 .motion-panel {
   transition-property: translate, opacity, box-shadow;
-  transition-duration: 240ms;
+  transition-duration: var(--reader-panel-exit);
   transition-timing-function: var(--ease-in-out-soft);
 }
 .motion-panel[data-open="true"] {
-  transition-duration: 380ms;
+  transition-duration: var(--reader-panel-enter);
   transition-timing-function: var(--spring-smooth);
 }
 
 .motion-float {
-  animation: motion-float-in 380ms var(--spring-smooth) backwards;
+  animation: motion-float-in var(--reader-panel-enter) var(--spring-smooth) backwards;
 }
 [data-presence="closing"] .motion-float {
-  animation: motion-float-out 240ms var(--ease-in-out-soft) forwards;
+  animation: motion-float-out var(--reader-panel-exit) var(--ease-in-out-soft) forwards;
 }
 @keyframes motion-float-in {
   from { opacity: 0; transform: translateY(-8px) scale(0.98); }
@@ -2420,21 +2437,21 @@ html[data-route-motion="book-close-fallback"] .tab-bar-vt {
 /* peer — the rail's workspaces: the old page fades where it stands, the new
    one rises into place. Never a sideways slide: peers are not a sequence. */
 html[data-route-motion="peer"]::view-transition-old(root) {
-  animation: route-fade-out 110ms linear both;
+  animation: route-fade-out var(--route-peer-out-duration) linear both;
 }
 html[data-route-motion="peer"]::view-transition-new(root) {
-  animation: route-rise-in 260ms var(--spring-smooth) both;
+  animation: route-rise-in var(--route-peer-in-duration) var(--spring-smooth) both;
 }
 
 /* push / pop — a page deeper in, or back out. */
 html[data-route-motion="push"]::view-transition-old(root) {
-  animation: route-push-old 300ms var(--spring-smooth) both;
+  animation: route-push-old var(--route-stack-out-duration) var(--spring-smooth) both;
 }
 html[data-route-motion="push"]::view-transition-new(root) {
   animation: route-push-new var(--motion-travel) var(--spring-smooth) both;
 }
 html[data-route-motion="pop"]::view-transition-old(root) {
-  animation: route-pop-old 300ms var(--spring-smooth) both;
+  animation: route-pop-old var(--route-stack-out-duration) var(--spring-smooth) both;
 }
 html[data-route-motion="pop"]::view-transition-new(root) {
   animation: route-pop-new var(--motion-travel) var(--spring-smooth) both;

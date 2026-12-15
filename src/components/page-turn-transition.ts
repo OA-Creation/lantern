@@ -1,4 +1,5 @@
 import type { PageTurnAnimation } from "./ReaderSettings";
+import { MOTION_TOKENS, readCssDurationMs } from "./motion.ts";
 
 export type PageTurnTransitionAnimation = PageTurnAnimation | "none";
 
@@ -32,10 +33,7 @@ function turnMs(
   name: "--page-turn" | "--page-turn-cover" | "--page-turn-light",
   fallback: number,
 ): number {
-  const view = viewport.ownerDocument.defaultView;
-  const raw = view?.getComputedStyle(viewport.ownerDocument.documentElement).getPropertyValue(name).trim() ?? "";
-  const value = Number.parseFloat(raw);
-  return Number.isFinite(value) ? (raw.endsWith("ms") ? value : value * 1000) : fallback;
+  return readCssDurationMs(name, fallback, { root: viewport.ownerDocument.documentElement });
 }
 
 function wait(milliseconds: number): Promise<void> {
@@ -51,8 +49,8 @@ async function runManualSlide(
   const outClass = `reader-page-${style}-out-${direction}`;
   const inClass = `reader-page-${style}-in-${direction}`;
   const total = style === "light"
-    ? turnMs(viewport, "--page-turn-light", 180)
-    : turnMs(viewport, "--page-turn", 300);
+    ? turnMs(viewport, "--page-turn-light", MOTION_TOKENS.reader.pageTurnLightMs)
+    : turnMs(viewport, "--page-turn", MOTION_TOKENS.reader.pageTurnMs);
   viewport.classList.add(outClass);
   await wait(total / 3);
   await turn();
@@ -84,7 +82,7 @@ async function performPageTurnTransition({
     if (nativeTurn === "text") {
       // Text scrollTo() is synchronous, so wait for smooth scrolling before a
       // queued rapid press computes its next spread.
-      await wait(turnMs(viewport, "--page-turn", 300));
+      await wait(turnMs(viewport, "--page-turn", MOTION_TOKENS.reader.pageTurnMs));
     }
     return;
   }
@@ -113,7 +111,7 @@ async function performPageTurnTransition({
       await turn();
       const cls = direction === "next" ? "reader-page-cover-next" : "reader-page-cover-previous";
       viewport.classList.add(cls);
-      await wait(turnMs(viewport, "--page-turn-cover", 280));
+      await wait(turnMs(viewport, "--page-turn-cover", MOTION_TOKENS.reader.pageTurnCoverMs));
       return;
     }
     if (animation === "light") {

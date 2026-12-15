@@ -1,21 +1,154 @@
 /**
- * The motion tokens, for the animations JavaScript has to run itself.
+ * Single source of truth for Lantern's motion timings, curves, and spring physics.
  *
- * Most motion in the app is CSS and reads `--motion-*` and `--ease-*-soft`
- * directly (see the Motion block in `index.css`). A few animations cannot be:
- * anything whose start and end heights are both `auto` has to be measured
- * across a commit and handed to the Web Animations API, and that API wants
- * numbers and strings, not custom properties.
+ * All four motion timing layers — core CSS tokens (`--motion-*` / `--ease-*` /
+ * `--spring-*`), GPU-compositor overlay primitives (`COMPOSITOR_TIMING` /
+ * `COMPOSITOR_CURVES`), critically-damped phone/sheet springs (`SPRING_TOKENS`),
+ * and reader/route CSS durations — are declared once in `MOTION_TOKENS` and
+ * mirrored 1:1 in `src/index.css`'s `:root` block (verified by
+ * `tests/motion-tokens.test.ts`).
  *
- * Those call sites read the tokens back out of the stylesheet rather than
- * repeating their values, so the durations stay defined in exactly one place.
- * A hardcoded `220` here would silently stop matching the CSS the first time
- * someone retunes `--motion-base`, and the whole reason for a token layer is
- * that retuning is meant to be one edit.
+ * Notice on CSS `linear()`: iOS 18 WebKit does not compositor-accelerate CSS
+ * `linear()` easings (WebKit bug 281429). JS fallbacks and compositor curves
+ * stay on `cubic-bezier(...)` / `linear`, and interactive springs run through
+ * sampled WAAPI keyframes (`compositor-spring.ts`) rather than CSS `linear()`.
  */
 
+export const MOTION_TOKENS = {
+  /** Core CSS `--motion-*` duration ladder (ms), mirrored 1:1 in `src/index.css`. */
+  duration: {
+    instant: 100,
+    exit: 150,
+    fast: 280,
+    base: 360,
+    travel: 440,
+  },
+  /**
+   * Core CSS `--ease-*` and `--spring-*` fallback curves, mirrored 1:1 in
+   * `src/index.css` (`:root`). Using cubic-bezier stand-ins for springs keeps
+   * fallbacks valid and compositor-accelerated on every engine.
+   */
+  easing: {
+    "out-soft": "cubic-bezier(0.16, 1, 0.3, 1)",
+    "in-out-soft": "cubic-bezier(0.4, 0, 0.2, 1)",
+    exit: "cubic-bezier(0.4, 0, 1, 1)",
+    "spring-smooth": "cubic-bezier(0.16, 1, 0.3, 1)",
+    "spring-bouncy": "cubic-bezier(0.32, 1.3, 0.6, 1)",
+    "spring-strong": "cubic-bezier(0.34, 1.56, 0.64, 1)",
+  },
+  /**
+   * Apple-native compositor curves and snappy GPU-composited durations (ms)
+   * for overlays, popovers, dialogs, toasts, sheets, and tab indicators.
+   *
+   * - `enter`: high initial velocity, crisp settle without floaty overshoot.
+   * - `exit`: fast, decisive acceleration so closing layers clear immediately.
+   * - `linear`: pure opacity fades on backdrops and scrims.
+   */
+  compositor: {
+    curves: {
+      enter: "cubic-bezier(0.22, 1, 0.36, 1)",
+      exit: "cubic-bezier(0.32, 0, 0.67, 0)",
+      linear: "linear",
+    },
+    duration: {
+      dialogEnterMs: 195,
+      dialogExitMs: 135,
+      scrimEnterMs: 180,
+      scrimExitMs: 130,
+      popoverEnterMs: 185,
+      popoverExitMs: 130,
+      toastEnterMs: 195,
+      toastExitMs: 135,
+      sheetEnterMs: 210,
+      sheetExitMs: 140,
+      indicatorMs: 200,
+    },
+  },
+  /**
+   * Critically-damped spring (`zeta = 1.0`) physics parameters (rad/s) and
+   * numerical integration guardrails shared across `phone-swipe-engine.ts`,
+   * `compositor-spring.ts`, `phone-drawer-motion.ts`, and `bottom-sheet-drag.ts`.
+   */
+  spring: {
+    /** Snappy critically-damped angular frequency (rad/s) for 120Hz phone & sheet settles. */
+    snappyOmega: 28,
+    /** Faster critically-damped frequency (rad/s) for sheet exits (shorter than entrance, zero overshoot). */
+    sheetExitOmega: 36,
+    /** Legacy analytical drawer spring open/close frequencies (rad/s). */
+    drawerOpenOmega: 18,
+    drawerCloseOmega: 22,
+    /** Maximum integration step per frame (s) so a GC stall never teleports a layer. */
+    maxDtSec: 0.032,
+    positionEps: 0.0008,
+    velocityEps: 0.01,
+    maxVelocity: 24,
+    drawerPositionEps: 0.001,
+    drawerMaxSec: 0.85,
+  },
+  /** Reader page-turn, book-close, and reader panel durations (ms), mirrored in `src/index.css`. */
+  reader: {
+    pageTurnMs: 300,
+    pageTurnCoverMs: 280,
+    pageTurnLightMs: 180,
+    bookCloseMs: 340,
+    panelEnterMs: 380,
+    panelExitMs: 240,
+  },
+  /** Surface and route CSS durations (ms), mirrored 1:1 in `src/index.css`'s `:root`. */
+  css: {
+    pressColorMs: 150,
+    pressScaleMs: 260,
+    staggerEnterMs: 260,
+    staggerStepMs: 30,
+    scrimEnterMs: 200,
+    scrimExitMs: 180,
+    paletteEnterMs: 300,
+    popExitMs: 140,
+    dialogExitMs: 180,
+    toastExitMs: 200,
+    routePeerOutMs: 110,
+    routePeerInMs: 260,
+    routeStackOutMs: 300,
+  },
+} as const;
+
+/** Exact `:root` CSS custom-property map derived from `MOTION_TOKENS`. */
+export const MOTION_CSS_VARS: Readonly<Record<string, string>> = {
+  "--motion-instant": `${MOTION_TOKENS.duration.instant}ms`,
+  "--motion-exit": `${MOTION_TOKENS.duration.exit}ms`,
+  "--motion-fast": `${MOTION_TOKENS.duration.fast}ms`,
+  "--motion-base": `${MOTION_TOKENS.duration.base}ms`,
+  "--motion-travel": `${MOTION_TOKENS.duration.travel}ms`,
+  "--ease-out-soft": MOTION_TOKENS.easing["out-soft"],
+  "--ease-in-out-soft": MOTION_TOKENS.easing["in-out-soft"],
+  "--ease-exit": MOTION_TOKENS.easing.exit,
+  "--spring-smooth": MOTION_TOKENS.easing["spring-smooth"],
+  "--spring-bouncy": MOTION_TOKENS.easing["spring-bouncy"],
+  "--ease-spring": "var(--spring-bouncy)",
+  "--ease-spring-strong": MOTION_TOKENS.easing["spring-strong"],
+  "--page-turn": `${MOTION_TOKENS.reader.pageTurnMs}ms`,
+  "--page-turn-cover": `${MOTION_TOKENS.reader.pageTurnCoverMs}ms`,
+  "--page-turn-light": `${MOTION_TOKENS.reader.pageTurnLightMs}ms`,
+  "--book-close-duration": `${MOTION_TOKENS.reader.bookCloseMs}ms`,
+  "--reader-panel-enter": `${MOTION_TOKENS.reader.panelEnterMs}ms`,
+  "--reader-panel-exit": `${MOTION_TOKENS.reader.panelExitMs}ms`,
+  "--press-color-duration": `${MOTION_TOKENS.css.pressColorMs}ms`,
+  "--press-scale-duration": `${MOTION_TOKENS.css.pressScaleMs}ms`,
+  "--stagger-duration": `${MOTION_TOKENS.css.staggerEnterMs}ms`,
+  "--stagger-step": `${MOTION_TOKENS.css.staggerStepMs}ms`,
+  "--scrim-enter-duration": `${MOTION_TOKENS.css.scrimEnterMs}ms`,
+  "--scrim-exit-duration": `${MOTION_TOKENS.css.scrimExitMs}ms`,
+  "--palette-enter-duration": `${MOTION_TOKENS.css.paletteEnterMs}ms`,
+  "--pop-exit-duration": `${MOTION_TOKENS.css.popExitMs}ms`,
+  "--dialog-exit-duration": `${MOTION_TOKENS.css.dialogExitMs}ms`,
+  "--toast-exit-duration": `${MOTION_TOKENS.css.toastExitMs}ms`,
+  "--route-peer-out-duration": `${MOTION_TOKENS.css.routePeerOutMs}ms`,
+  "--route-peer-in-duration": `${MOTION_TOKENS.css.routePeerInMs}ms`,
+  "--route-stack-out-duration": `${MOTION_TOKENS.css.routeStackOutMs}ms`,
+};
+
 /** Durations, keyed by the half of the custom property name that varies. */
-export type MotionDuration = "instant" | "exit" | "fast" | "base" | "travel";
+export type MotionDuration = keyof typeof MOTION_TOKENS.duration;
 
 /**
  * Curves. The `--ease-*` ones are keyed by the half of the name that varies;
@@ -23,57 +156,44 @@ export type MotionDuration = "instant" | "exit" | "fast" | "base" | "travel";
  */
 export type MotionEasing = "out-soft" | "in-out-soft" | "exit" | "spring-smooth" | "spring-bouncy";
 
-/**
- * What the tokens are worth if the stylesheet cannot be consulted.
- *
- * Not dead code: `getComputedStyle` returns an empty string for a custom
- * property on an element that is not in a rendered document, which is the
- * state every one of these components is in under a unit test or during the
- * first tick of a hot reload. Falling back to 0 there would turn a graceful
- * animation into a jump; falling back to the real numbers keeps the behaviour
- * identical and merely un-retunable, which is the harmless failure.
- */
-const FALLBACK_DURATION: Record<MotionDuration, number> = {
-  instant: 100,
-  exit: 150,
-  fast: 280,
-  base: 360,
-  travel: 440,
-};
+/** Parses a CSS time value (`ms` or `s`) into milliseconds, or `NaN` when invalid. */
+export function parseCssDurationMs(raw: string): number {
+  const trimmed = raw.trim();
+  // CSS time values are `ms` or `s`, and `s` is a suffix of `ms`, so check `ms` first.
+  if (trimmed.endsWith("ms")) return Number.parseFloat(trimmed);
+  if (trimmed.endsWith("s")) return Number.parseFloat(trimmed) * 1000;
+  return Number.NaN;
+}
 
-// The springs fall back to the cubic-bezier stand-ins the stylesheet uses on an
-// engine without `linear()`, so a fallback can never be a curve the engine
-// rejects.
-const FALLBACK_EASING: Record<MotionEasing, string> = {
-  "out-soft": "cubic-bezier(0.16, 1, 0.3, 1)",
-  "in-out-soft": "cubic-bezier(0.4, 0, 0.2, 1)",
-  exit: "cubic-bezier(0.4, 0, 1, 1)",
-  "spring-smooth": "cubic-bezier(0.16, 1, 0.3, 1)",
-  "spring-bouncy": "cubic-bezier(0.32, 1.3, 0.6, 1)",
-};
+function readToken(name: string, root?: Element | null): string {
+  const doc = root?.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+  const view = doc?.defaultView ?? (typeof window !== "undefined" ? window : null);
+  const target = root ?? doc?.documentElement;
+  if (!view || !target || typeof view.getComputedStyle !== "function") return "";
+  return view.getComputedStyle(target).getPropertyValue(name).trim();
+}
 
-function readToken(name: string): string {
-  if (typeof window === "undefined") return "";
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+/** Reads a CSS duration custom property in milliseconds, falling back to `fallbackMs`. */
+export function readCssDurationMs(
+  name: string,
+  fallbackMs: number,
+  options?: { root?: Element | null; positiveOnly?: boolean },
+): number {
+  const ms = parseCssDurationMs(readToken(name, options?.root));
+  if (!Number.isFinite(ms)) return fallbackMs;
+  if (options?.positiveOnly && ms <= 0) return fallbackMs;
+  return ms;
 }
 
 /** A `--motion-*` token in milliseconds, ready for `Element.animate`. */
 export function motionDuration(token: MotionDuration): number {
-  const raw = readToken(`--motion-${token}`);
-  // CSS time values are `ms` or `s`, and the `s` suffix is a suffix of `ms`,
-  // so the millisecond test has to come first.
-  const milliseconds = raw.endsWith("ms")
-    ? Number.parseFloat(raw)
-    : raw.endsWith("s")
-      ? Number.parseFloat(raw) * 1000
-      : Number.NaN;
-  return Number.isFinite(milliseconds) ? milliseconds : FALLBACK_DURATION[token];
+  return readCssDurationMs(`--motion-${token}`, MOTION_TOKENS.duration[token]);
 }
 
 /** An easing token as a timing-function string. */
 export function motionEasing(token: MotionEasing): string {
   const name = token.startsWith("spring-") ? `--${token}` : `--ease-${token}`;
-  return readToken(name) || FALLBACK_EASING[token];
+  return readToken(name) || MOTION_TOKENS.easing[token];
 }
 
 /** Whether the system asks for reduced motion. */
@@ -113,33 +233,14 @@ export function anchorTransformOrigin(
   element.style.transformOrigin = `${originX}px ${originY}px`;
 }
 
-/**
- * Apple-native compositor curves for desktop & shared UI primitives.
- *
- * - `enter`: high initial velocity, crisp settle without floaty overshoot.
- * - `exit`: fast, decisive acceleration so closing layers clear immediately.
- * - `linear`: pure opacity fades on backdrops and scrims.
- */
-export const COMPOSITOR_CURVES = {
-  enter: "cubic-bezier(0.22, 1, 0.36, 1)",
-  exit: "cubic-bezier(0.32, 0, 0.67, 0)",
-  linear: "linear",
-} as const;
+/** Critically-damped spring physics tokens shared by phone swipe, drawer, and sheet settles. */
+export const SPRING_TOKENS = MOTION_TOKENS.spring;
+
+/** Apple-native compositor curves for desktop & shared UI primitives. */
+export const COMPOSITOR_CURVES = MOTION_TOKENS.compositor.curves;
 
 /** Snappy GPU-composited durations (ms) for overlays, popovers, sheets, and tab indicators. */
-export const COMPOSITOR_TIMING = {
-  dialogEnterMs: 195,
-  dialogExitMs: 135,
-  scrimEnterMs: 180,
-  scrimExitMs: 130,
-  popoverEnterMs: 185,
-  popoverExitMs: 130,
-  toastEnterMs: 195,
-  toastExitMs: 135,
-  sheetEnterMs: 210,
-  sheetExitMs: 140,
-  indicatorMs: 200,
-} as const;
+export const COMPOSITOR_TIMING = MOTION_TOKENS.compositor.duration;
 
 export interface CompositorMotionOptions {
   durationMs: number;

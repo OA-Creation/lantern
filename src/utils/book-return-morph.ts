@@ -1,4 +1,10 @@
-import { animateCompositor, cancelCompositorAnimation, COMPOSITOR_CURVES } from "../components/motion.ts";
+import {
+  animateCompositor,
+  cancelCompositorAnimation,
+  COMPOSITOR_CURVES,
+  MOTION_TOKENS,
+  readCssDurationMs,
+} from "../components/motion.ts";
 import {
   findCloseCoverElement,
   getBookCoverSnapshot,
@@ -39,7 +45,7 @@ export interface BookReturnFlightPlan {
   mode: "cover" | "fallback";
 }
 
-const DEFAULT_BOOK_CLOSE_MS = 340;
+const DEFAULT_BOOK_CLOSE_MS = MOTION_TOKENS.reader.bookCloseMs;
 const FALLBACK_SETTLE_GRACE_MS = 140;
 const PAGE_FACE_FADE_RATIO = 0.32;
 const VEIL_FADE_RATIO = 0.45;
@@ -154,16 +160,7 @@ export function afterBookReturnMorph(listener: () => void): () => void {
 
 /** Reads `--book-close-duration` from `:root`, falling back to 340ms. */
 export function readBookCloseDurationMs(): number {
-  if (typeof window === "undefined" || typeof document === "undefined" || !document.documentElement) {
-    return DEFAULT_BOOK_CLOSE_MS;
-  }
-  const raw = getComputedStyle(document.documentElement).getPropertyValue("--book-close-duration").trim();
-  const parsed = raw.endsWith("ms")
-    ? Number.parseFloat(raw)
-    : raw.endsWith("s")
-      ? Number.parseFloat(raw) * 1000
-      : Number.NaN;
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_BOOK_CLOSE_MS;
+  return readCssDurationMs("--book-close-duration", DEFAULT_BOOK_CLOSE_MS, { positiveOnly: true });
 }
 
 /**

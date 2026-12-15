@@ -10,6 +10,8 @@
  * Teemu Taskula, https://github.com/Temzasse/react-modal-sheet).
  */
 
+import { SPRING_TOKENS } from "../motion.ts";
+
 export type SheetDetent = "half" | "full";
 export type SheetDragSource = "handle" | "content";
 export type SheetSurfaceKind = "solid" | "frosted";
@@ -44,9 +46,9 @@ export const HALF_FRACTION = 0.55;
 /** What the tall stop leaves uncovered at the top, on top of the safe area. */
 export const FULL_TOP_GAP = 12;
 /** Critically-damped angular frequency (rad/s) for sheet entrance and detent settles. */
-export const SHEET_ENTER_SPRING_OMEGA = 28;
+export const SHEET_ENTER_SPRING_OMEGA = SPRING_TOKENS.snappyOmega;
 /** Faster critically-damped frequency for exits: shorter than entrance, zero overshoot. */
-export const SHEET_EXIT_SPRING_OMEGA = 36;
+export const SHEET_EXIT_SPRING_OMEGA = SPRING_TOKENS.sheetExitOmega;
 /** Minimum vertical pull (px) at scrollTop === 0 before content hands off to sheet drag. */
 export const SCROLL_HANDOFF_SLOP = 6;
 /** Tolerance (px) for treating subpixel scrollTop values as scrolled to top. */

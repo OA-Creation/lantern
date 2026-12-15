@@ -7,6 +7,8 @@
  * Pure module, no DOM, so every frame and reduced-motion rule is unit-tested.
  */
 
+import { SPRING_TOKENS } from "./motion.ts";
+
 /** Width of the left-edge strip that starts the drawer from anywhere on Home. */
 export const DRAWER_EDGE_ZONE_PX = 20;
 /** How much of the pushed Home card stays peeking on the right edge (393 - 312 = 81px). */
@@ -41,11 +43,11 @@ export const DRAWER_DESK_SCRIM_MAX_OPACITY = 0.18;
  * settles smoothly without overshoot; closing (`22 rad/s`, k=484, c=44) exits
  * briskly per `docs/design/motion.md`.
  */
-export const DRAWER_SPRING_OMEGA_OPEN = 18;
-export const DRAWER_SPRING_OMEGA_CLOSE = 22;
-export const DRAWER_SPRING_POSITION_EPSILON = 0.001;
-export const DRAWER_SPRING_VELOCITY_EPSILON = 0.01;
-export const DRAWER_SPRING_MAX_SEC = 0.85;
+export const DRAWER_SPRING_OMEGA_OPEN = SPRING_TOKENS.drawerOpenOmega;
+export const DRAWER_SPRING_OMEGA_CLOSE = SPRING_TOKENS.drawerCloseOmega;
+export const DRAWER_SPRING_POSITION_EPSILON = SPRING_TOKENS.drawerPositionEps;
+export const DRAWER_SPRING_VELOCITY_EPSILON = SPRING_TOKENS.velocityEps;
+export const DRAWER_SPRING_MAX_SEC = SPRING_TOKENS.drawerMaxSec;
 
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
 
