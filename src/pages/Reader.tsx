@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo, lazy, Suspense } from "react";
+import { memo, useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo, lazy, Suspense } from "react";
 import { Presence, PresenceGroup } from "../components/presence";
 import type { ComponentProps, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import type DictionaryPanel from "../components/DictionaryPanel";
@@ -139,7 +139,6 @@ import ReadingPlaybackBar from "../components/speech/ReadingPlaybackBar";
 import { cancelSpeech } from "../components/speech/player";
 import type {
   FoliateView,
-  ReaderPageInfo,
   TocChapter,
 } from "./reader/foliate-types";
 import { useFoliateView } from "./reader/useFoliateView";
@@ -194,8 +193,21 @@ import ReaderDiagnosticsPanel from "../components/ReaderDiagnosticsPanel";
 import { logIgnoredError } from "../utils/logIgnoredError";
 import { copyToClipboard } from "../utils/clipboard";
 import { useReaderZoom } from "./reader/useReaderZoom";
-import { isMostlyCjkText, useProgressReadout } from "./reader/useProgressReadout";
-import type { PacePosition } from "./reader/reading-pace";
+import {
+  createProgressReadoutStore,
+  isMostlyCjkText,
+  useLiveProgressReadout,
+  type ProgressReadoutSettingsFlags,
+  type ProgressReadoutStore,
+} from "./reader/useProgressReadout";
+import {
+  createReaderLiveStore,
+  useReaderChromeOpen,
+  useReaderLiveSelector,
+  useReaderLiveState,
+  type ReaderLiveStore,
+  type StoreSetStateAction,
+} from "./reader/reader-live-store";
 import { chaptersToTicks, type ScrubberTick } from "./reader/progress-scrubber-math";
 import ProgressScrubber from "../components/ProgressScrubber";
 import ReaderExportDialog from "../components/ReaderExportDialog";
@@ -419,8 +431,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    * the header would change the viewport's box, and foliate re-columnizes the
    * whole chapter on a width or height change. See the two bars' own comment.
    */
-  const [chromeOpen, setChromeOpen] = useState(false);
+  const [liveStore] = useState(() => createReaderLiveStore());
   const chromeOpenRef = useRef(false);
+  const setChromeOpen = useCallback((action: StoreSetStateAction<boolean>) => {
+    liveStore.setChromeOpen(action);
+    chromeOpenRef.current = liveStore.getChromeOpen();
+  }, [liveStore]);
   // One-handed mode ("both margins advance"). Global, loaded with the rest of
   // the settings below. Two copies of one fact: the ref feeds the tap-zone
   // classifier, which lives in listeners installed once per chapter document
@@ -461,9 +477,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       unlisten?.();
     };
   }, [progressWriter]);
-  useLayoutEffect(() => {
-    chromeOpenRef.current = chromeOpen;
-  }, [chromeOpen]);
+  // `chromeOpenRef` is updated synchronously inside `setChromeOpen`.
   // The one-time tap-zone guide's stored flag. Starts as "true" (= already
   // shown) so nothing flashes before the settings load below reports the real
   // value; `shouldShowZoneGuide` folds in the live conditions at render.
@@ -480,7 +494,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // reader never asked them for.
   useEffect(() => {
     if (!isNarrow) setChromeOpen(false);
-  }, [isNarrow]);
+  }, [isNarrow, setChromeOpen]);
   const [xrayInteraction, setXrayInteraction] = useState<ReaderInteraction | null>(null);
   useEffect(() => {
     setTracesTab("chapter");
@@ -521,17 +535,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   }, [isNarrow, sidePanel]);
   const [tocSavedState, setTocSavedState] = useState<TocSavedState | undefined>(undefined);
   const [chapters, setChapters] = useState<TocChapter[]>([]);
-  const [currentChapterIndex, setCurrentChapterIndex] = useState(-1);
+  // Chapter/section indices only change across chapter boundaries; ordinary
+  // in-chapter page turns keep identical primitive values so `ReaderSession`
+  // skips re-rendering while leaf controls read `liveStore` directly.
+  const currentChapterIndex = useReaderLiveSelector(liveStore, (s) => s.currentChapterIndex);
+  const currentSectionIndex = useReaderLiveSelector(liveStore, (s) => s.currentSectionIndex);
   const [chapterPaletteOpen, setChapterPaletteOpen] = useState(false);
-  const [currentSectionIndex, setCurrentSectionIndex] = useState(-1);
-  const [progress, setProgress] = useState(0);
-  const [chapterProgress, setChapterProgress] = useState(0);
-  const [pageInfo, setPageInfo] = useState<ReaderPageInfo | null>(null);
-  // The unrounded position the reading-pace estimate is measured in (EPUB only).
-  const [pacePosition, setPacePosition] = useState<PacePosition | null>(null);
   const currentCfiRef = useRef<string | null>(null);
-  // The same location as state, for the views that must follow every move.
-  const [liveLocation, setLiveLocation] = useState<string | null>(null);
   // P1.5/P1.6 (click-cycle readout + scrubber) and P1.2 whole-book search cover
   // both EPUBs (via Foliate) and TXT/Markdown books (via TextBookReaderHandle);
   // PDF keeps its own page/zoom readout.
@@ -685,16 +695,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // relocate: docking the AI panel on a wide touch screen reflows the page and
   // fires one, which would drop the quote the moment the composer opens.
   const stashedSelectionRef = useRef<ComposerQuote | undefined>(undefined);
-  // Every relocate: the jump pill's fade count, and the bookmark ear collecting
-  // a learning card whose sentence the page turn took away (`answer-fold.ts`).
+  // Every relocate: flush staged progress atomically into one commit, advance
+  // the jump pill's fade count, and let the bookmark ear collect a learning
+  // card whose sentence the page turn took away (`answer-fold.ts`).
   const handleLocationChanged = useCallback(() => {
+    liveStore.flushRelocate();
     notifyLocationChanged();
     const view = viewRef.current;
     if (!view) return;
     foldLearningCards((interaction) => (
       canFoldWithPage(interaction) && isAnchorOffPage(placeOnPage(view, interaction.location))
     ));
-  }, [notifyLocationChanged, foldLearningCards]);
+  }, [liveStore, notifyLocationChanged, foldLearningCards]);
   const searchNavigationClosingRef = useRef(false);
   useEffect(() => {
     if (!supportsSearch || !bookReady) return;
@@ -935,6 +947,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     viewRef,
     settingsLoadedBookRef: dbSettingsLoadedRef,
   });
+  const ocrPageInfo = useReaderLiveSelector(
+    liveStore,
+    (s) => (platform.hasOcr && book?.format === "pdf" ? s.pageInfo : null),
+  );
   const {
     ocrAvailable,
     ocrHudOpen,
@@ -949,7 +965,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     book,
     bookId,
     bookReady,
-    pageInfo,
+    pageInfo: ocrPageInfo,
     setBook,
     currentCfiRef,
     viewRef,
@@ -957,26 +973,78 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     onToast: setReaderToast,
   });
 
-  const {
-    effectiveProgressReadoutMode,
-    progressReadoutText,
-    nextProgressReadoutText,
-    prevProgressReadoutText,
-    cycleProgressReadoutMode,
-    resetProgressReadout,
-    restoreProgressReadout,
-  } = useProgressReadout({
-    bookId,
+  const fallbackIsCjk = isMostlyCjkText(book?.title) ?? false;
+  const readoutTotalChars = isTextBook && textTotalSourceLength > 0 ? textTotalSourceLength : undefined;
+  const [readoutStore] = useState(() => createProgressReadoutStore());
+  const progressReadoutSettings = useMemo<ProgressReadoutSettingsFlags>(() => ({
+    showChapterProgress: readerSettings.showChapterProgress,
+    showBookProgress: readerSettings.showBookProgress,
+    showPageNumbers: readerSettings.showPageNumbers,
+  }), [
+    readerSettings.showBookProgress,
+    readerSettings.showChapterProgress,
+    readerSettings.showPageNumbers,
+  ]);
+  const resetProgressReadout = useCallback(() => {
+    readoutStore.reset(fallbackIsCjk);
+  }, [fallbackIsCjk, readoutStore]);
+  const restoreProgressReadout = useCallback((bookSettings: Record<string, string>) => {
+    readoutStore.restore(bookSettings);
+  }, [readoutStore]);
+  const cycleProgressReadoutMode = useCallback((current: Parameters<ProgressReadoutStore["cycle"]>[1]) => {
+    readoutStore.cycle(bookId, current);
+  }, [bookId, readoutStore]);
+  const relocateMetaRef = useRef({
     supportsScrubber,
     bookReady,
-    pageInfo,
-    pacePosition,
-    progress,
-    readerSettings,
-    totalChars: isTextBook && textTotalSourceLength > 0 ? textTotalSourceLength : undefined,
-    isCjk: isMostlyCjkText(book?.title) ?? false,
-    getSampleText: getViewportText,
+    isCjk: fallbackIsCjk,
+    totalChars: readoutTotalChars,
+    getViewportText,
   });
+  useLayoutEffect(() => {
+    relocateMetaRef.current = {
+      supportsScrubber,
+      bookReady,
+      isCjk: fallbackIsCjk,
+      totalChars: readoutTotalChars,
+      getViewportText,
+    };
+  }, [bookReady, fallbackIsCjk, getViewportText, readoutTotalChars, supportsScrubber]);
+  useLayoutEffect(() => {
+    liveStore.setBeforeRelocateEmit((nextState) => {
+      const meta = relocateMetaRef.current;
+      if (meta.bookReady) {
+        window.dispatchEvent(new Event(READING_ACTIVITY_EVENT));
+      }
+      readoutStore.recordPace({
+        supportsScrubber: meta.supportsScrubber,
+        bookReady: meta.bookReady,
+        pacePosition: nextState.pacePosition,
+        isCjk: meta.isCjk,
+        totalChars: meta.totalChars,
+        sampleText: meta.getViewportText(),
+        silent: true,
+      });
+    });
+    return () => liveStore.setBeforeRelocateEmit(null);
+  }, [liveStore, readoutStore]);
+  useEffect(() => {
+    readoutStore.setFallbackIsCjk(fallbackIsCjk);
+  }, [fallbackIsCjk, readoutStore]);
+  useEffect(() => {
+    if (!supportsScrubber || !bookReady) return;
+    const { pacePosition } = liveStore.getState();
+    if (!pacePosition) return;
+    readoutStore.recordPace({
+      supportsScrubber,
+      bookReady,
+      pacePosition,
+      isCjk: fallbackIsCjk,
+      totalChars: readoutTotalChars,
+      sampleText: getViewportText(),
+      silent: false,
+    });
+  }, [bookReady, fallbackIsCjk, getViewportText, liveStore, readoutStore, readoutTotalChars, supportsScrubber]);
   const textReaderNavigateRef = useRef<((location: string, flash?: boolean) => boolean) | null>(null);
 
   // A short human-readable description of "here", for the jump-history entry
@@ -1083,10 +1151,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setTextTotalSourceLength(lastBlock?.source_end ?? 0);
     chaptersRef.current = textChapters;
     setChapters(textChapters);
-    setCurrentChapterIndex((current) => current < 0 ? 0 : current);
+    const current = liveStore.getState().currentChapterIndex;
+    if (current < 0) liveStore.commitLocationPatch({ currentChapterIndex: 0 });
     setBookReady(true);
     setReaderError(null);
-  }, []);
+  }, [liveStore]);
 
   const queueReadingProgress = useCallback((
     targetBookId: string,
@@ -1094,8 +1163,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     cfi: string,
   ) => {
     progressWriter.queue(targetBookId, nextProgress, cfi);
-    setLiveLocation(cfi);
-  }, [progressWriter]);
+    liveStore.stageLiveLocation(cfi);
+  }, [liveStore, progressWriter]);
 
   // The book-finished hint's own action (docs/impls/archive/reading-flow-decisions-2026-08-06.md
   // §2.2's fallback): the exact same command a manual "mark as finished" from
@@ -1123,14 +1192,20 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   ) => {
     const safeProgress = sanitizeProgressPercent(nextProgress);
     const safeChapterProgress = sanitizeProgressPercent(details?.chapterProgress, safeProgress);
-    setProgress(safeProgress);
-    setChapterProgress(safeChapterProgress);
-    setPageInfo(details?.page ?? null);
-    setPacePosition(details?.pacePosition ?? null);
     currentCfiRef.current = textLocationValue;
-    setCurrentChapterIndex(chapterIndex);
-    setCurrentSectionIndex(chapterIndex);
-    if (bookId && !details?.skipPersist) queueReadingProgress(bookId, safeProgress, textLocationValue);
+    const shouldPersist = Boolean(bookId && !details?.skipPersist);
+    if (shouldPersist && bookId) {
+      progressWriter.queue(bookId, safeProgress, textLocationValue);
+    }
+    liveStore.commitRelocate({
+      progress: safeProgress,
+      chapterProgress: safeChapterProgress,
+      pageInfo: details?.page ?? null,
+      pacePosition: details?.pacePosition ?? null,
+      currentChapterIndex: chapterIndex,
+      currentSectionIndex: chapterIndex,
+      ...(shouldPersist ? { liveLocation: textLocationValue } : undefined),
+    });
     // The text-book equivalent of foliate's `relocate` — drives jump-pill fade
     // (P1.3) and screen-exposure tracking (passive mastery, fade-out, completion).
     notifyLocationChanged();
@@ -1145,7 +1220,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         visibleText,
       });
     }
-  }, [bookId, noteReadingRelocate, notifyLocationChanged, queueReadingProgress]);
+  }, [bookId, liveStore, noteReadingRelocate, notifyLocationChanged, progressWriter]);
 
   const cancelPendingWordClick = useCallback(() => {
     if (pendingWordClickRef.current !== null) {
@@ -1253,7 +1328,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     if (blocking.length > 0) return false;
     const step = escapeStep({
       overlayOpen: escapeOverlayOpen,
-      chromeOpen,
+      chromeOpen: liveStore.getChromeOpen(),
       narrow: isNarrow,
       narrowPanelOpen: Boolean(tocOpen || searchOpen || sidePanel),
       sides,
@@ -1283,7 +1358,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }
     leaveArmedAtRef.current = null;
     return true;
-  }, [escapeOverlayOpen, chromeOpen, isNarrow, tocOpen, searchOpen, sidePanel, sides, setTocOpen, setSearchOpen, setSidePanel, dismissFloating, leaveReader, t]);
+  }, [escapeOverlayOpen, liveStore, isNarrow, tocOpen, searchOpen, sidePanel, sides, setChromeOpen, setTocOpen, setSearchOpen, setSidePanel, dismissFloating, leaveReader, t]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return;
@@ -1843,15 +1918,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    */
   const handleTapZone = useCallback((zone: TapZone) => {
     if (zone === "menu") {
-      setChromeOpen((open) => {
-        const next = !open;
-        chromeOpenRef.current = next;
-        return next;
-      });
+      setChromeOpen((open) => !open);
       return;
     }
     handleSwipePageTurn(zone);
-  }, [handleSwipePageTurn]);
+  }, [handleSwipePageTurn, setChromeOpen]);
 
   const handleViewerHostClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
     if (
@@ -1957,10 +2028,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       setSectionFractions([]);
     }
   }, [bookReady, chapters, isTextBook]);
-  const spine = useMemo(
-    () => spineSegments(chapters, sectionFractions, progress),
-    [chapters, sectionFractions, progress],
-  );
   const tocChapterCount = useMemo(() => countTocChapters(chapters), [chapters]);
 
 
@@ -2115,7 +2182,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   useEffect(() => {
     if (!bookReady) return;
     window.dispatchEvent(new Event(READING_ACTIVITY_EVENT));
-  }, [bookReady, currentSectionIndex, pageInfo, progress]);
+  }, [bookReady]);
 
   useReadingHighlight({ viewRef, showReadingHighlight, clearReadingHighlight });
 
@@ -2210,12 +2277,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     chaptersRef.current = [];
     setChapters([]);
     setTocSavedState(undefined);
-    setCurrentChapterIndex(-1);
-    setCurrentSectionIndex(-1);
-    setProgress(0);
-    setChapterProgress(0);
-    setPageInfo(null);
-    setPacePosition(null);
+    liveStore.resetLocation();
     setBookReady(false);
     setTextInitialLocation(null);
     setTextTotalSourceLength(0);
@@ -2301,6 +2363,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     readerRetry,
     t,
     progressWriter,
+    liveStore,
     resetAnnotationState,
     resetProgressReadout,
     restoreProgressReadout,
@@ -2318,9 +2381,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // path back into the reader instead of two that can drift apart.
   const reopenBook = useCallback(() => {
     setReaderError(null);
-    setCurrentSectionIndex(-1);
+    liveStore.commitLocationPatch({ currentSectionIndex: -1 });
     setReaderRetry((value) => value + 1);
-  }, [setReaderError, setCurrentSectionIndex, setReaderRetry]);
+  }, [liveStore, setReaderError, setReaderRetry]);
   const { download: bookDownload } = useReaderFileDiagnosis(
     book ? bookId : undefined,
     readerError,
@@ -2546,12 +2609,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     getCurrentLabel,
     notifyLocationChanged: handleLocationChanged,
     setChapters,
-    setCurrentChapterIndex,
-    setCurrentSectionIndex,
-    setProgress,
-    setChapterProgress,
-    setPageInfo,
-    setPacePosition,
+    setCurrentChapterIndex: liveStore.stageCurrentChapterIndex,
+    setCurrentSectionIndex: liveStore.stageCurrentSectionIndex,
+    setProgress: liveStore.stageProgress,
+    setChapterProgress: liveStore.stageChapterProgress,
+    setPageInfo: liveStore.stagePageInfo,
+    setPacePosition: liveStore.stagePacePosition,
     setActiveVocabCfi,
     setTracesTab,
     setSidePanel,
@@ -2965,81 +3028,21 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     && continuousReadAloud.state.status !== "idle"
     && !continuousReadAloud.state.collapsed;
 
-  useEffect(() => {
-    if (!bookReady || !isFullscreenCurlSheet) return;
-    const renderer = viewRef.current?.renderer as {
-      setSheetMarginals?: (config: {
-        header?: string;
-        footerCurrent?: string;
-        footerNext?: string;
-        footerPrev?: string;
-        narrow?: boolean;
-        showIcons?: boolean;
-        leftIconKind?: "arrow" | "book";
-        aiActive?: boolean;
-        accentColor?: string;
-        accentBgColor?: string;
-        onAccentColor?: string;
-        topSafe?: string;
-        bottomSafe?: string;
-        textColor?: string;
-        hidden?: boolean;
-      }) => void;
-    } | undefined;
-    if (!renderer || typeof renderer.setSheetMarginals !== "function") return;
-
-    const headerText = isNarrow
-      ? (chromeOpen ? "" : (currentChapterTitle ?? ""))
-      : "";
-
-    // Re-sync after every relocate so paginator releases #curlMarginalHold
-    // immediately even when the formatted readout string did not change.
-    void pageInfo;
-    const hideFooter = isNarrow && (chromeOpen || curlReadAloudBarVisible);
-    const showFooter = !hideFooter && supportsScrubber && Boolean(progressReadoutText);
-    const footerCurrent = showFooter ? (progressReadoutText ?? "") : "";
-    const footerNext = showFooter ? (nextProgressReadoutText ?? footerCurrent) : "";
-    const footerPrev = showFooter ? (prevProgressReadoutText ?? footerCurrent) : "";
-
-    const themeVars = getReaderThemeVars(readerSettings.theme, readerSettings.customTheme);
-    const topSafe = isNarrow
-      ? (platform.hasTitleBarInset ? "var(--spacing-titlebar-slim)" : "var(--spacing-safe-top)")
-      : "0px";
-    const bottomSafe = "max(0.5rem, var(--spacing-safe-bottom))";
-
-    renderer.setSheetMarginals({
-      header: headerText,
-      footerCurrent,
-      footerNext,
-      footerPrev,
-      narrow: isNarrow,
-      showIcons: isNarrow && !chromeOpen,
-      leftIconKind: isStandaloneWindow ? "book" : "arrow",
-      aiActive: sidePanel === "ai",
-      accentColor: themeVars?.["--color-accent-text"] ?? "var(--color-accent-text)",
-      accentBgColor: themeVars?.["--color-accent"] ?? "var(--color-accent)",
-      onAccentColor: themeVars?.["--color-on-accent"] ?? "var(--color-on-accent)",
-      topSafe,
-      bottomSafe,
-      textColor: themeVars?.["--color-text-muted"] ?? "",
-      hidden: isNarrow && chromeOpen,
-    });
-  }, [
-    bookReady,
-    chromeOpen,
-    curlReadAloudBarVisible,
-    currentChapterTitle,
-    isFullscreenCurlSheet,
-    isNarrow,
-    nextProgressReadoutText,
-    pageInfo,
-    prevProgressReadoutText,
-    progressReadoutText,
-    readerSettings.customTheme,
-    readerSettings.theme,
-    sidePanel,
-    supportsScrubber,
-  ]);
+  // A card that is closing keeps its content until it has slid away, or it
+  // would leave as an empty frame.
+  const tocCardOpen = !isNarrow && sides.left.view === "toc" && leftCardLingering;
+  const searchCardOpen = !isNarrow && sides.left.view === "search" && leftCardLingering;
+  const tocPositionCard = useMemo(
+    () => (currentChapterTitle ? (
+      <TocPositionCard
+        liveStore={liveStore}
+        currentChapterTitle={currentChapterTitle}
+        supportsScrubber={supportsScrubber}
+        active={tocCardOpen}
+      />
+    ) : null),
+    [currentChapterTitle, liveStore, supportsScrubber, tocCardOpen],
+  );
 
   if (isAwaitingRoutedBook(loading && book?.id !== bookId, bookId, book?.id, failedBookId)) {
     return (
@@ -3165,7 +3168,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                     .then((updated) => {
                       setBook(updated);
                       setReaderError(null);
-                      setCurrentSectionIndex(-1);
+                      liveStore.commitLocationPatch({ currentSectionIndex: -1 });
                       setReaderRetry((value) => value + 1);
                     })
                     .catch((error) => setReaderError(
@@ -3288,38 +3291,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setSidePanel(null);
   };
 
-  /**
-   * The TOC card's 「当前位置」: the chapter, how far through it, and pages
-   * left where the paginator counts them (an EPUB's pages are per section,
-   * which is the chapter the reader is in; a PDF's are the whole book's).
-   */
-  const pagesLeft = supportsScrubber && pageInfo
-    ? Math.max(0, pageInfo.total - (pageInfo.visibleEnd ?? pageInfo.current))
-    : null;
-  const tocPositionCard = currentChapterTitle ? (
-    <div className="mx-2 mb-2 rounded-[var(--radius-field)] bg-accent-bg px-3 py-2.5">
-      <p className="text-caption font-medium leading-4 text-text-muted">{t("reader.side.position")}</p>
-      <p className="mt-0.5 truncate text-body font-semibold leading-5 text-text-primary" title={currentChapterTitle}>
-        {currentChapterTitle}
-      </p>
-      <div className="mt-2 flex items-center gap-2">
-        <div className="h-1 flex-1 overflow-hidden rounded-full bg-border">
-          <div className="h-full rounded-full bg-accent" style={{ width: `${chapterProgress}%` }} />
-        </div>
-        <span className="shrink-0 text-caption tabular-nums leading-4 text-text-muted">
-          {pagesLeft !== null
-            ? t("reader.side.pagesLeft", { count: pagesLeft })
-            : t("reader.side.chapterPercent", { progress: chapterProgress })}
-        </span>
-      </div>
-    </div>
-  ) : null;
-
-  // A card that is closing keeps its content until it has slid away, or it
-  // would leave as an empty frame.
-  const tocCardOpen = !isNarrow && sides.left.view === "toc" && leftCardLingering;
-  const searchCardOpen = !isNarrow && sides.left.view === "search" && leftCardLingering;
-
   const tocPanel = (variant: "column" | "card") => (
     <TableOfContents
       open={variant === "card" ? tocCardOpen : tocOpen}
@@ -3421,25 +3392,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   };
 
   /**
-   * The one line the phone's top strip carries: where the reader is.
-   *
-   * Prefer the current TOC title. A PDF without an outline can still show its
-   * page number; other formats leave the subtitle empty until a title resolves.
-   */
-  const narrowLocationLabel = currentChapterTitle
-    ?? (book.format === "pdf" && pageInfo
-      ? t("reader.pageOf", { current: pageInfo.current, total: pageInfo.total })
-      : "");
-
-  /**
-   * The desktop header's one line (12-03): where the reader is, like a printed
-   * running head. The book's name is what was just picked from the shelf and is
-   * in the contents card, so it only stands in where there is no chapter to name
-   * (a cover, a title page). The window title still carries the book.
-   */
-  const headerLocationLabel = narrowLocationLabel || book.title;
-
-  /**
    * The read-aloud bar covers the bottom of the page on a phone, and it carries
    * its own chapter readout — so the silent strip underneath it would be saying
    * the same thing twice, in a place the reader cannot see anyway.
@@ -3449,20 +3401,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     && !continuousReadAloud.state.collapsed;
 
   /**
-   * ...and whether it is actually on screen. The raised chrome owns the bottom
-   * of a phone while it is up: both surfaces are z-30 and the chrome, later in
-   * the DOM, paints straight over the transport. Rendering a control nobody can
-   * see or press is worse than not rendering it — the reader taps at buttons
-   * that are not there. The 朗读 key puts the chrome away, which brings the
-   * transport back in the same frame.
-   *
-   * Kept separate from `readAloudBarVisible` on purpose: the silent strip stays
-   * keyed to the state, not to this, so its contents do not flicker back in
-   * underneath a bar that is about to cover them again.
-   */
-  const readAloudBarOnScreen = readAloudBarVisible && !(isNarrow && chromeOpen);
-
-  /**
    * The progress readout, in the two boxes that carry it.
    *
    * `compact` is the phone's 24pt strip, whose height the layout fixed in
@@ -3470,43 +3408,19 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    * what a fixed-height strip must not do. Same state, same handler, same text
    * in both — only the box differs.
    */
-  const progressReadout = (compact: boolean) => (
-    supportsScrubber ? (
-      // P1.5's click-cycle readout. The button stays in the DOM even in
-      // "hidden" mode has no visible text, but keeps a usable click target
-      // where the readout was so it can cycle back without opening settings.
-      <button
-        type="button"
-        onClick={() => cycleProgressReadoutMode(effectiveProgressReadoutMode)}
-        title={t("reader.progressReadout.toggleLabel")}
-        aria-label={progressReadoutText ? undefined : t("reader.progressReadout.toggleLabel")}
-        className={compact
-          ? `pointer-events-auto inline-flex h-6 cursor-pointer items-center justify-center px-4 ${progressReadoutText ? "" : "min-w-11"}`
-          : `pointer-events-auto inline-flex h-8 cursor-pointer items-center text-left hover:opacity-100 touch:h-11 ${progressReadoutText ? "" : "min-w-16"}`}
-      >
-        {progressReadoutText}
-      </button>
-    ) : (
-      <>
-        {book.format === "pdf" && pageInfo ? (
-          <span>{t("reader.pageOf", { current: pageInfo.current, total: pageInfo.total })}</span>
-        ) : readerSettings.showChapterProgress ? (
-          <span>{t("reader.chapterProgress", { progress: sanitizeProgressPercent(chapterProgress) })}</span>
-        ) : null}
-        {readerSettings.showBookProgress && book.format !== "pdf" && (
-          <span className="border-l border-current/20 pl-2">
-            {t("reader.bookProgress", { progress: sanitizeProgressPercent(progress) })}
-          </span>
-        )}
-        {readerSettings.readingMode === "paginated" && readerSettings.showPageNumbers && pageInfo && book.format !== "pdf" && (
-          <span className="border-l border-current/20 pl-2">
-            {pageInfo.visibleEnd && pageInfo.visibleEnd > pageInfo.current
-              ? t("reader.pageRangeOf", { current: pageInfo.current, end: pageInfo.visibleEnd, total: pageInfo.total })
-              : t("reader.pageOf", { current: pageInfo.current, total: pageInfo.total })}
-          </span>
-        )}
-      </>
-    )
+  const progressReadout = (compact: boolean, enabled = true) => (
+    <ReaderProgressReadoutControl
+      liveStore={liveStore}
+      readoutStore={readoutStore}
+      supportsScrubber={supportsScrubber}
+      bookFormat={book.format}
+      readingMode={readerSettings.readingMode}
+      readerSettingsFlags={progressReadoutSettings}
+      totalChars={readoutTotalChars}
+      compact={compact}
+      enabled={enabled}
+      onCycle={cycleProgressReadoutMode}
+    />
   );
 
   /** A PDF's zoom controls, which the phone moves out of the silent strip and into the raised chrome. */
@@ -3698,71 +3612,19 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         )}
 
         {isNarrow ? (
-          // Its controls step aside while the raised capsules sit over them —
-          // glass shows what is underneath, and two back arrows a few points
-          // apart read as a rendering fault. The box keeps its height.
-          <div className={`flex h-10 min-w-0 flex-1 items-center gap-1 px-1 ${chromeOpen ? "invisible" : isFullscreenCurlHeaderOverlay ? "pointer-events-auto" : ""}`}>
-            {/* A standalone reader cannot route to its own shelf without
-                replacing the book, so the book mark reveals the main window's
-                library instead. */}
-            {isStandaloneWindow ? (
-              <button
-                type="button"
-                onClick={openMainLibrary}
-                aria-label={t("reader.returnToLibrary")}
-                className="grid size-10 shrink-0 cursor-pointer place-items-center rounded-full bg-accent"
-              >
-                <BookOpen size={20} className="text-on-accent" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                // One level at a time. The covering panels sit in the body
-                // below this strip, so with one open the screen shows two
-                // back-ish arrows stacked at the top-left — and the topmost
-                // exiting the whole book while the one under it means "close
-                // the panel" is exactly the trap it looks like.
-                onClick={() => {
-                  if (coveringPanel) {
-                    closeAllPanels();
-                    return;
-                  }
-                  leaveReader();
-                }}
-                aria-label={coveringPanel ? t("reader.panelBack") : t("reader.returnToLibrary")}
-                className="grid size-10 shrink-0 cursor-pointer place-items-center rounded-full text-text-muted"
-              >
-                <ArrowLeft size={20} />
-              </button>
-            )}
-            {/* Centred by giving the two buttons equal, fixed widths rather than
-                by absolute positioning: a long chapter name then truncates
-                against the buttons instead of running underneath them.
-
-                It is also the dependable way to raise the controls. The body's
-                middle tap zone still answers, but it loses every tap that lands
-                on a word to the lookup — and on a full page of text most taps
-                do, so aiming for the controls there is a coin flip. This strip
-                is always on screen and has nothing on it to look up. */}
-            <button
-              type="button"
-              onClick={() => setChromeOpen(true)}
-              aria-label={t("reader.showControls")}
-              className="h-10 min-w-0 flex-1 cursor-pointer truncate px-1 text-center text-caption leading-4 text-text-muted"
-            >
-              {narrowLocationLabel}
-            </button>
-            <button
-              type="button"
-              onClick={toggleAiPanel}
-              aria-label={t("reader.aiAssistant")}
-              className={`grid size-10 shrink-0 cursor-pointer place-items-center rounded-full ${
-                sidePanel === "ai" ? "text-accent-text" : "text-text-muted"
-              }`}
-            >
-              <AiMark size={20} />
-            </button>
-          </div>
+          <NarrowSilentHeader
+            liveStore={liveStore}
+            bookFormat={book.format}
+            currentChapterTitle={currentChapterTitle}
+            coveringPanel={coveringPanel}
+            sidePanel={sidePanel}
+            isFullscreenCurlHeaderOverlay={isFullscreenCurlHeaderOverlay}
+            openMainLibrary={openMainLibrary}
+            onCloseAllPanels={closeAllPanels}
+            onLeaveReader={leaveReader}
+            onOpenChrome={() => setChromeOpen(true)}
+            onToggleAiPanel={toggleAiPanel}
+          />
         ) : (
           <>
         {/* Left section */}
@@ -3833,9 +3695,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   centre line as the tools on the right. The book's name stays
                   the page heading for assistive tech. */}
               <h1 className="sr-only">{book.title}</h1>
-              <p className="min-w-0 truncate text-body leading-5 text-text-muted" title={headerLocationLabel}>
-                {headerLocationLabel}
-              </p>
+              <DesktopHeaderLocationLabel
+                liveStore={liveStore}
+                bookFormat={book.format}
+                bookTitle={book.title}
+                currentChapterTitle={currentChapterTitle}
+                className="min-w-0 truncate text-body leading-5 text-text-muted"
+                showTitle
+              />
             </>
           )}
         </div>
@@ -3847,9 +3714,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         {isStandaloneWindow && (
           <div className="absolute left-1/2 max-w-[45%] -translate-x-1/2 pointer-events-none">
             <h1 className="sr-only">{book.title}</h1>
-            <p className="truncate text-body leading-5 opacity-60" style={{ color: "inherit" }}>
-              {headerLocationLabel}
-            </p>
+            <DesktopHeaderLocationLabel
+              liveStore={liveStore}
+              bookFormat={book.format}
+              bookTitle={book.title}
+              currentChapterTitle={currentChapterTitle}
+              className="truncate text-body leading-5 opacity-60"
+              style={{ color: "inherit" }}
+            />
           </div>
         )}
 
@@ -4030,9 +3902,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             )}
           </>
         ) : (
-          <ReaderLeftSide
+          <ReaderLeftSideWithSpine
+            liveStore={liveStore}
+            chapters={chapters}
+            sectionFractions={sectionFractions}
             side={sides.left}
-            segments={spine}
             textArea={readerViewportEl}
             textBox={spineTextBox}
             slotWidth={slotWidth(sides.left, LEFT_CARD_WIDTH, false)}
@@ -4057,7 +3931,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             {supportsSearch && bookId && (
               <div className={searchCardOpen ? "h-full" : "hidden"}>{searchPanel("card", bookId)}</div>
             )}
-          </ReaderLeftSide>
+          </ReaderLeftSideWithSpine>
         )}
         <div
           className="relative flex-1 flex flex-col min-w-0 transition-[translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none"
@@ -4249,72 +4123,16 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 </button>
               </div>
             )}
-            {jumpHistoryLabel && (
-              <button
-                type="button"
-                onClick={handleJumpBack}
-                aria-hidden={!jumpHistoryVisible}
-                tabIndex={jumpHistoryVisible ? 0 : -1}
-                // The pill is z-20 and the read-aloud bar z-30, so on a phone —
-                // where that bar moved to the bottom — the pill would sit
-                // underneath it and the one way back from a footnote jump would
-                // be invisible for as long as the book is being read aloud.
-                // 62px is the bar's min-height; the pill keeps its own 1rem
-                // gutter on top of it. Desktop keeps the bar at the top and is
-                // untouched.
-                className={`absolute ${
-                  isNarrow && readAloudBarOnScreen ? "bottom-[calc(62px+1rem)]" : "bottom-4"
-                } left-6 z-20 flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-accent-bg text-accent-text shadow-sm cursor-pointer transition-opacity duration-300 motion-reduce:transition-none hover:opacity-80 ${
-                  jumpHistoryVisible ? "opacity-100" : "pointer-events-none opacity-0"
-                }`}
-              >
-                <ArrowLeft size={14} />
-                <span className="text-body font-medium">
-                  {t("reader.jumpHistory.return", { label: jumpHistoryLabel })}
-                </span>
-              </button>
-            )}
-            {/* Read-aloud bar, floating over the page rather than above it.
-                In flow it reserved ~62px, so every open and close resized the
-                viewport and made the paginator re-columnize — the reader
-                watched the text re-wrap for a control they open for a few
-                minutes. As an overlay it costs no relayout at all. It does hide
-                whatever is under it, sometimes the sentence being spoken; that
-                is accepted, because the bar shows that sentence itself.
-
-                Click is stopped here so the toolbar keeps behaving as it did
-                outside <main>: bubbling would reach the viewport handler and
-                deselect the reader's selection on every transport press. */}
-            {readAloudBarOnScreen && (
-                <div
-                  // Bottom on a phone: the transport is a thumb control, and at
-                  // the top of the page it sat under the reading hand's reach
-                  // and over the first line of text. It needs no safe-area
-                  // padding down there — the silent strip is a flex sibling
-                  // below <main> and already holds that inset open.
-                  className={`absolute inset-x-0 z-30 ${isNarrow ? "bottom-0" : "top-0"}`}
-                  onClick={(event) => event.stopPropagation()}
-                >
-                  <ContinuousReadAloudToolbar
-                    state={continuousReadAloud.state}
-                    labels={continuousReadAloudLabels}
-                    onStart={() => { void continuousReadAloud.start(continuousReadAloud.state.status === "finished"); }}
-                    onPause={continuousReadAloud.pause}
-                    onResume={continuousReadAloud.resume}
-                    onStop={continuousReadAloud.stop}
-                    onPrevious={() => { void continuousReadAloud.previous(); }}
-                    onNext={() => { void continuousReadAloud.next(); }}
-                    onRateChange={continuousReadAloud.setRate}
-                    // Under narrow the collapsed capsule's home is the header
-                    // cluster, which is not rendered below the breakpoint —
-                    // collapsing there would keep the audio playing with no
-                    // transport anywhere on screen. So this bar does not offer
-                    // it, rather than offering a way out that leads nowhere.
-                    onCollapsedChange={isNarrow ? undefined : continuousReadAloud.setCollapsed}
-                    placement={isNarrow ? "bottom" : "top"}
-                  />
-                </div>
-              )}
+            <ReaderMainReadAloudAndJumpOverlays
+              liveStore={liveStore}
+              isNarrow={isNarrow}
+              jumpHistoryLabel={jumpHistoryLabel}
+              jumpHistoryVisible={jumpHistoryVisible}
+              onJumpBack={handleJumpBack}
+              readAloudBarVisible={readAloudBarVisible}
+              continuousReadAloud={continuousReadAloud}
+              continuousReadAloudLabels={continuousReadAloudLabels}
+            />
             {!continuousReadAloudActive && <ReadingPlaybackBar />}
           </main>
 
@@ -4361,7 +4179,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                     : "pl-[max(var(--spacing-page),var(--spacing-safe-left))] pr-[max(var(--spacing-page),var(--spacing-safe-right))]"
                 } ${isStandaloneWindow ? "opacity-60" : "text-text-muted"}`}
               >
-                {readAloudBarVisible || chromeOpen ? null : progressReadout(true)}
+                <NarrowSilentFooterContent
+                  liveStore={liveStore}
+                  readAloudBarVisible={readAloudBarVisible}
+                >
+                  {progressReadout(true)}
+                </NarrowSilentFooterContent>
               </div>
             ) : (
             // No track at all: the spine already shows the whole book and its
@@ -4400,17 +4223,16 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           <div className={rightShown === "ai" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <div className="relative flex-1 min-h-0">
               <div className="h-full">
-                <AiPanel
+                <ReaderAiPanelSlot
+                  liveStore={liveStore}
                   active={sidePanel === "ai"}
+                  book={book}
                   bookId={bookId}
-                  bookTitle={book.title}
-                  bookAuthor={book.author}
                   currentChapter={currentChapterIndex >= 0 && currentChapterIndex < chapters.length ? chapters[currentChapterIndex].title : undefined}
                   currentSectionIndex={currentSectionIndex >= 0 ? currentSectionIndex : undefined}
                   currentScopeStartIndex={currentScope.start}
                   currentScopeEndIndex={currentScope.end}
                   currentScopeAmbiguous={currentScope.ambiguous}
-                  currentCfi={liveLocation ?? book.current_cfi ?? undefined}
                   getViewportText={getViewportText}
                   getSelectionQuote={getSelectionQuote}
                   context={aiContext}
@@ -4418,65 +4240,45 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   onContextConsumed={consumeAiContext}
                   onNavigateToCfi={navigateToCitedCfi}
                   onNavigateToSource={navigateToCitedSource}
-                  // A cross-book quote changes the route param but not this
-                  // component instance, and the bookId reset effect does not
-                  // touch `sidePanel` — so without this the other book opens
-                  // underneath a full-screen AI panel, hiding both the passage
-                  // and the offer to go back.
                   onNavigateToQuote={navigateToQuotedSource}
                   onLookupWord={lookupWordInPanel}
                   onSelectText={openPanelSelectionMenu}
                   onStreamingChange={setAiStreaming}
-                  // Last page of a chapter (pages count from 1; a one-page
-                  // section such as a cover is not a chapter's end).
-                  atChapterEnd={book.format !== "pdf" && !!pageInfo && pageInfo.total > 1 && pagesLeftInSection(pageInfo) === 0}
                 />
               </div>
             </div>
           </div>
           {supportsCfiNavigation && rightShown === "traces" && bookId && (
             <div className="min-h-0 flex-1">
-            <ReaderTracesPanel
+            <ReaderTracesPanelSlot
+              liveStore={liveStore}
               tab={isNarrow && tracesTab === "chapter" ? "notes" : tracesTab}
               onTabChange={setTracesTab}
-              chapterProps={isNarrow ? undefined : {
-                bookId,
-                chapterTitle: currentChapterTitle ?? undefined,
-                scope: currentScope,
-                readPosition: readPeoplePosition,
-                positionKey: liveLocation ?? undefined,
-                onNavigate: (cfi) => { navigateToCfi(cfi); },
-                onOpenChat: (chatId) => {
-                  setInitialChatId(chatId);
-                  setSidePanel("ai");
-                },
-                onShowWholeBook: setTracesTab,
+              isNarrow={isNarrow}
+              bookId={bookId}
+              currentChapterTitle={currentChapterTitle}
+              currentScope={currentScope}
+              readPeoplePosition={readPeoplePosition}
+              onNavigateCfi={navigateToCfi}
+              onOpenChat={(chatId) => {
+                setInitialChatId(chatId);
+                setSidePanel("ai");
               }}
+              onShowWholeBook={setTracesTab}
               vocabProps={tracesVocabProps}
               notesProps={tracesNotesProps}
-              xrayProps={{
-                bookId,
-                interaction: xrayInteraction,
-                getCurrentLocation: () => currentCfiRef.current,
-                currentChapter: currentChapterIndex >= 0 ? chapters[currentChapterIndex]?.title : undefined,
-                progress,
-                onClear: () => setXrayInteraction(null),
-                // Only a jump that actually landed hands the screen back — a
-                // failed one would close the panel and leave the reader looking
-                // at the same page with nothing to say why.
-                onNavigate: async (source) => {
-                  const arrived = await navigateToSource(source) !== false;
-                  if (arrived) closeNarrowPanels();
-                  return arrived;
-                },
-                // Sits next to `onNavigate` in the same list and means the same
-                // thing to a reader — "take me to that page" — so it hands the
-                // screen back the same way.
-                onNavigateCurrent: async (location) => {
-                  const arrived = await navigateToCurrentXrayOccurrence(location);
-                  if (arrived) closeNarrowPanels();
-                  return arrived;
-                },
+              xrayInteraction={xrayInteraction}
+              getCurrentLocation={() => currentCfiRef.current}
+              onClearXray={() => setXrayInteraction(null)}
+              onNavigateSource={async (source) => {
+                const arrived = await navigateToSource(source) !== false;
+                if (arrived) closeNarrowPanels();
+                return arrived;
+              }}
+              onNavigateCurrent={async (location) => {
+                const arrived = await navigateToCurrentXrayOccurrence(location);
+                if (arrived) closeNarrowPanels();
+                return arrived;
               }}
             />
             </div>
@@ -4485,137 +4287,45 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         )}
       </div>
 
-      {/* The raised chrome: three capsules along the top (back, where you
-          are, the assistant) and one tray along the bottom, floating on the
-          page in the floating-bar glass.
-          Absolutely positioned over the shell rather than expanded into the
-          flex column: an in-flow bar would change <main>'s height and make
-          foliate re-columnize the chapter every time the reader tapped the
-          middle of the page.
-          Always mounted below the breakpoint so it can fade and drift in and
-          out; hidden, it is `inert` and lets every touch through. Up, only the
-          capsules and the tray take touches — the rows that hold them do not,
-          so a tap between two capsules still lands on the page (and puts the
-          chrome away, see `useReaderInteractions`).
-          z-30 puts it over the page and under the sheets (z-80). Clicks on a
-          control stop there so they do not reach the viewport handler that
-          clears the reader's selection. */}
-      {isNarrow && (
-        <div
-          data-reader-chrome="narrow"
-          inert={!chromeOpen}
-          aria-hidden={!chromeOpen || undefined}
-          className="pointer-events-none absolute inset-0 z-30"
-        >
-          <div
-            className={`absolute inset-x-0 top-0 flex items-center gap-2 pl-[max(12px,var(--spacing-safe-left))] pr-[max(12px,var(--spacing-safe-right))] ${TOP_INSET}`}
-          >
-            {/* Same handoff as the silent strip below: reveal the library in
-                the main window without replacing this reader window. */}
-            <button
-              type="button"
-              onClick={(event) => {
-                event.stopPropagation();
-                if (isStandaloneWindow) openMainLibrary();
-                else leaveReader();
-              }}
-              aria-label={t("reader.returnToLibrary")}
-              className={`glass-bar mt-1 grid size-11 shrink-0 cursor-pointer place-items-center rounded-full text-text-primary transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
-                chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none -translate-y-2 opacity-0"
-              }`}
-            >
-              {isStandaloneWindow ? <BookOpen size={20} /> : <ArrowLeft size={20} />}
-            </button>
-            {/* Two lines: the strip underneath says where you are; the raised
-                capsule has room to also say what you are in, which is the
-                question a reader who just opened the controls is most likely
-                asking. */}
-            <div
-              className={`glass-bar mt-1 flex h-11 min-w-0 flex-1 flex-col items-center justify-center rounded-full px-4 transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
-                chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none -translate-y-2 opacity-0"
-              }`}
-              onClick={(event) => event.stopPropagation()}
-            >
-              <span className="w-full truncate text-center text-body font-semibold leading-[18px] text-text-primary">
-                {book.title}
-              </span>
-              <span className="w-full truncate text-center text-caption leading-[14px] text-text-secondary">
-                {narrowLocationLabel}
-              </span>
-            </div>
-            <button
-              type="button"
-              data-haptic="light"
-              onClick={(event) => { event.stopPropagation(); setChromeOpen(false); toggleAiPanel(); }}
-              aria-label={t("reader.aiAssistant")}
-              className={`glass-bar mt-1 grid size-11 shrink-0 cursor-pointer place-items-center rounded-full transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
-                sidePanel === "ai" ? "text-accent-text" : "text-text-primary"
-              } ${
-                chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none -translate-y-2 opacity-0"
-              }`}
-            >
-              <AiMark size={20} />
-            </button>
-          </div>
+      {bookReady && isFullscreenCurlSheet && (
+        <FullscreenCurlMarginalsBridge
+          liveStore={liveStore}
+          readoutStore={readoutStore}
+          viewRef={viewRef}
+          isNarrow={isNarrow}
+          curlReadAloudBarVisible={curlReadAloudBarVisible}
+          currentChapterTitle={currentChapterTitle}
+          supportsScrubber={supportsScrubber}
+          readerSettingsFlags={progressReadoutSettings}
+          totalChars={readoutTotalChars}
+          theme={readerSettings.theme}
+          customTheme={readerSettings.customTheme}
+          sidePanel={sidePanel}
+        />
+      )}
 
-          <div
-            className="absolute inset-x-0 bottom-0 pl-[max(12px,var(--spacing-safe-left))] pr-[max(12px,var(--spacing-safe-right))] pb-[max(12px,var(--spacing-safe-bottom))]"
-          >
-            <div
-              data-reader-chrome-tray=""
-              className={`glass-bar bg-bg-surface/88 rounded-[26px] px-1 pb-1 transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
-                chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none translate-y-2 opacity-0"
-              }`}
-              onClick={(event) => event.stopPropagation()}
-            >
-              {/* The scrubber is unconditional here: a reader who has
-                  deliberately raised the controls is asking to move through
-                  the book. */}
-              {supportsScrubber && (
-                <div className="px-4 pt-3.5">
-                  <ProgressScrubber
-                    raised
-                    progress={progress}
-                    ticks={scrubberTicks}
-                    onCommit={handleScrubberCommit}
-                  />
-                </div>
-              )}
-              {/* Zoom is absolutely placed so the readout stays centred on the
-                  tray's midline whether or not the book is a PDF — the readout
-                  is the same control as the one in the silent strip, and it
-                  should not move when the chrome comes up. */}
-              <div className="relative flex min-h-10 items-center justify-center gap-2 px-3 text-caption tabular-nums text-text-secondary">
-                {progressReadout(false)}
-                {book.format === "pdf" && (
-                  <div className="absolute right-2 top-1/2 -translate-y-1/2">{pdfZoomControls}</div>
-                )}
-              </div>
-              <div className="flex items-stretch gap-0.5">
-                {chromeActions.map((action) => {
-                  const Icon = action.icon;
-                  return (
-                    <button
-                      key={action.id}
-                      type="button"
-                      data-haptic="select"
-                      disabled={action.disabled}
-                      aria-disabled={action.disabled || undefined}
-                      title={action.label}
-                      onClick={() => { setChromeOpen(false); action.run(); }}
-                      className={`flex min-h-13 flex-1 cursor-pointer flex-col items-center justify-center gap-1 rounded-[20px] disabled:cursor-default disabled:opacity-35 ${
-                        action.active ? "text-accent-text" : "text-text-primary"
-                      }`}
-                    >
-                      <Icon size={20} />
-                      <span className="line-clamp-2 max-w-full text-center text-micro leading-3">{action.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </div>
+      {isNarrow && (
+        <NarrowRaisedChrome
+          liveStore={liveStore}
+          readoutStore={readoutStore}
+          bookTitle={book.title}
+          bookFormat={book.format}
+          currentChapterTitle={currentChapterTitle}
+          sidePanel={sidePanel}
+          supportsScrubber={supportsScrubber}
+          scrubberTicks={scrubberTicks}
+          onScrubberCommit={handleScrubberCommit}
+          readingMode={readerSettings.readingMode}
+          readerSettingsFlags={progressReadoutSettings}
+          totalChars={readoutTotalChars}
+          onCycleProgressReadout={cycleProgressReadoutMode}
+          pdfZoomControls={pdfZoomControls}
+          chromeActions={chromeActions}
+          openMainLibrary={openMainLibrary}
+          onLeaveReader={leaveReader}
+          onCloseChrome={() => setChromeOpen(false)}
+          onToggleAiPanel={toggleAiPanel}
+        />
       )}
 
       {/* The one-time tap-zone guide, over everything including the raised
@@ -5016,3 +4726,891 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     </ReaderMarkStoreContext.Provider>
   );
 }
+
+function useLocationLabelText(
+  liveStore: ReaderLiveStore,
+  bookFormat: string,
+  currentChapterTitle: string | null,
+  enabled = true,
+): string {
+  const { t } = useTranslation();
+  const needsPdfPage = enabled && bookFormat === "pdf" && !currentChapterTitle;
+  const pageInfo = useReaderLiveSelector(
+    liveStore,
+    (s) => (needsPdfPage ? s.pageInfo : null),
+    needsPdfPage,
+  );
+  return currentChapterTitle
+    ?? (bookFormat === "pdf" && pageInfo
+      ? t("reader.pageOf", { current: pageInfo.current, total: pageInfo.total })
+      : "");
+}
+
+const DesktopHeaderLocationLabel = memo(function DesktopHeaderLocationLabel({
+  liveStore,
+  bookFormat,
+  bookTitle,
+  currentChapterTitle,
+  className,
+  style,
+  showTitle,
+}: {
+  liveStore: ReaderLiveStore;
+  bookFormat: string;
+  bookTitle: string;
+  currentChapterTitle: string | null;
+  className: string;
+  style?: React.CSSProperties;
+  showTitle?: boolean;
+}) {
+  const locationLabel = useLocationLabelText(liveStore, bookFormat, currentChapterTitle) || bookTitle;
+  return (
+    <p className={className} style={style} title={showTitle ? locationLabel : undefined}>
+      {locationLabel}
+    </p>
+  );
+});
+
+const NarrowSilentHeader = memo(function NarrowSilentHeader({
+  liveStore,
+  bookFormat,
+  currentChapterTitle,
+  coveringPanel,
+  sidePanel,
+  isFullscreenCurlHeaderOverlay,
+  openMainLibrary,
+  onCloseAllPanels,
+  onLeaveReader,
+  onOpenChrome,
+  onToggleAiPanel,
+}: {
+  liveStore: ReaderLiveStore;
+  bookFormat: string;
+  currentChapterTitle: string | null;
+  coveringPanel: ReaderPanelId | null;
+  sidePanel: "ai" | "traces" | null;
+  isFullscreenCurlHeaderOverlay: boolean;
+  openMainLibrary: () => void;
+  onCloseAllPanels: () => void;
+  onLeaveReader: () => void;
+  onOpenChrome: () => void;
+  onToggleAiPanel: () => void;
+}) {
+  const { t } = useTranslation();
+  const chromeOpen = useReaderChromeOpen(liveStore);
+  const narrowLocationLabel = useLocationLabelText(liveStore, bookFormat, currentChapterTitle, !chromeOpen);
+
+  // Its controls step aside while the raised capsules sit over them —
+  // glass shows what is underneath, and two back arrows a few points
+  // apart read as a rendering fault. The box keeps its height.
+  return (
+    <div className={`flex h-10 min-w-0 flex-1 items-center gap-1 px-1 ${chromeOpen ? "invisible" : isFullscreenCurlHeaderOverlay ? "pointer-events-auto" : ""}`}>
+      {/* A standalone reader cannot route to its own shelf without
+          replacing the book, so the book mark reveals the main window's
+          library instead. */}
+      {isStandaloneWindow ? (
+        <button
+          type="button"
+          onClick={openMainLibrary}
+          aria-label={t("reader.returnToLibrary")}
+          className="grid size-10 shrink-0 cursor-pointer place-items-center rounded-full bg-accent"
+        >
+          <BookOpen size={20} className="text-on-accent" />
+        </button>
+      ) : (
+        <button
+          type="button"
+          // One level at a time. The covering panels sit in the body
+          // below this strip, so with one open the screen shows two
+          // back-ish arrows stacked at the top-left — and the topmost
+          // exiting the whole book while the one under it means "close
+          // the panel" is exactly the trap it looks like.
+          onClick={() => {
+            if (coveringPanel) {
+              onCloseAllPanels();
+              return;
+            }
+            onLeaveReader();
+          }}
+          aria-label={coveringPanel ? t("reader.panelBack") : t("reader.returnToLibrary")}
+          className="grid size-10 shrink-0 cursor-pointer place-items-center rounded-full text-text-muted"
+        >
+          <ArrowLeft size={20} />
+        </button>
+      )}
+      {/* Centred by giving the two buttons equal, fixed widths rather than
+          by absolute positioning: a long chapter name then truncates
+          against the buttons instead of running underneath them.
+
+          It is also the dependable way to raise the controls. The body's
+          middle tap zone still answers, but it loses every tap that lands
+          on a word to the lookup — and on a full page of text most taps
+          do, so aiming for the controls there is a coin flip. This strip
+          is always on screen and has nothing on it to look up. */}
+      <button
+        type="button"
+        onClick={onOpenChrome}
+        aria-label={t("reader.showControls")}
+        className="h-10 min-w-0 flex-1 cursor-pointer truncate px-1 text-center text-caption leading-4 text-text-muted"
+      >
+        {narrowLocationLabel}
+      </button>
+      <button
+        type="button"
+        onClick={onToggleAiPanel}
+        aria-label={t("reader.aiAssistant")}
+        className={`grid size-10 shrink-0 cursor-pointer place-items-center rounded-full ${
+          sidePanel === "ai" ? "text-accent-text" : "text-text-muted"
+        }`}
+      >
+        <AiMark size={20} />
+      </button>
+    </div>
+  );
+});
+
+const ReaderProgressReadoutControl = memo(function ReaderProgressReadoutControl({
+  liveStore,
+  readoutStore,
+  supportsScrubber,
+  bookFormat,
+  readingMode,
+  readerSettingsFlags,
+  totalChars,
+  compact,
+  enabled = true,
+  onCycle,
+}: {
+  liveStore: ReaderLiveStore;
+  readoutStore: ProgressReadoutStore;
+  supportsScrubber: boolean;
+  bookFormat: string;
+  readingMode: string;
+  readerSettingsFlags: ProgressReadoutSettingsFlags;
+  totalChars?: number;
+  compact: boolean;
+  enabled?: boolean;
+  onCycle: (current: Parameters<ProgressReadoutStore["cycle"]>[1]) => void;
+}) {
+  const { t } = useTranslation();
+  const {
+    effectiveProgressReadoutMode,
+    progressReadoutText,
+    progress,
+    chapterProgress,
+    pageInfo,
+  } = useLiveProgressReadout({
+    liveStore,
+    readoutStore,
+    readerSettings: readerSettingsFlags,
+    totalChars,
+    enabled,
+  });
+
+  if (supportsScrubber) {
+    // P1.5's click-cycle readout. The button stays in the DOM even in
+    // "hidden" mode has no visible text, but keeps a usable click target
+    // where the readout was so it can cycle back without opening settings.
+    return (
+      <button
+        type="button"
+        onClick={() => onCycle(effectiveProgressReadoutMode)}
+        title={t("reader.progressReadout.toggleLabel")}
+        aria-label={progressReadoutText ? undefined : t("reader.progressReadout.toggleLabel")}
+        className={compact
+          ? `pointer-events-auto inline-flex h-6 cursor-pointer items-center justify-center px-4 ${progressReadoutText ? "" : "min-w-11"}`
+          : `pointer-events-auto inline-flex h-8 cursor-pointer items-center text-left hover:opacity-100 touch:h-11 ${progressReadoutText ? "" : "min-w-16"}`}
+      >
+        {progressReadoutText}
+      </button>
+    );
+  }
+
+  return (
+    <>
+      {bookFormat === "pdf" && pageInfo ? (
+        <span>{t("reader.pageOf", { current: pageInfo.current, total: pageInfo.total })}</span>
+      ) : readerSettingsFlags.showChapterProgress ? (
+        <span>{t("reader.chapterProgress", { progress: sanitizeProgressPercent(chapterProgress) })}</span>
+      ) : null}
+      {readerSettingsFlags.showBookProgress && bookFormat !== "pdf" && (
+        <span className="border-l border-current/20 pl-2">
+          {t("reader.bookProgress", { progress: sanitizeProgressPercent(progress) })}
+        </span>
+      )}
+      {readingMode === "paginated" && readerSettingsFlags.showPageNumbers && pageInfo && bookFormat !== "pdf" && (
+        <span className="border-l border-current/20 pl-2">
+          {pageInfo.visibleEnd && pageInfo.visibleEnd > pageInfo.current
+            ? t("reader.pageRangeOf", { current: pageInfo.current, end: pageInfo.visibleEnd, total: pageInfo.total })
+            : t("reader.pageOf", { current: pageInfo.current, total: pageInfo.total })}
+        </span>
+      )}
+    </>
+  );
+});
+
+const NarrowSilentFooterContent = memo(function NarrowSilentFooterContent({
+  liveStore,
+  readAloudBarVisible,
+  children,
+}: {
+  liveStore: ReaderLiveStore;
+  readAloudBarVisible: boolean;
+  children: ReactNode;
+}) {
+  const chromeOpen = useReaderChromeOpen(liveStore);
+  if (readAloudBarVisible || chromeOpen) return null;
+  return <>{children}</>;
+});
+
+/**
+ * The TOC card's 「当前位置」: the chapter, how far through it, and pages
+ * left where the paginator counts them (an EPUB's pages are per section,
+ * which is the chapter the reader is in; a PDF's are the whole book's).
+ */
+const TocPositionCard = memo(function TocPositionCard({
+  liveStore,
+  currentChapterTitle,
+  supportsScrubber,
+  active,
+}: {
+  liveStore: ReaderLiveStore;
+  currentChapterTitle: string;
+  supportsScrubber: boolean;
+  active: boolean;
+}) {
+  const { t } = useTranslation();
+  const { chapterProgress, pageInfo } = useReaderLiveState(liveStore, active);
+  const pagesLeft = supportsScrubber && pageInfo
+    ? Math.max(0, pageInfo.total - (pageInfo.visibleEnd ?? pageInfo.current))
+    : null;
+  return (
+    <div className="mx-2 mb-2 rounded-[var(--radius-field)] bg-accent-bg px-3 py-2.5">
+      <p className="text-caption font-medium leading-4 text-text-muted">{t("reader.side.position")}</p>
+      <p className="mt-0.5 truncate text-body font-semibold leading-5 text-text-primary" title={currentChapterTitle}>
+        {currentChapterTitle}
+      </p>
+      <div className="mt-2 flex items-center gap-2">
+        <div className="h-1 flex-1 overflow-hidden rounded-full bg-border">
+          <div className="h-full rounded-full bg-accent" style={{ width: `${chapterProgress}%` }} />
+        </div>
+        <span className="shrink-0 text-caption tabular-nums leading-4 text-text-muted">
+          {pagesLeft !== null
+            ? t("reader.side.pagesLeft", { count: pagesLeft })
+            : t("reader.side.chapterPercent", { progress: chapterProgress })}
+        </span>
+      </div>
+    </div>
+  );
+});
+
+const ReaderLeftSideWithSpine = memo(function ReaderLeftSideWithSpine({
+  liveStore,
+  chapters,
+  sectionFractions,
+  ...leftProps
+}: Omit<ComponentProps<typeof ReaderLeftSide>, "segments"> & {
+  liveStore: ReaderLiveStore;
+  chapters: TocChapter[];
+  sectionFractions: number[];
+}) {
+  const progress = useReaderLiveSelector(liveStore, (s) => s.progress);
+  const spine = useMemo(
+    () => spineSegments(chapters, sectionFractions, progress),
+    [chapters, sectionFractions, progress],
+  );
+  return <ReaderLeftSide {...leftProps} segments={spine} />;
+});
+
+const ReaderMainReadAloudAndJumpOverlays = memo(function ReaderMainReadAloudAndJumpOverlays({
+  liveStore,
+  isNarrow,
+  jumpHistoryLabel,
+  jumpHistoryVisible,
+  onJumpBack,
+  readAloudBarVisible,
+  continuousReadAloud,
+  continuousReadAloudLabels,
+}: {
+  liveStore: ReaderLiveStore;
+  isNarrow: boolean;
+  jumpHistoryLabel: string | null;
+  jumpHistoryVisible: boolean;
+  onJumpBack: () => void;
+  readAloudBarVisible: boolean;
+  continuousReadAloud: ReturnType<typeof useContinuousReadAloud>;
+  continuousReadAloudLabels: ComponentProps<typeof ContinuousReadAloudToolbar>["labels"];
+}) {
+  const { t } = useTranslation();
+  const chromeOpen = useReaderChromeOpen(liveStore, isNarrow && readAloudBarVisible);
+  /**
+   * ...and whether it is actually on screen. The raised chrome owns the bottom
+   * of a phone while it is up: both surfaces are z-30 and the chrome, later in
+   * the DOM, paints straight over the transport. Rendering a control nobody can
+   * see or press is worse than not rendering it — the reader taps at buttons
+   * that are not there. The 朗读 key puts the chrome away, which brings the
+   * transport back in the same frame.
+   *
+   * Kept separate from `readAloudBarVisible` on purpose: the silent strip stays
+   * keyed to the state, not to this, so its contents do not flicker back in
+   * underneath a bar that is about to cover them again.
+   */
+  const readAloudBarOnScreen = readAloudBarVisible && !(isNarrow && chromeOpen);
+
+  return (
+    <>
+      {jumpHistoryLabel && (
+        <button
+          type="button"
+          onClick={onJumpBack}
+          aria-hidden={!jumpHistoryVisible}
+          tabIndex={jumpHistoryVisible ? 0 : -1}
+          // The pill is z-20 and the read-aloud bar z-30, so on a phone —
+          // where that bar moved to the bottom — the pill would sit
+          // underneath it and the one way back from a footnote jump would
+          // be invisible for as long as the book is being read aloud.
+          // 62px is the bar's min-height; the pill keeps its own 1rem
+          // gutter on top of it. Desktop keeps the bar at the top and is
+          // untouched.
+          className={`absolute ${
+            isNarrow && readAloudBarOnScreen ? "bottom-[calc(62px+1rem)]" : "bottom-4"
+          } left-6 z-20 flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-accent-bg text-accent-text shadow-sm cursor-pointer transition-opacity duration-300 motion-reduce:transition-none hover:opacity-80 ${
+            jumpHistoryVisible ? "opacity-100" : "pointer-events-none opacity-0"
+          }`}
+        >
+          <ArrowLeft size={14} />
+          <span className="text-body font-medium">
+            {t("reader.jumpHistory.return", { label: jumpHistoryLabel })}
+          </span>
+        </button>
+      )}
+      {/* Read-aloud bar, floating over the page rather than above it.
+          In flow it reserved ~62px, so every open and close resized the
+          viewport and made the paginator re-columnize — the reader
+          watched the text re-wrap for a control they open for a few
+          minutes. As an overlay it costs no relayout at all. It does hide
+          whatever is under it, sometimes the sentence being spoken; that
+          is accepted, because the bar shows that sentence itself.
+
+          Click is stopped here so the toolbar keeps behaving as it did
+          outside <main>: bubbling would reach the viewport handler and
+          deselect the reader's selection on every transport press. */}
+      {readAloudBarOnScreen && (
+        <div
+          // Bottom on a phone: the transport is a thumb control, and at
+          // the top of the page it sat under the reading hand's reach
+          // and over the first line of text. It needs no safe-area
+          // padding down there — the silent strip is a flex sibling
+          // below <main> and already holds that inset open.
+          className={`absolute inset-x-0 z-30 ${isNarrow ? "bottom-0" : "top-0"}`}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <ContinuousReadAloudToolbar
+            state={continuousReadAloud.state}
+            labels={continuousReadAloudLabels}
+            onStart={() => { void continuousReadAloud.start(continuousReadAloud.state.status === "finished"); }}
+            onPause={continuousReadAloud.pause}
+            onResume={continuousReadAloud.resume}
+            onStop={continuousReadAloud.stop}
+            onPrevious={() => { void continuousReadAloud.previous(); }}
+            onNext={() => { void continuousReadAloud.next(); }}
+            onRateChange={continuousReadAloud.setRate}
+            // Under narrow the collapsed capsule's home is the header
+            // cluster, which is not rendered below the breakpoint —
+            // collapsing there would keep the audio playing with no
+            // transport anywhere on screen. So this bar does not offer
+            // it, rather than offering a way out that leads nowhere.
+            onCollapsedChange={isNarrow ? undefined : continuousReadAloud.setCollapsed}
+            placement={isNarrow ? "bottom" : "top"}
+          />
+        </div>
+      )}
+    </>
+  );
+});
+
+const ReaderAiPanelSlot = memo(function ReaderAiPanelSlot({
+  liveStore,
+  active,
+  book,
+  bookId,
+  currentChapter,
+  currentSectionIndex,
+  currentScopeStartIndex,
+  currentScopeEndIndex,
+  currentScopeAmbiguous,
+  getViewportText,
+  getSelectionQuote,
+  context,
+  initialChatId,
+  onContextConsumed,
+  onNavigateToCfi,
+  onNavigateToSource,
+  onNavigateToQuote,
+  onLookupWord,
+  onSelectText,
+  onStreamingChange,
+}: {
+  liveStore: ReaderLiveStore;
+  active: boolean;
+  book: Book;
+  bookId?: string;
+  currentChapter?: string;
+  currentSectionIndex?: number;
+  currentScopeStartIndex?: number;
+  currentScopeEndIndex?: number;
+  currentScopeAmbiguous?: boolean;
+  getViewportText: () => string | undefined;
+  getSelectionQuote: () => ComposerQuote | undefined;
+  context?: ComposerQuote;
+  initialChatId?: string;
+  onContextConsumed: () => void;
+  onNavigateToCfi: (cfi: string) => void;
+  onNavigateToSource: (source: CitedSource) => void;
+  onNavigateToQuote: (quote: QuotedSource) => void;
+  onLookupWord: (event: ReactMouseEvent<HTMLElement>) => void;
+  onSelectText: (source: PanelSelectionSource) => void;
+  onStreamingChange: (streaming: boolean) => void;
+}) {
+  // While the AI panel is hidden, skip subscribing to per-page location ticks
+  // so page turns never re-render the panel; opening it immediately reads the
+  // latest live snapshot on frame 0.
+  const liveLocation = useReaderLiveSelector(liveStore, (s) => s.liveLocation, active);
+  const atChapterEnd = useReaderLiveSelector(
+    liveStore,
+    (s) => book.format !== "pdf" && !!s.pageInfo && s.pageInfo.total > 1 && pagesLeftInSection(s.pageInfo) === 0,
+    active,
+  );
+
+  return (
+    <AiPanel
+      active={active}
+      bookId={bookId}
+      bookTitle={book.title}
+      bookAuthor={book.author}
+      currentChapter={currentChapter}
+      currentSectionIndex={currentSectionIndex}
+      currentScopeStartIndex={currentScopeStartIndex}
+      currentScopeEndIndex={currentScopeEndIndex}
+      currentScopeAmbiguous={currentScopeAmbiguous}
+      currentCfi={liveLocation ?? book.current_cfi ?? undefined}
+      getViewportText={getViewportText}
+      getSelectionQuote={getSelectionQuote}
+      context={context}
+      initialChatId={initialChatId}
+      onContextConsumed={onContextConsumed}
+      onNavigateToCfi={onNavigateToCfi}
+      onNavigateToSource={onNavigateToSource}
+      // A cross-book quote changes the route param but not this
+      // component instance, and the bookId reset effect does not
+      // touch `sidePanel` — so without this the other book opens
+      // underneath a full-screen AI panel, hiding both the passage
+      // and the offer to go back.
+      onNavigateToQuote={onNavigateToQuote}
+      onLookupWord={onLookupWord}
+      onSelectText={onSelectText}
+      onStreamingChange={onStreamingChange}
+      // Last page of a chapter (pages count from 1; a one-page
+      // section such as a cover is not a chapter's end).
+      atChapterEnd={atChapterEnd}
+    />
+  );
+});
+
+const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
+  liveStore,
+  tab,
+  onTabChange,
+  isNarrow,
+  bookId,
+  currentChapterTitle,
+  currentScope,
+  readPeoplePosition,
+  onNavigateCfi,
+  onOpenChat,
+  onShowWholeBook,
+  vocabProps,
+  notesProps,
+  xrayInteraction,
+  getCurrentLocation,
+  onClearXray,
+  onNavigateSource,
+  onNavigateCurrent,
+}: {
+  liveStore: ReaderLiveStore;
+  tab: TracesTab;
+  onTabChange: (tab: TracesTab) => void;
+  isNarrow: boolean;
+  bookId: string;
+  currentChapterTitle: string | null;
+  currentScope: { start?: number; end?: number; ambiguous: boolean };
+  readPeoplePosition: () => { location: string | null; viewportText: string | undefined };
+  onNavigateCfi: (cfi: string) => void;
+  onOpenChat: (chatId: string) => void;
+  onShowWholeBook: (tab: TracesTab) => void;
+  vocabProps: ComponentProps<typeof DictionaryPanel>;
+  notesProps: ComponentProps<typeof ReaderNotesPanel>;
+  xrayInteraction: ReaderInteraction | null;
+  getCurrentLocation: () => string | null;
+  onClearXray: () => void;
+  onNavigateSource: (source: AnchorTarget) => Promise<boolean>;
+  onNavigateCurrent: (location: string) => Promise<boolean>;
+}) {
+  const liveLocation = useReaderLiveSelector(liveStore, (s) => s.liveLocation);
+  const progress = useReaderLiveSelector(liveStore, (s) => s.progress);
+
+  return (
+    <ReaderTracesPanel
+      tab={tab}
+      onTabChange={onTabChange}
+      chapterProps={isNarrow ? undefined : {
+        bookId,
+        chapterTitle: currentChapterTitle ?? undefined,
+        scope: currentScope,
+        readPosition: readPeoplePosition,
+        positionKey: liveLocation ?? undefined,
+        onNavigate: (cfi) => { onNavigateCfi(cfi); },
+        onOpenChat,
+        onShowWholeBook,
+      }}
+      vocabProps={vocabProps}
+      notesProps={notesProps}
+      xrayProps={{
+        bookId,
+        interaction: xrayInteraction,
+        getCurrentLocation,
+        currentChapter: currentChapterTitle ?? undefined,
+        progress,
+        onClear: onClearXray,
+        // Only a jump that actually landed hands the screen back — a
+        // failed one would close the panel and leave the reader looking
+        // at the same page with nothing to say why.
+        onNavigate: onNavigateSource,
+        // Sits next to `onNavigate` in the same list and means the same
+        // thing to a reader — "take me to that page" — so it hands the
+        // screen back the same way.
+        onNavigateCurrent,
+      }}
+    />
+  );
+});
+
+const FullscreenCurlMarginalsBridge = memo(function FullscreenCurlMarginalsBridge({
+  liveStore,
+  readoutStore,
+  viewRef,
+  isNarrow,
+  curlReadAloudBarVisible,
+  currentChapterTitle,
+  supportsScrubber,
+  readerSettingsFlags,
+  totalChars,
+  theme,
+  customTheme,
+  sidePanel,
+}: {
+  liveStore: ReaderLiveStore;
+  readoutStore: ProgressReadoutStore;
+  viewRef: React.RefObject<FoliateView | null>;
+  isNarrow: boolean;
+  curlReadAloudBarVisible: boolean;
+  currentChapterTitle: string | null;
+  supportsScrubber: boolean;
+  readerSettingsFlags: ProgressReadoutSettingsFlags;
+  totalChars?: number;
+  theme: ComponentProps<typeof ReaderSettings>["settings"]["theme"];
+  customTheme: ComponentProps<typeof ReaderSettings>["settings"]["customTheme"];
+  sidePanel: "ai" | "traces" | null;
+}) {
+  const chromeOpen = useReaderChromeOpen(liveStore, isNarrow);
+  const {
+    progressReadoutText,
+    nextProgressReadoutText,
+    prevProgressReadoutText,
+    pageInfo,
+    relocateRevision,
+  } = useLiveProgressReadout({
+    liveStore,
+    readoutStore,
+    readerSettings: readerSettingsFlags,
+    totalChars,
+  });
+
+  useEffect(() => {
+    const renderer = viewRef.current?.renderer as {
+      setSheetMarginals?: (config: {
+        header?: string;
+        footerCurrent?: string;
+        footerNext?: string;
+        footerPrev?: string;
+        narrow?: boolean;
+        showIcons?: boolean;
+        leftIconKind?: "arrow" | "book";
+        aiActive?: boolean;
+        accentColor?: string;
+        accentBgColor?: string;
+        onAccentColor?: string;
+        topSafe?: string;
+        bottomSafe?: string;
+        textColor?: string;
+        hidden?: boolean;
+      }) => void;
+    } | undefined;
+    if (!renderer || typeof renderer.setSheetMarginals !== "function") return;
+
+    const headerText = isNarrow
+      ? (chromeOpen ? "" : (currentChapterTitle ?? ""))
+      : "";
+
+    // Re-sync after every relocate so paginator releases #curlMarginalHold
+    // immediately even when the formatted readout string did not change.
+    void pageInfo;
+    void relocateRevision;
+    const hideFooter = isNarrow && (chromeOpen || curlReadAloudBarVisible);
+    const showFooter = !hideFooter && supportsScrubber && Boolean(progressReadoutText);
+    const footerCurrent = showFooter ? (progressReadoutText ?? "") : "";
+    const footerNext = showFooter ? (nextProgressReadoutText ?? footerCurrent) : "";
+    const footerPrev = showFooter ? (prevProgressReadoutText ?? footerCurrent) : "";
+
+    const themeVars = getReaderThemeVars(theme, customTheme);
+    const topSafe = isNarrow
+      ? (platform.hasTitleBarInset ? "var(--spacing-titlebar-slim)" : "var(--spacing-safe-top)")
+      : "0px";
+    const bottomSafe = "max(0.5rem, var(--spacing-safe-bottom))";
+
+    renderer.setSheetMarginals({
+      header: headerText,
+      footerCurrent,
+      footerNext,
+      footerPrev,
+      narrow: isNarrow,
+      showIcons: isNarrow && !chromeOpen,
+      leftIconKind: isStandaloneWindow ? "book" : "arrow",
+      aiActive: sidePanel === "ai",
+      accentColor: themeVars?.["--color-accent-text"] ?? "var(--color-accent-text)",
+      accentBgColor: themeVars?.["--color-accent"] ?? "var(--color-accent)",
+      onAccentColor: themeVars?.["--color-on-accent"] ?? "var(--color-on-accent)",
+      topSafe,
+      bottomSafe,
+      textColor: themeVars?.["--color-text-muted"] ?? "",
+      hidden: isNarrow && chromeOpen,
+    });
+  }, [
+    chromeOpen,
+    curlReadAloudBarVisible,
+    currentChapterTitle,
+    customTheme,
+    isNarrow,
+    nextProgressReadoutText,
+    pageInfo,
+    prevProgressReadoutText,
+    progressReadoutText,
+    relocateRevision,
+    sidePanel,
+    supportsScrubber,
+    theme,
+    viewRef,
+  ]);
+
+  return null;
+});
+
+const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
+  liveStore,
+  readoutStore,
+  bookTitle,
+  bookFormat,
+  currentChapterTitle,
+  sidePanel,
+  supportsScrubber,
+  scrubberTicks,
+  onScrubberCommit,
+  readingMode,
+  readerSettingsFlags,
+  totalChars,
+  onCycleProgressReadout,
+  pdfZoomControls,
+  chromeActions,
+  openMainLibrary,
+  onLeaveReader,
+  onCloseChrome,
+  onToggleAiPanel,
+}: {
+  liveStore: ReaderLiveStore;
+  readoutStore: ProgressReadoutStore;
+  bookTitle: string;
+  bookFormat: string;
+  currentChapterTitle: string | null;
+  sidePanel: "ai" | "traces" | null;
+  supportsScrubber: boolean;
+  scrubberTicks: ScrubberTick[];
+  onScrubberCommit: (fraction: number) => void;
+  readingMode: string;
+  readerSettingsFlags: ProgressReadoutSettingsFlags;
+  totalChars?: number;
+  onCycleProgressReadout: (current: Parameters<ProgressReadoutStore["cycle"]>[1]) => void;
+  pdfZoomControls: ReactNode;
+  chromeActions: Array<{
+    id: string;
+    label: string;
+    icon: typeof List;
+    active: boolean;
+    disabled: boolean;
+    run: () => void;
+  }>;
+  openMainLibrary: () => void;
+  onLeaveReader: () => void;
+  onCloseChrome: () => void;
+  onToggleAiPanel: () => void;
+}) {
+  const { t } = useTranslation();
+  const chromeOpen = useReaderChromeOpen(liveStore);
+  // While the raised chrome is hidden (`inert` + `opacity-0`), skip per-page
+  // progress re-renders; opening it reads the latest snapshot on frame 0.
+  const progress = useReaderLiveSelector(liveStore, (s) => s.progress, chromeOpen);
+  const narrowLocationLabel = useLocationLabelText(liveStore, bookFormat, currentChapterTitle, chromeOpen);
+
+  /* The raised chrome: three capsules along the top (back, where you
+     are, the assistant) and one tray along the bottom, floating on the
+     page in the floating-bar glass.
+     Absolutely positioned over the shell rather than expanded into the
+     flex column: an in-flow bar would change <main>'s height and make
+     foliate re-columnize the chapter every time the reader tapped the
+     middle of the page.
+     Always mounted below the breakpoint so it can fade and drift in and
+     out; hidden, it is `inert` and lets every touch through. Up, only the
+     capsules and the tray take touches — the rows that hold them do not,
+     so a tap between two capsules still lands on the page (and puts the
+     chrome away, see `useReaderInteractions`).
+     z-30 puts it over the page and under the sheets (z-80). Clicks on a
+     control stop there so they do not reach the viewport handler that
+     clears the reader's selection. */
+  return (
+    <div
+      data-reader-chrome="narrow"
+      inert={!chromeOpen}
+      aria-hidden={!chromeOpen || undefined}
+      className="pointer-events-none absolute inset-0 z-30"
+    >
+      <div
+        className={`absolute inset-x-0 top-0 flex items-center gap-2 pl-[max(12px,var(--spacing-safe-left))] pr-[max(12px,var(--spacing-safe-right))] ${TOP_INSET}`}
+      >
+        {/* Same handoff as the silent strip below: reveal the library in
+            the main window without replacing this reader window. */}
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            if (isStandaloneWindow) openMainLibrary();
+            else onLeaveReader();
+          }}
+          aria-label={t("reader.returnToLibrary")}
+          className={`glass-bar mt-1 grid size-11 shrink-0 cursor-pointer place-items-center rounded-full text-text-primary transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
+            chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none -translate-y-2 opacity-0"
+          }`}
+        >
+          {isStandaloneWindow ? <BookOpen size={20} /> : <ArrowLeft size={20} />}
+        </button>
+        {/* Two lines: the strip underneath says where you are; the raised
+            capsule has room to also say what you are in, which is the
+            question a reader who just opened the controls is most likely
+            asking. */}
+        <div
+          className={`glass-bar mt-1 flex h-11 min-w-0 flex-1 flex-col items-center justify-center rounded-full px-4 transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
+            chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none -translate-y-2 opacity-0"
+          }`}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <span className="w-full truncate text-center text-body font-semibold leading-[18px] text-text-primary">
+            {bookTitle}
+          </span>
+          <span className="w-full truncate text-center text-caption leading-[14px] text-text-secondary">
+            {narrowLocationLabel}
+          </span>
+        </div>
+        <button
+          type="button"
+          data-haptic="light"
+          onClick={(event) => { event.stopPropagation(); onCloseChrome(); onToggleAiPanel(); }}
+          aria-label={t("reader.aiAssistant")}
+          className={`glass-bar mt-1 grid size-11 shrink-0 cursor-pointer place-items-center rounded-full transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
+            sidePanel === "ai" ? "text-accent-text" : "text-text-primary"
+          } ${
+            chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none -translate-y-2 opacity-0"
+          }`}
+        >
+          <AiMark size={20} />
+        </button>
+      </div>
+
+      <div
+        className="absolute inset-x-0 bottom-0 pl-[max(12px,var(--spacing-safe-left))] pr-[max(12px,var(--spacing-safe-right))] pb-[max(12px,var(--spacing-safe-bottom))]"
+      >
+        <div
+          data-reader-chrome-tray=""
+          className={`glass-bar bg-bg-surface/88 rounded-[26px] px-1 pb-1 transition-[opacity,translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${
+            chromeOpen ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none translate-y-2 opacity-0"
+          }`}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {/* The scrubber is unconditional here: a reader who has
+              deliberately raised the controls is asking to move through
+              the book. */}
+          {supportsScrubber && (
+            <div className="px-4 pt-3.5">
+              <ProgressScrubber
+                raised
+                progress={progress}
+                ticks={scrubberTicks}
+                onCommit={onScrubberCommit}
+              />
+            </div>
+          )}
+          {/* Zoom is absolutely placed so the readout stays centred on the
+              tray's midline whether or not the book is a PDF — the readout
+              is the same control as the one in the silent strip, and it
+              should not move when the chrome comes up. */}
+          <div className="relative flex min-h-10 items-center justify-center gap-2 px-3 text-caption tabular-nums text-text-secondary">
+            <ReaderProgressReadoutControl
+              liveStore={liveStore}
+              readoutStore={readoutStore}
+              supportsScrubber={supportsScrubber}
+              bookFormat={bookFormat}
+              readingMode={readingMode}
+              readerSettingsFlags={readerSettingsFlags}
+              totalChars={totalChars}
+              compact={false}
+              enabled={chromeOpen}
+              onCycle={onCycleProgressReadout}
+            />
+            {bookFormat === "pdf" && (
+              <div className="absolute right-2 top-1/2 -translate-y-1/2">{pdfZoomControls}</div>
+            )}
+          </div>
+          <div className="flex items-stretch gap-0.5">
+            {chromeActions.map((action) => {
+              const Icon = action.icon;
+              return (
+                <button
+                  key={action.id}
+                  type="button"
+                  data-haptic="select"
+                  disabled={action.disabled}
+                  aria-disabled={action.disabled || undefined}
+                  title={action.label}
+                  onClick={() => { onCloseChrome(); action.run(); }}
+                  className={`flex min-h-13 flex-1 cursor-pointer flex-col items-center justify-center gap-1 rounded-[20px] disabled:cursor-default disabled:opacity-35 ${
+                    action.active ? "text-accent-text" : "text-text-primary"
+                  }`}
+                >
+                  <Icon size={20} />
+                  <span className="line-clamp-2 max-w-full text-center text-micro leading-3">{action.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
