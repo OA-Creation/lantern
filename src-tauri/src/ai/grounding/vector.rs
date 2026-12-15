@@ -16,7 +16,9 @@ use crate::secrets::Secrets;
 pub const DEFAULT_EMBEDDING_MODEL: &str = "text-embedding-3-small";
 pub const DEFAULT_EMBEDDING_DIMENSIONS: usize = 1_536;
 pub const EMBEDDING_SECRET_REF: &str = "ai_embedding_api_key";
-const RRF_K: f64 = 60.0;
+const RRF_K: f64 = 10.0;
+const QWEN3_QUERY_INSTRUCT: &str =
+    "Given a question about a book, retrieve passages from the book that answer the question";
 const EMBEDDING_BATCH_SIZE: usize = 32;
 // Accommodates a full 32-input batch at the supported 65,536 dimensions.
 const MAX_EMBEDDING_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -248,7 +250,14 @@ pub async fn embed_alias(
     book_id: &str,
     text: &str,
 ) -> AppResult<()> {
-    let vector = query_embedding(source, text.to_string()).await?;
+    // Stored aliases live on the document side (matched against future
+    // queries), so embed the raw phrase without any query-side instruction
+    // prefix — matching `ensure_alias_embeddings`.
+    let vector = embeddings(source, vec![text.to_string()], false)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::Ai("AI_EMBEDDING_RESPONSE_INVALID".to_string()))?;
     let conn = db
         .conn
         .lock()
@@ -949,8 +958,32 @@ pub(crate) fn park_vectors(
     Ok(())
 }
 
+fn is_qwen3_embedding_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    // Strip path/vendor segments before `normalize_model_id` so a Windows drive
+    // prefix (`C:\...`) is not truncated at `:` as an Ollama tag.
+    let basename = trimmed
+        .rsplit_once(['/', '\\'])
+        .filter(|(_, tail)| !tail.is_empty())
+        .map_or(trimmed, |(_, tail)| tail);
+    let normalized = crate::ai::reasoning::normalize_model_id(basename);
+    let candidate = normalized
+        .strip_prefix("text-embedding-")
+        .unwrap_or(&normalized);
+    candidate.starts_with("qwen3-embedding") || candidate.starts_with("qwen3_embedding")
+}
+
+fn format_query_for_model(model: &str, query: String) -> String {
+    if is_qwen3_embedding_model(model) {
+        format!("Instruct: {QWEN3_QUERY_INSTRUCT}\nQuery:{query}")
+    } else {
+        query
+    }
+}
+
 pub async fn query_embedding(source: &EmbeddingSource, query: String) -> AppResult<Vec<f32>> {
-    embeddings(source, vec![query], false)
+    let input = format_query_for_model(&source.model, query);
+    embeddings(source, vec![input], false)
         .await?
         .into_iter()
         .next()
@@ -1102,7 +1135,7 @@ pub fn rrf_merge(lexical: &[String], semantic: &[String]) -> Vec<(String, f64)> 
         .collect()
 }
 
-fn vector_ranks(
+pub(crate) fn vector_ranks(
     conn: &Connection,
     book_id: &str,
     embedding: &[f32],
@@ -1113,57 +1146,59 @@ fn vector_ranks(
     // ran, but vec0 filtered `book_id` only after reading every book's rows,
     // and it kept a second copy of every vector to do it. L2, as vec0's
     // default was; rows of another dimension cannot be compared at all.
-    let rows = conn
+    let dimensions = embedding.len() as i64;
+    let blob = embedding_blob(embedding);
+    let limit = top_k as i64;
+    let Some(cutoff) = cutoff else {
+        return Ok(conn
+            .prepare(
+                "SELECT chunk_id FROM book_chunk_embeddings
+                 WHERE book_id = ?1 AND dimensions = ?2
+                 ORDER BY vec_distance_l2(embedding, ?3), chunk_id
+                 LIMIT ?4",
+            )?
+            .query_map(params![book_id, dimensions, blob, limit], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?);
+    };
+    // Push the spoiler cutoff into SQL before `ORDER BY ... LIMIT` so early
+    // reading progress (e.g. first 10% of the book) never starves on an
+    // oversampled post-filter window, while preserving chunk-precise
+    // `SectionPrefix` admission to match `lexical_ranks_with_limit` and
+    // `retrieve_ranked`.
+    let (cutoff_kind, cutoff_value, cutoff_chunk_index) = match cutoff {
+        SpoilerCutoff::Character(offset) => (1_i64, offset, 0_i64),
+        SpoilerCutoff::Section(section) => (2, section, 0),
+        SpoilerCutoff::SectionPrefix {
+            section,
+            chunk_index,
+        } => (3, section, chunk_index),
+    };
+    Ok(conn
         .prepare(
-            "SELECT chunk_id FROM book_chunk_embeddings
-             WHERE book_id = ?1 AND dimensions = ?2
-             ORDER BY vec_distance_l2(embedding, ?3), chunk_id
+            "SELECT e.chunk_id
+             FROM book_chunk_embeddings e
+             JOIN book_chunks c ON c.id = e.chunk_id AND c.book_id = e.book_id
+             WHERE e.book_id = ?1 AND e.dimensions = ?2
+               AND ((?5 = 1 AND c.char_end <= ?6)
+                 OR (?5 = 2 AND c.section_index <= ?6)
+                 OR (?5 = 3 AND (c.section_index < ?6
+                     OR (c.section_index = ?6 AND c.chunk_index <= ?7))))
+             ORDER BY vec_distance_l2(e.embedding, ?3), e.chunk_id
              LIMIT ?4",
         )?
         .query_map(
             params![
                 book_id,
-                embedding.len() as i64,
-                embedding_blob(embedding),
-                (top_k * 4) as i64
+                dimensions,
+                blob,
+                limit,
+                cutoff_kind,
+                cutoff_value,
+                cutoff_chunk_index
             ],
             |row| row.get(0),
         )?
-        .collect::<Result<Vec<String>, _>>()?;
-    if cutoff.is_none() {
-        return Ok(rows.into_iter().take(top_k).collect());
-    }
-    let cutoff = cutoff.expect("cutoff checked");
-    let mut allowed = Vec::with_capacity(top_k);
-    // Selects `chunk_index` alongside `section_index`/`char_end` (unlike a
-    // bare section-level check) so `allows_complete_chunk_at` can resolve a
-    // `SectionPrefix` cutoff precisely instead of excluding the whole
-    // boundary section — the same read-so-far prefix `retrieve_ranked`
-    // already admits for its own candidates, now consistent between the
-    // lexical and semantic halves of hybrid retrieval.
-    let mut statement = conn.prepare(
-        "SELECT section_index, chunk_index, char_end FROM book_chunks WHERE id = ?1 AND book_id = ?2",
-    )?;
-    for chunk_id in rows {
-        let position = statement
-            .query_row(params![chunk_id, book_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                ))
-            })
-            .optional()?;
-        if position.is_some_and(|(section, chunk_index, end)| {
-            cutoff.allows_complete_chunk_at(section, chunk_index, end)
-        }) {
-            allowed.push(chunk_id);
-            if allowed.len() == top_k {
-                break;
-            }
-        }
-    }
-    Ok(allowed)
+        .collect::<Result<Vec<String>, _>>()?)
 }
 
 pub fn hybrid_retrieve(
@@ -1739,5 +1774,280 @@ mod tests {
             &job,
             &embedding_job(&first, "book", &test_source("other"))
         ));
+    }
+
+    async fn capturing_embedding_server(
+        reply_count: usize,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/embeddings", listener.local_addr().unwrap());
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&captured);
+        let task = tokio::spawn(async move {
+            for _ in 0..reply_count {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let body_start = loop {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert!(read > 0, "unexpected EOF reading embedding request");
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break end + 4;
+                        }
+                    }
+                };
+                let json: serde_json::Value =
+                    serde_json::from_slice(&request[body_start..]).unwrap();
+                recorded.lock().unwrap().push(json);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{LOCAL_VECTOR}",
+                    LOCAL_VECTOR.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (endpoint, captured, task)
+    }
+
+    #[test]
+    fn qwen3_embedding_models_receive_instruct_query_prefix() {
+        let query = "Why did Darcy refuse to dance?";
+        let expected = format!("Instruct: {QWEN3_QUERY_INSTRUCT}\nQuery:{query}");
+        for model in [
+            "qwen3-embedding",
+            "qwen3-embedding-0.6b",
+            "Qwen/Qwen3-Embedding-0.6B",
+            "Qwen/Qwen3-Embedding-4B",
+            "Pro/Qwen/Qwen3-Embedding-8B",
+            "qwen.qwen3-embedding-8b",
+            "qwen3-embedding:0.6b",
+            "hf.co/Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0",
+            "Qwen3-Embedding-0.6B-Q8_0.gguf",
+            "text-embedding-qwen3-embedding-0.6b",
+            "C:\\models\\Qwen3-Embedding-0.6B.gguf",
+            "qwen3_embedding_0.6b",
+        ] {
+            assert_eq!(
+                format_query_for_model(model, query.to_string()),
+                expected,
+                "expected Qwen3 Instruct prefix for model {model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_qwen3_embedding_models_pass_query_through_unchanged() {
+        let query = "达西为什么拒绝跳舞？";
+        for model in [
+            "text-embedding-3-small",
+            "openai/text-embedding-3-large",
+            "BAAI/bge-m3",
+            "bge-large-zh-v1.5",
+            "jinaai/jina-embeddings-v3",
+            "nomic-embed-text:latest",
+            "Qwen/Qwen3-Reranker-0.6B",
+            "qwen3:8b",
+            "text-embedding-v4",
+            "",
+        ] {
+            assert_eq!(
+                format_query_for_model(model, query.to_string()),
+                query,
+                "expected verbatim passthrough for model {model:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn query_embedding_prefixes_only_qwen3_and_embed_alias_never_prefixes() {
+        let (_directory, db) = indexed_database();
+        let (endpoint, captured, server) = capturing_embedding_server(3).await;
+
+        let mut qwen = test_source("Qwen/Qwen3-Embedding-0.6B");
+        qwen.endpoint = endpoint.clone();
+        query_embedding(&qwen, "达西为什么拒绝跳舞？".to_string())
+            .await
+            .unwrap();
+
+        let mut openai = test_source("text-embedding-3-small");
+        openai.endpoint = endpoint.clone();
+        query_embedding(&openai, "达西为什么拒绝跳舞？".to_string())
+            .await
+            .unwrap();
+
+        embed_alias(&db, &qwen, "alias-1", "book", "那个傲慢的有钱绅士")
+            .await
+            .unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[0]["input"],
+            serde_json::json!([format!(
+                "Instruct: {QWEN3_QUERY_INSTRUCT}\nQuery:达西为什么拒绝跳舞？"
+            )])
+        );
+        assert_eq!(
+            requests[1]["input"],
+            serde_json::json!(["达西为什么拒绝跳舞？"])
+        );
+        // Stored description alias must never receive the query-side Instruct prefix.
+        assert_eq!(
+            requests[2]["input"],
+            serde_json::json!(["那个傲慢的有钱绅士"])
+        );
+        let stored: i64 = db
+            .reader()
+            .query_row(
+                "SELECT COUNT(*) FROM book_person_alias_embeddings WHERE alias_id = 'alias-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 1);
+        server.abort();
+    }
+
+    #[test]
+    fn rrf_k_10_ranks_single_channel_first_above_dual_channel_fiftieth() {
+        let mut lexical: Vec<String> = (1..=50).map(|i| format!("lex-{i}")).collect();
+        lexical[0] = "single-first".to_string();
+        lexical[49] = "dual-fiftieth".to_string();
+
+        let mut semantic: Vec<String> = (1..=50).map(|i| format!("sem-{i}")).collect();
+        semantic[49] = "dual-fiftieth".to_string();
+
+        let ranked = rrf_merge(&lexical, &semantic);
+        let single_pos = ranked
+            .iter()
+            .position(|(id, _)| id == "single-first")
+            .unwrap();
+        let dual_pos = ranked
+            .iter()
+            .position(|(id, _)| id == "dual-fiftieth")
+            .unwrap();
+        assert!(
+            single_pos < dual_pos,
+            "single #1 (pos {single_pos}) must outrank dual #50 (pos {dual_pos}) at RRF k=10"
+        );
+        assert!((ranked[single_pos].1 - (-1.0 / 11.0)).abs() < 1e-12);
+        assert!((ranked[dual_pos].1 - (-2.0 / 60.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn vector_ranks_do_not_starve_at_ten_percent_progress() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let query = [1.0_f32, 0.0, 0.0];
+
+        // 200 chunks across 20 sections: sections 0..=1 (20 chunks) are the
+        // first 10% read so far; sections 2..20 (180 chunks) are unread and
+        // deliberately closer to the query than every read chunk.
+        for chunk_index in 0..200_i64 {
+            let section_index = chunk_index / 10;
+            let id = format!("c-{chunk_index:03}");
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, text, snippet, token_estimate, created_at)
+                 VALUES (?1, 'book', ?2, ?3, ?1, ?1, 1, 1)",
+                params![id, chunk_index, section_index],
+            )
+            .unwrap();
+            let vec = if section_index <= 1 {
+                [0.5_f32, 0.1 + 0.01 * chunk_index as f32, 0.0]
+            } else {
+                query
+            };
+            insert_vector(&conn, &id, &vec);
+        }
+
+        let results =
+            vector_ranks(&conn, "book", &query, 20, Some(SpoilerCutoff::Section(1))).unwrap();
+        let expected: Vec<String> = (0..20).map(|i| format!("c-{i:03}")).collect();
+        assert_eq!(results, expected);
+    }
+
+    #[test]
+    fn vector_ranks_sql_pushdown_enforces_character_and_section_prefix_cutoffs() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let query = [1.0_f32, 0.0, 0.0];
+
+        let rows = [
+            ("sec0-c0", 0_i64, 0_i64, Some(40_i64), [0.5_f32, 0.3, 0.0]),
+            ("sec1-c1", 1, 1, Some(100), [0.5, 0.2, 0.0]),
+            ("sec1-c2-null-end", 2, 1, None, [0.9, 0.0, 0.0]),
+            ("sec1-c3-unread", 3, 1, Some(150), [1.0, 0.0, 0.0]),
+        ];
+        for (id, chunk_index, section_index, char_end, vec) in &rows {
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, char_end, text, snippet, token_estimate, created_at)
+                 VALUES (?1, 'book', ?2, ?3, ?4, ?1, ?1, 1, 1)",
+                params![id, chunk_index, section_index, char_end],
+            )
+            .unwrap();
+            insert_vector(&conn, id, vec);
+        }
+        // Add 60 closer unread chunks in section 2 (> top_k * 4 for top_k = 5).
+        for offset in 0..60_i64 {
+            let chunk_index = 10 + offset;
+            let id = format!("sec2-{offset:02}");
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, char_end, text, snippet, token_estimate, created_at)
+                 VALUES (?1, 'book', ?2, 2, ?3, ?1, ?1, 1, 1)",
+                params![id, chunk_index, 200 + offset * 10],
+            )
+            .unwrap();
+            insert_vector(&conn, &id, &query);
+        }
+
+        // Character cutoff admits char_end <= 100 and excludes NULL char_end and > 100.
+        assert_eq!(
+            vector_ranks(
+                &conn,
+                "book",
+                &query,
+                5,
+                Some(SpoilerCutoff::Character(100))
+            )
+            .unwrap(),
+            vec!["sec1-c1", "sec0-c0"]
+        );
+
+        // SectionPrefix admits section < 1 and (section == 1 && chunk_index <= 2).
+        assert_eq!(
+            vector_ranks(
+                &conn,
+                "book",
+                &query,
+                5,
+                Some(SpoilerCutoff::SectionPrefix {
+                    section: 1,
+                    chunk_index: 2,
+                }),
+            )
+            .unwrap(),
+            vec!["sec1-c2-null-end", "sec1-c1", "sec0-c0"]
+        );
     }
 }
