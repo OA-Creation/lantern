@@ -4,6 +4,10 @@
 scripts/e2e-ios-*
 scripts/mac-time-zone.sh
 src-tauri/gen/apple/**
+src-tauri/capabilities/ios.json
+src-tauri/plugins/tauri-plugin-lantern-ios/**
+src-tauri/src/platform/ios_chrome.rs
 src-tauri/src/platform/timezone.rs
+src/services/native-ios-chrome/**
 src-tauri/icons/AppIcon.icon/**
 src-tauri/tauri.conf.json

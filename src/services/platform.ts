@@ -212,6 +212,13 @@ export interface PlatformCapabilities {
    * for the same reason: a Mac trackpad has no API Lantern could tap.
    */
   readonly hasHaptics: boolean;
+  /**
+   * Native UIKit & Liquid Glass chrome (`tauri-plugin-lantern-ios`) renders
+   * non-reader navigation bars, tab bar, search tab, and sheets on iOS /
+   * iPadOS (`src/services/native-ios-chrome/`). Describes the OS chrome layer,
+   * like `hasTitleBarInset` and `hasSafeAreaInset`, not a desktop feature.
+   */
+  readonly hasNativeChrome: boolean;
 }
 
 /*
@@ -250,6 +257,7 @@ const ABSENT: Capability = {
   hasEmbeddingIndex: false,
   hasCellularReachability: false,
   hasHaptics: false,
+  hasNativeChrome: false,
 };
 
 const DESKTOP: Capability = {
@@ -292,6 +300,7 @@ const BY_PLATFORM: Record<PlatformId, Capability> = {
     ...MOBILE,
     hasSafeAreaInset: true,
     hasHaptics: true,
+    hasNativeChrome: true,
     syncMethod: "icloud",
     syncChannels: ["icloud", "webdav"],
     hasKeychainSync: true,

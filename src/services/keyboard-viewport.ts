@@ -105,10 +105,14 @@ export function installKeyboardViewport(): void {
 
     if (viewport.scale > 1 + SCALE_EPSILON) {
       // Pinch-zoomed. Hand the shells back to `100dvh` and let the browser's
-      // own zoom behaviour have the page.
+      // own zoom behaviour have the page. Leave `--spacing-safe-bottom` alone
+      // when a native shell (Android `MainActivity` or iOS `SafeAreaBridge`)
+      // owns `--native-safe-*`.
       setVar("--app-viewport-height", null);
       setVar("--spacing-keyboard-inset", null);
-      setVar("--spacing-safe-bottom", null);
+      if (root.dataset.nativeInsets !== "true") {
+        setVar("--spacing-safe-bottom", null);
+      }
       return;
     }
 
@@ -120,9 +124,9 @@ export function installKeyboardViewport(): void {
     setVar("--spacing-keyboard-inset", `${covered}px`);
     // The home indicator is behind the keyboard; reserving 34pt above the keys
     // is a gap, not a margin. Not where a native shell reports the insets
-    // (Android): it zeroes the bottom one while the keys are up and restores
-    // it when they go down, which focus alone cannot tell — back hides the
-    // keyboard and leaves the field focused.
+    // (Android `MainActivity` or iOS `SafeAreaBridge`): it zeroes the bottom
+    // one while the keys are up and restores it when they go down, which focus
+    // alone cannot tell — dismissing the keyboard can leave the field focused.
     if (root.dataset.nativeInsets === "true") {
       // Nothing to do; see above.
     } else if (typing) setVar("--spacing-safe-bottom", "0px");

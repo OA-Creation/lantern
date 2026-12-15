@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "ios-native-chrome",
+  "description": "Native iOS UIKit and Liquid Glass chrome plugin (src-tauri/plugins/tauri-plugin-lantern-ios). iOS only — kept out of mobile.json so Android builds never require iOS-only plugin permissions.",
+  "platforms": ["iOS"],
+  "windows": ["main", "reader-*"],
+  "permissions": ["lantern-ios:default"]
+}
