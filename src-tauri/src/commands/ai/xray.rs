@@ -353,6 +353,7 @@ pub(in crate::commands::ai) async fn assemble_xray<E: ChatEnv>(
             cutoff,
             vector_enabled,
             full_text: false,
+            rewrite: None,
         },
         &mut |_| {},
     )

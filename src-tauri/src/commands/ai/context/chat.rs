@@ -8,16 +8,20 @@
 
 use std::future::Future;
 
+use rusqlite::OptionalExtension;
 use tauri::{AppHandle, Emitter};
 
 use super::super::chat::*;
-use super::super::intent::{self, IntentScope};
+use super::super::intent::{self, TurnPreparation};
 use super::super::prompt::truncate_utf8;
 use super::super::routing::*;
 use super::super::vocabulary::{vocabulary_context_metadata, VocabularyScanPlan};
 use super::super::ChatMessage;
 use super::language::normalize_language;
 use super::retrieval::{retrieve_for_question, RetrievalPlan};
+use crate::ai::grounding::query_rewrite::{
+    AntiLeakageContext, QueryRewrite, WeightedQueryInput, WeightedQueryVector,
+};
 use crate::ai::grounding::{self, IndexStatus, RetrievedChunk, RETRIEVAL_BUDGET_TOKENS};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -49,18 +53,31 @@ pub(in crate::commands::ai) struct ChatEnvelope {
 
 /// The parts of assembling a turn that reach outside the database.
 pub(in crate::commands::ai) trait ChatEnv: Sync {
-    /// The provider's tie-break for an in-book question keyword routing
-    /// could not place. `None` keeps the keyword route.
-    fn classify_intent(
+    /// Combined scope tie-break and book-blind `T+K+H` query rewrite for an
+    /// in-book question keyword routing could not place. `anti_leakage` is
+    /// used strictly for post-generation scrubbing and is never placed into
+    /// the prompt. Any failure returns `TurnPreparation::default()`.
+    fn prepare_turn(
         &self,
         instruction: &str,
-    ) -> impl Future<Output = Option<IntentScope>> + Send;
+        book_lang: Option<&str>,
+        anti_leakage: &AntiLeakageContext<'_>,
+    ) -> impl Future<Output = TurnPreparation> + Send;
     /// The query vector for hybrid retrieval, when this book has one.
     fn query_embedding(
         &self,
         book_id: &str,
         query: String,
     ) -> impl Future<Output = Option<Vec<f32>>> + Send;
+    /// Batch query + HyDE vectors for multi-query RRF retrieval. Defaults to
+    /// `None` so offline/test environments fall back cleanly.
+    fn query_embeddings_batch(
+        &self,
+        _book_id: &str,
+        _inputs: Vec<WeightedQueryInput>,
+    ) -> impl Future<Output = Option<Vec<WeightedQueryVector>>> + Send {
+        std::future::ready(None)
+    }
     /// Tell the reader who an uncertain name was taken to be.
     fn alias_disclosed(&self, payload: &AliasDisclosurePayload);
     /// Tell the reader the index is "building" or "unavailable".
@@ -192,15 +209,45 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                 has_viewport,
             )
         });
-    // Keyword routing came up empty-handed on an in-book question: let the
-    // provider break the tie. Any classifier failure keeps the keyword route.
+    // Keyword routing came up empty-handed on an in-book question: let one
+    // `Utility` call classify scope and produce a book-blind `T+K+H` rewrite.
+    // Explicit scope overrides, quoted selections, viewport/section routes,
+    // and inherited local scopes skip rewriting completely.
+    let mut turn_rewrite: Option<QueryRewrite> = None;
     if route == ChatRoute::Generic
         && manual_scope.is_none()
         && !latest_has_explicit_scope
         && inherited_route.is_none()
         && book_id.is_some()
     {
-        route = match env.classify_intent(&latest_instruction).await {
+        let (db_book_title, db_book_author, book_language) = match book_id.as_deref() {
+            Some(book_id) => {
+                let conn = db.reader();
+                conn.query_row(
+                    "SELECT title, author, language FROM books WHERE id = ?1",
+                    rusqlite::params![book_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .unwrap_or((None, None, None))
+            }
+            None => (None, None, None),
+        };
+        let anti_leakage = AntiLeakageContext {
+            book_title: book_title.as_deref().or(db_book_title.as_deref()),
+            book_author: book_author.as_deref().or(db_book_author.as_deref()),
+            forbidden_terms: &[],
+        };
+        let prep = env
+            .prepare_turn(&latest_instruction, book_language.as_deref(), &anti_leakage)
+            .await;
+        route = match prep.scope {
             Some(intent::IntentScope::Passage) if has_viewport => ChatRoute::ViewportContext,
             Some(intent::IntentScope::Section) => {
                 if effective_section_index.is_some() {
@@ -212,6 +259,9 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
             Some(intent::IntentScope::Book) => ChatRoute::WholeBook,
             _ => ChatRoute::Generic,
         };
+        if matches!(route, ChatRoute::Generic | ChatRoute::WholeBook) && !prep.rewrite.is_empty() {
+            turn_rewrite = Some(prep.rewrite);
+        }
     }
     let whole_book_intent = has_whole_book_intent(&latest_instruction)
         || matches!(
@@ -443,6 +493,7 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                                     cutoff: spoiler_cutoff,
                                     vector_enabled: vector_retrieval_enabled,
                                     full_text: use_full_text,
+                                    rewrite: turn_rewrite,
                                 },
                                 &mut disclose,
                             )
@@ -768,16 +819,100 @@ async fn resolve_query_embedding_and_upgrade<R: tauri::Runtime>(
     }
 }
 
+/// Compute a batch of foreground query/HyDE vectors in one HTTP request
+/// (without downgrading or blocking when an upgraded book already has
+/// compatible parent vectors) and trigger the same deduplicated background
+/// retrieval upgrade as single-query embedding.
+async fn resolve_query_embeddings_batch_and_upgrade<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    inputs: Vec<WeightedQueryInput>,
+) -> Option<Vec<WeightedQueryVector>> {
+    if inputs.is_empty() {
+        return None;
+    }
+    let needs_context = super::super::book_index::needs_context_line_backfill(db, book_id)
+        .unwrap_or_else(|error| {
+            log::warn!("grounding context state check failed: {error}");
+            false
+        });
+    match grounding::vector::source(db, secrets) {
+        Ok(Some(source)) => {
+            let complete = match grounding::vector::has_complete_embeddings(db, book_id, &source) {
+                Ok(complete) => complete,
+                Err(error) => {
+                    log::warn!("grounding vector state check failed: {error}");
+                    return None;
+                }
+            };
+            let usable = if complete {
+                true
+            } else {
+                match grounding::vector::has_usable_parent_embeddings(db, book_id, &source) {
+                    Ok(usable) => usable,
+                    Err(error) => {
+                        log::warn!("grounding parent vector check failed: {error}");
+                        false
+                    }
+                }
+            };
+            let vectors = if usable {
+                match grounding::query_rewrite::query_embeddings_batch(&source, &inputs).await {
+                    Ok(vectors) => Some(vectors),
+                    Err(error) => {
+                        log::warn!("grounding multi-query embedding failed: {error}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if !complete || needs_context {
+                super::super::book_index::spawn_retrieval_upgrade(
+                    app.clone(),
+                    db.clone(),
+                    secrets.clone(),
+                    book_id.to_string(),
+                    Some(source),
+                );
+            }
+            vectors
+        }
+        Ok(None) => {
+            if needs_context {
+                super::super::book_index::spawn_retrieval_upgrade(
+                    app.clone(),
+                    db.clone(),
+                    secrets.clone(),
+                    book_id.to_string(),
+                    None,
+                );
+            }
+            None
+        }
+        Err(error) => {
+            log::warn!("grounding vector source unavailable: {error}");
+            None
+        }
+    }
+}
+
 impl ChatEnv for TauriChatEnv<'_> {
-    fn classify_intent(
+    fn prepare_turn(
         &self,
         instruction: &str,
-    ) -> impl Future<Output = Option<IntentScope>> + Send {
-        super::super::intent::classify_ambiguous_intent(
+        book_lang: Option<&str>,
+        anti_leakage: &AntiLeakageContext<'_>,
+    ) -> impl Future<Output = TurnPreparation> + Send {
+        super::super::intent::classify_and_prepare_turn(
             self.app,
             self.db,
             self.secrets,
             instruction,
+            book_lang,
+            anti_leakage,
         )
     }
 
@@ -790,6 +925,24 @@ impl ChatEnv for TauriChatEnv<'_> {
         async move {
             resolve_query_embedding_and_upgrade(self.app, self.db, self.secrets, &book_id, query)
                 .await
+        }
+    }
+
+    fn query_embeddings_batch(
+        &self,
+        book_id: &str,
+        inputs: Vec<WeightedQueryInput>,
+    ) -> impl Future<Output = Option<Vec<WeightedQueryVector>>> + Send {
+        let book_id = book_id.to_string();
+        async move {
+            resolve_query_embeddings_batch_and_upgrade(
+                self.app,
+                self.db,
+                self.secrets,
+                &book_id,
+                inputs,
+            )
+            .await
         }
     }
 
@@ -1001,5 +1154,352 @@ mod tests {
             Some(Some("done"))
         );
         server.abort();
+    }
+
+    struct RecordingChatEnv {
+        prep: TurnPreparation,
+        prep_calls: std::sync::atomic::AtomicUsize,
+        batch_calls: std::sync::atomic::AtomicUsize,
+        captured_inputs: std::sync::Mutex<Vec<WeightedQueryInput>>,
+    }
+
+    impl RecordingChatEnv {
+        fn new(prep: TurnPreparation) -> Self {
+            Self {
+                prep,
+                prep_calls: std::sync::atomic::AtomicUsize::new(0),
+                batch_calls: std::sync::atomic::AtomicUsize::new(0),
+                captured_inputs: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ChatEnv for RecordingChatEnv {
+        fn prepare_turn(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &AntiLeakageContext<'_>,
+        ) -> impl Future<Output = TurnPreparation> + Send {
+            self.prep_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(self.prep.clone())
+        }
+
+        fn query_embedding(
+            &self,
+            _: &str,
+            _: String,
+        ) -> impl Future<Output = Option<Vec<f32>>> + Send {
+            std::future::ready(Some(vec![1.0, 0.0, 0.0]))
+        }
+
+        fn query_embeddings_batch(
+            &self,
+            _: &str,
+            inputs: Vec<WeightedQueryInput>,
+        ) -> impl Future<Output = Option<Vec<WeightedQueryVector>>> + Send {
+            self.batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let vectors = inputs
+                .iter()
+                .map(|input| WeightedQueryVector {
+                    vector: match input.kind {
+                        crate::ai::grounding::query_rewrite::EmbeddingTextKind::Document => {
+                            vec![0.0, 1.0, 0.0]
+                        }
+                        crate::ai::grounding::query_rewrite::EmbeddingTextKind::Query => {
+                            vec![0.1, 0.9, 0.0]
+                        }
+                    },
+                    weight: input.weight,
+                })
+                .collect();
+            *self.captured_inputs.lock().unwrap() = inputs;
+            std::future::ready(Some(vectors))
+        }
+
+        fn alias_disclosed(&self, _: &AliasDisclosurePayload) {}
+        fn grounding_status(&self, _: &str) {}
+        fn schedule_index(&self, _: &str) {}
+    }
+
+    fn seed_indexed_chat_book() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        for (k, v) in [
+            ("ai_vector_retrieval", "true"),
+            ("ai_full_text_threshold", "10"),
+            ("ai_spoiler_guard", "false"),
+        ] {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO books (id, title, author, language, file_path, format, render_format,
+                                source_sha256, status, progress, created_at, updated_at)
+             VALUES ('b1', 'Pride and Prejudice', 'Jane Austen', 'en', '/tmp/b1.epub',
+                     'epub', 'epub', 'sha-b1', 'finished', 100, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO book_index_state
+             (book_id, status, source_sha256, index_version, chunk_count, indexed_at)
+             VALUES ('b1', 'ready', 'sha-b1', 1, 2, 1)",
+            [],
+        )
+        .unwrap();
+        for (idx, section, text, vec) in [
+            (
+                0_i64,
+                0_i64,
+                "The rain fell steadily outside the carriage window all afternoon.",
+                [1.0_f32, 0.0, 0.0],
+            ),
+            (
+                2_i64,
+                1_i64,
+                "The gentleman declined to join the country dance, calling the assembly tedious.",
+                [0.0_f32, 1.0, 0.0],
+            ),
+        ] {
+            let id = format!("c{idx}");
+            conn.execute(
+                "INSERT INTO book_chunks_fts (seg_text, seg_context, seg_title, chunk_id, book_id)
+                 VALUES (?1, '', 'Chapter', ?2, 'b1')",
+                params![
+                    crate::ai::grounding::segment::segment_for_fts(
+                        text,
+                        crate::ai::grounding::segment::SegmentMode::Index
+                    ),
+                    id
+                ],
+            )
+            .unwrap();
+            let fts_rowid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, section_title, text, snippet,
+                  token_estimate, created_at, fts_rowid)
+                 VALUES (?1, 'b1', ?2, ?3, 'Chapter', ?4, ?4, 120, 1, ?5)",
+                params![id, idx, section, text, fts_rowid],
+            )
+            .unwrap();
+            let blob: Vec<u8> = vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+            conn.execute(
+                "INSERT INTO book_chunk_embeddings
+                 (chunk_id, book_id, embedding, dimensions, model, source_sha256,
+                  context_sha256, embed_input_sha256, created_at)
+                 VALUES (?1, 'b1', ?2, 3, 'qwen3-embedding-0.6b', 'sha-b1', '', '', 1)",
+                params![id, blob],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        (dir, db)
+    }
+
+    #[tokio::test]
+    async fn hyde_passage_drives_multi_query_retrieval_but_never_enters_api_messages() {
+        let (_dir, db) = seed_indexed_chat_book();
+        let hyde_sentinel = "HYDE_SENTINEL_NEVER_IN_PROMPT_7391";
+        let env = RecordingChatEnv::new(TurnPreparation {
+            scope: Some(intent::IntentScope::Generic),
+            rewrite: QueryRewrite {
+                translated_query: "Why did he refuse to dance?".to_string(),
+                keywords: "declined dance assembly".to_string(),
+                hyde_passage: format!(
+                    "{hyde_sentinel} The proud visitor stood aloof and declined to join the dance."
+                ),
+            },
+        });
+
+        let assembly = assemble_chat(
+            &db,
+            &env,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "他为什么在舞会上拒绝跳舞？".to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                book_title: Some("Pride and Prejudice".to_string()),
+                book_author: Some("Jane Austen".to_string()),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            env.prep_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "open in-book question must run turn prep once"
+        );
+        assert_eq!(
+            env.batch_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "multi-query rewrite must invoke batch embeddings"
+        );
+        let inputs = env.captured_inputs.lock().unwrap();
+        assert!(
+            inputs.iter().any(|item| item.text.contains(hyde_sentinel)),
+            "hyde_passage must be embedded for vector retrieval"
+        );
+        assert!(
+            assembly
+                .result
+                .sources
+                .iter()
+                .any(|src| src.chunk_id == "c2"),
+            "multi-query retrieval must surface the matching real book chunk"
+        );
+        for msg in &assembly.api_messages {
+            assert!(
+                !msg.content.contains(hyde_sentinel),
+                "hyde_passage must never enter api_messages (role={}): {}",
+                msg.role,
+                msg.content
+            );
+        }
+        for src in &assembly.result.sources {
+            assert!(!src.snippet.contains(hyde_sentinel));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_scope_selection_and_viewport_routes_skip_query_rewrite() {
+        let (_dir, db) = seed_indexed_chat_book();
+        let make_env = || {
+            RecordingChatEnv::new(TurnPreparation {
+                scope: Some(intent::IntentScope::Generic),
+                rewrite: QueryRewrite {
+                    translated_query: "translated".to_string(),
+                    keywords: "keywords".to_string(),
+                    hyde_passage: "hypothetical literary passage for search".to_string(),
+                },
+            })
+        };
+
+        // 1. Explicit manual scope override (`book`, `section`, `passage`)
+        for override_scope in ["book", "section", "passage"] {
+            let env = make_env();
+            assemble_chat(
+                &db,
+                &env,
+                ChatEnvelope {
+                    messages: vec![ChatMessage {
+                        role: "user".to_string(),
+                        content: "他为什么拒绝跳舞？".to_string(),
+                    }],
+                    book_id: Some("b1".to_string()),
+                    scope_override: Some(override_scope.to_string()),
+                    current_section_index: Some(0),
+                    viewport_text: Some("Visible passage text on screen.".to_string()),
+                    ..ChatEnvelope::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                env.prep_calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "manual scope_override={override_scope} must skip turn prep/rewrite"
+            );
+            assert_eq!(
+                env.batch_calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "manual scope_override={override_scope} must skip multi-query batch embedding"
+            );
+        }
+
+        // 2. Quoted selection route (`SelectedContext`)
+        let env_selection = make_env();
+        let selection_assembly = assemble_chat(
+            &db,
+            &env_selection,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content:
+                        "[Selected passage]\nThe rain fell steadily.\n[/Selected passage]\n\n解释一下这句"
+                            .to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                current_section_index: Some(0),
+                viewport_text: Some("The rain fell steadily.".to_string()),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection_assembly.result.route, "selected_context");
+        assert_eq!(
+            env_selection
+                .prep_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "quoted selection route must skip query rewrite"
+        );
+
+        // 3. Current-page / viewport route (`ViewportContext`)
+        let env_viewport = make_env();
+        let viewport_assembly = assemble_chat(
+            &db,
+            &env_viewport,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "这段话讲了什么？".to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                current_section_index: Some(0),
+                viewport_text: Some("Visible passage text on this page.".to_string()),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(viewport_assembly.result.route, "viewport_context");
+        assert_eq!(
+            env_viewport
+                .prep_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "viewport/current-page route must skip query rewrite"
+        );
+
+        // 4. Current-chapter route (`CurrentSection`)
+        let env_section = make_env();
+        let section_assembly = assemble_chat(
+            &db,
+            &env_section,
+            ChatEnvelope {
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "这一章讲了什么？".to_string(),
+                }],
+                book_id: Some("b1".to_string()),
+                current_section_index: Some(0),
+                viewport_text: Some("Visible passage text on this page.".to_string()),
+                ..ChatEnvelope::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(section_assembly.result.route, "current_section");
+        assert_eq!(
+            env_section
+                .prep_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "current-section route must skip query rewrite"
+        );
     }
 }

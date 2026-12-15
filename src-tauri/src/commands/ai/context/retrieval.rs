@@ -6,13 +6,14 @@
 use super::super::chat::retrieval_queries;
 use super::chat::ChatEnv;
 use crate::ai::grounding::{
-    self, aliases::AliasResolution, retrieve::SpoilerCutoff, RetrievedChunk,
+    self, aliases::AliasResolution, query_rewrite::QueryRewrite, retrieve::SpoilerCutoff,
+    RetrievedChunk,
 };
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
 /// How one question is searched.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(in crate::commands::ai) struct RetrievalPlan {
     /// Token budget for the excerpts.
     pub budget: usize,
@@ -22,6 +23,9 @@ pub(in crate::commands::ai) struct RetrievalPlan {
     pub vector_enabled: bool,
     /// Inject the whole book (up to the cutoff) instead of searching.
     pub full_text: bool,
+    /// Optional book-blind `T+K+H` query rewrite for multi-query RRF retrieval.
+    /// `None` or empty keeps the single-query path unchanged.
+    pub rewrite: Option<QueryRewrite>,
 }
 
 /// Find the excerpts that answer `question`, and who its names were taken to
@@ -41,7 +45,9 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
         cutoff,
         vector_enabled,
         full_text,
+        rewrite,
     } = plan;
+    let active_rewrite = rewrite.filter(|rw| !rw.is_empty());
     // Zero-model-call, so it runs whatever strategy this turn uses: the reader
     // gets the same "who did you mean" disclosure either way (only the lexical
     // arm below ever consults it).
@@ -51,13 +57,24 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
     };
     on_aliases(&alias_resolution);
     let (vector_query, mut lexical_query) = retrieval_queries(question, &alias_resolution);
-    let query_vector = if vector_enabled && !full_text {
-        env.query_embedding(book_id, vector_query.clone()).await
+    let (query_vector, weighted_vectors) = if vector_enabled && !full_text {
+        let batch_inputs = active_rewrite
+            .as_ref()
+            .map(|rw| rw.vector_inputs(&vector_query))
+            .filter(|inputs| inputs.len() > 1);
+        if let Some(inputs) = batch_inputs {
+            (None, env.query_embeddings_batch(book_id, inputs).await)
+        } else {
+            (
+                env.query_embedding(book_id, vector_query.clone()).await,
+                None,
+            )
+        }
     } else {
         if !full_text {
             env.maybe_upgrade_context_lines(book_id);
         }
-        None
+        (None, None)
     };
     // Pass two. `kind = 'description'` rows ("那个爱占小便宜的牧师") cannot be
     // found by the substring scan above, so they are matched by cosine
@@ -65,7 +82,13 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
     // no vector (full text, vector retrieval off, an unembedded book, a failed
     // embedding call) description matching does not happen this turn; it is
     // never worth a second network call.
-    let matched_descriptions = match query_vector.as_deref() {
+    let primary_vector = query_vector.as_deref().or_else(|| {
+        weighted_vectors
+            .as_ref()
+            .and_then(|vectors| vectors.first())
+            .map(|first| first.vector.as_slice())
+    });
+    let matched_descriptions = match primary_vector {
         Some(vector) => {
             let conn = db.reader();
             grounding::aliases::resolve_descriptions_with_cutoff(
@@ -89,6 +112,10 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
         lexical_query = retrieval_queries(question, &alias_resolution).1;
         on_aliases(&alias_resolution);
     }
+    let effective_lexical_query = match active_rewrite.as_ref() {
+        Some(rw) => rw.fts_query_text(&lexical_query),
+        None => lexical_query,
+    };
     let db = db.clone();
     let book_id = book_id.to_string();
     let excerpts = tauri::async_runtime::spawn_blocking(move || {
@@ -99,11 +126,25 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
         if full_text {
             return grounding::retrieve::retrieve_all(&conn, &book_id, cutoff);
         }
-        if let Some(query_vector) = query_vector {
+        if let Some(weighted_vectors) = weighted_vectors {
+            match grounding::query_rewrite::hybrid_retrieve_multi(
+                &conn,
+                &book_id,
+                &effective_lexical_query,
+                &weighted_vectors,
+                budget,
+                cutoff,
+            ) {
+                Ok(excerpts) => return Ok(excerpts),
+                Err(error) => {
+                    log::warn!("grounding multi-query retrieval failed, using BM25: {error}");
+                }
+            }
+        } else if let Some(query_vector) = query_vector {
             match grounding::vector::hybrid_retrieve(
                 &conn,
                 &book_id,
-                &lexical_query,
+                &effective_lexical_query,
                 &query_vector,
                 budget,
                 cutoff,
@@ -117,7 +158,7 @@ pub(in crate::commands::ai) async fn retrieve_for_question<E: ChatEnv>(
         grounding::retrieve::retrieve_with_policy(
             &conn,
             &book_id,
-            &lexical_query,
+            &effective_lexical_query,
             grounding::CHAT_RETRIEVAL_MAX_HITS,
             budget,
             cutoff,
@@ -136,15 +177,21 @@ mod tests {
     use rusqlite::params;
 
     use super::*;
+    use crate::ai::grounding::query_rewrite::AntiLeakageContext;
     use crate::ai::grounding::segment::{segment_for_fts, SegmentMode};
     use crate::commands::ai::chat::AliasDisclosurePayload;
-    use crate::commands::ai::intent::IntentScope;
+    use crate::commands::ai::intent::TurnPreparation;
 
     struct Offline;
 
     impl ChatEnv for Offline {
-        fn classify_intent(&self, _: &str) -> impl Future<Output = Option<IntentScope>> + Send {
-            std::future::ready(None)
+        fn prepare_turn(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &AntiLeakageContext<'_>,
+        ) -> impl Future<Output = TurnPreparation> + Send {
+            std::future::ready(TurnPreparation::default())
         }
         fn query_embedding(
             &self,
@@ -213,6 +260,7 @@ mod tests {
             cutoff,
             vector_enabled: true,
             full_text: false,
+            rewrite: None,
         }
     }
 
