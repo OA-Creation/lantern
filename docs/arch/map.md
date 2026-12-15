@@ -240,6 +240,7 @@ The router's pages, generated from `src/App.tsx`:
 | `codemods/` | One-off rewrites kept for the next drift (`icon-ladder.mjs`: icon sizes onto the six steps) |
 | `ai-eval/` | AI context regression scenarios (`npm run eval:ai`, `npm run test:ai-eval`; real Rust prompts via `src-tauri/src/commands/ai/context/eval.rs` and `src/services/aiHandoff.ts` request builder, README) |
 | `motion/` | Phone motion probes run against the harness: frame timing for book open/close and page turns (`measure.cjs`), before/after frame captures (`shots.cjs`), and the page-misalignment repro (`repro-misalign.cjs`) |
+| `recall-eval/` | Local 90-question retrieval recall regression gate (`node scripts/recall-eval/run-recall-gate.mjs`; real product pipeline via `src-tauri/src/ai/grounding/recall_gate.rs`, cached Gutenberg EPUBs via `fetch-books.mjs`, README) |
 <!-- /map -->
 
 Loose files in `scripts/`: `check-*.mjs` are the checks (listed in [../guide/checks.md](../guide/checks.md)); `e2e-*` drive end-to-end runs; `bump-version.mjs`, `release-*.mjs`, `update-notes.mjs` and `testflight-distribute.mjs` are the release; `build-*.mjs` build assets; `smoke-ci.mjs` and `shoot-readme.mjs` drive the harness.

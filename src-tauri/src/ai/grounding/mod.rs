@@ -10,6 +10,8 @@ pub mod paid;
 pub mod quotes;
 #[cfg(test)]
 mod rate_limit_bench;
+#[cfg(test)]
+mod recall_gate;
 pub mod retrieve;
 pub mod segment;
 pub mod source;
