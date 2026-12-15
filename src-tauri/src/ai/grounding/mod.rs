@@ -7,6 +7,7 @@ pub mod extract;
 pub mod index;
 pub mod language;
 pub mod paid;
+pub mod query_rewrite;
 pub mod quotes;
 #[cfg(test)]
 mod rate_limit_bench;
