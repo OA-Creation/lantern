@@ -1,10 +1,25 @@
 import { UNSAFE_createBrowserHistory as createBrowserHistory } from "react-router";
+import { prefersReducedMotion } from "../components/motion";
 import { routeMotion, runRouteTransition, shouldSkipRouteTransition, viewTransitionsAvailable, waitForRouteCommit } from "../components/route-motion";
 import { getCachedBook } from "../hooks/useBooks";
+import {
+  isNativeBookTransitionAvailable,
+  parseCornerRadiusPx,
+  runNativeBookClose,
+  runNativeBookOpen,
+} from "../services/native-ios-chrome/book-transition";
 import { bookCoverSrc } from "./book-cover";
-import { cancelBookOpenMorph, isBookOpenMorphActive, runBookOpenMorph } from "./book-open-morph";
-import { acquireBookMorphIsolation, cancelBookReturnMorph, runBookReturnMorph } from "./book-return-morph";
-import { nameBookCover, type BookCoverSnapshot } from "./book-transition";
+import { cancelBookOpenMorph, isBookOpenMorphActive, readBookOpenBackground, runBookOpenMorph } from "./book-open-morph";
+import {
+  acquireBookMorphIsolation,
+  beginBookReturnMorph,
+  cancelBookReturnMorph,
+  readReaderBackground,
+  resolveCoverFromDom,
+  runBookReturnMorph,
+  settleBookReturnMorph,
+} from "./book-return-morph";
+import { findCloseCoverElement, getBookCoverSnapshot, nameBookCover, type BookCoverSnapshot } from "./book-transition";
 
 type BrowserHistory = ReturnType<typeof createBrowserHistory>;
 type Listener = Parameters<BrowserHistory["listen"]>[0];
@@ -60,6 +75,95 @@ export function createTransitionHistory({ standalone }: { standalone: boolean })
     if (!kind || (coarse && (kind === "push" || kind === "pop"))) {
       listener(update);
       return;
+    }
+    // iPhone native 120 Hz snapshot-overlay transitions (single-sweep full-bleed
+    // open + symmetric close, with crisp fade under Reduce Motion). iPad, Mac,
+    // Android, and plain browsers keep the existing web paths below unchanged.
+    if (isNativeBookTransitionAvailable() && (kind === "book-open" || kind === "book-close")) {
+      const reducedMotion = prefersReducedMotion();
+      if (kind === "book-open") {
+        const bookId = decodeURIComponent(to.split("/")[2] ?? "");
+        const book = getCachedBook(bookId);
+        const sourceEl = bookId ? findCloseCoverElement(bookId) : null;
+        const rect = sourceEl?.getBoundingClientRect() ?? null;
+        const cached = getBookCoverSnapshot(bookId);
+        const domSnapshot = resolveCoverFromDom(sourceEl);
+        const fallback = fallbackCoverSnapshot(bookId);
+        const started = runNativeBookOpen({
+          bookId,
+          sourceRect: rect
+            ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
+            : null,
+          cornerRadius: parseCornerRadiusPx(
+            domSnapshot?.borderRadius || cached?.borderRadius || fallback?.borderRadius,
+          ),
+          paperColor: readBookOpenBackground(bookId),
+          coverPath: book?.cover_thumb ?? book?.cover_data ?? null,
+          coverSrc: cached?.coverSrc || domSnapshot?.coverSrc || fallback?.coverSrc || null,
+          title: cached?.title || domSnapshot?.title || fallback?.title || "",
+          author: book?.author ?? "",
+          reducedMotion,
+          acquireIsolation: acquireBookMorphIsolation,
+          updateRoute: async () => {
+            const committed = waitForRouteCommit();
+            listener(update);
+            await committed;
+          },
+          onFinish: () => nameBookCover(null),
+        });
+        if (started) return;
+      } else {
+        const bookId = decodeURIComponent(from.split("/")[2] ?? "");
+        const book = getCachedBook(bookId);
+        const cached = getBookCoverSnapshot(bookId);
+        const fallback = fallbackCoverSnapshot(bookId);
+        const started = runNativeBookClose({
+          bookId,
+          paperColor: readReaderBackground(),
+          coverPath: book?.cover_thumb ?? book?.cover_data ?? null,
+          coverSrc: cached?.coverSrc || fallback?.coverSrc || null,
+          title: cached?.title || fallback?.title || "",
+          author: book?.author ?? "",
+          cornerRadius: parseCornerRadiusPx(cached?.borderRadius || fallback?.borderRadius),
+          reducedMotion,
+          acquireIsolation: acquireBookMorphIsolation,
+          onBegin: beginBookReturnMorph,
+          onSettle: settleBookReturnMorph,
+          updateRoute: async () => {
+            const committed = waitForRouteCommit();
+            listener(update);
+            await committed;
+          },
+          resolveTarget: () => {
+            const targetEl = bookId ? findCloseCoverElement(bookId) : null;
+            const rect = targetEl?.getBoundingClientRect() ?? null;
+            const domSnapshot = resolveCoverFromDom(targetEl);
+            const liveBook = getCachedBook(bookId);
+            return {
+              targetRect: rect
+                ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
+                : null,
+              cornerRadius: parseCornerRadiusPx(
+                domSnapshot?.borderRadius || cached?.borderRadius || fallback?.borderRadius,
+              ),
+              coverPath: liveBook?.cover_thumb ?? liveBook?.cover_data ?? null,
+              coverSrc: cached?.coverSrc || domSnapshot?.coverSrc || fallback?.coverSrc || null,
+              title: cached?.title || domSnapshot?.title || fallback?.title || "",
+              hideTarget: targetEl
+                ? () => {
+                    const prevVisibility = targetEl.style.visibility;
+                    targetEl.style.visibility = "hidden";
+                    return () => {
+                      targetEl.style.visibility = prevVisibility;
+                    };
+                  }
+                : undefined,
+            };
+          },
+          onFinish: () => nameBookCover(null),
+        });
+        if (started) return;
+      }
     }
     // Book open/close under reduced motion cuts immediately with zero animation.
     if (shouldSkipRouteTransition(kind)) {

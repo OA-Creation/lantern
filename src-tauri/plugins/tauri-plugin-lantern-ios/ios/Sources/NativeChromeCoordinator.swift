@@ -73,6 +73,7 @@ public final class NativeChromeCoordinator: NSObject {
     "NativeSettingsNavBarModule",
     "NativeIPadChromeModule",
     "PageTurnOverlay",
+    "NativeBookTransitionOverlay",
   ]
 
   public private(set) weak var plugin: LanternIOSPlugin?

@@ -8,6 +8,13 @@ import { fetchAiConfigured } from "./ai-configured";
 
 type Reason = "aiNotConfigured" | "levelNotSet" | null;
 
+// Remember the most recent resolved hint across `<Home>` remounts (e.g.
+// returning from `/reader/:id`) so the shelf never jumps downward ~52 px
+// mid-transition when the async check re-resolves. Cold start stays `null`
+// until the first check completes, avoiding false warnings on first paint.
+let cachedHintChecked = false;
+let cachedHintReason: Reason = null;
+
 /**
  * A quiet reminder atop the library for whichever setup step onboarding was
  * skipped on. It carries no dismiss button on purpose — the way to make it
@@ -21,26 +28,29 @@ export default function LibraryHintBanner() {
   const { t } = useTranslation();
   // Nothing shown until the first check resolves, so a slow AI list query
   // never flashes a false warning on first paint.
-  const [reason, setReason] = useState<Reason>(null);
-  const [checked, setChecked] = useState(false);
+  const [reason, setReason] = useState<Reason>(() => cachedHintReason);
+  const [checked, setChecked] = useState(() => cachedHintChecked);
 
   const check = useCallback(async () => {
     try {
       const [settings, aiConfigured] = await Promise.all([getAllSettings(), fetchAiConfigured()]);
+      let next: Reason = null;
       if (aiConfigured === null) {
         // Unable to check — say nothing rather than nag on a guess.
-        setReason(null);
+        next = null;
       } else if (!aiConfigured) {
-        setReason("aiNotConfigured");
+        next = "aiNotConfigured";
       } else if (isCefrLevelUnset(settings)) {
-        setReason("levelNotSet");
-      } else {
-        setReason(null);
+        next = "levelNotSet";
       }
+      cachedHintReason = next;
+      setReason(next);
     } catch {
       // Unable to check — say nothing rather than nag on a guess.
+      cachedHintReason = null;
       setReason(null);
     } finally {
+      cachedHintChecked = true;
       setChecked(true);
     }
   }, []);

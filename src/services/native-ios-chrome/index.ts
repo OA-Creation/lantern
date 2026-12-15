@@ -1,2 +1,3 @@
 export * from "./core.ts";
 export * from "./route-chrome.ts";
+export * from "./book-transition.ts";

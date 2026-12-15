@@ -5,6 +5,7 @@ import {
   MOTION_TOKENS,
   readCssDurationMs,
 } from "../components/motion.ts";
+import { cancelNativeBookClose } from "../services/native-ios-chrome/book-transition.ts";
 import {
   findCloseCoverElement,
   getBookCoverSnapshot,
@@ -289,6 +290,7 @@ let activeFlight: ActiveFlight | null = null;
 export function cancelBookReturnMorph(): void {
   activeFlight?.cancel();
   activeFlight = null;
+  cancelNativeBookClose();
 }
 
 function isVisibleBackground(bg: string): boolean {
