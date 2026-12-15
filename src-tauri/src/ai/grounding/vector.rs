@@ -21,6 +21,9 @@ pub const DEFAULT_EMBEDDING_DIMENSIONS: usize = 1_536;
 pub const EMBEDDING_SECRET_REF: &str = "ai_embedding_api_key";
 const RRF_K: f64 = 10.0;
 const SUBCHUNK_WEIGHT: f64 = 0.65;
+/// Weight of the same-section top-1 score prior in `vector_ranks`
+/// (`(1 - β) * chunk_score + β * section_max_score`).
+const SECTION_PRIOR_BETA: f64 = 0.15;
 const QWEN3_QUERY_INSTRUCT: &str =
     "Given a question about a book, retrieve passages from the book that answer the question";
 const EMBEDDING_BATCH_SIZE: usize = 32;
@@ -1663,6 +1666,7 @@ fn cutoff_sql_parts(cutoff: SpoilerCutoff) -> (i64, i64, i64) {
 
 struct ParentScore {
     chunk_id: String,
+    section_index: Option<i64>,
     parent_sim: f64,
     max_sub: f64,
     has_intra_sub: bool,
@@ -1691,8 +1695,10 @@ pub(crate) fn vector_ranks(
     match cutoff {
         None => {
             let mut stmt = conn.prepare(
-                "SELECT chunk_id, embedding FROM book_chunk_embeddings
-                 WHERE book_id = ?1 AND dimensions = ?2",
+                "SELECT e.chunk_id, e.embedding, c.section_index
+                 FROM book_chunk_embeddings e
+                 LEFT JOIN book_chunks c ON c.id = e.chunk_id AND c.book_id = e.book_id
+                 WHERE e.book_id = ?1 AND e.dimensions = ?2",
             )?;
             let mut rows = stmt.query(params![book_id, dimensions])?;
             while let Some(row) = rows.next()? {
@@ -1704,10 +1710,12 @@ pub(crate) fn vector_ranks(
                     continue;
                 };
                 let chunk_id: String = row.get(0)?;
+                let section_index: Option<i64> = row.get(2)?;
                 let idx = parents.len();
                 index_by_id.insert(chunk_id.clone(), idx);
                 parents.push(ParentScore {
                     chunk_id,
+                    section_index,
                     parent_sim: sim,
                     max_sub: f64::NEG_INFINITY,
                     has_intra_sub: false,
@@ -1754,6 +1762,7 @@ pub(crate) fn vector_ranks(
                 index_by_id.insert(chunk_id.clone(), idx);
                 parents.push(ParentScore {
                     chunk_id,
+                    section_index: Some(section_index),
                     parent_sim: sim,
                     max_sub: f64::NEG_INFINITY,
                     has_intra_sub: false,
@@ -1899,7 +1908,7 @@ pub(crate) fn vector_ranks(
         }
     }
 
-    let mut scored: Vec<(String, f64)> = parents
+    let base_scores: Vec<(String, Option<i64>, f64)> = parents
         .into_iter()
         .map(|p| {
             let score = if !any_subchunk {
@@ -1913,7 +1922,43 @@ pub(crate) fn vector_ranks(
                 let effective_max_sub = p.max_sub.max(p.parent_sim);
                 SUBCHUNK_WEIGHT * effective_max_sub + (1.0 - SUBCHUNK_WEIGHT) * p.parent_sim
             };
-            (p.chunk_id, score)
+            (p.chunk_id, p.section_index, score)
+        })
+        .collect();
+
+    // SecPrior(top1, β=0.15): gently lift chunks in high-scoring sections.
+    // Built strictly from `base_scores`, which already filtered out every
+    // chunk excluded by `SpoilerCutoff`, so unread chunks never leak into a
+    // section's top score.
+    let mut section_max: HashMap<i64, f64> = HashMap::new();
+    for &(_, section_index, score) in &base_scores {
+        if let Some(sec) = section_index {
+            section_max
+                .entry(sec)
+                .and_modify(|max| {
+                    if score > *max {
+                        *max = score;
+                    }
+                })
+                .or_insert(score);
+        }
+    }
+    let apply_prior = section_max.len() > 1;
+
+    let mut scored: Vec<(String, f64)> = base_scores
+        .into_iter()
+        .map(|(chunk_id, section_index, score)| {
+            let final_score = if apply_prior {
+                match section_index.and_then(|sec| section_max.get(&sec).copied()) {
+                    Some(sec_max) if sec_max > score => {
+                        (1.0 - SECTION_PRIOR_BETA) * score + SECTION_PRIOR_BETA * sec_max
+                    }
+                    _ => score,
+                }
+            } else {
+                score
+            };
+            (chunk_id, final_score)
         })
         .collect();
 
@@ -3430,5 +3475,196 @@ mod tests {
             .filter(|c| c.text.contains("LEFT_") && c.text.contains("RIGHT_"))
             .count();
         assert_eq!(expanded, CHAT_NEIGHBOR_EXPAND_TOP_N);
+    }
+
+    #[test]
+    fn vector_ranks_section_prior_preserves_order_for_single_section_book() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let query = [1.0_f32, 0.0, 0.0];
+
+        // Single-section book (e.g. a chapterless TXT): all chunks live in section 0.
+        let rows = [
+            ("c0", 0_i64, [0.40_f32, 0.9165, 0.0]),
+            ("c1", 1, [0.95, 0.3122, 0.0]),
+            ("c2", 2, [0.70, 0.7141, 0.0]),
+            ("c3", 3, [0.85, 0.5268, 0.0]),
+            ("c4", 4, [0.55, 0.8352, 0.0]),
+        ];
+        for (id, chunk_index, vec) in rows {
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, char_end, text, snippet, token_estimate, created_at)
+                 VALUES (?1, 'book', ?2, 0, ?3, ?1, ?1, 1, 1)",
+                params![id, chunk_index, (chunk_index + 1) * 100],
+            )
+            .unwrap();
+            insert_vector(&conn, id, &vec);
+        }
+
+        let expected = vec!["c1", "c3", "c2", "c4", "c0"];
+        assert_eq!(
+            vector_ranks(&conn, "book", &query, 10, None).unwrap(),
+            expected
+        );
+        assert_eq!(
+            vector_ranks(&conn, "book", &query, 10, Some(SpoilerCutoff::Section(0))).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn vector_ranks_section_prior_lifts_strong_section_sibling_without_inflating_single_chunk_section(
+    ) {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let query = [1.0_f32, 0.0, 0.0];
+
+        // Section 0 (single-chunk section): lone = 0.68 -> sec_max = 0.68 -> final = 0.68 (no inflation)
+        // Section 1 (multi-chunk strong section):
+        //   anchor = 0.96 -> sec_max = 0.96 -> final = 0.96
+        //   sibling = 0.65 -> 0.85 * 0.65 + 0.15 * 0.96 = 0.6965 > 0.68 (lifted above lone!)
+        // Section 2 (single-chunk weaker section):
+        //   weak = 0.67 -> sec_max = 0.67 -> final = 0.67 < 0.68 (stays below lone!)
+        let rows = [
+            (
+                "sec0-lone",
+                0_i64,
+                0_i64,
+                [0.68_f32, (1.0_f32 - 0.68 * 0.68).sqrt(), 0.0],
+            ),
+            (
+                "sec1-anchor",
+                1,
+                1,
+                [0.96, (1.0_f32 - 0.96 * 0.96).sqrt(), 0.0],
+            ),
+            (
+                "sec1-sibling",
+                2,
+                1,
+                [0.65, (1.0_f32 - 0.65 * 0.65).sqrt(), 0.0],
+            ),
+            (
+                "sec2-weak",
+                3,
+                2,
+                [0.67, (1.0_f32 - 0.67 * 0.67).sqrt(), 0.0],
+            ),
+        ];
+        for (id, chunk_index, section_index, vec) in rows {
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, char_end, text, snippet, token_estimate, created_at)
+                 VALUES (?1, 'book', ?2, ?3, ?4, ?1, ?1, 1, 1)",
+                params![id, chunk_index, section_index, (chunk_index + 1) * 100],
+            )
+            .unwrap();
+            insert_vector(&conn, id, &vec);
+        }
+
+        assert_eq!(
+            vector_ranks(&conn, "book", &query, 10, None).unwrap(),
+            vec!["sec1-anchor", "sec1-sibling", "sec0-lone", "sec2-weak"]
+        );
+    }
+
+    #[test]
+    fn vector_ranks_section_prior_excludes_unread_chunks_under_spoiler_cutoff() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let query = [1.0_f32, 0.0, 0.0];
+
+        // Section 0 (fully read): `sec0-other` has cos = 0.55.
+        // Section 1 (partially read):
+        //   - `sec1-read`   (chunk 1, char_end=100): cos = 0.50
+        //   - `sec1-unread` (chunk 2, char_end=200): cos = 1.00 (spoiler!)
+        // If `sec1-unread` leaked into section 1's max score before cutoff
+        // filtering, `sec1-read` would score 0.85 * 0.50 + 0.15 * 1.00 = 0.575
+        // and falsely jump ahead of `sec0-other` (0.55).
+        let rows = [
+            (
+                "sec0-other",
+                0_i64,
+                0_i64,
+                50_i64,
+                [0.55_f32, (1.0_f32 - 0.55 * 0.55).sqrt(), 0.0],
+            ),
+            (
+                "sec1-read",
+                1,
+                1,
+                100,
+                [0.50, (1.0_f32 - 0.50 * 0.50).sqrt(), 0.0],
+            ),
+            ("sec1-unread", 2, 1, 200, [1.00, 0.0, 0.0]),
+            ("sec2-unread", 3, 2, 300, [1.00, 0.0, 0.0]),
+        ];
+        for (id, chunk_index, section_index, char_end, vec) in rows {
+            conn.execute(
+                "INSERT INTO book_chunks
+                 (id, book_id, chunk_index, section_index, char_end, text, snippet, token_estimate, created_at)
+                 VALUES (?1, 'book', ?2, ?3, ?4, ?1, ?1, 1, 1)",
+                params![id, chunk_index, section_index, char_end],
+            )
+            .unwrap();
+            insert_vector(&conn, id, &vec);
+        }
+
+        // SectionPrefix(1, 1): sec1-unread MUST NOT contribute to section 1's max.
+        assert_eq!(
+            vector_ranks(
+                &conn,
+                "book",
+                &query,
+                10,
+                Some(SpoilerCutoff::SectionPrefix {
+                    section: 1,
+                    chunk_index: 1,
+                }),
+            )
+            .unwrap(),
+            vec!["sec0-other", "sec1-read"]
+        );
+
+        // Character(100): sec1-unread (char_end=200) MUST NOT contribute to section 1's max.
+        assert_eq!(
+            vector_ranks(
+                &conn,
+                "book",
+                &query,
+                10,
+                Some(SpoilerCutoff::Character(100))
+            )
+            .unwrap(),
+            vec!["sec0-other", "sec1-read"]
+        );
+
+        // Section(0): neither section 1 nor section 2 is admitted.
+        assert_eq!(
+            vector_ranks(&conn, "book", &query, 10, Some(SpoilerCutoff::Section(0))).unwrap(),
+            vec!["sec0-other"]
+        );
+
+        // Once cutoff advances to admit `sec1-unread`, section 1's max becomes 1.00,
+        // lifting `sec1-read` to 0.575 > 0.55 ahead of `sec0-other` (while `sec2-unread` stays blocked).
+        assert_eq!(
+            vector_ranks(&conn, "book", &query, 10, Some(SpoilerCutoff::Section(1))).unwrap(),
+            vec!["sec1-unread", "sec1-read", "sec0-other"]
+        );
+        assert_eq!(
+            vector_ranks(
+                &conn,
+                "book",
+                &query,
+                10,
+                Some(SpoilerCutoff::Character(200))
+            )
+            .unwrap(),
+            vec!["sec1-unread", "sec1-read", "sec0-other"]
+        );
     }
 }

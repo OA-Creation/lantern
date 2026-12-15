@@ -32,7 +32,7 @@ const CONTEXT_PREFIX_TOKENS: usize = 4_000;
 const CONTEXT_LOCAL_WINDOW_TOKENS: usize = 2_000;
 /// `context_line` is capped to this many characters after cleanup — a
 /// locator sentence, not a summary.
-const CONTEXT_LINE_MAX_CHARS: usize = 200;
+pub(crate) const CONTEXT_LINE_MAX_CHARS: usize = 320;
 /// The output cap each context-line call asks for. Part of what a cached
 /// answer is keyed on (`paid::input_sha256`), so it lives in one place.
 const CONTEXT_LINE_MAX_TOKENS: u32 = 120;
@@ -2332,8 +2332,20 @@ mod tests {
     }
 
     #[test]
+    fn clean_context_line_preserves_lines_up_to_320_chars_without_truncating() {
+        assert_eq!(CONTEXT_LINE_MAX_CHARS, 320);
+        let mid_len = "a".repeat(260);
+        assert_eq!(clean_context_line(&mid_len), mid_len);
+        let at_cap = "b".repeat(CONTEXT_LINE_MAX_CHARS);
+        assert_eq!(clean_context_line(&at_cap), at_cap);
+    }
+
+    #[test]
     fn clean_context_line_cuts_at_a_word_boundary_not_mid_word() {
-        let long = format!("{} destined for her daughter", "word ".repeat(40));
+        let long = format!(
+            "{} destined for her daughter",
+            "word ".repeat(CONTEXT_LINE_MAX_CHARS / 5 - 1)
+        );
         let cleaned = clean_context_line(&long);
         assert!(cleaned.chars().count() <= CONTEXT_LINE_MAX_CHARS);
         assert!(cleaned.ends_with("word"), "cut mid-word: {cleaned:?}");
