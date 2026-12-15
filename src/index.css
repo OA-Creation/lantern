@@ -1509,6 +1509,11 @@ html:not([data-focus-source="keyboard"]) :focus {
   }
 }
 
+html,
+body {
+  background-color: var(--color-bg-page);
+}
+
 body {
   margin: 0;
   font-family: var(--font-sans);
@@ -1985,10 +1990,13 @@ html::view-transition-new(reader-page) {
 }
 
 /* A layer whose exit something else is drawing (a card docking into the
-   right panel) opts out, and goes the frame it closes. */
+   right panel, or a drawer-backed settings screen that already slid off) opts
+   out, and goes the frame it closes — also cancelling in-flight `.pressable`
+   CSS transitions so `waitForExit` never stalls unmount. */
 [data-presence="closing"] [data-exit="none"],
 [data-presence="closing"] [data-exit="none"] * {
   animation: none !important;
+  transition: none !important;
 }
 
 /*
@@ -2665,8 +2673,6 @@ html[data-route-motion="reduced"]::view-transition-new(*) {
 .phone-drawer-settings-screen,
 .phone-drawer-settings-underlay {
   contain: layout style;
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
 }
 
 /* Drag-time background compositor isolation (120Hz GPU budget):
