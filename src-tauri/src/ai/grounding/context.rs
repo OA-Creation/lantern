@@ -571,6 +571,15 @@ pub(crate) fn running_book() -> Option<String> {
     RUNNING_BOOK.lock().ok().and_then(|book| book.clone())
 }
 
+/// Serializes tests that exercise `ensure_context_lines` across modules
+/// (`context`, `paid`, `shelf_auto_status`), because `RUNNING_BOOK` is a
+/// single process-wide slot that backs off when already held.
+#[cfg(test)]
+pub(crate) async fn lock_context_run_for_test() -> tokio::sync::MutexGuard<'static, ()> {
+    static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    TEST_SERIAL.lock().await
+}
+
 /// What the settings row renders. `failed` counts the `''` sentinel: chunks
 /// the model was asked about and returned nothing usable for. They stay
 /// searchable, so this is a degraded state, never an error.
@@ -2420,18 +2429,6 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    static CONTEXT_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    async fn wait_for_context_slot() {
-        for _ in 0..200 {
-            if running_book().is_none() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        panic!("context line run slot did not free in time");
-    }
-
     fn insert_test_book_and_chunks(db: &Db, book_id: &str, chunks: &[(i64, i64, &str, &str)]) {
         let conn = db.conn.lock().unwrap();
         conn.execute(
@@ -2516,8 +2513,7 @@ mod tests {
         };
         use tokio::io::AsyncWriteExt;
 
-        let _turn = CONTEXT_TEST_SERIAL.lock().await;
-        wait_for_context_slot().await;
+        let _turn = lock_context_run_for_test().await;
 
         let directory = tempfile::TempDir::new().unwrap();
         let db = Db::init(directory.path()).unwrap();
@@ -2711,8 +2707,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use tokio::io::AsyncWriteExt;
 
-        let _turn = CONTEXT_TEST_SERIAL.lock().await;
-        wait_for_context_slot().await;
+        let _turn = lock_context_run_for_test().await;
 
         let directory = tempfile::TempDir::new().unwrap();
         let db = Db::init(directory.path()).unwrap();
@@ -2837,8 +2832,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use tokio::io::AsyncWriteExt;
 
-        let _turn = CONTEXT_TEST_SERIAL.lock().await;
-        wait_for_context_slot().await;
+        let _turn = lock_context_run_for_test().await;
 
         let directory = tempfile::TempDir::new().unwrap();
         let db = Db::init(directory.path()).unwrap();
@@ -2933,8 +2927,7 @@ mod tests {
         };
         use tokio::io::AsyncWriteExt;
 
-        let _turn = CONTEXT_TEST_SERIAL.lock().await;
-        wait_for_context_slot().await;
+        let _turn = lock_context_run_for_test().await;
 
         let directory = tempfile::TempDir::new().unwrap();
         let db = Db::init(directory.path()).unwrap();

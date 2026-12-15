@@ -207,6 +207,11 @@ pub struct ReplayEngine {
     /// `REPLAY_BATCH_EVENTS` outside tests, which lower it to cut a small
     /// snapshot into many chunks.
     snapshot_chunk_rows: usize,
+    /// Wall-clock budget per snapshot chunk. Always `REPLAY_BATCH_BUDGET`
+    /// outside tests; `snapshot_chunk_rows` raises it so row-count chunking
+    /// tests are not split early under parallel test CPU contention.
+    #[cfg(test)]
+    snapshot_chunk_budget: std::time::Duration,
 }
 
 impl ReplayEngine {
@@ -220,6 +225,8 @@ impl ReplayEngine {
             available_fonts: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             reader: ReaderVersions::CURRENT,
             snapshot_chunk_rows: REPLAY_BATCH_EVENTS,
+            #[cfg(test)]
+            snapshot_chunk_budget: REPLAY_BATCH_BUDGET,
         }
     }
 
@@ -227,6 +234,7 @@ impl ReplayEngine {
     #[cfg(test)]
     pub(crate) fn snapshot_chunk_rows(mut self, rows: usize) -> Self {
         self.snapshot_chunk_rows = rows.max(1);
+        self.snapshot_chunk_budget = std::time::Duration::from_secs(60);
         self
     }
 
@@ -991,8 +999,11 @@ impl ReplayEngine {
                 .lock()
                 .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
             let tx = conn.transaction()?;
-            let mut budget =
-                snapshot::ChunkBudget::new(self.snapshot_chunk_rows, REPLAY_BATCH_BUDGET);
+            #[cfg(test)]
+            let chunk_budget = self.snapshot_chunk_budget;
+            #[cfg(not(test))]
+            let chunk_budget = REPLAY_BATCH_BUDGET;
+            let mut budget = snapshot::ChunkBudget::new(self.snapshot_chunk_rows, chunk_budget);
             let step = (|| -> AppResult<Option<snapshot::ApplyOutcome>> {
                 let job = match rows.as_mut() {
                     Some(job) => job,
