@@ -864,6 +864,9 @@ public final class PageTurnOverlay: NSObject, ChromeOverlayModule, UIGestureReco
       dampingRatio: 1.0,
       initialVelocity: CGVector(dx: clampedInitialVel, dy: 0)
     )
+    // `UIViewPropertyAnimator` automatically adapts to the display's native
+    // refresh rate (up to 120 Hz on ProMotion iPhones with
+    // `CADisableMinimumFrameDurationOnPhone = true`, 60 Hz on 60 Hz devices).
     let animator = UIViewPropertyAnimator(duration: duration, timingParameters: timing)
     animator.addAnimations { [weak self] in
       self?.applyVisualState(
@@ -1240,7 +1243,22 @@ public final class PageTurnOverlay: NSObject, ChromeOverlayModule, UIGestureReco
     webview?.evaluateJavaScript(script, completionHandler: nil)
   }
 
+  private func currentDisplayMaxFps() -> Int {
+    let fps = webview?.window?.screen.maximumFramesPerSecond
+      ?? UIScreen.main.maximumFramesPerSecond
+    return max(60, fps)
+  }
+
+  /// Adaptive frame-rate range derived from the active screen's hardware cap
+  /// (60 Hz on standard displays, up to 120 Hz on ProMotion) — never hardcoded.
+  @available(iOS 15.0, *)
+  private func adaptivePreferredFrameRateRange() -> CAFrameRateRange {
+    let maxFps = Float(currentDisplayMaxFps())
+    return CAFrameRateRange(minimum: 60, maximum: maxFps, preferred: maxFps)
+  }
+
   private func publishInspectionSnapshot() {
+    let maxFps = currentDisplayMaxFps()
     let payload: [String: Any] = [
       "isPhone": isPhone,
       "enabled": isConfigEnabled,
@@ -1254,6 +1272,7 @@ public final class PageTurnOverlay: NSObject, ChromeOverlayModule, UIGestureReco
       "cacheCount": snapshotCache.count,
       "cacheHits": cacheHits,
       "cacheMisses": cacheMisses,
+      "maxFramesPerSecond": maxFps,
       "zeroGlass": true,
     ]
     guard let data = try? JSONSerialization.data(withJSONObject: payload),

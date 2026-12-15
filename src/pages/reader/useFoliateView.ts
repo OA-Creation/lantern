@@ -84,10 +84,14 @@ import { isPhoneFormFactor, platform } from "../../services/platform";
 import type { SidePanel, TracesTab } from "./side-panel";
 
 /**
- * Experimental M1 Day 4 / Day 5 reader page-turn engine selector.
- * Default `"default"` and strictly gated to mobile platforms (`platform.isMobile`);
- * `"native-overlay"` (Day 4) additionally requires iPhone (`platform.isIOS && isPhoneFormFactor()`).
- * Desktop always stays on `"default"` even if flags exist in `localStorage`.
+ * Mobile reader page-turn engine selector.
+ * - iPhone (`platform.isIOS && isPhoneFormFactor()`) defaults to `"scroll-snap"`
+ *   (native UI-process CSS scroll-snap pagination, adaptive 60/120 Hz).
+ * - iPad, Android, and desktop stay on `"default"`.
+ * - No user-facing Settings UI: internal fallback/override is controlled solely
+ *   via `localStorage["lantern-exp-reader-page-turn-engine"]` (explicit `"default"`
+ *   disables scroll-snap on iPhone; `"native-overlay"` remains reachable on iPhone
+ *   for internal diagnostics) or `window.__lanternReaderPageTurnEngine(...)`.
  *
  * Backward compatible with Day 5's `lantern-exp-reader-scroll-snap` key.
  */
@@ -99,6 +103,15 @@ export const READER_SCROLL_SNAP_STORAGE_KEY = "lantern-exp-reader-scroll-snap";
 export const READER_SCROLL_SNAP_EVENT = "lantern-reader-scroll-snap-change";
 
 const TRUTHY_FLAG_VALUES = new Set(["1", "true", "on"]);
+const FALSY_FLAG_VALUES = new Set(["0", "false", "off"]);
+
+export function getDefaultReaderPageTurnEngine(
+  isMobile: boolean = platform.isMobile,
+  isIOS: boolean = platform.isIOS,
+  isPhone: boolean = isPhoneFormFactor(),
+): ReaderPageTurnEngine {
+  return isMobile && isIOS && isPhone ? "scroll-snap" : "default";
+}
 
 function resolveDefaultStorage(
   storage?: Pick<Storage, "getItem"> | null,
@@ -121,8 +134,11 @@ function resolveWritableStorage(
 export function getReaderPageTurnEngine(
   isMobile: boolean = platform.isMobile,
   storage?: Pick<Storage, "getItem"> | null,
+  isIOS: boolean = platform.isIOS,
+  isPhone: boolean = isPhoneFormFactor(),
 ): ReaderPageTurnEngine {
   if (!isMobile) return "default";
+  const fallbackDefault = getDefaultReaderPageTurnEngine(isMobile, isIOS, isPhone);
   try {
     const store = resolveDefaultStorage(storage);
     const unifiedRaw = store?.getItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY);
@@ -133,12 +149,14 @@ export function getReaderPageTurnEngine(
       }
     }
     const legacyRaw = store?.getItem(READER_SCROLL_SNAP_STORAGE_KEY);
-    if (typeof legacyRaw === "string" && TRUTHY_FLAG_VALUES.has(legacyRaw.trim().toLowerCase())) {
-      return "scroll-snap";
+    if (typeof legacyRaw === "string") {
+      const normalized = legacyRaw.trim().toLowerCase();
+      if (TRUTHY_FLAG_VALUES.has(normalized)) return "scroll-snap";
+      if (FALSY_FLAG_VALUES.has(normalized)) return "default";
     }
-    return "default";
+    return fallbackDefault;
   } catch {
-    return "default";
+    return fallbackDefault;
   }
 }
 
@@ -146,12 +164,21 @@ export function setReaderPageTurnEngine(
   engine: ReaderPageTurnEngine,
   isMobile: boolean = platform.isMobile,
   storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
+  isIOS: boolean = platform.isIOS,
+  isPhone: boolean = isPhoneFormFactor(),
 ): ReaderPageTurnEngine {
+  const defaultEngine = getDefaultReaderPageTurnEngine(isMobile, isIOS, isPhone);
   try {
     const store = resolveWritableStorage(storage);
     if (engine === "default") {
-      store?.removeItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY);
       store?.removeItem(READER_SCROLL_SNAP_STORAGE_KEY);
+      if (defaultEngine !== "default") {
+        // Persist explicit `"default"` on iPhone so the hidden fallback switch
+        // does not bounce back to the platform default (`"scroll-snap"`).
+        store?.setItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY, "default");
+      } else {
+        store?.removeItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY);
+      }
     } else if (engine === "scroll-snap") {
       store?.setItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY, "scroll-snap");
       store?.setItem(READER_SCROLL_SNAP_STORAGE_KEY, "1");
@@ -162,7 +189,36 @@ export function setReaderPageTurnEngine(
   } catch {
     // Ignore restricted storage errors.
   }
-  const active = getReaderPageTurnEngine(isMobile, storage);
+  const active = getReaderPageTurnEngine(isMobile, storage, isIOS, isPhone);
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    try {
+      window.dispatchEvent(
+        new CustomEvent(READER_PAGE_TURN_ENGINE_EVENT, { detail: { engine: active } }),
+      );
+      window.dispatchEvent(
+        new CustomEvent(READER_SCROLL_SNAP_EVENT, { detail: { enabled: active === "scroll-snap" } }),
+      );
+    } catch {
+      // Ignore synthetic environments without CustomEvent.
+    }
+  }
+  return active;
+}
+
+export function resetReaderPageTurnEngine(
+  isMobile: boolean = platform.isMobile,
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
+  isIOS: boolean = platform.isIOS,
+  isPhone: boolean = isPhoneFormFactor(),
+): ReaderPageTurnEngine {
+  try {
+    const store = resolveWritableStorage(storage);
+    store?.removeItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY);
+    store?.removeItem(READER_SCROLL_SNAP_STORAGE_KEY);
+  } catch {
+    // Ignore restricted storage errors.
+  }
+  const active = getReaderPageTurnEngine(isMobile, storage, isIOS, isPhone);
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
     try {
       window.dispatchEvent(
@@ -181,8 +237,10 @@ export function setReaderPageTurnEngine(
 export function isReaderScrollSnapEnabled(
   isMobile: boolean = platform.isMobile,
   storage?: Pick<Storage, "getItem"> | null,
+  isIOS: boolean = platform.isIOS,
+  isPhone: boolean = isPhoneFormFactor(),
 ): boolean {
-  return getReaderPageTurnEngine(isMobile, storage) === "scroll-snap";
+  return getReaderPageTurnEngine(isMobile, storage, isIOS, isPhone) === "scroll-snap";
 }
 
 export function isReaderNativeOverlayEnabled(
@@ -192,14 +250,17 @@ export function isReaderNativeOverlayEnabled(
   storage?: Pick<Storage, "getItem"> | null,
 ): boolean {
   if (!isMobile || !isIOS || !isPhone) return false;
-  return getReaderPageTurnEngine(isMobile, storage) === "native-overlay";
+  return getReaderPageTurnEngine(isMobile, storage, isIOS, isPhone) === "native-overlay";
 }
 
 export function setReaderScrollSnapEnabled(
   enabled: boolean,
   isMobile: boolean = platform.isMobile,
   storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
+  isIOS: boolean = platform.isIOS,
+  isPhone: boolean = isPhoneFormFactor(),
 ): boolean {
+  const defaultEngine = getDefaultReaderPageTurnEngine(isMobile, isIOS, isPhone);
   try {
     const store = resolveWritableStorage(storage);
     if (enabled) {
@@ -209,14 +270,16 @@ export function setReaderScrollSnapEnabled(
       store?.setItem(READER_SCROLL_SNAP_STORAGE_KEY, "1");
     } else {
       store?.removeItem(READER_SCROLL_SNAP_STORAGE_KEY);
-      if (store?.getItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY) === "scroll-snap") {
+      if (defaultEngine === "scroll-snap") {
+        store?.setItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY, "default");
+      } else if (store?.getItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY) === "scroll-snap") {
         store?.removeItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY);
       }
     }
   } catch {
     // Ignore restricted storage errors.
   }
-  const active = isReaderScrollSnapEnabled(isMobile, storage);
+  const active = isReaderScrollSnapEnabled(isMobile, storage, isIOS, isPhone);
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
     try {
       window.dispatchEvent(
@@ -224,7 +287,7 @@ export function setReaderScrollSnapEnabled(
       );
       window.dispatchEvent(
         new CustomEvent(READER_PAGE_TURN_ENGINE_EVENT, {
-          detail: { engine: getReaderPageTurnEngine(isMobile, storage) },
+          detail: { engine: getReaderPageTurnEngine(isMobile, storage, isIOS, isPhone) },
         }),
       );
     } catch {
@@ -1552,17 +1615,19 @@ export function useFoliateView({
     };
     const hostWindow = window as Window & {
       __lanternReaderScrollSnap?: (enabled?: boolean) => boolean;
-      __lanternReaderPageTurnEngine?: (engine?: ReaderPageTurnEngine) => ReaderPageTurnEngine;
+      __lanternReaderPageTurnEngine?: (engine?: ReaderPageTurnEngine | null) => ReaderPageTurnEngine;
     };
     const devToggle = (enabled?: boolean) => (
       typeof enabled === "boolean"
         ? setReaderScrollSnapEnabled(enabled)
         : isReaderScrollSnapEnabled()
     );
-    const devEngineToggle = (engine?: ReaderPageTurnEngine) => (
-      engine === "default" || engine === "scroll-snap" || engine === "native-overlay"
-        ? setReaderPageTurnEngine(engine)
-        : getReaderPageTurnEngine()
+    const devEngineToggle = (engine?: ReaderPageTurnEngine | null) => (
+      engine === null
+        ? resetReaderPageTurnEngine()
+        : engine === "default" || engine === "scroll-snap" || engine === "native-overlay"
+          ? setReaderPageTurnEngine(engine)
+          : getReaderPageTurnEngine()
     );
     hostWindow.__lanternReaderScrollSnap = devToggle;
     hostWindow.__lanternReaderPageTurnEngine = devEngineToggle;

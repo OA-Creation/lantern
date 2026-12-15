@@ -292,10 +292,10 @@ test("PageTurnOverlay.swift and ReadingSettings enforce iPhone-only, zero-glass,
   // Zero-glass hard invariant: no glass or blur effect types in PageTurnOverlay.swift.
   assert.equal(/\bUIGlassEffect\b|\bUIGlassContainerEffect\b|\bUIBlurEffect\b|\bUIVisualEffectView\b/.test(swiftSrc), false);
 
-  // ReadingSettings gates the experimental selector strictly on `platform.isMobile`.
-  assert.match(settingsSrc, /platform\.isMobile && \(\s*<Row[\s\S]*experimentalPageTurnEngine/);
+  // ReadingSettings no longer exposes the removed experimental page-turn engine selector.
+  assert.equal(/experimentalPageTurnEngine/.test(settingsSrc), false);
 
-  // Bilingual copy present and non-empty.
+  // Removed experimental selector i18n keys stay absent from both locales.
   for (const key of [
     "settings.layout.experimentalPageTurnEngine",
     "settings.layout.experimentalPageTurnEngineHint",
@@ -303,8 +303,8 @@ test("PageTurnOverlay.swift and ReadingSettings enforce iPhone-only, zero-glass,
     "settings.layout.pageTurnEngine.scrollSnap",
     "settings.layout.pageTurnEngine.nativeOverlay",
   ]) {
-    assert.ok(typeof zhJson[key] === "string" && zhJson[key].length > 0, `missing zh key: ${key}`);
-    assert.ok(typeof enJson[key] === "string" && enJson[key].length > 0, `missing en key: ${key}`);
+    assert.equal(key in zhJson, false, `unexpected zh key still present: ${key}`);
+    assert.equal(key in enJson, false, `unexpected en key still present: ${key}`);
   }
 });
 

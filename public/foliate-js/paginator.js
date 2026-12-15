@@ -3928,7 +3928,9 @@ export class Paginator extends HTMLElement {
         this.#clearSnapSettleTimer()
         this.#snapTouchActive = false
         this.#snapScrollDirty = false
-        this.removeAttribute('data-scroll-snap-selecting')
+        const activeSel = this.#view.document?.getSelection?.()
+        const hasActiveSelection = Boolean(activeSel && !activeSel.isCollapsed && activeSel.type === 'Range')
+        if (!hasActiveSelection) this.removeAttribute('data-scroll-snap-selecting')
         if (this.#nativeOverlayActive) {
             this.#clearNativeOverlayPreview()
             this.#postNativeOverlay({ t: 'touchDisarm' })

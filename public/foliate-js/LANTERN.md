@@ -316,19 +316,28 @@ between pages (Issue #475).
   smooth flick velocity with a bounded EMA immune to `dt <= 0` or pauses >
   120ms. Tested in `tests/feat-integer-paginator-snap.test.ts`.
 
-## Experimental native CSS `scroll-snap` 120Hz pagination (M1 Day 5, default OFF)
+## Native CSS `scroll-snap` adaptive-refresh pagination (iPhone default ON)
 
-To allow real-device Instruments A/B comparison against the compositor drag path
-without altering default behaviour, `Paginator` supports an opt-in `scroll-snap`
-attribute controlled by `localStorage["lantern-exp-reader-scroll-snap"] = "1"`
-(or `window.__lanternReaderScrollSnap(true)`) strictly on mobile platforms
-(`platform.isMobile` in `src/pages/reader/useFoliateView.ts`; desktop always
-ignores the flag). When the switch is off, zero scroll-snap DOM or CSS rules
-activate and all four page-turn styles (`cover`, `slide`, `curl`, `light`) run
-identically to `main`.
+On iPhone (`platform.isIOS && isPhoneFormFactor()`), `Paginator` enables the
+`scroll-snap` attribute by default (`src/pages/reader/useFoliateView.ts`),
+letting WebKit/UIKit's UI-process scroll view drive horizontal drag tracking and
+momentum natively at the display's hardware refresh rate (120Hz on ProMotion
+iPhones with `CADisableMinimumFrameDurationOnPhone = true`, 60Hz on 60Hz
+devices). iPad, Android, and desktop remain on `"default"` (the JS compositor
+paginator) unless explicitly opted in. There is no user-facing Settings row.
 
-When the switch is on, `shouldUseNativeScrollSnap` activates native horizontal
-scrolling (`overflow-x: auto`, `scroll-snap-type: x mandatory`,
+- **Hidden internal fallback switch**: to fall back to the legacy compositor
+  paginator on iPhone (or to test alternatives), set
+  `localStorage["lantern-exp-reader-page-turn-engine"] = "default"` (or call
+  `window.__lanternReaderPageTurnEngine("default")` /
+  `window.__lanternReaderScrollSnap(false)`). Passing `null` to
+  `window.__lanternReaderPageTurnEngine(null)` clears stored overrides and
+  restores the platform default. The legacy Day 5 key
+  `localStorage["lantern-exp-reader-scroll-snap"]` (`"1"` / `"0"`) remains
+  recognized when the unified key is absent.
+
+When active, `shouldUseNativeScrollSnap` activates native horizontal scrolling
+(`overflow-x: auto`, `scroll-snap-type: x mandatory`,
 `-webkit-overflow-scrolling: touch`, `touch-action: pan-x`, hidden scrollbars)
 plus a pointer-events-none `#snap-track` with per-page `.lantern-snap-slot`
 elements (`scroll-snap-align: start; scroll-snap-stop: always`) directly inside
@@ -336,7 +345,8 @@ elements (`scroll-snap-align: start; scroll-snap-stop: always`) directly inside
 
 - **Zero per-frame JS drag work**: `#onTouchMove` returns immediately while
   keeping multi-touch pinch cancellation intact; UIKit/WebKit drives horizontal
-  dragging and momentum directly in the UI process at 120Hz.
+  dragging and momentum directly in the UI process at the screen's native
+  refresh rate.
 - **Settle, progress & cross-chapter**: `scrollend` (with a fallback debounce
   timer for older WebKit) runs `resolveScrollSnapSettlement` to emit deferred
   `relocate` updates (`<= 2` Ranges per page turn, matching the Reader marks
@@ -350,39 +360,39 @@ elements (`scroll-snap-align: start; scroll-snap-stop: always`) directly inside
 - **Automatic fallback**: `flow="scrolled"`, `turn-style="curl"`, vertical
   writing mode, RTL direction, `!animated` / `prefers-reduced-motion: reduce`,
   and fixed-layout books (`fixed-layout.js`) automatically fall back to the
-  existing implementation. Tested in `tests/paginator-scroll-snap.test.ts`.
+  existing implementation. Tested in `tests/paginator-scroll-snap.test.ts` and
+  `tests/iphone-default-page-turn-engine.test.ts`.
 
-## Experimental native UIKit 120Hz page-turn overlay (M1 Day 4, default OFF)
+## Internal native UIKit page-turn overlay (Day 4, hidden opt-in only)
 
-As the Day 4 A/B counterpart to Day 5 `scroll-snap`, `Paginator` also supports
-an opt-in `native-overlay` attribute controlled by the unified mobile-only
-experimental engine switch `localStorage["lantern-exp-reader-page-turn-engine"]`
-(`"default" | "scroll-snap" | "native-overlay"`, backward compatible with
-`lantern-exp-reader-scroll-snap`, exposed in mobile Settings › Reading › Paging
-and `window.__lanternReaderPageTurnEngine(...)`). Desktop and iPad always
-ignore `"native-overlay"`; only iPhone (`platform.isIOS && isPhoneFormFactor()`)
-sets the `native-overlay` attribute, and `shouldUseNativePageTurnOverlay`
+`Paginator` retains the Day 4 `native-overlay` path strictly behind the hidden
+internal switch `localStorage["lantern-exp-reader-page-turn-engine"] =
+"native-overlay"` (or `window.__lanternReaderPageTurnEngine("native-overlay")`;
+never shown in Settings). Desktop, Android, and iPad always ignore
+`"native-overlay"`; only iPhone (`platform.isIOS && isPhoneFormFactor()`) sets
+the `native-overlay` attribute, and `shouldUseNativePageTurnOverlay`
 additionally requires the native WebKit message handler
 `window.webkit.messageHandlers.lanternPageTurn` (`PageTurnOverlay.swift` in
 `tauri-plugin-lantern-ios`):
 
-- **Zero glass, zero default overhead**: when the switch is `"default"`,
+- **Zero glass, zero default overhead**: unless explicitly opted in,
   `PageTurnOverlay.swift` keeps its passive `UIPanGestureRecognizer` disabled
   and its plain `UIView` host hidden (`isHidden = true`), with zero snapshots
-  and zero visual or behavioural difference from `main`. No `UIVisualEffectView`
-  or glass material is ever used on `/reader/*`.
-- **120Hz UIKit drag + spring settle**: when opted in for horizontal LTR
-  animated pagination (`cover` / `slide` / `light`), `touchstart` on the page
-  arms the native recognizer (`touchArm`, so touches on bottom sheets, word
+  and zero visual or behavioural difference. No `UIVisualEffectView` or glass
+  material is ever used on `/reader/*`.
+- **Adaptive-refresh UIKit drag + spring settle**: when opted in for horizontal
+  LTR animated pagination (`cover` / `slide` / `light`), `touchstart` on the
+  page arms the native recognizer (`touchArm`, so touches on bottom sheets, word
   cards, scrubbers, or active text selections never trigger a page turn). Once
   horizontal slop (8 pt, 1.15× dominance) locks, Swift grabs an instant
   `WKWebView.resizableSnapshotView(from: pageRect, afterScreenUpdates: false)`
   of the current page, lazily captures/caches the adjacent page via background
   `WKWebView.takeSnapshot(with:)` (`onPrepare` → `neighborReady`), drags the
-  plain snapshot layers at 120Hz with zero per-frame JS work, and settles with
-  a critically-damped `UIViewPropertyAnimator` spring while `Paginator` commits
-  the page or adjacent chapter underneath (`onCommit` → `landed`, `<= 2` Ranges
-  per turn) or restores on halfway cancel (`onCancel` → `cancelled`).
+  plain snapshot layers with zero per-frame JS work, and settles with a
+  critically-damped `UIViewPropertyAnimator` spring (adapting automatically to
+  the display's native 60/120 Hz refresh rate) while `Paginator` commits the
+  page or adjacent chapter underneath (`onCommit` → `landed`, `<= 2` Ranges per
+  turn) or restores on halfway cancel (`onCancel` → `cancelled`).
 - **Automatic fallback**: missing native bridge, iPad/desktop/Android,
   `flow="scrolled"`, `turn-style="curl"`, vertical writing mode, RTL direction,
   `!animated` / `prefers-reduced-motion: reduce`, active non-collapsed text
