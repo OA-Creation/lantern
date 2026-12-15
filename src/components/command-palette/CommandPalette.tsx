@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { PresenceLayer, usePresence } from "../presence";
 import { useTranslation } from "react-i18next";
-import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowRight,
   BookA,
@@ -14,71 +13,52 @@ import {
   StickyNote,
   Sun,
 } from "../icons.ts";
-import type { Book } from "../../hooks/useBooks";
-import type { DictionaryWord } from "../../hooks/useDictionary";
-import { useOpenBook } from "../../hooks/useOpenBook";
 import { saveSetting } from "../../hooks/useSettings";
-import { useBookOpenGate } from "../BookOpenGateProvider";
 import { openSettings } from "../settings-open";
 import { applyThemePreference } from "../settings/theme-preference";
-import { SETTINGS_SECTION_ORDER } from "../settings/settings-sections";
-import { settingsPath } from "../settings/settings-paths";
 import type { SettingsSection } from "../settings-destination";
 import { platform } from "../../services/platform";
+import { isNativeChromeActive, setOverlaySuppression } from "../../services/native-ios-chrome/core.ts";
+import {
+  activateNativeSearchTab,
+  buildNativeSearchResultsPayload,
+  clearNativeSearchResultsCache,
+  subscribeNativeSearchRowSelect,
+  subscribeNativeSearchState,
+  syncNativeSearchResults,
+} from "../../services/native-ios-chrome/search-tab.ts";
 import { wantsNewWindow } from "../../utils/reader-open-mode";
 import { OPEN_PALETTE_EVENT, requestLibraryAction } from "../library-actions";
+import { isPaletteRowActivation, splitMatch, wrapIndex, type CommandSpec } from "./palette-model";
 import {
-  GROUP_LIMIT,
-  GROUP_ORDER,
-  buildCommandSpecs,
-  isPaletteRowActivation,
-  rankByMatch,
-  splitMatch,
-  wrapIndex,
-  type CommandSpec,
-  type PaletteGroup,
-  type WorkspaceFilter,
-} from "./palette-model";
+  GROUP_LABEL_KEYS,
+  useCommandPaletteEngine,
+  type PaletteEngineRow,
+  type PaletteRowIcon,
+} from "./useCommandPaletteEngine";
 
-interface AnnotationHit {
-  id: string;
-  book_id: string | null;
-  book_title: string | null;
-  location: string | null;
-  selected_text: string | null;
-  content: string | null;
+function renderRowIcon(icon: PaletteRowIcon): ReactNode {
+  switch (icon) {
+    case "word":
+      return <BookA size={16} />;
+    case "book":
+      return <BookOpen size={16} />;
+    case "note":
+      return <StickyNote size={16} />;
+    case "import":
+      return <Download size={16} />;
+    case "review":
+      return <GraduationCap size={16} />;
+    case "workspace":
+      return <ArrowRight size={16} />;
+    case "theme-dark":
+      return <Moon size={16} />;
+    case "theme-light":
+      return <Sun size={16} />;
+    case "settings":
+      return <Settings size={16} />;
+  }
 }
-
-interface Row {
-  id: string;
-  group: PaletteGroup;
-  icon: ReactNode;
-  title: string;
-  /** Rendered with the query highlighted; commands are matched but not marked. */
-  highlight: boolean;
-  subtitle?: string;
-  run: () => void;
-  /** ⌘↵ / ⌘-click: the same thing in a window of its own. Books only, and only where windows exist. */
-  runInNewWindow?: () => void;
-}
-
-const WORKSPACE_LABEL_KEYS: Record<WorkspaceFilter, string> = {
-  all: "nav.library",
-  vocab: "nav.learn",
-  notes: "sidebar.notes",
-  qa: "sidebar.qa",
-  stats: "sidebar.readingStats",
-};
-
-const GROUP_LABEL_KEYS: Record<PaletteGroup, string> = {
-  words: "palette.group.words",
-  books: "palette.group.books",
-  notes: "palette.group.notes",
-  commands: "palette.group.commands",
-};
-
-/** Search debounce. Short: every source is local, the wait is only to skip keystrokes. */
-const QUERY_DELAY_MS = 120;
 
 /**
  * ⌘K: one box that reaches books, saved words, notes and commands
@@ -88,115 +68,21 @@ const QUERY_DELAY_MS = 120;
  * database — nothing typed here goes to a model. Every action goes through
  * the same door its click would: the open-book gate, `useOpenBook`,
  * `openSettings`, and the library page's own action events.
+ *
+ * On iOS with native chrome (`isNativeChromeActive()`), runs headlessly and
+ * streams all 4 sections to `NativeSearchResultsModule.swift` inside the
+ * system `UISearchTab`; desktop and Android render the Web modal dialog.
  */
 export default function CommandPalette() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const nativeChrome = isNativeChromeActive();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
-  const [books, setBooks] = useState<Book[]>([]);
-  const [notes, setNotes] = useState<AnnotationHit[]>([]);
-  const [words, setWords] = useState<DictionaryWord[]>([]);
-  const [dueCount, setDueCount] = useState(0);
-  const [isDark, setIsDark] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
-  const requestOpen = useBookOpenGate();
-  const openInReader = useOpenBook();
-
-  const close = useCallback(() => setOpen(false), []);
-
-  // ⌘K / Ctrl+K anywhere in the window toggles; the rail button and the home
-  // search field ask through the event.
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      // Either modifier, the same as ⌘, for settings in `SettingsHost`.
-      if (event.key.toLowerCase() !== "k" || event.shiftKey || event.altKey) return;
-      if (!event.metaKey && !event.ctrlKey) return;
-      event.preventDefault();
-      setOpen((current) => !current);
-    };
-    const onOpen = () => setOpen(true);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener(OPEN_PALETTE_EVENT, onOpen);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener(OPEN_PALETTE_EVENT, onOpen);
-    };
-  }, []);
-
-  // Each opening starts clean and re-reads what can change between openings.
-  useEffect(() => {
-    if (!open) return;
-    returnFocusRef.current = document.activeElement as HTMLElement | null;
-    setQuery("");
-    setSelected(0);
-    setIsDark(document.documentElement.classList.contains("dark"));
-    invoke<DictionaryWord[]>("list_all_vocab_words")
-      .then((all) => setWords(all.filter((word) => word.list_status !== "watchlist")))
-      .catch(() => setWords([]));
-    invoke<{ due_for_review: number }>("get_vocab_stats")
-      .then((stats) => setDueCount(stats.due_for_review))
-      .catch(() => setDueCount(0));
-    window.requestAnimationFrame(() => inputRef.current?.focus());
-    return () => {
-      returnFocusRef.current?.focus?.({ preventScroll: true });
-    };
-  }, [open]);
-
-  // Books and notes are searched by the backend; words and commands locally.
-  useEffect(() => {
-    if (!open) return;
-    let stale = false;
-    const q = query.trim();
-    const timer = window.setTimeout(() => {
-      invoke<{ books: Book[] }>("list_books", {
-        filter: null,
-        search: q || null,
-        collectionId: null,
-        cursor: null,
-        limit: GROUP_LIMIT,
-        sort: "recent",
-      })
-        .then((page) => { if (!stale) setBooks(page.books.slice(0, GROUP_LIMIT)); })
-        .catch(() => { if (!stale) setBooks([]); });
-      if (!q) {
-        setNotes([]);
-        return;
-      }
-      invoke<{ annotations: AnnotationHit[] }>("list_annotations", {
-        bookId: null,
-        kind: "mark",
-        search: q,
-        updatedAfter: null,
-        updatedBefore: null,
-        cursor: null,
-        limit: GROUP_LIMIT,
-      })
-        .then((page) => { if (!stale) setNotes(page.annotations.slice(0, GROUP_LIMIT)); })
-        .catch(() => { if (!stale) setNotes([]); });
-    }, QUERY_DELAY_MS);
-    return () => {
-      stale = true;
-      window.clearTimeout(timer);
-    };
-  }, [open, query]);
-
-  const commandSpecs = useMemo(
-    () => buildCommandSpecs({ isDark, hasMcp: platform.hasMcpIntegration, settingsSections: SETTINGS_SECTION_ORDER }),
-    [isDark],
-  );
-
-  const commandTitle = useCallback((spec: CommandSpec): string => {
-    switch (spec.kind) {
-      case "import": return t("home.importBook");
-      case "review": return dueCount > 0 ? t("palette.cmd.reviewDue", { count: dueCount }) : t("palette.cmd.review");
-      case "workspace": return t("palette.cmd.goto", { name: t(WORKSPACE_LABEL_KEYS[spec.filter]) });
-      case "theme": return t(spec.to === "dark" ? "palette.cmd.themeDark" : "palette.cmd.themeLight");
-      case "settings": return t("palette.cmd.settings", { path: settingsPath(t, spec.section as SettingsSection) });
-    }
-  }, [t, dueCount]);
+  const ownedSuppressionRef = useRef(false);
 
   const runCommand = useCallback((spec: CommandSpec) => {
     switch (spec.kind) {
@@ -214,79 +100,154 @@ export default function CommandPalette() {
     }
   }, []);
 
-  const rows = useMemo<Row[]>(() => {
-    const q = query.trim();
-    const wordRows: Row[] = q
-      ? rankByMatch(words, q, (word) => word.word).map((word) => ({
-        id: `word:${word.id}`,
-        group: "words",
-        icon: <BookA size={16} />,
-        title: word.word,
-        highlight: true,
-        subtitle: word.definition,
-        run: () => requestLibraryAction({ type: "word", word: word.word }),
-      }))
-      : [];
-    const bookRows: Row[] = books.map((book) => ({
-      id: `book:${book.id}`,
-      group: "books",
-      icon: <BookOpen size={16} />,
-      title: book.title,
-      highlight: true,
-      subtitle: [book.author, book.progress > 0 ? `${Math.round(book.progress)}%` : null].filter(Boolean).join(" · "),
-      run: () => requestOpen(book),
-      runInNewWindow: platform.hasWindow ? () => requestOpen(book, { newWindow: true }) : undefined,
-    }));
-    const noteRows: Row[] = notes.map((note) => ({
-      id: `note:${note.id}`,
-      group: "notes",
-      icon: <StickyNote size={16} />,
-      // A bare highlight on a book since deleted can have neither; the book's
-      // name is then the only thing left to show.
-      title: note.content?.trim() || note.selected_text?.trim() || note.book_title || "",
-      highlight: true,
-      subtitle: note.content?.trim() || note.selected_text?.trim() ? note.book_title ?? undefined : undefined,
-      run: () => {
-        if (note.book_id && note.location) openInReader(note.book_id, { cfi: note.location });
-        else requestLibraryAction({ type: "filter", filter: "notes" });
-      },
-    }));
-    const commandIcon = (spec: CommandSpec) => {
-      switch (spec.kind) {
-        case "import": return <Download size={16} />;
-        case "review": return <GraduationCap size={16} />;
-        case "workspace": return <ArrowRight size={16} />;
-        case "theme": return spec.to === "dark" ? <Moon size={16} /> : <Sun size={16} />;
-        case "settings": return <Settings size={16} />;
+  const engine = useCommandPaletteEngine({ active: open, query, runCommand });
+  const { rows, sections, rowsById, queryTrimmed } = engine;
+
+  // Keep the most recent active row map across `searchStateChange(false) ->
+  // searchRowSelect(id)` so dismissing native search before dispatching the
+  // row action never loses the selected handler.
+  const lastActiveRowsRef = useRef<Map<string, PaletteEngineRow>>(new Map());
+  useEffect(() => {
+    if (open && rowsById.size > 0) {
+      lastActiveRowsRef.current = new Map(rowsById);
+    }
+  }, [open, rowsById]);
+
+  const releaseNativeSearchSuppression = useCallback(() => {
+    if (!ownedSuppressionRef.current) return;
+    ownedSuppressionRef.current = false;
+    void setOverlaySuppression({
+      suppressedTop: false,
+      suppressedBottom: false,
+      suppressedTabs: false,
+      reason: null,
+    });
+  }, []);
+
+  const close = useCallback(() => setOpen(false), []);
+
+  // ⌘K / Ctrl+K anywhere in the window toggles; the rail button and the home
+  // search field ask through the event. On iOS native chrome, forward directly
+  // to the native `UISearchTab`.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      // Either modifier, the same as ⌘, for settings in `SettingsHost`.
+      if (event.key.toLowerCase() !== "k" || event.shiftKey || event.altKey) return;
+      if (!event.metaKey && !event.ctrlKey) return;
+      event.preventDefault();
+      if (nativeChrome) {
+        void activateNativeSearchTab();
+      } else {
+        setOpen((current) => !current);
       }
     };
-    const commands = commandSpecs.map((spec) => ({ spec, title: commandTitle(spec) }));
-    const commandRows: Row[] = (q ? rankByMatch(commands, q, (c) => c.title, commands.length) : commands.slice(0, GROUP_LIMIT))
-      .map(({ spec, title }) => ({
-        id: spec.id,
-        group: "commands",
-        icon: commandIcon(spec),
-        title,
-        highlight: false,
-        run: () => runCommand(spec),
-      }));
-    const byGroup: Record<PaletteGroup, Row[]> = { words: wordRows, books: bookRows, notes: noteRows, commands: commandRows };
-    return GROUP_ORDER.flatMap((group) => byGroup[group]);
-  }, [query, words, books, notes, commandSpecs, commandTitle, runCommand, requestOpen, openInReader]);
+    const onOpen = () => {
+      if (nativeChrome) {
+        void activateNativeSearchTab();
+      } else {
+        setOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener(OPEN_PALETTE_EVENT, onOpen);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener(OPEN_PALETTE_EVENT, onOpen);
+    };
+  }, [nativeChrome]);
+
+  // Native iOS `UISearchTab` event bridge (inert outside iOS Tauri WebView).
+  useEffect(() => {
+    if (!nativeChrome) return;
+    let mounted = true;
+    let unsubState: (() => void) | null = null;
+    let unsubRow: (() => void) | null = null;
+
+    void subscribeNativeSearchState(({ active, query: nextQuery }) => {
+      if (!mounted) return;
+      if (active) {
+        if (!ownedSuppressionRef.current) {
+          ownedSuppressionRef.current = true;
+          void setOverlaySuppression({
+            suppressedTop: true,
+            suppressedBottom: true,
+            suppressedTabs: false,
+            reason: "native-search",
+          });
+        }
+        setQuery(nextQuery);
+        setOpen(true);
+      } else {
+        clearNativeSearchResultsCache();
+        releaseNativeSearchSuppression();
+        setOpen(false);
+        setQuery("");
+      }
+    }).then((stop) => {
+      if (mounted) unsubState = stop;
+      else stop();
+    });
+
+    void subscribeNativeSearchRowSelect((rowId) => {
+      if (!mounted) return;
+      const row = lastActiveRowsRef.current.get(rowId);
+      clearNativeSearchResultsCache();
+      releaseNativeSearchSuppression();
+      setOpen(false);
+      setQuery("");
+      row?.run();
+    }).then((stop) => {
+      if (mounted) unsubRow = stop;
+      else stop();
+    });
+
+    return () => {
+      mounted = false;
+      unsubState?.();
+      unsubRow?.();
+      clearNativeSearchResultsCache();
+      releaseNativeSearchSuppression();
+    };
+  }, [nativeChrome, releaseNativeSearchSuppression]);
+
+  // Stream grouped 4-section results to Swift while native `UISearchTab` is active.
+  useEffect(() => {
+    if (!nativeChrome || !open) return;
+    const payload = buildNativeSearchResultsPayload({
+      query: queryTrimmed,
+      sections,
+      emptyText: t("palette.empty"),
+      footerText: t("palette.localOnly"),
+    });
+    void syncNativeSearchResults(payload);
+  }, [nativeChrome, open, queryTrimmed, sections, t, i18n.language]);
+
+  // Web modal opening focus lifecycle (skipped on iOS native search).
+  useEffect(() => {
+    if (nativeChrome || !open) return;
+    returnFocusRef.current = document.activeElement as HTMLElement | null;
+    setQuery("");
+    setSelected(0);
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+    return () => {
+      returnFocusRef.current?.focus?.({ preventScroll: true });
+    };
+  }, [nativeChrome, open]);
 
   useEffect(() => {
+    if (nativeChrome) return;
     setSelected((index) => Math.min(index, Math.max(rows.length - 1, 0)));
-  }, [rows.length]);
+  }, [nativeChrome, rows.length]);
 
   useEffect(() => {
+    if (nativeChrome) return;
     listRef.current?.querySelector<HTMLElement>(`[data-index="${selected}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [selected]);
+  }, [nativeChrome, selected]);
 
-  const runRow = (row: Row | undefined, newWindow = false) => {
+  const runRow = (row: PaletteEngineRow | undefined, newWindow = false) => {
     if (!row) return;
     close();
-    if (newWindow && row.runInNewWindow) row.runInNewWindow();
-    else row.run();
+    engine.runRow(row, newWindow);
   };
 
   const onKeyDown = (event: React.KeyboardEvent) => {
@@ -312,10 +273,9 @@ export default function CommandPalette() {
     }
   };
 
-  const presence = usePresence(open);
-  if (!presence.mounted) return null;
+  const presence = usePresence(!nativeChrome && open);
+  if (nativeChrome || !presence.mounted) return null;
 
-  const q = query.trim();
   const activeId = rows[selected] ? `palette-row-${selected}` : undefined;
 
   return (
@@ -355,7 +315,7 @@ export default function CommandPalette() {
               rows.map((row, index) => {
                 const groupStart = index === 0 || rows[index - 1].group !== row.group;
                 const isSelected = index === selected;
-                const [before, match, after] = row.highlight ? splitMatch(row.title, q) : [row.title, "", ""];
+                const [before, match, after] = row.highlight ? splitMatch(row.title, queryTrimmed) : [row.title, "", ""];
                 return (
                   <div key={row.id}>
                     {groupStart && (
@@ -373,7 +333,7 @@ export default function CommandPalette() {
                       className={`flex cursor-pointer items-center gap-3 rounded-lg px-2.5 py-2 ${isSelected ? "bg-accent-bg" : ""}`}
                     >
                       <span className={`flex size-7 shrink-0 items-center justify-center rounded-[7px] ${isSelected ? "bg-bg-surface text-accent-text" : "bg-bg-muted text-text-muted"}`}>
-                        {row.icon}
+                        {renderRowIcon(row.icon)}
                       </span>
                       <span className="flex min-w-0 flex-1 flex-col">
                         <span className={`truncate text-text-primary ${row.group === "words" ? "font-serif text-subhead font-semibold" : row.group === "books" ? "font-serif text-body font-semibold" : "text-body"}`}>
