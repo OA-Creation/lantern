@@ -7,6 +7,8 @@ import {
   type SerializableRect,
 } from "./reader-interaction.ts";
 import { segmentSentences } from "./speech/routing.ts";
+import { pushKeyLayer } from "./layer-stack";
+import { useOutsideDismiss } from "./outside-dismiss";
 import { usePopoverPosition } from "./use-popover-position";
 
 // Total bubble width and the staging width used when laying out and measuring
@@ -510,30 +512,13 @@ export default function FootnotePopover({
     };
   }, [contentHost]);
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  useEffect(() => pushKeyLayer({ onEscape: onClose }), [onClose]);
 
-  // Dismiss on click outside — delay registration to avoid catching the
-  // click that opened us.
-  useEffect(() => {
-    const handler = (e: PointerEvent) => {
-      if (isOutside(e.target as Node)) {
-        onClose();
-      }
-    };
-    const id = requestAnimationFrame(() => {
-      document.addEventListener("pointerdown", handler);
-    });
-    return () => {
-      cancelAnimationFrame(id);
-      document.removeEventListener("pointerdown", handler);
-    };
-  }, [onClose, isOutside]);
+  useOutsideDismiss({
+    open: true,
+    contains: (target) => !isOutside(target as Node | null),
+    onDismiss: onClose,
+  });
 
   return (
     <>

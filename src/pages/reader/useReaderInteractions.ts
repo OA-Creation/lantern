@@ -26,6 +26,7 @@ import {
   type TripleClickScope,
 } from "../../components/reader-interaction";
 import { bindingFromKeyboardEvent } from "../../components/reader-bindings";
+import { dismissTopOutsideLayer } from "../../components/outside-dismiss";
 import { appZoomCommandFor, nextAppZoom } from "../../services/app-zoom";
 import { persistAppZoom, readAppZoom } from "../../services/app-zoom-window";
 import { clickCountGraceMs } from "./click-grace";
@@ -543,6 +544,7 @@ export function useReaderInteractions({
     const mediaDoubleTap = createMediaDoubleTapTracker();
     const mobileTap = createMobileTapGestureController();
     let overlayOpenAtPointerDown = false;
+    let dismissedMenuAtPointerDown = false;
     let lastPointerType = "mouse";
     let pendingMediaMenuTapTimer: number | null = null;
     let lastLightboxOpenedAt = 0;
@@ -685,6 +687,14 @@ export function useReaderInteractions({
     // inside this chapter iframe, ahead of any host blur/focus dismiss that
     // could clear React state before `click` fires.
     doc.addEventListener("pointerdown", (event: PointerEvent) => {
+      dismissedMenuAtPointerDown = false;
+      if (event.button === 0 && dismissTopOutsideLayer()) {
+        dismissedMenuAtPointerDown = true;
+        overlayOpenAtPointerDown = false;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
       overlayOpenAtPointerDown = event.button === 0 && Boolean(transientOverlayOpenRef?.current);
     }, true);
 
@@ -1039,6 +1049,16 @@ export function useReaderInteractions({
       }
       if (event.detail === 3 && tripleClickOwnsClick) {
         tripleClickOwnsClick = false;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (dismissedMenuAtPointerDown) {
+        dismissedMenuAtPointerDown = false;
+        cancelPendingMediaMenuTap();
+        mediaDoubleTap.reset();
+        cancelPendingWordClick();
+        cancelPendingSelectionMenu();
         event.preventDefault();
         event.stopPropagation();
         return;

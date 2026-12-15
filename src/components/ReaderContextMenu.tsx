@@ -28,6 +28,8 @@ import {
   type DictionaryFailure,
 } from "./dictionary-failure";
 import { useAnchoredPlacement } from "./use-anchored-placement";
+import { pushKeyLayer } from "./layer-stack";
+import { isNodeInside, useOutsideDismiss } from "./outside-dismiss";
 import {
   clickSpendsGlance,
   glanceCounts,
@@ -315,11 +317,16 @@ export default function ReaderContextMenu({
     [customActionKey, onToggleMark, order, showTranslate],
   );
 
+  useOutsideDismiss({
+    open: true,
+    contains: (target) => isNodeInside(menuRef.current, target),
+    onDismiss: onClose,
+  });
+
+  useEffect(() => pushKeyLayer({ onEscape: onClose }), [onClose]);
+
   useEffect(() => {
     // Moving focus on mount hides WebKit's native reader selection.
-    const handleClickOutside = (event: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) onClose();
-    };
     const handleMenuKey = (key: string, shiftKey = false, modified = false) => {
       const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("[role='menuitem']:not(:disabled)") ?? []);
       if (key === "Escape") {
@@ -352,11 +359,9 @@ export default function ReaderContextMenu({
       const detail = (event as CustomEvent<ReaderContextMenuKeyDetail>).detail;
       if (handleMenuKey(detail.key, detail.shiftKey, detail.modified)) detail.handled = true;
     };
-    document.addEventListener("pointerdown", handleClickOutside);
     document.addEventListener("keydown", handleKeyDown);
     window.addEventListener(READER_CONTEXT_MENU_KEY_EVENT, handleReaderKey);
     return () => {
-      document.removeEventListener("pointerdown", handleClickOutside);
       document.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener(READER_CONTEXT_MENU_KEY_EVENT, handleReaderKey);
     };

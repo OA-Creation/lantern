@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Presence } from "./presence";
+import { pushKeyLayer } from "./layer-stack";
+import { isNodeInside, useOutsideDismiss } from "./outside-dismiss";
 import { StickyNote, Trash2 } from "./icons.ts";
 import { useTranslation } from "react-i18next";
 import { savedHighlightColor } from "./mark-palette";
@@ -43,6 +45,7 @@ export default function HighlightToolbar({
 }: HighlightToolbarProps) {
   const { t } = useTranslation();
   const ref = useRef<HTMLDivElement>(null);
+  const deleteMenuRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteDraft, setNoteDraft] = useState(note ?? "");
@@ -69,13 +72,27 @@ export default function HighlightToolbar({
     };
   });
 
+  useOutsideDismiss({
+    open: true,
+    contains: (target) => isNodeInside(ref.current, target),
+    onDismiss: () => {
+      pendingNoteRef.current();
+      onClose();
+    },
+  });
+
+  useOutsideDismiss({
+    open: deleteMenuOpen,
+    contains: (target) => isNodeInside(deleteMenuRef.current, target),
+    onDismiss: () => setDeleteMenuOpen(false),
+  });
+
   useEffect(() => {
-    const handleClickOutside = (e: PointerEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) {
-        pendingNoteRef.current();
-        onClose();
-      }
-    };
+    if (!deleteMenuOpen) return;
+    return pushKeyLayer({ onEscape: () => setDeleteMenuOpen(false) });
+  }, [deleteMenuOpen]);
+
+  useEffect(() => {
     // Claimed, so the reader's own Esc dispatcher (which skips handled
     // presses) does not also close the card behind or leave the book.
     const handleEscape = (e: KeyboardEvent) => {
@@ -84,10 +101,8 @@ export default function HighlightToolbar({
       pendingNoteRef.current();
       onClose();
     };
-    document.addEventListener("pointerdown", handleClickOutside);
     document.addEventListener("keydown", handleEscape);
     return () => {
-      document.removeEventListener("pointerdown", handleClickOutside);
       document.removeEventListener("keydown", handleEscape);
     };
   }, [onClose]);
@@ -153,7 +168,7 @@ export default function HighlightToolbar({
             <Trash2 size={14} />
           </button>
           <Presence>{deleteMenuOpen && (
-            <div className="motion-pop surface-menu absolute right-0 top-full mt-1 w-[172px] z-10">
+            <div ref={deleteMenuRef} className="motion-pop surface-menu absolute right-0 top-full mt-1 w-[172px] z-10">
               <button
                 type="button"
                 onClick={() => { setDeleteMenuOpen(false); onDeleteNote(); }}
