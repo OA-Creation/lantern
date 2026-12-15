@@ -57,3 +57,92 @@ export function spineSegments(
     return { start, end, fill, current, title };
   });
 }
+
+export interface SpineLayoutRect {
+  top: number;
+  bottom: number;
+  height: number;
+}
+
+export interface SpineLayoutInput {
+  /** Reader body container hosting both the left edge zone and the text column. */
+  container: SpineLayoutRect;
+  /** Book viewport (`<main>`). May extend behind an absolutely positioned curl footer. */
+  text: SpineLayoutRect;
+  /** Bottom progress footer (`<footer>`), if mounted. */
+  footer: SpineLayoutRect | null;
+  /** Desired top and bottom margin inside the text block (48px paginated, 16px scroll). */
+  margin: number;
+  /** Optional text-block height cap (1440px in paginated EPUB). */
+  maxHeight?: number;
+}
+
+export interface SpineLayout {
+  /** Bottom inset of the edge hit zone inside the container (`>= footer height`). */
+  edgeBottom: number;
+  /** Top offset of the 3px spine inside the edge hit zone. */
+  spineTop: number;
+  /** Bottom offset of the 3px spine inside the edge hit zone. */
+  spineBottom: number;
+  /** False when there is not enough vertical room above the footer to paint the spine. */
+  visible: boolean;
+}
+
+const MIN_SPINE_HEIGHT = 24;
+const MIN_SPINE_MARGIN = 4;
+
+/**
+ * Compute vertical bounds for both the left edge hit zone and the 3px spine so
+ * neither can overlap the bottom progress footer — including when full-screen
+ * curl mode takes the footer out of flex flow or when the window is very short.
+ */
+export function computeSpineLayout({
+  container,
+  text,
+  footer,
+  margin,
+  maxHeight,
+}: SpineLayoutInput): SpineLayout {
+  const containerHeight = Math.max(0, container.height);
+  const rawFooterHeight = footer && footer.height > 0
+    ? Math.max(0, container.bottom - footer.top)
+    : 0;
+  // Ceil fractional heights (zoom / DPR) so the edge zone stays strictly above footer.top.
+  const edgeBottom = Math.min(containerHeight, rawFooterHeight > 0 ? Math.ceil(rawFooterHeight) : 0);
+  const edgeBottomY = container.bottom - edgeBottom;
+  const edgeHeight = Math.max(0, containerHeight - edgeBottom);
+
+  const clampedTopY = Math.max(container.top, text.top);
+  const clampedBottomY = Math.min(edgeBottomY, text.bottom);
+  const contentHeight = Math.max(0, clampedBottomY - clampedTopY);
+
+  if (edgeHeight <= 0 || contentHeight < MIN_SPINE_HEIGHT + MIN_SPINE_MARGIN * 2) {
+    return { edgeBottom, spineTop: 0, spineBottom: 0, visible: false };
+  }
+
+  const nominalInset = Math.max(
+    margin,
+    maxHeight && contentHeight > maxHeight ? (contentHeight - maxHeight) / 2 : 0,
+  );
+  const maxInset = Math.floor((contentHeight - MIN_SPINE_HEIGHT) / 2);
+  const inset = Math.max(MIN_SPINE_MARGIN, Math.min(nominalInset, maxInset));
+
+  const spineTop = Math.max(0, clampedTopY - container.top + inset);
+  const spineBottom = Math.max(0, edgeBottomY - clampedBottomY + inset);
+
+  return {
+    edgeBottom,
+    spineTop,
+    spineBottom,
+    visible: edgeHeight - spineTop - spineBottom >= MIN_SPINE_HEIGHT,
+  };
+}
+
+export function sameSpineLayout(a: SpineLayout | null, b: SpineLayout | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.edgeBottom === b.edgeBottom
+    && a.spineTop === b.spineTop
+    && a.spineBottom === b.spineBottom
+    && a.visible === b.visible;
+}

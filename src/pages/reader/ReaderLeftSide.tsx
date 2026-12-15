@@ -2,7 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref 
 import { useTranslation } from "react-i18next";
 import { List, Pin, PinOff, Search } from "../../components/icons.ts";
 import Button from "../../components/ui/Button";
-import type { SpineSegment } from "./reader-spine";
+import {
+  computeSpineLayout,
+  sameSpineLayout,
+  type SpineLayout,
+  type SpineSegment,
+} from "./reader-spine";
 import { LEFT_CARD_WIDTH, isOpen, type LeftView, type Side } from "./reader-sides";
 
 /** Design §11: resting this long on the spine peeks the card; leaving for this long ends the peek. */
@@ -18,6 +23,12 @@ interface ReaderLeftSideProps {
    * its bottom edge rather than down the whole window and into the footer.
    */
   textArea: HTMLElement | null;
+  /**
+   * The bottom progress footer. Observed alongside `textArea` so the edge zone
+   * and spine always stop above it even when full-screen curl mode takes the
+   * footer out of flex flow or when safe-area insets change its height.
+   */
+  footerArea?: HTMLElement | null;
   /**
    * How the lines sit inside `textArea`: the renderer's top and bottom margin,
    * and, where it caps the text block's height, that cap (the block is then
@@ -52,6 +63,7 @@ export default function ReaderLeftSide({
   side,
   segments,
   textArea,
+  footerArea = null,
   textBox,
   slotWidth,
   slotRef,
@@ -76,30 +88,39 @@ export default function ReaderLeftSide({
   };
   useEffect(() => () => window.clearTimeout(peekTimer.current), []);
 
-  // Where the text sits inside the edge zone, kept current as the window, the
-  // header or the footer change size.
+  // Where the text sits above the footer inside the reader body, kept current
+  // as the window, the header, the footer or safe-area insets change size.
   const edgeRef = useRef<HTMLDivElement | null>(null);
-  const [spineSpan, setSpineSpan] = useState<{ top: number; bottom: number } | null>(null);
+  const [spineLayout, setSpineLayout] = useState<SpineLayout | null>(null);
   const edgeMounted = !open || peeking;
   useLayoutEffect(() => {
     const edge = edgeRef.current;
-    if (!edge || !textArea) return;
+    const container = edge?.parentElement;
+    if (!edge || !container || !textArea) return;
     const measure = () => {
-      const zone = edge.getBoundingClientRect();
-      const text = textArea.getBoundingClientRect();
-      const inset = Math.max(textBox.margin, textBox.maxHeight ? (text.height - textBox.maxHeight) / 2 : 0);
-      if (text.height <= inset * 2) return;
-      setSpineSpan({
-        top: Math.max(0, text.top - zone.top + inset),
-        bottom: Math.max(0, zone.bottom - text.bottom + inset),
+      const next = computeSpineLayout({
+        container: container.getBoundingClientRect(),
+        text: textArea.getBoundingClientRect(),
+        footer: footerArea ? footerArea.getBoundingClientRect() : null,
+        margin: textBox.margin,
+        maxHeight: textBox.maxHeight,
       });
+      setSpineLayout((prev) => (sameSpineLayout(prev, next) ? prev : next));
     };
     measure();
     const observer = new ResizeObserver(measure);
-    observer.observe(edge);
+    observer.observe(container);
     observer.observe(textArea);
-    return () => observer.disconnect();
-  }, [textArea, textBox.margin, textBox.maxHeight, edgeMounted]);
+    if (footerArea) observer.observe(footerArea);
+    window.addEventListener("resize", measure);
+    const visualViewport = window.visualViewport;
+    visualViewport?.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+      visualViewport?.removeEventListener("resize", measure);
+    };
+  }, [textArea, footerArea, textBox.margin, textBox.maxHeight, edgeMounted]);
 
   const scheduleEndPeek = () => {
     if (!peeking) return;
@@ -125,7 +146,9 @@ export default function ReaderLeftSide({
       {(!open || peeking) && (
         <div
           ref={edgeRef}
-          className="group/spine absolute inset-y-0 left-0 z-20 w-6"
+          data-reader-spine-zone=""
+          style={{ bottom: spineLayout?.edgeBottom ?? 0 }}
+          className="group/spine absolute top-0 left-0 z-20 w-6"
           onPointerEnter={(event) => {
             if (event.pointerType !== "mouse" || !peekOnHover) return;
             clearTimer();
@@ -138,24 +161,27 @@ export default function ReaderLeftSide({
           // A press is a page turn or a selection starting at the margin.
           onPointerDown={clearTimer}
         >
-          <div
-            aria-hidden
-            style={spineSpan ?? { top: 16, bottom: 16 }}
-            className={`absolute left-2 flex w-[3px] flex-col gap-[2px] transition-opacity duration-[var(--motion-fast)] ${open ? "opacity-0" : "opacity-60 group-hover/spine:opacity-100"}`}
-          >
-            {segments.map((segment) => (
-              <div
-                key={segment.start}
-                className="relative min-h-[2px] overflow-hidden rounded-full bg-progress-track"
-                style={{ flexGrow: segment.end - segment.start, flexBasis: 0 }}
-              >
+          {spineLayout?.visible && (
+            <div
+              aria-hidden
+              data-reader-spine=""
+              style={{ top: spineLayout.spineTop, bottom: spineLayout.spineBottom }}
+              className={`absolute left-2 flex w-[3px] flex-col gap-[2px] transition-opacity duration-[var(--motion-fast)] ${open ? "opacity-0" : "opacity-60 group-hover/spine:opacity-100"}`}
+            >
+              {segments.map((segment) => (
                 <div
-                  className="absolute inset-x-0 top-0 rounded-full bg-progress-fill"
-                  style={{ height: `${segment.fill * 100}%` }}
-                />
-              </div>
-            ))}
-          </div>
+                  key={segment.start}
+                  className="relative min-h-[2px] overflow-hidden rounded-full bg-progress-track"
+                  style={{ flexGrow: segment.end - segment.start, flexBasis: 0 }}
+                >
+                  <div
+                    className="absolute inset-x-0 top-0 rounded-full bg-progress-fill"
+                    style={{ height: `${segment.fill * 100}%` }}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
