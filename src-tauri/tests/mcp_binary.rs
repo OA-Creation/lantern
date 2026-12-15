@@ -10,8 +10,8 @@
 //!   - `Db::open_readonly` works against a WAL DB the test seeded
 //!   - rmcp's stdio framing produces line-delimited JSON-RPC
 //!
-//! Runs only in debug builds because the binary path resolution
-//! assumes `target/debug/lantern` — and only on macOS, since
+//! Runs only in debug builds because `seed_db` mirrors the debug bundle
+//! identifier (`com.klaragraff.lantern-dev`) — and only on macOS, since
 //! `resolve_app_data_dir` uses platform-specific layout that's
 //! tedious to fake in CI for the other targets.
 
@@ -25,17 +25,9 @@ use std::time::Duration;
 use rusqlite::params;
 use tempfile::TempDir;
 
-/// Locate `target/debug/lantern`. `current_exe()` for a `cargo test`
-/// integration test points at the test binary under
-/// `target/debug/deps/`; we walk up to `target/debug/` and append the
-/// binary name.
+/// Path to the `lantern` binary built by Cargo for this integration test.
 fn lantern_binary() -> PathBuf {
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut dir = exe.parent().expect("deps dir").to_path_buf();
-    if dir.ends_with("deps") {
-        dir.pop();
-    }
-    dir.join("lantern")
+    PathBuf::from(env!("CARGO_BIN_EXE_lantern"))
 }
 
 /// Seed a fully-migrated DB at the path `mcp_stdio_main` expects,
