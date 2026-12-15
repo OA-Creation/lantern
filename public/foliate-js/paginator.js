@@ -21,6 +21,18 @@ export const isCoarseTouchPointer = (matchMediaFn = globalThis.matchMedia) =>
 export const shouldBlockReflowPinch = ({ coarsePointer, touchCount = 0, isGestureEvent = false } = {}) =>
     Boolean(coarsePointer) && (Boolean(isGestureEvent) || touchCount > 1)
 
+// LANTERN: Declare allowed touch-pan axis via CSS `touch-action` so `touchmove`
+// binds `{ passive: true }` in both scrolled and paginated flows without
+// calling `preventDefault()` on the compositor hot path:
+// - horizontal paginated: `pan-y` (JS owns horizontal drag; browser yields X)
+// - vertical paginated: `pan-x` (JS owns vertical drag; browser yields Y)
+// - scrolled: `pan-x pan-y` on coarse pointers (native scroll + wide tables,
+//   pinch-zoom blocked), or empty (`auto`) on fine pointers.
+export const resolvePaginatorTouchAction = ({ scrolled = false, vertical = false, coarsePointer = false } = {}) => {
+    if (!scrolled) return vertical ? 'pan-x' : 'pan-y'
+    return coarsePointer ? 'pan-x pan-y' : ''
+}
+
 // LANTERN: a loaded section always occupies at least one page, even when its
 // `#contentRange` reports zero size (e.g. a full-page illustration drawn via
 // `body { background-image }`, out-of-flow positioning, or an image/SVG still
@@ -1701,7 +1713,6 @@ export class Paginator extends HTMLElement {
     #coverSyncToken = 0
     #coverSyncRaf = 0
     #boundTouchMove = null
-    #touchMovePassive = false
     #touchMoveDocs = new Set()
     #onWindowBlur = null
     #onVisibilityChange = null
@@ -1823,6 +1834,22 @@ export class Paginator extends HTMLElement {
         }
         @media (pointer: coarse) {
             :host, #top, #container {
+                touch-action: pan-x pan-y;
+            }
+        }
+        #top, #container {
+            touch-action: pan-y;
+        }
+        #top.vertical, #top.vertical #container {
+            touch-action: pan-x;
+        }
+        :host([flow="scrolled"]) #top,
+        :host([flow="scrolled"]) #top #container {
+            touch-action: auto;
+        }
+        @media (pointer: coarse) {
+            :host([flow="scrolled"]) #top,
+            :host([flow="scrolled"]) #top #container {
                 touch-action: pan-x pan-y;
             }
         }
@@ -2236,9 +2263,8 @@ export class Paginator extends HTMLElement {
         this.#onPointerCancelBound = this.#onPointerCancel.bind(this)
         this.#onPinchGestureBound = this.#onPinchGesture.bind(this)
         this.#boundTouchMove = this.#onTouchMove.bind(this)
-        this.#touchMovePassive = this.scrolled
         this.addEventListener('touchstart', onTouchStart, { passive: true })
-        this.addEventListener('touchmove', this.#boundTouchMove, { passive: this.#touchMovePassive })
+        this.addEventListener('touchmove', this.#boundTouchMove, { passive: true })
         this.addEventListener('touchend', onTouchEnd)
         this.addEventListener('touchcancel', onTouchCancel)
         this.addEventListener('pointercancel', this.#onPointerCancelBound)
@@ -2255,11 +2281,9 @@ export class Paginator extends HTMLElement {
         this.addEventListener('load', ({ detail: { doc } }) => {
             this.#touchMoveDocs.clear()
             this.#touchMoveDocs.add(doc)
-            if (isCoarseTouchPointer() && doc.documentElement?.style && !doc.documentElement.style.touchAction) {
-                doc.documentElement.style.touchAction = 'pan-x pan-y'
-            }
+            this.#syncTouchAction(doc)
             doc.addEventListener('touchstart', onTouchStart, { passive: true })
-            doc.addEventListener('touchmove', this.#boundTouchMove, { passive: this.#touchMovePassive })
+            doc.addEventListener('touchmove', this.#boundTouchMove, { passive: true })
             doc.addEventListener('touchend', onTouchEnd)
             doc.addEventListener('touchcancel', onTouchCancel)
             doc.addEventListener('pointercancel', this.#onPointerCancelBound)
@@ -2483,15 +2507,17 @@ export class Paginator extends HTMLElement {
         }
         this.#updateSheetMetrics()
     }
-    #syncTouchMovePassive() {
-        const wantPassive = this.scrolled
-        if (wantPassive === this.#touchMovePassive || !this.#boundTouchMove) return
-        this.#touchMovePassive = wantPassive
-        this.removeEventListener('touchmove', this.#boundTouchMove)
-        this.addEventListener('touchmove', this.#boundTouchMove, { passive: wantPassive })
-        for (const doc of this.#touchMoveDocs) {
-            doc.removeEventListener('touchmove', this.#boundTouchMove)
-            doc.addEventListener('touchmove', this.#boundTouchMove, { passive: wantPassive })
+    #syncTouchAction(doc) {
+        const action = resolvePaginatorTouchAction({
+            scrolled: this.scrolled,
+            vertical: this.#vertical,
+            coarsePointer: isCoarseTouchPointer(),
+        })
+        const targets = doc ? [doc] : this.#touchMoveDocs
+        for (const target of targets) {
+            if (target?.documentElement?.style) {
+                target.documentElement.style.touchAction = action
+            }
         }
     }
     #disconnectCoverObserver() {
@@ -2958,7 +2984,7 @@ export class Paginator extends HTMLElement {
     attributeChangedCallback(name, _, value) {
         switch (name) {
             case 'flow':
-                this.#syncTouchMovePassive()
+                this.#syncTouchAction()
                 this.render()
                 break
             case 'turn-style':
@@ -3033,6 +3059,7 @@ export class Paginator extends HTMLElement {
         this.#vertical = vertical
         this.#rtl = rtl
         this.#top.classList.toggle('vertical', vertical)
+        this.#syncTouchAction()
 
         // set background to `doc` background
         // this is needed because the iframe does not fill the whole element
@@ -3761,9 +3788,6 @@ export class Paginator extends HTMLElement {
         const touchCount = e.touches?.length ?? 0
         if (touchCount > 1) {
             if (state) state.pinched = true
-            if (shouldBlockReflowPinch({ coarsePointer: isCoarseTouchPointer(), touchCount }) && e.cancelable) {
-                e.preventDefault()
-            }
             if (!this.scrolled) this.#cancelTouchDrag()
             return
         }
@@ -3815,11 +3839,9 @@ export class Paginator extends HTMLElement {
             }
             this.#activeCurlYRatio = state.curlYRatio
             this.#syncCoverMirrorNow()
-            e.preventDefault()
             this.#touchScrolled = true
             return
         }
-        e.preventDefault()
         const dx = state.x - x, dy = state.y - y
         const dt = e.timeStamp - state.t
         state.x = x

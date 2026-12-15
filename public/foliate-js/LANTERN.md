@@ -257,17 +257,28 @@ In every mode, `scrollLeft` is written once in `land()`, `#afterScroll`
 the landing frame drops no frames, `touchcancel` and `anim.oncancel` settle
 cleanly back to an aligned page, plain taps without drag never call `snap(0, 0)`,
 and `isViewportZoomed` replaces the asymmetric `scale > 1` / `scale === 1` checks.
-In scrolled mode, `touchstart`/`touchmove` bind `{ passive: true }`, the edge-fade
-mask lives on the non-scrolling `#container-wrap`, and `#pullAtEdge` reads
-`scrollTop`/`clientHeight`/`scrollHeight` without forcing `getBoundingClientRect()`
-reflows. On coarse-pointer devices (`isCoarseTouchPointer` /
-`shouldBlockReflowPinch`), reflowable books disable whole-page touch pinch-zoom
-(font size is controlled via reader settings): `:host`/`#top`/`#container` and
-loaded chapter documents apply `touch-action: pan-x pan-y`, `gesturestart`/
-`gesturechange` are prevented on the host and chapter iframe, and multi-touch
-`touchmove` cancels any in-flight drag and prevents pinch scaling while leaving
-desktop trackpad gestures untouched. Tested in `tests/paginator-touch-align.test.ts`
-and `tests/reader-pinch-zoom.test.ts`.
+In both paginated and scrolled modes, `touchstart` and `touchmove` now bind
+`{ passive: true }` unconditionally (zero `preventDefault()` calls inside
+`#onTouchMove`), and allowed touch-pan axes are declared via CSS `touch-action`
+(`resolvePaginatorTouchAction`): horizontal paginated mode declares
+`touch-action: pan-y` (JS owns horizontal page turns), vertical paginated mode
+declares `touch-action: pan-x` (JS owns vertical page turns), and scrolled flow
+keeps `touch-action: pan-x pan-y` on coarse pointers (disabling pinch-zoom while
+preserving native chapter scroll and wide-table horizontal scroll) and `auto` on
+fine pointers. Chapter iframe `documentElement.style.touchAction` is synced on
+section `load`, `flow` changes, and `#beforeRender` (`#syncTouchAction`). In
+scrolled mode, the edge-fade mask lives on the non-scrolling `#container-wrap`,
+and `#pullAtEdge` reads `scrollTop`/`clientHeight`/`scrollHeight` without
+forcing `getBoundingClientRect()` reflows. On coarse-pointer devices
+(`isCoarseTouchPointer` / `shouldBlockReflowPinch`), reflowable books disable
+whole-page touch pinch-zoom (font size is controlled via reader settings):
+`:host`/`#top`/`#container` and loaded chapter documents carry non-pinch
+`touch-action` declarations, `gesturestart`/`gesturechange` stay
+`{ passive: false }` on the host and chapter iframe, and multi-touch
+`touchmove` marks the gesture pinched and cancels any in-flight drag while
+leaving desktop trackpad gestures untouched. Tested in
+`tests/paginator-touch-align.test.ts`, `tests/reader-pinch-zoom.test.ts`, and
+`tests/paginator-passive-touch-and-css-freeze.test.ts`.
 
 ## Integer-pixel stride lock, hard page-snap guard, and 120Hz follow-finger drag
 
@@ -298,12 +309,12 @@ between pages (Issue #475).
   an exact integer content-page multiple of `stride`.
 - **120Hz directional-locked drag (`classifyTouchDragAxis`, `updateTouchVelocity`)**:
   Paginated touch drags wait past `TOUCH_DRAG_SLOP_PX` (`8px`) and require
-  `TOUCH_AXIS_LOCK_RATIO` (`1.15×`) dominance before calling `preventDefault()`
-  and engaging GPU `translate3d` tracking (yielding to vertical gestures,
-  taps, and active text selections), coalesce compositor writes per animation
-  frame (`requestAnimationFrame`), and smooth flick velocity with a bounded EMA
-  immune to `dt <= 0` or pauses > 120ms. Tested in
-  `tests/feat-integer-paginator-snap.test.ts`.
+  `TOUCH_AXIS_LOCK_RATIO` (`1.15×`) dominance before engaging GPU `translate3d`
+  tracking (yielding to vertical gestures, taps, and active text selections
+  while declarative `touch-action` lets `touchmove` stay `{ passive: true }`),
+  coalesce compositor writes per animation frame (`requestAnimationFrame`), and
+  smooth flick velocity with a bounded EMA immune to `dt <= 0` or pauses >
+  120ms. Tested in `tests/feat-integer-paginator-snap.test.ts`.
 
 ## Full-image and zero-size sections
 
