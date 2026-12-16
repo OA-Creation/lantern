@@ -7,8 +7,8 @@
 | [Milestone 3 — Companion](milestone3-companion.md) | Persona engine integration | Planned |
 | [Mobile — iOS (archived)](archive/mobile-ios.md) | Reading-focused iOS companion, iCloud-synced | Shipped (TestFlight) |
 | [Sync snapshot chunking](sync-snapshot-chunking.md) | Split the sync snapshot once real data nears 20 MB | Deferred |
-| [After the performance round](after-performance-round.md) | Nine items the 2026-12 performance round left for after v4.0.0 (sync clock first) | Deferred |
-| [Mobile motion upgrade](mobile-motion-upgrade.md) | iPhone drawer, sheet, page-turn and pinch feel; first round shipped in v4.1.7, days 2–7 planned | Paused |
+| [After the performance round](after-performance-round.md) | Nine items the 2026-12 performance round left for after v4.0.0; items 1 (first half), 2, 8 and 9 shipped (#262, #516, #519, #520), items 3 and 6 remain open/partial, items 4, 5, 7 and 1 (second half) deferred | In progress |
+| [Mobile motion upgrade](mobile-motion-upgrade.md) | Mobile motion, iOS/iPadOS Liquid Glass chrome & reader native menus/panels; M1 (Day 2/6, A-01–A-16), M2 (N1–N9), Day 5 scroll-snap default, native 120 Hz book open/close, and native reader menus/panels shipped in v4.2.0; Day 7 Android/Instruments wrap-up & small tail remain | In progress (v4.2.0) |
 
 ## Research notes
 
