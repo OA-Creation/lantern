@@ -36,14 +36,18 @@ describe("LargeTitleBar MutationObserver scope (A-04)", () => {
   });
 });
 
-describe("iOS edge-fade blur removal (A-05)", () => {
-  it("drops .edge-fade-top/bottom ::before blur on iOS coarse pointer while keeping gradients and desktop/Android blur", () => {
+describe("Mobile edge-fade blur removal (A-05)", () => {
+  it("drops .edge-fade-top/bottom ::before blur on coarse pointer (Android & iOS) while keeping gradients and desktop blur", () => {
     const css = read("src/index.css");
     assert.match(
       css,
-      /@supports\s*\(-webkit-touch-callout:\s*none\)\s*\{\s*@media\s*\(pointer:\s*coarse\)\s*\{\s*\.edge-fade-top::before,\s*\.edge-fade-bottom::before\s*\{\s*content:\s*none;\s*\}\s*\}\s*\}/,
+      /@media\s*\(pointer:\s*coarse\)\s*\{\s*\.edge-fade-top::before,\s*\.edge-fade-bottom::before\s*\{\s*content:\s*none;\s*\}\s*\}/,
     );
-    // Default blur layer and pure gradient ::after layers remain intact for desktop & Android.
+    assert.doesNotMatch(
+      css,
+      /@supports\s*\(-webkit-touch-callout:\s*none\)\s*\{\s*@media\s*\(pointer:\s*coarse\)\s*\{\s*\.edge-fade-top::before/,
+    );
+    // Default blur layer and pure gradient ::after layers remain intact for desktop fine pointer.
     assert.match(css, /\.edge-fade-top::before,\s*\.edge-fade-bottom::before\s*\{\s*-webkit-backdrop-filter:\s*blur\(8px\);\s*backdrop-filter:\s*blur\(8px\);\s*\}/);
     assert.match(css, /\.edge-fade-top::after\s*\{\s*background:\s*linear-gradient\(to bottom,/);
     assert.match(css, /\.edge-fade-bottom::after\s*\{\s*background:\s*linear-gradient\(to top,/);
