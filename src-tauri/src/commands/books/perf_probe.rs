@@ -877,3 +877,202 @@ fn perf_import_many() {
         },
     );
 }
+
+/// Measures how long the Tauri main/IPC thread is blocked when reader and
+/// settings write commands are dispatched during a forced index rebuild
+/// (`force_reindex`).
+///
+/// Each iteration dispatches one command through `Webview::on_message` on the
+/// current thread (mirroring Tauri's main-thread IPC dispatch):
+/// - `main-thread dispatch block`: time spent inside `on_message` before it
+///   returns (a sync `#[tauri::command]` blocks here waiting on `db.conn`;
+///   `#[tauri::command(async)]` hands off to Tokio and returns immediately).
+/// - `end-to-end completion`: time until the IPC responder fires with `Ok`.
+#[test]
+#[ignore = "benchmark"]
+fn perf_reindex_main_thread_writes() {
+    use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse};
+    use tauri::webview::InvokeRequest;
+
+    let books_dir = std::env::var("PERF_BOOKS").expect("PERF_BOOKS");
+    let mut paths: Vec<_> = std::fs::read_dir(&books_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("epub"))
+        .collect();
+    paths.sort();
+    let book_path = paths
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("war-and-peace"))
+        })
+        .or(paths.first())
+        .expect("no EPUB in PERF_BOOKS")
+        .clone();
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::init(dir.path()).unwrap();
+    let sync = SyncWriter::new("dev-A".to_string());
+    std::fs::create_dir_all(dir.path().join("books")).unwrap();
+
+    let book = do_import_epub(book_path.to_str().unwrap(), &db, &sync).unwrap();
+    let book_id = book.id.clone();
+    // Pre-index so `force_reindex` exercises the full rebuild path (delete old
+    // chunks + re-insert batches + tail embedding cleanup).
+    let (status, initial_ms) = time(|| crate::ai::grounding::index::ensure_index(&db, &book_id));
+    println!(
+        "PERF initial ensure_index {:?}: {initial_ms:.0}ms status={status:?}",
+        book.title
+    );
+
+    let app = tauri::test::mock_builder()
+        .manage(db.clone())
+        .manage(sync)
+        .invoke_handler(tauri::generate_handler![
+            crate::commands::settings::set_setting,
+            crate::commands::bookmarks::add_highlight,
+            crate::commands::vocab::add_vocab_word,
+            crate::commands::notes::save_note,
+            crate::commands::word_marks::set_word_mark_rule_enabled,
+        ])
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let invoke_url = webview
+        .url()
+        .unwrap_or_else(|_| "http://tauri.localhost".parse().unwrap());
+
+    crate::db::lock_trace::start();
+    let done = Arc::new(AtomicBool::new(false));
+    let bg_handle = {
+        let done = Arc::clone(&done);
+        let db_bg = db.clone();
+        let id_bg = book_id.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            // Run 3 back-to-back forced rebuilds to gather a stable sample
+            // across deletion, batched insertion, and tail cleanup phases.
+            for _ in 0..3 {
+                crate::ai::grounding::index::force_reindex(&db_bg, &id_bg).unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+            ms(started.elapsed())
+        })
+    };
+
+    let mut dispatch_ms = Vec::new();
+    let mut e2e_ms = Vec::new();
+    let mut seq = 0usize;
+    while !done.load(Ordering::SeqCst) {
+        let (cmd, payload) = match seq % 5 {
+            0 => (
+                "set_setting",
+                serde_json::json!({
+                    "key": "perf_probe_setting",
+                    "value": format!("v{seq}"),
+                }),
+            ),
+            1 => (
+                "add_highlight",
+                serde_json::json!({
+                    "bookId": book_id,
+                    "cfiRange": format!("epubcfi(/6/14!/4/2/1,:0,:{})", 10 + (seq % 40)),
+                    "color": "yellow",
+                    "textContent": format!("probe highlight {seq}"),
+                }),
+            ),
+            2 => (
+                "add_vocab_word",
+                serde_json::json!({
+                    "bookId": book_id,
+                    "word": format!("probeword{seq}"),
+                    "definition": "n. probe definition",
+                }),
+            ),
+            3 => (
+                "save_note",
+                serde_json::json!({
+                    "bookId": book_id,
+                    "anchorKind": "selection",
+                    "scope": "book",
+                    "location": format!("epubcfi(/6/14!/4/2/1:{}", seq % 100),
+                    "selectedText": "probe passage",
+                    "content": format!("probe note {seq}"),
+                }),
+            ),
+            _ => (
+                "set_word_mark_rule_enabled",
+                serde_json::json!({
+                    "bookId": book_id,
+                    "word": format!("markword{}", seq % 64),
+                    "enabled": seq.is_multiple_of(2),
+                    "color": "lookup",
+                }),
+            ),
+        };
+        seq += 1;
+
+        let request = InvokeRequest {
+            cmd: cmd.to_string(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: invoke_url.clone(),
+            body: InvokeBody::Json(payload),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let started = Instant::now();
+        webview.as_ref().clone().on_message(
+            request,
+            Box::new(move |_window, _cmd, response, _callback, _error| {
+                let _ = tx.send(response);
+            }),
+        );
+        dispatch_ms.push(ms(started.elapsed()));
+        let response = rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("IPC command {cmd} timed out: {e}"));
+        e2e_ms.push(ms(started.elapsed()));
+        if let InvokeResponse::Err(err) = response {
+            panic!("IPC command {cmd} failed: {err:?}");
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+
+    let bg_ms = bg_handle.join().unwrap();
+    let (lock_waits, lock_holds) = crate::db::lock_trace::finish();
+    println!(
+        "PERF force_reindex (3x War and Peace) vs IPC write commands: background took {bg_ms:.0}ms"
+    );
+    stats(
+        "force_reindex vs IPC writes / main-thread dispatch block",
+        &mut dispatch_ms,
+    );
+    stats(
+        "force_reindex vs IPC writes / end-to-end completion",
+        &mut e2e_ms,
+    );
+
+    let top = |rows: &[(String, f64)], what: &str| {
+        let mut by: std::collections::HashMap<&str, (usize, f64, f64)> = Default::default();
+        for (site, ms) in rows {
+            let entry = by.entry(site.as_str()).or_default();
+            entry.0 += 1;
+            entry.1 += ms;
+            entry.2 = entry.2.max(*ms);
+        }
+        let mut list: Vec<_> = by.into_iter().collect();
+        list.sort_by(|a, b| b.1 .2.total_cmp(&a.1 .2));
+        for (site, (n, total, max)) in list.into_iter().take(5) {
+            println!("PERF   {what} {site}: n={n} total={total:.0}ms max={max:.1}ms");
+        }
+    };
+    top(&lock_waits, "foreground waited behind");
+    top(&lock_holds, "contended hold at");
+}

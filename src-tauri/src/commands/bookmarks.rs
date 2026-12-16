@@ -65,7 +65,7 @@ pub struct HighlightReplacement {
     pub text_content: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_bookmark(
     book_id: String,
     cfi: String,
@@ -102,7 +102,7 @@ pub(crate) fn add_bookmark_inner(
     Bookmark::from_note(note)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_bookmark(
     id: String,
     db: State<'_, Db>,
@@ -170,7 +170,7 @@ pub fn list_bookmarks(book_id: String, db: State<'_, Db>) -> AppResult<Vec<Bookm
     query_bookmarks(&db, &book_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_highlight(
     book_id: String,
     cfi_range: String,
@@ -225,7 +225,7 @@ pub(crate) fn add_highlight_inner(
     Ok(highlight)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_highlight(
     id: String,
     db: State<'_, Db>,
@@ -256,7 +256,7 @@ pub(crate) fn delete_highlights_inner(
 /// Atomically replaces a set of manual highlight ranges. Range merging and
 /// subtraction are planned in the reader, while this command guarantees that
 /// every delete/add and its sync event commit as one operation.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn replace_highlights(
     book_id: String,
     remove_ids: Vec<String>,
@@ -384,7 +384,7 @@ pub fn list_highlights(book_id: String, db: State<'_, Db>) -> AppResult<Vec<High
     query_highlights(&db, &book_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_highlight_color(
     id: String,
     color: String,
