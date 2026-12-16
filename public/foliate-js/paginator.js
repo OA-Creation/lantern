@@ -812,6 +812,46 @@ export const serializeStyleElementCss = styleEl => {
     return rawText
 }
 
+// LANTERN: Synchronously collect active CSS text from a live chapter document
+// so an inert `about:blank` reflow-transition snapshot paints on frame 0
+// without waiting for async `<link rel="stylesheet">` fetches.
+export const collectLiveDocumentCss = liveDoc => {
+    if (!liveDoc) return { cssText: '', fallbackLinks: [] }
+    const chunks = []
+    const fallbackLinks = []
+    const sheets = liveDoc.styleSheets
+    if (sheets) {
+        for (let i = 0; i < sheets.length; i++) {
+            const sheet = sheets[i]
+            if (!sheet || sheet.disabled) continue
+            const css = serializeStyleSheetRules(sheet)
+            if (css !== null) {
+                if (css.length > 0) {
+                    const media = sheet.media?.mediaText
+                    chunks.push(media && media !== 'all' ? `@media ${media} {\n${css}\n}` : css)
+                }
+            } else {
+                const owner = sheet.ownerNode
+                const href = owner?.getAttribute?.('href') || sheet.href
+                if (href) fallbackLinks.push({ href, media: owner?.getAttribute?.('media') || '' })
+            }
+        }
+    }
+    const adopted = liveDoc.adoptedStyleSheets
+    if (adopted && adopted.length > 0) {
+        for (let i = 0; i < adopted.length; i++) {
+            const sheet = adopted[i]
+            if (!sheet || sheet.disabled) continue
+            const css = serializeStyleSheetRules(sheet)
+            if (css) {
+                const media = sheet.media?.mediaText
+                chunks.push(media && media !== 'all' ? `@media ${media} {\n${css}\n}` : css)
+            }
+        }
+    }
+    return { cssText: chunks.join('\n'), fallbackLinks }
+}
+
 export const syncElementAttributes = (sourceEl, targetEl) => {
     if (!sourceEl || !targetEl) return
     const keep = new Set()
@@ -3882,6 +3922,40 @@ export class Paginator extends HTMLElement {
     // closed, so this cannot be measured from outside without a getter.
     get pageRect() {
         return this.#container?.getBoundingClientRect() ?? null
+    }
+    // LANTERN: Capture the current paginated layout state synchronously before
+    // a side-panel spread reflow (2-page <-> 1-page) so the host can crossfade
+    // an inert 1:1 mirror of the outgoing layout while the live view reflows
+    // once underneath. Creates zero live Ranges and mutates nothing in the
+    // chapter document.
+    captureReflowSnapshot() {
+        if (this.scrolled || !this.#view?.document?.body || !this.#lastLayout) return null
+        const liveDoc = this.#view.document
+        const layout = { ...this.#lastLayout }
+        const singleImage = !this.#vertical && liveDoc.documentElement.hasAttribute(SINGLE_IMAGE_ATTR)
+        const effectiveColumnWidth = computeColumnizeWidth({
+            width: layout.width,
+            gap: layout.gap,
+            columnWidth: layout.columnWidth,
+            singleImage,
+            vertical: this.#vertical,
+        })
+        const { cssText, fallbackLinks } = collectLiveDocumentCss(liveDoc)
+        return {
+            liveDoc,
+            overlayerEl: this.#view.overlayer?.element ?? null,
+            layout,
+            effectiveColumnWidth,
+            expandedSize: this.#liveExpandedSize(),
+            scrollOffset: this.#container ? this.#container[this.scrollProp] : 0,
+            vertical: this.#vertical,
+            rtl: this.#rtl,
+            singleImage,
+            background: this.#coverClip?.style.background || this.#background?.style.background || getBackground(liveDoc) || '',
+            containerRect: this.#container?.getBoundingClientRect?.() ?? null,
+            cssText,
+            fallbackLinks,
+        }
     }
     get viewSize() {
         return this.#view.element.getBoundingClientRect()[this.sideProp]
