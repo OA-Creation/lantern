@@ -238,7 +238,7 @@ private final class ReaderSheetScriptProxy: NSObject, WKScriptMessageHandler {
 // MARK: - Shared Sheet Chrome Helpers
 
 @MainActor
-private func configureNativeSheetPresentation(
+func configureNativeSheetPresentation(
   for vc: UIViewController,
   undimmedMedium: Bool,
   delegate: UISheetPresentationControllerDelegate
@@ -261,7 +261,7 @@ private func configureNativeSheetPresentation(
 }
 
 @MainActor
-private func makeSheetCloseButton(
+func makeSheetCloseButton(
   accessibilityId: String,
   accessibilityLabel: String,
   tint: UIColor,
@@ -288,7 +288,7 @@ private func makeSheetCloseButton(
 }
 
 @MainActor
-private func applySheetBackdrop(
+func applySheetBackdrop(
   in vc: UIViewController,
   backdropView: inout UIVisualEffectView?,
   scheme: String,

@@ -96,4 +96,11 @@ impl<R: Runtime> LanternIos<R> {
     pub async fn sync_reader_ai_header(&self, _payload: SyncReaderAiHeaderPayload) -> Result<()> {
         Ok(())
     }
+
+    pub async fn sync_reader_search_sheet(
+        &self,
+        _payload: SyncReaderSearchSheetPayload,
+    ) -> Result<()> {
+        Ok(())
+    }
 }

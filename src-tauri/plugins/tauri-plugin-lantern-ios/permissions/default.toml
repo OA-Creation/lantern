@@ -22,4 +22,5 @@ permissions = [
   "allow-sync-reader-toc-sheet",
   "allow-sync-reader-typography-sheet",
   "allow-sync-reader-ai-header",
+  "allow-sync-reader-search-sheet",
 ]

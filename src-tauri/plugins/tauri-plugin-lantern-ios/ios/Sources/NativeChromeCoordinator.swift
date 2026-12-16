@@ -78,6 +78,7 @@ public final class NativeChromeCoordinator: NSObject {
     "NativeIPadChromeModule",
     "NativeReaderChromeModule",
     "NativeReaderPanelsModule",
+    "NativeReaderSearchModule",
     "PageTurnOverlay",
     "NativeBookTransitionOverlay",
   ]
@@ -113,6 +114,7 @@ public final class NativeChromeCoordinator: NSObject {
   public var readerTopBarSnapshotProvider: ((UIView) -> NativeChromeBarSnapshot)?
   public var readerBottomBarSnapshotProvider: ((UIView) -> NativeChromeBarSnapshot)?
   public var readerSheetVisibleProvider: (() -> Bool)?
+  public var readerSearchSheetVisibleProvider: (() -> Bool)?
 
   public private(set) var chromeMode: String = "home"
   public private(set) var loadCount: UInt32 = 0
@@ -448,7 +450,9 @@ public final class NativeChromeCoordinator: NSObject {
     let ipadSnap = isReaderMode ? .hidden : (ipadAccessorySnapshotProvider?(rootView) ?? .hidden)
     let readerTopSnap = isReaderMode ? (readerTopBarSnapshotProvider?(rootView) ?? .hidden) : .hidden
     let readerBottomSnap = isReaderMode ? (readerBottomBarSnapshotProvider?(rootView) ?? .hidden) : .hidden
-    let readerSheetVisible = isReaderMode ? (readerSheetVisibleProvider?() ?? false) : false
+    let readerSheetVisible = isReaderMode
+      ? ((readerSheetVisibleProvider?() ?? false) || (readerSearchSheetVisibleProvider?() ?? false))
+      : false
     let readerChromeVisible = isReaderMode && (readerTopSnap.visible || readerBottomSnap.visible)
 
     // Zero-glass enforcement invariant: when in reader mode with menu hidden

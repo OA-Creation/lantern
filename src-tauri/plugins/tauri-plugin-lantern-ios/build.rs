@@ -30,6 +30,7 @@ const COMMANDS: &[&str] = &[
     "sync_reader_toc_sheet",
     "sync_reader_typography_sheet",
     "sync_reader_ai_header",
+    "sync_reader_search_sheet",
 ];
 
 fn main() {
