@@ -466,6 +466,11 @@ export interface ReaderAiHeaderActionEvent {
   value?: string | null;
 }
 
+export interface ReaderSearchActionEvent {
+  kind: "setQuery" | "setScope" | "select" | "preview" | "dismiss";
+  value?: string | null;
+}
+
 export interface NativeReaderSheetFrameMessage {
   id: "ai";
   visible: boolean;
@@ -492,6 +497,7 @@ export interface NativeChromeEventMap {
   readerTocAction: ReaderTocActionEvent;
   readerSettingsAction: ReaderSettingsActionEvent;
   readerAiHeaderAction: ReaderAiHeaderActionEvent;
+  readerSearchAction: ReaderSearchActionEvent;
 }
 
 // ── High-Frequency 120 Hz Gesture Channel ────────────────────────────────

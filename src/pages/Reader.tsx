@@ -221,6 +221,7 @@ import { platform } from "../services/platform";
 import {
   buildNativeReaderChromePayload,
   closeAllNativeReaderPanelsImmediate,
+  closeNativeReaderSearchSheetImmediate,
   cssColorToHex,
   hideNativeReaderChromeImmediate,
   isNativeChromeActive,
@@ -234,6 +235,7 @@ import {
   NativeReaderTocBridge,
   NativeReaderTypographyBridge,
 } from "./reader/NativeReaderPanelBridges";
+import { NativeReaderSearchBridge } from "./reader/NativeReaderSearchBridge";
 import { resolveWideReaderHeaderBoxClass, TOP_INSET_SLIM as TOP_INSET } from "../utils/top-inset";
 import Spinner from "../components/ui/Spinner";
 import { markShelfAutoStatusSeen } from "../hooks/useShelfAutoStatus";
@@ -368,6 +370,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const leaveReader = useCallback(() => {
     hideNativeReaderChromeImmediate();
     closeAllNativeReaderPanelsImmediate();
+    closeNativeReaderSearchSheetImmediate();
     const idx = (window.history.state as { idx?: number } | null)?.idx;
     if (typeof idx === "number" && idx > 0) void navigate(-1);
     else void navigate("/");
@@ -4091,7 +4094,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 <div className="min-h-0 flex-1">{tocPanel("column")}</div>
               </BottomSheet>
             )}
-            {supportsSearch && bookId && (
+            {!useNativeReaderChrome && supportsSearch && bookId && (
               <BottomSheet {...narrowSheetProps("search")}>
                 <div className="min-h-0 flex-1">{searchPanel("column", bookId)}</div>
               </BottomSheet>
@@ -4102,13 +4105,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             liveStore={liveStore}
             chapters={chapters}
             sectionFractions={sectionFractions}
-            side={useNativeReaderChrome && sides.left.view === "toc"
+            side={useNativeReaderChrome
               ? { mode: "closed", view: "search" }
               : sides.left}
             textArea={readerViewportEl}
             footerArea={silentFooterEl}
             textBox={spineTextBox}
-            slotWidth={useNativeReaderChrome && sides.left.view === "toc"
+            slotWidth={useNativeReaderChrome
               ? 0
               : slotWidth(sides.left, LEFT_CARD_WIDTH, false)}
             slotRef={leftSlotRef}
@@ -4132,7 +4135,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             {!useNativeReaderChrome && (
               <div className={tocCardOpen ? "h-full" : "hidden"}>{tocPanel("card")}</div>
             )}
-            {supportsSearch && bookId && (
+            {!useNativeReaderChrome && supportsSearch && bookId && (
               <div className={searchCardOpen ? "h-full" : "hidden"}>{searchPanel("card", bookId)}</div>
             )}
           </ReaderLeftSideWithSpine>
@@ -4571,6 +4574,21 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             readerSettingsFlags={progressReadoutSettings}
             totalChars={readoutTotalChars}
           />
+          {supportsSearch && bookId && (
+            <NativeReaderSearchBridge
+              open={searchOpen}
+              onClose={() => setSearchOpen(false)}
+              bookId={bookId}
+              viewRef={viewRef}
+              textSearchRef={textBookReaderRef}
+              focusToken={searchFocusToken}
+              onNavigateToCfi={(cfi, close) => {
+                if (close) searchNavigationClosingRef.current = true;
+                navigateToCfi(cfi);
+                if (close) setSearchOpen(false);
+              }}
+            />
+          )}
         </>
       ) : isNarrow ? (
         <NarrowRaisedChrome
@@ -6081,6 +6099,7 @@ const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
       stopScrubber?.();
       hideNativeReaderChromeImmediate();
       closeAllNativeReaderPanelsImmediate();
+      closeNativeReaderSearchSheetImmediate();
     };
   }, []);
 
