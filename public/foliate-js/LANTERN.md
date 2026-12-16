@@ -467,3 +467,19 @@ the following block when the anchor itself is empty), instead of throwing
 `Failed to extract footnote` or dumping an entire shared notes container.
 `isFootnoteReference` and `extractFootnote` are exported for unit tests in
 `tests/feat-phrase-card-and-footnotes.test.ts`.
+
+## Spread reflow transition snapshot (`captureReflowSnapshot`)
+
+When the desktop side panel opens or closes and triggers a paginated spread
+change (2-page ↔ 1-page), the host crossfades an inert 1:1 mirror of the
+outgoing spread while the live paginator reflows once underneath
+(`src/pages/reader/spread-reflow-transition.ts`). `Paginator#captureReflowSnapshot`
+reads `#view.document`, `#lastLayout`, `#liveExpandedSize()`, `#container`'s
+scroll offset and rect, `#vertical`/`#rtl`, single-image state, active
+background, and `collectLiveDocumentCss(liveDoc)` (synchronous serialization of
+inline, CSSOM, and `adoptedStyleSheets` rules plus inaccessible stylesheet link
+fallbacks) in a single synchronous call. It creates zero live `Range`s and
+mutates nothing in the chapter document; it lives on `Paginator` because the
+layout state, private `#view`/`#container`/`#lastLayout` fields, and
+`computeColumnizeWidth` / `serializeStyleSheetRules` helpers are internal to
+`paginator.js`. Tested in `tests/spread-reflow-transition.test.ts`.
