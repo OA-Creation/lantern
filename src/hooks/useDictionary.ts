@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { notifyReaders } from "../utils/notifyReaders";
+import { enqueueByKey, vocabQueueKey } from "../utils/write-queue";
 import { saveVocabWord } from "../components/vocab/collect";
 import { useReaderMarkData } from "../pages/reader/mark-store-context";
 
@@ -153,7 +154,7 @@ export function useDictionary(bookId: string) {
 
   const remove = useCallback(async (id: string) => {
     const word = words.find((item) => item.id === id);
-    await invoke("remove_vocab_word", { id });
+    await enqueueByKey(vocabQueueKey(id), () => invoke("remove_vocab_word", { id }));
     setWords((prev) => prev.filter((w) => w.id !== id));
     notifyReaders("vocab-changed", { bookId: word?.book_id, cfi: word?.cfi, word: word?.word });
   }, [words]);
@@ -202,14 +203,16 @@ export function useAllDictionary() {
 
   const remove = useCallback(async (id: string) => {
     const word = words.find((item) => item.id === id);
-    await invoke("remove_vocab_word", { id });
+    await enqueueByKey(vocabQueueKey(id), () => invoke("remove_vocab_word", { id }));
     setWords((prev) => prev.filter((w) => w.id !== id));
     notifyReaders("vocab-changed", { bookId: word?.book_id, cfi: word?.cfi, word: word?.word });
   }, [words]);
 
   const updateMastery = useCallback(async (id: string, mastery: "new" | "learning" | "familiar" | "mastered", nextReviewAt: number | null) => {
     const changed = words.find((word) => word.id === id);
-    await invoke("update_vocab_mastery", { id, mastery, nextReviewAt });
+    await enqueueByKey(vocabQueueKey(id), () =>
+      invoke("update_vocab_mastery", { id, mastery, nextReviewAt }),
+    );
     setWords((prev) => prev.map((word) => word.id === id
       ? { ...word, mastery, next_review_at: nextReviewAt, updated_at: Date.now() }
       : word));
@@ -217,7 +220,9 @@ export function useAllDictionary() {
   }, [words]);
 
   const recordReview = useCallback(async (id: string, rating: "again" | "hard" | "good" | "easy") => {
-    const reviewed = await invoke<DictionaryWord>("record_vocab_review", { id, rating });
+    const reviewed = await enqueueByKey(vocabQueueKey(id), () =>
+      invoke<DictionaryWord>("record_vocab_review", { id, rating }),
+    );
     setWords((prev) => prev.map((word) => word.id === id ? { ...word, ...reviewed } : word));
     notifyReaders("vocab-changed", { bookId: reviewed.book_id, cfi: reviewed.cfi, word: reviewed.word });
     return reviewed;

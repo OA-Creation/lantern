@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronRight } from "./icons.ts";
 import { logIgnoredError } from "../utils/logIgnoredError";
+import { bookSettingsQueueKey, enqueueByKey } from "../utils/write-queue";
 import {
   mergeExpandedPages,
   serializeExpandedPages,
@@ -166,7 +167,9 @@ function TableOfContents({
     if (pending.expanded !== undefined) settings[tocStateSettingKeys.expanded] = pending.expanded;
     if (pending.scroll !== undefined) settings[tocStateSettingKeys.scroll] = String(pending.scroll);
     if (Object.keys(settings).length === 0) return;
-    invoke("set_book_settings_bulk", { bookId: pending.bookId, settings }).catch((error: unknown) => {
+    enqueueByKey(bookSettingsQueueKey(pending.bookId), () =>
+      invoke("set_book_settings_bulk", { bookId: pending.bookId, settings }),
+    ).catch((error: unknown) => {
       // Low-stakes UI state — a dropped write just means the next toggle/scroll
       // retries with fresh values; not worth cross-book-safe retry plumbing.
       logIgnoredError("reader.toc-state-save", error);

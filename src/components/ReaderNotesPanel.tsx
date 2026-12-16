@@ -19,6 +19,7 @@ import { loadFoliateModules, type CfiModule } from "../pages/reader/foliate-modu
 import { savedHighlightColor } from "./mark-palette";
 import HighlightToolbar from "./HighlightToolbar";
 import { timeAgo } from "../utils/timeAgo";
+import { enqueueByKey, noteQueueKey } from "../utils/write-queue";
 import {
   currentPositionIndex,
   filterMarkRows,
@@ -349,18 +350,22 @@ function ReaderNotesPanel({
     setSaveFailed(false);
     try {
       if (!content && target.noteId && target.anchor.anchorKind !== "position") {
-        await invoke("delete_note", { id: target.noteId });
+        await enqueueByKey(noteQueueKey(target.noteId, bookId, target.anchor.location), () =>
+          invoke("delete_note", { id: target.noteId }),
+        );
       } else {
-        await invoke("save_note", {
-          id: target.noteId,
-          bookId,
-          anchorKind: target.anchor.anchorKind,
-          word: target.anchor.word ?? null,
-          scope: target.anchor.scope ?? "book",
-          location: target.anchor.location,
-          selectedText: target.anchor.anchorKind === "position" ? null : target.anchor.selectedText,
-          content,
-        });
+        await enqueueByKey(noteQueueKey(target.noteId, bookId, target.anchor.location), () =>
+          invoke("save_note", {
+            id: target.noteId,
+            bookId,
+            anchorKind: target.anchor.anchorKind,
+            word: target.anchor.word ?? null,
+            scope: target.anchor.scope ?? "book",
+            location: target.anchor.location,
+            selectedText: target.anchor.anchorKind === "position" ? null : target.anchor.selectedText,
+            content,
+          }),
+        );
       }
       writeDraft(readerNoteDraftKey(bookId, target.noteId, target.anchor), "");
       await refreshNotes();
@@ -413,10 +418,18 @@ function ReaderNotesPanel({
     setConfirmingKey(null);
     try {
       if (row.kind === "highlight") {
-        if (row.note) await invoke("delete_note", { id: row.note.id });
+        if (row.note) {
+          const noteId = row.note.id;
+          await enqueueByKey(noteQueueKey(noteId, bookId, row.note.location), () =>
+            invoke("delete_note", { id: noteId }),
+          );
+        }
         await removeHighlight(row.highlight.id);
       } else if (row.kind === "position" || row.kind === "passage") {
-        await invoke("delete_note", { id: row.note.id });
+        const noteId = row.note.id;
+        await enqueueByKey(noteQueueKey(noteId, bookId, row.note.location), () =>
+          invoke("delete_note", { id: noteId }),
+        );
       }
       if (editing?.key === row.key) closeEditor();
       await refreshNotes();
@@ -612,18 +625,23 @@ function ReaderNotesPanel({
           onSaveNote={async (value) => {
             const body = value.trim();
             try {
-              if (!body && toolbarNoteContent) await invoke("delete_note", { id: toolbarNoteContent.id });
-              else if (body) {
-                await invoke("save_note", {
-                  id: toolbarNoteContent?.id ?? null,
-                  bookId,
-                  anchorKind: "selection",
-                  word: null,
-                  scope: "book",
-                  location: toolbarTarget.cfi_range,
-                  selectedText: toolbarTarget.text_content,
-                  content: body,
-                });
+              const key = noteQueueKey(toolbarNoteContent?.id, bookId, toolbarTarget.cfi_range);
+              if (!body && toolbarNoteContent) {
+                const noteId = toolbarNoteContent.id;
+                await enqueueByKey(key, () => invoke("delete_note", { id: noteId }));
+              } else if (body) {
+                await enqueueByKey(key, () =>
+                  invoke("save_note", {
+                    id: toolbarNoteContent?.id ?? null,
+                    bookId,
+                    anchorKind: "selection",
+                    word: null,
+                    scope: "book",
+                    location: toolbarTarget.cfi_range,
+                    selectedText: toolbarTarget.text_content,
+                    content: body,
+                  }),
+                );
               }
             } catch (error) {
               console.error("Failed to save highlight note:", error);
@@ -635,7 +653,12 @@ function ReaderNotesPanel({
           }}
           onDeleteNote={() => {
             void (async () => {
-              if (toolbarNoteContent) await invoke("delete_note", { id: toolbarNoteContent.id });
+              if (toolbarNoteContent) {
+                const noteId = toolbarNoteContent.id;
+                await enqueueByKey(noteQueueKey(noteId, bookId, toolbarTarget.cfi_range), () =>
+                  invoke("delete_note", { id: noteId }),
+                );
+              }
               await refreshNotes();
               notifyNotesChanged(bookId);
               setToolbar(null);

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listenForSettingsChanged, notifySettingsChanged } from "../components/settings-events";
+import { enqueueByKey, GLOBAL_SETTINGS_QUEUE_KEY } from "../utils/write-queue";
 
 /**
  * The seven fixed dimensions a profile card can live under. Mirrors the
@@ -338,8 +339,10 @@ export function useProfile() {
   const setEnabled = useCallback(
     async (enabled: boolean) => {
       const value = String(enabled);
-      await invoke("set_setting", { key: ENABLED_SETTING_KEY, value });
-      await notifySettingsChanged({ [ENABLED_SETTING_KEY]: value });
+      await enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, async () => {
+        await invoke("set_setting", { key: ENABLED_SETTING_KEY, value });
+        await notifySettingsChanged({ [ENABLED_SETTING_KEY]: value });
+      });
       await refresh();
     },
     [refresh],

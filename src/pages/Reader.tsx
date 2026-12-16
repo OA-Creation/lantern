@@ -104,6 +104,7 @@ import {
 import { ReadingProgressWriter } from "./reader/reading-progress-writer";
 import { flushBookProgress, retainReadingProgress } from "./reader/reader-exit";
 import { notifyBookOpenReady, syncBookOpenBackground } from "../utils/book-open-morph";
+import { enqueueByKey, highlightsQueueKey, wordMarksQueueKey } from "../utils/write-queue";
 import { useBookAvailability } from "./reader/useBookAvailability";
 import { useCellularDownloadConsent } from "../hooks/useCellularDownloadConsent";
 import { usePageTurnInput } from "./reader/usePageTurnInput";
@@ -1828,11 +1829,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }
 
     if (!supportsManualAnnotations) return;
-    invoke("ensure_lookup_occurrence_mark", {
-      bookId,
-      word: interaction.text,
-      location: interaction.location,
-    }).then(() => {
+    enqueueByKey(wordMarksQueueKey(bookId), () =>
+      invoke("ensure_lookup_occurrence_mark", {
+        bookId,
+        word: interaction.text,
+        location: interaction.location,
+      }),
+    ).then(() => {
       window.dispatchEvent(new CustomEvent("lookup-mark-changed", { detail: { bookId, word: interaction.text } }));
     }).catch(() => {});
   }, [
@@ -2631,20 +2634,24 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     } else if (actionId === "highlight" && bookId && interaction.location) {
       void (async () => {
         if (interaction.kind === "word" && supportsWordMarkers && markMatchingWordsRef.current) {
-          await invoke("set_word_mark_rule_enabled", {
-            bookId,
-            word: interaction.text,
-            enabled: true,
-            color: "lookup",
-          });
+          await enqueueByKey(wordMarksQueueKey(bookId), () =>
+            invoke("set_word_mark_rule_enabled", {
+              bookId,
+              word: interaction.text,
+              enabled: true,
+              color: "lookup",
+            }),
+          );
           window.dispatchEvent(new CustomEvent("word-mark-changed", { detail: { bookId, word: interaction.text } }));
         } else {
-          const highlights = await invoke<Highlight[]>("list_highlights", { bookId });
-          const plan = await highlightMutationPlan(interaction, highlights);
-          if (plan) await invoke("replace_highlights", {
-            bookId,
-            removeIds: plan.removeIds,
-            additions: plan.additions,
+          await enqueueByKey(highlightsQueueKey(bookId), async () => {
+            const highlights = await invoke<Highlight[]>("list_highlights", { bookId });
+            const plan = await highlightMutationPlan(interaction, highlights);
+            if (plan) await invoke("replace_highlights", {
+              bookId,
+              removeIds: plan.removeIds,
+              additions: plan.additions,
+            });
           });
           window.dispatchEvent(new CustomEvent("highlight-changed", { detail: { bookId } }));
         }
@@ -3085,7 +3092,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // site; the check inside is what lets the callback itself stay stable.
   const clearLookupMarks = useCallback(async () => {
     if (!bookId) return;
-    await invoke("clear_lookup_marks_for_book", { bookId });
+    await enqueueByKey(wordMarksQueueKey(bookId), () =>
+      invoke("clear_lookup_marks_for_book", { bookId }),
+    );
     window.dispatchEvent(new CustomEvent("word-mark-changed", { detail: { bookId } }));
     window.dispatchEvent(new CustomEvent("lookup-mark-changed", { detail: { bookId } }));
     await refreshAnnotations();
@@ -4854,49 +4863,63 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             bumpContextMenuRequest();
             setContextMenu(null);
             if (!interaction.location || !bookId) return;
-            const replaceManualMarks = async (plan: HighlightMutationPlan | null) => {
-              if (!plan || (plan.removeIds.length === 0 && plan.additions.length === 0)) return;
-              await invoke<Highlight[]>("replace_highlights", {
-                bookId,
-                removeIds: plan.removeIds,
-                additions: plan.additions,
+            const mutateManualMarks = async (
+              planFor: (highlights: Highlight[]) => Promise<HighlightMutationPlan | null>,
+            ) => {
+              const changed = await enqueueByKey(highlightsQueueKey(bookId), async () => {
+                const highlights = await invoke<Highlight[]>("list_highlights", { bookId });
+                const plan = await planFor(highlights);
+                if (!plan || (plan.removeIds.length === 0 && plan.additions.length === 0)) return false;
+                await invoke<Highlight[]>("replace_highlights", {
+                  bookId,
+                  removeIds: plan.removeIds,
+                  additions: plan.additions,
+                });
+                return true;
               });
-              window.dispatchEvent(new CustomEvent("highlight-changed", { detail: { bookId } }));
+              if (changed) {
+                window.dispatchEvent(new CustomEvent("highlight-changed", { detail: { bookId } }));
+              }
             };
             (async () => {
-              const highlights = await invoke<Highlight[]>("list_highlights", { bookId });
               if (interaction.kind === "word" && markState.selectionFullyMarked) {
                 if (hasLookupOccurrence) {
-                  await invoke("set_lookup_occurrence_mark_enabled", {
-                    bookId,
-                    word: interaction.text,
-                    location: interaction.location,
-                    enabled: false,
-                  });
+                  await enqueueByKey(wordMarksQueueKey(bookId), () =>
+                    invoke("set_lookup_occurrence_mark_enabled", {
+                      bookId,
+                      word: interaction.text,
+                      location: interaction.location,
+                      enabled: false,
+                    }),
+                  );
                   window.dispatchEvent(new CustomEvent("lookup-mark-changed", { detail: { bookId, word: interaction.text } }));
                 }
                 if (hasManualSelectionMark) {
-                  await replaceManualMarks(await highlightRemovalPlan(interaction, highlights));
+                  await mutateManualMarks((highlights) => highlightRemovalPlan(interaction, highlights));
                 }
                 if (hasBookRule && !bookRuleExcluded) {
-                  await invoke("set_word_mark_exception", {
-                    bookId,
-                    word: interaction.text,
-                    location: interaction.location,
-                    excluded: true,
-                    matchForms: markerStyleRef.current.wordMatchScope === "forms",
-                  });
+                  await enqueueByKey(wordMarksQueueKey(bookId), () =>
+                    invoke("set_word_mark_exception", {
+                      bookId,
+                      word: interaction.text,
+                      location: interaction.location,
+                      excluded: true,
+                      matchForms: markerStyleRef.current.wordMatchScope === "forms",
+                    }),
+                  );
                   window.dispatchEvent(new CustomEvent("word-mark-changed", { detail: { bookId, word: interaction.text } }));
                 }
               } else if (interaction.kind === "word" && hasBookRule) {
                 if (bookRuleExcluded) {
-                  await invoke("set_word_mark_exception", {
-                    bookId,
-                    word: interaction.text,
-                    location: interaction.location,
-                    excluded: false,
-                    matchForms: markerStyleRef.current.wordMatchScope === "forms",
-                  });
+                  await enqueueByKey(wordMarksQueueKey(bookId), () =>
+                    invoke("set_word_mark_exception", {
+                      bookId,
+                      word: interaction.text,
+                      location: interaction.location,
+                      excluded: false,
+                      matchForms: markerStyleRef.current.wordMatchScope === "forms",
+                    }),
+                  );
                   window.dispatchEvent(new CustomEvent("word-mark-changed", { detail: { bookId, word: interaction.text } }));
                 } else {
                   // The fully-marked branch above owns removal. This path is
@@ -4907,20 +4930,23 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 && !manualFullyMarked
                 && supportsWordMarkers
                 && markMatchingWordsRef.current) {
-                await invoke("set_word_mark_rule_enabled", {
-                  bookId,
-                  word: interaction.text,
-                  enabled: true,
-                  color: "lookup",
-                });
+                await enqueueByKey(wordMarksQueueKey(bookId), () =>
+                  invoke("set_word_mark_rule_enabled", {
+                    bookId,
+                    word: interaction.text,
+                    enabled: true,
+                    color: "lookup",
+                  }),
+                );
                 window.dispatchEvent(new CustomEvent("word-mark-changed", { detail: { bookId, word: interaction.text } }));
               } else if (interaction.kind === "word") {
-                await replaceManualMarks(await highlightMutationPlan(interaction, highlights));
+                await mutateManualMarks((highlights) => highlightMutationPlan(interaction, highlights));
               } else {
-                const plan = manualFullyMarked
-                  ? await highlightRemovalPlan(interaction, highlights)
-                  : await highlightMutationPlan(interaction, highlights);
-                await replaceManualMarks(plan);
+                await mutateManualMarks((highlights) => (
+                  manualFullyMarked
+                    ? highlightRemovalPlan(interaction, highlights)
+                    : highlightMutationPlan(interaction, highlights)
+                ));
               }
               await refreshAnnotations();
             })().catch((err) => console.error("Failed to toggle mark:", err));
@@ -4933,7 +4959,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             bumpContextMenuRequest();
             setContextMenu(null);
             if (!bookId) return;
-            invoke("remove_word_mark", { bookId, word: ruleWord })
+            enqueueByKey(wordMarksQueueKey(bookId), () =>
+              invoke("remove_word_mark", { bookId, word: ruleWord }),
+            )
               .then(async () => {
                 window.dispatchEvent(new CustomEvent("word-mark-changed", { detail: { bookId, word: ruleWord } }));
                 window.dispatchEvent(new CustomEvent("lookup-mark-changed", { detail: { bookId, word: ruleWord } }));

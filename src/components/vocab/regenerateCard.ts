@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getAllSettings } from "../../hooks/useSettings";
 import type { DictionaryWord } from "../../hooks/useDictionary";
 import { createUuid } from "../../utils/randomUuid";
+import { enqueueByKey, vocabQueueKey } from "../../utils/write-queue.ts";
 import { parseCardDesignConfig } from "../learning-card/config.ts";
 import { cardVocabFields } from "../learning-card/projection.ts";
 import type { LearningCardResult } from "../learning-card/types.ts";
@@ -61,14 +62,16 @@ export async function regenerateVocabCard(word: DictionaryWord): Promise<Diction
     gloss: fields.gloss,
   });
 
-  return invoke<DictionaryWord>("update_vocab_card", {
-    id: word.id,
-    // A blank definition is refused by the backend, and losing the card over a
-    // gloss the offline fallbacks could not produce would be the wrong trade —
-    // the reader asked for a new card, not for their old meaning to be erased.
-    definition: definition || word.definition,
-    // Already null rather than empty, and null means "leave the column alone".
-    contextExplanation: fields.contextExplanation,
-    cardSnapshot: serializeCardSnapshot(result, Date.now()),
-  });
+  return enqueueByKey(vocabQueueKey(word.id), () =>
+    invoke<DictionaryWord>("update_vocab_card", {
+      id: word.id,
+      // A blank definition is refused by the backend, and losing the card over a
+      // gloss the offline fallbacks could not produce would be the wrong trade —
+      // the reader asked for a new card, not for their old meaning to be erased.
+      definition: definition || word.definition,
+      // Already null rather than empty, and null means "leave the column alone".
+      contextExplanation: fields.contextExplanation,
+      cardSnapshot: serializeCardSnapshot(result, Date.now()),
+    }),
+  );
 }

@@ -23,6 +23,7 @@ import {
 import AiModelDetail from "./AiModelDetail";
 import ConnectionResult from "./ConnectionResult";
 import { checkFailureLine } from "./check-failure";
+import { enqueueByKey } from "../../utils/write-queue";
 import AiServiceDetail from "./AiServiceDetail";
 import AiRoleRows, { AI_ROLES_MANUAL_KEY, autoAssignRoleUpdates } from "./AiRoleRows";
 import AddModelDialog, { type AddModelStart } from "./AddModelDialog";
@@ -888,7 +889,9 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     replaceSavedProfiles(updateOne(savedProfilesRef.current, id, { enabled }));
     setError(null);
     try {
-      await invoke("ai_set_profile_enabled", { id, enabled });
+      await enqueueByKey(`ai-profile:${id}`, () =>
+        invoke("ai_set_profile_enabled", { id, enabled }),
+      );
       if (enabled) await autoAssignRoles(profilesRef.current, credentialsRef.current);
     } catch (nextError) {
       replaceProfiles(updateOne(profilesRef.current, id, { enabled: previous }));
@@ -911,7 +914,9 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setBusyId("order");
     setError(null);
     try {
-      await invoke("ai_reorder_profiles", { ids });
+      await enqueueByKey("ai-profiles:order", () =>
+        invoke("ai_reorder_profiles", { ids }),
+      );
     } catch (nextError) {
       replaceProfiles(previousProfiles);
       replaceSavedProfiles(previousSaved);
