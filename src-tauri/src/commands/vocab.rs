@@ -1041,7 +1041,7 @@ pub(crate) fn set_card(
 /// Store a regenerated learning card against a saved word — see [`set_card`]
 /// for the rules, including why a blank `definition` is refused and why a
 /// `None` never erases a column.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_vocab_card(
     id: String,
     definition: String,
@@ -1091,7 +1091,7 @@ pub(crate) fn update_vocab_card_inner(
         .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn add_vocab_word(
     book_id: Option<String>,
@@ -1498,7 +1498,7 @@ pub(crate) fn observe_lookup_for_vocab(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_vocab_word(
     id: String,
     db: State<'_, Db>,
@@ -1652,7 +1652,7 @@ pub fn list_all_vocab_words(db: State<'_, Db>) -> AppResult<Vec<VocabWord>> {
     query_all_vocab_words(&db)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn record_vocab_review(
     id: String,
     rating: VocabReviewRating,
@@ -1896,7 +1896,7 @@ pub(crate) fn record_vocab_review_in_tx(
     .map_err(Into::into)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_vocab_mastery(
     id: String,
     mastery: String,
@@ -2429,7 +2429,7 @@ pub fn import_vocab_backup(
     do_import_vocab_backup(&data, format, conflict_policy, dry_run, &db, &sync)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn bulk_delete_vocab_words(
     ids: Vec<String>,
     db: State<'_, Db>,
@@ -2462,7 +2462,7 @@ pub(crate) fn delete_vocab_words_inner(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn bulk_update_vocab_mastery(
     ids: Vec<String>,
     mastery: String,

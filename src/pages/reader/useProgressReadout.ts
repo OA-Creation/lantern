@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { logIgnoredError } from "../../utils/logIgnoredError";
+import { bookSettingsQueueKey, enqueueByKey } from "../../utils/write-queue";
 import type { ReaderPageInfo } from "./foliate-types";
 import { useReaderLiveState, type ReaderLiveStore } from "./reader-live-store";
 import {
@@ -363,10 +364,12 @@ export function createProgressReadoutStore(initialIsCjk = false): ProgressReadou
       // Persisted per book — the same one-row-per-key store as the TOC's saved UI
       // state, written immediately since a single click (unlike TOC scroll/expand
       // state) needs no debounce.
-      invoke("set_book_settings_bulk", {
-        bookId,
-        settings: { [progressReadoutSettingKey]: next },
-      }).catch((error: unknown) => {
+      enqueueByKey(bookSettingsQueueKey(bookId), () =>
+        invoke("set_book_settings_bulk", {
+          bookId,
+          settings: { [progressReadoutSettingKey]: next },
+        }),
+      ).catch((error: unknown) => {
         logIgnoredError("reader.progress-readout-mode-save", error);
       });
     },

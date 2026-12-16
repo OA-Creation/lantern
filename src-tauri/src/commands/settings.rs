@@ -253,7 +253,7 @@ pub(crate) fn get_setting_value(db: &Db, key: &str) -> AppResult<Option<String>>
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_setting<R: tauri::Runtime>(
     key: String,
     value: String,
@@ -266,7 +266,7 @@ pub fn set_setting<R: tauri::Runtime>(
     set_settings_bulk(settings, app, db, sync)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_settings_bulk<R: tauri::Runtime>(
     settings: HashMap<String, String>,
     app: tauri::AppHandle<R>,
@@ -340,7 +340,7 @@ fn set_settings_bulk_inner(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_ai_api_key(
     value: String,
     db: State<'_, Db>,
@@ -394,7 +394,7 @@ pub fn ai_slowed_at(profile_id: String) -> Option<i64> {
     crate::ai::rate_limit::slowed_at(&profile_id, crate::time::now_ms())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn ai_create_profile(
     label: String,
@@ -428,7 +428,7 @@ pub fn ai_create_profile(
 
 /// Adds models to the service `source_profile_id` belongs to, with its keys
 /// and name (see `router::add_service_models`).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_add_service_models(
     source_profile_id: String,
     models: Vec<String>,
@@ -443,7 +443,7 @@ pub fn ai_add_service_models(
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_set_service_key(
     profile_ids: Vec<String>,
     value: String,
@@ -453,7 +453,7 @@ pub fn ai_set_service_key(
     nudged(router::set_service_key(&db, &secrets, &profile_ids, &value))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_rename_service(
     profile_ids: Vec<String>,
     label: String,
@@ -462,7 +462,7 @@ pub fn ai_rename_service(
     nudged(router::rename_service(&db, &profile_ids, &label))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_delete_service(
     profile_ids: Vec<String>,
     db: State<'_, Db>,
@@ -471,7 +471,7 @@ pub fn ai_delete_service(
     nudged(router::delete_service(&db, &secrets, &profile_ids))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn ai_save_profile(
     id: String,
@@ -503,7 +503,7 @@ pub fn ai_save_profile(
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn ai_update_profile(
     id: String,
@@ -535,17 +535,17 @@ pub fn ai_update_profile(
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_set_profile_enabled(id: String, enabled: bool, db: State<'_, Db>) -> AppResult<()> {
     nudged(router::set_profile_enabled(&db, &id, enabled))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_reorder_profiles(ids: Vec<String>, db: State<'_, Db>) -> AppResult<()> {
     nudged(router::reorder_profiles(&db, &ids))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_delete_profile(
     id: String,
     db: State<'_, Db>,
@@ -631,7 +631,7 @@ pub async fn ai_test_profile(
 
 /// Effort levels this endpoint told us it accepts, learned from a rejected
 /// request. Empty until a rejection actually spelled them out.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_reasoning_effort_options(
     provider: String,
     base_url: Option<String>,
@@ -641,7 +641,7 @@ pub fn ai_reasoning_effort_options(
     router::reasoning_effort_options(&db, &provider, base_url.as_deref(), &model)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_forget_reasoning_effort_options(
     provider: String,
     base_url: Option<String>,
@@ -660,7 +660,7 @@ pub fn ai_list_credentials(
     router::list_credentials_here(&db, &secrets, profile_id.as_deref())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_add_credential(
     profile_id: String,
     label: String,
@@ -673,7 +673,7 @@ pub fn ai_add_credential(
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_replace_credential(
     id: String,
     value: String,
@@ -683,17 +683,17 @@ pub fn ai_replace_credential(
     nudged(router::replace_credential(&db, &secrets, &id, &value))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_set_credential_enabled(id: String, enabled: bool, db: State<'_, Db>) -> AppResult<()> {
     nudged(router::set_credential_enabled(&db, &id, enabled))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_reorder_credentials(ids: Vec<String>, db: State<'_, Db>) -> AppResult<()> {
     nudged(router::reorder_credentials(&db, &ids))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ai_delete_credential(
     id: String,
     db: State<'_, Db>,
@@ -760,7 +760,7 @@ pub struct ReaderSettingsPromotion {
     pub undo: ReaderSettingsPromotionUndo,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_book_settings(
     book_id: String,
     keys: Vec<String>,
@@ -830,7 +830,7 @@ pub(crate) fn do_delete_book_settings(
 /// (2026-12-08): before, a phone rendered every size above ~15px at 15px, so
 /// a per-book `font_size` there never took effect and is not a real choice.
 /// Only keys that never sync are allowed — a synced key would need tombstones.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_local_book_setting(
     key: String,
     db: State<'_, Db>,
@@ -911,7 +911,7 @@ fn do_list_reader_setting_conflicts(
     Ok(conflicts)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn promote_book_settings_to_global(
     source_book_id: String,
     selected_book_ids: Vec<String>,
@@ -999,7 +999,7 @@ pub(crate) fn do_promote_book_settings_to_global(
 /// affordance is on screen, and hands the same payload straight back here. The
 /// payload is therefore untrusted webview input — every key is re-validated
 /// against the reader's own key sets before a single row is touched.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn undo_promote_book_settings(
     undo: ReaderSettingsPromotionUndo,
     db: State<'_, Db>,
@@ -1050,7 +1050,7 @@ pub(crate) fn do_undo_promote_book_settings(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_book_settings_bulk(
     book_id: String,
     settings: HashMap<String, String>,

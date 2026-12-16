@@ -182,7 +182,7 @@ pub fn list_word_forms(db: State<'_, Db>) -> AppResult<Vec<WordFormsEntry>> {
     query_word_forms(&db)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_word_forms(
     word: String,
     forms: Vec<String>,
@@ -684,7 +684,7 @@ pub fn ensure_word_mark_rule(
     ensure_word_mark_rule_inner(&book_id, &word, color.as_deref(), match_forms, &db, &sync)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_word_mark_rule_enabled(
     book_id: String,
     word: String,
@@ -698,7 +698,7 @@ pub fn set_word_mark_rule_enabled(
 
 /// Compatibility wrapper. Cancellation now persists an enabled=false rule so
 /// subsequent lookups do not recreate it.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_word_mark(
     book_id: String,
     word: String,
@@ -805,7 +805,7 @@ pub(crate) fn set_word_mark_exception_inner(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_word_mark_exception(
     book_id: String,
     word: String,
@@ -1032,7 +1032,7 @@ pub(crate) fn ensure_lookup_occurrence_mark_inner(
 
 /// Creates an automatic mark only when this occurrence has never been seen.
 /// A successful lookup must not silently restore a mark the user removed.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ensure_lookup_occurrence_mark(
     book_id: String,
     word: String,
@@ -1043,7 +1043,7 @@ pub fn ensure_lookup_occurrence_mark(
     ensure_lookup_occurrence_mark_inner(&book_id, &word, &location, &db, &sync)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_lookup_occurrence_mark_enabled(
     book_id: String,
     word: String,
@@ -1288,7 +1288,7 @@ pub(crate) fn clear_lookup_marks_for_book_inner(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_lookup_marks_for_book(
     book_id: String,
     db: State<'_, Db>,

@@ -51,7 +51,7 @@ fn row_to_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
 
 const NOTE_COLUMNS: &str = "n.id, n.book_id, b.title AS book_title, n.anchor_kind, n.normalized_word, n.scope, n.location, n.selected_text, n.content, n.content_format, n.created_at, n.updated_at";
 
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn save_note(
     id: Option<String>,
@@ -190,7 +190,7 @@ fn delete_note_inner(id: &str, db: &Db, sync: &SyncWriter) -> AppResult<()> {
     delete_notes_inner(&[id.to_string()], db, sync).map(|_| ())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_note(id: String, db: State<'_, Db>, sync: State<'_, SyncWriter>) -> AppResult<()> {
     delete_note_inner(&id, &db, &sync)
 }

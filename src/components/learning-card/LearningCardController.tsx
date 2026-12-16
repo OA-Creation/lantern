@@ -7,6 +7,7 @@ import { useCoarsePointer } from "../../hooks/useCoarsePointer";
 import type { PanelSelectionSource } from "../../hooks/usePanelTextSelection";
 import { COPIED_FEEDBACK_MS } from "../../utils/clipboard";
 import { createUuid } from "../../utils/randomUuid";
+import { enqueueByKey, noteQueueKey } from "../../utils/write-queue";
 import { aiFailureSentence, type AiFailure } from "../../utils/aiFailure";
 import {
   selectionSentenceContextOf,
@@ -668,16 +669,18 @@ export default function LearningCardController({
     if (!noteDraft.trim() || !bookId) return;
     setNoteSaving(true);
     try {
-      await invoke("save_note", {
-        id: noteId,
-        bookId,
-        anchorKind: interaction.kind === "word" ? "word" : "selection",
-        word: interaction.kind === "word" ? interaction.text : null,
-        scope: interaction.kind === "word" ? noteScope : "book",
-        location: interaction.location || null,
-        selectedText: interaction.text,
-        content: noteDraft.trim(),
-      });
+      await enqueueByKey(noteQueueKey(noteId, bookId, interaction.location), () =>
+        invoke("save_note", {
+          id: noteId,
+          bookId,
+          anchorKind: interaction.kind === "word" ? "word" : "selection",
+          word: interaction.kind === "word" ? interaction.text : null,
+          scope: interaction.kind === "word" ? noteScope : "book",
+          location: interaction.location || null,
+          selectedText: interaction.text,
+          content: noteDraft.trim(),
+        }),
+      );
       setNoteEditorOpen(false);
       setNoteDraft("");
       setNoteId(null);
@@ -694,16 +697,18 @@ export default function LearningCardController({
   useEffect(() => {
     pendingNoteRef.current = noteEditorOpen && noteDraft.trim() && bookId
       ? () => {
-        void invoke("save_note", {
-          id: noteId,
-          bookId,
-          anchorKind: interaction.kind === "word" ? "word" : "selection",
-          word: interaction.kind === "word" ? interaction.text : null,
-          scope: interaction.kind === "word" ? noteScope : "book",
-          location: interaction.location || null,
-          selectedText: interaction.text,
-          content: noteDraft.trim(),
-        }).catch((error) => console.error("Failed to save the note on close:", error));
+        void enqueueByKey(noteQueueKey(noteId, bookId, interaction.location), () =>
+          invoke("save_note", {
+            id: noteId,
+            bookId,
+            anchorKind: interaction.kind === "word" ? "word" : "selection",
+            word: interaction.kind === "word" ? interaction.text : null,
+            scope: interaction.kind === "word" ? noteScope : "book",
+            location: interaction.location || null,
+            selectedText: interaction.text,
+            content: noteDraft.trim(),
+          }),
+        ).catch((error) => console.error("Failed to save the note on close:", error));
       }
       : null;
   });
@@ -759,7 +764,9 @@ export default function LearningCardController({
       onNoteCancel={() => { setNoteEditorOpen(false); setNoteDraft(""); setNoteId(null); }}
       onNoteEdit={(note) => { setNoteId(note.id); setNoteDraft(note.content); setNoteScope(note.scope ?? "book"); setNoteEditorOpen(true); }}
       onNoteDelete={(note) => {
-        invoke("delete_note", { id: note.id }).then(refreshNotes).catch(() => {});
+        enqueueByKey(noteQueueKey(note.id), () =>
+          invoke("delete_note", { id: note.id }),
+        ).then(refreshNotes).catch(() => {});
       }}
       onViewAllNotes={onViewAllNotes}
       sheetPresentation={coarsePointer}

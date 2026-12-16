@@ -30,6 +30,11 @@ import { defaultReadingModeFor, globalsForFormat, readingModeDefaultRows } from 
 import { isIosPhoneFormFactor, isPhoneFormFactor } from "../../services/platform.ts";
 import { parseLineSpacing } from "../../components/reader-paragraph-settings.ts";
 import {
+  bookSettingsQueueKey,
+  enqueueByKey,
+  GLOBAL_SETTINGS_QUEUE_KEY,
+} from "../../utils/write-queue.ts";
+import {
   DEFAULT_NEXT_PAGE_BINDING,
   DEFAULT_PREVIOUS_PAGE_BINDING,
 } from "../../components/reader-bindings.ts";
@@ -572,8 +577,10 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
     pendingPreferencesRef.current = {};
     if (Object.keys(values).length === 0) return;
     try {
-      await invoke("set_settings_bulk", { settings: values });
-      await notifySettingsChanged(values).catch(() => {});
+      await enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, async () => {
+        await invoke("set_settings_bulk", { settings: values });
+        await notifySettingsChanged(values).catch(() => {});
+      });
     } catch {
       pendingPreferencesRef.current = {
         ...values,
@@ -621,7 +628,9 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
         for (const [book, keys] of deleteEntries) {
           if (keys.size === 0) continue;
           try {
-            await invoke("delete_book_settings", { bookId: book, keys: [...keys] });
+            await enqueueByKey(bookSettingsQueueKey(book), () =>
+              invoke("delete_book_settings", { bookId: book, keys: [...keys] }),
+            );
           } catch {
             failed = true;
             const requeued = pendingBookDeletesRef.current[book] ?? new Set<string>();
@@ -633,7 +642,10 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
       })();
       const writesSettled = flushPendingBookSettings(
         pendingBookSettingsRef.current,
-        (book, values) => invoke("set_book_settings_bulk", { bookId: book, settings: values }),
+        (book, values) =>
+          enqueueByKey(bookSettingsQueueKey(book), () =>
+            invoke("set_book_settings_bulk", { bookId: book, settings: values }),
+          ),
         throwOnError,
       );
       return Promise.all([writesSettled, deletesSettled]).then(() => {});
@@ -793,7 +805,10 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
       bookId,
       keys,
       pendingBookSettingsRef.current,
-      (book, deleteKeys) => invoke<Record<string, string>>("delete_book_settings", { bookId: book, keys: deleteKeys }),
+      (book, deleteKeys) =>
+        enqueueByKey(bookSettingsQueueKey(book), () =>
+          invoke<Record<string, string>>("delete_book_settings", { bookId: book, keys: deleteKeys }),
+        ),
       () => flushBookSettings(true),
       (pendingDeleted) => scheduleBookSettingsSave(bookId, pendingDeleted),
     );
@@ -805,7 +820,9 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
 
   const undoRestoreBookOverrides = useCallback(async (values: Record<string, string>) => {
     if (!bookId || Object.keys(values).length === 0) return;
-    await invoke("set_book_settings_bulk", { bookId, settings: values });
+    await enqueueByKey(bookSettingsQueueKey(bookId), () =>
+      invoke("set_book_settings_bulk", { bookId, settings: values }),
+    );
     applySources(globalSettingsRef.current, { ...bookOverrides, ...values });
   }, [applySources, bookId, bookOverrides]);
 
@@ -815,13 +832,17 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
   ) => {
     if (!bookId) return {};
     await flushBookSettings(true);
-    const result = await invoke<{
-      settings: Record<string, string>;
-      promoted_keys: string[];
-      undo: ReaderSettingsPromotionUndo;
-    }>(
-      "promote_book_settings_to_global",
-      { sourceBookId: bookId, selectedBookIds },
+    const result = await enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, () =>
+      enqueueByKey(bookSettingsQueueKey(bookId), () =>
+        invoke<{
+          settings: Record<string, string>;
+          promoted_keys: string[];
+          undo: ReaderSettingsPromotionUndo;
+        }>(
+          "promote_book_settings_to_global",
+          { sourceBookId: bookId, selectedBookIds },
+        ),
+      ),
     );
     const remaining = { ...bookOverridesRef.current };
     for (const key of result.promoted_keys) delete remaining[key];
@@ -837,7 +858,13 @@ export function useReaderSettingsSync(bookId: string | undefined): ReaderSetting
   // in-memory sources so the panel does not have to wait for a reload.
   const undoPromoteBookOverrides = useCallback(async (undo: ReaderSettingsPromotionUndo) => {
     if (!isPromotionUndoable(undo)) return;
-    await invoke("undo_promote_book_settings", { undo });
+    await enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, () =>
+      bookId
+        ? enqueueByKey(bookSettingsQueueKey(bookId), () =>
+            invoke("undo_promote_book_settings", { undo }),
+          )
+        : invoke("undo_promote_book_settings", { undo }),
+    );
     const globals = { ...globalSettingsRef.current };
     // Every key the undo touched is broadcast, deletions included: `null` says
     // "this row went away", which is the same thing the backend now puts on the

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getAllSettings } from "../../hooks/useSettings";
+import { enqueueByKey, GLOBAL_SETTINGS_QUEUE_KEY } from "../../utils/write-queue";
 import {
   applySettingsChange,
   listenForSettingsChanged,
@@ -57,9 +58,11 @@ export function ensureSpeechSettings(): Promise<void> {
 }
 
 /** Applies optimistically so a replay uses the new accent without waiting. */
-export async function updateSpeechSettings(values: Record<string, string>): Promise<void> {
+export function updateSpeechSettings(values: Record<string, string>): Promise<void> {
   raw = { ...raw, ...values };
   publish();
-  await invoke("set_settings_bulk", { settings: values });
-  await notifySettingsChanged(values).catch(() => {});
+  return enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, async () => {
+    await invoke("set_settings_bulk", { settings: values });
+    await notifySettingsChanged(values).catch(() => {});
+  });
 }

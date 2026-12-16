@@ -1,20 +1,23 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   applySettingsChange,
   listenForSettingsChanged,
   notifySettingsChanged,
 } from "../components/settings-events.ts";
+import {
+  bookSettingsQueueKey,
+  enqueueByKey,
+  GLOBAL_SETTINGS_QUEUE_KEY,
+} from "../utils/write-queue.ts";
 
 export function useSettings() {
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
-  const writesRef = useRef<Promise<void>>(Promise.resolve());
-  const enqueue = useCallback((write: () => Promise<void>) => {
-    const result = writesRef.current.catch(() => {}).then(write);
-    writesRef.current = result;
-    return result;
-  }, []);
+  const enqueue = useCallback(
+    (write: () => Promise<void>) => enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, write),
+    [],
+  );
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -94,20 +97,24 @@ export function getAllSettings(): Promise<Record<string, string>> {
  * default): the same write and change broadcast as `useSettings().saveBulk`,
  * so every open screen sees the new values.
  */
-export async function saveSettingsBulk(values: Record<string, string>): Promise<void> {
-  sharedRead = null;
-  await invoke("set_settings_bulk", { settings: values });
-  await notifySettingsChanged(values).catch(() => {});
+export function saveSettingsBulk(values: Record<string, string>): Promise<void> {
+  return enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, async () => {
+    sharedRead = null;
+    await invoke("set_settings_bulk", { settings: values });
+    await notifySettingsChanged(values).catch(() => {});
+  });
 }
 
 /**
  * Write one global setting from outside `useSettings`: the same write,
  * in-flight read drop, and change broadcast as `useSettings().save`.
  */
-export async function saveSetting(key: string, value: string): Promise<void> {
-  sharedRead = null;
-  await invoke("set_setting", { key, value });
-  await notifySettingsChanged({ [key]: value }).catch(() => {});
+export function saveSetting(key: string, value: string): Promise<void> {
+  return enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, async () => {
+    sharedRead = null;
+    await invoke("set_setting", { key, value });
+    await notifySettingsChanged({ [key]: value }).catch(() => {});
+  });
 }
 
 /** One global setting, `null` when unset — answered from `getAllSettings`, so it shares that read. */
@@ -120,9 +127,11 @@ export async function getBookSettings(bookId: string): Promise<Record<string, st
   return invoke<Record<string, string>>("get_book_settings", { bookId });
 }
 
-export async function saveBookSettingsBulk(
+export function saveBookSettingsBulk(
   bookId: string,
   settings: Record<string, string>,
 ): Promise<void> {
-  await invoke("set_book_settings_bulk", { bookId, settings });
+  return enqueueByKey(bookSettingsQueueKey(bookId), () =>
+    invoke("set_book_settings_bulk", { bookId, settings }),
+  );
 }

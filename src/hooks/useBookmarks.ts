@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useReaderMarkData } from "../pages/reader/mark-store-context";
 import { triggerHaptic } from "../services/haptics";
+import { enqueueByKey, highlightsQueueKey } from "../utils/write-queue";
 
 export interface Highlight {
   id: string;
@@ -75,12 +76,14 @@ export function useHighlights(bookId: string) {
 
   const add = useCallback(
     async (cfiRange: string, color?: string, textContent?: string) => {
-      const highlight = await invoke<Highlight>("add_highlight", {
-        bookId,
-        cfiRange,
-        color: color || null,
-        textContent: textContent || null,
-      });
+      const highlight = await enqueueByKey(highlightsQueueKey(bookId), () =>
+        invoke<Highlight>("add_highlight", {
+          bookId,
+          cfiRange,
+          color: color || null,
+          textContent: textContent || null,
+        }),
+      );
       notifyHighlightChanged(bookId);
       triggerHaptic("light");
       return highlight;
@@ -89,13 +92,17 @@ export function useHighlights(bookId: string) {
   );
 
   const remove = useCallback(async (id: string) => {
-    await invoke("remove_highlight", { id });
+    await enqueueByKey(highlightsQueueKey(bookId), () =>
+      invoke("remove_highlight", { id }),
+    );
     notifyHighlightChanged(bookId);
     triggerHaptic("light");
   }, [bookId]);
 
   const updateColor = useCallback(async (id: string, color: string) => {
-    await invoke("update_highlight_color", { id, color });
+    await enqueueByKey(highlightsQueueKey(bookId), () =>
+      invoke("update_highlight_color", { id, color }),
+    );
     notifyHighlightChanged(bookId);
     triggerHaptic("light");
   }, [bookId]);
