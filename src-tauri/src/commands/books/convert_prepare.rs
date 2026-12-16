@@ -15,6 +15,7 @@
 //! a later phase as another `Converter`.
 
 use super::*;
+use crate::background_jobs::{BackgroundJobs, JobKind, Priority, Submitted};
 use std::ffi::OsStr;
 use std::io::Read;
 use std::process::Stdio;
@@ -28,6 +29,12 @@ pub(super) trait Converter: Send + Sync {
     /// `dest`'s parent directory is guaranteed to exist. On error the machine
     /// marks the book `failed` and surfaces the message.
     fn convert(&self, source: &Path, dest: &Path, source_format: &str) -> AppResult<()>;
+}
+
+impl Converter for &'static dyn Converter {
+    fn convert(&self, source: &Path, dest: &Path, source_format: &str) -> AppResult<()> {
+        (**self).convert(source, dest, source_format)
+    }
 }
 
 /// Fallback for source formats no production backend handles yet: fail
@@ -582,19 +589,31 @@ fn run_conversion_with<R: tauri::Runtime>(
     Ok(())
 }
 
-fn run_conversion(app: &AppHandle, book_id: &str) -> AppResult<()> {
-    run_conversion_with(app, book_id, production_converter())
+fn queue_book_conversion_with<R: tauri::Runtime, C: Converter + 'static>(
+    app: AppHandle<R>,
+    book_id: String,
+    priority: Priority,
+    converter: C,
+) -> Submitted {
+    let jobs = app.state::<BackgroundJobs>().inner().clone();
+    let id = book_id.clone();
+    jobs.submit(JobKind::Conversion, &id, priority, move || {
+        if let Err(error) = run_conversion_with(&app, &book_id, &converter) {
+            log::warn!("conversion task failed for {book_id}: {error}");
+        }
+    })
 }
 
-pub fn schedule_book_conversion(app: AppHandle, book_id: String) {
-    let thread_name = format!("convert-{}", &book_id[..book_id.len().min(8)]);
-    let _ = std::thread::Builder::new()
-        .name(thread_name)
-        .spawn(move || {
-            if let Err(error) = run_conversion(&app, &book_id) {
-                log::warn!("conversion task failed for {book_id}: {error}");
-            }
-        });
+fn queue_book_conversion<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    book_id: String,
+    priority: Priority,
+) -> Submitted {
+    queue_book_conversion_with(app, book_id, priority, production_converter())
+}
+
+pub fn schedule_book_conversion<R: tauri::Runtime>(app: AppHandle<R>, book_id: String) {
+    queue_book_conversion(app, book_id, Priority::Batch);
 }
 
 fn pending_conversion_book_ids(db: &Db, recover_interrupted: bool) -> AppResult<Vec<String>> {
@@ -639,34 +658,43 @@ pub(crate) fn conversion_book_ids(db: &Db) -> AppResult<Vec<String>> {
     Ok(book_ids)
 }
 
-fn schedule_pending_book_conversions_inner(app: AppHandle, recover_interrupted: bool) {
+fn schedule_pending_book_conversions_with<R: tauri::Runtime, C: Converter + Clone + 'static>(
+    app: AppHandle<R>,
+    recover_interrupted: bool,
+    converter: C,
+) {
     let db = app.state::<Db>();
     match pending_conversion_book_ids(&db, recover_interrupted) {
         Ok(book_ids) => {
             for book_id in book_ids {
-                schedule_book_conversion(app.clone(), book_id);
+                queue_book_conversion_with(
+                    app.clone(),
+                    book_id,
+                    Priority::Batch,
+                    converter.clone(),
+                );
             }
         }
         Err(error) => log::warn!("conversion startup scan failed: {error}"),
     }
 }
 
-pub fn resume_interrupted_book_conversions(app: AppHandle) {
-    schedule_pending_book_conversions_inner(app, true);
+pub fn resume_interrupted_book_conversions<R: tauri::Runtime>(app: AppHandle<R>) {
+    schedule_pending_book_conversions_with(app, true, production_converter());
 }
 
-pub fn schedule_pending_book_conversions(app: AppHandle) {
-    schedule_pending_book_conversions_inner(app, false);
+pub fn schedule_pending_book_conversions<R: tauri::Runtime>(app: AppHandle<R>) {
+    schedule_pending_book_conversions_with(app, false, production_converter());
 }
 
 /// Reader-side: return the local converted EPUB path, kicking preparation if
 /// needed. Mirrors `get_text_book_document`'s state handling.
 #[tauri::command]
-pub fn get_converted_book_path(
+pub fn get_converted_book_path<R: tauri::Runtime>(
     book_id: String,
     db: State<'_, Db>,
     local_dir: State<'_, LocalDir>,
-    app: AppHandle,
+    app: AppHandle<R>,
 ) -> AppResult<String> {
     crate::sync::validation::validate_entity_id(&book_id)?;
     let state: (String, Option<String>) = {
@@ -688,13 +716,13 @@ pub fn get_converted_book_path(
             } else {
                 // Artifact vanished; re-run and report pending.
                 if transition_conversion_state(&db, &book_id, "ready", "pending", None)? {
-                    schedule_book_conversion(app, book_id);
+                    queue_book_conversion(app, book_id, Priority::Waiting);
                 }
                 Err(AppError::Other("CONVERSION_PENDING".to_string()))
             }
         }
         "pending" => {
-            schedule_book_conversion(app, book_id);
+            queue_book_conversion(app, book_id, Priority::Waiting);
             Err(AppError::Other("CONVERSION_PENDING".to_string()))
         }
         "preparing" => Err(AppError::Other("CONVERSION_PENDING".to_string())),
@@ -707,18 +735,40 @@ pub fn get_converted_book_path(
 }
 
 #[tauri::command]
-pub fn retry_book_conversion(book_id: String, db: State<'_, Db>, app: AppHandle) -> AppResult<()> {
+pub fn retry_book_conversion<R: tauri::Runtime>(
+    book_id: String,
+    db: State<'_, Db>,
+    app: AppHandle<R>,
+) -> AppResult<()> {
     crate::sync::validation::validate_entity_id(&book_id)?;
     convert_again(&db, &app, &book_id)?;
     Ok(())
 }
 
 /// Queues a failed conversion again. Returns whether it was failed.
-pub(super) fn convert_again(db: &Db, app: &AppHandle, book_id: &str) -> AppResult<bool> {
+pub(super) fn convert_again<R: tauri::Runtime>(
+    db: &Db,
+    app: &AppHandle<R>,
+    book_id: &str,
+) -> AppResult<bool> {
+    convert_again_with(db, app, book_id, production_converter())
+}
+
+fn convert_again_with<R: tauri::Runtime, C: Converter + 'static>(
+    db: &Db,
+    app: &AppHandle<R>,
+    book_id: &str,
+    converter: C,
+) -> AppResult<bool> {
     let again = transition_conversion_state(db, book_id, "failed", "pending", None)?;
     if again {
         emit_conversion_changed(app, book_id, "pending");
-        schedule_book_conversion(app.clone(), book_id.to_string());
+        queue_book_conversion_with(
+            app.clone(),
+            book_id.to_string(),
+            Priority::Waiting,
+            converter,
+        );
     }
     Ok(again)
 }
@@ -1149,5 +1199,409 @@ mod tests {
         .convert(Path::new("/src"), &dest, "mobi")
         .unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"PK\x03\x04epub");
+    }
+
+    type PrepEvents = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    fn mock_conversion_app(
+        db: &Db,
+        max_running: usize,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        BackgroundJobs,
+        PrepEvents,
+    ) {
+        use tauri::Listener;
+        let local_dir = db.local_data_dir().unwrap();
+        let jobs = BackgroundJobs::new(max_running);
+        let app = tauri::test::mock_app();
+        assert!(app.manage(db.clone()));
+        assert!(app.manage(crate::LocalDir(local_dir)));
+        assert!(app.manage(jobs.clone()));
+        let events: PrepEvents = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = std::sync::Arc::clone(&events);
+        app.listen("book-preparation-changed", move |event| {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                if let (Some(book_id), Some(state)) =
+                    (value["book_id"].as_str(), value["state"].as_str())
+                {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push((book_id.to_string(), state.to_string()));
+                }
+            }
+        });
+        (app, jobs, events)
+    }
+
+    fn write_source_blob(dir: &Path, id: &str) {
+        let path = dir.join("books").join(format!("{id}.azw3"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("source-{id}")).unwrap();
+    }
+
+    fn book_prep_state(db: &Db, id: &str) -> (String, Option<String>) {
+        db.reader()
+            .query_row(
+                "SELECT preparation_state, preparation_error FROM books WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[derive(Clone)]
+    struct TrackingConverter {
+        active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        order: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        delay: Duration,
+    }
+
+    impl Converter for TrackingConverter {
+        fn convert(&self, source: &Path, dest: &Path, _source_format: &str) -> AppResult<()> {
+            use std::sync::atomic::Ordering;
+            assert!(
+                crate::background_jobs::on_worker_thread(),
+                "conversion must run on a BackgroundJobs worker"
+            );
+            let running = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(running, Ordering::SeqCst);
+            let id = source.file_stem().unwrap().to_string_lossy().into_owned();
+            self.order.lock().unwrap().push(id);
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            fs::write(dest, b"PK\x03\x04epub")?;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct FailingConverter {
+        message: String,
+    }
+
+    impl Converter for FailingConverter {
+        fn convert(&self, _source: &Path, _dest: &Path, _source_format: &str) -> AppResult<()> {
+            Err(AppError::Other(self.message.clone()))
+        }
+    }
+
+    #[test]
+    fn queued_conversions_respect_background_jobs_concurrency_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (dir, db) = setup();
+        let (app, jobs, events) = mock_conversion_app(&db, 2);
+        let ids: Vec<String> = (0..6).map(|i| format!("c{i}")).collect();
+        for id in &ids {
+            insert_conversion_book(&db, id, "pending", "hash");
+            write_source_blob(dir.path(), id);
+        }
+
+        let converter = TrackingConverter {
+            active: std::sync::Arc::new(AtomicUsize::new(0)),
+            peak: std::sync::Arc::new(AtomicUsize::new(0)),
+            order: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delay: Duration::from_millis(15),
+        };
+        schedule_pending_book_conversions_with(app.handle().clone(), false, converter.clone());
+        jobs.wait_idle();
+
+        assert_eq!(converter.peak.load(Ordering::SeqCst), 2);
+        let local_dir = db.local_data_dir().unwrap();
+        let recorded = events.lock().unwrap().clone();
+        for id in &ids {
+            assert_eq!(book_prep_state(&db, id), ("ready".to_string(), None));
+            assert!(converted_artifact_exists(&local_dir, id));
+            let states: Vec<&str> = recorded
+                .iter()
+                .filter(|(b, _)| b == id)
+                .map(|(_, s)| s.as_str())
+                .collect();
+            assert_eq!(states, ["preparing", "ready"], "events for {id}");
+        }
+    }
+
+    #[test]
+    fn waiting_conversion_promotes_queued_batch_job_ahead_of_queue() {
+        use std::sync::{atomic::AtomicUsize, mpsc, Arc, Condvar, Mutex};
+        let (dir, db) = setup();
+        let (app, jobs, _events) = mock_conversion_app(&db, 1);
+        for id in ["c1", "c2", "c3"] {
+            insert_conversion_book(&db, id, "pending", "hash");
+            write_source_blob(dir.path(), id);
+        }
+
+        // Hold the sole worker with an Index job to prove Conversion shares the queue.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        {
+            let gate = Arc::clone(&gate);
+            jobs.submit(JobKind::Index, "blocker", Priority::Batch, move || {
+                started_tx.send(()).unwrap();
+                let mut open = gate.0.lock().unwrap();
+                while !*open {
+                    open = gate.1.wait(open).unwrap();
+                }
+            });
+        }
+        started_rx.recv().unwrap();
+
+        let converter = TrackingConverter {
+            active: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+            order: Arc::new(Mutex::new(Vec::new())),
+            delay: Duration::ZERO,
+        };
+        schedule_pending_book_conversions_with(app.handle().clone(), false, converter.clone());
+        assert_eq!(jobs.queued(), 3);
+
+        // Reader requesting c3 promotes its queued batch job without duplicating it.
+        let err = get_converted_book_path(
+            "c3".to_string(),
+            app.state::<Db>(),
+            app.state::<LocalDir>(),
+            app.handle().clone(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "CONVERSION_PENDING");
+        assert_eq!(jobs.queued(), 3);
+
+        // Repeated poll for c3 while still queued is deduplicated.
+        let err = get_converted_book_path(
+            "c3".to_string(),
+            app.state::<Db>(),
+            app.state::<LocalDir>(),
+            app.handle().clone(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "CONVERSION_PENDING");
+        assert_eq!(jobs.queued(), 3);
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        jobs.wait_idle();
+
+        let order = converter.order.lock().unwrap().clone();
+        assert_eq!(order, ["c3", "c1", "c2"]);
+        let path = get_converted_book_path(
+            "c3".to_string(),
+            app.state::<Db>(),
+            app.state::<LocalDir>(),
+            app.handle().clone(),
+        )
+        .unwrap();
+        assert!(Path::new(&path).is_file());
+    }
+
+    #[test]
+    fn resume_interrupted_conversions_recovers_preparing_and_pending_via_queue() {
+        use std::sync::{atomic::AtomicUsize, Arc, Mutex};
+        let (dir, db) = setup();
+        let (app, jobs, events) = mock_conversion_app(&db, 2);
+        let local_dir = db.local_data_dir().unwrap();
+
+        // 1. Interrupted mid-flight with an orphaned temp sidecar.
+        insert_conversion_book(&db, "interrupted", "preparing", "h1");
+        write_source_blob(dir.path(), "interrupted");
+        let interrupted_dest = converted_document_path(&local_dir, "interrupted");
+        let orphaned_tmp = converted_temporary_path(&interrupted_dest).unwrap();
+        fs::create_dir_all(orphaned_tmp.parent().unwrap()).unwrap();
+        fs::write(&orphaned_tmp, b"partial").unwrap();
+
+        // 2. Queued before exit (left in pending).
+        insert_conversion_book(&db, "queued", "pending", "h2");
+        write_source_blob(dir.path(), "queued");
+
+        // 3. Interrupted after writing final artifact, before DB flip to ready.
+        insert_conversion_book(&db, "written", "preparing", "h3");
+        write_source_blob(dir.path(), "written");
+        let written_dest = converted_document_path(&local_dir, "written");
+        fs::create_dir_all(written_dest.parent().unwrap()).unwrap();
+        fs::write(&written_dest, b"PK\x03\x04existing-epub").unwrap();
+
+        let converter = TrackingConverter {
+            active: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+            order: Arc::new(Mutex::new(Vec::new())),
+            delay: Duration::ZERO,
+        };
+        schedule_pending_book_conversions_with(app.handle().clone(), true, converter.clone());
+        jobs.wait_idle();
+
+        for id in ["interrupted", "queued", "written"] {
+            assert_eq!(book_prep_state(&db, id), ("ready".to_string(), None));
+            assert!(converted_artifact_exists(&local_dir, id));
+        }
+        assert!(!orphaned_tmp.exists(), "orphaned tmp sidecar swept");
+        assert_eq!(
+            fs::read(&written_dest).unwrap(),
+            b"PK\x03\x04existing-epub",
+            "existing artifact reused without re-converting"
+        );
+        let mut converted = converter.order.lock().unwrap().clone();
+        converted.sort();
+        assert_eq!(converted, ["interrupted", "queued"]);
+
+        let recorded = events.lock().unwrap().clone();
+        for id in ["interrupted", "queued", "written"] {
+            let states: Vec<&str> = recorded
+                .iter()
+                .filter(|(b, _)| b == id)
+                .map(|(_, s)| s.as_str())
+                .collect();
+            assert_eq!(states, ["preparing", "ready"], "events for {id}");
+        }
+    }
+
+    #[test]
+    fn conversion_failure_and_retry_paths_emit_events_and_recover() {
+        let (dir, db) = setup();
+        let (app, jobs, events) = mock_conversion_app(&db, 2);
+        let local_dir = db.local_data_dir().unwrap();
+
+        insert_conversion_book(&db, "fail-tool", "pending", "h1");
+        write_source_blob(dir.path(), "fail-tool");
+        insert_conversion_book(&db, "missing-src", "pending", "h2");
+
+        queue_book_conversion_with(
+            app.handle().clone(),
+            "fail-tool".to_string(),
+            Priority::Batch,
+            FailingConverter {
+                message: "CONVERSION_TOOL_FAILED:boom".to_string(),
+            },
+        );
+        queue_book_conversion_with(
+            app.handle().clone(),
+            "missing-src".to_string(),
+            Priority::Batch,
+            FakeConverter {
+                bytes: b"PK\x03\x04epub".to_vec(),
+            },
+        );
+        jobs.wait_idle();
+
+        assert_eq!(
+            book_prep_state(&db, "fail-tool"),
+            (
+                "failed".to_string(),
+                Some("CONVERSION_TOOL_FAILED:boom".to_string())
+            )
+        );
+        assert_eq!(
+            book_prep_state(&db, "missing-src"),
+            ("failed".to_string(), Some("SOURCE_UNAVAILABLE".to_string()))
+        );
+        let err = get_converted_book_path(
+            "fail-tool".to_string(),
+            app.state::<Db>(),
+            app.state::<LocalDir>(),
+            app.handle().clone(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "CONVERSION_FAILED:CONVERSION_TOOL_FAILED:boom"
+        );
+
+        // Retry failed conversion via queue; must emit pending → preparing → ready.
+        assert!(convert_again_with(
+            &db,
+            app.handle(),
+            "fail-tool",
+            FakeConverter {
+                bytes: b"PK\x03\x04recovered".to_vec(),
+            },
+        )
+        .unwrap());
+        jobs.wait_idle();
+
+        assert_eq!(
+            book_prep_state(&db, "fail-tool"),
+            ("ready".to_string(), None)
+        );
+        assert!(converted_artifact_exists(&local_dir, "fail-tool"));
+        assert!(!convert_again_with(
+            &db,
+            app.handle(),
+            "fail-tool",
+            FakeConverter {
+                bytes: b"unused".to_vec(),
+            },
+        )
+        .unwrap());
+
+        let recorded = events.lock().unwrap().clone();
+        let fail_tool_states: Vec<&str> = recorded
+            .iter()
+            .filter(|(b, _)| b == "fail-tool")
+            .map(|(_, s)| s.as_str())
+            .collect();
+        assert_eq!(
+            fail_tool_states,
+            ["preparing", "failed", "pending", "preparing", "ready"]
+        );
+        let missing_states: Vec<&str> = recorded
+            .iter()
+            .filter(|(b, _)| b == "missing-src")
+            .map(|(_, s)| s.as_str())
+            .collect();
+        assert_eq!(missing_states, ["preparing", "failed"]);
+    }
+
+    #[test]
+    fn deleted_conversion_book_while_queued_is_silently_skipped() {
+        use std::sync::{atomic::AtomicUsize, mpsc, Arc, Condvar, Mutex};
+        let (dir, db) = setup();
+        let (app, jobs, events) = mock_conversion_app(&db, 1);
+        insert_conversion_book(&db, "gone", "pending", "h1");
+        write_source_blob(dir.path(), "gone");
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        {
+            let gate = Arc::clone(&gate);
+            jobs.submit(JobKind::Index, "blocker", Priority::Batch, move || {
+                started_tx.send(()).unwrap();
+                let mut open = gate.0.lock().unwrap();
+                while !*open {
+                    open = gate.1.wait(open).unwrap();
+                }
+            });
+        }
+        started_rx.recv().unwrap();
+
+        let converter = TrackingConverter {
+            active: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+            order: Arc::new(Mutex::new(Vec::new())),
+            delay: Duration::ZERO,
+        };
+        queue_book_conversion_with(
+            app.handle().clone(),
+            "gone".to_string(),
+            Priority::Batch,
+            converter.clone(),
+        );
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM books WHERE id = 'gone'", [])
+            .unwrap();
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        jobs.wait_idle();
+
+        assert!(converter.order.lock().unwrap().is_empty());
+        assert!(events.lock().unwrap().is_empty());
+        assert!(!converted_artifact_exists(
+            &db.local_data_dir().unwrap(),
+            "gone"
+        ));
     }
 }

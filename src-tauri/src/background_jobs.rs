@@ -1,11 +1,11 @@
 //! One queue for the heavy per-book work that runs behind the reader.
 //!
-//! A batch import used to start a local index build and a difficulty count for
-//! every book at once: fifty books were a hundred threads taking turns on the
-//! one write connection and the four read connections, and on the CPU the
-//! reader needs to paint. Here at most [`max_running`] jobs run at a time and
-//! the rest wait as plain data — a queued job holds no thread and no database
-//! connection.
+//! A batch import used to start a local index build, a difficulty count, and a
+//! conversion or text preparation for every book at once: fifty books were a
+//! hundred threads taking turns on the one write connection and the four read
+//! connections, and on the CPU the reader needs to paint. Here at most
+//! [`max_running`] jobs run at a time and the rest wait as plain data — a
+//! queued job holds no thread and no database connection.
 //!
 //! Two tiers. [`Priority::Waiting`] is work someone is looking at right now
 //! (the chat or X-ray found the index missing; the reader pressed "recompute");
@@ -20,7 +20,8 @@
 //!
 //! Exit leaves nothing half-done in the database: queued jobs just vanish with
 //! the process. Callers that mark a book before queueing it (difficulty's
-//! `'running'` row) re-queue those books on the next launch.
+//! `'running'` row, conversion and text preparation's `'pending'` /
+//! `'preparing'` rows) re-queue those books on the next launch.
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
@@ -51,6 +52,10 @@ pub enum JobKind {
     ForcedIndex,
     /// Book difficulty and word counts (`commands::book_difficulty`).
     Difficulty,
+    /// Source-format to EPUB conversion (`commands::books::convert_prepare`).
+    Conversion,
+    /// TXT/Markdown/HTML reader document preparation (`commands::books::text_prepare`).
+    TextPrepare,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -528,5 +533,101 @@ mod tests {
         });
         jobs.wait_idle();
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn conversion_and_text_prepare_share_the_concurrency_limit_with_other_kinds() {
+        let jobs = BackgroundJobs::new(2);
+        let now = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let threads = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        for book in 0..10 {
+            for kind in [
+                JobKind::Index,
+                JobKind::Difficulty,
+                JobKind::Conversion,
+                JobKind::TextPrepare,
+            ] {
+                let (now, peak, done, threads) = (
+                    Arc::clone(&now),
+                    Arc::clone(&peak),
+                    Arc::clone(&done),
+                    Arc::clone(&threads),
+                );
+                jobs.submit(kind, &format!("book-{book}"), Priority::Batch, move || {
+                    let running = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(running, Ordering::SeqCst);
+                    threads.lock().unwrap().insert(std::thread::current().id());
+                    std::thread::sleep(Duration::from_micros(300));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    done.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        }
+        jobs.wait_idle();
+        assert_eq!(done.load(Ordering::SeqCst), 40);
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert!(threads.lock().unwrap().len() <= 2);
+    }
+
+    #[test]
+    fn conversion_and_text_prepare_dedupe_and_promote_independently() {
+        let jobs = BackgroundJobs::new(1);
+        let (gate, open) = gate();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (order_tx, order_rx) = mpsc::channel::<String>();
+        {
+            let gate = Arc::clone(&gate);
+            jobs.submit(JobKind::Index, "busy", Priority::Batch, move || {
+                started_tx.send(()).unwrap();
+                wait_gate(&gate);
+            });
+        }
+        started_rx.recv().unwrap();
+
+        // Earlier batch work that waiting jobs should overtake.
+        {
+            let tx = order_tx.clone();
+            assert_eq!(
+                jobs.submit(JobKind::Conversion, "earlier", Priority::Batch, move || {
+                    tx.send("earlier".into()).unwrap();
+                }),
+                Submitted::Queued
+            );
+        }
+        // Conversion and TextPrepare for the same book do not collide, each
+        // dedupes within its own kind, and Waiting promotes it ahead of batch.
+        for (kind, label) in [
+            (JobKind::Conversion, "conv"),
+            (JobKind::TextPrepare, "text"),
+        ] {
+            let tx = order_tx.clone();
+            assert_eq!(
+                jobs.submit(kind, "book", Priority::Batch, move || {
+                    tx.send(label.into()).unwrap();
+                }),
+                Submitted::Queued
+            );
+            assert_eq!(
+                jobs.submit(kind, "book", Priority::Batch, || panic!("deduped")),
+                Submitted::AlreadyQueued
+            );
+            assert_eq!(
+                jobs.submit(kind, "book", Priority::Waiting, || panic!("promoted")),
+                Submitted::Promoted
+            );
+            assert_eq!(
+                jobs.submit(kind, "book", Priority::Waiting, || panic!("deduped")),
+                Submitted::AlreadyQueued
+            );
+        }
+        assert_eq!(jobs.queued(), 3);
+
+        open();
+        jobs.wait_idle();
+        drop(order_tx);
+        let order: Vec<String> = order_rx.iter().collect();
+        assert_eq!(order, ["conv", "text", "earlier"]);
     }
 }
