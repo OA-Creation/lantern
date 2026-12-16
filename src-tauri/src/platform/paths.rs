@@ -4,7 +4,7 @@
 //! Tauri entirely (`lantern mcp`), so they are computed from the environment
 //! rather than asked of Tauri's path resolver.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// The bundle identifier this build should use for OS-scoped paths
 /// (logs, app_data). Adds the `-dev` suffix in debug builds so a
@@ -139,24 +139,375 @@ fn xdg_data_home() -> PathBuf {
 pub fn resolve_app_data_dir() -> PathBuf {
     let identifier = bundle_identifier_for_build();
 
-    #[cfg(target_vendor = "apple")]
-    {
-        env_dir("HOME")
-            .join("Library/Application Support")
-            .join(identifier)
+    let dir = {
+        #[cfg(target_vendor = "apple")]
+        {
+            env_dir("HOME")
+                .join("Library/Application Support")
+                .join(identifier)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            env_dir("APPDATA").join(identifier)
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = identifier;
+            android_data_dir()
+        }
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        {
+            xdg_data_home().join(identifier)
+        }
+    };
+
+    assert_not_real_user_data_dir(&dir);
+    dir
+}
+
+/// Real-user data root guarded during test runs.
+#[derive(Debug, Clone)]
+struct GuardedRoot {
+    path: PathBuf,
+    is_dev: bool,
+}
+
+fn env_truthy(key: &str) -> bool {
+    std::env::var(key)
+        .map(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty() && !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false")
+        })
+        .unwrap_or(false)
+}
+
+/// Whether this process is executing tests and must refuse real user data paths.
+///
+/// Always `false` in release builds without `cfg(test)`, so production
+/// binaries never run the guard or change behavior.
+fn is_test_environment() -> bool {
+    if cfg!(test) {
+        return true;
     }
+    if cfg!(debug_assertions) {
+        return env_truthy("LANTERN_TEST") || std::env::var_os("RUST_TEST_THREADS").is_some();
+    }
+    false
+}
+
+/// Ephemeral CI runners (e.g. Windows runners where `SHGetKnownFolderPath`
+/// ignores `APPDATA` or macOS `open -a` jobs) may opt in to using the runner's
+/// own `-dev` directory. Production identifiers are never allowed.
+fn allow_ephemeral_ci_dev_dir() -> bool {
+    env_truthy("LANTERN_E2E_ALLOW_RUNNER_DEV_DIR")
+        && (env_truthy("CI") || env_truthy("GITHUB_ACTIONS"))
+}
+
+/// Resolve the OS account's real home directory without being fooled by a
+/// test-overridden `HOME` environment variable.
+#[cfg(unix)]
+fn real_home_dir() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let uid = unsafe { libc::getuid() };
+    let mut buf = vec![0u8; 4096];
+    for _ in 0..4 {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd`, `buf`, and `result` are valid writable pointers of the
+        // sizes passed to `getpwuid_r`, which is thread-safe.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                break;
+            }
+            // SAFETY: `rc == 0` and `result` is non-null, so `pwd` was
+            // initialized and `pw_dir` points into `buf` (NUL-terminated).
+            let pwd = unsafe { pwd.assume_init() };
+            if !pwd.pw_dir.is_null() {
+                let cstr = unsafe { CStr::from_ptr(pwd.pw_dir) };
+                let bytes = cstr.to_bytes();
+                if !bytes.is_empty() {
+                    return Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+                }
+            }
+            break;
+        }
+        if rc == libc::ERANGE {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        break;
+    }
+
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| !is_under_temp_dir(home))
+}
+
+#[cfg(target_os = "windows")]
+fn real_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|home| !is_under_temp_dir(home))
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+fn real_home_dir() -> Option<PathBuf> {
+    None
+}
+
+fn is_under_temp_dir(path: &Path) -> bool {
+    let temp = std::env::temp_dir();
+    is_same_or_descendant(
+        path,
+        &temp,
+        cfg!(any(target_os = "macos", target_os = "windows")),
+    )
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(stripped) = out.strip_prefix("/private") {
+            let candidate = Path::new("/").join(stripped);
+            if matches!(
+                stripped.components().next(),
+                Some(Component::Normal(first)) if first == "Users" || first == "var" || first == "tmp"
+            ) {
+                return candidate;
+            }
+        }
+    }
+    out
+}
+
+fn component_eq(a: Component<'_>, b: Component<'_>, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return a == b;
+    }
+    match (a, b) {
+        (Component::Normal(x), Component::Normal(y)) => x
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&y.to_string_lossy()),
+        (Component::Prefix(x), Component::Prefix(y)) => x
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&y.as_os_str().to_string_lossy()),
+        _ => a == b,
+    }
+}
+
+fn is_same_or_descendant(candidate: &Path, root: &Path, case_insensitive: bool) -> bool {
+    let candidate = normalize_lexical(candidate);
+    let root = normalize_lexical(root);
+    let mut root_iter = root.components().peekable();
+    if root_iter.peek().is_none() {
+        return false;
+    }
+    let mut cand_iter = candidate.components();
+    for root_comp in root_iter {
+        let Some(cand_comp) = cand_iter.next() else {
+            return false;
+        };
+        if !component_eq(cand_comp, root_comp, case_insensitive) {
+            return false;
+        }
+    }
+    true
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if !parent.as_os_str().is_empty() {
+            if let Ok(mut canon) = std::fs::canonicalize(parent) {
+                for segment in tail.into_iter().rev() {
+                    canon.push(segment);
+                }
+                return Some(canon);
+            }
+        }
+        cursor = parent;
+    }
+    None
+}
+
+fn real_user_data_roots() -> Vec<GuardedRoot> {
+    let mut roots = Vec::new();
+    let app_names: [(&str, bool); 3] = [
+        ("com.klaragraff.lantern", false),
+        ("com.klaragraff.lantern-dev", true),
+        ("Lantern", false),
+    ];
+
+    #[cfg(target_os = "macos")]
+    if let Some(home) = real_home_dir() {
+        let library = home.join("Library");
+        for (name, is_dev) in app_names {
+            for parent in [
+                "Application Support",
+                "Caches",
+                "Containers",
+                "WebKit",
+                "Logs",
+                "Preferences",
+            ] {
+                roots.push(GuardedRoot {
+                    path: library.join(parent).join(name),
+                    is_dev,
+                });
+            }
+            roots.push(GuardedRoot {
+                path: library.join("Preferences").join(format!("{name}.plist")),
+                is_dev,
+            });
+        }
+        roots.push(GuardedRoot {
+            path: library
+                .join("Mobile Documents")
+                .join("iCloud~com~klaragraff~lantern"),
+            is_dev: false,
+        });
+    }
+
     #[cfg(target_os = "windows")]
     {
-        env_dir("APPDATA").join(identifier)
+        let mut bases = Vec::new();
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(dir) = std::env::var_os(key).map(PathBuf::from) {
+                if !is_under_temp_dir(&dir) {
+                    bases.push(dir);
+                }
+            }
+        }
+        if let Some(home) = real_home_dir() {
+            bases.push(home.join("AppData").join("Roaming"));
+            bases.push(home.join("AppData").join("Local"));
+        }
+        for base in bases {
+            for (name, is_dev) in app_names {
+                roots.push(GuardedRoot {
+                    path: base.join(name),
+                    is_dev,
+                });
+            }
+        }
     }
-    #[cfg(target_os = "android")]
-    {
-        let _ = identifier;
-        android_data_dir()
-    }
+
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     {
-        xdg_data_home().join(identifier)
+        let mut bases = Vec::new();
+        for key in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
+            if let Some(dir) = std::env::var_os(key).map(PathBuf::from) {
+                if !is_under_temp_dir(&dir) {
+                    bases.push(dir);
+                }
+            }
+        }
+        if let Some(home) = real_home_dir() {
+            bases.push(home.join(".local/share"));
+            bases.push(home.join(".config"));
+            bases.push(home.join(".cache"));
+        }
+        for base in bases {
+            for (name, is_dev) in app_names {
+                roots.push(GuardedRoot {
+                    path: base.join(name),
+                    is_dev,
+                });
+            }
+            roots.push(GuardedRoot {
+                path: base.join("lantern"),
+                is_dev: false,
+            });
+        }
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let _ = app_names;
+
+    roots
+}
+
+fn find_matching_root(
+    path: &Path,
+    roots: &[GuardedRoot],
+    allow_dev: bool,
+    case_insensitive: bool,
+) -> Option<PathBuf> {
+    let absolute = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut candidates = vec![normalize_lexical(&absolute)];
+    if let Some(canon) = canonicalize_existing_prefix(&absolute) {
+        candidates.push(normalize_lexical(&canon));
+    }
+    for candidate in &candidates {
+        for root in roots {
+            if root.is_dev && allow_dev {
+                continue;
+            }
+            if is_same_or_descendant(candidate, &root.path, case_insensitive) {
+                return Some(root.path.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Panic in test environments if `path` falls inside a real Lantern user data
+/// directory (app data, caches, logs, preferences, containers, WebKit, or
+/// iCloud sync folder). No-op in production release builds.
+pub fn assert_not_real_user_data_dir(path: &Path) {
+    if !is_test_environment() {
+        return;
+    }
+    let roots = real_user_data_roots();
+    let allow_dev = allow_ephemeral_ci_dev_dir();
+    let case_insensitive = cfg!(any(target_os = "macos", target_os = "windows"));
+    if let Some(matched) = find_matching_root(path, &roots, allow_dev, case_insensitive) {
+        panic!(
+            "Refusing to access real Lantern user data path during tests: {} (matched {}). \
+             Point tests at a temporary directory (tempfile::TempDir or isolated HOME) instead.",
+            path.display(),
+            matched.display(),
+        );
     }
 }
 
@@ -195,5 +546,142 @@ mod tests {
                 "debug build log dir {dir_str} leaks the prod identifier outside the -dev suffix",
             );
         }
+    }
+
+    #[test]
+    fn guard_matches_all_real_user_data_locations_and_allows_tempdirs() {
+        use super::{find_matching_root, GuardedRoot};
+        use std::path::Path;
+
+        let fake_home = Path::new("/Users/example");
+        let lib = fake_home.join("Library");
+        let roots = vec![
+            GuardedRoot {
+                path: lib.join("Application Support/com.klaragraff.lantern"),
+                is_dev: false,
+            },
+            GuardedRoot {
+                path: lib.join("Application Support/com.klaragraff.lantern-dev"),
+                is_dev: true,
+            },
+            GuardedRoot {
+                path: lib.join("Application Support/Lantern"),
+                is_dev: false,
+            },
+            GuardedRoot {
+                path: lib.join("Caches/com.klaragraff.lantern"),
+                is_dev: false,
+            },
+            GuardedRoot {
+                path: lib.join("Preferences/com.klaragraff.lantern.plist"),
+                is_dev: false,
+            },
+            GuardedRoot {
+                path: lib.join("Containers/com.klaragraff.lantern"),
+                is_dev: false,
+            },
+            GuardedRoot {
+                path: lib.join("WebKit/com.klaragraff.lantern"),
+                is_dev: false,
+            },
+            GuardedRoot {
+                path: lib.join("Logs/com.klaragraff.lantern"),
+                is_dev: false,
+            },
+            GuardedRoot {
+                path: lib.join("Mobile Documents/iCloud~com~klaragraff~lantern"),
+                is_dev: false,
+            },
+        ];
+
+        for forbidden in [
+            "/Users/example/Library/Application Support/com.klaragraff.lantern",
+            "/Users/example/Library/Application Support/com.klaragraff.lantern/lantern.db",
+            "/Users/example/Library/Application Support/com.klaragraff.lantern-dev/secrets.db",
+            "/Users/example/Library/Application Support/lantern/cache",
+            "/Users/example/Library/Application Support/../Application Support/com.klaragraff.lantern",
+            "/Users/example/Library/Caches/com.klaragraff.lantern/WebKit",
+            "/Users/example/Library/Preferences/com.klaragraff.lantern.plist",
+            "/Users/example/Library/Containers/com.klaragraff.lantern/Data",
+            "/Users/example/Library/WebKit/com.klaragraff.lantern/WebsiteData",
+            "/Users/example/Library/Logs/com.klaragraff.lantern/lantern.log",
+            "/Users/example/Library/Mobile Documents/iCloud~com~klaragraff~lantern/Documents",
+        ] {
+            assert!(
+                find_matching_root(Path::new(forbidden), &roots, false, true).is_some(),
+                "expected real user data path to be blocked: {forbidden}",
+            );
+        }
+
+        // Ephemeral CI dev opt-in only permits `-dev`, never production.
+        assert!(find_matching_root(
+            Path::new("/Users/example/Library/Application Support/com.klaragraff.lantern-dev"),
+            &roots,
+            true,
+            true,
+        )
+        .is_none());
+        assert!(find_matching_root(
+            Path::new("/Users/example/Library/Application Support/com.klaragraff.lantern"),
+            &roots,
+            true,
+            true,
+        )
+        .is_some());
+
+        // Temp dirs and unrelated paths are allowed.
+        for allowed in [
+            "/tmp/lantern-e2e/Library/Application Support/com.klaragraff.lantern-dev",
+            "/var/folders/aa/bb/T/.tmp123/Library/Application Support/com.klaragraff.lantern",
+            "/Users/example/Library/Application Support/com.klaragraff.lantern-unrelated",
+            "/Users/example/projects/lantern/src-tauri",
+        ] {
+            assert!(
+                find_matching_root(Path::new(allowed), &roots, false, true).is_none(),
+                "expected isolated path to be allowed: {allowed}",
+            );
+        }
+    }
+
+    #[test]
+    fn guard_allows_tempdir_in_db_and_secrets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let nested = dir
+            .path()
+            .join("Library/Application Support/com.klaragraff.lantern-dev");
+        super::assert_not_real_user_data_dir(&nested);
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[should_panic(expected = "Refusing to access real Lantern user data path")]
+    fn guard_panics_on_real_prod_app_data_dir() {
+        let root = super::real_user_data_roots()
+            .into_iter()
+            .find(|r| !r.is_dev)
+            .expect("host OS must expose at least one guarded production root");
+        super::assert_not_real_user_data_dir(&root.path.join("lantern.db"));
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[should_panic(expected = "Refusing to access real Lantern user data path")]
+    fn db_init_panics_on_real_user_data_dir() {
+        let root = super::real_user_data_roots()
+            .into_iter()
+            .find(|r| !r.is_dev)
+            .expect("host OS must expose at least one guarded production root");
+        let _ = crate::db::Db::init(&root.path);
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    #[should_panic(expected = "Refusing to access real Lantern user data path")]
+    fn secrets_init_panics_on_real_user_data_dir() {
+        let root = super::real_user_data_roots()
+            .into_iter()
+            .find(|r| !r.is_dev)
+            .expect("host OS must expose at least one guarded production root");
+        let _ = crate::secrets::Secrets::init(&root.path);
     }
 }

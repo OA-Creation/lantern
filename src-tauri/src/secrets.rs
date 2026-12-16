@@ -46,6 +46,7 @@ pub struct Secrets {
 
 impl Secrets {
     pub fn init(local_dir: &PathBuf) -> AppResult<Self> {
+        crate::platform::paths::assert_not_real_user_data_dir(local_dir);
         fs::create_dir_all(local_dir)?;
         let db_path = local_dir.join("secrets.db");
         Self::prepare_private_file(&db_path)?;

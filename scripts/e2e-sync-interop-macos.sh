@@ -22,19 +22,23 @@ TEST_BIN=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 EPUB=$(cd "$(dirname "$4")" && pwd)/$(basename "$4")
 mkdir -p "$5"
 OUT=$(cd "$5" && pwd)
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/test-data-guard.sh
+. "$ROOT/scripts/lib/test-data-guard.sh"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/lantern-interop.XXXXXX")
 FAKE_HOME="$WORK/home"
 SUPPORT="$FAKE_HOME/Library/Application Support"
 DATA="$SUPPORT/com.klaragraff.lantern-dev"
 LOG="$FAKE_HOME/Library/Logs/com.klaragraff.lantern-dev/lantern.log"
+lantern_assert_safe_test_path "$FAKE_HOME" "$DATA" "$LOG"
 mkdir -p "$SUPPORT"
 echo "e2e: work dir $WORK"
 
 launch() {
   local label=$1 before=0
   [ -f "$LOG" ] && before=$(grep -c "lantern start" "$LOG" || true)
-  HOME="$FAKE_HOME" "$APP_BIN" >"$WORK/app-$label.out" 2>&1 &
+  HOME="$FAKE_HOME" LANTERN_TEST=1 "$APP_BIN" >"$WORK/app-$label.out" 2>&1 &
   local pid=$!
   for _ in $(seq 1 120); do
     if [ -f "$LOG" ] && [ "$(grep -c "lantern start" "$LOG" || true)" -gt "$before" ]; then

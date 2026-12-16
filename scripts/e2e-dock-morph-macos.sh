@@ -22,11 +22,14 @@ EPUB=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 mkdir -p "$3"
 OUT=$(cd "$3" && pwd)
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/test-data-guard.sh
+. "$ROOT/scripts/lib/test-data-guard.sh"
 IDENTIFIER=com.klaragraff.lantern-dev
 AI_PORT=4891
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/lantern-dock.XXXXXX")
 HOME_DIR="$WORK/home"
 LOG="$HOME_DIR/Library/Logs/$IDENTIFIER/lantern.log"
+lantern_assert_safe_test_path "$HOME_DIR" "$HOME_DIR/Library/Application Support/$IDENTIFIER" "$LOG"
 mkdir -p "$HOME_DIR"
 
 node "$ROOT/scripts/e2e-fake-ai.mjs" "$AI_PORT" "$OUT/fake-ai-requests.log" >"$WORK/fake-ai.out" 2>&1 &
@@ -50,7 +53,7 @@ sqlite3 "$HOME_DIR/Library/Application Support/$IDENTIFIER/lantern.db" \
   "INSERT INTO settings (key, value, updated_at, updated_by_device) VALUES ('e2e_driver', 'dock-morph', 0, '')
    ON CONFLICT(key) DO UPDATE SET value = excluded.value"
 
-HOME="$HOME_DIR" "$APP_BIN" >"$WORK/app.out" 2>&1 &
+HOME="$HOME_DIR" LANTERN_TEST=1 "$APP_BIN" >"$WORK/app.out" 2>&1 &
 APP_PID=$!
 for _ in $(seq 1 120); do
   [ -f "$LOG" ] && grep -q "lantern start" "$LOG" && break

@@ -2,6 +2,7 @@ import { existsSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { assertSafeTestDataDir } from "./lib/test-data-guard.mjs";
 
 const ENV_VARS = [
   "CHROME_BIN",
@@ -294,6 +295,21 @@ export function findHeadlessChromium({
  */
 export function trackBrowserProcess(child) {
   if (!child) return child;
+  for (const arg of child.spawnargs ?? []) {
+    if (typeof arg === "string" && arg.startsWith("--user-data-dir=")) {
+      const userDataDir = arg.slice("--user-data-dir=".length);
+      try {
+        assertSafeTestDataDir(userDataDir, { label: "headless browser --user-data-dir" });
+      } catch (error) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        throw error;
+      }
+    }
+  }
   registerExitCleanup();
   activeBrowsers.add(child);
   child.once("exit", () => activeBrowsers.delete(child));
@@ -304,6 +320,9 @@ export function trackBrowserProcess(child) {
  * Terminate a headless browser child process cleanly and remove its temp profile.
  */
 export async function stopBrowserProcess(child, { profileDir = "", graceMs = 2_000 } = {}) {
+  if (profileDir) {
+    assertSafeTestDataDir(profileDir, { label: "headless browser profileDir" });
+  }
   if (child && child.exitCode === null && child.signalCode === null) {
     const exited = new Promise((resolve) => {
       const timer = setTimeout(resolve, graceMs);

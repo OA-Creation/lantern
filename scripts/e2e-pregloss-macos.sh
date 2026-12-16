@@ -34,12 +34,15 @@ OUT=$(cd "$4" && pwd)
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=e2e-ai-mode.sh
 . "$ROOT/scripts/e2e-ai-mode.sh"
+# shellcheck source=lib/test-data-guard.sh
+. "$ROOT/scripts/lib/test-data-guard.sh"
 e2e_ai_mode
 IDENTIFIER=com.klaragraff.lantern-dev
 AI_PORT=4891
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/lantern-pregloss.XXXXXX")
 HOME_DIR="$WORK/home"
 LOG="$HOME_DIR/Library/Logs/$IDENTIFIER/lantern.log"
+lantern_assert_safe_test_path "$HOME_DIR" "$HOME_DIR/Library/Application Support/$IDENTIFIER" "$LOG"
 mkdir -p "$HOME_DIR"
 
 e2e_ai_start "$ROOT" "$AI_PORT" "$OUT" "$WORK"
@@ -68,7 +71,7 @@ sqlite3 "$HOME_DIR/Library/Application Support/$IDENTIFIER/lantern.db" \
   "INSERT INTO settings (key, value, updated_at, updated_by_device) VALUES ('e2e_driver', 'pregloss', 0, '')
    ON CONFLICT(key) DO UPDATE SET value = excluded.value"
 
-HOME="$HOME_DIR" "$APP_BIN" >"$WORK/app.out" 2>&1 &
+HOME="$HOME_DIR" LANTERN_TEST=1 "$APP_BIN" >"$WORK/app.out" 2>&1 &
 APP_PID=$!
 for _ in $(seq 1 120); do
   [ -f "$LOG" ] && grep -q "lantern start" "$LOG" && break

@@ -16,6 +16,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
+import { assertSafeTestDataDir } from "./lib/test-data-guard.mjs";
 
 const [appBin, testBin, epub, outArg] = process.argv.slice(2).map((arg) => arg && resolve(arg));
 if (!outArg) {
@@ -30,10 +31,10 @@ const failures = [];
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 for (const image of ["lantern.exe", "msedgewebview2.exe"]) spawnSync("taskkill", ["/F", "/T", "/IM", image], { stdio: "ignore" });
-const dataDir = join(process.env.APPDATA, IDENTIFIER);
+const dataDir = assertSafeTestDataDir(join(process.env.APPDATA, IDENTIFIER), { allowRunnerDevDir: true, label: "e2e-pages dataDir" });
 rmSync(dataDir, { recursive: true, force: true });
 const seed = spawnSync(testBin, ["--ignored", "--exact", "--nocapture", "commands::books::mutate::cover_tests::e2e_image_phase"], {
-  env: { ...process.env, LANTERN_E2E_PHASE: "seed", LANTERN_E2E_DIR: dataDir, LANTERN_E2E_OUT: out, LANTERN_E2E_EPUB: epub },
+  env: { ...process.env, LANTERN_TEST: "1", LANTERN_E2E_ALLOW_RUNNER_DEV_DIR: "1", LANTERN_E2E_PHASE: "seed", LANTERN_E2E_DIR: dataDir, LANTERN_E2E_OUT: out, LANTERN_E2E_EPUB: epub },
   stdio: "inherit",
 });
 if (seed.status !== 0) throw new Error(`seeding failed (${seed.status})`);

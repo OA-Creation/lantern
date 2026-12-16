@@ -4,8 +4,8 @@ use tauri_plugin_opener::OpenerExt;
 use crate::commands::sync::{stop_for_reset, SyncState};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::sync::writer::SyncWriter;
 use crate::platform::paths::resolve_log_dir;
+use crate::sync::writer::SyncWriter;
 use crate::{reset, sync, LocalDir};
 
 const MAX_WEBVIEW_LOG_SCOPE_CHARS: usize = 96;
@@ -70,6 +70,7 @@ pub fn app_ready(app: AppHandle) -> AppResult<()> {
 #[tauri::command]
 pub fn reveal_logs(app: AppHandle) -> AppResult<()> {
     let log_dir = resolve_log_dir();
+    crate::platform::paths::assert_not_real_user_data_dir(&log_dir);
     app.opener()
         .open_path(log_dir.to_string_lossy(), None::<&str>)
         .map_err(|e| AppError::Other(format!("open log dir: {e}")))?;

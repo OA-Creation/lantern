@@ -18,17 +18,21 @@ set -euo pipefail
 APP_BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 mkdir -p "$2"
 OUT=$(cd "$2" && pwd)
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/test-data-guard.sh
+. "$ROOT/scripts/lib/test-data-guard.sh"
 IDENTIFIER=com.klaragraff.lantern-dev
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/lantern-zoom.XXXXXX")
 HOME_DIR="$WORK/home"
 LOG="$HOME_DIR/Library/Logs/$IDENTIFIER/lantern.log"
+lantern_assert_safe_test_path "$HOME_DIR" "$HOME_DIR/Library/Application Support/$IDENTIFIER" "$LOG"
 mkdir -p "$HOME_DIR"
 APP_PID=
 cleanup() { [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null || true; }
 trap cleanup EXIT
 
 sw_vers >"$OUT/os.txt"
-HOME="$HOME_DIR" LANTERN_E2E_WINDOW=1 "$APP_BIN" >"$WORK/app.out" 2>&1 &
+HOME="$HOME_DIR" LANTERN_TEST=1 LANTERN_E2E_WINDOW=1 "$APP_BIN" >"$WORK/app.out" 2>&1 &
 APP_PID=$!
 # No display or idle sleep while the app runs.
 caffeinate -di -w "$APP_PID" &

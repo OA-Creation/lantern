@@ -23,6 +23,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertSafeTestDataDir } from "./lib/test-data-guard.mjs";
 
 const [appBin, testBin, epub, outArg] = process.argv.slice(2).map((arg) => arg && resolve(arg));
 if (!outArg) {
@@ -113,7 +114,7 @@ $bmp.Save('${file.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::P
 }
 
 endApp();
-const dataDir = join(process.env.APPDATA, IDENTIFIER);
+const dataDir = assertSafeTestDataDir(join(process.env.APPDATA, IDENTIFIER), { allowRunnerDevDir: true, label: "e2e-dock-morph dataDir" });
 rmSync(dataDir, { recursive: true, force: true });
 const ai = spawn(process.execPath, [join(here, "e2e-fake-ai.mjs"), String(AI_PORT), join(out, "fake-ai-requests.log")], {
   stdio: "inherit",
@@ -123,7 +124,7 @@ const seeded = spawnSync(
   testBin,
   ["--ignored", "--exact", "--nocapture", "commands::ai::learning_card::tests::e2e_dock_morph_phase"],
   {
-    env: { ...process.env, LANTERN_E2E_DIR: dataDir, LANTERN_E2E_OUT: out, LANTERN_E2E_EPUB: epub, LANTERN_E2E_AI_URL: `http://127.0.0.1:${AI_PORT}` },
+    env: { ...process.env, LANTERN_TEST: "1", LANTERN_E2E_ALLOW_RUNNER_DEV_DIR: "1", LANTERN_E2E_DIR: dataDir, LANTERN_E2E_OUT: out, LANTERN_E2E_EPUB: epub, LANTERN_E2E_AI_URL: `http://127.0.0.1:${AI_PORT}` },
     stdio: "inherit",
   },
 );

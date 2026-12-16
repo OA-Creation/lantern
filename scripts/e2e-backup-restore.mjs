@@ -62,6 +62,8 @@ function phase(name) {
     {
       env: {
         ...process.env,
+        LANTERN_TEST: "1",
+        LANTERN_E2E_ALLOW_RUNNER_DEV_DIR: "1",
         LANTERN_E2E_PHASE: name,
         LANTERN_E2E_DIR: data,
         LANTERN_E2E_BACKUP: backup,

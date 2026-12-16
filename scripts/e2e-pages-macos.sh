@@ -19,9 +19,12 @@ EPUB=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 mkdir -p "$3"
 OUT=$(cd "$3" && pwd)
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/test-data-guard.sh
+. "$ROOT/scripts/lib/test-data-guard.sh"
 IDENTIFIER=com.klaragraff.lantern-dev
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/lantern-pages.XXXXXX")
 HOME_DIR="$WORK/home"
+lantern_assert_safe_test_path "$HOME_DIR" "$HOME_DIR/Library/Application Support/$IDENTIFIER" "$HOME_DIR/Library/Logs/$IDENTIFIER"
 FAILURES=0
 PID=
 
@@ -37,7 +40,7 @@ BOOK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[3]["title
 
 sw_vers >"$OUT/os.txt"
 LOG="$HOME_DIR/Library/Logs/$IDENTIFIER/lantern.log"
-HOME="$HOME_DIR" "$APP_BIN" >"$WORK/app.out" 2>&1 &
+HOME="$HOME_DIR" LANTERN_TEST=1 "$APP_BIN" >"$WORK/app.out" 2>&1 &
 PID=$!
 for _ in $(seq 1 120); do
   [ -f "$LOG" ] && grep -q "lantern start" "$LOG" && break

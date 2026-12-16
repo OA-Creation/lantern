@@ -72,7 +72,18 @@ function phase(name, extra = {}) {
   const result = spawnSync(
     testBin,
     ["--ignored", "--exact", "--nocapture", "commands::transfer::tests::e2e_sync_interop_phase"],
-    { env: { ...process.env, LANTERN_E2E_PHASE: name, LANTERN_E2E_DIR: data, LANTERN_E2E_EPUB: epub, ...extra }, stdio: "inherit" },
+    {
+      env: {
+        ...process.env,
+        LANTERN_TEST: "1",
+        LANTERN_E2E_ALLOW_RUNNER_DEV_DIR: "1",
+        LANTERN_E2E_PHASE: name,
+        LANTERN_E2E_DIR: data,
+        LANTERN_E2E_EPUB: epub,
+        ...extra,
+      },
+      stdio: "inherit",
+    },
   );
   if (result.status !== 0) fail(`phase ${name} failed (${result.status})`);
 }

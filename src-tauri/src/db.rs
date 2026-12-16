@@ -676,6 +676,7 @@ impl Db {
     /// command wrappers do, via `resolve_book_paths`). If a future
     /// tool needs binary blob resolution, this needs revisiting.
     pub fn open_readonly(db_path: &Path) -> AppResult<Self> {
+        crate::platform::paths::assert_not_real_user_data_dir(db_path);
         use rusqlite::OpenFlags;
         register_sqlite_vec();
         let conn = Connection::open_with_flags(
@@ -708,6 +709,7 @@ impl Db {
     /// `open_readonly`, the Tauri app owns schema evolution — this
     /// constructor just opens the existing file with write permission.
     pub fn open_readwrite(db_path: &Path) -> AppResult<Self> {
+        crate::platform::paths::assert_not_real_user_data_dir(db_path);
         use rusqlite::OpenFlags;
         register_sqlite_vec();
         let conn = Connection::open_with_flags(
@@ -749,6 +751,8 @@ impl Db {
     /// Returns `(db, needs_cover_backfill)`. The caller should run
     /// `backfill_cover_data` on a background thread when the flag is true.
     pub fn init_split(db_dir: &Path, data_dir: &Path) -> AppResult<(Self, bool)> {
+        crate::platform::paths::assert_not_real_user_data_dir(db_dir);
+        crate::platform::paths::assert_not_real_user_data_dir(data_dir);
         fs::create_dir_all(db_dir)?;
         fs::create_dir_all(data_dir)?;
         fs::create_dir_all(data_dir.join("books"))?;
