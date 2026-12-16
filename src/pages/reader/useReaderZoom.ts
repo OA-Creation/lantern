@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { claimZoomShortcuts } from "../../services/app-zoom";
+import { isNativeChromeActive, setPinchEnabled } from "../../services/native-ios-chrome/core";
 import { platform } from "../../services/platform";
 import type { FoliateView } from "./foliate-types";
 
@@ -8,6 +9,7 @@ export const PDF_MAX_ZOOM = 300;
 const VIEWPORT_MAX_SCALE_DIRECTIVE = "maximum-scale=1";
 const VIEWPORT_USER_SCALABLE_DIRECTIVE = "user-scalable=no";
 const LIGHTBOX_HOST_SELECTOR = "[data-lantern-lightbox='1']";
+const LIGHTBOX_MOUNT_SELECTOR = "[data-lantern-lightbox-host='1'], [data-lantern-lightbox='1']";
 
 interface ReaderZoomOptions {
   bookId: string | undefined;
@@ -50,6 +52,71 @@ export function shouldDisableWholePagePinch(
   isTouchDevice: boolean,
 ): boolean {
   return isTouchDevice && Boolean(bookFormat);
+}
+
+export function shouldAllowNativeIosPinch(input: {
+  bookFormat: string | undefined;
+  lightboxOpen: boolean;
+}): boolean {
+  if (input.lightboxOpen) return true;
+  return !isReflowableBookFormat(input.bookFormat);
+}
+
+export interface NativeIosPinchPolicyOptions {
+  bookFormat: string | undefined;
+  active?: boolean;
+  doc?: Document | null;
+  setPinch?: (enabled: boolean) => void;
+}
+
+/**
+ * Disables native `WKWebView.scrollView.pinchGestureRecognizer` on iOS while
+ * reading a reflowable book (EPUB/TXT), restoring it for PDFs, the image
+ * lightbox, or on reader exit. Completely inert on Android and desktop.
+ */
+export function bindNativeIosPinchPolicy({
+  bookFormat,
+  active = isNativeChromeActive(),
+  doc = typeof document !== "undefined" ? document : null,
+  setPinch = (enabled: boolean) => {
+    void setPinchEnabled(enabled);
+  },
+}: NativeIosPinchPolicyOptions): () => void {
+  if (!active || !bookFormat) return () => {};
+
+  let lastApplied: boolean | null = null;
+  const emit = (enabled: boolean) => {
+    if (lastApplied === enabled) return;
+    lastApplied = enabled;
+    setPinch(enabled);
+  };
+
+  if (!isReflowableBookFormat(bookFormat)) {
+    emit(true);
+    return () => {};
+  }
+
+  const sync = () => {
+    const lightboxOpen = Boolean(doc?.querySelector?.(LIGHTBOX_MOUNT_SELECTOR));
+    emit(shouldAllowNativeIosPinch({ bookFormat, lightboxOpen }));
+  };
+
+  sync();
+
+  let observer: MutationObserver | null = null;
+  if (doc?.body && typeof MutationObserver === "function") {
+    observer = new MutationObserver(sync);
+    observer.observe(doc.body, { childList: true, subtree: false });
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    observer?.disconnect();
+    observer = null;
+    emit(true);
+  };
 }
 
 /**
@@ -300,6 +367,10 @@ export function useReaderZoom({
     if (bookFormat !== "pdf") return;
     return claimZoomShortcuts();
   }, [bookFormat]);
+
+  // Native iOS WKWebView pinch gate: disable scrollView.pinchGestureRecognizer
+  // while reading reflowable books, restoring for PDFs, lightbox, or exit.
+  useEffect(() => bindNativeIosPinchPolicy({ bookFormat }), [bookFormat]);
 
   // Mobile / coarse-pointer whole-page pinch suppression while a book is open.
   // Reflowable books (EPUB/TXT) disable pinch zoom altogether (font size lives

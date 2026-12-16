@@ -22,6 +22,10 @@ import {
   Volume2,
 } from "../components/icons.ts";
 import BottomSheet from "../components/ui/BottomSheet";
+import {
+  shouldDismissSheetOnScrimEvent,
+  shouldShowSheetCloseShield,
+} from "../components/ui/bottom-sheet-drag";
 import { SheetHostContext } from "../components/ui/sheet-recede";
 import Button from "../components/ui/Button";
 import Toast from "../components/ui/Toast";
@@ -35,7 +39,7 @@ import {
   getReaderCapabilities,
   getReaderMeasure,
 } from "../components/reader-settings";
-import { prefersReducedMotion } from "../components/motion";
+import { motionDuration, prefersReducedMotion } from "../components/motion";
 import ReaderContextMenu from "../components/ReaderContextMenu";
 import OcrReaderHud from "../components/OcrReaderHud";
 import TranslationPopover from "../components/TranslationPopover";
@@ -188,7 +192,7 @@ import {
   type TapZone,
 } from "./reader/tap-zones";
 import { isNarrowNow, useIsNarrow } from "../hooks/useIsNarrow";
-import { isCoarsePointer } from "../hooks/useCoarsePointer";
+import { isCoarsePointer, useCoarsePointer } from "../hooks/useCoarsePointer";
 import type { PanelSelectionSource } from "../hooks/usePanelTextSelection";
 import {
   fileStatusExplainsFailure,
@@ -3786,25 +3790,15 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           }}
         />
       )}
-      {/* Invisible overlay to close popovers when clicking anywhere.
-          With native iOS Aa sheet (`largestUndimmedDetentIdentifier = .medium`),
-          consume touch taps on `click` so dismissing over visible prose never
-          falls through to word lookup. */}
-      {settingsOpen && (
-        <div
-          className="fixed inset-0 z-40"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            if (!useNativeReaderChrome) setSettingsOpen(false);
-          }}
-          onClick={useNativeReaderChrome ? (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            setSettingsOpen(false);
-          } : undefined}
-        />
-      )}
+      {/* Invisible overlay to close Aa settings when tapping outside.
+          On iOS native Aa sheet and coarse-pointer wide touch screens (e.g.
+          Android tablets), commit dismissal on `click` and keep a brief close
+          shield through the popover exit so taps never fall through to prose. */}
+      <ReaderSettingsScrim
+        open={settingsOpen}
+        nativeChrome={useNativeReaderChrome}
+        onDismiss={closeReaderSettings}
+      />
       {/* Header */}
       {/* Below the breakpoint this is the silent strip: 40pt, three controls,
           and a height the layout can count on. Its height is load-bearing —
@@ -6210,4 +6204,111 @@ const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
   ]);
 
   return null;
+});
+
+const ReaderSettingsScrim = memo(function ReaderSettingsScrim({
+  open,
+  nativeChrome,
+  onDismiss,
+}: {
+  open: boolean;
+  nativeChrome: boolean;
+  onDismiss: () => void;
+}) {
+  const coarsePointer = useCoarsePointer();
+  const commitOnClick = nativeChrome || coarsePointer;
+  const [present, setPresent] = useState(open);
+  if (open && !present) setPresent(true);
+  const [holding, setHolding] = useState(false);
+  const exitTimerRef = useRef<number | null>(null);
+  const holdTimerRef = useRef<number | null>(null);
+
+  const clearTimer = (ref: { current: number | null }) => {
+    if (ref.current !== null) {
+      window.clearTimeout(ref.current);
+      ref.current = null;
+    }
+  };
+  const clearAllTimers = useCallback(() => {
+    clearTimer(exitTimerRef);
+    clearTimer(holdTimerRef);
+  }, []);
+  const scheduleHoldRelease = useCallback((delayMs: number) => {
+    clearTimer(holdTimerRef);
+    holdTimerRef.current = window.setTimeout(() => {
+      holdTimerRef.current = null;
+      setHolding(false);
+    }, delayMs);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (open) {
+      clearAllTimers();
+      setHolding(false);
+      return;
+    }
+    if (!present) return;
+    if (!commitOnClick || prefersReducedMotion()) {
+      clearAllTimers();
+      setPresent(false);
+      return;
+    }
+    exitTimerRef.current = window.setTimeout(() => {
+      exitTimerRef.current = null;
+      setPresent(false);
+    }, motionDuration("exit"));
+    return () => clearTimer(exitTimerRef);
+  }, [open, present, commitOnClick, clearAllTimers]);
+
+  useEffect(() => clearAllTimers, [clearAllTimers]);
+
+  const closing = !open && present && !prefersReducedMotion();
+  const showCloseShield = shouldShowSheetCloseShield({
+    coarsePointer: commitOnClick,
+    closing,
+    shieldHolding: holding,
+  });
+  if (!open && !showCloseShield) return null;
+
+  const swallowingExit = !open;
+  const dismissOn = (phase: "pointerdown" | "click") =>
+    shouldDismissSheetOnScrimEvent({
+      phase,
+      coarsePointer: commitOnClick,
+      open,
+      onScrim: true,
+      startedInsideSheet: false,
+    });
+
+  return (
+    <div
+      aria-hidden={swallowingExit || undefined}
+      data-settings-close-shield={swallowingExit ? "" : undefined}
+      className={`fixed inset-0 z-40${commitOnClick ? " cursor-pointer" : ""}${swallowingExit ? " touch-none" : ""}`}
+      onTouchStart={swallowingExit ? (e) => e.stopPropagation() : undefined}
+      onTouchEnd={swallowingExit ? (e) => e.stopPropagation() : undefined}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (swallowingExit) {
+          setHolding(true);
+          scheduleHoldRelease(400);
+        } else if (dismissOn("pointerdown")) {
+          onDismiss();
+        }
+      }}
+      onPointerUp={swallowingExit ? (e) => { e.preventDefault(); e.stopPropagation(); scheduleHoldRelease(80); } : undefined}
+      onPointerCancel={swallowingExit ? (e) => { e.preventDefault(); e.stopPropagation(); scheduleHoldRelease(0); } : undefined}
+      onClick={swallowingExit ? (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        clearTimer(holdTimerRef);
+        setHolding(false);
+      } : commitOnClick ? (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (dismissOn("click")) onDismiss();
+      } : undefined}
+    />
+  );
 });

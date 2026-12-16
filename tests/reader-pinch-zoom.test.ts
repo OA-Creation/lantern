@@ -283,3 +283,188 @@ test("useReaderZoom never binds a non-passive document touchmove and commits PDF
   assert.doesNotMatch(moveMatch[1], /\bsetZoom\(/, "PDF touchmove must not call setZoom");
   assert.match(moveMatch[1], /schedulePreview\(\)/);
 });
+
+interface PinchInvokeCall {
+  cmd: string;
+  args: Record<string, unknown> | undefined;
+}
+
+async function loadUseReaderZoomForPlatform(platformId: "ios" | "android" | "macos") {
+  const invokeCalls: PinchInvokeCall[] = [];
+  const logKey = `__lanternPinchLog_${platformId}_${Math.random().toString(36).slice(2)}`;
+  (globalThis as Record<string, unknown>)[logKey] = invokeCalls;
+  const result = await build({
+    entryPoints: [path.join(REPO_ROOT, "src/pages/reader/useReaderZoom.ts")],
+    bundle: true, format: "esm", platform: "node", write: false,
+    plugins: [{
+      name: "stub-tauri-platform-and-core",
+      setup(b) {
+        b.onResolve({ filter: /^@tauri-apps\/plugin-os$/ }, (a) => ({ path: a.path, namespace: "stub-os" }));
+        b.onLoad({ filter: /.*/, namespace: "stub-os" }, () => ({
+          contents: `export const arch = () => "aarch64"; export const platform = () => ${JSON.stringify(platformId)};`,
+          loader: "js",
+        }));
+        b.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, (a) => ({ path: a.path, namespace: "stub-core" }));
+        b.onLoad({ filter: /.*/, namespace: "stub-core" }, () => ({
+          contents: `export async function invoke(cmd, args) { globalThis[${JSON.stringify(logKey)}].push({ cmd, args }); return null; }
+            export async function addPluginListener() { return { unregister: async () => {} }; }`,
+          loader: "js",
+        }));
+      },
+    }],
+  });
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text, "utf8").toString("base64")}`;
+  const mod = await import(dataUrl) as {
+    shouldAllowNativeIosPinch: (input: { bookFormat: string | undefined; lightboxOpen: boolean }) => boolean;
+    bindNativeIosPinchPolicy: (options: {
+      bookFormat: string | undefined; active?: boolean; doc?: Document | null; setPinch?: (enabled: boolean) => void;
+    }) => () => void;
+  };
+  return { mod, invokeCalls, cleanupLog: () => { delete (globalThis as Record<string, unknown>)[logKey]; } };
+}
+
+test("native iOS pinch policy disables on EPUB/TXT, restores on lightbox/PDF/exit, and deduplicates mutations", async () => {
+  const { mod, cleanupLog } = await loadUseReaderZoomForPlatform("ios");
+  let lightboxPresent = false;
+  const fakeDoc = {
+    body: {} as HTMLElement,
+    querySelector: (sel: string) => (lightboxPresent && sel.includes("data-lantern-lightbox") ? {} : null),
+  } as unknown as Document;
+  const obs: { cb: (() => void) | null; observeCount: number; disconnectCount: number } = { cb: null, observeCount: 0, disconnectCount: 0 };
+  const prevMO = globalThis.MutationObserver;
+  globalThis.MutationObserver = class {
+    constructor(cb: () => void) { obs.cb = cb; }
+    observe() { obs.observeCount += 1; }
+    disconnect() { obs.disconnectCount += 1; }
+  } as unknown as typeof MutationObserver;
+
+  try {
+    assert.equal(mod.shouldAllowNativeIosPinch({ bookFormat: "epub", lightboxOpen: false }), false);
+    assert.equal(mod.shouldAllowNativeIosPinch({ bookFormat: "txt", lightboxOpen: false }), false);
+    assert.equal(mod.shouldAllowNativeIosPinch({ bookFormat: "epub", lightboxOpen: true }), true);
+    assert.equal(mod.shouldAllowNativeIosPinch({ bookFormat: "pdf", lightboxOpen: false }), true);
+    assert.equal(mod.shouldAllowNativeIosPinch({ bookFormat: undefined, lightboxOpen: false }), true);
+
+    const calls: boolean[] = [];
+    const releaseEpub = mod.bindNativeIosPinchPolicy({ bookFormat: "epub", active: true, doc: fakeDoc, setPinch: (v) => calls.push(v) });
+    assert.deepEqual(calls, [false]);
+    assert.equal(obs.observeCount, 1);
+
+    obs.cb?.(); // unrelated body mutation: no-op
+    assert.deepEqual(calls, [false]);
+
+    lightboxPresent = true;
+    obs.cb?.();
+    assert.deepEqual(calls, [false, true]);
+
+    lightboxPresent = false;
+    obs.cb?.();
+    assert.deepEqual(calls, [false, true, false]);
+
+    releaseEpub();
+    releaseEpub(); // idempotent
+    assert.deepEqual(calls, [false, true, false, true]);
+    assert.equal(obs.disconnectCount, 1);
+
+    const txtCalls: boolean[] = [];
+    const releaseTxt = mod.bindNativeIosPinchPolicy({ bookFormat: "txt", active: true, doc: fakeDoc, setPinch: (v) => txtCalls.push(v) });
+    releaseTxt();
+    assert.deepEqual(txtCalls, [false, true]);
+
+    const pdfCalls: boolean[] = [];
+    const beforePdfObs = obs.observeCount;
+    mod.bindNativeIosPinchPolicy({ bookFormat: "pdf", active: true, doc: fakeDoc, setPinch: (v) => pdfCalls.push(v) })();
+    assert.deepEqual(pdfCalls, [true]);
+    assert.equal(obs.observeCount, beforePdfObs);
+
+    const noopCalls: boolean[] = [];
+    mod.bindNativeIosPinchPolicy({ bookFormat: undefined, active: true, doc: fakeDoc, setPinch: (v) => noopCalls.push(v) })();
+    mod.bindNativeIosPinchPolicy({ bookFormat: "epub", active: false, doc: fakeDoc, setPinch: (v) => noopCalls.push(v) })();
+    assert.deepEqual(noopCalls, []);
+  } finally {
+    globalThis.MutationObserver = prevMO;
+    cleanupLog();
+  }
+});
+
+test("bindNativeIosPinchPolicy invokes plugin:lantern-ios|set_pinch_enabled only on iOS Tauri and never on Android or desktop", async () => {
+  const prevWindow = globalThis.window;
+  const prevMO = globalThis.MutationObserver;
+  const obs: { cb: (() => void) | null } = { cb: null };
+  globalThis.MutationObserver = class {
+    constructor(cb: () => void) { obs.cb = cb; }
+    observe() {}
+    disconnect() {}
+  } as unknown as typeof MutationObserver;
+
+  let lightboxOpen = false;
+  const fakeDoc = {
+    body: {} as HTMLElement,
+    querySelector: (sel: string) => (lightboxOpen && sel.includes("data-lantern-lightbox") ? {} : null),
+  } as unknown as Document;
+
+  const iosEnv = await loadUseReaderZoomForPlatform("ios");
+  const androidEnv = await loadUseReaderZoomForPlatform("android");
+  const macEnv = await loadUseReaderZoomForPlatform("macos");
+
+  try {
+    (globalThis as unknown as { window: Record<string, unknown> }).window = {};
+    iosEnv.mod.bindNativeIosPinchPolicy({ bookFormat: "epub", doc: fakeDoc })();
+    assert.deepEqual(iosEnv.invokeCalls, []);
+
+    (globalThis as unknown as { window: Record<string, unknown> }).window = { __TAURI_INTERNALS__: {} };
+    const releaseIos = iosEnv.mod.bindNativeIosPinchPolicy({ bookFormat: "epub", doc: fakeDoc });
+    lightboxOpen = true; obs.cb?.();
+    lightboxOpen = false; obs.cb?.();
+    releaseIos();
+    iosEnv.mod.bindNativeIosPinchPolicy({ bookFormat: "pdf", doc: fakeDoc })();
+    await Promise.resolve();
+
+    assert.deepEqual(iosEnv.invokeCalls, [
+      { cmd: "plugin:lantern-ios|set_pinch_enabled", args: { enabled: false } },
+      { cmd: "plugin:lantern-ios|set_pinch_enabled", args: { enabled: true } },
+      { cmd: "plugin:lantern-ios|set_pinch_enabled", args: { enabled: false } },
+      { cmd: "plugin:lantern-ios|set_pinch_enabled", args: { enabled: true } },
+    ]);
+
+    for (const format of ["epub", "txt", "pdf"] as const) {
+      const releaseAndroid = androidEnv.mod.bindNativeIosPinchPolicy({ bookFormat: format, doc: fakeDoc });
+      lightboxOpen = true; obs.cb?.();
+      lightboxOpen = false; obs.cb?.();
+      releaseAndroid();
+      macEnv.mod.bindNativeIosPinchPolicy({ bookFormat: format, doc: fakeDoc })();
+    }
+    assert.deepEqual(androidEnv.invokeCalls, []);
+    assert.deepEqual(macEnv.invokeCalls, []);
+  } finally {
+    (globalThis as unknown as { window: unknown }).window = prevWindow;
+    globalThis.MutationObserver = prevMO;
+    iosEnv.cleanupLog();
+    androidEnv.cleanupLog();
+    macEnv.cleanupLog();
+  }
+});
+
+test("ReaderSettingsScrim commits on click and shields exit taps on Android tablets and iOS while preserving desktop pointerdown", async () => {
+  const { shouldDismissSheetOnScrimEvent, shouldShowSheetCloseShield } = await import(
+    "../src/components/ui/bottom-sheet-drag.ts"
+  );
+
+  assert.equal(shouldDismissSheetOnScrimEvent({ phase: "pointerdown", coarsePointer: true, open: true, onScrim: true, startedInsideSheet: false }), false);
+  assert.equal(shouldDismissSheetOnScrimEvent({ phase: "click", coarsePointer: true, open: true, onScrim: true, startedInsideSheet: false }), true);
+  assert.equal(shouldShowSheetCloseShield({ coarsePointer: true, closing: true, shieldHolding: false }), true);
+  assert.equal(shouldShowSheetCloseShield({ coarsePointer: true, closing: false, shieldHolding: true }), true);
+
+  assert.equal(shouldDismissSheetOnScrimEvent({ phase: "pointerdown", coarsePointer: false, open: true, onScrim: true, startedInsideSheet: false }), true);
+  assert.equal(shouldDismissSheetOnScrimEvent({ phase: "click", coarsePointer: false, open: true, onScrim: true, startedInsideSheet: false }), false);
+  assert.equal(shouldShowSheetCloseShield({ coarsePointer: false, closing: true, shieldHolding: false }), false);
+
+  const readerSrc = readFileSync(path.join(REPO_ROOT, "src/pages/Reader.tsx"), "utf8");
+  assert.match(readerSrc, /<ReaderSettingsScrim\s+open=\{settingsOpen\}\s+nativeChrome=\{useNativeReaderChrome\}\s+onDismiss=\{closeReaderSettings\}\s*\/>/);
+  assert.match(readerSrc, /const coarsePointer = useCoarsePointer\(\);/);
+  assert.match(readerSrc, /const commitOnClick = nativeChrome \|\| coarsePointer;/);
+  assert.match(readerSrc, /data-settings-close-shield=\{swallowingExit \? "" : undefined\}/);
+  assert.match(readerSrc, /motionDuration\("exit"\)/);
+  assert.match(readerSrc, /shouldDismissSheetOnScrimEvent\(/);
+  assert.match(readerSrc, /shouldShowSheetCloseShield\(/);
+});
