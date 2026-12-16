@@ -330,20 +330,130 @@
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       await sleep(1000);
 
-      // 4b. The raised chrome floats as capsules and a tray; the assistant
-      // rises in a bottom sheet, and dragging its grabber down puts it away.
-      // Afterwards the page must still turn — neither may keep the touches.
+      // 4b. The raised chrome floats over the page (native UIKit Liquid Glass
+      // top/bottom bars on iOS with native chrome, or Web glass-bar capsules
+      // otherwise); the assistant rises in a bottom sheet, and dragging its
+      // grabber down puts it away. Afterwards the page must still turn —
+      // neither may keep the touches.
       const labelled = (...labels) => [...document.querySelectorAll("button")].filter((el) => labels.includes(el.getAttribute("aria-label")));
       labelled("调出控件", "Show controls")[0]?.click();
-      await sleep(900);
-      const aiCapsule = labelled("讨论", "Discuss").find((el) => el.classList.contains("glass-bar"));
-      check("the raised chrome shows the floating capsules", Boolean(aiCapsule && getComputedStyle(aiCapsule).visibility !== "hidden" && !aiCapsule.closest("[inert]")), null);
-      await hold("reader-chrome");
-      aiCapsule?.click();
-      const sheet = await waitFor(() => document.querySelector('[data-sheet-detent][role="dialog"]'), "the assistant sheet", 8_000).catch(() => null);
-      await sleep(900);
-      check("the assistant opens as a half-height sheet", sheet?.getAttribute("data-sheet-detent") === "half"
-        && sheet.getBoundingClientRect().top > innerHeight * 0.3, sheet ? sheet.getBoundingClientRect().toJSON() : null);
+      let sheet = null;
+      if (hasNativeChrome) {
+        let raisedInspect = await inspectChrome();
+        const raiseDeadline = Date.now() + 6_000;
+        while (
+          Date.now() < raiseDeadline &&
+          !(
+            raisedInspect?.mode === "reader" &&
+            raisedInspect?.readerChromeVisible &&
+            raisedInspect?.readerTopBar?.visible &&
+            raisedInspect.readerTopBar.alpha > 0.95 &&
+            raisedInspect.readerTopBar.height > 0 &&
+            raisedInspect?.readerBottomBar?.visible &&
+            raisedInspect.readerBottomBar.alpha > 0.95 &&
+            raisedInspect.readerBottomBar.height > 0
+          )
+        ) {
+          await sleep(200);
+          raisedInspect = await inspectChrome();
+        }
+        report.notes.raisedReaderChrome = raisedInspect;
+        const hasReaderChromeModule = Boolean(raisedInspect?.loadedModules?.includes?.("NativeReaderChromeModule"));
+        const webRaisedChrome =
+          document.querySelector('[data-reader-chrome="narrow"]') ||
+          labelled("讨论", "Discuss").find((el) => el.classList.contains("glass-bar"));
+        const nonReaderHidden =
+          !raisedInspect?.tabBar?.visible &&
+          !raisedInspect?.navBar?.visible &&
+          !raisedInspect?.toolbar?.visible &&
+          !raisedInspect?.settingsNavBar?.visible &&
+          !raisedInspect?.ipadAccessory?.visible;
+        check(
+          "the raised native reader chrome shows top and bottom bars without web fallback",
+          Boolean(
+            hasReaderChromeModule &&
+            raisedInspect?.mode === "reader" &&
+            raisedInspect?.readerChromeVisible &&
+            raisedInspect?.readerTopBar?.visible &&
+            raisedInspect.readerTopBar.alpha > 0.95 &&
+            raisedInspect.readerTopBar.height > 0 &&
+            raisedInspect?.readerBottomBar?.visible &&
+            raisedInspect.readerBottomBar.alpha > 0.95 &&
+            raisedInspect.readerBottomBar.height > 0 &&
+            nonReaderHidden &&
+            raisedInspect?.readerZeroGlassEnforced === false &&
+            !webRaisedChrome,
+          ),
+          {
+            loadedModules: raisedInspect?.loadedModules ?? [],
+            mode: raisedInspect?.mode ?? null,
+            readerChromeVisible: raisedInspect?.readerChromeVisible ?? false,
+            readerTopBar: raisedInspect?.readerTopBar ?? null,
+            readerBottomBar: raisedInspect?.readerBottomBar ?? null,
+            readerZeroGlassEnforced: raisedInspect?.readerZeroGlassEnforced ?? null,
+            nonReaderHidden,
+            webRaisedChromePresent: Boolean(webRaisedChrome),
+          },
+        );
+        await hold("reader-chrome");
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        let dismissedInspect = await inspectChrome();
+        const dismissDeadline = Date.now() + 6_000;
+        while (
+          Date.now() < dismissDeadline &&
+          !(dismissedInspect?.mode === "reader" && !dismissedInspect?.readerChromeVisible && dismissedInspect?.readerZeroGlassEnforced === true)
+        ) {
+          await sleep(200);
+          dismissedInspect = await inspectChrome();
+        }
+        report.notes.dismissedReaderChrome = dismissedInspect;
+        labelled("讨论", "Discuss").find((el) => !el.closest("[inert]"))?.click();
+        sheet = await waitFor(() => document.querySelector('[data-sheet-detent][role="dialog"]'), "the assistant sheet", 8_000).catch(() => null);
+        let aiSheetInspect = await inspectChrome();
+        const sheetDeadline = Date.now() + 6_000;
+        while (Date.now() < sheetDeadline && !aiSheetInspect?.readerSheetVisible) {
+          await sleep(200);
+          aiSheetInspect = await inspectChrome();
+        }
+        await sleep(600);
+        aiSheetInspect = await inspectChrome();
+        report.notes.aiSheetChrome = aiSheetInspect;
+        const sheetRect = sheet ? sheet.getBoundingClientRect() : null;
+        const hasReaderPanelsModule = Boolean(aiSheetInspect?.loadedModules?.includes?.("NativeReaderPanelsModule"));
+        check(
+          "the assistant opens as a half-height sheet with native header",
+          Boolean(
+            dismissedInspect?.readerZeroGlassEnforced === true &&
+            !dismissedInspect?.readerChromeVisible &&
+            sheet?.getAttribute("data-sheet-detent") === "half" &&
+            sheetRect &&
+            sheetRect.top > innerHeight * 0.3 &&
+            hasReaderPanelsModule &&
+            aiSheetInspect?.readerSheetVisible === true &&
+            !aiSheetInspect?.readerChromeVisible &&
+            aiSheetInspect?.readerZeroGlassEnforced === false,
+          ),
+          {
+            sheetRect: sheetRect?.toJSON() ?? null,
+            detent: sheet?.getAttribute("data-sheet-detent") ?? null,
+            dismissedZeroGlass: dismissedInspect?.readerZeroGlassEnforced ?? null,
+            dismissedChromeVisible: dismissedInspect?.readerChromeVisible ?? null,
+            readerSheetVisible: aiSheetInspect?.readerSheetVisible ?? false,
+            readerChromeVisible: aiSheetInspect?.readerChromeVisible ?? false,
+            readerZeroGlassEnforced: aiSheetInspect?.readerZeroGlassEnforced ?? null,
+          },
+        );
+      } else {
+        await sleep(900);
+        const aiCapsule = labelled("讨论", "Discuss").find((el) => el.classList.contains("glass-bar"));
+        check("the raised chrome shows the floating capsules", Boolean(aiCapsule && getComputedStyle(aiCapsule).visibility !== "hidden" && !aiCapsule.closest("[inert]")), null);
+        await hold("reader-chrome");
+        aiCapsule?.click();
+        sheet = await waitFor(() => document.querySelector('[data-sheet-detent][role="dialog"]'), "the assistant sheet", 8_000).catch(() => null);
+        await sleep(900);
+        check("the assistant opens as a half-height sheet", sheet?.getAttribute("data-sheet-detent") === "half"
+          && sheet.getBoundingClientRect().top > innerHeight * 0.3, sheet ? sheet.getBoundingClientRect().toJSON() : null);
+      }
       await hold("reader-ai-sheet");
       const handle = sheet?.querySelector("[data-sheet-handle]");
       if (handle) {
@@ -358,7 +468,36 @@
         fire("pointerup", r.top + 308);
       }
       await sleep(1200);
-      check("dragging the sheet down closes it", !document.querySelector('[data-sheet-detent][role="dialog"]'), null);
+      if (hasNativeChrome) {
+        let afterSheetInspect = await inspectChrome();
+        const afterSheetDeadline = Date.now() + 4_000;
+        while (
+          Date.now() < afterSheetDeadline &&
+          !(afterSheetInspect?.mode === "reader" && !afterSheetInspect?.readerSheetVisible && afterSheetInspect?.readerZeroGlassEnforced === true)
+        ) {
+          await sleep(200);
+          afterSheetInspect = await inspectChrome();
+        }
+        report.notes.afterSheetChrome = afterSheetInspect;
+        check(
+          "dragging the sheet down closes it",
+          Boolean(
+            !document.querySelector('[data-sheet-detent][role="dialog"]') &&
+            afterSheetInspect?.mode === "reader" &&
+            !afterSheetInspect?.readerSheetVisible &&
+            !afterSheetInspect?.readerChromeVisible &&
+            afterSheetInspect?.readerZeroGlassEnforced === true,
+          ),
+          {
+            sheetPresent: Boolean(document.querySelector('[data-sheet-detent][role="dialog"]')),
+            readerSheetVisible: afterSheetInspect?.readerSheetVisible ?? null,
+            readerChromeVisible: afterSheetInspect?.readerChromeVisible ?? null,
+            readerZeroGlassEnforced: afterSheetInspect?.readerZeroGlassEnforced ?? null,
+          },
+        );
+      } else {
+        check("dragging the sheet down closes it", !document.querySelector('[data-sheet-detent][role="dialog"]'), null);
+      }
       const beforeTurn = where();
       await view().next();
       await sleep(900);
