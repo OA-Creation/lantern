@@ -724,12 +724,11 @@
      scrolling out goes soft before it goes. The element is a pointer-transparent
      box the caller sizes and places; its children sit above both layers.
      `--edge-color` names the page colour where it is not the surface.
-     Android's low tier drops every backdrop filter (`data-glass="solid"`), and
-     reduced transparency drops this one: the gradient alone remains. So does
-     iOS (`-webkit-touch-callout` is an iOS-only property): a masked blur over
-     the scrolling shelf is resampled every frame and costs frames there, and
-     the native bars (mobile motion N2/N4) will bring the real scroll-edge
-     effect. */
+     Reduced transparency drops the blur layer, and coarse-pointer devices
+     (Android and iOS) drop `::before` altogether so the gradient alone remains:
+     a masked blur over the scrolling shelf is resampled every frame and costs
+     frames on mobile, while the solid-to-transparent `::after` gradient already
+     covers the edge cleanly. */
   .edge-fade-top,
   .edge-fade-bottom {
     pointer-events: none;
@@ -775,12 +774,10 @@
       backdrop-filter: none;
     }
   }
-  @supports (-webkit-touch-callout: none) {
-    @media (pointer: coarse) {
-      .edge-fade-top::before,
-      .edge-fade-bottom::before {
-        content: none;
-      }
+  @media (pointer: coarse) {
+    .edge-fade-top::before,
+    .edge-fade-bottom::before {
+      content: none;
     }
   }
   .scroll-edge-header {
