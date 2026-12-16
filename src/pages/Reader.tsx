@@ -33,7 +33,9 @@ import { listenForSettingsChanged, notifySettingsChanged } from "../components/s
 import {
   getThemeStyles,
   getReaderCapabilities,
+  getReaderMeasure,
 } from "../components/reader-settings";
+import { prefersReducedMotion } from "../components/motion";
 import ReaderContextMenu from "../components/ReaderContextMenu";
 import OcrReaderHud from "../components/OcrReaderHud";
 import TranslationPopover from "../components/TranslationPopover";
@@ -149,6 +151,12 @@ import { useJumpHistory } from "./reader/useJumpHistory";
 import { toggleSidePanel, type TracesTab } from "./reader/side-panel";
 import { useReaderSides } from "./reader/useReaderSides";
 import { useDockTransition } from "./reader/useDockTransition";
+import {
+  createSpreadReflowController,
+  shouldRunSpreadReflowTransition,
+  type SpreadReflowController,
+  type SpreadTransitionSide,
+} from "./reader/spread-reflow-transition";
 import { useDockMorph } from "./reader/useDockMorph";
 import { LEFT_CARD_WIDTH, RIGHT_CARD_WIDTH, slotWidth } from "./reader/reader-sides";
 import { placeRightCard, type RightCardPlacement } from "./reader/right-card-placement";
@@ -934,7 +942,19 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     clearStashedSelection(stashedSelectionRef);
   }, [bookId, currentSectionIndex, currentChapterIndex]);
   const rightSlotRef = useRef<HTMLDivElement>(null);
-  const { handlePanelResizePointerDown, panelRef, panelWidth } = useSidePanelResize(viewRef, viewerRef, !isNarrow, rightSlotRef);
+  const readerBodyRowRef = useRef<HTMLDivElement>(null);
+  const flushFoliateReflowRef = useRef<(() => Promise<void>) | null>(null);
+  const spreadReflowRef = useRef<SpreadReflowController | null>(null);
+  const {
+    handlePanelResizePointerDown,
+    panelRef,
+    panelWidth,
+    consumeDraggedSlotWidth,
+  } = useSidePanelResize(viewRef, viewerRef, !isNarrow, rightSlotRef);
+  useEffect(() => () => {
+    spreadReflowRef.current?.cancel();
+    spreadReflowRef.current = null;
+  }, []);
   // 「停靠」: an answer card moving into the right card (`dock-morph.ts`).
   const prepareDockMorph = useDockMorph(panelRef, isNarrow);
   // Pinning or unpinning a card is the one thing that changes the page's
@@ -959,17 +979,55 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   useLayoutEffect(() => {
     const previous = previousSlotsRef.current;
     previousSlotsRef.current = { left: leftSlot, right: rightSlot };
-    if (previous.left !== leftSlot) {
-      dock(leftSlotRef.current);
+    const leftChanged = previous.left !== leftSlot;
+    const rightChanged = previous.right !== rightSlot;
+    if (!leftChanged && !rightChanged) return;
+    // A drag on a pinned right card has already moved the slot to its final
+    // width (`useSidePanelResize`), and released its own freeze: nothing to hold.
+    const draggedByUser = rightChanged && !leftChanged && consumeDraggedSlotWidth(rightSlot);
+    const primarySide: SpreadTransitionSide = leftChanged && !rightChanged ? "left" : "right";
+    const previousSlot = primarySide === "left" ? previous.left : previous.right;
+    const nextSlot = primarySide === "left" ? leftSlot : rightSlot;
+    const leftDelta = leftSlot - previous.left;
+    const rightDelta = rightSlot - previous.right;
+    if (shouldRunSpreadReflowTransition({
+      isNarrow,
+      hasWindow: platform.hasWindow,
+      previousSlot,
+      nextSlot,
+      draggedByUser,
+    })) {
+      const mainEl = readerViewportRef.current;
+      const newWidth = mainEl?.clientWidth ?? 0;
+      const height = mainEl?.clientHeight ?? 0;
+      const oldWidth = Math.max(1, newWidth + leftDelta + rightDelta);
+      const beforeColumns = getReaderMeasure(readerSettingsRef.current, oldWidth, height).columns;
+      const afterColumns = getReaderMeasure(readerSettingsRef.current, Math.max(1, newWidth), height).columns;
+      if (!spreadReflowRef.current) {
+        spreadReflowRef.current = createSpreadReflowController();
+      }
+      spreadReflowRef.current.start({
+        host: viewRef.current,
+        viewer: viewerRef.current,
+        bodyRow: readerBodyRowRef.current,
+        mainEl,
+        side: primarySide,
+        previousSlot,
+        nextSlot,
+        leftDelta,
+        rightDelta,
+        beforeColumns,
+        afterColumns,
+        reducedMotion: prefersReducedMotion(),
+        flushReflow: () => flushFoliateReflowRef.current?.() ?? Promise.resolve(),
+      });
       return;
     }
-    if (previous.right === rightSlot) return;
-    // A drag on a pinned card has already moved the slot to its final width
-    // (`useSidePanelResize`), and released its own freeze: nothing to hold.
-    const slot = rightSlotRef.current;
-    if (slot && Math.round(slot.getBoundingClientRect().width) === rightSlot) return;
+    if (draggedByUser) return;
+    const slot = primarySide === "left" ? leftSlotRef.current : rightSlotRef.current;
+    if (slot && Math.round(slot.getBoundingClientRect().width) === nextSlot) return;
     dock(slot);
-  }, [leftSlot, rightSlot, dock]);
+  }, [leftSlot, rightSlot, dock, isNarrow, consumeDraggedSlotWidth, readerSettingsRef]);
   const {
     zoom,
     zoomRef,
@@ -2696,6 +2754,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     onRenditionLayout: handleRenditionLayout,
     viewRef,
     viewerRef,
+    flushReflowRef: flushFoliateReflowRef,
     currentCfiRef,
     chaptersRef,
     readerInteractionGenerationRef,
@@ -3512,6 +3571,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       onClose={() => setSidePanel(null)}
       onResizePointerDown={handlePanelResizePointerDown}
       frosted={useNativeReaderChrome}
+      instantSlot={!isNarrow && platform.hasWindow}
     >
       {panel}
     </ReaderRightSide>
@@ -4072,6 +4132,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       {/* Body */}
       {/* `relative` is what the narrow panels position against — see `panelShellClass`. */}
       <div
+        ref={readerBodyRowRef}
         className="relative flex flex-1 overflow-hidden"
         style={{ backgroundColor: pageColor }}
       >
@@ -4116,6 +4177,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             canSearch={Boolean(supportsSearch && bookId)}
             peekOnHover={edgePeek}
             frosted={useNativeReaderChrome}
+            instantSlot={!isNarrow && platform.hasWindow}
             onPeek={peekLeftSide}
             onEndPeek={endLeftPeek}
             onPin={() => pinSide("left")}

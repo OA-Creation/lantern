@@ -49,6 +49,8 @@ interface ReaderLeftSideProps {
   onShowView: (view: LeftView) => void;
   /** When true (iPadOS native reader chrome), renders the card with translucent frosted glass. */
   frosted?: boolean;
+  /** When true (desktop wide screen), the slot snaps to its target width so the spread-reflow crossfade handles the visual transition without per-frame flex relayout. */
+  instantSlot?: boolean;
   children: ReactNode;
 }
 
@@ -77,6 +79,7 @@ export default function ReaderLeftSide({
   onPin,
   onShowView,
   frosted = false,
+  instantSlot = false,
   children,
 }: ReaderLeftSideProps) {
   const { t } = useTranslation();
@@ -139,7 +142,11 @@ export default function ReaderLeftSide({
       <div
         ref={slotRef}
         aria-hidden
-        className="h-full shrink-0 transition-[width] duration-[var(--motion-travel)] ease-[var(--ease-out-soft)] motion-reduce:transition-none"
+        className={`h-full shrink-0 ${
+          instantSlot
+            ? ""
+            : "transition-[width] duration-[var(--motion-travel)] ease-[var(--ease-out-soft)] motion-reduce:transition-none"
+        }`}
         style={{ width: slotWidth }}
       />
 
