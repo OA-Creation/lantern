@@ -18,6 +18,8 @@ EPUB=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 mkdir -p "$3"
 OUT=$(cd "$3" && pwd)
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/test-data-guard.sh
+. "$ROOT/scripts/lib/test-data-guard.sh"
 IDENTIFIER=com.klaragraff.lantern-dev
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/lantern-images.XXXXXX")
 FAILURES=0
@@ -27,6 +29,7 @@ fail() { echo "e2e: FAILED: $*"; FAILURES=$((FAILURES + 1)); }
 
 phase() {
   local name=$1 home=$2 picture=${3:-}
+  lantern_assert_safe_test_path "$home" "$home/Library/Application Support/$IDENTIFIER"
   (cd "$ROOT/src-tauri" && LANTERN_E2E_PHASE=$name \
     LANTERN_E2E_DIR="$home/Library/Application Support/$IDENTIFIER" \
     LANTERN_E2E_OUT="$OUT" LANTERN_E2E_EPUB="$EPUB" LANTERN_E2E_PICTURE="$picture" \
@@ -37,8 +40,9 @@ phase() {
 # Start the app under `home` and wait for its start line plus a settle.
 launch() {
   local home=$1 log="$1/Library/Logs/$IDENTIFIER/lantern.log" before=0
+  lantern_assert_safe_test_path "$home" "$home/Library/Application Support/$IDENTIFIER" "$log"
   [ -f "$log" ] && before=$(grep -c "lantern start" "$log" || true)
-  HOME="$home" "$APP_BIN" >>"$WORK/app.out" 2>&1 &
+  HOME="$home" LANTERN_TEST=1 "$APP_BIN" >>"$WORK/app.out" 2>&1 &
   PID=$!
   for _ in $(seq 1 120); do
     [ -f "$log" ] && [ "$(grep -c "lantern start" "$log" || true)" -gt "$before" ] && break

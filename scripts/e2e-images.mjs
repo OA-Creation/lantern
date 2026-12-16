@@ -22,6 +22,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { assertSafeTestDataDir } from "./lib/test-data-guard.mjs";
 
 const [appBin, testBin, epub, outArg] = process.argv.slice(2).map((arg) => arg && resolve(arg));
 if (!outArg) {
@@ -41,7 +42,7 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
  * used and emptied first: the runner is thrown away after the job.
  */
 function appEnv() {
-  const dataDir = join(process.env.APPDATA, IDENTIFIER);
+  const dataDir = assertSafeTestDataDir(join(process.env.APPDATA, IDENTIFIER), { allowRunnerDevDir: true, label: "e2e-images dataDir" });
   rmSync(dataDir, { recursive: true, force: true });
   return { root: join(process.env.LOCALAPPDATA, IDENTIFIER), dataDir };
 }
@@ -68,7 +69,7 @@ function phase(name, dataDir, extra = {}) {
     testBin,
     ["--ignored", "--exact", "--nocapture", "commands::books::mutate::cover_tests::e2e_image_phase"],
     {
-      env: { ...process.env, LANTERN_E2E_PHASE: name, LANTERN_E2E_DIR: dataDir, LANTERN_E2E_OUT: out, LANTERN_E2E_EPUB: epub, ...extra },
+      env: { ...process.env, LANTERN_TEST: "1", LANTERN_E2E_ALLOW_RUNNER_DEV_DIR: "1", LANTERN_E2E_PHASE: name, LANTERN_E2E_DIR: dataDir, LANTERN_E2E_OUT: out, LANTERN_E2E_EPUB: epub, ...extra },
       stdio: "inherit",
     },
   );

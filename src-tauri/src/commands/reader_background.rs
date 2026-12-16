@@ -44,6 +44,7 @@ fn background_dir(app: &AppHandle) -> AppResult<PathBuf> {
         .path()
         .app_data_dir()
         .map_err(|error| AppError::Other(error.to_string()))?;
+    crate::platform::paths::assert_not_real_user_data_dir(&base);
     Ok(base.join(DIR_NAME))
 }
 

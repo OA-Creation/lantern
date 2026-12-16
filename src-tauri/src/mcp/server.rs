@@ -410,11 +410,13 @@ impl ServerHandler for LanternMcpHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if crate::reset::is_pending(&crate::platform::paths::resolve_app_data_dir()) {
-            return Err(ErrorData::internal_error(
-                "Lantern is resetting all data on this device; reopen the Lantern app first",
-                None,
-            ));
+        if let Some(local_dir) = self.state.local_dir() {
+            if crate::reset::is_pending(local_dir) {
+                return Err(ErrorData::internal_error(
+                    "Lantern is resetting all data on this device; reopen the Lantern app first",
+                    None,
+                ));
+            }
         }
         let arguments = request.arguments.clone().unwrap_or_default();
         let Some(approval_input) = approval_input_for_tool(request.name.as_ref(), &arguments)?

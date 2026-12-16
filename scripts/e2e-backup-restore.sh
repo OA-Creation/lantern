@@ -16,11 +16,14 @@ set -euo pipefail
 APP_BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 EPUB=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/test-data-guard.sh
+. "$ROOT/scripts/lib/test-data-guard.sh"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/lantern-e2e.XXXXXX")
 FAKE_HOME="$WORK/home"
 DATA="$FAKE_HOME/Library/Application Support/com.klaragraff.lantern-dev"
 LOG="$FAKE_HOME/Library/Logs/com.klaragraff.lantern-dev/lantern.log"
+lantern_assert_safe_test_path "$FAKE_HOME" "$DATA" "$LOG"
 BACKUP="$WORK/backup"
 mkdir -p "$FAKE_HOME" "$BACKUP"
 echo "e2e: work dir $WORK"
@@ -28,7 +31,7 @@ echo "e2e: work dir $WORK"
 launch() {
   local label=$1 before=0
   [ -f "$LOG" ] && before=$(grep -c "lantern start" "$LOG" || true)
-  HOME="$FAKE_HOME" "$APP_BIN" >"$WORK/app-$label.out" 2>&1 &
+  HOME="$FAKE_HOME" LANTERN_TEST=1 "$APP_BIN" >"$WORK/app-$label.out" 2>&1 &
   local pid=$!
   for _ in $(seq 1 120); do
     if [ -f "$LOG" ] && [ "$(grep -c "lantern start" "$LOG" || true)" -gt "$before" ]; then

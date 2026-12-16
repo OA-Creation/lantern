@@ -22,6 +22,7 @@ pub struct McpState {
     pub db: Db,
     pub sync: Option<Arc<SyncWriter>>,
     pub approvals: Option<ApprovalStore>,
+    local_dir: Option<PathBuf>,
     notify_path: Option<PathBuf>,
 }
 
@@ -31,13 +32,21 @@ impl McpState {
     /// sentinel were placed under the iCloud dir (which `db.data_dir`
     /// points to after migration), the watcher would never fire.
     pub fn new(db: Db, sync: Option<SyncWriter>, notify_dir: Option<&Path>) -> Self {
+        let local_dir = notify_dir.map(Path::to_path_buf);
         let notify_path = notify_dir.map(|d| d.join(".mcp-notify"));
         Self {
             db,
             sync: sync.map(Arc::new),
             approvals: notify_dir.map(ApprovalStore::new),
+            local_dir,
             notify_path,
         }
+    }
+
+    /// The local app-data directory injected at startup (if any), used for
+    /// checking pending reset markers without re-querying process env vars.
+    pub fn local_dir(&self) -> Option<&Path> {
+        self.local_dir.as_deref()
     }
 
     /// Write a sentinel file so the running Tauri app can detect MCP

@@ -27,9 +27,13 @@ BOOK=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 OTHER=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 mkdir -p "$4"
 OUT=$(cd "$4" && pwd)
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/test-data-guard.sh
+. "$ROOT/scripts/lib/test-data-guard.sh"
 IDENTIFIER=com.klaragraff.lantern-dev
 DATA="$HOME/Library/Application Support/$IDENTIFIER"
 LOGS="$HOME/Library/Logs/$IDENTIFIER"
+lantern_require_ephemeral_macos_runner "$DATA" "$LOGS"
 LOG="$LOGS/lantern.log"
 BIN="$APP/Contents/MacOS/$(defaults read "$APP/Contents/Info" CFBundleExecutable)"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/lantern-open-with.XXXXXX")

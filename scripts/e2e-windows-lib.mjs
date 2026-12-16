@@ -4,6 +4,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { assertSafeTestDataDir } from "./lib/test-data-guard.mjs";
 
 export const IDENTIFIER = "com.klaragraff.lantern-dev";
 export const DEVTOOLS_PORT = 9222;
@@ -14,8 +15,16 @@ export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
  * these folders, which ignores APPDATA/LOCALAPPDATA, so a test uses the
  * runner's own folders and empties them first: the runner is thrown away.
  */
-export const dataDir = () => join(process.env.APPDATA, IDENTIFIER);
-export const logDir = () => join(process.env.LOCALAPPDATA, IDENTIFIER, "logs");
+export const dataDir = () =>
+  assertSafeTestDataDir(join(process.env.APPDATA, IDENTIFIER), {
+    allowRunnerDevDir: true,
+    label: "Windows e2e dataDir",
+  });
+export const logDir = () =>
+  assertSafeTestDataDir(join(process.env.LOCALAPPDATA, IDENTIFIER, "logs"), {
+    allowRunnerDevDir: true,
+    label: "Windows e2e logDir",
+  });
 
 /** The app's log text (all .log files in its log folder, oldest first). */
 export function readLog() {

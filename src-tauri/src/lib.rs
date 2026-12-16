@@ -439,12 +439,14 @@ pub fn run() {
 
     // First: a launch that only hands a book to the Lantern already running
     // exits in here, before any other plugin starts.
+    let log_dir = platform::paths::resolve_log_dir();
+    platform::paths::assert_not_real_user_data_dir(&log_dir);
     let builder = platform::open_files::register_plugins(tauri::Builder::default())
         .plugin(
             tauri_plugin_log::Builder::new()
                 .targets([
                     tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Folder {
-                        path: platform::paths::resolve_log_dir(),
+                        path: log_dir,
                         file_name: Some("lantern".into()),
                     }),
                     #[cfg(debug_assertions)]
@@ -506,11 +508,13 @@ pub fn run() {
                     .path()
                     .app_data_dir()
                     .expect("failed to resolve app data dir");
-                if platform::paths::separate_dev_data_dir() {
+                let resolved = if platform::paths::separate_dev_data_dir() {
                     base.with_file_name("com.klaragraff.lantern-dev")
                 } else {
                     base
-                }
+                };
+                platform::paths::assert_not_real_user_data_dir(&resolved);
+                resolved
             };
             std::fs::create_dir_all(&local_dir).expect("failed to create app data dir");
             // The library window's traffic lights. The config no longer places

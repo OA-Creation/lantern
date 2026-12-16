@@ -2,6 +2,9 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertSafeTestEnvironment } from "./lib/test-data-guard.mjs";
+
+assertSafeTestEnvironment(process.env);
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TESTS_DIR = path.join(REPO_ROOT, "tests");
@@ -63,7 +66,11 @@ function runPhase(phaseFiles, extraArgs = []) {
   const result = spawnSync(
     process.execPath,
     ["--experimental-strip-types", "--test", ...extraArgs, ...phaseFiles],
-    { cwd: REPO_ROOT, stdio: "inherit" },
+    {
+      cwd: REPO_ROOT,
+      env: { ...process.env, LANTERN_TEST: "1" },
+      stdio: "inherit",
+    },
   );
   if (result.error) {
     console.error(result.error.message);

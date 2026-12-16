@@ -62,11 +62,12 @@ struct DownloadProgress {
 }
 
 fn stage_dir(app: &AppHandle) -> AppResult<PathBuf> {
-    let dir = app
+    let base = app
         .path()
         .app_data_dir()
-        .map_err(|e| AppError::Other(format!("cannot resolve the app data dir: {e}")))?
-        .join("updates");
+        .map_err(|e| AppError::Other(format!("cannot resolve the app data dir: {e}")))?;
+    crate::platform::paths::assert_not_real_user_data_dir(&base);
+    let dir = base.join("updates");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }

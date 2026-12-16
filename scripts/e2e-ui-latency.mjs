@@ -16,6 +16,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { assertSafeTestDataDir } from "./lib/test-data-guard.mjs";
 
 const [appBin, testBin, epub, outArg] = process.argv.slice(2, 6).map((arg) => arg && resolve(arg));
 const label = process.argv[6] ?? "run";
@@ -34,13 +35,14 @@ let dataDir;
 let logDir;
 if (windows) {
   for (const image of ["lantern.exe", "msedgewebview2.exe"]) spawnSync("taskkill", ["/F", "/T", "/IM", image], { stdio: "ignore" });
-  dataDir = join(process.env.APPDATA, IDENTIFIER);
-  logDir = join(process.env.LOCALAPPDATA, IDENTIFIER, "logs");
+  dataDir = assertSafeTestDataDir(join(process.env.APPDATA, IDENTIFIER), { allowRunnerDevDir: true, label: "e2e-ui-latency dataDir" });
+  logDir = assertSafeTestDataDir(join(process.env.LOCALAPPDATA, IDENTIFIER, "logs"), { allowRunnerDevDir: true, label: "e2e-ui-latency logDir" });
+  appEnv = { ...appEnv, LANTERN_TEST: "1", LANTERN_E2E_ALLOW_RUNNER_DEV_DIR: "1" };
   rmSync(dataDir, { recursive: true, force: true });
   rmSync(logDir, { recursive: true, force: true });
 } else {
   const home = mkdtempSync(join(tmpdir(), "lantern-latency-"));
-  appEnv = { ...appEnv, HOME: home, XDG_DATA_HOME: join(home, ".local", "share") };
+  appEnv = { ...appEnv, HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), LANTERN_TEST: "1" };
   if (process.platform === "darwin") {
     dataDir = join(home, "Library", "Application Support", IDENTIFIER);
     logDir = join(home, "Library", "Logs", IDENTIFIER);
@@ -49,10 +51,19 @@ if (windows) {
     dataDir = join(home, ".local", "share", IDENTIFIER);
     logDir = join(dataDir, "logs");
   }
+  assertSafeTestDataDir(dataDir, { label: "e2e-ui-latency dataDir" });
+  assertSafeTestDataDir(logDir, { label: "e2e-ui-latency logDir" });
 }
 
 const seed = spawnSync(testBin, ["--ignored", "--exact", "--nocapture", "commands::ui_latency_e2e::e2e_ui_latency_seed"], {
-  env: { ...process.env, LANTERN_E2E_DIR: dataDir, LANTERN_E2E_EPUB: epub, LANTERN_E2E_BOOKS: String(BOOKS) },
+  env: {
+    ...process.env,
+    LANTERN_TEST: "1",
+    ...(windows ? { LANTERN_E2E_ALLOW_RUNNER_DEV_DIR: "1" } : {}),
+    LANTERN_E2E_DIR: dataDir,
+    LANTERN_E2E_EPUB: epub,
+    LANTERN_E2E_BOOKS: String(BOOKS),
+  },
   stdio: "inherit",
 });
 if (seed.status !== 0) throw new Error(`seeding failed (${seed.status})`);

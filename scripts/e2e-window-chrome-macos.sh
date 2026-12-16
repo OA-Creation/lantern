@@ -9,10 +9,14 @@ set -euo pipefail
 
 APP_BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 OUT="$2"
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/test-data-guard.sh
+. "$ROOT/scripts/lib/test-data-guard.sh"
 mkdir -p "$OUT"
 HOME_DIR=$(mktemp -d)
+lantern_assert_safe_test_path "$HOME_DIR" "$HOME_DIR/Library/Application Support/com.klaragraff.lantern-dev"
 sw_vers > "$OUT/os.txt"
-HOME="$HOME_DIR" "$APP_BIN" >"$OUT/app.log" 2>&1 &
+HOME="$HOME_DIR" LANTERN_TEST=1 "$APP_BIN" >"$OUT/app.log" 2>&1 &
 APP_PID=$!
 sleep 30
 osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $APP_PID) to true" || true
