@@ -61,6 +61,7 @@ export function useSidePanelResize<T extends ShadowHost>(
   const panelWidthRef = useRef(panelWidth);
   const panelRef = useRef<HTMLDivElement>(null);
   const isDraggingRef = useRef(false);
+  const draggedSlotWidthRef = useRef<number | null>(null);
 
   useEffect(() => {
     panelWidthRef.current = panelWidth;
@@ -146,7 +147,11 @@ export function useSidePanelResize<T extends ShadowHost>(
       if (panelRef.current) {
         panelRef.current.style.width = `${latestWidth}px`;
       }
-      if (slotFollows) slot.style.width = `${latestWidth + CARD_INSET * 2}px`;
+      if (slotFollows) {
+        const finalSlot = latestWidth + CARD_INSET * 2;
+        slot.style.width = `${finalSlot}px`;
+        draggedSlotWidthRef.current = finalSlot;
+      }
       cleanup();
       setPanelWidth(latestWidth);
     };
@@ -184,9 +189,16 @@ export function useSidePanelResize<T extends ShadowHost>(
     handle.addEventListener("lostpointercapture", handleLostPointerCapture);
   }, [resizable, slotRef, viewRef, viewerRef]);
 
+  const consumeDraggedSlotWidth = useCallback((slotWidth: number): boolean => {
+    const dragged = draggedSlotWidthRef.current;
+    draggedSlotWidthRef.current = null;
+    return dragged !== null && Math.round(dragged) === Math.round(slotWidth);
+  }, []);
+
   return {
     handlePanelResizePointerDown,
     panelRef,
     panelWidth: resizable ? panelWidth : undefined,
+    consumeDraggedSlotWidth,
   };
 }

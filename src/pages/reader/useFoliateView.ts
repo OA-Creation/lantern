@@ -352,7 +352,7 @@ export function runReflowWithAnchorRestore(options: {
   getCurrentCfi: () => string | null | undefined;
   performReflow: () => void;
   goToAnchor: ((anchor: string) => unknown) | undefined;
-}): void {
+}): Promise<void> {
   const { state, enabled, getCurrentCfi, performReflow, goToAnchor } = options;
   const anchor = enabled
     ? (state.restoring && state.hold
@@ -360,14 +360,14 @@ export function runReflowWithAnchorRestore(options: {
       : reflowAnchor(state.hold, getCurrentCfi()))
     : null;
   performReflow();
-  if (!enabled || !anchor) return;
+  if (!enabled || !anchor) return Promise.resolve();
   const after = getCurrentCfi();
   const hold: ReflowHold = { anchor, settled: after ?? anchor };
   state.hold = hold;
   if (movedDuringReflow(anchor, after)) {
     const token = ++state.restoreToken;
     state.restoring = true;
-    void Promise.resolve(goToAnchor?.(anchor)).then(() => {
+    return Promise.resolve(goToAnchor?.(anchor)).then(() => {
       if (state.restoreToken === token) {
         state.restoring = false;
       }
@@ -380,9 +380,9 @@ export function runReflowWithAnchorRestore(options: {
         state.restoring = false;
       }
     });
-  } else {
-    state.restoring = false;
   }
+  state.restoring = false;
+  return Promise.resolve();
 }
 
 function getPdfStartCfi(
@@ -493,6 +493,7 @@ interface UseFoliateViewOptions {
   onRenditionLayout(layout: string | undefined): void;
   viewRef: MutableRefObject<FoliateView | null>;
   viewerRef: MutableRefObject<HTMLDivElement | null>;
+  flushReflowRef?: MutableRefObject<(() => Promise<void>) | null>;
   currentCfiRef: MutableRefObject<string | null>;
   chaptersRef: MutableRefObject<TocChapter[]>;
   readerInteractionGenerationRef: MutableRefObject<number>;
@@ -657,6 +658,7 @@ export function useFoliateView({
   onRenditionLayout,
   viewRef,
   viewerRef,
+  flushReflowRef,
   currentCfiRef,
   chaptersRef,
   readerInteractionGenerationRef,
@@ -1499,66 +1501,77 @@ export function useFoliateView({
     if (!bookReady || !capabilities.supportsReflowSettings || !viewerRef.current) return;
     let frame = 0;
     const viewer = viewerRef.current;
-    const applyCurrentLayout = () => {
+    let lastAppliedSize: { width: number; height: number } | null = null;
+    const applyCurrentLayout = (): Promise<void> => {
       const view = viewRef.current;
-      if (view?.renderer) {
-        if (readerSettingsRef.current.readingMode === "paginated") {
-          view.renderer.snapToAlignedPage?.();
-        }
-        // Foliate re-columnizes synchronously inside these setAttribute calls,
-        // so this delta is the real cost of the reflow the user feels on drag.
-        const started = performance.now();
-        // Hold the location across the relayout using the same anchor-hold
-        // controller as settings-driven reflows so resize and typography
-        // changes never walk the reader backwards a page at a time.
-        runReflowWithAnchorRestore({
-          state: reflowAnchorStateRef.current,
-          enabled: true,
-          getCurrentCfi: () => currentCfiRef.current,
-          performReflow: () => {
-            // A resize can cross the narrow-viewport threshold, which changes
-            // the size the text renders at. Rewriting the stylesheet costs a
-            // reflow, so only do it when that resolved size actually moved —
-            // and do it before the columnize pass, which has to measure the
-            // final size.
-            const measure = getReaderMeasure(
-              readerSettingsRef.current,
-              viewer.clientWidth,
-              viewer.clientHeight,
-            );
-            if (measure.fontSize !== appliedFontSizeRef.current) {
-              appliedFontSizeRef.current = measure.fontSize;
-              view.renderer.setStyles?.(getReaderCSS(readerSettingsRef.current, measure.fontSize));
-            }
-            applyReflowLayout(
-              view,
-              readerSettingsRef.current,
-              viewer.clientWidth,
-              viewer.clientHeight,
-            );
-            syncRendererExperimentalPageTurn(view.renderer);
-            recordReflowTiming(performance.now() - started);
-          },
-          goToAnchor: (anchor) => view.goTo?.(anchor, { history: false }),
-        });
-        // Passive-vocab notes pick margin rail or ruby from the window width at
-        // install time. Crossing that threshold mid-session leaves rails in a
-        // window too narrow for them (or ruby in one that has room again), so
-        // re-install once here — after the reflow, so the new rects are final.
-        const narrow = isNarrowPassiveVocabViewport(window.innerWidth);
-        if (narrow !== appliedNarrowViewportRef.current) {
-          appliedNarrowViewportRef.current = narrow;
-          applyPassiveVocabAnnotationsRef.current();
-        }
+      if (!view?.renderer) return Promise.resolve();
+      if (readerSettingsRef.current.readingMode === "paginated") {
+        view.renderer.snapToAlignedPage?.();
       }
+      lastAppliedSize = { width: viewer.clientWidth, height: viewer.clientHeight };
+      // Foliate re-columnizes synchronously inside these setAttribute calls,
+      // so this delta is the real cost of the reflow the user feels on drag.
+      const started = performance.now();
+      // Hold the location across the relayout using the same anchor-hold
+      // controller as settings-driven reflows so resize and typography
+      // changes never walk the reader backwards a page at a time.
+      const settled = runReflowWithAnchorRestore({
+        state: reflowAnchorStateRef.current,
+        enabled: true,
+        getCurrentCfi: () => currentCfiRef.current,
+        performReflow: () => {
+          // A resize can cross the narrow-viewport threshold, which changes
+          // the size the text renders at. Rewriting the stylesheet costs a
+          // reflow, so only do it when that resolved size actually moved —
+          // and do it before the columnize pass, which has to measure the
+          // final size.
+          const measure = getReaderMeasure(
+            readerSettingsRef.current,
+            viewer.clientWidth,
+            viewer.clientHeight,
+          );
+          if (measure.fontSize !== appliedFontSizeRef.current) {
+            appliedFontSizeRef.current = measure.fontSize;
+            view.renderer.setStyles?.(getReaderCSS(readerSettingsRef.current, measure.fontSize));
+          }
+          applyReflowLayout(
+            view,
+            readerSettingsRef.current,
+            viewer.clientWidth,
+            viewer.clientHeight,
+          );
+          syncRendererExperimentalPageTurn(view.renderer);
+          recordReflowTiming(performance.now() - started);
+        },
+        goToAnchor: (anchor) => view.goTo?.(anchor, { history: false }),
+      });
+      // Passive-vocab notes pick margin rail or ruby from the window width at
+      // install time. Crossing that threshold mid-session leaves rails in a
+      // window too narrow for them (or ruby in one that has room again), so
+      // re-install once here — after the reflow, so the new rects are final.
+      const narrow = isNarrowPassiveVocabViewport(window.innerWidth);
+      if (narrow !== appliedNarrowViewportRef.current) {
+        appliedNarrowViewportRef.current = narrow;
+        applyPassiveVocabAnnotationsRef.current();
+      }
+      return settled;
     };
     const scheduleLayout = () => {
       if (frame) cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         frame = 0;
-        applyCurrentLayout();
+        void applyCurrentLayout();
       });
     };
+    if (flushReflowRef) {
+      flushReflowRef.current = () => {
+        if (frame) {
+          cancelAnimationFrame(frame);
+          frame = 0;
+        }
+        return applyCurrentLayout();
+      };
+    }
     const resize = () => {
       if (readerSettingsRef.current.readingMode === "paginated") {
         viewRef.current?.renderer?.snapToAlignedPage?.();
@@ -1567,12 +1580,23 @@ export function useFoliateView({
       // those intermediate reflows — dragObserver relayouts once when the drag
       // ends (see below), so we never pay for the expensive columnize mid-drag.
       if (viewRef.current?.renderer?.hasAttribute("resize-dragging")) return;
+      if (
+        lastAppliedSize
+        && lastAppliedSize.width === viewer.clientWidth
+        && lastAppliedSize.height === viewer.clientHeight
+      ) {
+        return;
+      }
       scheduleLayout();
+    };
+    const onReducedMotionChange = () => {
+      lastAppliedSize = null;
+      resize();
     };
     const observer = new ResizeObserver(resize);
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
     observer.observe(viewer);
-    reducedMotion.addEventListener("change", resize);
+    reducedMotion.addEventListener("change", onReducedMotionChange);
 
     // Relayout the instant the drag ends. Foliate's paginator already
     // re-renders synchronously when `resize-dragging` is removed, but it uses
@@ -1582,7 +1606,10 @@ export function useFoliateView({
     let dragObserver: MutationObserver | undefined;
     if (renderer) {
       dragObserver = new MutationObserver(() => {
-        if (!renderer.hasAttribute("resize-dragging")) scheduleLayout();
+        if (!renderer.hasAttribute("resize-dragging")) {
+          lastAppliedSize = null;
+          scheduleLayout();
+        }
       });
       dragObserver.observe(renderer, {
         attributes: true,
@@ -1592,11 +1619,12 @@ export function useFoliateView({
 
     return () => {
       if (frame) cancelAnimationFrame(frame);
+      if (flushReflowRef) flushReflowRef.current = null;
       observer.disconnect();
       dragObserver?.disconnect();
-      reducedMotion.removeEventListener("change", resize);
+      reducedMotion.removeEventListener("change", onReducedMotionChange);
     };
-  }, [bookReady, capabilities.supportsReflowSettings, currentCfiRef, readerSettingsRef, viewRef, viewerRef]);
+  }, [bookReady, capabilities.supportsReflowSettings, currentCfiRef, flushReflowRef, readerSettingsRef, viewRef, viewerRef]);
 
   useEffect(() => {
     if (!bookReady || !capabilities.supportsReflowSettings) return;
