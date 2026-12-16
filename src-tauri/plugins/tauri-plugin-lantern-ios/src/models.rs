@@ -765,6 +765,38 @@ pub struct SyncReaderAiHeaderPayload {
     pub show_close_button: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReaderSearchHitPayload {
+    pub cfi: String,
+    pub chapter: String,
+    pub pre: String,
+    pub match_text: String,
+    pub post: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SyncReaderSearchSheetPayload {
+    pub open: bool,
+    pub focus_token: u32,
+    pub title: String,
+    pub placeholder: String,
+    pub close_label: String,
+    pub query: String,
+    pub scope: String,
+    pub scope_book_label: String,
+    pub scope_highlights_label: String,
+    pub scope_vocab_label: String,
+    pub status_text: String,
+    pub is_searching: bool,
+    pub progress: f64,
+    pub empty_text: String,
+    pub no_results_text: String,
+    pub active_cfi: String,
+    pub hits: Vec<ReaderSearchHitPayload>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,5 +999,45 @@ mod tests {
         .unwrap();
         assert!(ai_header.open);
         assert_eq!(ai_header.chats.len(), 1);
+    }
+
+    #[test]
+    fn reader_search_sheet_payload_round_trips_in_camel_case() {
+        let search: SyncReaderSearchSheetPayload = serde_json::from_str(
+            r#"{
+              "open": true,
+              "focusToken": 2,
+              "title": "搜索",
+              "placeholder": "在书中搜索…",
+              "closeLabel": "关闭",
+              "query": "Bennet",
+              "scope": "highlights",
+              "scopeBookLabel": "全书",
+              "scopeHighlightsLabel": "我的划线",
+              "scopeVocabLabel": "生词",
+              "statusText": "1 个结果",
+              "isSearching": false,
+              "progress": 1.0,
+              "emptyText": "输入内容以搜索本书。",
+              "noResultsText": "未找到“Bennet”的结果。",
+              "activeCfi": "epubcfi(/6/14!/4/2/3:10)",
+              "hits": [{
+                "cfi": "epubcfi(/6/14!/4/2/3:10)",
+                "chapter": "Chapter I.",
+                "pre": "Mr. ",
+                "matchText": "Bennet",
+                "post": " replied"
+              }]
+            }"#,
+        )
+        .unwrap();
+        assert!(search.open);
+        assert_eq!(search.focus_token, 2);
+        assert_eq!(search.scope, "highlights");
+        assert_eq!(search.hits.len(), 1);
+        assert_eq!(search.hits[0].match_text, "Bennet");
+        let encoded = serde_json::to_value(&search).unwrap();
+        assert_eq!(encoded["hits"][0]["matchText"], "Bennet");
+        assert_eq!(encoded["scopeHighlightsLabel"], "我的划线");
     }
 }

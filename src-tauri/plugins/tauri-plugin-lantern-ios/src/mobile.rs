@@ -161,4 +161,14 @@ impl<R: Runtime> LanternIos<R> {
             .await
             .map_err(Into::into)
     }
+
+    pub async fn sync_reader_search_sheet(
+        &self,
+        payload: SyncReaderSearchSheetPayload,
+    ) -> Result<()> {
+        self.0
+            .run_mobile_plugin_async("syncReaderSearchSheet", payload)
+            .await
+            .map_err(Into::into)
+    }
 }

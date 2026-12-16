@@ -317,3 +317,11 @@ pub(crate) async fn sync_reader_ai_header<R: Runtime>(
 ) -> Result<()> {
     app.lantern_ios().sync_reader_ai_header(payload).await
 }
+
+#[command]
+pub(crate) async fn sync_reader_search_sheet<R: Runtime>(
+    app: AppHandle<R>,
+    payload: SyncReaderSearchSheetPayload,
+) -> Result<()> {
+    app.lantern_ios().sync_reader_search_sheet(payload).await
+}
