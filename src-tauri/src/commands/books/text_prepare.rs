@@ -1,6 +1,7 @@
 use super::format::{decode_txt, html_to_text, markdown_to_text};
 use super::text_headings::text_document_parts;
 use super::*;
+use crate::background_jobs::{BackgroundJobs, JobKind, Priority, Submitted};
 
 #[derive(Debug, Serialize, Clone)]
 struct TextPreparationChanged {
@@ -374,7 +375,11 @@ pub(super) fn publish_current_text_preparation_job(
     Ok(changed == 1)
 }
 
-pub(super) fn emit_text_preparation_changed(app: &AppHandle, book_id: &str, state: &str) {
+pub(super) fn emit_text_preparation_changed<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    book_id: &str,
+    state: &str,
+) {
     let _ = app.emit(
         "book-preparation-changed",
         TextPreparationChanged {
@@ -384,7 +389,10 @@ pub(super) fn emit_text_preparation_changed(app: &AppHandle, book_id: &str, stat
     );
 }
 
-pub(super) fn run_text_preparation(app: &AppHandle, book_id: &str) -> AppResult<()> {
+pub(super) fn run_text_preparation<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    book_id: &str,
+) -> AppResult<()> {
     crate::sync::validation::validate_entity_id(book_id)?;
     let db = app.state::<Db>();
     let local_dir = app.state::<LocalDir>();
@@ -545,15 +553,22 @@ pub(super) fn run_text_preparation(app: &AppHandle, book_id: &str) -> AppResult<
     Ok(())
 }
 
-pub fn schedule_text_book_preparation(app: AppHandle, book_id: String) {
-    let thread_name = format!("text-prep-{}", &book_id[..book_id.len().min(8)]);
-    let _ = std::thread::Builder::new()
-        .name(thread_name)
-        .spawn(move || {
-            if let Err(error) = run_text_preparation(&app, &book_id) {
-                log::warn!("text preparation task failed for {book_id}: {error}");
-            }
-        });
+fn queue_text_book_preparation<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    book_id: String,
+    priority: Priority,
+) -> Submitted {
+    let jobs = app.state::<BackgroundJobs>().inner().clone();
+    let id = book_id.clone();
+    jobs.submit(JobKind::TextPrepare, &id, priority, move || {
+        if let Err(error) = run_text_preparation(&app, &book_id) {
+            log::warn!("text preparation task failed for {book_id}: {error}");
+        }
+    })
+}
+
+pub fn schedule_text_book_preparation<R: tauri::Runtime>(app: AppHandle<R>, book_id: String) {
+    queue_text_book_preparation(app, book_id, Priority::Batch);
 }
 
 pub(super) fn pending_text_book_ids(db: &Db, recover_interrupted: bool) -> AppResult<Vec<String>> {
@@ -580,8 +595,8 @@ pub(super) fn pending_text_book_ids(db: &Db, recover_interrupted: bool) -> AppRe
     Ok(book_ids)
 }
 
-pub(super) fn schedule_pending_text_book_preparations_inner(
-    app: AppHandle,
+pub(super) fn schedule_pending_text_book_preparations_inner<R: tauri::Runtime>(
+    app: AppHandle<R>,
     recover_interrupted: bool,
 ) {
     let db = app.state::<Db>();
@@ -596,20 +611,20 @@ pub(super) fn schedule_pending_text_book_preparations_inner(
     }
 }
 
-pub fn resume_interrupted_text_book_preparations(app: AppHandle) {
+pub fn resume_interrupted_text_book_preparations<R: tauri::Runtime>(app: AppHandle<R>) {
     schedule_pending_text_book_preparations_inner(app, true);
 }
 
-pub fn schedule_pending_text_book_preparations(app: AppHandle) {
+pub fn schedule_pending_text_book_preparations<R: tauri::Runtime>(app: AppHandle<R>) {
     schedule_pending_text_book_preparations_inner(app, false);
 }
 
 #[tauri::command(async)]
-pub fn get_text_book_document(
+pub fn get_text_book_document<R: tauri::Runtime>(
     book_id: String,
     db: State<'_, Db>,
     local_dir: State<'_, LocalDir>,
-    app: AppHandle,
+    app: AppHandle<R>,
 ) -> AppResult<TextBookDocument> {
     crate::sync::validation::validate_entity_id(&book_id)?;
     let state: (String, Option<String>, Option<String>) = {
@@ -631,14 +646,14 @@ pub fn get_text_book_document(
                 Some(document) => Ok(document),
                 _ => {
                     if transition_text_preparation_state(&db, &book_id, "ready", "pending", None)? {
-                        schedule_text_book_preparation(app, book_id);
+                        queue_text_book_preparation(app, book_id, Priority::Waiting);
                     }
                     Err(AppError::Other("TEXT_PREPARATION_PENDING".to_string()))
                 }
             }
         }
         "pending" => {
-            schedule_text_book_preparation(app, book_id);
+            queue_text_book_preparation(app, book_id, Priority::Waiting);
             Err(AppError::Other("TEXT_PREPARATION_PENDING".to_string()))
         }
         "preparing" => Err(AppError::Other("TEXT_PREPARATION_PENDING".to_string())),
@@ -651,10 +666,10 @@ pub fn get_text_book_document(
 }
 
 #[tauri::command(async)]
-pub fn retry_text_book_preparation(
+pub fn retry_text_book_preparation<R: tauri::Runtime>(
     book_id: String,
     db: State<'_, Db>,
-    app: AppHandle,
+    app: AppHandle<R>,
 ) -> AppResult<()> {
     crate::sync::validation::validate_entity_id(&book_id)?;
     prepare_again(&db, &app, &book_id)?;
@@ -662,11 +677,336 @@ pub fn retry_text_book_preparation(
 }
 
 /// Queues a failed text preparation again. Returns whether it was failed.
-pub(super) fn prepare_again(db: &Db, app: &AppHandle, book_id: &str) -> AppResult<bool> {
+pub(super) fn prepare_again<R: tauri::Runtime>(
+    db: &Db,
+    app: &AppHandle<R>,
+    book_id: &str,
+) -> AppResult<bool> {
     let again = transition_text_preparation_state(db, book_id, "failed", "pending", None)?;
     if again {
         emit_text_preparation_changed(app, book_id, "pending");
-        schedule_text_book_preparation(app.clone(), book_id.to_string());
+        queue_text_book_preparation(app.clone(), book_id.to_string(), Priority::Waiting);
     }
     Ok(again)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
+    use tauri::Listener;
+    use tempfile::TempDir;
+
+    type PrepEvents = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn setup() -> (TempDir, Db) {
+        let dir = TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        (dir, db)
+    }
+
+    fn mock_text_app(
+        db: &Db,
+        max_running: usize,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        BackgroundJobs,
+        PrepEvents,
+    ) {
+        let local_dir = db.local_data_dir().unwrap();
+        let jobs = BackgroundJobs::new(max_running);
+        let app = tauri::test::mock_app();
+        assert!(app.manage(db.clone()));
+        assert!(app.manage(crate::LocalDir(local_dir)));
+        assert!(app.manage(jobs.clone()));
+        let events: PrepEvents = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        app.listen("book-preparation-changed", move |event| {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+                if let (Some(book_id), Some(state)) =
+                    (value["book_id"].as_str(), value["state"].as_str())
+                {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push((book_id.to_string(), state.to_string()));
+                }
+            }
+        });
+        (app, jobs, events)
+    }
+
+    fn insert_text_book(db: &Db, id: &str, state: &str, sha256: Option<&str>) {
+        let conn = db.conn.lock().unwrap();
+        let now = crate::time::now_ms();
+        conn.execute(
+            "INSERT INTO books
+             (id, title, author, file_path, format, source_format, render_format,
+              source_file_path, source_sha256, conversion_version, preparation_state,
+              preparation_error, status, progress, created_at, updated_at)
+             VALUES (?1, 'Text', 'Author', ?2, 'txt', 'txt', 'text', ?2, ?3, ?4, ?5,
+                     NULL, 'reading', 0, ?6, ?6)",
+            params![
+                id,
+                format!("sources/{id}.txt"),
+                sha256,
+                TEXT_DOCUMENT_VERSION,
+                state,
+                now,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn write_text_source(dir: &Path, id: &str, content: &str) -> String {
+        let path = dir.join("sources").join(format!("{id}.txt"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        format!("{:x}", Sha256::digest(content.as_bytes()))
+    }
+
+    fn book_prep_state(db: &Db, id: &str) -> (String, Option<String>) {
+        db.reader()
+            .query_row(
+                "SELECT preparation_state, preparation_error FROM books WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn queued_text_preparations_share_limit_and_promote_waiting_requests() {
+        let (dir, db) = setup();
+        let (app, jobs, events) = mock_text_app(&db, 1);
+        for id in ["t1", "t2", "t3"] {
+            let hash = write_text_source(dir.path(), id, &format!("Chapter 1\n\nBody of {id}."));
+            insert_text_book(&db, id, "pending", Some(&hash));
+        }
+
+        // Hold the sole worker with a Conversion job so TextPrepare must wait
+        // on the same concurrency limit.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        {
+            let gate = Arc::clone(&gate);
+            jobs.submit(JobKind::Conversion, "blocker", Priority::Batch, move || {
+                started_tx.send(()).unwrap();
+                let mut open = gate.0.lock().unwrap();
+                while !*open {
+                    open = gate.1.wait(open).unwrap();
+                }
+            });
+        }
+        started_rx.recv().unwrap();
+
+        schedule_pending_text_book_preparations(app.handle().clone());
+        assert_eq!(jobs.queued(), 3);
+
+        // Opening t3 promotes it ahead of t1 and t2 without duplicating its job.
+        let err = get_text_book_document(
+            "t3".to_string(),
+            app.state::<Db>(),
+            app.state::<LocalDir>(),
+            app.handle().clone(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "TEXT_PREPARATION_PENDING");
+        assert_eq!(jobs.queued(), 3);
+
+        // Repeated 750ms reader polls while queued stay deduplicated.
+        let err = get_text_book_document(
+            "t3".to_string(),
+            app.state::<Db>(),
+            app.state::<LocalDir>(),
+            app.handle().clone(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "TEXT_PREPARATION_PENDING");
+        assert_eq!(jobs.queued(), 3);
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        jobs.wait_idle();
+
+        let recorded = events.lock().unwrap().clone();
+        let preparing_order: Vec<&str> = recorded
+            .iter()
+            .filter(|(_, state)| state == "preparing")
+            .map(|(book_id, _)| book_id.as_str())
+            .collect();
+        assert_eq!(preparing_order, ["t3", "t1", "t2"]);
+
+        for id in ["t1", "t2", "t3"] {
+            assert_eq!(book_prep_state(&db, id), ("ready".to_string(), None));
+            let states: Vec<&str> = recorded
+                .iter()
+                .filter(|(b, _)| b == id)
+                .map(|(_, s)| s.as_str())
+                .collect();
+            assert_eq!(states, ["preparing", "ready"], "events for {id}");
+        }
+
+        let doc = get_text_book_document(
+            "t3".to_string(),
+            app.state::<Db>(),
+            app.state::<LocalDir>(),
+            app.handle().clone(),
+        )
+        .unwrap();
+        assert!(doc
+            .chunks
+            .iter()
+            .flat_map(|c| &c.blocks)
+            .any(|b| b.text.contains("Body of t3.")));
+    }
+
+    #[test]
+    fn resume_interrupted_text_preparations_recovers_preparing_and_pending_via_queue() {
+        let (dir, db) = setup();
+        let (app, jobs, events) = mock_text_app(&db, 2);
+        let local_dir = db.local_data_dir().unwrap();
+
+        let h1 = write_text_source(dir.path(), "interrupted", "Chapter 1\n\nInterrupted text.");
+        insert_text_book(&db, "interrupted", "preparing", Some(&h1));
+
+        let h2 = write_text_source(dir.path(), "queued", "Chapter 1\n\nQueued text.");
+        insert_text_book(&db, "queued", "pending", Some(&h2));
+
+        // Non-recovery scan must not touch the interrupted 'preparing' row.
+        assert_eq!(pending_text_book_ids(&db, false).unwrap(), ["queued"]);
+        assert_eq!(
+            book_prep_state(&db, "interrupted").0,
+            "preparing".to_string()
+        );
+
+        // Launch recovery resets 'preparing' → 'pending' and queues both.
+        resume_interrupted_text_book_preparations(app.handle().clone());
+        jobs.wait_idle();
+
+        let recorded = events.lock().unwrap().clone();
+        for (id, hash) in [("interrupted", h1), ("queued", h2)] {
+            assert_eq!(book_prep_state(&db, id), ("ready".to_string(), None));
+            let cached =
+                read_prepared_document(&prepared_document_path(&local_dir, id), Some(&hash));
+            assert!(cached.is_some(), "prepared document missing for {id}");
+            let states: Vec<&str> = recorded
+                .iter()
+                .filter(|(b, _)| b == id)
+                .map(|(_, s)| s.as_str())
+                .collect();
+            assert_eq!(states, ["preparing", "ready"], "events for {id}");
+        }
+    }
+
+    #[test]
+    fn text_preparation_failure_and_retry_paths_emit_events_and_recover() {
+        let (dir, db) = setup();
+        let (app, jobs, events) = mock_text_app(&db, 2);
+        let local_dir = db.local_data_dir().unwrap();
+
+        let empty_hash = write_text_source(dir.path(), "empty", "   \n\t  ");
+        insert_text_book(&db, "empty", "pending", Some(&empty_hash));
+
+        let valid_content = "Chapter 1\n\nRecovered body text.";
+        let valid_hash = format!("{:x}", Sha256::digest(valid_content.as_bytes()));
+        insert_text_book(&db, "missing", "pending", Some(&valid_hash));
+
+        schedule_text_book_preparation(app.handle().clone(), "empty".to_string());
+        schedule_text_book_preparation(app.handle().clone(), "missing".to_string());
+        jobs.wait_idle();
+
+        assert_eq!(
+            book_prep_state(&db, "empty"),
+            ("failed".to_string(), Some("EMPTY_BOOK".to_string()))
+        );
+        assert_eq!(
+            book_prep_state(&db, "missing"),
+            (
+                "failed".to_string(),
+                Some("TEXT_SOURCE_UNAVAILABLE".to_string())
+            )
+        );
+        let err = get_text_book_document(
+            "missing".to_string(),
+            app.state::<Db>(),
+            app.state::<LocalDir>(),
+            app.handle().clone(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "TEXT_PREPARATION_FAILED:TEXT_SOURCE_UNAVAILABLE"
+        );
+
+        // Restore the missing file and retry via the Tauri command.
+        write_text_source(dir.path(), "missing", valid_content);
+        retry_text_book_preparation(
+            "missing".to_string(),
+            app.state::<Db>(),
+            app.handle().clone(),
+        )
+        .unwrap();
+        jobs.wait_idle();
+
+        assert_eq!(book_prep_state(&db, "missing"), ("ready".to_string(), None));
+        assert!(read_prepared_document(
+            &prepared_document_path(&local_dir, "missing"),
+            Some(&valid_hash)
+        )
+        .is_some());
+
+        let recorded = events.lock().unwrap().clone();
+        let missing_states: Vec<&str> = recorded
+            .iter()
+            .filter(|(b, _)| b == "missing")
+            .map(|(_, s)| s.as_str())
+            .collect();
+        assert_eq!(
+            missing_states,
+            ["preparing", "failed", "pending", "preparing", "ready"]
+        );
+        let empty_states: Vec<&str> = recorded
+            .iter()
+            .filter(|(b, _)| b == "empty")
+            .map(|(_, s)| s.as_str())
+            .collect();
+        assert_eq!(empty_states, ["preparing", "failed"]);
+    }
+
+    #[test]
+    fn deleted_text_book_while_queued_is_silently_skipped() {
+        let (dir, db) = setup();
+        let (app, jobs, events) = mock_text_app(&db, 1);
+        let hash = write_text_source(dir.path(), "gone", "Chapter 1\n\nWill be deleted.");
+        insert_text_book(&db, "gone", "pending", Some(&hash));
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        {
+            let gate = Arc::clone(&gate);
+            jobs.submit(JobKind::Index, "blocker", Priority::Batch, move || {
+                started_tx.send(()).unwrap();
+                let mut open = gate.0.lock().unwrap();
+                while !*open {
+                    open = gate.1.wait(open).unwrap();
+                }
+            });
+        }
+        started_rx.recv().unwrap();
+
+        schedule_text_book_preparation(app.handle().clone(), "gone".to_string());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM books WHERE id = 'gone'", [])
+            .unwrap();
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        jobs.wait_idle();
+
+        assert!(events.lock().unwrap().is_empty());
+        assert!(!prepared_document_path(&db.local_data_dir().unwrap(), "gone").exists());
+    }
 }
