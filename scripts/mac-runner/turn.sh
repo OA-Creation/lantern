@@ -16,8 +16,10 @@
 # /tmp/maple-mac-ci.d/vm-max > /usr/local/libexec/maple-mac-ci/vms > default 2):
 # it acquires the machine-wide VM boot lock (/tmp/mac-ci-vm-boot.lock) before
 # counting live `tart` VMs, lingering Virtualization.framework VirtualMachine XPC processes,
-# and concurrent --vm holds, and enforces a VM_COOLDOWN (120 s) pause after any
-# VM stops or is deleted. Always pass --vm-name NAME with --vm so the boot lock
+# and concurrent --vm holds, and enforces a VM_COOLDOWN pause (0–3600 s,
+# priority: env MAC_CI_VM_COOLDOWN > /tmp/maple-mac-ci.d/vm-cooldown >
+# /usr/local/libexec/maple-mac-ci/vm-cooldown > default 120) after any VM stops
+# or is deleted. Always pass --vm-name NAME with --vm so the boot lock
 # is released as soon as `tart ip NAME` answers on SSH port 22 (otherwise the
 # lock stays held until the command exits or VM_BOOT_TIMEOUT=180 s). If the
 # command exits non-zero with VZErrorDomain Code=1 / Internal Virtualization
@@ -40,10 +42,14 @@ LOCK=/tmp/maple-mac-ci.lock
 CAP_FILE=/usr/local/libexec/maple-mac-ci/slots
 VM_CAP_FILE=/usr/local/libexec/maple-mac-ci/vms
 VM_MAX_FILE=$STATE/vm-max
+VM_COOLDOWN_FILE=/usr/local/libexec/maple-mac-ci/vm-cooldown
+VM_COOLDOWN_STATE_FILE=$STATE/vm-cooldown
 VM_BOOT_LOCK=/tmp/mac-ci-vm-boot.lock
 VM_CAP=2
 VM_CAP_SRC=default
 VM_COOLDOWN=120
+VM_COOLDOWN_DEFAULT=$VM_COOLDOWN
+VM_COOLDOWN_SRC=default
 VM_BOOT_TIMEOUT=180
 VM_LOCK_RETRY_DELAY=30
 VM_LAST_STOP=$STATE/vm-last-stop
@@ -83,6 +89,38 @@ resolve_vm_cap() {
   esac
 }
 resolve_vm_cap
+valid_vm_cooldown() {
+  case "$1" in
+    0 | [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9])
+      [ "$1" -le 3600 ]
+      ;;
+    *) return 1 ;;
+  esac
+}
+resolve_vm_cooldown() {
+  local v
+  VM_COOLDOWN=$VM_COOLDOWN_DEFAULT
+  VM_COOLDOWN_SRC=default
+  v=$(printf %s "${MAC_CI_VM_COOLDOWN:-}" | tr -d '[:space:]')
+  if valid_vm_cooldown "$v"; then
+    VM_COOLDOWN=$v
+    VM_COOLDOWN_SRC="env MAC_CI_VM_COOLDOWN"
+    return 0
+  fi
+  v=$(cat "$VM_COOLDOWN_STATE_FILE" 2>/dev/null | tr -d '[:space:]')
+  if valid_vm_cooldown "$v"; then
+    VM_COOLDOWN=$v
+    VM_COOLDOWN_SRC="$VM_COOLDOWN_STATE_FILE"
+    return 0
+  fi
+  v=$(cat "$VM_COOLDOWN_FILE" 2>/dev/null | tr -d '[:space:]')
+  if valid_vm_cooldown "$v"; then
+    VM_COOLDOWN=$v
+    VM_COOLDOWN_SRC="$VM_COOLDOWN_FILE"
+    return 0
+  fi
+}
+resolve_vm_cooldown
 
 ME=L$$
 WANT=$STATE/want.$KIND.$ME
@@ -357,6 +395,7 @@ busy() { # $1: tart running count, $2: Virtualization XPC count, $3: tart stop m
   [ -z "$out" ] && [ "$KIND" != alone ] && [ "$KIND" != vm ] && [ "$free" -le 0 ] && out="$running jobs running, $CAP at most; "
   if [ "$KIND" = vm ]; then
     resolve_vm_cap
+    resolve_vm_cooldown
     now=$(date +%s)
     vm_used=$vm_tart
     [ "$vm_xpc" -gt "$vm_used" ] && vm_used=$vm_xpc
@@ -370,12 +409,12 @@ busy() { # $1: tart running count, $2: Virtualization XPC count, $3: tart stop m
     last_stop=$(cat "$VM_LAST_STOP" 2>/dev/null)
     case "$last_stop" in '' | *[!0-9]*) last_stop=0 ;; esac
     [ "$vm_stop_mtime" -gt "$last_stop" ] && last_stop=$vm_stop_mtime
-    if [ "$last_stop" -gt 0 ]; then
+    if [ "$VM_COOLDOWN" -gt 0 ] && [ "$last_stop" -gt 0 ]; then
       elapsed=$((now - last_stop))
       if [ "$elapsed" -lt "$VM_COOLDOWN" ]; then
         cool_left=$((VM_COOLDOWN - elapsed))
         [ "$cool_left" -gt "$VM_COOLDOWN" ] && cool_left=$VM_COOLDOWN
-        out="${out}虚拟机刚停，冷却还剩 ${cool_left} 秒; "
+        out="${out}虚拟机刚停，冷却还剩 ${cool_left} 秒（共 ${VM_COOLDOWN} 秒，来自 ${VM_COOLDOWN_SRC}）; "
       fi
     fi
   fi
