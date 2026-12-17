@@ -61,12 +61,16 @@ rollback() {
   local delete_image="${1:-}"
   uninstall_agent "$SC_LABEL"
   uninstall_agent "$DL_LABEL"
-  for vm in $(tart list -q 2>/dev/null | grep '^maple-ci-moments-job-' || true); do
+  local tart_vms_dir="${TART_HOME:-$HOME/.tart}/vms"
+  local cfg vm
+  for cfg in "$tart_vms_dir"/maple-ci-moments-job-*/config.json; do
+    [ -f "$cfg" ] || continue
+    vm=$(basename "$(dirname "$cfg")")
     tart stop --timeout 10 "$vm" 2>/dev/null || true
     tart delete "$vm" 2>/dev/null || true
   done
   if [ "$delete_image" = "--delete-image" ]; then
-    if tart list -q 2>/dev/null | grep -qx 'maple-ci-moments'; then
+    if [ -f "$tart_vms_dir/maple-ci-moments/config.json" ]; then
       tart delete maple-ci-moments
       echo "Deleted golden image maple-ci-moments"
     fi

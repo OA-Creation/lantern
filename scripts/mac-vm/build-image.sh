@@ -45,7 +45,7 @@ if [ ! -f "$IPSW_PATH.sha256.ok" ]; then
   printf '%s  %s\n' "$got" "$IPSW_PATH" > "$IPSW_PATH.sha256.ok"
 fi
 
-if tart list -q | grep -qx "$VM_NAME"; then
+if [ -f "${TART_HOME:-$HOME/.tart}/vms/$VM_NAME/config.json" ]; then
   die "VM '$VM_NAME' already exists; delete it first ('tart delete $VM_NAME') or set VM_NAME"
 fi
 

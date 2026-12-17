@@ -15,11 +15,15 @@
 # place (at most VM_CAP at a time, 1–9, priority: env MAC_CI_VM_MAX >
 # /tmp/maple-mac-ci.d/vm-max > /usr/local/libexec/maple-mac-ci/vms > default 2):
 # it acquires the machine-wide VM boot lock (/tmp/mac-ci-vm-boot.lock) before
-# counting live `tart` VMs, lingering Virtualization.framework VirtualMachine XPC processes,
+# counting live `tart run` processes (via pgrep -f, never invoking `tart list`
+# or `tart get` so DiskImages2 shared locks on ASIF disks are never taken),
+# lingering Virtualization.framework VirtualMachine XPC processes,
 # and concurrent --vm holds, and enforces a VM_COOLDOWN pause (0–3600 s,
 # priority: env MAC_CI_VM_COOLDOWN > /tmp/maple-mac-ci.d/vm-cooldown >
-# /usr/local/libexec/maple-mac-ci/vm-cooldown > default 120) after any VM stops
-# or is deleted. Always pass --vm-name NAME with --vm so the boot lock
+# /usr/local/libexec/maple-mac-ci/vm-cooldown > default 120) triggered only
+# by VM stops (recorded in /tmp/maple-mac-ci.d/vm-last-stop when a --vm hold
+# ends, a VZ launch fails, or the in-use count drops while waiting; ~/.tart/vms
+# file mtimes are ignored). Always pass --vm-name NAME with --vm so the boot lock
 # is released as soon as `tart ip NAME` answers on SSH port 22 (otherwise the
 # lock stays held until the command exits or VM_BOOT_TIMEOUT=180 s). If the
 # command exits non-zero with VZErrorDomain Code=1 / Internal Virtualization
@@ -132,18 +136,12 @@ HELD_VM=0
 HELD_BOOT_LOCK=0
 PREV_VM_USED=
 VM_TART_RUNNING=0
-VM_TART_STOP_MTIME=0
 VM_BOOT_WATCHER_PID=
 VM_RETRY_SLEEP_PID=
 VM_OUT_DIR=
 VM_TEE_PIDS=
 VM_LAST_VZ_ERR=0
 WHO=
-mtime_of() {
-  local m
-  m=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
-  case "$m" in '' | *[!0-9]*) echo 0 ;; *) echo "$m" ;; esac
-}
 age() {
   local m
   m=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
@@ -280,32 +278,15 @@ vm_boot_watcher() { # $1: owner pid
     fi
   done
 }
-vm_tart_probe() { # sets VM_TART_RUNNING and VM_TART_STOP_MTIME
+vm_tart_probe() { # sets VM_TART_RUNNING
   VM_TART_RUNNING=0
-  VM_TART_STOP_MTIME=0
-  local vms_dir="${HOME:-}/.tart/vms" m name f list
-  if [ -n "${HOME:-}" ] && [ -d "$vms_dir" ]; then
-    m=$(mtime_of "$vms_dir")
-    [ "$m" -gt "$VM_TART_STOP_MTIME" ] && VM_TART_STOP_MTIME=$m
-  fi
   command -v tart >/dev/null 2>&1 || return 0
-  list=$(tart list 2>/dev/null)
-  VM_TART_RUNNING=$(printf '%s\n' "$list" | awk 'NR > 1 && $NF == "running" { n++ } END { print n + 0 }')
+  command -v pgrep >/dev/null 2>&1 || return 0
+  # Count only processes whose argv[0] is bare `tart` or `<path>/tart` followed
+  # by the `run` subcommand; never call `tart list`/`tart get`, which invoke
+  # `diskutil image info` on ASIF disks and take DiskImages2 shared locks.
+  VM_TART_RUNNING=$(pgrep -f '^([^[:space:]]*/)?tart[[:space:]]+run([[:space:]]|$)' 2>/dev/null | awk 'NF { n++ } END { print n + 0 }')
   case "$VM_TART_RUNNING" in '' | *[!0-9]*) VM_TART_RUNNING=0 ;; esac
-  if [ -n "${HOME:-}" ] && [ -d "$vms_dir" ]; then
-    # tart shutdown flushes disk.img (nvram.bin is only touched near boot);
-    # checking both for stopped VMs covers normal stops and early-boot stops.
-    while IFS= read -r name; do
-      [ -n "$name" ] || continue
-      for f in "$vms_dir/$name/disk.img" "$vms_dir/$name/nvram.bin"; do
-        [ -e "$f" ] || continue
-        m=$(mtime_of "$f")
-        [ "$m" -gt "$VM_TART_STOP_MTIME" ] && VM_TART_STOP_MTIME=$m
-      done
-    done <<EOF
-$(printf '%s\n' "$list" | awk 'NR > 1 && $NF == "stopped" { print $2 }')
-EOF
-  fi
 }
 vm_has_disk_lock_error() {
   command -v log >/dev/null 2>&1 || return 1
@@ -354,8 +335,8 @@ earlier() { # is live want file $1 earlier in the queue than $WANT?
   fi
   [ "$1" -ot "$WANT" ]
 }
-busy() { # $1: tart running count, $2: Virtualization XPC count, $3: tart stop mtime; sets WHO
-  local vm_tart=${1:-0} vm_xpc=${2:-0} vm_stop_mtime=${3:-0}
+busy() { # $1: tart running count, $2: Virtualization XPC count; sets WHO
+  local vm_tart=${1:-0} vm_xpc=${2:-0}
   local d out= n_build=0 n_window=0 n_alone=0 n_vm=0 running=0 free mode
   local e_alone=0 e_window=0 e_build=0 e_vm=0 need_win=0 vm_used=0 vm_free=0
   local now=0 last_stop=0 elapsed=0 cool_left=0
@@ -408,7 +389,6 @@ busy() { # $1: tart running count, $2: Virtualization XPC count, $3: tart stop m
     [ -z "$out" ] && [ "$vm_free" -le 0 ] && out="$vm_used VMs in use (tart=$vm_tart, xpc=$vm_xpc, holds=$n_vm), limit $VM_CAP (from $VM_CAP_SRC); "
     last_stop=$(cat "$VM_LAST_STOP" 2>/dev/null)
     case "$last_stop" in '' | *[!0-9]*) last_stop=0 ;; esac
-    [ "$vm_stop_mtime" -gt "$last_stop" ] && last_stop=$vm_stop_mtime
     if [ "$VM_COOLDOWN" -gt 0 ] && [ "$last_stop" -gt 0 ]; then
       elapsed=$((now - last_stop))
       if [ "$elapsed" -lt "$VM_COOLDOWN" ]; then
@@ -514,7 +494,6 @@ said=
 while :; do
   vm_xpc=0
   VM_TART_RUNNING=0
-  VM_TART_STOP_MTIME=0
   if [ "$KIND" = vm ]; then
     if ! acquire_vm_boot_lock "$1"; then
       boot_owner=$(cat "$VM_BOOT_LOCK/owner" 2>/dev/null)
@@ -524,7 +503,7 @@ while :; do
       vm_xpc=$(vm_xpc_count)
       enter
       reap_local
-      busy "$VM_TART_RUNNING" "$vm_xpc" "$VM_TART_STOP_MTIME"
+      busy "$VM_TART_RUNNING" "$vm_xpc"
       who=$WHO
       if [ -z "$who" ]; then
         mkdir "$HOLD" || { leave; release_vm_boot_lock; echo "mac-ci-turn: cannot take a place in $STATE. Not running." >&2; exit 73; }
@@ -542,7 +521,7 @@ while :; do
   else
     enter
     reap_local
-    busy 0 0 0
+    busy 0 0
     who=$WHO
     if [ -z "$who" ]; then
       mkdir "$HOLD" || { leave; echo "mac-ci-turn: cannot take a place in $STATE. Not running." >&2; exit 73; }
