@@ -13,7 +13,7 @@ quiet() { echo 8 >"$T/fake/ncpu"; echo 0 >"$T/fake/load"; echo 99999 >"$T/fake/i
 quiet
 place() { # the scripts as setup.sh installs them, pointed at the throwaway state
   sed -e "s|^STATE=[^ ]*|STATE=$T/state|" -e "s|^LOCK=[^ ]*|LOCK=$T/lock|" -e "s|^CAP_FILE=.*|CAP_FILE=$T/slots|" \
-    -e "s|^FAKE=[^ ]*|FAKE=$T/fake|" -e "s|^BUSY_WAIT=[0-9]*|BUSY_WAIT=6|" "$@"
+    -e "s|^VM_CAP_FILE=.*|VM_CAP_FILE=$T/vms|" -e "s|^FAKE=[^ ]*|FAKE=$T/fake|" -e "s|^BUSY_WAIT=[0-9]*|BUSY_WAIT=6|" "$@"
 }
 for repo in r1 r2; do
   for lane in build window; do
@@ -322,6 +322,157 @@ turn_job f1 4; turn_job f2 4; turn_job f3 2; wait
 peak=$(max_peak)
 [ "$peak" = 2 ] && ok "invalid slots=0 falls back to 2" || bad "slots=0 peak=$peak (expected 2)"
 echo 2 >"$T/slots"; clean_turn
+
+echo "15. mac-ci-turn --vm: Tart/XPC cap, FIFO concurrency, --wait 75, --alone exclusivity, missing tart"
+mkdir -p "$T/vm-bin" "$T/vm-bin-notart"
+cat >"$T/vm-bin/tart" <<TART
+#!/bin/bash
+[ "\${1:-}" = list ] || exit 0
+echo "Source Name                  Disk   Size  Accessed      State"
+echo "local  base-vm               120 GB 35 GB 1 minute ago  stopped"
+n=\$(cat "$T/fake/tart-running" 2>/dev/null || echo 0)
+i=0
+while [ "\$i" -lt "\$n" ]; do
+  i=\$((i + 1))
+  echo "local  run-vm-\$i             -      35 GB 1 minute ago  running"
+done
+TART
+cat >"$T/vm-bin/pgrep" <<PGREP
+#!/bin/bash
+if [ "\${1:-}" = -f ] && [ "\${2:-}" = "com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine" ]; then
+  n=\$(cat "$T/fake/xpc-count" 2>/dev/null || echo 0)
+  [ "\$n" -gt 0 ] || exit 1
+  i=0
+  while [ "\$i" -lt "\$n" ]; do
+    i=\$((i + 1))
+    echo "\$((90000 + i))"
+  done
+  exit 0
+fi
+echo "unexpected pgrep args: \$*" >&2
+exit 2
+PGREP
+chmod +x "$T/vm-bin/tart" "$T/vm-bin/pgrep"
+cp "$T/vm-bin/pgrep" "$T/vm-bin-notart/pgrep"
+set_vm_counts() { echo "$1" >"$T/fake/tart-running"; echo "$2" >"$T/fake/xpc-count"; }
+vm_turn_job() { # name seconds [extra-turn-flags...]
+  local name=$1 secs=$2; shift 2
+  PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm "$@" sh -c "
+    date +%s >'$T/$name.start'
+    mkdir -p '$T/active'
+    : >'$T/active/$name'
+    n=\$(ls '$T/active' 2>/dev/null | wc -l | tr -d ' ')
+    echo \"\$n\" >>'$T/peak.log'
+    sleep '$secs'
+    rm -f '$T/active/$name'
+    date +%s >'$T/$name.end'
+  " >"$T/$name.log" 2>&1 &
+}
+
+# 15a. 0 and 1 in use are allowed immediately.
+set_vm_counts 0 0
+PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm0.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && grep -q "you have a VM place (at most 2 VMs at a time)" "$T/vm0.log" &&
+  ok "--vm allows immediately when 0 VMs are in use" ||
+  bad "--vm with 0 in use: rc=$rc log=$(tr '\n' ' ' <"$T/vm0.log")"
+set_vm_counts 1 1
+PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm1.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && ok "--vm allows immediately when 1 VM is in use" ||
+  bad "--vm with 1 in use: rc=$rc log=$(tr '\n' ' ' <"$T/vm1.log")"
+clean_turn
+
+# 15b. 2 in use queues; --wait times out with 75 and leaves no markers; runs once count drops.
+set_vm_counts 2 2
+PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm2-wait.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "2 VMs in use" "$T/vm2-wait.log" && [ "$(ls "$T/state" | grep -c 'L[0-9]')" = 0 ] &&
+  ok "--vm queues at 2 in use and --wait exits 75 cleanly" ||
+  bad "--vm --wait at 2: rc=$rc state=$(ls "$T/state" | tr '\n' ' ') log=$(tr '\n' ' ' <"$T/vm2-wait.log")"
+vm_turn_job vq 1
+sleep 2
+[ ! -e "$T/vq.start" ] && ok "--vm waits while 2 VMs are running" || bad "--vm started while 2 VMs were running"
+set_vm_counts 1 1
+wait
+ran vq && ok "--vm starts once VM count drops below 2" || bad "--vm never started after count dropped"
+clean_turn
+
+# 15c. XPC count > tart running: XPC count wins (stopped VM whose XPC still lingers).
+set_vm_counts 0 2
+PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-xpc.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "tart=0, xpc=2" "$T/vm-xpc.log" &&
+  ok "--vm honours XPC count when XPC (2) > tart running (0)" ||
+  bad "--vm XPC>tart: rc=$rc log=$(tr '\n' ' ' <"$T/vm-xpc.log")"
+set_vm_counts 1 2
+vm_turn_job vx 1
+sleep 2
+[ ! -e "$T/vx.start" ] && ok "--vm waits when tart=1 but XPC=2" || bad "--vm ignored XPC=2 when tart=1"
+set_vm_counts 1 1
+wait
+ran vx && ok "--vm starts once lingering XPC exits" || bad "--vm did not start after XPC dropped"
+clean_turn
+
+# 15d. Concurrent --vm runs respect VM_CAP (default 2) even before XPC starts, plus vms override.
+set_vm_counts 0 0
+vm_turn_job vc1 4; vm_turn_job vc2 4; vm_turn_job vc3 2; wait
+first_end=$(t vc1.end)
+for j in vc2 vc3; do [ "$(t "$j.end")" -lt "$first_end" ] && first_end=$(t "$j.end"); done
+late=0
+for j in vc1 vc2 vc3; do [ "$(t "$j.start")" -ge "$first_end" ] && late=$((late + 1)); done
+peak=$(max_peak)
+ran vc1 && ran vc2 && ran vc3 && [ "$peak" = 2 ] && [ "$late" = 1 ] &&
+  ok "concurrent --vm runs cap at 2 and queue the 3rd even with tart=0, xpc=0" ||
+  bad "concurrent --vm: peak=$peak late=$late starts=$(t vc1.start),$(t vc2.start),$(t vc3.start) ends=$(t vc1.end),$(t vc2.end),$(t vc3.end)"
+clean_turn
+echo 1 >"$T/vms"
+vm_turn_job vs1 3; sleep 1; vm_turn_job vs2 1; wait
+peak=$(max_peak)
+after vs2 vs1 && [ "$peak" = 1 ] &&
+  ok "vms=1 overrides VM_CAP to 1 (2nd --vm waits for 1st)" ||
+  bad "vms=1 override: peak=$peak vs1=$(t vs1.start)-$(t vs1.end) vs2=$(t vs2.start)-$(t vs2.end)"
+clean_turn
+echo 0 >"$T/vms"
+vm_turn_job vf1 4; vm_turn_job vf2 4; vm_turn_job vf3 2; wait
+peak=$(max_peak)
+[ "$peak" = 2 ] && ok "invalid vms=0 falls back to VM_CAP=2" || bad "vms=0 peak=$peak (expected 2)"
+rm -f "$T/vms"; clean_turn
+
+# 15e. --vm does not consume build/window slots, and --alone is mutually exclusive with --vm.
+echo 2 >"$T/slots"
+set_vm_counts 0 0
+turn_job fb1 4; turn_job fb2 4; sleep 1
+PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-beside-builds.log" 2>&1; rc=$?
+wait
+[ "$rc" = 0 ] && ok "--vm runs immediately even when all build slots are full" ||
+  bad "--vm blocked by full build slots: rc=$rc log=$(tr '\n' ' ' <"$T/vm-beside-builds.log")"
+clean_turn
+vm_turn_job vmh1 4; vm_turn_job vmh2 4; sleep 1
+turn_job bh1 2; worker wh1 2 build r1; wait
+overlap vmh1 bh1 && overlap vmh1 wh1 &&
+  ok "2 running --vm holds do not consume build/CI slots" ||
+  bad "--vm blocked build/CI: vmh1=$(t vmh1.start)-$(t vmh1.end) bh1=$(t bh1.start)-$(t bh1.end) wh1=$(t wh1.start)-$(t wh1.end)"
+clean_turn
+turn_job al1 4 --alone; sleep 1
+vm_turn_job vmal 1; wait
+after vmal al1 && ok "--vm waits for a running --alone" ||
+  bad "--vm ran beside --alone: al1=$(t al1.end) vmal=$(t vmal.start)"
+clean_turn
+vm_turn_job vmbe 4; sleep 1
+turn_job al2 1 --alone; wait
+after al2 vmbe && ok "--alone waits for a running --vm" ||
+  bad "--alone ran beside --vm: vmbe=$(t vmbe.end) al2=$(t al2.start)"
+clean_turn
+
+# 15f. Missing tart in PATH counts as 0 without error; XPC check still works.
+set_vm_counts 2 0
+PATH="$T/vm-bin-notart:/usr/bin:/bin" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-notart0.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && ! grep -qi "not found" "$T/vm-notart0.log" &&
+  ok "missing tart in PATH counts as 0 without error" ||
+  bad "missing tart (xpc=0): rc=$rc log=$(tr '\n' ' ' <"$T/vm-notart0.log")"
+set_vm_counts 0 2
+PATH="$T/vm-bin-notart:/usr/bin:/bin" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-notart2.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "tart=0, xpc=2" "$T/vm-notart2.log" &&
+  ok "missing tart in PATH still enforces XPC count" ||
+  bad "missing tart (xpc=2): rc=$rc log=$(tr '\n' ' ' <"$T/vm-notart2.log")"
+clean_turn
 
 [ "$fail" = 0 ] && echo "ALL PASSED" || echo "SOME FAILED"
 exit "$fail"

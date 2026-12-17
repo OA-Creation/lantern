@@ -2,7 +2,7 @@
 # mac-ci-turn: run something heavy by hand on maple's Mac, in the same queue
 # as the CI jobs.
 #
-#   mac-ci-turn [--build|--window|--alone] [--wait SECONDS] <command> [args...]
+#   mac-ci-turn [--build|--window|--alone|--vm] [--wait SECONDS] <command> [args...]
 #
 # The self-hosted runners (scripts/mac-runner) share the Mac through places in
 # /tmp/maple-mac-ci.d; guard.sh gives them to jobs: at most CAP at a time
@@ -11,7 +11,11 @@
 # script, so up to CAP builds (or 1 window + CAP-1 builds) may run side by
 # side. With --window it takes the single window place (at most one globally),
 # for a real window, GUI test or simulator run. With --alone it takes the whole
-# Mac, for a timing that nothing may disturb. In every mode it goes ahead of
+# Mac, for a timing that nothing may disturb. With --vm it takes one Tart VM
+# place (at most VM_CAP at a time, file `vms`, default 2), counting live `tart`
+# VMs, lingering Virtualization.framework VirtualMachine XPC processes, and
+# concurrent --vm holds; --vm does not consume build/window slots, but waits
+# when an --alone run is active or queued ahead. In every mode it goes ahead of
 # waiting CI jobs, waits for runs in its way to finish (by default as long as
 # it takes; with --wait, it gives up after that many seconds and exits 75),
 # runs the command, and gives the place back when the command ends or this
@@ -24,6 +28,8 @@ set -u
 STATE=/tmp/maple-mac-ci.d
 LOCK=/tmp/maple-mac-ci.lock
 CAP_FILE=/usr/local/libexec/maple-mac-ci/slots
+VM_CAP_FILE=/usr/local/libexec/maple-mac-ci/vms
+VM_CAP=2
 STALE_AFTER=1800
 WAIT=
 KIND=build
@@ -32,6 +38,7 @@ while :; do
     --build) KIND=build; shift ;;
     --window) KIND=window; shift ;;
     --alone) KIND=alone; shift ;;
+    --vm) KIND=vm; shift ;;
     --wait) WAIT=${2:?--wait needs a number of seconds}; shift 2 ;;
     *) break ;;
   esac
@@ -39,9 +46,13 @@ done
 [ $# -gt 0 ] || { sed -n '2,6p' "$0"; exit 64; }
 CAP=$(cat "$CAP_FILE" 2>/dev/null)
 case "$CAP" in [1-9] | [1-9][0-9]) ;; *) CAP=2 ;; esac
+vm_cap=$(cat "$VM_CAP_FILE" 2>/dev/null)
+case "$vm_cap" in [1-9] | [1-9][0-9]) VM_CAP=$vm_cap ;; esac
 
 ME=L$$
 WANT=$STATE/want.$KIND.$ME
+HOLD=$STATE/hold.$ME
+[ "$KIND" = vm ] && HOLD=$STATE/hold-vm.$ME
 MY_SEQ=
 IN_MUTEX=0
 age() {
@@ -79,10 +90,25 @@ leave() {
 }
 reap_local() {
   local d
-  for d in "$STATE"/hold.L* "$STATE"/want.*.L* "$STATE"/want-excl.L*; do
+  for d in "$STATE"/hold.L* "$STATE"/hold-vm.L* "$STATE"/want.*.L* "$STATE"/want-excl.L*; do
     [ -e "$d" ] || continue
     live "$d" || rm -rf "$d" 2>/dev/null
   done
+}
+vm_tart_count() {
+  command -v tart >/dev/null 2>&1 || { echo 0; return; }
+  local n
+  n=$(tart list 2>/dev/null | awk 'NR > 1 && $NF == "running" { n++ } END { print n + 0 }')
+  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  echo "$n"
+}
+vm_xpc_count() {
+  # Only count VirtualMachine XPC helpers, not AppleVirtualPlatformIdentity vzplugins.
+  command -v pgrep >/dev/null 2>&1 || { echo 0; return; }
+  local n
+  n=$(pgrep -f 'com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine' 2>/dev/null | awk 'NF { n++ } END { print n + 0 }')
+  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  echo "$n"
 }
 earlier() { # is live want file $1 earlier in the queue than $WANT?
   local other
@@ -95,9 +121,10 @@ earlier() { # is live want file $1 earlier in the queue than $WANT?
   fi
   [ "$1" -ot "$WANT" ]
 }
-busy() { # prints what is in the way; empty when this run may start
-  local d out= n_build=0 n_window=0 n_alone=0 running=0 free mode
-  local e_alone=0 e_window=0 e_build=0 need_win=0
+busy() { # $1: tart running count, $2: Virtualization XPC count; prints what is in the way
+  local vm_tart=${1:-0} vm_xpc=${2:-0}
+  local d out= n_build=0 n_window=0 n_alone=0 n_vm=0 running=0 free mode
+  local e_alone=0 e_window=0 e_build=0 e_vm=0 need_win=0 vm_used=0 vm_free=0
   for d in "$STATE"/hold.*; do
     [ "$d" = "$STATE/hold.$ME" ] && continue
     live "$d" || continue
@@ -109,7 +136,9 @@ busy() { # prints what is in the way; empty when this run may start
         ;;
       window)
         n_window=$((n_window + 1))
-        [ "$KIND" != build ] && out="$out$(cat "$d/owner" 2>/dev/null || echo "${d##*.}"); "
+        case "$KIND" in
+          window | alone) out="$out$(cat "$d/owner" 2>/dev/null || echo "${d##*.}"); " ;;
+        esac
         ;;
       *)
         n_alone=$((n_alone + 1))
@@ -117,13 +146,26 @@ busy() { # prints what is in the way; empty when this run may start
         ;;
     esac
   done
+  for d in "$STATE"/hold-vm.*; do
+    [ "$d" = "$STATE/hold-vm.$ME" ] && continue
+    live "$d" || continue
+    n_vm=$((n_vm + 1))
+    [ "$KIND" = alone ] && out="$out$(cat "$d/owner" 2>/dev/null || echo "${d##*.}"); "
+  done
   if [ -d "$LOCK" ]; then
     n_alone=$((n_alone + 1))
     out="$out$(cat "$LOCK/owner" 2>/dev/null || echo 'an old lock'); "
   fi
   running=$((n_build + n_window + n_alone))
   free=$((CAP - running))
-  [ -z "$out" ] && [ "$KIND" != alone ] && [ "$free" -le 0 ] && out="$running jobs running, $CAP at most; "
+  [ -z "$out" ] && [ "$KIND" != alone ] && [ "$KIND" != vm ] && [ "$free" -le 0 ] && out="$running jobs running, $CAP at most; "
+  if [ "$KIND" = vm ]; then
+    vm_used=$vm_tart
+    [ "$vm_xpc" -gt "$vm_used" ] && vm_used=$vm_xpc
+    [ "$n_vm" -gt "$vm_used" ] && vm_used=$n_vm
+    vm_free=$((VM_CAP - vm_used))
+    [ -z "$out" ] && [ "$vm_free" -le 0 ] && out="$vm_used VMs in use (tart=$vm_tart, xpc=$vm_xpc, holds=$n_vm), $VM_CAP at most; "
+  fi
 
   # Earlier local turns still waiting go first (FIFO). A waiting --alone holds
   # off all later arrivals so it cannot be starved; a waiting --window reserves
@@ -141,11 +183,19 @@ busy() { # prints what is in the way; empty when this run may start
     [ "$d" = "$WANT" ] && continue
     live "$d" && earlier "$d" && e_build=$((e_build + 1))
   done
+  for d in "$STATE"/want.vm.L*; do
+    [ "$d" = "$WANT" ] && continue
+    live "$d" && earlier "$d" && e_vm=$((e_vm + 1))
+  done
 
   if [ "$e_alone" -gt 0 ]; then
     out="${out}an earlier local --alone run; "
   elif [ "$KIND" = alone ]; then
-    [ $((e_window + e_build)) -gt 0 ] && out="${out}an earlier local run; "
+    [ $((e_window + e_build + e_vm)) -gt 0 ] && out="${out}an earlier local run; "
+  elif [ "$KIND" = vm ]; then
+    if [ "$vm_free" -gt 0 ] && [ "$e_vm" -ge "$vm_free" ]; then
+      out="${out}an earlier local --vm run; "
+    fi
   elif [ "$KIND" = window ]; then
     if [ "$e_window" -gt 0 ]; then
       out="${out}an earlier local --window run; "
@@ -161,7 +211,7 @@ busy() { # prints what is in the way; empty when this run may start
 
   printf %s "$out"
 }
-give_back() { rm -rf "$STATE/hold.$ME" "$WANT" 2>/dev/null; leave; }
+give_back() { rm -rf "$HOLD" "$WANT" 2>/dev/null; leave; }
 trap 'give_back; exit 130' INT TERM HUP
 trap give_back EXIT
 
@@ -188,14 +238,19 @@ leave
 started=$(date +%s)
 said=
 while :; do
+  vm_tart=0 vm_xpc=0
+  if [ "$KIND" = vm ]; then
+    vm_tart=$(vm_tart_count)
+    vm_xpc=$(vm_xpc_count)
+  fi
   enter
   reap_local
-  who=$(busy)
+  who=$(busy "$vm_tart" "$vm_xpc")
   if [ -z "$who" ]; then
-    mkdir "$STATE/hold.$ME" || { leave; echo "mac-ci-turn: cannot take a place in $STATE. Not running." >&2; exit 73; }
-    echo "$KIND" >"$STATE/hold.$ME/mode"
-    echo "local $(id -un) mac-ci-turn: $1" >"$STATE/hold.$ME/owner"
-    chmod -R a+rX "$STATE/hold.$ME" 2>/dev/null
+    mkdir "$HOLD" || { leave; echo "mac-ci-turn: cannot take a place in $STATE. Not running." >&2; exit 73; }
+    echo "$KIND" >"$HOLD/mode"
+    echo "local $(id -un) mac-ci-turn: $1" >"$HOLD/owner"
+    chmod -R a+rX "$HOLD" 2>/dev/null
     rm -f "$WANT"
     leave
     break
@@ -216,6 +271,7 @@ done
 case "$KIND" in
   alone) echo "mac-ci-turn: the Mac is yours alone; other runs wait until this ends" >&2 ;;
   window) echo "mac-ci-turn: you have the window place (at most $CAP runs at a time, 1 window)" >&2 ;;
+  vm) echo "mac-ci-turn: you have a VM place (at most $VM_CAP VMs at a time)" >&2 ;;
   *) echo "mac-ci-turn: you have a build place (at most $CAP runs at a time)" >&2 ;;
 esac
 "$@"
