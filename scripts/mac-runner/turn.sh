@@ -15,7 +15,9 @@
 # place (at most VM_CAP at a time, 1–9, priority: env MAC_CI_VM_MAX >
 # /tmp/maple-mac-ci.d/vm-max > /usr/local/libexec/maple-mac-ci/vms > default 2):
 # it acquires the machine-wide VM boot lock (/tmp/mac-ci-vm-boot.lock) before
-# counting live `tart` VMs, lingering Virtualization.framework VirtualMachine XPC processes,
+# counting live `tart run` processes (via pgrep -f, never invoking `tart list`
+# or `tart get` so DiskImages2 shared locks on ASIF disks are never taken),
+# lingering Virtualization.framework VirtualMachine XPC processes,
 # and concurrent --vm holds, and enforces a VM_COOLDOWN pause (0–3600 s,
 # priority: env MAC_CI_VM_COOLDOWN > /tmp/maple-mac-ci.d/vm-cooldown >
 # /usr/local/libexec/maple-mac-ci/vm-cooldown > default 120) triggered only
@@ -279,7 +281,11 @@ vm_boot_watcher() { # $1: owner pid
 vm_tart_probe() { # sets VM_TART_RUNNING
   VM_TART_RUNNING=0
   command -v tart >/dev/null 2>&1 || return 0
-  VM_TART_RUNNING=$(tart list 2>/dev/null | awk 'NR > 1 && $NF == "running" { n++ } END { print n + 0 }')
+  command -v pgrep >/dev/null 2>&1 || return 0
+  # Count only processes whose argv[0] is bare `tart` or `<path>/tart` followed
+  # by the `run` subcommand; never call `tart list`/`tart get`, which invoke
+  # `diskutil image info` on ASIF disks and take DiskImages2 shared locks.
+  VM_TART_RUNNING=$(pgrep -f '^([^[:space:]]*/)?tart[[:space:]]+run([[:space:]]|$)' 2>/dev/null | awk 'NF { n++ } END { print n + 0 }')
   case "$VM_TART_RUNNING" in '' | *[!0-9]*) VM_TART_RUNNING=0 ;; esac
 }
 vm_has_disk_lock_error() {

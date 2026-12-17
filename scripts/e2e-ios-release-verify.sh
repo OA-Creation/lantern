@@ -58,7 +58,7 @@ while true; do
     break
   fi
   IOS_BOOTED=$( (grep -c "(Booted)" <<<"$BOOTED_LIST" 2>/dev/null || true) | tail -n 1 | tr -d '[:space:]' )
-  TART_RUNNING=$( (tart list 2>/dev/null | grep -c "running" || true) | tail -n 1 | tr -d '[:space:]' )
+  TART_RUNNING=$( (command -v tart >/dev/null 2>&1 && pgrep -f '^([^[:space:]]*/)?tart[[:space:]]+run([[:space:]]|$)' 2>/dev/null || true) | wc -l | tr -d '[:space:]' )
   ANDROID_RUNNING=$( (pgrep -f "qemu-system-.*avd" 2>/dev/null || true) | wc -l | tr -d '[:space:]' )
   IOS_BOOTED=${IOS_BOOTED:-0}; TART_RUNNING=${TART_RUNNING:-0}; ANDROID_RUNNING=${ANDROID_RUNNING:-0}
   ALLOW=$(python3 -c "used = $TART_RUNNING * 1.0 + ($IOS_BOOTED + $ANDROID_RUNNING) * 0.25; print('ok' if used + 0.25 <= 2.0 else f'wait:{used:.2f}')")

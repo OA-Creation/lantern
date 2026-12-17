@@ -334,17 +334,10 @@ sed -e 's|^VM_COOLDOWN=120|VM_COOLDOWN=0|' -e 's|^VM_LOCK_RETRY_DELAY=30|VM_LOCK
 cat >"$T/vm-bin/tart" <<TART
 #!/bin/bash
 case "\${1:-}" in
-  list)
-    echo 1 >>"$T/fake/tart-list.calls"
-    echo "Source Name                  Disk   Size  Accessed      State"
-    echo "local  base-vm               120 GB 35 GB 1 minute ago  stopped"
-    n=\$(cat "$T/fake/tart-running" 2>/dev/null || echo 0)
-    i=0
-    while [ "\$i" -lt "\$n" ]; do
-      i=\$((i + 1))
-      echo "local  run-vm-\$i             -      35 GB 1 minute ago  running"
-    done
-    [ -f "$T/fake/tart-extra-rows" ] && cat "$T/fake/tart-extra-rows"
+  list | get)
+    echo "\$1" >>"$T/fake/tart-forbidden.calls"
+    echo "forbidden tart subcommand in --vm: \$*" >&2
+    exit 99
     ;;
   ip)
     f="$T/fake/vm-ip.\${2:-}"
@@ -374,6 +367,17 @@ if [ "\${1:-}" = -f ] && [ "\${2:-}" = "com.apple.Virtualization.VirtualMachine.
   done
   exit 0
 fi
+if [ "\${1:-}" = -f ] && [ "\${2:-}" = '^([^[:space:]]*/)?tart[[:space:]]+run([[:space:]]|$)' ]; then
+  echo 1 >>"$T/fake/tart-probe.calls"
+  n=\$(cat "$T/fake/tart-running" 2>/dev/null || echo 0)
+  [ "\$n" -gt 0 ] || exit 1
+  i=0
+  while [ "\$i" -lt "\$n" ]; do
+    i=\$((i + 1))
+    echo "\$((80000 + i))"
+  done
+  exit 0
+fi
 echo "unexpected pgrep args: \$*" >&2
 exit 2
 PGREP
@@ -394,7 +398,7 @@ set_vm_counts() { echo "$1" >"$T/fake/tart-running"; echo "$2" >"$T/fake/xpc-cou
 set_vm_ssh_ready() { echo "$2" >"$T/fake/vm-ip.$1"; : >"$T/fake/ssh-ready.$2"; }
 clean_vm() {
   clean_turn
-  rm -rf "$T/vm-home" "$T/vm-tmp" "$T/fake/tart-list.calls" "$T/fake/tart-extra-rows" "$T/fake"/vm-ip.* "$T/fake"/ssh-ready.* "$T/fake/log-output" "$T/fake/log-rc" "$T/fake/retry.count"
+  rm -rf "$T/vm-home" "$T/vm-tmp" "$T/fake/tart-probe.calls" "$T/fake"/vm-ip.* "$T/fake"/ssh-ready.* "$T/fake/log-output" "$T/fake/log-rc" "$T/fake/retry.count"
   mkdir -p "$T/vm-home" "$T/vm-tmp"
 }
 vm_turn_job() { # script name seconds [extra-turn-flags...]
@@ -438,12 +442,17 @@ wait
 ran vq && ok "--vm starts once VM count drops below 2 and cooldown passes" || bad "--vm never started after count dropped"
 clean_vm
 
-# 15c. XPC count > tart running: XPC count wins (stopped VM whose XPC still lingers).
+# 15c. XPC count > tart run count (lingering XPC) and tart run count > XPC count both enforce the cap.
 set_vm_counts 0 2
 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-xpc.log" 2>&1; rc=$?
 [ "$rc" = 75 ] && grep -q "tart=0, xpc=2" "$T/vm-xpc.log" &&
   ok "--vm honours XPC count when XPC (2) > tart running (0)" ||
   bad "--vm XPC>tart: rc=$rc log=$(tr '\n' ' ' <"$T/vm-xpc.log")"
+set_vm_counts 2 0
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-tartrun.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "tart=2, xpc=0" "$T/vm-tartrun.log" &&
+  ok "--vm honours tart run pgrep count when tart (2) > XPC (0)" ||
+  bad "--vm tart>XPC: rc=$rc log=$(tr '\n' ' ' <"$T/vm-tartrun.log")"
 set_vm_counts 1 2
 vm_turn_job "$T/mac-ci-turn-shortcool" vx 1
 sleep 2
@@ -574,10 +583,9 @@ HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn
   ok "stopped VM disk.img mtime does not trigger cooldown" ||
   bad "stopped VM disk.img mtime: rc=$rc log=$(tr '\n' ' ' <"$T/vm-cooldisk.log")"
 clean_vm
-# Simulated tart clone (fresh ~/.tart/vms/<cloned>/disk.img, fresh dir mtime, extra stopped row in tart list) allows --vm immediately.
+# Simulated tart clone (fresh ~/.tart/vms/<cloned>/disk.img, fresh dir mtime) allows --vm immediately.
 mkdir -p "$T/vm-home/.tart/vms/cloned-vm"
 touch "$T/vm-home/.tart/vms/cloned-vm/disk.img" "$T/vm-home/.tart/vms"
-echo "local  cloned-vm             120 GB 35 GB 0 seconds ago stopped" >"$T/fake/tart-extra-rows"
 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-coolclone.log" 2>&1; rc=$?
 [ "$rc" = 0 ] && ! grep -q "虚拟机刚停，冷却还剩" "$T/vm-coolclone.log" &&
   ok "simulated tart clone allows --vm immediately" ||
@@ -636,10 +644,10 @@ clean_vm
 set_vm_counts 0 0
 vm_turn_job "$T/mac-ci-turn" bl1 8 --vm-name vmA
 sleep 1
-calls_before=$(wc -l <"$T/fake/tart-list.calls" 2>/dev/null | tr -d ' ')
+calls_before=$(wc -l <"$T/fake/tart-probe.calls" 2>/dev/null | tr -d ' ')
 vm_turn_job "$T/mac-ci-turn" bl2 2 --vm-name vmB
 sleep 2
-calls_mid=$(wc -l <"$T/fake/tart-list.calls" 2>/dev/null | tr -d ' ')
+calls_mid=$(wc -l <"$T/fake/tart-probe.calls" 2>/dev/null | tr -d ' ')
 [ ! -e "$T/bl2.start" ] && grep -q "另一台虚拟机正在启动：" "$T/bl2.log" && [ "$calls_before" = "$calls_mid" ] &&
   ok "boot lock holds 2nd --vm before counting slots while 1st VM is booting" ||
   bad "boot lock serialization: bl2.start=$(t bl2.start) calls=$calls_before->$calls_mid log=$(tr '\n' ' ' <"$T/bl2.log")"
@@ -854,6 +862,9 @@ HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn
   bad "file value 360 at 365s: rc=$rc log=$(tr '\n' ' ' <"$T/cool-360-pass.log")"
 rm -f "$T/vm-cooldown"
 clean_vm
+[ ! -s "$T/fake/tart-forbidden.calls" ] &&
+  ok "--vm never invoked tart list or tart get across all scenarios" ||
+  bad "--vm invoked forbidden tart subcommands: $(tr '\n' ' ' <"$T/fake/tart-forbidden.calls")"
 
 [ "$fail" = 0 ] && echo "ALL PASSED" || echo "SOME FAILED"
 exit "$fail"
