@@ -90,12 +90,11 @@ import type { SidePanel, TracesTab } from "./side-panel";
  * - iPad, Android, and desktop stay on `"default"`.
  * - No user-facing Settings UI: internal fallback/override is controlled solely
  *   via `localStorage["lantern-exp-reader-page-turn-engine"]` (explicit `"default"`
- *   disables scroll-snap on iPhone; `"native-overlay"` remains reachable on iPhone
- *   for internal diagnostics) or `window.__lanternReaderPageTurnEngine(...)`.
+ *   disables scroll-snap on iPhone) or `window.__lanternReaderPageTurnEngine(...)`.
  *
  * Backward compatible with Day 5's `lantern-exp-reader-scroll-snap` key.
  */
-export type ReaderPageTurnEngine = "default" | "scroll-snap" | "native-overlay";
+export type ReaderPageTurnEngine = "default" | "scroll-snap";
 
 export const READER_PAGE_TURN_ENGINE_STORAGE_KEY = "lantern-exp-reader-page-turn-engine";
 export const READER_PAGE_TURN_ENGINE_EVENT = "lantern-reader-page-turn-engine-change";
@@ -144,7 +143,7 @@ export function getReaderPageTurnEngine(
     const unifiedRaw = store?.getItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY);
     if (typeof unifiedRaw === "string") {
       const normalized = unifiedRaw.trim().toLowerCase();
-      if (normalized === "native-overlay" || normalized === "scroll-snap" || normalized === "default") {
+      if (normalized === "scroll-snap" || normalized === "default") {
         return normalized;
       }
     }
@@ -182,9 +181,6 @@ export function setReaderPageTurnEngine(
     } else if (engine === "scroll-snap") {
       store?.setItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY, "scroll-snap");
       store?.setItem(READER_SCROLL_SNAP_STORAGE_KEY, "1");
-    } else {
-      store?.setItem(READER_PAGE_TURN_ENGINE_STORAGE_KEY, "native-overlay");
-      store?.removeItem(READER_SCROLL_SNAP_STORAGE_KEY);
     }
   } catch {
     // Ignore restricted storage errors.
@@ -243,16 +239,6 @@ export function isReaderScrollSnapEnabled(
   return getReaderPageTurnEngine(isMobile, storage, isIOS, isPhone) === "scroll-snap";
 }
 
-export function isReaderNativeOverlayEnabled(
-  isMobile: boolean = platform.isMobile,
-  isIOS: boolean = platform.isIOS,
-  isPhone: boolean = isPhoneFormFactor(),
-  storage?: Pick<Storage, "getItem"> | null,
-): boolean {
-  if (!isMobile || !isIOS || !isPhone) return false;
-  return getReaderPageTurnEngine(isMobile, storage, isIOS, isPhone) === "native-overlay";
-}
-
 export function setReaderScrollSnapEnabled(
   enabled: boolean,
   isMobile: boolean = platform.isMobile,
@@ -303,31 +289,6 @@ export function syncRendererScrollSnap(
 ): boolean {
   if (!renderer || typeof renderer.toggleAttribute !== "function") return false;
   return renderer.toggleAttribute("scroll-snap", Boolean(enabled));
-}
-
-export function syncRendererNativeOverlay(
-  renderer: { toggleAttribute?(name: string, force?: boolean): boolean } | null | undefined,
-  enabled: boolean = isReaderNativeOverlayEnabled(),
-): boolean {
-  if (!renderer || typeof renderer.toggleAttribute !== "function") return false;
-  return renderer.toggleAttribute("native-overlay", Boolean(enabled));
-}
-
-export function syncRendererExperimentalPageTurn(
-  renderer: { toggleAttribute?(name: string, force?: boolean): boolean } | null | undefined,
-  options?: {
-    scrollSnap?: boolean;
-    nativeOverlay?: boolean;
-  },
-): ReaderPageTurnEngine {
-  if (!renderer || typeof renderer.toggleAttribute !== "function") return "default";
-  const scrollSnap = options?.scrollSnap ?? isReaderScrollSnapEnabled();
-  const nativeOverlay = !scrollSnap && (options?.nativeOverlay ?? isReaderNativeOverlayEnabled());
-  renderer.toggleAttribute("scroll-snap", Boolean(scrollSnap));
-  renderer.toggleAttribute("native-overlay", Boolean(nativeOverlay));
-  if (scrollSnap) return "scroll-snap";
-  if (nativeOverlay) return "native-overlay";
-  return "default";
 }
 
 export interface ReflowAnchorState {
@@ -1008,7 +969,7 @@ export function useFoliateView({
           container.clientWidth,
           container.clientHeight,
         ).fontSize;
-        syncRendererExperimentalPageTurn(view.renderer);
+        syncRendererScrollSnap(view.renderer);
       } else if (openedCapabilities.supportsSpread) {
         if (book.format === "pdf") {
           applyPdfLayout(view, readerSettings, container.clientWidth, container.clientHeight);
@@ -1473,7 +1434,7 @@ export function useFoliateView({
           appliedFontSizeRef.current = measure.fontSize;
           view.renderer.setStyles?.(getReaderCSS(readerSettings, measure.fontSize));
           applyReflowLayout(view, readerSettings, viewport.clientWidth, viewport.clientHeight);
-          syncRendererExperimentalPageTurn(view.renderer);
+          syncRendererScrollSnap(view.renderer);
           const dark = isDarkReaderTheme(readerSettings.theme, readerSettings.customTheme);
           for (const { doc } of view.renderer.getContents?.() ?? []) {
             if (doc) applyDarkMediaGuard(doc, dark);
@@ -1540,7 +1501,7 @@ export function useFoliateView({
             viewer.clientWidth,
             viewer.clientHeight,
           );
-          syncRendererExperimentalPageTurn(view.renderer);
+          syncRendererScrollSnap(view.renderer);
           recordReflowTiming(performance.now() - started);
         },
         goToAnchor: (anchor) => view.goTo?.(anchor, { history: false }),
@@ -1629,7 +1590,7 @@ export function useFoliateView({
   useEffect(() => {
     if (!bookReady || !capabilities.supportsReflowSettings) return;
     const sync = () => {
-      syncRendererExperimentalPageTurn(viewRef.current?.renderer);
+      syncRendererScrollSnap(viewRef.current?.renderer);
     };
     sync();
     const onStorage = (event: StorageEvent) => {
@@ -1653,7 +1614,7 @@ export function useFoliateView({
     const devEngineToggle = (engine?: ReaderPageTurnEngine | null) => (
       engine === null
         ? resetReaderPageTurnEngine()
-        : engine === "default" || engine === "scroll-snap" || engine === "native-overlay"
+        : engine === "default" || engine === "scroll-snap"
           ? setReaderPageTurnEngine(engine)
           : getReaderPageTurnEngine()
     );

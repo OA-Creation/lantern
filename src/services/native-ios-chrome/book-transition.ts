@@ -3,7 +3,7 @@
  *
  * Talks directly to `NativeBookTransitionOverlay.swift` over the main-thread
  * `window.webkit.messageHandlers.lanternBookTransition` channel (zero Rust IPC
- * hop), mirroring `DrawerGestureBridge.swift` and `PageTurnOverlay.swift`.
+ * hop), mirroring `DrawerGestureBridge.swift`.
  *
  * Strictly inert on iPad, macOS, Windows, Linux, Android, and plain browsers:
  * Swift only registers `lanternBookTransition` on `UIDevice.userInterfaceIdiom == .phone`,
