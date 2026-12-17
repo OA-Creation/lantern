@@ -13,7 +13,8 @@ quiet() { echo 8 >"$T/fake/ncpu"; echo 0 >"$T/fake/load"; echo 99999 >"$T/fake/i
 quiet
 place() { # the scripts as setup.sh installs them, pointed at the throwaway state
   sed -e "s|^STATE=[^ ]*|STATE=$T/state|" -e "s|^LOCK=[^ ]*|LOCK=$T/lock|" -e "s|^CAP_FILE=.*|CAP_FILE=$T/slots|" \
-    -e "s|^VM_CAP_FILE=.*|VM_CAP_FILE=$T/vms|" -e "s|^FAKE=[^ ]*|FAKE=$T/fake|" -e "s|^BUSY_WAIT=[0-9]*|BUSY_WAIT=6|" "$@"
+    -e "s|^VM_CAP_FILE=.*|VM_CAP_FILE=$T/vms|" -e "s|^VM_BOOT_LOCK=.*|VM_BOOT_LOCK=$T/vm-boot.lock|" \
+    -e "s|^FAKE=[^ ]*|FAKE=$T/fake|" -e "s|^BUSY_WAIT=[0-9]*|BUSY_WAIT=6|" "$@"
 }
 for repo in r1 r2; do
   for lane in build window; do
@@ -45,7 +46,7 @@ t() { cat "$T/$1" 2>/dev/null || echo 0; }
 ran() { [ "$(t "$1.start")" != 0 ]; }
 overlap() { ran "$1" && ran "$2" && [ "$(t "$1.start")" -lt "$(t "$2.end")" ] && [ "$(t "$2.start")" -lt "$(t "$1.end")" ]; }
 after() { ran "$1" && ran "$2" && [ "$(t "$1.start")" -ge "$(t "$2.end")" ]; } # $1 started once $2 had ended
-clean() { wait; rm -rf "$T/state" "$T/lock" "$T"/*.log "$T"/*.start "$T"/*.end "$T"/*.env; quiet; }
+clean() { wait; rm -rf "$T/state" "$T/lock" "$T/vm-boot.lock" "$T"/*.log "$T"/*.start "$T"/*.end "$T"/*.env; quiet; }
 
 echo "1. build lane: two at once, a third waits for a place"
 worker a 6 build r1; worker b 6 build r2; sleep 1; worker c 1 build r1; wait
@@ -323,20 +324,43 @@ peak=$(max_peak)
 [ "$peak" = 2 ] && ok "invalid slots=0 falls back to 2" || bad "slots=0 peak=$peak (expected 2)"
 echo 2 >"$T/slots"; clean_turn
 
-echo "15. mac-ci-turn --vm: Tart/XPC cap, FIFO concurrency, --wait 75, --alone exclusivity, missing tart"
-mkdir -p "$T/vm-bin" "$T/vm-bin-notart"
+echo "15. mac-ci-turn --vm: Tart/XPC cap, cooldown, boot lock, exit-75 mapping, DiskImages2 retry, VM_CAP sources, missing tart"
+unset MAC_CI_VM_MAX
+mkdir -p "$T/vm-bin" "$T/vm-bin-notart" "$T/vm-home" "$T/vm-tmp"
+sed 's|^VM_COOLDOWN=120|VM_COOLDOWN=2|' "$T/mac-ci-turn" >"$T/mac-ci-turn-shortcool"
+sed -e 's|^VM_COOLDOWN=120|VM_COOLDOWN=0|' -e 's|^VM_BOOT_TIMEOUT=180|VM_BOOT_TIMEOUT=3|' "$T/mac-ci-turn" >"$T/mac-ci-turn-shortboot"
+sed -e 's|^VM_COOLDOWN=120|VM_COOLDOWN=0|' -e 's|^VM_LOCK_RETRY_DELAY=30|VM_LOCK_RETRY_DELAY=1|' "$T/mac-ci-turn" >"$T/mac-ci-turn-shortretry"
 cat >"$T/vm-bin/tart" <<TART
 #!/bin/bash
-[ "\${1:-}" = list ] || exit 0
-echo "Source Name                  Disk   Size  Accessed      State"
-echo "local  base-vm               120 GB 35 GB 1 minute ago  stopped"
-n=\$(cat "$T/fake/tart-running" 2>/dev/null || echo 0)
-i=0
-while [ "\$i" -lt "\$n" ]; do
-  i=\$((i + 1))
-  echo "local  run-vm-\$i             -      35 GB 1 minute ago  running"
-done
+case "\${1:-}" in
+  list)
+    echo 1 >>"$T/fake/tart-list.calls"
+    echo "Source Name                  Disk   Size  Accessed      State"
+    echo "local  base-vm               120 GB 35 GB 1 minute ago  stopped"
+    n=\$(cat "$T/fake/tart-running" 2>/dev/null || echo 0)
+    i=0
+    while [ "\$i" -lt "\$n" ]; do
+      i=\$((i + 1))
+      echo "local  run-vm-\$i             -      35 GB 1 minute ago  running"
+    done
+    [ -f "$T/fake/tart-extra-rows" ] && cat "$T/fake/tart-extra-rows"
+    ;;
+  ip)
+    f="$T/fake/vm-ip.\${2:-}"
+    [ -f "\$f" ] || exit 1
+    cat "\$f"
+    ;;
+esac
 TART
+cat >"$T/vm-bin/nc" <<NC
+#!/bin/bash
+if [ "\${1:-}" = -z ] && [ "\${2:-}" = -G ] && [ "\${3:-}" = 2 ] && [ "\${5:-}" = 22 ]; then
+  [ -f "$T/fake/ssh-ready.\${4:-}" ] && exit 0
+  exit 1
+fi
+echo "unexpected nc args: \$*" >&2
+exit 2
+NC
 cat >"$T/vm-bin/pgrep" <<PGREP
 #!/bin/bash
 if [ "\${1:-}" = -f ] && [ "\${2:-}" = "com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine" ]; then
@@ -352,12 +376,29 @@ fi
 echo "unexpected pgrep args: \$*" >&2
 exit 2
 PGREP
-chmod +x "$T/vm-bin/tart" "$T/vm-bin/pgrep"
+cat >"$T/vm-bin/log" <<LOG
+#!/bin/bash
+if [ "\${1:-}" = show ] && [ "\${2:-}" = --last ] && [ "\${3:-}" = 2m ] && [ "\${4:-}" = --style ] && [ "\${5:-}" = compact ] && [ "\${6:-}" = --predicate ] && [ "\${7:-}" = 'subsystem == "com.apple.DiskImages2"' ]; then
+  [ -f "$T/fake/log-output" ] && cat "$T/fake/log-output"
+  exit "\$(cat "$T/fake/log-rc" 2>/dev/null || echo 0)"
+fi
+echo "unexpected log args: \$*" >&2
+exit 2
+LOG
+chmod +x "$T/vm-bin/tart" "$T/vm-bin/nc" "$T/vm-bin/pgrep" "$T/vm-bin/log"
 cp "$T/vm-bin/pgrep" "$T/vm-bin-notart/pgrep"
+cp "$T/vm-bin/nc" "$T/vm-bin-notart/nc"
+cp "$T/vm-bin/log" "$T/vm-bin-notart/log"
 set_vm_counts() { echo "$1" >"$T/fake/tart-running"; echo "$2" >"$T/fake/xpc-count"; }
-vm_turn_job() { # name seconds [extra-turn-flags...]
-  local name=$1 secs=$2; shift 2
-  PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm "$@" sh -c "
+set_vm_ssh_ready() { echo "$2" >"$T/fake/vm-ip.$1"; : >"$T/fake/ssh-ready.$2"; }
+clean_vm() {
+  clean_turn
+  rm -rf "$T/vm-home" "$T/vm-tmp" "$T/fake/tart-list.calls" "$T/fake/tart-extra-rows" "$T/fake"/vm-ip.* "$T/fake"/ssh-ready.* "$T/fake/log-output" "$T/fake/log-rc" "$T/fake/retry.count"
+  mkdir -p "$T/vm-home" "$T/vm-tmp"
+}
+vm_turn_job() { # script name seconds [extra-turn-flags...]
+  local script=$1 name=$2 secs=$3; shift 3
+  HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$script" --vm "$@" sh -c "
     date +%s >'$T/$name.start'
     mkdir -p '$T/active'
     : >'$T/active/$name'
@@ -371,48 +412,55 @@ vm_turn_job() { # name seconds [extra-turn-flags...]
 
 # 15a. 0 and 1 in use are allowed immediately.
 set_vm_counts 0 0
-PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm0.log" 2>&1; rc=$?
-[ "$rc" = 0 ] && grep -q "you have a VM place (at most 2 VMs at a time)" "$T/vm0.log" &&
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm0.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && grep -q "you have a VM place (at most 2 VMs at a time, from default)" "$T/vm0.log" &&
   ok "--vm allows immediately when 0 VMs are in use" ||
   bad "--vm with 0 in use: rc=$rc log=$(tr '\n' ' ' <"$T/vm0.log")"
+clean_vm
 set_vm_counts 1 1
-PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm1.log" 2>&1; rc=$?
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm1.log" 2>&1; rc=$?
 [ "$rc" = 0 ] && ok "--vm allows immediately when 1 VM is in use" ||
   bad "--vm with 1 in use: rc=$rc log=$(tr '\n' ' ' <"$T/vm1.log")"
-clean_turn
+clean_vm
 
-# 15b. 2 in use queues; --wait times out with 75 and leaves no markers; runs once count drops.
+# 15b. 2 in use queues; --wait times out with 75 and leaves no markers/lock; runs once count drops + cooldown.
 set_vm_counts 2 2
-PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm2-wait.log" 2>&1; rc=$?
-[ "$rc" = 75 ] && grep -q "2 VMs in use" "$T/vm2-wait.log" && [ "$(ls "$T/state" | grep -c 'L[0-9]')" = 0 ] &&
-  ok "--vm queues at 2 in use and --wait exits 75 cleanly" ||
-  bad "--vm --wait at 2: rc=$rc state=$(ls "$T/state" | tr '\n' ' ') log=$(tr '\n' ' ' <"$T/vm2-wait.log")"
-vm_turn_job vq 1
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm2-wait.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "2 VMs in use" "$T/vm2-wait.log" && [ "$(ls "$T/state" | grep -c 'L[0-9]')" = 0 ] && [ ! -d "$T/vm-boot.lock" ] &&
+  ok "--vm queues at 2 in use and --wait exits 75 cleanly (no leftover lock)" ||
+  bad "--vm --wait at 2: rc=$rc state=$(ls "$T/state" | tr '\n' ' ') lock=$([ -d "$T/vm-boot.lock" ] && echo yes || echo no) log=$(tr '\n' ' ' <"$T/vm2-wait.log")"
+vm_turn_job "$T/mac-ci-turn-shortcool" vq 1
 sleep 2
 [ ! -e "$T/vq.start" ] && ok "--vm waits while 2 VMs are running" || bad "--vm started while 2 VMs were running"
 set_vm_counts 1 1
 wait
-ran vq && ok "--vm starts once VM count drops below 2" || bad "--vm never started after count dropped"
-clean_turn
+ran vq && ok "--vm starts once VM count drops below 2 and cooldown passes" || bad "--vm never started after count dropped"
+clean_vm
 
 # 15c. XPC count > tart running: XPC count wins (stopped VM whose XPC still lingers).
 set_vm_counts 0 2
-PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-xpc.log" 2>&1; rc=$?
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-xpc.log" 2>&1; rc=$?
 [ "$rc" = 75 ] && grep -q "tart=0, xpc=2" "$T/vm-xpc.log" &&
   ok "--vm honours XPC count when XPC (2) > tart running (0)" ||
   bad "--vm XPC>tart: rc=$rc log=$(tr '\n' ' ' <"$T/vm-xpc.log")"
 set_vm_counts 1 2
-vm_turn_job vx 1
+vm_turn_job "$T/mac-ci-turn-shortcool" vx 1
 sleep 2
 [ ! -e "$T/vx.start" ] && ok "--vm waits when tart=1 but XPC=2" || bad "--vm ignored XPC=2 when tart=1"
 set_vm_counts 1 1
 wait
-ran vx && ok "--vm starts once lingering XPC exits" || bad "--vm did not start after XPC dropped"
-clean_turn
+ran vx && ok "--vm starts once lingering XPC exits and cooldown passes" || bad "--vm did not start after XPC dropped"
+clean_vm
 
-# 15d. Concurrent --vm runs respect VM_CAP (default 2) even before XPC starts, plus vms override.
+# 15d. Concurrent --vm runs respect VM_CAP (default 2) once boot lock is released via SSH, plus vms override.
 set_vm_counts 0 0
-vm_turn_job vc1 4; vm_turn_job vc2 4; vm_turn_job vc3 2; wait
+set_vm_ssh_ready vc1 10.0.0.1
+set_vm_ssh_ready vc2 10.0.0.2
+set_vm_ssh_ready vc3 10.0.0.3
+vm_turn_job "$T/mac-ci-turn-shortcool" vc1 6 --vm-name vc1
+vm_turn_job "$T/mac-ci-turn-shortcool" vc2 6 --vm-name vc2
+vm_turn_job "$T/mac-ci-turn-shortcool" vc3 6 --vm-name vc3
+wait
 first_end=$(t vc1.end)
 for j in vc2 vc3; do [ "$(t "$j.end")" -lt "$first_end" ] && first_end=$(t "$j.end"); done
 late=0
@@ -421,58 +469,319 @@ peak=$(max_peak)
 ran vc1 && ran vc2 && ran vc3 && [ "$peak" = 2 ] && [ "$late" = 1 ] &&
   ok "concurrent --vm runs cap at 2 and queue the 3rd even with tart=0, xpc=0" ||
   bad "concurrent --vm: peak=$peak late=$late starts=$(t vc1.start),$(t vc2.start),$(t vc3.start) ends=$(t vc1.end),$(t vc2.end),$(t vc3.end)"
-clean_turn
+clean_vm
 echo 1 >"$T/vms"
-vm_turn_job vs1 3; sleep 1; vm_turn_job vs2 1; wait
+set_vm_ssh_ready vs1 10.0.0.1
+set_vm_ssh_ready vs2 10.0.0.2
+vm_turn_job "$T/mac-ci-turn-shortcool" vs1 4 --vm-name vs1; sleep 1
+vm_turn_job "$T/mac-ci-turn-shortcool" vs2 1 --vm-name vs2; wait
 peak=$(max_peak)
 after vs2 vs1 && [ "$peak" = 1 ] &&
   ok "vms=1 overrides VM_CAP to 1 (2nd --vm waits for 1st)" ||
   bad "vms=1 override: peak=$peak vs1=$(t vs1.start)-$(t vs1.end) vs2=$(t vs2.start)-$(t vs2.end)"
-clean_turn
+clean_vm
 echo 0 >"$T/vms"
-vm_turn_job vf1 4; vm_turn_job vf2 4; vm_turn_job vf3 2; wait
+set_vm_ssh_ready vf1 10.0.0.1
+set_vm_ssh_ready vf2 10.0.0.2
+set_vm_ssh_ready vf3 10.0.0.3
+vm_turn_job "$T/mac-ci-turn-shortcool" vf1 6 --vm-name vf1
+vm_turn_job "$T/mac-ci-turn-shortcool" vf2 6 --vm-name vf2
+vm_turn_job "$T/mac-ci-turn-shortcool" vf3 6 --vm-name vf3
+wait
 peak=$(max_peak)
 [ "$peak" = 2 ] && ok "invalid vms=0 falls back to VM_CAP=2" || bad "vms=0 peak=$peak (expected 2)"
-rm -f "$T/vms"; clean_turn
+rm -f "$T/vms"; clean_vm
 
 # 15e. --vm does not consume build/window slots, and --alone is mutually exclusive with --vm.
 echo 2 >"$T/slots"
 set_vm_counts 0 0
 turn_job fb1 4; turn_job fb2 4; sleep 1
-PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-beside-builds.log" 2>&1; rc=$?
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-beside-builds.log" 2>&1; rc=$?
 wait
 [ "$rc" = 0 ] && ok "--vm runs immediately even when all build slots are full" ||
   bad "--vm blocked by full build slots: rc=$rc log=$(tr '\n' ' ' <"$T/vm-beside-builds.log")"
-clean_turn
-vm_turn_job vmh1 4; vm_turn_job vmh2 4; sleep 1
+clean_vm
+set_vm_ssh_ready vmh1 10.0.0.1
+set_vm_ssh_ready vmh2 10.0.0.2
+vm_turn_job "$T/mac-ci-turn-shortcool" vmh1 6 --vm-name vmh1
+vm_turn_job "$T/mac-ci-turn-shortcool" vmh2 6 --vm-name vmh2
+sleep 3
 turn_job bh1 2; worker wh1 2 build r1; wait
 overlap vmh1 bh1 && overlap vmh1 wh1 &&
   ok "2 running --vm holds do not consume build/CI slots" ||
   bad "--vm blocked build/CI: vmh1=$(t vmh1.start)-$(t vmh1.end) bh1=$(t bh1.start)-$(t bh1.end) wh1=$(t wh1.start)-$(t wh1.end)"
-clean_turn
+clean_vm
 turn_job al1 4 --alone; sleep 1
-vm_turn_job vmal 1; wait
+vm_turn_job "$T/mac-ci-turn" vmal 1; wait
 after vmal al1 && ok "--vm waits for a running --alone" ||
   bad "--vm ran beside --alone: al1=$(t al1.end) vmal=$(t vmal.start)"
-clean_turn
-vm_turn_job vmbe 4; sleep 1
+clean_vm
+vm_turn_job "$T/mac-ci-turn" vmbe 4; sleep 1
 turn_job al2 1 --alone; wait
 after al2 vmbe && ok "--alone waits for a running --vm" ||
   bad "--alone ran beside --vm: vmbe=$(t vmbe.end) al2=$(t al2.start)"
-clean_turn
+clean_vm
 
 # 15f. Missing tart in PATH counts as 0 without error; XPC check still works.
 set_vm_counts 2 0
-PATH="$T/vm-bin-notart:/usr/bin:/bin" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-notart0.log" 2>&1; rc=$?
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin-notart:/usr/bin:/bin" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-notart0.log" 2>&1; rc=$?
 [ "$rc" = 0 ] && ! grep -qi "not found" "$T/vm-notart0.log" &&
   ok "missing tart in PATH counts as 0 without error" ||
   bad "missing tart (xpc=0): rc=$rc log=$(tr '\n' ' ' <"$T/vm-notart0.log")"
+clean_vm
 set_vm_counts 0 2
-PATH="$T/vm-bin-notart:/usr/bin:/bin" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-notart2.log" 2>&1; rc=$?
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin-notart:/usr/bin:/bin" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-notart2.log" 2>&1; rc=$?
 [ "$rc" = 75 ] && grep -q "tart=0, xpc=2" "$T/vm-notart2.log" &&
   ok "missing tart in PATH still enforces XPC count" ||
   bad "missing tart (xpc=2): rc=$rc log=$(tr '\n' ' ' <"$T/vm-notart2.log")"
-clean_turn
+clean_vm
+
+# 15g. Cooldown (VM_COOLDOWN=120): vm-last-stop, ~/.tart/vms mtime, stopped VM disk.img mtime, wait-loop drop.
+set_vm_counts 0 0
+mkdir -p "$T/state"
+echo $(($(date +%s) - 10)) >"$T/state/vm-last-stop"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-cool1.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "虚拟机刚停，冷却还剩" "$T/vm-cool1.log" &&
+  ok "cooldown queues within 120s of vm-last-stop and explains remaining seconds" ||
+  bad "cooldown active: rc=$rc log=$(tr '\n' ' ' <"$T/vm-cool1.log")"
+echo $(($(date +%s) - 125)) >"$T/state/vm-last-stop"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-cool2.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && ok "cooldown allows immediately once 120s have passed" ||
+  bad "cooldown expired: rc=$rc log=$(tr '\n' ' ' <"$T/vm-cool2.log")"
+[ -s "$T/state/vm-last-stop" ] && ok "--vm hold end updates vm-last-stop" || bad "vm-last-stop not written on hold end"
+clean_vm
+mkdir -p "$T/state"
+echo $(($(date +%s) - 118)) >"$T/state/vm-last-stop"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 6 true >"$T/vm-cool3.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && grep -q "虚拟机刚停，冷却还剩" "$T/vm-cool3.log" &&
+  ok "cooldown waits until 120s elapses and then runs" ||
+  bad "cooldown wait-then-run: rc=$rc log=$(tr '\n' ' ' <"$T/vm-cool3.log")"
+clean_vm
+# ~/.tart/vms directory mtime (e.g. tart delete) triggers cooldown.
+mkdir -p "$T/vm-home/.tart/vms"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-cooldir.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "虚拟机刚停，冷却还剩" "$T/vm-cooldir.log" &&
+  ok "~/.tart/vms dir mtime triggers cooldown" ||
+  bad "~/.tart/vms dir mtime: rc=$rc log=$(tr '\n' ' ' <"$T/vm-cooldir.log")"
+clean_vm
+# Stopped VM disk.img mtime triggers cooldown even when ~/.tart/vms dir mtime is old.
+mkdir -p "$T/vm-home/.tart/vms/base-vm"
+touch "$T/vm-home/.tart/vms/base-vm/disk.img"
+touch -t 202001010000 "$T/vm-home/.tart/vms"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-cooldisk.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "虚拟机刚停，冷却还剩" "$T/vm-cooldisk.log" &&
+  ok "stopped VM disk.img mtime triggers cooldown" ||
+  bad "stopped VM disk.img mtime: rc=$rc log=$(tr '\n' ' ' <"$T/vm-cooldisk.log")"
+clean_vm
+# A running VM's fresh disk.img must NOT trigger cooldown (only stopped VMs count).
+set_vm_counts 1 1
+mkdir -p "$T/vm-home/.tart/vms/base-vm" "$T/vm-home/.tart/vms/run-vm-1"
+touch -t 202001010000 "$T/vm-home/.tart/vms/base-vm/disk.img"
+touch "$T/vm-home/.tart/vms/run-vm-1/disk.img"
+touch -t 202001010000 "$T/vm-home/.tart/vms"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-coolrun.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && ok "running VM disk.img mtime does not falsely trigger cooldown" ||
+  bad "running VM disk.img triggered cooldown: rc=$rc log=$(tr '\n' ' ' <"$T/vm-coolrun.log")"
+clean_vm
+# Wait-loop count drop records a stop and enters cooldown.
+set_vm_counts 2 2
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 4 true >"$T/vm-drop.log" 2>&1 &
+dpid=$!
+sleep 2
+set_vm_counts 1 1
+wait "$dpid"; rc=$?
+[ "$rc" = 75 ] && [ -s "$T/state/vm-last-stop" ] && grep -q "虚拟机刚停，冷却还剩" "$T/vm-drop.log" &&
+  ok "VM count drop in wait loop records vm-last-stop and enters cooldown" ||
+  bad "wait-loop drop: rc=$rc file=$(cat "$T/state/vm-last-stop" 2>/dev/null) log=$(tr '\n' ' ' <"$T/vm-drop.log")"
+clean_vm
+
+# 15h. Launch failure mapping: VZErrorDomain Code=1 / Internal Virtualization error -> exit 75 + vm-last-stop; other failures keep exit code; temp files cleaned.
+set_vm_counts 0 0
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm \
+  sh -c 'echo "Error Domain=VZErrorDomain Code=1 \"The virtual machine failed to start.\"" >&2; exit 1' >"$T/vz1.out" 2>"$T/vz1.err"; rc=$?
+[ "$rc" = 75 ] && grep -q "VZErrorDomain Code=1" "$T/vz1.err" && [ -s "$T/state/vm-last-stop" ] && [ -z "$(ls -A "$T/vm-tmp")" ] &&
+  ok "VZErrorDomain Code=1 on stderr maps exit 1 -> 75, writes vm-last-stop, cleans temp" ||
+  bad "VZErrorDomain mapping: rc=$rc err=$(tr '\n' ' ' <"$T/vz1.err") tmp=$(ls -A "$T/vm-tmp")"
+clean_vm
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm \
+  sh -c 'echo "Internal Virtualization error"; exit 2' >"$T/vz2.out" 2>"$T/vz2.err"; rc=$?
+[ "$rc" = 75 ] && grep -q "Internal Virtualization error" "$T/vz2.out" && [ -s "$T/state/vm-last-stop" ] && [ -z "$(ls -A "$T/vm-tmp")" ] &&
+  ok "Internal Virtualization error on stdout maps exit 2 -> 75 and cleans temp" ||
+  bad "Internal Virtualization error mapping: rc=$rc out=$(tr '\n' ' ' <"$T/vz2.out") tmp=$(ls -A "$T/vm-tmp")"
+clean_vm
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm \
+  sh -c 'echo "ordinary failure" >&2; exit 42' >"$T/vz3.out" 2>"$T/vz3.err"; rc=$?
+[ "$rc" = 42 ] && grep -q "ordinary failure" "$T/vz3.err" && [ -z "$(ls -A "$T/vm-tmp")" ] &&
+  ok "non-virtualization failure preserves original exit code (42)" ||
+  bad "ordinary failure exit code: rc=$rc err=$(tr '\n' ' ' <"$T/vz3.err") tmp=$(ls -A "$T/vm-tmp")"
+clean_vm
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm \
+  sh -c 'echo "VZErrorDomain Code=1"; exit 0' >"$T/vz4.out" 2>"$T/vz4.err"; rc=$?
+[ "$rc" = 0 ] && [ -z "$(ls -A "$T/vm-tmp")" ] &&
+  ok "exit 0 stays 0 even if output mentions VZErrorDomain Code=1" ||
+  bad "exit 0 with VZErrorDomain text: rc=$rc"
+clean_vm
+
+# 15i. Machine-wide VM boot lock: serializes boot until SSH ready or command exit; stale takeover; timeout release.
+set_vm_counts 0 0
+vm_turn_job "$T/mac-ci-turn" bl1 8 --vm-name vmA
+sleep 1
+calls_before=$(wc -l <"$T/fake/tart-list.calls" 2>/dev/null | tr -d ' ')
+vm_turn_job "$T/mac-ci-turn" bl2 2 --vm-name vmB
+sleep 2
+calls_mid=$(wc -l <"$T/fake/tart-list.calls" 2>/dev/null | tr -d ' ')
+[ ! -e "$T/bl2.start" ] && grep -q "另一台虚拟机正在启动：" "$T/bl2.log" && [ "$calls_before" = "$calls_mid" ] &&
+  ok "boot lock holds 2nd --vm before counting slots while 1st VM is booting" ||
+  bad "boot lock serialization: bl2.start=$(t bl2.start) calls=$calls_before->$calls_mid log=$(tr '\n' ' ' <"$T/bl2.log")"
+# Mark vmA SSH ready and update tart/xpc to 1 -> vmA releases boot lock, vmB counts slots (1<2) and starts beside vmA.
+set_vm_counts 1 1
+set_vm_ssh_ready vmA 10.0.0.10
+set_vm_ssh_ready vmB 10.0.0.11
+wait
+overlap bl1 bl2 && grep -q "SSH ready (10.0.0.10:22); releasing boot lock" "$T/bl1.log" &&
+  ok "boot lock releases when SSH is ready, allowing 2nd --vm to count slots and overlap" ||
+  bad "boot lock SSH release: bl1=$(t bl1.start)-$(t bl1.end) bl2=$(t bl2.start)-$(t bl2.end) bl1.log=$(tr '\n' ' ' <"$T/bl1.log")"
+clean_vm
+# Without --vm-name, boot lock is held until command exits.
+set_vm_counts 0 0
+vm_turn_job "$T/mac-ci-turn-shortcool" bn1 4
+sleep 1
+vm_turn_job "$T/mac-ci-turn-shortcool" bn2 1
+wait
+after bn2 bn1 && grep -q "另一台虚拟机正在启动：" "$T/bn2.log" &&
+  ok "without --vm-name, 2nd --vm waits until 1st exits" ||
+  bad "without --vm-name: bn1=$(t bn1.start)-$(t bn1.end) bn2=$(t bn2.start)-$(t bn2.end)"
+clean_vm
+# Stale boot lock takeover: dead PID.
+mkdir -p "$T/vm-boot.lock"
+echo 999999 >"$T/vm-boot.lock/pid"
+date +%s >"$T/vm-boot.lock/started"
+echo "dead worker" >"$T/vm-boot.lock/owner"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-stale1.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && grep -q "taking over stale VM boot lock" "$T/vm-stale1.log" && [ ! -d "$T/vm-boot.lock" ] &&
+  ok "stale boot lock with dead PID is taken over and cleaned up" ||
+  bad "stale boot lock dead PID: rc=$rc log=$(tr '\n' ' ' <"$T/vm-stale1.log")"
+clean_vm
+# Stale boot lock takeover: expired (> VM_BOOT_TIMEOUT + 60).
+mkdir -p "$T/vm-boot.lock"
+echo "$$" >"$T/vm-boot.lock/pid"
+echo $(($(date +%s) - 300)) >"$T/vm-boot.lock/started"
+echo "hung worker" >"$T/vm-boot.lock/owner"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-stale2.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && grep -q "taking over stale VM boot lock" "$T/vm-stale2.log" && [ ! -d "$T/vm-boot.lock" ] &&
+  ok "stale boot lock past VM_BOOT_TIMEOUT+60 is taken over" ||
+  bad "stale boot lock expired: rc=$rc log=$(tr '\n' ' ' <"$T/vm-stale2.log")"
+clean_vm
+# Boot lock timeout releases lock without killing command, letting 2nd --vm proceed.
+set_vm_counts 0 0
+vm_turn_job "$T/mac-ci-turn-shortboot" bt1 7 --vm-name vmSlow
+sleep 1
+vm_turn_job "$T/mac-ci-turn-shortboot" bt2 1 --vm-name vmFast
+wait
+overlap bt1 bt2 && grep -q "VM boot lock timed out after 3s; releasing boot lock" "$T/bt1.log" &&
+  [ "$(($(t bt1.end) - $(t bt1.start)))" -ge 6 ] &&
+  ok "boot lock timeout releases lock without killing command" ||
+  bad "boot lock timeout: bt1=$(t bt1.start)-$(t bt1.end) bt2=$(t bt2.start)-$(t bt2.end) bt1.log=$(tr '\n' ' ' <"$T/bt1.log")"
+clean_vm
+
+# 15j. DiskImages2 exclusive lock retry: retry once after delay while keeping boot lock.
+set_vm_counts 0 0
+# Case 1: exclusive lock present (case-insensitive) -> retry once -> succeeds -> returns 0; boot lock stays held during retry.
+echo '2026-12-17 01:27:05.123 Df diskimagesiod Cannot acquire Exclusive Lock, errno 35' >"$T/fake/log-output"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn-shortretry" --vm \
+  sh -c "
+    n=\$(cat '$T/fake/retry.count' 2>/dev/null || echo 0)
+    n=\$((n + 1))
+    echo \"\$n\" >'$T/fake/retry.count'
+    [ -d '$T/vm-boot.lock' ] || { echo 'boot lock missing on attempt '\"\$n\" >&2; exit 99; }
+    if [ \"\$n\" = 1 ]; then
+      echo 'Error Domain=VZErrorDomain Code=1' >&2
+      exit 1
+    fi
+    echo 'booted on attempt 2'
+  " >"$T/retry1.out" 2>"$T/retry1.err"; rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$T/fake/retry.count" 2>/dev/null)" = 2 ] &&
+  grep -q "DiskImages2 exclusive lock detected" "$T/retry1.err" &&
+  grep -q "booted on attempt 2" "$T/retry1.out" && [ ! -d "$T/vm-boot.lock" ] && [ -z "$(ls -A "$T/vm-tmp")" ] &&
+  ok "DiskImages2 exclusive lock retries once inside boot lock and returns 0 on success" ||
+  bad "DiskImages2 retry success: rc=$rc tries=$(cat "$T/fake/retry.count" 2>/dev/null) err=$(tr '\n' ' ' <"$T/retry1.err")"
+clean_vm
+# Case 2: exclusive lock present, retry still fails with VZ error -> returns 75 after exactly 2 tries.
+echo 'Cannot acquire exclusive lock, errno 35' >"$T/fake/log-output"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn-shortretry" --vm \
+  sh -c "
+    n=\$(cat '$T/fake/retry.count' 2>/dev/null || echo 0)
+    echo \$((n + 1)) >'$T/fake/retry.count'
+    echo 'Internal Virtualization error' >&2
+    exit 1
+  " >"$T/retry2.out" 2>"$T/retry2.err"; rc=$?
+[ "$rc" = 75 ] && [ "$(cat "$T/fake/retry.count" 2>/dev/null)" = 2 ] && [ -s "$T/state/vm-last-stop" ] && [ -z "$(ls -A "$T/vm-tmp")" ] &&
+  ok "DiskImages2 exclusive lock retry still failing returns 75 after 2 attempts" ||
+  bad "DiskImages2 retry fail: rc=$rc tries=$(cat "$T/fake/retry.count" 2>/dev/null) err=$(tr '\n' ' ' <"$T/retry2.err")"
+clean_vm
+# Case 3: no exclusive lock in log -> no retry, immediate exit 75 (1 attempt).
+echo 'some unrelated DiskImages2 message' >"$T/fake/log-output"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn-shortretry" --vm \
+  sh -c "
+    n=\$(cat '$T/fake/retry.count' 2>/dev/null || echo 0)
+    echo \$((n + 1)) >'$T/fake/retry.count'
+    echo 'VZErrorDomain Code=1' >&2
+    exit 1
+  " >"$T/retry3.out" 2>"$T/retry3.err"; rc=$?
+[ "$rc" = 75 ] && [ "$(cat "$T/fake/retry.count" 2>/dev/null)" = 1 ] && ! grep -q "DiskImages2 exclusive lock detected" "$T/retry3.err" &&
+  ok "VZ error without exclusive lock log exits 75 immediately without retrying" ||
+  bad "no exclusive lock: rc=$rc tries=$(cat "$T/fake/retry.count" 2>/dev/null) err=$(tr '\n' ' ' <"$T/retry3.err")"
+clean_vm
+# Case 4: log command fails (non-zero) -> treated as no exclusive lock, immediate exit 75.
+echo 1 >"$T/fake/log-rc"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn-shortretry" --vm \
+  sh -c "
+    n=\$(cat '$T/fake/retry.count' 2>/dev/null || echo 0)
+    echo \$((n + 1)) >'$T/fake/retry.count'
+    echo 'VZErrorDomain Code=1' >&2
+    exit 1
+  " >"$T/retry4.out" 2>"$T/retry4.err"; rc=$?
+[ "$rc" = 75 ] && [ "$(cat "$T/fake/retry.count" 2>/dev/null)" = 1 ] &&
+  ok "failing log command is treated as no exclusive lock (exits 75 without retry)" ||
+  bad "failing log cmd: rc=$rc tries=$(cat "$T/fake/retry.count" 2>/dev/null)"
+clean_vm
+
+# 15k. VM_CAP precedence: env MAC_CI_VM_MAX > $STATE/vm-max > vms > default 2; only 1-9 valid; wait reason shows limit & source.
+set_vm_counts 1 1
+mkdir -p "$T/state"
+echo 3 >"$T/vms"
+echo 2 >"$T/state/vm-max"
+MAC_CI_VM_MAX=1 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cap-env.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "limit 1 (from env MAC_CI_VM_MAX)" "$T/cap-env.log" &&
+  ok "MAC_CI_VM_MAX overrides vm-max and vms and prints source in wait reason" ||
+  bad "MAC_CI_VM_MAX priority: rc=$rc log=$(tr '\n' ' ' <"$T/cap-env.log")"
+# vm-max overrides vms when MAC_CI_VM_MAX is unset.
+echo 1 >"$T/state/vm-max"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cap-state.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "limit 1 (from $T/state/vm-max)" "$T/cap-state.log" &&
+  ok "\$STATE/vm-max overrides vms and prints source in wait reason" ||
+  bad "vm-max priority: rc=$rc log=$(tr '\n' ' ' <"$T/cap-state.log")"
+# Invalid higher-priority env (0) is ignored and falls through to $STATE/vm-max (1).
+MAC_CI_VM_MAX=0 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cap-fallthrough.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "limit 1 (from $T/state/vm-max)" "$T/cap-fallthrough.log" &&
+  ok "invalid MAC_CI_VM_MAX=0 is ignored and falls through to \$STATE/vm-max" ||
+  bad "invalid env fallthrough: rc=$rc log=$(tr '\n' ' ' <"$T/cap-fallthrough.log")"
+# vms applies when env and vm-max are absent.
+rm -f "$T/state/vm-max"
+echo 1 >"$T/vms"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cap-vms.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "limit 1 (from $T/vms)" "$T/cap-vms.log" &&
+  ok "vms file applies when env and vm-max are absent and prints source" ||
+  bad "vms source: rc=$rc log=$(tr '\n' ' ' <"$T/cap-vms.log")"
+# All sources invalid (10, 0, abc) -> falls back to default 2.
+echo 0 >"$T/state/vm-max"
+echo abc >"$T/vms"
+MAC_CI_VM_MAX=10 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cap-def.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && grep -q "at most 2 VMs at a time, from default" "$T/cap-def.log" &&
+  ok "invalid values (10, 0, abc) across all sources fall back to default 2" ||
+  bad "invalid all fallback: rc=$rc log=$(tr '\n' ' ' <"$T/cap-def.log")"
+rm -f "$T/vms"
+clean_vm
 
 [ "$fail" = 0 ] && echo "ALL PASSED" || echo "SOME FAILED"
 exit "$fail"

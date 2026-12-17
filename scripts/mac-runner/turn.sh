@@ -2,7 +2,7 @@
 # mac-ci-turn: run something heavy by hand on maple's Mac, in the same queue
 # as the CI jobs.
 #
-#   mac-ci-turn [--build|--window|--alone|--vm] [--wait SECONDS] <command> [args...]
+#   mac-ci-turn [--build|--window|--alone|--vm [--vm-name NAME]] [--wait SECONDS] <command> [args...]
 #
 # The self-hosted runners (scripts/mac-runner) share the Mac through places in
 # /tmp/maple-mac-ci.d; guard.sh gives them to jobs: at most CAP at a time
@@ -12,10 +12,20 @@
 # side. With --window it takes the single window place (at most one globally),
 # for a real window, GUI test or simulator run. With --alone it takes the whole
 # Mac, for a timing that nothing may disturb. With --vm it takes one Tart VM
-# place (at most VM_CAP at a time, file `vms`, default 2), counting live `tart`
-# VMs, lingering Virtualization.framework VirtualMachine XPC processes, and
-# concurrent --vm holds; --vm does not consume build/window slots, but waits
-# when an --alone run is active or queued ahead. In every mode it goes ahead of
+# place (at most VM_CAP at a time, 1–9, priority: env MAC_CI_VM_MAX >
+# /tmp/maple-mac-ci.d/vm-max > /usr/local/libexec/maple-mac-ci/vms > default 2):
+# it acquires the machine-wide VM boot lock (/tmp/mac-ci-vm-boot.lock) before
+# counting live `tart` VMs, lingering Virtualization.framework VirtualMachine XPC processes,
+# and concurrent --vm holds, and enforces a VM_COOLDOWN (120 s) pause after any
+# VM stops or is deleted. Always pass --vm-name NAME with --vm so the boot lock
+# is released as soon as `tart ip NAME` answers on SSH port 22 (otherwise the
+# lock stays held until the command exits or VM_BOOT_TIMEOUT=180 s). If the
+# command exits non-zero with VZErrorDomain Code=1 / Internal Virtualization
+# error, --vm checks DiskImages2 logs for an exclusive lock (retrying once
+# after VM_LOCK_RETRY_DELAY=30 s while keeping the boot lock), and otherwise
+# records a stop timestamp and exits 75 so callers can re-queue.
+# --vm does not consume build/window slots, but waits when an --alone run is
+# active or queued ahead. In every mode it goes ahead of
 # waiting CI jobs, waits for runs in its way to finish (by default as long as
 # it takes; with --wait, it gives up after that many seconds and exits 75),
 # runs the command, and gives the place back when the command ends or this
@@ -29,9 +39,17 @@ STATE=/tmp/maple-mac-ci.d
 LOCK=/tmp/maple-mac-ci.lock
 CAP_FILE=/usr/local/libexec/maple-mac-ci/slots
 VM_CAP_FILE=/usr/local/libexec/maple-mac-ci/vms
+VM_MAX_FILE=$STATE/vm-max
+VM_BOOT_LOCK=/tmp/mac-ci-vm-boot.lock
 VM_CAP=2
+VM_CAP_SRC=default
+VM_COOLDOWN=120
+VM_BOOT_TIMEOUT=180
+VM_LOCK_RETRY_DELAY=30
+VM_LAST_STOP=$STATE/vm-last-stop
 STALE_AFTER=1800
 WAIT=
+VM_NAME=
 KIND=build
 while :; do
   case "${1:-}" in
@@ -39,6 +57,7 @@ while :; do
     --window) KIND=window; shift ;;
     --alone) KIND=alone; shift ;;
     --vm) KIND=vm; shift ;;
+    --vm-name) VM_NAME=${2:?--vm-name needs a VM name}; shift 2 ;;
     --wait) WAIT=${2:?--wait needs a number of seconds}; shift 2 ;;
     *) break ;;
   esac
@@ -46,8 +65,24 @@ done
 [ $# -gt 0 ] || { sed -n '2,6p' "$0"; exit 64; }
 CAP=$(cat "$CAP_FILE" 2>/dev/null)
 case "$CAP" in [1-9] | [1-9][0-9]) ;; *) CAP=2 ;; esac
-vm_cap=$(cat "$VM_CAP_FILE" 2>/dev/null)
-case "$vm_cap" in [1-9] | [1-9][0-9]) VM_CAP=$vm_cap ;; esac
+resolve_vm_cap() {
+  local v
+  VM_CAP=2
+  VM_CAP_SRC=default
+  v=$(printf %s "${MAC_CI_VM_MAX:-}" | tr -d '[:space:]')
+  case "$v" in
+    [1-9]) VM_CAP=$v; VM_CAP_SRC="env MAC_CI_VM_MAX"; return 0 ;;
+  esac
+  v=$(cat "$VM_MAX_FILE" 2>/dev/null | tr -d '[:space:]')
+  case "$v" in
+    [1-9]) VM_CAP=$v; VM_CAP_SRC="$VM_MAX_FILE"; return 0 ;;
+  esac
+  v=$(cat "$VM_CAP_FILE" 2>/dev/null | tr -d '[:space:]')
+  case "$v" in
+    [1-9]) VM_CAP=$v; VM_CAP_SRC="$VM_CAP_FILE"; return 0 ;;
+  esac
+}
+resolve_vm_cap
 
 ME=L$$
 WANT=$STATE/want.$KIND.$ME
@@ -55,6 +90,22 @@ HOLD=$STATE/hold.$ME
 [ "$KIND" = vm ] && HOLD=$STATE/hold-vm.$ME
 MY_SEQ=
 IN_MUTEX=0
+HELD_VM=0
+HELD_BOOT_LOCK=0
+PREV_VM_USED=
+VM_TART_RUNNING=0
+VM_TART_STOP_MTIME=0
+VM_BOOT_WATCHER_PID=
+VM_RETRY_SLEEP_PID=
+VM_OUT_DIR=
+VM_TEE_PIDS=
+VM_LAST_VZ_ERR=0
+WHO=
+mtime_of() {
+  local m
+  m=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
+  case "$m" in '' | *[!0-9]*) echo 0 ;; *) echo "$m" ;; esac
+}
 age() {
   local m
   m=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
@@ -95,12 +146,156 @@ reap_local() {
     live "$d" || rm -rf "$d" 2>/dev/null
   done
 }
-vm_tart_count() {
-  command -v tart >/dev/null 2>&1 || { echo 0; return; }
-  local n
-  n=$(tart list 2>/dev/null | awk 'NR > 1 && $NF == "running" { n++ } END { print n + 0 }')
-  case "$n" in '' | *[!0-9]*) n=0 ;; esac
-  echo "$n"
+record_vm_stop() {
+  local ts=${1:-$(date +%s)} cur
+  cur=$(cat "$VM_LAST_STOP" 2>/dev/null)
+  case "$cur" in '' | *[!0-9]*) cur=0 ;; esac
+  [ "$ts" -gt "$cur" ] || return 0
+  if printf '%s\n' "$ts" 2>/dev/null >"$VM_LAST_STOP"; then
+    chmod 666 "$VM_LAST_STOP" 2>/dev/null
+  fi
+}
+reap_vm_boot_lock() {
+  [ -d "$VM_BOOT_LOCK" ] || return 0
+  local pid started now lock_age owner reason=
+  pid=$(cat "$VM_BOOT_LOCK/pid" 2>/dev/null)
+  started=$(cat "$VM_BOOT_LOCK/started" 2>/dev/null)
+  owner=$(cat "$VM_BOOT_LOCK/owner" 2>/dev/null)
+  now=$(date +%s)
+  case "$started" in
+    '' | *[!0-9]*) lock_age=$(age "$VM_BOOT_LOCK") ;;
+    *) lock_age=$((now - started)) ;;
+  esac
+  case "$pid" in
+    '' | *[!0-9]*)
+      [ "$lock_age" -ge 5 ] && reason="no pid, age ${lock_age}s"
+      ;;
+    *)
+      if ! ps -p "$pid" >/dev/null 2>&1; then
+        reason="pid $pid gone"
+      elif [ "$lock_age" -gt $((VM_BOOT_TIMEOUT + 60)) ]; then
+        reason="expired after ${lock_age}s"
+      fi
+      ;;
+  esac
+  if [ -n "$reason" ]; then
+    echo "mac-ci-turn: taking over stale VM boot lock (${owner:-unknown}, $reason)" >&2
+    rm -rf "$VM_BOOT_LOCK" 2>/dev/null
+  fi
+}
+acquire_vm_boot_lock() { # $1: command name
+  reap_vm_boot_lock
+  if mkdir "$VM_BOOT_LOCK" 2>/dev/null; then
+    HELD_BOOT_LOCK=1
+    printf '%s\n' "$$" >"$VM_BOOT_LOCK/pid" 2>/dev/null
+    printf '%s\n' "$(date +%s)" >"$VM_BOOT_LOCK/started" 2>/dev/null
+    printf '%s\n' "local $(id -un) mac-ci-turn: ${VM_NAME:-$1}" >"$VM_BOOT_LOCK/owner" 2>/dev/null
+    chmod 777 "$VM_BOOT_LOCK" 2>/dev/null
+    chmod 666 "$VM_BOOT_LOCK/pid" "$VM_BOOT_LOCK/started" "$VM_BOOT_LOCK/owner" 2>/dev/null
+    return 0
+  fi
+  return 1
+}
+release_vm_boot_lock() {
+  [ "$HELD_BOOT_LOCK" = 1 ] || return 0
+  HELD_BOOT_LOCK=0
+  local pid
+  pid=$(cat "$VM_BOOT_LOCK/pid" 2>/dev/null)
+  if [ "$pid" = "$$" ]; then
+    rm -rf "$VM_BOOT_LOCK" 2>/dev/null
+  fi
+}
+stop_vm_boot_watcher() {
+  if [ -n "$VM_BOOT_WATCHER_PID" ]; then
+    kill "$VM_BOOT_WATCHER_PID" 2>/dev/null
+    wait "$VM_BOOT_WATCHER_PID" 2>/dev/null
+    VM_BOOT_WATCHER_PID=
+  fi
+}
+vm_boot_watcher() { # $1: owner pid
+  local owner_pid=$1 boot_start now ip spid=
+  trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null; exit 0' INT TERM HUP
+  boot_start=$(date +%s)
+  while :; do
+    sleep 2 &
+    spid=$!
+    wait "$spid" 2>/dev/null
+    spid=
+    [ "$(cat "$VM_BOOT_LOCK/pid" 2>/dev/null)" = "$owner_pid" ] || return 0
+    if [ -n "$VM_NAME" ] && command -v tart >/dev/null 2>&1; then
+      ip=$(tart ip "$VM_NAME" 2>/dev/null | head -1 | tr -d '[:space:]')
+      if [ -n "$ip" ] && nc -z -G 2 "$ip" 22 >/dev/null 2>&1; then
+        echo "mac-ci-turn: VM $VM_NAME SSH ready ($ip:22); releasing boot lock" >&2
+        if [ "$(cat "$VM_BOOT_LOCK/pid" 2>/dev/null)" = "$owner_pid" ]; then
+          rm -rf "$VM_BOOT_LOCK" 2>/dev/null
+        fi
+        return 0
+      fi
+    fi
+    now=$(date +%s)
+    if [ $((now - boot_start)) -ge "$VM_BOOT_TIMEOUT" ]; then
+      echo "mac-ci-turn: VM boot lock timed out after ${VM_BOOT_TIMEOUT}s; releasing boot lock (command keeps running)" >&2
+      if [ "$(cat "$VM_BOOT_LOCK/pid" 2>/dev/null)" = "$owner_pid" ]; then
+        rm -rf "$VM_BOOT_LOCK" 2>/dev/null
+      fi
+      return 0
+    fi
+  done
+}
+vm_tart_probe() { # sets VM_TART_RUNNING and VM_TART_STOP_MTIME
+  VM_TART_RUNNING=0
+  VM_TART_STOP_MTIME=0
+  local vms_dir="${HOME:-}/.tart/vms" m name f list
+  if [ -n "${HOME:-}" ] && [ -d "$vms_dir" ]; then
+    m=$(mtime_of "$vms_dir")
+    [ "$m" -gt "$VM_TART_STOP_MTIME" ] && VM_TART_STOP_MTIME=$m
+  fi
+  command -v tart >/dev/null 2>&1 || return 0
+  list=$(tart list 2>/dev/null)
+  VM_TART_RUNNING=$(printf '%s\n' "$list" | awk 'NR > 1 && $NF == "running" { n++ } END { print n + 0 }')
+  case "$VM_TART_RUNNING" in '' | *[!0-9]*) VM_TART_RUNNING=0 ;; esac
+  if [ -n "${HOME:-}" ] && [ -d "$vms_dir" ]; then
+    # tart shutdown flushes disk.img (nvram.bin is only touched near boot);
+    # checking both for stopped VMs covers normal stops and early-boot stops.
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      for f in "$vms_dir/$name/disk.img" "$vms_dir/$name/nvram.bin"; do
+        [ -e "$f" ] || continue
+        m=$(mtime_of "$f")
+        [ "$m" -gt "$VM_TART_STOP_MTIME" ] && VM_TART_STOP_MTIME=$m
+      done
+    done <<EOF
+$(printf '%s\n' "$list" | awk 'NR > 1 && $NF == "stopped" { print $2 }')
+EOF
+  fi
+}
+vm_has_disk_lock_error() {
+  command -v log >/dev/null 2>&1 || return 1
+  log show --last 2m --style compact --predicate 'subsystem == "com.apple.DiskImages2"' 2>/dev/null | grep -qi "exclusive lock"
+}
+run_vm_once() { # runs "$@" with FIFO tee; sets status and VM_LAST_VZ_ERR
+  local t1 t2
+  VM_LAST_VZ_ERR=0
+  VM_OUT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mac-ci-turn-vm.XXXXXX" 2>/dev/null || true)
+  if [ -n "$VM_OUT_DIR" ] && mkfifo "$VM_OUT_DIR/out.fifo" "$VM_OUT_DIR/err.fifo" 2>/dev/null; then
+    tee "$VM_OUT_DIR/out.log" <"$VM_OUT_DIR/out.fifo" &
+    t1=$!
+    tee "$VM_OUT_DIR/err.log" <"$VM_OUT_DIR/err.fifo" >&2 &
+    t2=$!
+    VM_TEE_PIDS="$t1 $t2"
+    "$@" >"$VM_OUT_DIR/out.fifo" 2>"$VM_OUT_DIR/err.fifo"
+    status=$?
+    wait "$t1" "$t2" 2>/dev/null
+    VM_TEE_PIDS=
+    if [ "$status" -ne 0 ] && grep -qE 'VZErrorDomain Code=1|Internal Virtualization error' "$VM_OUT_DIR/out.log" "$VM_OUT_DIR/err.log" 2>/dev/null; then
+      VM_LAST_VZ_ERR=1
+    fi
+    rm -rf "$VM_OUT_DIR" 2>/dev/null
+    VM_OUT_DIR=
+  else
+    "$@"
+    status=$?
+  fi
 }
 vm_xpc_count() {
   # Only count VirtualMachine XPC helpers, not AppleVirtualPlatformIdentity vzplugins.
@@ -121,10 +316,11 @@ earlier() { # is live want file $1 earlier in the queue than $WANT?
   fi
   [ "$1" -ot "$WANT" ]
 }
-busy() { # $1: tart running count, $2: Virtualization XPC count; prints what is in the way
-  local vm_tart=${1:-0} vm_xpc=${2:-0}
+busy() { # $1: tart running count, $2: Virtualization XPC count, $3: tart stop mtime; sets WHO
+  local vm_tart=${1:-0} vm_xpc=${2:-0} vm_stop_mtime=${3:-0}
   local d out= n_build=0 n_window=0 n_alone=0 n_vm=0 running=0 free mode
   local e_alone=0 e_window=0 e_build=0 e_vm=0 need_win=0 vm_used=0 vm_free=0
+  local now=0 last_stop=0 elapsed=0 cool_left=0
   for d in "$STATE"/hold.*; do
     [ "$d" = "$STATE/hold.$ME" ] && continue
     live "$d" || continue
@@ -160,11 +356,28 @@ busy() { # $1: tart running count, $2: Virtualization XPC count; prints what is 
   free=$((CAP - running))
   [ -z "$out" ] && [ "$KIND" != alone ] && [ "$KIND" != vm ] && [ "$free" -le 0 ] && out="$running jobs running, $CAP at most; "
   if [ "$KIND" = vm ]; then
+    resolve_vm_cap
+    now=$(date +%s)
     vm_used=$vm_tart
     [ "$vm_xpc" -gt "$vm_used" ] && vm_used=$vm_xpc
     [ "$n_vm" -gt "$vm_used" ] && vm_used=$n_vm
+    if [ -n "$PREV_VM_USED" ] && [ "$vm_used" -lt "$PREV_VM_USED" ]; then
+      record_vm_stop "$now"
+    fi
+    PREV_VM_USED=$vm_used
     vm_free=$((VM_CAP - vm_used))
-    [ -z "$out" ] && [ "$vm_free" -le 0 ] && out="$vm_used VMs in use (tart=$vm_tart, xpc=$vm_xpc, holds=$n_vm), $VM_CAP at most; "
+    [ -z "$out" ] && [ "$vm_free" -le 0 ] && out="$vm_used VMs in use (tart=$vm_tart, xpc=$vm_xpc, holds=$n_vm), limit $VM_CAP (from $VM_CAP_SRC); "
+    last_stop=$(cat "$VM_LAST_STOP" 2>/dev/null)
+    case "$last_stop" in '' | *[!0-9]*) last_stop=0 ;; esac
+    [ "$vm_stop_mtime" -gt "$last_stop" ] && last_stop=$vm_stop_mtime
+    if [ "$last_stop" -gt 0 ]; then
+      elapsed=$((now - last_stop))
+      if [ "$elapsed" -lt "$VM_COOLDOWN" ]; then
+        cool_left=$((VM_COOLDOWN - elapsed))
+        [ "$cool_left" -gt "$VM_COOLDOWN" ] && cool_left=$VM_COOLDOWN
+        out="${out}虚拟机刚停，冷却还剩 ${cool_left} 秒; "
+      fi
+    fi
   fi
 
   # Earlier local turns still waiting go first (FIFO). A waiting --alone holds
@@ -193,7 +406,7 @@ busy() { # $1: tart running count, $2: Virtualization XPC count; prints what is 
   elif [ "$KIND" = alone ]; then
     [ $((e_window + e_build + e_vm)) -gt 0 ] && out="${out}an earlier local run; "
   elif [ "$KIND" = vm ]; then
-    if [ "$vm_free" -gt 0 ] && [ "$e_vm" -ge "$vm_free" ]; then
+    if [ "$vm_free" -gt 0 ] && [ "$cool_left" -le 0 ] && [ "$e_vm" -ge "$vm_free" ]; then
       out="${out}an earlier local --vm run; "
     fi
   elif [ "$KIND" = window ]; then
@@ -209,9 +422,31 @@ busy() { # $1: tart running count, $2: Virtualization XPC count; prints what is 
     fi
   fi
 
-  printf %s "$out"
+  WHO=$out
 }
-give_back() { rm -rf "$HOLD" "$WANT" 2>/dev/null; leave; }
+give_back() {
+  if [ -n "$VM_RETRY_SLEEP_PID" ]; then
+    kill "$VM_RETRY_SLEEP_PID" 2>/dev/null
+    VM_RETRY_SLEEP_PID=
+  fi
+  release_vm_boot_lock
+  stop_vm_boot_watcher
+  if [ "$HELD_VM" = 1 ]; then
+    HELD_VM=0
+    record_vm_stop
+  fi
+  if [ -n "$VM_TEE_PIDS" ]; then
+    # shellcheck disable=SC2086 # two PIDs separated by space
+    kill $VM_TEE_PIDS 2>/dev/null
+    VM_TEE_PIDS=
+  fi
+  if [ -n "$VM_OUT_DIR" ]; then
+    rm -rf "$VM_OUT_DIR" 2>/dev/null
+    VM_OUT_DIR=
+  fi
+  rm -rf "$HOLD" "$WANT" 2>/dev/null
+  leave
+}
 trap 'give_back; exit 130' INT TERM HUP
 trap give_back EXIT
 
@@ -238,24 +473,49 @@ leave
 started=$(date +%s)
 said=
 while :; do
-  vm_tart=0 vm_xpc=0
+  vm_xpc=0
+  VM_TART_RUNNING=0
+  VM_TART_STOP_MTIME=0
   if [ "$KIND" = vm ]; then
-    vm_tart=$(vm_tart_count)
-    vm_xpc=$(vm_xpc_count)
-  fi
-  enter
-  reap_local
-  who=$(busy "$vm_tart" "$vm_xpc")
-  if [ -z "$who" ]; then
-    mkdir "$HOLD" || { leave; echo "mac-ci-turn: cannot take a place in $STATE. Not running." >&2; exit 73; }
-    echo "$KIND" >"$HOLD/mode"
-    echo "local $(id -un) mac-ci-turn: $1" >"$HOLD/owner"
-    chmod -R a+rX "$HOLD" 2>/dev/null
-    rm -f "$WANT"
+    if ! acquire_vm_boot_lock "$1"; then
+      boot_owner=$(cat "$VM_BOOT_LOCK/owner" 2>/dev/null)
+      who="另一台虚拟机正在启动：${boot_owner:-unknown}; "
+    else
+      vm_tart_probe
+      vm_xpc=$(vm_xpc_count)
+      enter
+      reap_local
+      busy "$VM_TART_RUNNING" "$vm_xpc" "$VM_TART_STOP_MTIME"
+      who=$WHO
+      if [ -z "$who" ]; then
+        mkdir "$HOLD" || { leave; release_vm_boot_lock; echo "mac-ci-turn: cannot take a place in $STATE. Not running." >&2; exit 73; }
+        HELD_VM=1
+        echo "$KIND" >"$HOLD/mode"
+        echo "local $(id -un) mac-ci-turn: ${VM_NAME:-$1}" >"$HOLD/owner"
+        chmod -R a+rX "$HOLD" 2>/dev/null
+        rm -f "$WANT"
+        leave
+        break
+      fi
+      leave
+      release_vm_boot_lock
+    fi
+  else
+    enter
+    reap_local
+    busy 0 0 0
+    who=$WHO
+    if [ -z "$who" ]; then
+      mkdir "$HOLD" || { leave; echo "mac-ci-turn: cannot take a place in $STATE. Not running." >&2; exit 73; }
+      echo "$KIND" >"$HOLD/mode"
+      echo "local $(id -un) mac-ci-turn: $1" >"$HOLD/owner"
+      chmod -R a+rX "$HOLD" 2>/dev/null
+      rm -f "$WANT"
+      leave
+      break
+    fi
     leave
-    break
   fi
-  leave
   now=$(date +%s)
   if [ -n "$WAIT" ] && [ $((now - started)) -ge "$WAIT" ]; then
     echo "mac-ci-turn: still busy after ${WAIT}s ($who); not running" >&2
@@ -271,10 +531,35 @@ done
 case "$KIND" in
   alone) echo "mac-ci-turn: the Mac is yours alone; other runs wait until this ends" >&2 ;;
   window) echo "mac-ci-turn: you have the window place (at most $CAP runs at a time, 1 window)" >&2 ;;
-  vm) echo "mac-ci-turn: you have a VM place (at most $VM_CAP VMs at a time)" >&2 ;;
+  vm) echo "mac-ci-turn: you have a VM place (at most $VM_CAP VMs at a time, from $VM_CAP_SRC)" >&2 ;;
   *) echo "mac-ci-turn: you have a build place (at most $CAP runs at a time)" >&2 ;;
 esac
-"$@"
-status=$?
+if [ "$KIND" = vm ]; then
+  vm_boot_watcher "$$" >/dev/null &
+  VM_BOOT_WATCHER_PID=$!
+  run_vm_once "$@"
+  if [ "$VM_LAST_VZ_ERR" = 1 ]; then
+    if vm_has_disk_lock_error; then
+      echo "mac-ci-turn: DiskImages2 exclusive lock detected; waiting ${VM_LOCK_RETRY_DELAY}s before retrying once" >&2
+      sleep "$VM_LOCK_RETRY_DELAY" &
+      VM_RETRY_SLEEP_PID=$!
+      wait "$VM_RETRY_SLEEP_PID"
+      VM_RETRY_SLEEP_PID=
+      run_vm_once "$@"
+      if [ "$VM_LAST_VZ_ERR" = 1 ]; then
+        status=75
+        record_vm_stop
+      fi
+    else
+      status=75
+      record_vm_stop
+    fi
+  fi
+  release_vm_boot_lock
+  stop_vm_boot_watcher
+else
+  "$@"
+  status=$?
+fi
 give_back
 exit "$status"
