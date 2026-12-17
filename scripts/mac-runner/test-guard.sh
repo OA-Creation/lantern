@@ -537,7 +537,7 @@ HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin-notart:/usr/bin:/bin" bash 
   bad "missing tart (xpc=2): rc=$rc log=$(tr '\n' ' ' <"$T/vm-notart2.log")"
 clean_vm
 
-# 15g. Cooldown (VM_COOLDOWN=120): vm-last-stop, ~/.tart/vms mtime, stopped VM disk.img mtime, wait-loop drop.
+# 15g. Cooldown (VM_COOLDOWN=120): vm-last-stop and wait-loop drop only (~/.tart/vms mtimes ignored).
 set_vm_counts 0 0
 mkdir -p "$T/state"
 echo $(($(date +%s) - 10)) >"$T/state/vm-last-stop"
@@ -558,21 +558,30 @@ HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn
   ok "cooldown waits until 120s elapses and then runs" ||
   bad "cooldown wait-then-run: rc=$rc log=$(tr '\n' ' ' <"$T/vm-cool3.log")"
 clean_vm
-# ~/.tart/vms directory mtime (e.g. tart delete) triggers cooldown.
+# ~/.tart/vms directory mtime alone does not trigger cooldown.
 mkdir -p "$T/vm-home/.tart/vms"
 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-cooldir.log" 2>&1; rc=$?
-[ "$rc" = 75 ] && grep -q "虚拟机刚停，冷却还剩" "$T/vm-cooldir.log" &&
-  ok "~/.tart/vms dir mtime triggers cooldown" ||
+[ "$rc" = 0 ] && ! grep -q "虚拟机刚停，冷却还剩" "$T/vm-cooldir.log" &&
+  ok "~/.tart/vms dir mtime does not trigger cooldown" ||
   bad "~/.tart/vms dir mtime: rc=$rc log=$(tr '\n' ' ' <"$T/vm-cooldir.log")"
 clean_vm
-# Stopped VM disk.img mtime triggers cooldown even when ~/.tart/vms dir mtime is old.
+# Stopped VM disk.img mtime does not trigger cooldown.
 mkdir -p "$T/vm-home/.tart/vms/base-vm"
 touch "$T/vm-home/.tart/vms/base-vm/disk.img"
 touch -t 202001010000 "$T/vm-home/.tart/vms"
 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-cooldisk.log" 2>&1; rc=$?
-[ "$rc" = 75 ] && grep -q "虚拟机刚停，冷却还剩" "$T/vm-cooldisk.log" &&
-  ok "stopped VM disk.img mtime triggers cooldown" ||
+[ "$rc" = 0 ] && ! grep -q "虚拟机刚停，冷却还剩" "$T/vm-cooldisk.log" &&
+  ok "stopped VM disk.img mtime does not trigger cooldown" ||
   bad "stopped VM disk.img mtime: rc=$rc log=$(tr '\n' ' ' <"$T/vm-cooldisk.log")"
+clean_vm
+# Simulated tart clone (fresh ~/.tart/vms/<cloned>/disk.img, fresh dir mtime, extra stopped row in tart list) allows --vm immediately.
+mkdir -p "$T/vm-home/.tart/vms/cloned-vm"
+touch "$T/vm-home/.tart/vms/cloned-vm/disk.img" "$T/vm-home/.tart/vms"
+echo "local  cloned-vm             120 GB 35 GB 0 seconds ago stopped" >"$T/fake/tart-extra-rows"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-coolclone.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && ! grep -q "虚拟机刚停，冷却还剩" "$T/vm-coolclone.log" &&
+  ok "simulated tart clone allows --vm immediately" ||
+  bad "simulated tart clone: rc=$rc log=$(tr '\n' ' ' <"$T/vm-coolclone.log")"
 clean_vm
 # A running VM's fresh disk.img must NOT trigger cooldown (only stopped VMs count).
 set_vm_counts 1 1
