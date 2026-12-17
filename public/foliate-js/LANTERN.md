@@ -376,42 +376,6 @@ elements (`scroll-snap-align: start; scroll-snap-stop: always`) directly inside
   existing implementation. Tested in `tests/paginator-scroll-snap.test.ts` and
   `tests/iphone-default-page-turn-engine.test.ts`.
 
-## Internal native UIKit page-turn overlay (Day 4, hidden opt-in only)
-
-`Paginator` retains the Day 4 `native-overlay` path strictly behind the hidden
-internal switch `localStorage["lantern-exp-reader-page-turn-engine"] =
-"native-overlay"` (or `window.__lanternReaderPageTurnEngine("native-overlay")`;
-never shown in Settings). Desktop, Android, and iPad always ignore
-`"native-overlay"`; only iPhone (`platform.isIOS && isPhoneFormFactor()`) sets
-the `native-overlay` attribute, and `shouldUseNativePageTurnOverlay`
-additionally requires the native WebKit message handler
-`window.webkit.messageHandlers.lanternPageTurn` (`PageTurnOverlay.swift` in
-`tauri-plugin-lantern-ios`):
-
-- **Zero glass, zero default overhead**: unless explicitly opted in,
-  `PageTurnOverlay.swift` keeps its passive `UIPanGestureRecognizer` disabled
-  and its plain `UIView` host hidden (`isHidden = true`), with zero snapshots
-  and zero visual or behavioural difference. No `UIVisualEffectView` or glass
-  material is ever used on `/reader/*`.
-- **Adaptive-refresh UIKit drag + spring settle**: when opted in for horizontal
-  LTR animated pagination (`cover` / `slide` / `light`), `touchstart` on the
-  page arms the native recognizer (`touchArm`, so touches on bottom sheets, word
-  cards, scrubbers, or active text selections never trigger a page turn). Once
-  horizontal slop (8 pt, 1.15× dominance) locks, Swift grabs an instant
-  `WKWebView.resizableSnapshotView(from: pageRect, afterScreenUpdates: false)`
-  of the current page, lazily captures/caches the adjacent page via background
-  `WKWebView.takeSnapshot(with:)` (`onPrepare` → `neighborReady`), drags the
-  plain snapshot layers with zero per-frame JS work, and settles with a
-  critically-damped `UIViewPropertyAnimator` spring (adapting automatically to
-  the display's native 60/120 Hz refresh rate) while `Paginator` commits the
-  page or adjacent chapter underneath (`onCommit` → `landed`, `<= 2` Ranges per
-  turn) or restores on halfway cancel (`onCancel` → `cancelled`).
-- **Automatic fallback**: missing native bridge, iPad/desktop/Android,
-  `flow="scrolled"`, `turn-style="curl"`, vertical writing mode, RTL direction,
-  `!animated` / `prefers-reduced-motion: reduce`, active non-collapsed text
-  selections, and fixed-layout books automatically fall back to the existing
-  implementation. Tested in `tests/paginator-native-overlay.test.ts`.
-
 ## Full-image and zero-size sections
 
 An EPUB section whose `#contentRange` measures zero width (such as a full-page

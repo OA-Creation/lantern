@@ -54,37 +54,31 @@ async function loadUseFoliateViewModule() {
       isMobile?: boolean,
       isIOS?: boolean,
       isPhone?: boolean,
-    ) => "default" | "scroll-snap" | "native-overlay";
+    ) => "default" | "scroll-snap";
     getReaderPageTurnEngine: (
       isMobile?: boolean,
       storage?: Pick<Storage, "getItem"> | null,
       isIOS?: boolean,
       isPhone?: boolean,
-    ) => "default" | "scroll-snap" | "native-overlay";
+    ) => "default" | "scroll-snap";
     setReaderPageTurnEngine: (
-      engine: "default" | "scroll-snap" | "native-overlay",
+      engine: "default" | "scroll-snap",
       isMobile?: boolean,
       storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
       isIOS?: boolean,
       isPhone?: boolean,
-    ) => "default" | "scroll-snap" | "native-overlay";
+    ) => "default" | "scroll-snap";
     resetReaderPageTurnEngine: (
       isMobile?: boolean,
       storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
       isIOS?: boolean,
       isPhone?: boolean,
-    ) => "default" | "scroll-snap" | "native-overlay";
+    ) => "default" | "scroll-snap";
     isReaderScrollSnapEnabled: (
       isMobile?: boolean,
       storage?: Pick<Storage, "getItem"> | null,
       isIOS?: boolean,
       isPhone?: boolean,
-    ) => boolean;
-    isReaderNativeOverlayEnabled: (
-      isMobile?: boolean,
-      isIOS?: boolean,
-      isPhone?: boolean,
-      storage?: Pick<Storage, "getItem"> | null,
     ) => boolean;
     setReaderScrollSnapEnabled: (
       enabled: boolean,
@@ -117,10 +111,9 @@ test("iPhone defaults to scroll-snap while iPad, Android, and desktop stay on de
   assert.equal(useFoliateViewMod.getDefaultReaderPageTurnEngine(true, false, true), "default");
   assert.equal(useFoliateViewMod.getDefaultReaderPageTurnEngine(false, false, false), "default");
 
-  // iPhone: scroll-snap active by default, native-overlay stays off.
+  // iPhone: scroll-snap active by default.
   assert.equal(useFoliateViewMod.getReaderPageTurnEngine(true, store, true, true), "scroll-snap");
   assert.equal(useFoliateViewMod.isReaderScrollSnapEnabled(true, store, true, true), true);
-  assert.equal(useFoliateViewMod.isReaderNativeOverlayEnabled(true, true, true, store), false);
 
   // iPad: unchanged default.
   assert.equal(useFoliateViewMod.getReaderPageTurnEngine(true, store, true, false), "default");
@@ -164,14 +157,15 @@ test("iPhone hidden internal fallback switch persists explicit default and resto
     assert.equal(useFoliateViewMod.getReaderPageTurnEngine(true, store, true, true), "default");
   }
 
-  // Internal `"native-overlay"` path remains opt-in only on iPhone.
-  assert.equal(useFoliateViewMod.setReaderPageTurnEngine("native-overlay", true, store, true, true), "native-overlay");
-  assert.equal(useFoliateViewMod.isReaderNativeOverlayEnabled(true, true, true, store), true);
-  assert.equal(useFoliateViewMod.isReaderScrollSnapEnabled(true, store, true, true), false);
-  // Ignored on iPad, Android, desktop even if set.
-  assert.equal(useFoliateViewMod.isReaderNativeOverlayEnabled(true, true, false, store), false);
-  assert.equal(useFoliateViewMod.isReaderNativeOverlayEnabled(true, false, true, store), false);
-  assert.equal(useFoliateViewMod.isReaderNativeOverlayEnabled(false, true, true, store), false);
+  // Legacy stored `"native-overlay"` value from the removed Day 4 prototype
+  // falls back cleanly to each platform's active default engine.
+  backing.delete(useFoliateViewMod.READER_SCROLL_SNAP_STORAGE_KEY);
+  backing.set(useFoliateViewMod.READER_PAGE_TURN_ENGINE_STORAGE_KEY, "native-overlay");
+  assert.equal(useFoliateViewMod.getReaderPageTurnEngine(true, store, true, true), "scroll-snap");
+  assert.equal(useFoliateViewMod.isReaderScrollSnapEnabled(true, store, true, true), true);
+  assert.equal(useFoliateViewMod.getReaderPageTurnEngine(true, store, true, false), "default");
+  assert.equal(useFoliateViewMod.getReaderPageTurnEngine(true, store, false, true), "default");
+  assert.equal(useFoliateViewMod.getReaderPageTurnEngine(false, store, false, false), "default");
 
   // Restricted storage gracefully falls back to platform default without throwing.
   const brokenStorage = {
@@ -192,10 +186,6 @@ test("iOS frame rate configuration enables adaptive ProMotion without hardcoding
     path.join(REPO_ROOT, "src-tauri/gen/apple/project.yml"),
     "utf8",
   );
-  const swiftSrc = readFileSync(
-    path.join(REPO_ROOT, "src-tauri/plugins/tauri-plugin-lantern-ios/ios/Sources/PageTurnOverlay.swift"),
-    "utf8",
-  );
   const lanternDoc = readFileSync(
     path.join(REPO_ROOT, "public/foliate-js/LANTERN.md"),
     "utf8",
@@ -204,12 +194,6 @@ test("iOS frame rate configuration enables adaptive ProMotion without hardcoding
   // ProMotion unlock key present in both Info.plist and project.yml.
   assert.match(infoPlist, /<key>CADisableMinimumFrameDurationOnPhone<\/key>\s*<true\/>/);
   assert.match(projectYml, /CADisableMinimumFrameDurationOnPhone:\s*true/);
-
-  // PageTurnOverlay.swift derives frame rate range from screen hardware cap and
-  // uses adaptive UIViewPropertyAnimator (never hardcoding CAFrameRateRange to 120).
-  assert.match(swiftSrc, /maximumFramesPerSecond/);
-  assert.match(swiftSrc, /CAFrameRateRange\(minimum:\s*60,\s*maximum:\s*maxFps,\s*preferred:\s*maxFps\)/);
-  assert.equal(/CAFrameRateRange\([^)]*120/.test(swiftSrc), false);
 
   // LANTERN.md documents the iPhone default and hidden internal fallback switch.
   assert.match(lanternDoc, /iPhone default ON/);
@@ -225,4 +209,24 @@ test("iOS frame rate configuration enables adaptive ProMotion without hardcoding
     paginatorSrc,
     /snapToAlignedPage\([\s\S]*?const hasActiveSelection = Boolean\(activeSel && !activeSel\.isCollapsed && activeSel\.type === 'Range'\)\s*\n\s*if \(!hasActiveSelection\) this\.removeAttribute\('data-scroll-snap-selecting'\)/,
   );
+
+  // ReadingSettings no longer exposes the removed experimental page-turn engine selector,
+  // and its removed i18n keys stay absent from both locales.
+  const settingsSrc = readFileSync(
+    path.join(REPO_ROOT, "src/components/settings/ReadingSettings.tsx"),
+    "utf8",
+  );
+  const zhJson = JSON.parse(readFileSync(path.join(REPO_ROOT, "src/i18n/zh.json"), "utf8")) as Record<string, string>;
+  const enJson = JSON.parse(readFileSync(path.join(REPO_ROOT, "src/i18n/en.json"), "utf8")) as Record<string, string>;
+  assert.equal(/experimentalPageTurnEngine/.test(settingsSrc), false);
+  for (const key of [
+    "settings.layout.experimentalPageTurnEngine",
+    "settings.layout.experimentalPageTurnEngineHint",
+    "settings.layout.pageTurnEngine.default",
+    "settings.layout.pageTurnEngine.scrollSnap",
+    "settings.layout.pageTurnEngine.nativeOverlay",
+  ]) {
+    assert.equal(key in zhJson, false, `unexpected zh key still present: ${key}`);
+    assert.equal(key in enJson, false, `unexpected en key still present: ${key}`);
+  }
 });
