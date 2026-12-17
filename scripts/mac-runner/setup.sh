@@ -40,7 +40,7 @@
 # - /usr/local/bin/mac-ci-turn (turn.sh): run something heavy by hand in the
 #   same queue, ahead of the jobs that are waiting (default: build place;
 #   `--window`: window place; `--alone`: the whole Mac; `--vm [--vm-name NAME]`:
-#   Tart VM place with boot lock and stop cooldown).
+#   Tart VM place with boot lock and configurable stop cooldown).
 set -Eeuo pipefail
 # Never stop without saying where: a command that fails outside an `if`/`||`
 # ends the script, and without this it would end it silently.
@@ -402,7 +402,7 @@ install_turn() { # mac-ci-turn: a place in the same queue for something run by h
   sudo mkdir -p "$STATE"
   sudo chown "$CI_USER" "$STATE"
   sudo chmod 1777 "$STATE"
-  echo "  本机插队命令：/usr/local/bin/mac-ci-turn（支持 --build/--window/--alone/--vm；--vm 建议加 --vm-name，串行启动并带停机冷却，不占编译名额）"
+  echo "  本机插队命令：/usr/local/bin/mac-ci-turn（支持 --build/--window/--alone/--vm；--vm 建议加 --vm-name，串行启动并带可配停机冷却，不占编译名额）"
 }
 
 # With no job running nothing keeps the Mac awake, and it is set to sleep
@@ -808,7 +808,7 @@ self_check() {
     echo "  ✗ 防休眠没在运行：运行 start 会装"; bad=$((bad + 1))
   fi
   if [ -x /usr/local/bin/mac-ci-turn ]; then
-    echo "  ✓ 本机的重任务用 mac-ci-turn <命令> 排进同一个队（默认占 1 个并行名额，优先于等待中的检查；--window 占窗口名额；--alone 占整台；--vm [--vm-name 名称] 按虚拟机名额/启动锁/冷却排队，不占编译名额）"
+    echo "  ✓ 本机的重任务用 mac-ci-turn <命令> 排进同一个队（默认占 1 个并行名额，优先于等待中的检查；--window 占窗口名额；--alone 占整台；--vm [--vm-name 名称] 按虚拟机名额/启动锁/可配冷却排队，不占编译名额）"
   else
     echo "  ✗ 还没装 mac-ci-turn：运行 start 会装"; bad=$((bad + 1))
   fi

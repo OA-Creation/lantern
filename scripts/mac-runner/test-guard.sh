@@ -13,7 +13,8 @@ quiet() { echo 8 >"$T/fake/ncpu"; echo 0 >"$T/fake/load"; echo 99999 >"$T/fake/i
 quiet
 place() { # the scripts as setup.sh installs them, pointed at the throwaway state
   sed -e "s|^STATE=[^ ]*|STATE=$T/state|" -e "s|^LOCK=[^ ]*|LOCK=$T/lock|" -e "s|^CAP_FILE=.*|CAP_FILE=$T/slots|" \
-    -e "s|^VM_CAP_FILE=.*|VM_CAP_FILE=$T/vms|" -e "s|^VM_BOOT_LOCK=.*|VM_BOOT_LOCK=$T/vm-boot.lock|" \
+    -e "s|^VM_CAP_FILE=.*|VM_CAP_FILE=$T/vms|" -e "s|^VM_COOLDOWN_FILE=.*|VM_COOLDOWN_FILE=$T/vm-cooldown|" \
+    -e "s|^VM_BOOT_LOCK=.*|VM_BOOT_LOCK=$T/vm-boot.lock|" \
     -e "s|^FAKE=[^ ]*|FAKE=$T/fake|" -e "s|^BUSY_WAIT=[0-9]*|BUSY_WAIT=6|" "$@"
 }
 for repo in r1 r2; do
@@ -325,7 +326,7 @@ peak=$(max_peak)
 echo 2 >"$T/slots"; clean_turn
 
 echo "15. mac-ci-turn --vm: Tart/XPC cap, cooldown, boot lock, exit-75 mapping, DiskImages2 retry, VM_CAP sources, missing tart"
-unset MAC_CI_VM_MAX
+unset MAC_CI_VM_MAX MAC_CI_VM_COOLDOWN
 mkdir -p "$T/vm-bin" "$T/vm-bin-notart" "$T/vm-home" "$T/vm-tmp"
 sed 's|^VM_COOLDOWN=120|VM_COOLDOWN=2|' "$T/mac-ci-turn" >"$T/mac-ci-turn-shortcool"
 sed -e 's|^VM_COOLDOWN=120|VM_COOLDOWN=0|' -e 's|^VM_BOOT_TIMEOUT=180|VM_BOOT_TIMEOUT=3|' "$T/mac-ci-turn" >"$T/mac-ci-turn-shortboot"
@@ -781,6 +782,68 @@ MAC_CI_VM_MAX=10 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bas
   ok "invalid values (10, 0, abc) across all sources fall back to default 2" ||
   bad "invalid all fallback: rc=$rc log=$(tr '\n' ' ' <"$T/cap-def.log")"
 rm -f "$T/vms"
+clean_vm
+
+echo "16. mac-ci-turn --vm cooldown config: precedence, invalid fallback, custom cooldown window"
+set_vm_counts 0 0
+mkdir -p "$T/state"
+echo $(($(date +%s) - 10)) >"$T/state/vm-last-stop"
+echo 180 >"$T/vm-cooldown"
+echo 240 >"$T/state/vm-cooldown"
+# Precedence: env MAC_CI_VM_COOLDOWN > $STATE/vm-cooldown > libexec vm-cooldown > default 120.
+MAC_CI_VM_COOLDOWN=300 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cool-env.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "虚拟机刚停，冷却还剩" "$T/cool-env.log" && grep -q "（共 300 秒，来自 env MAC_CI_VM_COOLDOWN）" "$T/cool-env.log" &&
+  ok "MAC_CI_VM_COOLDOWN overrides \$STATE/vm-cooldown and libexec vm-cooldown and prints source" ||
+  bad "MAC_CI_VM_COOLDOWN priority: rc=$rc log=$(tr '\n' ' ' <"$T/cool-env.log")"
+# $STATE/vm-cooldown overrides libexec vm-cooldown when env is unset.
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cool-state.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "虚拟机刚停，冷却还剩" "$T/cool-state.log" && grep -q "（共 240 秒，来自 $T/state/vm-cooldown）" "$T/cool-state.log" &&
+  ok "\$STATE/vm-cooldown overrides libexec vm-cooldown and prints source" ||
+  bad "state vm-cooldown priority: rc=$rc log=$(tr '\n' ' ' <"$T/cool-state.log")"
+# Invalid higher-priority env (3601) is ignored and falls through to $STATE/vm-cooldown (240).
+MAC_CI_VM_COOLDOWN=3601 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cool-fallthrough.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "（共 240 秒，来自 $T/state/vm-cooldown）" "$T/cool-fallthrough.log" &&
+  ok "invalid MAC_CI_VM_COOLDOWN=3601 falls through to \$STATE/vm-cooldown" ||
+  bad "invalid env fallthrough: rc=$rc log=$(tr '\n' ' ' <"$T/cool-fallthrough.log")"
+# libexec vm-cooldown applies when env and $STATE/vm-cooldown are absent.
+rm -f "$T/state/vm-cooldown"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cool-libexec.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "虚拟机刚停，冷却还剩" "$T/cool-libexec.log" && grep -q "（共 180 秒，来自 $T/vm-cooldown）" "$T/cool-libexec.log" &&
+  ok "libexec vm-cooldown applies when env and \$STATE/vm-cooldown are absent" ||
+  bad "libexec vm-cooldown source: rc=$rc log=$(tr '\n' ' ' <"$T/cool-libexec.log")"
+# Boundary values: 0 disables cooldown, 3600 is accepted.
+MAC_CI_VM_COOLDOWN=3600 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cool-max.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "（共 3600 秒，来自 env MAC_CI_VM_COOLDOWN）" "$T/cool-max.log" &&
+  ok "boundary MAC_CI_VM_COOLDOWN=3600 is accepted" ||
+  bad "boundary 3600: rc=$rc log=$(tr '\n' ' ' <"$T/cool-max.log")"
+MAC_CI_VM_COOLDOWN=0 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cool-zero.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && ok "boundary MAC_CI_VM_COOLDOWN=0 disables cooldown" ||
+  bad "boundary 0: rc=$rc log=$(tr '\n' ' ' <"$T/cool-zero.log")"
+# Invalid values (-1, 3601, abc) across all sources fall back to default 120.
+echo $(($(date +%s) - 10)) >"$T/state/vm-last-stop"
+echo 3601 >"$T/state/vm-cooldown"
+echo abc >"$T/vm-cooldown"
+MAC_CI_VM_COOLDOWN=-1 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cool-invalid.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "虚拟机刚停，冷却还剩" "$T/cool-invalid.log" && grep -q "（共 120 秒，来自 default）" "$T/cool-invalid.log" &&
+  ok "invalid values (-1, 3601, abc) across all sources fall back to default 120" ||
+  bad "invalid fallback: rc=$rc log=$(tr '\n' ' ' <"$T/cool-invalid.log")"
+echo $(($(date +%s) - 125)) >"$T/state/vm-last-stop"
+MAC_CI_VM_COOLDOWN=-1 HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cool-invalid-pass.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && ok "after invalid fallback to 120s, stop 125s ago is allowed" ||
+  bad "invalid fallback 125s: rc=$rc log=$(tr '\n' ' ' <"$T/cool-invalid-pass.log")"
+# File value 360: stop 200s ago is still in cooldown; stop 365s ago is allowed.
+rm -f "$T/vm-cooldown"
+echo 360 >"$T/state/vm-cooldown"
+echo $(($(date +%s) - 200)) >"$T/state/vm-last-stop"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cool-360-wait.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "虚拟机刚停，冷却还剩" "$T/cool-360-wait.log" && grep -q "（共 360 秒，来自 $T/state/vm-cooldown）" "$T/cool-360-wait.log" &&
+  ok "file value 360 keeps a stop 200s ago in cooldown" ||
+  bad "file value 360 at 200s: rc=$rc log=$(tr '\n' ' ' <"$T/cool-360-wait.log")"
+echo $(($(date +%s) - 365)) >"$T/state/vm-last-stop"
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/cool-360-pass.log" 2>&1; rc=$?
+[ "$rc" = 0 ] && ok "file value 360 allows once 365s have passed" ||
+  bad "file value 360 at 365s: rc=$rc log=$(tr '\n' ' ' <"$T/cool-360-pass.log")"
+rm -f "$T/vm-cooldown"
 clean_vm
 
 [ "$fail" = 0 ] && echo "ALL PASSED" || echo "SOME FAILED"
