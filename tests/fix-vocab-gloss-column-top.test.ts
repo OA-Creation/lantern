@@ -9,7 +9,9 @@ import path from "node:path";
 import test from "node:test";
 import { build } from "esbuild";
 import {
+  PASSIVE_VOCAB_COL_TOP_ATTRIBUTE,
   passiveVocabGlossReservePx,
+  reserveColumnTopGlosses,
   resolveColumnTopGlossMarks,
 } from "../src/components/passive-vocab.ts";
 import {
@@ -51,6 +53,38 @@ test("resolveColumnTopGlossMarks marks top-line glosses, keeps interior lines un
     { relTop: 8, basePx: 0, marked: false },
   ]);
   assert.deepEqual(marks, [true, true, true, false, false, false, false, false]);
+});
+
+test("reserveColumnTopGlosses converges across a 10-column cascade without stopping early at 6 passes", () => {
+  // Simulate 10 columns where marking column k pushes column k+1's ruby onto line 1 (relTop = 9).
+  const marked = new Array<boolean>(10).fill(false);
+  const fakeDoc = {
+    defaultView: {
+      getComputedStyle: () => ({ writingMode: "horizontal-tb", paddingTop: "0px", fontSize: "19px" }),
+    },
+    documentElement: {
+      getBoundingClientRect: () => ({ top: 0, left: 0, width: 390, height: 680 }),
+    },
+  };
+  const wrappers = marked.map((_, index) => ({
+    ownerDocument: fakeDoc,
+    hasAttribute: (name: string) => name === PASSIVE_VOCAB_COL_TOP_ATTRIBUTE && marked[index],
+    setAttribute: (name: string) => {
+      if (name === PASSIVE_VOCAB_COL_TOP_ATTRIBUTE) marked[index] = true;
+    },
+    removeAttribute: (name: string) => {
+      if (name === PASSIVE_VOCAB_COL_TOP_ATTRIBUTE) marked[index] = false;
+    },
+    getBoundingClientRect: () => {
+      // Column 0 starts on line 1; column k > 0 lands on line 1 only after column k-1 is marked.
+      const onLine1 = index === 0 || marked[index - 1];
+      const top = !onLine1 ? 48 : marked[index] ? 14 : 9;
+      return { top, bottom: top + 19, left: index * 390 + 20, right: index * 390 + 80, width: 60, height: 19 };
+    },
+  })) as unknown as HTMLElement[];
+
+  assert.equal(reserveColumnTopGlosses(wrappers), true);
+  assert.deepEqual(marked, new Array<boolean>(10).fill(true));
 });
 
 test("uniform line-height CSS keeps margin-top reserve for column-top rubies in both EPUB and TXT readers", () => {
@@ -305,7 +339,7 @@ function buildColumnTopHarnessHtml(): string {
   }
 
   window.__API__ = {
-    async runPhone(turnStyle, scrollSnap) {
+    async runPhone(turnStyle, scrollSnap, fontCss) {
       paginator.style.width = '390px';
       paginator.style.height = '680px';
       paginator.setAttribute('max-column-count', '1');
@@ -313,6 +347,14 @@ function buildColumnTopHarnessHtml(): string {
       paginator.setAttribute('turn-style', turnStyle);
       if (scrollSnap) paginator.setAttribute('scroll-snap', '');
       else paginator.removeAttribute('scroll-snap');
+      const doc = paginator.getContents()[0].doc;
+      if (fontCss) {
+        doc.body.style.fontFamily = fontCss.family;
+        doc.body.style.fontSize = fontCss.size + 'px';
+      } else {
+        doc.body.style.fontFamily = 'Georgia, serif';
+        doc.body.style.fontSize = '19px';
+      }
       await waitFrames(6);
       installAll();
       await waitFrames(6);
@@ -446,9 +488,25 @@ test("headless Chromium: column-top glosses stay inside their column across phon
       }
     };
 
-    // 1. iPhone scroll-snap mode
+    // 1. iPhone scroll-snap mode (default Georgia 19px)
     const scrollSnap = await cdp.eval<ColumnTopInspect>("window.__API__.runPhone('slide', true)");
     verifyMode(scrollSnap, "phone-scroll-snap");
+
+    // 1b. Deep multi-column cascade with fallback serif & varied font sizes (reproduces Ubuntu Linux col 6+ cascade)
+    const serifCascade = await cdp.eval<ColumnTopInspect>(
+      "window.__API__.runPhone('slide', true, { family: 'serif', size: 19 })",
+    );
+    verifyMode(serifCascade, "phone-scroll-snap-serif-19");
+
+    const sansSmall = await cdp.eval<ColumnTopInspect>(
+      "window.__API__.runPhone('slide', true, { family: 'sans-serif', size: 14 })",
+    );
+    verifyMode(sansSmall, "phone-scroll-snap-sans-14");
+
+    const serifLarge = await cdp.eval<ColumnTopInspect>(
+      "window.__API__.runPhone('slide', true, { family: 'Georgia, serif', size: 24 })",
+    );
+    verifyMode(serifLarge, "phone-scroll-snap-georgia-24");
 
     // 2. Cover mode (also verify mirror iframe syncs data-passive-vocab-col-top 1:1)
     const cover = await cdp.eval<ColumnTopInspect>("window.__API__.runPhone('cover', false)");

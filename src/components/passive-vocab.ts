@@ -571,7 +571,8 @@ export function resolveColumnTopGlossMarks(
   });
 }
 
-const MAX_COL_TOP_PASSES = 6;
+const MIN_COL_TOP_PASSES = 12;
+const MAX_COL_TOP_PASSES = 256;
 
 /**
  * In uniform-line-height mode every line shares one `line-height` and rubies
@@ -584,6 +585,13 @@ const MAX_COL_TOP_PASSES = 6;
  * border box sits closer to the column top than `passiveVocabGlossReservePx`
  * keeps every top-line gloss wholly inside its own line box while leaving
  * every other line's spacing and gloss placement untouched.
+ *
+ * Because adding a top margin to column `k` can push column `k`'s last line
+ * onto line 1 of column `k + 1`, a tightly packed chapter can cascade one
+ * column per pass. The pass limit therefore scales with `wrappers.length`
+ * (capped at `MAX_COL_TOP_PASSES`) with a visited-state cycle guard, so long
+ * chapters converge across every column while short chapters still exit in
+ * 1–2 passes.
  */
 export function reserveColumnTopGlosses(
   wrappers: HTMLElement[],
@@ -600,12 +608,16 @@ export function reserveColumnTopGlosses(
     if (containerStyle.writingMode?.startsWith("vertical")) return false;
     const padTop = parseFloat(containerStyle.paddingTop) || 0;
     const baseSizes = wrappers.map((wrapper) => parseFloat(view.getComputedStyle(wrapper).fontSize));
+    const maxPasses = Math.min(Math.max(MIN_COL_TOP_PASSES, wrappers.length + 2), MAX_COL_TOP_PASSES);
+    const seenStates = new Set<string>();
     let anyChanged = false;
-    for (let pass = 0; pass < MAX_COL_TOP_PASSES; pass += 1) {
+    for (let pass = 0; pass < maxPasses; pass += 1) {
       const columnTop = container.getBoundingClientRect().top + padTop;
+      const currentMarked: number[] = [];
       const measurements: ColumnTopGlossMeasurement[] = wrappers.map((wrapper, index) => {
         const rect = wrapper.getBoundingClientRect();
         const marked = wrapper.hasAttribute(PASSIVE_VOCAB_COL_TOP_ATTRIBUTE);
+        if (marked) currentMarked.push(index);
         if (rect.width === 0 && rect.height === 0) {
           return { relTop: Number.NaN, basePx: baseSizes[index], marked };
         }
@@ -615,18 +627,24 @@ export function reserveColumnTopGlosses(
           marked,
         };
       });
+      seenStates.add(currentMarked.join(","));
       const desired = resolveColumnTopGlossMarks(measurements);
+      const nextMarked: number[] = [];
       let passChanged = false;
       for (let i = 0; i < wrappers.length; i += 1) {
-        const want = desired[i];
-        const has = measurements[i].marked;
-        if (want === has) continue;
-        if (want) wrappers[i].setAttribute(PASSIVE_VOCAB_COL_TOP_ATTRIBUTE, "");
-        else wrappers[i].removeAttribute(PASSIVE_VOCAB_COL_TOP_ATTRIBUTE);
-        passChanged = true;
-        anyChanged = true;
+        if (desired[i]) nextMarked.push(i);
+        if (desired[i] !== measurements[i].marked) passChanged = true;
       }
       if (!passChanged) break;
+      const nextSignature = nextMarked.join(",");
+      if (seenStates.has(nextSignature)) break;
+      for (let i = 0; i < wrappers.length; i += 1) {
+        const want = desired[i];
+        if (want === measurements[i].marked) continue;
+        if (want) wrappers[i].setAttribute(PASSIVE_VOCAB_COL_TOP_ATTRIBUTE, "");
+        else wrappers[i].removeAttribute(PASSIVE_VOCAB_COL_TOP_ATTRIBUTE);
+        anyChanged = true;
+      }
     }
     return anyChanged;
   } catch {
