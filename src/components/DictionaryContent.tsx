@@ -58,6 +58,7 @@ import ReviewBoard from "./review/ReviewBoard";
 import { useOpenBook } from "../hooks/useOpenBook";
 import { useSettings } from "../hooks/useSettings";
 import {
+  LEARNING_CARD_SOURCE_SETTING_KEY,
   LearningCardModules,
   parseCardDesignConfig,
   type LearningCardResult,
@@ -253,9 +254,10 @@ export default function DictionaryContent({ initialView = "all", focusWord }: Di
   const { settings, save: saveSetting } = useSettings();
   const clearConfirmationTimer = useRef<number | null>(null);
 
+  const learningCardSource = settings[LEARNING_CARD_SOURCE_SETTING_KEY];
   const learningCardConfig = useMemo(
-    () => parseCardDesignConfig(settings.learning_card_config),
-    [settings.learning_card_config],
+    () => parseCardDesignConfig(settings.learning_card_config, { source: learningCardSource }),
+    [settings.learning_card_config, learningCardSource],
   );
 
   // Grouping the saved tab by word is the default; by book is the old view,

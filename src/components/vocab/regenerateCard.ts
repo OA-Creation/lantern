@@ -3,7 +3,7 @@ import { getAllSettings } from "../../hooks/useSettings";
 import type { DictionaryWord } from "../../hooks/useDictionary";
 import { createUuid } from "../../utils/randomUuid";
 import { enqueueByKey, vocabQueueKey } from "../../utils/write-queue.ts";
-import { parseCardDesignConfig } from "../learning-card/config.ts";
+import { LEARNING_CARD_SOURCE_SETTING_KEY, parseCardDesignConfig } from "../learning-card/config.ts";
 import { cardVocabFields } from "../learning-card/projection.ts";
 import type { LearningCardResult } from "../learning-card/types.ts";
 import { serializeCardSnapshot } from "./cardSnapshot.ts";
@@ -36,7 +36,9 @@ export function canRegenerateCard(word: Pick<DictionaryWord, "context_sentence">
  */
 export async function regenerateVocabCard(word: DictionaryWord): Promise<DictionaryWord> {
   const settings = await getAllSettings();
-  const config = parseCardDesignConfig(settings.learning_card_config);
+  const config = parseCardDesignConfig(settings.learning_card_config, {
+    source: settings[LEARNING_CARD_SOURCE_SETTING_KEY],
+  });
   const result = await invoke<LearningCardResult>("ai_learning_card", {
     text: word.word,
     context: word.context_sentence,

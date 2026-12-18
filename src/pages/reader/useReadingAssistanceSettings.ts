@@ -20,6 +20,7 @@ import {
 } from "../../components/reader-bindings";
 import {
   DEFAULT_CARD_DESIGN_CONFIG,
+  LEARNING_CARD_SOURCE_SETTING_KEY,
   nextCardDesign,
   type CardDesignConfigV1,
 } from "../../components/learning-card";
@@ -121,7 +122,11 @@ export function useReadingAssistanceSettings() {
     // Every reading-assistance change lands here, whichever switch it was. An
     // open card asks again when its design changes, so the design is handed on
     // only when it is a different design, not on every event.
-    setLearningCardConfig((current) => nextCardDesign(current, settings.learning_card_config));
+    setLearningCardConfig((current) => nextCardDesign(
+      current,
+      settings.learning_card_config,
+      { source: settings[LEARNING_CARD_SOURCE_SETTING_KEY] },
+    ));
     setPassiveVocab(parsePassiveVocabSettings(settings));
   }, []);
 

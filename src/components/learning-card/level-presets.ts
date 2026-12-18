@@ -3,6 +3,9 @@
 import { CEFR_LEVELS, type CefrLevel } from "../settings/cefr.ts";
 import {
   LEARNING_CARD_CONFIG_SETTING_KEY,
+  LEARNING_CARD_SOURCE_LEVEL,
+  LEARNING_CARD_SOURCE_MANUAL,
+  LEARNING_CARD_SOURCE_SETTING_KEY,
   buildCardKindConfig,
   createDefaultCardDesignConfig,
 } from "./config.ts";
@@ -13,9 +16,11 @@ import type { CardDesignConfigV1, LearningModuleId, ModuleDensity } from "./type
  * reader has edited the card themselves. Mirrors `cefr_source`: the level is
  * the input, this records who last had the last word.
  */
-export const LEARNING_CARD_SOURCE_SETTING_KEY = "learning_card_source";
-export const LEARNING_CARD_SOURCE_LEVEL = "level";
-export const LEARNING_CARD_SOURCE_MANUAL = "manual";
+export {
+  LEARNING_CARD_SOURCE_LEVEL,
+  LEARNING_CARD_SOURCE_MANUAL,
+  LEARNING_CARD_SOURCE_SETTING_KEY,
+};
 
 /**
  * 等级只换「显示哪几块」，从不换密度、也从不换块数。

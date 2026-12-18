@@ -192,8 +192,8 @@ test("restoring menu actions rebuilds the built-ins and keeps custom actions", (
     restored.items.filter((item) => !item.id.startsWith("custom_")),
     factory.selectionMenus.word,
   );
-  // translate ships off; a restore must not quietly turn it on.
-  assert.equal(restored.items.find((item) => item.id === "translate")?.enabled, false);
+  // translate now ships on; a restore yields the shipped default.
+  assert.equal(restored.items.find((item) => item.id === "translate")?.enabled, true);
   assert.deepEqual(restored.items.filter((item) => item.id.startsWith("custom_")), [custom]);
   assert.deepEqual(restored.removed, []);
 });
