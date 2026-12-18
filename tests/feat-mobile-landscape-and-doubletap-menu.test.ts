@@ -568,13 +568,15 @@ describe("3. Option 1A — Center double-tap menu (zero word-card flash) + singl
     assert.equal(chromeOpen, false);
   });
 
-  it("turns pages immediately in outer 18% strips even when text sits under the finger, and cancels stale center lookups", () => {
+  it("looks up words in outer 18% strips and turns pages only on blank space, cancelling stale center lookups in both cases", () => {
     const timers = createFakeTimers();
     const controller = createMobileTapGestureController(timers);
     const zoneCalls: TapZone[] = [];
-    let wordLookups = 0;
+    let centerLookups = 0;
+    let edgeWordLookups = 0;
 
-    // Tap word in center, then immediately tap right edge strip to turn page
+    // Case 1: Tap word in center, then immediately tap a word in the right edge strip ->
+    // looks up the edge word immediately, does NOT turn page, and cancels the stale center lookup.
     controller.handleContentTap({
       x: 426,
       y: 196,
@@ -583,10 +585,10 @@ describe("3. Option 1A — Center double-tap menu (zero word-card flash) + singl
       edgeZone: null,
       hasWordTarget: true,
       onTapZone: (z) => zoneCalls.push(z),
-      onWordLookup: () => { wordLookups += 1; },
+      onWordLookup: () => { centerLookups += 1; },
     });
     timers.advanceBy(80);
-    const edgeOutcome = controller.handleContentTap({
+    const edgeWordOutcome = controller.handleContentTap({
       x: 810,
       y: 196,
       now: timers.now(),
@@ -594,13 +596,47 @@ describe("3. Option 1A — Center double-tap menu (zero word-card flash) + singl
       edgeZone: "next",
       hasWordTarget: true,
       onTapZone: (z) => zoneCalls.push(z),
-      onWordLookup: () => { wordLookups += 1; },
+      onWordLookup: () => { edgeWordLookups += 1; },
     });
 
-    assert.equal(edgeOutcome, "edge-turn");
-    assert.deepEqual(zoneCalls, ["next"]);
+    assert.equal(edgeWordOutcome, "word-lookup-immediate");
+    assert.equal(zoneCalls.length, 0);
+    assert.equal(edgeWordLookups, 1);
     timers.advanceBy(500);
-    assert.equal(wordLookups, 0, "turning page on edge strip must cancel pending center word lookup");
+    assert.equal(centerLookups, 0, "tapping a word in the edge strip must cancel pending center word lookup");
+    assert.equal(edgeWordLookups, 1);
+
+    // Case 2: Tap word in center, then immediately tap blank space in the right edge strip ->
+    // turns page immediately, fires zero word lookups, and cancels the stale center lookup.
+    let blankWordLookups = 0;
+    controller.handleContentTap({
+      x: 426,
+      y: 196,
+      now: timers.now(),
+      zone: "menu",
+      edgeZone: null,
+      hasWordTarget: true,
+      onTapZone: (z) => zoneCalls.push(z),
+      onWordLookup: () => { centerLookups += 1; },
+    });
+    timers.advanceBy(80);
+    const edgeBlankOutcome = controller.handleContentTap({
+      x: 810,
+      y: 196,
+      now: timers.now(),
+      zone: "next",
+      edgeZone: "next",
+      hasWordTarget: false,
+      onTapZone: (z) => zoneCalls.push(z),
+      onWordLookup: () => { blankWordLookups += 1; },
+    });
+
+    assert.equal(edgeBlankOutcome, "edge-turn");
+    assert.deepEqual(zoneCalls, ["next"]);
+    assert.equal(blankWordLookups, 0);
+    timers.advanceBy(500);
+    assert.equal(centerLookups, 0, "turning page on edge blank space must cancel pending center word lookup");
+    assert.equal(blankWordLookups, 0);
   });
 
   it("handles mixed center double-tap (word then whitespace) and rejects taps > 28px apart", () => {

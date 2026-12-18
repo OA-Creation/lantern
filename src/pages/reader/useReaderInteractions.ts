@@ -1112,10 +1112,11 @@ export function useReaderInteractions({
       if (selection && !selection.isCollapsed) return;
 
       // Mobile touch reader (portrait AND phone landscape via top-level host
-      // window dimensions): `1A` center double-tap menu without word-card
-      // flash, immediate single-tap whitespace menu with double-tap absorb,
-      // dedicated outer left/right edge page-turn strips, and immediate word
-      // lookup outside the center double-tap zone.
+      // window dimensions, plus iPad via nativeReaderChrome): `1A` center
+      // double-tap menu without word-card flash, immediate single-tap
+      // whitespace menu with double-tap absorb, and word-first hit-testing
+      // across the entire width so tapping a word near either edge always
+      // looks it up while tapping blank space turns the page.
       if (isMobileTouchReaderNow() || nativeReaderChrome) {
         const hostPoint = resolveHostPoint(event);
         const box = resolveReaderBox();
@@ -1155,27 +1156,25 @@ export function useReaderInteractions({
         }
 
         let lookupAction: (() => void) | null = null;
-        if (edgeZone === null) {
-          const aidAction = resolveAidLookupAction(event);
-          if (aidAction) {
-            event.preventDefault();
-            lookupAction = aidAction;
-          } else if (supportsSelection && !isReaderMediaTapTarget(event.target)) {
-            const wordRange = wordRangeAtPoint(
-              doc,
-              event.clientX,
-              event.clientY,
-              doc.documentElement.lang || undefined,
-            );
-            const wordInteraction = wordRange ? interactionForRange(wordRange, false) : null;
-            if (wordRange && wordInteraction) {
-              // No document selection is painted on touch word taps so iOS
-              // never leaves blue grab handles lying on the page.
-              lookupAction = () => {
-                selectionSnapshot = null;
-                openLearningInteraction(wordInteraction);
-              };
-            }
+        const aidAction = resolveAidLookupAction(event);
+        if (aidAction) {
+          event.preventDefault();
+          lookupAction = aidAction;
+        } else if (supportsSelection && !isReaderMediaTapTarget(event.target)) {
+          const wordRange = wordRangeAtPoint(
+            doc,
+            event.clientX,
+            event.clientY,
+            doc.documentElement.lang || undefined,
+          );
+          const wordInteraction = wordRange ? interactionForRange(wordRange, false) : null;
+          if (wordRange && wordInteraction) {
+            // No document selection is painted on touch word taps so iOS
+            // never leaves blue grab handles lying on the page.
+            lookupAction = () => {
+              selectionSnapshot = null;
+              openLearningInteraction(wordInteraction);
+            };
           }
         }
 
