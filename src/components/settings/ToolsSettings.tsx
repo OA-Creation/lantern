@@ -125,7 +125,9 @@ function wordTranslationEnabled(config: CardDesignConfigV1) {
  * watched below — a pane that ignored it would never notice the legacy row move.
  */
 function hydratedCardConfig(settings: Record<string, string>): CardDesignConfigV1 {
-  const parsed = parseCardDesignConfig(settings[LEARNING_CARD_CONFIG_SETTING_KEY]);
+  const parsed = parseCardDesignConfig(settings[LEARNING_CARD_CONFIG_SETTING_KEY], {
+    source: settings[LEARNING_CARD_SOURCE_SETTING_KEY],
+  });
   return !settings[LEARNING_CARD_CONFIG_SETTING_KEY] && settings.show_translation !== undefined
     ? setWordTranslationModule(parsed, settings.show_translation === "true")
     : parsed;
@@ -137,7 +139,7 @@ function hydratedCardConfig(settings: Record<string, string>): CardDesignConfigV
  * `settings-rehydration.ts` for why it is grouped and what holds it back.
  */
 const REHYDRATION_GROUPS: readonly RehydrationGroup[] = [
-  { id: "cards", keys: [LEARNING_CARD_CONFIG_SETTING_KEY, "show_translation"] },
+  { id: "cards", keys: [LEARNING_CARD_CONFIG_SETTING_KEY, LEARNING_CARD_SOURCE_SETTING_KEY, "show_translation"] },
   { id: "autoHighlight", keys: ["auto_highlight_lookup_words"] },
   { id: "markerStyle", keys: [MARKER_STYLE_SETTING_KEY] },
   { id: "markerVisibility", keys: MARKER_VISIBILITY_KEYS.map((key) => MARKER_VISIBILITY_SETTING_KEY[key]) },

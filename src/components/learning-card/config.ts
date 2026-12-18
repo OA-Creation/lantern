@@ -22,6 +22,9 @@ import type {
 } from "./types";
 
 export const LEARNING_CARD_CONFIG_SETTING_KEY = "learning_card_config";
+export const LEARNING_CARD_SOURCE_SETTING_KEY = "learning_card_source";
+export const LEARNING_CARD_SOURCE_LEVEL = "level";
+export const LEARNING_CARD_SOURCE_MANUAL = "manual";
 export const MAX_CUSTOM_CARD_MODULES = 8;
 export const MAX_CUSTOM_MENU_ACTIONS = 6;
 export const MAX_CUSTOM_NAME_LENGTH = 30;
@@ -184,9 +187,9 @@ export function createDefaultCardDesignConfig(): CardDesignConfigV1 {
       ),
     },
     selectionMenus: {
-      word: MENU_ACTION_DEFINITIONS.word.map(({ id }) => ({ id, enabled: id !== "translate" })),
-      phrase: MENU_ACTION_DEFINITIONS.phrase.map(({ id }) => ({ id, enabled: id !== "translate" })),
-      passage: MENU_ACTION_DEFINITIONS.passage.map(({ id }) => ({ id, enabled: id !== "translate" })),
+      word: MENU_ACTION_DEFINITIONS.word.map(({ id }) => ({ id, enabled: true })),
+      phrase: MENU_ACTION_DEFINITIONS.phrase.map(({ id }) => ({ id, enabled: true })),
+      passage: MENU_ACTION_DEFINITIONS.passage.map(({ id }) => ({ id, enabled: true })),
     },
     removedMenuActions: { word: [], phrase: [], passage: [] },
   };
@@ -387,17 +390,46 @@ function parseMenu(
   return parsed;
 }
 
+export interface CardDesignParseOptions {
+  /**
+   * Value of `learning_card_source`. When `"level"`, the stored config came
+   * from onboarding or CEFR level selection rather than manual editing, so the
+   * new default for `translate` (`enabled: true`) applies at read time without
+   * rewriting storage or touching any other menu item or card module.
+   */
+  source?: string;
+}
+
+function enableDefaultTranslateInMenus(
+  selectionMenus: CardDesignConfigV1["selectionMenus"],
+): CardDesignConfigV1["selectionMenus"] {
+  const enableTranslate = (items: SelectionMenuItemConfig[]): SelectionMenuItemConfig[] =>
+    items.map((item) => (item.id === "translate" ? { ...item, enabled: true } : item));
+  return {
+    word: enableTranslate(selectionMenus.word),
+    phrase: enableTranslate(selectionMenus.phrase),
+    passage: enableTranslate(selectionMenus.passage),
+  };
+}
+
 /**
  * The design stored as `raw`, or the object already in hand when the design
  * in it is the same. An open card asks its question again when its design
  * changes, so a new object holding the same design must not look like one.
  */
-export function nextCardDesign(current: CardDesignConfigV1, raw: unknown): CardDesignConfigV1 {
-  const next = parseCardDesignConfig(raw);
+export function nextCardDesign(
+  current: CardDesignConfigV1,
+  raw: unknown,
+  options?: CardDesignParseOptions,
+): CardDesignConfigV1 {
+  const next = parseCardDesignConfig(raw, options);
   return JSON.stringify(next) === JSON.stringify(current) ? current : next;
 }
 
-export function parseCardDesignConfig(value: unknown): CardDesignConfigV1 {
+export function parseCardDesignConfig(
+  value: unknown,
+  options?: CardDesignParseOptions,
+): CardDesignConfigV1 {
   const defaults = createDefaultCardDesignConfig();
   let candidate = value;
   if (typeof candidate === "string") {
@@ -418,6 +450,11 @@ export function parseCardDesignConfig(value: unknown): CardDesignConfigV1 {
     phrase: parseRemovedIds(removedMenus.phrase, BUILT_IN_MENU_ACTION_IDS.phrase),
     passage: parseRemovedIds(removedMenus.passage, BUILT_IN_MENU_ACTION_IDS.passage),
   };
+  const parsedSelectionMenus: CardDesignConfigV1["selectionMenus"] = {
+    word: parseMenu("word", selectionMenus.word, defaults.selectionMenus.word, removedMenuActions.word),
+    phrase: parseMenu("phrase", selectionMenus.phrase, defaults.selectionMenus.phrase, removedMenuActions.phrase),
+    passage: parseMenu("passage", selectionMenus.passage, defaults.selectionMenus.passage, removedMenuActions.passage),
+  };
   return {
     version: 2,
     cards: {
@@ -425,11 +462,9 @@ export function parseCardDesignConfig(value: unknown): CardDesignConfigV1 {
       phrase: parseCard("phrase", cards.phrase, defaults.cards.phrase),
       passage: parseCard("passage", cards.passage, defaults.cards.passage),
     },
-    selectionMenus: {
-      word: parseMenu("word", selectionMenus.word, defaults.selectionMenus.word, removedMenuActions.word),
-      phrase: parseMenu("phrase", selectionMenus.phrase, defaults.selectionMenus.phrase, removedMenuActions.phrase),
-      passage: parseMenu("passage", selectionMenus.passage, defaults.selectionMenus.passage, removedMenuActions.passage),
-    },
+    selectionMenus: options?.source === LEARNING_CARD_SOURCE_LEVEL
+      ? enableDefaultTranslateInMenus(parsedSelectionMenus)
+      : parsedSelectionMenus,
     removedMenuActions,
   };
 }
