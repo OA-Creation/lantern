@@ -3262,20 +3262,18 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       const edgeZone = classifyEdgePageTurnZone(event.clientX, box, oneHand);
 
       let lookupAction: (() => void) | null = null;
-      if (edgeZone === null) {
-        const aidAction = resolveAidLookupAction();
-        if (aidAction) {
-          lookupAction = aidAction;
-        } else {
-          const wordRange = wordRangeAtPoint(window.document, event.clientX, event.clientY);
-          if (wordRange && containerRef.current?.contains(wordRange.startContainer)) {
-            const wordInteraction = interactionFromRange(wordRange, "word-menu");
-            if (wordInteraction?.normalizedText) {
-              lookupAction = () => {
-                doubleClickSelectionRef.current = null;
-                onInteraction(wordInteraction);
-              };
-            }
+      const aidAction = resolveAidLookupAction();
+      if (aidAction) {
+        lookupAction = aidAction;
+      } else {
+        const wordRange = wordRangeAtPoint(window.document, event.clientX, event.clientY);
+        if (wordRange && containerRef.current?.contains(wordRange.startContainer)) {
+          const wordInteraction = interactionFromRange(wordRange, "word-menu");
+          if (wordInteraction?.normalizedText) {
+            lookupAction = () => {
+              doubleClickSelectionRef.current = null;
+              onInteraction(wordInteraction);
+            };
           }
         }
       }

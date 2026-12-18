@@ -21,9 +21,10 @@ export type TapZone = "previous" | "menu" | "next";
 export const MOBILE_WIDTH_BREAKPOINT_PX = 768;
 export const MOBILE_LANDSCAPE_SHORT_SIDE_MAX_PX = 600;
 /**
- * Outer left/right strips (`0..18%` and `82..100%`) dedicated to page turns on
- * mobile touch — even when prose reaches near the margin — so thumb taps along
- * either edge in portrait or landscape never misfire into a word lookup.
+ * Outer left/right strips (`0..18%` and `82..100%`) used for edge page-turn
+ * classification on mobile touch: tapping blank space (margins, line gaps,
+ * post-paragraph whitespace) turns pages immediately, while tapping a word
+ * always looks up that word instead of turning the page.
  */
 export const EDGE_PAGE_TURN_RATIO = 0.18;
 /** Max interval between two taps in the center zone to toggle the reader menu. */
@@ -356,8 +357,10 @@ const DEFAULT_TIMERS: MobileTapTimerHost = {
  * 3. Center whitespace single-tap summons the menu immediately (0ms) and
  *    absorbs a trailing second tap within 280ms & 28px so double-tapping
  *    whitespace never opens-then-immediately-closes the menu.
- * 4. Outer edge strips (0..18% / 82..100%) always turn pages immediately;
- *    inner left/right thirds look up tapped words immediately or page on space.
+ * 4. Outer edge strips (0..18% / 82..100%) and inner left/right thirds both
+ *    prioritize word lookup first: tapping a word looks it up immediately
+ *    (canceling any pending center lookup), and tapping blank space turns the
+ *    page immediately.
  */
 export function createMobileTapGestureController(
   timers: MobileTapTimerHost = DEFAULT_TIMERS,
@@ -459,6 +462,10 @@ export function createMobileTapGestureController(
     }: MobileContentTapInput): MobileContentTapOutcome {
       if (edgeZone !== null) {
         reset();
+        if (hasWordTarget) {
+          onWordLookup();
+          return "word-lookup-immediate";
+        }
         onTapZone(edgeZone);
         return "edge-turn";
       }
