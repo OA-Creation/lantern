@@ -9,7 +9,6 @@ import path from "node:path";
 import test from "node:test";
 import { build } from "esbuild";
 import {
-  PASSIVE_VOCAB_COL_TOP_ATTRIBUTE,
   passiveVocabGlossReservePx,
   resolveColumnTopGlossMarks,
 } from "../src/components/passive-vocab.ts";
