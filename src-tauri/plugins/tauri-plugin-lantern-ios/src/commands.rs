@@ -325,3 +325,14 @@ pub(crate) async fn sync_reader_search_sheet<R: Runtime>(
 ) -> Result<()> {
     app.lantern_ios().sync_reader_search_sheet(payload).await
 }
+
+#[command]
+pub(crate) async fn present_share_sheet<R: Runtime>(
+    app: AppHandle<R>,
+    text: String,
+    anchor_rect: Option<ChromeRect>,
+) -> Result<()> {
+    app.lantern_ios()
+        .present_share_sheet(PresentShareSheetPayload { text, anchor_rect })
+        .await
+}

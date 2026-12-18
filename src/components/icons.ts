@@ -71,6 +71,7 @@ import {
   DotsSixVerticalIcon,
   DotsThreeIcon,
   DownloadSimpleIcon,
+  ExportIcon,
   EyeIcon,
   EyeSlashIcon,
   EyedropperIcon,
@@ -345,6 +346,7 @@ export const Search = ink(MagnifyingGlassIcon);
 export const SearchCheck = ink(ListMagnifyingGlassIcon);
 export const SearchX = ink(MagnifyingGlassMinusIcon);
 export const Settings = ink(GearSixIcon);
+export const Share = ink(ExportIcon);
 export const Shield = ink(ShieldIcon);
 export const ShieldAlert = ink(ShieldWarningIcon);
 export const SkipBack = ink(SkipBackIcon);

@@ -8,9 +8,11 @@ import {
   Languages,
   MessageSquareMore,
   RotateCcw,
+  Share,
   Volume2,
   AiMark,
 } from "../icons.ts";
+import { supportsNativeTextShare } from "../../services/native-ios-chrome";
 import { useTranslation } from "react-i18next";
 import { createUuid } from "../../utils/randomUuid";
 import {
@@ -54,6 +56,7 @@ const actionIcons: Record<SelectionMenuActionId, typeof AiMark> = {
   highlight: Highlighter,
   translate: Languages,
   copy: Copy,
+  share: Share,
 };
 
 const TARGET_TRANSLATION_PREVIEWS: Record<LearningCardKind, Record<string, string>> = {
@@ -352,7 +355,10 @@ export default function CardPreview({
     : ["unmarked", "current"];
   const previewMarked = previewMarkState !== "unmarked";
   const definitions = new Map(MENU_ACTION_DEFINITIONS[menuKind].map((item) => [item.id, item]));
-  const menuItems = config.selectionMenus[menuKind].filter((item) => item.enabled);
+  const supportsShare = supportsNativeTextShare();
+  const menuItems = config.selectionMenus[menuKind].filter(
+    (item) => item.enabled && (supportsShare || item.id !== "share"),
+  );
   const result = realResult ?? localResult;
 
   const generateRealPreview = async (sourceText = localResult.sourceText) => {

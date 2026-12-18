@@ -31,6 +31,8 @@ const COMMANDS: &[&str] = &[
     "sync_reader_typography_sheet",
     "sync_reader_ai_header",
     "sync_reader_search_sheet",
+    // Native iOS / iPadOS system share sheet (`UIActivityViewController`).
+    "present_share_sheet",
 ];
 
 fn main() {

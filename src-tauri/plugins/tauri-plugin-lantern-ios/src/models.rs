@@ -797,6 +797,14 @@ pub struct SyncReaderSearchSheetPayload {
     pub hits: Vec<ReaderSearchHitPayload>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresentShareSheetPayload {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_rect: Option<ChromeRect>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,5 +1047,30 @@ mod tests {
         let encoded = serde_json::to_value(&search).unwrap();
         assert_eq!(encoded["hits"][0]["matchText"], "Bennet");
         assert_eq!(encoded["scopeHighlightsLabel"], "我的划线");
+    }
+
+    #[test]
+    fn present_share_sheet_payload_round_trips_in_camel_case() {
+        let payload: PresentShareSheetPayload = serde_json::from_str(
+            r#"{
+              "text": "During the whole of a dull, dark, and soundless day",
+              "anchorRect": {"x": 40, "y": 320, "width": 260, "height": 44}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            payload.text,
+            "During the whole of a dull, dark, and soundless day"
+        );
+        let rect = payload.anchor_rect.unwrap();
+        assert_eq!(rect.x, 40.0);
+        assert_eq!(rect.y, 320.0);
+        let encoded = serde_json::to_value(&payload).unwrap();
+        assert_eq!(encoded["anchorRect"]["width"], 260.0);
+
+        let minimal: PresentShareSheetPayload =
+            serde_json::from_str(r#"{"text":"Hello"}"#).unwrap();
+        assert_eq!(minimal.text, "Hello");
+        assert!(minimal.anchor_rect.is_none());
     }
 }

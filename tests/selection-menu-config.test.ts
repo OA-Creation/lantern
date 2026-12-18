@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -9,7 +11,12 @@ import {
   createDefaultCardDesignConfig,
   nextCardDesign,
   parseCardDesignConfig,
+  removeMenuAction,
+  serializeCardDesignConfig,
 } from "../src/components/learning-card/config.ts";
+import { readerMenuRows, wordMenuLayout } from "../src/components/reader-bindings.ts";
+import { capabilitiesFor, type PlatformId } from "../src/services/platform.ts";
+import { supportsNativeTextShare } from "../src/services/native-ios-chrome/share.ts";
 import type { SelectionMenuKind } from "../src/components/learning-card/types.ts";
 
 const KINDS: SelectionMenuKind[] = ["word", "phrase", "passage"];
@@ -177,4 +184,146 @@ test("nextCardDesign respects learning_card_source when deciding translate state
 
   const fromManual = nextCardDesign(current, raw, { source: LEARNING_CARD_SOURCE_MANUAL });
   assert.equal(fromManual.selectionMenus.passage.find((entry) => entry.id === "translate")?.enabled, false);
+});
+
+test("every selection menu offers share, enabled by default right after translate", () => {
+  for (const config of [createDefaultCardDesignConfig(), DEFAULT_CARD_DESIGN_CONFIG]) {
+    for (const kind of KINDS) {
+      const items = config.selectionMenus[kind];
+      const translateIdx = items.findIndex((entry) => entry.id === "translate");
+      const shareIdx = items.findIndex((entry) => entry.id === "share");
+      assert.ok(translateIdx >= 0, `${kind} menu is missing translate`);
+      assert.equal(shareIdx, translateIdx + 1, `${kind} share must come immediately after translate`);
+      assert.equal(items[shareIdx]?.enabled, true, `${kind} share must be enabled by default`);
+    }
+  }
+});
+
+test("stored config missing share enables it for source=level and keeps it off for manual/no-source", () => {
+  const preShareStored = {
+    version: 2,
+    cards: {},
+    selectionMenus: {
+      word: [
+        { id: "define", enabled: true },
+        { id: "copy", enabled: true },
+        { id: "translate", enabled: true },
+      ],
+      phrase: [
+        { id: "define", enabled: true },
+        { id: "copy", enabled: true },
+        { id: "translate", enabled: true },
+      ],
+      passage: [
+        { id: "explain", enabled: true },
+        { id: "copy", enabled: true },
+        { id: "translate", enabled: true },
+      ],
+    },
+  };
+
+  const fromLevel = parseCardDesignConfig(preShareStored, { source: LEARNING_CARD_SOURCE_LEVEL });
+  for (const kind of KINDS) {
+    const share = fromLevel.selectionMenus[kind].find((entry) => entry.id === "share");
+    assert.ok(share, `${kind} level config must backfill share`);
+    assert.equal(share.enabled, true, `${kind} level config must enable share`);
+  }
+
+  for (const options of [{ source: LEARNING_CARD_SOURCE_MANUAL }, undefined]) {
+    const parsed = parseCardDesignConfig(preShareStored, options);
+    for (const kind of KINDS) {
+      const share = parsed.selectionMenus[kind].find((entry) => entry.id === "share");
+      assert.ok(share, `${kind} manual/legacy config must still expose share in settings`);
+      assert.equal(
+        share.enabled,
+        false,
+        `${kind} manual/legacy config must keep backfilled share disabled so the visible menu is unchanged`,
+      );
+    }
+  }
+});
+
+test("explicitly enabled or tombstoned share survives manual saves and round trips", () => {
+  const manualOn = parseCardDesignConfig(
+    {
+      version: 2,
+      cards: {},
+      selectionMenus: {
+        word: [
+          { id: "define", enabled: true },
+          { id: "share", enabled: true },
+        ],
+      },
+    },
+    { source: LEARNING_CARD_SOURCE_MANUAL },
+  );
+  assert.equal(manualOn.selectionMenus.word.find((entry) => entry.id === "share")?.enabled, true);
+
+  const factory = createDefaultCardDesignConfig();
+  const { items, removed } = removeMenuAction(factory.selectionMenus.passage, [], "share");
+  const deleted = {
+    ...factory,
+    selectionMenus: { ...factory.selectionMenus, passage: items },
+    removedMenuActions: { ...factory.removedMenuActions!, passage: removed },
+  };
+  const reloaded = parseCardDesignConfig(serializeCardDesignConfig(deleted), {
+    source: LEARNING_CARD_SOURCE_LEVEL,
+  });
+  assert.equal(reloaded.selectionMenus.passage.some((entry) => entry.id === "share"), false);
+  assert.deepEqual(reloaded.removedMenuActions?.passage, ["share"]);
+});
+
+test("nextCardDesign respects learning_card_source when backfilling share", () => {
+  const raw = JSON.stringify({
+    version: 2,
+    cards: {},
+    selectionMenus: {
+      word: [{ id: "define", enabled: true }, { id: "translate", enabled: true }],
+      phrase: [{ id: "define", enabled: true }, { id: "translate", enabled: true }],
+      passage: [{ id: "explain", enabled: true }, { id: "translate", enabled: true }],
+    },
+  });
+  const current = createDefaultCardDesignConfig();
+  const fromLevel = nextCardDesign(current, raw, { source: LEARNING_CARD_SOURCE_LEVEL });
+  assert.equal(fromLevel.selectionMenus.passage.find((entry) => entry.id === "share")?.enabled, true);
+
+  const fromManual = nextCardDesign(current, raw, { source: LEARNING_CARD_SOURCE_MANUAL });
+  assert.equal(fromManual.selectionMenus.passage.find((entry) => entry.id === "share")?.enabled, false);
+});
+
+test("share menu row is shown only on supported platforms and stays after translate in word more menu", () => {
+  assert.equal(supportsNativeTextShare(capabilitiesFor("ios")), true);
+  for (const id of ["macos", "windows", "linux", "android", "unknown"] as PlatformId[]) {
+    assert.equal(supportsNativeTextShare(capabilitiesFor(id)), false, `share must be hidden on ${id}`);
+  }
+
+  assert.deepEqual(
+    readerMenuRows(["primary", "copy", "translate", "share"], { canShare: true }),
+    ["primary", "copy", "translate", "share"],
+  );
+  assert.deepEqual(
+    readerMenuRows(["primary", "copy", "translate", "share"], { canShare: false }),
+    ["primary", "copy", "translate"],
+  );
+  assert.deepEqual(readerMenuRows(["share"], { canShare: false }), []);
+
+  const layout = wordMenuLayout(
+    readerMenuRows(["primary", "speak", "ask-ai", "save", "highlight", "copy", "translate", "share"], {
+      canShare: true,
+    }),
+  );
+  assert.deepEqual(layout.more, ["speak", "copy", "translate", "share"]);
+});
+
+test("iOS native share bridge configures UIActivityViewController and iPad popover anchor", () => {
+  const root = path.resolve(import.meta.dirname, "..");
+  const swift = readFileSync(
+    path.join(root, "src-tauri/plugins/tauri-plugin-lantern-ios/ios/Sources/NativeShareModule.swift"),
+    "utf8",
+  );
+  assert.match(swift, /UIActivityViewController\(activityItems:/);
+  assert.match(swift, /popoverPresentationController/);
+  assert.match(swift, /popover\.sourceView\s*=/);
+  assert.match(swift, /popover\.sourceRect\s*=/);
+  assert.doesNotMatch(swift, /isReaderMode/);
 });

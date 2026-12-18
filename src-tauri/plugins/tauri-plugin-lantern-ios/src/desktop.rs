@@ -103,4 +103,8 @@ impl<R: Runtime> LanternIos<R> {
     ) -> Result<()> {
         Ok(())
     }
+
+    pub async fn present_share_sheet(&self, _payload: PresentShareSheetPayload) -> Result<()> {
+        Ok(())
+    }
 }

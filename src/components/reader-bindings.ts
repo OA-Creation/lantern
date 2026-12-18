@@ -41,7 +41,7 @@ export type ReaderActionId = BuiltInReaderActionId | `custom_${string}`;
  * real, so they get a translation rather than one being bent into the other.
  */
 export type ReaderMenuAction =
-  | "primary" | "speak" | "ask-ai" | "save" | "highlight" | "translate" | "copy"
+  | "primary" | "speak" | "ask-ai" | "save" | "highlight" | "translate" | "copy" | "share"
   | `custom_${string}`;
 export interface ReaderActionBinding { actionId: ReaderActionId; trigger: string }
 export interface ReaderBindingsConfig { version: 1; bindings: ReaderActionBinding[] }
@@ -230,18 +230,21 @@ export function bindingActionsForMenuAction(
     case "highlight": return ["highlight"];
     case "translate": return ["translate"];
     case "copy": return ["copy"];
+    case "share": return [];
     default: return action.startsWith("custom_") ? [action] : [];
   }
 }
 
 const BUILT_IN_MENU_ROWS = new Set<string>([
-  "primary", "speak", "ask-ai", "save", "highlight", "translate", "copy",
+  "primary", "speak", "ask-ai", "save", "highlight", "translate", "copy", "share",
 ]);
 
 export interface ReaderMenuRowOptions {
   showTranslate?: boolean;
   /** Mirrors the menu's `onToggleMark`: without it, no highlight row is drawn. */
   canToggleMark?: boolean;
+  /** Mirrors the menu's `onShare`: hidden where native sharing is unavailable. */
+  canShare?: boolean;
   /** Custom ids that have a name and a prompt. Anything else draws nothing. */
   customActionIds?: readonly string[];
 }
@@ -259,12 +262,13 @@ export function readerMenuRows(
   order: ReaderMenuAction[],
   options: ReaderMenuRowOptions = {},
 ): ReaderMenuAction[] {
-  const { showTranslate = false, canToggleMark = true, customActionIds = [] } = options;
+  const { showTranslate = false, canToggleMark = true, canShare = true, customActionIds = [] } = options;
   const values = [...order];
   if (showTranslate && !values.includes("translate")) values.splice(1, 0, "translate");
   const custom = new Set(customActionIds);
   return values.filter((action) => {
     if (action === "highlight") return canToggleMark;
+    if (action === "share") return canShare;
     return BUILT_IN_MENU_ROWS.has(action) || custom.has(action);
   });
 }
