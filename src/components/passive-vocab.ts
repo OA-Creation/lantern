@@ -111,6 +111,7 @@ export const PASSIVE_VOCAB_SETTING_KEYS = [
 export const PASSIVE_VOCAB_CFI_TRANSPARENT_ATTRIBUTE = "data-cfi-transparent";
 
 export const PASSIVE_VOCAB_ROOT_ATTRIBUTE = "data-passive-vocab-root";
+export const PASSIVE_VOCAB_COL_TOP_ATTRIBUTE = "data-passive-vocab-col-top";
 const PASSIVE_VOCAB_RAIL_ATTRIBUTE = "data-passive-vocab-margin-rail";
 const PASSIVE_VOCAB_LABEL_ATTRIBUTE = "data-passive-vocab-margin-label";
 const PASSIVE_VOCAB_RUBY_TEXT_ATTRIBUTE = "data-passive-vocab-ruby-text";
@@ -152,10 +153,10 @@ const PASSIVE_VOCAB_KIND_ATTRIBUTE = "data-passive-vocab-kind";
 export const RUBY_GLOSS_MIN_PX = 10.5;
 /**
  * Room reserved above the word at the floor size: the floor gloss's own line
- * box plus its gap, rounded up. Below ~18px body text the em-based reserve
- * would be smaller than a floored gloss and the gloss would touch the line above.
+ * box plus its gap plus CJK ascent overhang, rounded up so a top-of-column
+ * gloss never leaks into the previous column in WebKit multi-column layout.
  */
-const RUBY_GLOSS_MIN_RESERVE_PX = 13;
+const RUBY_GLOSS_MIN_RESERVE_PX = 14;
 
 /** Clamps a stored or stepped value into the range the settings screen offers. */
 export function clampPassiveVocabLimit(value: number) {
@@ -529,6 +530,109 @@ function rebindPunctuationIn(doc: Document, parent: Node) {
 /** The gloss's font size in px for a given body size, floor included. */
 export function passiveVocabGlossFontPx(basePx: number) {
   return Math.max(RUBY_GLOSS_MIN_PX, basePx * RUBY_GLOSS_SCALE);
+}
+
+/** Vertical room (px) a gloss needs above its wrapper's border box. */
+export function passiveVocabGlossReservePx(basePx: number) {
+  return Math.max(RUBY_GLOSS_MIN_RESERVE_PX, basePx * RUBY_GLOSS_RESERVE);
+}
+
+export interface ColumnTopGlossMeasurement {
+  /** Wrapper's `rect.top - columnTop` in CSS px. */
+  relTop: number;
+  /** Wrapper's computed `font-size` in CSS px. */
+  basePx: number;
+  /** Whether `data-passive-vocab-col-top` is currently set on this wrapper. */
+  marked: boolean;
+}
+
+/**
+ * Decides which glosses sit at the top edge of a paginated column and need
+ * their own top margin restored so their `::before` never protrudes into
+ * negative column coordinates (which WebKit paints at the bottom of the
+ * previous column and Chromium clips).
+ *
+ * A hysteresis band (`[reserve - 0.5, reserve + 0.75 * basePx]`) keeps marked
+ * top-line glosses stable while unmarking any gloss pushed onto a lower line
+ * by an earlier column's adjustment.
+ */
+export function resolveColumnTopGlossMarks(
+  items: readonly ColumnTopGlossMeasurement[],
+): boolean[] {
+  return items.map(({ relTop, basePx, marked }) => {
+    if (!Number.isFinite(relTop) || !Number.isFinite(basePx) || basePx <= 0 || relTop < -basePx * 0.5) {
+      return false;
+    }
+    const reserve = passiveVocabGlossReservePx(basePx);
+    if (marked) {
+      return relTop <= reserve + basePx * 0.75;
+    }
+    return relTop < reserve - 0.5;
+  });
+}
+
+const MAX_COL_TOP_PASSES = 6;
+
+/**
+ * In uniform-line-height mode every line shares one `line-height` and rubies
+ * drop their own `margin-top`, borrowing ~4–5px from the previous line's
+ * bottom half-leading. On the first line of a paginated column there is no
+ * previous line above it, so the gloss overflows into the previous column in
+ * WebKit and clips at the top edge in Chromium.
+ *
+ * Restoring `margin-top` via `data-passive-vocab-col-top` ONLY on rubies whose
+ * border box sits closer to the column top than `passiveVocabGlossReservePx`
+ * keeps every top-line gloss wholly inside its own line box while leaving
+ * every other line's spacing and gloss placement untouched.
+ */
+export function reserveColumnTopGlosses(
+  wrappers: HTMLElement[],
+  options?: { container?: Element | null },
+): boolean {
+  if (wrappers.length === 0) return false;
+  try {
+    const doc = wrappers[0].ownerDocument;
+    const view = doc?.defaultView;
+    if (!doc || !view || typeof view.getComputedStyle !== "function") return false;
+    const container = options?.container ?? doc.documentElement;
+    if (!container || typeof container.getBoundingClientRect !== "function") return false;
+    const containerStyle = view.getComputedStyle(container);
+    if (containerStyle.writingMode?.startsWith("vertical")) return false;
+    const padTop = parseFloat(containerStyle.paddingTop) || 0;
+    const baseSizes = wrappers.map((wrapper) => parseFloat(view.getComputedStyle(wrapper).fontSize));
+    let anyChanged = false;
+    for (let pass = 0; pass < MAX_COL_TOP_PASSES; pass += 1) {
+      const columnTop = container.getBoundingClientRect().top + padTop;
+      const measurements: ColumnTopGlossMeasurement[] = wrappers.map((wrapper, index) => {
+        const rect = wrapper.getBoundingClientRect();
+        const marked = wrapper.hasAttribute(PASSIVE_VOCAB_COL_TOP_ATTRIBUTE);
+        if (rect.width === 0 && rect.height === 0) {
+          return { relTop: Number.NaN, basePx: baseSizes[index], marked };
+        }
+        return {
+          relTop: rect.top - columnTop,
+          basePx: baseSizes[index],
+          marked,
+        };
+      });
+      const desired = resolveColumnTopGlossMarks(measurements);
+      let passChanged = false;
+      for (let i = 0; i < wrappers.length; i += 1) {
+        const want = desired[i];
+        const has = measurements[i].marked;
+        if (want === has) continue;
+        if (want) wrappers[i].setAttribute(PASSIVE_VOCAB_COL_TOP_ATTRIBUTE, "");
+        else wrappers[i].removeAttribute(PASSIVE_VOCAB_COL_TOP_ATTRIBUTE);
+        passChanged = true;
+        anyChanged = true;
+      }
+      if (!passChanged) break;
+    }
+    return anyChanged;
+  } catch {
+    // Detached document or fake DOM without layout metrics.
+    return false;
+  }
 }
 
 /**
@@ -1129,6 +1233,16 @@ export function installPassiveVocabAnnotations(options: PassiveVocabDomInstallOp
   // for the rules.
   if (rubies.length > 0) {
     doc.head?.append(rubyStyleSheet(doc));
+    if (options.uniformLineHeight) {
+      reserveColumnTopGlosses(rubies);
+      if (doc.fonts?.status === "loading" && doc.fonts.ready) {
+        void doc.fonts.ready.then(() => {
+          if (!rubies[0]?.isConnected) return;
+          reserveColumnTopGlosses(rubies);
+          spreadGlosses(rubies);
+        }).catch(() => {});
+      }
+    }
     spreadGlosses(rubies);
   }
   // Only pay for the stylesheet and the two listeners on pages that actually
@@ -1239,7 +1353,7 @@ function uniformLineHeightSheet(doc: Document, baseLineHeight: number) {
     html body, html :is(p, span, div, li, td, th, blockquote, h1, h2, h3, h4, h5, h6) {
       line-height: ${lineHeight} !important;
     }
-    html ruby[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}] {
+    html ruby[${PASSIVE_VOCAB_ROOT_ATTRIBUTE}]:not([${PASSIVE_VOCAB_COL_TOP_ATTRIBUTE}]) {
       margin-top: 0;
     }
   `;

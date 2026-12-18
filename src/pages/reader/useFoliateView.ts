@@ -1506,15 +1506,15 @@ export function useFoliateView({
         },
         goToAnchor: (anchor) => view.goTo?.(anchor, { history: false }),
       });
-      // Passive-vocab notes pick margin rail or ruby from the window width at
-      // install time. Crossing that threshold mid-session leaves rails in a
-      // window too narrow for them (or ruby in one that has room again), so
-      // re-install once here — after the reflow, so the new rects are final.
+      // Re-sync passive-vocab glosses after any viewer reflow (crossing the
+      // narrow-viewport line or resizing columns when toggling a side panel).
+      // `installPassiveVocabLayers` memoizes on `screenSize`, column count and
+      // narrow-viewport state, so unchanged layouts exit immediately.
       const narrow = isNarrowPassiveVocabViewport(window.innerWidth);
       if (narrow !== appliedNarrowViewportRef.current) {
         appliedNarrowViewportRef.current = narrow;
-        applyPassiveVocabAnnotationsRef.current();
       }
+      applyPassiveVocabAnnotationsRef.current();
       return settled;
     };
     const scheduleLayout = () => {

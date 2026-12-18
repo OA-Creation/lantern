@@ -90,7 +90,9 @@ import {
   PASSIVE_VOCAB_CFI_TRANSPARENT_ATTRIBUTE,
   PASSIVE_VOCAB_NOWRAP_ATTRIBUTE,
   boundPunctuation,
+  PASSIVE_VOCAB_COL_TOP_ATTRIBUTE,
   passiveVocabRubyCss,
+  reserveColumnTopGlosses,
   spreadGlosses,
   uniformGlossLineHeight,
 } from "./passive-vocab";
@@ -3706,6 +3708,8 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     // cleared before measuring again.
     const rubies = Array.from(article.querySelectorAll<HTMLElement>("ruby[data-pregloss-key]"));
     rubies.forEach((ruby) => ruby.style.removeProperty("--lantern-passive-vocab-shift"));
+    if (isPaginated) reserveColumnTopGlosses(rubies, { container: article });
+    else rubies.forEach((ruby) => ruby.removeAttribute(PASSIVE_VOCAB_COL_TOP_ATTRIBUTE));
     spreadGlosses(rubies);
   }, [effectivePageColumns, isPaginated, preglossByBlock]);
 
@@ -3803,7 +3807,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
             // to them: the line already has room, so the word reserves none.
             <style data-text-book-pregloss="">
               {`${passiveVocabRubyCss()}
-              .text-book-reader ruby[data-passive-vocab-root] { margin-top: 0; }`}
+              .text-book-reader ruby[data-passive-vocab-root]:not([${PASSIVE_VOCAB_COL_TOP_ATTRIBUTE}]) { margin-top: 0; }`}
             </style>
           )}
           {hasSentenceGloss && (
