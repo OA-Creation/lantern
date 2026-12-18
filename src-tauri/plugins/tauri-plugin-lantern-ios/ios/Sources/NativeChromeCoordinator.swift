@@ -91,6 +91,7 @@ public final class NativeChromeCoordinator: NSObject {
   public let overlayView = PassthroughOverlayView()
   public let safeAreaBridge = SafeAreaBridge()
   public let gestureBridge = DrawerGestureBridge()
+  public let editMenuGuard = ReaderEditMenuGuard()
 
   // Named overlay container slots reserved for N3 / N4 / N5 / N8 / N9.
   public let navBarContainer = PassthroughOverlayView()
@@ -158,6 +159,7 @@ public final class NativeChromeCoordinator: NSObject {
     installViewHierarchy(in: rootVC)
     safeAreaBridge.attach(webview: webview, rootView: rootVC.view, coordinator: self)
     gestureBridge.attach(webview: webview, coordinator: self)
+    editMenuGuard.attach(webview: webview, coordinator: self)
     gestureBridge.registerDrawerFadeView(tabHostView)
     gestureBridge.registerDrawerFadeView(navBarContainer)
     gestureBridge.registerEdgeBackFadeView(navBarContainer)
@@ -267,6 +269,9 @@ public final class NativeChromeCoordinator: NSObject {
     for module in loadedModules {
       module.chromeModeDidChange?(normalized, animated: animated && normalized != "reader")
     }
+    if changed || normalized == "reader" {
+      editMenuGuard.invalidateContextMenu()
+    }
     safeAreaBridge.publishMetrics(force: changed || normalized == "reader")
   }
 
@@ -352,6 +357,7 @@ public final class NativeChromeCoordinator: NSObject {
   }
 
   public func handleKeyboardChange(height: CGFloat, visible: Bool) {
+    editMenuGuard.invalidateContextMenu()
     applyChromeVisibility(animated: true)
     for module in loadedModules {
       module.keyboardDidChange?(height: height, visible: visible)
