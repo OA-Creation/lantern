@@ -171,4 +171,11 @@ impl<R: Runtime> LanternIos<R> {
             .await
             .map_err(Into::into)
     }
+
+    pub async fn present_share_sheet(&self, payload: PresentShareSheetPayload) -> Result<()> {
+        self.0
+            .run_mobile_plugin_async("presentShareSheet", payload)
+            .await
+            .map_err(Into::into)
+    }
 }

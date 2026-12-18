@@ -238,10 +238,12 @@ import {
   cssColorToHex,
   hideNativeReaderChromeImmediate,
   isNativeChromeActive,
+  presentNativeShareSheet,
   resolveThemePayload,
   setNativeTheme,
   subscribeNativeReaderChromeAction,
   subscribeNativeReaderScrubberCommit,
+  supportsNativeTextShare,
   syncNativeReaderChrome,
 } from "../services/native-ios-chrome";
 import {
@@ -4737,6 +4739,22 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             void copyToClipboard(contextMenu.text);
             setContextMenu(null);
           }}
+          onShare={supportsNativeTextShare() ? () => {
+            const shareText = contextMenu.text;
+            const rect = contextMenu.anchorRect;
+            setContextMenu(null);
+            void presentNativeShareSheet({
+              text: shareText,
+              anchorRect: {
+                x: rect.left,
+                y: rect.top,
+                width: rect.width,
+                height: rect.height,
+              },
+            }).catch((error) => {
+              logIgnoredError("presentNativeShareSheet", error);
+            });
+          } : undefined}
           gloss={activeGloss ? {
             text: activeGloss.text,
             saved: activeGloss.saved,

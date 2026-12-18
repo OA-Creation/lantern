@@ -4,6 +4,7 @@ import { readerMenuRows } from "../../components/reader-bindings";
 import type { ReaderInteraction } from "../../components/reader-interaction";
 import type { CardDesignConfigV1 } from "../../components/learning-card";
 import { readerMenuAction } from "./menu-actions";
+import { supportsNativeTextShare } from "../../services/native-ios-chrome";
 
 /** Cards stay open until dismissed; past this many the oldest one gives way. */
 const MAX_LEARNING_CARDS = 5;
@@ -107,6 +108,7 @@ export function useLearningCards({
       enabled.map((item) => readerMenuAction(item.id)),
       {
         canToggleMark: Boolean(supportsManualAnnotations && interaction.location),
+        canShare: supportsNativeTextShare(),
         customActionIds: enabled
           .filter((item) => item.id.startsWith("custom_") && item.name && item.prompt)
           .map((item) => item.id),

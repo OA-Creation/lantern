@@ -23,4 +23,5 @@ permissions = [
   "allow-sync-reader-typography-sheet",
   "allow-sync-reader-ai-header",
   "allow-sync-reader-search-sheet",
+  "allow-present-share-sheet",
 ]

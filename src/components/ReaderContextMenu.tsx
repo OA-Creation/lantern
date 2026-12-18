@@ -9,6 +9,7 @@ import {
   Languages,
   MessageCircleQuestion,
   AiMark,
+  Share,
   StickyNote,
   MoreHorizontal,
 } from "./icons.ts";
@@ -86,6 +87,7 @@ interface ReaderContextMenuProps {
   showShortcuts?: boolean;
   onClose: () => void;
   onCopy: () => void;
+  onShare?: () => void;
   onExplain: () => void;
   onQuote: () => void;
   onLookup: () => void;
@@ -141,6 +143,7 @@ export default function ReaderContextMenu({
   showShortcuts = true,
   onClose,
   onCopy,
+  onShare,
   onExplain,
   onQuote,
   onLookup,
@@ -312,9 +315,10 @@ export default function ReaderContextMenu({
     () => readerMenuRows(order, {
       showTranslate,
       canToggleMark: Boolean(onToggleMark),
+      canShare: Boolean(onShare),
       customActionIds: customActionKey ? customActionKey.split(",") : [],
     }),
-    [customActionKey, onToggleMark, order, showTranslate],
+    [customActionKey, onShare, onToggleMark, order, showTranslate],
   );
 
   useOutsideDismiss({
@@ -415,6 +419,11 @@ export default function ReaderContextMenu({
       label: t("contextMenu.copy"),
       icon: Copy,
       run: onCopy,
+    },
+    share: {
+      label: t("contextMenu.share"),
+      icon: Share,
+      run: onShare ?? (() => {}),
     },
     ...Object.fromEntries(customActions.map((action) => [action.id, {
       label: action.name,
@@ -552,7 +561,7 @@ export default function ReaderContextMenu({
       ref={menuRef}
       role="menu"
       aria-label={text}
-      className={`motion-pop surface-menu fixed z-(--layer-popover) max-w-[calc(100vw-16px)] ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
+      className={`motion-pop surface-menu fixed z-(--layer-popover) max-h-[calc(100dvh-var(--spacing-safe-top)-var(--spacing-safe-bottom)-16px)] max-w-[calc(100vw-16px)] overflow-y-auto ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
       style={{ left: anchorRect.right, top: anchorRect.bottom + 8 }}
     >
       {showDictionary ? (

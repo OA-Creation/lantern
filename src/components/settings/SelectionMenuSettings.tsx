@@ -11,6 +11,7 @@ import {
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { createUuid } from "../../utils/randomUuid";
+import { supportsNativeTextShare } from "../../services/native-ios-chrome";
 import Button from "../ui/Button";
 import Toggle from "../ui/Toggle";
 import SortableList, { type SortableHandleProps } from "../ui/SortableList";
@@ -53,7 +54,7 @@ interface NewActionDraft {
 
 export default function SelectionMenuSettings({
   kind,
-  value,
+  value: allItems,
   removed,
   onChange,
   onTouched,
@@ -69,10 +70,19 @@ export default function SelectionMenuSettings({
     { id: SelectionMenuActionId; confirmation: PresetDeleteConfirmation } | null
   >(null);
   const definitions = new Map(MENU_ACTION_DEFINITIONS[kind].map((item) => [item.id, item]));
+  const supportsShare = supportsNativeTextShare();
+  const value = supportsShare ? allItems : allItems.filter((item) => item.id !== "share");
+  const hiddenItems = supportsShare ? [] : allItems.filter((item) => item.id === "share");
+  const emitVisibleChange = (
+    nextVisible: SelectionMenuItemConfig[],
+    nextRemoved?: BuiltInSelectionMenuActionId[],
+  ) => {
+    onChange(hiddenItems.length > 0 ? [...nextVisible, ...hiddenItems] : nextVisible, nextRemoved);
+  };
   const deleteAction = (id: SelectionMenuActionId) => {
     setPendingDelete(null);
     if (openId === id) setOpenId(null);
-    const next = removeMenuAction(value, removed, id);
+    const next = removeMenuAction(allItems, removed, id);
     onChange(next.items, next.removed);
   };
   const requestDelete = (id: SelectionMenuActionId, label: string) => {
@@ -89,12 +99,12 @@ export default function SelectionMenuSettings({
     setPendingDelete({ id, confirmation });
   };
   const restoreDefaults = () => {
-    const next = restoreDefaultMenuActions(kind, value);
+    const next = restoreDefaultMenuActions(kind, allItems);
     onChange(next.items, next.removed);
   };
   const move = (from: number, to: number) => {
     const next = reorderArray(value, from, to);
-    if (next !== value) onChange(next);
+    if (next !== value) emitVisibleChange(next);
     if (next !== value && value[from]) onTouched?.(value[from].id);
   };
   const toggleOpen = (id: string) => {
@@ -195,7 +205,7 @@ export default function SelectionMenuSettings({
               if (isDraft) {
                 setNewAction((current) => current ? { ...current, item: { ...current.item, enabled } } : current);
               } else {
-                onChange(value.map((current, itemIndex) => itemIndex === index ? { ...current, enabled } : current));
+                emitVisibleChange(value.map((current, itemIndex) => itemIndex === index ? { ...current, enabled } : current));
                 onTouched?.(item.id);
               }
             }}
@@ -225,14 +235,14 @@ export default function SelectionMenuSettings({
               promptPlaceholder={isDraft ? t("settings.tools.custom.promptPlaceholder") : undefined}
               onSave={(saved) => {
                 if (isDraft) {
-                  onChange([...value, {
+                  emitVisibleChange([...value, {
                     ...item,
                     ...saved,
                   }]);
                   setNewAction(null);
                   onTouched?.(item.id);
                 } else {
-                  onChange(value.map((current) => current.id === item.id ? { ...current, ...saved } : current));
+                  emitVisibleChange(value.map((current) => current.id === item.id ? { ...current, ...saved } : current));
                 }
               }}
               deleteSurface="menu"
@@ -276,7 +286,7 @@ export default function SelectionMenuSettings({
           getId={(item) => item.id}
           onReorder={(items) => {
             const moved = items.find((item, index) => value[index]?.id !== item.id);
-            onChange(items);
+            emitVisibleChange(items);
             if (moved) onTouched?.(moved.id);
           }}
           renderItem={(item, index, { handleProps }) => renderAction(item, index, undefined, handleProps)}

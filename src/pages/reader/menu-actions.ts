@@ -9,6 +9,7 @@ const readerMenuActionMap: Record<string, ReaderMenuAction> = {
   highlight: "highlight",
   translate: "translate",
   copy: "copy",
+  share: "share",
 };
 
 /**

@@ -35,7 +35,8 @@ export type BuiltInSelectionMenuActionId =
   | "collect"
   | "highlight"
   | "translate"
-  | "copy";
+  | "copy"
+  | "share";
 export type SelectionMenuActionId = BuiltInSelectionMenuActionId | CustomLearningId;
 
 export interface ImportedSourceRef {

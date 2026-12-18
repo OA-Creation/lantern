@@ -102,6 +102,7 @@ export const MENU_ACTION_DEFINITIONS: Record<SelectionMenuKind, SelectionMenuAct
     menuAction("highlight"),
     menuAction("copy"),
     menuAction("translate"),
+    menuAction("share"),
   ],
   phrase: [
     menuAction("define"),
@@ -111,6 +112,7 @@ export const MENU_ACTION_DEFINITIONS: Record<SelectionMenuKind, SelectionMenuAct
     menuAction("highlight"),
     menuAction("copy"),
     menuAction("translate"),
+    menuAction("share"),
   ],
   passage: [
     menuAction("explain"),
@@ -120,6 +122,7 @@ export const MENU_ACTION_DEFINITIONS: Record<SelectionMenuKind, SelectionMenuAct
     menuAction("highlight"),
     menuAction("copy"),
     menuAction("translate"),
+    menuAction("share"),
   ],
 };
 
@@ -359,6 +362,7 @@ function parseMenu(
   value: unknown,
   defaults: SelectionMenuItemConfig[],
   removed: BuiltInSelectionMenuActionId[],
+  backfillShareEnabled: boolean,
 ): SelectionMenuItemConfig[] {
   if (!Array.isArray(value)) return defaults.map((item) => ({ ...item }));
   const allowed = new Set(MENU_ACTION_DEFINITIONS[kind].map((item) => item.id));
@@ -385,7 +389,13 @@ function parseMenu(
   }
   const tombstoned = new Set<SelectionMenuActionId>(removed);
   for (const fallback of defaults) {
-    if (!seen.has(fallback.id) && !tombstoned.has(fallback.id)) parsed.push({ ...fallback });
+    if (!seen.has(fallback.id) && !tombstoned.has(fallback.id)) {
+      parsed.push(
+        fallback.id === "share"
+          ? { ...fallback, enabled: backfillShareEnabled }
+          : { ...fallback },
+      );
+    }
   }
   return parsed;
 }
@@ -450,10 +460,11 @@ export function parseCardDesignConfig(
     phrase: parseRemovedIds(removedMenus.phrase, BUILT_IN_MENU_ACTION_IDS.phrase),
     passage: parseRemovedIds(removedMenus.passage, BUILT_IN_MENU_ACTION_IDS.passage),
   };
+  const backfillShareEnabled = options?.source === LEARNING_CARD_SOURCE_LEVEL;
   const parsedSelectionMenus: CardDesignConfigV1["selectionMenus"] = {
-    word: parseMenu("word", selectionMenus.word, defaults.selectionMenus.word, removedMenuActions.word),
-    phrase: parseMenu("phrase", selectionMenus.phrase, defaults.selectionMenus.phrase, removedMenuActions.phrase),
-    passage: parseMenu("passage", selectionMenus.passage, defaults.selectionMenus.passage, removedMenuActions.passage),
+    word: parseMenu("word", selectionMenus.word, defaults.selectionMenus.word, removedMenuActions.word, backfillShareEnabled),
+    phrase: parseMenu("phrase", selectionMenus.phrase, defaults.selectionMenus.phrase, removedMenuActions.phrase, backfillShareEnabled),
+    passage: parseMenu("passage", selectionMenus.passage, defaults.selectionMenus.passage, removedMenuActions.passage, backfillShareEnabled),
   };
   return {
     version: 2,
