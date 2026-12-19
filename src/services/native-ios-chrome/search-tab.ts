@@ -174,9 +174,11 @@ export function executeCommandSpec(spec: CommandSpec, actions: CommandExecutionA
   }
 }
 
+export type PaletteWord = Pick<DictionaryWord, "id" | "word" | "definition">;
+
 export interface BuildPaletteRowsOptions {
   query: string;
-  words: readonly DictionaryWord[];
+  words: readonly PaletteWord[];
   books: readonly Book[];
   notes: readonly AnnotationHit[];
   commandSpecs: readonly CommandSpec[];
