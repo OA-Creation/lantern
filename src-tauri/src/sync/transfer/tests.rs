@@ -247,6 +247,28 @@ fn highlight(id: &str, book: &str) -> EventBody {
     })
 }
 
+fn ocr_asset(book_id: &str, asset_id: &str, bytes: &[u8]) -> EventBody {
+    EventBody::BookAssetPublish(BookAssetPayload {
+        id: asset_id.into(),
+        book_id: book_id.into(),
+        role: "ocr_pdf".into(),
+        format: "pdf".into(),
+        relative_path: format!("books/{book_id}.ocr.{asset_id}.pdf"),
+        content_sha256: format!("{:x}", Sha256::digest(bytes)),
+        byte_size: bytes.len() as i64,
+        source_sha256: "cd".repeat(32),
+        pipeline: "ocrmypdf".into(),
+        pipeline_version: Some("17.8.1".into()),
+        language_profile: "chi_sim+eng".into(),
+        quality_profile: "fast".into(),
+        page_count: 1,
+        supersedes_asset_id: None,
+        created_at: 1_714_770_000_000,
+        updated_at: 1_714_770_000_000,
+        updated_by_device: W.into(),
+    })
+}
+
 /// A book with its file on disk and a cover in `cover_data`, the way an
 /// import leaves it.
 fn book_with_files(dev: &Dev, ts: i64, id: &str) {
@@ -622,6 +644,63 @@ fn books_deleted_here_are_not_counted_as_new() {
     let preview = inspect(&a.target(), &win.export_to(&w.dir("out"), false)).unwrap();
     assert_eq!(preview.new_books, 0);
     assert_eq!(preview.deleted_here, 1);
+}
+
+#[test]
+fn imported_ocr_asset_is_verified_when_sync_is_off() {
+    let w = world();
+    let sender = standalone(W, w.dir("sender"));
+    let receiver = standalone(A, w.dir("receiver"));
+    let bytes = b"verified OCR PDF bytes";
+    sender.write(1_000, book("scanned", None));
+    sender.write(1_001, ocr_asset("scanned", "ocr-1", bytes));
+    let source_path = sender.data_dir().join("books/scanned.ocr.ocr-1.pdf");
+    fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+    fs::write(&source_path, bytes).unwrap();
+
+    let report = receiver
+        .import(&sender.export_to(&w.dir("out"), true))
+        .unwrap();
+    assert_eq!(report.files_copied, 1);
+    let conn = receiver.db.reader();
+    let state: (String, Option<i64>) = conn
+        .query_row(
+            "SELECT availability, verified_at FROM book_asset_local_state WHERE asset_id = 'ocr-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state.0, "available_verified");
+    assert!(state.1.is_some());
+}
+
+#[test]
+fn imported_ocr_asset_with_wrong_hash_stays_inactive_when_sync_is_off() {
+    let w = world();
+    let sender = standalone(W, w.dir("sender"));
+    let receiver = standalone(A, w.dir("receiver"));
+    let expected = b"expected OCR PDF bytes";
+    sender.write(1_000, book("scanned", None));
+    sender.write(1_001, ocr_asset("scanned", "ocr-1", expected));
+    let source_path = sender.data_dir().join("books/scanned.ocr.ocr-1.pdf");
+    fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+    fs::write(&source_path, b"expected OCR PDF bytez").unwrap();
+
+    receiver
+        .import(&sender.export_to(&w.dir("out"), true))
+        .unwrap();
+    let conn = receiver.db.reader();
+    let state: (String, Option<String>, Option<i64>) = conn
+        .query_row(
+            "SELECT availability, error_code, verified_at FROM book_asset_local_state
+             WHERE asset_id = 'ocr-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state.0, "corrupt");
+    assert_eq!(state.1.as_deref(), Some("SYNC_BOOK_ASSET_HASH_MISMATCH"));
+    assert!(state.2.is_none());
 }
 
 #[test]
