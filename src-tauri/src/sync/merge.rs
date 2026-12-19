@@ -28,6 +28,10 @@
 //! its parent — the orphan row lands and becomes visible once the
 //! parent arrives on a later tick.
 
+pub(crate) mod book_source;
+pub(crate) mod kept_notes;
+pub(crate) mod vocab_fields;
+
 use std::collections::BTreeMap;
 
 use rusqlite::{params, OptionalExtension, Transaction};

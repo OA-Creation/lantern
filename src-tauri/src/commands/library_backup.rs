@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
@@ -46,6 +46,7 @@ const AUTO_KEY: &str = "library_backup_auto";
 const LAST_AT_KEY: &str = "library_backup_last_at";
 const LAST_BOOKS_KEY: &str = "library_backup_last_books";
 const LAST_UNAVAILABLE_KEY: &str = "library_backup_last_unavailable";
+const RESTORE_ID_KEY: &str = "library_backup_restore_id";
 
 const MANIFEST_NAME: &str = "lantern-library.json";
 const DATA_DIR: &str = "data";
@@ -131,6 +132,7 @@ struct BookPlan {
     title: String,
     author: String,
     items: Vec<Item>,
+    missing_essential: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -196,7 +198,7 @@ fn check_not_inside_library(db: &Db, dest: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn plan(db: &Db) -> AppResult<Vec<BookPlan>> {
+fn plan(conn: &Connection, data_dir: &Path) -> AppResult<Vec<BookPlan>> {
     type Row = (
         String,
         String,
@@ -207,7 +209,6 @@ fn plan(db: &Db) -> AppResult<Vec<BookPlan>> {
         i64,
     );
     let rows: Vec<Row> = {
-        let conn = db.reader();
         let mut statement = conn.prepare(
             "SELECT id, title, author, file_path, source_file_path, cover_path,
                     COALESCE(LENGTH(cover_data), 0)
@@ -232,8 +233,9 @@ fn plan(db: &Db) -> AppResult<Vec<BookPlan>> {
     let mut books = Vec::with_capacity(rows.len());
     for (id, title, author, file_path, source_path, cover_path, cover_len) in rows {
         let mut items = Vec::new();
+        let mut missing_essential = false;
         let mut add_file = |relative: String, essential: bool| -> AppResult<()> {
-            let source = db.resolve_path(&relative)?;
+            let source = resolve_blob_path(data_dir, &relative)?;
             items.push(Item {
                 relative,
                 source: Source::File(source),
@@ -244,10 +246,12 @@ fn plan(db: &Db) -> AppResult<Vec<BookPlan>> {
         // A path that fails validation is skipped rather than failing the
         // whole backup: one odd row must not stop every other book.
         if add_file(file_path.clone(), true).is_err() {
+            missing_essential = true;
             log::warn!("library_backup: skipping invalid file path for {id}");
         }
         if let Some(source_path) = source_path.filter(|path| path != &file_path) {
             if add_file(source_path, true).is_err() {
+                missing_essential = true;
                 log::warn!("library_backup: skipping invalid source path for {id}");
             }
         }
@@ -270,6 +274,7 @@ fn plan(db: &Db) -> AppResult<Vec<BookPlan>> {
             title,
             author,
             items,
+            missing_essential,
         });
     }
     Ok(books)
@@ -277,9 +282,8 @@ fn plan(db: &Db) -> AppResult<Vec<BookPlan>> {
 
 /// Imported fonts: not tied to a book, but a restored library whose reader
 /// settings name a font should find the file too.
-fn font_items(db: &Db) -> AppResult<Vec<Item>> {
+fn font_items(conn: &Connection, data_dir: &Path) -> AppResult<Vec<Item>> {
     let names: Vec<String> = {
-        let conn = db.reader();
         let mut statement =
             conn.prepare("SELECT file_name FROM custom_fonts ORDER BY created_at")?;
         let names = statement
@@ -290,7 +294,7 @@ fn font_items(db: &Db) -> AppResult<Vec<Item>> {
     let mut items = Vec::new();
     for name in names {
         let relative = format!("imported-fonts/{name}");
-        match db.resolve_path(&relative) {
+        match resolve_blob_path(data_dir, &relative) {
             Ok(source) => items.push(Item {
                 relative,
                 source: Source::File(source),
@@ -323,12 +327,11 @@ fn already_backed_up(dest: &Path, len: u64) -> bool {
 /// Write through a temporary file in the destination folder and rename it into
 /// place, so an unplugged disk or a cancelled run never leaves a half-written
 /// file that a later run would mistake for a finished one.
-fn copy_into(db: &Db, source: &Source, dest: &Path) -> io::Result<()> {
+fn copy_into(conn: &Connection, source: &Source, dest: &Path) -> io::Result<()> {
     write_into(dest, |file| match source {
         Source::File(path) => copy_file_contents(path, file),
         Source::CoverBlob { book_id, .. } => {
-            let bytes: Vec<u8> = db
-                .reader()
+            let bytes: Vec<u8> = conn
                 .query_row(
                     "SELECT cover_data FROM books WHERE id = ?1",
                     params![book_id],
@@ -352,11 +355,11 @@ fn write_into(dest: &Path, fill: impl FnOnce(&mut fs::File) -> io::Result<()>) -
         .ok_or_else(|| io::Error::other("destination has no parent"))?;
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    fill(temporary.as_file_mut())?;
+    temporary.as_file().sync_all()?;
     if dest.exists() {
         keep_previous_copy(dest)?;
     }
-    fill(temporary.as_file_mut())?;
-    temporary.as_file().sync_all()?;
     temporary.persist(dest).map_err(|error| error.error)?;
     Ok(())
 }
@@ -442,10 +445,19 @@ pub(crate) fn run_backup(
         return Err(AppError::Other(FOLDER_OFFLINE.to_string()));
     }
     check_not_inside_library(db, dest_root)?;
-    let books = plan(db)?;
-    let fonts = font_items(db)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(RunOutcome {
+            cancelled: true,
+            ..RunOutcome::default()
+        });
+    }
+    let data_dir = db.data_dir()?;
+    let snapshot = PendingSnapshot::create(db, dest_root)?;
+    let books = plan(&snapshot.conn, &data_dir)?;
+    let fonts = font_items(&snapshot.conn, &data_dir)?;
 
-    let mut unavailable = vec![false; books.len()];
+    let mut unavailable: Vec<_> = books.iter().map(|book| book.missing_essential).collect();
+    let mut required = Vec::new();
     let mut todo = Vec::new();
     let all_items = books
         .iter()
@@ -453,17 +465,20 @@ pub(crate) fn run_backup(
         .flat_map(|(index, book)| book.items.iter().map(move |item| (Some(index), item)))
         .chain(fonts.iter().map(|item| (None, item)));
     for (index, item) in all_items {
-        let Ok(dest) = resolve_blob_path(dest_root, &item.relative) else {
+        let (Ok(dest), Ok(len)) = (
+            resolve_blob_path(dest_root, &item.relative),
+            source_len(&item.source),
+        ) else {
+            if let Some(index) = index {
+                unavailable[index] |= item.essential;
+            }
             continue;
         };
-        match source_len(&item.source) {
-            Ok(len) if already_backed_up(&dest, len) => {}
-            Ok(_) => todo.push((index, item, dest)),
-            Err(_) => {
-                if let Some(index) = index {
-                    unavailable[index] |= item.essential;
-                }
-            }
+        if let Some(index) = index.filter(|_| item.essential) {
+            required.push((index, dest.clone(), len));
+        }
+        if !already_backed_up(&dest, len) {
+            todo.push((index, item, dest));
         }
     }
 
@@ -480,7 +495,7 @@ pub(crate) fn run_backup(
         if !dest_root.is_dir() {
             return Err(AppError::Other(FOLDER_OFFLINE.to_string()));
         }
-        match copy_into(db, &item.source, &dest) {
+        match copy_into(&snapshot.conn, &item.source, &dest) {
             Ok(()) => outcome.copied += 1,
             // The book was deleted or evicted between planning and copying.
             Err(error) if error.kind() == io::ErrorKind::NotFound && !dest_root.is_dir() => {
@@ -501,23 +516,18 @@ pub(crate) fn run_backup(
         progress(outcome.copied, total);
     }
 
-    write_manifest(dest_root, &books).map_err(write_failed)?;
-    if !outcome.cancelled {
-        write_data_snapshot(db, dest_root)?;
+    outcome.cancelled |= cancel.load(Ordering::Relaxed);
+    if !dest_root.is_dir() {
+        return Err(AppError::Other(FOLDER_OFFLINE.to_string()));
     }
-
-    for (index, book) in books.iter().enumerate() {
-        let complete = book.items.iter().all(|item| {
-            let Ok(dest) = resolve_blob_path(dest_root, &item.relative) else {
-                return true;
-            };
-            !item.essential || dest.is_file()
-        });
-        if unavailable[index] {
-            outcome.books_unavailable += 1;
-        } else if complete {
-            outcome.books_backed_up += 1;
-        }
+    for (index, dest, len) in required {
+        unavailable[index] |= !already_backed_up(&dest, len);
+    }
+    outcome.books_unavailable = unavailable.iter().filter(|&&missing| missing).count() as u64;
+    outcome.books_backed_up = books.len() as u64 - outcome.books_unavailable;
+    if !outcome.cancelled {
+        write_manifest(dest_root, &books).map_err(write_failed)?;
+        snapshot.publish(dest_root, crate::time::today())?;
     }
     Ok(outcome)
 }
@@ -529,32 +539,34 @@ fn snapshot_date(name: &str) -> Option<crate::time::Date> {
     crate::time::parse_ymd(date)
 }
 
+fn restore_id(conn: &Connection) -> AppResult<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        [RESTORE_ID_KEY],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sqlite_failed)
+}
+
 fn sqlite_failed(error: rusqlite::Error) -> AppError {
     AppError::Other(format!("{WRITE_FAILED}: {error}"))
 }
 
-/// Today's snapshot of `lantern.db`, replacing an earlier one from the same
-/// day. `VACUUM INTO` reads one consistent transaction through its own
-/// read-only connection, so neither the app's writer nor its reader waits.
-fn write_data_snapshot(db: &Db, dest_root: &Path) -> AppResult<()> {
-    write_data_snapshot_for(db, dest_root, crate::time::today())
+/// The copy plan and the published database must describe the same library.
+/// Close SQLite before removing the temporary file on an incomplete pass.
+struct PendingSnapshot {
+    conn: Connection,
+    temporary: tempfile::TempPath,
 }
 
-/// [`write_data_snapshot`] for a given local day, so tests can pin the day
-/// instead of racing the clock past midnight.
-fn write_data_snapshot_for(
-    db: &Db,
-    dest_root: &Path,
-    day: crate::time::Date,
-) -> AppResult<()> {
-    let dir = dest_root.join(DATA_DIR);
-    fs::create_dir_all(&dir).map_err(write_failed)?;
-    let name = format!(
-        "{SNAPSHOT_PREFIX}{}{SNAPSHOT_SUFFIX}",
-        crate::time::ymd(day)
-    );
-    let temporary = dir.join(format!(".{name}.{}.tmp", now_ms()));
-    let result = (|| -> AppResult<()> {
+impl PendingSnapshot {
+    fn create(db: &Db, dest_root: &Path) -> AppResult<Self> {
+        let dir = dest_root.join(DATA_DIR);
+        fs::create_dir_all(&dir).map_err(write_failed)?;
+        let temporary = tempfile::NamedTempFile::new_in(&dir)
+            .map_err(write_failed)?
+            .into_temp_path();
         let source = db.local_data_dir()?.join(crate::db::DB_FILE_NAME);
         let conn = Connection::open_with_flags(
             &source,
@@ -570,17 +582,42 @@ fn write_data_snapshot_for(
         let copy = Connection::open(&temporary).map_err(sqlite_failed)?;
         copy.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))
             .map_err(sqlite_failed)?;
-        drop(copy);
-        sync_file(&temporary).map_err(write_failed)?;
-        fs::rename(&temporary, dir.join(&name)).map_err(write_failed)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+        Ok(Self {
+            conn: copy,
+            temporary,
+        })
     }
-    result?;
-    prune_snapshots(&dir);
-    Ok(())
+
+    fn publish(self, dest_root: &Path, day: crate::time::Date) -> AppResult<()> {
+        let dir = dest_root.join(DATA_DIR);
+        let target = dir.join(format!(
+            "{SNAPSHOT_PREFIX}{}{SNAPSHOT_SUFFIX}",
+            crate::time::ymd(day)
+        ));
+        let Self { conn, temporary } = self;
+        let restored = restore_id(&conn)?;
+        drop(conn);
+        sync_file(&temporary).map_err(write_failed)?;
+        // Only refresh snapshots from this restore. Otherwise keep the
+        // recovery point and report a failed write instead of recording success.
+        match restored {
+            Some(_) if !target.try_exists().map_err(write_failed)? => {
+                temporary.persist_noclobber(&target)
+            }
+            Some(id) if restore_id(&open_snapshot(&target)?)?.as_ref() != Some(&id) => {
+                return Err(write_failed(io::ErrorKind::AlreadyExists.into()));
+            }
+            _ => temporary.persist(&target),
+        }
+        .map_err(|error| write_failed(error.error))?;
+        prune_snapshots(&dir);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn write_data_snapshot_for(db: &Db, dest_root: &Path, day: crate::time::Date) -> AppResult<()> {
+    PendingSnapshot::create(db, dest_root)?.publish(dest_root, day)
 }
 
 /// Flush a finished file to disk. Opened for writing on purpose: on Windows
@@ -756,17 +793,40 @@ fn restore_files(data_dir: &Path, dest_root: &Path, snapshot: &Path) -> AppResul
 
 /// Copy the snapshot beside the live database, check it end to end, and leave
 /// it for `crate::restore` to swap in on the next launch.
-fn stage_snapshot(local_dir: &Path, snapshot: &Path) -> AppResult<()> {
+fn stage_snapshot(local_dir: &Path, snapshot: &Path, destination: Option<&Db>) -> AppResult<()> {
     let staged = crate::restore::staged_path(local_dir);
     let temporary = local_dir.join(format!("{}.tmp", crate::restore::STAGED_FILE));
     let result = (|| -> AppResult<()> {
         fs::copy(snapshot, &temporary)?;
         let conn = Connection::open(&temporary)?;
         let check: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-        drop(conn);
         if check != "ok" {
             return Err(AppError::Other(RESTORE_DAMAGED.to_string()));
         }
+        // Only this machine's settings may enable automatic writes or choose
+        // their destination. Startup recovery has no readable local Db.
+        conn.execute("DELETE FROM settings WHERE key GLOB 'library_backup_*'", [])?;
+        if let Some(db) = destination {
+            for key in [
+                DIR_KEY,
+                AUTO_KEY,
+                LAST_AT_KEY,
+                LAST_BOOKS_KEY,
+                LAST_UNAVAILABLE_KEY,
+            ] {
+                if let Some(value) = crate::commands::settings::get_setting_value(db, key)? {
+                    conn.execute(
+                        "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                        params![key, value],
+                    )?;
+                }
+            }
+        }
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+            params![RESTORE_ID_KEY, uuid::Uuid::new_v4().to_string()],
+        )?;
+        drop(conn);
         sync_file(&temporary)?;
         fs::rename(&temporary, &staged)?;
         Ok(())
@@ -787,7 +847,13 @@ fn check_sync_off(local_dir: &Path) -> AppResult<()> {
 /// The whole restore short of the relaunch: files into the library, the
 /// snapshot staged. `name` must be one of the folder's own snapshot names.
 pub(crate) fn prepare_restore(db: &Db, dest_root: &Path, name: &str) -> AppResult<()> {
-    prepare_restore_into(&db.local_data_dir()?, &db.data_dir()?, dest_root, name)
+    prepare_restore_impl(
+        &db.local_data_dir()?,
+        &db.data_dir()?,
+        dest_root,
+        name,
+        Some(db),
+    )
 }
 
 /// [`prepare_restore`] without an open library — what the startup failure
@@ -797,6 +863,16 @@ pub(crate) fn prepare_restore_into(
     data_dir: &Path,
     dest_root: &Path,
     name: &str,
+) -> AppResult<()> {
+    prepare_restore_impl(local_dir, data_dir, dest_root, name, None)
+}
+
+fn prepare_restore_impl(
+    local_dir: &Path,
+    data_dir: &Path,
+    dest_root: &Path,
+    name: &str,
+    destination: Option<&Db>,
 ) -> AppResult<()> {
     check_sync_off(local_dir)?;
     if snapshot_date(name).is_none() {
@@ -813,7 +889,7 @@ pub(crate) fn prepare_restore_into(
     }
     let copied = restore_files(data_dir, dest_root, &snapshot)?;
     log::info!("library_restore: copied {copied} files back from {name}");
-    stage_snapshot(local_dir, &snapshot)
+    stage_snapshot(local_dir, &snapshot, destination)
 }
 
 fn now_ms() -> i64 {
@@ -986,27 +1062,27 @@ fn daily_due(db: &Db, state: &LibraryBackup) -> bool {
     true
 }
 
+fn watcher_tick<R: Runtime>(app: &AppHandle<R>) {
+    let state = app.state::<LibraryBackup>();
+    let db = app.state::<Db>();
+    if daily_due(&db, &state) {
+        schedule_auto_now(app);
+    } else if state.0.pending.load(Ordering::SeqCst)
+        && configured_dir(&db).is_some_and(|dir| dir.is_dir())
+    {
+        state.0.pending.store(false, Ordering::SeqCst);
+        schedule_auto_now(app);
+    }
+}
+
 /// Catch up once shortly after launch, then watch for an offline folder coming
 /// back. The check is one `stat` a minute, and only while something is owed.
 pub(crate) fn spawn_watcher<R: Runtime>(app: AppHandle<R>) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(15));
-        schedule_auto_now(&app);
         loop {
+            watcher_tick(&app);
             std::thread::sleep(Duration::from_secs(60));
-            let state = app.state::<LibraryBackup>();
-            let db = app.state::<Db>();
-            if daily_due(&db, &state) {
-                schedule_auto_now(&app);
-                continue;
-            }
-            if !state.0.pending.load(Ordering::SeqCst) {
-                continue;
-            }
-            if configured_dir(&db).is_some_and(|dir| dir.is_dir()) {
-                state.0.pending.store(false, Ordering::SeqCst);
-                schedule_auto_now(&app);
-            }
         }
     });
 }
@@ -1240,6 +1316,305 @@ mod tests {
         let backup = tempfile::tempdir().unwrap();
         let db = Db::init(library.path()).unwrap();
         (library, backup, db)
+    }
+
+    fn restore_fresh(backup: &Path, name: &str) -> (tempfile::TempDir, Db) {
+        let fresh = tempfile::tempdir().unwrap();
+        let db = Db::init(fresh.path()).unwrap();
+        prepare_restore(&db, backup, name).unwrap();
+        drop(db);
+        assert!(crate::restore::apply_pending(fresh.path()).unwrap());
+        let restored = Db::init(fresh.path()).unwrap();
+        (fresh, restored)
+    }
+
+    fn wait_for_backup(state: &LibraryBackup) {
+        let start = std::time::Instant::now();
+        while state.0.running.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn fresh_restore_does_not_resume_the_source_backup() {
+        let (_library, backup, db) = setup();
+        let dest = backup.path();
+        set_setting(&db, DIR_KEY, dest.to_str().unwrap());
+        set_setting(&db, AUTO_KEY, "1");
+        insert_book(&db, "a", "Alpha", None);
+        write_data_snapshot_for(&db, dest, crate::time::today().yesterday().unwrap()).unwrap();
+        let yesterday = snapshots_in(dest).remove(0);
+        insert_book(&db, "b", "Beta", None);
+        run(&db, dest).unwrap();
+        assert_eq!(preview_restore(dest).unwrap().versions[0].books, 2);
+
+        let (_fresh, restored) = restore_fresh(dest, &yesterday);
+        assert_eq!(count(&restored.reader(), "books"), 1);
+        assert_eq!(configured_dir(&restored), None);
+        assert!(!auto_enabled(&restored));
+        let app = tauri::test::mock_app();
+        let state = LibraryBackup::default();
+        app.manage(restored.clone());
+        app.manage(state.clone());
+        // Even an immediate import trigger must leave the source alone.
+        schedule_auto_now(app.handle());
+        wait_for_backup(&state);
+        assert_eq!(status_of(&restored, &state).error, None);
+        let versions = preview_restore(dest).unwrap().versions;
+        assert!(
+            versions.iter().any(|v| v.books == 2),
+            "remaining backups: {versions:?}"
+        );
+    }
+
+    #[test]
+    fn existing_restore_keeps_auto_backup_and_protects_todays_snapshot_at_launch() {
+        let (_source, backup, source) = setup();
+        let (local, destination, db) = setup();
+        let day = crate::time::today();
+        insert_book(&source, "a", "Alpha", None);
+        set_setting(&source, DIR_KEY, backup.path().to_str().unwrap());
+        set_setting(&source, AUTO_KEY, "0");
+        write_data_snapshot_for(&source, backup.path(), day.yesterday().unwrap()).unwrap();
+        let name = snapshots_in(backup.path()).remove(0);
+
+        set_setting(&db, DIR_KEY, destination.path().to_str().unwrap());
+        set_setting(&db, AUTO_KEY, "1");
+        set_setting(&db, LAST_AT_KEY, "123");
+        insert_book(&db, "b", "Beta", None);
+        write_data_snapshot_for(&db, destination.path(), day).unwrap();
+        let original = destination
+            .path()
+            .join(DATA_DIR)
+            .join(&snapshots_in(destination.path())[0]);
+        let bytes = fs::read(&original).unwrap();
+        prepare_restore(&db, backup.path(), &name).unwrap();
+        drop(db);
+        assert!(crate::restore::apply_pending(local.path()).unwrap());
+        let restored = Db::init(local.path()).unwrap();
+        assert_eq!(
+            configured_dir(&restored).as_deref(),
+            Some(destination.path())
+        );
+        assert_eq!(read_setting(&restored, LAST_AT_KEY).as_deref(), Some("123"));
+        assert!(auto_enabled(&restored));
+
+        let app = tauri::test::mock_app();
+        let state = LibraryBackup::default();
+        app.manage(restored.clone());
+        app.manage(state.clone());
+        watcher_tick(app.handle());
+        wait_for_backup(&state);
+        assert!(state.0.last_daily_attempt.lock().unwrap().is_some());
+        assert_eq!(fs::read(&original).unwrap(), bytes);
+        assert!(write_data_snapshot_for(&restored, destination.path(), day).is_err());
+        assert_eq!(fs::read(&original).unwrap(), bytes);
+
+        let tomorrow = day.tomorrow().unwrap();
+        write_data_snapshot_for(&restored, destination.path(), tomorrow).unwrap();
+        insert_book(&restored, "c", "Gamma", None);
+        write_data_snapshot_for(&restored, destination.path(), tomorrow).unwrap();
+        assert_eq!(
+            preview_restore(destination.path()).unwrap().versions[0].books,
+            2
+        );
+        assert_eq!(fs::read(original).unwrap(), bytes);
+    }
+
+    #[test]
+    fn launch_skips_a_recent_backup_and_retries_when_due() {
+        let (_library, backup, db) = setup();
+        set_setting(
+            &db,
+            DIR_KEY,
+            backup.path().join("offline").to_str().unwrap(),
+        );
+        set_setting(&db, AUTO_KEY, "1");
+        set_setting(&db, LAST_AT_KEY, &now_ms().to_string());
+        let app = tauri::test::mock_app();
+        let state = LibraryBackup::default();
+        app.manage(db.clone());
+        app.manage(state.clone());
+        watcher_tick(app.handle());
+        assert!(!state.0.pending.load(Ordering::SeqCst));
+        set_setting(&db, LAST_AT_KEY, &(now_ms() - DAILY_MS).to_string());
+        watcher_tick(app.handle());
+        assert!(state.0.pending.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn manual_backup_matches_restored_files_during_import() {
+        let (library, backup, db) = setup();
+        assert!(!auto_enabled(&db));
+        insert_book(&db, "a", "Alpha", None);
+        let input = library.path().join("Beta.txt");
+        fs::write(&input, "A new book.").unwrap();
+        let outcome = run_backup(
+            &db,
+            backup.path(),
+            &AtomicBool::new(false),
+            &mut |copied, _| {
+                if copied == 0 {
+                    crate::commands::books::do_import_text(
+                        input.to_str().unwrap(),
+                        "txt",
+                        &db,
+                        &crate::sync::writer::SyncWriter::new("dev-a".into()),
+                    )
+                    .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.books_unavailable, 0);
+        let (fresh, restored) = restore_fresh(backup.path(), &snapshots_in(backup.path())[0]);
+        assert_eq!(count(&db.reader(), "books"), 2);
+        assert_eq!(count(&restored.reader(), "books"), 1);
+        assert_eq!(outcome.books_backed_up, 1);
+        let paths: Vec<String> = restored
+            .reader()
+            .prepare("SELECT file_path FROM books")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let present = paths
+            .iter()
+            .filter(|p| fresh.path().join(p).is_file())
+            .count();
+        assert_eq!(
+            present,
+            paths.len(),
+            "reported {} backed up and zero missing",
+            outcome.books_backed_up
+        );
+    }
+
+    #[test]
+    fn automatic_backup_includes_a_mid_pass_import_only_on_rerun() {
+        use tauri::Listener;
+
+        let (_library, backup, db) = setup();
+        insert_book(&db, "a", "Alpha", None);
+        set_setting(&db, DIR_KEY, backup.path().to_str().unwrap());
+        set_setting(&db, AUTO_KEY, "1");
+        let app = tauri::test::mock_app();
+        let state = LibraryBackup::default();
+        app.manage(db.clone());
+        app.manage(state.clone());
+        let handle = app.handle().clone();
+        let dest = backup.path().to_owned();
+        let imported = AtomicBool::new(false);
+        let (send, first_pass) = std::sync::mpsc::channel();
+        let listener = app.listen(CHANGED_EVENT, move |event| {
+            let status: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            if status["copied"] != 0 || status["total"] != 1 {
+                return;
+            }
+            if !imported.swap(true, Ordering::SeqCst) {
+                insert_book(&handle.state::<Db>(), "b", "Beta", None);
+                schedule_auto_now(&handle);
+            } else {
+                // The first snapshot is already visible before the rerun copies Beta.
+                let books = preview_restore(&dest).unwrap().versions[0].books;
+                send.send((books, dest.join("books/b.epub").exists()))
+                    .unwrap();
+            }
+        });
+        schedule_auto_now(app.handle());
+        wait_for_backup(&state);
+        app.unlisten(listener);
+        assert_eq!(first_pass.try_recv().unwrap(), (1, false));
+        let status = status_of(&db, &state);
+        assert_eq!(status.error, None);
+        assert_eq!((status.books_backed_up, status.books_unavailable), (2, 0));
+        let (fresh, restored) = restore_fresh(backup.path(), &snapshots_in(backup.path())[0]);
+        assert_eq!(count(&restored.reader(), "books"), 2);
+        assert!(fresh.path().join("books/b.epub").is_file());
+    }
+
+    #[test]
+    fn truncated_copy_is_counted_as_unavailable_before_publication() {
+        let (_library, backup, db) = setup();
+        insert_book(&db, "a", "Alpha", None);
+        run(&db, backup.path()).unwrap();
+        insert_book(&db, "b", "Beta", None);
+        let outcome = run_backup(
+            &db,
+            backup.path(),
+            &AtomicBool::new(false),
+            &mut |copied, _| {
+                if copied == 1 {
+                    fs::write(backup.path().join("books/b.epub"), b"").unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((outcome.books_backed_up, outcome.books_unavailable), (1, 1));
+        assert_eq!(preview_restore(backup.path()).unwrap().versions[0].books, 2);
+    }
+
+    #[test]
+    fn missing_book_still_publishes_reading_data_and_records_backup_time() {
+        let (library, backup, db) = setup();
+        insert_book(&db, "a", "Alpha", None);
+        insert_book(&db, "b", "Beta", None);
+        fs::remove_file(library.path().join("books/b.epub")).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET progress = 0.5 WHERE id = 'b'", [])
+            .unwrap();
+
+        let outcome = run(&db, backup.path()).unwrap();
+        record_outcome(&db, &outcome).unwrap();
+        let status = status_of(&db, &LibraryBackup::default());
+        assert!(status.last_at.is_some());
+        assert_eq!((status.books_backed_up, status.books_unavailable), (1, 1));
+        assert!(backup.path().join("books/a.epub").is_file());
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(backup.path().join(MANIFEST_NAME)).unwrap()).unwrap();
+        assert!(manifest.books["b"].files.is_empty());
+        let (_fresh, restored) = restore_fresh(backup.path(), &snapshots_in(backup.path())[0]);
+        let progress: f64 = restored
+            .reader()
+            .query_row("SELECT progress FROM books WHERE id = 'b'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(progress, 0.5);
+    }
+
+    #[test]
+    fn cover_bytes_and_manifest_come_from_the_planned_snapshot() {
+        let (_library, backup, db) = setup();
+        insert_book(&db, "a", "Alpha", Some(b"original"));
+        run_backup(
+            &db,
+            backup.path(),
+            &AtomicBool::new(false),
+            &mut |copied, _| {
+                if copied == 0 {
+                    db.conn
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE books SET title = 'Changed', cover_data = ?1 WHERE id = 'a'",
+                            params![b"modified"],
+                        )
+                        .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        let cover = crate::sync::covers::relative_path("a", b"original");
+        assert_eq!(fs::read(backup.path().join(cover)).unwrap(), b"original");
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(backup.path().join(MANIFEST_NAME)).unwrap()).unwrap();
+        assert_eq!(manifest.books["a"].title, "Alpha");
     }
 
     #[test]

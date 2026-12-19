@@ -9,6 +9,10 @@
 //! published. [`migration`] stores the on/off setting, and [`snapshot`]
 //! compacts a device's log and bootstraps a new device from a peer's. `docs/arch/overview.md` gives the wider picture.
 
+// Flip only when all repair readers, writers and recovery paths ship together.
+// A Cargo feature would also turn this on in --all-features builds.
+pub(crate) const SYNC_REPAIR_ENABLED: bool = false;
+
 pub(crate) mod book_fields;
 pub mod activity;
 pub mod compat;
