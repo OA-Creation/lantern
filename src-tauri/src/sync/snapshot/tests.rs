@@ -3769,7 +3769,11 @@ fn repair_permanent_deletes_clean_missing_rows_on_events_and_snapshots() {
                 ).unwrap();
                 let events = [
                     ev(ts, "dev-A", body.clone()),
-                    ev(ts + 10, "dev-A", EventBody::BookDelete { id: "gone".into() }),
+                    ev(
+                        ts + 10,
+                        "dev-A",
+                        EventBody::BookDelete { id: "gone".into() },
+                    ),
                     ev(ts + 20, "dev-A", EventBody::VocabDelete { id: "v".into() }),
                 ];
                 if snapshot {
@@ -3786,10 +3790,16 @@ fn repair_permanent_deletes_clean_missing_rows_on_events_and_snapshots() {
                 }
                 let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
                 assert_eq!(count("SELECT count(*) FROM _sync_repair_conflicts"), 1);
-                assert_eq!(count("SELECT count(*) FROM _sync_repair_conflicts WHERE entity_id='other'"), 1);
+                assert_eq!(
+                    count("SELECT count(*) FROM _sync_repair_conflicts WHERE entity_id='other'"),
+                    1
+                );
                 assert_eq!(count("SELECT count(*) FROM blank_positions"), 0);
                 assert_eq!(count("SELECT count(*) FROM books WHERE id='live'"), 1);
-                assert_eq!(count("SELECT ts FROM _tombstones WHERE entity='note' AND id='n'"), ts);
+                assert_eq!(
+                    count("SELECT ts FROM _tombstones WHERE entity='note' AND id='n'"),
+                    ts
+                );
             }
         }
     }
@@ -3804,12 +3814,20 @@ fn repair_repeated_book_delete_respects_stored_note_policy() {
              ('book','a',20,'keep'), ('book','b',20,'drop');
          INSERT INTO _sync_repair_conflicts VALUES
              ('note','kept','a','first'), ('note','dropped','b','second');",
-    ).unwrap();
+    )
+    .unwrap();
     for id in ["a", "b"] {
-        apply_to(&mut conn, &[ev(10, "dev-A", EventBody::BookDelete { id: id.into() })]);
+        apply_to(
+            &mut conn,
+            &[ev(10, "dev-A", EventBody::BookDelete { id: id.into() })],
+        );
     }
-    let remaining: String = conn.query_row(
-        "SELECT group_concat(entity_id) FROM _sync_repair_conflicts", [], |r| r.get(0),
-    ).unwrap();
+    let remaining: String = conn
+        .query_row(
+            "SELECT group_concat(entity_id) FROM _sync_repair_conflicts",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(remaining, "kept");
 }
