@@ -959,21 +959,28 @@ impl ReplayEngine {
     /// decode bounded pages outside the write lock, then recheck each target
     /// in the transaction that merges the edit and retires its queue entry.
     fn retry_deferred_updates(&self, db: &Db) -> AppResult<usize> {
-        let query = format!(
-            "SELECT event_json FROM _deferred_updates u
-             WHERE (ts, device, event_id) > (?1, ?2, ?3) AND ({})
-             ORDER BY ts, device, event_id LIMIT 32",
-            merge::TARGET_RESOLVED
-        );
-        let mut cursor = (i64::MIN, String::new(), String::new());
+        let cutoff = crate::time::now_ms() - DEFERRED_RETENTION_MS;
+        // Both probes use indexes. An idle tick reads no queued payloads
+        // and takes no write lock, regardless of the number still waiting.
+        let expired: bool = db
+            .reader()
+            .query_row_cached(DEFERRED_EXPIRED, [cutoff], |r| r.get(0))?;
+        if expired {
+            let conn = db
+                .conn
+                .lock()
+                .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+            conn.execute_cached(
+                "DELETE FROM _deferred_updates WHERE queued_at <= ?1",
+                [cutoff],
+            )?;
+        }
         let mut applied = 0;
         while !self.is_cancelled() {
             let page = {
                 let reader = db.reader();
-                let mut stmt = reader.prepare_cached(&query)?;
-                let rows = stmt.query_map(params![cursor.0, cursor.1, cursor.2], |r| {
-                    r.get::<_, String>(0)
-                })?;
+                let mut stmt = reader.prepare_cached(DEFERRED_READY)?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                 rows.collect::<Result<Vec<_>, _>>()?
             };
             if page.is_empty() {
@@ -983,7 +990,6 @@ impl ReplayEngine {
             for json in page {
                 let event: Event = serde_json::from_str(&json)
                     .map_err(|e| AppError::Other(format!("deferred sync event: {e}")))?;
-                cursor = (event.ts, event.device.clone(), event.id.clone());
                 ready.push(event);
             }
             let mut pending = ready.iter().peekable();
@@ -1002,6 +1008,11 @@ impl ReplayEngine {
                             params![event.device, event.id],
                         )?;
                         applied += 1;
+                    } else {
+                        tx.execute_cached(
+                            "UPDATE _deferred_updates SET ready = 0 WHERE device = ?1 AND event_id = ?2",
+                            params![event.device, event.id],
+                        )?;
                     }
                     if start.elapsed() >= REPLAY_BATCH_BUDGET {
                         break;
@@ -1162,6 +1173,11 @@ impl ProgressThrottle {
 
 /// Most events one replay write transaction carries. See Phase C of `tick`.
 const REPLAY_BATCH_EVENTS: usize = 500;
+const DEFERRED_EXPIRED: &str =
+    "SELECT EXISTS(SELECT 1 FROM _deferred_updates WHERE queued_at <= ?1)";
+const DEFERRED_READY: &str = "SELECT event_json FROM _deferred_updates WHERE ready = 1
+     ORDER BY ts, device, event_id LIMIT 32";
+const DEFERRED_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Longest one replay batch holds the write connection before committing and
 /// letting a waiting UI write in. See Phase C of `tick`.
 const REPLAY_BATCH_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
@@ -1188,9 +1204,16 @@ fn apply_event_in_savepoint(tx: &rusqlite::Transaction, ev: &Event) -> Result<()
             let json = serde_json::to_string(ev)
                 .map_err(|e| AppError::Other(format!("serialize deferred update: {e}")))?;
             tx.execute_cached(
-                "INSERT INTO _deferred_updates (device, event_id, ts, entity, target, chat, event_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(device, event_id) DO NOTHING",
-                params![ev.device, ev.id, ev.ts, target.entity, target.id, target.chat, json],
+                "INSERT INTO _deferred_updates
+                 (device, event_id, ts, entity, target, chat, event_json, field, queued_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(device, event_id) DO NOTHING
+                 ON CONFLICT(device, entity, target, field) DO UPDATE SET
+                    event_id = excluded.event_id, ts = excluded.ts, event_json = excluded.event_json,
+                    queued_at = excluded.queued_at, ready = 0
+                 WHERE excluded.ts > _deferred_updates.ts",
+                params![ev.device, ev.id, ev.ts, target.entity, target.id, target.chat, json,
+                        merge::superseding_field(&ev.body), crate::time::now_ms()],
             )?;
         } else {
             merge::apply_event(tx, ev)?;
@@ -4449,6 +4472,107 @@ mod tests {
         env.engine.tick(&env.db).unwrap();
         assert_eq!(synced_state(&env).vocab_words["v1"].definition, "new");
         assert_eq!(deferred_count(&env), 0);
+    }
+
+    #[test]
+    fn deferred_edits_expire_from_local_receipt_even_on_an_idle_tick() {
+        let env = setup("dev-c");
+        write_peer_log(&env.shared, "dev-b", &[title_edit(2000)]);
+        env.engine.tick(&env.db).unwrap();
+        // An old peer timestamp does not shorten the local delivery window.
+        assert_eq!(deferred_count(&env), 1);
+        env.conn()
+            .execute(
+                "UPDATE _deferred_updates SET queued_at = ?1",
+                [crate::time::now_ms() - DEFERRED_RETENTION_MS - 1],
+            )
+            .unwrap();
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(deferred_count(&env), 0);
+        write_peer_log(&env.shared, "dev-a", &[ev(1000, "dev-a", import("b1"))]);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(synced_state(&env).books["b1"].title, "Book b1");
+    }
+
+    #[test]
+    fn deferred_progress_keeps_the_newest_clock_per_device_and_field() {
+        let env = setup("dev-c");
+        let progress = |ts, peer, progress| {
+            ev(
+                ts,
+                peer,
+                EventBody::BookProgressSet {
+                    book: "b1".into(),
+                    progress,
+                    cfi: None,
+                },
+            )
+        };
+        let mut late = progress(2400, "dev-b", 10);
+        late.ts = 1800;
+        write_peer_log(
+            &env.shared,
+            "dev-b",
+            &[
+                title_edit(1900),
+                progress(2000, "dev-b", 20),
+                progress(2200, "dev-b", 60),
+                late,
+            ],
+        );
+        write_peer_log(&env.shared, "dev-d", &[progress(2100, "dev-d", 30)]);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(deferred_count(&env), 3);
+        write_peer_log(&env.shared, "dev-a", &[ev(1000, "dev-a", import("b1"))]);
+        env.engine.tick(&env.db).unwrap();
+        let state = synced_state(&env);
+        assert_eq!(state.books["b1"].title, "Revised");
+        assert_eq!(state.books["b1"].progress, 60);
+        assert_eq!(deferred_count(&env), 0);
+    }
+
+    #[test]
+    fn idle_tick_does_not_scan_or_write_waiting_edits() {
+        use rusqlite::StatementStatus;
+        let env = setup("dev-c");
+        let edits: Vec<_> = (0..100)
+            .map(|i| {
+                ev(
+                    2000 + i,
+                    "dev-b",
+                    EventBody::BookStatusSet {
+                        book: format!("b{i}"),
+                        status: "reading".into(),
+                    },
+                )
+            })
+            .collect();
+        write_peer_log(&env.shared, "dev-b", &edits);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(deferred_count(&env), 100);
+        {
+            let conn = env.conn();
+            conn.set_prepared_statement_cache_capacity(128);
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER no_queue_update BEFORE UPDATE ON _deferred_updates
+                 BEGIN SELECT RAISE(ABORT, 'unexpected queue update'); END;
+                 CREATE TEMP TRIGGER no_queue_delete BEFORE DELETE ON _deferred_updates
+                 BEGIN SELECT RAISE(ABORT, 'unexpected queue delete'); END;",
+            )
+            .unwrap();
+            for query in [DEFERRED_EXPIRED, DEFERRED_READY] {
+                let stmt = conn.prepare_cached(query).unwrap();
+                stmt.reset_status(StatementStatus::Run);
+                stmt.reset_status(StatementStatus::FullscanStep);
+            }
+        }
+        assert_eq!(env.engine.tick(&env.db).unwrap().events_applied, 0);
+        let conn = env.conn();
+        for query in [DEFERRED_EXPIRED, DEFERRED_READY] {
+            let stmt = conn.prepare_cached(query).unwrap();
+            assert_eq!(stmt.get_status(StatementStatus::Run), 1);
+            assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+        }
     }
 
     #[test]

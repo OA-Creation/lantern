@@ -51,19 +51,19 @@ pub(super) struct UpdateTarget<'a> {
     pub chat: Option<&'a str>,
 }
 
-// Used both for incoming edits and to select ready queue rows without
-// reading or decoding the bodies of edits whose targets are still missing.
-pub(super) const TARGET_RESOLVED: &str = "
-    EXISTS(SELECT 1 FROM _tombstones t WHERE t.entity = u.entity AND t.id = u.target)
-    OR (u.chat IS NOT NULL AND EXISTS(SELECT 1 FROM _tombstones t WHERE t.entity = 'chat' AND t.id = u.chat))
-    OR CASE u.entity
-        WHEN 'book' THEN EXISTS(SELECT 1 FROM books WHERE id = u.target)
-        WHEN 'highlight' THEN EXISTS(SELECT 1 FROM highlights WHERE id = u.target)
-        WHEN 'vocab' THEN EXISTS(SELECT 1 FROM vocab_words WHERE id = u.target)
-        WHEN 'collection' THEN EXISTS(SELECT 1 FROM collections WHERE id = u.target)
-        WHEN 'chat' THEN EXISTS(SELECT 1 FROM chats WHERE id = u.target)
-        WHEN 'chat_message' THEN EXISTS(SELECT 1 FROM chat_messages WHERE id = u.target)
-    END";
+// Keep every write when the merge depends on prior content, such as a
+// vocabulary definition that displaces the previous explanation.
+pub(super) fn superseding_field(body: &EventBody) -> Option<&str> {
+    match body {
+        EventBody::BookMetadataSet { field, .. } => Some(field),
+        EventBody::BookProgressSet { .. } => Some("progress"),
+        EventBody::BookStatusSet { .. } => Some("status"),
+        EventBody::HighlightColorSet { .. } => Some("color"),
+        EventBody::CollectionRename { .. } | EventBody::ChatRename { .. } => Some("name"),
+        EventBody::CollectionReorder { .. } => Some("sort_order"),
+        _ => None,
+    }
+}
 
 pub(super) fn missing_update_target<'a>(
     tx: &Transaction,
@@ -85,12 +85,23 @@ pub(super) fn missing_update_target<'a>(
         EventBody::ChatMessageReplace(p) => (entity::CHAT_MESSAGE, &p.id, Some(p.chat_id.as_str())),
         _ => return Ok(None),
     };
-    static QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!("SELECT {TARGET_RESOLVED} FROM (SELECT ?1 AS entity, ?2 AS target, ?3 AS chat) u")
-    });
-    let resolved: bool = tx.query_row_cached(&QUERY, params![entity, id, chat], |r| r.get(0))?;
-    if resolved {
+    let exists = match entity {
+        entity::BOOK => "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?1)",
+        entity::HIGHLIGHT => "SELECT EXISTS(SELECT 1 FROM highlights WHERE id = ?1)",
+        entity::VOCAB => "SELECT EXISTS(SELECT 1 FROM vocab_words WHERE id = ?1)",
+        entity::COLLECTION => "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
+        entity::CHAT => "SELECT EXISTS(SELECT 1 FROM chats WHERE id = ?1)",
+        entity::CHAT_MESSAGE => "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE id = ?1)",
+        _ => unreachable!(),
+    };
+    if tx.query_row_cached(exists, [id], |r| r.get::<_, bool>(0))? || is_tombstoned(tx, entity, id)?
+    {
         return Ok(None);
+    }
+    if let Some(chat) = chat {
+        if is_tombstoned(tx, entity::CHAT, chat)? {
+            return Ok(None);
+        }
     }
     super::validation::validate_entity_id(id)?;
     if let EventBody::BookMetadataSet { field, value, .. } = body {
