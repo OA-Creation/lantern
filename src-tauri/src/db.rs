@@ -1232,6 +1232,41 @@ mod tests {
     }
 
     #[test]
+    fn repair_upgrade_from_098_keeps_the_deferred_queue_and_triggers() {
+        let conn = Connection::open_in_memory().unwrap();
+        Db::run_migrations_up_to(&conn, 98).unwrap();
+        assert!(!conn.table_exists(None, "_deferred_updates").unwrap());
+        conn.execute_batch(
+            "INSERT INTO _replay_state(peer_device, last_event_id, updated_at)
+             VALUES ('peer', 'covered', 1);",
+        ).unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        assert!(conn.table_exists(None, "_deferred_updates").unwrap());
+        assert_eq!(repair_scalar(&conn, "SELECT reread_pending FROM _replay_state"), 1);
+        assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM _sync_repair"), 0);
+        for trigger in [
+            "deferred_books", "deferred_highlights", "deferred_vocab_words",
+            "deferred_collections", "deferred_chats", "deferred_chat_messages",
+            "deferred_tombstone",
+        ] {
+            let found: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1)",
+                [trigger], |r| r.get(0),
+            ).unwrap();
+            assert!(found, "missing {trigger}");
+        }
+        conn.execute_batch(
+            "INSERT INTO _deferred_updates(device,event_id,ts,entity,target,queued_at,event_json)
+             VALUES ('peer','edit',1,'book','b',1,'{}');
+             INSERT INTO books(id,title,author,file_path,created_at,updated_at)
+             VALUES ('b','title','author','books/b.epub',1,2);",
+        ).unwrap();
+        assert_eq!(repair_scalar(&conn, "SELECT ready FROM _deferred_updates"), 1);
+        conn.execute("INSERT INTO _tombstones(entity,id,ts) VALUES ('book','b',3)", []).unwrap();
+        assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM _deferred_updates"), 0);
+    }
+
+    #[test]
     fn repair_fresh_and_scratch_databases_get_schema_without_activation() {
         for migrate in [Db::run_migrations_on, Db::run_migrations_on_scratch] {
             let conn = Connection::open_in_memory().unwrap();
