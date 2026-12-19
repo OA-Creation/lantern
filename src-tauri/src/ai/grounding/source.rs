@@ -173,10 +173,13 @@ pub fn resolve_book_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
 /// [`resolve_grounding_source`] — because for those books it changes what an
 /// answer can cite.
 ///
-/// The artifact's own existence is the proof that conversion ran, so no
-/// separate format test is needed — and hashing the artifact rather than the
-/// original means a `CONVERSION_VERSION` bump correctly reads as stale.
+/// With sync repair enabled the reader and index require the same ready
+/// edition. Hashing the EPUB makes a changed conversion invalidate the index.
 pub fn resolve_readable_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
+    readable_with_cache(db, book_id, crate::sync::SYNC_REPAIR_ENABLED)
+}
+
+pub(crate) fn readable_with_cache(db: &Db, book_id: &str, keyed: bool) -> AppResult<BookSource> {
     let stored_sha256 = match resolve_book_source(db, book_id)? {
         BookSource::Unsupported { stored_sha256 } => stored_sha256,
         resolved => return Ok(resolved),
@@ -187,15 +190,24 @@ pub fn resolve_readable_source(db: &Db, book_id: &str) -> AppResult<BookSource> 
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?
         .clone();
-    if !crate::commands::books::converted_artifact_exists(&local_dir, book_id) {
-        return Ok(BookSource::Unsupported { stored_sha256 });
-    }
-
-    let path = crate::commands::books::converted_document_path(&local_dir, book_id);
-    let sha256 = source_sha256(&path)
-        .ok()
-        .filter(|hash| !hash.is_empty())
-        .or(stored_sha256);
+    let (path, sha256) = if keyed {
+        let book = crate::commands::books::query_book(db, book_id)?;
+        let Some(path) = crate::commands::books::reader_artifact(&local_dir, &book, true) else {
+            return Ok(BookSource::Unsupported { stored_sha256 });
+        };
+        let hash = source_sha256(&path)?;
+        (path, Some(hash))
+    } else {
+        if !crate::commands::books::converted_artifact_exists(&local_dir, book_id) {
+            return Ok(BookSource::Unsupported { stored_sha256 });
+        }
+        let path = crate::commands::books::converted_document_path(&local_dir, book_id);
+        let sha256 = source_sha256(&path)
+            .ok()
+            .filter(|hash| !hash.is_empty())
+            .or(stored_sha256);
+        (path, sha256)
+    };
 
     Ok(BookSource::Ready(ResolvedSource {
         path,

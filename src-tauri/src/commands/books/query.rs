@@ -78,6 +78,15 @@ pub(super) fn resolve_book_paths(
     db: &Db,
     app: Option<&AppHandle>,
 ) -> AppResult<()> {
+    resolve_paths_with_cache(book, db, app, crate::sync::SYNC_REPAIR_ENABLED)
+}
+
+pub(super) fn resolve_paths_with_cache(
+    book: &mut Book,
+    db: &Db,
+    app: Option<&AppHandle>,
+    keyed: bool,
+) -> AppResult<()> {
     // A converted book (EPUB render format from a non-EPUB source) reads from
     // the local, non-synced converted artifact once preparation is `ready`.
     // The synced `file_path` still points at the source blob and is used by
@@ -89,8 +98,7 @@ pub(super) fn resolve_book_paths(
         );
     if converted_ready {
         let local_dir = db.local_data_dir()?;
-        let artifact = convert_prepare::converted_document_path(&local_dir, &book.id);
-        if artifact.is_file() {
+        if let Some(artifact) = convert_prepare::reader_artifact(&local_dir, book, keyed) {
             book.file_path = artifact.to_string_lossy().to_string();
             if let Some(ref cover) = book.cover_path {
                 if cover != "none" {
@@ -105,7 +113,7 @@ pub(super) fn resolve_book_paths(
         // CONVERSION_VERSION bump moved the expected path): self-heal by
         // re-pending the job so the UI shows the preparing overlay instead of
         // handing foliate the raw source bytes labelled as EPUB.
-        if convert_prepare::transition_conversion_state(db, &book.id, "ready", "pending", None)? {
+        if convert_prepare::repend_missing_artifact(db, &book.id, keyed.then_some(book))? {
             if let Some(app) = app {
                 convert_prepare::schedule_book_conversion(app.clone(), book.id.clone());
             }
@@ -364,7 +372,14 @@ pub(crate) fn query_book(db: &Db, id: &str) -> AppResult<Book> {
 }
 
 fn query_book_with(db: &Db, id: &str, full_cover: bool) -> AppResult<Book> {
-    let conn = db.reader();
+    query_book_on(&db.reader(), id, full_cover)
+}
+
+pub(super) fn query_book_on(
+    conn: &rusqlite::Connection,
+    id: &str,
+    full_cover: bool,
+) -> AppResult<Book> {
     let book = conn.query_row(
         &format!(
             "SELECT {BOOK_COLUMNS}{} FROM books WHERE books.id = ?1",

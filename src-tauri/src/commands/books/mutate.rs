@@ -361,10 +361,9 @@ pub fn delete_book<R: tauri::Runtime>(
         let _ = fs::remove_file(temporary_path);
     }
     let _ = fs::remove_file(legacy_prepared_document_path(&local_dir.0, &id));
-    let converted_path = converted_document_path(&local_dir.0, &id);
-    let _ = fs::remove_file(&converted_path);
-    if let Ok(temporary_path) = convert_prepare::converted_temporary_path(&converted_path) {
-        let _ = fs::remove_file(temporary_path);
+    convert_prepare::remove_conversion(&converted_document_path(&local_dir.0, &id));
+    if crate::sync::SYNC_REPAIR_ENABLED {
+        let _ = fs::remove_dir_all(convert_prepare::edition_dir(&local_dir.0, &id));
     }
     thumbs::remove(&local_dir.0, &id);
     #[cfg(not(any(target_os = "ios", target_os = "android")))]

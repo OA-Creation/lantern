@@ -161,6 +161,10 @@ pub fn current_source_sha256(db: &Db, book_id: &str) -> AppResult<Option<String>
         if let BookSource::Ready(source) = resolve_grounding_source(db, book_id)? {
             return Ok(source.sha256);
         }
+        if crate::sync::SYNC_REPAIR_ENABLED {
+            // A raw source hash cannot validate a converted EPUB index.
+            return Ok(None);
+        }
     }
 
     if let Some(hash) = stored_sha256.filter(|hash| !hash.trim().is_empty()) {

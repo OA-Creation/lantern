@@ -245,7 +245,60 @@ pub(crate) fn converted_document_path(local_dir: &Path, book_id: &str) -> PathBu
         .join(format!("{book_id}.converted.v{CONVERSION_VERSION}.epub"))
 }
 
-fn cleanup_obsolete_converted_documents(local_dir: &Path, book_id: &str) {
+pub(super) fn remove_conversion(path: &Path) {
+    let _ = fs::remove_file(path);
+    if let Ok(tmp) = converted_temporary_path(path) {
+        let _ = fs::remove_file(tmp);
+    }
+}
+
+pub(super) fn edition_dir(local_dir: &Path, id: &str) -> PathBuf {
+    local_dir
+        .join("prepared")
+        .join(format!("{:x}.converted", Sha256::digest(id.as_bytes())))
+}
+
+// Hash the tuple, including both paths, so even a path-only legacy edit
+// invalidates the previous edition. Never interpolate synced paths into filenames.
+pub(super) fn edition_path(local_dir: &Path, book: &Book) -> Option<PathBuf> {
+    let hash = book.source_sha256.as_deref()?;
+    if hash.len() != 64
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || book.file_path.is_empty()
+        || book.source_file_path.as_ref() != Some(&book.file_path)
+        || !is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref())
+    {
+        return None;
+    }
+    let key = serde_json::to_vec(&(
+        &book.file_path,
+        &book.source_file_path,
+        hash,
+        &book.format,
+        &book.source_format,
+        &book.render_format,
+        book.conversion_version,
+    ))
+    .ok()?;
+    Some(edition_dir(local_dir, &book.id).join(format!(
+        "{:x}.v{CONVERSION_VERSION}.epub",
+        Sha256::digest(key)
+    )))
+}
+
+pub(crate) fn reader_artifact(local_dir: &Path, book: &Book, keyed: bool) -> Option<PathBuf> {
+    if !keyed {
+        let path = converted_document_path(local_dir, &book.id);
+        return path.is_file().then_some(path);
+    }
+    let path = edition_path(local_dir, book)?;
+    (book.preparation_state == "ready" && usable_artifact(&path)).then_some(path)
+}
+
+fn cleanup_obsolete_converted_documents(local_dir: &Path, book_id: &str, dest: &Path) {
+    if dest != converted_document_path(local_dir, book_id) {
+        remove_conversion(&converted_document_path(local_dir, book_id));
+    }
     // Empty while CONVERSION_VERSION == 1 (no prior versions to sweep); becomes
     // a real range once the version is bumped and old artifacts must be purged.
     #[allow(clippy::reversed_empty_ranges)]
@@ -256,7 +309,7 @@ fn cleanup_obsolete_converted_documents(local_dir: &Path, book_id: &str) {
         let _ = fs::remove_file(&path);
     }
     // Sweep the in-progress temp sidecar for the current version, if orphaned.
-    if let Ok(tmp) = converted_temporary_path(&converted_document_path(local_dir, book_id)) {
+    if let Ok(tmp) = converted_temporary_path(dest) {
         let _ = fs::remove_file(tmp);
     }
 }
@@ -278,8 +331,11 @@ pub(super) fn converted_temporary_path(path: &Path) -> AppResult<PathBuf> {
 
 /// Whether a usable converted EPUB already exists on disk for this version.
 pub(crate) fn converted_artifact_exists(local_dir: &Path, book_id: &str) -> bool {
-    converted_document_path(local_dir, book_id)
-        .metadata()
+    usable_artifact(&converted_document_path(local_dir, book_id))
+}
+
+fn usable_artifact(path: &Path) -> bool {
+    path.metadata()
         .map(|meta| meta.is_file() && meta.len() > 0)
         .unwrap_or(false)
 }
@@ -290,6 +346,17 @@ struct ConversionSource {
     format: Option<String>,
     sha256: Option<String>,
     conversion_version: i32,
+}
+
+impl From<&Book> for ConversionSource {
+    fn from(book: &Book) -> Self {
+        Self {
+            file_path: book.source_file_path.clone(),
+            format: book.source_format.clone(),
+            sha256: book.source_sha256.clone(),
+            conversion_version: book.conversion_version,
+        }
+    }
 }
 
 /// The predicate identifying a conversion job at a given state. Kept in one
@@ -364,6 +431,8 @@ fn update_current_conversion_job(
     db: &Db,
     book_id: &str,
     source: &ConversionSource,
+    edition: Option<&Book>,
+    expected_state: &str,
     next_state: &str,
     error: Option<&str>,
 ) -> AppResult<bool> {
@@ -376,11 +445,12 @@ fn update_current_conversion_job(
             "UPDATE books
              SET preparation_state = ?1, preparation_error = ?2
              WHERE id = ?3 AND {CONVERSION_PREDICATE}
-               AND preparation_state = 'preparing'
+               AND preparation_state = ?10
                AND source_file_path IS ?4
                AND source_format IS ?5
                AND source_sha256 IS ?6
-               AND COALESCE(conversion_version, 0) = ?7"
+               AND COALESCE(conversion_version, 0) = ?7
+               AND (?8 IS NULL OR (file_path = ?8 AND format = ?9))"
         ),
         params![
             next_state,
@@ -390,9 +460,25 @@ fn update_current_conversion_job(
             source.format.as_deref(),
             source.sha256.as_deref(),
             source.conversion_version,
+            edition.map(|b| &b.file_path),
+            edition.map(|b| &b.format),
+            expected_state,
         ],
     )?;
     Ok(changed == 1)
+}
+
+// The shelf may hold an older row while another edition finishes converting.
+pub(super) fn repend_missing_artifact(
+    db: &Db,
+    id: &str,
+    edition: Option<&Book>,
+) -> AppResult<bool> {
+    let Some(book) = edition else {
+        return transition_conversion_state(db, id, "ready", "pending", None);
+    };
+    let source = ConversionSource::from(book);
+    update_current_conversion_job(db, id, &source, edition, "ready", "pending", None)
 }
 
 fn publish_current_conversion_job(
@@ -435,12 +521,21 @@ fn run_conversion_with<R: tauri::Runtime>(
     book_id: &str,
     converter: &dyn Converter,
 ) -> AppResult<()> {
+    run_with_cache(app, book_id, converter, crate::sync::SYNC_REPAIR_ENABLED)
+}
+
+fn run_with_cache<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    book_id: &str,
+    converter: &dyn Converter,
+    keyed: bool,
+) -> AppResult<()> {
     crate::sync::validation::validate_entity_id(book_id)?;
     let db = app.state::<Db>();
     let local_dir = app.state::<LocalDir>();
 
     // Claim the job: pending → preparing, capturing the source snapshot.
-    let source = {
+    let (source, edition) = {
         let conn = db
             .conn
             .lock()
@@ -456,31 +551,64 @@ fn run_conversion_with<R: tauri::Runtime>(
         if changed == 0 {
             return Ok(());
         }
-        conn.query_row(
-            "SELECT source_file_path, source_format, source_sha256,
+        if keyed {
+            let book = query::query_book_on(&conn, book_id, false)?;
+            (ConversionSource::from(&book), Some(book))
+        } else {
+            let source = conn.query_row(
+                "SELECT source_file_path, source_format, source_sha256,
                     COALESCE(conversion_version, 0) AS conversion_version
              FROM books WHERE id = ?1",
-            params![book_id],
-            |row| {
-                Ok(ConversionSource {
-                    file_path: row.get("source_file_path")?,
-                    format: row.get("source_format")?,
-                    sha256: row.get("source_sha256")?,
-                    conversion_version: row.get("conversion_version")?,
-                })
-            },
-        )?
+                params![book_id],
+                |row| {
+                    Ok(ConversionSource {
+                        file_path: row.get("source_file_path")?,
+                        format: row.get("source_format")?,
+                        sha256: row.get("source_sha256")?,
+                        conversion_version: row.get("conversion_version")?,
+                    })
+                },
+            )?;
+            (source, None)
+        }
     };
     emit_conversion_changed(app, book_id, "preparing");
 
-    let dest = converted_document_path(&local_dir.0, book_id);
+    let update = |state: &str, error: Option<&str>| {
+        update_current_conversion_job(
+            &db,
+            book_id,
+            &source,
+            edition.as_ref(),
+            "preparing",
+            state,
+            error,
+        )
+    };
+    let publish = || {
+        if keyed {
+            update("ready", None)
+        } else {
+            publish_current_conversion_job(&db, book_id, &source)
+        }
+    };
+    let dest = match &edition {
+        None => converted_document_path(&local_dir.0, book_id),
+        Some(book) => match edition_path(&local_dir.0, book) {
+            Some(path) => path,
+            None => {
+                if update("failed", Some("SOURCE_UNAVAILABLE"))? {
+                    emit_conversion_changed(app, book_id, "failed");
+                }
+                return Ok(());
+            }
+        },
+    };
 
     // A usable artifact already on disk (e.g. interrupted after write, before
     // the DB flip) short-circuits to ready.
-    if converted_artifact_exists(&local_dir.0, book_id)
-        && publish_current_conversion_job(&db, book_id, &source)?
-    {
-        cleanup_obsolete_converted_documents(&local_dir.0, book_id);
+    if usable_artifact(&dest) && publish()? {
+        cleanup_obsolete_converted_documents(&local_dir.0, book_id, &dest);
         emit_conversion_changed(app, book_id, "ready");
         crate::ai::grounding::index::schedule_index(
             app.clone(),
@@ -497,7 +625,7 @@ fn run_conversion_with<R: tauri::Runtime>(
     }
 
     let Some(source_file_path) = source.file_path.as_deref() else {
-        if update_current_conversion_job(&db, book_id, &source, "failed", Some("SOURCE_MISSING"))? {
+        if update("failed", Some("SOURCE_MISSING"))? {
             emit_conversion_changed(app, book_id, "failed");
         }
         return Ok(());
@@ -506,7 +634,7 @@ fn run_conversion_with<R: tauri::Runtime>(
         Ok(path) => path,
         Err(error) => {
             let message = error.to_string();
-            if update_current_conversion_job(&db, book_id, &source, "failed", Some(&message))? {
+            if update("failed", Some(&message))? {
                 emit_conversion_changed(app, book_id, "failed");
             }
             return Ok(());
@@ -516,7 +644,7 @@ fn run_conversion_with<R: tauri::Runtime>(
         icloud::FileAvailability::Available => {}
         icloud::FileAvailability::ICloudPlaceholder => {
             icloud::trigger_download_file(&source_path);
-            if update_current_conversion_job(&db, book_id, &source, "pending", None)? {
+            if update("pending", None)? {
                 emit_conversion_changed(app, book_id, "pending");
             }
             return Ok(());
@@ -524,17 +652,18 @@ fn run_conversion_with<R: tauri::Runtime>(
         // `file_availability` never reports `Unreadable`; grouped here so an
         // unusable source fails the job rather than being read as present.
         icloud::FileAvailability::Missing | icloud::FileAvailability::Unreadable => {
-            if update_current_conversion_job(
-                &db,
-                book_id,
-                &source,
-                "failed",
-                Some("SOURCE_UNAVAILABLE"),
-            )? {
+            if update("failed", Some("SOURCE_UNAVAILABLE"))? {
                 emit_conversion_changed(app, book_id, "failed");
             }
             return Ok(());
         }
+    }
+
+    if keyed && source_sha256(&source_path).ok() != source.sha256 {
+        if update("failed", Some("SOURCE_UNAVAILABLE"))? {
+            emit_conversion_changed(app, book_id, "failed");
+        }
+        return Ok(());
     }
 
     // Convert into a temp sidecar, then atomically promote to the final path so
@@ -548,17 +677,20 @@ fn run_conversion_with<R: tauri::Runtime>(
     let result = converter
         .convert(&source_path, &tmp, source_format)
         .and_then(|()| {
-            if !tmp.is_file() {
+            if !tmp.is_file() || (keyed && !usable_artifact(&tmp)) {
                 return Err(AppError::Other("CONVERSION_EMPTY_OUTPUT".to_string()));
+            }
+            if keyed && source_sha256(&source_path).ok() != source.sha256 {
+                return Err(AppError::Other("SOURCE_UNAVAILABLE".into()));
             }
             let _ = fs::remove_file(&dest);
             fs::rename(&tmp, &dest)?;
-            publish_current_conversion_job(&db, book_id, &source)
+            publish()
         });
 
     match result {
         Ok(true) => {
-            cleanup_obsolete_converted_documents(&local_dir.0, book_id);
+            cleanup_obsolete_converted_documents(&local_dir.0, book_id, &dest);
             emit_conversion_changed(app, book_id, "ready");
             crate::ai::grounding::index::schedule_index(
                 app.clone(),
@@ -580,7 +712,7 @@ fn run_conversion_with<R: tauri::Runtime>(
         Err(error) => {
             let _ = fs::remove_file(&tmp);
             let message = error.to_string();
-            if update_current_conversion_job(&db, book_id, &source, "failed", Some(&message))? {
+            if update("failed", Some(&message))? {
                 emit_conversion_changed(app, book_id, "failed");
             }
             log::warn!("conversion failed for {book_id}: {message}");
@@ -697,7 +829,18 @@ pub fn get_converted_book_path<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> AppResult<String> {
     crate::sync::validation::validate_entity_id(&book_id)?;
-    let state: (String, Option<String>) = {
+    let edition = crate::sync::SYNC_REPAIR_ENABLED
+        .then(|| query::query_book(&db, &book_id))
+        .transpose()?;
+    let state = if let Some(book) = &edition {
+        if !is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref()) {
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
+        (
+            book.preparation_state.clone(),
+            book.preparation_error.clone(),
+        )
+    } else {
         let conn = db.reader();
         conn.query_row(
             &format!(
@@ -710,12 +853,18 @@ pub fn get_converted_book_path<R: tauri::Runtime>(
     };
     match state.0.as_str() {
         "ready" => {
-            let path = converted_document_path(&local_dir.0, &book_id);
-            if path.is_file() {
+            let artifact = match &edition {
+                Some(book) => reader_artifact(&local_dir.0, book, true),
+                None => {
+                    let path = converted_document_path(&local_dir.0, &book_id);
+                    path.is_file().then_some(path)
+                }
+            };
+            if let Some(path) = artifact {
                 Ok(path.to_string_lossy().to_string())
             } else {
                 // Artifact vanished; re-run and report pending.
-                if transition_conversion_state(&db, &book_id, "ready", "pending", None)? {
+                if repend_missing_artifact(&db, &book_id, edition.as_ref())? {
                     queue_book_conversion(app, book_id, Priority::Waiting);
                 }
                 Err(AppError::Other("CONVERSION_PENDING".to_string()))
@@ -1603,5 +1752,168 @@ mod tests {
             &db.local_data_dir().unwrap(),
             "gone"
         ));
+    }
+
+    #[test]
+    fn repair_off_keeps_legacy_cache_and_wire_versions() {
+        use crate::sync::{events::EVENT_SCHEMA_VERSION, snapshot::SNAPSHOT_SCHEMA_VERSION};
+        assert_eq!((EVENT_SCHEMA_VERSION, SNAPSHOT_SCHEMA_VERSION), (18, 14));
+        let (_dir, db) = setup();
+        let (app, jobs, _) = mock_conversion_app(&db, 1);
+        insert_conversion_book(&db, "old", "pending", "legacy");
+        let local = db.local_data_dir().unwrap();
+        let legacy = converted_document_path(&local, "old");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, b"old edition").unwrap();
+        run_conversion_with(app.handle(), "old", &FakeConverter { bytes: vec![] }).unwrap();
+        jobs.wait_idle();
+        let mut book = query_book(&db, "old").unwrap();
+        query::resolve_book_paths(&mut book, &db, None).unwrap();
+        assert_eq!(Path::new(&book.file_path), legacy);
+        assert_eq!(fs::read(&legacy).unwrap(), b"old edition");
+        assert!(!edition_dir(&local, "old").exists());
+    }
+
+    #[test]
+    fn replacement_rejects_both_old_caches_and_recovers_only_its_own_final_epub() {
+        use crate::ai::grounding::source::{readable_with_cache, BookSource};
+        let (dir, db) = setup();
+        let (app, jobs, _) = mock_conversion_app(&db, 1);
+        let local = db.local_data_dir().unwrap();
+        let id = "revision";
+        insert_conversion_book(&db, id, "ready", &"ab".repeat(32));
+        let mut book = query_book(&db, id).unwrap();
+        let old = edition_path(&local, &book).unwrap();
+        let legacy = converted_document_path(&local, id);
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"previous").unwrap();
+        fs::write(&legacy, b"unkeyed").unwrap();
+        write_source_blob(dir.path(), id);
+        let hash = source_sha256(&dir.path().join(&book.file_path)).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET source_sha256=?1", [&hash])
+            .unwrap();
+        assert!(!repend_missing_artifact(&db, id, Some(&book)).unwrap());
+        book = query_book(&db, id).unwrap();
+        let new = edition_path(&local, &book).unwrap();
+        assert_ne!(old, new);
+        assert!(matches!(
+            readable_with_cache(&db, id, true).unwrap(),
+            BookSource::Unsupported { .. }
+        ));
+        query::resolve_paths_with_cache(&mut book, &db, None, true).unwrap();
+        assert_eq!(book.preparation_state, "pending");
+        assert_eq!(book_prep_state(&db, id).0, "pending");
+        let tmp = converted_temporary_path(&new).unwrap();
+        fs::write(&tmp, b"interrupted").unwrap();
+        run_with_cache(
+            app.handle(),
+            id,
+            &FakeConverter {
+                bytes: b"new edition".to_vec(),
+            },
+            true,
+        )
+        .unwrap();
+        jobs.wait_idle();
+        assert!(!tmp.exists());
+        assert!(!legacy.exists());
+        assert_eq!(fs::read(&new).unwrap(), b"new edition");
+        // Crash after rename but before the ready transition. No source I/O
+        // or conversion should be necessary to recover the matching final file.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET preparation_state='preparing'", [])
+            .unwrap();
+        assert_eq!(pending_conversion_book_ids(&db, true).unwrap(), [id]);
+        fs::remove_file(dir.path().join("books/revision.azw3")).unwrap();
+        run_with_cache(
+            app.handle(),
+            id,
+            &FakeConverter {
+                bytes: b"unwanted".to_vec(),
+            },
+            true,
+        )
+        .unwrap();
+        jobs.wait_idle();
+        let mut book = query_book(&db, id).unwrap();
+        query::resolve_paths_with_cache(&mut book, &db, None, true).unwrap();
+        assert_eq!(Path::new(&book.file_path), new);
+        let BookSource::Ready(resolved) = readable_with_cache(&db, id, true).unwrap() else {
+            panic!("missing converted source")
+        };
+        assert_eq!(resolved.path, new);
+        assert_eq!(resolved.sha256, Some(source_sha256(&new).unwrap()));
+        assert_eq!(fs::read(new).unwrap(), b"new edition");
+    }
+
+    #[test]
+    fn late_conversion_cannot_publish_or_replace_another_editions_output() {
+        struct Replace(Db);
+        impl Converter for Replace {
+            fn convert(&self, _: &Path, tmp: &Path, _: &str) -> AppResult<()> {
+                fs::write(tmp, b"late")?;
+                // Only format changes. All the old CAS predicates still match.
+                self.0
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute("UPDATE books SET format='azw3'", [])?;
+                let book = query_book(&self.0, "late")?;
+                let current = edition_path(&self.0.local_data_dir()?, &book).unwrap();
+                fs::write(&current, b"replacement")?;
+                fs::write(converted_temporary_path(&current)?, b"running")?;
+                Ok(())
+            }
+        }
+        let (dir, db) = setup();
+        let (app, jobs, _) = mock_conversion_app(&db, 1);
+        write_source_blob(dir.path(), "late");
+        let hash = source_sha256(&dir.path().join("books/late.azw3")).unwrap();
+        insert_conversion_book(&db, "late", "pending", &hash);
+        let local = db.local_data_dir().unwrap();
+        let old = edition_path(&local, &query_book(&db, "late").unwrap()).unwrap();
+        run_with_cache(app.handle(), "late", &Replace(db.clone()), true).unwrap();
+        jobs.wait_idle();
+        assert!(!old.exists());
+        let book = query_book(&db, "late").unwrap();
+        assert_eq!(book.preparation_state, "preparing");
+        let current = edition_path(&local, &book).unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"replacement");
+        assert_eq!(
+            fs::read(converted_temporary_path(&current).unwrap()).unwrap(),
+            b"running"
+        );
+    }
+
+    #[test]
+    fn conversion_refuses_unproven_or_wrong_source_bytes() {
+        let (dir, db) = setup();
+        let (app, jobs, _) = mock_conversion_app(&db, 1);
+        write_source_blob(dir.path(), "wrong");
+        insert_conversion_book(&db, "wrong", "pending", &"aa".repeat(32));
+        let local = db.local_data_dir().unwrap();
+        let mut book = query_book(&db, "wrong").unwrap();
+        let dest = edition_path(&local, &book).unwrap();
+        book.file_path = "books/new.azw3".into();
+        assert_eq!(edition_path(&local, &book), None);
+        book.source_file_path = Some(book.file_path.clone());
+        assert_ne!(edition_path(&local, &book).unwrap(), dest);
+        book.source_sha256 = None;
+        assert_eq!(edition_path(&local, &book), None);
+        run_with_cache(
+            app.handle(),
+            "wrong",
+            &FakeConverter { bytes: vec![1] },
+            true,
+        )
+        .unwrap();
+        jobs.wait_idle();
+        assert_eq!(book_prep_state(&db, "wrong").0, "failed");
+        assert!(!dest.exists());
     }
 }
