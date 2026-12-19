@@ -409,12 +409,7 @@ pub(crate) fn do_update_reading_progress(
     db: &Db,
     sync: &SyncWriter,
 ) -> AppResult<bool> {
-    // Page-turn rate is dominated by this command; gate the event push on
-    // the per-book throttle so a reading session doesn't balloon the log.
-    // The SQL write always lands so the local UI stays current — only the
-    // event publication is coalesced. Semantic transitions like
-    // `do_mark_finished` deliberately do NOT consult the throttle.
-    let emit = sync.should_emit_progress(id);
+    let deadline = sync.progress_deadline(id);
     let device = sync.self_device().to_string();
     let should_finish = sync.with_tx_now(db, |tx, ts, events| {
         // Reading a book is what puts it on the "reading" shelf — the user
@@ -480,12 +475,17 @@ pub(crate) fn do_update_reading_progress(
             false
         };
 
-        if !should_finish && emit {
-            events.push(EventBody::BookProgressSet {
+        if !should_finish {
+            let event = EventBody::BookProgressSet {
                 book: id.to_string(),
                 progress,
                 cfi: cfi.map(str::to_string),
-            });
+            };
+            if let Some(due) = deadline {
+                sync.defer_progress(tx, ts, due, id, &event)?;
+            } else {
+                events.push(event);
+            }
         }
         Ok(should_finish)
     })?;

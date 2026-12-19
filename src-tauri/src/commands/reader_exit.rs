@@ -147,6 +147,18 @@ pub fn requested(app: &AppHandle, api: &tauri::ExitRequestApi, code: Option<i32>
     });
 }
 
+#[tauri::command]
+pub async fn flush_reader_progress(app: AppHandle) -> crate::error::AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || publish_progress(&app))
+        .await
+        .map_err(|e| crate::error::AppError::Other(e.to_string()))?
+}
+
+pub(crate) fn publish_progress(app: &AppHandle) -> crate::error::AppResult<()> {
+    app.state::<crate::sync::writer::SyncWriter>()
+        .flush_progress(&app.state::<crate::db::Db>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

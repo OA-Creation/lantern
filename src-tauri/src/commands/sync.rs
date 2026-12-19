@@ -977,6 +977,8 @@ pub fn sync_compact(
     let engine = sync_state
         .engine_snapshot()?
         .ok_or_else(|| AppError::Other("sync is not enabled on this device".into()))?;
+    sync::writer::release_progress(&db)?;
+    replay::flush_outbox(&db, &engine.own_log)?;
     let report = snapshot::compact_own_log(&engine.shared_dir, &engine.own_log, &db)?;
     Ok(report.into())
 }

@@ -183,3 +183,39 @@ test("failed older save blocks stale database restore until explicit retry succe
   fail = false; const retried = restore(h, readBook); await retried.done;
   assert.equal(retried.book.progress, 70); assert.equal(reads, 1);
 });
+
+test("window close and quit publish the trailing position before acknowledging", async () => {
+  const h = harness();
+  h.attach({flush: async () => true});
+  await settle();
+  await h.close();
+  assert.deepEqual(h.calls.slice(-2).map(([name]) => name), ["flush_reader_progress", "reader_close_saved"]);
+  await h.quit();
+  assert.deepEqual(h.calls.slice(-2).map(([name]) => name), ["flush_reader_progress", "reader_exit_ack"]);
+});
+
+test("pagehide and leaving a book publish after saving the final position", async () => {
+  const h = harness();
+  const saved = deferred<boolean>();
+  const detach = h.attach({flush: () => saved.promise});
+  await settle();
+  h.window.dispatchEvent(new Event("pagehide"));
+  assert.equal(h.calls.at(-1)?.[0], "reader_exit_register");
+  saved.resolve(true);
+  await settle();
+  assert.equal(h.calls.at(-1)?.[0], "flush_reader_progress");
+  detach();
+  await settle();
+  assert.equal(h.calls.filter(([name]) => name === "flush_reader_progress").length, 2);
+});
+
+test("backgrounding the reader publishes even when the writer has no unsaved page", async () => {
+  const h = harness();
+  const document = Object.assign(new EventTarget(), { hidden: true });
+  Object.assign(h.window, { document });
+  h.attach({flush: async () => true});
+  await settle();
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  assert.equal(h.calls.at(-1)?.[0], "flush_reader_progress");
+});

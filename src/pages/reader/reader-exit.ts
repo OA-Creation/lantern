@@ -26,7 +26,11 @@ async function flushAll(): Promise<boolean> {
   const saved = new Set<ReadingProgressWriter>();
   for (;;) {
     const pending = [...writers.keys()].filter((writer) => !saved.has(writer) || writer.hasPending());
-    if (!pending.length) return true;
+    if (!pending.length) {
+      await invoke("flush_reader_progress");
+      if (![...writers.keys()].some((writer) => !saved.has(writer) || writer.hasPending())) return true;
+      continue;
+    }
     for (const writer of pending) {
       if (!await writer.flush()) return false;
       saved.add(writer);
@@ -115,13 +119,24 @@ export function retainReadingProgress(writer: ReadingProgressWriter, onFailure: 
       reportFailure();
     });
   }
-  const flush = () => { void writer.flush(); };
+  const flush = () => {
+    void writer.flush().then((saved) => {
+      if (saved) return invoke("flush_reader_progress");
+    }).catch(console.error);
+  };
+  const visibility = () => { if (window.document.hidden) flush(); };
+  window.document?.addEventListener("visibilitychange", visibility);
   window.addEventListener("pagehide", flush);
   return () => {
     callbacks.delete(onFailure);
     window.removeEventListener("pagehide", flush);
+    window.document?.removeEventListener("visibilitychange", visibility);
     void writer.flush().then((saved) => {
-      if (saved && callbacks.size === 0) { writers.delete(writer); writerBooks.delete(writer); }
-    });
+      if (saved && callbacks.size === 0) {
+        writers.delete(writer);
+        writerBooks.delete(writer);
+        return invoke("flush_reader_progress");
+      }
+    }).catch(console.error);
   };
 }
