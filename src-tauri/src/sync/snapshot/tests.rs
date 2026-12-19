@@ -3746,3 +3746,70 @@ fn a_snapshot_apply_cannot_finish_before_its_last_row() {
         .flatten();
     assert_eq!(watermark, None);
 }
+
+#[test]
+fn repair_permanent_deletes_clean_missing_rows_on_events_and_snapshots() {
+    for snapshot in [false, true] {
+        for (kind, body) in [
+            ("note", EventBody::NoteDelete { id: "n".into() }),
+            ("bookmark", EventBody::BookmarkDelete { id: "n".into() }),
+        ] {
+            let mut conn = open_db();
+            conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+            apply_to(&mut conn, &[ev(1, "dev-A", import("live"))]);
+            for ts in [20, 21] {
+                // Recreate late evidence to exercise the tombstone upsert too.
+                conn.execute_batch(
+                    "INSERT INTO _sync_repair_conflicts VALUES
+                        ('note','n','live','private'), ('note','orphan','gone','scoped'),
+                        ('book','gone',NULL,'source'), ('vocab','v',NULL,'review');
+                     INSERT OR IGNORE INTO _sync_repair_conflicts VALUES ('note','other',NULL,'unrelated');
+                     INSERT INTO blank_positions(note_id,retained_from,updated_at,updated_by_device)
+                        VALUES ('n','gone',2,'peer');",
+                ).unwrap();
+                let events = [
+                    ev(ts, "dev-A", body.clone()),
+                    ev(ts + 10, "dev-A", EventBody::BookDelete { id: "gone".into() }),
+                    ev(ts + 20, "dev-A", EventBody::VocabDelete { id: "v".into() }),
+                ];
+                if snapshot {
+                    let mut snap = Snapshot::from_events("dev-A", &events).unwrap();
+                    if kind == "bookmark" {
+                        let rows = snap.state.tombstones.remove("note").unwrap();
+                        snap.state.tombstones.insert("bookmark".into(), rows);
+                    }
+                    let tx = conn.transaction().unwrap();
+                    snap.apply_peer(&tx, "dev-A").unwrap();
+                    tx.commit().unwrap();
+                } else {
+                    apply_to(&mut conn, &events);
+                }
+                let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+                assert_eq!(count("SELECT count(*) FROM _sync_repair_conflicts"), 1);
+                assert_eq!(count("SELECT count(*) FROM _sync_repair_conflicts WHERE entity_id='other'"), 1);
+                assert_eq!(count("SELECT count(*) FROM blank_positions"), 0);
+                assert_eq!(count("SELECT count(*) FROM books WHERE id='live'"), 1);
+                assert_eq!(count("SELECT ts FROM _tombstones WHERE entity='note' AND id='n'"), ts);
+            }
+        }
+    }
+}
+
+#[test]
+fn repair_repeated_book_delete_respects_stored_note_policy() {
+    let mut conn = open_db();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO _tombstones(entity,id,ts,note_policy) VALUES
+             ('book','a',20,'keep'), ('book','b',20,'drop');
+         INSERT INTO _sync_repair_conflicts VALUES
+             ('note','kept','a','first'), ('note','dropped','b','second');",
+    ).unwrap();
+    for id in ["a", "b"] {
+        apply_to(&mut conn, &[ev(10, "dev-A", EventBody::BookDelete { id: id.into() })]);
+    }
+    let remaining: String = conn.query_row(
+        "SELECT group_concat(entity_id) FROM _sync_repair_conflicts", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(remaining, "kept");
+}
