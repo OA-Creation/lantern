@@ -7,12 +7,14 @@
  * there is no separate "group by chapter" step here — the interesting logic
  * starts once those groups exist.
  */
+import { parseTextLocation } from "../../components/text-book-location.ts";
 import type { FoliateSearchHit } from "./foliate-types";
 
 /** Minimal shape of foliate-js's vendored `epubcfi.js` needed for containment checks. */
 export interface CfiModule {
-  collapse(cfi: string, toEnd?: boolean): string;
-  compare(left: string, right: string): number;
+  parse?(cfi: string): unknown;
+  collapse(cfi: unknown, toEnd?: boolean): unknown;
+  compare(left: unknown, right: unknown): number;
 }
 
 export type BookSearchScope = "book" | "highlights" | "vocab";
@@ -28,58 +30,162 @@ export function isSearchableQuery(query: string): boolean {
   return query.trim().length > 0;
 }
 
-type CfiBounds = { start: string; end: string };
+type Bounds<T> = { start: T; end: T };
+type Scoped = Exclude<BookSearchScope, "book">;
+type Compare<T> = (a: T, b: T) => number;
 
-function cfiBounds(location: string, cfi: CfiModule): CfiBounds | null {
+// The last eligible start carries the furthest end of any one eligible mark.
+// This never joins adjacent or overlapping highlights into a larger range.
+function intervalIndex<T>(marks: Bounds<T>[], compare: Compare<T>) {
+  marks.sort((a, b) => compare(a.start, b.start));
+  const ends: T[] = [];
+  for (const { end } of marks) {
+    const prev = ends[ends.length - 1];
+    ends.push(ends.length && compare(prev, end) > 0 ? prev : end);
+  }
+  return (hit: Bounds<T>, compareHit: Compare<T> = compare) => {
+    let lo = 0;
+    let hi = marks.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (compareHit(marks[mid].start, hit.start) <= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo > 0 && compareHit(ends[lo - 1], hit.end) >= 0;
+  };
+}
+
+function textMatcher(locations: readonly string[], scope: Scoped) {
+  const marks = locations.map(parseTextLocation).filter((mark) => mark !== null);
+  const matches = intervalIndex<number>(marks, (a, b) => a - b);
+  return (value: string) => {
+    const hit = parseTextLocation(value);
+    // Vocab needs overlap, so a mark may start as late as the hit's end.
+    return hit && matches(scope === "vocab" ? { start: hit.end, end: hit.start } : hit);
+  };
+}
+
+type CfiBounds = Bounds<unknown> & { ordered: boolean };
+
+// Foliate treats an omitted text offset as equal to every offset at that
+// step. Keep these out of the sort, but still compare their parsed bounds.
+function preparePoint(point: unknown, whole: boolean): boolean {
+  if (!Array.isArray(point)) return false;
+  let ordered = true;
+  for (const path of point) {
+    for (const step of path) {
+      if (!Number.isSafeInteger(step.index)) ordered = false;
+      // String collapse drops offsets on even steps. Mirror that on the
+      // freshly parsed steps except for vocab hits, compared as written.
+      if (step.index % 2 === 0 && step.offset != null) {
+        if (whole) ordered = false;
+        else delete step.offset;
+      }
+    }
+    const last = path.at(-1);
+    if (last?.index % 2 && !Number.isSafeInteger(last.offset)) ordered = false;
+  }
+  return ordered;
+}
+
+function cfiBounds(value: string, cfi: CfiModule, whole = false): CfiBounds | null {
+  let parsed: unknown;
   try {
-    return { start: cfi.collapse(location), end: cfi.collapse(location, true) };
+    parsed = cfi.parse?.(value) ?? value;
+    if (whole && typeof parsed === "string") return { start: value, end: value, ordered: false };
+    const start = cfi.collapse(parsed);
+    const end = cfi.collapse(parsed, true);
+    const orderedStart = preparePoint(start, whole);
+    const orderedEnd = preparePoint(end, whole);
+    return { start, end, ordered: orderedStart && orderedEnd };
   } catch {
-    return null;
+    // A malformed range can still compare by start alone in vocab scope.
+    return whole && parsed ? { start: parsed, end: parsed, ordered: false } : null;
   }
 }
 
-function containsHit(bounds: CfiBounds, hit: CfiBounds, cfi: CfiModule): boolean {
-  try {
-    return cfi.compare(bounds.start, hit.start) <= 0 && cfi.compare(hit.end, bounds.end) <= 0;
-  } catch {
-    return false;
-  }
+function cfiMatcher(locations: readonly string[], scope: Scoped, cfi: CfiModule) {
+  const marks = locations.map((value) => cfiBounds(value, cfi)).filter((mark) => mark !== null);
+  const fallback = marks.filter((mark) => !mark.ordered);
+  const indexed = intervalIndex(marks.filter((mark) => mark.ordered), cfi.compare);
+  return (value: string) => {
+    const hit = cfiBounds(value, cfi, scope === "vocab");
+    if (!hit) return false;
+    // Foliate orders whole vocab hits by start, then end on a tie.
+    const compare = scope === "vocab"
+      ? (point: unknown) => cfi.compare(point, hit.start) || cfi.compare(point, hit.end)
+      : cfi.compare;
+    if (hit.ordered && indexed(hit, compare)) return true;
+    return (hit.ordered ? fallback : marks).some((mark) => {
+      try {
+        return compare(mark.start, hit.start) <= 0 && compare(mark.end, hit.end) >= 0;
+      } catch {
+        return false;
+      }
+    });
+  };
 }
 
 export function cfiFallsWithin(hitCfi: string, location: string, cfi: CfiModule): boolean {
-  const hit = cfiBounds(hitCfi, cfi);
-  const bounds = cfiBounds(location, cfi);
-  return !!hit && !!bounds && containsHit(bounds, hit, cfi);
+  return cfiMatcher([location], "highlights", cfi)(hitCfi);
 }
 
-/**
- * Narrows the raw chapter-grouped result stream to hits that land inside one
- * of `scopeLocations` (highlight ranges for the "highlights" scope, vocab
- * CFIs for "vocab") — "book" scope is the identity. Chapters left with no
- * hits after filtering are dropped so the list only ever shows chapters that
- * actually have something under the active scope.
- */
+// Both readers append immutable chapter groups. Keep their filtered copies
+// only for this scope, so streaming another chapter never reparses old hits.
+function groupFilter(matches: (value: string) => boolean | null) {
+  const cache = new WeakMap<SearchChapterGroup, SearchChapterGroup>();
+  return (groups: readonly SearchChapterGroup[]) => groups.map((group) => {
+    let result = cache.get(group);
+    if (!result) {
+      result = { label: group.label, hits: group.hits.filter(({ cfi }) => matches(cfi)) };
+      cache.set(group, result);
+    }
+    return result;
+  }).filter((group) => group.hits.length > 0);
+}
+
+export function createSearchFilter(scope: BookSearchScope, locations: readonly string[], cfi: CfiModule | null) {
+  const textGroups = new WeakMap<SearchChapterGroup, boolean>();
+  function hasTextHits(group: SearchChapterGroup) {
+    const cached = textGroups.get(group);
+    if (cached !== undefined) return cached;
+    const result = group.hits.some((hit) => hit.cfi.startsWith("textloc:"));
+    textGroups.set(group, result);
+    return result;
+  }
+  let text: ReturnType<typeof groupFilter> | undefined;
+  let epub: ReturnType<typeof groupFilter> | undefined;
+  return (groups: SearchChapterGroup[]) => {
+    if (scope === "book") return groups;
+    if (!groups.length || !locations.length) return [];
+    if (groups.some(hasTextHits)) {
+      text ??= groupFilter(textMatcher(locations, scope));
+      return text(groups);
+    }
+    if (!cfi) return [];
+    epub ??= groupFilter(cfiMatcher(locations, scope, cfi));
+    return epub(groups);
+  };
+}
+
+export function filterTextGroupsByScope(
+  groups: readonly SearchChapterGroup[],
+  locations: readonly string[],
+  scope: Scoped = "vocab",
+): SearchChapterGroup[] {
+  if (!groups.length || !locations.length) return [];
+  return groupFilter(textMatcher(locations, scope))(groups);
+}
+
 export function filterGroupsByScope(
   groups: readonly SearchChapterGroup[],
   scope: BookSearchScope,
-  scopeLocations: readonly string[],
+  locations: readonly string[],
   cfi: CfiModule,
 ): SearchChapterGroup[] {
-  if (scope === "book") {
-    return groups.map((group) => ({ label: group.label, hits: [...group.hits] }));
-  }
-  if (!scopeLocations.length || !groups.length) return [];
-  const locations = scopeLocations.map((location) => cfiBounds(location, cfi)).filter((b) => b !== null);
-  return groups
-    .map((group) => ({
-      label: group.label,
-      hits: group.hits.filter(({ cfi: value }) => {
-        // Foliate orders whole ranges by start first. Only highlights require both endpoints.
-        const hit = scope === "highlights" ? cfiBounds(value, cfi) : { start: value, end: value };
-        return hit && locations.some((location) => containsHit(location, hit, cfi));
-      }),
-    }))
-    .filter((group) => group.hits.length > 0);
+  if (scope === "book") return groups.map(({ label, hits }) => ({ label, hits: [...hits] }));
+  if (!groups.length || !locations.length) return [];
+  return groupFilter(cfiMatcher(locations, scope, cfi))(groups);
 }
 
 /** Total hit count across every chapter group — the result-count line in the panel. */
