@@ -184,6 +184,8 @@ The router's pages, generated from `src/App.tsx`:
 <!-- map: src-tauri/src/sync (dirs, *.rs) -->
 | Path | What it owns |
 | --- | --- |
+| `merge/` | Reserved merge helpers for retained notes (`kept_notes.rs`), book sources (`book_source.rs`) and vocabulary clocks (`vocab_fields.rs`) |
+| `replay/` | Reserved for one-time sync reconciliation (`repair.rs`) |
 | `remote/` | The WebDAV transport (cloud drive) and the relay between iCloud and a drive |
 | `snapshot/` | Snapshots: write, compact, apply |
 | `transfer/` | Tests for export/import between devices |

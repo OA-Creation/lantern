@@ -236,6 +236,8 @@ User imports a book
 
 ### 5.2 Event schema
 
+The build advertises event schema **18** and snapshot schema **14**. Individual units still carry the requirements from `sync/compat.rs`. The temporary `SYNC_REPAIR_ENABLED` constant in `sync/mod.rs` reserves **19 / 15** together for changes to retained notes, book sources and vocabulary clocks. It stays off across all Cargo feature sets until the readers, writers and recovery paths can ship together. Tests can exercise compatibility decisions at either version pair without changing the build.
+
 Each event in the JSONL log is one line:
 
 ```jsonc

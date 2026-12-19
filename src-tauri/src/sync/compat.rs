@@ -52,13 +52,13 @@
 // build against it; the replay engine and the writers adopt it next.
 #![allow(dead_code)]
 
-use super::events::{is_ai_spoiler_guard_key, is_weave_style_key, EventBody, EVENT_SCHEMA_VERSION};
-use super::snapshot::{SnapshotState, TombstoneRow, SNAPSHOT_SCHEMA_VERSION};
+use super::events::{is_ai_spoiler_guard_key, is_weave_style_key, EventBody};
+use super::snapshot::{SnapshotState, TombstoneRow};
 
 /// Event reader version of this build.
-pub const READER_EVENT_VERSION: u32 = EVENT_SCHEMA_VERSION;
+pub const READER_EVENT_VERSION: u32 = ReaderVersions::CURRENT.event;
 /// Snapshot reader version of this build.
-pub const READER_SNAPSHOT_VERSION: u32 = SNAPSHOT_SCHEMA_VERSION;
+pub const READER_SNAPSHOT_VERSION: u32 = ReaderVersions::CURRENT.snapshot;
 
 /// Envelope key of `min_reader`, on event lines and snapshot headers.
 pub const MIN_READER_KEY: &str = "min_reader";
@@ -84,10 +84,23 @@ pub struct ReaderVersions {
 }
 
 impl ReaderVersions {
-    pub const CURRENT: Self = Self {
-        event: READER_EVENT_VERSION,
-        snapshot: READER_SNAPSHOT_VERSION,
-    };
+    /// Reserve both versions together. Tests can exercise either set of
+    /// compatibility decisions without changing another test's build.
+    pub(super) const fn for_sync_repair(enabled: bool) -> Self {
+        if enabled {
+            Self {
+                event: 19,
+                snapshot: 15,
+            }
+        } else {
+            Self {
+                event: 18,
+                snapshot: 14,
+            }
+        }
+    }
+
+    pub const CURRENT: Self = Self::for_sync_repair(super::SYNC_REPAIR_ENABLED);
 }
 
 /// What a reader needs to handle one unit.
