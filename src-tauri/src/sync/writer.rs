@@ -22,18 +22,10 @@
 //!
 //! 2. **Per-book progress throttle (opt-in).** `book.progress.set` fires
 //!    on every page turn — without coalescing the log would balloon during
-//!    a single reading session. `should_emit_progress(book_id)` returns
-//!    `true` at most once per 2-second window per book; callers (only
-//!    `update_reading_progress` today) gate the event push on it. SQL is
-//!    always written, so the local view stays current; peers see updates
-//!    roughly every 2 s.
-//!
-//!    The throttle is **deliberately not applied inside `with_tx`**.
-//!    Doing so would silently drop progress events synthesized by
-//!    semantic transitions like `mark_finished` if the user clicked
-//!    Finish within 2 s of the last page turn — peers would end up with
-//!    `status = finished` and stale progress. Keeping the throttle on
-//!    the noisy call site only is what makes that distinction safe.
+//!    a single reading session. Only reader saves opt into scheduling.
+//!    The first position goes out immediately. During the next two seconds
+//!    each save replaces the durable trailing position for that book.
+//!    Semantic changes such as finishing a book always publish immediately.
 //!
 //! Three modes:
 //!
@@ -85,7 +77,7 @@ use super::replay;
 /// Minimum gap between two `book.progress.set` events for the same book
 /// before the second one is allowed through. See the throttle discussion
 /// in the module docstring.
-const PROGRESS_THROTTLE_MS: i64 = 2_000;
+pub(super) const PROGRESS_THROTTLE_MS: i64 = 2_000;
 
 thread_local! {
     static MUTATION_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -165,8 +157,7 @@ pub struct SyncWriter {
     /// would be dropped after the SQL commit and peers would never see
     /// them. See module docstring for the three-mode model.
     should_queue: AtomicBool,
-    /// Per-book leading-edge throttle for `book.progress.set`. Key: book
-    /// id. Value: unix millis of the most recent event we let through.
+    /// Last immediate or scheduled publication time per book, in Unix ms.
     progress_throttle: Mutex<HashMap<String, i64>>,
     /// Process-local logical clock for mutations whose LWW state can be
     /// toggled more than once inside one wall-clock millisecond. Cross-device
@@ -773,29 +764,133 @@ impl SyncWriter {
         Ok(result)
     }
 
-    /// Per-book leading-edge throttle for `book.progress.set`. Returns
-    /// `true` if the caller should emit a progress event for `book_id`
-    /// now (and records the emission); `false` if we're inside the 2 s
-    /// window since the last allowed emit.
-    ///
-    /// Live in the call site, not inside `with_tx`, so semantic-
-    /// transition commands like `mark_finished` are never accidentally
-    /// throttled — see the throttle discussion in the module docstring.
+    /// A continuous burst gets one slot per window, without extending the
+    /// pending deadline every time a page turns.
+    pub(crate) fn progress_deadline(&self, book: &str) -> Option<i64> {
+        let mut slots = self.progress_throttle.lock().ok()?;
+        let now = crate::time::now_ms();
+        let slot = slots.entry(book.to_owned()).or_insert(0);
+        if *slot > now && *slot <= now + PROGRESS_THROTTLE_MS {
+            return Some(*slot);
+        }
+        if *slot <= now && now - *slot < PROGRESS_THROTTLE_MS {
+            *slot += PROGRESS_THROTTLE_MS;
+            return Some(*slot);
+        }
+        *slot = now;
+        None
+    }
+
+    #[cfg(test)]
     pub fn should_emit_progress(&self, book_id: &str) -> bool {
-        let now_ms = crate::time::now_ms();
-        let mut throttle = match self.progress_throttle.lock() {
-            // Poisoned mutex → fail open; never silently lose progress
-            // emits because of an unrelated panic in another command.
-            Err(_) => return true,
-            Ok(g) => g,
-        };
-        if let Some(last) = throttle.get(book_id).copied() {
-            if now_ms - last < PROGRESS_THROTTLE_MS {
-                return false;
+        self.progress_deadline(book_id).is_none()
+    }
+
+    pub(crate) fn defer_progress(
+        &self,
+        tx: &Transaction,
+        ts: i64,
+        due: i64,
+        book: &str,
+        body: &EventBody,
+    ) -> AppResult<()> {
+        if !self.should_queue.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // Only these local IDs use created_at as a deadline. A fresh ID
+        // prevents an in-flight append from deleting the replacement.
+        tx.execute(
+            "DELETE FROM _pending_publish WHERE id GLOB 'progress:*'
+             AND created_at = ?1 AND json_extract(body_json, '$.payload.book') = ?2",
+            params![due, book],
+        )?;
+        tx.execute(
+            "INSERT INTO _pending_publish (id, ts, body_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                format!("progress:{}", uuid::Uuid::new_v4()),
+                ts,
+                serde_json::to_string(body).map_err(|e| AppError::Other(e.to_string()))?,
+                due
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn flush_progress(&self, db: &Db) -> AppResult<()> {
+        let _mutation = self.mutation_guard()?;
+        if !self.should_queue.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        release_progress(db)?;
+        let log = self
+            .log
+            .lock()
+            .map_err(|e| AppError::Other(e.to_string()))?
+            .clone();
+        if let Some(log) = log {
+            // A cloud failure must not block quitting after SQLite committed.
+            let published = replay::flush_outbox(db, &log).unwrap_or_else(|e| {
+                log::warn!("sync: progress remains queued after flush failed: {e}");
+                0
+            });
+            if published > 0 {
+                let hook = self
+                    .on_published
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
             }
         }
-        throttle.insert(book_id.to_string(), now_ms);
-        true
+        Ok(())
+    }
+}
+
+pub(crate) fn release_progress(db: &Db) -> AppResult<()> {
+    let conn = db.conn.lock().map_err(|e| AppError::Other(e.to_string()))?;
+    conn.execute(
+        "UPDATE _pending_publish SET created_at = 0 WHERE id GLOB 'progress:*' AND created_at > 0",
+        [],
+    )?;
+    Ok(())
+}
+
+fn wait_for_flush(
+    rx: &mpsc::Receiver<()>,
+    db: &Db,
+    gate: &crate::lifecycle::SuspensionGate,
+) -> bool {
+    let due: Option<i64> = {
+        let _permit = gate.permit();
+        db.reader()
+            .query_row(
+                "SELECT MIN(created_at) FROM _pending_publish WHERE id GLOB 'progress:*'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|e| {
+                log::warn!("sync: reading progress deadline failed: {e}");
+                Some(0)
+            })
+    };
+    match due {
+        None => rx.recv().is_ok(),
+        Some(at) => {
+            let delay = at.saturating_sub(crate::time::now_ms());
+            // A failed append leaves an overdue row. Back off before retrying.
+            let ms = if delay <= 0 {
+                PROGRESS_THROTTLE_MS
+            } else {
+                delay.min(PROGRESS_THROTTLE_MS)
+            };
+            !matches!(
+                rx.recv_timeout(std::time::Duration::from_millis(ms as u64)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            )
+        }
     }
 }
 
@@ -848,7 +943,7 @@ fn run_flush_worker(
     // can land cleanly between batches instead of waiting out a large upload
     // and its compactions. Signals are not lost while parked — they stay in
     // `rx`, and any undrained rows stay in `_pending_publish`.
-    while rx.recv().is_ok() {
+    while wait_for_flush(&rx, &db, gate) {
         let coalesced = {
             let mut n = 0usize;
             while rx.try_recv().is_ok() {

@@ -831,6 +831,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::reader_exit::reader_exit_register,
+            commands::reader_exit::flush_reader_progress,
             commands::reader_exit::reader_exit_ack,
             commands::reader_exit::reader_close_saved,
             // App lifecycle

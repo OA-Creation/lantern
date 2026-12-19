@@ -2709,8 +2709,7 @@ fn promotion_is_published_even_when_the_progress_event_is_throttled() {
     insert_book_with_ts(&db, "b1", "unread", 1000);
     let sync = SyncWriter::new("dev-A".into());
     sync.set_should_queue(true);
-    // Consume this book's throttle window, so the progress event inside the
-    // call below is suppressed while the status transition still owes an event.
+    // The promotion is immediate even when the progress row is deferred.
     assert!(sync.should_emit_progress("b1"));
 
     do_update_reading_progress("b1", 3, Some("epubcfi(/6/4!)"), &db, &sync).unwrap();
@@ -2719,8 +2718,8 @@ fn promotion_is_published_even_when_the_progress_event_is_throttled() {
     let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
     assert_eq!(
         kinds,
-        vec!["book.status.set"],
-        "the progress event is throttled away; the promotion is not"
+        vec!["book.status.set", "book.progress.set"],
+        "the promotion is immediate and the trailing position is durable"
     );
     assert_eq!(stored_status(&db, "b1"), "reading");
 }
@@ -3413,4 +3412,96 @@ fn calibre_mobi_and_azw3_import_with_their_own_title_author_and_cover() {
         assert_eq!(book.author, expected.author, "{name}");
         assert!(book.has_cover, "{name}: the cover is stored");
     }
+}
+
+#[test]
+fn rapid_progress_saves_publish_the_exit_cfi_to_a_peer() {
+    let (dir, db) = setup();
+    let (_peer_dir, peer) = setup();
+    for device in [&db, &peer] {
+        insert_book_with_ts(device, "b1", "reading", 1000);
+    }
+    let sync = SyncWriter::new("dev-A".into());
+    sync.set_should_queue(true);
+    do_update_reading_progress("b1", 10, Some("epubcfi(/6/4!)"), &db, &sync).unwrap();
+    let exit = "epubcfi(/6/40!)";
+    do_update_reading_progress("b1", 70, Some(exit), &db, &sync).unwrap();
+    drop(sync);
+    drop(db);
+
+    let db = Db::init(dir.path()).unwrap();
+    let (sync, log) = progress_log(dir.path());
+    sync.flush_progress(&db).unwrap();
+    let conn = peer.conn.lock().unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    for event in log.read_all().unwrap() {
+        crate::sync::merge::apply_event(&tx, &event).unwrap();
+    }
+    let position: (i32, String) = tx
+        .query_row(
+            "SELECT progress, current_cfi FROM books WHERE id = 'b1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(position, (70, exit.into()));
+}
+
+fn progress_log(root: &Path) -> (SyncWriter, std::sync::Arc<crate::sync::log::EventLog>) {
+    let sync = SyncWriter::new("dev-A".into());
+    let log = std::sync::Arc::new(
+        crate::sync::log::EventLog::open(&root.join("logs/dev-A.jsonl"), "dev-A", false).unwrap(),
+    );
+    sync.set_should_queue(true);
+    sync.set_log(Some(log.clone()));
+    (sync, log)
+}
+
+#[test]
+fn trailing_progress_wakes_the_worker_and_does_not_delay_unrelated_events() {
+    let (dir, db) = setup();
+    let (sync, log) = progress_log(dir.path());
+    insert_book_with_ts(&db, "b1", "reading", 1000);
+    insert_book_with_ts(&db, "b2", "unread", 1000);
+    for progress in 1..=10 {
+        do_update_reading_progress("b1", progress, Some("latest"), &db, &sync).unwrap();
+    }
+    do_update_reading_progress("b2", 30, None, &db, &sync).unwrap();
+    assert_eq!(crate::sync::replay::flush_outbox(&db, &log).unwrap(), 3);
+    assert!(log.read_all().unwrap().iter().any(|event| matches!(
+        &event.body, EventBody::BookStatusSet { book, .. } if book == "b2"
+    )));
+    let rows = queued_events(&db);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1["progress"], 10);
+    let (tx, rx) = std::sync::mpsc::channel();
+    sync.set_on_published(Some(std::sync::Arc::new(move || {
+        let _ = tx.send(());
+    })));
+    sync.spawn_flush_worker(db.clone(), log.clone());
+    rx.recv_timeout(std::time::Duration::from_secs(6)).unwrap();
+    assert!(queued_events(&db).is_empty());
+    assert_eq!(log.read_all().unwrap().len(), 4);
+}
+
+#[test]
+fn progress_is_released_before_background_compaction() {
+    let (dir, db) = setup();
+    let (sync, log) = progress_log(dir.path());
+    insert_book_with_ts(&db, "b1", "reading", 1000);
+    let body = EventBody::BookProgressSet {
+        book: "b1".into(),
+        progress: 1,
+        cfi: None,
+    };
+    log.append_batch(
+        vec![body; crate::sync::snapshot::COMPACT_LOG_EVENT_THRESHOLD + 1],
+        1001,
+    )
+    .unwrap();
+    assert!(sync.should_emit_progress("b1"));
+    do_update_reading_progress("b1", 40, Some("latest"), &db, &sync).unwrap();
+    let engine = crate::sync::replay::ReplayEngine::new(dir.path().into(), "dev-A".into(), log);
+    assert_eq!(engine.tick(&db).unwrap().outbox_flushed, 1);
+    assert!(queued_events(&db).is_empty());
 }
