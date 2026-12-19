@@ -2393,6 +2393,8 @@
   "settings.transfer.block.mergedTooLarge": "Merged, the reading data would pass the 64 MB sync limit and every device would stop uploading, so nothing was imported. Clear out content you don't need on either device first.",
   "settings.transfer.block.mergedTooLargeLocal": "Merged, the reading data would pass the 64 MB limit, and this device could then neither turn on sync nor export, so nothing was imported. Clear out content you don't need on either device first.",
   "settings.transfer.error.invalid": "This isn't a Lantern export, or the file is damaged.",
+  "settings.transfer.error.withoutBooks": "This export is too large or contains too many files. Turn off “Include book files when exporting” and try again.",
+  "settings.transfer.error.archiveLimit": "This export is too large or contains too many files to import on another device.",
   "settings.transfer.error.tooLarge": "The reading data is over the 64 MB limit and can't be exported or imported.",
   "settings.transfer.error.syncFolder": "The sync folder can't be reached right now. Try again in a moment.",
   "settings.transfer.error.unknown": "That didn't finish. Please try again.",

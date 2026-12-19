@@ -2393,6 +2393,8 @@
   "settings.transfer.block.mergedTooLarge": "合并后阅读数据会超过 64 MB 的同步上限，所有设备都会停止上传，所以没有导入。可以先在这台或那台设备上清理不需要的内容。",
   "settings.transfer.block.mergedTooLargeLocal": "合并后阅读数据会超过 64 MB 的上限，之后这台设备就开不了同步、也导不出，所以没有导入。可以先在这台或那台设备上清理不需要的内容。",
   "settings.transfer.error.invalid": "这不是 Lantern 导出的文件，或者文件已损坏。",
+  "settings.transfer.error.withoutBooks": "导出的内容太大或文件太多。请关闭“导出时带上书的文件”后再试。",
+  "settings.transfer.error.archiveLimit": "导出的内容太大或文件太多，无法在其他设备上导入。",
   "settings.transfer.error.tooLarge": "阅读数据超过 64 MB 的上限，无法导出或导入。",
   "settings.transfer.error.syncFolder": "同步文件夹暂时打不开，请稍后再试。",
   "settings.transfer.error.unknown": "没有完成，请再试一次。",

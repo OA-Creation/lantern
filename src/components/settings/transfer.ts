@@ -91,6 +91,8 @@ export function transferErrorKey(error: unknown, syncOn = true): string {
   }
   const blocked = /TRANSFER_IMPORT_BLOCKED:([A-Z_]+)/.exec(message);
   if (blocked) return blockKey(blockFromCode(blocked[1]), syncOn);
+  if (message.includes("TRANSFER_EXPORT_ARCHIVE_LIMIT_WITH_BOOKS")) return "settings.transfer.error.withoutBooks";
+  if (message.includes("TRANSFER_EXPORT_ARCHIVE_LIMIT")) return "settings.transfer.error.archiveLimit";
   if (message.includes("TOO_LARGE")) return "settings.transfer.error.tooLarge";
   if (message.includes("SYNC_FOLDER_NOT_WRITABLE")) return "settings.transfer.error.syncFolder";
   return "settings.transfer.error.unknown";

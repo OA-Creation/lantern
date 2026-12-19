@@ -1312,3 +1312,59 @@ fn review_xchan_one_unreadable_import_does_not_stop_the_others_from_being_carrie
         "the second import was not carried"
     );
 }
+
+thread_local! {
+    pub(super) static ARCHIVE_LIMITS: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn export_respects_import_limits_including_manifest_and_preserves_destination() {
+    let w = world();
+    let dev = standalone(W, w.dir("w"));
+    book_with_files(&dev, 1000, "w1");
+    font(&dev, 1001);
+    book_with_files(&dev, 1002, "w2");
+    let dest = dev.export_to(&w.dir("out"), true);
+    let mut zip = zip::ZipArchive::new(fs::File::open(&dest).unwrap()).unwrap();
+    let count = zip.len();
+    let bytes = (0..count)
+        .map(|i| zip.by_index_raw(i).unwrap().size())
+        .sum::<u64>();
+    drop(zip);
+    let write = || {
+        export(
+            &dev.db,
+            &dev.local,
+            &Source {
+                device: W,
+                device_name: "Test PC",
+                platform: "windows",
+                app_version: "9.9.9",
+            },
+            &dest,
+            ExportOptions {
+                include_books: true,
+            },
+        )
+    };
+    for (entries, size, reason) in [
+        (count, bytes - 1, "too_large"),
+        (count - 1, bytes, "too_many_entries"),
+    ] {
+        ARCHIVE_LIMITS.set(Some((entries, size)));
+        assert!(open_archive(&dest)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(reason));
+        let original = fs::read(&dest).unwrap();
+        let result = write();
+        ARCHIVE_LIMITS.set(None);
+        assert!(result.is_err(), "export exceeded import limit {reason}");
+        assert_eq!(fs::read(&dest).unwrap(), original);
+    }
+    ARCHIVE_LIMITS.set(Some((count, bytes)));
+    write().unwrap();
+    open_archive(&dest).unwrap();
+    ARCHIVE_LIMITS.set(None);
+}
