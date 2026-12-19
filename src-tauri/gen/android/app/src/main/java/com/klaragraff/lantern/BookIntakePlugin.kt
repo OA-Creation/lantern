@@ -9,6 +9,7 @@ import android.os.Build
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.activity.result.ActivityResult
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import app.tauri.Logger
 import app.tauri.annotation.ActivityCallback
@@ -47,7 +48,8 @@ object BookIntakeIntents {
     notify?.invoke()
   }
 
-  internal fun drain(): List<Intent> = synchronized(this) {
+  internal fun drain(onOffer: () -> Unit): List<Intent> = synchronized(this) {
+    if (listener !== onOffer) return emptyList()
     val out = queue.toList()
     queue.clear()
     out
@@ -55,6 +57,12 @@ object BookIntakeIntents {
 
   internal fun listen(onOffer: () -> Unit) {
     synchronized(this) { listener = onOffer }
+  }
+
+  internal fun stopListening(onOffer: () -> Unit) {
+    synchronized(this) {
+      if (listener === onOffer) listener = null
+    }
   }
 }
 
@@ -83,6 +91,7 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
   private val lock = Any()
   private var handler: Channel? = null
   private val pending = mutableListOf<Uri>()
+  private val onOffer = ::takeOffered
 
   init {
     // Copies left by an earlier process that died mid-import. Nothing has been
@@ -217,15 +226,24 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
    */
   @Command
   fun setOpenHandler(invoke: Invoke) {
+    if (activity.isDestroyed) {
+      invoke.reject("Book intake activity was destroyed")
+      return
+    }
     val args = invoke.parseArgs(OpenHandlerArgs::class.java)
     synchronized(lock) { handler = args.handler }
     invoke.resolve()
-    BookIntakeIntents.listen { takeOffered() }
+    BookIntakeIntents.listen(onOffer)
     takeOffered()
   }
 
+  override fun onDestroy(activity: AppCompatActivity) {
+    // Tauri broadcasts destruction to all registered plugins.
+    if (activity === this.activity) BookIntakeIntents.stopListening(onOffer)
+  }
+
   private fun takeOffered() {
-    val uris = BookIntakeIntents.drain().flatMap { urisOf(it) }
+    val uris = BookIntakeIntents.drain(onOffer).flatMap { urisOf(it) }
     if (uris.isEmpty()) return
     synchronized(lock) { pending.addAll(uris) }
     deliverPending()
