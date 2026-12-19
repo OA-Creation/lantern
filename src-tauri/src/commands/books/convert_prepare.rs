@@ -610,7 +610,8 @@ fn run_with_cache<R: tauri::Runtime>(
 
     // A usable artifact already on disk (e.g. interrupted after write, before
     // the DB flip) short-circuits to ready.
-    if usable_artifact(&dest) && publish()? {
+    let cache_hit = usable_artifact(&dest);
+    if cache_hit && publish()? {
         cleanup_obsolete_converted_documents(&local_dir.0, book_id, &dest);
         emit_conversion_changed(app, book_id, "ready");
         crate::ai::grounding::index::schedule_index(
@@ -627,6 +628,11 @@ fn run_with_cache<R: tauri::Runtime>(
         return Ok(());
     }
 
+    // Publication lost to replay. The cached file may still serve an open
+    // reader, so do not fall through to conversion or sidecar cleanup.
+    if keyed && cache_hit {
+        return Ok(());
+    }
     let Some(source_file_path) = source.file_path.as_deref() else {
         if update("failed", Some("SOURCE_MISSING"))? {
             emit_conversion_changed(app, book_id, "failed");
@@ -671,10 +677,22 @@ fn run_with_cache<R: tauri::Runtime>(
 
     // Convert into a temp sidecar, then atomically promote to the final path so
     // a crash never leaves a half-written EPUB where a `ready` row points.
-    let tmp = converted_temporary_path(&dest)?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let setup = || -> AppResult<PathBuf> {
+        let tmp = converted_temporary_path(&dest)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(tmp)
+    };
+    let tmp = match setup() {
+        Err(error) if keyed => {
+            if update("failed", Some(&error.to_string()))? {
+                emit_conversion_changed(app, book_id, "failed");
+            }
+            return Ok(());
+        }
+        result => result?,
+    };
     let _ = fs::remove_file(&tmp);
     let source_format = source.format.as_deref().unwrap_or("");
     let result = converter
@@ -814,7 +832,71 @@ fn schedule_pending_book_conversions_with<R: tauri::Runtime, C: Converter + Clon
     }
 }
 
+// Run before any reader or conversion starts. Never sweep a live book
+// directory during replacement: range requests can outlive the SQL row.
+fn sweep_retired_editions(db: &Db) -> AppResult<()> {
+    let local = db.local_data_dir()?;
+    let mut keep = std::collections::HashSet::new();
+    {
+        let conn = db.reader();
+        let mut statement = conn.prepare(&format!(
+            "SELECT {} FROM books WHERE {CONVERSION_PREDICATE}",
+            query::BOOK_COLUMNS
+        ))?;
+        for book in statement.query_map([], |row| query::row_to_book(row, None))? {
+            if let Some(path) = edition_path(&local, &book?) {
+                keep.insert(path);
+            }
+        }
+    }
+    for dir in fs::read_dir(local.join("prepared"))?.flatten() {
+        let name = dir.file_name();
+        let Some(key) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".converted"))
+        else {
+            continue;
+        };
+        if key.len() != 64
+            || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !dir.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let final_name = name
+                .strip_prefix('.')
+                .and_then(|s| s.strip_suffix(".tmp.epub"))
+                .unwrap_or(name);
+            let Some((digest, version)) = final_name
+                .strip_suffix(".epub")
+                .and_then(|s| s.split_once(".v"))
+            else {
+                continue;
+            };
+            if digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                && version.parse::<u32>().is_ok()
+                && !keep.contains(&path)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let _ = fs::remove_dir(dir.path());
+    }
+    Ok(())
+}
+
 pub fn resume_interrupted_book_conversions<R: tauri::Runtime>(app: AppHandle<R>) {
+    if crate::sync::SYNC_REPAIR_ENABLED {
+        let _ = sweep_retired_editions(&app.state::<Db>());
+    }
     schedule_pending_book_conversions_with(app, true, production_converter());
 }
 
@@ -2004,5 +2086,140 @@ mod tests {
         assert_eq!(book.preparation_state, "ready");
         let path = reader_artifact(dir.path(), &book, true).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"new job");
+    }
+
+    #[test]
+    fn replaced_epub_remains_range_readable_until_startup() {
+        use std::io::{Seek, SeekFrom};
+        let (dir, db) = setup();
+        let id = "range";
+        insert_conversion_book(&db, id, "ready", &"ab".repeat(32));
+        let old = edition_path(dir.path(), &query_book(&db, id).unwrap()).unwrap();
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        let mut file = fs::File::create(&old).unwrap();
+        file.seek(SeekFrom::Start(8 * 1024 * 1024)).unwrap();
+        file.write_all(b"last chapter").unwrap();
+        drop(file);
+        let partial = converted_temporary_path(&old).unwrap();
+        fs::write(&partial, b"still running").unwrap();
+        let mut open_reader = fs::File::open(&old).unwrap();
+        let staged = dir.path().join("replacement.mobi");
+        fs::write(&staged, b"replacement source").unwrap();
+        let updated = import::do_replace_existing_book(
+            id,
+            &staged,
+            format::ImportFormat::Mobi,
+            source_sha256(&staged).unwrap(),
+            &db,
+            &SyncWriter::new("dev-A".into()),
+        )
+        .unwrap();
+        let current = edition_path(dir.path(), &updated).unwrap();
+        assert_ne!(current, old);
+        assert!(
+            old.is_file(),
+            "open reader must still be able to request ranges"
+        );
+        open_reader.seek(SeekFrom::Start(8 * 1024 * 1024)).unwrap();
+        let mut chapter = String::new();
+        open_reader.read_to_string(&mut chapter).unwrap();
+        assert_eq!(chapter, "last chapter");
+        drop(open_reader);
+        fs::write(&current, b"replacement").unwrap();
+        let mut reader = fs::File::open(&old).unwrap();
+        reader.seek(SeekFrom::Start(8 * 1024 * 1024)).unwrap();
+        let mut tail = String::new();
+        reader.read_to_string(&mut tail).unwrap();
+        assert_eq!(tail, "last chapter");
+        assert!(partial.is_file());
+        drop(reader);
+        let unrelated = current.with_file_name("unrelated.epub");
+        fs::write(&unrelated, b"keep").unwrap();
+        sweep_retired_editions(&db).unwrap();
+        assert!(unrelated.is_file());
+        assert!(!old.exists());
+        assert!(!partial.exists());
+        assert_eq!(fs::read(current).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn cache_directory_failure_is_retryable_without_restart() {
+        let (dir, db) = setup();
+        let (app, jobs, events) = mock_conversion_app(&db, 1);
+        let id = "blocked";
+        write_source_blob(dir.path(), id);
+        let hash = source_sha256(&dir.path().join("books/blocked.azw3")).unwrap();
+        insert_conversion_book(&db, id, "pending", &hash);
+        let cache = edition_dir(dir.path(), id);
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(&cache, b"file in the way").unwrap();
+        let run =
+            || run_with_cache(app.handle(), id, &FakeConverter { bytes: vec![1] }, true).unwrap();
+        run();
+        let (state, error) = book_prep_state(&db, id);
+        assert_eq!(state, "failed");
+        assert!(error.is_some());
+        assert_eq!(events.lock().unwrap().last().unwrap().1, "failed");
+        fs::remove_file(cache).unwrap();
+        assert!(transition_conversion_state(&db, id, "failed", "pending", None).unwrap());
+        run();
+        jobs.wait_idle();
+        assert_eq!(book_prep_state(&db, id), ("ready".into(), None));
+    }
+
+    #[test]
+    fn lost_cache_hit_leaves_the_open_epub_and_sidecar_alone() {
+        use tauri::Listener;
+        let (dir, db) = setup();
+        let (app, jobs, _) = mock_conversion_app(&db, 1);
+        let id = "cache-hit";
+        write_source_blob(dir.path(), id);
+        let hash = source_sha256(&dir.path().join("books/cache-hit.azw3")).unwrap();
+        insert_conversion_book(&db, id, "pending", &hash);
+        let dest = edition_path(dir.path(), &query_book(&db, id).unwrap()).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"open edition").unwrap();
+        let tmp = converted_temporary_path(&dest).unwrap();
+        fs::write(&tmp, b"untouched").unwrap();
+        crate::ai::grounding::index::guard_source_changes(&db.conn.lock().unwrap()).unwrap();
+        let replay = db.clone();
+        app.once("book-preparation-changed", move |_| {
+            let mut conn = replay.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            let event = crate::sync::events::Event {
+                id: ulid::Ulid::new().to_string(),
+                ts: crate::time::now_ms() + 1,
+                device: "dev-B".into(),
+                v: crate::sync::events::EVENT_SCHEMA_VERSION,
+                body: EventBody::BookMetadataSet {
+                    book: id.into(),
+                    field: "file_path".into(),
+                    value: serde_json::json!("books/b.mobi"),
+                },
+                extra: serde_json::Map::new(),
+            };
+            merge::apply_event(&tx, &event).unwrap();
+            tx.commit().unwrap();
+        });
+        run_with_cache(
+            app.handle(),
+            id,
+            &FakeConverter {
+                bytes: b"stale".to_vec(),
+            },
+            true,
+        )
+        .unwrap();
+        jobs.wait_idle();
+        assert_eq!(fs::read(dest).unwrap(), b"open edition");
+        assert_eq!(fs::read(tmp).unwrap(), b"untouched");
+        assert_eq!(book_prep_state(&db, id), ("pending".into(), None));
+        run_with_cache(app.handle(), id, &FakeConverter { bytes: vec![1] }, true).unwrap();
+        assert_eq!(book_prep_state(&db, id).0, "failed");
+        assert!(
+            !query::probe_with_cache(&db, id, None, query::Probe::Stat, None, true)
+                .unwrap()
+                .available
+        );
     }
 }

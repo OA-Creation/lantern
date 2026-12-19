@@ -1073,6 +1073,11 @@ pub async fn ensure_embeddings(
         .map(|(_, item)| item)
         .collect();
     for batch in pending.chunks(EMBEDDING_BATCH_SIZE) {
+        if super::index::repair_enabled()
+            && super::index::ready_source_sha256(db, book_id)?.as_ref() != Some(&source_sha256)
+        {
+            return Ok(());
+        }
         let input = batch.iter().map(|item| item.input().to_string()).collect();
         let vectors = embeddings(source, input, true).await?;
         let mut conn = db
