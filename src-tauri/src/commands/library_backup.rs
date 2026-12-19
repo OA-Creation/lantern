@@ -5,7 +5,7 @@
 //! have no other copy of their reading data.
 //!
 //! **Copy only, never delete.** A file already in the backup with the same
-//! size is skipped, and nothing in the backup is ever removed — a book deleted
+//! size is skipped (OCR PDFs also need a matching hash). A book deleted
 //! from the library keeps its copy there. The one exception is the data
 //! snapshots: one per day in `data/`, the newest [`SNAPSHOTS_KEPT`] kept.
 //! API keys are never in a snapshot: they live in `secrets.db`, which is not
@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::commands::ocr::assets;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::sync::validation::resolve_blob_path;
@@ -111,12 +112,21 @@ pub(crate) struct RunOutcome {
     pub copied: u64,
     pub books_backed_up: u64,
     pub books_unavailable: u64,
+    pub ocr_unavailable: u64,
     pub cancelled: bool,
 }
 
 enum Source {
     File(PathBuf),
-    CoverBlob { book_id: String, len: u64 },
+    OcrPdf {
+        path: PathBuf,
+        len: u64,
+        sha256: String,
+    },
+    CoverBlob {
+        book_id: String,
+        len: u64,
+    },
 }
 
 struct Item {
@@ -230,6 +240,21 @@ fn plan(conn: &Connection, data_dir: &Path) -> AppResult<Vec<BookPlan>> {
         rows
     };
 
+    let mut ocr_by_book = BTreeMap::new();
+    for asset in assets::published_ocr_assets(conn)? {
+        ocr_by_book
+            .entry(asset.book_id)
+            .or_insert_with(Vec::new)
+            .push(Item {
+                source: Source::OcrPdf {
+                    path: data_dir.join(&asset.relative_path),
+                    len: asset.byte_size as u64,
+                    sha256: asset.content_sha256,
+                },
+                relative: asset.relative_path,
+                essential: false,
+            });
+    }
     let mut books = Vec::with_capacity(rows.len());
     for (id, title, author, file_path, source_path, cover_path, cover_len) in rows {
         let mut items = Vec::new();
@@ -268,6 +293,9 @@ fn plan(conn: &Connection, data_dir: &Path) -> AppResult<Vec<BookPlan>> {
             } else if add_file(cover, false).is_err() {
                 log::warn!("library_backup: skipping invalid cover path for {id}");
             }
+        }
+        if let Some(pdfs) = ocr_by_book.remove(&id) {
+            items.extend(pdfs);
         }
         books.push(BookPlan {
             id,
@@ -316,7 +344,7 @@ fn source_len(source: &Source) -> io::Result<u64> {
                 Err(io::ErrorKind::NotFound.into())
             }
         }
-        Source::CoverBlob { len, .. } => Ok(*len),
+        Source::CoverBlob { len, .. } | Source::OcrPdf { len, .. } => Ok(*len),
     }
 }
 
@@ -324,13 +352,37 @@ fn already_backed_up(dest: &Path, len: u64) -> bool {
     fs::metadata(dest).is_ok_and(|metadata| metadata.is_file() && metadata.len() == len)
 }
 
+fn verified_ocr_file(path: &Path, len: u64, sha256: &str) -> bool {
+    already_backed_up(path, len)
+        && crate::commands::books::source_sha256(path)
+            .is_ok_and(|actual| actual.eq_ignore_ascii_case(sha256))
+}
+
+/// Check the bytes in the temporary file before they can replace any copy.
+fn copy_ocr_pdf(path: &Path, dest: &Path, len: u64, sha256: &str) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    write_into(dest, |file| {
+        copy_file_contents(path, file)?;
+        file.rewind()?;
+        let mut hash = Sha256::new();
+        if io::copy(file, &mut hash)? != len
+            || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(sha256)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })
+}
+
 /// Write through a temporary file in the destination folder and rename it into
 /// place, so an unplugged disk or a cancelled run never leaves a half-written
 /// file that a later run would mistake for a finished one.
 fn copy_into(conn: &Connection, source: &Source, dest: &Path) -> io::Result<()> {
-    write_into(dest, |file| match source {
-        Source::File(path) => copy_file_contents(path, file),
-        Source::CoverBlob { book_id, .. } => {
+    match source {
+        Source::File(path) => write_into(dest, |file| copy_file_contents(path, file)),
+        Source::OcrPdf { path, len, sha256 } => copy_ocr_pdf(path, dest, *len, sha256),
+        Source::CoverBlob { book_id, .. } => write_into(dest, |file| {
             let bytes: Vec<u8> = conn
                 .query_row(
                     "SELECT cover_data FROM books WHERE id = ?1",
@@ -339,8 +391,8 @@ fn copy_into(conn: &Connection, source: &Source, dest: &Path) -> io::Result<()> 
                 )
                 .map_err(|_| io::Error::from(io::ErrorKind::NotFound))?;
             file.write_all(&bytes)
-        }
-    })
+        }),
+    }
 }
 
 fn copy_file_contents(path: &Path, file: &mut fs::File) -> io::Result<()> {
@@ -477,7 +529,11 @@ pub(crate) fn run_backup(
         if let Some(index) = index.filter(|_| item.essential) {
             required.push((index, dest.clone(), len));
         }
-        if !already_backed_up(&dest, len) {
+        let existing = match &item.source {
+            Source::OcrPdf { sha256, .. } => verified_ocr_file(&dest, len, sha256),
+            _ => already_backed_up(&dest, len),
+        };
+        if !existing {
             todo.push((index, item, dest));
         }
     }
@@ -500,6 +556,15 @@ pub(crate) fn run_backup(
             // The book was deleted or evicted between planning and copying.
             Err(error) if error.kind() == io::ErrorKind::NotFound && !dest_root.is_dir() => {
                 return Err(AppError::Other(FOLDER_OFFLINE.to_string()));
+            }
+            Err(error)
+                if matches!(item.source, Source::OcrPdf { .. })
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+            {
+                outcome.ocr_unavailable += 1;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if let Some(index) = index {
@@ -747,10 +812,9 @@ pub(crate) fn preview_restore(dest_root: &Path) -> AppResult<RestorePreview> {
     })
 }
 
-/// Copy the book files, covers and fonts the snapshot names into the library,
+/// Copy the book files, published OCR PDFs, covers and fonts into the library,
 /// leaving any file the library already has as it is.
-fn restore_files(data_dir: &Path, dest_root: &Path, snapshot: &Path) -> AppResult<u64> {
-    let conn = open_snapshot(snapshot)?;
+fn restore_files(data_dir: &Path, dest_root: &Path, conn: &Connection) -> AppResult<u64> {
     let mut relatives: Vec<String> = Vec::new();
     {
         let mut statement =
@@ -772,8 +836,6 @@ fn restore_files(data_dir: &Path, dest_root: &Path, snapshot: &Path) -> AppResul
             relatives.push(format!("imported-fonts/{}", name?));
         }
     }
-    drop(conn);
-
     let mut copied = 0;
     for relative in relatives {
         let (Ok(from), Ok(to)) = (
@@ -788,12 +850,61 @@ fn restore_files(data_dir: &Path, dest_root: &Path, snapshot: &Path) -> AppResul
         write_into(&to, |file| copy_file_contents(&from, file)).map_err(write_failed)?;
         copied += 1;
     }
+    // Verification belongs to this device. A same-size file alone is not
+    // enough to trust the flag saved by the machine that made the backup.
+    if conn.table_exists(None, c"book_asset_local_state")? {
+        conn.execute("DELETE FROM book_asset_local_state", [])?;
+    }
+    for asset in assets::published_ocr_assets(conn)? {
+        let from = dest_root.join(&asset.relative_path);
+        let to = data_dir.join(&asset.relative_path);
+        let len = asset.byte_size as u64;
+        let hash = &asset.content_sha256;
+        let verified = if to.try_exists()? {
+            verified_ocr_file(&to, len, hash)
+        } else if !from.is_file() {
+            assets::set_local_state(conn, &asset.id, "remote_only", None, None, now_ms())?;
+            continue;
+        } else {
+            match copy_ocr_pdf(&from, &to, len, hash) {
+                Ok(()) => {
+                    copied += 1;
+                    true
+                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => false,
+                Err(error) => return Err(write_failed(error)),
+            }
+        };
+        let now = now_ms();
+        if verified {
+            assets::set_local_state(conn, &asset.id, "available_verified", Some(now), None, now)?;
+        } else {
+            log::warn!(
+                "library_restore: OCR file failed verification for {}",
+                asset.id
+            );
+            assets::set_local_state(
+                conn,
+                &asset.id,
+                "corrupt",
+                None,
+                Some("SYNC_BOOK_ASSET_HASH_MISMATCH"),
+                now,
+            )?;
+        }
+    }
     Ok(copied)
 }
 
 /// Copy the snapshot beside the live database, check it end to end, and leave
 /// it for `crate::restore` to swap in on the next launch.
-fn stage_snapshot(local_dir: &Path, snapshot: &Path, destination: Option<&Db>) -> AppResult<()> {
+fn stage_snapshot(
+    local_dir: &Path,
+    data_dir: &Path,
+    dest_root: &Path,
+    snapshot: &Path,
+    destination: Option<&Db>,
+) -> AppResult<()> {
     let staged = crate::restore::staged_path(local_dir);
     let temporary = local_dir.join(format!("{}.tmp", crate::restore::STAGED_FILE));
     let result = (|| -> AppResult<()> {
@@ -803,6 +914,8 @@ fn stage_snapshot(local_dir: &Path, snapshot: &Path, destination: Option<&Db>) -
         if check != "ok" {
             return Err(AppError::Other(RESTORE_DAMAGED.to_string()));
         }
+        let copied = restore_files(data_dir, dest_root, &conn)?;
+        log::info!("library_restore: copied {copied} files back");
         // Only this machine's settings may enable automatic writes or choose
         // their destination. Startup recovery has no readable local Db.
         conn.execute("DELETE FROM settings WHERE key GLOB 'library_backup_*'", [])?;
@@ -887,9 +1000,7 @@ fn prepare_restore_impl(
         Ok(Inspected::TooNew) => return Err(AppError::Other(RESTORE_TOO_NEW.to_string())),
         Err(_) => return Err(AppError::Other(RESTORE_DAMAGED.to_string())),
     }
-    let copied = restore_files(data_dir, dest_root, &snapshot)?;
-    log::info!("library_restore: copied {copied} files back from {name}");
-    stage_snapshot(local_dir, &snapshot, destination)
+    stage_snapshot(local_dir, data_dir, dest_root, &snapshot, destination)
 }
 
 fn now_ms() -> i64 {
@@ -974,10 +1085,11 @@ fn start<R: Runtime>(app: &AppHandle<R>) -> AppResult<()> {
                         log::warn!("library_backup: failed to record outcome: {error}");
                     }
                     log::info!(
-                        "library_backup: copied={} backed_up={} unavailable={} cancelled={}",
+                        "library_backup: copied={} backed_up={} unavailable={} ocr_unavailable={} cancelled={}",
                         outcome.copied,
                         outcome.books_backed_up,
                         outcome.books_unavailable,
+                        outcome.ocr_unavailable,
                         outcome.cancelled
                     );
                     if outcome.cancelled && still_current {
@@ -1441,6 +1553,161 @@ mod tests {
         set_setting(&db, LAST_AT_KEY, &(now_ms() - DAILY_MS).to_string());
         watcher_tick(app.handle());
         assert!(state.0.pending.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn restore_keeps_searchable_pdf_with_or_without_the_scan() {
+        use crate::commands::{
+            books,
+            ocr::{
+                assets, backend::OcrOutput, publish, resolver::resolve_active_asset,
+                validate::validate_output,
+            },
+        };
+
+        let (library, backup, db) = setup();
+        let writer = crate::sync::writer::SyncWriter::new("dev-a".into());
+        let searchable = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/fixtures/reader-compat/minimal-text.pdf");
+        let scan = library.path().join("scan.pdf");
+        let text = "Lantern reader compatibility";
+        fs::write(
+            &scan,
+            fs::read_to_string(&searchable)
+                .unwrap()
+                .replace(text, &" ".repeat(text.len())),
+        )
+        .unwrap();
+        let book = books::do_import_pdf(scan.to_str().unwrap(), &db, &writer).unwrap();
+        let verified = validate_output(
+            &scan,
+            OcrOutput {
+                output_path: searchable,
+                page_count: 1,
+                recognized_pages: 1,
+                skipped_pages: 0,
+                timed_out_pages: 0,
+                failed_pages: 0,
+            },
+        )
+        .unwrap();
+        let id = publish::publish_verified_output(
+            &db,
+            &writer,
+            publish::NewAssetRow {
+                book_id: book.id.clone(),
+                source_sha256: book.source_sha256.unwrap(),
+                pipeline_version: None,
+                supersedes_asset_id: None,
+                verified,
+                created_at: book.created_at,
+                updated_by_device: writer.self_device().into(),
+            },
+        )
+        .unwrap();
+        let relative = assets::expected_relative_path(&book.id, &id);
+        let active = resolve_active_asset(&db.reader(), library.path(), &book.id).unwrap();
+        assert_eq!(active.absolute_path, library.path().join(&relative));
+        let outcome = run(&db, backup.path()).unwrap();
+        assert_eq!((outcome.books_backed_up, outcome.books_unavailable), (1, 0));
+        assert_eq!(outcome.ocr_unavailable, 0);
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(backup.path().join(MANIFEST_NAME)).unwrap()).unwrap();
+        assert!(manifest.books[&book.id].files.contains(&relative));
+        let (fresh, restored) = restore_fresh(backup.path(), &snapshots_in(backup.path())[0]);
+        assert!(assets::get_asset(&restored.reader(), &id)
+            .unwrap()
+            .is_some());
+        let resolved = resolve_active_asset(&restored.reader(), fresh.path(), &book.id).unwrap();
+        // Re-supply the PDF independently and restore without the scan.
+        let backed_up = backup.path().join(&relative);
+        let copied = backed_up.is_file();
+        fs::copy(&active.absolute_path, &backed_up).unwrap();
+        fs::remove_file(backup.path().join(&book.file_path)).unwrap();
+        let name = &snapshots_in(backup.path())[0];
+        // The snapshot's device-local verification state is not authoritative.
+        Connection::open(backup.path().join(DATA_DIR).join(name))
+            .unwrap()
+            .execute("DELETE FROM book_asset_local_state", [])
+            .unwrap();
+        let (second, without_scan) = restore_fresh(backup.path(), name);
+        let selected =
+            resolve_active_asset(&without_scan.reader(), second.path(), &book.id).unwrap();
+        assert_eq!(selected.absolute_path, second.path().join(&relative));
+        assert_eq!(
+            (
+                copied,
+                resolved.selection_reason.as_str(),
+                second.path().join(&relative).is_file()
+            ),
+            (true, "latest_verified_ocr", true)
+        );
+
+        // A stale verification flag must not activate a same-size damaged copy.
+        assets::set_local_state(
+            &Connection::open(backup.path().join(DATA_DIR).join(name)).unwrap(),
+            &id,
+            "available_verified",
+            Some(1),
+            None,
+            i64::MAX,
+        )
+        .unwrap();
+        let mut bytes = fs::read(&backed_up).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&backed_up, bytes).unwrap();
+        let (third, damaged) = restore_fresh(backup.path(), name);
+        assert!(!third.path().join(&relative).exists());
+        let state = assets::get_local_state(&damaged.reader(), &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.availability, "corrupt");
+        assert!(state.verified_at.is_none());
+        run(&db, backup.path()).unwrap();
+        assert_eq!(
+            fs::read(&backed_up).unwrap(),
+            fs::read(&active.absolute_path).unwrap()
+        );
+
+        // Older backup writers included the row but omitted the asset.
+        fs::remove_file(&backed_up).unwrap();
+        let (fourth, missing) = restore_fresh(backup.path(), name);
+        let fallback = resolve_active_asset(&missing.reader(), fourth.path(), &book.id).unwrap();
+        assert_eq!(fallback.selection_reason, "source");
+        assert!(fallback.absolute_path.is_file());
+        assert_eq!(
+            assets::get_local_state(&missing.reader(), &id)
+                .unwrap()
+                .unwrap()
+                .availability,
+            "remote_only"
+        );
+        fs::remove_file(&active.absolute_path).unwrap();
+        let outcome = run(&db, backup.path()).unwrap();
+        assert_eq!((outcome.books_backed_up, outcome.ocr_unavailable), (1, 1));
+    }
+
+    #[test]
+    fn restore_reads_a_snapshot_from_before_ocr_assets() {
+        let backup = tempfile::tempdir().unwrap();
+        let dir = backup.path().join(DATA_DIR);
+        fs::create_dir(&dir).unwrap();
+        let name = "lantern-data-2025-01-01.db";
+        let conn = Connection::open(dir.join(name)).unwrap();
+        Db::run_migrations_up_to(&conn, 27).unwrap();
+        assert!(!conn.table_exists(None, c"book_assets").unwrap());
+        conn.execute(
+            "INSERT INTO books (id, title, author, file_path, format, created_at, updated_at)
+                      VALUES ('a', 'Alpha', 'Author', 'books/a.pdf', 'pdf', 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        fs::create_dir(backup.path().join("books")).unwrap();
+        fs::write(backup.path().join("books/a.pdf"), b"scan").unwrap();
+        let (fresh, restored) = restore_fresh(backup.path(), name);
+        assert_eq!(fs::read(fresh.path().join("books/a.pdf")).unwrap(), b"scan");
+        assert_eq!(count(&restored.reader(), "books"), 1);
     }
 
     #[test]

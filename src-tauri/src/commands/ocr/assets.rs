@@ -176,6 +176,34 @@ pub(crate) fn list_book_assets(conn: &Connection, book_id: &str) -> AppResult<Ve
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+/// Published PDFs include superseded versions. A backup predating migration
+/// 028 has no derived assets, and a pending OCR job has no published row.
+pub(crate) fn published_ocr_assets(conn: &Connection) -> AppResult<Vec<BookAsset>> {
+    use crate::sync::validation::{validate_book_asset_path, validate_entity_id};
+
+    if !conn.table_exists(None, c"book_assets")? {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {ASSET_COLUMNS} FROM book_assets WHERE role = 'ocr_pdf' AND format = 'pdf'"
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let mut assets = Vec::new();
+    for row in statement.query_map([], row_to_asset)? {
+        let asset = row?;
+        if validate_entity_id(&asset.book_id).is_err()
+            || validate_entity_id(&asset.id).is_err()
+            || validate_book_asset_path(&asset.relative_path, &asset.book_id, &asset.id).is_err()
+            || asset.byte_size <= 0
+        {
+            log::warn!("library_backup: skipping invalid OCR asset");
+            continue;
+        }
+        assets.push(asset);
+    }
+    Ok(assets)
+}
+
 pub(crate) fn get_local_state(
     conn: &Connection,
     asset_id: &str,
@@ -335,6 +363,24 @@ mod tests {
                 [],
             )
             .is_err());
+    }
+
+    #[test]
+    fn published_pdfs_include_superseded_assets_but_skip_mismatched_paths() {
+        let conn = open_db();
+        let first = expected_relative_path("book-1", "asset-1");
+        let second = expected_relative_path("book-1", "asset-2");
+        insert_asset(&conn, new_asset("asset-1", &first, None)).unwrap();
+        insert_asset(&conn, new_asset("asset-2", &second, Some("asset-1"))).unwrap();
+        assert_eq!(published_ocr_assets(&conn).unwrap().len(), 2);
+        // Simulate a malformed snapshot naming a different book's file.
+        conn.execute_batch(
+            "DROP TRIGGER book_assets_immutable;
+             UPDATE book_assets SET relative_path = 'books/other.ocr.asset-2.pdf' WHERE id = 'asset-2';",
+        ).unwrap();
+        let valid = published_ocr_assets(&conn).unwrap();
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].id, "asset-1");
     }
 
     #[test]
