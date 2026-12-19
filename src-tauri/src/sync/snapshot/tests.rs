@@ -1144,9 +1144,7 @@ fn apply_peer_already_applied_is_short_circuit() {
 }
 
 #[test]
-fn apply_peer_header_only_when_log_tail_already_ahead() {
-    // Peer event tail watermark is already past the snapshot's id —
-    // every event the snapshot summarises has been individually applied.
+fn apply_peer_merges_unseen_snapshot_when_log_tail_already_ahead() {
     let events = vec![ev(1000, "dev-A", import("b1"))];
     let snap = Snapshot::from_events("dev-A", &events).unwrap();
     let later_event_id = "01HYZX9999999999999999FFFF"; // sorts after snap.id
@@ -1167,13 +1165,13 @@ fn apply_peer_header_only_when_log_tail_already_ahead() {
         tx.commit().unwrap();
         o
     };
-    assert_eq!(outcome, ApplyOutcome::HeaderOnly);
+    assert_eq!(outcome, ApplyOutcome::Applied);
 
-    // No rows applied; tail watermark preserved (monotonic non-decrease).
+    // The snapshot fills missing rows without rewinding the log.
     let n_books: i64 = local
         .query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(n_books, 0);
+    assert_eq!(n_books, 1);
     let (snap_id, ev_id): (Option<String>, Option<String>) = local
         .query_row(
             "SELECT last_snapshot_id, last_event_id FROM _replay_state WHERE peer_device = 'dev-A'",

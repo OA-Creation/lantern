@@ -182,7 +182,7 @@ impl Snapshot {
     }
 
     /// Check the snapshot and decide what applying it means, in `tx`: nothing
-    /// (`AlreadyApplied`), only its header (`HeaderOnly`, written here), or its
+    /// (`AlreadyApplied`), only its header (`HeaderOnly`), or its
     /// rows, returned as a `SnapshotApply` to run in one or more transactions.
     ///
     /// Every check that can refuse the snapshot runs here, before any row is
@@ -201,20 +201,15 @@ impl Snapshot {
         if reread {
             return Ok(ApplyStart::Rows(SnapshotApply::new(self, peer_device)));
         }
-        let (prior_snap, prior_event) = read_watermarks(tx, peer_device)?;
-
-        if prior_snap.as_deref() == Some(self.id.as_str()) {
-            return Ok(ApplyStart::Done(ApplyOutcome::AlreadyApplied));
-        }
-
-        // Spec step 4b: snapshot summarises events we've already individually
-        // applied — skip rows but bump last_snapshot_id so we don't re-parse.
-        if prior_event
-            .as_deref()
-            .is_some_and(|e| e >= self.id.as_str())
-        {
-            upsert_replay_state(tx, peer_device, Some(&self.id), prior_event.as_deref())?;
-            return Ok(ApplyStart::Done(ApplyOutcome::HeaderOnly));
+        // A compacted log can arrive before the snapshot it depends on.
+        // Only a successfully applied snapshot proves coverage of its rows.
+        let (prior_snap, _) = read_watermarks(tx, peer_device)?;
+        match prior_snap.as_deref() {
+            Some(id) if id == self.id => return Ok(ApplyStart::Done(ApplyOutcome::AlreadyApplied)),
+            Some(id) if id > self.id.as_str() => {
+                return Ok(ApplyStart::Done(ApplyOutcome::HeaderOnly))
+            }
+            _ => {}
         }
         Ok(ApplyStart::Rows(SnapshotApply::new(self, peer_device)))
     }

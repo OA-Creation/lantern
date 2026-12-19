@@ -447,13 +447,10 @@ fn a_device_joining_later_gets_imported_data() {
     assert!(own.state.books.contains_key("w1"));
 }
 
-/// 5b. ...but deleting the import file is NOT safe for devices that already
-///     follow the importer's log and never read the import file: the
-///     importer's compacted snapshot carries the rows, yet its id is at or
-///     below their watermark, so they take it HeaderOnly and skip the rows.
-///     The import file has to stay in the folder (replaced by newer imports).
+/// 5b. A peer that has only read the importer's log can still recover the
+/// book from a compacted snapshot at the same event watermark.
 #[test]
-fn deleting_the_import_file_strands_a_peer_that_had_not_read_it() {
+fn peer_recovers_the_book_after_the_import_file_is_deleted() {
     let w = world();
     let a = synced(A, &w.icloud, &w.local("a"));
     let a2 = synced(A2, &w.icloud, &w.local("a2"));
@@ -468,10 +465,7 @@ fn deleting_the_import_file_strands_a_peer_that_had_not_read_it() {
     let peer = import_peer_id(A, W);
     fs::remove_file(w.icloud.join("logs").join(format!("{peer}.snapshot.json"))).unwrap();
     a2.tick();
-    assert!(
-        !a2.has("books", "w1"),
-        "documents the hazard: the row never arrives"
-    );
+    assert!(a2.has("books", "w1"));
 }
 
 /// 6. Two members of one group import from the same source: two files, one
