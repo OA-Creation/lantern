@@ -4186,6 +4186,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn outbox_retry_after_short_write_delivers_both_events_without_reopening() {
+        let a = setup("dev-a");
+        let b = device_on(&a.shared, a._dir.path(), "dev-b");
+        let log = &a.engine.own_log;
+        push_outbox_row(&a, 1000, &import("first"));
+        log::FAIL_AFTER_BYTES.set(Some(20));
+        assert!(matches!(flush_outbox(&a.db, log), Err(AppError::Io(e))
+            if e.kind() == std::io::ErrorKind::StorageFull));
+        assert_eq!(fs::metadata(log.path()).unwrap().len(), 20);
+        assert_eq!(outbox_len(&a.db), 1);
+        push_outbox_row(&a, 2000, &import("second"));
+        assert_eq!(flush_outbox(&a.db, log).unwrap(), 2);
+        assert_eq!(outbox_len(&a.db), 0);
+        b.engine.tick(&b.db).unwrap();
+        let state = snapshot::dump_state(&b.db.reader()).unwrap();
+        assert_eq!(
+            state.books.keys().cloned().collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+
     fn outbox_len(db: &Db) -> i64 {
         db.conn
             .lock()
