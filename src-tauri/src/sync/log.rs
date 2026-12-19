@@ -189,9 +189,8 @@ impl EventLog {
             .map_err(|e| AppError::Other(format!("EventLog inner lock poisoned: {e}")))?;
 
         if inner.snapshot_pending {
-            let id = Snapshot::own_id(&self.path, &self.device)?
-                .ok_or_else(|| AppError::Other("own snapshot disappeared before retry".into()))?;
-            inner.last_id = inner.last_id.max(Some(id));
+            let id = Snapshot::own_id(&self.path, &self.device)?;
+            inner.last_id = inner.last_id.max(id);
             inner.snapshot_pending = false;
         }
 
@@ -934,6 +933,21 @@ mod tests {
         for w in events.windows(2) {
             assert!(w[0].id < w[1].id, "ids not strictly increasing");
         }
+    }
+
+    #[test]
+    fn append_resumes_when_an_unreadable_snapshot_is_removed() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("logs/dev-A.snapshot.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{").unwrap();
+        let log = open_log(&tmp);
+        assert!(log.append(sample_body(1), 1000).is_err());
+
+        fs::remove_file(path).unwrap();
+        let event = log.append(sample_body(1), 1000).unwrap();
+        assert_eq!(log.read_all().unwrap(), [event]);
+        assert!(!log.inner.lock().unwrap().snapshot_pending);
     }
 
     #[test]
