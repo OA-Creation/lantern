@@ -135,7 +135,7 @@ export const NativeReaderSearchBridge = memo(function NativeReaderSearchBridge({
   const displayGroups = useMemo(() => {
     if (scope === "book") return rawGroups;
     if (rawGroups.some((g) => g.hits.some((h) => h.cfi.startsWith("textloc:")))) {
-      return filterTextGroupsByScope(rawGroups, scopeLocations);
+      return filterTextGroupsByScope(rawGroups, scopeLocations, scope);
     }
     return cfiModule ? filterGroupsByScope(rawGroups, scope, scopeLocations, cfiModule) : [];
   }, [rawGroups, scope, scopeLocations, cfiModule]);

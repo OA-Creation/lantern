@@ -594,3 +594,13 @@ test("[I4] Reader.tsx, TextBookReader.tsx, BookSearchPanel.tsx, and useReadingBe
   assert.match(searchSrc, /textSearchRef\?:/);
   assert.match(searchSrc, /filterTextGroupsByScope/);
 });
+
+test("TXT highlight search excludes partial overlaps and edge contact but keeps exact matches", () => {
+  const hits = [[1, 3], [3, 10], [1, 2], [5, 8], [2, 5], [3, 4]].map(([start, end]) => ({
+    cfi: textLocation(start, end), excerpt: { pre: "", match: "x", post: "" },
+  }));
+  const filter = bookSearchPanelMod.filterTextGroupsByScope as typeof import("../src/components/BookSearchPanel.tsx").filterTextGroupsByScope;
+  const groups = [{ label: "One", hits }];
+  assert.deepEqual(filter(groups, [textLocation(2, 5)], "highlights")[0].hits, hits.slice(4));
+  assert.deepEqual(filter(groups, [textLocation(3, 3)], "highlights"), []);
+});

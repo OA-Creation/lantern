@@ -94,3 +94,28 @@ test("normalizeExcerpt fills in missing pieces as empty strings", () => {
   assert.deepEqual(normalizeExcerpt(undefined), { pre: "", match: "", post: "" });
   assert.deepEqual(normalizeExcerpt({ match: "only" }), { pre: "", match: "only", post: "" });
 });
+
+test("highlight search requires both ends of a range hit inside one highlight", () => {
+  const range = (start: number, end: number) => ({
+    ...hit(start), cfi: `epubcfi(/6/14!/4/2,/3:${start},/3:${end})`,
+  });
+  const hits = [range(1, 3), range(3, 10), range(1, 2), range(5, 8), range(2, 5), range(3, 4)];
+  const result = filterGroupsByScope([{ label: "One", hits }], "highlights", [range(2, 5).cfi], cfi);
+  assert.deepEqual(result[0].hits, [range(2, 5), range(3, 4)]);
+  assert.equal(cfiFallsWithin(range(2, 5).cfi, hit(2).cfi, cfi), false);
+});
+
+test("highlight search collapses each hit and highlight only once per endpoint", () => {
+  let collapses = 0;
+  const counted = {
+    compare: cfi.compare,
+    collapse(value: string, toEnd?: boolean) {
+      collapses++;
+      return cfi.collapse(value, toEnd);
+    },
+  };
+  const locations = [RANGE_5_20, POINT_10, hit(30).cfi];
+  const misses = [{ label: "One", hits: [hit(40), hit(50)] }];
+  assert.deepEqual(filterGroupsByScope(misses, "highlights", locations, counted), []);
+  assert.equal(collapses, 2 * (locations.length + misses[0].hits.length));
+});

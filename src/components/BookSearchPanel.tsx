@@ -110,7 +110,7 @@ export function startCancellableBookSearch(
   };
 }
 
-/** Whether a TXT search hit (`textloc:v2:...`) overlaps a highlight or vocab location. */
+/** Whether a TXT search hit (`textloc:v2:...`) overlaps a vocab location. */
 // eslint-disable-next-line react-refresh/only-export-components
 export function textLocationFallsWithin(hitLocation: string, scopeLocation: string): boolean {
   const hit = parseTextLocation(hitLocation);
@@ -127,12 +127,20 @@ export function textLocationFallsWithin(hitLocation: string, scopeLocation: stri
 export function filterTextGroupsByScope(
   groups: readonly SearchChapterGroup[],
   scopeLocations: readonly string[],
+  scope: Exclude<BookSearchScope, "book"> = "vocab",
 ): SearchChapterGroup[] {
+  if (!scopeLocations.length || !groups.length) return [];
+  const highlights = scope === "highlights"
+    ? scopeLocations.map(parseTextLocation).filter((location) => location !== null)
+    : null;
   return groups
     .map((group) => ({
       label: group.label,
-      hits: group.hits.filter((hit) =>
-        scopeLocations.some((location) => textLocationFallsWithin(hit.cfi, location))),
+      hits: group.hits.filter(({ cfi }) => {
+        if (!highlights) return scopeLocations.some((location) => textLocationFallsWithin(cfi, location));
+        const hit = parseTextLocation(cfi);
+        return hit && highlights.some((mark) => mark.start <= hit.start && hit.end <= mark.end);
+      }),
     }))
     .filter((group) => group.hits.length > 0);
 }
@@ -287,7 +295,7 @@ export default function BookSearchPanel({
     const hasTextHits = rawGroups.some((group) =>
       group.hits.some((hit) => hit.cfi.startsWith("textloc:")));
     if (hasTextHits) {
-      return filterTextGroupsByScope(rawGroups, scopeLocations);
+      return filterTextGroupsByScope(rawGroups, scopeLocations, scope);
     }
     if (!cfiModule) return [];
     return filterGroupsByScope(rawGroups, scope, scopeLocations, cfiModule);
