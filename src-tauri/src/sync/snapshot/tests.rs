@@ -2935,13 +2935,22 @@ fn existing_library_initializes_field_clocks_without_changing_books_or_annotatio
          INSERT INTO notes(id, book_id, anchor_kind, location, content, created_at, updated_at, updated_by_device)
          VALUES ('n1', 'b1', 'selection', 'kept-range', 'kept note', 3, 4, 'dev-A');"
     ).unwrap();
+    // Compare every original column by name even if later migrations add fields.
+    let queries = ["books", "highlights", "notes"].map(|table| {
+        let columns: String = conn
+            .query_row(
+                "SELECT group_concat(printf('[%s]', name), ', ') FROM pragma_table_info(?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        format!("SELECT {columns} FROM {table} ORDER BY id")
+    });
     let dump = |conn: &Connection| {
-        ["books", "highlights", "notes"]
-            .into_iter()
-            .map(|table| {
-                let mut stmt = conn
-                    .prepare(&format!("SELECT * FROM {table} ORDER BY id"))
-                    .unwrap();
+        queries
+            .iter()
+            .map(|query| {
+                let mut stmt = conn.prepare(query).unwrap();
                 let columns = stmt.column_count();
                 stmt.query_map([], |row| {
                     (0..columns)
@@ -2957,6 +2966,15 @@ fn existing_library_initializes_field_clocks_without_changing_books_or_annotatio
     let before = dump(&conn);
     Db::run_migrations_on(&conn).unwrap();
     assert_eq!(dump(&conn), before);
+    let defaults: (String, Option<String>, i64) = conn
+        .query_row(
+            "SELECT b.source_quality, n.retained_from, n.legacy_proof
+             FROM books b JOIN notes n ON n.book_id=b.id WHERE n.id='n1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(defaults, ("legacy".into(), None, 0));
     let clocks = crate::sync::book_fields::load(&conn, "b1").unwrap();
     assert_eq!(clocks.len(), crate::sync::book_fields::FIELDS.len());
     assert!(clocks
