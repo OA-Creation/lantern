@@ -447,3 +447,9 @@ mutates nothing in the chapter document; it lives on `Paginator` because the
 layout state, private `#view`/`#container`/`#lastLayout` fields, and
 `computeColumnizeWidth` / `serializeStyleSheetRules` helpers are internal to
 `paginator.js`. Tested in `tests/spread-reflow-transition.test.ts`.
+
+## Search excerpts across inline elements
+
+`search.js` uses the matched range’s node indices to join the first and last
+fragments with all intervening text. Separate nodes can have identical text.
+Covered by `tests/epub-search-excerpt.test.ts`.
