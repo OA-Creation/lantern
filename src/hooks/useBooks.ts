@@ -39,6 +39,8 @@ export interface Book {
 
 export type BookAvailabilityStatus =
   | "available"
+  | "converting"
+  | "conversion_failed"
   | "icloud_placeholder"
   // On the cloud drive and coming down (a phone keeps books there until one
   // is opened). Waited for like an iCloud placeholder.

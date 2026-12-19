@@ -62,7 +62,36 @@ impl IndexStatus {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REPAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn repair_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_REPAIR.get() {
+        return true;
+    }
+    crate::sync::SYNC_REPAIR_ENABLED
+}
+
+// Connection-local so a disabled build never installs or inherits this rule.
+// Covers local replacement and event/snapshot replay in the same SQL write.
+pub(crate) fn guard_source_changes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER invalidate_book_index AFTER UPDATE ON main.books
+         WHEN (OLD.file_path, OLD.source_file_path, OLD.source_sha256, OLD.format,
+               OLD.source_format, OLD.render_format, OLD.conversion_version)
+           IS NOT (NEW.file_path, NEW.source_file_path, NEW.source_sha256, NEW.format,
+                   NEW.source_format, NEW.render_format, NEW.conversion_version)
+         BEGIN DELETE FROM book_index_state WHERE book_id = NEW.id; END;"
+    )
+}
+
 pub fn index_status(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
+    if repair_enabled() {
+        return Ok(index_details(db, book_id)?.status);
+    }
     let conn = db.reader();
     let state = conn
         .query_row(
@@ -94,6 +123,15 @@ pub fn index_details(db: &Db, book_id: &str) -> AppResult<IndexDetails> {
             },
         )
         .optional()?;
+    drop(conn);
+    let state = if repair_enabled()
+        && state.as_ref().is_some_and(|s| s.status == IndexStatus::Ready)
+        && ready_source_sha256(db, book_id)?.is_none()
+    {
+        None
+    } else {
+        state
+    };
     Ok(state.unwrap_or(IndexDetails {
         status: IndexStatus::Missing,
         chunk_count: 0,
@@ -161,7 +199,7 @@ pub fn current_source_sha256(db: &Db, book_id: &str) -> AppResult<Option<String>
         if let BookSource::Ready(source) = resolve_grounding_source(db, book_id)? {
             return Ok(source.sha256);
         }
-        if crate::sync::SYNC_REPAIR_ENABLED {
+        if repair_enabled() {
             // A raw source hash cannot validate a converted EPUB index.
             return Ok(None);
         }
@@ -699,6 +737,10 @@ impl Drop for BuildGuard {
 /// Build the local derived index synchronously. Callers doing UI work run it
 /// through `spawn_blocking`; the function itself owns no async runtime state.
 pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
+    // A queued rebuild for a replacement must run after the previous
+    // build releases its claim, even if that build fails during extraction.
+    let _turn = repair_enabled()
+        .then(|| crate::commands::books::SameFileImport::claim(&format!("index:{book_id}")));
     // Claimed before anything else this function does, the read of
     // `book_index_state` below included, because holding the claim is what
     // makes that read unambiguous: no other build in this process can be the
@@ -770,6 +812,11 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
         )?;
     }
 
+    // A replacement between resolution and the building INSERT predates
+    // the trigger-protected claim. Recheck outside the write lock.
+    if repair_enabled() && current_source_sha256(db, book_id)? != source.sha256 {
+        return Ok(IndexStatus::Missing);
+    }
     let result = extract_source_text(db, book_id, &source).map(chunk_sections);
 
     let chunks = match result {
@@ -845,6 +892,7 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
             Ok(())
         })?;
     }
+    let mut published = false;
     in_write_batch(db, |transaction| {
         // Vectors whose chunk vanished some other way than the batches above
         // (there is no other way today; this keeps it that way).
@@ -861,19 +909,24 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
             params![book_id],
         )?;
         fill_missing_language(transaction, book_id, &chunks)?;
-        transaction.execute(
+        published = transaction.execute(
             "UPDATE book_index_state SET source_sha256 = ?2, index_version = ?3, chunk_count = ?4,
-                 status = 'ready', error = NULL, indexed_at = ?5 WHERE book_id = ?1",
+                 status = 'ready', error = NULL, indexed_at = ?5 WHERE book_id = ?1
+                 AND (NOT ?6 OR (status = 'building' AND source_sha256 = ?2))",
             params![
                 book_id,
                 actual_sha256,
                 INDEX_VERSION,
                 chunks.len() as i64,
-                now
+                now,
+                repair_enabled()
             ],
-        )?;
+        )? == 1;
         Ok(())
     })?;
+    if repair_enabled() && !published {
+        return Ok(IndexStatus::Missing);
+    }
     Ok(IndexStatus::Ready)
 }
 
@@ -1708,4 +1761,47 @@ mod tests {
         let seen = statuses.lock().unwrap().clone();
         assert_eq!(seen, vec!["building".to_string(), "ready".to_string()]);
     }
+
+    #[test]
+    fn replacement_hides_old_quotes_and_mcp_content_even_after_delayed_publication() {
+        use crate::commands::books::{edition_path, query_book};
+        use crate::ai::grounding::quotes::find_quotes;
+        let directory = tempfile::TempDir::new().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let id = "index-swap";
+        let legacy = seed_conversion_book(&db, id);
+        switch_converted_books(&db, "true");
+        let quotes = || find_quotes(&db, "lighthouse", "another-book", None).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            guard_source_changes(&conn).unwrap();
+            conn.execute("UPDATE books SET source_sha256=?1, current_cfi='epubcfi(/6/8!/4/2/1:0)'", ["aa".repeat(32)]).unwrap();
+        }
+        let path = edition_path(directory.path(), &query_book(&db, id).unwrap()).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(&legacy, &path).unwrap();
+        TEST_REPAIR.set(true);
+        assert_eq!(ensure_index(&db, id).unwrap(), IndexStatus::Ready);
+        assert!(!quotes().is_empty());
+        assert_eq!(index_details(&db,id).unwrap().status, IndexStatus::Ready);
+        db.conn.lock().unwrap().execute("UPDATE books SET file_path='books/b.mobi', preparation_state='pending'", []).unwrap();
+        assert!(chunk_rows(&db,id).0 > 0);
+        assert!(quotes().is_empty());
+        assert_eq!(index_details(&db,id).unwrap().status, IndexStatus::Missing);
+        db.conn.lock().unwrap().execute("UPDATE books SET preparation_state='failed'", []).unwrap();
+        assert!(quotes().is_empty());
+        assert_eq!(index_status(&db,id).unwrap(), IndexStatus::Missing);
+        // Replace during the chunk write, after the index builder claimed A.
+        db.conn.lock().unwrap().execute_batch(
+            "UPDATE books SET file_path='books/book.mobi', preparation_state='ready';
+             CREATE TEMP TRIGGER swap_during_build AFTER INSERT ON book_chunks BEGIN
+               UPDATE books SET source_file_path='books/b.mobi', preparation_state='pending';
+             END;"
+        ).unwrap();
+        assert_eq!(ensure_index(&db,id).unwrap(), IndexStatus::Missing);
+        assert!(quotes().is_empty());
+        assert_eq!(index_details(&db,id).unwrap().status, IndexStatus::Missing);
+        TEST_REPAIR.set(false);
+    }
+
 }

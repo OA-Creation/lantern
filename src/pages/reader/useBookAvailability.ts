@@ -71,6 +71,10 @@ export function useBookAvailability(
           }
           return;
         }
+        if (result.status === "conversion_failed") {
+          setAvailabilityState(result.status);
+          return;
+        }
         if (result.status === "missing") {
           setAvailabilityState("missing");
           return;
@@ -79,7 +83,10 @@ export function useBookAvailability(
           setAvailabilityState("cloud_drive_failed");
           return;
         }
-        if (result.status === "cloud_drive") {
+        if (result.status === "converting") {
+          startTime = Date.now();
+          setAvailabilityState(result.status);
+        } else if (result.status === "cloud_drive") {
           // A drive download always ends, as ready, missing or failed: no
           // clock of our own (a large book on mobile data takes minutes).
           startTime = Date.now();

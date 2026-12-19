@@ -1312,10 +1312,10 @@ static IMPORT_DONE: std::sync::Condvar = std::sync::Condvar::new();
 /// This thread's claim on importing one file: a second import of the same
 /// file waits until the first has put its book on the shelf (or failed).
 /// Imports of different files never wait for each other.
-struct SameFileImport(String);
+pub(crate) struct SameFileImport(String);
 
 impl SameFileImport {
-    fn claim(source_sha256: &str) -> Self {
+    pub(crate) fn claim(source_sha256: &str) -> Self {
         let mut importing = IMPORTING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

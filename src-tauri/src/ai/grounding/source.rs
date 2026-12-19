@@ -176,7 +176,7 @@ pub fn resolve_book_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
 /// With sync repair enabled the reader and index require the same ready
 /// edition. Hashing the EPUB makes a changed conversion invalidate the index.
 pub fn resolve_readable_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
-    readable_with_cache(db, book_id, crate::sync::SYNC_REPAIR_ENABLED)
+    readable_with_cache(db, book_id, super::index::repair_enabled())
 }
 
 pub(crate) fn readable_with_cache(db: &Db, book_id: &str, keyed: bool) -> AppResult<BookSource> {

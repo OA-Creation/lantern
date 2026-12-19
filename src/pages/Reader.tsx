@@ -3450,8 +3450,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   }
 
   if (availabilityState) {
-    const waitingForCloud = availabilityState === "checking" || availabilityState === "icloud_placeholder" || availabilityState === "cloud_drive";
-    const message = availabilityState === "missing"
+    const waitingForCloud = availabilityState === "converting" || availabilityState === "checking" || availabilityState === "icloud_placeholder" || availabilityState === "cloud_drive";
+    const message = availabilityState === "converting"
+      ? t("reader.preparingBook")
+      : availabilityState === "conversion_failed"
+      ? t("book.preparationFailed")
+      : availabilityState === "missing"
       ? t("reader.fileUnavailable")
       : availabilityState === "error"
         ? t("reader.fileCheckFailed")
@@ -3472,7 +3476,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         <p className="text-text-muted text-callout max-w-[420px]">{message}</p>
         {!waitingForCloud && (
           <div className="flex items-center gap-2">
-            <Button variant="secondary" size="sm" onClick={retryAvailability}>
+            <Button variant="secondary" size="sm" onClick={() => {
+              if (availabilityState === "conversion_failed") {
+                void retryPreparation(book).then(retryAvailability, retryAvailability);
+              } else retryAvailability();
+            }}>
               {t("reader.retry")}
             </Button>
             <Button variant="ghost" size="sm" onClick={returnToLibrary}>

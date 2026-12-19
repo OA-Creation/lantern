@@ -91,12 +91,11 @@ pub(super) fn resolve_paths_with_cache(
     // the local, non-synced converted artifact once preparation is `ready`.
     // The synced `file_path` still points at the source blob and is used by
     // the conversion job; the reader must fetch the local EPUB instead.
-    let converted_ready = book.preparation_state == "ready"
-        && convert_prepare::is_conversion_book(
-            book.render_format.as_deref(),
-            book.source_format.as_deref(),
-        );
-    if converted_ready {
+    let converted = convert_prepare::is_conversion_book(
+        book.render_format.as_deref(),
+        book.source_format.as_deref(),
+    );
+    if converted && book.preparation_state == "ready" {
         let local_dir = db.local_data_dir()?;
         if let Some(artifact) = convert_prepare::reader_artifact(&local_dir, book, keyed) {
             book.file_path = artifact.to_string_lossy().to_string();
@@ -154,7 +153,8 @@ pub(super) fn resolve_paths_with_cache(
             book.cover_path = Some(db.resolve_path(cover)?.to_string_lossy().to_string());
         }
     }
-    book.available = icloud::is_file_downloaded(std::path::Path::new(&book.file_path));
+    book.available =
+        !(keyed && converted) && icloud::is_file_downloaded(std::path::Path::new(&book.file_path));
     Ok(())
 }
 
@@ -775,8 +775,19 @@ pub(super) fn probe_book_availability_watched(
     probe: Probe,
     watch: Option<&str>,
 ) -> AppResult<BookAvailability> {
+    probe_with_cache(db, id, app, probe, watch, crate::sync::SYNC_REPAIR_ENABLED)
+}
+
+pub(super) fn probe_with_cache(
+    db: &Db,
+    id: &str,
+    app: Option<&AppHandle>,
+    probe: Probe,
+    watch: Option<&str>,
+    keyed: bool,
+) -> AppResult<BookAvailability> {
     let mut book = query_book(db, id)?;
-    resolve_book_paths(&mut book, db, app)?;
+    resolve_paths_with_cache(&mut book, db, app, keyed)?;
 
     let abs_path = std::path::PathBuf::from(&book.file_path);
     let availability = match probe {
@@ -819,6 +830,24 @@ pub(super) fn probe_book_availability_watched(
         }
     }
     let available = availability == icloud::FileAvailability::Available;
+    if available
+        && keyed
+        && book.preparation_state != "ready"
+        && is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref())
+    {
+        if let (Some(app), "pending") = (app, book.preparation_state.as_str()) {
+            schedule_book_conversion(app.clone(), id.into());
+        }
+        return Ok(BookAvailability {
+            status: if book.preparation_state == "failed" {
+                "conversion_failed"
+            } else {
+                "converting"
+            }
+            .into(),
+            available: false,
+        });
+    }
     if available {
         if let Some(app) = app {
             schedule_index_if_missing(db, app, id);

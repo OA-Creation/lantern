@@ -260,7 +260,7 @@ pub(super) fn edition_dir(local_dir: &Path, id: &str) -> PathBuf {
 
 // Hash the tuple, including both paths, so even a path-only legacy edit
 // invalidates the previous edition. Never interpolate synced paths into filenames.
-pub(super) fn edition_path(local_dir: &Path, book: &Book) -> Option<PathBuf> {
+pub(crate) fn edition_path(local_dir: &Path, book: &Book) -> Option<PathBuf> {
     let hash = book.source_sha256.as_deref()?;
     if hash.len() != 64
         || !hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -534,6 +534,9 @@ fn run_with_cache<R: tauri::Runtime>(
     let db = app.state::<Db>();
     let local_dir = app.state::<LocalDir>();
 
+    // The queue can start a rerun while its predecessor still owns the
+    // sidecar. Serialize through cleanup, then claim the latest pending row.
+    let _job = keyed.then(|| import::SameFileImport::claim(&format!("conversion:{book_id}")));
     // Claim the job: pending → preparing, capturing the source snapshot.
     let (source, edition) = {
         let conn = db
@@ -1915,5 +1918,68 @@ mod tests {
         jobs.wait_idle();
         assert_eq!(book_prep_state(&db, "wrong").0, "failed");
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn direct_open_and_both_probes_reject_raw_conversion_input() {
+        let (dir, db) = setup();
+        let id = "raw";
+        write_source_blob(dir.path(), id);
+        insert_conversion_book(&db, id, "pending", &"ab".repeat(32));
+        for state in ["pending", "preparing", "failed", "ready"] {
+            db.conn.lock().unwrap().execute("UPDATE books SET preparation_state=?1", [state]).unwrap();
+            let mut book = query_book(&db, id).unwrap();
+            query::resolve_paths_with_cache(&mut book, &db, None, true).unwrap();
+            assert!(!book.available);
+            for probe in [query::Probe::Stat, query::Probe::Read] {
+                let result = query::probe_with_cache(&db, id, None, probe, None, true).unwrap();
+                assert!(!result.available);
+                assert_eq!(result.status, if state == "failed" { "conversion_failed" } else { "converting" });
+            }
+        }
+    }
+
+    #[test]
+    fn returning_to_same_edition_queues_a_rerun_until_the_old_worker_is_done() {
+        use std::sync::{Arc, Barrier};
+        struct Paused(Arc<Barrier>);
+        impl Converter for Paused {
+            fn convert(&self, _: &Path, tmp: &Path, _: &str) -> AppResult<()> {
+                self.0.wait();
+                self.0.wait();
+                fs::write(tmp, b"old job")?;
+                Ok(())
+            }
+        }
+        let (dir, db) = setup();
+        let (app, jobs, _) = mock_conversion_app(&db, 2);
+        write_source_blob(dir.path(), "aba");
+        let hash = source_sha256(&dir.path().join("books/aba.azw3")).unwrap();
+        insert_conversion_book(&db, "aba", "pending", &hash);
+        let gate = Arc::new(Barrier::new(2));
+        let worker = app.handle().clone();
+        let paused = Paused(gate.clone());
+        let first = std::thread::spawn(move || run_with_cache(&worker, "aba", &paused, true));
+        gate.wait();
+        db.conn.lock().unwrap().execute_batch(
+            "UPDATE books SET file_path='books/b.azw3', preparation_state='pending';
+             UPDATE books SET file_path='books/aba.azw3';"
+        ).unwrap();
+        let worker = app.handle().clone();
+        let (send, recv) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            run_with_cache(&worker, "aba", &FakeConverter {bytes: b"new job".to_vec()}, true).unwrap();
+            send.send(()).unwrap();
+        });
+        let blocked = recv.recv_timeout(Duration::from_millis(100)).is_err();
+        gate.wait();
+        first.join().unwrap().unwrap();
+        second.join().unwrap();
+        jobs.wait_idle();
+        assert!(blocked);
+        let book = query_book(&db, "aba").unwrap();
+        assert_eq!(book.preparation_state, "ready");
+        let path = reader_artifact(dir.path(), &book, true).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"new job");
     }
 }

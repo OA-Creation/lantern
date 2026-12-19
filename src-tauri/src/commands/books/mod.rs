@@ -28,8 +28,11 @@ use crate::sync::writer::SyncWriter;
 use crate::LocalDir;
 
 mod convert_prepare;
+#[cfg(test)]
+pub(crate) use convert_prepare::edition_path;
 mod format;
 mod import;
+pub(crate) use import::SameFileImport;
 mod mobi_meta;
 mod mutate;
 mod pdf;
