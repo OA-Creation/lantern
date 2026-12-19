@@ -156,3 +156,31 @@ test("only the first read counts as not loaded yet: a later one keeps the list o
   await second; await settle();
   assert.equal(state.items.length, 2);
 });
+
+test("the Notes filter includes books older than the newest 500 marks", async () => {
+  const source = readFileSync(FILE, "utf8");
+  const tree = ts.createSourceFile(FILE, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let effect = "";
+  function visit(node: ts.Node) {
+    if (ts.isCallExpression(node) && node.expression.getText(tree) === "useEffect"
+        && node.getText(tree).includes("setBookCatalog")) effect = node.getText(tree);
+    ts.forEachChild(node, visit);
+  }
+  visit(tree);
+  const recent = { book_id: "a", book_title: "Recent" };
+  const older = { book_id: "b", book_title: "Older" };
+  let catalog = new Map<string, string>();
+  runInNewContext(ts.transpile(effect, { target: ts.ScriptTarget.ES2022 }), {
+    useEffect: (run: () => void) => run(),
+    KIND: "mark",
+    t: (key: string) => key,
+    invoke: async (command: string, args: { limit: number }) => {
+      if (command === "list_annotation_books") return [recent, older];
+      assert.equal(command, "list_annotations");
+      return { annotations: [...Array(500).fill(recent), older].slice(0, args.limit), next_cursor: "more" };
+    },
+    setBookCatalog: (books: Map<string, string>) => { catalog = books; },
+  });
+  await settle();
+  assert.deepEqual([...new Map(catalog)], [["a", "Recent"], ["b", "Older"]]);
+});

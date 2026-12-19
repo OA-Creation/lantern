@@ -149,13 +149,10 @@ export default function AnnotationsContent() {
   // The book dropdown has to list every book that ever received a mark, not
   // only the ones on the first page of the current filter.
   useEffect(() => {
-    invoke<AnnotationPage>("list_annotations", {
-      bookId: null, kind: KIND, search: null, updatedAfter: null,
-      updatedBefore: null, cursor: null, limit: 500,
-    })
-      .then((page) => {
+    invoke<Pick<Annotation, "book_id" | "book_title">[]>("list_annotation_books")
+      .then((books) => {
         const next = new Map<string, string>();
-        for (const item of page.annotations) {
+        for (const item of books) {
           if (item.book_id) next.set(item.book_id, item.book_title || t("common.unknownBook"));
         }
         setBookCatalog(next);
