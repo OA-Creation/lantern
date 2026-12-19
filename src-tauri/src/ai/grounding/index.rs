@@ -84,7 +84,7 @@ pub(crate) fn guard_source_changes(conn: &Connection) -> rusqlite::Result<()> {
                OLD.source_format, OLD.render_format, OLD.conversion_version)
            IS NOT (NEW.file_path, NEW.source_file_path, NEW.source_sha256, NEW.format,
                    NEW.source_format, NEW.render_format, NEW.conversion_version)
-         BEGIN DELETE FROM book_index_state WHERE book_id = NEW.id; END;"
+         BEGIN DELETE FROM book_index_state WHERE book_id = NEW.id; END;",
     )
 }
 
@@ -125,7 +125,9 @@ pub fn index_details(db: &Db, book_id: &str) -> AppResult<IndexDetails> {
         .optional()?;
     drop(conn);
     let state = if repair_enabled()
-        && state.as_ref().is_some_and(|s| s.status == IndexStatus::Ready)
+        && state
+            .as_ref()
+            .is_some_and(|s| s.status == IndexStatus::Ready)
         && ready_source_sha256(db, book_id)?.is_none()
     {
         None
@@ -1764,8 +1766,8 @@ mod tests {
 
     #[test]
     fn replacement_hides_old_quotes_and_mcp_content_even_after_delayed_publication() {
-        use crate::commands::books::{edition_path, query_book};
         use crate::ai::grounding::quotes::find_quotes;
+        use crate::commands::books::{edition_path, query_book};
         let directory = tempfile::TempDir::new().unwrap();
         let db = Db::init(directory.path()).unwrap();
         let id = "index-swap";
@@ -1775,7 +1777,11 @@ mod tests {
         {
             let conn = db.conn.lock().unwrap();
             guard_source_changes(&conn).unwrap();
-            conn.execute("UPDATE books SET source_sha256=?1, current_cfi='epubcfi(/6/8!/4/2/1:0)'", ["aa".repeat(32)]).unwrap();
+            conn.execute(
+                "UPDATE books SET source_sha256=?1, current_cfi='epubcfi(/6/8!/4/2/1:0)'",
+                ["aa".repeat(32)],
+            )
+            .unwrap();
         }
         let path = edition_path(directory.path(), &query_book(&db, id).unwrap()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1783,25 +1789,39 @@ mod tests {
         TEST_REPAIR.set(true);
         assert_eq!(ensure_index(&db, id).unwrap(), IndexStatus::Ready);
         assert!(!quotes().is_empty());
-        assert_eq!(index_details(&db,id).unwrap().status, IndexStatus::Ready);
-        db.conn.lock().unwrap().execute("UPDATE books SET file_path='books/b.mobi', preparation_state='pending'", []).unwrap();
-        assert!(chunk_rows(&db,id).0 > 0);
+        assert_eq!(index_details(&db, id).unwrap().status, IndexStatus::Ready);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE books SET file_path='books/b.mobi', preparation_state='pending'",
+                [],
+            )
+            .unwrap();
+        assert!(chunk_rows(&db, id).0 > 0);
         assert!(quotes().is_empty());
-        assert_eq!(index_details(&db,id).unwrap().status, IndexStatus::Missing);
-        db.conn.lock().unwrap().execute("UPDATE books SET preparation_state='failed'", []).unwrap();
+        assert_eq!(index_details(&db, id).unwrap().status, IndexStatus::Missing);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET preparation_state='failed'", [])
+            .unwrap();
         assert!(quotes().is_empty());
-        assert_eq!(index_status(&db,id).unwrap(), IndexStatus::Missing);
+        assert_eq!(index_status(&db, id).unwrap(), IndexStatus::Missing);
         // Replace during the chunk write, after the index builder claimed A.
-        db.conn.lock().unwrap().execute_batch(
-            "UPDATE books SET file_path='books/book.mobi', preparation_state='ready';
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE books SET file_path='books/book.mobi', preparation_state='ready';
              CREATE TEMP TRIGGER swap_during_build AFTER INSERT ON book_chunks BEGIN
                UPDATE books SET source_file_path='books/b.mobi', preparation_state='pending';
-             END;"
-        ).unwrap();
-        assert_eq!(ensure_index(&db,id).unwrap(), IndexStatus::Missing);
+             END;",
+            )
+            .unwrap();
+        assert_eq!(ensure_index(&db, id).unwrap(), IndexStatus::Missing);
         assert!(quotes().is_empty());
-        assert_eq!(index_details(&db,id).unwrap().status, IndexStatus::Missing);
+        assert_eq!(index_details(&db, id).unwrap().status, IndexStatus::Missing);
         TEST_REPAIR.set(false);
     }
-
 }

@@ -1927,14 +1927,25 @@ mod tests {
         write_source_blob(dir.path(), id);
         insert_conversion_book(&db, id, "pending", &"ab".repeat(32));
         for state in ["pending", "preparing", "failed", "ready"] {
-            db.conn.lock().unwrap().execute("UPDATE books SET preparation_state=?1", [state]).unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE books SET preparation_state=?1", [state])
+                .unwrap();
             let mut book = query_book(&db, id).unwrap();
             query::resolve_paths_with_cache(&mut book, &db, None, true).unwrap();
             assert!(!book.available);
             for probe in [query::Probe::Stat, query::Probe::Read] {
                 let result = query::probe_with_cache(&db, id, None, probe, None, true).unwrap();
                 assert!(!result.available);
-                assert_eq!(result.status, if state == "failed" { "conversion_failed" } else { "converting" });
+                assert_eq!(
+                    result.status,
+                    if state == "failed" {
+                        "conversion_failed"
+                    } else {
+                        "converting"
+                    }
+                );
             }
         }
     }
@@ -1961,14 +1972,26 @@ mod tests {
         let paused = Paused(gate.clone());
         let first = std::thread::spawn(move || run_with_cache(&worker, "aba", &paused, true));
         gate.wait();
-        db.conn.lock().unwrap().execute_batch(
-            "UPDATE books SET file_path='books/b.azw3', preparation_state='pending';
-             UPDATE books SET file_path='books/aba.azw3';"
-        ).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE books SET file_path='books/b.azw3', preparation_state='pending';
+             UPDATE books SET file_path='books/aba.azw3';",
+            )
+            .unwrap();
         let worker = app.handle().clone();
         let (send, recv) = std::sync::mpsc::channel();
         let second = std::thread::spawn(move || {
-            run_with_cache(&worker, "aba", &FakeConverter {bytes: b"new job".to_vec()}, true).unwrap();
+            run_with_cache(
+                &worker,
+                "aba",
+                &FakeConverter {
+                    bytes: b"new job".to_vec(),
+                },
+                true,
+            )
+            .unwrap();
             send.send(()).unwrap();
         });
         let blocked = recv.recv_timeout(Duration::from_millis(100)).is_err();
