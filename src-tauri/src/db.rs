@@ -735,7 +735,11 @@ impl Db {
         // writer stamp groups before the library has crossed that barrier.
         if repair_enabled
             && (!conn.table_exists(None, "_sync_repair")?
-                || !conn.query_row("SELECT EXISTS(SELECT 1 FROM _sync_repair WHERE id=1)", [], |r| r.get::<_, bool>(0))?)
+                || !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _sync_repair WHERE id=1)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?)
         {
             return Err(AppError::Other("SYNC_REPAIR_ACTIVATION_REQUIRED".into()));
         }
@@ -1205,10 +1209,14 @@ mod tests {
 
         let review_ts = {
             let mcp = Db::open_mcp_writer(&path, false).unwrap();
-            mcp.conn.lock().unwrap().execute_batch(
-                "INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at)
+            mcp.conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at)
                  VALUES ('v','quiz','word','definition',1,5);",
-            ).unwrap();
+                )
+                .unwrap();
             let writer = SyncWriter::new("mcp".into());
             record_vocab_review_inner("v", VocabReviewRating::Good, &mcp, &writer).unwrap();
             let conn = mcp.conn.lock().unwrap();
@@ -1217,16 +1225,23 @@ mod tests {
                 "INSERT INTO vocab_field_clocks
                  SELECT id,'review',updated_at,updated_by_device,'explicit' FROM vocab_words;
                  UPDATE vocab_words SET updated_at=updated_at+1, updated_by_device='later';",
-            ).unwrap();
+            )
+            .unwrap();
             repair_scalar(&conn, "SELECT ts FROM vocab_field_clocks")
         };
         for _ in 0..2 {
             let conn = Connection::open(&path).unwrap();
             Db::upgrade_library(&conn, true).unwrap();
-            assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"), 5);
+            assert_eq!(
+                repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
+                5
+            );
             assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks WHERE evidence='inferred' AND device='later'"), 4);
             assert_eq!(repair_scalar(&conn, "SELECT ts FROM vocab_field_clocks WHERE word_id='v' AND field_group='review' AND evidence='explicit' AND device='mcp'"), review_ts);
-            assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM vocab_review_log"), 1);
+            assert_eq!(
+                repair_scalar(&conn, "SELECT count(*) FROM vocab_review_log"),
+                1
+            );
         }
         Db::open_mcp_writer(&path, true).unwrap();
     }
@@ -1239,20 +1254,31 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO _replay_state(peer_device, last_event_id, updated_at)
              VALUES ('peer', 'covered', 1);",
-        ).unwrap();
+        )
+        .unwrap();
         Db::run_migrations_on(&conn).unwrap();
         assert!(conn.table_exists(None, "_deferred_updates").unwrap());
-        assert_eq!(repair_scalar(&conn, "SELECT reread_pending FROM _replay_state"), 1);
+        assert_eq!(
+            repair_scalar(&conn, "SELECT reread_pending FROM _replay_state"),
+            1
+        );
         assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM _sync_repair"), 0);
         for trigger in [
-            "deferred_books", "deferred_highlights", "deferred_vocab_words",
-            "deferred_collections", "deferred_chats", "deferred_chat_messages",
+            "deferred_books",
+            "deferred_highlights",
+            "deferred_vocab_words",
+            "deferred_collections",
+            "deferred_chats",
+            "deferred_chat_messages",
             "deferred_tombstone",
         ] {
-            let found: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1)",
-                [trigger], |r| r.get(0),
-            ).unwrap();
+            let found: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1)",
+                    [trigger],
+                    |r| r.get(0),
+                )
+                .unwrap();
             assert!(found, "missing {trigger}");
         }
         conn.execute_batch(
@@ -1260,10 +1286,21 @@ mod tests {
              VALUES ('peer','edit',1,'book','b',1,'{}');
              INSERT INTO books(id,title,author,file_path,created_at,updated_at)
              VALUES ('b','title','author','books/b.epub',1,2);",
-        ).unwrap();
-        assert_eq!(repair_scalar(&conn, "SELECT ready FROM _deferred_updates"), 1);
-        conn.execute("INSERT INTO _tombstones(entity,id,ts) VALUES ('book','b',3)", []).unwrap();
-        assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM _deferred_updates"), 0);
+        )
+        .unwrap();
+        assert_eq!(
+            repair_scalar(&conn, "SELECT ready FROM _deferred_updates"),
+            1
+        );
+        conn.execute(
+            "INSERT INTO _tombstones(entity,id,ts) VALUES ('book','b',3)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM _deferred_updates"),
+            0
+        );
     }
 
     #[test]
