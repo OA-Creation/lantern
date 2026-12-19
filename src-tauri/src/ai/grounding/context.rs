@@ -13,6 +13,7 @@ use futures::StreamExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use tauri::{AppHandle, Runtime};
 
+use super::index::{ready_source_sha256, repair_enabled};
 use super::paid;
 use super::segment::{segment_for_fts, SegmentMode};
 use crate::ai::router::{self, AiRequestPurpose, AiRetryMode};
@@ -129,6 +130,11 @@ fn context_lines_enabled(db: &Db) -> bool {
 /// the property stage ② relies on to keep the cached prefix stable across a
 /// run of consecutive calls.
 fn load_chunk_rows(db: &Db, book_id: &str) -> AppResult<(String, Vec<ChunkRow>)> {
+    let hash = if repair_enabled() {
+        ready_source_sha256(db, book_id)?
+    } else {
+        None
+    };
     let conn = db.reader();
     let book_title: String = conn
         .query_row(
@@ -139,10 +145,13 @@ fn load_chunk_rows(db: &Db, book_id: &str) -> AppResult<(String, Vec<ChunkRow>)>
         .unwrap_or_else(|_| "Untitled".to_string());
     let mut statement = conn.prepare(
         "SELECT id, section_index, section_title, chunk_index, text, token_estimate, context_line
-         FROM book_chunks WHERE book_id = ?1 ORDER BY chunk_index",
+         FROM book_chunks WHERE book_id = ?1
+           AND (NOT ?2 OR EXISTS (SELECT 1 FROM book_index_state
+                WHERE book_id = ?1 AND status = 'ready' AND source_sha256 = ?3))
+         ORDER BY chunk_index",
     )?;
     let rows = statement
-        .query_map(params![book_id], |row| {
+        .query_map(params![book_id, repair_enabled(), hash], |row| {
             Ok(ChunkRow {
                 id: row.get("id")?,
                 section_index: row.get("section_index")?,
@@ -594,6 +603,9 @@ pub struct ContextLineProgress {
 }
 
 fn progress_for(db: &Db, book_id: &str, running: bool) -> AppResult<Option<ContextLineProgress>> {
+    if repair_enabled() && ready_source_sha256(db, book_id)?.is_none() {
+        return Ok(None);
+    }
     let conn = db.reader();
     let (total, done, failed): (i64, i64, i64) = conn.query_row(
         "SELECT COUNT(*),
@@ -635,11 +647,12 @@ pub fn current_progress(db: &Db) -> AppResult<Option<ContextLineProgress>> {
         let conn = db.reader();
         conn.query_row(
             "SELECT book_id FROM book_chunks
-             WHERE context_line = ''
+             WHERE context_line = '' AND (NOT ?1 OR EXISTS (
+                 SELECT 1 FROM book_index_state i WHERE i.book_id = book_chunks.book_id AND i.status = 'ready'))
              GROUP BY book_id
              ORDER BY MAX(context_at) DESC
              LIMIT 1",
-            [],
+            [repair_enabled()],
             |row| row.get(0),
         )
         .optional()?
@@ -653,16 +666,42 @@ pub fn current_progress(db: &Db) -> AppResult<Option<ContextLineProgress>> {
 /// Clears the `''` sentinel for a book so its gaps become pending again.
 /// Only ever called from the reader's own Resume button — the sentinel
 /// exists precisely so an automatic run never retries these.
-pub fn clear_failed_context_lines(db: &Db, book_id: &str) -> AppResult<()> {
+pub fn clear_failed_context_lines(db: &Db, book_id: &str) -> AppResult<bool> {
+    let hash = if repair_enabled() {
+        ready_source_sha256(db, book_id)?
+    } else {
+        None
+    };
     let conn = db
         .conn
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?;
-    conn.execute(
-        "UPDATE book_chunks SET context_line = NULL WHERE book_id = ?1 AND context_line = ''",
-        params![book_id],
+    let changed = conn.execute(
+        "UPDATE book_chunks SET context_line = NULL WHERE book_id = ?1 AND context_line = ''
+           AND (NOT ?2 OR EXISTS (SELECT 1 FROM book_index_state
+                WHERE book_id = ?1 AND status = 'ready' AND source_sha256 = ?3))",
+        params![book_id, repair_enabled(), hash],
     )?;
-    Ok(())
+    Ok(!repair_enabled() || changed > 0)
+}
+
+// Rebuilds assign fresh chunk IDs. Check membership again at each send,
+// including retries of a prompt assembled before replacement.
+fn current_chunk(db: &Db, chunk_id: &str) -> AppResult<bool> {
+    let row = db
+        .reader()
+        .query_row(
+            "SELECT c.book_id, i.source_sha256 FROM book_chunks c
+         JOIN book_index_state i ON i.book_id = c.book_id
+         WHERE c.id = ?1 AND i.status = 'ready' AND i.source_sha256 IS NOT NULL",
+            [chunk_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((book, hash)) = row else {
+        return Ok(false);
+    };
+    Ok(ready_source_sha256(db, &book)?.as_ref() == Some(&hash))
 }
 
 /// What asking the model for one chunk's line came back with, after any
@@ -712,6 +751,9 @@ async fn resolve_context_line<R: Runtime>(
         } else {
             CONTEXT_LINE_RETRY_MAX_TOKENS
         };
+        if repair_enabled() && !current_chunk(db, chunk_id)? {
+            return Ok(ContextLineOutcome::Skipped);
+        }
         let completion = router::complete_with_failover_cached(
             app,
             db,
@@ -1010,6 +1052,9 @@ pub async fn ensure_context_lines<R: Runtime>(
         return Ok(());
     };
     let (book_title, rows) = load_chunk_rows(db, book_id)?;
+    if repair_enabled() && rows.is_empty() {
+        return Ok(());
+    }
     let mut sections: std::collections::BTreeMap<i64, Vec<&ChunkRow>> =
         std::collections::BTreeMap::new();
     for row in &rows {
@@ -2455,6 +2500,78 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn retired_chunks_are_ineligible_for_settings_resume_and_dispatch() {
+        use crate::ai::grounding::index::{guard_source_changes, TEST_REPAIR};
+        use tauri::Manager;
+        let _run = lock_context_run_for_test().await;
+        let directory = tempfile::tempdir().unwrap();
+        let db = Db::init(directory.path()).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        let id = "retired";
+        insert_test_book_and_chunks(&db, id, &[(0, 0, "old", "A unique old passage.")]);
+        {
+            let conn = db.conn.lock().unwrap();
+            guard_source_changes(&conn).unwrap();
+            conn.execute_batch(
+                "UPDATE books SET source_sha256='edition-a';
+                 UPDATE book_chunks SET context_line='';
+                 INSERT INTO book_index_state(book_id, source_sha256, index_version, chunk_count, status, indexed_at)
+                 VALUES ('retired', 'edition-a', 1, 1, 'ready', 1);"
+            ).unwrap();
+        }
+        TEST_REPAIR.set(true);
+        let preview = || {
+            serde_json::to_value(
+                crate::commands::ai::ai_index_details(id.into(), app.state::<Db>()).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(preview()["chunks"].as_array().unwrap().len(), 1);
+        assert_eq!(current_progress(&db).unwrap().unwrap().failed, 1);
+        assert_eq!(load_chunk_rows(&db, id).unwrap().1.len(), 1);
+        assert!(current_chunk(&db, "old").unwrap());
+        assert!(clear_failed_context_lines(&db, id).unwrap());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE book_chunks SET context_line='';
+             UPDATE books SET source_sha256='edition-b', preparation_state='pending';",
+            )
+            .unwrap();
+        for state in ["pending", "failed"] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE books SET preparation_state=?1", [state])
+                .unwrap();
+            assert!(current_progress(&db).unwrap().is_none());
+            assert!(!clear_failed_context_lines(&db, id).unwrap());
+            assert!(load_chunk_rows(&db, id).unwrap().1.is_empty());
+            assert!(preview()["chunks"].as_array().unwrap().is_empty());
+            let secrets = Secrets::init_in_memory().unwrap();
+            let mut failures = 0;
+            let outcome =
+                resolve_context_line(app.handle(), &db, &secrets, &[], "old", None, &mut failures)
+                    .await
+                    .unwrap();
+            assert!(matches!(outcome, ContextLineOutcome::Skipped));
+            assert_eq!(failures, 0);
+        }
+        let preserved: String = db
+            .reader()
+            .query_row(
+                "SELECT text FROM book_chunks WHERE id='old' AND context_line=''",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, "A unique old passage.");
+        TEST_REPAIR.set(false);
     }
 
     async fn read_http_json_body(stream: &mut tokio::net::TcpStream) -> Option<serde_json::Value> {

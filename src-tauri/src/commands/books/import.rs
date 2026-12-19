@@ -2030,7 +2030,7 @@ fn plan_text_reanchoring(
     }
 }
 
-pub(super) fn cleanup_book_derived_caches(local_dir: &Path, book_id: &str) {
+fn cleanup_book_derived_caches(local_dir: &Path, book_id: &str) {
     let prepared_path = prepared_document_path(local_dir, book_id);
     let _ = fs::remove_file(&prepared_path);
     if let Ok(backup_path) = prepared_document_backup_path(&prepared_path) {

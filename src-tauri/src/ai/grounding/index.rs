@@ -64,10 +64,10 @@ impl IndexStatus {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_REPAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static TEST_REPAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(super) fn repair_enabled() -> bool {
+pub(crate) fn repair_enabled() -> bool {
     #[cfg(test)]
     if TEST_REPAIR.get() {
         return true;
@@ -79,12 +79,19 @@ pub(super) fn repair_enabled() -> bool {
 // Covers local replacement and event/snapshot replay in the same SQL write.
 pub(crate) fn guard_source_changes(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
-        "CREATE TEMP TRIGGER invalidate_book_index AFTER UPDATE ON main.books
+        "CREATE TEMP TRIGGER IF NOT EXISTS invalidate_book_index AFTER UPDATE OF
+             file_path, source_file_path, source_sha256, format, source_format, render_format, conversion_version ON main.books
          WHEN (OLD.file_path, OLD.source_file_path, OLD.source_sha256, OLD.format,
                OLD.source_format, OLD.render_format, OLD.conversion_version)
            IS NOT (NEW.file_path, NEW.source_file_path, NEW.source_sha256, NEW.format,
                    NEW.source_format, NEW.render_format, NEW.conversion_version)
-         BEGIN DELETE FROM book_index_state WHERE book_id = NEW.id; END;",
+         BEGIN
+           DELETE FROM book_index_state WHERE book_id = NEW.id;
+           UPDATE books SET preparation_state = 'pending', preparation_error = NULL
+             WHERE id = NEW.id AND NEW.preparation_state IN ('preparing', 'failed')
+               AND NEW.render_format = 'epub'
+               AND NEW.source_format IS NOT NULL AND NEW.source_format <> 'epub';
+         END;",
     )
 }
 

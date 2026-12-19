@@ -175,6 +175,12 @@ pub struct BookIndexDetails {
 pub fn ai_index_details(book_id: String, db: State<'_, Db>) -> AppResult<BookIndexDetails> {
     crate::sync::validation::validate_entity_id(&book_id)?;
     let status = grounding::index::index_status(&db, &book_id)?;
+    let guarded = grounding::index::repair_enabled();
+    let hash = if guarded {
+        grounding::index::ready_source_sha256(&db, &book_id)?
+    } else {
+        None
+    };
     let conn = db.reader();
     let state = conn
         .query_row(
@@ -225,10 +231,12 @@ pub fn ai_index_details(book_id: String, db: State<'_, Db>) -> AppResult<BookInd
         .collect::<Result<Vec<_>, _>>()?;
     let mut chunk_statement = conn.prepare(
         "SELECT chunk_index, section_title, snippet FROM book_chunks
-         WHERE book_id = ?1 ORDER BY chunk_index LIMIT 200",
+         WHERE book_id = ?1 AND (NOT ?2 OR EXISTS (SELECT 1 FROM book_index_state
+             WHERE book_id = ?1 AND status = 'ready' AND source_sha256 = ?3))
+         ORDER BY chunk_index LIMIT 200",
     )?;
     let chunks = chunk_statement
-        .query_map(rusqlite::params![book_id], |row| {
+        .query_map(rusqlite::params![book_id, guarded, hash], |row| {
             Ok(IndexChunkView {
                 index: row.get("chunk_index")?,
                 section_title: row.get("section_title")?,
@@ -1227,7 +1235,9 @@ pub fn resume_context_lines(
     secrets: State<'_, Secrets>,
 ) -> AppResult<()> {
     crate::sync::validation::validate_entity_id(&book_id)?;
-    grounding::context::clear_failed_context_lines(&db, &book_id)?;
+    if !grounding::context::clear_failed_context_lines(&db, &book_id)? {
+        return Ok(());
+    }
     let db = db.inner().clone();
     let secrets = secrets.inner().clone();
     tauri::async_runtime::spawn(async move {
