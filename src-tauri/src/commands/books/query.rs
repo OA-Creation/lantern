@@ -33,7 +33,10 @@ pub(super) const BOOK_COLUMNS: &str = "books.id, books.title, books.author, book
 /// hand-maintained copies of a 22-entry index list, and one of them had
 /// already drifted out of order — a swap between two TEXT columns is
 /// something neither the compiler nor any test would have caught.
-pub(super) fn row_to_book(row: &rusqlite::Row<'_>, cover_data: Option<String>) -> rusqlite::Result<Book> {
+pub(super) fn row_to_book(
+    row: &rusqlite::Row<'_>,
+    cover_data: Option<String>,
+) -> rusqlite::Result<Book> {
     let cover_path: Option<String> = row.get("cover_path")?;
     Ok(Book {
         has_cover: thumbs::has_cover(cover_path.as_deref()),

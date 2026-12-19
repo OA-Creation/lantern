@@ -834,7 +834,8 @@ fn sweep_retired_editions(db: &Db) -> AppResult<()> {
     {
         let conn = db.reader();
         let mut statement = conn.prepare(&format!(
-            "SELECT {} FROM books WHERE {CONVERSION_PREDICATE}", query::BOOK_COLUMNS
+            "SELECT {} FROM books WHERE {CONVERSION_PREDICATE}",
+            query::BOOK_COLUMNS
         ))?;
         for book in statement.query_map([], |row| query::row_to_book(row, None))? {
             if let Some(path) = edition_path(&local, &book?) {
@@ -844,24 +845,40 @@ fn sweep_retired_editions(db: &Db) -> AppResult<()> {
     }
     for dir in fs::read_dir(local.join("prepared"))?.flatten() {
         let name = dir.file_name();
-        let Some(key) = name.to_str().and_then(|name| name.strip_suffix(".converted")) else {
+        let Some(key) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".converted"))
+        else {
             continue;
         };
-        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || !dir.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if key.len() != 64
+            || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !dir.file_type().is_ok_and(|kind| kind.is_dir())
+        {
             continue;
         }
-        let Ok(entries) = fs::read_dir(dir.path()) else { continue };
+        let Ok(entries) = fs::read_dir(dir.path()) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let final_name = name.strip_prefix('.').and_then(|s| s.strip_suffix(".tmp.epub")).unwrap_or(name);
-            let Some((digest, version)) = final_name.strip_suffix(".epub").and_then(|s| s.split_once(".v")) else {
+            let final_name = name
+                .strip_prefix('.')
+                .and_then(|s| s.strip_suffix(".tmp.epub"))
+                .unwrap_or(name);
+            let Some((digest, version)) = final_name
+                .strip_suffix(".epub")
+                .and_then(|s| s.split_once(".v"))
+            else {
                 continue;
             };
-            if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
-                && version.parse::<u32>().is_ok() && !keep.contains(&path) {
+            if digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                && version.parse::<u32>().is_ok()
+                && !keep.contains(&path)
+            {
                 let _ = fs::remove_file(path);
             }
         }
@@ -2079,9 +2096,13 @@ mod tests {
         drop(file);
         let partial = converted_temporary_path(&old).unwrap();
         fs::write(&partial, b"still running").unwrap();
-        db.conn.lock().unwrap().execute("UPDATE books SET source_sha256=?1", ["cd".repeat(32)]).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET source_sha256=?1", ["cd".repeat(32)])
+            .unwrap();
         import::cleanup_book_derived_caches(dir.path(), id);
-        let current = edition_path(dir.path(), &query_book(&db,id).unwrap()).unwrap();
+        let current = edition_path(dir.path(), &query_book(&db, id).unwrap()).unwrap();
         fs::write(&current, b"replacement").unwrap();
         let mut reader = fs::File::open(&old).unwrap();
         reader.seek(SeekFrom::Start(8 * 1024 * 1024)).unwrap();
@@ -2110,16 +2131,17 @@ mod tests {
         let cache = edition_dir(dir.path(), id);
         fs::create_dir_all(cache.parent().unwrap()).unwrap();
         fs::write(&cache, b"file in the way").unwrap();
-        let run = || run_with_cache(app.handle(), id, &FakeConverter {bytes: vec![1]}, true).unwrap();
+        let run =
+            || run_with_cache(app.handle(), id, &FakeConverter { bytes: vec![1] }, true).unwrap();
         run();
-        let (state, error) = book_prep_state(&db,id);
+        let (state, error) = book_prep_state(&db, id);
         assert_eq!(state, "failed");
         assert!(error.is_some());
         assert_eq!(events.lock().unwrap().last().unwrap().1, "failed");
         fs::remove_file(cache).unwrap();
-        assert!(transition_conversion_state(&db,id,"failed","pending",None).unwrap());
+        assert!(transition_conversion_state(&db, id, "failed", "pending", None).unwrap());
         run();
         jobs.wait_idle();
-        assert_eq!(book_prep_state(&db,id), ("ready".into(), None));
+        assert_eq!(book_prep_state(&db, id), ("ready".into(), None));
     }
 }

@@ -149,7 +149,9 @@ fn readiness_with_cache(book: &books::Book, db: &Db, keyed: bool) -> AppResult<M
         .as_str()
         .to_string();
 
-    if keyed && books::is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref()) {
+    if keyed
+        && books::is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref())
+    {
         let ready = books::reader_artifact(&db.local_data_dir()?, book, true).is_some();
         return Ok(McpFileReadiness {
             source_availability,
@@ -730,18 +732,18 @@ mod tests {
              VALUES ('cv','Book','A','books/b.mobi','books/b.mobi','mobi','mobi','epub',?1,1,'ready','reading',0,1,1)",
             ["aa".repeat(32)]
         ).unwrap();
-        let mut book = books::query_book(&db,"cv").unwrap();
-        let legacy = books::converted_document_path(dir.path(),"cv");
+        let mut book = books::query_book(&db, "cv").unwrap();
+        let legacy = books::converted_document_path(dir.path(), "cv");
         std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(&legacy,b"old").unwrap();
-        assert!(project_file_readiness(&book,&db).unwrap().reader_ready);
-        assert!(!readiness_with_cache(&book,&db,true).unwrap().reader_ready);
+        std::fs::write(&legacy, b"old").unwrap();
+        assert!(project_file_readiness(&book, &db).unwrap().reader_ready);
+        assert!(!readiness_with_cache(&book, &db, true).unwrap().reader_ready);
         std::fs::remove_file(legacy).unwrap();
-        let keyed = books::edition_path(dir.path(),&book).unwrap();
+        let keyed = books::edition_path(dir.path(), &book).unwrap();
         std::fs::create_dir_all(keyed.parent().unwrap()).unwrap();
-        std::fs::write(keyed,b"new").unwrap();
-        assert!(readiness_with_cache(&book,&db,true).unwrap().reader_ready);
+        std::fs::write(keyed, b"new").unwrap();
+        assert!(readiness_with_cache(&book, &db, true).unwrap().reader_ready);
         book.preparation_state = "failed".into();
-        assert!(!readiness_with_cache(&book,&db,true).unwrap().reader_ready);
+        assert!(!readiness_with_cache(&book, &db, true).unwrap().reader_ready);
     }
 }
