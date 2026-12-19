@@ -26,7 +26,7 @@ use super::language;
 use super::retrieve::{
     lexical_ranks_with_limit, retrieve_ranked_with_neighbors, RetrievedChunk, SpoilerCutoff,
 };
-use super::vector::{rrf_merge, vector_ranks, EmbeddingSource};
+use super::vector::{vector_ranks, EmbeddingSource};
 use super::{CHAT_NEIGHBOR_EXPAND_TOP_N, CHAT_RETRIEVAL_MAX_HITS, HYBRID_CANDIDATE_POOL};
 use crate::ai::router;
 use crate::commands::ai::ChatMessage;
@@ -1740,24 +1740,18 @@ pub(crate) fn rank_hybrid_multi(
         });
     }
 
-    if usable.len() == 1 {
-        let semantic = vector_ranks(conn, book_id, &usable[0].vector, candidate_pool, cutoff)?;
-        let ranked = if semantic.is_empty() {
-            lexical
-        } else {
-            rrf_merge(&lexical_ids, &semantic)
-        };
-        return Ok(MultiHybridRanking {
-            #[cfg(test)]
-            lexical_ids,
-            #[cfg(test)]
-            semantic_lists: vec![semantic],
-            ranked,
-        });
-    }
-
-    let query_slices: Vec<&[f32]> = usable.iter().map(|wv| wv.vector.as_slice()).collect();
-    let semantic_lists = multi_vector_ranks(conn, book_id, &query_slices, candidate_pool, cutoff)?;
+    let semantic_lists = if usable.len() == 1 {
+        vec![vector_ranks(
+            conn,
+            book_id,
+            &usable[0].vector,
+            candidate_pool,
+            cutoff,
+        )?]
+    } else {
+        let query_slices: Vec<&[f32]> = usable.iter().map(|wv| wv.vector.as_slice()).collect();
+        multi_vector_ranks(conn, book_id, &query_slices, candidate_pool, cutoff)?
+    };
 
     let ranked = if semantic_lists.iter().all(Vec::is_empty) {
         lexical
@@ -2362,6 +2356,56 @@ mod tests {
             assert!(empty.is_empty());
             assert_eq!(request_count.load(Ordering::SeqCst), 1);
         });
+    }
+
+    #[test]
+    fn translated_search_keeps_lexical_discount_when_extra_embeddings_fail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO book_chunks_fts (seg_text, seg_context, chunk_id, book_id)
+             VALUES ('rain', '', 'lexical', 'book');
+             INSERT INTO book_chunks
+             (id, book_id, chunk_index, section_index, text, snippet, token_estimate, created_at)
+             VALUES ('lexical', 'book', 0, 0, 'rain', 'rain', 1, 1),
+                    ('semantic', 'book', 1, 0, 'storm', 'storm', 1, 1);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO book_chunk_embeddings
+             (chunk_id, book_id, embedding, dimensions, model, source_sha256, created_at)
+             VALUES ('semantic', 'book', ?1, 2, 'model', 'hash', 1)",
+            params![embedding_blob(&[1.0, 0.0])],
+        )
+        .unwrap();
+        let rewrite = QueryRewrite {
+            translated_query: "rain".into(),
+            ..Default::default()
+        };
+        // A failed extra batch leaves only the original query vector at full weight.
+        let result = rank_hybrid_multi(
+            &conn,
+            "book",
+            &rewrite.fts_query_text("雨"),
+            rewrite.lexical_weight(),
+            &[WeightedQueryVector {
+                vector: vec![1.0, 0.0],
+                weight: 1.0,
+            }],
+            10,
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.lexical_ids, ["lexical"]);
+        assert_eq!(result.semantic_lists, [["semantic"]]);
+        assert_eq!(
+            result.ranked,
+            [
+                ("semantic".into(), -1.0 / 11.0),
+                ("lexical".into(), -0.1 / 11.0)
+            ]
+        );
     }
 
     #[test]
