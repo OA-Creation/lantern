@@ -28,7 +28,9 @@ export function isSearchableQuery(query: string): boolean {
   return query.trim().length > 0;
 }
 
-function cfiBounds(location: string, cfi: CfiModule): { start: string; end: string } | null {
+type CfiBounds = { start: string; end: string };
+
+function cfiBounds(location: string, cfi: CfiModule): CfiBounds | null {
   try {
     return { start: cfi.collapse(location), end: cfi.collapse(location, true) };
   } catch {
@@ -36,20 +38,18 @@ function cfiBounds(location: string, cfi: CfiModule): { start: string; end: stri
   }
 }
 
-/**
- * Whether `hitCfi` falls inside `location`. `location` may be a range CFI
- * (a highlight's `cfi_range`) or a point CFI (a vocab word's `cfi`) — both
- * collapse to a `[start, end]` pair, a point simply collapsing to itself, so
- * the same containment check covers both scopes without special-casing.
- */
-export function cfiFallsWithin(hitCfi: string, location: string, cfi: CfiModule): boolean {
-  const bounds = cfiBounds(location, cfi);
-  if (!bounds) return false;
+function containsHit(bounds: CfiBounds, hit: CfiBounds, cfi: CfiModule): boolean {
   try {
-    return cfi.compare(bounds.start, hitCfi) <= 0 && cfi.compare(hitCfi, bounds.end) <= 0;
+    return cfi.compare(bounds.start, hit.start) <= 0 && cfi.compare(hit.end, bounds.end) <= 0;
   } catch {
     return false;
   }
+}
+
+export function cfiFallsWithin(hitCfi: string, location: string, cfi: CfiModule): boolean {
+  const hit = cfiBounds(hitCfi, cfi);
+  const bounds = cfiBounds(location, cfi);
+  return !!hit && !!bounds && containsHit(bounds, hit, cfi);
 }
 
 /**
@@ -68,11 +68,16 @@ export function filterGroupsByScope(
   if (scope === "book") {
     return groups.map((group) => ({ label: group.label, hits: [...group.hits] }));
   }
+  if (!scopeLocations.length || !groups.length) return [];
+  const locations = scopeLocations.map((location) => cfiBounds(location, cfi)).filter((b) => b !== null);
   return groups
     .map((group) => ({
       label: group.label,
-      hits: group.hits.filter((hit) =>
-        scopeLocations.some((location) => cfiFallsWithin(hit.cfi, location, cfi))),
+      hits: group.hits.filter(({ cfi: value }) => {
+        // Foliate orders whole ranges by start first. Only highlights require both endpoints.
+        const hit = scope === "highlights" ? cfiBounds(value, cfi) : { start: value, end: value };
+        return hit && locations.some((location) => containsHit(location, hit, cfi));
+      }),
     }))
     .filter((group) => group.hits.length > 0);
 }
