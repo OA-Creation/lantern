@@ -61,3 +61,16 @@ test("any other failure is still an error", async () => {
   assert.equal(h.asked.length, 0);
   assert.equal(h.states.at(-1), "error");
 });
+
+test("conversion waits for the ready EPUB and exposes a retry on failure", async () => {
+  const pending = () => Promise.resolve({ available: false, status: "converting" });
+  for (const failed of [true, false]) {
+    const h = run([], [
+      pending,
+      () => Promise.resolve({ available: !failed, status: failed ? "conversion_failed" : "available" }),
+    ]);
+    for (let i = 0; i < 5; i++) await settle();
+    assert.deepEqual(h.states, ["checking", "converting", failed ? "conversion_failed" : null]);
+    h.cleanup();
+  }
+});

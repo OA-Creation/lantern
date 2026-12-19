@@ -725,6 +725,9 @@ impl Db {
         )?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         register_unicode_lower(&conn)?;
+        if crate::sync::SYNC_REPAIR_ENABLED {
+            crate::ai::grounding::index::guard_source_changes(&conn)?;
+        }
         let data_dir = db_path
             .parent()
             .unwrap_or_else(|| Path::new(""))
@@ -792,6 +795,9 @@ impl Db {
         )?;
 
         Self::run_migrations(&conn)?;
+        if crate::sync::SYNC_REPAIR_ENABLED {
+            crate::ai::grounding::index::guard_source_changes(&conn)?;
+        }
         crate::ai::grounding::vector::ensure_configured_vector_table(&conn)?;
         Self::ensure_incremental_autovacuum(&conn)?;
 

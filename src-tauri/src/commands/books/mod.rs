@@ -28,8 +28,11 @@ use crate::sync::writer::SyncWriter;
 use crate::LocalDir;
 
 mod convert_prepare;
+#[cfg(test)]
+pub(crate) use convert_prepare::edition_path;
 mod format;
 mod import;
+pub(crate) use import::SameFileImport;
 mod mobi_meta;
 mod mutate;
 mod pdf;
@@ -64,7 +67,7 @@ pub use convert_prepare::{
 };
 pub(crate) use convert_prepare::{
     conversion_backend_available, conversion_book_ids, converted_artifact_exists,
-    converted_document_path, is_conversion_book, schedule_book_conversion,
+    converted_document_path, is_conversion_book, reader_artifact, schedule_book_conversion,
 };
 pub use convert_prepare::{
     book_conversion_available, get_converted_book_path, resume_interrupted_book_conversions,

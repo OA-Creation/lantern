@@ -426,6 +426,7 @@ fn current_book_scope(
 /// apply a per-book cutoff and extract sentences, before it is known which
 /// book's scope it will be filtered against.
 struct GlobalHit {
+    indexed_hash: Option<String>,
     book_id: String,
     section_href: Option<String>,
     chunk_char_start: Option<i64>,
@@ -469,14 +470,16 @@ fn matching_chunks_all_books(
         // at 0.0 (verbatim quote lookup searches prose, not chapter headings),
         // and the two UNINDEXED identifier columns at 0.0.
         "SELECT book_chunks.book_id, book_chunks.section_href, book_chunks.char_start,
-                book_chunks.section_index, book_chunks.char_end, book_chunks.text
+                book_chunks.section_index, book_chunks.char_end, book_chunks.text,
+                CASE WHEN ?2 THEN (SELECT source_sha256 FROM book_index_state
+                    WHERE book_id = book_chunks.book_id AND status = 'ready') END
          FROM book_chunks_fts
          JOIN book_chunks ON book_chunks.id = book_chunks_fts.chunk_id
            AND book_chunks.book_id = book_chunks_fts.book_id
          WHERE book_chunks_fts MATCH ?1
          ORDER BY bm25(book_chunks_fts, 1.0, 0.3, 0.0, 0.0, 0.0)",
     )?;
-    let mut rows = statement.query(params![expression])?;
+    let mut rows = statement.query(params![expression, super::index::repair_enabled()])?;
 
     let mut per_book_counts: HashMap<String, usize> = HashMap::new();
     let mut hits = Vec::new();
@@ -491,6 +494,7 @@ fn matching_chunks_all_books(
         }
         *count += 1;
         hits.push(GlobalHit {
+            indexed_hash: row.get(6)?,
             book_id,
             section_href: row.get("section_href")?,
             chunk_char_start: row.get("char_start")?,
@@ -662,6 +666,14 @@ pub fn find_quotes(
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
         if let Some(book_hits) = grouped.get(&book.book_id) {
+            if super::index::repair_enabled() {
+                let Some(hash) = book_hits[0].indexed_hash.as_ref() else {
+                    continue;
+                };
+                if super::index::ready_source_sha256(db, &book.book_id)?.as_ref() != Some(hash) {
+                    continue;
+                }
+            }
             // No `.take(MAX_CANDIDATE_CHUNKS_PER_BOOK)` needed here — the SQL
             // query already capped each book to that many rows via its own
             // `book_rank` partition, before cutoff filtering ever runs.

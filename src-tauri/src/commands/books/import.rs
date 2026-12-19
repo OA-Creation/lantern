@@ -1312,10 +1312,10 @@ static IMPORT_DONE: std::sync::Condvar = std::sync::Condvar::new();
 /// This thread's claim on importing one file: a second import of the same
 /// file waits until the first has put its book on the shelf (or failed).
 /// Imports of different files never wait for each other.
-struct SameFileImport(String);
+pub(crate) struct SameFileImport(String);
 
 impl SameFileImport {
-    fn claim(source_sha256: &str) -> Self {
+    pub(crate) fn claim(source_sha256: &str) -> Self {
         let mut importing = IMPORTING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2040,11 +2040,7 @@ fn cleanup_book_derived_caches(local_dir: &Path, book_id: &str) {
         let _ = fs::remove_file(temporary_path);
     }
     let _ = fs::remove_file(legacy_prepared_document_path(local_dir, book_id));
-    let converted_path = converted_document_path(local_dir, book_id);
-    let _ = fs::remove_file(&converted_path);
-    if let Ok(temporary_path) = convert_prepare::converted_temporary_path(&converted_path) {
-        let _ = fs::remove_file(temporary_path);
-    }
+    convert_prepare::remove_conversion(&converted_document_path(local_dir, book_id));
 }
 
 /// Replace `existing_book_id`'s stored source file with the revised file at
@@ -2330,6 +2326,15 @@ pub(crate) fn do_replace_existing_book(
 
     if let Ok(local_dir) = db.local_data_dir() {
         cleanup_book_derived_caches(&local_dir, &existing.id);
+        if crate::sync::SYNC_REPAIR_ENABLED
+            && (existing.file_path != new_rel_path
+                || existing.source_file_path.as_ref() != Some(&new_rel_path)
+                || existing.source_sha256.as_ref() != Some(&new_source_sha256))
+        {
+            if let Some(old) = convert_prepare::edition_path(&local_dir, &existing) {
+                convert_prepare::remove_conversion(&old);
+            }
+        }
     }
 
     // Remove the replaced local source file(s) best-effort once the new file is committed.
