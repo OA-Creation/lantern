@@ -47,6 +47,82 @@ use super::events::{
     SettingPayload, VocabPayload, VocabReviewLogPayload, WordMarkExceptionPayload, WordMarkPayload,
 };
 
+/// Only field updates need an existing row. Adds and upserts have their
+/// own delivery semantics. A tombstone resolves an update permanently.
+pub(super) struct UpdateTarget<'a> {
+    pub entity: &'static str,
+    pub id: &'a str,
+    pub chat: Option<&'a str>,
+}
+
+// Keep every write when the merge depends on prior content, such as a
+// vocabulary definition that displaces the previous explanation.
+pub(super) fn superseding_field(body: &EventBody) -> Option<&str> {
+    match body {
+        EventBody::BookMetadataSet { field, .. } => Some(field),
+        EventBody::BookProgressSet { .. } => Some("progress"),
+        EventBody::BookStatusSet { .. } => Some("status"),
+        EventBody::HighlightColorSet { .. } => Some("color"),
+        EventBody::CollectionRename { .. } | EventBody::ChatRename { .. } => Some("name"),
+        EventBody::CollectionReorder { .. } => Some("sort_order"),
+        _ => None,
+    }
+}
+
+pub(super) fn missing_update_target<'a>(
+    tx: &Transaction,
+    body: &'a EventBody,
+) -> AppResult<Option<UpdateTarget<'a>>> {
+    let (entity, id, chat) = match body {
+        EventBody::BookMetadataSet { book, .. }
+        | EventBody::BookProgressSet { book, .. }
+        | EventBody::BookStatusSet { book, .. } => (entity::BOOK, book, None),
+        EventBody::HighlightColorSet { id, .. } => (entity::HIGHLIGHT, id, None),
+        EventBody::VocabMasterySet { id, .. }
+        | EventBody::VocabListStatusSet { id, .. }
+        | EventBody::VocabDefinitionSet { id, .. }
+        | EventBody::VocabCardSet { id, .. } => (entity::VOCAB, id, None),
+        EventBody::CollectionRename { id, .. } | EventBody::CollectionReorder { id, .. } => {
+            (entity::COLLECTION, id, None)
+        }
+        EventBody::ChatRename { id, .. } => (entity::CHAT, id, None),
+        EventBody::ChatMessageReplace(p) => (entity::CHAT_MESSAGE, &p.id, Some(p.chat_id.as_str())),
+        _ => return Ok(None),
+    };
+    let exists = match entity {
+        entity::BOOK => "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?1)",
+        entity::HIGHLIGHT => "SELECT EXISTS(SELECT 1 FROM highlights WHERE id = ?1)",
+        entity::VOCAB => "SELECT EXISTS(SELECT 1 FROM vocab_words WHERE id = ?1)",
+        entity::COLLECTION => "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
+        entity::CHAT => "SELECT EXISTS(SELECT 1 FROM chats WHERE id = ?1)",
+        entity::CHAT_MESSAGE => "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE id = ?1)",
+        _ => unreachable!(),
+    };
+    if tx.query_row_cached(exists, [id], |r| r.get::<_, bool>(0))? || is_tombstoned(tx, entity, id)?
+    {
+        return Ok(None);
+    }
+    if let Some(chat) = chat {
+        if is_tombstoned(tx, entity::CHAT, chat)? {
+            return Ok(None);
+        }
+    }
+    super::validation::validate_entity_id(id)?;
+    if let EventBody::BookMetadataSet { field, value, .. } = body {
+        // A missing field clock would otherwise skip type checking.
+        let valid = match field.as_str() {
+            "pages" => value.is_number() || value.is_null(),
+            "title" | "author" | "file_path" => value.is_string(),
+            "description" | "cover_path" | "genre" => value.is_string() || value.is_null(),
+            _ => return Ok(None),
+        };
+        if !valid {
+            return Err(AppError::Other("Invalid book metadata value".into()));
+        }
+    }
+    Ok(Some(UpdateTarget { entity, id, chat }))
+}
+
 /// Fold `event` into `tx`. Idempotent — applying the same event twice is a
 /// no-op (LWW equality and `INSERT OR IGNORE` both short-circuit).
 pub fn apply_event(tx: &Transaction, event: &Event) -> AppResult<()> {
@@ -1013,9 +1089,7 @@ fn apply_vocab_list_status(
 /// function `vocab_regloss` and `commands::vocab::set_definition` call, which
 /// is what makes the local and remote outcomes identical.
 ///
-/// A row that does not exist locally is a no-op, like `apply_vocab_mastery`'s
-/// zero-row UPDATE — the definition arrives with the `vocab.add` that creates
-/// it, and the same device's log always orders the add first.
+/// Replay defers the update if another peer's add has yet to arrive.
 fn apply_vocab_definition(
     tx: &Transaction,
     event: &Event,
