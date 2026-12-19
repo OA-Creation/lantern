@@ -1,0 +1,5 @@
+{"type":"note.upsert","payload":{"id":"n1","book_id":null,"anchor_kind":"selection","normalized_word":null,"scope":"detached","location":null,"selected_text":"quote","content":"old","content_format":"plain_text","created_at":1000}}
+{"type":"book.delete","payload":{"id":"b1"}}
+{"type":"book.metadata.set","payload":{"book":"b2","field":"file_path","value":"books/b2-12345678.pdf"}}
+{"type":"vocab.definition.set","payload":{"id":"v1","definition":"revised"}}
+{"type":"vocab.mastery.set","payload":{"id":"v1","mastery":"learning","next_review_at":86402000,"review_count":1,"review_interval_days":1,"last_reviewed_at":2000,"last_review_rating":"good","fsrs_version":1,"mastery_source":"manual"}}

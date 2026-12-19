@@ -63,7 +63,7 @@ pub const COMPACT_AGE_THRESHOLD_MS: i64 = 30 * 24 * 60 * 60 * 1_000; // 30 days
 // (`compat::snapshot_setting_requirement`): a reader at 12 leaves them out.
 // Version 14 syncs the global `ai_spoiler_guard` setting. Skippable
 // (`compat::snapshot_setting_requirement`): a reader at 12–13 leaves it out.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 14;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = super::compat::ReaderVersions::CURRENT.snapshot;
 pub const MIN_SUPPORTED_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 

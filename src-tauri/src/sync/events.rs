@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 // 16 (`compat::setting_requirement`) because each key has its own clock.
 // Version 18 syncs the global `ai_spoiler_guard` setting, skippable by readers
 // at 16–17 (`compat::setting_requirement`) because it has its own clock.
-pub const EVENT_SCHEMA_VERSION: u32 = 18;
+pub const EVENT_SCHEMA_VERSION: u32 = super::compat::ReaderVersions::CURRENT.event;
 pub const MIN_SUPPORTED_EVENT_SCHEMA_VERSION: u32 = 1;
 
 pub fn is_supported_event_schema_version(version: u32) -> bool {

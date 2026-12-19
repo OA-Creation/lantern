@@ -29,6 +29,8 @@
 //! scheduler decides which one runs first, but both produce the same end
 //! state because every operation is idempotent.
 
+pub(crate) mod repair;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;

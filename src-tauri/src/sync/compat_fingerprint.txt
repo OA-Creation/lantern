@@ -1,4 +1,4 @@
-tables 336e837f848f65e98f60aa5e720bc42dd2362436d7ab866418e160e5d0565225
+tables e4e4f8b8b4dd6a37619e4d2cb0c86722bdb1f8cea8fb07897463928fb08176cd
 events.rs is_syncable_setting: if MARKER_VISIBILITY_KEYS.contains(&key) {
 events.rs is_syncable_setting: return true;
 events.rs is_syncable_setting: }

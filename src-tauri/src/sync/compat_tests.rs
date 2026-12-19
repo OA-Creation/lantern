@@ -1258,3 +1258,129 @@ fn this_build_reads_its_own_sample() {
     crate::sync::compat_fixture::write_fixture("0.0.0", dir.path()).unwrap();
     replay_sample(dir.path());
 }
+
+#[test]
+fn repair_versions_are_reserved_together_and_stop_current_readers() {
+    use super::log::{parse_peer_log, LogItem};
+    use super::snapshot::ReaderView;
+
+    let reserved = ReaderVersions::for_sync_repair(true);
+    assert_eq!((reserved.event, reserved.snapshot), (19, 15));
+    assert_eq!(NOW, ReaderVersions::for_sync_repair(false));
+    assert_eq!((NOW.event, NOW.snapshot), (18, 14));
+
+    // Exercise both compatibility boundaries with existing payloads. No
+    // process-wide override can leak the reservation into another test.
+    let event = ev(1_000, import("b1"));
+    let bytes = serde_json::to_vec(&line(&event, reserved.event, None)).unwrap();
+    let read = |reader| parse_peer_log(&bytes, Path::new("peer.jsonl"), None, reader).unwrap();
+    let stopped = read(NOW.event);
+    assert_eq!(stopped.stopped_at, Some(19));
+    assert!(stopped.items.is_empty());
+    assert!(matches!(
+        read(reserved.event).items.as_slice(),
+        [LogItem::Event(_)]
+    ));
+
+    let mut snapshot = Snapshot::from_events(PEER, &[event]).unwrap();
+    snapshot.v = reserved.snapshot;
+    assert!(matches!(
+        snapshot.clone().for_reader(NOW.snapshot),
+        ReaderView::Stop(15)
+    ));
+    assert!(matches!(
+        snapshot.for_reader(reserved.snapshot),
+        ReaderView::Apply { skipped: false, .. }
+    ));
+}
+
+#[test]
+fn repair_off_writes_the_recorded_peer_files() {
+    use super::compat_fixture::{write_fixture, FIXTURE_DEVICE};
+    use super::peers;
+
+    let dir = TempDir::new().unwrap();
+    let shared = dir.path();
+    peers::write_own_manifest(shared, FIXTURE_DEVICE, "Peer", "macos", "4.2.0", 1000).unwrap();
+    let peer: Value =
+        serde_json::from_slice(&fs::read(peers::manifest_path(shared, FIXTURE_DEVICE)).unwrap())
+            .unwrap();
+    assert_eq!(peer["max_event_schema"], 18);
+    assert_eq!(peer["max_snapshot_schema"], 14);
+
+    // Reuse the frozen 18/14 release sample, including its per-unit requirements.
+    let frozen = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sync-compat/v4.2.0");
+    write_fixture("4.2.0", shared).unwrap();
+    for suffix in ["jsonl", "snapshot.json"] {
+        let file = format!("logs/{FIXTURE_DEVICE}.{suffix}");
+        assert!(
+            fs::read(shared.join(&file)).unwrap() == fs::read(frozen.join(&file)).unwrap(),
+            "{file} changed while sync repair is off"
+        );
+    }
+}
+
+#[test]
+fn repair_off_queues_and_flushes_legacy_bodies_in_order() {
+    use super::writer::SyncWriter;
+
+    let (dir, shared) = setup();
+    let device = Device::new(&shared, dir.path(), PEER);
+    let writer = SyncWriter::new(PEER.into());
+    writer.set_should_queue(true);
+    let bodies = [
+        EventBody::NoteUpsert(NotePayload {
+            id: "n1".into(),
+            book_id: None,
+            anchor_kind: "selection".into(),
+            normalized_word: None,
+            scope: "detached".into(),
+            location: None,
+            selected_text: Some("quote".into()),
+            content: "old".into(),
+            content_format: "plain_text".into(),
+            created_at: 1000,
+        }),
+        EventBody::BookDelete { id: "b1".into() },
+        EventBody::BookMetadataSet {
+            book: "b2".into(),
+            field: "file_path".into(),
+            value: json!("books/b2-12345678.pdf"),
+        },
+        definition_set("v1", "revised"),
+        mastery("v1", 2000),
+    ];
+    let ts = writer
+        .with_tx_now(&device.db, |_, ts, events| {
+            events.extend(bodies);
+            Ok(ts)
+        })
+        .unwrap();
+    let frozen = include_str!("../../tests/fixtures/sync-repair/outbox-18.jsonl");
+    let queued = {
+        let conn = device.db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT body_json FROM _pending_publish ORDER BY rowid")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    assert_eq!(queued, frozen.lines().collect::<Vec<_>>());
+
+    let path = shared.join("logs/dev-A.jsonl");
+    let log = EventLog::open(&path, PEER, false).unwrap();
+    assert_eq!(
+        super::replay::flush_outbox(&device.db, &log).unwrap(),
+        queued.len()
+    );
+    let events = super::log::read_log_file(&path).unwrap();
+    assert_eq!(events.len(), queued.len());
+    for (event, body) in events.iter().zip(queued) {
+        assert_eq!(event.ts, ts);
+        assert_eq!(
+            (event.v, event.min_reader(), event.writer_v()),
+            (16, None, Some(18))
+        );
+        assert_eq!(serde_json::to_string(&event.body).unwrap(), body);
+    }
+}
