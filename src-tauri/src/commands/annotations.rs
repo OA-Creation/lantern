@@ -307,6 +307,37 @@ pub(crate) fn query_annotations(
     })
 }
 
+#[derive(Serialize)]
+pub struct AnnotationBook {
+    book_id: String,
+    book_title: Option<String>,
+}
+
+fn annotation_books(db: &Db) -> AppResult<Vec<AnnotationBook>> {
+    let conn = db.reader();
+    // Folding a selection into a highlight never changes its book.
+    let mut stmt = conn.prepare(
+        "SELECT m.book_id, b.title FROM (
+            SELECT book_id FROM highlights
+            UNION
+            SELECT book_id FROM notes WHERE anchor_kind <> 'word'
+         ) m LEFT JOIN books b ON b.id = m.book_id
+         WHERE m.book_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(AnnotationBook {
+            book_id: row.get(0)?,
+            book_title: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[tauri::command(async)]
+pub fn list_annotation_books(db: State<'_, Db>) -> AppResult<Vec<AnnotationBook>> {
+    annotation_books(&db)
+}
+
 #[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn list_annotations(
@@ -403,6 +434,39 @@ mod tests {
 
     fn ids(page: &AnnotationPage) -> Vec<String> {
         page.annotations.iter().map(|a| a.id.clone()).collect()
+    }
+
+    #[test]
+    fn book_filter_includes_old_places_and_selections_but_not_words_or_detached_notes() {
+        let f = fixture();
+        let db = &f.db;
+        {
+            let conn = db.conn.lock().unwrap();
+            book(&conn, "b3", "Selections");
+            book(&conn, "b4", "Vocabulary");
+        }
+        for i in 0..500 {
+            let id = format!("h{i}");
+            highlight(db, &id, "b1", &id, "text", 100 + i);
+        }
+        note(db, "p", Some("b2"), "position", None, Some("a"), "", 1);
+        note(db, "s", Some("b3"), "selection", None, Some("b"), "note", 2);
+        note(db, "w", Some("b4"), "word", Some("word"), None, "def", 3);
+        note(db, "d", None, "selection", None, Some("c"), "old", 4);
+        let mut books = annotation_books(db)
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.book_id, b.book_title.unwrap()))
+            .collect::<Vec<_>>();
+        books.sort();
+        assert_eq!(
+            books,
+            [
+                ("b1".into(), "The Stranger".into()),
+                ("b2".into(), "Animal Farm".into()),
+                ("b3".into(), "Selections".into()),
+            ]
+        );
     }
 
     #[test]
