@@ -249,6 +249,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/098_recheck_snapshot_coverage.sql"),
     ),
     (99, include_str!("../migrations/099_deferred_updates.sql")),
+    (100, include_str!("../migrations/100_note_policy.sql")),
+    (101, include_str!("../migrations/101_source_quality.sql")),
+    (102, include_str!("../migrations/102_vocab_clocks.sql")),
+    (103, include_str!("../migrations/103_sync_repair.sql")),
 ];
 
 fn register_sqlite_vec() {
@@ -714,6 +718,10 @@ impl Db {
     /// `open_readonly`, the Tauri app owns schema evolution — this
     /// constructor just opens the existing file with write permission.
     pub fn open_readwrite(db_path: &Path) -> AppResult<Self> {
+        Self::open_mcp_writer(db_path, crate::sync::SYNC_REPAIR_ENABLED)
+    }
+
+    fn open_mcp_writer(db_path: &Path, repair_enabled: bool) -> AppResult<Self> {
         crate::platform::paths::assert_not_real_user_data_dir(db_path);
         use rusqlite::OpenFlags;
         register_sqlite_vec();
@@ -723,6 +731,18 @@ impl Db {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_URI,
         )?;
+        // The desktop owns migration and activation. Never let a newer MCP
+        // writer stamp groups before the library has crossed that barrier.
+        if repair_enabled
+            && (!conn.table_exists(None, "_sync_repair")?
+                || !conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _sync_repair WHERE id=1)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?)
+        {
+            return Err(AppError::Other("SYNC_REPAIR_ACTIVATION_REQUIRED".into()));
+        }
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         register_unicode_lower(&conn)?;
         if crate::sync::SYNC_REPAIR_ENABLED {
@@ -794,7 +814,7 @@ impl Db {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;",
         )?;
 
-        Self::run_migrations(&conn)?;
+        Self::run_migrations_on(&conn)?;
         if crate::sync::SYNC_REPAIR_ENABLED {
             crate::ai::grounding::index::guard_source_changes(&conn)?;
         }
@@ -897,6 +917,36 @@ impl Db {
         Ok(())
     }
 
+    /// A restored library can already have the schema but still need activation.
+    /// Claim the marker, seed and request rereads in one transaction.
+    fn activate_sync_repair(conn: &Connection, enabled: bool) -> AppResult<()> {
+        if !enabled {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction()?;
+        if tx.execute(
+            "INSERT INTO _sync_repair (id, publish_pending)
+             VALUES (1, EXISTS(SELECT 1 FROM books UNION ALL SELECT 1 FROM notes
+                 UNION ALL SELECT 1 FROM vocab_words UNION ALL SELECT 1 FROM _tombstones
+                 UNION ALL SELECT 1 FROM _replay_state UNION ALL SELECT 1 FROM _pending_publish))
+             ON CONFLICT(id) DO NOTHING",
+            [],
+        )? != 0
+        {
+            tx.execute_batch(
+                "WITH groups(name) AS (VALUES ('definition'), ('explanation'), ('card'),
+                                               ('membership'), ('review'))
+                 INSERT INTO vocab_field_clocks (word_id, field_group, ts, device, evidence)
+                 SELECT id, name, updated_at, updated_by_device, 'inferred'
+                 FROM vocab_words CROSS JOIN groups WHERE true
+                 ON CONFLICT(word_id, field_group) DO NOTHING;
+                 UPDATE _replay_state SET reread_pending = 1;",
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Apply one migration and its schema watermark atomically. Migrations 009
     /// and 074 rebuild parent tables and need foreign-key checks disabled
     /// before the transaction begins; SQLite cannot toggle that pragma inside
@@ -913,7 +963,19 @@ impl Db {
 
         let result = (|| -> AppResult<()> {
             let tx = conn.unchecked_transaction()?;
-            if let Err(error) = tx.execute_batch(sql) {
+            // A rewound watermark can revisit an already committed ALTER.
+            // Only skip a complete migration. Partial schemas still fail closed.
+            let already_applied = match version {
+                100 => {
+                    tx.column_exists(None, "_tombstones", "note_policy")?
+                        && tx.column_exists(None, "notes", "retained_from")?
+                        && tx.column_exists(None, "notes", "legacy_proof")?
+                        && tx.table_exists(None, "blank_positions")?
+                }
+                101 => tx.column_exists(None, "books", "source_quality")?,
+                _ => false,
+            };
+            if let Err(error) = tx.execute_batch(if already_applied { "" } else { sql }) {
                 let duplicate_legacy_column = matches!(version, 4 | 5 | 13 | 96)
                     && error.to_string().contains("duplicate column name");
                 if !duplicate_legacy_column {
@@ -1018,12 +1080,15 @@ impl Db {
             .map_err(|error| AppError::Other(error.to_string()))
     }
 
-    /// Run migrations on an already-open connection. Public so the sync
-    /// snapshot module can spin up an in-memory DB to materialize state
-    /// without going through `Db::init` (which assumes a real on-disk
-    /// data dir layout).
+    /// Upgrade a library, including activation on the first enabled startup.
+    /// Compaction and estimates use `run_migrations_on_scratch` instead.
     pub fn run_migrations_on(conn: &Connection) -> AppResult<()> {
-        Self::run_migrations(conn)
+        Self::upgrade_library(conn, crate::sync::SYNC_REPAIR_ENABLED)
+    }
+
+    fn upgrade_library(conn: &Connection, repair_enabled: bool) -> AppResult<()> {
+        Self::run_migrations(conn)?;
+        Self::activate_sync_repair(conn, repair_enabled)
     }
 
     /// Migrations for a scratch database that only folds rows and dumps them
@@ -1124,6 +1189,379 @@ impl Db {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn repair_scalar(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn repair_pre_activation_mcp_review_survives_two_library_opens() {
+        use crate::commands::vocab::{record_vocab_review_inner, VocabReviewRating};
+        use crate::sync::writer::SyncWriter;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        drop(Db::init(dir.path()).unwrap());
+        assert!(matches!(
+            Db::open_mcp_writer(&path, true),
+            Err(AppError::Other(reason)) if reason == "SYNC_REPAIR_ACTIVATION_REQUIRED"
+        ));
+
+        let review_ts = {
+            let mcp = Db::open_mcp_writer(&path, false).unwrap();
+            mcp.conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at)
+                 VALUES ('v','quiz','word','definition',1,5);",
+                )
+                .unwrap();
+            let writer = SyncWriter::new("mcp".into());
+            record_vocab_review_inner("v", VocabReviewRating::Good, &mcp, &writer).unwrap();
+            let conn = mcp.conn.lock().unwrap();
+            // Model the explicit stamp left by a writer that bypassed activation.
+            conn.execute_batch(
+                "INSERT INTO vocab_field_clocks
+                 SELECT id,'review',updated_at,updated_by_device,'explicit' FROM vocab_words;
+                 UPDATE vocab_words SET updated_at=updated_at+1, updated_by_device='later';",
+            )
+            .unwrap();
+            repair_scalar(&conn, "SELECT ts FROM vocab_field_clocks")
+        };
+        for _ in 0..2 {
+            let conn = Connection::open(&path).unwrap();
+            Db::upgrade_library(&conn, true).unwrap();
+            assert_eq!(
+                repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
+                5
+            );
+            assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks WHERE evidence='inferred' AND device='later'"), 4);
+            assert_eq!(repair_scalar(&conn, "SELECT ts FROM vocab_field_clocks WHERE word_id='v' AND field_group='review' AND evidence='explicit' AND device='mcp'"), review_ts);
+            assert_eq!(
+                repair_scalar(&conn, "SELECT count(*) FROM vocab_review_log"),
+                1
+            );
+        }
+        Db::open_mcp_writer(&path, true).unwrap();
+    }
+
+    #[test]
+    fn repair_upgrade_from_098_keeps_the_deferred_queue_and_triggers() {
+        let conn = Connection::open_in_memory().unwrap();
+        Db::run_migrations_up_to(&conn, 98).unwrap();
+        assert!(!conn.table_exists(None, "_deferred_updates").unwrap());
+        conn.execute_batch(
+            "INSERT INTO _replay_state(peer_device, last_event_id, updated_at)
+             VALUES ('peer', 'covered', 1);",
+        )
+        .unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        assert!(conn.table_exists(None, "_deferred_updates").unwrap());
+        assert_eq!(
+            repair_scalar(&conn, "SELECT reread_pending FROM _replay_state"),
+            1
+        );
+        assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM _sync_repair"), 0);
+        for trigger in [
+            "deferred_books",
+            "deferred_highlights",
+            "deferred_vocab_words",
+            "deferred_collections",
+            "deferred_chats",
+            "deferred_chat_messages",
+            "deferred_tombstone",
+        ] {
+            let found: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1)",
+                    [trigger],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(found, "missing {trigger}");
+        }
+        conn.execute_batch(
+            "INSERT INTO _deferred_updates(device,event_id,ts,entity,target,queued_at,event_json)
+             VALUES ('peer','edit',1,'book','b',1,'{}');
+             INSERT INTO books(id,title,author,file_path,created_at,updated_at)
+             VALUES ('b','title','author','books/b.epub',1,2);",
+        )
+        .unwrap();
+        assert_eq!(
+            repair_scalar(&conn, "SELECT ready FROM _deferred_updates"),
+            1
+        );
+        conn.execute(
+            "INSERT INTO _tombstones(entity,id,ts) VALUES ('book','b',3)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM _deferred_updates"),
+            0
+        );
+    }
+
+    #[test]
+    fn repair_fresh_and_scratch_databases_get_schema_without_activation() {
+        for migrate in [Db::run_migrations_on, Db::run_migrations_on_scratch] {
+            let conn = Connection::open_in_memory().unwrap();
+            migrate(&conn).unwrap();
+            assert_eq!(
+                repair_scalar(&conn, "SELECT version FROM schema_version"),
+                latest_schema_version()
+            );
+            for table in [
+                "blank_positions",
+                "vocab_field_clocks",
+                "vocab_review_shadow",
+                "_sync_repair",
+                "_sync_repair_conflicts",
+            ] {
+                assert_eq!(
+                    repair_scalar(&conn, &format!("SELECT count(*) FROM {table}")),
+                    0
+                );
+            }
+        }
+        let conn = Connection::open_in_memory().unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        Db::activate_sync_repair(&conn, true).unwrap();
+        assert_eq!(
+            repair_scalar(&conn, "SELECT publish_pending FROM _sync_repair"),
+            0
+        );
+    }
+
+    #[test]
+    fn repair_restored_097_library_seeds_only_at_activation_and_only_once() {
+        use crate::sync::{compat::ReaderVersions, snapshot::Snapshot};
+        let backup = TempDir::new().unwrap();
+        let path = backup.path().join(DB_FILE_NAME);
+        {
+            let conn = Connection::open(&path).unwrap();
+            Db::run_migrations_up_to(&conn, 97).unwrap();
+            conn.execute_batch(
+                "INSERT INTO books(id,title,author,file_path,created_at,updated_at)
+                    VALUES ('b','title','author','books/b.epub',1,2);
+                 INSERT INTO notes(id,book_id,anchor_kind,content,created_at,updated_at)
+                    VALUES ('n','b','selection','text',1,3);
+                 INSERT INTO _tombstones(entity,id,ts) VALUES ('book','gone',4);
+                 INSERT INTO vocab_words(id,book_id,word,definition,created_at,updated_at)
+                    VALUES ('v','b','word','old',1,5);
+                 INSERT INTO _replay_state(peer_device,updated_at) VALUES ('other',6);",
+            )
+            .unwrap();
+        }
+        let restored = TempDir::new().unwrap();
+        fs::copy(path, restored.path().join(DB_FILE_NAME)).unwrap();
+        let db = Db::init(restored.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            assert_eq!(
+                ReaderVersions::CURRENT,
+                ReaderVersions {
+                    event: 18,
+                    snapshot: 14
+                }
+            );
+            assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM _sync_repair"), 0);
+            assert_eq!(
+                repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
+                0
+            );
+            assert_eq!(
+                repair_scalar(&conn, "SELECT reread_pending IS NULL FROM _replay_state"),
+                1
+            );
+            assert_eq!(
+                repair_scalar(&conn, "SELECT note_policy IS NULL FROM _tombstones"),
+                1
+            );
+            assert_eq!(
+                repair_scalar(
+                    &conn,
+                    "SELECT retained_from IS NULL AND legacy_proof=0 AND updated_at=3 FROM notes"
+                ),
+                1
+            );
+            assert_eq!(
+                repair_scalar(&conn, "SELECT source_quality='legacy' FROM books"),
+                1
+            );
+            assert_eq!(
+                repair_scalar(
+                    &conn,
+                    "SELECT updated_at FROM book_field_clocks WHERE field='source'"
+                ),
+                2
+            );
+            conn.execute_batch(
+                "UPDATE vocab_words SET definition='latest',updated_at=20,updated_by_device='peer';
+                 INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at)
+                    VALUES ('quiz','quiz','other','added later',15,15);",
+            )
+            .unwrap();
+        }
+        drop(db);
+        let db = Db::init(restored.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let before = Snapshot::from_legacy_db(&conn, "dev").unwrap();
+        assert_eq!(before.v, 14);
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
+            0
+        );
+        Db::activate_sync_repair(&conn, true).unwrap();
+        assert_eq!(
+            repair_scalar(
+                &conn,
+                "SELECT capture_pending AND publish_pending FROM _sync_repair"
+            ),
+            1
+        );
+        assert_eq!(
+            repair_scalar(&conn, "SELECT reread_pending FROM _replay_state"),
+            1
+        );
+        assert_eq!(
+            repair_scalar(
+                &conn,
+                "SELECT count(*) FROM vocab_field_clocks WHERE evidence='inferred'"
+            ),
+            10
+        );
+        assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks WHERE word_id='v' AND ts=20 AND device='peer'"), 5);
+        conn.execute_batch(
+            "UPDATE _sync_repair SET capture_pending=0,publish_pending=0;
+             UPDATE _replay_state SET reread_pending=NULL;
+             UPDATE vocab_field_clocks SET ts=30,evidence='explicit' WHERE field_group='review';",
+        )
+        .unwrap();
+        Db::activate_sync_repair(&conn, true).unwrap();
+        assert_eq!(
+            repair_scalar(
+                &conn,
+                "SELECT capture_pending OR publish_pending FROM _sync_repair"
+            ),
+            0
+        );
+        assert_eq!(
+            repair_scalar(&conn, "SELECT reread_pending IS NULL FROM _replay_state"),
+            1
+        );
+        assert_eq!(
+            repair_scalar(
+                &conn,
+                "SELECT count(*) FROM vocab_field_clocks WHERE evidence='explicit' AND ts=30"
+            ),
+            2
+        );
+        assert_eq!(
+            Snapshot::from_legacy_db(&conn, "dev").unwrap().state,
+            before.state
+        );
+    }
+
+    #[test]
+    fn repair_migration_and_activation_failures_roll_back_and_retry() {
+        let conn = Connection::open_in_memory().unwrap();
+        Db::run_migrations_up_to(&conn, 99).unwrap();
+        let previous = repair_scalar(&conn, "SELECT version FROM schema_version");
+        conn.execute_batch("CREATE TABLE blank_positions (bad TEXT);")
+            .unwrap();
+        assert!(Db::run_migrations_on(&conn).is_err());
+        assert_eq!(
+            repair_scalar(&conn, "SELECT version FROM schema_version"),
+            previous
+        );
+        assert!(!conn
+            .column_exists(None, "_tombstones", "note_policy")
+            .unwrap());
+        assert!(!conn.column_exists(None, "notes", "retained_from").unwrap());
+        conn.execute_batch("DROP TABLE blank_positions;").unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at)
+                VALUES ('v','quiz','word','definition',1,5);
+             INSERT INTO _replay_state(peer_device,updated_at) VALUES ('peer',6);
+             CREATE TRIGGER reject_reread BEFORE UPDATE ON _replay_state BEGIN
+                 SELECT RAISE(ABORT, 'failed reread');
+             END;",
+        )
+        .unwrap();
+        assert!(Db::activate_sync_repair(&conn, true).is_err());
+        assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM _sync_repair"), 0);
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
+            0
+        );
+        conn.execute_batch("DROP TRIGGER reject_reread;").unwrap();
+        Db::activate_sync_repair(&conn, true).unwrap();
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
+            5
+        );
+        assert_eq!(
+            repair_scalar(&conn, "SELECT reread_pending FROM _replay_state"),
+            1
+        );
+    }
+
+    #[test]
+    fn repair_cleanup_without_foreign_keys_preserves_detached_origins() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO books(id,title,author,file_path,created_at,updated_at)
+                VALUES ('b','title','author','books/b.epub',1,2);
+             INSERT INTO notes(id,scope,retained_from,anchor_kind,created_at,updated_at)
+                VALUES ('n','detached','b','selection',1,2);
+             INSERT INTO blank_positions(note_id,retained_from,updated_at,updated_by_device)
+                VALUES ('blank','b',3,'dev');
+             INSERT INTO vocab_words(id,book_id,word,definition,created_at,updated_at)
+                VALUES ('v','b','word','definition',1,5);
+             INSERT INTO vocab_review_shadow VALUES ('v','{}',5,'dev','inferred');
+             INSERT INTO _sync_repair_conflicts VALUES
+                ('vocab','v',NULL,'old'),('book','b',NULL,'source'),
+                ('note','missing','b','scoped'),('note','n',NULL,'retained');",
+        )
+        .unwrap();
+        Db::activate_sync_repair(&conn, true).unwrap();
+        let tx = conn.transaction().unwrap();
+        crate::sync::merge::cascade_delete(&tx, "book", "b", 9).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
+            0
+        );
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM vocab_review_shadow"),
+            0
+        );
+        assert_eq!(
+            repair_scalar(
+                &conn,
+                "SELECT count(*) FROM blank_positions WHERE retained_from='b'"
+            ),
+            1
+        );
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM notes WHERE retained_from='b'"),
+            1
+        );
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM _sync_repair_conflicts"),
+            1
+        );
+        conn.execute("DELETE FROM notes WHERE id='n'", []).unwrap();
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM _sync_repair_conflicts"),
+            0
+        );
+    }
 
     fn seed_books_with_covers(db: &Db, books: usize, cover_bytes: usize) {
         let conn = db.conn.lock().unwrap();

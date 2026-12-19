@@ -526,6 +526,8 @@ const BOOK_OWNED_TABLES: &[(&str, &str)] = &[
 /// outlives the book, virtual tables, a trigger).
 #[cfg(test)]
 const BOOK_DELETE_HANDLED_ELSEWHERE: &[(&str, &str)] = &[
+    // Migration 103 clears private alternatives when their book goes away.
+    ("_sync_repair_conflicts", "book_id"),
     // Tombstoned per asset, after their local state is cleared.
     ("book_assets", "book_id"),
     // Tombstoned per chat, with their messages.

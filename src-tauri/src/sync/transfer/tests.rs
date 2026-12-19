@@ -1312,3 +1312,53 @@ fn review_xchan_one_unreadable_import_does_not_stop_the_others_from_being_carrie
         "the second import was not carried"
     );
 }
+
+#[test]
+fn repair_estimate_copies_merge_inputs_without_private_recovery_state() {
+    let w = world();
+    let a = standalone(A, w.dir("a"));
+    book_with_files(&a, 1_000, "a1");
+    let before = a.state();
+    a.db.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE books SET source_quality='provisional' WHERE id='a1';
+         INSERT INTO blank_positions(note_id,retained_from,updated_at,updated_by_device)
+             VALUES ('blank','gone',10,'peer');
+         INSERT INTO vocab_field_clocks VALUES ('v','review',20,'peer','explicit');
+         INSERT INTO vocab_review_shadow VALUES ('v','{}',20,'peer','explicit');
+         INSERT INTO _sync_repair (id,publish_pending) VALUES (1,1);
+         INSERT INTO _sync_repair_conflicts VALUES ('book','a1','a1','private');",
+        )
+        .unwrap();
+    assert_eq!(a.state(), before);
+    let mut copy = Connection::open_in_memory().unwrap();
+    crate::db::register_unicode_lower(&copy).unwrap();
+    Db::run_migrations_on_scratch(&copy).unwrap();
+    let source = a.local.join("lantern-test.db");
+    copy_synced_tables(&mut copy, source.to_str().unwrap()).unwrap();
+    assert_eq!(
+        snapshot::dump_state(&copy).unwrap(),
+        snapshot::dump_state(&a.db.reader()).unwrap()
+    );
+    let count = |sql| copy.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM books WHERE source_quality='provisional'"),
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM blank_positions WHERE retained_from='gone'"),
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM vocab_field_clocks WHERE ts=20"),
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM vocab_review_shadow WHERE ts=20"),
+        1
+    );
+    assert_eq!(count("SELECT count(*) FROM _sync_repair"), 0);
+    assert_eq!(count("SELECT count(*) FROM _sync_repair_conflicts"), 0);
+}
