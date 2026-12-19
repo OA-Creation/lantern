@@ -1005,6 +1005,14 @@ fn running<'a>(state: &'a State<'_, RemoteSyncState>) -> AppResult<std::sync::Mu
 /// suspended. Nothing to do when the drive is not in use.
 #[tauri::command]
 pub fn remote_sync_set_foreground(app: AppHandle, foreground: bool) {
+    if !foreground {
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(e) = super::reader_exit::publish_progress(&handle) {
+                log::warn!("sync: background progress flush failed: {e}");
+            }
+        });
+    }
     let state = app.state::<RemoteSyncState>();
     // The pass this asks for is the first to start after now: one already
     // running may have missed the last edits.

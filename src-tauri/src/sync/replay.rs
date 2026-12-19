@@ -413,7 +413,7 @@ impl ReplayEngine {
         // Phase 0 — drain the outbox into the device log. Takes a lifecycle
         // permit per batch (released between batches) so iOS suspension does
         // not wait out a large multi-batch upload and its compactions.
-        let outbox_flushed =
+        let mut outbox_flushed =
             flush_outbox_with_gate(db, &self.own_log, gate, None, on_outbox_batch_done)?;
 
         // Hold a lifecycle permit across peer replay, asset reconciliation,
@@ -539,6 +539,10 @@ impl ReplayEngine {
         // Failures are non-fatal — the next tick will retry and the log
         // simply grows in the meantime.
         if snapshot::should_compact(&self.shared_dir, &self.self_device) {
+            super::writer::release_progress(db)?;
+            drop(_permit);
+            outbox_flushed += flush_outbox_with_gate(db, &self.own_log, gate, None, |_| {})?;
+            let _permit = gate.permit();
             match snapshot::compact_own_log(&self.shared_dir, &self.own_log, db) {
                 Ok(report) if report.snapshot_written => ::log::info!(
                     "sync: compacted own log — {} events folded, {} bytes freed",
@@ -1775,10 +1779,16 @@ fn read_outbox(conn: &Connection, limit: usize) -> AppResult<Vec<OutboxRow>> {
     // tx). The merge engine already converges on (ts, device) order across
     // peers, but cross-event causality inside a single device still needs
     // append-order preserved when we drain the outbox into the log.
-    let mut stmt =
-        conn.prepare("SELECT id, ts, body_json FROM _pending_publish ORDER BY rowid LIMIT ?1")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, ts, body_json FROM _pending_publish
+             WHERE id NOT GLOB 'progress:*' OR created_at <= ?2 OR created_at > ?3
+             ORDER BY rowid LIMIT ?1",
+    )?;
+    let now = crate::time::now_ms();
+    // A clock rollback must not strand a deadline beyond the throttle window.
+    let latest = now + super::writer::PROGRESS_THROTTLE_MS;
     let collected: Vec<OutboxRow> = stmt
-        .query_map(params![limit as i64], |r| {
+        .query_map(params![limit as i64, now, latest], |r| {
             Ok(OutboxRow {
                 id: r.get("id")?,
                 ts: r.get("ts")?,

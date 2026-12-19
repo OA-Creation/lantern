@@ -506,6 +506,7 @@ export const FIXTURES: Record<string, Fixture> = {
   update_reading_progress: false,
   // Browser fixtures acknowledge IPC only; they do not exercise native exit.
   reader_exit_register: null,
+  flush_reader_progress: null,
   reader_exit_ack: null,
   reader_close_saved: null,
   mark_finished: null,
