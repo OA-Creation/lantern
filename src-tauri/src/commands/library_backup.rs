@@ -783,11 +783,17 @@ fn stage_snapshot(local_dir: &Path, snapshot: &Path, destination: Option<&Db>) -
         if check != "ok" {
             return Err(AppError::Other(RESTORE_DAMAGED.to_string()));
         }
-        // Never let a snapshot choose this machine's backup destination or
-        // resume automatic writes. Startup recovery has no readable local Db.
+        // Only this machine's settings may enable automatic writes or choose
+        // their destination. Startup recovery has no readable local Db.
         conn.execute("DELETE FROM settings WHERE key GLOB 'library_backup_*'", [])?;
         if let Some(db) = destination {
-            for key in [DIR_KEY, LAST_AT_KEY, LAST_BOOKS_KEY, LAST_UNAVAILABLE_KEY] {
+            for key in [
+                DIR_KEY,
+                AUTO_KEY,
+                LAST_AT_KEY,
+                LAST_BOOKS_KEY,
+                LAST_UNAVAILABLE_KEY,
+            ] {
                 if let Some(value) = crate::commands::settings::get_setting_value(db, key)? {
                     conn.execute(
                         "INSERT INTO settings (key, value) VALUES (?1, ?2)",
@@ -1302,6 +1308,14 @@ mod tests {
         (fresh, restored)
     }
 
+    fn wait_for_backup(state: &LibraryBackup) {
+        let start = std::time::Instant::now();
+        while state.0.running.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn fresh_restore_does_not_resume_the_source_backup() {
         let (_library, backup, db) = setup();
@@ -1325,11 +1339,7 @@ mod tests {
         app.manage(state.clone());
         // Even an immediate import trigger must leave the source alone.
         schedule_auto_now(app.handle());
-        let start = std::time::Instant::now();
-        while state.0.running.load(Ordering::SeqCst) {
-            assert!(start.elapsed() < Duration::from_secs(10));
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for_backup(&state);
         assert_eq!(status_of(&restored, &state).error, None);
         let versions = preview_restore(dest).unwrap().versions;
         assert!(
@@ -1339,13 +1349,13 @@ mod tests {
     }
 
     #[test]
-    fn restoring_an_existing_library_protects_the_old_snapshot_even_after_resume() {
+    fn existing_restore_keeps_auto_backup_and_protects_todays_snapshot_at_launch() {
         let (_source, backup, source) = setup();
         let (local, destination, db) = setup();
         let day = crate::time::today();
         insert_book(&source, "a", "Alpha", None);
         set_setting(&source, DIR_KEY, backup.path().to_str().unwrap());
-        set_setting(&source, AUTO_KEY, "1");
+        set_setting(&source, AUTO_KEY, "0");
         write_data_snapshot_for(&source, backup.path(), day.yesterday().unwrap()).unwrap();
         let name = snapshots_in(backup.path()).remove(0);
 
@@ -1368,8 +1378,16 @@ mod tests {
             Some(destination.path())
         );
         assert_eq!(read_setting(&restored, LAST_AT_KEY).as_deref(), Some("123"));
-        assert!(!auto_enabled(&restored));
-        set_setting(&restored, AUTO_KEY, "1");
+        assert!(auto_enabled(&restored));
+
+        let app = tauri::test::mock_app();
+        let state = LibraryBackup::default();
+        app.manage(restored.clone());
+        app.manage(state.clone());
+        watcher_tick(app.handle());
+        wait_for_backup(&state);
+        assert!(state.0.last_daily_attempt.lock().unwrap().is_some());
+        assert_eq!(fs::read(&original).unwrap(), bytes);
         assert!(write_data_snapshot_for(&restored, destination.path(), day).is_err());
         assert_eq!(fs::read(&original).unwrap(), bytes);
 
