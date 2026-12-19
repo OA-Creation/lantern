@@ -27,7 +27,7 @@ test("projected words preserve full dictionary ranking, cross-book rows and acti
     const rows = buildPaletteRows({
       words, query, books: [], notes: [], commandSpecs: [], dueCount: 0,
       translate, formatSettingsPath: translate, hasWindow: true,
-      actions: { openWord: (word: string) => opened.push(word) } as PaletteExecutionActions,
+      actions: { openWord: (word: string) => { opened.push(word); } } as PaletteExecutionActions,
     });
     for (const row of rows) row.run();
     return {
