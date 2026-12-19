@@ -950,6 +950,7 @@ pub fn import(target: &Target<'_>, file: &Path) -> AppResult<ImportReport> {
         return Err(blocked(block));
     }
     let mut snap = read_snapshot(&mut archive)?;
+    let imported_asset_ids: HashSet<String> = snap.state.book_assets.keys().cloned().collect();
     let peer = import_peer_id(target.device, &snap.device);
     let source = snap.device.clone();
     let mut counts = counts(&snap.state);
@@ -1077,6 +1078,7 @@ pub fn import(target: &Target<'_>, file: &Path) -> AppResult<ImportReport> {
     }
     drop(snap);
     covers::ingest(target.data_dir, target.db);
+    super::replay::reconcile_imported_book_assets(target.data_dir, target.db, &imported_asset_ids);
 
     Ok(ImportReport {
         counts,
