@@ -5,7 +5,7 @@
 //! have no other copy of their reading data.
 //!
 //! **Copy only, never delete.** A file already in the backup with the same
-//! size is skipped (OCR PDFs also need a matching hash). A book deleted
+//! size is skipped. OCR PDFs are verified on copy and restore. A book deleted
 //! from the library keeps its copy there. The one exception is the data
 //! snapshots: one per day in `data/`, the newest [`SNAPSHOTS_KEPT`] kept.
 //! API keys are never in a snapshot: they live in `secrets.db`, which is not
@@ -529,11 +529,7 @@ pub(crate) fn run_backup(
         if let Some(index) = index.filter(|_| item.essential) {
             required.push((index, dest.clone(), len));
         }
-        let existing = match &item.source {
-            Source::OcrPdf { sha256, .. } => verified_ocr_file(&dest, len, sha256),
-            _ => already_backed_up(&dest, len),
-        };
-        if !existing {
+        if !already_backed_up(&dest, len) {
             todo.push((index, item, dest));
         }
     }
@@ -1555,21 +1551,16 @@ mod tests {
         assert!(state.0.pending.load(Ordering::SeqCst));
     }
 
-    #[test]
-    fn restore_keeps_searchable_pdf_with_or_without_the_scan() {
+    fn publish_searchable_pdf(library: &Path, db: &Db) -> (crate::commands::books::Book, String) {
         use crate::commands::{
             books,
-            ocr::{
-                assets, backend::OcrOutput, publish, resolver::resolve_active_asset,
-                validate::validate_output,
-            },
+            ocr::{backend::OcrOutput, publish, validate::validate_output},
         };
 
-        let (library, backup, db) = setup();
         let writer = crate::sync::writer::SyncWriter::new("dev-a".into());
         let searchable = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/fixtures/reader-compat/minimal-text.pdf");
-        let scan = library.path().join("scan.pdf");
+        let scan = library.join("scan.pdf");
         let text = "Lantern reader compatibility";
         fs::write(
             &scan,
@@ -1578,7 +1569,7 @@ mod tests {
                 .replace(text, &" ".repeat(text.len())),
         )
         .unwrap();
-        let book = books::do_import_pdf(scan.to_str().unwrap(), &db, &writer).unwrap();
+        let book = books::do_import_pdf(scan.to_str().unwrap(), db, &writer).unwrap();
         let verified = validate_output(
             &scan,
             OcrOutput {
@@ -1592,11 +1583,11 @@ mod tests {
         )
         .unwrap();
         let id = publish::publish_verified_output(
-            &db,
+            db,
             &writer,
             publish::NewAssetRow {
                 book_id: book.id.clone(),
-                source_sha256: book.source_sha256.unwrap(),
+                source_sha256: book.source_sha256.clone().unwrap(),
                 pipeline_version: None,
                 supersedes_asset_id: None,
                 verified,
@@ -1605,6 +1596,33 @@ mod tests {
             },
         )
         .unwrap();
+        (book, id)
+    }
+
+    #[test]
+    fn repeat_backup_skips_existing_ocr_pdf_by_size() {
+        let (library, backup, db) = setup();
+        let (book, id) = publish_searchable_pdf(library.path(), &db);
+        let path = backup
+            .path()
+            .join(assets::expected_relative_path(&book.id, &id));
+        run(&db, backup.path()).unwrap();
+        assert_eq!(run(&db, backup.path()).unwrap().copied, 0);
+
+        // A same-length change distinguishes the size check from a hash check.
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(run(&db, backup.path()).unwrap().copied, 0);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn restore_keeps_searchable_pdf_with_or_without_the_scan() {
+        use crate::commands::ocr::resolver::resolve_active_asset;
+
+        let (library, backup, db) = setup();
+        let (book, id) = publish_searchable_pdf(library.path(), &db);
         let relative = assets::expected_relative_path(&book.id, &id);
         let active = resolve_active_asset(&db.reader(), library.path(), &book.id).unwrap();
         assert_eq!(active.absolute_path, library.path().join(&relative));
@@ -1663,6 +1681,8 @@ mod tests {
             .unwrap();
         assert_eq!(state.availability, "corrupt");
         assert!(state.verified_at.is_none());
+        // A length mismatch still triggers a verified replacement copy.
+        fs::write(&backed_up, b"short").unwrap();
         run(&db, backup.path()).unwrap();
         assert_eq!(
             fs::read(&backed_up).unwrap(),
