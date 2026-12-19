@@ -244,6 +244,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         97,
         include_str!("../migrations/097_spoiler_guard_global_sync.sql"),
     ),
+    (
+        98,
+        include_str!("../migrations/098_recheck_snapshot_coverage.sql"),
+    ),
 ];
 
 fn register_sqlite_vec() {

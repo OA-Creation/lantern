@@ -586,13 +586,9 @@ impl ReplayEngine {
         // skipped (IN_FLIGHT) — at most one OS thread per path.
         let read_timeout = std::time::Duration::from_secs(30);
         let mut snapshots: Vec<(String, Snapshot, bool)> = Vec::new();
-        // Peers whose snapshot file exists but was not applied this tick. The
-        // log only holds what came after the snapshot, so applying it would
-        // move the watermark past the snapshot, which would then count as
-        // already covered and never be applied: everything compacted into it
-        // lost on this device. So the log is held back — with the snapshot's
-        // id when it was read (only while the watermark is below it), with
-        // `None` when it could not be read at all (always).
+        // Hold back a log that may depend on a snapshot we couldn't apply.
+        // Even though a late snapshot can fill missing rows, a tail update
+        // could be a no-op until the row it targets exists.
         let mut held_back: HashMap<String, Option<String>> = HashMap::new();
         // Why each peer's snapshot could not be read this tick, `None` when it
         // was. Persisted below for the settings screen.
@@ -753,11 +749,7 @@ impl ReplayEngine {
             match self.apply_snapshot(db, device, snap, *skipped, reread.contains(device))? {
                 SnapshotRun::Applied(outcome) => {
                     applied_problems.push((device.clone(), None));
-                    if matches!(
-                        outcome,
-                        super::snapshot::ApplyOutcome::Applied
-                            | super::snapshot::ApplyOutcome::HeaderOnly
-                    ) {
+                    if outcome == super::snapshot::ApplyOutcome::Applied {
                         snapshots_applied += 1;
                     }
                 }
@@ -2542,6 +2534,116 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap_or(None)
+    }
+
+    #[test]
+    fn snapshot_arrives_after_its_tail() {
+        let env = setup("self");
+        let (snap, tail) = write_compacted_peer(&env.shared, "peer-A");
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(book_count(&env), 1);
+        snap.write_atomic(&env.shared.join("logs/peer-A.snapshot.json"))
+            .unwrap();
+        assert_eq!(env.engine.tick(&env.db).unwrap().snapshots_applied, 1);
+        assert_eq!(env.engine.tick(&env.db).unwrap().snapshots_applied, 0);
+        assert_eq!(watermarks(&env, "peer-A").0, Some(snap.id));
+        assert_eq!(watermarks(&env, "peer-A").1, Some(tail[0].id.clone()));
+        assert_eq!(
+            (book_count(&env), highlight_ids(&env)),
+            (2, vec!["h1".into()])
+        );
+    }
+
+    #[test]
+    fn snapshot_arrives_before_its_tail() {
+        let env = setup("self");
+        let (snap, tail) = write_compacted_peer(&env.shared, "peer-A");
+        fs::remove_file(env.shared.join("logs/peer-A.jsonl")).unwrap();
+        snap.write_atomic(&env.shared.join("logs/peer-A.snapshot.json"))
+            .unwrap();
+        assert_eq!(env.engine.tick(&env.db).unwrap().snapshots_applied, 1);
+        assert_eq!(book_count(&env), 1);
+        assert_eq!(highlight_ids(&env), vec!["h1"]);
+
+        write_peer_log(&env.shared, "peer-A", &tail);
+        let report = env.engine.tick(&env.db).unwrap();
+        assert_eq!(report.snapshots_applied, 0);
+        assert_eq!(report.events_applied, 1);
+        assert_eq!(book_count(&env), 2);
+        assert_eq!(
+            watermarks(&env, "peer-A"),
+            (Some(snap.id), Some(tail[0].id.clone()), None)
+        );
+    }
+
+    #[test]
+    fn late_snapshot_preserves_newer_edits_and_deletions() {
+        let env = setup("self");
+        let peer = "peer-A";
+        let mut before = vec![
+            ev(1000, peer, import("b1")),
+            ev(1010, peer, highlight_body("h1")),
+            ev(1020, peer, highlight_body("h2")),
+        ];
+        write_peer_log(&env.shared, peer, &before);
+        env.engine.tick(&env.db).unwrap();
+
+        before.push(ev(1030, peer, highlight_body("h3")));
+        let snap = Snapshot::from_events(peer, &before).unwrap();
+        let tail = [
+            ev(
+                1100,
+                peer,
+                EventBody::HighlightColorSet {
+                    id: "h1".into(),
+                    color: "red".into(),
+                },
+            ),
+            ev(1200, peer, EventBody::HighlightDelete { id: "h2".into() }),
+        ];
+        write_peer_log(&env.shared, peer, &tail);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(highlight_ids(&env), vec!["h1"]);
+        let edited = synced_state(&env).highlights["h1"].clone();
+        assert_eq!(edited.color, "red");
+
+        snap.write_atomic(&env.shared.join("logs/peer-A.snapshot.json"))
+            .unwrap();
+        assert_eq!(env.engine.tick(&env.db).unwrap().snapshots_applied, 1);
+        assert_eq!(highlight_ids(&env), vec!["h1", "h3"]);
+        assert_eq!(synced_state(&env).highlights["h1"], edited);
+        assert_eq!(watermarks(&env, peer).1, Some(tail[1].id.clone()));
+    }
+
+    #[test]
+    fn upgrade_rechecks_snapshot_coverage_once_without_rewinding_the_log() {
+        let env = setup("self");
+        let (snap, tail) = write_compacted_peer(&env.shared, "peer-A");
+        env.engine.tick(&env.db).unwrap();
+        {
+            let conn = env.conn();
+            conn.execute(
+                "UPDATE _replay_state SET last_snapshot_id = ?1 WHERE peer_device = 'peer-A'",
+                [&snap.id],
+            )
+            .unwrap();
+            conn.execute("UPDATE schema_version SET version = 97", [])
+                .unwrap();
+            Db::run_migrations_on(&conn).unwrap();
+        }
+        assert_eq!(
+            watermarks(&env, "peer-A"),
+            (None, Some(tail[0].id.clone()), None)
+        );
+        snap.write_atomic(&env.shared.join("logs/peer-A.snapshot.json"))
+            .unwrap();
+        let report = env.engine.tick(&env.db).unwrap();
+        assert_eq!(report.snapshots_applied, 1);
+        assert_eq!(report.events_applied, 0);
+        assert_eq!(book_count(&env), 2);
+        assert_eq!(highlight_ids(&env), vec!["h1"]);
+        Db::run_migrations_on(&env.conn()).unwrap();
+        assert_eq!(env.engine.tick(&env.db).unwrap().snapshots_applied, 0);
     }
 
     /// The snapshot arrives after the log (still an iCloud placeholder on the

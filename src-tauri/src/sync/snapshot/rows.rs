@@ -516,9 +516,7 @@ pub struct CompactReport {
 pub enum ApplyOutcome {
     /// Snapshot id matches `_replay_state.last_snapshot_id` — no-op.
     AlreadyApplied,
-    /// Snapshot id `<=` `_replay_state.last_event_id`; we've already seen
-    /// every event this snapshot summarises individually. Watermarks are
-    /// advanced to `last_snapshot_id = snapshot.id` so we don't re-parse it.
+    /// A newer snapshot already covers these rows. Keep both watermarks.
     HeaderOnly,
     /// Snapshot rows applied; `last_snapshot_id` set, `last_event_id` bumped
     /// to `MAX(prev, snapshot.id)`.
