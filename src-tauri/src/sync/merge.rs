@@ -43,6 +43,71 @@ use super::events::{
     SettingPayload, VocabPayload, VocabReviewLogPayload, WordMarkExceptionPayload, WordMarkPayload,
 };
 
+/// Only field updates need an existing row. Adds and upserts have their
+/// own delivery semantics. A tombstone resolves an update permanently.
+pub(super) struct UpdateTarget<'a> {
+    pub entity: &'static str,
+    pub id: &'a str,
+    pub chat: Option<&'a str>,
+}
+
+// Used both for incoming edits and to select ready queue rows without
+// reading or decoding the bodies of edits whose targets are still missing.
+pub(super) const TARGET_RESOLVED: &str = "
+    EXISTS(SELECT 1 FROM _tombstones t WHERE t.entity = u.entity AND t.id = u.target)
+    OR (u.chat IS NOT NULL AND EXISTS(SELECT 1 FROM _tombstones t WHERE t.entity = 'chat' AND t.id = u.chat))
+    OR CASE u.entity
+        WHEN 'book' THEN EXISTS(SELECT 1 FROM books WHERE id = u.target)
+        WHEN 'highlight' THEN EXISTS(SELECT 1 FROM highlights WHERE id = u.target)
+        WHEN 'vocab' THEN EXISTS(SELECT 1 FROM vocab_words WHERE id = u.target)
+        WHEN 'collection' THEN EXISTS(SELECT 1 FROM collections WHERE id = u.target)
+        WHEN 'chat' THEN EXISTS(SELECT 1 FROM chats WHERE id = u.target)
+        WHEN 'chat_message' THEN EXISTS(SELECT 1 FROM chat_messages WHERE id = u.target)
+    END";
+
+pub(super) fn missing_update_target<'a>(
+    tx: &Transaction,
+    body: &'a EventBody,
+) -> AppResult<Option<UpdateTarget<'a>>> {
+    let (entity, id, chat) = match body {
+        EventBody::BookMetadataSet { book, .. }
+        | EventBody::BookProgressSet { book, .. }
+        | EventBody::BookStatusSet { book, .. } => (entity::BOOK, book, None),
+        EventBody::HighlightColorSet { id, .. } => (entity::HIGHLIGHT, id, None),
+        EventBody::VocabMasterySet { id, .. }
+        | EventBody::VocabListStatusSet { id, .. }
+        | EventBody::VocabDefinitionSet { id, .. }
+        | EventBody::VocabCardSet { id, .. } => (entity::VOCAB, id, None),
+        EventBody::CollectionRename { id, .. } | EventBody::CollectionReorder { id, .. } => {
+            (entity::COLLECTION, id, None)
+        }
+        EventBody::ChatRename { id, .. } => (entity::CHAT, id, None),
+        EventBody::ChatMessageReplace(p) => (entity::CHAT_MESSAGE, &p.id, Some(p.chat_id.as_str())),
+        _ => return Ok(None),
+    };
+    static QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("SELECT {TARGET_RESOLVED} FROM (SELECT ?1 AS entity, ?2 AS target, ?3 AS chat) u")
+    });
+    let resolved: bool = tx.query_row_cached(&QUERY, params![entity, id, chat], |r| r.get(0))?;
+    if resolved {
+        return Ok(None);
+    }
+    super::validation::validate_entity_id(id)?;
+    if let EventBody::BookMetadataSet { field, value, .. } = body {
+        // A missing field clock would otherwise skip type checking.
+        let valid = match field.as_str() {
+            "pages" => value.is_number() || value.is_null(),
+            "title" | "author" | "file_path" => value.is_string(),
+            "description" | "cover_path" | "genre" => value.is_string() || value.is_null(),
+            _ => return Ok(None),
+        };
+        if !valid {
+            return Err(AppError::Other("Invalid book metadata value".into()));
+        }
+    }
+    Ok(Some(UpdateTarget { entity, id, chat }))
+}
+
 /// Fold `event` into `tx`. Idempotent — applying the same event twice is a
 /// no-op (LWW equality and `INSERT OR IGNORE` both short-circuit).
 pub fn apply_event(tx: &Transaction, event: &Event) -> AppResult<()> {
@@ -1009,9 +1074,7 @@ fn apply_vocab_list_status(
 /// function `vocab_regloss` and `commands::vocab::set_definition` call, which
 /// is what makes the local and remote outcomes identical.
 ///
-/// A row that does not exist locally is a no-op, like `apply_vocab_mastery`'s
-/// zero-row UPDATE — the definition arrives with the `vocab.add` that creates
-/// it, and the same device's log always orders the add first.
+/// Replay defers the update if another peer's add has yet to arrive.
 fn apply_vocab_definition(
     tx: &Transaction,
     event: &Event,

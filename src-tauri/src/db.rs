@@ -248,6 +248,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         98,
         include_str!("../migrations/098_recheck_snapshot_coverage.sql"),
     ),
+    (99, include_str!("../migrations/099_deferred_updates.sql")),
 ];
 
 fn register_sqlite_vec() {

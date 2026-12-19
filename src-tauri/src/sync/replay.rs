@@ -40,7 +40,7 @@ use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use tauri::Emitter;
 
-use crate::db::Db;
+use crate::db::{CachedSql, Db};
 use crate::error::{AppError, AppResult};
 
 use super::compat::ReaderVersions;
@@ -451,6 +451,7 @@ impl ReplayEngine {
                 ::log::error!("sync: batch apply failed: {e}");
             })?;
 
+        let events_applied = events_applied + self.retry_deferred_updates(db)?;
         let covers_ingested = ingest_peer_covers(&self.shared_dir, db);
         if covers_ingested > 0 {
             // Covers land on watcher ticks (the placeholder triggered for
@@ -953,6 +954,67 @@ impl ReplayEngine {
         Ok((snapshots_applied, events_applied))
     }
 
+    /// A previous tick may have committed a parent and stopped before
+    /// draining its updates. Check even on an otherwise idle tick. Read and
+    /// decode bounded pages outside the write lock, then recheck each target
+    /// in the transaction that merges the edit and retires its queue entry.
+    fn retry_deferred_updates(&self, db: &Db) -> AppResult<usize> {
+        let query = format!(
+            "SELECT event_json FROM _deferred_updates u
+             WHERE (ts, device, event_id) > (?1, ?2, ?3) AND ({})
+             ORDER BY ts, device, event_id LIMIT 32",
+            merge::TARGET_RESOLVED
+        );
+        let mut cursor = (i64::MIN, String::new(), String::new());
+        let mut applied = 0;
+        while !self.is_cancelled() {
+            let page = {
+                let reader = db.reader();
+                let mut stmt = reader.prepare_cached(&query)?;
+                let rows = stmt.query_map(params![cursor.0, cursor.1, cursor.2], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            if page.is_empty() {
+                break;
+            }
+            let mut ready = Vec::new();
+            for json in page {
+                let event: Event = serde_json::from_str(&json)
+                    .map_err(|e| AppError::Other(format!("deferred sync event: {e}")))?;
+                cursor = (event.ts, event.device.clone(), event.id.clone());
+                ready.push(event);
+            }
+            let mut pending = ready.iter().peekable();
+            while pending.peek().is_some() && !self.is_cancelled() {
+                let mut conn = db
+                    .conn
+                    .lock()
+                    .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+                let tx = conn.transaction()?;
+                let start = Instant::now();
+                for event in pending.by_ref() {
+                    if merge::missing_update_target(&tx, &event.body)?.is_none() {
+                        merge::apply_event(&tx, event)?;
+                        tx.execute_cached(
+                            "DELETE FROM _deferred_updates WHERE device = ?1 AND event_id = ?2",
+                            params![event.device, event.id],
+                        )?;
+                        applied += 1;
+                    }
+                    if start.elapsed() >= REPLAY_BATCH_BUDGET {
+                        break;
+                    }
+                }
+                tx.commit()?;
+                drop(conn);
+                db.conn.yield_to_waiters();
+            }
+        }
+        Ok(applied)
+    }
+
     /// Phase B for one peer: apply its snapshot in write transactions of at
     /// most `snapshot_chunk_rows` rows or `REPLAY_BATCH_BUDGET`, handing the
     /// lock to a waiting UI write between them (`yield_to_waiters`), the same
@@ -1119,8 +1181,22 @@ enum EventFailure {
 fn apply_event_in_savepoint(tx: &rusqlite::Transaction, ev: &Event) -> Result<(), EventFailure> {
     tx.execute_batch("SAVEPOINT replay_event")
         .map_err(|e| EventFailure::Batch(e.into()))?;
-    let applied =
-        merge::apply_event(tx, ev).and_then(|()| bump_event_watermark(tx, &ev.device, &ev.id));
+    // Phase A validated this log. Persist an unresolved edit in the same
+    // savepoint as its watermark so unrelated events can keep flowing.
+    let applied = (|| {
+        if let Some(target) = merge::missing_update_target(tx, &ev.body)? {
+            let json = serde_json::to_string(ev)
+                .map_err(|e| AppError::Other(format!("serialize deferred update: {e}")))?;
+            tx.execute_cached(
+                "INSERT INTO _deferred_updates (device, event_id, ts, entity, target, chat, event_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(device, event_id) DO NOTHING",
+                params![ev.device, ev.id, ev.ts, target.entity, target.id, target.chat, json],
+            )?;
+        } else {
+            merge::apply_event(tx, ev)?;
+        }
+        bump_event_watermark(tx, &ev.device, &ev.id)
+    })();
     finish_savepoint(tx, applied)
 }
 
@@ -4222,6 +4298,207 @@ mod tests {
         let log_path = shared.join("logs").join(format!("{name}.jsonl"));
         let log = Arc::new(EventLog::open(&log_path, name, false).unwrap());
         ReplayEngine::new(shared.to_path_buf(), name.to_string(), log)
+    }
+
+    fn queued_writer(device: &str) -> crate::sync::writer::SyncWriter {
+        let writer = crate::sync::writer::SyncWriter::new(device.into());
+        writer.set_should_queue(true);
+        writer
+    }
+
+    #[test]
+    fn title_arrives_before_import() {
+        let c = setup("dev-c");
+        let a = setup("dev-a");
+        let b = device_on(&a.shared, a._dir.path(), "dev-b");
+        a.engine.own_log.append(import("b1"), 1000).unwrap();
+        b.engine.tick(&b.db).unwrap();
+        crate::commands::books::do_update_book(
+            "b1",
+            Some("Revised"),
+            None,
+            None,
+            None,
+            &b.db,
+            &queued_writer("dev-b"),
+        )
+        .unwrap();
+        assert_eq!(flush_outbox(&b.db, &b.engine.own_log).unwrap(), 1);
+        let edit = b.engine.own_log.read_all().unwrap().remove(0);
+        write_peer_log(&c.shared, "dev-b", std::slice::from_ref(&edit));
+        c.engine.tick(&c.db).unwrap();
+        assert_eq!(book_count(&c), 0);
+        assert_eq!(watermarks(&c, "dev-b").1, Some(edit.id));
+        write_peer_log(&c.shared, "dev-a", &a.engine.own_log.read_all().unwrap());
+        c.engine.tick(&c.db).unwrap();
+        c.engine.tick(&c.db).unwrap();
+        assert_eq!(synced_state(&c).books["b1"].title, "Revised");
+    }
+
+    fn deferred_count(env: &Env) -> i64 {
+        env.conn()
+            .query_row("SELECT count(*) FROM _deferred_updates", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn title_edit(ts: i64) -> Event {
+        ev(
+            ts,
+            "dev-b",
+            EventBody::BookMetadataSet {
+                book: "b1".into(),
+                field: "title".into(),
+                value: "Revised".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn snapshot_resolves_deferred_edits_after_restart_using_field_clocks() {
+        let env = setup("dev-c");
+        let edits = [
+            title_edit(2000),
+            ev(
+                2100,
+                "dev-b",
+                EventBody::BookProgressSet {
+                    book: "b1".into(),
+                    progress: 40,
+                    cfi: Some("page-4".into()),
+                },
+            ),
+            ev(2200, "dev-b", import("unrelated")),
+        ];
+        write_peer_log(&env.shared, "dev-b", &edits);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(deferred_count(&env), 2);
+        assert_eq!(book_count(&env), 1);
+        assert_eq!(watermarks(&env, "dev-b").1.as_ref(), Some(&edits[2].id));
+
+        fs::remove_file(env.shared.join("logs/dev-b.jsonl")).unwrap();
+        let snap = Snapshot::from_events(
+            "dev-a",
+            &[
+                ev(1000, "dev-a", import("b1")),
+                ev(
+                    2300,
+                    "dev-a",
+                    EventBody::BookMetadataSet {
+                        book: "b1".into(),
+                        field: "title".into(),
+                        value: "Newest".into(),
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        snap.write_atomic(&env.shared.join("logs/dev-a.snapshot.json"))
+            .unwrap();
+        let engine = engine_on(&env.shared, "dev-c");
+        engine.tick(&env.db).unwrap();
+        let state = synced_state(&env);
+        assert_eq!(state.books["b1"].title, "Newest");
+        assert_eq!(state.books["b1"].progress, 40);
+        assert_eq!(deferred_count(&env), 0);
+        assert_eq!(engine.tick(&env.db).unwrap().events_applied, 0);
+    }
+
+    #[test]
+    fn tombstone_retires_deferred_edits_and_suppresses_later_ones() {
+        let env = setup("dev-c");
+        write_peer_log(&env.shared, "dev-b", &[title_edit(2000)]);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(deferred_count(&env), 1);
+        write_peer_log(
+            &env.shared,
+            "dev-a",
+            &[ev(2500, "dev-a", EventBody::BookDelete { id: "b1".into() })],
+        );
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(deferred_count(&env), 0);
+        write_peer_log(&env.shared, "dev-b", &[title_edit(3000)]);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(deferred_count(&env), 0);
+        assert_eq!(book_count(&env), 0);
+    }
+
+    #[test]
+    fn deferred_definition_reaches_a_late_vocab_word() {
+        let env = setup("dev-c");
+        let change = ev(
+            2000,
+            "dev-b",
+            EventBody::VocabDefinitionSet {
+                id: "v1".into(),
+                definition: "new".into(),
+            },
+        );
+        write_peer_log(&env.shared, "dev-b", &[change]);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(deferred_count(&env), 1);
+        let add = EventBody::VocabAdd(
+            serde_json::from_value(serde_json::json!({
+                "id": "v1", "word": "word", "definition": "old", "mastery": "new",
+                "review_count": 0, "source": "quiz"
+            }))
+            .unwrap(),
+        );
+        write_peer_log(&env.shared, "dev-a", &[ev(1000, "dev-a", add)]);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(synced_state(&env).vocab_words["v1"].definition, "new");
+        assert_eq!(deferred_count(&env), 0);
+    }
+
+    #[test]
+    fn a_failed_queue_write_does_not_acknowledge_the_edit() {
+        let env = setup("dev-c");
+        env.conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_deferred BEFORE INSERT ON _deferred_updates
+             BEGIN SELECT RAISE(ABORT, 'queue write failed'); END;",
+            )
+            .unwrap();
+        write_peer_log(
+            &env.shared,
+            "dev-b",
+            &[ev(1000, "dev-b", import("b2")), title_edit(2000)],
+        );
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(
+            watermarks(&env, "dev-b").1,
+            Some(ev(1000, "dev-b", import("b2")).id)
+        );
+        assert_eq!(deferred_count(&env), 0);
+        env.conn()
+            .execute_batch("DROP TRIGGER refuse_deferred")
+            .unwrap();
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(deferred_count(&env), 1);
+        assert_eq!(watermarks(&env, "dev-b").1, Some(title_edit(2000).id));
+    }
+
+    #[test]
+    fn upgrade_recovers_a_previously_acknowledged_edit_from_the_log() {
+        let env = setup("dev-c");
+        let edit = title_edit(2000);
+        write_peer_log(&env.shared, "dev-b", std::slice::from_ref(&edit));
+        {
+            let conn = env.conn();
+            conn.execute_batch(
+                "DROP TABLE _deferred_updates; UPDATE schema_version SET version = 98;",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO _replay_state (peer_device,last_event_id,updated_at) VALUES ('dev-b',?1,0)", [&edit.id]).unwrap();
+            Db::run_migrations_on(&conn).unwrap();
+        }
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(deferred_count(&env), 1);
+        write_peer_log(&env.shared, "dev-a", &[ev(1000, "dev-a", import("b1"))]);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(synced_state(&env).books["b1"].title, "Revised");
+        assert_eq!(deferred_count(&env), 0);
     }
 
     /// Event `i` of a bulk run: 200 books, then a highlight on every tenth
