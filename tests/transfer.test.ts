@@ -31,3 +31,8 @@ test("sizes read the way people say them", () => {
   assert.equal(formatBytes(5.25 * 1024 * 1024, "en"), "5.3 MB");
   assert.equal(formatBytes(85 * 1024 * 1024, "en"), "85 MB");
 });
+
+test("archive limits suggest omitting books only when the export included them", () => {
+  assert.equal(transferErrorKey("TRANSFER_EXPORT_ARCHIVE_LIMIT_WITH_BOOKS"), "settings.transfer.error.withoutBooks");
+  assert.equal(transferErrorKey("TRANSFER_EXPORT_ARCHIVE_LIMIT"), "settings.transfer.error.archiveLimit");
+});

@@ -61,7 +61,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Most entries an export file may hold. A library of a few thousand books
 /// with covers and assets stays far below it.
 const MAX_ENTRIES: usize = 100_000;
-/// Most bytes the book, cover and font entries may unpack to, all together.
+/// Most bytes all entries may unpack to, including the snapshot and manifest.
 const MAX_UNPACKED_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 /// Local (never synced) record of the import snapshots this device wrote.
 const IMPORTS_FILE: &str = "transfer-imports.json";
@@ -239,6 +239,19 @@ pub fn export(
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    let (mut entries_left, mut bytes_left) = archive_limits();
+    let too_large = || {
+        AppError::Other(if options.include_books {
+            "TRANSFER_EXPORT_ARCHIVE_LIMIT_WITH_BOOKS".into()
+        } else {
+            "TRANSFER_EXPORT_ARCHIVE_LIMIT".into()
+        })
+    };
+    let mut account = |bytes_left: &mut u64, size: u64| -> AppResult<()> {
+        entries_left = entries_left.checked_sub(1).ok_or_else(too_large)?;
+        *bytes_left = bytes_left.checked_sub(size).ok_or_else(too_large)?;
+        Ok(())
+    };
     let temporary = tempfile::NamedTempFile::new_in(&parent)?;
     let mut missing_files = 0u64;
     {
@@ -248,12 +261,14 @@ pub fn export(
         let stored = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
 
+        account(&mut bytes_left, snapshot_bytes.len() as u64)?;
         zip.start_file(SNAPSHOT, deflated.large_file(true))
             .map_err(zip_error)?;
         zip.write_all(&snapshot_bytes)?;
         drop(snapshot_bytes);
 
         for (path, bytes) in &covers {
+            account(&mut bytes_left, bytes.len() as u64)?;
             zip.start_file(path.as_str(), stored).map_err(zip_error)?;
             zip.write_all(bytes)?;
         }
@@ -266,7 +281,7 @@ pub fn export(
                 continue;
             }
             let on_disk = data_dir.join(path);
-            let mut file = match fs::File::open(&on_disk) {
+            let file = match fs::File::open(&on_disk) {
                 Ok(file) => file,
                 Err(_) => {
                     missing_files += 1;
@@ -274,9 +289,14 @@ pub fn export(
                 }
             };
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if size > bytes_left {
+                return Err(too_large());
+            }
             zip.start_file(path.as_str(), stored.large_file(size > u32::MAX as u64))
                 .map_err(zip_error)?;
-            std::io::copy(&mut file, &mut zip)?;
+            // Bound the copy even if the file grows after metadata was read.
+            let copied = std::io::copy(&mut file.take(bytes_left + 1), &mut zip)?;
+            account(&mut bytes_left, copied)?;
             if !path.starts_with("imported-fonts/") {
                 book_files += 1;
             }
@@ -286,7 +306,12 @@ pub fn export(
         // Last, so it can carry what was actually written. Readers look it up
         // by name, not position.
         zip.start_file(MANIFEST, deflated).map_err(zip_error)?;
-        zip.write_all(&serde_json::to_vec_pretty(&manifest).map_err(json_error)?)?;
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(json_error)?;
+        if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(too_large());
+        }
+        account(&mut bytes_left, manifest_bytes.len() as u64)?;
+        zip.write_all(&manifest_bytes)?;
         zip.finish().map_err(zip_error)?;
     }
     temporary.as_file().sync_all()?;
@@ -427,6 +452,14 @@ fn json_error(e: serde_json::Error) -> AppError {
     AppError::Other(format!("TRANSFER_JSON:{e}"))
 }
 
+fn archive_limits() -> (usize, u64) {
+    #[cfg(test)]
+    if let Some(limits) = tests::ARCHIVE_LIMITS.with(std::cell::Cell::get) {
+        return limits;
+    }
+    (MAX_ENTRIES, MAX_UNPACKED_BYTES)
+}
+
 fn open_archive(file: &Path) -> AppResult<Archive> {
     let handle = fs::File::open(file)?;
     let mut zip = zip::ZipArchive::new(handle).map_err(|_| invalid("not_a_zip"))?;
@@ -434,13 +467,14 @@ fn open_archive(file: &Path) -> AppResult<Archive> {
     let mut manifest_index = None;
     let mut seen = HashSet::new();
     let mut unpacked = 0u64;
-    if zip.len() > MAX_ENTRIES {
+    let (entries, bytes) = archive_limits();
+    if zip.len() > entries {
         return Err(invalid("too_many_entries"));
     }
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index).map_err(zip_error)?;
         unpacked = unpacked.saturating_add(entry.size());
-        if unpacked > MAX_UNPACKED_BYTES {
+        if unpacked > bytes {
             return Err(invalid("too_large"));
         }
         let name = entry.name().map_err(zip_error)?.to_string();
