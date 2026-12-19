@@ -718,6 +718,10 @@ impl Db {
     /// `open_readonly`, the Tauri app owns schema evolution — this
     /// constructor just opens the existing file with write permission.
     pub fn open_readwrite(db_path: &Path) -> AppResult<Self> {
+        Self::open_mcp_writer(db_path, crate::sync::SYNC_REPAIR_ENABLED)
+    }
+
+    fn open_mcp_writer(db_path: &Path, repair_enabled: bool) -> AppResult<Self> {
         crate::platform::paths::assert_not_real_user_data_dir(db_path);
         use rusqlite::OpenFlags;
         register_sqlite_vec();
@@ -727,6 +731,14 @@ impl Db {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_URI,
         )?;
+        // The desktop owns migration and activation. Never let a newer MCP
+        // writer stamp groups before the library has crossed that barrier.
+        if repair_enabled
+            && (!conn.table_exists(None, "_sync_repair")?
+                || !conn.query_row("SELECT EXISTS(SELECT 1 FROM _sync_repair WHERE id=1)", [], |r| r.get::<_, bool>(0))?)
+        {
+            return Err(AppError::Other("SYNC_REPAIR_ACTIVATION_REQUIRED".into()));
+        }
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         register_unicode_lower(&conn)?;
         if crate::sync::SYNC_REPAIR_ENABLED {
@@ -922,7 +934,8 @@ impl Db {
                                                ('membership'), ('review'))
                  INSERT INTO vocab_field_clocks (word_id, field_group, ts, device, evidence)
                  SELECT id, name, updated_at, updated_by_device, 'inferred'
-                 FROM vocab_words CROSS JOIN groups;
+                 FROM vocab_words CROSS JOIN groups WHERE true
+                 ON CONFLICT(word_id, field_group) DO NOTHING;
                  UPDATE _replay_state SET reread_pending = 1;",
             )?;
         }
@@ -1066,8 +1079,12 @@ impl Db {
     /// Upgrade a library, including activation on the first enabled startup.
     /// Compaction and estimates use `run_migrations_on_scratch` instead.
     pub fn run_migrations_on(conn: &Connection) -> AppResult<()> {
+        Self::upgrade_library(conn, crate::sync::SYNC_REPAIR_ENABLED)
+    }
+
+    fn upgrade_library(conn: &Connection, repair_enabled: bool) -> AppResult<()> {
         Self::run_migrations(conn)?;
-        Self::activate_sync_repair(conn, crate::sync::SYNC_REPAIR_ENABLED)
+        Self::activate_sync_repair(conn, repair_enabled)
     }
 
     /// Migrations for a scratch database that only folds rows and dumps them
@@ -1171,6 +1188,47 @@ mod tests {
 
     fn repair_scalar(conn: &Connection, sql: &str) -> i64 {
         conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn repair_pre_activation_mcp_review_survives_two_library_opens() {
+        use crate::commands::vocab::{record_vocab_review_inner, VocabReviewRating};
+        use crate::sync::writer::SyncWriter;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        drop(Db::init(dir.path()).unwrap());
+        assert!(matches!(
+            Db::open_mcp_writer(&path, true),
+            Err(AppError::Other(reason)) if reason == "SYNC_REPAIR_ACTIVATION_REQUIRED"
+        ));
+
+        let review_ts = {
+            let mcp = Db::open_mcp_writer(&path, false).unwrap();
+            mcp.conn.lock().unwrap().execute_batch(
+                "INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at)
+                 VALUES ('v','quiz','word','definition',1,5);",
+            ).unwrap();
+            let writer = SyncWriter::new("mcp".into());
+            record_vocab_review_inner("v", VocabReviewRating::Good, &mcp, &writer).unwrap();
+            let conn = mcp.conn.lock().unwrap();
+            // Model the explicit stamp left by a writer that bypassed activation.
+            conn.execute_batch(
+                "INSERT INTO vocab_field_clocks
+                 SELECT id,'review',updated_at,updated_by_device,'explicit' FROM vocab_words;
+                 UPDATE vocab_words SET updated_at=updated_at+1, updated_by_device='later';",
+            ).unwrap();
+            repair_scalar(&conn, "SELECT ts FROM vocab_field_clocks")
+        };
+        for _ in 0..2 {
+            let conn = Connection::open(&path).unwrap();
+            Db::upgrade_library(&conn, true).unwrap();
+            assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"), 5);
+            assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks WHERE evidence='inferred' AND device='later'"), 4);
+            assert_eq!(repair_scalar(&conn, "SELECT ts FROM vocab_field_clocks WHERE word_id='v' AND field_group='review' AND evidence='explicit' AND device='mcp'"), review_ts);
+            assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM vocab_review_log"), 1);
+        }
+        Db::open_mcp_writer(&path, true).unwrap();
     }
 
     #[test]
