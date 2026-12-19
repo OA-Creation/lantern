@@ -525,7 +525,7 @@ pub(crate) fn run_backup(
     }
     outcome.books_unavailable = unavailable.iter().filter(|&&missing| missing).count() as u64;
     outcome.books_backed_up = books.len() as u64 - outcome.books_unavailable;
-    if !outcome.cancelled && outcome.books_unavailable == 0 {
+    if !outcome.cancelled {
         write_manifest(dest_root, &books).map_err(write_failed)?;
         snapshot.publish(dest_root, crate::time::today())?;
     }
@@ -927,7 +927,7 @@ fn record_outcome(db: &Db, outcome: &RunOutcome) -> AppResult<()> {
         (LAST_BOOKS_KEY, outcome.books_backed_up.to_string()),
         (LAST_UNAVAILABLE_KEY, outcome.books_unavailable.to_string()),
     ];
-    if !outcome.cancelled && outcome.books_unavailable == 0 {
+    if !outcome.cancelled {
         values.push((LAST_AT_KEY, now_ms().to_string()));
     }
     write_settings(db, &values)
@@ -1537,14 +1537,10 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_copy_keeps_the_previous_snapshot_and_success_time() {
+    fn truncated_copy_is_counted_as_unavailable_before_publication() {
         let (_library, backup, db) = setup();
         insert_book(&db, "a", "Alpha", None);
         run(&db, backup.path()).unwrap();
-        set_setting(&db, LAST_AT_KEY, "123");
-        let before = snapshots_in(backup.path());
-        let original = backup.path().join(DATA_DIR).join(&before[0]);
-        let bytes = fs::read(&original).unwrap();
         insert_book(&db, "b", "Beta", None);
         let outcome = run_backup(
             &db,
@@ -1558,14 +1554,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!((outcome.books_backed_up, outcome.books_unavailable), (1, 1));
+        assert_eq!(preview_restore(backup.path()).unwrap().versions[0].books, 2);
+    }
+
+    #[test]
+    fn missing_book_still_publishes_reading_data_and_records_backup_time() {
+        let (library, backup, db) = setup();
+        insert_book(&db, "a", "Alpha", None);
+        insert_book(&db, "b", "Beta", None);
+        fs::remove_file(library.path().join("books/b.epub")).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET progress = 0.5 WHERE id = 'b'", [])
+            .unwrap();
+
+        let outcome = run(&db, backup.path()).unwrap();
         record_outcome(&db, &outcome).unwrap();
-        assert_eq!(read_setting(&db, LAST_AT_KEY).as_deref(), Some("123"));
-        assert_eq!(snapshots_in(backup.path()), before);
-        assert_eq!(fs::read(original).unwrap(), bytes);
-        assert_eq!(
-            fs::read_dir(backup.path().join(DATA_DIR)).unwrap().count(),
-            1
-        );
+        let status = status_of(&db, &LibraryBackup::default());
+        assert!(status.last_at.is_some());
+        assert_eq!((status.books_backed_up, status.books_unavailable), (1, 1));
+        assert!(backup.path().join("books/a.epub").is_file());
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(backup.path().join(MANIFEST_NAME)).unwrap()).unwrap();
+        assert!(manifest.books["b"].files.is_empty());
+        let (_fresh, restored) = restore_fresh(backup.path(), &snapshots_in(backup.path())[0]);
+        let progress: f64 = restored
+            .reader()
+            .query_row("SELECT progress FROM books WHERE id = 'b'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(progress, 0.5);
     }
 
     #[test]
