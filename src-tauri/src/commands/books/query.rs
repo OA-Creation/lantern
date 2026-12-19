@@ -199,12 +199,10 @@ pub(crate) fn query_books_sorted(
     let limit = limit.clamp(1, MAX_PAGE_SIZE);
     let conn = db.reader();
 
-    let use_collection = collection_id.is_some();
-    let from_clause = match (use_collection, manual) {
-        (true, true) => "books INNER JOIN collection_books cb ON cb.book_id = books.id LEFT JOIN book_manual_order mo ON mo.book_id = books.id",
-        (false, true) => "books LEFT JOIN book_manual_order mo ON mo.book_id = books.id",
-        (true, false) => "books INNER JOIN collection_books cb ON cb.book_id = books.id",
-        (false, false) => "books",
+    let from_clause = if collection_id.is_some() {
+        "books INNER JOIN collection_books cb ON cb.book_id = books.id"
+    } else {
+        "books"
     };
 
     let mut conditions: Vec<String> = Vec::new();
@@ -316,16 +314,26 @@ pub(crate) fn query_books_sorted(
     let total: usize = conn.query_row(&count_sql, count_refs.as_slice(), |r| r.get(0))?;
 
     // Main query with cursor + limit.
-    let order = if manual {
-        "mo.position IS NULL, mo.position ASC, books.updated_at DESC, books.id ASC"
+    let cover = cover_column(full_cover);
+    let sql = if manual {
+        // Keep wide book rows out of the shelf-wide sort. The join does not
+        // guarantee page order, so apply the same tie-breaks again.
+        let order = "mo.position IS NULL, mo.position ASC, books.updated_at DESC, books.id ASC";
+        format!(
+            "WITH page AS MATERIALIZED (
+                SELECT books.id, mo.position FROM {from_clause}
+                LEFT JOIN book_manual_order mo ON mo.book_id = books.id
+                {where_clause} ORDER BY {order} LIMIT ? OFFSET ?
+             )
+             SELECT {BOOK_COLUMNS}{cover} FROM page mo CROSS JOIN books ON books.id = mo.id
+             ORDER BY {order}"
+        )
     } else {
-        "books.updated_at DESC, books.id ASC"
+        format!(
+            "SELECT {BOOK_COLUMNS}{cover} FROM {from_clause}{where_clause}
+             ORDER BY books.updated_at DESC, books.id ASC LIMIT ?"
+        )
     };
-    let sql = format!(
-        "SELECT {BOOK_COLUMNS}{} FROM {from_clause}{where_clause} ORDER BY {order} LIMIT ?{}",
-        cover_column(full_cover),
-        if manual { " OFFSET ?" } else { "" },
-    );
     param_values.push(Box::new((limit + 1) as i64));
     let offset = if manual {
         cursor
@@ -860,4 +868,91 @@ pub(super) fn probe_with_cache(
         status: availability.as_str().to_string(),
         available,
     })
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    fn assert_manual_pages(db: &Db, collection: Option<&str>, full_cover: bool) {
+        let scope = if collection.is_some() {
+            "INNER JOIN collection_books cb ON cb.book_id = books.id"
+        } else {
+            ""
+        };
+        let filter = if collection.is_some() {
+            "WHERE cb.collection_id = 'c' AND books.status = 'reading'
+             AND lantern_lower(books.title) LIKE '%book%'"
+        } else {
+            ""
+        };
+        let old_sql = format!(
+            "SELECT {BOOK_COLUMNS}{} FROM books {scope}
+             LEFT JOIN book_manual_order mo ON mo.book_id = books.id {filter}
+             ORDER BY mo.position IS NULL, mo.position ASC, books.updated_at DESC, books.id ASC",
+            cover_column(full_cover)
+        );
+        let expected: Vec<Book> = db
+            .reader()
+            .prepare(&old_sql)
+            .unwrap()
+            .query_map([], |row| {
+                row_to_book(row, read_full_cover(row, full_cover)?)
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        let mut cursor = None;
+        for (index, rows) in expected.chunks(2).enumerate() {
+            let page = query_books_sorted(
+                db,
+                collection.map(|_| "reading"),
+                collection.map(|_| "Book"),
+                collection,
+                cursor.as_deref(),
+                2,
+                true,
+                full_cover,
+            )
+            .unwrap();
+            assert_eq!(page.total, expected.len());
+            assert_eq!(
+                serde_json::to_value(&page.books).unwrap(),
+                serde_json::to_value(rows).unwrap()
+            );
+            let end = (index + 1) * 2;
+            assert_eq!(
+                page.next_cursor,
+                (end < expected.len()).then(|| format!("manual:{end}"))
+            );
+            cursor = page.next_cursor;
+        }
+    }
+
+    #[test]
+    fn manual_pages_match_wide_sort_before_and_after_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        db.conn.lock().unwrap().execute_batch(
+            "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<8)
+             INSERT INTO books (id,title,author,file_path,format,status,progress,created_at,updated_at,cover_data)
+             SELECT 'b'||n,'Book '||n,'Author','books/test.epub','epub',
+                    CASE WHEN n=4 THEN 'finished' ELSE 'reading' END,0,1,n/3,CAST(n AS BLOB) FROM seq;
+             INSERT INTO collections (id,name,sort_order,created_at,updated_at,updated_by_device)
+             VALUES ('c','Shelf',0,1,1,'dev');
+             INSERT INTO collection_books (collection_id,book_id,created_at,updated_at,updated_by_device)
+             SELECT 'c',id,1,1,'dev' FROM books WHERE id NOT IN ('b1','b6');
+             INSERT INTO book_manual_order VALUES ('b0',7),('b2',7),('b5',1);"
+        ).unwrap();
+        let check = || {
+            assert_manual_pages(&db, None, false);
+            assert_manual_pages(&db, Some("c"), true);
+        };
+        check();
+        move_book_in_manual_order(&db, "b8", "b5", false, false).unwrap();
+        check();
+        move_book_in_manual_order(&db, "b7", "b0", true, true).unwrap();
+        check();
+    }
 }
