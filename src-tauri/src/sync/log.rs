@@ -28,6 +28,7 @@ use crate::error::{AppError, AppResult};
 
 use super::compat::{self, Decision, Requirement};
 use super::events::{is_supported_event_schema_version, Event, EventBody, EVENT_SCHEMA_VERSION};
+use super::snapshot::Snapshot;
 
 pub const MAX_LOG_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_LOG_LINE_BYTES: usize = 256 * 1024;
@@ -70,6 +71,7 @@ struct Inner {
     /// fresh `ulid::Generator`) preserves append order across restarts and
     /// wall-clock rollback.
     last_id: Option<ulid::Ulid>,
+    snapshot_pending: bool,
     needs_tail_repair: bool,
 }
 
@@ -98,12 +100,16 @@ impl EventLog {
             .filter(|event| event.device == device && is_supported_event_schema_version(event.v))
             .filter_map(|event| event.id.parse::<ulid::Ulid>().ok())
             .max();
+        // A compacted log may be empty. If its snapshot is unavailable,
+        // keep the handle readable but retry the boundary before writing.
+        let snapshot = Snapshot::own_id(path, device);
         Ok(Self {
             path: path.to_path_buf(),
             device: device.to_string(),
             use_coordinator,
             inner: Mutex::new(Inner {
-                last_id,
+                snapshot_pending: snapshot.is_err(),
+                last_id: last_id.max(snapshot.ok().flatten()),
                 needs_tail_repair: false,
             }),
             compaction: Mutex::new(CompactionHealth::default()),
@@ -181,6 +187,13 @@ impl EventLog {
             .inner
             .lock()
             .map_err(|e| AppError::Other(format!("EventLog inner lock poisoned: {e}")))?;
+
+        if inner.snapshot_pending {
+            let id = Snapshot::own_id(&self.path, &self.device)?
+                .ok_or_else(|| AppError::Other("own snapshot disappeared before retry".into()))?;
+            inner.last_id = inner.last_id.max(Some(id));
+            inner.snapshot_pending = false;
+        }
 
         // ULID timestamps come from wall clock; `ts` on the event is the
         // caller-supplied logical timestamp (usually a few milliseconds

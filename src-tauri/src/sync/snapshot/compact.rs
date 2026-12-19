@@ -124,6 +124,41 @@ impl Snapshot {
         }
     }
 
+    /// Peers advance last_event_id to the snapshot id, even for a bootstrap
+    /// snapshot with no truncated_before. Skip decoding the library rows.
+    pub(in crate::sync) fn own_id(log_path: &Path, device: &str) -> AppResult<Option<Ulid>> {
+        #[derive(serde::Deserialize)]
+        struct Header {
+            device: String,
+            id: String,
+        }
+        let path = log_path.with_file_name(format!("{device}.snapshot.json"));
+        let bytes = match read_snapshot_bytes(&path) {
+            Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                if crate::icloud::has_icloud_placeholder(&path) {
+                    crate::icloud::trigger_download_file(&path);
+                    return Err(e.into());
+                }
+                return Ok(None);
+            }
+            result => result?,
+        };
+        let header: Header = serde_json::from_slice(&bytes)
+            .map_err(|e| AppError::Other(format!("snapshot header: {e}")))?;
+        let id = header
+            .id
+            .parse::<Ulid>()
+            .map_err(|_| AppError::Other("SYNC_SNAPSHOT_ENVELOPE_INVALID".into()))?;
+        if header.device != device || id.to_string() != header.id {
+            return Err(AppError::Other("SYNC_SNAPSHOT_ENVELOPE_INVALID".into()));
+        }
+        crate::sync::validation::ensure_not_from_far_future(
+            id.timestamp_ms() as i64,
+            "SYNC_SNAPSHOT_ENVELOPE_INVALID",
+        )?;
+        Ok(Some(id))
+    }
+
     pub fn read_from(path: &Path) -> AppResult<Self> {
         let bytes = read_snapshot_bytes(path)?;
         serde_json::from_slice(&bytes).map_err(|e| AppError::Other(format!("snapshot parse: {e}")))
@@ -553,7 +588,8 @@ fn fold_log_into_snapshot(
         // snapshot. Same engine peers use for snapshots and events —
         // guarantees the snapshot reflects the same state a peer would
         // compute.
-        let prior = if snap_path.exists() {
+        let prior = if snap_path.try_exists()? || crate::icloud::has_icloud_placeholder(&snap_path)
+        {
             Some(Snapshot::read_from(&snap_path)?)
         } else {
             None
@@ -592,15 +628,13 @@ fn fold_log_into_snapshot(
         }
         let state = dump_state(&conn)?;
 
-        // The new snapshot's watermark is the highest event id we
-        // just folded. After truncation the log is empty, so any
-        // peer reading the snapshot has no log tail to consume —
-        // exactly the post-compaction invariant we want.
+        // A surviving tail can predate the prior snapshot after clock
+        // rollback. Never lower the floor peers already recorded.
         let new_truncated = events
             .iter()
             .map(|e| e.id.clone())
             .max()
-            .or_else(|| prior.as_ref().and_then(|s| s.truncated_before.clone()));
+            .max(prior.as_ref().map(|s| s.id.clone()));
 
         let new_snap = Snapshot {
             v: SNAPSHOT_SCHEMA_VERSION,

@@ -4208,6 +4208,129 @@ mod tests {
         );
     }
 
+    fn queued_writer(device: &str) -> crate::sync::writer::SyncWriter {
+        let writer = crate::sync::writer::SyncWriter::new(device.into());
+        writer.set_should_queue(true);
+        writer
+    }
+
+    // Give an offline device a later commit time without sleeping or changing the system clock.
+    fn set_clock_floor(db: &Db, ts: i64) {
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO _sync_clock (id, last_ts) VALUES (1, ?1)",
+                [ts],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn clock_rollback_after_compaction_delivers_new_note() {
+        let b = setup("dev-b");
+        let a = device_on(&b.shared, b._dir.path(), "dev-a");
+        let fast = crate::time::now_ms() + 300_000;
+        let mut first = ev(fast, "dev-a", import("b1"));
+        first.id = ulid::Ulid::from_parts(fast as u64, 0).to_string();
+        write_peer_log(&b.shared, "dev-a", std::slice::from_ref(&first));
+        a.engine.tick(&a.db).unwrap();
+        set_clock_floor(&a.db, fast);
+        snapshot::compact_own_log(&b.shared, &a.engine.own_log, &a.db).unwrap();
+        assert_eq!(fs::metadata(a.engine.own_log.path()).unwrap().len(), 0);
+        b.engine.tick(&b.db).unwrap();
+        assert_eq!(watermarks(&b, "dev-a").1, Some(first.id.clone()));
+        assert_eq!(book_count(&b), 1);
+
+        drop(a.engine);
+        let restarted = engine_on(&b.shared, "dev-a");
+        let note = crate::commands::notes::save_note_inner(
+            None,
+            Some("b1".into()),
+            "selection",
+            None,
+            "book",
+            Some("cfi".into()),
+            Some("quote".into()),
+            "after restart",
+            &a.db,
+            &queued_writer("dev-a"),
+        )
+        .unwrap();
+        assert!(note.updated_at > fast);
+        assert_eq!(flush_outbox(&a.db, &restarted.own_log).unwrap(), 1);
+        let event = restarted.own_log.read_all().unwrap().remove(0);
+        crate::sync::validation::validate_event(&event, "dev-a").unwrap();
+        b.engine.tick(&b.db).unwrap();
+        assert!(
+            synced_state(&b).notes.contains_key(&note.id),
+            "valid note {} after snapshot {} was skipped",
+            event.id,
+            first.id
+        );
+    }
+
+    #[test]
+    fn reopened_writer_uses_the_higher_of_snapshot_and_surviving_log_ids() {
+        let a = setup("dev-a");
+        let fast = crate::time::now_ms() + 300_000;
+        let mut first = ev(fast, "dev-a", import("b1"));
+        first.id = ulid::Ulid::from_parts(fast as u64, 1).to_string();
+        write_peer_log(&a.shared, "dev-a", std::slice::from_ref(&first));
+        snapshot::compact_own_log(&a.shared, &a.engine.own_log, &a.db).unwrap();
+        assert_eq!(fs::metadata(a.engine.own_log.path()).unwrap().len(), 0);
+        drop(a.engine);
+
+        for tail in [None, Some(0), Some(2)] {
+            let mut bound = first.id.clone();
+            if let Some(n) = tail {
+                let mut event = ev(fast, "dev-a", import("tail"));
+                event.id = ulid::Ulid::from_parts(fast as u64, n).to_string();
+                bound = bound.max(event.id.clone());
+                write_peer_log(&a.shared, "dev-a", &[event]);
+            }
+            let restarted = engine_on(&a.shared, "dev-a");
+            let event = restarted.own_log.append(import("new"), fast + 1).unwrap();
+            assert!(event.id > bound);
+        }
+
+        // A second compaction of an older tail must not lower the durable floor.
+        let mut older = ev(fast, "dev-a", import("old"));
+        older.id = ulid::Ulid::from_parts(fast as u64, 0).to_string();
+        write_peer_log(&a.shared, "dev-a", &[older]);
+        let log = engine_on(&a.shared, "dev-a").own_log;
+        snapshot::compact_own_log(&a.shared, &log, &a.db).unwrap();
+        let restarted = engine_on(&a.shared, "dev-a");
+        assert!(
+            restarted
+                .own_log
+                .append(import("new"), fast + 1)
+                .unwrap()
+                .id
+                > first.id
+        );
+    }
+
+    #[test]
+    fn outbox_waits_for_an_unreadable_own_snapshot_then_retries() {
+        let a = setup("dev-a");
+        let path = a.shared.join("logs/dev-a.snapshot.json");
+        fs::write(&path, b"{").unwrap();
+        push_outbox_row(&a, 1000, &import("new"));
+        drop(a.engine);
+        let restarted = engine_on(&a.shared, "dev-a");
+        let log = &restarted.own_log;
+        let fast = crate::time::now_ms() + 300_000;
+        let mut snap = Snapshot::from_events("dev-a", &[]).unwrap();
+        snap.id = ulid::Ulid::from_parts(fast as u64, 0).to_string();
+        snap.truncated_before = None;
+        assert!(flush_outbox(&a.db, log).is_err());
+        assert_eq!(outbox_len(&a.db), 1);
+        snap.write_atomic(&path).unwrap();
+        assert_eq!(flush_outbox(&a.db, log).unwrap(), 1);
+        assert!(log.read_all().unwrap()[0].id > snap.id);
+    }
+
     fn outbox_len(db: &Db) -> i64 {
         db.conn
             .lock()
