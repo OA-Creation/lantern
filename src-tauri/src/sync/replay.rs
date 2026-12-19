@@ -1805,6 +1805,22 @@ struct AssetCandidate {
 }
 
 fn reconcile_book_assets(shared_dir: &Path, db: &Db) -> usize {
+    reconcile_book_assets_matching(shared_dir, db, None)
+}
+
+pub(crate) fn reconcile_imported_book_assets(
+    data_dir: &Path,
+    db: &Db,
+    asset_ids: &HashSet<String>,
+) -> usize {
+    reconcile_book_assets_matching(data_dir, db, Some(asset_ids))
+}
+
+fn reconcile_book_assets_matching(
+    shared_dir: &Path,
+    db: &Db,
+    asset_ids: Option<&HashSet<String>>,
+) -> usize {
     let candidates = {
         let Ok(conn) = db.read_conn.lock() else {
             return 0;
@@ -1841,6 +1857,9 @@ fn reconcile_book_assets(shared_dir: &Path, db: &Db) -> usize {
 
     let mut changes = Vec::new();
     for asset in candidates {
+        if asset_ids.is_some_and(|ids| !ids.contains(&asset.id)) {
+            continue;
+        }
         if asset.error_code.as_deref() == Some("OCR_ASSET_LOCAL_RELEASED") {
             continue;
         }
