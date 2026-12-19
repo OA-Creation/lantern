@@ -2030,7 +2030,7 @@ fn plan_text_reanchoring(
     }
 }
 
-fn cleanup_book_derived_caches(local_dir: &Path, book_id: &str) {
+pub(super) fn cleanup_book_derived_caches(local_dir: &Path, book_id: &str) {
     let prepared_path = prepared_document_path(local_dir, book_id);
     let _ = fs::remove_file(&prepared_path);
     if let Ok(backup_path) = prepared_document_backup_path(&prepared_path) {
@@ -2325,16 +2325,9 @@ pub(crate) fn do_replace_existing_book(
     }
 
     if let Ok(local_dir) = db.local_data_dir() {
+        // Open reader windows still range-read the previous keyed EPUB.
+        // Only the next startup may reclaim it.
         cleanup_book_derived_caches(&local_dir, &existing.id);
-        if crate::sync::SYNC_REPAIR_ENABLED
-            && (existing.file_path != new_rel_path
-                || existing.source_file_path.as_ref() != Some(&new_rel_path)
-                || existing.source_sha256.as_ref() != Some(&new_source_sha256))
-        {
-            if let Some(old) = convert_prepare::edition_path(&local_dir, &existing) {
-                convert_prepare::remove_conversion(&old);
-            }
-        }
     }
 
     // Remove the replaced local source file(s) best-effort once the new file is committed.

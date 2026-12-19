@@ -25,7 +25,7 @@ pub(super) fn cover_blob_to_data_uri(bytes: &[u8]) -> String {
 ///
 /// The cover bytes are not in here: only `list_books`/`get_book` with
 /// `full_cover` read them, and they append the column themselves.
-const BOOK_COLUMNS: &str = "books.id, books.title, books.author, books.description, books.cover_path, books.file_path, books.format, books.source_format, books.render_format, books.source_file_path, books.source_sha256, books.conversion_version, books.genre, books.pages, books.status, books.progress, books.current_cfi, books.created_at, books.updated_at, books.preparation_state, books.preparation_error";
+pub(super) const BOOK_COLUMNS: &str = "books.id, books.title, books.author, books.description, books.cover_path, books.file_path, books.format, books.source_format, books.render_format, books.source_file_path, books.source_sha256, books.conversion_version, books.genre, books.pages, books.status, books.progress, books.current_cfi, books.created_at, books.updated_at, books.preparation_state, books.preparation_error";
 
 /// Map a `books` row selected with [`BOOK_COLUMNS`] to a `Book`.
 ///
@@ -33,7 +33,7 @@ const BOOK_COLUMNS: &str = "books.id, books.title, books.author, books.descripti
 /// hand-maintained copies of a 22-entry index list, and one of them had
 /// already drifted out of order — a swap between two TEXT columns is
 /// something neither the compiler nor any test would have caught.
-fn row_to_book(row: &rusqlite::Row<'_>, cover_data: Option<String>) -> rusqlite::Result<Book> {
+pub(super) fn row_to_book(row: &rusqlite::Row<'_>, cover_data: Option<String>) -> rusqlite::Result<Book> {
     let cover_path: Option<String> = row.get("cover_path")?;
     Ok(Book {
         has_cover: thumbs::has_cover(cover_path.as_deref()),

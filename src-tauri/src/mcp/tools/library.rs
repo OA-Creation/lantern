@@ -139,12 +139,25 @@ fn is_pdf(book: &books::Book) -> bool {
 }
 
 fn project_file_readiness(book: &books::Book, db: &Db) -> AppResult<McpFileReadiness> {
+    readiness_with_cache(book, db, crate::sync::SYNC_REPAIR_ENABLED)
+}
+
+fn readiness_with_cache(book: &books::Book, db: &Db, keyed: bool) -> AppResult<McpFileReadiness> {
     let source_path =
         db.resolve_path(book.source_file_path.as_deref().unwrap_or(&book.file_path))?;
     let source_availability = crate::icloud::file_availability(&source_path)
         .as_str()
         .to_string();
 
+    if keyed && books::is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref()) {
+        let ready = books::reader_artifact(&db.local_data_dir()?, book, true).is_some();
+        return Ok(McpFileReadiness {
+            source_availability,
+            reader_availability: if ready { "available" } else { "missing" }.into(),
+            reader_ready: ready,
+            reader_source: "converted_epub".into(),
+        });
+    }
     let (reader_path, reader_source) = if is_pdf(book) {
         let data_dir = db
             .data_dir
@@ -706,5 +719,29 @@ mod tests {
             clocks["progress"].updated_at, book.updated_at,
             "the progress field clock and the row clock are the same logical value"
         );
+    }
+
+    #[test]
+    fn converted_readiness_accepts_only_the_ready_keyed_epub() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO books (id,title,author,file_path,source_file_path,format,source_format,render_format,source_sha256,conversion_version,preparation_state,status,progress,created_at,updated_at)
+             VALUES ('cv','Book','A','books/b.mobi','books/b.mobi','mobi','mobi','epub',?1,1,'ready','reading',0,1,1)",
+            ["aa".repeat(32)]
+        ).unwrap();
+        let mut book = books::query_book(&db,"cv").unwrap();
+        let legacy = books::converted_document_path(dir.path(),"cv");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy,b"old").unwrap();
+        assert!(project_file_readiness(&book,&db).unwrap().reader_ready);
+        assert!(!readiness_with_cache(&book,&db,true).unwrap().reader_ready);
+        std::fs::remove_file(legacy).unwrap();
+        let keyed = books::edition_path(dir.path(),&book).unwrap();
+        std::fs::create_dir_all(keyed.parent().unwrap()).unwrap();
+        std::fs::write(keyed,b"new").unwrap();
+        assert!(readiness_with_cache(&book,&db,true).unwrap().reader_ready);
+        book.preparation_state = "failed".into();
+        assert!(!readiness_with_cache(&book,&db,true).unwrap().reader_ready);
     }
 }
