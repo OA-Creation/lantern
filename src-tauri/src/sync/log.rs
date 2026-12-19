@@ -70,6 +70,7 @@ struct Inner {
     /// fresh `ulid::Generator`) preserves append order across restarts and
     /// wall-clock rollback.
     last_id: Option<ulid::Ulid>,
+    needs_tail_repair: bool,
 }
 
 impl EventLog {
@@ -101,7 +102,10 @@ impl EventLog {
             path: path.to_path_buf(),
             device: device.to_string(),
             use_coordinator,
-            inner: Mutex::new(Inner { last_id }),
+            inner: Mutex::new(Inner {
+                last_id,
+                needs_tail_repair: false,
+            }),
             compaction: Mutex::new(CompactionHealth::default()),
         })
     }
@@ -217,7 +221,15 @@ impl EventLog {
         // that is ever reused has to stay ahead of them, even if
         // `append_bytes` fails after a partial or fsync-failed write.
         inner.last_id = last_id;
-        append_bytes(&self.path, &buf, self.use_coordinator)?;
+        // A failed write may leave a fragment even when the handle stays open.
+        let result = append_bytes(
+            &self.path,
+            &buf,
+            self.use_coordinator,
+            inner.needs_tail_repair,
+        );
+        inner.needs_tail_repair = result.is_err();
+        result?;
 
         Ok(events)
     }
@@ -604,11 +616,11 @@ fn read_file_bounded(path: &Path, max_bytes: u64) -> AppResult<Vec<u8>> {
 ///
 /// Runs on the device's own log only, so it has no size cap: an oversized
 /// log still needs a clean tail before the next append.
-fn truncate_torn_tail(path: &Path) -> AppResult<()> {
+fn truncate_torn_tail(path: &Path) -> io::Result<()> {
     let len = match fs::metadata(path) {
         Ok(metadata) => metadata.len(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(AppError::Io(e)),
+        Err(e) => return Err(e),
     };
     if len == 0 {
         return Ok(());
@@ -626,7 +638,7 @@ fn truncate_torn_tail(path: &Path) -> AppResult<()> {
     // read, which `parse_log_bytes` must still see and refuse rather than
     // have silently cut here. Only a fragment fails to parse as a value.
     if serde_json::from_slice::<serde_json::Value>(&bytes[keep..]).is_ok() {
-        return naive_append(path, b"\n").map_err(AppError::Io);
+        return naive_append(path, b"\n");
     }
     let file = OpenOptions::new().write(true).open(path)?;
     file.set_len(keep as u64)?;
@@ -664,20 +676,42 @@ pub fn read_log_file_after(path: &Path, last_id: Option<&str>) -> AppResult<Vec<
     }
 }
 
-fn append_bytes(path: &Path, bytes: &[u8], use_coordinator: bool) -> AppResult<()> {
+fn append_bytes(
+    path: &Path,
+    bytes: &[u8],
+    use_coordinator: bool,
+    repair_tail: bool,
+) -> io::Result<()> {
     #[cfg(target_vendor = "apple")]
     {
         if use_coordinator {
-            return coordinated_append(path, bytes).map_err(AppError::Io);
+            return coordinated_append(path, bytes, repair_tail);
         }
     }
     #[cfg(not(target_vendor = "apple"))]
     let _ = use_coordinator; // silence unused on non-macOS
-    naive_append(path, bytes).map_err(AppError::Io)
+    append_at_path(path, bytes, repair_tail)
+}
+
+fn append_at_path(path: &Path, bytes: &[u8], repair_tail: bool) -> io::Result<()> {
+    if repair_tail {
+        truncate_torn_tail(path)?;
+    }
+    naive_append(path, bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_AFTER_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 fn naive_append(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    #[cfg(test)]
+    if let Some(len) = FAIL_AFTER_BYTES.take() {
+        f.write_all(&bytes[..len])?;
+        return Err(io::ErrorKind::StorageFull.into());
+    }
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -698,8 +732,10 @@ fn naive_append(path: &Path, bytes: &[u8]) -> io::Result<()> {
 // `use_coordinator`.
 // -------------------------------------------------------------------------
 #[cfg(target_vendor = "apple")]
-fn coordinated_append(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    crate::platform::icloud::coordinated_write(path, false, |target| naive_append(target, bytes))
+fn coordinated_append(path: &Path, bytes: &[u8], repair_tail: bool) -> io::Result<()> {
+    crate::platform::icloud::coordinated_write(path, false, |target| {
+        append_at_path(target, bytes, repair_tail)
+    })
 }
 
 #[cfg(test)]
@@ -1095,6 +1131,24 @@ mod tests {
                 w[1].id
             );
         }
+    }
+
+    #[test]
+    fn retry_keeps_a_complete_event_missing_only_its_newline() {
+        let tmp = TempDir::new().unwrap();
+        let log = open_log(&tmp);
+        let first = sample_body(1);
+        FAIL_AFTER_BYTES.set(Some(log.line_len(&first, 1000).unwrap() - 1));
+        assert!(
+            matches!(log.append(first.clone(), 1000), Err(AppError::Io(e))
+            if e.kind() == io::ErrorKind::StorageFull)
+        );
+
+        let second = log.append(sample_body(2), 2000).unwrap();
+        let events = log.read_all().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].body, first);
+        assert_eq!(events[1], second);
     }
 
     #[test]
