@@ -233,6 +233,14 @@ pub(crate) fn do_delete_book_with_note_policy(
     };
 
     let device = sync.self_device().to_string();
+    let asset_paths: Vec<String> = {
+        let conn = db.conn.lock().map_err(|e| AppError::Other(e.to_string()))?;
+        let mut statement = conn.prepare("SELECT relative_path FROM book_assets WHERE book_id = ?1")?;
+        let paths = statement
+            .query_map(params![id], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        paths
+    };
     sync.with_tx_now(db, |tx, now, events| {
         if preserve_book_notes {
             let detached_notes = {
@@ -323,6 +331,7 @@ pub(crate) fn do_delete_book_with_note_policy(
     // went missing would get stuck on the shelf.
     let mut blobs = vec![file_path.clone()];
     blobs.extend(source_file_path.filter(|path| path != &file_path));
+    blobs.extend(asset_paths);
     let cover_path = cover_path.unwrap_or_else(|| format!("covers/{id}.img"));
     if cover_path != "none" {
         blobs.push(cover_path);

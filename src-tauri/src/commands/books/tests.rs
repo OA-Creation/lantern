@@ -2381,6 +2381,44 @@ fn delete_book_succeeds_when_its_file_path_cannot_be_resolved() {
 }
 
 #[test]
+fn delete_book_removes_all_ocr_revisions_but_keeps_other_books_assets() {
+    let (dir, db) = setup();
+    insert_book(&db, "b1", "pdf");
+    insert_book(&db, "b2", "pdf");
+    let first = "books/b1.ocr.first.pdf";
+    let second = "books/b1.ocr.second.pdf";
+    let other = "books/b2.ocr.only.pdf";
+    for path in [first, second, other] {
+        let absolute = dir.path().join(path);
+        fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+        fs::write(absolute, path.as_bytes()).unwrap();
+    }
+    {
+        let conn = db.conn.lock().unwrap();
+        for (id, book_id, path) in [("a1", "b1", first), ("a2", "b1", second), ("a3", "b2", other)] {
+            conn.execute(
+                "INSERT INTO book_assets (
+                    id, book_id, role, format, relative_path, content_sha256, byte_size,
+                    source_sha256, pipeline, pipeline_version, language_profile, quality_profile,
+                    page_count, created_at, updated_at, updated_by_device
+                 ) VALUES (?1, ?2, 'ocr_pdf', 'pdf', ?3, 'hash', 1, 'source', 'ocrmypdf',
+                           '1', 'eng', 'fast', 1, 1, 1, 'dev-A')",
+                params![id, book_id, path],
+            )
+            .unwrap();
+        }
+    }
+    let sync = SyncWriter::new("dev-A".into());
+    let removed = do_delete_book_with_note_policy("b1", false, &db, &sync).unwrap();
+
+    assert!(removed.iter().any(|path| path == first));
+    assert!(removed.iter().any(|path| path == second));
+    assert!(!dir.path().join(first).exists());
+    assert!(!dir.path().join(second).exists());
+    assert!(dir.path().join(other).exists());
+}
+
+#[test]
 fn delete_book_returns_its_pages_to_the_file() {
     let (_dir, db) = setup();
     insert_book(&db, "b1", "epub");
