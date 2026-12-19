@@ -1647,9 +1647,45 @@ pub(crate) fn query_all_vocab_words(db: &Db) -> AppResult<Vec<VocabWord>> {
     Ok(words)
 }
 
+#[derive(Serialize)]
+pub struct PaletteWord {
+    id: String,
+    word: String,
+    definition: String,
+}
+
+// Keep the dictionary's order for stable rank ties, including same-word entries
+// from different books. The palette never displays chapter or review data.
+fn query_palette_words(db: &Db) -> AppResult<Vec<PaletteWord>> {
+    let conn = db.reader();
+    let mut stmt = conn.prepare(
+        "SELECT id, word, definition FROM vocab_words
+         WHERE list_status = 'confirmed' ORDER BY created_at DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(PaletteWord {
+            id: row.get(0)?,
+            word: row.get(1)?,
+            definition: row.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum VocabList {
+    Dictionary(Vec<VocabWord>),
+    Palette(Vec<PaletteWord>),
+}
+
 #[tauri::command(async)]
-pub fn list_all_vocab_words(db: State<'_, Db>) -> AppResult<Vec<VocabWord>> {
-    query_all_vocab_words(&db)
+pub fn list_all_vocab_words(db: State<'_, Db>, palette: Option<bool>) -> AppResult<VocabList> {
+    if palette == Some(true) {
+        query_palette_words(&db).map(VocabList::Palette)
+    } else {
+        query_all_vocab_words(&db).map(VocabList::Dictionary)
+    }
 }
 
 #[tauri::command(async)]
@@ -2650,6 +2686,36 @@ mod tests {
                 params![id, now],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn palette_matches_confirmed_dictionary_order_across_books() {
+        let (_dir, db, _sync) = setup_import_db();
+        insert_import_book(&db, "a");
+        insert_import_book(&db, "b");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO vocab_words
+             (id, book_id, word, definition, mastery, list_status, created_at, updated_at) VALUES
+             ('1', 'a', 'Café', 'first', 'new', 'confirmed', 1, 1),
+             ('2', 'b', 'Café', 'second', 'mastered', 'confirmed', 2, 2),
+             ('3', 'b', 'café-bar', 'third', 'new', 'confirmed', 2, 2),
+             ('4', 'a', 'cafés', 'hidden', 'new', 'watchlist', 3, 3);",
+            )
+            .unwrap();
+        let full = query_all_vocab_words(&db).unwrap();
+        assert_eq!(full.len(), 3);
+        let expected: Vec<_> = full.iter().map(|row| {
+            serde_json::json!({"id": row.id, "word": row.word, "definition": row.definition})
+        }).collect();
+        let palette = VocabList::Palette(query_palette_words(&db).unwrap());
+        assert_eq!(
+            serde_json::to_value(palette).unwrap(),
+            serde_json::json!(expected)
+        );
+        assert_eq!(query_all_vocab_words(&db).unwrap(), full);
     }
 
     #[test]

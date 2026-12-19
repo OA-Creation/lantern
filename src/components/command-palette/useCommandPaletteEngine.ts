@@ -2,8 +2,8 @@
  * Headless shared engine for `CommandPalette` (desktop/Android Web modal) and
  * native iOS 26 `UISearchTab` (`NativeSearchResultsModule.swift`).
  *
- * Owns local SQLite querying (100 ms debounce for books & notes, session-open
- * load for vocabulary & due review count), 4-group ranking/filtering, MCP
+ * Owns local SQLite querying (100 ms debounce for books & notes, lazy
+ * vocabulary search, session-open due review count), 4-group ranking/filtering, MCP
  * capability gating, theme toggling, and action routing.
  */
 
@@ -11,7 +11,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import type { Book } from "../../hooks/useBooks";
-import type { DictionaryWord } from "../../hooks/useDictionary";
 import { useOpenBook } from "../../hooks/useOpenBook";
 import { saveSetting } from "../../hooks/useSettings";
 import { useBookOpenGate } from "../BookOpenGateProvider";
@@ -33,6 +32,7 @@ import {
   type PaletteEngineSection,
   type PaletteExecutionActions,
   type PaletteRowIcon,
+  type PaletteWord,
 } from "../../services/native-ios-chrome/search-tab.ts";
 import { requestLibraryAction } from "../library-actions";
 import { GROUP_LIMIT, buildCommandSpecs, type CommandSpec } from "./palette-model";
@@ -78,7 +78,7 @@ export function useCommandPaletteEngine({
   const { t } = useTranslation();
   const [books, setBooks] = useState<Book[]>([]);
   const [notes, setNotes] = useState<AnnotationHit[]>([]);
-  const [words, setWords] = useState<DictionaryWord[]>([]);
+  const [words, setWords] = useState<PaletteWord[]>([]);
   const [dueCount, setDueCount] = useState(0);
   const [isDark, setIsDark] = useState(false);
   const prevActiveRef = useRef(false);
@@ -93,13 +93,6 @@ export function useCommandPaletteEngine({
     }
     let cancelled = false;
     setIsDark(document.documentElement.classList.contains("dark"));
-    invoke<DictionaryWord[]>("list_all_vocab_words")
-      .then((all) => {
-        if (!cancelled) setWords(all.filter((word) => word.list_status !== "watchlist"));
-      })
-      .catch(() => {
-        if (!cancelled) setWords([]);
-      });
     invoke<{ due_for_review: number }>("get_vocab_stats")
       .then((stats) => {
         if (!cancelled) setDueCount(stats.due_for_review);
@@ -111,6 +104,26 @@ export function useCommandPaletteEngine({
       cancelled = true;
     };
   }, [active]);
+
+  // Load on the first nonblank query, then rank locally as the user types.
+  const searching = active && query.trim() !== "";
+  useEffect(() => {
+    if (!searching) {
+      setWords([]);
+      return;
+    }
+    let cancelled = false;
+    invoke<PaletteWord[]>("list_all_vocab_words", { palette: true })
+      .then((rows) => {
+        if (!cancelled) setWords(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setWords([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [searching]);
 
   // Books and notes are queried from local SQLite with 100 ms debounce while
   // typing; opening with an empty query fetches recent books immediately.
