@@ -70,13 +70,52 @@ const RESTORE_NO_DATA: &str = "LIBRARY_RESTORE_NO_DATA";
 const RESTORE_TOO_NEW: &str = "LIBRARY_RESTORE_TOO_NEW";
 const RESTORE_DAMAGED: &str = "LIBRARY_RESTORE_DAMAGED";
 
+/// Deciding to go idle and checking for a trailing request must be atomic.
+/// Never hold this lock across a settings read, filesystem access or event.
+#[derive(Default)]
+struct Passes(Mutex<Pass>);
+
+#[derive(Default, PartialEq)]
+enum Pass {
+    #[default]
+    Idle,
+    Running,
+    Rerun,
+}
+
+impl Passes {
+    /// Only the caller that takes an idle worker should spawn one.
+    fn request(&self) -> bool {
+        let mut pass = self.0.lock().expect("backup pass mutex");
+        let start = *pass == Pass::Idle;
+        *pass = if start { Pass::Running } else { Pass::Rerun };
+        start
+    }
+
+    fn finish(&self) -> bool {
+        let mut pass = self.0.lock().expect("backup pass mutex");
+        let again = *pass == Pass::Rerun;
+        *pass = if again { Pass::Running } else { Pass::Idle };
+        again
+    }
+
+    fn running(&self) -> bool {
+        *self.0.lock().expect("backup pass mutex") != Pass::Idle
+    }
+
+    fn clear_rerun(&self) {
+        let mut pass = self.0.lock().expect("backup pass mutex");
+        if *pass == Pass::Rerun {
+            *pass = Pass::Running;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
-    running: AtomicBool,
+    scheduling: Passes,
+    backup: Passes,
     cancel: AtomicBool,
-    /// A trigger arrived mid-run; run once more when this one ends so the
-    /// book that triggered it is not left out.
-    rerun: AtomicBool,
     /// An automatic backup was skipped because the folder was offline; the
     /// watcher fills it in once the folder comes back.
     pending: AtomicBool,
@@ -1013,7 +1052,7 @@ fn status_of(db: &Db, state: &LibraryBackup) -> LibraryBackupStatus {
         online: dir.as_deref().is_some_and(Path::is_dir),
         dir: dir.map(|path| path.to_string_lossy().into_owned()),
         auto: auto_enabled(db),
-        running: state.0.running.load(Ordering::SeqCst),
+        running: state.0.backup.running(),
         copied,
         total,
         last_at: read_setting(db, LAST_AT_KEY).and_then(|value| value.parse().ok()),
@@ -1048,8 +1087,7 @@ fn start<R: Runtime>(app: &AppHandle<R>) -> AppResult<()> {
     if configured_dir(&db).is_none() {
         return Err(AppError::Other(NOT_CONFIGURED.to_string()));
     }
-    if state.0.running.swap(true, Ordering::SeqCst) {
-        state.0.rerun.store(true, Ordering::SeqCst);
+    if !state.0.backup.request() {
         return Ok(());
     }
     *state.0.last_error.lock().expect("error mutex") = None;
@@ -1058,12 +1096,12 @@ fn start<R: Runtime>(app: &AppHandle<R>) -> AppResult<()> {
 
     let app = app.clone();
     std::thread::spawn(move || {
-        loop {
+        let run_pass = || {
             // Re-read every pass: the folder may have been changed mid-run,
             // and a cancel aimed at the previous pass must not leak into this one.
             state.0.cancel.store(false, Ordering::SeqCst);
             let Some(dir) = configured_dir(&db) else {
-                break;
+                return;
             };
             let mut report = |copied, total| {
                 *state.0.progress.lock().expect("progress mutex") = (copied, total);
@@ -1076,7 +1114,7 @@ fn start<R: Runtime>(app: &AppHandle<R>) -> AppResult<()> {
                     if !still_current {
                         // The user picked another folder meanwhile; this pass's
                         // counts describe the old one. Go again for the new one.
-                        state.0.rerun.store(true, Ordering::SeqCst);
+                        state.0.backup.request();
                     } else if let Err(error) = record_outcome(&db, &outcome) {
                         log::warn!("library_backup: failed to record outcome: {error}");
                     }
@@ -1089,8 +1127,7 @@ fn start<R: Runtime>(app: &AppHandle<R>) -> AppResult<()> {
                         outcome.cancelled
                     );
                     if outcome.cancelled && still_current {
-                        state.0.rerun.store(false, Ordering::SeqCst);
-                        break;
+                        state.0.backup.clear_rerun();
                     }
                 }
                 Err(error) => {
@@ -1100,22 +1137,18 @@ fn start<R: Runtime>(app: &AppHandle<R>) -> AppResult<()> {
                         state.0.pending.store(true, Ordering::SeqCst);
                     }
                     *state.0.last_error.lock().expect("error mutex") = Some(message);
-                    state.0.rerun.store(false, Ordering::SeqCst);
-                    break;
+                    state.0.backup.clear_rerun();
                 }
             }
-            if !state.0.rerun.swap(false, Ordering::SeqCst) {
+        };
+        loop {
+            run_pass();
+            *state.0.progress.lock().expect("progress mutex") = (0, 0);
+            if !state.0.backup.finish() {
                 break;
             }
         }
-        *state.0.progress.lock().expect("progress mutex") = (0, 0);
-        state.0.running.store(false, Ordering::SeqCst);
         emit_status(&app);
-        // A trigger that landed between the last rerun check and the store
-        // above found `running` still set and only left `rerun` behind.
-        if state.0.rerun.swap(false, Ordering::SeqCst) {
-            let _ = start(&app);
-        }
     });
     Ok(())
 }
@@ -1125,8 +1158,23 @@ fn start<R: Runtime>(app: &AppHandle<R>) -> AppResult<()> {
 /// The folder check is a `stat` that can stall on a dropped network share, so
 /// it never runs on the caller's (possibly the main) thread.
 pub(crate) fn schedule_auto<R: Runtime>(app: &AppHandle<R>) {
-    let app = app.clone();
-    std::thread::spawn(move || schedule_auto_now(&app));
+    let Some(state) = app.try_state::<LibraryBackup>() else {
+        return;
+    };
+    if state.0.scheduling.request() {
+        let app = app.clone();
+        std::thread::spawn(move || run_scheduled(&app));
+    }
+}
+
+fn run_scheduled<R: Runtime>(app: &AppHandle<R>) {
+    let state = app.state::<LibraryBackup>();
+    loop {
+        schedule_auto_now(app);
+        if !state.0.scheduling.finish() {
+            break;
+        }
+    }
 }
 
 fn schedule_auto_now<R: Runtime>(app: &AppHandle<R>) {
@@ -1155,7 +1203,7 @@ fn schedule_auto_now<R: Runtime>(app: &AppHandle<R>) {
 /// Automatic backup is on, the last one is over a day old, and no attempt was
 /// made in the last hour (a full disk would otherwise be retried every minute).
 fn daily_due(db: &Db, state: &LibraryBackup) -> bool {
-    if !auto_enabled(db) || state.0.running.load(Ordering::SeqCst) {
+    if !auto_enabled(db) || state.0.backup.running() {
         return false;
     }
     let last_at = read_setting(db, LAST_AT_KEY).and_then(|value| value.parse::<i64>().ok());
@@ -1173,13 +1221,17 @@ fn daily_due(db: &Db, state: &LibraryBackup) -> bool {
 fn watcher_tick<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<LibraryBackup>();
     let db = app.state::<Db>();
-    if daily_due(&db, &state) {
-        schedule_auto_now(app);
-    } else if state.0.pending.load(Ordering::SeqCst)
-        && configured_dir(&db).is_some_and(|dir| dir.is_dir())
-    {
+    if !daily_due(&db, &state) {
+        if !state.0.pending.load(Ordering::SeqCst)
+            || !configured_dir(&db).is_some_and(|dir| dir.is_dir())
+        {
+            return;
+        }
         state.0.pending.store(false, Ordering::SeqCst);
-        schedule_auto_now(app);
+    }
+    // The watcher already runs on a background thread.
+    if state.0.scheduling.request() {
+        run_scheduled(app);
     }
 }
 
@@ -1217,7 +1269,7 @@ pub async fn library_backup_choose_dir(app: AppHandle) -> AppResult<Option<Libra
     let db = app.state::<Db>();
     let state = app.state::<LibraryBackup>();
     check_not_inside_library(&db, &dir)?;
-    if state.0.running.load(Ordering::SeqCst) {
+    if state.0.backup.running() {
         state.0.cancel.store(true, Ordering::SeqCst);
     }
     write_settings(
@@ -1247,9 +1299,9 @@ pub async fn library_backup_run(
 
 #[tauri::command]
 pub fn library_backup_cancel(state: State<'_, LibraryBackup>) {
-    if state.0.running.load(Ordering::SeqCst) {
+    if state.0.backup.running() {
         state.0.cancel.store(true, Ordering::SeqCst);
-        state.0.rerun.store(false, Ordering::SeqCst);
+        state.0.backup.clear_rerun();
     }
 }
 
@@ -1375,8 +1427,14 @@ mod tests {
     #[test]
     fn snapshot_names_read_as_the_chrono_code_read_them() {
         use crate::time::tests::days;
-        for day in days(jiff::civil::date(2023, 1, 1), jiff::civil::date(2031, 12, 31)) {
-            let name = format!("{SNAPSHOT_PREFIX}{}{SNAPSHOT_SUFFIX}", crate::time::ymd(day));
+        for day in days(
+            jiff::civil::date(2023, 1, 1),
+            jiff::civil::date(2031, 12, 31),
+        ) {
+            let name = format!(
+                "{SNAPSHOT_PREFIX}{}{SNAPSHOT_SUFFIX}",
+                crate::time::ymd(day)
+            );
             assert_eq!(snapshot_date(&name), Some(day), "{name}");
         }
         for (name, expected) in [
@@ -1392,7 +1450,11 @@ mod tests {
             ("lantern.db", None),
         ] {
             // The date the restore page shows.
-            assert_eq!(snapshot_date(name).map(crate::time::ymd).as_deref(), expected, "{name}");
+            assert_eq!(
+                snapshot_date(name).map(crate::time::ymd).as_deref(),
+                expected,
+                "{name}"
+            );
         }
     }
 
@@ -1438,10 +1500,121 @@ mod tests {
 
     fn wait_for_backup(state: &LibraryBackup) {
         let start = std::time::Instant::now();
-        while state.0.running.load(Ordering::SeqCst) {
+        while state.0.backup.running() {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn automatic_schedule_coalesces_500_overlapping_requests() {
+        use tauri::Listener;
+
+        let (_library, backup, db) = setup();
+        set_setting(
+            &db,
+            DIR_KEY,
+            backup.path().join("offline").to_str().unwrap(),
+        );
+        set_setting(&db, AUTO_KEY, "1");
+        let app = tauri::test::mock_app();
+        let state = LibraryBackup::default();
+        app.manage(db);
+        app.manage(state.clone());
+
+        // An offline folder emits one status per scheduling pass, synchronously.
+        let passes = Arc::new(Mutex::new(Vec::new()));
+        let seen = passes.clone();
+        let handle = app.handle().clone();
+        let listener = app.listen(CHANGED_EVENT, move |_| {
+            let mut workers = seen.lock().unwrap();
+            workers.push(std::thread::current().id());
+            if workers.len() == 1 {
+                for _ in 1..500 {
+                    schedule_auto(&handle);
+                }
+            }
+        });
+        schedule_auto(app.handle());
+        let start = std::time::Instant::now();
+        while state.0.scheduling.running() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.unlisten(listener);
+        let workers = passes.lock().unwrap();
+        assert_eq!(workers.len(), 2);
+        assert_eq!(workers[0], workers[1]);
+        assert_ne!(workers[0], std::thread::current().id());
+        assert!(state.0.pending.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn trailing_schedule_backs_up_the_final_import_when_folder_returns() {
+        use tauri::Listener;
+
+        let (_library, backup, db) = setup();
+        let dir = backup.path().join("offline");
+        set_setting(&db, DIR_KEY, dir.to_str().unwrap());
+        set_setting(&db, AUTO_KEY, "1");
+        let app = tauri::test::mock_app();
+        let state = LibraryBackup::default();
+        app.manage(db);
+        app.manage(state.clone());
+        let handle = app.handle().clone();
+        let dest = dir.clone();
+        app.once(CHANGED_EVENT, move |_| {
+            fs::create_dir(&dest).unwrap();
+            insert_book(&handle.state::<Db>(), "b", "Beta", None);
+            schedule_auto(&handle);
+        });
+        watcher_tick(app.handle());
+        wait_for_backup(&state);
+        assert_eq!(preview_restore(&dir).unwrap().versions[0].books, 1);
+        assert!(dir.join("books/b.epub").is_file());
+    }
+
+    #[test]
+    fn request_during_trailing_pass_is_not_lost() {
+        let passes = Passes::default();
+        assert!(passes.request());
+        assert!(!passes.request());
+        assert!(passes.finish());
+        assert!(!passes.request());
+        assert!(passes.finish());
+        assert!(!passes.finish());
+        assert!(passes.request());
+    }
+
+    #[test]
+    fn automatic_schedule_rechecks_disabled_setting_on_trailing_pass() {
+        use tauri::Listener;
+
+        let (_library, backup, db) = setup();
+        set_setting(
+            &db,
+            DIR_KEY,
+            backup.path().join("offline").to_str().unwrap(),
+        );
+        set_setting(&db, AUTO_KEY, "1");
+        let app = tauri::test::mock_app();
+        let state = LibraryBackup::default();
+        app.manage(db);
+        app.manage(state.clone());
+        let handle = app.handle().clone();
+        let listener = app.once(CHANGED_EVENT, move |_| {
+            schedule_auto(&handle);
+            set_setting(&handle.state::<Db>(), AUTO_KEY, "0");
+            handle
+                .state::<LibraryBackup>()
+                .0
+                .pending
+                .store(false, Ordering::SeqCst);
+        });
+        watcher_tick(app.handle());
+        app.unlisten(listener);
+        assert!(!state.0.pending.load(Ordering::SeqCst));
+        assert!(!state.0.backup.running());
     }
 
     #[test]
@@ -2264,7 +2437,11 @@ mod tests {
         drop(db);
         // The book file went with whatever broke the database.
         fs::remove_file(library.path().join("books/a.epub")).unwrap();
-        fs::write(library.path().join(crate::db::DB_FILE_NAME), b"not a database").unwrap();
+        fs::write(
+            library.path().join(crate::db::DB_FILE_NAME),
+            b"not a database",
+        )
+        .unwrap();
         for suffix in ["-wal", "-shm"] {
             let _ = fs::remove_file(
                 library
