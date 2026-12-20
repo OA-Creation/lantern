@@ -45,6 +45,148 @@ fn import(id: &str) -> EventBody {
     })
 }
 
+fn source_event(ts: i64, path: &str, hash_byte: &str) -> Event {
+    let mut event = ev(
+        ts,
+        "dev-A",
+        EventBody::BookSourceSet(BookSourcePayload {
+            book: "b1".into(),
+            file_path: path.into(),
+            source_file_path: path.into(),
+            source_sha256: Some(hash_byte.repeat(32)),
+            format: "epub".into(),
+            source_format: "epub".into(),
+            render_format: "epub".into(),
+            conversion_version: 0,
+        }),
+    );
+    event.v = 19;
+    event
+}
+
+fn source_path(conn: &Connection) -> String {
+    conn.query_row("SELECT file_path FROM books WHERE id='b1'", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn audit_b06_replacement_stops_opening_old_ocr() {
+    let birth = ev(10, "dev-A", import("b1"));
+    let replacement = source_event(20, "books/b1-replacement.epub", "11");
+    let later = source_event(30, "books/b1-replacement-2.epub", "22");
+    let snapshot_replacement = Event {
+        v: EVENT_SCHEMA_VERSION,
+        ..replacement.clone()
+    };
+    let apply_repair = |conn: &mut Connection, event: &Event| {
+        let tx = conn.transaction().unwrap();
+        merge::apply_event_mode(&tx, event, true).unwrap();
+        tx.commit().unwrap();
+    };
+
+    // Event alone, then a second replacement. Independent fields survive both.
+    let mut event_only = open_db();
+    apply_to(&mut event_only, &[birth.clone()]);
+    event_only
+        .execute(
+            "UPDATE books SET title='Original', progress=42 WHERE id='b1'",
+            [],
+        )
+        .unwrap();
+    apply_repair(&mut event_only, &replacement);
+    assert_eq!(source_path(&event_only), "books/b1-replacement.epub");
+    apply_repair(&mut event_only, &later);
+    let fields: (String, i32) = event_only
+        .query_row("SELECT title,progress FROM books WHERE id='b1'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(fields, ("Original".into(), 42));
+
+    let snapshot =
+        Snapshot::from_events("dev-A", &[birth.clone(), snapshot_replacement.clone()]).unwrap();
+
+    // Forced snapshot on a fresh peer and event-then-snapshot both select the replacement.
+    let mut fresh = open_db();
+    let tx = fresh.transaction().unwrap();
+    snapshot.apply_peer(&tx, "dev-A").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(source_path(&fresh), "books/b1-replacement.epub");
+    let mut event_then_snapshot = open_db();
+    apply_to(
+        &mut event_then_snapshot,
+        &[birth.clone(), snapshot_replacement],
+    );
+    let tx = event_then_snapshot.transaction().unwrap();
+    snapshot.apply_peer(&tx, "dev-A").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        source_path(&event_then_snapshot),
+        "books/b1-replacement.epub"
+    );
+
+    // Snapshot-then-event converges on another replacement, and matches event-only state.
+    let mut snapshot_then_event = open_db();
+    let tx = snapshot_then_event.transaction().unwrap();
+    snapshot.apply_peer(&tx, "dev-A").unwrap();
+    tx.commit().unwrap();
+    apply_repair(&mut snapshot_then_event, &later);
+    assert_eq!(
+        source_path(&snapshot_then_event),
+        "books/b1-replacement-2.epub"
+    );
+    assert_eq!(source_path(&event_only), source_path(&snapshot_then_event));
+
+    // A source update has a real missing-parent target. Once the parent arrives, it applies.
+    let mut deferred = open_db();
+    let tx = deferred.transaction().unwrap();
+    assert!(merge::missing_update_target(&tx, &replacement.body)
+        .unwrap()
+        .is_some());
+    tx.rollback().unwrap();
+    apply_to(&mut deferred, &[birth]);
+    apply_repair(&mut deferred, &replacement);
+    assert_eq!(source_path(&deferred), "books/b1-replacement.epub");
+
+    // The malformed path is rejected before any row changes.
+    let malformed = source_event(40, "books/../old.epub", "33");
+    let tx = event_only.transaction().unwrap();
+    assert!(merge::apply_event_mode(&tx, &malformed, true).is_err());
+}
+
+#[test]
+fn book_source_event_and_snapshot_are_equivalent() {
+    let events = [
+        ev(10, "dev-A", import("b1")),
+        Event {
+            v: EVENT_SCHEMA_VERSION,
+            ..source_event(20, "books/b1-replacement.epub", "aa")
+        },
+    ];
+    let mut direct = open_db();
+    apply_to(&mut direct, &events);
+    let snapshot = Snapshot::from_events("dev-A", &events).unwrap();
+    let mut bootstrapped = open_db();
+    let tx = bootstrapped.transaction().unwrap();
+    snapshot.apply_peer(&tx, "dev-A").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(source_path(&direct), source_path(&bootstrapped));
+    assert_eq!(
+        direct
+            .query_row("SELECT source_sha256 FROM books WHERE id='b1'", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap(),
+        bootstrapped
+            .query_row("SELECT source_sha256 FROM books WHERE id='b1'", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+    );
+}
+
 fn book_asset(id: &str, book_id: &str) -> BookAssetPayload {
     BookAssetPayload {
         id: id.into(),

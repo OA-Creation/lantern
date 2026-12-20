@@ -611,6 +611,7 @@ fn the_sample_is_deterministic_and_covers_everything() {
     let types: std::collections::BTreeSet<String> = fixture_events()
         .iter()
         .chain(&reserved)
+        .chain(&reserved_source_events())
         .map(|e| {
             serde_json::to_value(e).unwrap()["type"]
                 .as_str()
