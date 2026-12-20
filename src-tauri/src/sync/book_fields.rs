@@ -84,6 +84,7 @@ pub fn stamp_local_event(
         EventBody::BookProgressSet { book, .. } => stamp(tx, book, "progress", ts, device),
         EventBody::BookStatusSet { book, .. } => stamp(tx, book, "status", ts, device),
         EventBody::BookMetadataSet { book, field, .. } => stamp(tx, book, field, ts, device),
+        EventBody::BookSourceSet(payload) => stamp(tx, &payload.book, "source", ts, device),
         _ => Ok(()),
     }
 }

@@ -315,6 +315,8 @@ pub enum EventBody {
         field: String,
         value: Value,
     },
+    #[serde(rename = "book.source.set")]
+    BookSourceSet(BookSourcePayload),
 
     #[serde(rename = "highlight.add")]
     HighlightAdd(HighlightPayload),
@@ -593,6 +595,18 @@ pub struct BookImportPayload {
     pub conversion_version: i32,
     pub genre: Option<String>,
     pub pages: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BookSourcePayload {
+    pub book: String,
+    pub file_path: String,
+    pub source_file_path: String,
+    pub source_sha256: Option<String>,
+    pub format: String,
+    pub source_format: String,
+    pub render_format: String,
+    pub conversion_version: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

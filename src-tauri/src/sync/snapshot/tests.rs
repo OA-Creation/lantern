@@ -117,7 +117,7 @@ fn text_book_snapshot_upsert_preserves_active_preparation_for_same_source() {
     let mut conn = open_db();
     {
         let tx = conn.transaction().unwrap();
-        upsert_book(&tx, "text-book", &text_book_row(10, "same-hash")).unwrap();
+        upsert_book(&tx, "text-book", &text_book_row(10, "same-hash"), false).unwrap();
         tx.commit().unwrap();
     }
     conn.execute(
@@ -132,7 +132,7 @@ fn text_book_snapshot_upsert_preserves_active_preparation_for_same_source() {
     same_source.progress = 40;
     {
         let tx = conn.transaction().unwrap();
-        upsert_book(&tx, "text-book", &same_source).unwrap();
+        upsert_book(&tx, "text-book", &same_source, false).unwrap();
         tx.commit().unwrap();
     }
     let same_state: (String, Option<String>, i32) = conn
@@ -150,7 +150,7 @@ fn text_book_snapshot_upsert_preserves_active_preparation_for_same_source() {
 
     {
         let tx = conn.transaction().unwrap();
-        upsert_book(&tx, "text-book", &text_book_row(30, "new-hash")).unwrap();
+        upsert_book(&tx, "text-book", &text_book_row(30, "new-hash"), false).unwrap();
         tx.commit().unwrap();
     }
     let changed_state: (String, Option<String>) = conn

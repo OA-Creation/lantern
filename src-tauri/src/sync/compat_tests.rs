@@ -1419,6 +1419,26 @@ fn p7_reserved_note_sample_is_invisible_to_the_current_reader() {
 }
 
 #[test]
+fn p9_reserved_source_sample_is_invisible_to_the_current_reader() {
+    use super::compat::ReaderVersions;
+    use super::compat_fixture::reserved_source_events;
+    use super::log::{encode_event_line, parse_peer_log};
+    let mut bytes = Vec::new();
+    for event in &reserved_source_events() {
+        encode_event_line(event, &mut bytes).unwrap();
+    }
+    let old = parse_peer_log(
+        &bytes,
+        Path::new("p9.jsonl"),
+        None,
+        ReaderVersions::for_sync_repair(false).event,
+    )
+    .unwrap();
+    assert_eq!(old.stopped_at, Some(19));
+    assert!(old.items.is_empty());
+}
+
+#[test]
 fn p7_static_requirements_stop_even_with_only_a_legacy_tombstone() {
     use super::compat::{self, Decision, Requirement};
     use super::snapshot::TombstoneRow;

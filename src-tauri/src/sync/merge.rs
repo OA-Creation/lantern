@@ -42,9 +42,10 @@ use crate::error::{AppError, AppResult};
 
 use super::events::{
     word_mark_exception_id, AutoHighlightDismissalPayload, BookAssetPayload, BookImportPayload,
-    BookSummaryPayload, BookmarkPayload, ChatMessagePayload, CustomFontPayload, Event, EventBody,
-    HighlightPayload, LookupOccurrenceMarkPayload, NotePayload, PreglossFeedbackPayload,
-    SettingPayload, VocabPayload, VocabReviewLogPayload, WordMarkExceptionPayload, WordMarkPayload,
+    BookSourcePayload, BookSummaryPayload, BookmarkPayload, ChatMessagePayload, CustomFontPayload,
+    Event, EventBody, HighlightPayload, LookupOccurrenceMarkPayload, NotePayload,
+    PreglossFeedbackPayload, SettingPayload, VocabPayload, VocabReviewLogPayload,
+    WordMarkExceptionPayload, WordMarkPayload,
 };
 
 /// Only field updates need an existing row. Adds and upserts have their
@@ -76,7 +77,8 @@ pub(super) fn missing_update_target<'a>(
     let (entity, id, chat) = match body {
         EventBody::BookMetadataSet { book, .. }
         | EventBody::BookProgressSet { book, .. }
-        | EventBody::BookStatusSet { book, .. } => (entity::BOOK, book, None),
+        | EventBody::BookStatusSet { book, .. }
+        | EventBody::BookSourceSet(BookSourcePayload { book, .. }) => (entity::BOOK, book, None),
         EventBody::HighlightColorSet { id, .. } => (entity::HIGHLIGHT, id, None),
         EventBody::VocabMasterySet { id, .. }
         | EventBody::VocabListStatusSet { id, .. }
@@ -184,8 +186,16 @@ pub(super) fn apply_event_mode(tx: &Transaction, event: &Event, repair: bool) ->
         } => apply_book_progress(tx, event, book, *progress, cfi.as_deref()),
         EventBody::BookStatusSet { book, status } => apply_book_status(tx, event, book, status),
         EventBody::BookMetadataSet { book, field, value } => {
-            apply_book_metadata(tx, event, book, field, value)
+            if repair && field == "file_path" {
+                let path = value
+                    .as_str()
+                    .ok_or_else(|| AppError::Other("SYNC_BLOB_PATH_INVALID".into()))?;
+                apply_book_path(tx, event, book, path)
+            } else {
+                apply_book_metadata(tx, event, book, field, value)
+            }
         }
+        EventBody::BookSourceSet(payload) => apply_book_source(tx, event, payload),
 
         EventBody::HighlightAdd(p) => apply_highlight_add(tx, event, p),
         EventBody::HighlightDelete { id } => apply_highlight_delete(tx, event, id),
@@ -970,6 +980,51 @@ pub(crate) fn apply_book_metadata(
         tx.execute_cached(&sql, params![str_val, book])?;
     }
     super::book_fields::stamp(tx, book, field, event.ts, &event.device)
+}
+
+fn apply_book_source(
+    tx: &Transaction,
+    event: &Event,
+    payload: &BookSourcePayload,
+) -> AppResult<()> {
+    if !super::book_fields::wins(tx, &payload.book, "source", event.ts, &event.device)? {
+        return Ok(());
+    }
+    let source = book_source::Source {
+        file_path: payload.file_path.clone(),
+        source_file_path: payload.source_file_path.clone(),
+        source_sha256: payload.source_sha256.clone(),
+        format: payload.format.clone(),
+        source_format: payload.source_format.clone(),
+        render_format: payload.render_format.clone(),
+        conversion_version: payload.conversion_version,
+    };
+    book_source::apply(
+        tx,
+        &payload.book,
+        &super::book_fields::FieldClock {
+            updated_at: event.ts,
+            updated_by_device: event.device.clone(),
+        },
+        book_source::Evidence::Authoritative(source),
+    )?;
+    Ok(())
+}
+
+fn apply_book_path(tx: &Transaction, event: &Event, book: &str, path: &str) -> AppResult<()> {
+    if !super::book_fields::wins(tx, book, "source", event.ts, &event.device)? {
+        return Ok(());
+    }
+    book_source::apply(
+        tx,
+        book,
+        &super::book_fields::FieldClock {
+            updated_at: event.ts,
+            updated_by_device: event.device.clone(),
+        },
+        book_source::Evidence::Path(path),
+    )?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2838,6 +2893,60 @@ mod tests {
             genre: None,
             pages: Some(100),
         })
+    }
+
+    #[test]
+    fn audit_b06_replacement_stops_opening_old_ocr() {
+        let mut conn = open_db();
+        apply_all(&mut conn, &[ev(10, "dev-a", import_book("b1"))]);
+        conn.execute(
+            "UPDATE books SET title='Original', progress=42 WHERE id='b1'",
+            [],
+        )
+        .unwrap();
+        let source = |ts: i64, path: &str, hash: &str| {
+            let mut event = ev(
+                ts,
+                "dev-a",
+                EventBody::BookSourceSet(BookSourcePayload {
+                    book: "b1".into(),
+                    file_path: path.into(),
+                    source_file_path: path.into(),
+                    source_sha256: Some(hash.into()),
+                    format: "epub".into(),
+                    source_format: "epub".into(),
+                    render_format: "epub".into(),
+                    conversion_version: 0,
+                }),
+            );
+            event.v = 19;
+            event
+        };
+        let first = source(20, "books/b1-new.epub", &"11".repeat(32));
+        let tx = conn.transaction().unwrap();
+        apply_event_mode(&tx, &first, true).unwrap();
+        tx.commit().unwrap();
+        let row: (String, String, i32) = conn
+            .query_row(
+                "SELECT file_path,title,progress FROM books WHERE id='b1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("books/b1-new.epub".into(), "Original".into(), 42));
+        let second = source(30, "books/b1-newer.epub", &"22".repeat(32));
+        let tx = conn.transaction().unwrap();
+        apply_event_mode(&tx, &second, true).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            conn.query_row("SELECT file_path FROM books WHERE id='b1'", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "books/b1-newer.epub"
+        );
+        let bad = source(40, "books/../old.epub", &"33".repeat(32));
+        let tx = conn.transaction().unwrap();
+        assert!(apply_event_mode(&tx, &bad, true).is_err());
     }
 
     fn book_asset(id: &str, book_id: &str) -> BookAssetPayload {
