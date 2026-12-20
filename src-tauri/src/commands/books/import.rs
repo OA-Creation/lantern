@@ -2161,6 +2161,7 @@ pub(crate) fn do_replace_existing_book(
     } else {
         "ready"
     };
+    let repair = sync.repair_enabled();
     let device = sync.self_device().to_string();
 
     sync.with_tx_now(db, |tx, now, events| {
@@ -2169,14 +2170,16 @@ pub(crate) fn do_replace_existing_book(
              SET file_path = ?1,
                  source_file_path = ?1,
                  source_sha256 = ?2,
-                 preparation_state = ?3,
+                 source_quality = CASE WHEN ?3 THEN 'complete' ELSE source_quality END,
+                 preparation_state = ?4,
                  preparation_error = NULL,
-                 updated_at = ?4,
-                 updated_by_device = ?5
-             WHERE id = ?6",
+                 updated_at = ?5,
+                 updated_by_device = ?6
+             WHERE id = ?7",
             params![
                 new_rel_path,
                 new_source_sha256,
+                repair,
                 new_preparation_state,
                 now,
                 device,
@@ -2186,7 +2189,7 @@ pub(crate) fn do_replace_existing_book(
         if changed == 0 {
             return Err(AppError::Other("BOOK_NOT_FOUND".to_string()));
         }
-        if crate::sync::SYNC_REPAIR_ENABLED {
+        if repair {
             events.push(EventBody::BookSourceSet(BookSourcePayload {
                 book: existing.id.clone(),
                 file_path: new_rel_path.clone(),
@@ -2771,6 +2774,61 @@ mod replace_tests {
         assert_eq!(vocab_count, 1);
         assert_eq!(chat_count, 1);
         assert_eq!(session_count, 1);
+    }
+
+    #[test]
+    fn path_replay_then_explicit_replacement_restores_keyed_availability() {
+        let (dir, db, sync) = setup();
+        let sync = sync.with_repair();
+        let original = dir.path().join("original.epub");
+        write_minimal_epub(&original, "Story", "Author", &[("a.xhtml", "Old")], None);
+        let Imported::New(book) =
+            do_import_from_path(original.to_str().unwrap(), &db, &sync).unwrap()
+        else {
+            panic!("new")
+        };
+        let data = db.data_dir().unwrap();
+        let peer =
+            crate::sync::log::EventLog::open(&data.join("logs/peer-a.jsonl"), "peer-a", false)
+                .unwrap();
+        let own = crate::sync::log::EventLog::open(
+            &data.join("logs/dev-local.jsonl"),
+            "dev-local",
+            false,
+        )
+        .unwrap();
+        peer.append(
+            EventBody::BookMetadataSet {
+                book: book.id.clone(),
+                field: "file_path".into(),
+                value: "books/replayed.epub".into(),
+            },
+            crate::time::now_ms() + 1000,
+        )
+        .unwrap();
+        crate::sync::replay::ReplayEngine::new(data, "dev-local".into(), std::sync::Arc::new(own))
+            .with_repair()
+            .tick(&db)
+            .unwrap();
+        assert_eq!(
+            crate::sync::merge::book_source::load(&db.reader(), &book.id)
+                .unwrap()
+                .unwrap()
+                .quality,
+            "provisional"
+        );
+        let replacement = dir.path().join("replacement.epub");
+        write_minimal_epub(&replacement, "Story", "Author", &[("a.xhtml", "New")], None);
+        let hash = source_sha256(&replacement).unwrap();
+        do_replace_existing_book(&book.id, &replacement, ImportFormat::Epub, hash, &db, &sync)
+            .unwrap();
+        let repaired = crate::sync::merge::book_source::load(&db.reader(), &book.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired.quality, "complete");
+        let mut opened = super::super::query::query_book(&db, &book.id).unwrap();
+        super::super::query::resolve_paths_with_cache(&mut opened, &db, None, true).unwrap();
+        assert!(opened.available);
     }
 
     #[test]

@@ -839,6 +839,14 @@ pub fn check_book_available(
     probe_book_availability(&db, &id, Some(&app), Probe::Stat)
 }
 
+#[derive(Serialize)]
+pub struct Diagnosis {
+    #[serde(flatten)]
+    availability: BookAvailability,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_watching: Option<bool>,
+}
+
 /// Diagnose a book whose file failed to open, once, at the point of failure,
 /// and — on the phone's ordinary path — start fetching it back.
 ///
@@ -858,8 +866,16 @@ pub fn diagnose_book_file(
     request_id: Option<String>,
     db: State<'_, Db>,
     app: AppHandle,
-) -> AppResult<BookAvailability> {
-    probe_book_availability_watched(&db, &id, Some(&app), Probe::Read, request_id.as_deref())
+) -> AppResult<Diagnosis> {
+    let availability =
+        probe_book_availability_watched(&db, &id, Some(&app), Probe::Read, request_id.as_deref())?;
+    Ok(Diagnosis {
+        keep_watching: (crate::sync::SYNC_REPAIR_ENABLED
+            && request_id.is_some()
+            && availability.status == STATUS_ON_DRIVE)
+            .then_some(true),
+        availability,
+    })
 }
 
 /// `BookAvailability::status` for a book on the cloud drive and on its way
@@ -968,46 +984,73 @@ impl Book {
         {
             return Ok(Delivery::Failed);
         }
-        let queued = std::cell::Cell::new(false);
-        let result = probe_delivery(
-            db,
-            id,
-            (None, None),
-            Probe::Read,
-            true,
-            |_| None,
-            |render| {
-                queued.set(true);
-                schedule_preparation(app, id, render);
-            },
-        )?;
+        let mut expected = seen;
+        let probe = || {
+            probe_delivery(
+                db,
+                id,
+                (None, None),
+                Probe::Read,
+                true,
+                |_| None,
+                |render| schedule_preparation(app, id, render),
+            )
+        };
+        let mut result = probe()?;
         let Some(current) = book_source::load(&db.reader(), id)? else {
             return Ok(Delivery::Failed);
         };
-        if current.clock != seen.clock
-            || current.source.file_path != relative
-            || current.source.source_sha256.is_none()
-            || (seen.source.source_sha256.is_some() && seen != current)
-        {
+        if expected.quality == "legacy" && expected.source.source_sha256.is_none() {
+            expected
+                .source
+                .source_sha256
+                .clone_from(&current.source.source_sha256);
+            expected.quality = "complete".into();
+        }
+        if current != expected || current.source.source_sha256.is_none() {
             return Ok(Delivery::Failed);
         }
+        if result.status == "converting" {
+            // Wait on SQL state only. Rehash and resolve the artifact once after preparation.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                if std::time::Instant::now() >= deadline
+                    || book_source::load(&db.reader(), id)?.as_ref() != Some(&expected)
+                {
+                    return Ok(Delivery::Failed);
+                }
+                match query_book(db, id)?.preparation_state.as_str() {
+                    "pending" | "preparing" => {
+                        std::thread::sleep(std::time::Duration::from_millis(100))
+                    }
+                    "ready" => break,
+                    _ => return Ok(Delivery::Failed),
+                }
+            }
+            result = probe()?;
+        }
         let book = query_book(db, id)?;
-        Ok(
-            if queued.get()
-                || result.status == "converting"
-                || book.preparation_state == "preparing"
-            {
-                Delivery::Pending
-            } else if result.available && book.preparation_state == "ready" {
-                Delivery::Verified
-            } else {
-                Delivery::Failed
-            },
-        )
+        if book_source::load(&db.reader(), id)?.as_ref() != Some(&expected) {
+            return Ok(Delivery::Failed);
+        }
+        Ok(if result.available && book.preparation_state == "ready" {
+            Delivery::Verified
+        } else {
+            Delivery::Failed
+        })
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RETRY_BARRIER: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) };
+}
+
 fn retry_missing_source(db: &Db, book: &mut Book, observed: &Observed) -> AppResult<bool> {
+    #[cfg(test)]
+    if let Some(barrier) = RETRY_BARRIER.take() {
+        barrier.wait();
+    }
     let conn = db
         .conn
         .lock()
@@ -1023,8 +1066,20 @@ fn retry_missing_source(db: &Db, book: &mut Book, observed: &Observed) -> AppRes
     if changed == 1 {
         book.preparation_state = "pending".into();
         book.preparation_error = None;
+        return Ok(true);
     }
-    Ok(changed == 1)
+    let current = query_book_on(&conn, &book.id, false)?;
+    if book_source::load(&conn, &book.id)?.as_ref() != Some(observed)
+        || !matches!(
+            current.preparation_state.as_str(),
+            "pending" | "preparing" | "ready"
+        )
+    {
+        return Ok(false);
+    }
+    book.preparation_state = current.preparation_state;
+    book.preparation_error = current.preparation_error;
+    Ok(true)
 }
 
 pub(super) fn probe_delivery(
@@ -1130,8 +1185,15 @@ pub(super) fn probe_delivery(
         {
             return Ok(unavailable());
         }
-        if let Some(seen) = retry {
-            if (!converted && !book.available) || !retry_missing_source(db, &mut book, &seen)? {
+        if let Some(ref seen) = retry {
+            if (!converted && !book.available) || !retry_missing_source(db, &mut book, seen)? {
+                return Ok(unavailable());
+            }
+        }
+        if converted && retry.is_some() && book.preparation_state == "ready" {
+            book = query_book(db, id)?;
+            resolve_paths_with_cache(&mut book, db, app, keyed)?;
+            if !book.available {
                 return Ok(unavailable());
             }
         }
@@ -1139,9 +1201,21 @@ pub(super) fn probe_delivery(
             if !book.available {
                 return Ok(unavailable());
             }
-            if book.render_format.as_deref() == Some("text") && book.preparation_state == "pending"
-            {
-                schedule("text");
+            if book.render_format.as_deref() == Some("text") {
+                if book.preparation_state == "pending" {
+                    schedule("text");
+                }
+                if book.preparation_state != "ready" {
+                    return Ok(BookAvailability {
+                        status: if book.preparation_state == "failed" {
+                            "conversion_failed"
+                        } else {
+                            "converting"
+                        }
+                        .into(),
+                        available: false,
+                    });
+                }
             }
         }
     }

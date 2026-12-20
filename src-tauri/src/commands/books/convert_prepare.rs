@@ -2369,7 +2369,7 @@ mod tests {
             book_prep_state(&db, id).1.as_deref(),
             Some("SOURCE_UNAVAILABLE")
         );
-        deliver(b"source");
+        assert_eq!(deliver(b"source"), ["downloading", "ready"]);
         jobs.wait_idle();
         assert_eq!(book_prep_state(&db, id).0, "ready");
         let path =
@@ -2383,5 +2383,85 @@ mod tests {
             book_prep_state(&db, id).1.as_deref(),
             Some("CONVERSION_EMPTY_OUTPUT")
         );
+    }
+
+    #[test]
+    fn concurrent_delivery_probes_follow_the_same_retry() {
+        let (dir, db) = setup();
+        let id = "race";
+        write_source_blob(dir.path(), id);
+        let hash = source_sha256(&dir.path().join("books/race.azw3")).unwrap();
+        insert_conversion_book(&db, id, "failed", &hash);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE books SET preparation_error='SOURCE_UNAVAILABLE'",
+                [],
+            )
+            .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let probe = || {
+                query::RETRY_BARRIER.set(Some(barrier.clone()));
+                query::probe_with_cache(&db, id, None, query::Probe::Read, None, true).unwrap()
+            };
+            let other = scope.spawn(probe);
+            let result = probe();
+            assert_eq!(other.join().unwrap().status, "converting");
+            assert_eq!(result.status, "converting");
+        });
+    }
+
+    #[test]
+    fn watched_delivery_waits_for_conversion_queue_success_and_failure() {
+        use crate::commands::remote_sync::{drive_db, watched_delivery};
+        for output in [b"EPUB".as_slice(), b""] {
+            let root = TempDir::new().unwrap();
+            let db = drive_db(root.path());
+            let (app, jobs, _) = mock_conversion_app(&db, 1);
+            app.manage(query::RepairMode);
+            app.manage(Box::new(FakeConverter {
+                bytes: output.to_vec(),
+            }) as Box<dyn Converter>);
+            let id = "delayed-conversion";
+            let source = b"source";
+            insert_conversion_book(&db, id, "pending", &format!("{:x}", Sha256::digest(source)));
+            let gate =
+                std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let held = gate.clone();
+            jobs.submit(JobKind::Index, "blocker", Priority::Batch, move || {
+                let mut open = held.0.lock().unwrap();
+                while !*open {
+                    open = held.1.wait(open).unwrap();
+                }
+            });
+            let open = gate.clone();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                *open.0.lock().unwrap() = true;
+                open.1.notify_all();
+            });
+            let phases = watched_delivery(
+                app.handle(),
+                id,
+                "books/delayed-conversion.azw3",
+                move |path| fs::write(path, source).unwrap(),
+            );
+            release.join().unwrap();
+            jobs.wait_idle();
+            assert_eq!(
+                phases,
+                if output.is_empty() {
+                    vec!["downloading", "failed"]
+                } else {
+                    vec!["downloading", "ready"]
+                }
+            );
+            assert_eq!(
+                book_prep_state(&db, id).0,
+                if output.is_empty() { "failed" } else { "ready" }
+            );
+        }
     }
 }

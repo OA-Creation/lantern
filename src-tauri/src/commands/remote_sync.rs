@@ -548,7 +548,6 @@ pub enum DriveFetch {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Delivery {
     Verified,
-    Pending,
     Failed,
 }
 
@@ -693,7 +692,6 @@ where
                 }
             }
         }
-        // A pending preparation ends this watch without reopening the cached path.
         // Only transport failures enter the drive retry cooldown.
         let error = failure
             .map(|f| match f {

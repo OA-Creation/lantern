@@ -818,15 +818,30 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(result.available);
+            assert_eq!(result.status, "converting");
+            assert!(!result.available);
             jobs.wait_idle();
             assert_eq!(book_prep_state(&db, id).0, "ready");
+            assert!(probe().available);
             assert!(!recovery.exists());
             let document =
                 get_text_book_document(id.into(), app.state(), app.state(), app.handle().clone())
                     .unwrap();
             assert_eq!(document.chunks[0].blocks[0].text, "Recovered");
         }
+    }
+
+    #[test]
+    fn disabled_repair_keeps_pending_text_source_available() {
+        let (dir, db) = setup();
+        let id = "legacy-text";
+        let hash = write_text_source(dir.path(), id, "Book text");
+        insert_text_book(&db, id, "pending", Some(&hash));
+        let result =
+            query::probe_with_cache(&db, id, None, query::Probe::Read, None, false).unwrap();
+        assert!(result.available);
+        assert_eq!(result.status, "available");
+        assert_eq!(book_prep_state(&db, id).0, "pending");
     }
 
     fn insert_text_book(db: &Db, id: &str, state: &str, sha256: Option<&str>) {
@@ -1158,7 +1173,7 @@ mod tests {
             book_prep_state(&db, id),
             ("failed".into(), Some("TEXT_SOURCE_UNAVAILABLE".into()))
         );
-        assert_eq!(deliver(), ["downloading", "failed"]);
+        assert_eq!(deliver(), ["downloading", "ready"]);
         jobs.wait_idle();
         let document =
             get_text_book_document(id.into(), app.state(), app.state(), app.handle().clone())
@@ -1204,5 +1219,50 @@ mod tests {
         assert_eq!(deliver(), ["downloading", "failed"]);
         jobs.wait_idle();
         assert_eq!(book_prep_state(&db, id).1.as_deref(), Some("EMPTY_BOOK"));
+    }
+
+    #[test]
+    fn watched_delivery_waits_for_text_queue_success_and_failure() {
+        for text in ["Book text", ""] {
+            let root = tempfile::tempdir().unwrap();
+            let db = drive_db(root.path());
+            let (app, jobs, _) = mock_text_app(&db, 1);
+            app.manage(query::RepairMode);
+            let id = "delayed-text";
+            let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+            insert_text_book(&db, id, "pending", Some(&hash));
+            let gate = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+            let held = gate.clone();
+            jobs.submit(JobKind::Index, "blocker", Priority::Batch, move || {
+                let mut open = held.0.lock().unwrap();
+                while !*open {
+                    open = held.1.wait(open).unwrap();
+                }
+            });
+            let open = gate.clone();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                *open.0.lock().unwrap() = true;
+                open.1.notify_all();
+            });
+            let phases =
+                watched_delivery(app.handle(), id, "sources/delayed-text.txt", move |path| {
+                    fs::write(path, text).unwrap()
+                });
+            release.join().unwrap();
+            jobs.wait_idle();
+            assert_eq!(
+                phases,
+                if text.is_empty() {
+                    vec!["downloading", "failed"]
+                } else {
+                    vec!["downloading", "ready"]
+                }
+            );
+            assert_eq!(
+                book_prep_state(&db, id).0,
+                if text.is_empty() { "failed" } else { "ready" }
+            );
+        }
     }
 }
