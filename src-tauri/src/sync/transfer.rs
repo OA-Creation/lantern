@@ -1080,7 +1080,7 @@ pub fn import(target: &Target<'_>, file: &Path) -> AppResult<ImportReport> {
         return Err(e);
     }
     drop(snap);
-    covers::ingest(target.data_dir, target.db);
+    covers::ingest_deferred(target.data_dir, target.db);
     super::replay::reconcile_imported_book_assets(target.data_dir, target.db, &imported_asset_ids);
 
     Ok(ImportReport {
