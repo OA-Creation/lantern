@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { memo, useCallback, useState, useEffect, useRef } from "react";
 import { Presence } from "./presence";
 import { isReadingOnlyBook } from "./reader-settings";
 import { AlertCircle } from "./icons.ts";
@@ -32,6 +32,7 @@ import { bookCoverSrc } from "../utils/book-cover";
 import Spinner from "./ui/Spinner";
 import type { ChromeRect } from "../services/native-ios-chrome/core";
 import { measureElementRect } from "../services/native-ios-chrome/menus";
+import { bookCardPropsEqual, type BookCardMemoProps } from "./book-grid-memo";
 
 /** The cover, loaded lazily by address, or the title when there is none yet
  * (or it fails to load). No title when the cover shows a state of its own. */
@@ -59,6 +60,107 @@ function CoverImage({ src, alt, title }: { src: string | null; alt: string; titl
     />
   );
 }
+
+const BookCard = memo(function BookCard({
+  book, index, staggerEntrance, entranceSize, sortable, located, columns,
+  titleClass, authorClass, autoLine, coverage, onOpen, onContextMenu, onLongPress, onRetry,
+}: BookCardMemoProps) {
+  const { t } = useTranslation();
+  const longPressCover = useRef<HTMLElement | null>(null);
+  const longPress = useLongPress((x, y) => onLongPress(book, x, y, longPressCover.current));
+  const pending = isPendingPreparation(book);
+  return (
+    <SortableBookItem id={book.id} enabled={sortable} list={false}>
+      <button
+        onClick={(event) => onOpen(book, event)}
+        onContextMenu={(event) => onContextMenu(event, book)}
+        {...longPress}
+        onPointerDown={(event) => {
+          longPressCover.current = event.currentTarget.querySelector<HTMLElement>("[data-book-cover]");
+          longPress.onPointerDown(event);
+        }}
+        data-press="none"
+        data-haptic={book.file_missing || pending ? undefined : "light"}
+        data-located={located ? "" : undefined}
+        className={`block w-full min-w-0 text-left group ${sortable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${staggerEntrance && index < (entranceSize ?? 0) ? "motion-stagger-in" : ""} ${pending ? "cursor-wait" : ""}`}
+        style={staggerEntrance ? ({ "--motion-stagger-index": Math.min(index, STAGGER_CAP) } as React.CSSProperties) : undefined}
+      >
+        {/* An unavailable book dims its cover, not its title and author. */}
+        <div
+          data-book-cover={book.id}
+          data-cover-source="grid"
+          className={`relative bg-border overflow-hidden${book.available === false || book.file_missing ? " opacity-60" : ""} shadow-card aspect-[3/4] rounded-[4px_8px_8px_4px] transition-transform duration-[var(--motion-instant)] ease-[var(--ease-out-soft)] group-hover:-translate-y-[3px] group-data-[located]:-translate-y-[3px] motion-reduce:transition-none motion-reduce:group-hover:translate-y-0 motion-reduce:group-data-[located]:translate-y-0`}
+        >
+          {/* State covers hide the placeholder title to avoid printing over it. */}
+          <CoverImage
+            src={bookCoverSrc(book)}
+            alt={book.title}
+            title={coverShowsState(book) ? undefined : book.title}
+          />
+          <div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-[linear-gradient(90deg,rgba(0,0,0,.22)_0,rgba(0,0,0,.06)_6px,rgba(255,255,255,.08)_8px,transparent_12px)]" />
+          {book.available === false && (
+            <div className="absolute inset-0 flex items-center justify-center bg-black/30">
+              <CloudDownload size={32} className="text-white" />
+            </div>
+          )}
+          {pending && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/45 px-3 text-center">
+              {book.preparation_state === "failed" ? <AlertCircle size={24} className="text-white" /> : <Spinner size="lg" className="text-white" />}
+              <span className="text-caption font-medium text-white leading-4">
+                {book.preparation_state === "failed" ? t("book.preparationFailed") : t("book.preparing")}
+              </span>
+            </div>
+          )}
+          {isReadingOnlyBook(book) && !pending && (
+            <div
+              className="absolute top-2 left-2 rounded-full bg-black/55 px-2 py-1 text-caption font-medium text-white"
+              title={t("bookGrid.readingOnlyTitle")}
+            >
+              {t("bookGrid.readingOnly")}
+            </div>
+          )}
+          {book.file_missing && (
+            <div className="absolute bottom-2 left-2 rounded-full bg-black/55 px-2 py-1 text-caption font-medium text-white">
+              {t("bookGrid.fileMissing")}
+            </div>
+          )}
+          {/* The top-right corner belongs to 已读完, so the coverage badge sits bottom-left. */}
+          {book.available !== false && !book.file_missing && !pending && coverage !== null && (
+            <div
+              className="absolute bottom-2 left-2 rounded-full bg-black/55 px-2 py-1 text-caption font-medium text-white"
+              title={t("shelfCoverage.badgeTitle", { percent: coverage })}
+            >
+              {t("shelfCoverage.badge", { percent: coverage })}
+            </div>
+          )}
+        </div>
+        <h3 className={titleClass}>
+          {book.title}
+        </h3>
+        <p className={authorClass}>{book.author}</p>
+        {autoLine ? null : book.status === "finished" ? (
+          <p className="mt-1 text-caption font-medium text-success-text">{t("bookGrid.finished")}</p>
+        ) : book.progress > 0 ? (
+          <div className="mt-1.5 flex items-center gap-1.5">
+            <div className="h-0.5 flex-1 overflow-hidden rounded-full bg-bg-input">
+              <div className="h-full rounded-full bg-accent" style={{ width: `${Math.min(100, Math.round(book.progress))}%` }} />
+            </div>
+            <span className="text-micro tabular-nums text-text-muted">{Math.round(book.progress)}%</span>
+          </div>
+        ) : null}
+      </button>
+      {autoLine && (
+        <ShelfAutoStatusLine
+          view={autoLine}
+          title={book.title}
+          compact={columns === 3}
+          onRetry={() => onRetry(book.id)}
+          className="mt-1"
+        />
+      )}
+    </SortableBookItem>
+  );
+}, bookCardPropsEqual);
 
 /**
  * Whether this launch has already spent its shelf entrance.
@@ -173,29 +275,25 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
     setEntranceSize(books.length);
   }
 
-  const handleContextMenu = (e: React.MouseEvent<HTMLElement>, book: Book) => {
+  const handleContextMenu = useCallback((e: React.MouseEvent<HTMLElement>, book: Book) => {
     e.preventDefault();
     const anchorRect = measureElementRect(
       e.currentTarget.querySelector<HTMLElement>("[data-book-cover]"),
       { x: e.clientX, y: e.clientY },
     );
     setContextMenu({ x: e.clientX, y: e.clientY, book, anchorRect });
-  };
+  }, []);
 
   // The finger's spelling of the same gesture. Without it the nine actions in
   // `BookContextMenu` have no entry point at all on a phone.
-  const longPressBook = useRef<Book | null>(null);
-  const longPressCover = useRef<HTMLElement | null>(null);
-  const longPress = useLongPress((x, y) => {
-    const book = longPressBook.current;
-    if (!book) return;
-    const anchorRect = measureElementRect(longPressCover.current, { x, y });
+  const handleLongPress = useCallback((book: Book, x: number, y: number, cover: HTMLElement | null) => {
+    const anchorRect = measureElementRect(cover, { x, y });
     setContextMenu({ x, y, book, anchorRect });
-  });
+  }, []);
 
   // An unavailable book still opens: the reader owns the iCloud download and
   // shows the waiting screen. Refusing the click here left evicted books dead.
-  const openBook = async (book: Book, newWindow = false) => {
+  const openBook = useCallback(async (book: Book, newWindow = false) => {
     if (needsPreparation(book) && book.preparation_state === "failed") {
       await retryPreparation(book);
       onBooksChanged?.();
@@ -206,15 +304,15 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
     // and the context menu still offers Delete Book.
     if (book.file_missing) return;
     if (!isPendingPreparation(book)) requestOpen(book, newWindow ? { newWindow: true } : undefined);
-  };
+  }, [onBooksChanged, requestOpen]);
 
   // ⌘/Ctrl-click asks for a window of its own; a plain click grows this cover
   // into the reader (`utils/book-transition.ts`).
-  const clickBook = (event: React.MouseEvent<HTMLElement>, book: Book) => {
+  const clickBook = useCallback((book: Book, event: React.MouseEvent<HTMLElement>) => {
     const newWindow = platform.hasWindow && wantsNewWindow(event, platform.id === "macos");
     if (!newWindow) nameBookCover(event.currentTarget.querySelector<HTMLElement>("[data-book-cover]"));
     openBook(book, newWindow).catch(() => {});
-  };
+  }, [openBook]);
 
   const gridClass =
     columns === 2
@@ -242,99 +340,24 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
           // line's place until it is done and the book has been opened.
           const auto = autoStatus.statusOf(book.id);
           const autoLine = showsShelfAutoLine(auto, book.progress > 0 || book.status !== "unread") ? auto : null;
-          return (
-          <SortableBookItem key={book.id} id={book.id} enabled={sortable} list={false}>
-          <button
-            onClick={(event) => clickBook(event, book)}
-            onContextMenu={(e) => handleContextMenu(e, book)}
-            {...longPress}
-            onPointerDown={(e) => {
-              longPressBook.current = book;
-              longPressCover.current = e.currentTarget.querySelector<HTMLElement>("[data-book-cover]");
-              longPress.onPointerDown(e);
-            }}
-            data-press="none"
-            data-haptic={book.file_missing || isPendingPreparation(book) ? undefined : "light"}
-            data-located={book.id === locatedBookId ? "" : undefined}
-            className={`block w-full min-w-0 text-left group ${sortable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${staggerEntrance && index < (entranceSize ?? 0) ? "motion-stagger-in" : ""} ${isPendingPreparation(book) ? "cursor-wait" : ""}`}
-            style={staggerEntrance ? ({ "--motion-stagger-index": Math.min(index, STAGGER_CAP) } as React.CSSProperties) : undefined}
-          >
-            {/* An unavailable book dims its cover, not its title and author: the
-                words still have to be read to choose it. */}
-            <div data-book-cover={book.id} data-cover-source="grid" className={`relative bg-border overflow-hidden${book.available === false || book.file_missing ? " opacity-60" : ""} shadow-card aspect-[3/4] rounded-[4px_8px_8px_4px] transition-transform duration-[var(--motion-instant)] ease-[var(--ease-out-soft)] group-hover:-translate-y-[3px] group-data-[located]:-translate-y-[3px] motion-reduce:transition-none motion-reduce:group-hover:translate-y-0 motion-reduce:group-data-[located]:translate-y-0`}>
-              {/* A cover that shows a state (on another device, being prepared)
-                  centres it where a coverless book's placeholder centres its
-                  title, and the two printed over each other. The title is
-                  right under the cover, so the placeholder gives way. */}
-              <CoverImage src={bookCoverSrc(book)} alt={book.title} title={coverShowsState(book) ? undefined : book.title} />
-              <div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-[linear-gradient(90deg,rgba(0,0,0,.22)_0,rgba(0,0,0,.06)_6px,rgba(255,255,255,.08)_8px,transparent_12px)]" />
-              {book.available === false && (
-                <div className="absolute inset-0 flex items-center justify-center bg-black/30">
-                  <CloudDownload size={32} className="text-white" />
-                </div>
-              )}
-              {isPendingPreparation(book) && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/45 px-3 text-center">
-                  {book.preparation_state === "failed" ? <AlertCircle size={24} className="text-white" /> : <Spinner size="lg" className="text-white" />}
-                  <span className="text-caption font-medium text-white leading-4">
-                    {book.preparation_state === "failed" ? t("book.preparationFailed") : t("book.preparing")}
-                  </span>
-                </div>
-              )}
-              {isReadingOnlyBook(book) && !isPendingPreparation(book) && (
-                <div
-                  className="absolute top-2 left-2 rounded-full bg-black/55 px-2 py-1 text-caption font-medium text-white"
-                  title={t("bookGrid.readingOnlyTitle")}
-                >
-                  {t("bookGrid.readingOnly")}
-                </div>
-              )}
-              {/* Bottom-left: the top-right corner already belongs to 已读完,
-                  and a cover that is dimmed or still being prepared has
-                  nothing to say about how readable it is. */}
-              {book.file_missing && (
-                <div className="absolute bottom-2 left-2 rounded-full bg-black/55 px-2 py-1 text-caption font-medium text-white">
-                  {t("bookGrid.fileMissing")}
-                </div>
-              )}
-              {book.available !== false && !book.file_missing && !isPendingPreparation(book) && (() => {
-                const percent = coverageOf(book.id);
-                return percent === null ? null : (
-                  <div
-                    className="absolute bottom-2 left-2 rounded-full bg-black/55 px-2 py-1 text-caption font-medium text-white"
-                    title={t("shelfCoverage.badgeTitle", { percent })}
-                  >
-                    {t("shelfCoverage.badge", { percent })}
-                  </div>
-                );
-              })()}
-            </div>
-            <h3 className={titleClass}>
-              {book.title}
-            </h3>
-            <p className={authorClass}>{book.author}</p>
-            {autoLine ? null : book.status === "finished" ? (
-              <p className="mt-1 text-caption font-medium text-success-text">{t("bookGrid.finished")}</p>
-            ) : book.progress > 0 ? (
-              <div className="mt-1.5 flex items-center gap-1.5">
-                <div className="h-0.5 flex-1 overflow-hidden rounded-full bg-bg-input">
-                  <div className="h-full rounded-full bg-accent" style={{ width: `${Math.min(100, Math.round(book.progress))}%` }} />
-                </div>
-                <span className="text-micro tabular-nums text-text-muted">{Math.round(book.progress)}%</span>
-              </div>
-            ) : null}
-          </button>
-          {autoLine && (
-            <ShelfAutoStatusLine
-              view={autoLine}
-              title={book.title}
-              compact={columns === 3}
-              onRetry={() => autoStatus.retry(book.id)}
-              className="mt-1"
-            />
-          )}
-          </SortableBookItem>
-          );
+          return <BookCard
+            key={book.id}
+            book={book}
+            index={index}
+            staggerEntrance={staggerEntrance}
+            entranceSize={entranceSize}
+            sortable={sortable}
+            located={book.id === locatedBookId}
+            columns={columns}
+            titleClass={titleClass}
+            authorClass={authorClass}
+            autoLine={autoLine}
+            coverage={coverageOf(book.id)}
+            onOpen={clickBook}
+            onContextMenu={handleContextMenu}
+            onLongPress={handleLongPress}
+            onRetry={autoStatus.retry}
+          />;
         })}
         {trailing}
       </div>
