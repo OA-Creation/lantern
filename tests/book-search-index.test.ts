@@ -87,6 +87,18 @@ test("nested marks, split coverage, unordered offsets and malformed values prese
     ["bad", textLocation(1, 5), textLocation(5, 9)], true);
 });
 
+test("malformed singleton marks and hits preserve Foliate string collapse in both scopes", () => {
+  for (const [hit, mark] of [
+    ["epubcfi(/1:1)", "epubcfi(/:0)"],
+    ["epubcfi(/1:1)", "epubcfi(/1:1000000000000000000000)"],
+    ["epubcfi(/1:0)", "epubcfi(/1:0[;s=^]/2])"],
+    ["epubcfi(/6/2!/4/2,/1:1,/1:3)", "epubcfi(/6/2!/4/2,/1:0,/:0)"],
+  ]) {
+    check([chapter("A", [hit])], [mark], false);
+    check([chapter("A", [mark])], [hit], false);
+  }
+});
+
 test("streaming indexes marks once and visits only new hits with logarithmic comparisons", () => {
   let parses = 0, collapses = 0, comparisons = 0;
   const counted = {

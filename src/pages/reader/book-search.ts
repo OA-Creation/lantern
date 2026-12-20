@@ -69,12 +69,15 @@ type CfiBounds = Bounds<unknown> & { ordered: boolean };
 
 // Foliate treats an omitted text offset as equal to every offset at that
 // step. Keep these out of the sort, but still compare their parsed bounds.
-function preparePoint(point: unknown, whole: boolean): boolean {
+function preparePoint(point: unknown, whole: boolean): boolean | null {
   if (!Array.isArray(point)) return false;
   let ordered = true;
   for (const path of point) {
     for (const step of path) {
-      if (!Number.isSafeInteger(step.index)) ordered = false;
+      // Foliate's string round trip can change these steps. Defer to it.
+      if (!Number.isSafeInteger(step.index) ||
+          (step.offset != null && !Number.isSafeInteger(step.offset)) ||
+          (step.side != null && step.side !== "a" && step.side !== "b")) return null;
       // String collapse drops offsets on even steps. Mirror that on the
       // freshly parsed steps except for vocab hits, compared as written.
       if (step.index % 2 === 0 && step.offset != null) {
@@ -97,6 +100,10 @@ function cfiBounds(value: string, cfi: CfiModule, whole = false): CfiBounds | nu
     const end = cfi.collapse(parsed, true);
     const orderedStart = preparePoint(start, whole);
     const orderedEnd = preparePoint(end, whole);
+    if (orderedStart === null || orderedEnd === null) {
+      if (whole) return { start: parsed, end: parsed, ordered: false };
+      return { start: cfi.collapse(value), end: cfi.collapse(value, true), ordered: false };
+    }
     return { start, end, ordered: orderedStart && orderedEnd };
   } catch {
     // A malformed range can still compare by start alone in vocab scope.
