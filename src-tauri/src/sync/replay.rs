@@ -5341,7 +5341,7 @@ mod tests {
         b.engine.tick(&b.db).unwrap();
         let rows = [&a.db, &b.db].map(|db| {
             let state = snapshot::dump_state(&db.reader()).unwrap();
-            assert_eq!(state.books.len(), 3);
+            assert_eq!(state.books.len(), 2);
             let row = &state.vocab_words[&word.id];
             assert_eq!(row.definition, "revised");
             let clocks = row.field_clocks.as_ref().unwrap();

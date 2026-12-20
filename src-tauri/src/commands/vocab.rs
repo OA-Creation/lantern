@@ -4613,7 +4613,8 @@ mod tests {
         );
         assert!(!disabled_line.contains("displaced_explanation"));
 
-        let enabled = disabled.clone().with_repair();
+        let (_enabled_dir, enabled_db, enabled) = setup_card_db();
+        let enabled = enabled.with_repair();
         let enabled_word = add_vocab_word_inner(
             Some("book-card"),
             "offline-enabled",
@@ -4624,12 +4625,12 @@ mod tests {
             None,
             None,
             None,
-            &db,
+            &enabled_db,
             &enabled,
         )
         .unwrap();
-        set_definition(&db, &enabled, &enabled_word.id, "revised").unwrap();
-        let queued = parked_events(&db).pop().unwrap();
+        set_definition(&enabled_db, &enabled, &enabled_word.id, "revised").unwrap();
+        let queued = parked_events(&enabled_db).pop().unwrap();
         let body: EventBody = serde_json::from_str(&queued).unwrap();
         assert!(matches!(
             &body,
