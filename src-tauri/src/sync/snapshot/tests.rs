@@ -266,6 +266,100 @@ fn p9_repair_snapshot_replaces_existing_source_and_converges_in_both_orders() {
 }
 
 #[test]
+fn p11_repair_snapshot_applies_vocabulary_groups_and_rejects_partial_clocks() {
+    let mut sender = open_db();
+    let add = ev(
+        10,
+        "dev-A",
+        EventBody::VocabAdd(VocabPayload {
+            id: "v1".into(),
+            book_id: None,
+            word: "word".into(),
+            definition: "initial".into(),
+            context_sentence: None,
+            cfi: None,
+            mastery: "new".into(),
+            review_count: 0,
+            next_review_at: None,
+            review_interval_days: 0,
+            last_reviewed_at: None,
+            last_review_rating: None,
+            fsrs_stability: None,
+            fsrs_difficulty: None,
+            fsrs_version: 1,
+            created_at: None,
+            context_explanation: Some("old explanation".into()),
+            mastery_source: "manual".into(),
+            mastery_reason: None,
+            list_status: "watchlist".into(),
+            card_snapshot: None,
+            source: "quiz".into(),
+            source_label: Some("fixture".into()),
+        }),
+    );
+    let mut revised = ev(
+        20,
+        "dev-B",
+        EventBody::VocabDefinitionSet {
+            id: "v1".into(),
+            definition: "revised".into(),
+        },
+    );
+    revised.extra.insert(
+        "displaced_explanation".into(),
+        serde_json::json!("kept explanation"),
+    );
+    let tx = sender.transaction().unwrap();
+    merge::apply_event_mode(&tx, &add, true).unwrap();
+    merge::apply_event_mode(&tx, &revised, true).unwrap();
+    tx.commit().unwrap();
+
+    let state = super::apply::dump_state_mode(&sender, true).unwrap();
+    assert_eq!(state.vocab_words["v1"].field_clocks.len(), 5);
+    let snapshot = Snapshot {
+        v: crate::sync::compat::ReaderVersions::for_sync_repair(true).snapshot,
+        writer_v: Some(15),
+        state,
+        ..Snapshot::from_legacy_db(&sender, "dev-A").unwrap()
+    };
+    let mut receiver = open_db();
+    let tx = receiver.transaction().unwrap();
+    let ApplyStart::Rows(mut apply) = snapshot
+        .begin_apply_mode(&tx, "dev-A", false, true)
+        .unwrap()
+    else {
+        panic!("expected rows")
+    };
+    assert!(apply.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+    apply.finish(&tx).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        receiver
+            .query_row(
+                "SELECT definition FROM vocab_words WHERE id='v1'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "revised"
+    );
+
+    let mut malformed = snapshot.clone();
+    malformed
+        .state
+        .vocab_words
+        .get_mut("v1")
+        .unwrap()
+        .field_clocks
+        .remove("review");
+    let mut malformed_db = open_db();
+    let tx = malformed_db.transaction().unwrap();
+    assert!(malformed
+        .begin_apply_mode(&tx, "dev-A", false, true)
+        .is_err());
+}
+
+#[test]
 fn p9_replay_defers_source_until_import_then_retires_it() {
     use crate::sync::replay::ReplayEngine;
     use std::sync::Arc;

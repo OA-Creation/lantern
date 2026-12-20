@@ -1439,6 +1439,34 @@ fn p9_reserved_source_sample_is_invisible_to_the_current_reader() {
 }
 
 #[test]
+fn p11_reserved_vocab_sample_is_invisible_to_the_current_reader() {
+    use super::compat::ReaderVersions;
+    use super::compat_fixture::reserved_vocab_events;
+    use super::log::{encode_event_line, parse_peer_log};
+    let mut bytes = Vec::new();
+    for event in &reserved_vocab_events() {
+        encode_event_line(event, &mut bytes).unwrap();
+    }
+    let old = parse_peer_log(
+        &bytes,
+        Path::new("p11.jsonl"),
+        None,
+        ReaderVersions::for_sync_repair(false).event,
+    )
+    .unwrap();
+    assert_eq!(old.stopped_at, Some(19));
+    assert!(old.items.is_empty());
+    let new = parse_peer_log(
+        &bytes,
+        Path::new("p11.jsonl"),
+        None,
+        ReaderVersions::for_sync_repair(true).event,
+    )
+    .unwrap();
+    assert_eq!(new.items.len(), 1);
+}
+
+#[test]
 fn p7_static_requirements_stop_even_with_only_a_legacy_tombstone() {
     use super::compat::{self, Decision, Requirement};
     use super::snapshot::TombstoneRow;
