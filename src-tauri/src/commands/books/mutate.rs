@@ -222,6 +222,7 @@ pub(crate) fn do_delete_book_with_note_policy(
     db: &Db,
     sync: &SyncWriter,
 ) -> AppResult<Vec<String>> {
+    let repair = sync.repair_enabled();
     crate::sync::validation::validate_entity_id(id)?;
     let (file_path, source_file_path, cover_path): (String, Option<String>, Option<String>) = {
         let conn = db.conn.lock().map_err(|e| AppError::Other(e.to_string()))?;
@@ -235,14 +236,74 @@ pub(crate) fn do_delete_book_with_note_policy(
     let device = sync.self_device().to_string();
     let asset_paths: Vec<String> = {
         let conn = db.conn.lock().map_err(|e| AppError::Other(e.to_string()))?;
-        let mut statement = conn.prepare("SELECT relative_path FROM book_assets WHERE book_id = ?1")?;
+        let mut statement =
+            conn.prepare("SELECT relative_path FROM book_assets WHERE book_id = ?1")?;
         let paths = statement
             .query_map(params![id], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
         paths
     };
     sync.with_tx_now(db, |tx, now, events| {
-        if preserve_book_notes {
+        if repair {
+            events.push(EventBody::BookDeletePolicy {
+                id: id.to_string(),
+                note_policy: if preserve_book_notes { NotePolicy::Keep } else { NotePolicy::Drop },
+            });
+        }
+        if repair && preserve_book_notes {
+            let mut statement = tx.prepare(
+                "SELECT id, anchor_kind, normalized_word, selected_text, content,
+                        content_format, created_at, updated_at, updated_by_device
+                 FROM notes WHERE book_id = ?1 AND scope = 'book'",
+            )?;
+            let rows = statement
+                .query_map(params![id], |row| {
+                    let note_id: String = row.get("id")?;
+                    let anchor_kind: String = row.get("anchor_kind")?;
+                    let content: String = row.get("content")?;
+                    let updated_at: i64 = row.get("updated_at")?;
+                    let updated_by_device: String = row.get("updated_by_device")?;
+                    let value = if anchor_kind == "position" && content.trim().is_empty() {
+                        PreservedValue::Blank(note_id)
+                    } else {
+                        PreservedValue::Note(NotePayload {
+                            id: note_id,
+                            book_id: None,
+                            anchor_kind: if anchor_kind == "position" { "selection".into() } else { anchor_kind },
+                            normalized_word: row.get("normalized_word")?,
+                            scope: "detached".into(),
+                            location: None,
+                            selected_text: row.get("selected_text")?,
+                            content,
+                            content_format: row.get("content_format")?,
+                            created_at: row.get("created_at")?,
+                        })
+                    };
+                    Ok(NotePreservePayload { retained_from: id.to_string(), value, updated_at, updated_by_device, legacy_proof: false })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for preserve in rows {
+                match &preserve.value {
+                    PreservedValue::Note(note) => {
+                        tx.execute(
+                            "UPDATE notes SET book_id = NULL, anchor_kind = ?2, scope = 'detached', location = NULL,
+                             retained_from = ?3, legacy_proof = 0, updated_at = ?4, updated_by_device = ?5
+                             WHERE id = ?1",
+                            params![note.id, note.anchor_kind, id, preserve.updated_at, preserve.updated_by_device],
+                        )?;
+                    }
+                    PreservedValue::Blank(note_id) => {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO blank_positions
+                             (note_id, retained_from, legacy_proof, updated_at, updated_by_device)
+                             VALUES (?1, ?2, 0, ?3, ?4)",
+                            params![note_id, id, preserve.updated_at, preserve.updated_by_device],
+                        )?;
+                    }
+                }
+                events.push(EventBody::NotePreserve(preserve));
+            }
+        } else if preserve_book_notes {
             let detached_notes = {
                 let mut statement = tx.prepare(
                     "SELECT id, anchor_kind, normalized_word, selected_text, content,
@@ -310,7 +371,17 @@ pub(crate) fn do_delete_book_with_note_policy(
         // materialize as orphans on this device or in its next snapshot.
         merge::cascade_delete(tx, entity::BOOK, id, now)?;
         merge::insert_tombstone(tx, entity::BOOK, id, now)?;
-        events.push(EventBody::BookDelete { id: id.to_string() });
+        if repair {
+            tx.execute(
+                "UPDATE _tombstones SET note_policy = ?2
+                 WHERE entity = 'book' AND id = ?1
+                   AND (note_policy IS NULL OR ?2 = 'drop')",
+                params![id, if preserve_book_notes { "keep" } else { "drop" }],
+            )?;
+        }
+        if !repair {
+            events.push(EventBody::BookDelete { id: id.to_string() });
+        }
         Ok(())
     })?;
 
@@ -359,7 +430,8 @@ pub fn delete_book<R: tauri::Runtime>(
     local_dir: State<'_, LocalDir>,
     app: tauri::AppHandle<R>,
 ) -> AppResult<()> {
-    let removed = do_delete_book_with_note_policy(&id, preserve_notes.unwrap_or(false), &db, &sync)?;
+    let removed =
+        do_delete_book_with_note_policy(&id, preserve_notes.unwrap_or(false), &db, &sync)?;
     crate::commands::remote_sync::queue_deleted_blobs(&app, removed);
     let prepared_path = prepared_document_path(&local_dir.0, &id);
     let _ = fs::remove_file(&prepared_path);
@@ -1207,18 +1279,30 @@ mod stamp_order_tests {
             .unwrap()
         };
         let (local_status, local_progress): (String, i32) = conn
-            .query_row("SELECT status, progress FROM books WHERE id = 'b1'", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            .query_row(
+                "SELECT status, progress FROM books WHERE id = 'b1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .unwrap();
         // Every status write publishes, so the newest event is the local row.
-        assert_eq!(clock("status"), status_ts, "local status clock is not the newest event's");
+        assert_eq!(
+            clock("status"),
+            status_ts,
+            "local status clock is not the newest event's"
+        );
         assert_eq!(local_status, status, "status differs from the event replay");
         // Progress saves are throttled: a later unpublished save may be newer
         // locally, but the local row may never be older than a published one.
-        assert!(clock("progress") >= progress_ts, "a published progress is newer than the local row");
+        assert!(
+            clock("progress") >= progress_ts,
+            "a published progress is newer than the local row"
+        );
         if clock("progress") == progress_ts {
-            assert_eq!(local_progress, progress, "progress differs from the event replay");
+            assert_eq!(
+                local_progress, progress,
+                "progress differs from the event replay"
+            );
         }
     }
 }

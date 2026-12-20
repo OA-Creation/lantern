@@ -142,6 +142,7 @@ pub type OnPublished = Arc<dyn Fn() + Send + Sync>;
 struct PublishHook(Arc<Mutex<Option<OnPublished>>>);
 
 pub struct SyncWriter {
+    repair: bool,
     /// UUID of this device. Stamped into LWW row writes via the closure
     /// (callers read it from `self_device()` and pass to the SQL UPDATE).
     /// Sync writers don't drive the column on their own — every command
@@ -190,9 +191,28 @@ pub struct SyncWriter {
     process_lock_path: Mutex<Option<PathBuf>>,
 }
 
+pub(super) fn request_snapshot(conn: &rusqlite::Connection) -> AppResult<()> {
+    conn.execute(
+        "UPDATE _sync_repair SET publish_pending=1 WHERE id=1 AND publish_pending=0",
+        [],
+    )?;
+    Ok(())
+}
+
 impl SyncWriter {
+    pub(crate) fn repair_enabled(&self) -> bool {
+        self.repair
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_repair(mut self) -> Self {
+        self.repair = true;
+        self
+    }
+
     pub fn new(self_device: String) -> Self {
         Self {
+            repair: super::SYNC_REPAIR_ENABLED,
             self_device,
             log: Mutex::new(None),
             should_queue: AtomicBool::new(false),
@@ -380,7 +400,11 @@ impl SyncWriter {
     /// disable, or replacement on re-enable) — `recv` then returns `Err`.
     /// Set (or clear) what runs after the flush worker published events.
     pub fn set_on_published(&self, hook: Option<OnPublished>) {
-        *self.on_published.0.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+        *self
+            .on_published
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     pub fn spawn_flush_worker(&self, db: Db, log: Arc<EventLog>) {
@@ -690,6 +714,26 @@ impl SyncWriter {
             let ts = stamp(&tx, ())?;
             let mut events: Vec<EventBody> = Vec::new();
             let result = f(&tx, ts, &mut events)?;
+            if self.repair && should_queue {
+                for body in &events {
+                    // Queue-only writers have no log handle. ULIDs are fixed-width.
+                    let probe = super::log::stamped_event(
+                        ulid::Ulid::nil().to_string(),
+                        ts,
+                        self.self_device(),
+                        body.clone(),
+                    );
+                    let len = super::log::encode_event_line(&probe, &mut Vec::new())?;
+                    if len > super::log::MAX_LOG_LINE_BYTES {
+                        if !matches!(body, EventBody::NotePreserve(_)) {
+                            return Err(AppError::Other(format!(
+                                "SYNC_EVENT_TOO_LARGE: {len} bytes"
+                            )));
+                        }
+                        request_snapshot(&tx)?;
+                    }
+                }
+            }
             for body in &events {
                 super::book_fields::stamp_local_event(&tx, body, ts, self.self_device())?;
             }
@@ -1036,10 +1080,9 @@ mod tests {
         let (_dir, db) = setup_db();
         // A first run whose clock was an hour fast.
         let before = SyncWriter::new("dev-A".into());
-        before.logical_timestamp.store(
-            crate::time::now_ms() + 3_600_000,
-            Ordering::SeqCst,
-        );
+        before
+            .logical_timestamp
+            .store(crate::time::now_ms() + 3_600_000, Ordering::SeqCst);
         let ahead = before.with_tx_now(&db, |_, now, _| Ok(now)).unwrap();
         let after_restart = SyncWriter::new("dev-A".into())
             .with_tx_now(&db, |_, now, _| Ok(now))

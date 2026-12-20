@@ -4,7 +4,9 @@ use tauri::State;
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::sync::events::{normalize_learning_term, EventBody, NotePayload};
+use crate::sync::events::{
+    normalize_learning_term, EventBody, NotePayload, NotePreservePayload, PreservedValue,
+};
 use crate::sync::merge::{self, entity};
 use crate::sync::validation::{validate_entity_id, validate_note_fields};
 use crate::sync::writer::SyncWriter;
@@ -137,6 +139,10 @@ pub(crate) fn save_note_inner(
             )
             .optional()?
             .unwrap_or(timestamp);
+        let retained_from: Option<String> = tx
+            .query_row("SELECT retained_from FROM notes WHERE id = ?1", params![id], |row| row.get(0))
+            .optional()?
+            .flatten();
         tx.execute(
             "INSERT INTO notes (id, book_id, anchor_kind, normalized_word, scope, location, selected_text, content, content_format, created_at, updated_at, updated_by_device)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -147,7 +153,7 @@ pub(crate) fn save_note_inner(
                updated_by_device = excluded.updated_by_device",
             params![id, effective_book_id, anchor_kind, normalized_word, scope, location, selected_text, content, content_format, created_at, timestamp, device],
         )?;
-        events.push(EventBody::NoteUpsert(NotePayload {
+        let payload = NotePayload {
             id: id.clone(),
             book_id: effective_book_id.map(str::to_string),
             anchor_kind: anchor_kind.to_string(),
@@ -158,7 +164,22 @@ pub(crate) fn save_note_inner(
             content: content.to_string(),
             content_format: content_format.clone(),
             created_at,
-        }));
+        };
+        if sync.repair_enabled() {
+            if let Some(retained_from) = retained_from {
+                events.push(EventBody::NotePreserve(NotePreservePayload {
+                    retained_from,
+                    value: PreservedValue::Note(payload),
+                    updated_at: timestamp,
+                    updated_by_device: device.clone(),
+                    legacy_proof: false,
+                }));
+            } else {
+                events.push(EventBody::NoteUpsert(payload));
+            }
+        } else {
+            events.push(EventBody::NoteUpsert(payload));
+        }
         Ok(())
     })?;
 
