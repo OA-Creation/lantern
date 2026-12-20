@@ -2303,6 +2303,29 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_conversion_source_is_missing_without_scheduling() {
+        let (dir, db) = setup();
+        let id = "wrong-edition";
+        write_source_blob(dir.path(), id);
+        insert_conversion_book(&db, id, "pending", &"ab".repeat(32));
+        for probe in [query::Probe::Stat, query::Probe::Read] {
+            let result = query::probe_delivery(
+                &db,
+                id,
+                (None, None),
+                probe,
+                true,
+                |_| panic!("local bytes should not trigger a fetch"),
+                |_| panic!("wrong edition must not enter conversion"),
+            )
+            .unwrap();
+            assert_eq!(result.status, "missing");
+            assert!(!result.available);
+        }
+        assert_eq!(book_prep_state(&db, id).0, "pending");
+    }
+
+    #[test]
     fn watched_delivery_retries_only_missing_conversion_after_startup() {
         use crate::commands::remote_sync::{drive_db, watched_delivery};
         use crate::sync::{log::EventLog, replay::ReplayEngine};
