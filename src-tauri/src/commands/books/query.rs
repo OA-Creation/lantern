@@ -97,8 +97,9 @@ pub(super) fn resolve_paths_with_cache(
         if db.resolve_path(&original)? != Path::new(&book.file_path) {
             return Ok(());
         }
-        book.available = source_sha256(Path::new(&book.file_path))
-            .is_ok_and(|hash| Some(&hash) == book.source_sha256.as_ref());
+        let path = Path::new(&book.file_path);
+        book.available = icloud::file_readability(path) == icloud::FileAvailability::Available
+            && source_sha256(path).is_ok_and(|hash| Some(&hash) == book.source_sha256.as_ref());
     }
     Ok(())
 }
@@ -981,8 +982,8 @@ pub(super) fn probe_delivery(
         (PathBuf::from(&book.file_path), None)
     };
     let availability = match probe {
-        Probe::Stat => icloud::file_availability(&abs_path),
-        Probe::Read => icloud::file_readability(&abs_path),
+        Probe::Stat if !keyed => icloud::file_availability(&abs_path),
+        _ => icloud::file_readability(&abs_path),
     };
     // A phone on the cloud drive keeps books there until one is opened
     // (package 10). Not here yet and the drive would have it: fetch it, with

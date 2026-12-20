@@ -634,13 +634,18 @@ pub fn fetch_book_for_reader<R: tauri::Runtime>(
                     let handle = app.clone();
                     let id = book_id.clone();
                     let delivered = rel.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        if let Err(error) = crate::commands::books::Book::after_drive_delivery(
-                            &handle, &handle.state::<Db>(), &id, &delivered,
-                        ) {
-                            log::warn!("remote sync: source repair deferred: {error}");
-                        }
-                    });
+                    let repair = tauri::async_runtime::spawn_blocking(move || {
+                        crate::commands::books::Book::after_drive_delivery(
+                            &handle,
+                            &handle.state::<Db>(),
+                            &id,
+                            &delivered,
+                        )
+                    })
+                    .await;
+                    if !matches!(repair, Ok(Ok(()))) {
+                        log::warn!("remote sync: source repair deferred");
+                    }
                 }
             }
         }

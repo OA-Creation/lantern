@@ -159,11 +159,10 @@ fn resolve_with_repair(db: &Db, book_id: &str, keyed: bool) -> AppResult<BookSou
     };
 
     if keyed
-        && resolved_sha256
-            .as_ref()
-            .is_some_and(|expected| source_sha256(&path).ok().as_ref() != Some(expected))
+        && (crate::icloud::file_readability(&path) != crate::icloud::FileAvailability::Available
+            || source_sha256(&path).ok() != resolved_sha256)
     {
-        return Ok(BookSource::Unsupported { stored_sha256 });
+        return Ok(BookSource::Unsupported { stored_sha256: None });
     }
 
     let sha256 = resolved_sha256
