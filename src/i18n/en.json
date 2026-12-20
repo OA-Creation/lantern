@@ -311,6 +311,8 @@
   "reader.loading": "Opening…",
   "reader.bookNotFound": "Couldn't find this book",
   "reader.preparingBook": "Preparing the book…",
+  "reader.layingOutPage": "Laying out the page…",
+  "reader.firstPageFailed": "Couldn’t display the text. Try again.",
   "reader.initializationFailed": "This book could not be opened",
   "reader.pdfInvalidTitle": "This PDF is damaged or incomplete",
   "reader.pdfInvalidDescription": "Lantern could not read this PDF's internal structure. The part of the file that says where each page is may be missing or damaged.",

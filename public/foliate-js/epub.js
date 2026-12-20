@@ -809,7 +809,9 @@ class Loader {
         return this.createURL(href, tryLoadBlob, mediaType, parent)
     }
     async loadHref(href, base, parents = []) {
-        if (isExternal(href)) return href
+        // An empty font url() would resolve back to the stylesheet and
+        // feed its own Blob to the paginator's CSS text transform.
+        if (!href?.trim() || isExternal(href)) return href
         const path = resolveURL(href, base)
         const item = this.manifest.find(item => item.href === path)
         if (!item) return href

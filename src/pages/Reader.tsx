@@ -253,6 +253,7 @@ import {
 import { NativeReaderSearchBridge } from "./reader/NativeReaderSearchBridge";
 import { resolveWideReaderHeaderBoxClass, TOP_INSET_SLIM as TOP_INSET } from "../utils/top-inset";
 import Spinner from "../components/ui/Spinner";
+import LoadingNote from "../components/ui/LoadingNote";
 import { markShelfAutoStatusSeen } from "../hooks/useShelfAutoStatus";
 
 // The reader header reserves room for whatever the OS puts above it. On macOS
@@ -2450,6 +2451,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     dbSettingsLoadedRef.current = null;
     skipFrontMatterRef.current = true;
     setSettingsSettledBookId(null);
+    setOpenedRendition({});
     const cachedBook = getCachedBook(bookId);
     setLoading(true);
     setFailedBookId(null);
@@ -3297,6 +3299,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }
   };
 
+  const layingOutEpub = !bookReady && readerFormat === "epub"
+    && capabilities.supportsReflowSettings && openedRendition.bookId === bookId && !!bookId;
   if (readerError) {
     // A parser error describes what the reader could not make of the bytes; if
     // the bytes were never there, that description is a red herring, so the
@@ -3365,7 +3369,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             {t(invalidPdf ? "reader.pdfInvalidTitle" : "reader.initializationFailed")}
           </p>
           <p className="mt-2 text-body leading-5 text-text-muted break-words">
-            {fileProblem ? fileMessage : invalidPdf ? t("reader.pdfInvalidDescription") : readerError.detail}
+            {fileProblem ? fileMessage : invalidPdf ? t("reader.pdfInvalidDescription")
+              : layingOutEpub ? t("reader.firstPageFailed") : readerError.detail}
           </p>
           {/* The structure names above the raw parser message: enough to act on
               (repair and re-export rebuilds them) without putting three PDF
@@ -3373,7 +3378,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               A file problem gets the same disclosure, but only the raw message
               — the structure explanation is about a PDF's insides, and the file
               never got far enough to have any. */}
-          {(invalidPdf || (fileProblem && readerError.detail)) && (
+          {(invalidPdf || ((fileProblem || layingOutEpub) && readerError.detail)) && (
             <details className="mx-auto mt-3 max-w-[520px] text-left">
               <summary className="cursor-pointer text-center text-caption text-text-secondary">
                 {t("reader.errorDetails")}
@@ -3653,7 +3658,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    * what a fixed-height strip must not do. Same state, same handler, same text
    * in both — only the box differs.
    */
-  const progressReadout = (compact: boolean, enabled = true) => (
+  const progressReadout = (compact: boolean, enabled = true) => bookReady && (
     <ReaderProgressReadoutControl
       liveStore={liveStore}
       readoutStore={readoutStore}
@@ -4334,10 +4339,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               </div>
             ) : null}
             {!bookReady && (
-              <div className="absolute inset-0 z-20 bg-bg-surface flex items-center justify-center">
+              <div role="status" className="absolute inset-0 z-20 bg-bg-surface flex items-center justify-center">
                 <div className="flex flex-col items-center gap-3">
                   <Spinner size="lg" className="text-text-muted" />
-                  <span className="text-callout text-text-muted">{t("reader.preparingBook")}</span>
+                  <LoadingNote className="text-callout text-text-muted">
+                    {t(layingOutEpub ? "reader.layingOutPage" : "reader.preparingBook")}
+                  </LoadingNote>
                   {showStuckHint && (
                     <button
                       type="button"

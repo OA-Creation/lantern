@@ -116,6 +116,15 @@ anchoring scroll are skipped.
 The scrolled container masks a 20px fade at its top and bottom edges
 (`--lantern-scroll-edge-fade`) so lines are not cut mid-glyph.
 
+## Opening the first EPUB page
+
+`epub.js` leaves empty resource references alone. Resolving an empty font
+`url()` against its stylesheet would load the sheet again as a Blob and
+break the paginator's CSS text transform. In `view.js`, `goToTextStart`
+propagates navigation failures so the reader can offer Retry. A reflowable
+EPUB also needs a section load before the reader reports it ready. Covered
+by `tests/epub-first-page.test.ts`.
+
 ## Locations that no longer fit the book
 
 A location made against another copy of the book (a re-conversion, another

@@ -336,7 +336,8 @@ export class View extends HTMLElement {
     goToTextStart() {
         return this.goTo(this.book.landmarks
             ?.find(m => m.type.includes('bodymatter') || m.type.includes('text'))
-            ?.href ?? this.book.sections.findIndex(s => s.linear !== 'no'))
+            ?.href ?? this.book.sections.findIndex(s => s.linear !== 'no'),
+            { throwOnError: true })
     }
     async init({ lastLocation, showTextStart }) {
         const resolved = lastLocation ? this.resolveNavigation(lastLocation) : null
@@ -512,6 +513,8 @@ export class View extends HTMLElement {
             if (options.history !== false) this.history.pushState(target)
             return resolved
         } catch(e) {
+            // An initial navigation has no previous page to fall back to.
+            if (options.throwOnError) throw e
             console.error(e)
             console.error(`Could not go to ${target}`)
         }

@@ -741,7 +741,7 @@ export function useFoliateView({
     const fetchAbort = new AbortController();
     let activeView: FoliateView | null = null;
     let activeChapterMarker: LazyChapterPaginationMarker | null = null;
-    let firstSectionLogged = false;
+    let firstSectionLoaded = false;
     let lastValidProgress = sanitizeProgressPercent(book.progress, 0);
     let footnoteStagingHost: HTMLDivElement | null = null;
     let openedCapabilities = initialCapabilities;
@@ -1141,8 +1141,8 @@ export function useFoliateView({
 
       view.addEventListener("load", ((event: CustomEvent) => {
         const { doc, index } = event.detail as { doc: Document; index: number };
-        if (!firstSectionLogged) {
-          firstSectionLogged = true;
+        if (!firstSectionLoaded) {
+          firstSectionLoaded = true;
           logReaderDiagnostic("reader.open.first-section-loaded", `index=${index}`);
         }
         markChapterStarts(doc, index);
@@ -1336,6 +1336,10 @@ export function useFoliateView({
         );
       }
       if (cancelled) return;
+      // An out-of-spine target can resolve without loading a document.
+      if (extension === "epub" && openedCapabilities.supportsReflowSettings && !firstSectionLoaded) {
+        throw new Error("READER_NO_FIRST_SECTION");
+      }
       logReaderDiagnostic("reader.open.init-done");
       setBookReady(true);
       logReaderDiagnostic("reader.open.ready");
