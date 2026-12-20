@@ -138,6 +138,15 @@ pub(crate) fn apply(
     let authoritative = matches!(input, Evidence::Authoritative(_));
     let (source, quality) = match input {
         Evidence::Path(path) => {
+            if equal
+                && path == old.source.file_path
+                && old.source.source_sha256.is_some()
+                && old.source.validate_replacement().is_ok()
+            {
+                // A same-path legacy replay adds no identity information. Keep
+                // the complete source and its verified hash intact.
+                return Ok(false);
+            }
             if equal && (old.quality != "legacy" || path != old.source.file_path) {
                 return Ok(false);
             }
@@ -383,5 +392,33 @@ mod tests {
             }
             assert_eq!(load(tx, "b").unwrap().unwrap().clock, clock(1));
         });
+    }
+
+    #[test]
+    fn equal_same_path_partial_replay_keeps_complete_legacy_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let mut conn = db.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO books(id,title,author,file_path,format,source_file_path,source_sha256,
+             source_quality,status,progress,created_at,updated_at,updated_by_device)
+             VALUES ('b','Title','A','books/current.pdf','pdf','books/current.pdf',?1,
+             'legacy','reading',42,1,20,'a')",
+            [&"a".repeat(64)],
+        )
+        .unwrap();
+        let before = load(&tx, "b").unwrap().unwrap();
+        assert!(!apply(
+            &tx,
+            "b",
+            &FieldClock {
+                updated_at: 20,
+                updated_by_device: "a".into()
+            },
+            Evidence::Path("books/current.pdf")
+        )
+        .unwrap());
+        assert_eq!(load(&tx, "b").unwrap().unwrap(), before);
     }
 }
