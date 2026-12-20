@@ -2,7 +2,7 @@
 
 import { memo, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { useTranslation } from "react-i18next";
-import { filterTextGroupsByScope, startCancellableBookSearch } from "../../components/BookSearchPanel";
+import { startCancellableBookSearch } from "../../components/BookSearchPanel";
 import type { TextBookSearchSource } from "../../components/TextBookReader";
 import { useHighlights } from "../../hooks/useBookmarks";
 import { useDictionary } from "../../hooks/useDictionary";
@@ -14,7 +14,7 @@ import {
 import { logIgnoredError } from "../../utils/logIgnoredError";
 import {
   countHits,
-  filterGroupsByScope,
+  createSearchFilter,
   isSearchableQuery,
   type BookSearchScope,
   type CfiModule,
@@ -132,13 +132,9 @@ export const NativeReaderSearchBridge = memo(function NativeReaderSearchBridge({
     return [];
   }, [scope, highlights, words]);
 
-  const displayGroups = useMemo(() => {
-    if (scope === "book") return rawGroups;
-    if (rawGroups.some((g) => g.hits.some((h) => h.cfi.startsWith("textloc:")))) {
-      return filterTextGroupsByScope(rawGroups, scopeLocations, scope);
-    }
-    return cfiModule ? filterGroupsByScope(rawGroups, scope, scopeLocations, cfiModule) : [];
-  }, [rawGroups, scope, scopeLocations, cfiModule]);
+  const filterGroups = useMemo(() => createSearchFilter(scope, scopeLocations, cfiModule),
+    [scope, scopeLocations, cfiModule]);
+  const displayGroups = useMemo(() => filterGroups(rawGroups), [filterGroups, rawGroups]);
 
   const handlersRef = useRef({ onClose, onNavigateToCfi, viewRef, textSearchRef });
   useEffect(() => { handlersRef.current = { onClose, onNavigateToCfi, viewRef, textSearchRef }; });

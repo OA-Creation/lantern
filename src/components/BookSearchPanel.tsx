@@ -6,7 +6,7 @@ import { useDictionary } from "../hooks/useDictionary";
 import { logIgnoredError } from "../utils/logIgnoredError";
 import {
   countHits,
-  filterGroupsByScope,
+  createSearchFilter,
   isSearchableQuery,
   normalizeExcerpt,
   type BookSearchScope,
@@ -122,28 +122,8 @@ export function textLocationFallsWithin(hitLocation: string, scopeLocation: stri
   return hit.start <= scope.end && hit.end >= scope.start;
 }
 
-/** Filters TXT/Markdown search result groups to hits matching highlight or vocab `textloc` spans. */
 // eslint-disable-next-line react-refresh/only-export-components
-export function filterTextGroupsByScope(
-  groups: readonly SearchChapterGroup[],
-  scopeLocations: readonly string[],
-  scope: Exclude<BookSearchScope, "book"> = "vocab",
-): SearchChapterGroup[] {
-  if (!scopeLocations.length || !groups.length) return [];
-  const highlights = scope === "highlights"
-    ? scopeLocations.map(parseTextLocation).filter((location) => location !== null)
-    : null;
-  return groups
-    .map((group) => ({
-      label: group.label,
-      hits: group.hits.filter(({ cfi }) => {
-        if (!highlights) return scopeLocations.some((location) => textLocationFallsWithin(cfi, location));
-        const hit = parseTextLocation(cfi);
-        return hit && highlights.some((mark) => mark.start <= hit.start && hit.end <= mark.end);
-      }),
-    }))
-    .filter((group) => group.hits.length > 0);
-}
+export { filterTextGroupsByScope } from "../pages/reader/book-search";
 
 export default function BookSearchPanel({
   open,
@@ -290,16 +270,9 @@ export default function BookSearchPanel({
     return [];
   }, [scope, highlights, words]);
 
-  const displayGroups = useMemo(() => {
-    if (scope === "book") return rawGroups;
-    const hasTextHits = rawGroups.some((group) =>
-      group.hits.some((hit) => hit.cfi.startsWith("textloc:")));
-    if (hasTextHits) {
-      return filterTextGroupsByScope(rawGroups, scopeLocations, scope);
-    }
-    if (!cfiModule) return [];
-    return filterGroupsByScope(rawGroups, scope, scopeLocations, cfiModule);
-  }, [rawGroups, scope, scopeLocations, cfiModule]);
+  const filterGroups = useMemo(() => createSearchFilter(scope, scopeLocations, cfiModule),
+    [scope, scopeLocations, cfiModule]);
+  const displayGroups = useMemo(() => filterGroups(rawGroups), [filterGroups, rawGroups]);
 
   const resultCount = countHits(displayGroups);
   const hasQuery = isSearchableQuery(query);
