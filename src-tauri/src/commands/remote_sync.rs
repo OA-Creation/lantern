@@ -686,6 +686,20 @@ pub fn fetch_book_for_reader<R: tauri::Runtime>(
                     app.state::<RemoteSyncState>()
                         .with(|h| h.forget_removed(vec![rel.clone()]));
                 }
+                if crate::sync::SYNC_REPAIR_ENABLED
+                    && matches!(blob_in_use(&db, &rel), Ok(true))
+                {
+                    let handle = app.clone();
+                    let id = book_id.clone();
+                    let delivered = rel.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(error) = crate::commands::books::Book::after_drive_delivery(
+                            &handle, &handle.state::<Db>(), &id, &delivered,
+                        ) {
+                            log::warn!("remote sync: source repair deferred: {error}");
+                        }
+                    });
+                }
                 if crate::sync::SYNC_REPAIR_ENABLED {
                     crate::commands::books::spawn_source_hash_backfill(db.inner().clone());
                 }

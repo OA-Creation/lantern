@@ -101,6 +101,10 @@ pub enum BookSource {
 /// grounding index picks between the two through
 /// [`resolve_grounding_source`].
 pub fn resolve_book_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
+    resolve_with_repair(db, book_id, crate::sync::SYNC_REPAIR_ENABLED)
+}
+
+fn resolve_with_repair(db: &Db, book_id: &str, keyed: bool) -> AppResult<BookSource> {
     let row = {
         let conn = db.reader();
         conn.query_row(
@@ -127,9 +131,7 @@ pub fn resolve_book_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
         return Ok(BookSource::Missing);
     };
 
-    if crate::sync::SYNC_REPAIR_ENABLED
-        && (quality == "conflicting" || (quality == "provisional" && stored_sha256.is_none()))
-    {
+    if keyed && (quality == "conflicting" || (quality == "provisional" && stored_sha256.is_none())) {
         return Ok(BookSource::Unsupported { stored_sha256 });
     }
 
@@ -155,6 +157,14 @@ pub fn resolve_book_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
             stored_sha256.clone(),
         )
     };
+
+    if keyed
+        && resolved_sha256
+            .as_ref()
+            .is_some_and(|expected| source_sha256(&path).ok().as_ref() != Some(expected))
+    {
+        return Ok(BookSource::Unsupported { stored_sha256 });
+    }
 
     let sha256 = resolved_sha256
         .filter(|hash| !hash.is_empty())
@@ -188,7 +198,7 @@ pub fn resolve_readable_source(db: &Db, book_id: &str) -> AppResult<BookSource> 
 }
 
 pub(crate) fn readable_with_cache(db: &Db, book_id: &str, keyed: bool) -> AppResult<BookSource> {
-    let stored_sha256 = match resolve_book_source(db, book_id)? {
+    let stored_sha256 = match resolve_with_repair(db, book_id, keyed)? {
         BookSource::Unsupported { stored_sha256 } => stored_sha256,
         resolved => return Ok(resolved),
     };

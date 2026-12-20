@@ -91,7 +91,13 @@ pub(super) fn resolve_paths_with_cache(
     app: Option<&AppHandle>,
     keyed: bool,
 ) -> AppResult<()> {
-    resolve_paths(book, db, app, keyed, None)
+    let original = book.file_path.clone();
+    resolve_paths(book, db, app, keyed, None)?;
+    if keyed && book.available && db.resolve_path(&original)? == Path::new(&book.file_path) {
+        book.available = source_sha256(Path::new(&book.file_path))
+            .is_ok_and(|hash| Some(&hash) == book.source_sha256.as_ref());
+    }
+    Ok(())
 }
 
 fn is_pdf_source(book: &Book) -> bool {
@@ -176,11 +182,11 @@ fn resolve_paths(
     Ok(())
 }
 
-fn source_identity_unavailable(db: &Db, book_id: &str) -> AppResult<bool> {
+pub(super) fn source_identity_unavailable(db: &Db, book_id: &str) -> AppResult<bool> {
     let conn = db.reader();
     conn.query_row(
         "SELECT source_quality='conflicting' OR
-                (source_quality='provisional' AND source_sha256 IS NULL)
+                source_sha256 IS NULL
          FROM books WHERE id=?1",
         [book_id],
         |row| row.get(0),
@@ -889,16 +895,89 @@ pub(super) fn probe_with_cache(
     watch: Option<&str>,
     keyed: bool,
 ) -> AppResult<BookAvailability> {
-    if keyed && source_identity_unavailable(db, id)? {
-        return Ok(BookAvailability {
-            status: "source_unavailable".to_string(),
-            available: false,
-        });
-    }
-    let mut book = query_book(db, id)?;
-    resolve_paths_with_cache(&mut book, db, app, keyed)?;
+    probe_delivery(
+        db,
+        id,
+        (app, watch),
+        probe,
+        keyed,
+        |path| {
+            let app = app?;
+            let rel = crate::commands::remote_sync::drive_rel_for(app, path)?;
+            Some(crate::commands::remote_sync::fetch_book_for_reader(
+                app, id, rel, watch,
+            ))
+        },
+        |render| {
+            if let Some(app) = app {
+                schedule_preparation(app, id, render);
+            }
+        },
+    )
+}
 
-    let abs_path = std::path::PathBuf::from(&book.file_path);
+fn schedule_preparation<R: tauri::Runtime>(app: &AppHandle<R>, id: &str, render: &str) {
+    if render == "text" {
+        super::schedule_text_book_preparation(app.clone(), id.into());
+    } else {
+        schedule_book_conversion(app.clone(), id.into());
+    }
+}
+
+impl Book {
+    pub(crate) fn after_drive_delivery<R: tauri::Runtime>(
+        app: &AppHandle<R>,
+        db: &Db,
+        id: &str,
+        relative: &str,
+    ) -> AppResult<()> {
+        if query_book(db, id)?.file_path == relative {
+            probe_delivery(
+                db,
+                id,
+                (None, None),
+                Probe::Read,
+                true,
+                |_| None,
+                |render| schedule_preparation(app, id, render),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn probe_delivery(
+    db: &Db,
+    id: &str,
+    (app, watch): (Option<&AppHandle>, Option<&str>),
+    probe: Probe,
+    keyed: bool,
+    fetch: impl FnOnce(&Path) -> Option<crate::commands::remote_sync::DriveFetch>,
+    schedule: impl Fn(&str),
+) -> AppResult<BookAvailability> {
+    let unavailable = || BookAvailability {
+        status: "source_unavailable".into(),
+        available: false,
+    };
+    let mut book = query_book(db, id)?;
+    // Only the download probe may use an unverified path. Direct opens,
+    // including the OCR and converted cache paths, stay closed.
+    let unresolved = keyed && source_identity_unavailable(db, id)?;
+    let abs_path = if unresolved {
+        let Some(seen) = crate::sync::merge::book_source::load(&db.reader(), id)? else {
+            return Ok(unavailable());
+        };
+        if !matches!(seen.quality.as_str(), "legacy" | "provisional")
+            || seen.source.source_sha256.is_some()
+            || seen.source.validate_replacement().is_err()
+        {
+            return Ok(unavailable());
+        }
+        db.resolve_path(&seen.source.file_path)?
+    } else {
+        resolve_paths_with_cache(&mut book, db, app, keyed)?;
+        std::path::PathBuf::from(&book.file_path)
+    };
     let availability = match probe {
         Probe::Stat => icloud::file_availability(&abs_path),
         Probe::Read => icloud::file_readability(&abs_path),
@@ -908,19 +987,17 @@ pub(super) fn probe_with_cache(
     // progress on the reader's channel when one is watching. The reader
     // keeps polling while the status is not `missing`.
     if availability == icloud::FileAvailability::Missing {
-        if let Some(app) = app {
-            if let Some(rel) = crate::commands::remote_sync::drive_rel_for(app, &abs_path) {
-                use crate::commands::remote_sync::{fetch_book_for_reader, DriveFetch};
-                let status = match fetch_book_for_reader(app, id, rel, watch) {
-                    DriveFetch::Fetching => STATUS_ON_DRIVE,
-                    DriveFetch::NotOnDrive => icloud::FileAvailability::Missing.as_str(),
-                    DriveFetch::Failed => STATUS_DRIVE_FAILED,
-                };
-                return Ok(BookAvailability {
-                    status: status.to_string(),
-                    available: false,
-                });
-            }
+        if let Some(result) = fetch(&abs_path) {
+            use crate::commands::remote_sync::DriveFetch;
+            let status = match result {
+                DriveFetch::Fetching => STATUS_ON_DRIVE,
+                DriveFetch::NotOnDrive => icloud::FileAvailability::Missing.as_str(),
+                DriveFetch::Failed => STATUS_DRIVE_FAILED,
+            };
+            return Ok(BookAvailability {
+                status: status.to_string(),
+                available: false,
+            });
         }
     }
     if availability == icloud::FileAvailability::ICloudPlaceholder {
@@ -932,7 +1009,7 @@ pub(super) fn probe_with_cache(
         icloud::cellular::enforce(db)?;
         match (watch, app) {
             (Some(request_id), Some(app)) => {
-                icloud::download::start_watch(app, id, abs_path, request_id)?
+                icloud::download::start_watch(app, id, abs_path.clone(), request_id)?
             }
             // No reader is watching, so the request is all that can be made.
             _ => icloud::trigger_download_file(&abs_path),
@@ -940,37 +1017,39 @@ pub(super) fn probe_with_cache(
     }
     let available = availability == icloud::FileAvailability::Available;
     if available && keyed {
-        // A cloud placeholder can materialize after the startup backfill and
-        // preparation scans have already passed this row. Retry both from the
-        // real availability path once the bytes are readable.
-        source_hash_backfill::spawn_after_delivery(db.clone());
-        if let Some(app) = app {
-            match (
-                book.render_format.as_deref(),
-                book.preparation_state.as_str(),
-            ) {
-                (Some("text"), "pending") => {
-                    super::schedule_text_book_preparation(app.clone(), id.to_string());
-                }
-                (Some("epub"), "pending")
-                    if convert_prepare::is_conversion_book(
-                        book.render_format.as_deref(),
-                        book.source_format.as_deref(),
-                    ) =>
-                {
-                    schedule_book_conversion(app.clone(), id.to_string());
-                }
-                _ => {}
+        if unresolved {
+            if !source_hash_backfill::repair_one(db, id)? {
+                return Ok(unavailable());
+            }
+            book = query_book(db, id)?;
+            if db.resolve_path(&book.file_path)? != abs_path || source_identity_unavailable(db, id)? {
+                return Ok(unavailable());
+            }
+            resolve_paths_with_cache(&mut book, db, app, keyed)?;
+        }
+        if !is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref()) {
+            if !book.available {
+                return Ok(unavailable());
+            }
+            if book.render_format.as_deref() == Some("text") && book.preparation_state == "pending" {
+                schedule("text");
             }
         }
+    }
+    if available
+        && keyed
+        && !is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref())
+        && !book.available
+    {
+        return Ok(unavailable());
     }
     if available
         && keyed
         && book.preparation_state != "ready"
         && is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref())
     {
-        if let (Some(app), "pending") = (app, book.preparation_state.as_str()) {
-            schedule_book_conversion(app.clone(), id.into());
+        if book.preparation_state == "pending" {
+            schedule("epub");
         }
         return Ok(BookAvailability {
             status: if book.preparation_state == "failed" {

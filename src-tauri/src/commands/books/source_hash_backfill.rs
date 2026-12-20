@@ -46,7 +46,6 @@ const BOOK_PAUSE: Duration = Duration::from_millis(100);
 
 /// One run at a time, process-wide.
 static RUNNING: AtomicBool = AtomicBool::new(false);
-static RUN_AGAIN: AtomicBool = AtomicBool::new(false);
 
 /// A book without a hash, and its own copy of its file (relative).
 struct Pending {
@@ -62,7 +61,7 @@ fn pending(db: &Db, repair: bool) -> AppResult<Vec<Pending>> {
          WHERE (source_sha256 IS NULL
            AND LOWER(COALESCE(source_format, format)) IN ('epub', 'pdf')
            AND LOWER(COALESCE(render_format, source_format, format)) IN ('epub', 'pdf'))
-           OR (?1 AND source_quality IN ('legacy', 'provisional'))
+           OR (?1 AND source_sha256 IS NULL AND source_quality IN ('legacy', 'provisional'))
          ORDER BY created_at, id",
     )?;
     let rows = statement.query_map([repair], |row| {
@@ -142,6 +141,14 @@ fn commit_hash(db: &Db, id: &str, mut seen: Observed, hash: String) -> AppResult
         .map_err(|error| AppError::Other(error.to_string()))?;
     let tx = conn.transaction()?;
     if book_source::load(&tx, id)?.as_ref() != Some(&seen) {
+        tx.execute(
+            "UPDATE books SET preparation_state='pending', preparation_error=NULL
+             WHERE id=?1 AND source_sha256 IS NULL AND render_format IN ('text','epub')
+               AND source_quality IN ('legacy', 'provisional')
+               AND preparation_state='preparing'",
+            [id],
+        )?;
+        tx.commit()?;
         return Ok(false);
     }
     seen.source.source_sha256 = Some(hash);
@@ -154,44 +161,17 @@ fn commit_hash(db: &Db, id: &str, mut seen: Observed, hash: String) -> AppResult
 /// `lib.rs`'s `setup`, unconditionally: there is nothing to spend and nothing
 /// for the reader to switch off.
 pub fn spawn_on_start(db: Db) {
-    spawn(db, STARTUP_DELAY);
-}
-
-/// Retry deferred rows after a cloud transfer makes source bytes readable.
-pub(crate) fn spawn_after_delivery(db: Db) {
-    let pending = db.reader().query_row(
-        "SELECT EXISTS(SELECT 1 FROM books
-         WHERE source_sha256 IS NULL AND source_quality IN ('legacy', 'provisional'))",
-        [],
-        |row| row.get::<_, bool>(0),
-    );
-    if !pending.unwrap_or(false) {
-        return;
-    }
-    spawn(db, Duration::ZERO);
-}
-
-fn spawn(db: Db, delay: Duration) {
     if RUNNING.swap(true, Ordering::SeqCst) {
-        RUN_AGAIN.store(true, Ordering::SeqCst);
         return;
     }
     tauri::async_runtime::spawn_blocking(move || {
-        std::thread::sleep(delay);
-        loop {
-            match run(&db, BOOK_PAUSE) {
-                Ok(0) => {}
-                Ok(count) => log::info!("source hashes: filled in {count} older book(s)"),
-                Err(error) => log::warn!("source hashes: run stopped: {error}"),
-            }
-            if RUN_AGAIN.swap(false, Ordering::SeqCst) {
-                continue;
-            }
-            RUNNING.store(false, Ordering::SeqCst);
-            if !RUN_AGAIN.swap(false, Ordering::SeqCst) || RUNNING.swap(true, Ordering::SeqCst) {
-                break;
-            }
+        std::thread::sleep(STARTUP_DELAY);
+        match run(&db, BOOK_PAUSE) {
+            Ok(0) => {}
+            Ok(count) => log::info!("source hashes: filled in {count} older book(s)"),
+            Err(error) => log::warn!("source hashes: run stopped: {error}"),
         }
+        RUNNING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -275,6 +255,26 @@ mod tests {
     }
 
     #[test]
+    fn stale_hash_commit_leaves_unverified_jobs_retryable() {
+        for render in ["text", "epub"] {
+            let (_dir, db) = setup();
+            insert_old_book(&db, "b", "mobi", "books/b.mobi");
+            db.conn.lock().unwrap().execute(
+                "UPDATE books SET render_format=?1, preparation_state='preparing',
+                 source_quality='provisional'", [render],
+            ).unwrap();
+            let seen = book_source::load(&db.reader(), "b").unwrap().unwrap();
+            db.conn.lock().unwrap().execute(
+                "UPDATE book_field_clocks SET updated_at=10 WHERE field='source'", [],
+            ).unwrap();
+            assert!(!commit_hash(&db, "b", seen, "ab".repeat(32)).unwrap());
+            let book = crate::commands::books::query_book(&db, "b").unwrap();
+            assert_eq!(book.preparation_state, "pending");
+            assert!(book.source_sha256.is_none());
+        }
+    }
+
+    #[test]
     fn hash_commit_rechecks_path_clock_hash_and_deletion() {
         for sql in [
             "UPDATE books SET file_path='books/other.pdf'",
@@ -307,11 +307,7 @@ mod tests {
 
     fn stored_hash(db: &Db, id: &str) -> Option<String> {
         db.reader()
-            .query_row(
-                "SELECT source_sha256 FROM books WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
+            .query_row("SELECT source_sha256 FROM books WHERE id = ?1", params![id], |row| row.get(0))
             .unwrap()
     }
 
@@ -333,9 +329,7 @@ mod tests {
         // Nothing else moves: not its place on the shelf, not a second run.
         let updated_at: i64 = db
             .reader()
-            .query_row("SELECT updated_at FROM books WHERE id = 'old'", [], |row| {
-                row.get(0)
-            })
+            .query_row("SELECT updated_at FROM books WHERE id = 'old'", [], |row| row.get(0))
             .unwrap();
         assert_eq!(updated_at, 7);
         assert_eq!(run(&db, Duration::ZERO).unwrap(), 0);
@@ -399,10 +393,7 @@ mod tests {
         db.conn
             .lock()
             .unwrap()
-            .execute(
-                "UPDATE books SET source_sha256 = ?1 WHERE id = 'new'",
-                params!["ab".repeat(32)],
-            )
+            .execute("UPDATE books SET source_sha256 = ?1 WHERE id = 'new'", params!["ab".repeat(32)])
             .unwrap();
 
         assert_eq!(run(&db, Duration::ZERO).unwrap(), 0);

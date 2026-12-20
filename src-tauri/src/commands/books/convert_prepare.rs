@@ -547,9 +547,10 @@ fn run_with_cache<R: tauri::Runtime>(
             &format!(
                 "UPDATE books
                  SET preparation_state = 'preparing', preparation_error = NULL
-                 WHERE id = ?1 AND {CONVERSION_PREDICATE} AND preparation_state = 'pending'"
+                 WHERE id = ?1 AND {CONVERSION_PREDICATE} AND preparation_state = 'pending'
+                   AND (NOT ?2 OR (source_sha256 IS NOT NULL AND source_quality <> 'conflicting'))"
             ),
-            params![book_id],
+            params![book_id, keyed],
         )?;
         if changed == 0 {
             return Ok(());
@@ -1467,6 +1468,52 @@ mod tests {
             }
         });
         (app, jobs, events)
+    }
+
+    #[test]
+    fn drive_delivery_commits_before_conversion_and_opens_only_the_epub() {
+        let (dir, db) = setup();
+        let (app, jobs, events) = mock_conversion_app(&db, 1);
+        let id = "drive";
+        insert_conversion_book(&db, id, "pending", "old");
+        db.conn.lock().unwrap().execute(
+            "UPDATE books SET format='azw3',source_format='azw3',
+             source_quality='provisional',source_sha256=NULL", [],
+        ).unwrap();
+        let path = dir.path().join("books/drive.azw3");
+        let converter = FakeConverter { bytes: b"new edition".to_vec() };
+        let waiting = query::probe_delivery(
+            &db, id, (None, None), query::Probe::Read, true,
+            |requested| {
+                assert_eq!(requested, path);
+                write_source_blob(dir.path(), id);
+                Some(crate::commands::remote_sync::DriveFetch::Fetching)
+            },
+            |_| panic!("preparation before delivery"),
+        ).unwrap();
+        assert_eq!(waiting.status, "cloud_drive");
+        assert!(!waiting.available);
+        run_with_cache(app.handle(), id, &converter, true).unwrap();
+        assert!(events.lock().unwrap().is_empty());
+        assert_eq!(book_prep_state(&db, id).0, "pending");
+        assert!(query_book(&db, id).unwrap().source_sha256.is_none());
+        let result = query::probe_delivery(
+            &db, id, (None, None), query::Probe::Read, true, |_| panic!(),
+            |render| {
+                assert_eq!(render, "epub");
+                assert_eq!(query_book(&db, id).unwrap().source_sha256, Some(source_sha256(&path).unwrap()));
+                run_with_cache(app.handle(), id, &converter, true).unwrap();
+            },
+        ).unwrap();
+        assert_eq!(result.status, "converting");
+        jobs.wait_idle();
+        let mut book = query_book(&db, id).unwrap();
+        assert_eq!(book.preparation_state, "ready");
+        let artifact = edition_path(&db.local_data_dir().unwrap(), &book).unwrap();
+        query::resolve_paths_with_cache(&mut book, &db, None, true).unwrap();
+        assert!(book.available);
+        assert_eq!(Path::new(&book.file_path), artifact);
+        assert_eq!(fs::read(artifact).unwrap(), b"new edition");
     }
 
     fn write_source_blob(dir: &Path, id: &str) {
