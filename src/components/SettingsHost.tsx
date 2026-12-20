@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 
+import { preloadableLazy } from "../utils/preloadable-lazy";
 import {
   settingsDestinationSection,
   settingsDestinationView,
@@ -12,10 +13,7 @@ import {
 } from "./settings-open";
 import type { SettingsHomeId } from "./settings/settings-sections";
 
-// Every settings section ships in this chunk. It is fetched on the first open
-// (or preloaded when the phone settings drawer opens) and stays mounted after that.
-const loadSettingsModal = () => import("./SettingsModal");
-const SettingsModal = lazy(loadSettingsModal);
+const SettingsModal = preloadableLazy(() => import("./SettingsModal"));
 
 /**
  * The settings modal, mounted once for the whole window.
@@ -38,7 +36,7 @@ export default function SettingsHost() {
   const [focusDisplayNameNonce, setFocusDisplayNameNonce] = useState(0);
 
   useEffect(() => onPreloadSettingsModal(() => {
-    void loadSettingsModal();
+    void SettingsModal.preload().catch(() => {});
   }), []);
 
   useEffect(() => listenForOpenSettings((next, meta) => {

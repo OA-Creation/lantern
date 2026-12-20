@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, type ComponentType } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef } from "react";
 import { unstable_HistoryRouter as HistoryRouter, Routes, Route, useLocation, useNavigate, useNavigationType } from "react-router";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { listen } from "@tauri-apps/api/event";
+import { preloadableLazy, whenIdle } from "./utils/preloadable-lazy";
 import Home from "./pages/Home";
 import AiRouteFallbackNotice from "./components/AiRouteFallbackNotice";
 import ReasoningEffortNotice from "./components/ReasoningEffortNotice";
@@ -67,43 +68,6 @@ const Reader = preloadableLazy(() => import("./pages/Reader"));
 const BookDetails = lazy(() => import("./pages/BookDetails"));
 // 学习板块的三个全屏页（词卷 / 试卷 / 翻卡）同理只在导航到时才加载。
 const FlashcardReview = lazy(() => import("./pages/FlashcardReview"));
-
-/**
- * `lazy`, plus a `preload()` that fetches the chunk ahead of time. Once the
- * chunk is in, the first render of the route gets the module synchronously
- * (a thenable that resolves on the spot), so React never shows the fallback.
- * That matters more than the fetch: a route that suspends at all is held back
- * by React's fallback throttle (~300 ms) before it may paint its content, which
- * was most of the wait between clicking a book and the reader starting to open.
- */
-function preloadableLazy<T extends ComponentType<object>>(load: () => Promise<{ default: T }>) {
-  let loaded: { default: T } | null = null;
-  let pending: Promise<{ default: T }> | null = null;
-  const preload = () => {
-    pending ??= load().then((module) => (loaded = module), (error: unknown) => {
-      pending = null;
-      throw error;
-    });
-    return pending;
-  };
-  const Component = lazy(() => {
-    const module = loaded;
-    if (!module) return preload();
-    return { then: (resolve: (value: { default: T }) => void) => resolve(module) } as Promise<{ default: T }>;
-  });
-  return Object.assign(Component, { preload });
-}
-
-/** Run `task` once the page has had a quiet moment (no `requestIdleCallback` on Safari). */
-function whenIdle(task: () => void): () => void {
-  const idle = (window as { requestIdleCallback?: (cb: () => void, options?: { timeout: number }) => number }).requestIdleCallback;
-  if (typeof idle === "function") {
-    const id = idle(task, { timeout: 2000 });
-    return () => (window as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback?.(id);
-  }
-  const id = window.setTimeout(task, 1000);
-  return () => window.clearTimeout(id);
-}
 
 // Chunks load from the local filesystem here, so this is normally on screen
 // for less than a frame. It exists only so that frame is a plain rect in the

@@ -30,7 +30,7 @@ import { ACTIVE_FILTER_SESSION_KEY, isShelfFilter, listenForLibraryActions, work
 import BookGrid from "../components/BookGrid";
 import BookList from "../components/BookList";
 import { BookSortContext } from "../components/BookSort";
-import { openSettings } from "../components/settings-open";
+import { openSettings, preloadSettingsModal } from "../components/settings-open";
 import { listenForSettingsChanged } from "../components/settings-events";
 import { getAllSettings } from "../hooks/useSettings";
 import { importFailureMessageKey } from "../components/onboarding/onboarding-state";
@@ -69,12 +69,11 @@ import { debounce } from "../utils/debounce";
 import { afterBookReturnMorph, isBookReturnMorphActive } from "../utils/book-return-morph";
 import { TOP_INSET } from "../utils/top-inset";
 import Spinner from "../components/ui/Spinner";
+import { preloadableLazy, whenIdle } from "../utils/preloadable-lazy";
 
-// The shelf is the first paint. The other library tabs (and the markdown
-// renderer the Q&A list pulls in) load when the reader first switches to one.
-const DictionaryContent = lazy(() => import("../components/DictionaryContent"));
+const DictionaryContent = preloadableLazy(() => import("../components/DictionaryContent"));
 const QaContent = lazy(() => import("../components/qa/QaContent"));
-const AnnotationsContent = lazy(() => import("../components/AnnotationsContent"));
+const AnnotationsContent = preloadableLazy(() => import("../components/AnnotationsContent"));
 const ReadingStatsContent = lazy(() => import("../components/ReadingStatsContent"));
 
 /** How long the shelf says a book was there already. */
@@ -332,6 +331,17 @@ export default function Home() {
   const searchParam = debouncedSearchQuery || undefined;
 
   const { books, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode, { deferCachedRefresh: deferMountRefresh });
+  // Warm only the modules after the shelf paints. The screens and their data
+  // requests still mount on first use, including if idle hasn't run yet.
+  useEffect(() => {
+    if (loading || currentWorkspace !== "all") return;
+    return whenIdle(() => {
+      preloadSettingsModal();
+      void AnnotationsContent.preload().catch(() => {});
+      void DictionaryContent.preload().catch(() => {});
+    });
+  }, [loading, currentWorkspace]);
+
   // The listed books as of the last render, for an import's report to be
   // compared with.
   const listedRef = useRef(books);
