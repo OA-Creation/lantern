@@ -14,6 +14,10 @@ private struct ReaderSearchHitArgs: Decodable, Equatable {
 }
 
 private struct SyncReaderSearchSheetArgs: Decodable {
+  let operation: String?
+  let generation: Int?
+  let sequence: Int?
+  let baseSequence: Int?
   let open: Bool
   let focusToken: Int?
   let title: String?
@@ -66,6 +70,8 @@ private final class NativeReaderSearchSheetVC:
   private let counterLabel = UILabel()
 
   private var hits: [ReaderSearchHitArgs] = []
+  private var searchGeneration = -1
+  private var searchSequence = 0
   private var activeCfi = ""
   private var lastEmittedQuery = ""
   private var themeScheme = "light"
@@ -292,6 +298,36 @@ private final class NativeReaderSearchSheetVC:
   func apply(_ args: SyncReaderSearchSheetArgs) {
     loadViewIfNeeded()
 
+    if args.operation == "append" {
+      guard let generation = args.generation, generation >= searchGeneration else { return }
+      guard generation == searchGeneration, args.baseSequence == searchSequence,
+        let sequence = args.sequence, sequence > searchSequence else {
+        searchGeneration = -1
+        searchSequence = 0
+        hits.removeAll(keepingCapacity: true)
+        tableView.reloadData()
+        updateEmptyState(
+          hasQuery: lastHasQuery,
+          isSearching: lastIsSearching,
+          emptyText: lastEmptyText,
+          noResultsText: lastNoResultsText
+        )
+        updateAccessoryState()
+        return
+      }
+      searchSequence = sequence
+      hits.append(contentsOf: args.hits ?? [])
+      tableView.reloadData()
+      updateEmptyState(
+        hasQuery: lastHasQuery,
+        isSearching: lastIsSearching,
+        emptyText: lastEmptyText,
+        noResultsText: lastNoResultsText
+      )
+      updateAccessoryState()
+      return
+    }
+
     titleLabel.text = args.title ?? "Search"
     statusLabel.text = args.statusText ?? ""
     statusLabel.isHidden = (args.statusText ?? "").isEmpty
@@ -345,7 +381,21 @@ private final class NativeReaderSearchSheetVC:
     progressView.isHidden = !searching
     progressView.setProgress(Float(max(0, min(1, args.progress ?? 0))), animated: true)
 
-    let nextHits = args.hits ?? []
+    let operation = args.operation ?? "reset"
+    if operation == "reset" {
+      if let generation = args.generation, generation < searchGeneration { return }
+      searchGeneration = args.generation ?? searchGeneration + 1
+      searchSequence = args.sequence ?? 0
+    } else if args.generation != searchGeneration {
+      return
+    }
+
+    let nextHits: [ReaderSearchHitArgs]
+    if operation == "control" {
+      nextHits = hits
+    } else {
+      nextHits = args.hits ?? []
+    }
     let nextActive = args.activeCfi ?? ""
     if nextHits != hits || nextActive != activeCfi {
       hits = nextHits
