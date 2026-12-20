@@ -762,14 +762,15 @@ fn do_update_book_cover(id: &str, image_path: &str, db: &Db, sync: &SyncWriter) 
     let bytes = validated_cover_bytes(Path::new(image_path))?;
     let _mutation = sync.mutation_guard()?;
     let relative_path = crate::sync::covers::relative_path(&id, &bytes);
-    let previous_cover_path: Option<String> = db
+    let previous_cover_path = db
         .reader()
         .query_row(
             "SELECT cover_path FROM books WHERE id = ?1",
             params![id],
-            |row| row.get(0),
+            |row| row.get::<_, Option<String>>(0),
         )
-        .optional()?;
+        .optional()?
+        .flatten();
     let destination = db.resolve_path(&relative_path)?;
     crate::sync::covers::publish(&destination, &bytes)?;
 
@@ -828,6 +829,38 @@ mod cover_tests {
         let third = crate::sync::book_fields::load(&db.conn.lock().unwrap(), "b1").unwrap();
         assert!(third["title"] > second["title"]);
         assert_eq!(third["progress"], second["progress"]);
+    }
+
+    #[test]
+    fn first_cover_accepts_null_path_and_replacement_removes_the_old_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let sync = SyncWriter::new("dev-A".into());
+        db.conn.lock().unwrap().execute(
+            "INSERT INTO books(id, title, author, file_path, format, cover_path, created_at, updated_at, updated_by_device)
+             VALUES ('b1', 'Book', 'Author', 'books/b1.epub', 'epub', NULL, 1, 1, 'origin')", [],
+        ).unwrap();
+
+        let image = dir.path().join("cover.png");
+        let set_cover = |color: [u8; 3]| {
+            image::RgbImage::from_pixel(6, 4, image::Rgb(color))
+                .save(&image)
+                .unwrap();
+            do_update_book_cover("b1", image.to_str().unwrap(), &db, &sync).unwrap();
+            let path: String = db
+                .reader()
+                .query_row("SELECT cover_path FROM books WHERE id = 'b1'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(db.resolve_path(&path).unwrap().is_file());
+            thumbs::existing(&db.local_data_dir().unwrap(), "b1", &path).unwrap()
+        };
+
+        let first = set_cover([255, 0, 0]);
+        let second = set_cover([0, 0, 255]);
+        assert_ne!(first, second);
+        assert!(!first.exists());
     }
 
     #[test]
