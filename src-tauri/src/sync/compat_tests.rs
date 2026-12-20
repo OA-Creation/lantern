@@ -1114,9 +1114,13 @@ fn replay_sample(sample: &Path) {
         .unwrap_or(None);
     assert_eq!(problem, None, "{label}: the snapshot was not applied");
     let (last, skipped_events, skipped_snapshot) = reader.replay_state(FIXTURE_DEVICE);
-    let log =
-        fs::read_to_string(reader.shared.join("logs").join(format!("{FIXTURE_DEVICE}.jsonl")))
-            .unwrap();
+    let log = fs::read_to_string(
+        reader
+            .shared
+            .join("logs")
+            .join(format!("{FIXTURE_DEVICE}.jsonl")),
+    )
+    .unwrap();
     let last_line: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert_eq!(
         last.as_deref(),
@@ -1385,7 +1389,6 @@ fn repair_off_queues_and_flushes_legacy_bodies_in_order() {
     }
 }
 
-
 #[test]
 fn p7_reserved_note_sample_is_invisible_to_the_current_reader() {
     use super::compat::ReaderVersions;
@@ -1414,7 +1417,6 @@ fn p7_reserved_note_sample_is_invisible_to_the_current_reader() {
     .unwrap();
     assert_eq!(new.items.len(), 2);
 }
-
 
 #[test]
 fn p7_static_requirements_stop_even_with_only_a_legacy_tombstone() {

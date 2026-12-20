@@ -1472,11 +1472,7 @@ fn apply_peer_rejects_invalid_tombstone_metadata() {
         ("book", "../b1", 1000),
         ("collection_book", "c1", 1000),
         ("book", "b1", -1),
-        (
-            "book",
-            "b1",
-            crate::time::now_ms() + 48 * 60 * 60 * 1_000,
-        ),
+        ("book", "b1", crate::time::now_ms() + 48 * 60 * 60 * 1_000),
     ];
 
     for (index, (entity, id, ts)) in invalid_cases.into_iter().enumerate() {
@@ -1493,9 +1489,14 @@ fn apply_peer_rejects_invalid_tombstone_metadata() {
             "case {index} should be rejected: {entity}:{id}@{ts}"
         );
         let mut state = SnapshotState::default();
-        state
-            .tombstones
-            .insert(entity.into(), vec![TombstoneRow { id: id.into(), ts, note_policy: None }]);
+        state.tombstones.insert(
+            entity.into(),
+            vec![TombstoneRow {
+                id: id.into(),
+                ts,
+                note_policy: None,
+            }],
+        );
         let snapshot = Snapshot {
             v: SNAPSHOT_SCHEMA_VERSION,
             device: "dev-A".into(),
@@ -3553,7 +3554,9 @@ fn font_row(file_name: &str) -> CustomFontRow {
 }
 
 fn font_ids(conn: &Connection) -> Vec<String> {
-    let mut stmt = conn.prepare("SELECT id FROM custom_fonts ORDER BY id").unwrap();
+    let mut stmt = conn
+        .prepare("SELECT id FROM custom_fonts ORDER BY id")
+        .unwrap();
     stmt.query_map([], |r| r.get(0))
         .unwrap()
         .map(Result::unwrap)
@@ -3676,10 +3679,18 @@ fn a_local_write_between_snapshot_chunks_ends_as_before_or_after_the_apply() {
         peer.push(ev(1_100 + i, "dev-A", highlight(&format!("h{i}"), "b1")));
         peer.push(ev(1_200 + i, "dev-A", highlight(&format!("k{i}"), "b2")));
     }
-    peer.push(ev(1_300, "dev-A", EventBody::HighlightDelete { id: "k3".into() }));
+    peer.push(ev(
+        1_300,
+        "dev-A",
+        EventBody::HighlightDelete { id: "k3".into() },
+    ));
     let snap = Snapshot::from_events("dev-A", &peer).unwrap();
     // This device deletes b1 (and so its highlights) after the peer wrote them.
-    let local = [ev(5_000, "dev-B", EventBody::BookDelete { id: "b1".into() })];
+    let local = [ev(
+        5_000,
+        "dev-B",
+        EventBody::BookDelete { id: "b1".into() },
+    )];
 
     let apply_whole = |conn: &mut Connection| {
         let tx = conn.transaction().unwrap();
@@ -3728,7 +3739,10 @@ fn a_snapshot_apply_cannot_finish_before_its_last_row() {
 
     let snap = Snapshot::from_events(
         "dev-A",
-        &[ev(1_000, "dev-A", import("b1")), ev(1_001, "dev-A", import("b2"))],
+        &[
+            ev(1_000, "dev-A", import("b1")),
+            ev(1_001, "dev-A", import("b2")),
+        ],
     )
     .unwrap();
     let mut conn = open_db();

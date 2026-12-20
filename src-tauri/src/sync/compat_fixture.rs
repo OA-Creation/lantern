@@ -199,7 +199,10 @@ fn font(id: &str) -> EventBody {
         id: id.into(),
         family_name: format!("Sample {id}"),
         // Fonts travel under their content hash.
-        file_name: format!("{}.ttf", if id == "font-1" { "a1" } else { "b2" }.repeat(32)),
+        file_name: format!(
+            "{}.ttf",
+            if id == "font-1" { "a1" } else { "b2" }.repeat(32)
+        ),
         format: "truetype".into(),
         file_size: 1_024,
         created_at: FIXTURE_EPOCH_MS,
@@ -474,7 +477,6 @@ pub(super) fn reserved_note_events() -> Vec<Event> {
     .collect()
 }
 
-
 /// Rows per snapshot section (tombstones per entity), for the manifest.
 pub(super) fn section_counts(state: &SnapshotState) -> Value {
     let mut value = serde_json::to_value(state).expect("snapshot state serialises");
@@ -574,13 +576,19 @@ fn the_sample_is_deterministic_and_covers_everything() {
     }
     let reserved = reserved_note_events();
     for event in &reserved {
-        crate::sync::validation::validate_event_mode(event,FIXTURE_DEVICE,true)
-            .unwrap_or_else(|e| panic!("reserved {} is invalid: {e:?}",event.id));
-        assert!(crate::sync::validation::validate_event(event,FIXTURE_DEVICE).is_err());
+        crate::sync::validation::validate_event_mode(event, FIXTURE_DEVICE, true)
+            .unwrap_or_else(|e| panic!("reserved {} is invalid: {e:?}", event.id));
+        assert!(crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_err());
     }
     let types: std::collections::BTreeSet<String> = fixture_events()
-        .iter().chain(&reserved)
-        .map(|e| serde_json::to_value(e).unwrap()["type"].as_str().unwrap().to_string())
+        .iter()
+        .chain(&reserved)
+        .map(|e| {
+            serde_json::to_value(e).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
         .collect();
     let source = include_str!("events.rs");
     let enum_src = source
@@ -608,5 +616,8 @@ fn the_sample_is_deterministic_and_covers_everything() {
         .filter(|(name, n)| n.as_u64() == Some(0) && name.as_str() != "bookmarks")
         .map(|(name, _)| name.clone())
         .collect();
-    assert!(empty.is_empty(), "sections the sample leaves empty: {empty:?}");
+    assert!(
+        empty.is_empty(),
+        "sections the sample leaves empty: {empty:?}"
+    );
 }
