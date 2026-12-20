@@ -3609,25 +3609,49 @@ fn delivered_pdf_rejects_old_ocr_and_wrong_bytes_then_uses_matching_ocr() {
         fs::write(&asset_path, b"data").unwrap();
         let hash = source_sha256(&asset_path).unwrap();
         let conn = db.conn.lock().unwrap();
-        assets::insert_asset(&conn, assets::NewBookAsset {
-            id: asset_id, book_id: id, relative_path: &relative, content_sha256: &hash,
-            byte_size: 4, source_sha256: source_hash, pipeline_version: Some("test"),
-            language_profile: "eng", quality_profile: "fast", page_count: 1,
-            supersedes_asset_id: None, created_at: 2, updated_at: 2, updated_by_device: "a",
-        }).unwrap();
+        assets::insert_asset(
+            &conn,
+            assets::NewBookAsset {
+                id: asset_id,
+                book_id: id,
+                relative_path: &relative,
+                content_sha256: &hash,
+                byte_size: 4,
+                source_sha256: source_hash,
+                pipeline_version: Some("test"),
+                language_profile: "eng",
+                quality_profile: "fast",
+                page_count: 1,
+                supersedes_asset_id: None,
+                created_at: 2,
+                updated_at: 2,
+                updated_by_device: "a",
+            },
+        )
+        .unwrap();
         assets::set_local_state(&conn, asset_id, "available_verified", Some(3), None, 3).unwrap();
         asset_path
     };
     let old = "ab".repeat(32);
-    db.conn.lock().unwrap().execute(
-        "UPDATE books SET source_quality='complete',source_sha256=?1,
-         file_path='books/old.pdf',source_file_path='books/old.pdf'", [&old],
-    ).unwrap();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE books SET source_quality='complete',source_sha256=?1,
+         file_path='books/old.pdf',source_file_path='books/old.pdf'",
+            [&old],
+        )
+        .unwrap();
     add_asset("old", &old);
-    db.conn.lock().unwrap().execute(
-        "UPDATE books SET source_quality='provisional',source_sha256=NULL,
-         file_path='books/new.pdf',source_file_path='books/new.pdf'", [],
-    ).unwrap();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE books SET source_quality='provisional',source_sha256=NULL,
+         file_path='books/new.pdf',source_file_path='books/new.pdf'",
+            [],
+        )
+        .unwrap();
     let probe = || query::probe_with_cache(&db, id, None, query::Probe::Read, None, true).unwrap();
     let reader = || {
         let mut book = query_book(&db, id).unwrap();
@@ -3638,15 +3662,25 @@ fn delivered_pdf_rejects_old_ocr_and_wrong_bytes_then_uses_matching_ocr() {
     fs::write(&path, b"new").unwrap();
     let hash = source_sha256(&path).unwrap();
     assert!(!reader().available);
-    assert!(query::probe_book_availability(&db, id, None, query::Probe::Read).unwrap().available);
+    assert!(
+        query::probe_book_availability(&db, id, None, query::Probe::Read)
+            .unwrap()
+            .available
+    );
     assert_eq!(query_book(&db, id).unwrap().source_sha256, None);
     assert!(probe().available);
     assert_eq!(Path::new(&reader().file_path), path);
     fs::write(&path, b"bad").unwrap();
     assert!(!probe().available);
     assert!(!reader().available);
-    assert_eq!(query_book(&db, id).unwrap().source_sha256.as_ref(), Some(&hash));
-    assert!(matches!(readable_with_cache(&db, id, true).unwrap(), BookSource::Unsupported { .. }));
+    assert_eq!(
+        query_book(&db, id).unwrap().source_sha256.as_ref(),
+        Some(&hash)
+    );
+    assert!(matches!(
+        readable_with_cache(&db, id, true).unwrap(),
+        BookSource::Unsupported { .. }
+    ));
     let matching = add_asset("matching", &hash);
     assert!(probe().available);
     assert_eq!(Path::new(&reader().file_path), matching);
@@ -3654,8 +3688,15 @@ fn delivered_pdf_rejects_old_ocr_and_wrong_bytes_then_uses_matching_ocr() {
         panic!("verified OCR was unavailable");
     };
     assert_eq!(source.path, matching);
-    db.conn.lock().unwrap().execute("UPDATE books SET source_quality='conflicting'", []).unwrap();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE books SET source_quality='conflicting'", [])
+        .unwrap();
     assert!(!probe().available);
     assert!(!reader().available);
-    assert!(matches!(readable_with_cache(&db, id, true).unwrap(), BookSource::Unsupported { .. }));
+    assert!(matches!(
+        readable_with_cache(&db, id, true).unwrap(),
+        BookSource::Unsupported { .. }
+    ));
 }

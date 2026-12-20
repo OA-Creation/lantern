@@ -189,9 +189,10 @@ pub fn spawn_on_start(db: Db, app: tauri::AppHandle) {
             let Ok(book) = super::query_book(&db, id) else {
                 return;
             };
-            if let ("pending", Some(render @ ("text" | "epub"))) =
-                (book.preparation_state.as_str(), book.render_format.as_deref())
-            {
+            if let ("pending", Some(render @ ("text" | "epub"))) = (
+                book.preparation_state.as_str(),
+                book.render_format.as_deref(),
+            ) {
                 super::query::schedule_preparation(&app, id, render);
             }
         });
@@ -288,17 +289,23 @@ mod tests {
         let (dir, db) = setup();
         insert_old_book(&db, "arrived", "mobi", "books/arrived.mobi");
         insert_old_book(&db, "absent", "mobi", "books/absent.mobi");
-        db.conn.lock().unwrap().execute(
-            "UPDATE books SET render_format='epub', source_quality='provisional',
-             source_file_path=file_path, preparation_state='preparing'", [],
-        ).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE books SET render_format='epub', source_quality='provisional',
+                 source_file_path=file_path, preparation_state='preparing'",
+                [],
+            )
+            .unwrap();
         let hash = source_sha256(&put(&dir, "books/arrived.mobi", b"source")).unwrap();
         let count = run_with_delivery(&db, Duration::ZERO, true, |id| {
             assert_eq!(id, "arrived");
             let book = crate::commands::books::query_book(&db, id).unwrap();
             assert_eq!(book.source_sha256.as_ref(), Some(&hash));
             assert_eq!(book.preparation_state, "pending");
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(count, 1);
         assert!(stored_hash(&db, "absent").is_none());
     }
@@ -308,14 +315,24 @@ mod tests {
         for render in ["text", "epub"] {
             let (_dir, db) = setup();
             insert_old_book(&db, "b", "mobi", "books/b.mobi");
-            db.conn.lock().unwrap().execute(
-                "UPDATE books SET render_format=?1, preparation_state='preparing',
-                 source_quality='provisional'", [render],
-            ).unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE books SET render_format=?1, preparation_state='preparing',
+                     source_quality='provisional'",
+                    [render],
+                )
+                .unwrap();
             let seen = book_source::load(&db.reader(), "b").unwrap().unwrap();
-            db.conn.lock().unwrap().execute(
-                "UPDATE book_field_clocks SET updated_at=10 WHERE field='source'", [],
-            ).unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE book_field_clocks SET updated_at=10 WHERE field='source'",
+                    [],
+                )
+                .unwrap();
             assert!(!commit_hash(&db, "b", seen, "ab".repeat(32)).unwrap());
             let book = crate::commands::books::query_book(&db, "b").unwrap();
             assert_eq!(book.preparation_state, "pending");

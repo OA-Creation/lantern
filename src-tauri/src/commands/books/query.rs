@@ -1024,7 +1024,8 @@ pub(super) fn probe_delivery(
                 return Ok(unavailable());
             }
             book = query_book(db, id)?;
-            if db.resolve_path(&book.file_path)? != abs_path || source_identity_unavailable(db, id)? {
+            if db.resolve_path(&book.file_path)? != abs_path || source_identity_unavailable(db, id)?
+            {
                 return Ok(unavailable());
             }
             resolve_paths_with_cache(&mut book, db, app, keyed)?;
@@ -1033,7 +1034,8 @@ pub(super) fn probe_delivery(
             if !book.available {
                 return Ok(unavailable());
             }
-            if book.render_format.as_deref() == Some("text") && book.preparation_state == "pending" {
+            if book.render_format.as_deref() == Some("text") && book.preparation_state == "pending"
+            {
                 schedule("text");
             }
         }

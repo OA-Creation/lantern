@@ -758,16 +758,25 @@ mod tests {
             let (app, jobs, events) = mock_text_app(&db, 1);
             let id = "cloud-text";
             insert_text_book(&db, id, "pending", None);
-            db.conn.lock().unwrap().execute(
-                "UPDATE books SET format='text',source_quality='provisional'", [],
-            ).unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE books SET format='text',source_quality='provisional'",
+                    [],
+                )
+                .unwrap();
             let path = dir.path().join("sources/cloud-text.txt");
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             let placeholder = icloud::icloud_placeholder_path(&path).unwrap();
             fs::write(&placeholder, []).unwrap();
-            let probe = || query::probe_with_cache(&db, id, None, query::Probe::Read, None, true).unwrap();
+            let probe =
+                || query::probe_with_cache(&db, id, None, query::Probe::Read, None, true).unwrap();
             assert_eq!(probe().status, "icloud_placeholder");
-            assert!(matches!(readable_with_cache(&db, id, true).unwrap(), BookSource::Unsupported { .. }));
+            assert!(matches!(
+                readable_with_cache(&db, id, true).unwrap(),
+                BookSource::Unsupported { .. }
+            ));
             fs::remove_file(placeholder).unwrap();
             let hash = write_text_source(dir.path(), id, "The new edition");
             let dest = prepared_document_path(&db.local_data_dir().unwrap(), id);
@@ -788,20 +797,29 @@ mod tests {
             query::resolve_paths_with_cache(&mut book, &db, None, true).unwrap();
             assert!(!book.available);
             let result = query::probe_delivery(
-                &db, id, (None, None), query::Probe::Read, true, |_| panic!(),
+                &db,
+                id,
+                (None, None),
+                query::Probe::Read,
+                true,
+                |_| panic!(),
                 |render| {
                     assert_eq!(render, "text");
-                    assert_eq!(query_book(&db, id).unwrap().source_sha256.as_ref(), Some(&hash));
+                    assert_eq!(
+                        query_book(&db, id).unwrap().source_sha256.as_ref(),
+                        Some(&hash)
+                    );
                     run_text_with_cache(app.handle(), id, true).unwrap();
                 },
-            ).unwrap();
+            )
+            .unwrap();
             assert!(result.available);
             jobs.wait_idle();
             assert_eq!(book_prep_state(&db, id).0, "ready");
             assert!(!recovery.exists());
-            let document = get_text_book_document(
-                id.into(), app.state(), app.state(), app.handle().clone(),
-            ).unwrap();
+            let document =
+                get_text_book_document(id.into(), app.state(), app.state(), app.handle().clone())
+                    .unwrap();
             assert_eq!(document.chunks[0].blocks[0].text, "Recovered");
         }
     }

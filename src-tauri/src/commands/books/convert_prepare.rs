@@ -1479,21 +1479,33 @@ mod tests {
         let (app, jobs, events) = mock_conversion_app(&db, 1);
         let id = "drive";
         insert_conversion_book(&db, id, "pending", "old");
-        db.conn.lock().unwrap().execute(
-            "UPDATE books SET format='azw3',source_format='azw3',
-             source_quality='provisional',source_sha256=NULL", [],
-        ).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE books SET format='azw3',source_format='azw3',
+                 source_quality='provisional',source_sha256=NULL",
+                [],
+            )
+            .unwrap();
         let path = dir.path().join("books/drive.azw3");
-        let converter = FakeConverter { bytes: b"new edition".to_vec() };
+        let converter = FakeConverter {
+            bytes: b"new edition".to_vec(),
+        };
         let waiting = query::probe_delivery(
-            &db, id, (None, None), query::Probe::Read, true,
+            &db,
+            id,
+            (None, None),
+            query::Probe::Read,
+            true,
             |requested| {
                 assert_eq!(requested, path);
                 write_source_blob(dir.path(), id);
                 Some(crate::commands::remote_sync::DriveFetch::Fetching)
             },
             |_| panic!("preparation before delivery"),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(waiting.status, "cloud_drive");
         assert!(!waiting.available);
         run_with_cache(app.handle(), id, &converter, true).unwrap();
@@ -1501,13 +1513,22 @@ mod tests {
         assert_eq!(book_prep_state(&db, id).0, "pending");
         assert!(query_book(&db, id).unwrap().source_sha256.is_none());
         let result = query::probe_delivery(
-            &db, id, (None, None), query::Probe::Read, true, |_| panic!(),
+            &db,
+            id,
+            (None, None),
+            query::Probe::Read,
+            true,
+            |_| panic!(),
             |render| {
                 assert_eq!(render, "epub");
-                assert_eq!(query_book(&db, id).unwrap().source_sha256, Some(source_sha256(&path).unwrap()));
+                assert_eq!(
+                    query_book(&db, id).unwrap().source_sha256,
+                    Some(source_sha256(&path).unwrap())
+                );
                 run_with_cache(app.handle(), id, &converter, true).unwrap();
             },
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(result.status, "converting");
         jobs.wait_idle();
         let mut book = query_book(&db, id).unwrap();
