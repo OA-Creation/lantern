@@ -40,6 +40,16 @@ pub fn publish(path: &Path, bytes: &[u8]) -> AppResult<()> {
 /// Files and events may arrive in either order. Only the current DB identity
 /// is eligible, and both its bytes and its identity are rechecked at publish.
 pub fn ingest(data_dir: &Path, db: &Db) -> usize {
+    ingest_impl(data_dir, db, true)
+}
+
+/// Ingest cover bytes without doing image work on the caller's critical path.
+/// Transfer import schedules thumbnails after the durable merge.
+pub fn ingest_deferred(data_dir: &Path, db: &Db) -> usize {
+    ingest_impl(data_dir, db, false)
+}
+
+fn ingest_impl(data_dir: &Path, db: &Db, render_thumbnails: bool) -> usize {
     let candidates: Vec<(String, Option<String>)> = {
         let Ok(conn) = db.read_conn.lock() else {
             return 0;
@@ -85,11 +95,18 @@ pub fn ingest(data_dir: &Path, db: &Db) -> usize {
         };
         if stored {
             ingested += 1;
-            // The shelf loads covers by thumbnail; write it before the
-            // `sync-covers-ingested` refresh asks for the list again.
-            if let Some(cover_path) = stored_path.as_deref() {
-                crate::commands::books::thumbs::write_logged(db, &id, cover_path, &bytes);
+            if render_thumbnails {
+                if let Some(cover_path) = stored_path.as_deref() {
+                    crate::commands::books::thumbs::write_logged(db, &id, cover_path, &bytes);
+                }
             }
+        }
+    }
+    // Cover ingestion is durable work. Thumbnail rendering is scheduled by
+    // the caller so the visible shelf page can run before offscreen books.
+    if ingested > 0 {
+        if let Ok(local_dir) = db.local_data_dir() {
+            crate::commands::books::thumbs::sweep_stale(&local_dir, db);
         }
     }
     ingested

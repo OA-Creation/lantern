@@ -3,6 +3,7 @@ use super::text_prepare::{
     prepared_document_temporary_path,
 };
 use super::*;
+use rusqlite::OptionalExtension;
 
 const MAX_CUSTOM_COVER_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -761,6 +762,14 @@ fn do_update_book_cover(id: &str, image_path: &str, db: &Db, sync: &SyncWriter) 
     let bytes = validated_cover_bytes(Path::new(image_path))?;
     let _mutation = sync.mutation_guard()?;
     let relative_path = crate::sync::covers::relative_path(&id, &bytes);
+    let previous_cover_path: Option<String> = db
+        .reader()
+        .query_row(
+            "SELECT cover_path FROM books WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
     let destination = db.resolve_path(&relative_path)?;
     crate::sync::covers::publish(&destination, &bytes)?;
 
@@ -786,7 +795,13 @@ fn do_update_book_cover(id: &str, image_path: &str, db: &Db, sync: &SyncWriter) 
     // fails; deleting it could race another successful use of the same hash.
     result?;
     sync.queue_cover_write(db, &id, &bytes);
-    thumbs::write_logged(db, &id, &relative_path, &bytes);
+    thumbs::write_logged_replacing(
+        db,
+        &id,
+        &relative_path,
+        &bytes,
+        previous_cover_path.as_deref(),
+    );
     Ok(())
 }
 
