@@ -461,9 +461,7 @@ struct ScheduledReview {
 /// a usable instant counts as now; `now` itself must be one.
 fn days_since_review(last_reviewed_at: Option<i64>, now: i64) -> AppResult<i64> {
     if !crate::time::is_valid_ms(now) {
-        return Err(crate::error::AppError::Other(
-            "FSRS_TIME_INVALID".to_string(),
-        ));
+        return Err(crate::error::AppError::Other("FSRS_TIME_INVALID".to_string()));
     }
     let last_review = last_reviewed_at
         .filter(|&value| crate::time::is_valid_ms(value))
@@ -846,7 +844,9 @@ pub(crate) fn defer_vocab_review_from_reading(
         ],
     )?;
 
-    record_mastery_event(tx, id, &mastery, &mastery, "auto", reason, detail, now)?;
+    record_mastery_event(
+        tx, id, &mastery, &mastery, "auto", reason, detail, now,
+    )?;
 
     let progress = VocabProgress {
         mastery,
@@ -2641,15 +2641,8 @@ mod tests {
         let mut pairs: Vec<(Option<i64>, i64)> = Vec::new();
         for _ in 0..20_000 {
             let now = cases.instant_ms();
-            let gap = [
-                1,
-                999,
-                86_399_999,
-                86_400_000,
-                86_400_001,
-                3 * 86_400_000,
-                400 * 86_400_000,
-            ][cases.below(7) as usize];
+            let gap = [1, 999, 86_399_999, 86_400_000, 86_400_001, 3 * 86_400_000, 400 * 86_400_000]
+                [cases.below(7) as usize];
             pairs.push((Some(now - gap), now));
             pairs.push((Some(now + gap), now));
             pairs.push((Some(cases.instant_ms()), now));
@@ -2676,11 +2669,7 @@ mod tests {
             (Some(i64::MAX), 1_000, 0),
             (None, 1_000, 0),
         ] {
-            assert_eq!(
-                days_since_review(last, now).ok(),
-                Some(expected),
-                "{last:?} -> {now}"
-            );
+            assert_eq!(days_since_review(last, now).ok(), Some(expected), "{last:?} -> {now}");
         }
         for now in [i64::MIN, i64::MAX] {
             assert!(days_since_review(None, now).is_err());
@@ -4578,10 +4567,227 @@ mod tests {
     }
 
     #[test]
+    fn repair_promotion_keeps_card_and_independent_review_time() {
+        use crate::sync::merge::vocab_fields::dump_clocks;
+        let (_dir, db, writer) = setup_card_db();
+        let writer = writer.with_repair();
+        let id = writer
+            .with_tx_now(&db, |tx, now, events| {
+                create_watchlist_word_from_glance(
+                    tx,
+                    events,
+                    "book-card",
+                    "word",
+                    "old",
+                    None,
+                    None,
+                    now,
+                    "dev-card",
+                )
+            })
+            .unwrap()
+            .unwrap();
+        set_card(
+            &db,
+            &writer,
+            &id,
+            "updated",
+            Some("context".into()),
+            Some("{}".into()),
+        )
+        .unwrap();
+        let future = crate::time::now_ms() + 60_000;
+        writer
+            .with_stamped_tx(
+                &db,
+                |_, _| Ok(future),
+                |tx, now, events| {
+                    set_auto_mastery(
+                        tx, events, &id, "new", "learning", "reason", "{}", now, "dev-card",
+                    )
+                },
+            )
+            .unwrap();
+        let before = dump_clocks(&db.reader(), &id).unwrap();
+        add_vocab_word_inner(
+            Some("book-card"),
+            "word",
+            "ignored",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &db,
+            &writer,
+        )
+        .unwrap();
+        let after = dump_clocks(&db.reader(), &id).unwrap();
+        for group in ["definition", "explanation", "card", "review"] {
+            assert_eq!(after[group], before[group]);
+        }
+        let (confirmed, updated, card): (i64, i64, String) = db
+            .reader()
+            .query_row(
+                "SELECT confirmed_at,updated_at,card_snapshot FROM vocab_words WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(confirmed, after["membership"].ts);
+        assert!(confirmed < future);
+        assert_eq!(updated, future);
+        assert_eq!(card, "{}");
+        let queued: i64 = db
+            .reader()
+            .query_row(
+                "SELECT ts FROM _pending_publish ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued, confirmed);
+    }
+
+    #[test]
+    fn repair_bulk_siblings_queue_each_final_schedule_once() {
+        let (_dir, db, writer) = setup_card_db();
+        let writer = writer.with_repair();
+        insert_import_book(&db, "second");
+        let ids = ["book-card", "second"].map(|book| {
+            add_vocab_word_inner(
+                Some(book),
+                "word",
+                "old",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &db,
+                &writer,
+            )
+            .unwrap()
+            .id
+        });
+        bulk_update_vocab_mastery_inner(&ids, "mastered", None, &db, &writer).unwrap();
+        let mut queued = parked_events(&db)
+            .into_iter()
+            .filter_map(|line| match serde_json::from_str(&line).unwrap() {
+                EventBody::VocabMasterySet { id, mastery, .. } => {
+                    assert_eq!(mastery, "mastered");
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        queued.sort();
+        let mut expected = ids;
+        expected.sort();
+        assert_eq!(queued, expected);
+    }
+
+    #[tokio::test]
+    async fn repair_mcp_stamps_sibling_reviews_with_sync_off() {
+        use crate::mcp::{
+            server::LanternMcpHandler,
+            tools::vocab_write::{
+                CreateVocabWordArgs, RecordVocabReviewArgs, VocabReviewRatingArg,
+            },
+            McpState,
+        };
+        use crate::sync::merge::vocab_fields::{dump_clocks, Evidence};
+        use rmcp::handler::server::wrapper::Parameters;
+        let (dir, db, writer) = setup_card_db();
+        insert_import_book(&db, "second");
+        let writer = writer.with_repair();
+        writer.set_should_queue(false);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('mcp_write_enabled','true')",
+                [],
+            )
+            .unwrap();
+        let handler =
+            LanternMcpHandler::new(McpState::new(db.clone(), Some(writer), Some(dir.path())));
+        for (book, word) in [("book-card", "Word"), ("second", "word")] {
+            handler
+                .create_vocab_word(Parameters(CreateVocabWordArgs {
+                    book_id: book.into(),
+                    word: word.into(),
+                    definition: "old".into(),
+                    context_sentence: None,
+                    context_explanation: None,
+                    cfi: None,
+                }))
+                .await
+                .unwrap();
+        }
+        let ids = ["book-card", "second"].map(|book| {
+            db.reader()
+                .query_row("SELECT id FROM vocab_words WHERE book_id=?1", [book], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        });
+        handler
+            .record_vocab_review(Parameters(RecordVocabReviewArgs {
+                id: ids[0].clone(),
+                rating: VocabReviewRatingArg::Good,
+            }))
+            .await
+            .unwrap();
+        let reviews = ids.map(|id| {
+            let clocks = dump_clocks(&db.reader(), &id).unwrap();
+            assert_eq!(clocks.len(), 5);
+            assert_eq!(clocks["review"].evidence, Evidence::Explicit);
+            assert_eq!(clocks["definition"].evidence, Evidence::Add);
+            let row = stored_word(&db, &id);
+            assert_eq!(row.review_count, 1);
+            assert_eq!(row.last_reviewed_at, Some(clocks["review"].ts));
+            clocks["review"].clone()
+        });
+        assert_eq!(reviews[0], reviews[1]);
+        assert!(parked_events(&db).is_empty());
+    }
+
+    #[test]
+    fn repair_imported_quiz_membership_keeps_creation_time() {
+        use crate::sync::merge::vocab_fields::{dump_clocks, Evidence};
+        let (_dir, db, writer) = setup_import_db();
+        let writer = writer.with_repair();
+        let csv = "backup_schema,backup_version,id,book_id,word,definition,context_sentence,context_explanation,cfi,mastery,review_count,next_review_at,review_interval_days,last_reviewed_at,last_review_rating,fsrs_stability,fsrs_difficulty,fsrs_version,created_at,updated_at,source,source_label\n\
+            lantern-vocabulary,1,quiz-1,,ephemeral,Short-lived,,,,new,0,,0,,,,,1,1600000000000,1600000000000,quiz,8/14 今日词卷\n";
+        let result = do_import_vocab_backup(
+            csv,
+            VocabImportFormat::Csv,
+            VocabImportConflictPolicy::Skip,
+            false,
+            &db,
+            &writer,
+        )
+        .unwrap();
+        assert_eq!(result.imported, 1);
+
+        let (id,confirmed,updated):(String,i64,i64)=db.reader().query_row("SELECT id,confirmed_at,updated_at FROM vocab_words WHERE source='quiz' AND book_id IS NULL",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(confirmed, 1600000000000);
+        assert!(updated > confirmed);
+        let clocks = dump_clocks(&db.reader(), &id).unwrap();
+        assert_eq!(clocks.len(), 5);
+        assert!(clocks
+            .values()
+            .all(|c| c.ts == updated && c.evidence == Evidence::Add));
+    }
+
+    #[test]
     fn set_definition_queues_large_displacement_only_with_repair_enabled() {
         use crate::sync::events::{DefinitionDisplacement::Moved, EventBody};
 
-        let original = (0..512)
+        let original = (0..3000)
             .map(|line| format!("displaced context line {line:04} with detail"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -4643,6 +4849,15 @@ mod tests {
             serde_json::from_str::<EventBody>(&serde_json::to_string(&body).unwrap()).unwrap(),
             body
         );
+        set_definition(&enabled_db, &enabled, &enabled_word.id, "another").unwrap();
+        let unchanged = parked_events(&enabled_db).pop().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<EventBody>(&unchanged).unwrap(),
+            EventBody::VocabDefinitionSet {
+                displaced_explanation: Some(crate::sync::events::DefinitionDisplacement::Unchanged),
+                ..
+            }
+        ));
     }
 
     /// The three columns a regenerated card writes, plus the LWW clock.

@@ -764,10 +764,7 @@ impl SyncWriter {
                 }
                 super::book_fields::stamp_local_event(&tx, body, ts, self.self_device())?;
                 if should_queue {
-                    // `created_at` is just bookkeeping for the outbox row's
-                    // own lifecycle; we use the same `ts` so a single command
-                    // produces a single bookkeeping timestamp. The publish ts
-                    // (`ts` column) is what flows out to peers.
+                    // Keep the outbox bookkeeping time aligned with this event’s publish stamp.
                     //
                     // Important: this branch fires whenever migration is
                     // complete, even when `log` is None. That's the
