@@ -1,4 +1,4 @@
-tables e4e4f8b8b4dd6a37619e4d2cb0c86722bdb1f8cea8fb07897463928fb08176cd
+tables 5ff1bd76601bcf77e6edcc04668a6eb8174f92199fcd812a9fa4e327ac42f92b
 events.rs is_syncable_setting: if MARKER_VISIBILITY_KEYS.contains(&key) {
 events.rs is_syncable_setting: return true;
 events.rs is_syncable_setting: }
@@ -40,6 +40,8 @@ events.rs EventBody: #[serde(rename = "book.import")]
 events.rs EventBody: BookImport(BookImportPayload),
 events.rs EventBody: #[serde(rename = "book.delete")]
 events.rs EventBody: BookDelete { id: String },
+events.rs EventBody: #[serde(rename = "book.delete.policy")]
+events.rs EventBody: BookDeletePolicy { id: String, note_policy: NotePolicy },
 events.rs EventBody: #[serde(rename = "book.asset.publish")]
 events.rs EventBody: BookAssetPublish(BookAssetPayload),
 events.rs EventBody: #[serde(rename = "book.asset.delete")]
@@ -121,6 +123,8 @@ events.rs EventBody: #[serde(rename = "note.upsert")]
 events.rs EventBody: NoteUpsert(NotePayload),
 events.rs EventBody: #[serde(rename = "note.delete")]
 events.rs EventBody: NoteDelete { id: String },
+events.rs EventBody: #[serde(rename = "note.preserve")]
+events.rs EventBody: NotePreserve(NotePreservePayload),
 events.rs EventBody: #[serde(rename = "word_mark.upsert")]
 events.rs EventBody: WordMarkUpsert(WordMarkPayload),
 events.rs EventBody: #[serde(rename = "word_mark.delete")]
@@ -295,6 +299,16 @@ events.rs NotePayload: pub selected_text: Option<String>,
 events.rs NotePayload: pub content: String,
 events.rs NotePayload: pub content_format: String,
 events.rs NotePayload: pub created_at: i64,
+events.rs PreservedValue: Note(NotePayload),
+events.rs PreservedValue: Blank(String),
+events.rs NotePolicy: Keep,
+events.rs NotePolicy: Drop,
+events.rs NotePreservePayload: pub retained_from: String,
+events.rs NotePreservePayload: pub value: PreservedValue,
+events.rs NotePreservePayload: pub updated_at: i64,
+events.rs NotePreservePayload: pub updated_by_device: String,
+events.rs NotePreservePayload: #[serde(default)]
+events.rs NotePreservePayload: pub legacy_proof: bool,
 events.rs WordMarkPayload: pub id: String,
 events.rs WordMarkPayload: pub book_id: String,
 events.rs WordMarkPayload: pub normalized_word: String,
@@ -383,6 +397,8 @@ snapshot/rows.rs SnapshotState: #[serde(default)]
 snapshot/rows.rs SnapshotState: pub vocab_review_log: BTreeMap<String, VocabReviewLogRow>,
 snapshot/rows.rs SnapshotState: #[serde(default)]
 snapshot/rows.rs SnapshotState: pub notes: BTreeMap<String, NoteRow>,
+snapshot/rows.rs SnapshotState: #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+snapshot/rows.rs SnapshotState: pub blank_positions: BTreeMap<String, BlankPositionRow>,
 snapshot/rows.rs SnapshotState: #[serde(default)]
 snapshot/rows.rs SnapshotState: pub word_mark_rules: BTreeMap<String, WordMarkRow>,
 snapshot/rows.rs SnapshotState: #[serde(default)]
@@ -536,6 +552,11 @@ snapshot/rows.rs VocabRow: pub confirmed_at: Option<i64>,
 snapshot/rows.rs VocabRow: pub created_at: i64,
 snapshot/rows.rs VocabRow: pub updated_at: i64,
 snapshot/rows.rs VocabRow: pub updated_by_device: String,
+snapshot/rows.rs BlankPositionRow: pub retained_from: String,
+snapshot/rows.rs BlankPositionRow: #[serde(default)]
+snapshot/rows.rs BlankPositionRow: pub legacy_proof: bool,
+snapshot/rows.rs BlankPositionRow: pub updated_at: i64,
+snapshot/rows.rs BlankPositionRow: pub updated_by_device: String,
 snapshot/rows.rs NoteRow: pub book_id: Option<String>,
 snapshot/rows.rs NoteRow: pub anchor_kind: String,
 snapshot/rows.rs NoteRow: pub normalized_word: Option<String>,
@@ -547,6 +568,10 @@ snapshot/rows.rs NoteRow: pub content_format: String,
 snapshot/rows.rs NoteRow: pub created_at: i64,
 snapshot/rows.rs NoteRow: pub updated_at: i64,
 snapshot/rows.rs NoteRow: pub updated_by_device: String,
+snapshot/rows.rs NoteRow: #[serde(default, skip_serializing_if = "Option::is_none")]
+snapshot/rows.rs NoteRow: pub retained_from: Option<String>,
+snapshot/rows.rs NoteRow: #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+snapshot/rows.rs NoteRow: pub legacy_proof: bool,
 snapshot/rows.rs WordMarkRow: pub book_id: String,
 snapshot/rows.rs WordMarkRow: pub normalized_word: String,
 snapshot/rows.rs WordMarkRow: pub display_word: String,
@@ -629,6 +654,8 @@ snapshot/rows.rs ChatMessageRow: #[serde(default)]
 snapshot/rows.rs ChatMessageRow: pub updated_by_device: String,
 snapshot/rows.rs TombstoneRow: pub id: String,
 snapshot/rows.rs TombstoneRow: pub ts: i64,
+snapshot/rows.rs TombstoneRow: #[serde(default, skip_serializing_if = "Option::is_none")]
+snapshot/rows.rs TombstoneRow: pub note_policy: Option<crate::sync::events::NotePolicy>,
 snapshot/rows.rs CompactReport: pub events_folded: usize,
 snapshot/rows.rs CompactReport: pub snapshot_written: bool,
 snapshot/rows.rs CompactReport: pub bytes_freed: i64,

@@ -357,6 +357,24 @@ fn validate_lookup_occurrence_mark_payload(payload: &LookupOccurrenceMarkPayload
 }
 
 pub fn validate_event(event: &Event, expected_device: &str) -> AppResult<()> {
+    validate_event_mode(event, expected_device, super::SYNC_REPAIR_ENABLED)
+}
+
+pub(super) fn retained_clock(book: &str, ts: i64, device: &str) -> AppResult<()> {
+    validate_entity_id(book)?;
+    ensure_valid_sync_timestamp(ts, "SYNC_NOTE_INVALID")?;
+    if device != "migration" {
+        validate_peer_device(device)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_event_mode(
+    event: &Event,
+    expected_device: &str,
+    repair: bool,
+) -> AppResult<()> {
+    use super::compat::{decide, Decision, ReaderVersions, Requirement};
     validate_peer_device(expected_device)?;
     if event.device != expected_device {
         return Err(AppError::Other("SYNC_EVENT_DEVICE_MISMATCH".to_string()));
@@ -365,7 +383,13 @@ pub fn validate_event(event: &Event, expected_device: &str) -> AppResult<()> {
         .id
         .parse::<ulid::Ulid>()
         .map_err(|_| AppError::Other("SYNC_EVENT_ENVELOPE_INVALID".to_string()))?;
-    if !is_supported_event_schema_version(event.v) {
+    let reserved = ReaderVersions::for_sync_repair(true).event;
+    if (!is_supported_event_schema_version(event.v) && !(repair && event.v == reserved))
+        || (matches!(
+            event.body,
+            EventBody::BookDeletePolicy { .. } | EventBody::NotePreserve(_)
+        ) && decide(Requirement::stop_below(reserved), event.v) != Decision::Apply)
+    {
         return Err(AppError::Other("SYNC_EVENT_ENVELOPE_INVALID".to_string()));
     }
     ensure_not_from_far_future(event.ts, "SYNC_EVENT_TIMESTAMP_INVALID")?;
@@ -385,7 +409,23 @@ pub fn validate_event(event: &Event, expected_device: &str) -> AppResult<()> {
                 validate_book_file_path(path)?;
             }
         }
-        EventBody::BookDelete { id } => validate_entity_id(id)?,
+        EventBody::BookDelete { id } | EventBody::BookDeletePolicy { id, .. } => {
+            validate_entity_id(id)?
+        }
+        EventBody::NotePreserve(p) => {
+            use super::events::PreservedValue;
+            retained_clock(&p.retained_from, p.updated_at, &p.updated_by_device)?;
+            match &p.value {
+                PreservedValue::Blank(id) => validate_entity_id(id)?,
+                PreservedValue::Note(n) => {
+                    validate_note_payload(n)?;
+                    ensure_valid_sync_timestamp(n.created_at, "SYNC_NOTE_INVALID")?;
+                    if n.scope != "detached" || n.location.is_some() {
+                        return Err(AppError::Other("SYNC_NOTE_INVALID".into()));
+                    }
+                }
+            }
+        }
         EventBody::BookAssetPublish(payload) => {
             if event.v < 7 {
                 return Err(AppError::Other("SYNC_BOOK_ASSET_INVALID".to_string()));

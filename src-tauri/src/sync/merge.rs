@@ -126,9 +126,54 @@ pub(super) fn missing_update_target<'a>(
 /// Fold `event` into `tx`. Idempotent — applying the same event twice is a
 /// no-op (LWW equality and `INSERT OR IGNORE` both short-circuit).
 pub fn apply_event(tx: &Transaction, event: &Event) -> AppResult<()> {
-    super::validation::validate_event(event, &event.device)?;
+    apply_event_mode(tx, event, super::SYNC_REPAIR_ENABLED)
+}
+
+pub(super) fn apply_event_mode(tx: &Transaction, event: &Event, repair: bool) -> AppResult<()> {
+    use super::events::PreservedValue;
+    use kept_notes::{Edit, Value};
+    super::validation::validate_event_mode(event, &event.device, repair)?;
     match &event.body {
         EventBody::BookImport(p) => apply_book_import(tx, event, p),
+        EventBody::BookDeletePolicy { id, note_policy } => {
+            delete_with_policy(tx, id, event.ts, Some(*note_policy))
+        }
+        EventBody::BookDelete { id } if repair => delete_with_policy(tx, id, event.ts, None),
+        EventBody::NoteDelete { id } | EventBody::BookmarkDelete { id } if repair => {
+            kept_notes::delete_note(tx, id, event.ts)
+        }
+        EventBody::BookmarkAdd(p) if repair => legacy_position(
+            tx,
+            &p.id,
+            &p.book_id,
+            &p.cfi,
+            p.label.as_deref(),
+            event.ts,
+            event.ts,
+        ),
+        EventBody::NoteUpsert(n) if repair => merge_edit(
+            tx,
+            Edit {
+                value: Value::Note(n.clone()),
+                retained_from: None,
+                legacy_proof: false,
+                updated_at: event.ts,
+                updated_by_device: event.device.clone(),
+            },
+        ),
+        EventBody::NotePreserve(p) => merge_edit(
+            tx,
+            Edit {
+                value: match &p.value {
+                    PreservedValue::Note(n) => Value::Note(n.clone()),
+                    PreservedValue::Blank(id) => Value::Blank(id.clone()),
+                },
+                retained_from: Some(p.retained_from.clone()),
+                legacy_proof: p.legacy_proof,
+                updated_at: p.updated_at,
+                updated_by_device: p.updated_by_device.clone(),
+            },
+        ),
         EventBody::BookDelete { id } => apply_book_delete(tx, event, id),
         EventBody::BookAssetPublish(p) => apply_book_asset_publish(tx, event, p),
         EventBody::BookAssetDelete { id } => apply_book_asset_delete(tx, event, id),
@@ -723,6 +768,66 @@ fn apply_book_import(tx: &Transaction, event: &Event, p: &BookImportPayload) -> 
         ],
     )?;
     Ok(())
+}
+
+pub(super) fn delete_with_policy(
+    tx: &Transaction,
+    id: &str,
+    ts: i64,
+    policy: Option<super::events::NotePolicy>,
+) -> AppResult<()> {
+    use super::events::NotePolicy;
+    use kept_notes::Policy;
+    kept_notes::delete_book(
+        tx,
+        id,
+        ts,
+        match policy {
+            None => Policy::Unknown,
+            Some(NotePolicy::Keep) => Policy::Keep,
+            Some(NotePolicy::Drop) => Policy::Drop,
+        },
+    )
+}
+
+// Never acknowledge an unresolved origin. P13 schedules durable retries.
+pub(super) fn merge_edit(tx: &Transaction, edit: kept_notes::Edit) -> AppResult<()> {
+    match kept_notes::merge(tx, edit)? {
+        kept_notes::Outcome::Done => Ok(()),
+        kept_notes::Outcome::Defer => Err(AppError::Other("SYNC_NOTE_POLICY_PENDING".into())),
+    }
+}
+
+pub(super) fn legacy_position(
+    tx: &Transaction,
+    id: &str,
+    book: &str,
+    cfi: &str,
+    label: Option<&str>,
+    created_at: i64,
+    updated_at: i64,
+) -> AppResult<()> {
+    merge_edit(
+        tx,
+        kept_notes::Edit {
+            value: kept_notes::Value::Note(NotePayload {
+                id: id.into(),
+                book_id: Some(book.into()),
+                anchor_kind: "position".into(),
+                normalized_word: None,
+                scope: "book".into(),
+                location: Some(cfi.into()),
+                selected_text: None,
+                content: label.unwrap_or_default().into(),
+                content_format: "plain_text".into(),
+                created_at,
+            }),
+            retained_from: None,
+            legacy_proof: false,
+            updated_at,
+            updated_by_device: "migration".into(),
+        },
+    )
 }
 
 fn apply_book_delete(tx: &Transaction, event: &Event, id: &str) -> AppResult<()> {

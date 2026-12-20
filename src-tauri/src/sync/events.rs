@@ -295,6 +295,8 @@ pub enum EventBody {
     BookImport(BookImportPayload),
     #[serde(rename = "book.delete")]
     BookDelete { id: String },
+    #[serde(rename = "book.delete.policy")]
+    BookDeletePolicy { id: String, note_policy: NotePolicy },
     #[serde(rename = "book.asset.publish")]
     BookAssetPublish(BookAssetPayload),
     #[serde(rename = "book.asset.delete")]
@@ -471,6 +473,8 @@ pub enum EventBody {
     NoteUpsert(NotePayload),
     #[serde(rename = "note.delete")]
     NoteDelete { id: String },
+    #[serde(rename = "note.preserve")]
+    NotePreserve(NotePreservePayload),
 
     #[serde(rename = "word_mark.upsert")]
     WordMarkUpsert(WordMarkPayload),
@@ -762,6 +766,31 @@ pub struct NotePayload {
     pub content: String,
     pub content_format: String,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PreservedValue {
+    Note(NotePayload),
+    Blank(String),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotePolicy {
+    Keep,
+    Drop,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NotePreservePayload {
+    pub retained_from: String,
+    pub value: PreservedValue,
+    pub updated_at: i64,
+    pub updated_by_device: String,
+    #[serde(default)]
+    pub legacy_proof: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
