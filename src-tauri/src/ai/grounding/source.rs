@@ -105,7 +105,7 @@ pub fn resolve_book_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
         let conn = db.reader();
         conn.query_row(
             "SELECT file_path, source_file_path, COALESCE(source_format, format),
-                    COALESCE(render_format, format), source_sha256
+                    COALESCE(render_format, format), source_sha256, source_quality
              FROM books WHERE id = ?1",
             params![book_id],
             |row| {
@@ -115,15 +115,23 @@ pub fn resolve_book_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             },
         )
         .optional()?
     };
-    let Some((file_path, source_file_path, source_format, render_format, stored_sha256)) = row
+    let Some((file_path, source_file_path, source_format, render_format, stored_sha256, quality)) =
+        row
     else {
         return Ok(BookSource::Missing);
     };
+
+    if crate::sync::SYNC_REPAIR_ENABLED
+        && (quality == "conflicting" || (quality == "provisional" && stored_sha256.is_none()))
+    {
+        return Ok(BookSource::Unsupported { stored_sha256 });
+    }
 
     let format = source_format.to_ascii_lowercase();
     if !is_readable_format(&format) {

@@ -46,6 +46,7 @@ const BOOK_PAUSE: Duration = Duration::from_millis(100);
 
 /// One run at a time, process-wide.
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static RUN_AGAIN: AtomicBool = AtomicBool::new(false);
 
 /// A book without a hash, and its own copy of its file (relative).
 struct Pending {
@@ -54,16 +55,17 @@ struct Pending {
 }
 
 /// The EPUB and PDF books without a hash, oldest first.
-fn pending(db: &Db) -> AppResult<Vec<Pending>> {
+fn pending(db: &Db, repair: bool) -> AppResult<Vec<Pending>> {
     let conn = db.reader();
     let mut statement = conn.prepare(
         "SELECT id, COALESCE(source_file_path, file_path) FROM books
-         WHERE source_sha256 IS NULL
+         WHERE (source_sha256 IS NULL
            AND LOWER(COALESCE(source_format, format)) IN ('epub', 'pdf')
-           AND LOWER(COALESCE(render_format, source_format, format)) IN ('epub', 'pdf')
+           AND LOWER(COALESCE(render_format, source_format, format)) IN ('epub', 'pdf'))
+           OR (?1 AND source_quality IN ('legacy', 'provisional'))
          ORDER BY created_at, id",
     )?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map([repair], |row| {
         Ok(Pending {
             id: row.get(0)?,
             file: row.get(1)?,
@@ -87,11 +89,12 @@ fn hash_if_here(db: &Db, book: &Pending) -> Option<String> {
 /// how many it filled in.
 pub(crate) fn run(db: &Db, pause: Duration) -> AppResult<usize> {
     let mut filled = 0;
-    for (index, book) in pending(db)?.iter().enumerate() {
+    let repair = crate::sync::SYNC_REPAIR_ENABLED;
+    for (index, book) in pending(db, repair)?.iter().enumerate() {
         if index > 0 {
             std::thread::sleep(pause);
         }
-        if crate::sync::SYNC_REPAIR_ENABLED {
+        if repair {
             filled += usize::from(repair_one(db, &book.id)?);
             continue;
         }
@@ -151,17 +154,44 @@ fn commit_hash(db: &Db, id: &str, mut seen: Observed, hash: String) -> AppResult
 /// `lib.rs`'s `setup`, unconditionally: there is nothing to spend and nothing
 /// for the reader to switch off.
 pub fn spawn_on_start(db: Db) {
+    spawn(db, STARTUP_DELAY);
+}
+
+/// Retry deferred rows after a cloud transfer makes source bytes readable.
+pub(crate) fn spawn_after_delivery(db: Db) {
+    let pending = db.reader().query_row(
+        "SELECT EXISTS(SELECT 1 FROM books
+         WHERE source_sha256 IS NULL AND source_quality IN ('legacy', 'provisional'))",
+        [],
+        |row| row.get::<_, bool>(0),
+    );
+    if !pending.unwrap_or(false) {
+        return;
+    }
+    spawn(db, Duration::ZERO);
+}
+
+fn spawn(db: Db, delay: Duration) {
     if RUNNING.swap(true, Ordering::SeqCst) {
+        RUN_AGAIN.store(true, Ordering::SeqCst);
         return;
     }
     tauri::async_runtime::spawn_blocking(move || {
-        std::thread::sleep(STARTUP_DELAY);
-        match run(&db, BOOK_PAUSE) {
-            Ok(0) => {}
-            Ok(count) => log::info!("source hashes: filled in {count} older book(s)"),
-            Err(error) => log::warn!("source hashes: run stopped: {error}"),
+        std::thread::sleep(delay);
+        loop {
+            match run(&db, BOOK_PAUSE) {
+                Ok(0) => {}
+                Ok(count) => log::info!("source hashes: filled in {count} older book(s)"),
+                Err(error) => log::warn!("source hashes: run stopped: {error}"),
+            }
+            if RUN_AGAIN.swap(false, Ordering::SeqCst) {
+                continue;
+            }
+            RUNNING.store(false, Ordering::SeqCst);
+            if !RUN_AGAIN.swap(false, Ordering::SeqCst) || RUNNING.swap(true, Ordering::SeqCst) {
+                break;
+            }
         }
-        RUNNING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -216,6 +246,35 @@ mod tests {
     }
 
     #[test]
+    fn repair_scan_retries_deferred_non_pdf_sources_only_when_requested() {
+        let (_dir, db) = setup();
+        insert_old_book(&db, "legacy-pdf", "pdf", "books/legacy.pdf");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE books SET source_quality='provisional', source_format='txt',
+                    render_format='text', source_file_path='books/deferred.txt'
+                 WHERE id='legacy-pdf'",
+                [],
+            )
+            .unwrap();
+
+        let legacy: Vec<_> = pending(&db, false)
+            .unwrap()
+            .into_iter()
+            .map(|book| book.id)
+            .collect();
+        let repair: Vec<_> = pending(&db, true)
+            .unwrap()
+            .into_iter()
+            .map(|book| book.id)
+            .collect();
+        assert!(!legacy.contains(&"legacy-pdf".to_string()));
+        assert!(repair.contains(&"legacy-pdf".to_string()));
+    }
+
+    #[test]
     fn hash_commit_rechecks_path_clock_hash_and_deletion() {
         for sql in [
             "UPDATE books SET file_path='books/other.pdf'",
@@ -248,7 +307,11 @@ mod tests {
 
     fn stored_hash(db: &Db, id: &str) -> Option<String> {
         db.reader()
-            .query_row("SELECT source_sha256 FROM books WHERE id = ?1", params![id], |row| row.get(0))
+            .query_row(
+                "SELECT source_sha256 FROM books WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
             .unwrap()
     }
 
@@ -270,7 +333,9 @@ mod tests {
         // Nothing else moves: not its place on the shelf, not a second run.
         let updated_at: i64 = db
             .reader()
-            .query_row("SELECT updated_at FROM books WHERE id = 'old'", [], |row| row.get(0))
+            .query_row("SELECT updated_at FROM books WHERE id = 'old'", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(updated_at, 7);
         assert_eq!(run(&db, Duration::ZERO).unwrap(), 0);
@@ -334,7 +399,10 @@ mod tests {
         db.conn
             .lock()
             .unwrap()
-            .execute("UPDATE books SET source_sha256 = ?1 WHERE id = 'new'", params!["ab".repeat(32)])
+            .execute(
+                "UPDATE books SET source_sha256 = ?1 WHERE id = 'new'",
+                params!["ab".repeat(32)],
+            )
             .unwrap();
 
         assert_eq!(run(&db, Duration::ZERO).unwrap(), 0);

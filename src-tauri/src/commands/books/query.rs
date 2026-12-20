@@ -108,6 +108,10 @@ fn resolve_paths(
     keyed: bool,
     listed: Option<&assets::ListedAssets>,
 ) -> AppResult<()> {
+    if keyed && source_identity_unavailable(db, &book.id)? {
+        book.available = false;
+        return Ok(());
+    }
     // A converted book (EPUB render format from a non-EPUB source) reads from
     // the local, non-synced converted artifact once preparation is `ready`.
     // The synced `file_path` still points at the source blob and is used by
@@ -170,6 +174,18 @@ fn resolve_paths(
     book.available =
         !(keyed && converted) && icloud::is_file_downloaded(std::path::Path::new(&book.file_path));
     Ok(())
+}
+
+fn source_identity_unavailable(db: &Db, book_id: &str) -> AppResult<bool> {
+    let conn = db.reader();
+    conn.query_row(
+        "SELECT source_quality='conflicting' OR
+                (source_quality='provisional' AND source_sha256 IS NULL)
+         FROM books WHERE id=?1",
+        [book_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -873,6 +889,12 @@ pub(super) fn probe_with_cache(
     watch: Option<&str>,
     keyed: bool,
 ) -> AppResult<BookAvailability> {
+    if keyed && source_identity_unavailable(db, id)? {
+        return Ok(BookAvailability {
+            status: "source_unavailable".to_string(),
+            available: false,
+        });
+    }
     let mut book = query_book(db, id)?;
     resolve_paths_with_cache(&mut book, db, app, keyed)?;
 
@@ -917,6 +939,31 @@ pub(super) fn probe_with_cache(
         }
     }
     let available = availability == icloud::FileAvailability::Available;
+    if available && keyed {
+        // A cloud placeholder can materialize after the startup backfill and
+        // preparation scans have already passed this row. Retry both from the
+        // real availability path once the bytes are readable.
+        source_hash_backfill::spawn_after_delivery(db.clone());
+        if let Some(app) = app {
+            match (
+                book.render_format.as_deref(),
+                book.preparation_state.as_str(),
+            ) {
+                (Some("text"), "pending") => {
+                    super::schedule_text_book_preparation(app.clone(), id.to_string());
+                }
+                (Some("epub"), "pending")
+                    if convert_prepare::is_conversion_book(
+                        book.render_format.as_deref(),
+                        book.source_format.as_deref(),
+                    ) =>
+                {
+                    schedule_book_conversion(app.clone(), id.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
     if available
         && keyed
         && book.preparation_state != "ready"
