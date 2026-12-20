@@ -21,18 +21,42 @@ export interface BookMeta {
 const cache = new Map<string, Promise<BookMeta | null>>();
 
 interface BookRow {
+  id: string;
   title?: string | null;
   author?: string | null;
   cover_thumb?: string | null;
   cover_data?: string | null;
 }
 
+const queued = new Map<string, { resolve: (value: BookMeta | null) => void; reject: (error: unknown) => void }>();
+let flushTimer: number | null = null;
+
+function flush(): void {
+  flushTimer = null;
+  const batch = Array.from(queued);
+  queued.clear();
+  void invoke<BookRow[]>("get_books_metadata", { ids: batch.map(([id]) => id) })
+    .then((rows) => {
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      for (const [id, { resolve }] of batch) {
+        const book = byId.get(id);
+        resolve(book ? {
+          title: book.title?.trim() ?? "",
+          author: book.author?.trim() ?? "",
+          cover: bookCoverSrc(book),
+        } : null);
+      }
+    })
+    .catch((error) => batch.forEach(([, { reject }]) => reject(error)));
+}
+
 function load(bookId: string): Promise<BookMeta | null> {
   let pending = cache.get(bookId);
   if (!pending) {
-    pending = invoke<BookRow>("get_book", { id: bookId })
-      .then((book) => ({ title: book?.title?.trim() ?? "", author: book?.author?.trim() ?? "", cover: book ? bookCoverSrc(book) : null }))
-      .catch(() => null);
+    pending = new Promise<BookMeta | null>((resolve, reject) => {
+      queued.set(bookId, { resolve, reject });
+      if (flushTimer === null) flushTimer = window.setTimeout(flush, 0);
+    }).catch(() => null);
     cache.set(bookId, pending);
   }
   return pending;

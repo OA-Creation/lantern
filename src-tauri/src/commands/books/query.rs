@@ -507,6 +507,50 @@ pub(crate) fn query_book_exists(db: &Db, id: &str) -> AppResult<bool> {
     .map_err(Into::into)
 }
 
+/// Read only the fields used by book-group headings in one query. This stays
+/// separate from `get_book`, which may schedule indexing and thumbnail work.
+pub(crate) fn query_book_heading_metadata(
+    db: &Db,
+    ids: &[String],
+) -> AppResult<Vec<BookHeadingMeta>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = std::iter::repeat_n("?", ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql =
+        format!("SELECT id, title, author, cover_path FROM books WHERE id IN ({placeholders})");
+    let conn = db.reader();
+    let mut statement = conn.prepare(&sql)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(ids.iter()))?;
+    let local_dir = db.local_data_dir().ok();
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get("id")?;
+        let cover_path: Option<String> = row.get("cover_path")?;
+        let cover_thumb = local_dir.as_deref().and_then(|dir| {
+            cover_path
+                .as_deref()
+                .filter(|path| thumbs::has_cover(Some(path)))
+                .and_then(|path| thumbs::existing(dir, &id, path))
+                .map(|path| path.to_string_lossy().into_owned())
+        });
+        result.push(BookHeadingMeta {
+            id,
+            title: row.get("title")?,
+            author: row.get("author")?,
+            cover_thumb,
+        });
+    }
+    Ok(result)
+}
+
+#[tauri::command(async)]
+pub fn get_books_metadata(ids: Vec<String>, db: State<'_, Db>) -> AppResult<Vec<BookHeadingMeta>> {
+    query_book_heading_metadata(&db, &ids)
+}
+
 const DEFAULT_PAGE_SIZE: usize = 20;
 /// Largest page `list_books` returns.
 const MAX_PAGE_SIZE: usize = 500;

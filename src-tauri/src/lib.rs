@@ -874,6 +874,7 @@ pub fn run() {
             commands::books::list_books,
             commands::books::move_book,
             commands::books::get_book,
+            commands::books::get_books_metadata,
             commands::books::get_book_counts,
             commands::books::delete_book,
             commands::books::update_reading_progress,

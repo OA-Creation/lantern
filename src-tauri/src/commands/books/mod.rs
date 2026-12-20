@@ -104,16 +104,18 @@ pub(crate) use query::query_books;
 #[doc(hidden)]
 pub use query::{
     __cmd__check_book_available, __cmd__diagnose_book_file, __cmd__get_book,
-    __cmd__get_book_counts, __cmd__list_books, __cmd__move_book,
+    __cmd__get_book_counts, __cmd__get_books_metadata, __cmd__list_books, __cmd__move_book,
     __tauri_command_name_check_book_available, __tauri_command_name_diagnose_book_file,
     __tauri_command_name_get_book, __tauri_command_name_get_book_counts,
+    __tauri_command_name_get_books_metadata,
     __tauri_command_name_list_books, __tauri_command_name_move_book,
 };
 pub use query::{
-    check_book_available, diagnose_book_file, get_book, get_book_counts, list_books, move_book,
+    check_book_available, diagnose_book_file, get_book, get_book_counts, get_books_metadata,
+    list_books, move_book,
 };
 #[allow(unused_imports)]
-pub(crate) use query::{query_book, query_book_exists, query_books_lite};
+pub(crate) use query::{query_book, query_book_exists, query_book_heading_metadata, query_books_lite};
 pub(crate) use text_prepare::load_prepared_document_for_grounding;
 #[doc(hidden)]
 pub use text_prepare::{
@@ -245,6 +247,17 @@ pub struct Book {
     /// with `full_cover` — the fallback to the old inline path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover_data: Option<String>,
+}
+
+/// Metadata needed by grouped annotation headings. Unlike `get_book`, this
+/// projection never resolves files or schedules background work.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct BookHeadingMeta {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_thumb: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]

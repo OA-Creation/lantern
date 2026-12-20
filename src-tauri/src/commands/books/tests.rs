@@ -1419,6 +1419,21 @@ fn test_get_book_returns_format() {
     assert_eq!(book.id, "b1");
 }
 
+#[test]
+fn heading_metadata_matches_get_book_fields_and_skips_missing_books() {
+    let (_dir, db) = setup();
+    insert_book(&db, "b1", "epub");
+
+    let full = query_book(&db, "b1").unwrap();
+    let rows = query_book_heading_metadata(&db, &["b1".into(), "deleted".into()]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, full.id);
+    assert_eq!(rows[0].title, full.title);
+    assert_eq!(rows[0].author, full.author);
+    assert_eq!(rows[0].cover_thumb, full.cover_thumb);
+    assert!(query_book_heading_metadata(&db, &["deleted".into()]).unwrap().is_empty());
+}
+
 fn converted_book(id: &str, state: &str) -> Book {
     Book {
         id: id.to_string(),
