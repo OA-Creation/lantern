@@ -66,16 +66,33 @@ export function buildNativeSearchSheetPayload(input: BuildNativeSearchPayloadInp
 }
 
 let lastSearchKey: string | null = null;
+let incrementalKey: string | null = null;
+let incrementalGeneration = 0;
+let incrementalHitCount = 0;
+let incrementalFirstCfi = "";
+let incrementalLastCfi = "";
+let incrementalSequence = 0;
+let incrementalControlKey: string | null = null;
+let searchQueue = Promise.resolve();
 type SearchTransport = (command: "sync_reader_search_sheet", payload: unknown) => Promise<void>;
 let transportOverride: SearchTransport | null = null;
 
-async function invokeSearch(payload: unknown): Promise<void> {
+async function invokeSearch(payload: unknown): Promise<boolean> {
   if (transportOverride) {
-    await transportOverride("sync_reader_search_sheet", payload);
-    return;
+    try {
+      await transportOverride("sync_reader_search_sheet", payload);
+      return true;
+    } catch {
+      return false;
+    }
   }
-  if (!isNativeChromeActive()) return;
-  await invokeNativeChrome<void>("sync_reader_search_sheet", { payload }).catch(() => {});
+  if (!isNativeChromeActive()) return false;
+  try {
+    await invokeNativeChrome<void>("sync_reader_search_sheet", { payload });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function syncNativeReaderSearchSheet(payload: SyncReaderSearchSheetPayload): Promise<void> {
@@ -86,9 +103,88 @@ export async function syncNativeReaderSearchSheet(payload: SyncReaderSearchSheet
   await invokeSearch(payload);
 }
 
+/** Sends search controls independently and each newly available result range once. */
+export function syncNativeReaderSearchUpdate(
+  payload: SyncReaderSearchSheetPayload,
+  queryScopeKey: string,
+  groupCount: number,
+): Promise<void> {
+  if (!transportOverride && !isNativeChromeActive()) return Promise.resolve();
+  const key = `${payload.open ? "open" : "closed"}\u0000${queryScopeKey}`;
+  const reset = key !== incrementalKey || payload.hits.length < incrementalHitCount
+    || (incrementalHitCount > 0 && (
+      payload.hits[0]?.cfi !== incrementalFirstCfi
+      || payload.hits[incrementalHitCount - 1]?.cfi !== incrementalLastCfi
+    ));
+  if (reset) {
+    incrementalKey = key;
+    incrementalGeneration += 1;
+    incrementalHitCount = 0;
+    incrementalFirstCfi = "";
+    incrementalLastCfi = "";
+    incrementalSequence = 0;
+    incrementalControlKey = null;
+  }
+  const generation = incrementalGeneration;
+  const control = { ...payload } as Record<string, unknown>;
+  delete control.hits;
+  const controlKey = JSON.stringify(control);
+  const operations: unknown[] = [];
+  if (reset) {
+    operations.push({ ...control, generation, sequence: groupCount, operation: "reset", hits: payload.hits });
+    incrementalHitCount = payload.hits.length;
+    incrementalFirstCfi = payload.hits[0]?.cfi ?? "";
+    incrementalLastCfi = payload.hits[payload.hits.length - 1]?.cfi ?? "";
+    incrementalSequence = groupCount;
+    incrementalControlKey = controlKey;
+  } else {
+    if (payload.hits.length > incrementalHitCount) {
+      const baseSequence = incrementalSequence;
+      operations.push({
+        generation,
+        baseSequence,
+        sequence: groupCount,
+        operation: "append",
+        open: true,
+        hits: payload.hits.slice(incrementalHitCount),
+      });
+      incrementalHitCount = payload.hits.length;
+      incrementalLastCfi = payload.hits[payload.hits.length - 1]?.cfi ?? "";
+      incrementalSequence = groupCount;
+    }
+    if (controlKey !== incrementalControlKey) {
+      operations.push({ ...control, generation, operation: "control" });
+      incrementalControlKey = controlKey;
+    }
+  }
+  for (const operation of operations) {
+    searchQueue = searchQueue.then(async () => {
+      if (incrementalKey !== key || incrementalGeneration !== generation) return;
+      if (!await invokeSearch(operation)) {
+        incrementalKey = null;
+        incrementalHitCount = 0;
+        incrementalFirstCfi = "";
+        incrementalLastCfi = "";
+        incrementalSequence = 0;
+        incrementalControlKey = null;
+      }
+    }).catch(() => {
+      incrementalKey = null;
+      incrementalHitCount = 0;
+      incrementalFirstCfi = "";
+      incrementalLastCfi = "";
+      incrementalSequence = 0;
+      incrementalControlKey = null;
+    });
+  }
+  return searchQueue;
+}
+
 export function closeNativeReaderSearchSheetImmediate(): void {
   if (!transportOverride && !isNativeChromeActive()) return;
   lastSearchKey = null;
+  incrementalKey = null;
+  incrementalControlKey = null;
   void invokeSearch({ open: false });
 }
 
@@ -105,5 +201,13 @@ export const __nativeReaderSearchTestHooks = {
   reset() {
     transportOverride = null;
     lastSearchKey = null;
+    incrementalKey = null;
+    incrementalGeneration = 0;
+    incrementalHitCount = 0;
+    incrementalFirstCfi = "";
+    incrementalLastCfi = "";
+    incrementalSequence = 0;
+    incrementalControlKey = null;
+    searchQueue = Promise.resolve();
   },
 };

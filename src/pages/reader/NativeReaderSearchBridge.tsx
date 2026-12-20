@@ -9,7 +9,7 @@ import { useDictionary } from "../../hooks/useDictionary";
 import {
   buildNativeSearchSheetPayload,
   subscribeNativeReaderSearchAction,
-  syncNativeReaderSearchSheet,
+  syncNativeReaderSearchUpdate,
 } from "../../services/native-ios-chrome/reader-search.ts";
 import { logIgnoredError } from "../../utils/logIgnoredError";
 import {
@@ -171,7 +171,7 @@ export const NativeReaderSearchBridge = memo(function NativeReaderSearchBridge({
         ? t("reader.search.progress", { percent: Math.round((searchProgress ?? 0) * 100) })
         : t("reader.search.resultCount", { count: resultCount })
       : "";
-    void syncNativeReaderSearchSheet(buildNativeSearchSheetPayload({
+    const payload = buildNativeSearchSheetPayload({
       open,
       focusToken,
       query,
@@ -189,7 +189,8 @@ export const NativeReaderSearchBridge = memo(function NativeReaderSearchBridge({
       emptyText: t("reader.search.empty"),
       noResultsText: t("reader.search.noResults", { query: activeQuery || query }),
       groups: displayGroups,
-    }));
+    });
+    void syncNativeReaderSearchUpdate(payload, `${activeQuery}\u0000${scope}`, displayGroups.length);
   }, [activeCfi, activeQuery, displayGroups, effectiveSearching, focusToken, hasQuery, open, query, resultCount, scope, searchProgress, t]);
 
   return null;
