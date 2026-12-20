@@ -127,7 +127,7 @@ fn run_with_delivery(
     Ok(filled)
 }
 
-/// Also called for provisional text and conversion jobs after file delivery.
+/// A replacement needs independent source evidence, even after file delivery.
 pub(super) fn repair_one(db: &Db, id: &str) -> AppResult<bool> {
     let Some(seen) = book_source::load(&db.reader(), id)? else {
         return Ok(false);
@@ -137,7 +137,7 @@ pub(super) fn repair_one(db: &Db, id: &str) -> AppResult<bool> {
 
 pub(super) fn repair_observed(db: &Db, id: &str, seen: Observed) -> AppResult<bool> {
     let source = &seen.source;
-    if !matches!(seen.quality.as_str(), "legacy" | "provisional")
+    if seen.quality != "legacy"
         || source.source_sha256.is_some()
         || source.validate_replacement().is_err()
     {
@@ -168,6 +168,9 @@ fn commit_hash(db: &Db, id: &str, mut seen: Observed, hash: String) -> AppResult
             [id],
         )?;
         tx.commit()?;
+        return Ok(false);
+    }
+    if seen.quality != "legacy" {
         return Ok(false);
     }
     seen.source.source_sha256 = Some(hash);
@@ -203,6 +206,25 @@ pub fn spawn_on_start(db: Db, app: tauri::AppHandle) {
         }
         RUNNING.store(false, Ordering::SeqCst);
     });
+}
+
+#[cfg(test)]
+pub(super) fn apply_authority(
+    db: &Db,
+    id: &str,
+    bytes: &[u8],
+) -> crate::sync::book_fields::FieldClock {
+    use sha2::{Digest, Sha256};
+    let mut seen = book_source::load(&db.reader(), id).unwrap().unwrap();
+    seen.clock.updated_at += 1;
+    seen.source.source_sha256 = Some(format!("{:x}", Sha256::digest(bytes)));
+    let mut conn = db.conn.lock().unwrap();
+    let tx = conn.transaction().unwrap();
+    assert!(
+        book_source::apply(&tx, id, &seen.clock, Evidence::Authoritative(seen.source)).unwrap()
+    );
+    tx.commit().unwrap();
+    seen.clock
 }
 
 #[cfg(test)]
@@ -246,7 +268,8 @@ mod tests {
             assert_eq!(stored_hash(&db, "b"), None);
             assert!(!repair_one(&db, "b").unwrap());
             let new = put(&dir, "books/new.pdf", b"new");
-            assert!(repair_one(&db, "b").unwrap());
+            assert!(!repair_one(&db, "b").unwrap());
+            let clock = apply_authority(&db, "b", b"new");
             let row = book_source::load(&db.reader(), "b").unwrap().unwrap();
             assert_eq!(row.source.source_sha256, Some(source_sha256(&new).unwrap()));
             assert_eq!(row.source.source_file_path, "books/new.pdf");
@@ -299,14 +322,34 @@ mod tests {
             )
             .unwrap();
         let hash = source_sha256(&put(&dir, "books/arrived.mobi", b"source")).unwrap();
-        let count = run_with_delivery(&db, Duration::ZERO, true, |id| {
+        let check = |id: &str| {
             assert_eq!(id, "arrived");
             let book = crate::commands::books::query_book(&db, id).unwrap();
             assert_eq!(book.source_sha256.as_ref(), Some(&hash));
             assert_eq!(book.preparation_state, "pending");
-        })
+        };
+        assert_eq!(
+            run_with_delivery(&db, Duration::ZERO, true, |_| panic!()).unwrap(),
+            0
+        );
+        apply_authority(&db, "arrived", b"source");
+        let count = std::cell::Cell::new(0);
+        let id = "arrived";
+        crate::commands::books::query::probe_delivery(
+            &db,
+            id,
+            (None, None),
+            crate::commands::books::query::Probe::Read,
+            true,
+            |_| panic!(),
+            |render| {
+                assert_eq!(render, "epub");
+                check(id);
+                count.set(count.get() + 1);
+            },
+        )
         .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count.get(), 1);
         assert!(stored_hash(&db, "absent").is_none());
     }
 

@@ -160,7 +160,21 @@ fn resolve_paths(
         let path = match listed {
             Some(assets) => resolver::listed_pdf_path(&data_dir, book, assets)?,
             None => {
-                resolver::resolve_active_asset(&db.reader(), &data_dir, &book.id)?.absolute_path
+                let resolved = resolver::resolve_active_asset(&db.reader(), &data_dir, &book.id)?;
+                if !keyed
+                    || resolved.asset.as_ref().is_some_and(|asset| {
+                        Some(&asset.source_sha256) == book.source_sha256.as_ref()
+                            && icloud::file_readability(&resolved.absolute_path)
+                                == icloud::FileAvailability::Available
+                            && source_sha256(&resolved.absolute_path)
+                                .is_ok_and(|hash| hash == asset.content_sha256)
+                    })
+                {
+                    resolved.absolute_path
+                } else {
+                    // The caller verifies the original against the book hash.
+                    db.resolve_path(&book.file_path)?
+                }
             }
         };
         book.file_path = path.to_string_lossy().to_string();
@@ -189,7 +203,7 @@ fn resolve_paths(
 pub(super) fn source_identity_unavailable(db: &Db, book_id: &str) -> AppResult<bool> {
     let conn = db.reader();
     conn.query_row(
-        "SELECT source_quality='conflicting' OR
+        "SELECT source_quality IN ('conflicting', 'provisional') OR
                 source_sha256 IS NULL
          FROM books WHERE id=?1",
         [book_id],
@@ -1021,6 +1035,12 @@ pub(super) fn probe_delivery(
     let available = availability == icloud::FileAvailability::Available;
     if available && keyed {
         if let Some(seen) = observed {
+            if seen.quality == "provisional" {
+                return Ok(BookAvailability {
+                    status: icloud::FileAvailability::Missing.as_str().into(),
+                    available: false,
+                });
+            }
             if !source_hash_backfill::repair_observed(db, id, seen)? {
                 return Ok(unavailable());
             }

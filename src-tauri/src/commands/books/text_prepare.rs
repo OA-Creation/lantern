@@ -796,6 +796,11 @@ mod tests {
             let mut book = query_book(&db, id).unwrap();
             query::resolve_paths_with_cache(&mut book, &db, None, true).unwrap();
             assert!(!book.available);
+            crate::commands::books::source_hash_backfill::apply_authority(
+                &db,
+                id,
+                b"The new edition",
+            );
             let result = query::probe_delivery(
                 &db,
                 id,

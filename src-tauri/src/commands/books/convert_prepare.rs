@@ -1512,6 +1512,7 @@ mod tests {
         assert!(events.lock().unwrap().is_empty());
         assert_eq!(book_prep_state(&db, id).0, "pending");
         assert!(query_book(&db, id).unwrap().source_sha256.is_none());
+        crate::commands::books::source_hash_backfill::apply_authority(&db, id, b"source-drive");
         let result = query::probe_delivery(
             &db,
             id,
