@@ -4,7 +4,9 @@ use tauri::State;
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::sync::events::{normalize_learning_term, EventBody, NotePayload, NotePreservePayload, PreservedValue};
+use crate::sync::events::{
+    normalize_learning_term, EventBody, NotePayload, NotePreservePayload, PreservedValue,
+};
 use crate::sync::merge::{self, entity};
 use crate::sync::validation::{validate_entity_id, validate_note_fields};
 use crate::sync::writer::SyncWriter;
@@ -163,7 +165,7 @@ pub(crate) fn save_note_inner(
             content_format: content_format.clone(),
             created_at,
         };
-        if crate::sync::SYNC_REPAIR_ENABLED {
+        if sync.repair_enabled() {
             if let Some(retained_from) = retained_from {
                 events.push(EventBody::NotePreserve(NotePreservePayload {
                     retained_from,

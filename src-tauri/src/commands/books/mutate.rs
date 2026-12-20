@@ -222,6 +222,7 @@ pub(crate) fn do_delete_book_with_note_policy(
     db: &Db,
     sync: &SyncWriter,
 ) -> AppResult<Vec<String>> {
+    let repair = sync.repair_enabled();
     crate::sync::validation::validate_entity_id(id)?;
     let (file_path, source_file_path, cover_path): (String, Option<String>, Option<String>) = {
         let conn = db.conn.lock().map_err(|e| AppError::Other(e.to_string()))?;
@@ -235,14 +236,21 @@ pub(crate) fn do_delete_book_with_note_policy(
     let device = sync.self_device().to_string();
     let asset_paths: Vec<String> = {
         let conn = db.conn.lock().map_err(|e| AppError::Other(e.to_string()))?;
-        let mut statement = conn.prepare("SELECT relative_path FROM book_assets WHERE book_id = ?1")?;
+        let mut statement =
+            conn.prepare("SELECT relative_path FROM book_assets WHERE book_id = ?1")?;
         let paths = statement
             .query_map(params![id], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
         paths
     };
     sync.with_tx_now(db, |tx, now, events| {
-        if crate::sync::SYNC_REPAIR_ENABLED && preserve_book_notes {
+        if repair {
+            events.push(EventBody::BookDeletePolicy {
+                id: id.to_string(),
+                note_policy: if preserve_book_notes { NotePolicy::Keep } else { NotePolicy::Drop },
+            });
+        }
+        if repair && preserve_book_notes {
             let mut statement = tx.prepare(
                 "SELECT id, anchor_kind, normalized_word, selected_text, content,
                         content_format, created_at, updated_at, updated_by_device
@@ -363,12 +371,15 @@ pub(crate) fn do_delete_book_with_note_policy(
         // materialize as orphans on this device or in its next snapshot.
         merge::cascade_delete(tx, entity::BOOK, id, now)?;
         merge::insert_tombstone(tx, entity::BOOK, id, now)?;
-        if crate::sync::SYNC_REPAIR_ENABLED {
-            events.push(EventBody::BookDeletePolicy {
-                id: id.to_string(),
-                note_policy: if preserve_book_notes { NotePolicy::Keep } else { NotePolicy::Drop },
-            });
-        } else {
+        if repair {
+            tx.execute(
+                "UPDATE _tombstones SET note_policy = ?2
+                 WHERE entity = 'book' AND id = ?1
+                   AND (note_policy IS NULL OR ?2 = 'drop')",
+                params![id, if preserve_book_notes { "keep" } else { "drop" }],
+            )?;
+        }
+        if !repair {
             events.push(EventBody::BookDelete { id: id.to_string() });
         }
         Ok(())
@@ -419,7 +430,8 @@ pub fn delete_book<R: tauri::Runtime>(
     local_dir: State<'_, LocalDir>,
     app: tauri::AppHandle<R>,
 ) -> AppResult<()> {
-    let removed = do_delete_book_with_note_policy(&id, preserve_notes.unwrap_or(false), &db, &sync)?;
+    let removed =
+        do_delete_book_with_note_policy(&id, preserve_notes.unwrap_or(false), &db, &sync)?;
     crate::commands::remote_sync::queue_deleted_blobs(&app, removed);
     let prepared_path = prepared_document_path(&local_dir.0, &id);
     let _ = fs::remove_file(&prepared_path);
@@ -1267,18 +1279,30 @@ mod stamp_order_tests {
             .unwrap()
         };
         let (local_status, local_progress): (String, i32) = conn
-            .query_row("SELECT status, progress FROM books WHERE id = 'b1'", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            .query_row(
+                "SELECT status, progress FROM books WHERE id = 'b1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .unwrap();
         // Every status write publishes, so the newest event is the local row.
-        assert_eq!(clock("status"), status_ts, "local status clock is not the newest event's");
+        assert_eq!(
+            clock("status"),
+            status_ts,
+            "local status clock is not the newest event's"
+        );
         assert_eq!(local_status, status, "status differs from the event replay");
         // Progress saves are throttled: a later unpublished save may be newer
         // locally, but the local row may never be older than a published one.
-        assert!(clock("progress") >= progress_ts, "a published progress is newer than the local row");
+        assert!(
+            clock("progress") >= progress_ts,
+            "a published progress is newer than the local row"
+        );
         if clock("progress") == progress_ts {
-            assert_eq!(local_progress, progress, "progress differs from the event replay");
+            assert_eq!(
+                local_progress, progress,
+                "progress differs from the event replay"
+            );
         }
     }
 }

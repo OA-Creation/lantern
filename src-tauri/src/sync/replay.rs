@@ -205,6 +205,7 @@ pub struct ReplayEngine {
     /// Versions this engine reads at. Always `ReaderVersions::CURRENT` outside
     /// tests, which lower it to play an older build.
     reader: ReaderVersions,
+    repair: bool,
     /// Most snapshot rows one Phase B write transaction carries. Always
     /// `REPLAY_BATCH_EVENTS` outside tests, which lower it to cut a small
     /// snapshot into many chunks.
@@ -226,6 +227,7 @@ impl ReplayEngine {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             available_fonts: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             reader: ReaderVersions::CURRENT,
+            repair: super::SYNC_REPAIR_ENABLED,
             snapshot_chunk_rows: REPLAY_BATCH_EVENTS,
             #[cfg(test)]
             snapshot_chunk_budget: REPLAY_BATCH_BUDGET,
@@ -448,8 +450,9 @@ impl ReplayEngine {
         // large peer file does not stall any concurrent UI writes
         // behind the watcher tick. The PRAGMA wrap also lives inside
         // `apply_in_tx` so any error path still restores FK = ON.
-        let (snapshots_applied, events_applied) =
-            self.apply_in_tx(db, &peers, &reread, app_handle).inspect_err(|e| {
+        let (snapshots_applied, events_applied) = self
+            .apply_in_tx(db, &peers, &reread, app_handle)
+            .inspect_err(|e| {
                 ::log::error!("sync: batch apply failed: {e}");
             })?;
 
@@ -732,7 +735,12 @@ impl ReplayEngine {
                 ordered
                     && match item {
                         LogItem::Event(event) => {
-                            super::validation::validate_event(event, device).is_ok()
+                            let result = if self.repair {
+                                super::validation::validate_event_mode(event, device, true)
+                            } else {
+                                super::validation::validate_event(event, device)
+                            };
+                            result.is_ok()
                         }
                         LogItem::Skipped {
                             id, device: from, ..
@@ -761,7 +769,9 @@ impl ReplayEngine {
                     }
                 }
                 SnapshotRun::Cancelled => {
-                    ::log::info!("sync: tick cancelled while applying the snapshot of peer {device}");
+                    ::log::info!(
+                        "sync: tick cancelled while applying the snapshot of peer {device}"
+                    );
                     held_back.insert(device.clone(), Some(snap.id.clone()));
                 }
                 SnapshotRun::Failed(e) => {
@@ -894,7 +904,7 @@ impl ReplayEngine {
                     continue;
                 }
                 let outcome = match ev {
-                    LogItem::Event(event) => apply_event_in_savepoint(&tx, event),
+                    LogItem::Event(event) => apply_event_in_savepoint_mode(&tx, event, self.repair),
                     LogItem::Skipped { id, device, .. } => {
                         skip_event_in_savepoint(&tx, device, id, self.reader.event)
                     }
@@ -1200,7 +1210,16 @@ enum EventFailure {
 
 /// Apply one event and bump its peer's watermark inside a savepoint of `tx`,
 /// so a failure undoes exactly this event and nothing before it.
+#[cfg(test)]
 fn apply_event_in_savepoint(tx: &rusqlite::Transaction, ev: &Event) -> Result<(), EventFailure> {
+    apply_event_in_savepoint_mode(tx, ev, crate::sync::SYNC_REPAIR_ENABLED)
+}
+
+fn apply_event_in_savepoint_mode(
+    tx: &rusqlite::Transaction,
+    ev: &Event,
+    repair: bool,
+) -> Result<(), EventFailure> {
     tx.execute_batch("SAVEPOINT replay_event")
         .map_err(|e| EventFailure::Batch(e.into()))?;
     // Phase A validated this log. Persist an unresolved edit in the same
@@ -1222,7 +1241,7 @@ fn apply_event_in_savepoint(tx: &rusqlite::Transaction, ev: &Event) -> Result<()
                         merge::superseding_field(&ev.body), crate::time::now_ms()],
             )?;
         } else {
-            merge::apply_event(tx, ev)?;
+            merge::apply_event_mode(tx, ev, repair)?;
         }
         bump_event_watermark(tx, &ev.device, &ev.id)
     })();
@@ -1416,7 +1435,6 @@ fn record_snapshot_problems(db: &Db, problems: &[(String, Option<&'static str>)]
     Ok(())
 }
 
-
 // ---------------------------------------------------------------------------
 // Watermark + outbox SQL.
 // ---------------------------------------------------------------------------
@@ -1578,15 +1596,17 @@ fn flush_one_outbox_batch(db: &Db, log: &EventLog) -> AppResult<OutboxBatch> {
 }
 
 #[cfg(test)]
-fn flush_one_outbox_batch_for_repair(db: &Db, log: &EventLog) -> AppResult<OutboxBatch> {
-    flush_one_outbox_batch_mode(db, log, true)
+fn flush_outbox_for_repair(db: &Db, log: &EventLog) -> AppResult<usize> {
+    let mut published = 0;
+    loop {
+        match flush_one_outbox_batch_mode(db, log, true)? {
+            OutboxBatch::Done => return Ok(published),
+            OutboxBatch::Drained(n) => published += n,
+        }
+    }
 }
 
-fn flush_one_outbox_batch_mode(
-    db: &Db,
-    log: &EventLog,
-    repair: bool,
-) -> AppResult<OutboxBatch> {
+fn flush_one_outbox_batch_mode(db: &Db, log: &EventLog, repair: bool) -> AppResult<OutboxBatch> {
     let pending = {
         let conn = db
             .conn
@@ -1601,9 +1621,11 @@ fn flush_one_outbox_batch_mode(
     // Rows taken this round: published ones plus retired oversized ones.
     // A row that would push the batch past the byte cap is left for the
     // next round, along with everything after it.
-    let mut taken = 0;
+    let mut taken_ids = Vec::new();
     let mut batch: Vec<(EventBody, i64)> = Vec::with_capacity(pending.len());
     let mut batch_bytes = 0_u64;
+    let mut blocked_notes = HashSet::new();
+    let mut blocked_books = HashSet::new();
     for row in &pending {
         // Deserialize before any I/O so a malformed row fails the flush
         // without writing. Per-event timestamps come from the outbox row.
@@ -1616,17 +1638,42 @@ fn flush_one_outbox_batch_mode(
         let line_len = log.line_len(&body, row.ts)?;
         if line_len > super::log::MAX_LOG_LINE_BYTES {
             if repair && matches!(body, EventBody::NotePreserve(_)) {
-                return Err(AppError::Other(format!(
-                    "SYNC_EVENT_TOO_LARGE: preserved note {} serialises to {line_len} bytes, over the {}-byte log line limit",
-                    row.id, super::log::MAX_LOG_LINE_BYTES
-                )));
+                if let EventBody::NotePreserve(preserve) = &body {
+                    let note_id = match &preserve.value {
+                        super::events::PreservedValue::Note(note) => note.id.clone(),
+                        super::events::PreservedValue::Blank(id) => id.clone(),
+                    };
+                    blocked_notes.insert(note_id);
+                    blocked_books.insert(preserve.retained_from.clone());
+                }
+                let mut health = log.compaction_health();
+                health.upload_paused = true;
+                health.refused_snapshot_bytes = Some(line_len as u64);
+                ::log::error!(
+                    "sync: upload paused for oversized preserved note; snapshot recovery required ({line_len} bytes)"
+                );
+                continue;
             }
             ::log::warn!(
                 "sync: dropping outbox row {} (SYNC_EVENT_TOO_LARGE: {line_len} bytes, over the {}-byte log line limit)",
                 row.id,
                 super::log::MAX_LOG_LINE_BYTES,
             );
-            taken += 1;
+            taken_ids.push(row.id.clone());
+            continue;
+        }
+        let blocked = match &body {
+            EventBody::NotePreserve(preserve) => {
+                let id = match &preserve.value {
+                    super::events::PreservedValue::Note(note) => &note.id,
+                    super::events::PreservedValue::Blank(id) => id,
+                };
+                blocked_notes.contains(id) || blocked_books.contains(&preserve.retained_from)
+            }
+            EventBody::BookDeletePolicy { id, .. } => blocked_books.contains(id),
+            _ => false,
+        };
+        if blocked {
             continue;
         }
         let line_len = line_len as u64;
@@ -1635,10 +1682,11 @@ fn flush_one_outbox_batch_mode(
         }
         batch_bytes += line_len;
         batch.push((body, row.ts));
-        taken += 1;
+        taken_ids.push(row.id.clone());
     }
 
     let mut published = 0;
+    let had_batch = !batch.is_empty();
     if !batch.is_empty() {
         // Logged by `make_room_for_append` when it refuses.
         if !snapshot::make_room_for_append(log, db, batch_bytes, batch.len())? {
@@ -1651,16 +1699,17 @@ fn flush_one_outbox_batch_mode(
 
     // The append succeeded, so every taken row is either in the log or
     // retired as unpublishable; deleting them prevents a re-publish.
+    if !had_batch && taken_ids.is_empty() {
+        return Ok(OutboxBatch::Done);
+    }
+
     let conn = db
         .conn
         .lock()
         .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
     let tx = conn.unchecked_transaction()?;
-    for row in &pending[..taken] {
-        tx.execute(
-            "DELETE FROM _pending_publish WHERE id = ?1",
-            params![row.id],
-        )?;
+    for id in &taken_ids {
+        tx.execute("DELETE FROM _pending_publish WHERE id = ?1", params![id])?;
     }
     tx.commit()?;
     drop(conn);
@@ -1928,11 +1977,9 @@ fn reconcile_book_assets_matching(
                     continue;
                 } else {
                     match file_sha256(&path) {
-                        Ok(actual) if actual.eq_ignore_ascii_case(&asset.content_sha256) => (
-                            "available_verified",
-                            Some(crate::time::now_ms()),
-                            None,
-                        ),
+                        Ok(actual) if actual.eq_ignore_ascii_case(&asset.content_sha256) => {
+                            ("available_verified", Some(crate::time::now_ms()), None)
+                        }
                         Ok(_) => ("corrupt", None, Some("SYNC_BOOK_ASSET_HASH_MISMATCH")),
                         Err(_) => ("corrupt", None, Some("SYNC_BOOK_ASSET_READ_FAILED")),
                     }
@@ -2338,17 +2385,29 @@ mod tests {
     fn oversized_preserved_note_stays_durable_for_repair_retry() {
         let env = setup("self");
         push_outbox_row(&env, 1_000, &oversized_preserved_note("n-big"));
+        push_outbox_row(&env, 1_100, &import("unrelated"));
 
-        let result = flush_one_outbox_batch_for_repair(&env.db, &env.engine.own_log);
-        assert!(matches!(result, Err(ref error) if error.to_string().contains("SYNC_EVENT_TOO_LARGE")));
-        assert_eq!(env.engine.own_log.read_all().unwrap().len(), 0);
+        let result = flush_outbox_for_repair(&env.db, &env.engine.own_log);
+        assert_eq!(result.unwrap(), 1, "unrelated events continue draining");
+        assert!(env
+            .engine
+            .own_log
+            .read_all()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(&event.body, EventBody::BookImport(payload) if payload.id == "unrelated")));
         assert_eq!(
             env.conn()
-                .query_row("SELECT COUNT(*) FROM _pending_publish", [], |r| r.get::<_, i64>(0))
+                .query_row("SELECT COUNT(*) FROM _pending_publish", [], |r| r
+                    .get::<_, i64>(0))
                 .unwrap(),
             1,
             "repair must retain the preserved note for a durable fallback"
         );
+        assert!(matches!(
+            snapshot::upload_pause(&env.engine.own_log),
+            Some(snapshot::UploadPause::SnapshotTooLarge { .. })
+        ));
     }
 
     /// An oversized row must not wedge the outbox: it is retired on its own
@@ -2487,7 +2546,10 @@ mod tests {
         };
         assert_eq!(
             SyncApplied::of(&snapshot_only),
-            Some(SyncApplied { snapshots: 1, events: 0 })
+            Some(SyncApplied {
+                snapshots: 1,
+                events: 0
+            })
         );
     }
 
@@ -2514,7 +2576,11 @@ mod tests {
         emit_sync_applied(app.handle(), &second);
 
         let payloads = seen.lock().unwrap().clone();
-        assert_eq!(payloads.len(), 1, "only the tick that applied rows: {payloads:?}");
+        assert_eq!(
+            payloads.len(),
+            1,
+            "only the tick that applied rows: {payloads:?}"
+        );
         let value: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
         assert_eq!(value, serde_json::json!({ "snapshots": 0, "events": 1 }));
     }
@@ -2696,7 +2762,9 @@ mod tests {
 
     fn highlight_ids(env: &Env) -> Vec<String> {
         let conn = env.conn();
-        let mut stmt = conn.prepare("SELECT id FROM highlights ORDER BY id").unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM highlights ORDER BY id")
+            .unwrap();
         stmt.query_map([], |r| r.get(0))
             .unwrap()
             .map(|r| r.unwrap())
@@ -2845,7 +2913,10 @@ mod tests {
         assert!(highlight_ids(&env).is_empty());
         assert_eq!(book_count(&env), 0, "the log waits");
         assert_eq!(read_last_event_id(&env.conn(), "peer-A").unwrap(), None);
-        assert_eq!(snapshot_problem(&env, "peer-A").as_deref(), Some(SNAPSHOT_WAITING));
+        assert_eq!(
+            snapshot_problem(&env, "peer-A").as_deref(),
+            Some(SNAPSHOT_WAITING)
+        );
 
         fs::remove_file(&placeholder).unwrap();
         snap.write_atomic(&real).unwrap();
@@ -2863,11 +2934,7 @@ mod tests {
         let (snap, _) = write_compacted_peer(&env.shared, "peer-A");
         let real = env.shared.join("logs/peer-A.snapshot.json");
         fs::write(&real, b"{not valid json").unwrap();
-        write_peer_log(
-            &env.shared,
-            "peer-B",
-            &[ev(1_300, "peer-B", import("b2"))],
-        );
+        write_peer_log(&env.shared, "peer-B", &[ev(1_300, "peer-B", import("b2"))]);
 
         env.engine.tick(&env.db).unwrap();
         assert!(highlight_ids(&env).is_empty());
@@ -2877,7 +2944,9 @@ mod tests {
         );
         let books: i64 = env
             .conn()
-            .query_row("SELECT COUNT(*) FROM books WHERE id = 'b2'", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM books WHERE id = 'b2'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(books, 1, "other peers carry on");
 
@@ -2961,7 +3030,11 @@ mod tests {
         write_peer_log(&env.shared, "peer-A", &tail);
         env.engine.tick(&env.db).unwrap();
         assert_eq!(book_count(&env), 3, "the live change came in");
-        assert_eq!(snapshot_problem(&env, "peer-A"), None, "nothing waits on it");
+        assert_eq!(
+            snapshot_problem(&env, "peer-A"),
+            None,
+            "nothing waits on it"
+        );
     }
 
     /// A refused snapshot keeps the time its problem started across ticks.
@@ -3029,7 +3102,10 @@ mod tests {
             tx.commit().unwrap();
         }
         env.engine.tick(&env.db).unwrap();
-        assert!(highlight_ids(&env).is_empty(), "without the re-read it stays lost");
+        assert!(
+            highlight_ids(&env).is_empty(),
+            "without the re-read it stays lost"
+        );
 
         env.conn()
             .execute("UPDATE _replay_state SET reread_pending = 1", [])
@@ -3384,7 +3460,10 @@ mod tests {
         progress.due(0, at(0));
         assert!(!progress.due(500, at(50)));
         assert!(!progress.due(731, at(90)));
-        assert!(progress.unsent(731), "a tick ending between sends still sends its last count");
+        assert!(
+            progress.unsent(731),
+            "a tick ending between sends still sends its last count"
+        );
     }
 
     /// A marked peer whose snapshot is there but cannot be read, or is
@@ -4821,7 +4900,12 @@ mod tests {
             book_id: book_id.map(str::to_string),
             anchor_kind: "selection".into(),
             normalized_word: None,
-            scope: if book_id.is_some() { "book" } else { "detached" }.into(),
+            scope: if book_id.is_some() {
+                "book"
+            } else {
+                "detached"
+            }
+            .into(),
             location: book_id.map(|_| "cfi".into()),
             selected_text: Some("quote".into()),
             content: content.into(),
@@ -4844,7 +4928,14 @@ mod tests {
     }
 
     fn policy_event(book: &str, policy: NotePolicy, ts: i64, device: &str) -> Event {
-        ev(ts, device, EventBody::BookDeletePolicy { id: book.into(), note_policy: policy })
+        ev(
+            ts,
+            device,
+            EventBody::BookDeletePolicy {
+                id: book.into(),
+                note_policy: policy,
+            },
+        )
     }
 
     #[test]
@@ -4994,17 +5085,95 @@ mod tests {
 
     #[test]
     fn audit_b02_preserve_keeps_newer_offline_note() {
-        let env = setup("dev-a");
-        apply_repair_event(&env, ev(1, "dev-a", import("b1")));
-        apply_repair_event(&env, ev(10, "dev-a", note_event("n1", Some("b1"), "old\nline")));
-        apply_repair_event(&env, policy_event("b1", NotePolicy::Keep, 20, "dev-a"));
-        apply_repair_event(&env, ev(30, "dev-b", preserve_event("n1", "b1", "latest", 30, "dev-b")));
+        use crate::commands::{books::do_delete_book_with_note_policy, notes::save_note_inner};
 
-        let row: (String, i64, String, Option<String>) = env.conn().query_row(
-            "SELECT content, updated_at, updated_by_device, retained_from FROM notes WHERE id='n1'",
-            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ).unwrap();
-        assert_eq!(row, ("latest".into(), 30, "dev-b".into(), Some("b1".into())));
+        let mut a = setup("dev-a");
+        a.engine = a
+            .engine
+            .reading_at(crate::sync::compat::ReaderVersions::for_sync_repair(true));
+        let mut b = device_on(&a.shared, a._dir.path(), "dev-b");
+        b.engine = b
+            .engine
+            .reading_at(crate::sync::compat::ReaderVersions::for_sync_repair(true));
+        a.engine.repair = true;
+        b.engine.repair = true;
+        let wa = queued_writer("dev-a").with_repair();
+        let wb = queued_writer("dev-b").with_repair();
+        a.engine.own_log.append(import("b1"), 1000).unwrap();
+        a.engine.tick(&a.db).unwrap();
+
+        let save = |db: &Db, writer: &crate::sync::writer::SyncWriter, text: &str| {
+            save_note_inner(
+                Some("n1".into()),
+                Some("b1".into()),
+                "selection",
+                None,
+                "book",
+                Some("cfi".into()),
+                Some("quote".into()),
+                text,
+                db,
+                writer,
+            )
+            .unwrap()
+        };
+        save(&a.db, &wa, "old\nline");
+        assert_eq!(flush_outbox(&a.db, &a.engine.own_log).unwrap(), 1);
+        b.engine.tick(&b.db).unwrap();
+
+        let original =
+            a.db.reader()
+                .query_row(
+                    "SELECT updated_at, updated_by_device FROM notes WHERE id='n1'",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .unwrap();
+        do_delete_book_with_note_policy("b1", true, &a.db, &wa).unwrap();
+        assert_eq!(flush_outbox(&a.db, &a.engine.own_log).unwrap(), 2);
+        let deletion_events: Vec<Event> = fs::read(a.engine.own_log.path())
+            .unwrap()
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        let policy_index = deletion_events
+            .iter()
+            .position(|event| matches!(event.body, EventBody::BookDeletePolicy { .. }))
+            .unwrap();
+        let preserve_index = deletion_events
+            .iter()
+            .position(|event| matches!(event.body, EventBody::NotePreserve(_)))
+            .unwrap();
+        assert!(
+            policy_index < preserve_index,
+            "policy must precede preserved rows"
+        );
+
+        set_clock_floor(&b.db, original.0);
+        let edited = save(&b.db, &wb, "latest");
+        assert!(edited.updated_at > original.0);
+        assert_eq!(flush_outbox(&b.db, &b.engine.own_log).unwrap(), 1);
+        a.engine.tick(&a.db).unwrap();
+        let final_report_b = b.engine.tick(&b.db).unwrap();
+        assert!(final_report_b.events_applied >= 2);
+
+        for (name, db) in [("a", &a.db), ("b", &b.db)] {
+            let row: (String, i64, String, Option<String>) = db.reader().query_row(
+                "SELECT content, updated_at, updated_by_device, retained_from FROM notes WHERE id='n1'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap();
+            assert_eq!(row.0, "latest", "device {name} row={row:?}");
+            assert_eq!(row.1, edited.updated_at);
+            assert_eq!(row.2, "dev-b");
+            assert_eq!(row.3.as_deref(), Some("b1"));
+            assert_eq!(
+                db.reader()
+                    .query_row("SELECT COUNT(*) FROM books", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
     }
 
     #[test]
@@ -5012,15 +5181,38 @@ mod tests {
         let env = setup("dev-a");
         apply_repair_event(&env, ev(1, "dev-a", import("b1")));
         apply_repair_event(&env, policy_event("b1", NotePolicy::Keep, 40, "dev-a"));
-        apply_repair_event(&env, ev(50, "dev-b", preserve_event("offline", "b1", "created offline", 50, "dev-b")));
-        apply_repair_event(&env, ev(30, "dev-b", note_event("edited", Some("b1"), "edited before delete")));
+        apply_repair_event(
+            &env,
+            ev(
+                50,
+                "dev-b",
+                preserve_event("offline", "b1", "created offline", 50, "dev-b"),
+            ),
+        );
+        apply_repair_event(
+            &env,
+            ev(
+                30,
+                "dev-b",
+                note_event("edited", Some("b1"), "edited before delete"),
+            ),
+        );
         apply_repair_event(&env, policy_event("b1", NotePolicy::Keep, 60, "dev-a"));
-        let offline: String = env.conn().query_row("SELECT content FROM notes WHERE id='offline'", [], |r| r.get(0)).unwrap();
+        let offline: String = env
+            .conn()
+            .query_row("SELECT content FROM notes WHERE id='offline'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(offline, "created offline");
-        let edited: (i64, String, Option<String>) = env.conn().query_row(
-            "SELECT updated_at, updated_by_device, retained_from FROM notes WHERE id='edited'", [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ).unwrap();
+        let edited: (i64, String, Option<String>) = env
+            .conn()
+            .query_row(
+                "SELECT updated_at, updated_by_device, retained_from FROM notes WHERE id='edited'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
         assert_eq!(edited, (30, "dev-b".into(), Some("b1".into())));
     }
 
@@ -5029,12 +5221,26 @@ mod tests {
         let env = setup("dev-a");
         apply_repair_event(&env, ev(1, "dev-a", import("b1")));
         apply_repair_event(&env, policy_event("b1", NotePolicy::Keep, 10, "dev-a"));
-        apply_repair_event(&env, ev(20, "dev-a", preserve_event("n1", "b1", "kept", 20, "dev-a")));
+        apply_repair_event(
+            &env,
+            ev(20, "dev-a", preserve_event("n1", "b1", "kept", 20, "dev-a")),
+        );
         apply_repair_event(&env, ev(30, "dev-a", note_event("n1", None, "revised")));
-        let origin: Option<String> = env.conn().query_row("SELECT retained_from FROM notes WHERE id='n1'", [], |r| r.get(0)).unwrap();
+        let origin: Option<String> = env
+            .conn()
+            .query_row("SELECT retained_from FROM notes WHERE id='n1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(origin.as_deref(), Some("b1"));
         apply_repair_event(&env, policy_event("b1", NotePolicy::Drop, 40, "dev-b"));
-        assert_eq!(env.conn().query_row("SELECT COUNT(*) FROM notes WHERE id='n1'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(
+            env.conn()
+                .query_row("SELECT COUNT(*) FROM notes WHERE id='n1'", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     // The `large_log_` tests below hold the process-wide `TICK_MUTEX` and
