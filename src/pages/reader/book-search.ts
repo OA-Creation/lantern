@@ -85,7 +85,7 @@ function preparePoint(point: unknown, whole: boolean): boolean | null {
         else delete step.offset;
       }
     }
-    const last = path.at(-1);
+    const last = path[path.length - 1];
     if (last?.index % 2 && !Number.isSafeInteger(last.offset)) ordered = false;
   }
   return ordered;
