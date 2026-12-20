@@ -198,10 +198,7 @@ fn the_same_file_imported_twice_at_once_is_one_book() {
                 })
             })
             .collect();
-        imports
-            .into_iter()
-            .map(|import| import.join().unwrap())
-            .collect()
+        imports.into_iter().map(|import| import.join().unwrap()).collect()
     });
 
     let new: Vec<&Book> = outcomes
@@ -312,29 +309,13 @@ fn preparation_starts_again_only_when_it_stopped_for_the_file() {
     };
     let missing = Some("SOURCE_UNAVAILABLE");
     let text_missing = Some("TEXT_SOURCE_UNAVAILABLE");
-    assert!(preparation_stopped_for_a_missing_file(&book(
-        "text",
-        "txt",
-        "failed",
-        text_missing
-    )));
-    assert!(preparation_stopped_for_a_missing_file(&book(
-        "epub", "mobi", "failed", missing
-    )));
+    assert!(preparation_stopped_for_a_missing_file(&book("text", "txt", "failed", text_missing)));
+    assert!(preparation_stopped_for_a_missing_file(&book("epub", "mobi", "failed", missing)));
     let undecodable = Some("TEXT_DECODE_FAILED");
-    assert!(!preparation_stopped_for_a_missing_file(&book(
-        "text",
-        "txt",
-        "failed",
-        undecodable
-    )));
-    assert!(!preparation_stopped_for_a_missing_file(&book(
-        "text", "txt", "ready", None
-    )));
+    assert!(!preparation_stopped_for_a_missing_file(&book("text", "txt", "failed", undecodable)));
+    assert!(!preparation_stopped_for_a_missing_file(&book("text", "txt", "ready", None)));
     // An EPUB is read as it is: nothing to prepare again.
-    assert!(!preparation_stopped_for_a_missing_file(&book(
-        "epub", "epub", "failed", missing
-    )));
+    assert!(!preparation_stopped_for_a_missing_file(&book("epub", "epub", "failed", missing)));
 }
 
 #[test]
@@ -1450,9 +1431,7 @@ fn heading_metadata_matches_get_book_fields_and_skips_missing_books() {
     assert_eq!(rows[0].title, full.title);
     assert_eq!(rows[0].author, full.author);
     assert_eq!(rows[0].cover_thumb, full.cover_thumb);
-    assert!(query_book_heading_metadata(&db, &["deleted".into()])
-        .unwrap()
-        .is_empty());
+    assert!(query_book_heading_metadata(&db, &["deleted".into()]).unwrap().is_empty());
 }
 
 fn converted_book(id: &str, state: &str) -> Book {
@@ -1653,36 +1632,6 @@ fn resolve_paths_redirects_pdf_to_latest_verified_ocr_asset() {
             .unwrap();
     assert!(probe.available);
     assert_eq!(probe.status, "available");
-}
-
-#[test]
-fn repair_mode_keeps_conflicting_source_identity_unavailable() {
-    let (_dir, db) = setup();
-    insert_book(&db, "source-conflict", "epub");
-    db.conn
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE books SET source_quality='conflicting' WHERE id='source-conflict'",
-            [],
-        )
-        .unwrap();
-
-    let probe = super::query::probe_with_cache(
-        &db,
-        "source-conflict",
-        None,
-        super::query::Probe::Read,
-        None,
-        true,
-    )
-    .unwrap();
-    assert!(!probe.available);
-    assert_eq!(probe.status, "source_unavailable");
-
-    let mut book = super::query::query_book(&db, "source-conflict").unwrap();
-    super::query::resolve_paths_with_cache(&mut book, &db, None, false).unwrap();
-    assert!(book.file_path.ends_with("books/test.epub"));
 }
 
 // -----------------------------------------------------------------------
@@ -2290,10 +2239,7 @@ fn bookmark_with_text_survives_book_delete_as_a_detached_note() {
 
     let events = queued_events(&db);
     assert_eq!(
-        events
-            .iter()
-            .filter(|(kind, _)| kind == "book.delete")
-            .count(),
+        events.iter().filter(|(kind, _)| kind == "book.delete").count(),
         1,
         "repair gate is off, so deletion keeps the legacy book.delete event"
     );
@@ -2469,11 +2415,7 @@ fn delete_book_removes_all_ocr_revisions_but_keeps_other_books_assets() {
     }
     {
         let conn = db.conn.lock().unwrap();
-        for (id, book_id, path) in [
-            ("a1", "b1", first),
-            ("a2", "b1", second),
-            ("a3", "b2", other),
-        ] {
+        for (id, book_id, path) in [("a1", "b1", first), ("a2", "b1", second), ("a3", "b2", other)] {
             conn.execute(
                 "INSERT INTO book_assets (
                     id, book_id, role, format, relative_path, content_sha256, byte_size,
@@ -3513,21 +3455,10 @@ fn calibre_mobi_and_azw3_import_with_their_own_title_author_and_cover() {
         assert!(status.success(), "EPUB to {name}");
 
         let meta = super::mobi_meta::extract_metadata(&made).expect("Calibre's output is readable");
-        assert_eq!(
-            meta.title.as_deref(),
-            Some(expected.title.as_str()),
-            "{name}"
-        );
-        assert_eq!(
-            meta.author.as_deref(),
-            Some(expected.author.as_str()),
-            "{name}"
-        );
+        assert_eq!(meta.title.as_deref(), Some(expected.title.as_str()), "{name}");
+        assert_eq!(meta.author.as_deref(), Some(expected.author.as_str()), "{name}");
         let cover = meta.cover_data.expect("Calibre writes the cover");
-        assert!(
-            cover.starts_with(&[0xFF, 0xD8, 0xFF]),
-            "{name}: a JPEG cover"
-        );
+        assert!(cover.starts_with(&[0xFF, 0xD8, 0xFF]), "{name}: a JPEG cover");
 
         let (_dir, db) = setup();
         let sync = SyncWriter::new("dev-A".into());
@@ -3634,16 +3565,42 @@ fn progress_is_released_before_background_compaction() {
 }
 
 #[test]
+fn repair_mode_keeps_conflicting_source_identity_unavailable() {
+    let (_dir, db) = setup();
+    insert_book(&db, "source-conflict", "epub");
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE books SET source_quality='conflicting' WHERE id='source-conflict'",
+            [],
+        )
+        .unwrap();
+
+    let probe = super::query::probe_with_cache(
+        &db,
+        "source-conflict",
+        None,
+        super::query::Probe::Read,
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(!probe.available);
+    assert_eq!(probe.status, "source_unavailable");
+
+    let mut book = super::query::query_book(&db, "source-conflict").unwrap();
+    super::query::resolve_paths_with_cache(&mut book, &db, None, false).unwrap();
+    assert!(book.file_path.ends_with("books/test.epub"));
+}
+
+#[test]
 fn delivered_pdf_rejects_old_ocr_and_wrong_bytes_then_uses_matching_ocr() {
     use crate::ai::grounding::source::{readable_with_cache, BookSource};
     use crate::commands::ocr::assets;
     let (dir, db) = setup();
     let id = "delivered";
     insert_book(&db, id, "pdf");
-    db.conn.lock().unwrap().execute(
-        "UPDATE books SET file_path='books/new.pdf',source_file_path='books/new.pdf',
-         source_quality='provisional'", [],
-    ).unwrap();
     let path = dir.path().join("books/new.pdf");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let add_asset = |asset_id: &str, source_hash: &str| {
@@ -3661,7 +3618,16 @@ fn delivered_pdf_rejects_old_ocr_and_wrong_bytes_then_uses_matching_ocr() {
         assets::set_local_state(&conn, asset_id, "available_verified", Some(3), None, 3).unwrap();
         asset_path
     };
-    add_asset("old", &"ab".repeat(32));
+    let old = "ab".repeat(32);
+    db.conn.lock().unwrap().execute(
+        "UPDATE books SET source_quality='complete',source_sha256=?1,
+         file_path='books/old.pdf',source_file_path='books/old.pdf'", [&old],
+    ).unwrap();
+    add_asset("old", &old);
+    db.conn.lock().unwrap().execute(
+        "UPDATE books SET source_quality='provisional',source_sha256=NULL,
+         file_path='books/new.pdf',source_file_path='books/new.pdf'", [],
+    ).unwrap();
     let probe = || query::probe_with_cache(&db, id, None, query::Probe::Read, None, true).unwrap();
     let reader = || {
         let mut book = query_book(&db, id).unwrap();

@@ -1038,13 +1038,6 @@ pub(super) fn probe_delivery(
     }
     if available
         && keyed
-        && !is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref())
-        && !book.available
-    {
-        return Ok(unavailable());
-    }
-    if available
-        && keyed
         && book.preparation_state != "ready"
         && is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref())
     {
