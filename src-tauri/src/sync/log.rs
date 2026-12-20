@@ -603,9 +603,22 @@ pub fn parse_peer_log(
         };
         match decision {
             Decision::Apply => {
-                out.items.push(LogItem::Event(
-                    parsed.expect("decided Apply on a parsed event"),
-                ));
+                let event = parsed.expect("decided Apply on a parsed event");
+                if matches!(
+                    event.body,
+                    EventBody::VocabMasterySet { .. } | EventBody::VocabAdd(_)
+                ) && compat::decide(
+                    Requirement::stop_below(compat::ReaderVersions::for_sync_repair(true).event),
+                    event.v,
+                ) == Decision::Apply
+                {
+                    let raw: Value = serde_json::from_slice(line)
+                        .map_err(|_| AppError::Other("SYNC_VOCAB_REVIEW_INVALID".into()))?;
+                    if !super::validation::complete_review(&raw["payload"]) {
+                        return Err(AppError::Other("SYNC_VOCAB_REVIEW_INVALID".into()));
+                    }
+                }
+                out.items.push(LogItem::Event(event));
             }
             Decision::Skip => {
                 let (id, ts, device) = match parsed {

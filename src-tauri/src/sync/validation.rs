@@ -394,6 +394,19 @@ pub(super) fn vocab_clocks(
     Ok(())
 }
 
+/// Check the wire before legacy defaults erase omission. The next review
+/// must be present even for a reset, where its value is null.
+pub(super) fn complete_review(value: &serde_json::Value) -> bool {
+    [
+        "mastery_source",
+        "review_interval_days",
+        "fsrs_version",
+        "next_review_at",
+    ]
+    .iter()
+    .all(|key| value.get(key).is_some())
+}
+
 fn validate_vocab_event(event: &Event, extended: bool) -> AppResult<()> {
     use super::merge::vocab_fields::Clock;
     use serde::Deserialize;

@@ -55,7 +55,7 @@ pub struct SnapshotState {
     /// device that bootstraps from an old peer would lose them all.
     #[serde(default)]
     pub bookmarks: BTreeMap<String, BookmarkRow>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_vocab_words")]
     pub vocab_words: BTreeMap<String, VocabRow>,
     /// Completed SRS reviews (migration 061). Unlike every other map here it
     /// grows without bound rather than converging on one row per entity —
@@ -281,14 +281,38 @@ pub struct VocabReviewLogRow {
 
 type VocabClocks = BTreeMap<String, crate::sync::merge::vocab_fields::Clock>;
 
-// Only omission is legacy evidence. Keep explicit null and {} distinguishable
-// from omission until the reader mode is known, without changing old dumps.
+// Materialize only one raw word at a time. Before Serde supplies legacy
+// defaults, invalidate any clock proof attached to an incomplete review.
+// A legacy row without clocks still uses the original defaults.
+fn read_vocab_words<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, VocabRow>, D::Error> {
+    struct Word(VocabRow);
+    impl<'de> Deserialize<'de> for Word {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let raw = serde_json::Value::deserialize(d)?;
+            let complete = crate::sync::validation::complete_review(&raw);
+            let mut row: VocabRow =
+                serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+            if !complete && row.field_clocks.is_some() {
+                row.field_clocks = Some(BTreeMap::new());
+            }
+            Ok(Word(row))
+        }
+    }
+    Ok(BTreeMap::<String, Word>::deserialize(d)?
+        .into_iter()
+        .map(|(id, Word(row))| (id, row))
+        .collect())
+}
+
+// Malformed extensions were ignored by legacy readers. Keep them distinct
+// from omission until apply knows whether to enforce the repair contract.
 fn read_vocab_clocks<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<VocabClocks>, D::Error> {
-    Ok(Some(
-        Option::<VocabClocks>::deserialize(d)?.unwrap_or_default(),
-    ))
+    let raw = serde_json::Value::deserialize(d)?;
+    Ok(Some(serde_json::from_value(raw).unwrap_or_default()))
 }
 
 fn omit_vocab_clocks(clocks: &Option<VocabClocks>) -> bool {

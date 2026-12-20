@@ -431,6 +431,8 @@ pub enum EventBody {
     },
     /// A regenerated learning card also carries the snapshot and can
     /// supply its own explanation independently of any displaced text.
+    /// A definition edit cannot carry the card snapshot, and regenerating
+    /// a card must not promote a watchlist word.
     ///
     /// `vocab.list_status.set` does carry a `card_snapshot`, but it also asserts
     /// a list status, and the only status it ever asserts is `'confirmed'`.
@@ -441,7 +443,7 @@ pub enum EventBody {
     ///
     /// # Null is "nothing new", never "erase it"
     ///
-    /// Both optional columns are applied with `COALESCE`, the same rule
+    /// Legacy replay applies both optional columns with `COALESCE`, the same rule
     /// `apply_vocab_list_status` uses for the snapshot it carries. A card whose
     /// module set produced no context paragraph, or whose snapshot exceeded the
     /// 64 KiB cap and was clamped away by the writer, must not take the

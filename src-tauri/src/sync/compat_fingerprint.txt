@@ -412,7 +412,7 @@ snapshot/rows.rs SnapshotState: #[serde(default)]
 snapshot/rows.rs SnapshotState: pub highlights: BTreeMap<String, HighlightRow>,
 snapshot/rows.rs SnapshotState: #[serde(default)]
 snapshot/rows.rs SnapshotState: pub bookmarks: BTreeMap<String, BookmarkRow>,
-snapshot/rows.rs SnapshotState: #[serde(default)]
+snapshot/rows.rs SnapshotState: #[serde(default, deserialize_with = "read_vocab_words")]
 snapshot/rows.rs SnapshotState: pub vocab_words: BTreeMap<String, VocabRow>,
 snapshot/rows.rs SnapshotState: #[serde(default)]
 snapshot/rows.rs SnapshotState: pub vocab_review_log: BTreeMap<String, VocabReviewLogRow>,

@@ -95,7 +95,7 @@ impl Field {
         Ok(())
     }
 
-    fn read(&self, tx: &Transaction, id: &str) -> AppResult<Self> {
+    fn read(&self, tx: &rusqlite::Connection, id: &str) -> AppResult<Self> {
         Ok(match self {
             Self::Definition(_) => tx.query_row_cached(
                 "SELECT definition FROM vocab_words WHERE id=?1", [id], |r| Ok(Self::Definition(r.get(0)?)))?,
@@ -211,6 +211,26 @@ pub(crate) enum Outcome {
     Missing,
     Unchanged,
     Changed,
+}
+
+/// Equal text can conceal a later inferred edit. Keep its evidence in the
+/// private table, but only offer recovery once the live value differs.
+pub(crate) fn recovery_alternatives(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> AppResult<Vec<(Field, Clock)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT alternative FROM _sync_repair_conflicts WHERE entity='vocab' AND entity_id=?1",
+    )?;
+    let mut alternatives = Vec::new();
+    for json in stmt.query_map([id], |r| r.get::<_, String>(0))? {
+        let (field, clock): (Field, Clock) = serde_json::from_str(&json?)
+            .map_err(|_| AppError::Other("Invalid vocabulary alternative".into()))?;
+        if field != field.read(conn, id)? {
+            alternatives.push((field, clock));
+        }
+    }
+    Ok(alternatives)
 }
 
 pub(crate) fn merge_recording_conflicts(
@@ -349,7 +369,7 @@ pub(crate) fn merge(
                         && old.evidence != Evidence::Add
                         && (incoming.ts, &incoming.device).cmp(&(old.ts, &old.device))
                             != incoming.evidence.cmp(&old.evidence));
-                if ambiguous && field != &current {
+                if ambiguous && (field != &current || incoming.evidence != old.evidence) {
                     if wins {
                         retain(&current, &old)?;
                     } else {

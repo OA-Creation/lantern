@@ -33,7 +33,7 @@ pub(crate) struct StampedSnapshot<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     imported_by: Option<&'a str>,
     truncated_before: &'a Option<String>,
-    state: &'a super::rows::SnapshotState,
+    state: std::borrow::Cow<'a, super::rows::SnapshotState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     min_reader: Option<u32>,
     writer_v: u32,
@@ -99,6 +99,20 @@ impl Snapshot {
     /// a large state is not copied.
     pub(crate) fn stamped(&self) -> StampedSnapshot<'_> {
         let req = crate::sync::compat::snapshot_requirement(&self.state);
+        // Imported snapshots can contain extensions the disabled reader
+        // ignores. Never relay them under a legacy header. Ordinary dumps
+        // stay borrowed, including the transfer size estimate.
+        let mut state = std::borrow::Cow::Borrowed(&self.state);
+        if !crate::sync::SYNC_REPAIR_ENABLED
+            && state
+                .vocab_words
+                .values()
+                .any(|row| row.field_clocks.is_some())
+        {
+            for row in state.to_mut().vocab_words.values_mut() {
+                row.field_clocks = None;
+            }
+        }
         StampedSnapshot {
             v: req.v,
             device: &self.device,
@@ -106,7 +120,7 @@ impl Snapshot {
             generated_at: self.generated_at,
             imported_by: None,
             truncated_before: &self.truncated_before,
-            state: &self.state,
+            state,
             min_reader: (req.min_reader != req.v).then_some(req.min_reader),
             writer_v: SNAPSHOT_SCHEMA_VERSION,
             sections: crate::sync::compat::snapshot_wire_sections(&self.state)

@@ -4955,6 +4955,217 @@ mod p11 {
         }
     }
 
+    #[test]
+    fn fix4_equal_text_preserves_the_later_inferred_alternative() {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let dir = TempDir::new().unwrap();
+            let (db, engine) = replay_db(&dir);
+            let replay = |e: Event| {
+                put(&dir, &e);
+                engine.tick(&db).unwrap();
+            };
+            replay(ev(1, "dev-A", import("b1")));
+            let mut birth = add();
+            let EventBody::VocabAdd(p) = &mut birth.body else {
+                unreachable!()
+            };
+            p.definition = "birth".into();
+            replay(birth);
+            let old = legacy(20);
+            for i in order {
+                if i == 0 {
+                    assert!(
+                        merge::vocab_fields::recovery_alternatives(&db.reader(), "v1")
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+                match i {
+                    0 => replay(gloss("revised")),
+                    1 => receive(&mut db.conn.lock().unwrap(), &old),
+                    _ => replay(ev(
+                        8,
+                        "dev-D",
+                        EventBody::VocabCardSet {
+                            id: "v1".into(),
+                            definition: "old".into(),
+                            context_explanation: Some("text".into()),
+                            card_snapshot: Some("card".into()),
+                        },
+                    )),
+                }
+            }
+            let merged = snapshot(&db.reader());
+            assert_eq!(merged.state.vocab_words["v1"].definition, "revised");
+            let expected = vec![(
+                Field::Definition("old".into()),
+                Clock {
+                    ts: 20,
+                    device: "dev-C".into(),
+                    evidence: Evidence::Inferred,
+                },
+            )];
+            assert_eq!(alternatives(&db.reader()), expected, "{order:?}");
+            assert_eq!(
+                merge::vocab_fields::recovery_alternatives(&db.reader(), "v1").unwrap(),
+                expected
+            );
+            receive(&mut db.conn.lock().unwrap(), &old);
+            assert_eq!(alternatives(&db.reader()), expected);
+            let mut fresh = open_db();
+            receive(&mut fresh, &merged);
+            assert!(alternatives(&fresh).is_empty());
+        }
+    }
+
+    #[test]
+    fn fix4_disabled_import_ignores_and_strips_unknown_clocks() {
+        let dir = TempDir::new().unwrap();
+        let input = dir.path().join("input.json");
+        let peer = dir.path().join("peer.json");
+        let mut wire = serde_json::to_value(legacy(20)).unwrap();
+        let mut source = open_db();
+        receive(&mut source, &legacy(20));
+        let complete =
+            serde_json::to_value(&snapshot(&source).state.vocab_words["v1"].field_clocks).unwrap();
+        for clocks in [
+            json!("future"),
+            json!({"review":{}}),
+            json!({"review":complete["review"]}),
+            json!({}),
+            json!(null),
+            complete,
+        ] {
+            wire["state"]["vocab_words"]["v1"]["field_clocks"] = clocks;
+            std::fs::write(&input, serde_json::to_vec(&wire).unwrap()).unwrap();
+            let s = Snapshot::read_from(&input).unwrap();
+            assert!(accepts(&s, false));
+            assert!(!accepts(&s, true));
+            let mut upgraded = s.clone();
+            upgraded.v = 15;
+            assert_eq!(
+                accepts(&upgraded, true),
+                wire["state"]["vocab_words"]["v1"]["field_clocks"]
+                    .as_object()
+                    .is_some_and(|m| m.len() == 5)
+            );
+            s.write_import_atomic(&peer, "dev-D").unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&peer).unwrap()).unwrap();
+            assert_eq!(saved["writer_v"], 14);
+            assert!(saved["state"]["vocab_words"]["v1"]
+                .get("field_clocks")
+                .is_none());
+            assert!(accepts(&Snapshot::read_from(&peer).unwrap(), true));
+        }
+    }
+
+    #[test]
+    fn fix4_extended_reviews_require_present_schedule_even_on_reset() {
+        let dir = TempDir::new().unwrap();
+        let (db, engine) = replay_db(&dir);
+        let mut original = legacy(20);
+        let row = original.state.vocab_words.get_mut("v1").unwrap();
+        row.review_interval_days = 21;
+        row.fsrs_stability = Some(14.5);
+        row.next_review_at = Some(9999);
+        row.mastery_source = "auto".into();
+        receive(&mut db.conn.lock().unwrap(), &original);
+        let mut edit = serde_json::to_value(gloss("ignored")).unwrap();
+        edit["v"] = json!(19);
+        edit["type"] = json!("vocab.mastery.set");
+        edit["ts"] = json!(25);
+        edit["payload"] = json!({"id":"v1","mastery":"new","review_count":0,"next_review_at":null,
+            "review_interval_days":0,"fsrs_version":1,"mastery_source":"manual"});
+        let file = dir.path().join("shared/logs/dev-B.jsonl");
+        let replay = |value: &serde_json::Value| {
+            std::fs::write(&file, serde_json::to_vec(value).unwrap()).unwrap();
+            engine.tick(&db).unwrap();
+        };
+        let mut wire = serde_json::to_value(snapshot(&db.reader())).unwrap();
+        let r = &mut wire["state"]["vocab_words"]["v1"];
+        for (key, value) in edit["payload"].as_object().unwrap() {
+            if key != "id" {
+                r[key] = value.clone();
+            }
+        }
+        r.as_object_mut().unwrap().remove("fsrs_stability");
+        r["field_clocks"]["review"] = json!({"ts":30,"device":"dev-B","evidence":"explicit"});
+        for key in [
+            "mastery_source",
+            "review_interval_days",
+            "fsrs_version",
+            "next_review_at",
+        ] {
+            let mut incomplete = edit.clone();
+            incomplete["payload"].as_object_mut().unwrap().remove(key);
+            let mut missing = incomplete.clone();
+            missing["payload"]["id"] = json!("missing");
+            replay(&missing);
+            let queued: i64 = db
+                .reader()
+                .query_row("SELECT count(*) FROM _deferred_updates", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(queued, 0);
+            replay(&incomplete);
+            let mut creation = serde_json::to_value(add()).unwrap();
+            creation["v"] = json!(19);
+            creation["payload"].as_object_mut().unwrap().remove(key);
+            let parse = |value: &serde_json::Value| {
+                crate::sync::log::parse_peer_log(
+                    &serde_json::to_vec(value).unwrap(),
+                    &file,
+                    None,
+                    19,
+                )
+            };
+            assert!(parse(&creation).is_err());
+            creation["v"] = json!(18);
+            assert!(parse(&creation).is_ok());
+            let state = snapshot(&db.reader());
+            assert_eq!(
+                state.state.vocab_words["v1"].next_review_at,
+                Some(9999),
+                "{key}"
+            );
+            let mut partial = wire.clone();
+            partial["state"]["vocab_words"]["v1"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert!(
+                !accepts(&serde_json::from_value(partial.clone()).unwrap(), true),
+                "{key}"
+            );
+            partial["v"] = json!(14);
+            partial["state"]["vocab_words"]["v1"]
+                .as_object_mut()
+                .unwrap()
+                .remove("field_clocks");
+            assert!(accepts(&serde_json::from_value(partial).unwrap(), true));
+        }
+        let reset: Snapshot = serde_json::from_value(wire).unwrap();
+        assert!(accepts(&reset, true));
+        replay(&edit);
+        let after = snapshot(&db.reader());
+        let row = &after.state.vocab_words["v1"];
+        assert_eq!(
+            (
+                row.next_review_at,
+                row.fsrs_stability,
+                row.review_interval_days
+            ),
+            (None, None, 0)
+        );
+    }
+
     fn replay_db(dir: &TempDir) -> (Db, ReplayEngine) {
         let shared = dir.path().join("shared");
         let local = EventLog::open(&shared.join("logs/local.jsonl"), "local", false).unwrap();
