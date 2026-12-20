@@ -1,4 +1,4 @@
-tables 5ff1bd76601bcf77e6edcc04668a6eb8174f92199fcd812a9fa4e327ac42f92b
+tables 1dc5a90da589d0a2e0be1c0e0bb878faea84c98147a68e159bfdddd89139558c
 events.rs is_syncable_setting: if MARKER_VISIBILITY_KEYS.contains(&key) {
 events.rs is_syncable_setting: return true;
 events.rs is_syncable_setting: }
@@ -60,6 +60,8 @@ events.rs EventBody: book: String,
 events.rs EventBody: field: String,
 events.rs EventBody: value: Value,
 events.rs EventBody: },
+events.rs EventBody: #[serde(rename = "book.source.set")]
+events.rs EventBody: BookSourceSet(BookSourcePayload),
 events.rs EventBody: #[serde(rename = "highlight.add")]
 events.rs EventBody: HighlightAdd(HighlightPayload),
 events.rs EventBody: #[serde(rename = "highlight.delete")]
@@ -209,6 +211,14 @@ events.rs BookImportPayload: #[serde(default)]
 events.rs BookImportPayload: pub conversion_version: i32,
 events.rs BookImportPayload: pub genre: Option<String>,
 events.rs BookImportPayload: pub pages: Option<i32>,
+events.rs BookSourcePayload: pub book: String,
+events.rs BookSourcePayload: pub file_path: String,
+events.rs BookSourcePayload: pub source_file_path: String,
+events.rs BookSourcePayload: pub source_sha256: Option<String>,
+events.rs BookSourcePayload: pub format: String,
+events.rs BookSourcePayload: pub source_format: String,
+events.rs BookSourcePayload: pub render_format: String,
+events.rs BookSourcePayload: pub conversion_version: i32,
 events.rs BookAssetPayload: pub id: String,
 events.rs BookAssetPayload: pub book_id: String,
 events.rs BookAssetPayload: pub role: String,

@@ -610,7 +610,7 @@ impl<'a> SnapshotApply<'a> {
                     if merge::is_tombstoned(tx, merge::entity::BOOK, id)? {
                         return Ok(());
                     }
-                    upsert_book(tx, id, row)
+                    upsert_book(tx, id, row, self.repair)
                 })?,
                 2 => run_section(s.book_assets.iter(), start, budget, |(id, row)| {
                     if merge::is_tombstoned(tx, merge::entity::BOOK_ASSET, id)?
@@ -1047,7 +1047,7 @@ fn apply_tombstone(tx: &Transaction, entity: &str, t: &TombstoneRow) -> AppResul
 // (their rows are immutable post-creation).
 // ---------------------------------------------------------------------------
 
-pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow) -> AppResult<()> {
+pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow, repair: bool) -> AppResult<()> {
     use crate::sync::book_fields;
     use crate::sync::events::{EventBody, EVENT_SCHEMA_VERSION};
     book_fields::validate(&r.field_clocks)?;
@@ -1068,7 +1068,28 @@ pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow) -> AppResult<
             continue;
         }
         if field == "source" {
-            upsert_book_source(tx, id, r)?;
+            if repair {
+                let source = crate::sync::merge::book_source::Source {
+                    file_path: r.file_path.clone(),
+                    source_file_path: r
+                        .source_file_path
+                        .clone()
+                        .unwrap_or_else(|| r.file_path.clone()),
+                    source_sha256: r.source_sha256.clone(),
+                    format: r.format.clone(),
+                    source_format: r.source_format.clone().unwrap_or_else(|| r.format.clone()),
+                    render_format: r.render_format.clone().unwrap_or_else(|| r.format.clone()),
+                    conversion_version: r.conversion_version,
+                };
+                crate::sync::merge::book_source::apply(
+                    tx,
+                    id,
+                    clock,
+                    crate::sync::merge::book_source::Evidence::Authoritative(source),
+                )?;
+            } else {
+                upsert_book_source(tx, id, r)?;
+            }
             book_fields::stamp(tx, id, field, clock.updated_at, &clock.updated_by_device)?;
             continue;
         }

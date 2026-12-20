@@ -457,6 +457,21 @@ pub(super) fn validate_event_mode(
                 }
             }
         }
+        EventBody::BookSourceSet(payload) => {
+            validate_entity_id(&payload.book)?;
+            let source = crate::sync::merge::book_source::Source {
+                file_path: payload.file_path.clone(),
+                source_file_path: payload.source_file_path.clone(),
+                source_sha256: payload.source_sha256.clone(),
+                format: payload.format.clone(),
+                source_format: payload.source_format.clone(),
+                render_format: payload.render_format.clone(),
+                conversion_version: payload.conversion_version,
+            };
+            source
+                .validate_replacement()
+                .map_err(|_| AppError::Other("SYNC_BOOK_SOURCE_INVALID".into()))?;
+        }
         EventBody::NoteUpsert(payload) => {
             if event.v < 2 {
                 return Err(AppError::Other("SYNC_NOTE_INVALID".to_string()));

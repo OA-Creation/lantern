@@ -45,6 +45,268 @@ fn import(id: &str) -> EventBody {
     })
 }
 
+fn source_event(ts: i64, path: &str, hash_byte: &str) -> Event {
+    let mut event = ev(
+        ts,
+        "dev-A",
+        EventBody::BookSourceSet(BookSourcePayload {
+            book: "b1".into(),
+            file_path: path.into(),
+            source_file_path: path.into(),
+            source_sha256: Some(hash_byte.repeat(32)),
+            format: "epub".into(),
+            source_format: "epub".into(),
+            render_format: "epub".into(),
+            conversion_version: 0,
+        }),
+    );
+    event.v = 19;
+    event
+}
+
+fn source_path(conn: &Connection) -> String {
+    conn.query_row("SELECT file_path FROM books WHERE id='b1'", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn audit_b06_replacement_stops_opening_old_ocr() {
+    let birth = ev(10, "dev-A", import("b1"));
+    let replacement = source_event(20, "books/b1-replacement.epub", "11");
+    let later = source_event(30, "books/b1-replacement-2.epub", "22");
+    let snapshot_replacement = Event {
+        v: EVENT_SCHEMA_VERSION,
+        ..replacement.clone()
+    };
+    let apply_repair = |conn: &mut Connection, event: &Event| {
+        let tx = conn.transaction().unwrap();
+        merge::apply_event_mode(&tx, event, true).unwrap();
+        tx.commit().unwrap();
+    };
+
+    // Event alone, then a second replacement. Independent fields survive both.
+    let mut event_only = open_db();
+    apply_to(&mut event_only, std::slice::from_ref(&birth));
+    event_only
+        .execute(
+            "UPDATE books SET title='Original', progress=42 WHERE id='b1'",
+            [],
+        )
+        .unwrap();
+    apply_repair(&mut event_only, &replacement);
+    assert_eq!(source_path(&event_only), "books/b1-replacement.epub");
+    apply_repair(&mut event_only, &later);
+    let fields: (String, i32) = event_only
+        .query_row("SELECT title,progress FROM books WHERE id='b1'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(fields, ("Original".into(), 42));
+
+    let snapshot =
+        Snapshot::from_events("dev-A", &[birth.clone(), snapshot_replacement.clone()]).unwrap();
+
+    // Forced snapshot on a fresh peer and event-then-snapshot both select the replacement.
+    let mut fresh = open_db();
+    let tx = fresh.transaction().unwrap();
+    snapshot.apply_peer(&tx, "dev-A").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(source_path(&fresh), "books/b1-replacement.epub");
+    let mut event_then_snapshot = open_db();
+    apply_to(
+        &mut event_then_snapshot,
+        &[birth.clone(), snapshot_replacement],
+    );
+    let tx = event_then_snapshot.transaction().unwrap();
+    snapshot.apply_peer(&tx, "dev-A").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        source_path(&event_then_snapshot),
+        "books/b1-replacement.epub"
+    );
+
+    // Snapshot-then-event converges on another replacement, and matches event-only state.
+    let mut snapshot_then_event = open_db();
+    let tx = snapshot_then_event.transaction().unwrap();
+    snapshot.apply_peer(&tx, "dev-A").unwrap();
+    tx.commit().unwrap();
+    apply_repair(&mut snapshot_then_event, &later);
+    assert_eq!(
+        source_path(&snapshot_then_event),
+        "books/b1-replacement-2.epub"
+    );
+    assert_eq!(source_path(&event_only), source_path(&snapshot_then_event));
+
+    // A source update has a real missing-parent target. Once the parent arrives, it applies.
+    let mut deferred = open_db();
+    let tx = deferred.transaction().unwrap();
+    assert!(merge::missing_update_target(&tx, &replacement.body)
+        .unwrap()
+        .is_some());
+    tx.rollback().unwrap();
+    apply_to(&mut deferred, &[birth]);
+    apply_repair(&mut deferred, &replacement);
+    assert_eq!(source_path(&deferred), "books/b1-replacement.epub");
+
+    // The malformed path is rejected before any row changes.
+    let malformed = source_event(40, "books/../old.epub", "33");
+    let tx = event_only.transaction().unwrap();
+    assert!(merge::apply_event_mode(&tx, &malformed, true).is_err());
+}
+
+#[test]
+fn book_source_event_and_snapshot_are_equivalent() {
+    let events = [
+        ev(10, "dev-A", import("b1")),
+        Event {
+            v: EVENT_SCHEMA_VERSION,
+            ..source_event(20, "books/b1-replacement.epub", "aa")
+        },
+    ];
+    let mut direct = open_db();
+    apply_to(&mut direct, &events);
+    let snapshot = Snapshot::from_events("dev-A", &events).unwrap();
+    let mut bootstrapped = open_db();
+    let tx = bootstrapped.transaction().unwrap();
+    snapshot.apply_peer(&tx, "dev-A").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(source_path(&direct), source_path(&bootstrapped));
+    assert_eq!(
+        direct
+            .query_row("SELECT source_sha256 FROM books WHERE id='b1'", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap(),
+        bootstrapped
+            .query_row("SELECT source_sha256 FROM books WHERE id='b1'", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+    );
+}
+
+#[test]
+fn p9_repair_snapshot_replaces_existing_source_and_converges_in_both_orders() {
+    use super::apply::dump_state_mode;
+
+    fn deliver(db: &mut Connection, event: &Event) {
+        let tx = db.transaction().unwrap();
+        merge::apply_event_mode(&tx, event, true).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let birth = ev(10, "dev-A", import("b1"));
+    let first = source_event(20, "books/first.epub", "11");
+    let second = source_event(30, "books/second.epub", "22");
+    let mut sender = open_db();
+    deliver(&mut sender, &birth);
+    deliver(&mut sender, &first);
+    let repair_snapshot_version =
+        crate::sync::compat::ReaderVersions::for_sync_repair(true).snapshot;
+    let snapshot = Snapshot {
+        v: repair_snapshot_version,
+        writer_v: Some(repair_snapshot_version),
+        state: dump_state_mode(&sender, true).unwrap(),
+        ..Snapshot::from_legacy_db(&sender, "dev-A").unwrap()
+    };
+    let snapshot: Snapshot =
+        serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let receive = |db: &mut Connection| {
+        let tx = db.transaction().unwrap();
+        let ApplyStart::Rows(mut rows) = snapshot
+            .begin_apply_mode(&tx, "dev-A", false, true)
+            .unwrap()
+        else {
+            panic!("expected a new snapshot")
+        };
+        assert!(rows.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+        rows.finish(&tx).unwrap();
+        tx.commit().unwrap();
+    };
+
+    let mut fresh = open_db();
+    receive(&mut fresh);
+    assert_eq!(
+        dump_state_mode(&fresh, true).unwrap().books,
+        snapshot.state.books
+    );
+
+    // An existing older source must take the authoritative update, not just the insert path.
+    let mut peer = open_db();
+    deliver(&mut peer, &birth);
+    receive(&mut peer);
+    assert_eq!(
+        dump_state_mode(&peer, true).unwrap().books,
+        snapshot.state.books
+    );
+    assert_eq!(
+        peer.query_row("SELECT source_quality FROM books WHERE id='b1'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        "complete"
+    );
+
+    deliver(&mut sender, &second);
+    let expected = dump_state_mode(&sender, true).unwrap().books;
+    for event_first in [true, false] {
+        let mut local = open_db();
+        deliver(&mut local, &birth);
+        if event_first {
+            deliver(&mut local, &second);
+            receive(&mut local);
+        } else {
+            receive(&mut local);
+            deliver(&mut local, &second);
+        }
+        assert_eq!(dump_state_mode(&local, true).unwrap().books, expected);
+    }
+}
+
+#[test]
+fn p9_replay_defers_source_until_import_then_retires_it() {
+    use crate::sync::replay::ReplayEngine;
+    use std::sync::Arc;
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::init(&dir.path().join("app")).unwrap();
+    let shared = dir.path().join("shared");
+    let log = |device: &str| {
+        EventLog::open(&shared.join(format!("logs/{device}.jsonl")), device, false).unwrap()
+    };
+    let engine = ReplayEngine::new(shared.clone(), "local".into(), Arc::new(log("local")));
+    // The source payload is a baseline event in this gate-off replay test.
+    let edit = log("dev-A")
+        .append(source_event(20, "books/first.epub", "11").body, 20)
+        .unwrap();
+    let queued = || {
+        db.reader()
+            .query_row(
+                "SELECT count(*) FROM _deferred_updates WHERE device=?1 AND event_id=?2",
+                params![edit.device, edit.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    engine.tick(&db).unwrap();
+    assert_eq!(queued(), 1);
+    std::fs::remove_file(shared.join("logs/dev-A.jsonl")).unwrap();
+    log("dev-B").append(import("b1"), 10).unwrap();
+    engine.tick(&db).unwrap();
+    assert_eq!(source_path(&db.reader()), "books/first.epub");
+    assert_eq!(
+        db.reader()
+            .query_row("SELECT source_sha256 FROM books WHERE id='b1'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+        "11".repeat(32)
+    );
+    assert_eq!(queued(), 0);
+}
+
 fn book_asset(id: &str, book_id: &str) -> BookAssetPayload {
     BookAssetPayload {
         id: id.into(),
@@ -117,7 +379,7 @@ fn text_book_snapshot_upsert_preserves_active_preparation_for_same_source() {
     let mut conn = open_db();
     {
         let tx = conn.transaction().unwrap();
-        upsert_book(&tx, "text-book", &text_book_row(10, "same-hash")).unwrap();
+        upsert_book(&tx, "text-book", &text_book_row(10, "same-hash"), false).unwrap();
         tx.commit().unwrap();
     }
     conn.execute(
@@ -132,7 +394,7 @@ fn text_book_snapshot_upsert_preserves_active_preparation_for_same_source() {
     same_source.progress = 40;
     {
         let tx = conn.transaction().unwrap();
-        upsert_book(&tx, "text-book", &same_source).unwrap();
+        upsert_book(&tx, "text-book", &same_source, false).unwrap();
         tx.commit().unwrap();
     }
     let same_state: (String, Option<String>, i32) = conn
@@ -150,7 +412,7 @@ fn text_book_snapshot_upsert_preserves_active_preparation_for_same_source() {
 
     {
         let tx = conn.transaction().unwrap();
-        upsert_book(&tx, "text-book", &text_book_row(30, "new-hash")).unwrap();
+        upsert_book(&tx, "text-book", &text_book_row(30, "new-hash"), false).unwrap();
         tx.commit().unwrap();
     }
     let changed_state: (String, Option<String>) = conn

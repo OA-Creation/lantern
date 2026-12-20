@@ -477,6 +477,29 @@ pub(super) fn reserved_note_events() -> Vec<Event> {
     .collect()
 }
 
+pub(super) fn reserved_source_events() -> Vec<Event> {
+    let mut event = stamped_event(
+        ulid(110),
+        ts(110),
+        FIXTURE_DEVICE,
+        EventBody::BookSourceSet(BookSourcePayload {
+            book: "b1".into(),
+            file_path: "books/b1-replacement.epub".into(),
+            source_file_path: "books/b1-replacement.epub".into(),
+            source_sha256: Some("ef".repeat(32)),
+            format: "epub".into(),
+            source_format: "epub".into(),
+            render_format: "epub".into(),
+            conversion_version: 0,
+        }),
+    );
+    event.v = 19;
+    event
+        .extra
+        .insert(super::compat::WRITER_V_KEY.into(), Value::from(19));
+    vec![event]
+}
+
 /// Rows per snapshot section (tombstones per entity), for the manifest.
 pub(super) fn section_counts(state: &SnapshotState) -> Value {
     let mut value = serde_json::to_value(state).expect("snapshot state serialises");
@@ -580,9 +603,15 @@ fn the_sample_is_deterministic_and_covers_everything() {
             .unwrap_or_else(|e| panic!("reserved {} is invalid: {e:?}", event.id));
         assert!(crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_err());
     }
+    for event in &reserved_source_events() {
+        crate::sync::validation::validate_event_mode(event, FIXTURE_DEVICE, true)
+            .unwrap_or_else(|e| panic!("reserved {} is invalid: {e:?}", event.id));
+        assert!(crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_err());
+    }
     let types: std::collections::BTreeSet<String> = fixture_events()
         .iter()
         .chain(&reserved)
+        .chain(&reserved_source_events())
         .map(|e| {
             serde_json::to_value(e).unwrap()["type"]
                 .as_str()

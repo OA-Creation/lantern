@@ -9,7 +9,7 @@ use super::text_prepare::{
     prepared_document_temporary_path,
 };
 use super::*;
-use crate::sync::events::HighlightPayload;
+use crate::sync::events::{BookSourcePayload, HighlightPayload};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -2186,11 +2186,27 @@ pub(crate) fn do_replace_existing_book(
         if changed == 0 {
             return Err(AppError::Other("BOOK_NOT_FOUND".to_string()));
         }
-        events.push(EventBody::BookMetadataSet {
-            book: existing.id.clone(),
-            field: "file_path".to_string(),
-            value: serde_json::Value::String(new_rel_path.clone()),
-        });
+        if crate::sync::SYNC_REPAIR_ENABLED {
+            events.push(EventBody::BookSourceSet(BookSourcePayload {
+                book: existing.id.clone(),
+                file_path: new_rel_path.clone(),
+                source_file_path: new_rel_path.clone(),
+                source_sha256: Some(new_source_sha256.clone()),
+                format: existing.format.clone(),
+                source_format: existing_source_format.to_string(),
+                render_format: existing
+                    .render_format
+                    .clone()
+                    .unwrap_or_else(|| existing.format.clone()),
+                conversion_version: existing.conversion_version,
+            }));
+        } else {
+            events.push(EventBody::BookMetadataSet {
+                book: existing.id.clone(),
+                field: "file_path".to_string(),
+                value: serde_json::Value::String(new_rel_path.clone()),
+            });
+        }
 
         if let Some(pages) = new_pages {
             tx.execute(
