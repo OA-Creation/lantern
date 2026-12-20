@@ -271,6 +271,7 @@ fn fixture_bodies() -> Vec<EventBody> {
         EventBody::VocabDefinitionSet {
             id: "v1".into(),
             definition: "an unexpectedly happy turn".into(),
+            displaced_explanation: None,
         },
         EventBody::VocabCardSet {
             id: "v1".into(),
@@ -498,6 +499,29 @@ pub(super) fn reserved_source_events() -> Vec<Event> {
         .extra
         .insert(super::compat::WRITER_V_KEY.into(), Value::from(19));
     vec![event]
+}
+
+pub(super) fn reserved_definition_events() -> Vec<Event> {
+    [
+        DefinitionDisplacement::Unchanged,
+        DefinitionDisplacement::Moved("first\nsecond".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, outcome)| {
+        super::log::stamped_event_mode(
+            ulid(121 + i),
+            ts(121 + i),
+            FIXTURE_DEVICE,
+            EventBody::VocabDefinitionSet {
+                id: "v1".into(),
+                definition: "revised".into(),
+                displaced_explanation: Some(outcome),
+            },
+            true,
+        )
+    })
+    .collect()
 }
 
 pub(super) fn reserved_vocab_events() -> Vec<Event> {

@@ -398,14 +398,8 @@ fn validate_vocab_event(event: &Event, extended: bool) -> AppResult<()> {
     use super::merge::vocab_fields::Clock;
     use serde::Deserialize;
     let map = event.extra.get("field_clocks");
-    let displaced = event.extra.get("displaced_explanation");
-    if let Some(value) = displaced {
-        if !extended
-            || !matches!(event.body, EventBody::VocabDefinitionSet { .. })
-            || !(value.is_null() || value.is_string())
-        {
-            return Err(AppError::Other("SYNC_VOCAB_DISPLACEMENT_INVALID".into()));
-        }
+    if event.extra.contains_key("displaced_explanation") {
+        return Err(AppError::Other("SYNC_VOCAB_DISPLACEMENT_INVALID".into()));
     }
     let invalid = || AppError::Other("SYNC_VOCAB_CLOCKS_INVALID".into());
     let id = match &event.body {
@@ -651,7 +645,17 @@ pub(super) fn validate_event_mode(
             }
             validate_chat_message_replace_payload(payload)?;
         }
-        EventBody::VocabDefinitionSet { id, definition } => {
+        EventBody::VocabDefinitionSet {
+            id,
+            definition,
+            displaced_explanation,
+        } => {
+            if displaced_explanation.is_some()
+                && (!repair
+                    || decide(Requirement::stop_below(reserved), event.v) != Decision::Apply)
+            {
+                return Err(AppError::Other("SYNC_VOCAB_DISPLACEMENT_INVALID".into()));
+            }
             if event.v < 11 {
                 return Err(AppError::Other("SYNC_VOCAB_DEFINITION_INVALID".to_string()));
             }
@@ -1338,6 +1342,7 @@ mod tests {
             body: EventBody::VocabDefinitionSet {
                 id: "v1".into(),
                 definition: "到那里".into(),
+                displaced_explanation: None,
             },
             extra: Map::new(),
         };
@@ -1361,6 +1366,7 @@ mod tests {
                         body: EventBody::VocabDefinitionSet {
                             id: "v1".into(),
                             definition: definition.into(),
+                            displaced_explanation: None,
                         },
                         ..event.clone()
                     },
@@ -1375,6 +1381,7 @@ mod tests {
                 body: EventBody::VocabDefinitionSet {
                     id: "v1".into(),
                     definition: "x".repeat(MAX_VOCAB_DEFINITION_BYTES + 1),
+                    displaced_explanation: None,
                 },
                 ..event.clone()
             },
@@ -1386,6 +1393,7 @@ mod tests {
                 body: EventBody::VocabDefinitionSet {
                     id: "../escape".into(),
                     definition: "到那里".into(),
+                    displaced_explanation: None,
                 },
                 ..event
             },

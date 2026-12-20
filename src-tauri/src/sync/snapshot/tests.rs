@@ -303,13 +303,10 @@ fn p11_repair_snapshot_applies_vocabulary_groups_and_rejects_partial_clocks() {
         EventBody::VocabDefinitionSet {
             id: "v1".into(),
             definition: "revised".into(),
+            displaced_explanation: Some(DefinitionDisplacement::Moved("kept explanation".into())),
         },
     );
     revised.v = 19;
-    revised.extra.insert(
-        "displaced_explanation".into(),
-        serde_json::json!("kept explanation"),
-    );
     let tx = sender.transaction().unwrap();
     merge::apply_event_mode(&tx, &add, true).unwrap();
     merge::apply_event_mode(&tx, &revised, true).unwrap();
@@ -2666,6 +2663,7 @@ fn snapshot_equivalence_events_vs_snapshot_yields_same_state() {
             EventBody::VocabDefinitionSet {
                 id: "voc-reglossed".into(),
                 definition: "到那里".into(),
+                displaced_explanation: None,
             },
         ),
         ev(
@@ -4570,6 +4568,7 @@ mod p11 {
             EventBody::VocabDefinitionSet {
                 id: "v1".into(),
                 definition: text.into(),
+                displaced_explanation: None,
             },
         )
     }
@@ -4997,8 +4996,11 @@ mod p11 {
                 6 => e.v = 18,
                 7 => {
                     e.v = 18;
-                    e.extra
-                        .insert("displaced_explanation".into(), json!("text"));
+                    e.body = EventBody::VocabDefinitionSet {
+                        id: "v1".into(),
+                        definition: "edit".into(),
+                        displaced_explanation: Some(DefinitionDisplacement::Moved("text".into())),
+                    };
                 }
                 8 => {
                     e.extra.insert("displaced_explanation".into(), json!(false));

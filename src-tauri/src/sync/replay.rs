@@ -4611,6 +4611,91 @@ mod tests {
     }
 
     #[test]
+    fn displacement_survives_outbox_and_replay() {
+        use crate::sync::log::parse_peer_log;
+        use serde_json::json;
+        let sender = setup("dev-A");
+        let mut receiver = setup("dev-B");
+        receiver.engine = receiver.engine.with_repair();
+        let large = "first line\n第二行\n".repeat(5000);
+        assert!(large.len() >= 64 * 1024);
+        let outcomes = [None, Some(json!("unchanged")), Some(json!({"moved":large}))];
+        for (i, outcome) in outcomes.iter().enumerate() {
+            let id = format!("v{i}");
+            let mut body =
+                json!({"type":"vocab.definition.set","payload":{"id":id,"definition":"new"}});
+            if let Some(value) = outcome {
+                body["payload"]["displaced_explanation"] = value.clone();
+            }
+            let edit: EventBody = serde_json::from_value(body.clone()).unwrap();
+            push_outbox_row(&sender, 10 + i as i64, &edit);
+            let queued: String = sender
+                .conn()
+                .query_row(
+                    "SELECT body_json FROM _pending_publish WHERE ts=?1",
+                    [10 + i as i64],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&queued).unwrap(),
+                body
+            );
+        }
+        let path = sender.engine.own_log.path();
+        assert!(flush_outbox(&sender.db, &sender.engine.own_log).is_err());
+        assert!(fs::read(path).unwrap().is_empty());
+        let log = EventLog::open(path, "dev-A", false).unwrap().with_repair();
+        assert_eq!(flush_outbox(&sender.db, &log).unwrap(), 3);
+        let bytes = fs::read(log.path()).unwrap();
+        let old = parse_peer_log(&bytes, log.path(), None, 18).unwrap();
+        assert_eq!(old.stopped_at, Some(19));
+        assert!(old.items.is_empty());
+        let new = parse_peer_log(&bytes, log.path(), None, 19).unwrap();
+        assert_eq!(new.items.len(), 3);
+        for (item, outcome) in new.items.iter().zip(&outcomes) {
+            let LogItem::Event(event) = item else {
+                panic!()
+            };
+            assert_eq!((event.v, event.writer_v()), (19, Some(19)));
+            assert_eq!(
+                serde_json::to_value(&event.body).unwrap()["payload"].get("displaced_explanation"),
+                outcome.as_ref()
+            );
+            assert!(!event.extra.contains_key("displaced_explanation"));
+        }
+        fs::write(receiver.shared.join("logs/dev-A.jsonl"), bytes).unwrap();
+        receiver.engine.tick(&receiver.db).unwrap();
+        assert_eq!(deferred_count(&receiver), 3);
+        let adds: Vec<_> = (0..3)
+            .map(|i| {
+                let add = json!({
+                    "id": format!("v{i}"), "word": format!("word{i}"),
+                    "definition": "receiver\nblob", "mastery": "new",
+                    "review_count": 0, "source": "quiz"
+                });
+                ev(
+                    1 + i,
+                    "dev-C",
+                    EventBody::VocabAdd(serde_json::from_value(add).unwrap()),
+                )
+            })
+            .collect();
+        write_peer_log(&receiver.shared, "dev-C", &adds);
+        receiver.engine.tick(&receiver.db).unwrap();
+        assert_eq!(deferred_count(&receiver), 0);
+        let state = synced_state(&receiver);
+        for i in 0..3 {
+            let row = &state.vocab_words[&format!("v{i}")];
+            assert_eq!(row.definition, "new");
+            assert_eq!(
+                row.context_explanation.as_deref(),
+                (i == 2).then_some(large.as_str())
+            );
+        }
+    }
+
+    #[test]
     fn deferred_definition_reaches_a_late_vocab_word() {
         let env = setup("dev-c");
         let change = ev(
@@ -4619,6 +4704,7 @@ mod tests {
             EventBody::VocabDefinitionSet {
                 id: "v1".into(),
                 definition: "new".into(),
+                displaced_explanation: None,
             },
         );
         write_peer_log(&env.shared, "dev-b", &[change]);

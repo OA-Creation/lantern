@@ -243,6 +243,7 @@ fn definition_set(id: &str, definition: &str) -> EventBody {
     EventBody::VocabDefinitionSet {
         id: id.into(),
         definition: definition.into(),
+        displaced_explanation: None,
     }
 }
 
@@ -1508,4 +1509,70 @@ fn p7_static_requirements_stop_even_with_only_a_legacy_tombstone() {
             );
         }
     }
+}
+
+#[test]
+fn p11_definition_outcomes_require_a_stopping_v19_envelope() {
+    use super::log::{encode_event_line, parse_peer_log};
+    for mut event in super::compat_fixture::reserved_definition_events() {
+        let mut bytes = Vec::new();
+        encode_event_line(&event, &mut bytes).unwrap();
+        let old = parse_peer_log(&bytes, Path::new("definition.jsonl"), None, 18).unwrap();
+        assert_eq!(old.stopped_at, Some(19));
+        assert!(old.items.is_empty());
+        assert_eq!(serde_json::from_slice::<Event>(&bytes).unwrap(), event);
+        assert!(super::validation::validate_event_mode(&event, &event.device, true).is_ok());
+        event.v = 18;
+        for repair in [false, true] {
+            assert!(super::validation::validate_event_mode(&event, &event.device, repair).is_err());
+        }
+    }
+    for invalid in [
+        json!(null),
+        json!(false),
+        json!("other"),
+        json!({"moved":5}),
+    ] {
+        let mut body = serde_json::to_value(definition_set("v1", "new")).unwrap();
+        body["payload"]["displaced_explanation"] = invalid;
+        assert!(serde_json::from_value::<EventBody>(body).is_err());
+    }
+}
+
+#[test]
+fn p11_disabled_definition_line_is_byte_identical() {
+    use super::compat::{event_requirement, Requirement};
+    let body = definition_set("v1", "new");
+    assert_eq!(event_requirement(&body), Requirement::stop_below(16));
+    let dir = TempDir::new().unwrap();
+    let log = EventLog::open(&dir.path().join("peer.jsonl"), PEER, false).unwrap();
+    for event in super::compat_fixture::reserved_definition_events() {
+        assert_eq!(event_requirement(&event.body), Requirement::stop_below(19));
+        assert!(log.append(event.body, 10).is_err());
+    }
+    let written = log.append(body.clone(), 10).unwrap();
+    assert_eq!(written.writer_v(), Some(18));
+    assert_eq!(written.body, body);
+    let line = fs::read_to_string(log.path()).unwrap();
+    assert_eq!(line.lines().count(), 1);
+    assert!(!line.contains("displaced_explanation"));
+    assert_eq!(
+        serde_json::to_string(&body).unwrap(),
+        r#"{"type":"vocab.definition.set","payload":{"id":"v1","definition":"new"}}"#
+    );
+    let event = super::log::stamped_event("01HYZX00000000000000000001".into(), 10, PEER, body);
+    let mut bytes = Vec::new();
+    super::log::encode_event_line(&event, &mut bytes).unwrap();
+    let expected = concat!(
+        r#"{"id":"01HYZX00000000000000000001","ts":10,"device":"dev-A","v":16,"type":"vocab.definition.set","payload":{"id":"v1","definition":"new"},"writer_v":18}"#,
+        "\n"
+    );
+    assert_eq!(bytes, expected.as_bytes());
+    assert_eq!(
+        (
+            ReaderVersions::CURRENT.event,
+            ReaderVersions::CURRENT.snapshot
+        ),
+        (18, 14)
+    );
 }

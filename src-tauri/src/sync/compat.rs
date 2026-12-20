@@ -183,6 +183,10 @@ pub(super) fn event_requirement_mode(body: &EventBody, repair: bool) -> Requirem
     match body {
         E::BookDeletePolicy { .. } | E::NotePreserve(_) => Requirement::stop_below(19),
         E::BookSourceSet(_) => Requirement::stop_below(if repair { 19 } else { EVENT_BASELINE }),
+        E::VocabDefinitionSet {
+            displaced_explanation: Some(_),
+            ..
+        } => Requirement::stop_below(19),
         E::BookDelete { .. }
         | E::NoteUpsert(_)
         | E::NoteDelete { .. }

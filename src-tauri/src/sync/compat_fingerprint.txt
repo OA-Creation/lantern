@@ -1,4 +1,4 @@
-tables 114eb0fe63f79a6fd55a6f08d0e2d5576a55b4a61c4cba66c38fe24de024efcf
+tables 208eb48d8f248c0c390684c61cd2d4470f02435205f9ca871fecdc1907b851bb
 events.rs is_syncable_setting: if MARKER_VISIBILITY_KEYS.contains(&key) {
 events.rs is_syncable_setting: return true;
 events.rs is_syncable_setting: }
@@ -36,6 +36,8 @@ events.rs Event: #[serde(flatten)]
 events.rs Event: pub body: EventBody,
 events.rs Event: #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
 events.rs Event: pub extra: Map<String, Value>,
+events.rs DefinitionDisplacement: Unchanged,
+events.rs DefinitionDisplacement: Moved(String),
 events.rs EventBody: #[serde(rename = "book.import")]
 events.rs EventBody: BookImport(BookImportPayload),
 events.rs EventBody: #[serde(rename = "book.delete")]
@@ -109,7 +111,16 @@ events.rs EventBody: #[serde(default, skip_serializing_if = "Option::is_none")]
 events.rs EventBody: card_snapshot: Option<String>,
 events.rs EventBody: },
 events.rs EventBody: #[serde(rename = "vocab.definition.set")]
-events.rs EventBody: VocabDefinitionSet { id: String, definition: String },
+events.rs EventBody: VocabDefinitionSet {
+events.rs EventBody: id: String,
+events.rs EventBody: definition: String,
+events.rs EventBody: #[serde(
+events.rs EventBody: default,
+events.rs EventBody: deserialize_with = "read_displacement",
+events.rs EventBody: skip_serializing_if = "Option::is_none"
+events.rs EventBody: )]
+events.rs EventBody: displaced_explanation: Option<DefinitionDisplacement>,
+events.rs EventBody: },
 events.rs EventBody: #[serde(rename = "vocab.card.set")]
 events.rs EventBody: VocabCardSet {
 events.rs EventBody: id: String,

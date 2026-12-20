@@ -946,6 +946,7 @@ pub(crate) fn set_definition(
         events.push(EventBody::VocabDefinitionSet {
             id: id.to_string(),
             definition: definition.to_string(),
+            displaced_explanation: None,
         });
         Ok(true)
     })

@@ -331,7 +331,7 @@ pub(super) fn apply_event_mode(tx: &Transaction, event: &Event, repair: bool) ->
             list_status,
             card_snapshot,
         } => apply_vocab_list_status(tx, event, id, list_status, card_snapshot.as_deref()),
-        EventBody::VocabDefinitionSet { id, definition } => {
+        EventBody::VocabDefinitionSet { id, definition, .. } => {
             apply_vocab_definition(tx, event, id, definition)
         }
         EventBody::VocabCardSet {
@@ -495,25 +495,21 @@ fn apply_vocab_repair_event(tx: &Transaction, event: &Event) -> AppResult<()> {
             }
             vocab_fields::merge_recording_conflicts(tx, id, None, &fields)
         }
-        EventBody::VocabDefinitionSet { id, definition } => {
+        EventBody::VocabDefinitionSet {
+            id,
+            definition,
+            displaced_explanation,
+        } => {
             let mut fields = vec![(
                 Field::Definition(definition.clone()),
                 stamp(Evidence::Explicit),
             )];
-            if let Some(value) = event.extra.get("displaced_explanation") {
-                let explanation = if value.is_null() {
-                    None
-                } else {
-                    Some(
-                        value
-                            .as_str()
-                            .ok_or_else(|| {
-                                AppError::Other("SYNC_VOCAB_DISPLACEMENT_INVALID".into())
-                            })?
-                            .to_string(),
-                    )
-                };
-                fields.push((Field::Explanation(explanation), stamp(Evidence::Explicit)));
+            if let Some(super::events::DefinitionDisplacement::Moved(text)) = displaced_explanation
+            {
+                fields.push((
+                    Field::Explanation(Some(text.clone())),
+                    stamp(Evidence::Explicit),
+                ));
             }
             vocab_fields::merge_recording_conflicts(tx, id, None, &fields)
         }
@@ -4738,6 +4734,7 @@ mod tests {
         EventBody::VocabDefinitionSet {
             id: id.into(),
             definition: definition.into(),
+            displaced_explanation: None,
         }
     }
 
