@@ -202,7 +202,7 @@ impl Snapshot {
         self.begin_apply_mode(tx, peer_device, reread, crate::sync::SYNC_REPAIR_ENABLED)
     }
 
-    pub(super) fn begin_apply_mode(
+    pub(in crate::sync) fn begin_apply_mode(
         &self,
         tx: &Transaction,
         peer_device: &str,
@@ -348,6 +348,31 @@ impl Snapshot {
                 updated_at: asset.updated_at,
                 updated_by_device: asset.updated_by_device.clone(),
             })?;
+        }
+        if repair {
+            for (id, row) in &self.state.vocab_words {
+                validation::validate_entity_id(id)?;
+                if let Some(book) = &row.book_id {
+                    validation::validate_entity_id(book)?;
+                }
+                validation::validate_vocab_status(&row.list_status)?;
+                validation::ensure_valid_sync_timestamp(
+                    row.created_at,
+                    "SYNC_SNAPSHOT_VOCAB_INVALID",
+                )?;
+                if let Some(ts) = row.confirmed_at {
+                    validation::ensure_valid_sync_timestamp(ts, "SYNC_SNAPSHOT_VOCAB_INVALID")?;
+                }
+                match (&row.field_clocks, extended) {
+                    (Some(clocks), true) => validation::vocab_clocks(clocks)?,
+                    (None, false) => validation::vocab_clock(
+                        row.updated_at,
+                        &row.updated_by_device,
+                        merge::vocab_fields::Evidence::Inferred,
+                    )?,
+                    _ => return Err(AppError::Other("SYNC_SNAPSHOT_VOCAB_CLOCKS_INVALID".into())),
+                }
+            }
         }
         for (id, b) in &self.state.blank_positions {
             if !extended || self.state.notes.contains_key(id) {
@@ -666,7 +691,11 @@ impl<'a> SnapshotApply<'a> {
                     if merge::is_tombstoned(tx, merge::entity::VOCAB, id)? || book_deleted {
                         return Ok(());
                     }
-                    upsert_vocab(tx, id, row)
+                    if self.repair {
+                        merge::apply_vocab_snapshot(tx, id, row)
+                    } else {
+                        upsert_vocab(tx, id, row)
+                    }
                 })?,
                 6 => run_section(s.vocab_review_log.iter(), start, budget, |(id, row)| {
                     // Only the word's own tombstone is checked, not its book's.
@@ -2010,6 +2039,7 @@ pub(super) fn dump_state_mode(conn: &Connection, repair: bool) -> AppResult<Snap
         Ok((
             r.get::<_, String>("id")?,
             VocabRow {
+                field_clocks: Default::default(),
                 book_id: r.get("book_id")?,
                 word: r.get("word")?,
                 definition: r.get("definition")?,
@@ -2039,7 +2069,10 @@ pub(super) fn dump_state_mode(conn: &Connection, repair: bool) -> AppResult<Snap
         ))
     })?;
     for row in rows {
-        let (id, v) = row?;
+        let (id, mut v) = row?;
+        if repair {
+            v.field_clocks = Some(crate::sync::merge::vocab_fields::dump_clocks(conn, &id)?);
+        }
         state.vocab_words.insert(id, v);
     }
     drop(stmt);

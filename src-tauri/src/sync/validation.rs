@@ -369,6 +369,100 @@ pub(super) fn retained_clock(book: &str, ts: i64, device: &str) -> AppResult<()>
     Ok(())
 }
 
+pub(super) fn vocab_clock(
+    ts: i64,
+    device: &str,
+    evidence: super::merge::vocab_fields::Evidence,
+) -> AppResult<()> {
+    ensure_valid_sync_timestamp(ts, "SYNC_VOCAB_CLOCKS_INVALID")?;
+    if device != "migration" || evidence != super::merge::vocab_fields::Evidence::Inferred {
+        validate_peer_device(device)?;
+    }
+    Ok(())
+}
+
+pub(super) fn vocab_clocks(
+    clocks: &std::collections::BTreeMap<String, super::merge::vocab_fields::Clock>,
+) -> AppResult<()> {
+    let groups = super::merge::vocab_fields::GROUPS;
+    if clocks.len() != groups.len() || groups.iter().any(|key| !clocks.contains_key(*key)) {
+        return Err(AppError::Other("SYNC_VOCAB_CLOCKS_INVALID".into()));
+    }
+    for clock in clocks.values() {
+        vocab_clock(clock.ts, &clock.device, clock.evidence)?;
+    }
+    Ok(())
+}
+
+/// Check the wire before legacy defaults erase omission. The next review
+/// must be present even for a reset, where its value is null.
+pub(super) fn complete_review(value: &serde_json::Value) -> bool {
+    [
+        "mastery_source",
+        "review_interval_days",
+        "fsrs_version",
+        "next_review_at",
+    ]
+    .iter()
+    .all(|key| value.get(key).is_some())
+}
+
+fn validate_vocab_event(event: &Event, extended: bool) -> AppResult<()> {
+    use super::merge::vocab_fields::Clock;
+    use serde::Deserialize;
+    let map = event.extra.get("field_clocks");
+    if event.extra.contains_key("displaced_explanation") {
+        return Err(AppError::Other("SYNC_VOCAB_DISPLACEMENT_INVALID".into()));
+    }
+    let invalid = || AppError::Other("SYNC_VOCAB_CLOCKS_INVALID".into());
+    let id = match &event.body {
+        EventBody::VocabAdd(p) => {
+            if let Some(book) = &p.book_id {
+                validate_entity_id(book)?;
+            }
+            if let Some(ts) = p.created_at {
+                ensure_valid_sync_timestamp(ts, "SYNC_VOCAB_TIMESTAMP_INVALID")?;
+            }
+            validate_vocab_status(&p.list_status)?;
+            &p.id
+        }
+        EventBody::VocabListStatusSet {
+            id, list_status, ..
+        } => {
+            validate_vocab_status(list_status)?;
+            id
+        }
+        EventBody::VocabDefinitionSet { id, .. }
+        | EventBody::VocabCardSet { id, .. }
+        | EventBody::VocabMasterySet { id, .. } => id,
+        EventBody::VocabDelete { id } if map.is_none() => id,
+        EventBody::VocabReviewAppend(p) if map.is_none() => {
+            validate_entity_id(&p.vocab_word_id)?;
+            &p.id
+        }
+        _ if map.is_some() => return Err(invalid()),
+        _ => return Ok(()),
+    };
+    validate_entity_id(id)?;
+    ensure_valid_sync_timestamp(event.ts, "SYNC_VOCAB_TIMESTAMP_INVALID")?;
+    if let Some(value) = map {
+        if !extended {
+            return Err(invalid());
+        }
+        let clocks = std::collections::BTreeMap::<String, Clock>::deserialize(value)
+            .map_err(|_| invalid())?;
+        vocab_clocks(&clocks)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_vocab_status(status: &str) -> AppResult<()> {
+    if !matches!(status, "watchlist" | "confirmed") {
+        return Err(AppError::Other("SYNC_VOCAB_STATUS_INVALID".into()));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_event_mode(
     event: &Event,
     expected_device: &str,
@@ -398,6 +492,12 @@ pub(super) fn validate_event_mode(
             .map_err(|_| AppError::Other("SYNC_EVENT_ENVELOPE_INVALID".to_string()))?,
         "SYNC_EVENT_ENVELOPE_INVALID",
     )?;
+    if repair {
+        validate_vocab_event(
+            event,
+            decide(Requirement::stop_below(reserved), event.v) == Decision::Apply,
+        )?;
+    }
     match &event.body {
         EventBody::BookImport(payload) => {
             validate_entity_id(&payload.id)?;
@@ -558,7 +658,17 @@ pub(super) fn validate_event_mode(
             }
             validate_chat_message_replace_payload(payload)?;
         }
-        EventBody::VocabDefinitionSet { id, definition } => {
+        EventBody::VocabDefinitionSet {
+            id,
+            definition,
+            displaced_explanation,
+        } => {
+            if displaced_explanation.is_some()
+                && (!repair
+                    || decide(Requirement::stop_below(reserved), event.v) != Decision::Apply)
+            {
+                return Err(AppError::Other("SYNC_VOCAB_DISPLACEMENT_INVALID".into()));
+            }
             if event.v < 11 {
                 return Err(AppError::Other("SYNC_VOCAB_DEFINITION_INVALID".to_string()));
             }
@@ -1245,6 +1355,7 @@ mod tests {
             body: EventBody::VocabDefinitionSet {
                 id: "v1".into(),
                 definition: "到那里".into(),
+                displaced_explanation: None,
             },
             extra: Map::new(),
         };
@@ -1268,6 +1379,7 @@ mod tests {
                         body: EventBody::VocabDefinitionSet {
                             id: "v1".into(),
                             definition: definition.into(),
+                            displaced_explanation: None,
                         },
                         ..event.clone()
                     },
@@ -1282,6 +1394,7 @@ mod tests {
                 body: EventBody::VocabDefinitionSet {
                     id: "v1".into(),
                     definition: "x".repeat(MAX_VOCAB_DEFINITION_BYTES + 1),
+                    displaced_explanation: None,
                 },
                 ..event.clone()
             },
@@ -1293,6 +1406,7 @@ mod tests {
                 body: EventBody::VocabDefinitionSet {
                     id: "../escape".into(),
                     definition: "到那里".into(),
+                    displaced_explanation: None,
                 },
                 ..event
             },

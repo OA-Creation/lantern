@@ -1497,3 +1497,31 @@ fn repair_estimate_copies_merge_inputs_without_private_recovery_state() {
     assert_eq!(count("SELECT count(*) FROM _sync_repair"), 0);
     assert_eq!(count("SELECT count(*) FROM _sync_repair_conflicts"), 0);
 }
+
+#[test]
+fn fix4_archive_import_does_not_relay_vocab_clocks_when_disabled() {
+    let w = world();
+    let shared = w.dir("shared");
+    let reader = synced(A, &shared, w.dir("reader"));
+    let writer = standalone(W, w.dir("writer"));
+    fill_words(&writer, "v", 2);
+    let (manifest, bytes) = read_back(&writer.export_to(&w.dir("out"), false));
+    let mut raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let words = &mut raw["state"]["vocab_words"];
+    words["v000000"]["field_clocks"] = serde_json::json!("future");
+    words["v000001"]["field_clocks"] = serde_json::json!({
+        "review":{"evidence":"explicit","ts":1000,"device":W}
+    });
+    let file = w.dir("out").join("unknown.lantern");
+    craft(&file, &manifest, &serde_json::to_vec(&raw).unwrap(), &[]);
+    assert!(reader.import(&file).unwrap().shared);
+    let peer = import_snapshot_path(&shared, &import_peer_id(A, W));
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(peer).unwrap()).unwrap();
+    assert_eq!(saved["writer_v"], 14);
+    for id in ["v000000", "v000001"] {
+        assert!(reader.has("vocab_words", id));
+        assert!(saved["state"]["vocab_words"][id]
+            .get("field_clocks")
+            .is_none());
+    }
+}

@@ -271,6 +271,7 @@ fn fixture_bodies() -> Vec<EventBody> {
         EventBody::VocabDefinitionSet {
             id: "v1".into(),
             definition: "an unexpectedly happy turn".into(),
+            displaced_explanation: None,
         },
         EventBody::VocabCardSet {
             id: "v1".into(),
@@ -500,6 +501,58 @@ pub(super) fn reserved_source_events() -> Vec<Event> {
     vec![event]
 }
 
+pub(super) fn reserved_definition_events() -> Vec<Event> {
+    [
+        DefinitionDisplacement::Unchanged,
+        DefinitionDisplacement::Moved("first\nsecond".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, outcome)| {
+        super::log::stamped_event_mode(
+            ulid(121 + i),
+            ts(121 + i),
+            FIXTURE_DEVICE,
+            EventBody::VocabDefinitionSet {
+                id: "v1".into(),
+                definition: "revised".into(),
+                displaced_explanation: Some(outcome),
+            },
+            true,
+        )
+    })
+    .collect()
+}
+
+pub(super) fn reserved_vocab_events() -> Vec<Event> {
+    let mut event = stamped_event(
+        ulid(120),
+        ts(120),
+        FIXTURE_DEVICE,
+        EventBody::VocabCardSet {
+            id: "v1".into(),
+            definition: "revised".into(),
+            context_explanation: Some("displaced".into()),
+            card_snapshot: Some("{\"card\":true}".into()),
+        },
+    );
+    event.v = 19;
+    event.extra.insert(
+        "field_clocks".into(),
+        serde_json::json!({
+            "definition": { "evidence": "explicit", "ts": 120, "device": FIXTURE_DEVICE },
+            "explanation": { "evidence": "explicit", "ts": 120, "device": FIXTURE_DEVICE },
+            "card": { "evidence": "explicit", "ts": 120, "device": FIXTURE_DEVICE },
+            "membership": { "evidence": "inferred", "ts": 110, "device": FIXTURE_DEVICE },
+            "review": { "evidence": "inferred", "ts": 110, "device": FIXTURE_DEVICE }
+        }),
+    );
+    event
+        .extra
+        .insert(super::compat::WRITER_V_KEY.into(), Value::from(19));
+    vec![event]
+}
+
 /// Rows per snapshot section (tombstones per entity), for the manifest.
 pub(super) fn section_counts(state: &SnapshotState) -> Value {
     let mut value = serde_json::to_value(state).expect("snapshot state serialises");
@@ -608,10 +661,16 @@ fn the_sample_is_deterministic_and_covers_everything() {
             .unwrap_or_else(|e| panic!("reserved {} is invalid: {e:?}", event.id));
         assert!(crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_err());
     }
+    for event in &reserved_vocab_events() {
+        crate::sync::validation::validate_event_mode(event, FIXTURE_DEVICE, true)
+            .unwrap_or_else(|e| panic!("reserved {} is invalid: {e:?}", event.id));
+        assert!(crate::sync::validation::validate_event(event, FIXTURE_DEVICE).is_err());
+    }
     let types: std::collections::BTreeSet<String> = fixture_events()
         .iter()
         .chain(&reserved)
         .chain(&reserved_source_events())
+        .chain(&reserved_vocab_events())
         .map(|e| {
             serde_json::to_value(e).unwrap()["type"]
                 .as_str()

@@ -285,6 +285,20 @@ impl Event {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DefinitionDisplacement {
+    Unchanged,
+    Moved(String),
+}
+
+// Missing means legacy. An explicit null is not an outcome.
+fn read_displacement<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<DefinitionDisplacement>, D::Error> {
+    DefinitionDisplacement::deserialize(d).map(Some)
+}
+
 /// One variant per mutating command. The tag name on the wire is the
 /// dotted string in `#[serde(rename = "...")]` — it must match the names
 /// iOS and future clients will write, so don't change them casually.
@@ -402,30 +416,23 @@ pub enum EventBody {
     /// was write-once across every sync path: `vocab.add` creates the row
     /// with `INSERT OR IGNORE` and can never correct one.
     ///
-    /// It carries the new definition and nothing else. The text it displaces
-    /// is *not* on the wire: the receiving device holds its own copy of the
-    /// old definition and runs the same displacement rule against its own row
-    /// (`merge::apply_vocab_definition`), so each device keeps its own text
-    /// and the payload stays one short line. Definitions are book-derived
-    /// text that `vocab.add` already transmits, so this adds no new class of
-    /// data to the shared container.
+    /// Legacy bodies omit the outcome, even if flushed after upgrade. Only
+    /// the sender can say which text it moved into the explanation.
     #[serde(rename = "vocab.definition.set")]
-    VocabDefinitionSet { id: String, definition: String },
-    /// A saved word's whole learning card, regenerated and rewritten in place.
-    ///
-    /// Sibling of `vocab.definition.set`, not a replacement for it: that event
-    /// says "one sentence changed and the receiving device works out what the
-    /// old sentence displaces"; this one says "there is a new card, and here
-    /// are all three columns it produced". A plain definition regenerate has
-    /// nothing to put in the other two columns, which is why it stays on the
-    /// lighter event instead.
-    ///
-    /// # Why not reuse an existing event
-    ///
-    /// `vocab.definition.set` carries one column and runs the displacement rule
-    /// on the receiver. Sending a regenerated card through it would lose the
-    /// snapshot entirely and would let the receiver's displacement overwrite the
-    /// `context_explanation` the new card explicitly produced.
+    VocabDefinitionSet {
+        id: String,
+        definition: String,
+        #[serde(
+            default,
+            deserialize_with = "read_displacement",
+            skip_serializing_if = "Option::is_none"
+        )]
+        displaced_explanation: Option<DefinitionDisplacement>,
+    },
+    /// A regenerated learning card also carries the snapshot and can
+    /// supply its own explanation independently of any displaced text.
+    /// A definition edit cannot carry the card snapshot, and regenerating
+    /// a card must not promote a watchlist word.
     ///
     /// `vocab.list_status.set` does carry a `card_snapshot`, but it also asserts
     /// a list status, and the only status it ever asserts is `'confirmed'`.
@@ -436,7 +443,7 @@ pub enum EventBody {
     ///
     /// # Null is "nothing new", never "erase it"
     ///
-    /// Both optional columns are applied with `COALESCE`, the same rule
+    /// Legacy replay applies both optional columns with `COALESCE`, the same rule
     /// `apply_vocab_list_status` uses for the snapshot it carries. A card whose
     /// module set produced no context paragraph, or whose snapshot exceeded the
     /// 64 KiB cap and was clamped away by the writer, must not take the
@@ -1069,6 +1076,7 @@ mod tests {
         roundtrip(&mk(EventBody::VocabDefinitionSet {
             id: "v1".into(),
             definition: "an unexpectedly happy turn".into(),
+            displaced_explanation: None,
         }));
         roundtrip(&mk(EventBody::VocabCardSet {
             id: "v1".into(),

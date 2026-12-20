@@ -131,10 +131,97 @@ pub fn apply_event(tx: &Transaction, event: &Event) -> AppResult<()> {
     apply_event_mode(tx, event, super::SYNC_REPAIR_ENABLED)
 }
 
+/// Apply a vocabulary row through the repair merger. Empty clock maps are
+/// legacy snapshots and are promoted to inferred clocks from the row clock.
+pub(crate) fn apply_vocab_snapshot(
+    tx: &Transaction,
+    id: &str,
+    row: &crate::sync::snapshot::VocabRow,
+) -> AppResult<()> {
+    apply_vocab_row(tx, id, row, vocab_fields::Evidence::Inferred)
+}
+
+fn apply_vocab_row(
+    tx: &Transaction,
+    id: &str,
+    row: &crate::sync::snapshot::VocabRow,
+    evidence: vocab_fields::Evidence,
+) -> AppResult<()> {
+    use vocab_fields::{Clock, Field, Review};
+    let clocks = if let Some(clocks) = &row.field_clocks {
+        super::validation::vocab_clocks(clocks)?;
+        clocks.clone()
+    } else {
+        vocab_fields::GROUPS
+            .iter()
+            .map(|group| {
+                (
+                    (*group).to_string(),
+                    Clock {
+                        evidence,
+                        ts: row.updated_at,
+                        device: row.updated_by_device.clone(),
+                    },
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let review = Review {
+        mastery: row.mastery.clone(),
+        mastery_source: row.mastery_source.clone(),
+        mastery_reason: row.mastery_reason.clone(),
+        review_count: row.review_count,
+        review_interval_days: row.review_interval_days,
+        next_review_at: row.next_review_at,
+        last_reviewed_at: row.last_reviewed_at,
+        last_review_rating: row.last_review_rating.clone(),
+        fsrs_stability: row.fsrs_stability,
+        fsrs_difficulty: row.fsrs_difficulty,
+        fsrs_version: row.fsrs_version,
+    };
+    let fields = vec![
+        (
+            Field::Definition(row.definition.clone()),
+            clocks["definition"].clone(),
+        ),
+        (
+            Field::Explanation(row.context_explanation.clone()),
+            clocks["explanation"].clone(),
+        ),
+        (
+            Field::Card(row.card_snapshot.clone()),
+            clocks["card"].clone(),
+        ),
+        (
+            Field::Membership {
+                list_status: row.list_status.clone(),
+                confirmed_at: row.confirmed_at,
+            },
+            clocks["membership"].clone(),
+        ),
+        (Field::Review(review), clocks["review"].clone()),
+    ];
+    vocab_fields::merge_recording_conflicts(tx, id, Some(row), &fields)
+}
+
 pub(super) fn apply_event_mode(tx: &Transaction, event: &Event, repair: bool) -> AppResult<()> {
     use super::events::PreservedValue;
     use kept_notes::{Edit, Value};
     super::validation::validate_event_mode(event, &event.device, repair)?;
+    if repair
+        && matches!(
+            event.body,
+            EventBody::VocabAdd(_)
+                | EventBody::VocabMasterySet { .. }
+                | EventBody::VocabDelete { .. }
+                | EventBody::VocabListStatusSet { .. }
+                | EventBody::VocabDefinitionSet { .. }
+                | EventBody::VocabCardSet { .. }
+                | EventBody::VocabReviewAppend(_)
+        )
+    {
+        return apply_vocab_repair_event(tx, event);
+    }
     match &event.body {
         EventBody::BookImport(p) => apply_book_import(tx, event, p),
         EventBody::BookDeletePolicy { id, note_policy } => {
@@ -244,7 +331,7 @@ pub(super) fn apply_event_mode(tx: &Transaction, event: &Event, repair: bool) ->
             list_status,
             card_snapshot,
         } => apply_vocab_list_status(tx, event, id, list_status, card_snapshot.as_deref()),
-        EventBody::VocabDefinitionSet { id, definition } => {
+        EventBody::VocabDefinitionSet { id, definition, .. } => {
             apply_vocab_definition(tx, event, id, definition)
         }
         EventBody::VocabCardSet {
@@ -311,6 +398,146 @@ pub(super) fn apply_event_mode(tx: &Transaction, event: &Event, repair: bool) ->
         EventBody::CustomFontUpsert(p) => apply_custom_font_upsert(tx, event, p),
         EventBody::CustomFontDelete { id } => apply_custom_font_delete(tx, event, id),
         EventBody::SettingSet(p) => apply_setting_set(tx, event, p),
+    }
+}
+
+fn apply_vocab_repair_event(tx: &Transaction, event: &Event) -> AppResult<()> {
+    use vocab_fields::{Clock, Evidence, Field, Review};
+    // A mutation proves only the groups it supplies, even in a legacy log.
+    let stamp = |evidence| Clock {
+        evidence,
+        ts: event.ts,
+        device: event.device.clone(),
+    };
+    match &event.body {
+        EventBody::VocabAdd(p) => {
+            let row = crate::sync::snapshot::VocabRow {
+                field_clocks: Default::default(),
+                book_id: p.book_id.clone(),
+                word: p.word.clone(),
+                definition: p.definition.clone(),
+                context_sentence: p.context_sentence.clone(),
+                context_explanation: p.context_explanation.clone(),
+                cfi: p.cfi.clone(),
+                mastery: p.mastery.clone(),
+                mastery_source: p.mastery_source.clone(),
+                mastery_reason: p.mastery_reason.clone(),
+                review_count: p.review_count,
+                next_review_at: p.next_review_at,
+                review_interval_days: p.review_interval_days,
+                last_reviewed_at: p.last_reviewed_at,
+                last_review_rating: p.last_review_rating.clone(),
+                fsrs_stability: p.fsrs_stability,
+                fsrs_difficulty: p.fsrs_difficulty,
+                fsrs_version: p.fsrs_version,
+                list_status: p.list_status.clone(),
+                card_snapshot: p.card_snapshot.clone(),
+                source: p.source.clone(),
+                source_label: p.source_label.clone(),
+                confirmed_at: None,
+                created_at: p.created_at.unwrap_or(event.ts),
+                updated_at: event.ts,
+                updated_by_device: event.device.clone(),
+            };
+            apply_vocab_row(tx, &p.id, &row, Evidence::Add)
+        }
+        EventBody::VocabMasterySet {
+            id,
+            mastery,
+            next_review_at,
+            review_count,
+            review_interval_days,
+            last_reviewed_at,
+            last_review_rating,
+            fsrs_stability,
+            fsrs_difficulty,
+            fsrs_version,
+            mastery_source,
+            mastery_reason,
+        } => {
+            let field = Field::Review(Review {
+                mastery: mastery.clone(),
+                mastery_source: mastery_source.clone(),
+                mastery_reason: mastery_reason.clone(),
+                review_count: *review_count,
+                review_interval_days: *review_interval_days,
+                next_review_at: *next_review_at,
+                last_reviewed_at: *last_reviewed_at,
+                last_review_rating: last_review_rating.clone(),
+                fsrs_stability: *fsrs_stability,
+                fsrs_difficulty: *fsrs_difficulty,
+                fsrs_version: *fsrs_version,
+            });
+            vocab_fields::merge_recording_conflicts(
+                tx,
+                id,
+                None,
+                &[(field, stamp(Evidence::Explicit))],
+            )
+        }
+        EventBody::VocabListStatusSet {
+            id,
+            list_status,
+            card_snapshot,
+        } => {
+            let mut fields = vec![(
+                Field::Membership {
+                    list_status: list_status.clone(),
+                    confirmed_at: (list_status == "confirmed").then_some(event.ts),
+                },
+                stamp(Evidence::Explicit),
+            )];
+            if let Some(snapshot) = card_snapshot {
+                fields.push((
+                    Field::Card(Some(snapshot.clone())),
+                    stamp(Evidence::Explicit),
+                ));
+            }
+            vocab_fields::merge_recording_conflicts(tx, id, None, &fields)
+        }
+        EventBody::VocabDefinitionSet {
+            id,
+            definition,
+            displaced_explanation,
+        } => {
+            let mut fields = vec![(
+                Field::Definition(definition.clone()),
+                stamp(Evidence::Explicit),
+            )];
+            if let Some(super::events::DefinitionDisplacement::Moved(text)) = displaced_explanation
+            {
+                fields.push((
+                    Field::Explanation(Some(text.clone())),
+                    stamp(Evidence::Explicit),
+                ));
+            }
+            vocab_fields::merge_recording_conflicts(tx, id, None, &fields)
+        }
+        EventBody::VocabCardSet {
+            id,
+            definition,
+            context_explanation,
+            card_snapshot,
+        } => {
+            let fields = vec![
+                (
+                    Field::Definition(definition.clone()),
+                    stamp(Evidence::Explicit),
+                ),
+                (
+                    Field::Explanation(context_explanation.clone()),
+                    stamp(Evidence::Explicit),
+                ),
+                (
+                    Field::Card(card_snapshot.clone()),
+                    stamp(Evidence::Explicit),
+                ),
+            ];
+            vocab_fields::merge_recording_conflicts(tx, id, None, &fields)
+        }
+        EventBody::VocabReviewAppend(payload) => apply_vocab_review_append(tx, event, payload),
+        EventBody::VocabDelete { id } => apply_vocab_delete(tx, event, id),
+        _ => unreachable!(),
     }
 }
 
@@ -2489,6 +2716,14 @@ mod tests {
         tx.commit().unwrap();
     }
 
+    fn apply_repair_all(conn: &mut Connection, events: &[Event]) {
+        let tx = conn.transaction().unwrap();
+        for e in events {
+            apply_event_mode(&tx, e, true).expect("repair apply failed");
+        }
+        tx.commit().unwrap();
+    }
+
     /// Guard against a forgotten cascade when a new `book_id`-bearing table is
     /// added. Seeds a book plus a row in every current child table, deletes the
     /// book through `cascade_delete`, then enumerates *every* table with a
@@ -4499,6 +4734,7 @@ mod tests {
         EventBody::VocabDefinitionSet {
             id: id.into(),
             definition: definition.into(),
+            displaced_explanation: None,
         }
     }
 
@@ -4760,29 +4996,38 @@ mod tests {
         );
     }
 
-    /// The existing clock rule, unchanged and now applying to one more column
-    /// set: a regeneration older than what the row already carries loses
-    /// wholesale, including its snapshot.
+    fn stale_card_events() -> [Event; 4] {
+        [
+            ev(1000, "dev-A", import_book("b1")),
+            ev(1100, "dev-A", add_vocab("v1", "到那处", None)),
+            ev(1500, "dev-C", definition_set("v1", "最新")),
+            ev(
+                1200,
+                "dev-B",
+                card_set("v1", "过时", Some("stale"), Some(r#"{"stale":true}"#)),
+            ),
+        ]
+    }
+
     #[test]
-    fn a_card_older_than_the_row_loses_every_column() {
+    fn repair_keeps_older_card_modules_with_the_newer_gloss() {
         let mut db = open_db();
-        apply_all(
-            &mut db,
-            &[
-                ev(1000, "dev-A", import_book("b1")),
-                ev(1100, "dev-A", add_vocab("v1", "到那处", None)),
-                // A newer write of any kind moves the row's clock past 1200.
-                ev(1500, "dev-C", definition_set("v1", "最新")),
-                ev(
-                    1200,
-                    "dev-B",
-                    card_set("v1", "过时", Some("stale"), Some(r#"{"stale":true}"#)),
-                ),
-            ],
+        apply_repair_all(&mut db, &stale_card_events());
+        assert_eq!(
+            vocab_card(&db, "v1"),
+            (
+                "最新".into(),
+                Some("stale".into()),
+                Some(r#"{"stale":true}"#.into())
+            )
         );
-        let (definition, _, snapshot) = vocab_card(&db, "v1");
-        assert_eq!(definition, "最新");
-        assert_eq!(snapshot, None);
+    }
+
+    #[test]
+    fn repair_off_drops_all_columns_of_a_stale_card() {
+        let mut db = open_db();
+        apply_all(&mut db, &stale_card_events());
+        assert_eq!(vocab_card(&db, "v1"), ("最新".into(), None, None));
     }
 
     /// Delete outranks a card that was still in flight, by the same zero-row
@@ -4891,13 +5136,10 @@ mod tests {
         assert!(review_log_ratings(&db).is_empty());
     }
 
-    /// `definition` shares the row's single clock with `mastery`, so a
-    /// definition change and a review made at the same moment on two devices
-    /// are ordered against each other rather than merged per column. This
-    /// pins the accepted cost: the later one wins the clock, and the earlier
-    /// one's column is left as the loser's device had it.
+    /// Repair mode compares the definition and review groups independently,
+    /// so opposite delivery orders preserve both surviving edits.
     #[test]
-    fn a_definition_losing_the_clock_leaves_the_review_alone() {
+    fn repair_merges_definition_and_review_in_both_orders() {
         let mastery = EventBody::VocabMasterySet {
             id: "v1".into(),
             mastery: "learning".into(),
@@ -4912,10 +5154,9 @@ mod tests {
             mastery_source: "manual".into(),
             mastery_reason: None,
         };
-        // Definition first, review second: the review wins the clock and the
-        // definition it arrived with is still there — different columns.
+        // Definition and review are independent groups.
         let mut db = open_db();
-        apply_all(
+        apply_repair_all(
             &mut db,
             &[
                 ev(1000, "dev-A", import_book("b1")),
@@ -4939,12 +5180,9 @@ mod tests {
             .unwrap();
         assert_eq!((m.as_str(), n), ("learning", 3));
 
-        // Reverse: the definition arrives stamped *older* than the review that
-        // already landed. It loses the whole write — the row keeps the blob.
-        // That is the shared-clock trade, and it is the same one
-        // `vocab.list_status.set` already makes.
+        // Reverse delivery produces the same merged row.
         let mut db2 = open_db();
-        apply_all(
+        apply_repair_all(
             &mut db2,
             &[
                 ev(1000, "dev-A", import_book("b1")),
@@ -4957,10 +5195,7 @@ mod tests {
                 ev(1200, "dev-B", definition_set("v1", "到那里")),
             ],
         );
-        assert_eq!(
-            vocab_gloss(&db2, "v1"),
-            ("Meaning\nin this context".to_string(), None)
-        );
+        assert_eq!(vocab_gloss(&db2, "v1"), ("到那里".to_string(), None));
         let (m2, n2): (String, i64) = db2
             .query_row(
                 "SELECT mastery, review_count FROM vocab_words WHERE id = 'v1'",
@@ -4971,7 +5206,7 @@ mod tests {
         assert_eq!(
             (m2.as_str(), n2),
             ("learning", 3),
-            "a losing definition must not roll the review back"
+            "the independent definition must preserve the review"
         );
     }
 

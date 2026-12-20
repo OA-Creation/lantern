@@ -27,7 +27,9 @@ use serde_json::{Map, Value};
 use crate::error::{AppError, AppResult};
 
 use super::compat::{self, Decision, Requirement};
-use super::events::{is_supported_event_schema_version, Event, EventBody, EVENT_SCHEMA_VERSION};
+#[cfg(test)]
+use super::events::EVENT_SCHEMA_VERSION;
+use super::events::{is_supported_event_schema_version, Event, EventBody};
 use super::snapshot::Snapshot;
 
 pub const MAX_LOG_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -38,6 +40,7 @@ pub struct EventLog {
     path: PathBuf,
     device: String,
     use_coordinator: bool,
+    repair: bool,
     inner: Mutex<Inner>,
     compaction: Mutex<CompactionHealth>,
 }
@@ -107,6 +110,7 @@ impl EventLog {
             path: path.to_path_buf(),
             device: device.to_string(),
             use_coordinator,
+            repair: super::SYNC_REPAIR_ENABLED,
             inner: Mutex::new(Inner {
                 snapshot_pending: snapshot.is_err(),
                 last_id: last_id.max(snapshot.ok().flatten()),
@@ -114,6 +118,28 @@ impl EventLog {
             }),
             compaction: Mutex::new(CompactionHealth::default()),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_repair(mut self) -> Self {
+        self.repair = true;
+        self
+    }
+
+    fn stamp(&self, id: String, ts: i64, body: EventBody) -> AppResult<Event> {
+        // Never publish a queued repair result under a legacy envelope.
+        if !self.repair
+            && matches!(
+                body,
+                EventBody::VocabDefinitionSet {
+                    displaced_explanation: Some(_),
+                    ..
+                }
+            )
+        {
+            return Err(AppError::Other("SYNC_VOCAB_DISPLACEMENT_INVALID".into()));
+        }
+        Ok(stamped_event_mode(id, ts, &self.device, body, self.repair))
     }
 
     pub fn path(&self) -> &Path {
@@ -212,7 +238,7 @@ impl EventLog {
         for (body, ts) in entries {
             let ulid = next_ulid(last_id, now)?;
             last_id = Some(ulid);
-            events.push(stamped_event(ulid.to_string(), ts, &self.device, body));
+            events.push(self.stamp(ulid.to_string(), ts, body)?);
         }
 
         let mut buf = Vec::with_capacity(events.len() * 256);
@@ -255,7 +281,7 @@ impl EventLog {
     /// ULIDs are a fixed 26 characters — so the answer is exactly what the
     /// writer would compute, without consuming an ID from the sequence.
     pub fn line_len(&self, body: &EventBody, ts: i64) -> AppResult<usize> {
-        let probe = stamped_event(PROBE_ULID.to_string(), ts, &self.device, body.clone());
+        let probe = self.stamp(PROBE_ULID.to_string(), ts, body.clone())?;
         let mut buf = Vec::with_capacity(256);
         encode_event_line(&probe, &mut buf)
     }
@@ -295,7 +321,17 @@ const PROBE_ULID: &str = "00000000000000000000000000";
 /// which goes in `writer_v`. `min_reader` is written only when it differs
 /// from `v` — absent means equal.
 pub(super) fn stamped_event(id: String, ts: i64, device: &str, body: EventBody) -> Event {
-    let req = compat::event_requirement(&body);
+    stamped_event_mode(id, ts, device, body, super::SYNC_REPAIR_ENABLED)
+}
+
+pub(super) fn stamped_event_mode(
+    id: String,
+    ts: i64,
+    device: &str,
+    body: EventBody,
+    repair: bool,
+) -> Event {
+    let req = compat::event_requirement_mode(&body, repair);
     let mut extra = Map::new();
     if req.min_reader != req.v {
         extra.insert(
@@ -305,7 +341,7 @@ pub(super) fn stamped_event(id: String, ts: i64, device: &str, body: EventBody) 
     }
     extra.insert(
         compat::WRITER_V_KEY.to_string(),
-        Value::from(EVENT_SCHEMA_VERSION),
+        Value::from(compat::ReaderVersions::for_sync_repair(repair).event),
     );
     Event {
         id,
@@ -567,9 +603,22 @@ pub fn parse_peer_log(
         };
         match decision {
             Decision::Apply => {
-                out.items.push(LogItem::Event(
-                    parsed.expect("decided Apply on a parsed event"),
-                ));
+                let event = parsed.expect("decided Apply on a parsed event");
+                if matches!(
+                    event.body,
+                    EventBody::VocabMasterySet { .. } | EventBody::VocabAdd(_)
+                ) && compat::decide(
+                    Requirement::stop_below(compat::ReaderVersions::for_sync_repair(true).event),
+                    event.v,
+                ) == Decision::Apply
+                {
+                    let raw: Value = serde_json::from_slice(line)
+                        .map_err(|_| AppError::Other("SYNC_VOCAB_REVIEW_INVALID".into()))?;
+                    if !super::validation::complete_review(&raw["payload"]) {
+                        return Err(AppError::Other("SYNC_VOCAB_REVIEW_INVALID".into()));
+                    }
+                }
+                out.items.push(LogItem::Event(event));
             }
             Decision::Skip => {
                 let (id, ts, device) = match parsed {

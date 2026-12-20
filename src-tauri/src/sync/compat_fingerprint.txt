@@ -1,4 +1,4 @@
-tables 1dc5a90da589d0a2e0be1c0e0bb878faea84c98147a68e159bfdddd89139558c
+tables 208eb48d8f248c0c390684c61cd2d4470f02435205f9ca871fecdc1907b851bb
 events.rs is_syncable_setting: if MARKER_VISIBILITY_KEYS.contains(&key) {
 events.rs is_syncable_setting: return true;
 events.rs is_syncable_setting: }
@@ -36,6 +36,8 @@ events.rs Event: #[serde(flatten)]
 events.rs Event: pub body: EventBody,
 events.rs Event: #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
 events.rs Event: pub extra: Map<String, Value>,
+events.rs DefinitionDisplacement: Unchanged,
+events.rs DefinitionDisplacement: Moved(String),
 events.rs EventBody: #[serde(rename = "book.import")]
 events.rs EventBody: BookImport(BookImportPayload),
 events.rs EventBody: #[serde(rename = "book.delete")]
@@ -109,7 +111,16 @@ events.rs EventBody: #[serde(default, skip_serializing_if = "Option::is_none")]
 events.rs EventBody: card_snapshot: Option<String>,
 events.rs EventBody: },
 events.rs EventBody: #[serde(rename = "vocab.definition.set")]
-events.rs EventBody: VocabDefinitionSet { id: String, definition: String },
+events.rs EventBody: VocabDefinitionSet {
+events.rs EventBody: id: String,
+events.rs EventBody: definition: String,
+events.rs EventBody: #[serde(
+events.rs EventBody: default,
+events.rs EventBody: deserialize_with = "read_displacement",
+events.rs EventBody: skip_serializing_if = "Option::is_none"
+events.rs EventBody: )]
+events.rs EventBody: displaced_explanation: Option<DefinitionDisplacement>,
+events.rs EventBody: },
 events.rs EventBody: #[serde(rename = "vocab.card.set")]
 events.rs EventBody: VocabCardSet {
 events.rs EventBody: id: String,
@@ -401,7 +412,7 @@ snapshot/rows.rs SnapshotState: #[serde(default)]
 snapshot/rows.rs SnapshotState: pub highlights: BTreeMap<String, HighlightRow>,
 snapshot/rows.rs SnapshotState: #[serde(default)]
 snapshot/rows.rs SnapshotState: pub bookmarks: BTreeMap<String, BookmarkRow>,
-snapshot/rows.rs SnapshotState: #[serde(default)]
+snapshot/rows.rs SnapshotState: #[serde(default, deserialize_with = "read_vocab_words")]
 snapshot/rows.rs SnapshotState: pub vocab_words: BTreeMap<String, VocabRow>,
 snapshot/rows.rs SnapshotState: #[serde(default)]
 snapshot/rows.rs SnapshotState: pub vocab_review_log: BTreeMap<String, VocabReviewLogRow>,
@@ -522,6 +533,12 @@ snapshot/rows.rs VocabReviewLogRow: #[serde(default, skip_serializing_if = "Opti
 snapshot/rows.rs VocabReviewLogRow: pub fsrs_version: Option<i64>,
 snapshot/rows.rs VocabReviewLogRow: pub created_at: i64,
 snapshot/rows.rs VocabReviewLogRow: pub updated_by_device: String,
+snapshot/rows.rs VocabRow: #[serde(
+snapshot/rows.rs VocabRow: default,
+snapshot/rows.rs VocabRow: deserialize_with = "read_vocab_clocks",
+snapshot/rows.rs VocabRow: skip_serializing_if = "omit_vocab_clocks"
+snapshot/rows.rs VocabRow: )]
+snapshot/rows.rs VocabRow: pub field_clocks: Option<BTreeMap<String, crate::sync::merge::vocab_fields::Clock>>,
 snapshot/rows.rs VocabRow: #[serde(default, skip_serializing_if = "Option::is_none")]
 snapshot/rows.rs VocabRow: pub book_id: Option<String>,
 snapshot/rows.rs VocabRow: pub word: String,

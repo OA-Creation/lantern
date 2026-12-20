@@ -8,6 +8,9 @@ use crate::error::{AppError, AppResult};
 use crate::sync::snapshot::VocabRow;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub(crate) const GROUPS: [&str; 5] = ["definition", "explanation", "card", "membership", "review"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -92,7 +95,7 @@ impl Field {
         Ok(())
     }
 
-    fn read(&self, tx: &Transaction, id: &str) -> AppResult<Self> {
+    fn read(&self, tx: &rusqlite::Connection, id: &str) -> AppResult<Self> {
         Ok(match self {
             Self::Definition(_) => tx.query_row_cached(
                 "SELECT definition FROM vocab_words WHERE id=?1", [id], |r| Ok(Self::Definition(r.get(0)?)))?,
@@ -176,12 +179,78 @@ pub(crate) fn clock(tx: &Transaction, id: &str, group: &str) -> AppResult<Option
         }).optional()?)
 }
 
+pub(crate) fn dump_clocks(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> AppResult<BTreeMap<String, Clock>> {
+    let mut stmt = conn.prepare(
+        "SELECT field_group, evidence, ts, device FROM vocab_field_clocks WHERE word_id=?1",
+    )?;
+    let rows = stmt.query_map([id], |r| {
+        let evidence = match r.get::<_, String>(1)?.as_str() {
+            "add" => Evidence::Add,
+            "inferred" => Evidence::Inferred,
+            "explicit" => Evidence::Explicit,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        Ok((
+            r.get::<_, String>(0)?,
+            Clock {
+                evidence,
+                ts: r.get(2)?,
+                device: r.get(3)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<BTreeMap<_, _>, _>>()?)
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Outcome {
     Deleted,
     Missing,
     Unchanged,
     Changed,
+}
+
+/// Equal text can conceal a later inferred edit. Keep its evidence in the
+/// private table, but only offer recovery once the live value differs.
+pub(crate) fn recovery_alternatives(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> AppResult<Vec<(Field, Clock)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT alternative FROM _sync_repair_conflicts WHERE entity='vocab' AND entity_id=?1",
+    )?;
+    let mut alternatives = Vec::new();
+    for json in stmt.query_map([id], |r| r.get::<_, String>(0))? {
+        let (field, clock): (Field, Clock) = serde_json::from_str(&json?)
+            .map_err(|_| AppError::Other("Invalid vocabulary alternative".into()))?;
+        if field != field.read(conn, id)? {
+            alternatives.push((field, clock));
+        }
+    }
+    Ok(alternatives)
+}
+
+pub(crate) fn merge_recording_conflicts(
+    tx: &Transaction,
+    id: &str,
+    initial: Option<&VocabRow>,
+    fields: &[(Field, Clock)],
+) -> AppResult<()> {
+    merge(tx, id, initial, fields, |field, clock| {
+        let alternative = serde_json::to_string(&(field, clock))
+            .map_err(|_| AppError::Other("Invalid vocabulary alternative".into()))?;
+        tx.execute_cached(
+            "INSERT INTO _sync_repair_conflicts(entity,entity_id,book_id,alternative)
+             SELECT 'vocab',id,book_id,?2 FROM vocab_words WHERE id=?1
+             ON CONFLICT(entity,entity_id,alternative) DO NOTHING",
+            params![id, alternative],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// For adds and snapshots supply the immutable row and all five groups. For
@@ -249,7 +318,7 @@ pub(crate) fn merge(
         let group = field.name();
         // Empty optional slots get a clock on creation for a complete snapshot
         // map. They never suppress a real contribution, even an older one.
-        if !inserting && !field.present() {
+        if initial.is_none() && !field.present() {
             continue;
         }
         let normalized;
@@ -285,6 +354,11 @@ pub(crate) fn merge(
                 .ok_or_else(|| AppError::Other("Missing vocabulary clock".into()))?;
             let current = field.read(tx, id)?;
             current.validate()?;
+            // Two empty snapshot slots take the larger clock. A real value
+            // always wins against absence, regardless of the placeholder.
+            if !field.present() && (current.present() || incoming <= &old) {
+                continue;
+            }
             if current.present() {
                 let wins = incoming > &old || (incoming == &old && field > &current);
                 let ambiguous = incoming == &old
@@ -295,7 +369,7 @@ pub(crate) fn merge(
                         && old.evidence != Evidence::Add
                         && (incoming.ts, &incoming.device).cmp(&(old.ts, &old.device))
                             != incoming.evidence.cmp(&old.evidence));
-                if ambiguous && field != &current {
+                if ambiguous && (field != &current || incoming.evidence != old.evidence) {
                     if wins {
                         retain(&current, &old)?;
                     } else {

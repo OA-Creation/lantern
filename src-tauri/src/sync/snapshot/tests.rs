@@ -266,6 +266,103 @@ fn p9_repair_snapshot_replaces_existing_source_and_converges_in_both_orders() {
 }
 
 #[test]
+fn p11_repair_snapshot_applies_vocabulary_groups_and_rejects_partial_clocks() {
+    let mut sender = open_db();
+    let add = ev(
+        10,
+        "dev-A",
+        EventBody::VocabAdd(VocabPayload {
+            id: "v1".into(),
+            book_id: None,
+            word: "word".into(),
+            definition: "initial".into(),
+            context_sentence: None,
+            cfi: None,
+            mastery: "new".into(),
+            review_count: 0,
+            next_review_at: None,
+            review_interval_days: 0,
+            last_reviewed_at: None,
+            last_review_rating: None,
+            fsrs_stability: None,
+            fsrs_difficulty: None,
+            fsrs_version: 1,
+            created_at: None,
+            context_explanation: Some("old explanation".into()),
+            mastery_source: "manual".into(),
+            mastery_reason: None,
+            list_status: "watchlist".into(),
+            card_snapshot: None,
+            source: "quiz".into(),
+            source_label: Some("fixture".into()),
+        }),
+    );
+    let mut revised = ev(
+        20,
+        "dev-B",
+        EventBody::VocabDefinitionSet {
+            id: "v1".into(),
+            definition: "revised".into(),
+            displaced_explanation: Some(DefinitionDisplacement::Moved("kept explanation".into())),
+        },
+    );
+    revised.v = 19;
+    let tx = sender.transaction().unwrap();
+    merge::apply_event_mode(&tx, &add, true).unwrap();
+    merge::apply_event_mode(&tx, &revised, true).unwrap();
+    tx.commit().unwrap();
+
+    let state = super::apply::dump_state_mode(&sender, true).unwrap();
+    assert_eq!(
+        state.vocab_words["v1"].field_clocks.as_ref().unwrap().len(),
+        5
+    );
+    let snapshot = Snapshot {
+        v: crate::sync::compat::ReaderVersions::for_sync_repair(true).snapshot,
+        writer_v: Some(15),
+        state,
+        ..Snapshot::from_legacy_db(&sender, "dev-A").unwrap()
+    };
+    let mut receiver = open_db();
+    let tx = receiver.transaction().unwrap();
+    let ApplyStart::Rows(mut apply) = snapshot
+        .begin_apply_mode(&tx, "dev-A", false, true)
+        .unwrap()
+    else {
+        panic!("expected rows")
+    };
+    assert!(apply.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+    apply.finish(&tx).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        receiver
+            .query_row(
+                "SELECT definition FROM vocab_words WHERE id='v1'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "revised"
+    );
+
+    let mut malformed = snapshot.clone();
+    malformed
+        .state
+        .vocab_words
+        .get_mut("v1")
+        .unwrap()
+        .field_clocks
+        .as_mut()
+        .unwrap()
+        .remove("review");
+    let mut malformed_db = open_db();
+    let tx = malformed_db.transaction().unwrap();
+    assert!(malformed
+        .begin_apply_mode(&tx, "dev-A", false, true)
+        .is_err());
+}
+
+#[test]
 fn p9_replay_defers_source_until_import_then_retires_it() {
     use crate::sync::replay::ReplayEngine;
     use std::sync::Arc;
@@ -2566,6 +2663,7 @@ fn snapshot_equivalence_events_vs_snapshot_yields_same_state() {
             EventBody::VocabDefinitionSet {
                 id: "voc-reglossed".into(),
                 definition: "到那里".into(),
+                displaced_explanation: None,
             },
         ),
         ev(
@@ -4440,4 +4538,768 @@ fn p7_off_mode_omits_repair_state_and_keeps_legacy_delete_semantics() {
     assert_eq!(s.tombstones["book"][0].note_policy, None);
     let json = serde_json::to_string(&s).unwrap();
     assert!(!json.contains("blank_positions") && !json.contains("note_policy"));
+}
+
+mod p11 {
+    use super::super::apply::dump_state_mode;
+    use super::*;
+    use crate::sync::merge::vocab_fields::{Clock, Evidence, Field};
+    use crate::sync::replay::ReplayEngine;
+    use serde_json::json;
+
+    fn add() -> Event {
+        ev(
+            5,
+            "dev-A",
+            EventBody::VocabAdd(
+                serde_json::from_value(json!({
+                    "id":"v1","book_id":"b1","word":"word","definition":"old","created_at":1,
+                    "mastery":"new","review_count":0
+                }))
+                .unwrap(),
+            ),
+        )
+    }
+
+    fn gloss(text: &str) -> Event {
+        ev(
+            10,
+            "dev-B",
+            EventBody::VocabDefinitionSet {
+                id: "v1".into(),
+                definition: text.into(),
+                displaced_explanation: None,
+            },
+        )
+    }
+
+    fn legacy(ts: i64) -> Snapshot {
+        let mut s = Snapshot::from_events("dev-C", &[ev(1, "dev-A", import("b1")), add()]).unwrap();
+        let r = s.state.vocab_words.get_mut("v1").unwrap();
+        r.updated_at = ts;
+        r.updated_by_device = "dev-C".into();
+        r.review_count = 3;
+        r.mastery = "learning".into();
+        s
+    }
+
+    fn receive(conn: &mut Connection, s: &Snapshot) {
+        let s: Snapshot = serde_json::from_slice(&serde_json::to_vec(s).unwrap()).unwrap();
+        let tx = conn.transaction().unwrap();
+        let ApplyStart::Rows(mut rows) = s.begin_apply_mode(&tx, &s.device, true, true).unwrap()
+        else {
+            panic!()
+        };
+        assert!(rows.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+        rows.finish(&tx).unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn snapshot(conn: &Connection) -> Snapshot {
+        Snapshot {
+            v: 15,
+            state: dump_state_mode(conn, true).unwrap(),
+            ..Snapshot::from_legacy_db(conn, "dev-D").unwrap()
+        }
+    }
+
+    fn alternatives(conn: &Connection) -> Vec<(Field, Clock)> {
+        conn.prepare("SELECT alternative FROM _sync_repair_conflicts WHERE entity='vocab' AND entity_id='v1' AND book_id='b1'").unwrap()
+            .query_map([],|r|r.get::<_,String>(0)).unwrap().map(|v|serde_json::from_str(&v.unwrap()).unwrap()).collect()
+    }
+
+    fn deliver(conn: &mut Connection, e: &Event) {
+        let tx = conn.transaction().unwrap();
+        merge::apply_event_mode(&tx, e, true).unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn import_preserves_creation_and_confirmation() {
+        let s = legacy(20);
+        for order in [0, 1, 2] {
+            let mut db = open_db();
+            deliver(&mut db, &ev(1, "dev-A", import("b1")));
+            if order == 0 {
+                deliver(&mut db, &add());
+            }
+            receive(&mut db, &s);
+            if order == 1 {
+                deliver(&mut db, &add());
+            }
+            let r = &snapshot(&db).state.vocab_words["v1"];
+            assert_eq!((r.created_at, r.confirmed_at), (1, Some(1)));
+        }
+    }
+
+    #[test]
+    fn empty_slots_converge_and_never_advance_real_values() {
+        let mut peers = [open_db(), open_db()];
+        for (db, times) in peers.iter_mut().zip([[20, 30], [30, 20]]) {
+            for ts in times {
+                receive(db, &legacy(ts));
+            }
+        }
+        let [a, b] = peers.each_ref().map(snapshot);
+        receive(&mut peers[0], &b);
+        receive(&mut peers[1], &a);
+        assert_eq!(
+            snapshot(&peers[0]).state.vocab_words,
+            snapshot(&peers[1]).state.vocab_words
+        );
+        for db in &mut peers {
+            let mut real = legacy(8);
+            let row = real.state.vocab_words.get_mut("v1").unwrap();
+            row.card_snapshot = Some("card".into());
+            row.context_explanation = Some("text".into());
+            receive(db, &real);
+            receive(db, &legacy(40));
+            let r = &snapshot(db).state.vocab_words["v1"];
+            assert_eq!(
+                (r.card_snapshot.as_deref(), r.context_explanation.as_deref()),
+                (Some("card"), Some("text"))
+            );
+            for group in ["card", "explanation"] {
+                assert_eq!(r.field_clocks.as_ref().unwrap()[group].ts, 8);
+            }
+        }
+    }
+
+    #[test]
+    fn equal_edits_keep_one_private_alternative_in_either_order() {
+        for texts in [["a", "z"], ["z", "a"]] {
+            let mut db = open_db();
+            deliver(&mut db, &ev(1, "dev-A", import("b1")));
+            deliver(&mut db, &add());
+            for text in texts.into_iter().cycle().take(4) {
+                deliver(&mut db, &gloss(text));
+            }
+            let s = snapshot(&db);
+            assert_eq!(s.state.vocab_words["v1"].definition, "z");
+            assert_eq!(
+                alternatives(&db),
+                vec![(
+                    Field::Definition("a".into()),
+                    Clock {
+                        ts: 10,
+                        device: "dev-B".into(),
+                        evidence: Evidence::Explicit
+                    }
+                )]
+            );
+            let mut fresh = open_db();
+            receive(&mut fresh, &s);
+            assert!(alternatives(&fresh).is_empty());
+
+            let mut receiver = open_db();
+            let mut conflicting = s;
+            for text in texts.into_iter().cycle().take(4) {
+                conflicting
+                    .state
+                    .vocab_words
+                    .get_mut("v1")
+                    .unwrap()
+                    .definition = text.into();
+                receive(&mut receiver, &conflicting);
+            }
+            assert_eq!(snapshot(&receiver).state.vocab_words["v1"].definition, "z");
+            assert_eq!(alternatives(&receiver), alternatives(&db));
+        }
+    }
+
+    #[test]
+    fn replay_and_snapshot_agree_in_all_six_orders() {
+        let mut expected = None;
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let dir = TempDir::new().unwrap();
+            let db = Db::init(&dir.path().join("app")).unwrap();
+            let shared = dir.path().join("shared");
+            let log = |dev: &str| {
+                EventLog::open(&shared.join(format!("logs/{dev}.jsonl")), dev, false).unwrap()
+            };
+            let engine = ReplayEngine::new(
+                shared.clone(),
+                "local".into(),
+                std::sync::Arc::new(log("local")),
+            )
+            .with_repair();
+            let replay = |e: Event| {
+                log(&e.device).append(e.body, e.ts).unwrap();
+                engine.tick(&db).unwrap();
+            };
+            replay(ev(1, "dev-A", import("b1")));
+            let mut creation = add();
+            let EventBody::VocabAdd(payload) = &mut creation.body else {
+                unreachable!()
+            };
+            payload.list_status = "watchlist".into();
+            replay(creation);
+            let birth = snapshot(&db.reader());
+            assert!(birth.state.vocab_words["v1"]
+                .field_clocks
+                .as_ref()
+                .unwrap()
+                .values()
+                .all(|c| c.evidence == Evidence::Add));
+            let mut old = legacy(20);
+            let prior = old.state.vocab_words.get_mut("v1").unwrap();
+            prior.list_status = "watchlist".into();
+            prior.confirmed_at = None;
+            for i in order {
+                match i {
+                    0 => replay(gloss("revised")),
+                    1 => receive(&mut db.conn.lock().unwrap(), &old),
+                    _ => replay(ev(
+                        8,
+                        "dev-D",
+                        EventBody::VocabCardSet {
+                            id: "v1".into(),
+                            definition: "card gloss".into(),
+                            context_explanation: Some("text".into()),
+                            card_snapshot: Some("card".into()),
+                        },
+                    )),
+                }
+            }
+            let merged = snapshot(&db.reader());
+            let r = &merged.state.vocab_words["v1"];
+            assert_eq!(
+                (&*r.definition, r.review_count, r.card_snapshot.as_deref()),
+                ("revised", 3, Some("card"))
+            );
+            assert_eq!(
+                r.field_clocks.as_ref().unwrap()["review"].evidence,
+                Evidence::Inferred
+            );
+            for (group, ts) in [("definition", 10), ("card", 8), ("explanation", 8)] {
+                assert_eq!(
+                    (
+                        r.field_clocks.as_ref().unwrap()[group].evidence,
+                        r.field_clocks.as_ref().unwrap()[group].ts
+                    ),
+                    (Evidence::Explicit, ts)
+                );
+            }
+            assert_eq!(
+                alternatives(&db.reader()),
+                vec![(
+                    Field::Definition("old".into()),
+                    Clock {
+                        ts: 20,
+                        device: "dev-C".into(),
+                        evidence: Evidence::Inferred
+                    }
+                )]
+            );
+            let review = json!({
+                "type": "vocab.mastery.set",
+                "payload": {"id": "v1", "mastery": "known", "review_count": 4}
+            });
+            replay(ev(12, "dev-F", serde_json::from_value(review).unwrap()));
+            for id in ["r1", "r2", "r1"] {
+                let history = json!({
+                    "type": "vocab.review.append",
+                    "payload": {"id": id, "vocab_word_id": "v1", "reviewed_at": 12, "rating": "good"}
+                });
+                replay(ev(13, "dev-F", serde_json::from_value(history).unwrap()));
+            }
+            replay(ev(
+                11,
+                "dev-E",
+                EventBody::VocabListStatusSet {
+                    id: "v1".into(),
+                    list_status: "confirmed".into(),
+                    card_snapshot: Some("promotion".into()),
+                },
+            ));
+            let final_state = snapshot(&db.reader());
+            let r = &final_state.state.vocab_words["v1"];
+            assert_eq!(
+                (r.confirmed_at, r.review_count, r.card_snapshot.as_deref()),
+                (Some(11), 4, Some("promotion"))
+            );
+            assert_eq!(r.updated_at, 12);
+            assert!(r
+                .field_clocks
+                .as_ref()
+                .unwrap()
+                .values()
+                .all(|c| c.evidence == Evidence::Explicit));
+            assert_eq!(final_state.state.vocab_review_log.len(), 2);
+            let mut fresh = open_db();
+            receive(&mut fresh, &final_state);
+            receive(&mut fresh, &final_state);
+            let copy = snapshot(&fresh);
+            assert_eq!(copy.state.vocab_words, final_state.state.vocab_words);
+            assert_eq!(
+                copy.state.vocab_review_log,
+                final_state.state.vocab_review_log
+            );
+            assert!(alternatives(&fresh).is_empty());
+            let result = (
+                merged.state.vocab_words,
+                copy.state.vocab_words,
+                copy.state.vocab_review_log,
+            );
+            assert_eq!(&result, expected.get_or_insert(result.clone()));
+        }
+    }
+
+    fn accepts(s: &Snapshot, repair: bool) -> bool {
+        let mut db = open_db();
+        let tx = db.transaction().unwrap();
+        let Ok(ApplyStart::Rows(mut rows)) = s.begin_apply_mode(&tx, &s.device, true, repair)
+        else {
+            return false;
+        };
+        assert!(rows.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+        rows.finish(&tx).unwrap();
+        let count: i64 = tx
+            .query_row("SELECT count(*) FROM vocab_words", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count as usize, s.state.vocab_words.len());
+        true
+    }
+
+    #[test]
+    fn migration_clocks_round_trip_only_as_inferred() {
+        let mut s = legacy(20);
+        let unrelated = s.state.vocab_words["v1"].clone();
+        s.state.vocab_words.insert("v2".into(), unrelated);
+        s.state.vocab_words.get_mut("v1").unwrap().updated_by_device = "migration".into();
+        let mut upgraded = open_db();
+        receive(&mut upgraded, &s);
+        let mut dumped = snapshot(&upgraded);
+        let mut fresh = open_db();
+        receive(&mut fresh, &dumped);
+        let again = snapshot(&fresh);
+        assert_eq!(again.state.vocab_words, dumped.state.vocab_words);
+        assert_eq!(
+            serde_json::to_vec(&again.state.vocab_words["v1"]).unwrap(),
+            serde_json::to_vec(&dumped.state.vocab_words["v1"]).unwrap()
+        );
+        assert_eq!(again.state.vocab_words.len(), 2);
+        assert!(again.state.vocab_words["v1"]
+            .field_clocks
+            .as_ref()
+            .unwrap()
+            .values()
+            .all(|c| c.device == "migration" && c.evidence == Evidence::Inferred));
+        for evidence in [Evidence::Explicit, Evidence::Add] {
+            dumped
+                .state
+                .vocab_words
+                .get_mut("v1")
+                .unwrap()
+                .field_clocks
+                .as_mut()
+                .unwrap()
+                .get_mut("review")
+                .unwrap()
+                .evidence = evidence;
+            assert!(!accepts(&dumped, true));
+        }
+    }
+
+    #[test]
+    fn repair_off_keeps_legacy_vocabulary_keys() {
+        let mut s = legacy(20);
+        let row = s.state.vocab_words.remove("v1").unwrap();
+        s.state.vocab_words.insert("legacy.word".into(), row);
+        assert!(accepts(&s, false));
+        assert!(!accepts(&s, true));
+    }
+
+    #[test]
+    fn snapshot_checks_clock_presence_version_and_fallback_before_rows() {
+        let mut s = legacy(20);
+        for repair in [false, true] {
+            assert!(accepts(&s, repair));
+        }
+        let mut wire = serde_json::to_value(&s).unwrap();
+        for value in [json!({}), json!(null)] {
+            wire["state"]["vocab_words"]["v1"]["field_clocks"] = value;
+            let empty: Snapshot = serde_json::from_value(wire.clone()).unwrap();
+            assert!(accepts(&empty, false));
+            assert!(!accepts(&empty, true));
+            assert_eq!(
+                serde_json::to_vec(&empty.state.vocab_words["v1"]).unwrap(),
+                serde_json::to_vec(&s.state.vocab_words["v1"]).unwrap()
+            );
+        }
+        let mut upgraded = open_db();
+        receive(&mut upgraded, &s);
+        let mut proven = snapshot(&upgraded);
+        for input in [&s, &proven] {
+            let bytes = serde_json::to_vec(&input.state.vocab_words["v1"]).unwrap();
+            let row: VocabRow = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(serde_json::to_vec(&row).unwrap(), bytes);
+        }
+        proven.v = 14;
+        assert!(!accepts(&proven, true));
+        s.v = 15;
+        assert!(!accepts(&s, true));
+        s.v = 14;
+        for (ts, writer) in [(i64::MAX, "dev-A"), (-1, "dev-A"), (1, "bogus")] {
+            let row = s.state.vocab_words.get_mut("v1").unwrap();
+            row.updated_at = ts;
+            row.updated_by_device = writer.into();
+            assert!(!accepts(&s, true));
+        }
+    }
+
+    #[test]
+    fn fix4_equal_text_preserves_the_later_inferred_alternative() {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let dir = TempDir::new().unwrap();
+            let (db, engine) = replay_db(&dir);
+            let replay = |e: Event| {
+                put(&dir, &e);
+                engine.tick(&db).unwrap();
+            };
+            replay(ev(1, "dev-A", import("b1")));
+            let mut birth = add();
+            let EventBody::VocabAdd(p) = &mut birth.body else {
+                unreachable!()
+            };
+            p.definition = "birth".into();
+            replay(birth);
+            let old = legacy(20);
+            for i in order {
+                if i == 0 {
+                    assert!(
+                        merge::vocab_fields::recovery_alternatives(&db.reader(), "v1")
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+                match i {
+                    0 => replay(gloss("revised")),
+                    1 => receive(&mut db.conn.lock().unwrap(), &old),
+                    _ => replay(ev(
+                        8,
+                        "dev-D",
+                        EventBody::VocabCardSet {
+                            id: "v1".into(),
+                            definition: "old".into(),
+                            context_explanation: Some("text".into()),
+                            card_snapshot: Some("card".into()),
+                        },
+                    )),
+                }
+            }
+            let merged = snapshot(&db.reader());
+            assert_eq!(merged.state.vocab_words["v1"].definition, "revised");
+            let expected = vec![(
+                Field::Definition("old".into()),
+                Clock {
+                    ts: 20,
+                    device: "dev-C".into(),
+                    evidence: Evidence::Inferred,
+                },
+            )];
+            assert_eq!(alternatives(&db.reader()), expected, "{order:?}");
+            assert_eq!(
+                merge::vocab_fields::recovery_alternatives(&db.reader(), "v1").unwrap(),
+                expected
+            );
+            receive(&mut db.conn.lock().unwrap(), &old);
+            assert_eq!(alternatives(&db.reader()), expected);
+            let mut fresh = open_db();
+            receive(&mut fresh, &merged);
+            assert!(alternatives(&fresh).is_empty());
+        }
+    }
+
+    #[test]
+    fn fix4_disabled_import_ignores_and_strips_unknown_clocks() {
+        let dir = TempDir::new().unwrap();
+        let input = dir.path().join("input.json");
+        let peer = dir.path().join("peer.json");
+        let mut wire = serde_json::to_value(legacy(20)).unwrap();
+        let mut source = open_db();
+        receive(&mut source, &legacy(20));
+        let complete =
+            serde_json::to_value(&snapshot(&source).state.vocab_words["v1"].field_clocks).unwrap();
+        for clocks in [
+            json!("future"),
+            json!({"review":{}}),
+            json!({"review":complete["review"]}),
+            json!({}),
+            json!(null),
+            complete,
+        ] {
+            wire["state"]["vocab_words"]["v1"]["field_clocks"] = clocks;
+            std::fs::write(&input, serde_json::to_vec(&wire).unwrap()).unwrap();
+            let s = Snapshot::read_from(&input).unwrap();
+            assert!(accepts(&s, false));
+            assert!(!accepts(&s, true));
+            let mut upgraded = s.clone();
+            upgraded.v = 15;
+            assert_eq!(
+                accepts(&upgraded, true),
+                wire["state"]["vocab_words"]["v1"]["field_clocks"]
+                    .as_object()
+                    .is_some_and(|m| m.len() == 5)
+            );
+            s.write_import_atomic(&peer, "dev-D").unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&peer).unwrap()).unwrap();
+            assert_eq!(saved["writer_v"], 14);
+            assert!(saved["state"]["vocab_words"]["v1"]
+                .get("field_clocks")
+                .is_none());
+            assert!(accepts(&Snapshot::read_from(&peer).unwrap(), true));
+        }
+    }
+
+    #[test]
+    fn fix4_extended_reviews_require_present_schedule_even_on_reset() {
+        let dir = TempDir::new().unwrap();
+        let (db, engine) = replay_db(&dir);
+        let mut original = legacy(20);
+        let row = original.state.vocab_words.get_mut("v1").unwrap();
+        row.review_interval_days = 21;
+        row.fsrs_stability = Some(14.5);
+        row.next_review_at = Some(9999);
+        row.mastery_source = "auto".into();
+        receive(&mut db.conn.lock().unwrap(), &original);
+        let mut edit = serde_json::to_value(gloss("ignored")).unwrap();
+        edit["v"] = json!(19);
+        edit["type"] = json!("vocab.mastery.set");
+        edit["ts"] = json!(25);
+        edit["payload"] = json!({"id":"v1","mastery":"new","review_count":0,"next_review_at":null,
+            "review_interval_days":0,"fsrs_version":1,"mastery_source":"manual"});
+        let file = dir.path().join("shared/logs/dev-B.jsonl");
+        let replay = |value: &serde_json::Value| {
+            std::fs::write(&file, serde_json::to_vec(value).unwrap()).unwrap();
+            engine.tick(&db).unwrap();
+        };
+        let mut wire = serde_json::to_value(snapshot(&db.reader())).unwrap();
+        let r = &mut wire["state"]["vocab_words"]["v1"];
+        for (key, value) in edit["payload"].as_object().unwrap() {
+            if key != "id" {
+                r[key] = value.clone();
+            }
+        }
+        r.as_object_mut().unwrap().remove("fsrs_stability");
+        r["field_clocks"]["review"] = json!({"ts":30,"device":"dev-B","evidence":"explicit"});
+        for key in [
+            "mastery_source",
+            "review_interval_days",
+            "fsrs_version",
+            "next_review_at",
+        ] {
+            let mut incomplete = edit.clone();
+            incomplete["payload"].as_object_mut().unwrap().remove(key);
+            let mut missing = incomplete.clone();
+            missing["payload"]["id"] = json!("missing");
+            replay(&missing);
+            let queued: i64 = db
+                .reader()
+                .query_row("SELECT count(*) FROM _deferred_updates", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(queued, 0);
+            replay(&incomplete);
+            let mut creation = serde_json::to_value(add()).unwrap();
+            creation["v"] = json!(19);
+            creation["payload"].as_object_mut().unwrap().remove(key);
+            let parse = |value: &serde_json::Value| {
+                crate::sync::log::parse_peer_log(
+                    &serde_json::to_vec(value).unwrap(),
+                    &file,
+                    None,
+                    19,
+                )
+            };
+            assert!(parse(&creation).is_err());
+            creation["v"] = json!(18);
+            assert!(parse(&creation).is_ok());
+            let state = snapshot(&db.reader());
+            assert_eq!(
+                state.state.vocab_words["v1"].next_review_at,
+                Some(9999),
+                "{key}"
+            );
+            let mut partial = wire.clone();
+            partial["state"]["vocab_words"]["v1"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert!(
+                !accepts(&serde_json::from_value(partial.clone()).unwrap(), true),
+                "{key}"
+            );
+            partial["v"] = json!(14);
+            partial["state"]["vocab_words"]["v1"]
+                .as_object_mut()
+                .unwrap()
+                .remove("field_clocks");
+            assert!(accepts(&serde_json::from_value(partial).unwrap(), true));
+        }
+        let reset: Snapshot = serde_json::from_value(wire).unwrap();
+        assert!(accepts(&reset, true));
+        replay(&edit);
+        let after = snapshot(&db.reader());
+        let row = &after.state.vocab_words["v1"];
+        assert_eq!(
+            (
+                row.next_review_at,
+                row.fsrs_stability,
+                row.review_interval_days
+            ),
+            (None, None, 0)
+        );
+    }
+
+    fn replay_db(dir: &TempDir) -> (Db, ReplayEngine) {
+        let shared = dir.path().join("shared");
+        let local = EventLog::open(&shared.join("logs/local.jsonl"), "local", false).unwrap();
+        (
+            Db::init(&dir.path().join("app")).unwrap(),
+            ReplayEngine::new(shared, "local".into(), std::sync::Arc::new(local)).with_repair(),
+        )
+    }
+
+    fn put(dir: &TempDir, e: &Event) {
+        let path = dir.path().join(format!("shared/logs/{}.jsonl", e.device));
+        std::fs::write(path, format!("{}\n", serde_json::to_string(e).unwrap())).unwrap();
+    }
+
+    #[test]
+    fn malformed_vocab_events_never_queue_or_advance_watermarks() {
+        let dir = TempDir::new().unwrap();
+        let (db, engine) = replay_db(&dir);
+        let mut source = open_db();
+        receive(&mut source, &legacy(20));
+        let map =
+            serde_json::to_value(&snapshot(&source).state.vocab_words["v1"].field_clocks).unwrap();
+        for case in 0..12 {
+            let mut e = gloss("edit");
+            e.v = 19;
+            let mut clocks = map.clone();
+            match case {
+                0 => {
+                    clocks.as_object_mut().unwrap().remove("review");
+                }
+                1 => clocks = json!({}),
+                2 => clocks["definition"]["ts"] = json!(i64::MAX),
+                3 => clocks["definition"]["device"] = json!("bad"),
+                4 => clocks["definition"]["evidence"] = json!("invented"),
+                5 => {
+                    clocks["definition"]["evidence"] = json!("explicit");
+                    clocks["definition"]["device"] = json!("migration");
+                }
+                6 => e.v = 18,
+                7 => {
+                    e.v = 18;
+                    e.body = EventBody::VocabDefinitionSet {
+                        id: "v1".into(),
+                        definition: "edit".into(),
+                        displaced_explanation: Some(DefinitionDisplacement::Moved("text".into())),
+                    };
+                }
+                8 => {
+                    e.extra.insert("displaced_explanation".into(), json!(false));
+                }
+                9 => {
+                    e.body = EventBody::VocabListStatusSet {
+                        id: "bad.id".into(),
+                        list_status: "confirmed".into(),
+                        card_snapshot: None,
+                    }
+                }
+                10 => e.ts = -1,
+                _ => clocks["definition"]["ts"] = json!(-1),
+            }
+            if !matches!(case, 7..=10) {
+                e.extra.insert("field_clocks".into(), clocks);
+            }
+            put(&dir, &e);
+            engine.tick(&db).unwrap();
+            let counts: (i64, i64) = db
+                .reader()
+                .query_row(
+                    "SELECT (SELECT count(*) FROM _deferred_updates),
+                        (SELECT count(*) FROM _replay_state
+                         WHERE peer_device='dev-B' AND last_event_id IS NOT NULL)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (0, 0), "case {case}");
+        }
+
+        // A complete map is admissible, but cannot stamp an edit with the
+        // snapshot's inferred clock in place of the actual event tuple.
+        let mut valid = gloss("valid");
+        valid.v = 19;
+        valid.extra.insert("field_clocks".into(), map);
+        put(&dir, &valid);
+        receive(&mut db.conn.lock().unwrap(), &legacy(20));
+        engine.tick(&db).unwrap();
+        let r = &snapshot(&db.reader()).state.vocab_words["v1"];
+        assert_eq!(r.definition, "valid");
+        assert_eq!(
+            r.field_clocks.as_ref().unwrap()["definition"],
+            Clock {
+                ts: 10,
+                device: "dev-B".into(),
+                evidence: Evidence::Explicit
+            }
+        );
+    }
+
+    #[test]
+    fn queued_legacy_gloss_retries_with_event_evidence() {
+        let dir = TempDir::new().unwrap();
+        let (db, engine) = replay_db(&dir);
+        put(&dir, &gloss("edited"));
+        engine.tick(&db).unwrap();
+        let queued = || {
+            db.reader()
+                .query_row("SELECT count(*) FROM _deferred_updates", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(queued(), 1);
+        let mut old = legacy(20);
+        old.state
+            .vocab_words
+            .get_mut("v1")
+            .unwrap()
+            .context_explanation = Some("keep".into());
+        old.write_atomic(&dir.path().join("shared/logs/dev-C.snapshot.json"))
+            .unwrap();
+        engine.tick(&db).unwrap();
+        assert_eq!(queued(), 0);
+        let r = &snapshot(&db.reader()).state.vocab_words["v1"];
+        assert_eq!(
+            (r.definition.as_str(), r.context_explanation.as_deref()),
+            ("edited", Some("keep"))
+        );
+        assert_eq!(
+            r.field_clocks.as_ref().unwrap()["definition"],
+            Clock {
+                ts: 10,
+                device: "dev-B".into(),
+                evidence: Evidence::Explicit
+            }
+        );
+    }
 }

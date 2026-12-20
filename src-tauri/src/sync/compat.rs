@@ -183,6 +183,10 @@ pub(super) fn event_requirement_mode(body: &EventBody, repair: bool) -> Requirem
     match body {
         E::BookDeletePolicy { .. } | E::NotePreserve(_) => Requirement::stop_below(19),
         E::BookSourceSet(_) => Requirement::stop_below(if repair { 19 } else { EVENT_BASELINE }),
+        E::VocabDefinitionSet {
+            displaced_explanation: Some(_),
+            ..
+        } => Requirement::stop_below(19),
         E::BookDelete { .. }
         | E::NoteUpsert(_)
         | E::NoteDelete { .. }
@@ -228,7 +232,23 @@ pub(super) fn event_requirement_mode(body: &EventBody, repair: bool) -> Requirem
         | E::ChatMessageAdd(_)
         | E::ChatMessageReplace(_)
         | E::CustomFontUpsert(_)
-        | E::CustomFontDelete { .. } => Requirement::stop_below(EVENT_BASELINE),
+        | E::CustomFontDelete { .. } => Requirement::stop_below(
+            if repair
+                && matches!(
+                    body,
+                    E::VocabAdd(_)
+                        | E::VocabMasterySet { .. }
+                        | E::VocabDelete { .. }
+                        | E::VocabListStatusSet { .. }
+                        | E::VocabDefinitionSet { .. }
+                        | E::VocabCardSet { .. }
+                )
+            {
+                19
+            } else {
+                EVENT_BASELINE
+            },
+        ),
         E::SettingSet(payload) => setting_requirement(payload.book.is_some(), &payload.key),
     }
 }
@@ -302,11 +322,19 @@ fn snapshot_sections_mode(state: &SnapshotState, repair: bool) -> Vec<SectionReq
     } = state;
     let base = Requirement::stop_below(SNAPSHOT_BASELINE);
     let sections: [(&'static str, bool, Requirement); 22] = [
-        ("books", books.is_empty(), base),
+        (
+            "books",
+            books.is_empty(),
+            Requirement::stop_below(if repair { 15 } else { SNAPSHOT_BASELINE }),
+        ),
         ("book_assets", book_assets.is_empty(), base),
         ("highlights", highlights.is_empty(), base),
         ("bookmarks", bookmarks.is_empty(), note_req),
-        ("vocab_words", vocab_words.is_empty(), base),
+        (
+            "vocab_words",
+            vocab_words.is_empty(),
+            Requirement::stop_below(if repair { 15 } else { SNAPSHOT_BASELINE }),
+        ),
         ("vocab_review_log", vocab_review_log.is_empty(), base),
         ("notes", notes.is_empty(), note_req),
         (
@@ -411,7 +439,7 @@ pub fn tombstone_requirement(entity: &str) -> Requirement {
 
 fn tombstone_mode(entity: &str, repair: bool) -> Requirement {
     Requirement::stop_below(
-        if repair && matches!(entity, "book" | "note" | "bookmark") {
+        if repair && matches!(entity, "book" | "note" | "bookmark" | "vocab") {
             15
         } else {
             SNAPSHOT_BASELINE
