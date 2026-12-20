@@ -176,6 +176,48 @@ pub(crate) fn list_book_assets(conn: &Connection, book_id: &str) -> AppResult<Ve
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+pub(crate) type ListedAssets = std::collections::HashMap<String, Vec<(BookAsset, AssetLocalState)>>;
+
+/// Only assets with a local state can be selected. Keep unverified states
+/// too: the resolver validates the path before it checks availability.
+pub(crate) fn listed_assets(conn: &Connection, ids: &[&str]) -> AppResult<ListedAssets> {
+    let mut grouped = ListedAssets::new();
+    if ids.is_empty() {
+        return Ok(grouped);
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT a.*, s.asset_id, s.availability, s.verified_at, s.error_code,
+                s.updated_at AS state_updated_at
+         FROM book_assets a JOIN book_asset_local_state s ON s.asset_id = a.id
+         WHERE a.book_id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
+    while let Some(row) = rows.next()? {
+        let asset = row_to_asset(row)?;
+        let state = AssetLocalState {
+            asset_id: row.get("asset_id")?,
+            availability: row.get("availability")?,
+            verified_at: row.get("verified_at")?,
+            error_code: row.get("error_code")?,
+            updated_at: row.get("state_updated_at")?,
+        };
+        grouped
+            .entry(asset.book_id.clone())
+            .or_default()
+            .push((asset, state));
+    }
+    for candidates in grouped.values_mut() {
+        candidates.sort_unstable_by(|(a, _), (b, _)| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+    }
+    Ok(grouped)
+}
+
 /// Published PDFs include superseded versions. A backup predating migration
 /// 028 has no derived assets, and a pending OCR job has no published row.
 pub(crate) fn published_ocr_assets(conn: &Connection) -> AppResult<Vec<BookAsset>> {

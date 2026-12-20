@@ -6,7 +6,8 @@ use serde::Serialize;
 use crate::error::{AppError, AppResult};
 
 use super::assets::{
-    absolute_asset_path, get_local_state, list_book_assets, verified_state_matches_file, BookAsset,
+    absolute_asset_path, get_local_state, list_book_assets, verified_state_matches_file,
+    AssetLocalState, BookAsset, ListedAssets,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -19,6 +20,35 @@ pub(crate) struct ResolvedAsset {
 
 fn resolver_error(code: &str) -> AppError {
     AppError::Other(code.to_string())
+}
+
+fn verified_path(
+    data_dir: &Path,
+    asset: &BookAsset,
+    state: &AssetLocalState,
+) -> AppResult<Option<PathBuf>> {
+    let path = absolute_asset_path(data_dir, asset)?;
+    Ok(verified_state_matches_file(state, asset, &path).then_some(path))
+}
+
+pub(crate) fn listed_pdf_path(
+    data_dir: &Path,
+    book: &crate::commands::books::Book,
+    assets: &ListedAssets,
+) -> AppResult<PathBuf> {
+    crate::sync::validation::validate_entity_id(&book.id)?;
+    if let Some(candidates) = assets.get(&book.id) {
+        for (asset, state) in candidates {
+            if Some(asset.source_sha256.as_str()) != book.source_sha256.as_deref() {
+                continue;
+            }
+            if let Some(path) = verified_path(data_dir, asset, state)? {
+                return Ok(path);
+            }
+        }
+    }
+    crate::sync::validation::validate_book_file_path(&book.file_path)?;
+    Ok(data_dir.join(&book.file_path))
 }
 
 pub(crate) fn resolve_active_asset(
@@ -43,8 +73,7 @@ pub(crate) fn resolve_active_asset(
         let Some(state) = get_local_state(conn, &asset.id)? else {
             continue;
         };
-        let path = absolute_asset_path(data_dir, &asset)?;
-        if verified_state_matches_file(&state, &asset, &path) {
+        if let Some(path) = verified_path(data_dir, &asset, &state)? {
             return Ok(ResolvedAsset {
                 content_sha256: Some(asset.content_sha256.clone()),
                 asset: Some(asset),

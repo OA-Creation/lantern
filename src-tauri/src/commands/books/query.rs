@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::ocr::{assets, resolver};
 
 pub(super) fn cover_blob_to_data_uri(bytes: &[u8]) -> String {
     let mime = if bytes.starts_with(b"\x89PNG") {
@@ -90,6 +91,23 @@ pub(super) fn resolve_paths_with_cache(
     app: Option<&AppHandle>,
     keyed: bool,
 ) -> AppResult<()> {
+    resolve_paths(book, db, app, keyed, None)
+}
+
+fn is_pdf_source(book: &Book) -> bool {
+    book.source_format
+        .as_deref()
+        .unwrap_or(&book.format)
+        .eq_ignore_ascii_case("pdf")
+}
+
+fn resolve_paths(
+    book: &mut Book,
+    db: &Db,
+    app: Option<&AppHandle>,
+    keyed: bool,
+    listed: Option<&assets::ListedAssets>,
+) -> AppResult<()> {
     // A converted book (EPUB render format from a non-EPUB source) reads from
     // the local, non-synced converted artifact once preparation is `ready`.
     // The synced `file_path` still points at the source blob and is used by
@@ -123,22 +141,15 @@ pub(super) fn resolve_paths_with_cache(
         book.preparation_state = "pending".to_string();
         book.preparation_error = None;
     }
-    if book
-        .source_format
-        .as_deref()
-        .unwrap_or(&book.format)
-        .eq_ignore_ascii_case("pdf")
-    {
-        let data_dir = db
-            .data_dir
-            .lock()
-            .map_err(|error| AppError::Other(error.to_string()))?
-            .clone();
-        let resolved = {
-            let conn = db.reader();
-            crate::commands::ocr::resolver::resolve_active_asset(&conn, &data_dir, &book.id)?
+    if is_pdf_source(book) {
+        let data_dir = db.data_dir()?;
+        let path = match listed {
+            Some(assets) => resolver::listed_pdf_path(&data_dir, book, assets)?,
+            None => {
+                resolver::resolve_active_asset(&db.reader(), &data_dir, &book.id)?.absolute_path
+            }
         };
-        book.file_path = resolved.absolute_path.to_string_lossy().to_string();
+        book.file_path = path.to_string_lossy().to_string();
         if let Some(ref cover) = book.cover_path {
             if cover != "none" {
                 book.cover_path = Some(db.resolve_path(cover)?.to_string_lossy().to_string());
@@ -568,8 +579,29 @@ pub(crate) fn list_books_page(
 /// resolved is marked `file_missing` rather than failing the whole library,
 /// so it still shows up — and can be removed.
 pub(super) fn resolve_listed_books(books: &mut [Book], db: &Db, app: Option<&AppHandle>) {
+    let ids: Vec<_> = books
+        .iter()
+        .filter(|b| is_pdf_source(b))
+        .map(|b| b.id.as_str())
+        .collect();
+    // On a malformed asset row retry individually, isolating the affected book.
+    let listed = if ids.is_empty() {
+        None
+    } else {
+        assets::listed_assets(&db.reader(), &ids)
+            .inspect_err(|error| {
+                log::warn!("library: falling back to individual PDF lookups: {error}");
+            })
+            .ok()
+    };
     for book in books {
-        if let Err(error) = resolve_book_paths(book, db, app) {
+        if let Err(error) = resolve_paths(
+            book,
+            db,
+            app,
+            crate::sync::SYNC_REPAIR_ENABLED,
+            listed.as_ref(),
+        ) {
             log::warn!(
                 "library: book {} has a file path that can't be resolved: {error}",
                 book.id
@@ -954,5 +986,69 @@ mod paging_tests {
         check();
         move_book_in_manual_order(&db, "b7", "b0", true, true).unwrap();
         check();
+    }
+
+    #[test]
+    fn batch_pdf_listing_matches_individual_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("books")).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO books (id,title,author,file_path,format,source_format,source_sha256,status,progress,created_at,updated_at)
+                 VALUES ('a','A','','books/a.pdf','pdf','PDF','hash','reading',0,1,1),
+                        ('b','B','','books/b.pdf','pdf',NULL,'hash','reading',0,1,1),
+                        ('c','C','','books/c.pdf','pdf',NULL,NULL,'reading',0,1,1),
+                        ('d','D','','books/d.epub','epub',NULL,NULL,'reading',0,1,1),
+                        ('e','E','','../bad.pdf','pdf',NULL,NULL,'reading',0,1,1);"
+            ).unwrap();
+            for (book, id, ts, hash, availability) in [
+                ("a", "tie-a", 2, "hash", "available_verified"),
+                ("a", "tie-z", 2, "hash", "available_verified"),
+                ("a", "wrong-size", 3, "hash", "available_verified"),
+                ("a", "remote", 4, "hash", "remote_only"),
+                ("a", "missing", 5, "hash", "available_verified"),
+                ("a", "replaced", 6, "old", "available_verified"),
+                ("b", "other", 1, "hash", "available_verified"),
+            ] {
+                let path = assets::expected_relative_path(book, id);
+                conn.execute(
+                    "INSERT INTO book_assets (id,book_id,relative_path,content_sha256,byte_size,
+                        source_sha256,pipeline,language_profile,page_count,created_at,updated_at,updated_by_device)
+                     VALUES (?1,?2,?3,?1,4,?4,'ocrmypdf','eng',1,1,?5,'dev')",
+                    params![id, book, path, hash, ts],
+                ).unwrap();
+                assets::set_local_state(&conn, id, availability, Some(1), None, 1).unwrap();
+                if id != "missing" {
+                    fs::write(
+                        dir.path().join(path),
+                        if id == "wrong-size" { "bad" } else { "data" },
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let grouped = assets::listed_assets(&db.reader(), &["a", "b", "c"]).unwrap();
+        assert_eq!(grouped["a"].len(), 6);
+        assert_eq!(grouped["b"].len(), 1);
+        assert!(!grouped.contains_key("c"));
+        let mut expected = query_books_sorted(&db, None, None, None, None, 20, false, false)
+            .unwrap()
+            .books;
+        let mut actual = expected.clone();
+        for book in &mut expected {
+            if resolve_book_paths(book, &db, None).is_err() {
+                book.file_missing = true;
+            }
+        }
+        resolve_listed_books(&mut actual, &db, None);
+        assert!(actual[0].file_path.ends_with("a.ocr.tie-z.pdf"));
+        assert!(actual[1].file_path.ends_with("b.ocr.other.pdf"));
+        assert!(actual[4].file_missing);
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
     }
 }
