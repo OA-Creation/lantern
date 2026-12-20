@@ -34,6 +34,7 @@ use super::format::source_sha256;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::icloud;
+use crate::sync::merge::book_source::{self, Evidence, Observed};
 
 /// How long after launch the run starts. Startup is busy enough (migrations,
 /// the library, sync); nothing here is urgent.
@@ -90,16 +91,60 @@ pub(crate) fn run(db: &Db, pause: Duration) -> AppResult<usize> {
         if index > 0 {
             std::thread::sleep(pause);
         }
+        if crate::sync::SYNC_REPAIR_ENABLED {
+            filled += usize::from(repair_one(db, &book.id)?);
+            continue;
+        }
         let Some(sha256) = hash_if_here(db, book) else {
             continue;
         };
-        let conn = db.conn.lock().map_err(|error| AppError::Other(error.to_string()))?;
+        let conn = db
+            .conn
+            .lock()
+            .map_err(|error| AppError::Other(error.to_string()))?;
         filled += conn.execute(
             "UPDATE books SET source_sha256 = ?1 WHERE id = ?2 AND source_sha256 IS NULL",
             params![sha256, book.id],
         )?;
     }
     Ok(filled)
+}
+
+/// Also called for provisional text and conversion jobs after file delivery.
+pub(super) fn repair_one(db: &Db, id: &str) -> AppResult<bool> {
+    let Some(seen) = book_source::load(&db.reader(), id)? else {
+        return Ok(false);
+    };
+    let source = &seen.source;
+    if !matches!(seen.quality.as_str(), "legacy" | "provisional")
+        || source.source_sha256.is_some()
+        || source.validate_replacement().is_err()
+    {
+        return Ok(false);
+    }
+    let path = db.resolve_path(&source.file_path)?;
+    if icloud::file_readability(&path) != icloud::FileAvailability::Available {
+        return Ok(false);
+    }
+    let Ok(hash) = source_sha256(&path) else {
+        return Ok(false);
+    };
+    commit_hash(db, id, seen, hash)
+}
+
+fn commit_hash(db: &Db, id: &str, mut seen: Observed, hash: String) -> AppResult<bool> {
+    let mut conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    let tx = conn.transaction()?;
+    if book_source::load(&tx, id)?.as_ref() != Some(&seen) {
+        return Ok(false);
+    }
+    seen.source.source_sha256 = Some(hash);
+    let changed = book_source::apply(&tx, id, &seen.clock, Evidence::Complete(seen.source))?;
+    tx.commit()?;
+    Ok(changed)
 }
 
 /// Starts one run in the background, some way into the session. Called from
@@ -132,6 +177,60 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db = Db::init(dir.path()).unwrap();
         (dir, db)
+    }
+
+    #[test]
+    fn split_waits_for_path_evidence_then_replacement_bytes() {
+        for stale in [None, Some("a".repeat(64))] {
+            let (dir, db) = setup();
+            insert_old_book(&db, "b", "pdf", "books/new.pdf");
+            put(&dir, "books/old.pdf", b"old");
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE books SET source_file_path='books/old.pdf',source_sha256=?1",
+                    [stale],
+                )
+                .unwrap();
+            assert!(!repair_one(&db, "b").unwrap());
+            let clock = book_source::load(&db.reader(), "b").unwrap().unwrap().clock;
+            {
+                let mut conn = db.conn.lock().unwrap();
+                let tx = conn.transaction().unwrap();
+                assert!(
+                    book_source::apply(&tx, "b", &clock, Evidence::Path("books/new.pdf")).unwrap()
+                );
+                tx.commit().unwrap();
+            }
+            assert_eq!(stored_hash(&db, "b"), None);
+            assert!(!repair_one(&db, "b").unwrap());
+            let new = put(&dir, "books/new.pdf", b"new");
+            assert!(repair_one(&db, "b").unwrap());
+            let row = book_source::load(&db.reader(), "b").unwrap().unwrap();
+            assert_eq!(row.source.source_sha256, Some(source_sha256(&new).unwrap()));
+            assert_eq!(row.source.source_file_path, "books/new.pdf");
+            assert_eq!(row.clock, clock);
+            assert_eq!(row.quality, "complete");
+        }
+    }
+
+    #[test]
+    fn hash_commit_rechecks_path_clock_hash_and_deletion() {
+        for sql in [
+            "UPDATE books SET file_path='books/other.pdf'",
+            "UPDATE book_field_clocks SET updated_at=8 WHERE field='source'",
+            "UPDATE book_field_clocks SET updated_by_device='other' WHERE field='source'",
+            "UPDATE books SET source_sha256='other'",
+            "DELETE FROM books",
+        ] {
+            let (dir, db) = setup();
+            insert_old_book(&db, "b", "pdf", "books/new.pdf");
+            let seen = book_source::load(&db.reader(), "b").unwrap().unwrap();
+            let hash = source_sha256(&put(&dir, "books/new.pdf", b"new")).unwrap();
+            db.conn.lock().unwrap().execute(sql, []).unwrap();
+            assert!(!commit_hash(&db, "b", seen, hash).unwrap());
+        }
     }
 
     /// A book as the oldest versions left it: no source columns at all.
