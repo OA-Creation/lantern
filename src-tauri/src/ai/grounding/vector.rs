@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -29,6 +30,19 @@ const QWEN3_QUERY_INSTRUCT: &str =
 const EMBEDDING_BATCH_SIZE: usize = 32;
 // Accommodates a full 32-input batch at the supported 65,536 dimensions.
 const MAX_EMBEDDING_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Order the prefix that will be retained, avoiding a full sort of discarded items.
+pub(crate) fn sort_top_k_by<T, F>(items: &mut [T], top_k: usize, mut compare: F)
+where
+    F: FnMut(&T, &T) -> Ordering,
+{
+    if top_k >= items.len() {
+        items.sort_by(compare);
+        return;
+    }
+    items.select_nth_unstable_by(top_k, &mut compare);
+    items[..top_k].sort_by(compare);
+}
 
 #[derive(Hash, PartialEq, Eq)]
 struct EmbeddingJobKey {
@@ -1967,11 +1981,15 @@ pub(crate) fn vector_ranks_scored(
         })
         .collect();
 
-    scored.sort_by(|(left_id, left_score), (right_id, right_score)| {
-        right_score
-            .total_cmp(left_score)
-            .then_with(|| left_id.cmp(right_id))
-    });
+    sort_top_k_by(
+        &mut scored,
+        top_k,
+        |(left_id, left_score), (right_id, right_score)| {
+            right_score
+                .total_cmp(left_score)
+                .then_with(|| left_id.cmp(right_id))
+        },
+    );
     scored.truncate(top_k);
     Ok(scored)
 }
@@ -2127,6 +2145,47 @@ pub fn hybrid_retrieve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_k_partition_matches_full_sort_with_ties_and_nan_scores() {
+        let mut seed = 0x9e37_79b9_u64;
+        let mut input = Vec::with_capacity(257);
+        for index in 0..257 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let score = match index % 11 {
+                0 => f64::NAN,
+                1..=5 => (index % 4) as f64,
+                _ => ((seed >> 32) as u32 % 10) as f64 / 3.0,
+            };
+            input.push((format!("chunk-{index:03}"), score));
+        }
+
+        for top_k in [0, 1, 17, input.len(), input.len() + 1] {
+            let compare = |(left_id, left_score): &(String, f64),
+                           (right_id, right_score): &(String, f64)| {
+                right_score
+                    .total_cmp(left_score)
+                    .then_with(|| left_id.cmp(right_id))
+            };
+            let mut expected = input.clone();
+            expected.sort_by(compare);
+            expected.truncate(top_k);
+
+            let mut actual = input.clone();
+            sort_top_k_by(&mut actual, top_k, compare);
+            actual.truncate(top_k);
+
+            assert_eq!(actual.len(), expected.len(), "top_k={top_k}");
+            for (actual, expected) in actual.iter().zip(expected.iter()) {
+                assert_eq!(actual.0, expected.0, "top_k={top_k}");
+                assert_eq!(
+                    actual.1.total_cmp(&expected.1),
+                    Ordering::Equal,
+                    "top_k={top_k}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_pasted_server_address_grows_the_embeddings_path() {

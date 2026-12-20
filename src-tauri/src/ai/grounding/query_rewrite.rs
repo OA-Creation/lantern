@@ -26,7 +26,7 @@ use super::language;
 use super::retrieve::{
     lexical_ranks_with_limit, retrieve_ranked_with_neighbors, RetrievedChunk, SpoilerCutoff,
 };
-use super::vector::{vector_ranks, EmbeddingSource};
+use super::vector::{sort_top_k_by, vector_ranks, EmbeddingSource};
 use super::{CHAT_NEIGHBOR_EXPAND_TOP_N, CHAT_RETRIEVAL_MAX_HITS, HYBRID_CANDIDATE_POOL};
 use crate::ai::router;
 use crate::commands::ai::ChatMessage;
@@ -1684,11 +1684,15 @@ pub(crate) fn multi_vector_ranks(
             })
             .collect();
 
-        scored.sort_by(|(left_id, left_score), (right_id, right_score)| {
-            right_score
-                .total_cmp(left_score)
-                .then_with(|| left_id.cmp(right_id))
-        });
+        sort_top_k_by(
+            &mut scored,
+            top_k,
+            |(left_id, left_score), (right_id, right_score)| {
+                right_score
+                    .total_cmp(left_score)
+                    .then_with(|| left_id.cmp(right_id))
+            },
+        );
         scored.truncate(top_k);
         results[orig_q_idx] = scored
             .into_iter()
