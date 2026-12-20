@@ -476,6 +476,13 @@ export const FIXTURES: Record<string, Fixture> = {
     return { books, next_cursor: null, total: books.length };
   },
   get_book: (a: Args) => bookById(a.id ?? a.bookId ?? a.book_id),
+  get_books_metadata: (a: Args) => {
+    const ids = Array.isArray(a.ids) ? a.ids : [];
+    return ids.map((id) => {
+      const book = LIBRARY.find((candidate) => candidate.id === id);
+      return book ? { id: book.id, title: book.title, author: book.author, cover_thumb: null } : null;
+    }).filter(Boolean);
+  },
   get_book_counts: () => ({
     all: LIBRARY.length,
     reading: LIBRARY.filter((b) => b.status === "reading").length,
