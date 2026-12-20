@@ -4577,6 +4577,73 @@ mod tests {
         rows
     }
 
+    #[test]
+    fn set_definition_queues_large_displacement_only_with_repair_enabled() {
+        use crate::sync::events::{DefinitionDisplacement::Moved, EventBody};
+
+        let original = (0..512)
+            .map(|line| format!("displaced context line {line:04} with detail"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (_dir, db, disabled) = setup_card_db();
+        let disabled_word = add_vocab_word_inner(
+            Some("book-card"),
+            "offline",
+            &original,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &db,
+            &disabled,
+        )
+        .unwrap();
+        set_definition(&db, &disabled, &disabled_word.id, "revised").unwrap();
+        let disabled_line = parked_events(&db).pop().unwrap();
+        assert_eq!(
+            disabled_line,
+            serde_json::to_string(&EventBody::VocabDefinitionSet {
+                id: disabled_word.id.clone(),
+                definition: "revised".into(),
+                displaced_explanation: None,
+            })
+            .unwrap()
+        );
+        assert!(!disabled_line.contains("displaced_explanation"));
+
+        let enabled = disabled.clone().with_repair();
+        let enabled_word = add_vocab_word_inner(
+            Some("book-card"),
+            "offline-enabled",
+            &original,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &db,
+            &enabled,
+        )
+        .unwrap();
+        set_definition(&db, &enabled, &enabled_word.id, "revised").unwrap();
+        let queued = parked_events(&db).pop().unwrap();
+        let body: EventBody = serde_json::from_str(&queued).unwrap();
+        assert!(matches!(
+            &body,
+            EventBody::VocabDefinitionSet {
+                displaced_explanation: Some(Moved(text)),
+                ..
+            } if text == &original
+        ));
+        assert_eq!(
+            serde_json::from_str::<EventBody>(&serde_json::to_string(&body).unwrap()).unwrap(),
+            body
+        );
+    }
+
     /// The three columns a regenerated card writes, plus the LWW clock.
     fn stored_card(db: &Db, id: &str) -> (String, Option<String>, Option<String>, i64, String) {
         db.reader()

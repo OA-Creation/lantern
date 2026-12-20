@@ -5318,20 +5318,31 @@ mod tests {
         b.engine.tick(&b.db).unwrap();
         a.engine.tick(&a.db).unwrap();
 
-        // Unseen books force each peer to merge the other's snapshot rows, not just the header.
+        // A distinct book on each peer forces both to merge every row from the
+        // other's compacted snapshot, including vocabulary and review history.
+        a.engine
+            .own_log
+            .append(import("sentinel-a"), review.updated_at + 1)
+            .unwrap();
+        b.engine
+            .own_log
+            .append(import("sentinel-b"), review.updated_at + 1)
+            .unwrap();
         for (engine, db) in [(&a.engine, &a.db), (&b.engine, &b.db)] {
-            let snap = Snapshot::repair_dump(&db.reader(), &engine.self_device);
-            let path = a
-                .shared
-                .join("logs")
-                .join(format!("{}.snapshot.json", engine.self_device));
-            fs::write(path, serde_json::to_vec(&snap).unwrap()).unwrap();
+            snapshot::compact_own_log(&a.shared, &engine.own_log, db).unwrap();
         }
         a.engine.tick(&a.db).unwrap();
         b.engine.tick(&b.db).unwrap();
         let rows = [&a.db, &b.db].map(|db| {
             let state = snapshot::dump_state(&db.reader()).unwrap();
+            assert_eq!(state.books.len(), 3);
             let row = &state.vocab_words[&word.id];
+            assert_eq!(row.definition, "revised");
+            let clocks = row.field_clocks.as_ref().unwrap();
+            assert_eq!(clocks.len(), crate::sync::merge::vocab_fields::GROUPS.len());
+            for group in crate::sync::merge::vocab_fields::GROUPS {
+                assert!(clocks.contains_key(group), "missing {group} clock");
+            }
             assert_eq!(
                 (
                     row.review_count,
@@ -5340,9 +5351,14 @@ mod tests {
                 ),
                 (1, review.updated_at, "dev-b")
             );
+            assert_eq!(state.vocab_review_log.len(), 1);
+            let history = state.vocab_review_log.values().next().unwrap();
+            assert_eq!(history.vocab_word_id, word.id);
+            assert_eq!(history.reviewed_at, review.updated_at);
+            assert_eq!(history.updated_by_device, "dev-b");
             row.definition.clone()
         });
-        assert_eq!(rows[0], rows[1], "same review and row clock");
+        assert_eq!(rows[0], rows[1], "both snapshots keep revised definition");
     }
 
     #[test]
