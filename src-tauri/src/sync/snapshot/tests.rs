@@ -305,6 +305,7 @@ fn p11_repair_snapshot_applies_vocabulary_groups_and_rejects_partial_clocks() {
             definition: "revised".into(),
         },
     );
+    revised.v = 19;
     revised.extra.insert(
         "displaced_explanation".into(),
         serde_json::json!("kept explanation"),
@@ -315,7 +316,10 @@ fn p11_repair_snapshot_applies_vocabulary_groups_and_rejects_partial_clocks() {
     tx.commit().unwrap();
 
     let state = super::apply::dump_state_mode(&sender, true).unwrap();
-    assert_eq!(state.vocab_words["v1"].field_clocks.len(), 5);
+    assert_eq!(
+        state.vocab_words["v1"].field_clocks.as_ref().unwrap().len(),
+        5
+    );
     let snapshot = Snapshot {
         v: crate::sync::compat::ReaderVersions::for_sync_repair(true).snapshot,
         writer_v: Some(15),
@@ -351,6 +355,8 @@ fn p11_repair_snapshot_applies_vocabulary_groups_and_rejects_partial_clocks() {
         .get_mut("v1")
         .unwrap()
         .field_clocks
+        .as_mut()
+        .unwrap()
         .remove("review");
     let mut malformed_db = open_db();
     let tx = malformed_db.transaction().unwrap();
@@ -4655,7 +4661,7 @@ mod p11 {
                 (Some("card"), Some("text"))
             );
             for group in ["card", "explanation"] {
-                assert_eq!(r.field_clocks[group].ts, 8);
+                assert_eq!(r.field_clocks.as_ref().unwrap()[group].ts, 8);
             }
         }
     }
@@ -4739,6 +4745,8 @@ mod p11 {
             let birth = snapshot(&db.reader());
             assert!(birth.state.vocab_words["v1"]
                 .field_clocks
+                .as_ref()
+                .unwrap()
                 .values()
                 .all(|c| c.evidence == Evidence::Add));
             let mut old = legacy(20);
@@ -4767,10 +4775,16 @@ mod p11 {
                 (&*r.definition, r.review_count, r.card_snapshot.as_deref()),
                 ("revised", 3, Some("card"))
             );
-            assert_eq!(r.field_clocks["review"].evidence, Evidence::Inferred);
+            assert_eq!(
+                r.field_clocks.as_ref().unwrap()["review"].evidence,
+                Evidence::Inferred
+            );
             for (group, ts) in [("definition", 10), ("card", 8), ("explanation", 8)] {
                 assert_eq!(
-                    (r.field_clocks[group].evidence, r.field_clocks[group].ts),
+                    (
+                        r.field_clocks.as_ref().unwrap()[group].evidence,
+                        r.field_clocks.as_ref().unwrap()[group].ts
+                    ),
                     (Evidence::Explicit, ts)
                 );
             }
@@ -4815,6 +4829,8 @@ mod p11 {
             assert_eq!(r.updated_at, 12);
             assert!(r
                 .field_clocks
+                .as_ref()
+                .unwrap()
                 .values()
                 .all(|c| c.evidence == Evidence::Explicit));
             assert_eq!(final_state.state.vocab_review_log.len(), 2);
@@ -4835,5 +4851,242 @@ mod p11 {
             );
             assert_eq!(&result, expected.get_or_insert(result.clone()));
         }
+    }
+
+    fn accepts(s: &Snapshot, repair: bool) -> bool {
+        let mut db = open_db();
+        let tx = db.transaction().unwrap();
+        let Ok(ApplyStart::Rows(mut rows)) = s.begin_apply_mode(&tx, &s.device, true, repair)
+        else {
+            return false;
+        };
+        assert!(rows.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+        rows.finish(&tx).unwrap();
+        let count: i64 = tx
+            .query_row("SELECT count(*) FROM vocab_words", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count as usize, s.state.vocab_words.len());
+        true
+    }
+
+    #[test]
+    fn migration_clocks_round_trip_only_as_inferred() {
+        let mut s = legacy(20);
+        let unrelated = s.state.vocab_words["v1"].clone();
+        s.state.vocab_words.insert("v2".into(), unrelated);
+        s.state.vocab_words.get_mut("v1").unwrap().updated_by_device = "migration".into();
+        let mut upgraded = open_db();
+        receive(&mut upgraded, &s);
+        let mut dumped = snapshot(&upgraded);
+        let mut fresh = open_db();
+        receive(&mut fresh, &dumped);
+        let again = snapshot(&fresh);
+        assert_eq!(again.state.vocab_words, dumped.state.vocab_words);
+        assert_eq!(
+            serde_json::to_vec(&again.state.vocab_words["v1"]).unwrap(),
+            serde_json::to_vec(&dumped.state.vocab_words["v1"]).unwrap()
+        );
+        assert_eq!(again.state.vocab_words.len(), 2);
+        assert!(again.state.vocab_words["v1"]
+            .field_clocks
+            .as_ref()
+            .unwrap()
+            .values()
+            .all(|c| c.device == "migration" && c.evidence == Evidence::Inferred));
+        for evidence in [Evidence::Explicit, Evidence::Add] {
+            dumped
+                .state
+                .vocab_words
+                .get_mut("v1")
+                .unwrap()
+                .field_clocks
+                .as_mut()
+                .unwrap()
+                .get_mut("review")
+                .unwrap()
+                .evidence = evidence;
+            assert!(!accepts(&dumped, true));
+        }
+    }
+
+    #[test]
+    fn repair_off_keeps_legacy_vocabulary_keys() {
+        let mut s = legacy(20);
+        let row = s.state.vocab_words.remove("v1").unwrap();
+        s.state.vocab_words.insert("legacy.word".into(), row);
+        assert!(accepts(&s, false));
+        assert!(!accepts(&s, true));
+    }
+
+    #[test]
+    fn snapshot_checks_clock_presence_version_and_fallback_before_rows() {
+        let mut s = legacy(20);
+        for repair in [false, true] {
+            assert!(accepts(&s, repair));
+        }
+        let mut wire = serde_json::to_value(&s).unwrap();
+        for value in [json!({}), json!(null)] {
+            wire["state"]["vocab_words"]["v1"]["field_clocks"] = value;
+            let empty: Snapshot = serde_json::from_value(wire.clone()).unwrap();
+            assert!(accepts(&empty, false));
+            assert!(!accepts(&empty, true));
+            assert_eq!(
+                serde_json::to_vec(&empty.state.vocab_words["v1"]).unwrap(),
+                serde_json::to_vec(&s.state.vocab_words["v1"]).unwrap()
+            );
+        }
+        let mut upgraded = open_db();
+        receive(&mut upgraded, &s);
+        let mut proven = snapshot(&upgraded);
+        for input in [&s, &proven] {
+            let bytes = serde_json::to_vec(&input.state.vocab_words["v1"]).unwrap();
+            let row: VocabRow = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(serde_json::to_vec(&row).unwrap(), bytes);
+        }
+        proven.v = 14;
+        assert!(!accepts(&proven, true));
+        s.v = 15;
+        assert!(!accepts(&s, true));
+        s.v = 14;
+        for (ts, writer) in [(i64::MAX, "dev-A"), (-1, "dev-A"), (1, "bogus")] {
+            let row = s.state.vocab_words.get_mut("v1").unwrap();
+            row.updated_at = ts;
+            row.updated_by_device = writer.into();
+            assert!(!accepts(&s, true));
+        }
+    }
+
+    fn replay_db(dir: &TempDir) -> (Db, ReplayEngine) {
+        let shared = dir.path().join("shared");
+        let local = EventLog::open(&shared.join("logs/local.jsonl"), "local", false).unwrap();
+        (
+            Db::init(&dir.path().join("app")).unwrap(),
+            ReplayEngine::new(shared, "local".into(), std::sync::Arc::new(local)).with_repair(),
+        )
+    }
+
+    fn put(dir: &TempDir, e: &Event) {
+        let path = dir.path().join(format!("shared/logs/{}.jsonl", e.device));
+        std::fs::write(path, format!("{}\n", serde_json::to_string(e).unwrap())).unwrap();
+    }
+
+    #[test]
+    fn malformed_vocab_events_never_queue_or_advance_watermarks() {
+        let dir = TempDir::new().unwrap();
+        let (db, engine) = replay_db(&dir);
+        let mut source = open_db();
+        receive(&mut source, &legacy(20));
+        let map =
+            serde_json::to_value(&snapshot(&source).state.vocab_words["v1"].field_clocks).unwrap();
+        for case in 0..12 {
+            let mut e = gloss("edit");
+            e.v = 19;
+            let mut clocks = map.clone();
+            match case {
+                0 => {
+                    clocks.as_object_mut().unwrap().remove("review");
+                }
+                1 => clocks = json!({}),
+                2 => clocks["definition"]["ts"] = json!(i64::MAX),
+                3 => clocks["definition"]["device"] = json!("bad"),
+                4 => clocks["definition"]["evidence"] = json!("invented"),
+                5 => {
+                    clocks["definition"]["evidence"] = json!("explicit");
+                    clocks["definition"]["device"] = json!("migration");
+                }
+                6 => e.v = 18,
+                7 => {
+                    e.v = 18;
+                    e.extra
+                        .insert("displaced_explanation".into(), json!("text"));
+                }
+                8 => {
+                    e.extra.insert("displaced_explanation".into(), json!(false));
+                }
+                9 => {
+                    e.body = EventBody::VocabListStatusSet {
+                        id: "bad.id".into(),
+                        list_status: "confirmed".into(),
+                        card_snapshot: None,
+                    }
+                }
+                10 => e.ts = -1,
+                _ => clocks["definition"]["ts"] = json!(-1),
+            }
+            if !matches!(case, 7..=10) {
+                e.extra.insert("field_clocks".into(), clocks);
+            }
+            put(&dir, &e);
+            engine.tick(&db).unwrap();
+            let counts: (i64, i64) = db
+                .reader()
+                .query_row(
+                    "SELECT (SELECT count(*) FROM _deferred_updates),
+                        (SELECT count(*) FROM _replay_state
+                         WHERE peer_device='dev-B' AND last_event_id IS NOT NULL)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (0, 0), "case {case}");
+        }
+
+        // A complete map is admissible, but cannot stamp an edit with the
+        // snapshot's inferred clock in place of the actual event tuple.
+        let mut valid = gloss("valid");
+        valid.v = 19;
+        valid.extra.insert("field_clocks".into(), map);
+        put(&dir, &valid);
+        receive(&mut db.conn.lock().unwrap(), &legacy(20));
+        engine.tick(&db).unwrap();
+        let r = &snapshot(&db.reader()).state.vocab_words["v1"];
+        assert_eq!(r.definition, "valid");
+        assert_eq!(
+            r.field_clocks.as_ref().unwrap()["definition"],
+            Clock {
+                ts: 10,
+                device: "dev-B".into(),
+                evidence: Evidence::Explicit
+            }
+        );
+    }
+
+    #[test]
+    fn queued_legacy_gloss_retries_with_event_evidence() {
+        let dir = TempDir::new().unwrap();
+        let (db, engine) = replay_db(&dir);
+        put(&dir, &gloss("edited"));
+        engine.tick(&db).unwrap();
+        let queued = || {
+            db.reader()
+                .query_row("SELECT count(*) FROM _deferred_updates", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(queued(), 1);
+        let mut old = legacy(20);
+        old.state
+            .vocab_words
+            .get_mut("v1")
+            .unwrap()
+            .context_explanation = Some("keep".into());
+        old.write_atomic(&dir.path().join("shared/logs/dev-C.snapshot.json"))
+            .unwrap();
+        engine.tick(&db).unwrap();
+        assert_eq!(queued(), 0);
+        let r = &snapshot(&db.reader()).state.vocab_words["v1"];
+        assert_eq!(
+            (r.definition.as_str(), r.context_explanation.as_deref()),
+            ("edited", Some("keep"))
+        );
+        assert_eq!(
+            r.field_clocks.as_ref().unwrap()["definition"],
+            Clock {
+                ts: 10,
+                device: "dev-B".into(),
+                evidence: Evidence::Explicit
+            }
+        );
     }
 }

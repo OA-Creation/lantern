@@ -148,9 +148,11 @@ fn apply_vocab_row(
     evidence: vocab_fields::Evidence,
 ) -> AppResult<()> {
     use vocab_fields::{Clock, Field, Review};
-    let groups = ["definition", "explanation", "card", "membership", "review"];
-    let clocks = if row.field_clocks.is_empty() {
-        groups
+    let clocks = if let Some(clocks) = &row.field_clocks {
+        super::validation::vocab_clocks(clocks)?;
+        clocks.clone()
+    } else {
+        vocab_fields::GROUPS
             .iter()
             .map(|group| {
                 (
@@ -163,15 +165,6 @@ fn apply_vocab_row(
                 )
             })
             .collect::<std::collections::BTreeMap<_, _>>()
-    } else {
-        if row.field_clocks.len() != groups.len()
-            || groups
-                .iter()
-                .any(|group| !row.field_clocks.contains_key(*group))
-        {
-            return Err(AppError::Other("SYNC_SNAPSHOT_VOCAB_CLOCKS_INVALID".into()));
-        }
-        row.field_clocks.clone()
     };
     let review = Review {
         mastery: row.mastery.clone(),
@@ -416,19 +409,6 @@ fn apply_vocab_repair_event(tx: &Transaction, event: &Event) -> AppResult<()> {
         ts: event.ts,
         device: event.device.clone(),
     };
-    let clocks: std::collections::BTreeMap<String, Clock> = event
-        .extra
-        .get("field_clocks")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()
-        .map_err(|_| AppError::Other("SYNC_VOCAB_CLOCKS_INVALID".into()))?
-        .unwrap_or_default();
-    if !clocks.is_empty() {
-        const GROUPS: [&str; 5] = ["definition", "explanation", "card", "membership", "review"];
-        if clocks.len() != 5 || GROUPS.iter().any(|group| !clocks.contains_key(*group)) {
-            return Err(AppError::Other("SYNC_VOCAB_CLOCKS_INVALID".into()));
-        }
-    }
     match &event.body {
         EventBody::VocabAdd(p) => {
             let row = crate::sync::snapshot::VocabRow {

@@ -522,8 +522,12 @@ snapshot/rows.rs VocabReviewLogRow: #[serde(default, skip_serializing_if = "Opti
 snapshot/rows.rs VocabReviewLogRow: pub fsrs_version: Option<i64>,
 snapshot/rows.rs VocabReviewLogRow: pub created_at: i64,
 snapshot/rows.rs VocabReviewLogRow: pub updated_by_device: String,
-snapshot/rows.rs VocabRow: #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-snapshot/rows.rs VocabRow: pub field_clocks: BTreeMap<String, crate::sync::merge::vocab_fields::Clock>,
+snapshot/rows.rs VocabRow: #[serde(
+snapshot/rows.rs VocabRow: default,
+snapshot/rows.rs VocabRow: deserialize_with = "read_vocab_clocks",
+snapshot/rows.rs VocabRow: skip_serializing_if = "omit_vocab_clocks"
+snapshot/rows.rs VocabRow: )]
+snapshot/rows.rs VocabRow: pub field_clocks: Option<BTreeMap<String, crate::sync::merge::vocab_fields::Clock>>,
 snapshot/rows.rs VocabRow: #[serde(default, skip_serializing_if = "Option::is_none")]
 snapshot/rows.rs VocabRow: pub book_id: Option<String>,
 snapshot/rows.rs VocabRow: pub word: String,

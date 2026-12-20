@@ -1024,7 +1024,7 @@ impl ReplayEngine {
                 let start = Instant::now();
                 for event in pending.by_ref() {
                     if merge::missing_update_target(&tx, &event.body)?.is_none() {
-                        merge::apply_event(&tx, event)?;
+                        merge::apply_event_mode(&tx, event, self.repair)?;
                         tx.execute_cached(
                             "DELETE FROM _deferred_updates WHERE device = ?1 AND event_id = ?2",
                             params![event.device, event.id],
@@ -1094,7 +1094,7 @@ impl ReplayEngine {
             let step = (|| -> AppResult<Option<snapshot::ApplyOutcome>> {
                 let job = match rows.as_mut() {
                     Some(job) => job,
-                    None => match snap.begin_apply(&tx, device, reread)? {
+                    None => match snap.begin_apply_mode(&tx, device, reread, self.repair)? {
                         snapshot::ApplyStart::Done(outcome) => {
                             if skipped {
                                 mark_skipped(

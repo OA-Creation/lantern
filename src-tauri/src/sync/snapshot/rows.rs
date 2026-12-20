@@ -279,12 +279,30 @@ pub struct VocabReviewLogRow {
     pub updated_by_device: String,
 }
 
+type VocabClocks = BTreeMap<String, crate::sync::merge::vocab_fields::Clock>;
+
+// Only omission is legacy evidence. Keep explicit null and {} distinguishable
+// from omission until the reader mode is known, without changing old dumps.
+fn read_vocab_clocks<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<VocabClocks>, D::Error> {
+    Ok(Some(
+        Option::<VocabClocks>::deserialize(d)?.unwrap_or_default(),
+    ))
+}
+
+fn omit_vocab_clocks(clocks: &Option<VocabClocks>) -> bool {
+    clocks.as_ref().is_none_or(BTreeMap::is_empty)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VocabRow {
-    /// Repair-mode evidence for the five independently merged groups. Empty
-    /// means a legacy row whose single row clock must be inferred.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub field_clocks: BTreeMap<String, crate::sync::merge::vocab_fields::Clock>,
+    #[serde(
+        default,
+        deserialize_with = "read_vocab_clocks",
+        skip_serializing_if = "omit_vocab_clocks"
+    )]
+    pub field_clocks: Option<BTreeMap<String, crate::sync::merge::vocab_fields::Clock>>,
     /// None for a word saved outside any book (词卷 — migration 074). Older
     /// snapshots always carry one, so the default only fires for the new kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -202,7 +202,7 @@ impl Snapshot {
         self.begin_apply_mode(tx, peer_device, reread, crate::sync::SYNC_REPAIR_ENABLED)
     }
 
-    pub(super) fn begin_apply_mode(
+    pub(in crate::sync) fn begin_apply_mode(
         &self,
         tx: &Transaction,
         peer_device: &str,
@@ -349,24 +349,28 @@ impl Snapshot {
                 updated_by_device: asset.updated_by_device.clone(),
             })?;
         }
-        for (id, row) in &self.state.vocab_words {
-            validation::validate_entity_id(id)?;
-            if repair && !row.field_clocks.is_empty() {
-                const GROUPS: [&str; 5] =
-                    ["definition", "explanation", "card", "membership", "review"];
-                if row.field_clocks.len() != GROUPS.len()
-                    || GROUPS
-                        .iter()
-                        .any(|group| !row.field_clocks.contains_key(*group))
-                {
-                    return Err(AppError::Other("SYNC_SNAPSHOT_VOCAB_CLOCKS_INVALID".into()));
+        if repair {
+            for (id, row) in &self.state.vocab_words {
+                validation::validate_entity_id(id)?;
+                if let Some(book) = &row.book_id {
+                    validation::validate_entity_id(book)?;
                 }
-                for clock in row.field_clocks.values() {
-                    validation::ensure_valid_sync_timestamp(
-                        clock.ts,
-                        "SYNC_SNAPSHOT_VOCAB_CLOCKS_INVALID",
-                    )?;
-                    validation::validate_peer_device(&clock.device)?;
+                validation::validate_vocab_status(&row.list_status)?;
+                validation::ensure_valid_sync_timestamp(
+                    row.created_at,
+                    "SYNC_SNAPSHOT_VOCAB_INVALID",
+                )?;
+                if let Some(ts) = row.confirmed_at {
+                    validation::ensure_valid_sync_timestamp(ts, "SYNC_SNAPSHOT_VOCAB_INVALID")?;
+                }
+                match (&row.field_clocks, extended) {
+                    (Some(clocks), true) => validation::vocab_clocks(clocks)?,
+                    (None, false) => validation::vocab_clock(
+                        row.updated_at,
+                        &row.updated_by_device,
+                        merge::vocab_fields::Evidence::Inferred,
+                    )?,
+                    _ => return Err(AppError::Other("SYNC_SNAPSHOT_VOCAB_CLOCKS_INVALID".into())),
                 }
             }
         }
@@ -2067,7 +2071,7 @@ pub(super) fn dump_state_mode(conn: &Connection, repair: bool) -> AppResult<Snap
     for row in rows {
         let (id, mut v) = row?;
         if repair {
-            v.field_clocks = crate::sync::merge::vocab_fields::dump_clocks(conn, &id)?;
+            v.field_clocks = Some(crate::sync::merge::vocab_fields::dump_clocks(conn, &id)?);
         }
         state.vocab_words.insert(id, v);
     }
