@@ -5269,6 +5269,125 @@ mod tests {
     }
 
     #[test]
+    fn audit_b08_definition_and_review_converge_after_snapshots() {
+        use crate::commands::vocab::{
+            add_vocab_word_inner, record_vocab_review_inner, set_definition, VocabReviewRating,
+        };
+
+        let mut a = setup("dev-a");
+        a.engine = a.engine.with_repair();
+        let log = Arc::new(
+            EventLog::open(a.engine.own_log.path(), "dev-a", false)
+                .unwrap()
+                .with_repair(),
+        );
+        a.engine.own_log = log;
+        let mut b = device_on(&a.shared, a._dir.path(), "dev-b");
+        b.engine = b.engine.with_repair();
+        let log = Arc::new(
+            EventLog::open(b.engine.own_log.path(), "dev-b", false)
+                .unwrap()
+                .with_repair(),
+        );
+        b.engine.own_log = log;
+        let wa = queued_writer("dev-a").with_repair();
+        let wb = queued_writer("dev-b").with_repair();
+        let word = add_vocab_word_inner(
+            None,
+            "word",
+            "old",
+            None,
+            None,
+            None,
+            None,
+            Some("quiz".into()),
+            None,
+            &a.db,
+            &wa,
+        )
+        .unwrap();
+        flush_outbox_for_repair(&a.db, &a.engine.own_log).unwrap();
+        b.engine.tick(&b.db).unwrap();
+        assert!(set_definition(&a.db, &wa, &word.id, "revised").unwrap());
+        let changed = synced_state(&a).vocab_words[&word.id].updated_at;
+        set_clock_floor(&b.db, changed);
+        let review =
+            record_vocab_review_inner(&word.id, VocabReviewRating::Good, &b.db, &wb).unwrap();
+        assert!(review.updated_at > changed);
+        a.engine.tick(&a.db).unwrap();
+        b.engine.tick(&b.db).unwrap();
+        a.engine.tick(&a.db).unwrap();
+
+        // Unseen books force each peer to merge the other's snapshot rows, not just the header.
+        for (engine, db) in [(&a.engine, &a.db), (&b.engine, &b.db)] {
+            let snap = Snapshot::repair_dump(&db.reader(), &engine.self_device);
+            let path = a
+                .shared
+                .join("logs")
+                .join(format!("{}.snapshot.json", engine.self_device));
+            fs::write(path, serde_json::to_vec(&snap).unwrap()).unwrap();
+        }
+        a.engine.tick(&a.db).unwrap();
+        b.engine.tick(&b.db).unwrap();
+        let rows = [&a.db, &b.db].map(|db| {
+            let state = snapshot::dump_state(&db.reader()).unwrap();
+            let row = &state.vocab_words[&word.id];
+            assert_eq!(
+                (
+                    row.review_count,
+                    row.updated_at,
+                    row.updated_by_device.as_str()
+                ),
+                (1, review.updated_at, "dev-b")
+            );
+            row.definition.clone()
+        });
+        assert_eq!(rows[0], rows[1], "same review and row clock");
+    }
+
+    #[test]
+    fn legacy_snapshot_skips_out_of_range_unknown_vocab_json() {
+        let env = setup("dev-a");
+        let path = env._dir.path().join("v14.json");
+        let peer = env._dir.path().join("peer.json");
+        let mut snapshot = Snapshot::repair_dump(&env.db.reader(), "dev-a");
+        let mut wire = serde_json::to_value(&snapshot).unwrap();
+        wire["v"] = serde_json::json!(14);
+        wire["state"]["vocab_words"] = serde_json::json!({
+            "v1": {
+                "word":"x", "definition":"y", "context_sentence":null, "cfi":null,
+                "mastery":"learning", "review_count":0, "next_review_at":null,
+                "review_interval_days":0, "last_reviewed_at":null,
+                "last_review_rating":null, "fsrs_stability":null,
+                "fsrs_difficulty":null, "fsrs_version":1, "list_status":"confirmed",
+                "card_snapshot":null, "source":"import", "source_label":null,
+                "confirmed_at":1, "created_at":1, "updated_at":1,
+                "updated_by_device":"dev-a", "future":0
+            }
+        });
+        let encoded = String::from_utf8(serde_json::to_vec(&wire).unwrap())
+            .unwrap()
+            .replace("\"future\":0", "\"future\":1e400");
+        fs::write(&path, encoded).unwrap();
+        snapshot = Snapshot::read_from(&path).unwrap();
+        snapshot.write_import_atomic(&peer, "dev-a").unwrap();
+        assert!(Snapshot::read_from(&peer).is_ok());
+
+        let mut marked =
+            serde_json::to_value(Snapshot::repair_dump(&env.db.reader(), "dev-a")).unwrap();
+        marked["state"]["vocab_words"]["v1"] = wire["state"]["vocab_words"]["v1"].clone();
+        marked["v"] = serde_json::json!(15);
+        marked["writer_v"] = serde_json::json!(15);
+        let encoded = String::from_utf8(serde_json::to_vec(&marked).unwrap())
+            .unwrap()
+            .replace("\"future\":0", "\"field_clocks\":1e400");
+        fs::write(&path, encoded).unwrap();
+        let parsed = Snapshot::read_from(&path).unwrap();
+        let conn = env.db.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(parsed.begin_apply_mode(&tx, "dev-a", true, true).is_err());
+    }
+
     fn repair_preserves_offline_created_note_and_original_edit_clock() {
         let env = setup("dev-a");
         apply_repair_event(&env, ev(1, "dev-a", import("b1")));

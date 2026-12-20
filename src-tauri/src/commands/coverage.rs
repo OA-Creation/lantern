@@ -1183,7 +1183,23 @@ pub(crate) fn clear_vocab_profile_inner(
     db: &Db,
     device: &str,
     now: i64,
+    on_progress: impl FnMut(i64, i64),
+) -> AppResult<i64> {
+    clear_vocab_profile_mode(
+        db,
+        device,
+        now,
+        on_progress,
+        crate::sync::SYNC_REPAIR_ENABLED,
+    )
+}
+
+pub(crate) fn clear_vocab_profile_mode(
+    db: &Db,
+    device: &str,
+    now: i64,
     mut on_progress: impl FnMut(i64, i64),
+    repair: bool,
 ) -> AppResult<i64> {
     let total: i64 = {
         let conn = db.reader();
@@ -1225,16 +1241,20 @@ pub(crate) fn clear_vocab_profile_inner(
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM mastery_progress", [])?;
         tx.execute("DELETE FROM mastery_events WHERE source = 'auto'", [])?;
-        tx.execute(
-            "UPDATE vocab_words
+        if repair {
+            crate::sync::merge::vocab_fields::clear_auto_reviews(&tx)?;
+        } else {
+            tx.execute(
+                "UPDATE vocab_words
                 SET mastery = 'new',
                     mastery_source = 'manual',
                     mastery_reason = NULL,
                     updated_at = ?1,
                     updated_by_device = ?2
               WHERE mastery_source = 'auto'",
-            params![now, device],
-        )?;
+                params![now, device],
+            )?;
+        }
         tx.execute("DELETE FROM book_reader_coverage", [])?;
         tx.commit()?;
     }

@@ -461,7 +461,9 @@ struct ScheduledReview {
 /// a usable instant counts as now; `now` itself must be one.
 fn days_since_review(last_reviewed_at: Option<i64>, now: i64) -> AppResult<i64> {
     if !crate::time::is_valid_ms(now) {
-        return Err(crate::error::AppError::Other("FSRS_TIME_INVALID".to_string()));
+        return Err(crate::error::AppError::Other(
+            "FSRS_TIME_INVALID".to_string(),
+        ));
     }
     let last_review = last_reviewed_at
         .filter(|&value| crate::time::is_valid_ms(value))
@@ -844,9 +846,7 @@ pub(crate) fn defer_vocab_review_from_reading(
         ],
     )?;
 
-    record_mastery_event(
-        tx, id, &mastery, &mastery, "auto", reason, detail, now,
-    )?;
+    record_mastery_event(tx, id, &mastery, &mastery, "auto", reason, detail, now)?;
 
     let progress = VocabProgress {
         mastery,
@@ -946,7 +946,10 @@ pub(crate) fn set_definition(
         events.push(EventBody::VocabDefinitionSet {
             id: id.to_string(),
             definition: definition.to_string(),
-            displaced_explanation: None,
+            displaced_explanation: sync.repair_enabled().then(|| {
+                use crate::sync::events::DefinitionDisplacement::{Moved, Unchanged};
+                displaced.map_or(Unchanged, Moved)
+            }),
         });
         Ok(true)
     })
@@ -1706,9 +1709,24 @@ pub(crate) fn record_vocab_review_inner(
     sync: &SyncWriter,
 ) -> AppResult<VocabWord> {
     let device = sync.self_device().to_string();
-    sync.with_tx_now(db, |tx, now, events| {
-        record_vocab_review_in_tx(tx, events, id, rating, now, &device)
-    })
+    sync.with_stamped_tx(
+        db,
+        |tx, now| {
+            if !sync.repair_enabled() {
+                return Ok(now);
+            }
+            // FSRS and the append-only history need the final time before the write.
+            let prior: Option<i64> = tx.query_row_cached(
+                "SELECT MAX(c.ts) FROM vocab_words w JOIN vocab_field_clocks c ON c.word_id=w.id
+                 WHERE w.word=(SELECT word FROM vocab_words WHERE id=?1) COLLATE NOCASE
+                 AND c.field_group='review'",
+                [id],
+                |row| row.get(0),
+            )?;
+            Ok(now.max(prior.unwrap_or_default().saturating_add(1)))
+        },
+        |tx, now, events| record_vocab_review_in_tx(tx, events, id, rating, now, &device),
+    )
 }
 
 /// The FSRS review write, factored out of `record_vocab_review_inner` so a
@@ -2623,8 +2641,15 @@ mod tests {
         let mut pairs: Vec<(Option<i64>, i64)> = Vec::new();
         for _ in 0..20_000 {
             let now = cases.instant_ms();
-            let gap = [1, 999, 86_399_999, 86_400_000, 86_400_001, 3 * 86_400_000, 400 * 86_400_000]
-                [cases.below(7) as usize];
+            let gap = [
+                1,
+                999,
+                86_399_999,
+                86_400_000,
+                86_400_001,
+                3 * 86_400_000,
+                400 * 86_400_000,
+            ][cases.below(7) as usize];
             pairs.push((Some(now - gap), now));
             pairs.push((Some(now + gap), now));
             pairs.push((Some(cases.instant_ms()), now));
@@ -2651,7 +2676,11 @@ mod tests {
             (Some(i64::MAX), 1_000, 0),
             (None, 1_000, 0),
         ] {
-            assert_eq!(days_since_review(last, now).ok(), Some(expected), "{last:?} -> {now}");
+            assert_eq!(
+                days_since_review(last, now).ok(),
+                Some(expected),
+                "{last:?} -> {now}"
+            );
         }
         for now in [i64::MIN, i64::MAX] {
             assert!(days_since_review(None, now).is_err());

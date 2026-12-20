@@ -714,15 +714,44 @@ impl SyncWriter {
             let ts = stamp(&tx, ())?;
             let mut events: Vec<EventBody> = Vec::new();
             let result = f(&tx, ts, &mut events)?;
-            if self.repair && should_queue {
-                for body in &events {
-                    // Queue-only writers have no log handle. ULIDs are fixed-width.
-                    let probe = super::log::stamped_event(
-                        ulid::Ulid::nil().to_string(),
+            if self.repair {
+                // Bulk updates and sibling propagation can write the same schedule
+                // twice. Keep the final state and every append-only review.
+                let mut seen = std::collections::HashSet::new();
+                events.reverse();
+                events.retain(|body| match body {
+                    EventBody::VocabMasterySet { id, .. } => seen.insert(id.clone()),
+                    _ => true,
+                });
+                events.reverse();
+            }
+            let latest = latest_stamp_allowed(crate::time::now_ms());
+            for body in &events {
+                let ts = if self.repair {
+                    super::merge::vocab_fields::stamp_local(
+                        &tx,
+                        body,
                         ts,
                         self.self_device(),
-                        body.clone(),
-                    );
+                        latest,
+                    )?
+                } else {
+                    ts
+                };
+                if self.repair && should_queue {
+                    // Queue-only writers have no log handle. ULIDs are fixed-width.
+                    let id = ulid::Ulid::nil().to_string();
+                    let probe = if self.repair == super::SYNC_REPAIR_ENABLED {
+                        super::log::stamped_event(id, ts, self.self_device(), body.clone())
+                    } else {
+                        super::log::stamped_event_mode(
+                            id,
+                            ts,
+                            self.self_device(),
+                            body.clone(),
+                            self.repair,
+                        )
+                    };
                     let len = super::log::encode_event_line(&probe, &mut Vec::new())?;
                     if len > super::log::MAX_LOG_LINE_BYTES {
                         if !matches!(body, EventBody::NotePreserve(_)) {
@@ -733,24 +762,19 @@ impl SyncWriter {
                         request_snapshot(&tx)?;
                     }
                 }
-            }
-            for body in &events {
                 super::book_fields::stamp_local_event(&tx, body, ts, self.self_device())?;
-            }
-
-            if should_queue && !events.is_empty() {
-                // `created_at` is just bookkeeping for the outbox row's
-                // own lifecycle; we use the same `ts` so a single command
-                // produces a single bookkeeping timestamp. The publish ts
-                // (`ts` column) is what flows out to peers.
-                //
-                // Important: this branch fires whenever migration is
-                // complete, even when `log` is None. That's the
-                // queue-only mode — events persist in `_pending_publish`
-                // for the next launch's replay tick to drain. Without
-                // queueing here, writes made while iCloud is unreachable
-                // would be silently lost.
-                for body in &events {
+                if should_queue {
+                    // `created_at` is just bookkeeping for the outbox row's
+                    // own lifecycle; we use the same `ts` so a single command
+                    // produces a single bookkeeping timestamp. The publish ts
+                    // (`ts` column) is what flows out to peers.
+                    //
+                    // Important: this branch fires whenever migration is
+                    // complete, even when `log` is None. That's the
+                    // queue-only mode — events persist in `_pending_publish`
+                    // for the next launch's replay tick to drain. Without
+                    // queueing here, writes made while iCloud is unreachable
+                    // would be silently lost.
                     let id = uuid::Uuid::new_v4().to_string();
                     let body_json = serde_json::to_string(body)
                         .map_err(|e| AppError::Other(format!("event serialize: {e}")))?;
