@@ -187,6 +187,126 @@ fn book_source_event_and_snapshot_are_equivalent() {
     );
 }
 
+#[test]
+fn p9_repair_snapshot_replaces_existing_source_and_converges_in_both_orders() {
+    use super::apply::dump_state_mode;
+
+    fn deliver(db: &mut Connection, event: &Event) {
+        let tx = db.transaction().unwrap();
+        merge::apply_event_mode(&tx, event, true).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let birth = ev(10, "dev-A", import("b1"));
+    let first = source_event(20, "books/first.epub", "11");
+    let second = source_event(30, "books/second.epub", "22");
+    let mut sender = open_db();
+    deliver(&mut sender, &birth);
+    deliver(&mut sender, &first);
+    let repair_snapshot_version =
+        crate::sync::compat::ReaderVersions::for_sync_repair(true).snapshot;
+    let snapshot = Snapshot {
+        v: repair_snapshot_version,
+        writer_v: Some(repair_snapshot_version),
+        state: dump_state_mode(&sender, true).unwrap(),
+        ..Snapshot::from_legacy_db(&sender, "dev-A").unwrap()
+    };
+    let snapshot: Snapshot =
+        serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let receive = |db: &mut Connection| {
+        let tx = db.transaction().unwrap();
+        let ApplyStart::Rows(mut rows) = snapshot
+            .begin_apply_mode(&tx, "dev-A", false, true)
+            .unwrap()
+        else {
+            panic!("expected a new snapshot")
+        };
+        assert!(rows.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+        rows.finish(&tx).unwrap();
+        tx.commit().unwrap();
+    };
+
+    let mut fresh = open_db();
+    receive(&mut fresh);
+    assert_eq!(
+        dump_state_mode(&fresh, true).unwrap().books,
+        snapshot.state.books
+    );
+
+    // An existing older source must take the authoritative update, not just the insert path.
+    let mut peer = open_db();
+    deliver(&mut peer, &birth);
+    receive(&mut peer);
+    assert_eq!(
+        dump_state_mode(&peer, true).unwrap().books,
+        snapshot.state.books
+    );
+    assert_eq!(
+        peer.query_row("SELECT source_quality FROM books WHERE id='b1'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        "complete"
+    );
+
+    deliver(&mut sender, &second);
+    let expected = dump_state_mode(&sender, true).unwrap().books;
+    for event_first in [true, false] {
+        let mut local = open_db();
+        deliver(&mut local, &birth);
+        if event_first {
+            deliver(&mut local, &second);
+            receive(&mut local);
+        } else {
+            receive(&mut local);
+            deliver(&mut local, &second);
+        }
+        assert_eq!(dump_state_mode(&local, true).unwrap().books, expected);
+    }
+}
+
+#[test]
+fn p9_replay_defers_source_until_import_then_retires_it() {
+    use crate::sync::replay::ReplayEngine;
+    use std::sync::Arc;
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::init(&dir.path().join("app")).unwrap();
+    let shared = dir.path().join("shared");
+    let log = |device: &str| {
+        EventLog::open(&shared.join(format!("logs/{device}.jsonl")), device, false).unwrap()
+    };
+    let engine = ReplayEngine::new(shared.clone(), "local".into(), Arc::new(log("local")));
+    // The source payload is a baseline event in this gate-off replay test.
+    let edit = log("dev-A")
+        .append(source_event(20, "books/first.epub", "11").body, 20)
+        .unwrap();
+    let queued = || {
+        db.reader()
+            .query_row(
+                "SELECT count(*) FROM _deferred_updates WHERE device=?1 AND event_id=?2",
+                params![edit.device, edit.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    engine.tick(&db).unwrap();
+    assert_eq!(queued(), 1);
+    std::fs::remove_file(shared.join("logs/dev-A.jsonl")).unwrap();
+    log("dev-B").append(import("b1"), 10).unwrap();
+    engine.tick(&db).unwrap();
+    assert_eq!(source_path(&db.reader()), "books/first.epub");
+    assert_eq!(
+        db.reader()
+            .query_row("SELECT source_sha256 FROM books WHERE id='b1'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+        "11".repeat(32)
+    );
+    assert_eq!(queued(), 0);
+}
+
 fn book_asset(id: &str, book_id: &str) -> BookAssetPayload {
     BookAssetPayload {
         id: id.into(),
