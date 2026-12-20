@@ -919,6 +919,9 @@ pub fn get_converted_book_path<R: tauri::Runtime>(
         .then(|| query::query_book(&db, &book_id))
         .transpose()?;
     let state = if let Some(book) = &edition {
+        if query::source_identity_unavailable(&db, &book_id)? {
+            return Err(AppError::Other("CONVERSION_PENDING".into()));
+        }
         if !is_conversion_book(book.render_format.as_deref(), book.source_format.as_deref()) {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }

@@ -3,6 +3,9 @@
 //! on the shelf for them too (`import::do_import_from_path`), instead of
 //! coming in as a second copy.
 //!
+//! With sync repair enabled, guarded repair also resumes text and converted
+//! books after the source hash commits. The legacy path below is unchanged.
+//!
 //! - **EPUB and PDF only.** A book Lantern prepares (a TXT made readable, a
 //!   MOBI converted) ties its preparation to this hash, and a changed hash
 //!   would start it over; the oldest books are EPUB and PDF anyway (text books
@@ -53,7 +56,7 @@ struct Pending {
     file: String,
 }
 
-/// The EPUB and PDF books without a hash, oldest first.
+/// Include deferred preparation sources only during guarded repair.
 fn pending(db: &Db, repair: bool) -> AppResult<Vec<Pending>> {
     let conn = db.reader();
     let mut statement = conn.prepare(
@@ -86,15 +89,27 @@ fn hash_if_here(db: &Db, book: &Pending) -> Option<String> {
 
 /// Hashes every pending book whose file is here, `pause` apart, and returns
 /// how many it filled in.
+#[cfg(test)]
 pub(crate) fn run(db: &Db, pause: Duration) -> AppResult<usize> {
+    run_with_delivery(db, pause, crate::sync::SYNC_REPAIR_ENABLED, |_| {})
+}
+
+fn run_with_delivery(
+    db: &Db,
+    pause: Duration,
+    repair: bool,
+    delivered: impl Fn(&str),
+) -> AppResult<usize> {
     let mut filled = 0;
-    let repair = crate::sync::SYNC_REPAIR_ENABLED;
     for (index, book) in pending(db, repair)?.iter().enumerate() {
         if index > 0 {
             std::thread::sleep(pause);
         }
         if repair {
-            filled += usize::from(repair_one(db, &book.id)?);
+            if repair_one(db, &book.id)? {
+                filled += 1;
+                delivered(&book.id);
+            }
             continue;
         }
         let Some(sha256) = hash_if_here(db, book) else {
@@ -117,6 +132,10 @@ pub(super) fn repair_one(db: &Db, id: &str) -> AppResult<bool> {
     let Some(seen) = book_source::load(&db.reader(), id)? else {
         return Ok(false);
     };
+    repair_observed(db, id, seen)
+}
+
+pub(super) fn repair_observed(db: &Db, id: &str, seen: Observed) -> AppResult<bool> {
     let source = &seen.source;
     if !matches!(seen.quality.as_str(), "legacy" | "provisional")
         || source.source_sha256.is_some()
@@ -160,13 +179,23 @@ fn commit_hash(db: &Db, id: &str, mut seen: Observed, hash: String) -> AppResult
 /// Starts one run in the background, some way into the session. Called from
 /// `lib.rs`'s `setup`, unconditionally: there is nothing to spend and nothing
 /// for the reader to switch off.
-pub fn spawn_on_start(db: Db) {
+pub fn spawn_on_start(db: Db, app: tauri::AppHandle) {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
     tauri::async_runtime::spawn_blocking(move || {
         std::thread::sleep(STARTUP_DELAY);
-        match run(&db, BOOK_PAUSE) {
+        let result = run_with_delivery(&db, BOOK_PAUSE, crate::sync::SYNC_REPAIR_ENABLED, |id| {
+            let Ok(book) = super::query_book(&db, id) else {
+                return;
+            };
+            if let ("pending", Some(render @ ("text" | "epub"))) =
+                (book.preparation_state.as_str(), book.render_format.as_deref())
+            {
+                super::query::schedule_preparation(&app, id, render);
+            }
+        });
+        match result {
             Ok(0) => {}
             Ok(count) => log::info!("source hashes: filled in {count} older book(s)"),
             Err(error) => log::warn!("source hashes: run stopped: {error}"),
@@ -252,6 +281,26 @@ mod tests {
             .collect();
         assert!(!legacy.contains(&"legacy-pdf".to_string()));
         assert!(repair.contains(&"legacy-pdf".to_string()));
+    }
+
+    #[test]
+    fn startup_requeues_only_after_the_matching_source_is_committed() {
+        let (dir, db) = setup();
+        insert_old_book(&db, "arrived", "mobi", "books/arrived.mobi");
+        insert_old_book(&db, "absent", "mobi", "books/absent.mobi");
+        db.conn.lock().unwrap().execute(
+            "UPDATE books SET render_format='epub', source_quality='provisional',
+             source_file_path=file_path, preparation_state='preparing'", [],
+        ).unwrap();
+        let hash = source_sha256(&put(&dir, "books/arrived.mobi", b"source")).unwrap();
+        let count = run_with_delivery(&db, Duration::ZERO, true, |id| {
+            assert_eq!(id, "arrived");
+            let book = crate::commands::books::query_book(&db, id).unwrap();
+            assert_eq!(book.source_sha256.as_ref(), Some(&hash));
+            assert_eq!(book.preparation_state, "pending");
+        }).unwrap();
+        assert_eq!(count, 1);
+        assert!(stored_hash(&db, "absent").is_none());
     }
 
     #[test]

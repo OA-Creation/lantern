@@ -131,8 +131,8 @@ fn resolve_with_repair(db: &Db, book_id: &str, keyed: bool) -> AppResult<BookSou
         return Ok(BookSource::Missing);
     };
 
-    if keyed && (quality == "conflicting" || (quality == "provisional" && stored_sha256.is_none())) {
-        return Ok(BookSource::Unsupported { stored_sha256 });
+    if keyed && (quality == "conflicting" || stored_sha256.is_none()) {
+        return Ok(BookSource::Unsupported { stored_sha256: None });
     }
 
     let format = source_format.to_ascii_lowercase();
@@ -203,6 +203,9 @@ pub(crate) fn readable_with_cache(db: &Db, book_id: &str, keyed: bool) -> AppRes
         resolved => return Ok(resolved),
     };
 
+    if keyed && stored_sha256.is_none() {
+        return Ok(BookSource::Unsupported { stored_sha256 });
+    }
     let local_dir = db
         .local_dir
         .lock()

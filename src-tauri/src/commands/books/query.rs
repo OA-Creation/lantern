@@ -91,9 +91,12 @@ pub(super) fn resolve_paths_with_cache(
     app: Option<&AppHandle>,
     keyed: bool,
 ) -> AppResult<()> {
-    let original = book.file_path.clone();
+    let original = keyed.then(|| book.file_path.clone());
     resolve_paths(book, db, app, keyed, None)?;
-    if keyed && book.available && db.resolve_path(&original)? == Path::new(&book.file_path) {
+    if let Some(original) = original.filter(|_| book.available) {
+        if db.resolve_path(&original)? != Path::new(&book.file_path) {
+            return Ok(());
+        }
         book.available = source_sha256(Path::new(&book.file_path))
             .is_ok_and(|hash| Some(&hash) == book.source_sha256.as_ref());
     }
@@ -916,7 +919,7 @@ pub(super) fn probe_with_cache(
     )
 }
 
-fn schedule_preparation<R: tauri::Runtime>(app: &AppHandle<R>, id: &str, render: &str) {
+pub(super) fn schedule_preparation<R: tauri::Runtime>(app: &AppHandle<R>, id: &str, render: &str) {
     if render == "text" {
         super::schedule_text_book_preparation(app.clone(), id.into());
     } else {
@@ -962,8 +965,7 @@ pub(super) fn probe_delivery(
     let mut book = query_book(db, id)?;
     // Only the download probe may use an unverified path. Direct opens,
     // including the OCR and converted cache paths, stay closed.
-    let unresolved = keyed && source_identity_unavailable(db, id)?;
-    let abs_path = if unresolved {
+    let (abs_path, observed) = if keyed && source_identity_unavailable(db, id)? {
         let Some(seen) = crate::sync::merge::book_source::load(&db.reader(), id)? else {
             return Ok(unavailable());
         };
@@ -973,10 +975,10 @@ pub(super) fn probe_delivery(
         {
             return Ok(unavailable());
         }
-        db.resolve_path(&seen.source.file_path)?
+        (db.resolve_path(&seen.source.file_path)?, Some(seen))
     } else {
         resolve_paths_with_cache(&mut book, db, app, keyed)?;
-        std::path::PathBuf::from(&book.file_path)
+        (PathBuf::from(&book.file_path), None)
     };
     let availability = match probe {
         Probe::Stat => icloud::file_availability(&abs_path),
@@ -1017,8 +1019,8 @@ pub(super) fn probe_delivery(
     }
     let available = availability == icloud::FileAvailability::Available;
     if available && keyed {
-        if unresolved {
-            if !source_hash_backfill::repair_one(db, id)? {
+        if let Some(seen) = observed {
+            if !source_hash_backfill::repair_observed(db, id, seen)? {
                 return Ok(unavailable());
             }
             book = query_book(db, id)?;
