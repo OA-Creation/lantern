@@ -1574,6 +1574,19 @@ pub(crate) fn flush_outbox_with_gate(
 /// Drain a single bounded batch from `_pending_publish` into `log` and delete
 /// the taken rows. Caller must hold a lifecycle permit and `FLUSH_OUTBOX_MUTEX`.
 fn flush_one_outbox_batch(db: &Db, log: &EventLog) -> AppResult<OutboxBatch> {
+    flush_one_outbox_batch_mode(db, log, crate::sync::SYNC_REPAIR_ENABLED)
+}
+
+#[cfg(test)]
+fn flush_one_outbox_batch_for_repair(db: &Db, log: &EventLog) -> AppResult<OutboxBatch> {
+    flush_one_outbox_batch_mode(db, log, true)
+}
+
+fn flush_one_outbox_batch_mode(
+    db: &Db,
+    log: &EventLog,
+    repair: bool,
+) -> AppResult<OutboxBatch> {
     let pending = {
         let conn = db
             .conn
@@ -1602,7 +1615,7 @@ fn flush_one_outbox_batch(db: &Db, log: &EventLog) -> AppResult<OutboxBatch> {
         // blocking every other event and every later tick.
         let line_len = log.line_len(&body, row.ts)?;
         if line_len > super::log::MAX_LOG_LINE_BYTES {
-            if crate::sync::SYNC_REPAIR_ENABLED && matches!(body, EventBody::NotePreserve(_)) {
+            if repair && matches!(body, EventBody::NotePreserve(_)) {
                 return Err(AppError::Other(format!(
                     "SYNC_EVENT_TOO_LARGE: preserved note {} serialises to {line_len} bytes, over the {}-byte log line limit",
                     row.id, super::log::MAX_LOG_LINE_BYTES
@@ -2302,6 +2315,40 @@ mod tests {
             content_format: "plain".into(),
             created_at: 1_000,
         })
+    }
+
+    fn oversized_preserved_note(id: &str) -> EventBody {
+        let mut note = match oversized_note(id) {
+            EventBody::NoteUpsert(note) => note,
+            _ => unreachable!(),
+        };
+        note.scope = "detached".into();
+        note.anchor_kind = "selection".into();
+        note.location = None;
+        EventBody::NotePreserve(NotePreservePayload {
+            retained_from: "book-1".into(),
+            value: PreservedValue::Note(note),
+            updated_at: 1_000,
+            updated_by_device: "self".into(),
+            legacy_proof: false,
+        })
+    }
+
+    #[test]
+    fn oversized_preserved_note_stays_durable_for_repair_retry() {
+        let env = setup("self");
+        push_outbox_row(&env, 1_000, &oversized_preserved_note("n-big"));
+
+        let result = flush_one_outbox_batch_for_repair(&env.db, &env.engine.own_log);
+        assert!(matches!(result, Err(ref error) if error.to_string().contains("SYNC_EVENT_TOO_LARGE")));
+        assert_eq!(env.engine.own_log.read_all().unwrap().len(), 0);
+        assert_eq!(
+            env.conn()
+                .query_row("SELECT COUNT(*) FROM _pending_publish", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "repair must retain the preserved note for a durable fallback"
+        );
     }
 
     /// An oversized row must not wedge the outbox: it is retired on its own
@@ -4760,6 +4807,46 @@ mod tests {
             .unwrap();
     }
 
+    fn apply_repair_event(env: &Env, mut event: Event) {
+        event.v = crate::sync::compat::ReaderVersions::for_sync_repair(true).event;
+        let conn = env.db.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        crate::sync::merge::apply_event_mode(&tx, &event, true).unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn note_event(id: &str, book_id: Option<&str>, content: &str) -> EventBody {
+        EventBody::NoteUpsert(NotePayload {
+            id: id.into(),
+            book_id: book_id.map(str::to_string),
+            anchor_kind: "selection".into(),
+            normalized_word: None,
+            scope: if book_id.is_some() { "book" } else { "detached" }.into(),
+            location: book_id.map(|_| "cfi".into()),
+            selected_text: Some("quote".into()),
+            content: content.into(),
+            content_format: "plain_text".into(),
+            created_at: 1,
+        })
+    }
+
+    fn preserve_event(id: &str, book: &str, content: &str, ts: i64, device: &str) -> EventBody {
+        let EventBody::NoteUpsert(note) = note_event(id, None, content) else {
+            unreachable!()
+        };
+        EventBody::NotePreserve(NotePreservePayload {
+            retained_from: book.into(),
+            value: PreservedValue::Note(note),
+            updated_at: ts,
+            updated_by_device: device.into(),
+            legacy_proof: false,
+        })
+    }
+
+    fn policy_event(book: &str, policy: NotePolicy, ts: i64, device: &str) -> Event {
+        ev(ts, device, EventBody::BookDeletePolicy { id: book.into(), note_policy: policy })
+    }
+
     #[test]
     fn clock_rollback_after_compaction_delivers_new_note() {
         let b = setup("dev-b");
@@ -4903,6 +4990,51 @@ mod tests {
             out.extend(rows.map(|r| r.unwrap()));
         }
         out
+    }
+
+    #[test]
+    fn audit_b02_preserve_keeps_newer_offline_note() {
+        let env = setup("dev-a");
+        apply_repair_event(&env, ev(1, "dev-a", import("b1")));
+        apply_repair_event(&env, ev(10, "dev-a", note_event("n1", Some("b1"), "old\nline")));
+        apply_repair_event(&env, policy_event("b1", NotePolicy::Keep, 20, "dev-a"));
+        apply_repair_event(&env, ev(30, "dev-b", preserve_event("n1", "b1", "latest", 30, "dev-b")));
+
+        let row: (String, i64, String, Option<String>) = env.conn().query_row(
+            "SELECT content, updated_at, updated_by_device, retained_from FROM notes WHERE id='n1'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(row, ("latest".into(), 30, "dev-b".into(), Some("b1".into())));
+    }
+
+    #[test]
+    fn repair_preserves_offline_created_note_and_original_edit_clock() {
+        let env = setup("dev-a");
+        apply_repair_event(&env, ev(1, "dev-a", import("b1")));
+        apply_repair_event(&env, policy_event("b1", NotePolicy::Keep, 40, "dev-a"));
+        apply_repair_event(&env, ev(50, "dev-b", preserve_event("offline", "b1", "created offline", 50, "dev-b")));
+        apply_repair_event(&env, ev(30, "dev-b", note_event("edited", Some("b1"), "edited before delete")));
+        apply_repair_event(&env, policy_event("b1", NotePolicy::Keep, 60, "dev-a"));
+        let offline: String = env.conn().query_row("SELECT content FROM notes WHERE id='offline'", [], |r| r.get(0)).unwrap();
+        assert_eq!(offline, "created offline");
+        let edited: (i64, String, Option<String>) = env.conn().query_row(
+            "SELECT updated_at, updated_by_device, retained_from FROM notes WHERE id='edited'", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(edited, (30, "dev-b".into(), Some("b1".into())));
+    }
+
+    #[test]
+    fn repair_drop_wins_over_keep_and_retained_origin_survives_edit() {
+        let env = setup("dev-a");
+        apply_repair_event(&env, ev(1, "dev-a", import("b1")));
+        apply_repair_event(&env, policy_event("b1", NotePolicy::Keep, 10, "dev-a"));
+        apply_repair_event(&env, ev(20, "dev-a", preserve_event("n1", "b1", "kept", 20, "dev-a")));
+        apply_repair_event(&env, ev(30, "dev-a", note_event("n1", None, "revised")));
+        let origin: Option<String> = env.conn().query_row("SELECT retained_from FROM notes WHERE id='n1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(origin.as_deref(), Some("b1"));
+        apply_repair_event(&env, policy_event("b1", NotePolicy::Drop, 40, "dev-b"));
+        assert_eq!(env.conn().query_row("SELECT COUNT(*) FROM notes WHERE id='n1'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     // The `large_log_` tests below hold the process-wide `TICK_MUTEX` and
