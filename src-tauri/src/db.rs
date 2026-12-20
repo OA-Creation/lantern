@@ -318,6 +318,7 @@ pub fn register_unicode_lower(conn: &Connection) -> AppResult<()> {
 pub struct ConnMutex {
     conn: Mutex<Connection>,
     waiters: AtomicUsize,
+    foreground_waiters: AtomicUsize,
     /// Tests only: who took the lock last, and when (see `lock_trace`).
     #[cfg(test)]
     holder: Mutex<Option<(&'static std::panic::Location<'static>, Instant)>>,
@@ -333,6 +334,7 @@ impl ConnMutex {
         Self {
             conn: Mutex::new(conn),
             waiters: AtomicUsize::new(0),
+            foreground_waiters: AtomicUsize::new(0),
             #[cfg(test)]
             holder: Mutex::new(None),
         }
@@ -347,12 +349,19 @@ impl ConnMutex {
         }
         #[cfg(test)]
         let wait = lock_trace::waiting(self);
+        let foreground = !crate::background_jobs::on_worker_thread();
+        if foreground {
+            self.foreground_waiters.fetch_add(1, Ordering::Relaxed);
+        }
         self.waiters.fetch_add(1, Ordering::SeqCst);
         let guard = self
             .conn
             .lock()
             .unwrap_or_else(|poisoned| self.recover(poisoned.into_inner()));
         self.waiters.fetch_sub(1, Ordering::SeqCst);
+        if foreground {
+            self.foreground_waiters.fetch_sub(1, Ordering::Relaxed);
+        }
         #[cfg(test)]
         lock_trace::acquired(self, std::panic::Location::caller(), Some(wait));
         Ok(guard)
@@ -378,6 +387,11 @@ impl ConnMutex {
         while self.waiters.load(Ordering::SeqCst) > 0 && started.elapsed() < YIELD_TO_WAITERS_MAX {
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+
+    /// A hint for batch size only. Other queue workers can wait for a full batch.
+    pub(crate) fn foreground_waiting(&self) -> bool {
+        self.foreground_waiters.load(Ordering::Relaxed) != 0
     }
 
     fn recover<'a>(&self, guard: MutexGuard<'a, Connection>) -> MutexGuard<'a, Connection> {

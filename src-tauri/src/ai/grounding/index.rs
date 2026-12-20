@@ -422,9 +422,13 @@ fn rebuild_book_fts_missing(db: &Db, book_id: &str) -> AppResult<usize> {
         .collect();
 
     let mut rebuilt = 0usize;
-    for batch in prepared.chunks(WRITE_BATCH) {
+    let mut offset = 0;
+    while offset < prepared.len() {
         in_write_batch(db, |transaction| {
-            for (id, seg_text, seg_context, seg_title) in batch {
+            let start = offset;
+            for (id, seg_text, seg_context, seg_title) in
+                prepared[start..].iter().take(batch_limit())
+            {
                 let rowid =
                     insert_fts_row(transaction, id, book_id, seg_text, seg_context, seg_title)?;
                 let updated = transaction.execute(
@@ -440,6 +444,10 @@ fn rebuild_book_fts_missing(db: &Db, book_id: &str) -> AppResult<usize> {
                     )?;
                 } else {
                     rebuilt += 1;
+                }
+                offset += 1;
+                if end_batch(db, offset - start) {
+                    break;
                 }
             }
             Ok(())
@@ -612,10 +620,9 @@ fn insert_fts_row(
     Ok(conn.last_insert_rowid())
 }
 
-/// Give a book a language tag when its file never carried one, reading the
-/// prose that was just extracted for chunking.
+/// Infer a fallback language from the prose extracted for chunking.
 ///
-/// Only ever fills a blank. A `dc:language` the publisher wrote is a fact
+/// Publication only fills a blank. A `dc:language` the publisher wrote is a fact
 /// about the file and outranks anything inferred from the text — including
 /// when the two disagree, which is what a bilingual edition or a translated
 /// foreword looks like from here.
@@ -623,23 +630,7 @@ fn insert_fts_row(
 /// The first chunks are skipped: a book opens with a title page, a copyright
 /// notice and a translator's credit, which are the least representative prose
 /// in the volume and are often in a different language from the book itself.
-fn fill_missing_language(
-    conn: &Connection,
-    book_id: &str,
-    chunks: &[super::chunk::ChunkDraft],
-) -> AppResult<()> {
-    let already_known: Option<String> = conn
-        .query_row(
-            "SELECT language FROM books WHERE id = ?1",
-            params![book_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    if already_known.is_some_and(|value| !value.trim().is_empty()) {
-        return Ok(());
-    }
-
+fn inferred_language(chunks: &[super::chunk::ChunkDraft]) -> Option<String> {
     let skip = if chunks.len() > 6 { 3 } else { 0 };
     let sample: String = chunks
         .iter()
@@ -648,15 +639,7 @@ fn fill_missing_language(
         .map(|chunk| chunk.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let Some(language) = super::language::detect(&sample) else {
-        return Ok(());
-    };
-    log::info!("grounding: {book_id} reads as {language}; its file did not say");
-    conn.execute(
-        "UPDATE books SET language = ?2 WHERE id = ?1",
-        params![book_id, language],
-    )?;
-    Ok(())
+    super::language::detect(&sample)
 }
 
 /// The books this process is building right now — one entry per live call to
@@ -879,28 +862,48 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
     // in between leaves a 'building' row that the next call rebuilds.
     remove_chunks(db, book_id, &old)?;
     let now = crate::time::now_ms();
-    for (offset, batch) in prepared.chunks(WRITE_BATCH).enumerate() {
+    let mut offset = 0;
+    while offset < prepared.len() {
         in_write_batch(db, |transaction| {
-            for (position, (id, segmented, seg_title)) in batch.iter().enumerate() {
-                let chunk_index = offset * WRITE_BATCH + position;
+            let mut fts = transaction.prepare_cached(
+                "INSERT INTO book_chunks_fts (seg_text, seg_context, seg_title, chunk_id, book_id) VALUES (?1, '', ?2, ?3, ?4)",
+            )?;
+            let mut insert = transaction.prepare_cached(
+                    "INSERT INTO book_chunks (id, book_id, chunk_index, section_index, section_href, section_title, char_start, char_end, text, snippet, token_estimate, created_at, fts_rowid)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            let start = offset;
+            for (id, segmented, seg_title) in prepared[start..].iter().take(batch_limit()) {
+                let chunk_index = offset;
                 let chunk = &chunks[chunk_index];
                 // A freshly built chunk has no context line yet — the pass that
                 // writes them runs later and patches its own FTS row by rowid.
-                transaction.execute(
-                    "INSERT INTO book_chunks_fts (seg_text, seg_context, seg_title, chunk_id, book_id) VALUES (?1, '', ?2, ?3, ?4)",
-                    params![segmented, seg_title, id, book_id],
-                )?;
+                fts.execute(params![segmented, seg_title, id, book_id])?;
                 let fts_rowid = transaction.last_insert_rowid();
-                transaction.execute(
-                    "INSERT INTO book_chunks (id, book_id, chunk_index, section_index, section_href, section_title, char_start, char_end, text, snippet, token_estimate, created_at, fts_rowid)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    params![id, book_id, chunk_index as i64, chunk.section_index, chunk.section_href, chunk.section_title,
-                        chunk.char_start, chunk.char_end, chunk.text, chunk.snippet, chunk.token_estimate as i64, now, fts_rowid],
-                )?;
+                insert.execute(params![
+                    id,
+                    book_id,
+                    chunk_index as i64,
+                    chunk.section_index,
+                    chunk.section_href,
+                    chunk.section_title,
+                    chunk.char_start,
+                    chunk.char_end,
+                    chunk.text,
+                    chunk.snippet,
+                    chunk.token_estimate as i64,
+                    now,
+                    fts_rowid
+                ])?;
+                offset += 1;
+                if end_batch(db, offset - start) {
+                    break;
+                }
             }
             Ok(())
         })?;
     }
+    let language = inferred_language(&chunks);
     let mut published = false;
     in_write_batch(db, |transaction| {
         // Vectors whose chunk vanished some other way than the batches above
@@ -917,7 +920,22 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
                      AND bridge_chunk_id NOT IN (SELECT id FROM book_chunks WHERE book_id = ?1)))",
             params![book_id],
         )?;
-        fill_missing_language(transaction, book_id, &chunks)?;
+        if let Some(language) = &language {
+            let known: Option<String> = transaction
+                .query_row(
+                    "SELECT language FROM books WHERE id = ?1",
+                    params![book_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if known.is_none_or(|value| value.trim().is_empty()) {
+                transaction.execute(
+                    "UPDATE books SET language = ?2 WHERE id = ?1",
+                    params![book_id, language],
+                )?;
+            }
+        }
         published = transaction.execute(
             "UPDATE book_index_state SET source_sha256 = ?2, index_version = ?3, chunk_count = ?4,
                  status = 'ready', error = NULL, indexed_at = ?5 WHERE book_id = ?1
@@ -954,18 +972,18 @@ fn stored_chunks(db: &Db, book_id: &str) -> AppResult<Vec<(String, Option<i64>)>
 /// Vectors are parked rather than dropped (`vector::park_vectors`), so a
 /// rebuild that cuts the same text again gets them back without paying.
 fn remove_chunks(db: &Db, book_id: &str, chunks: &[(String, Option<i64>)]) -> AppResult<()> {
-    for batch in chunks.chunks(WRITE_BATCH) {
+    for batch in chunks.chunks(batch_limit()) {
+        let ids = batch.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
         in_write_batch(db, |transaction| {
-            let ids = batch.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
             super::vector::park_vectors(transaction, book_id, &ids)?;
+            let mut delete_fts =
+                transaction.prepare_cached("DELETE FROM book_chunks_fts WHERE rowid = ?1")?;
+            let mut delete = transaction.prepare_cached("DELETE FROM book_chunks WHERE id = ?1")?;
             for (id, fts_rowid) in batch {
                 if let Some(rowid) = fts_rowid {
-                    transaction.execute(
-                        "DELETE FROM book_chunks_fts WHERE rowid = ?1",
-                        params![rowid],
-                    )?;
+                    delete_fts.execute(params![rowid])?;
                 }
-                transaction.execute("DELETE FROM book_chunks WHERE id = ?1", params![id])?;
+                delete.execute(params![id])?;
             }
             Ok(())
         })?;
@@ -977,6 +995,21 @@ fn remove_chunks(db: &Db, book_id: &str, chunks: &[(String, Option<i64>)]) -> Ap
 /// batch holds the write connection for a few milliseconds, large enough that
 /// a three-thousand-chunk book is fifteen commits, not three thousand.
 const WRITE_BATCH: usize = 200;
+
+// A save arriving during the FTS commit has to wait for the entire flush.
+fn batch_limit() -> usize {
+    if crate::background_jobs::on_worker_thread() {
+        80
+    } else {
+        WRITE_BATCH
+    }
+}
+
+// Check inside the transaction: a save can arrive after we acquired the lock.
+// Amortize the FTS commit over a small prefix even under continuous contention.
+fn end_batch(db: &Db, written: usize) -> bool {
+    written >= 32 && db.conn.foreground_waiting()
+}
 
 /// Run one batch in its own write transaction, then step aside. The write
 /// connection's mutex is not fair — a thread that has just let go can take it
@@ -1342,6 +1375,10 @@ mod tests {
     /// local cache: two chapters, the second naming a lighthouse that the
     /// first never mentions.
     fn seed_conversion_book(db: &Db, book_id: &str) -> std::path::PathBuf {
+        seed_conversion_with_chapter(db, book_id, "<html><body><p>The sisters walked along the shore and talked about the weather.</p></body></html>")
+    }
+
+    fn seed_conversion_with_chapter(db: &Db, book_id: &str, chapter: &str) -> std::path::PathBuf {
         use std::io::Write;
         db.conn
             .lock()
@@ -1365,7 +1402,7 @@ mod tests {
             ("mimetype", "application/epub+zip"),
             ("META-INF/container.xml", "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"),
             ("OEBPS/content.opf", "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"2.0\" unique-identifier=\"id\"><metadata><dc:identifier id=\"id\">test</dc:identifier><dc:title>Test</dc:title></metadata><manifest><item id=\"c1\" href=\"one.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"c2\" href=\"two.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>"),
-            ("OEBPS/one.xhtml", "<html><body><p>The sisters walked along the shore and talked about the weather.</p></body></html>"),
+            ("OEBPS/one.xhtml", chapter),
             ("OEBPS/two.xhtml", "<html><body><p>At last they reached the old lighthouse on the northern cape.</p></body></html>"),
         ];
         for (name, contents) in files {
@@ -1405,6 +1442,108 @@ mod tests {
             )
             .unwrap();
         (chunks, fts)
+    }
+
+    #[test]
+    fn queued_progress_shortens_a_live_batch_and_saves_in_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        seed_conversion_book(&db, "saving");
+        let lock = db.conn.lock().unwrap();
+        assert!(!end_batch(&db, 80));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let sync = crate::sync::writer::SyncWriter::new("test".into());
+                for progress in [12, 34] {
+                    crate::commands::books::do_update_reading_progress(
+                        "saving", progress, None, &db, &sync,
+                    )
+                    .unwrap();
+                }
+            });
+            let start = std::time::Instant::now();
+            while !db.conn.foreground_waiting() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            assert!(end_batch(&db, 80));
+            drop(lock);
+            db.conn.yield_to_waiters();
+        });
+        assert!(!end_batch(&db, 80));
+        assert_eq!(
+            db.reader()
+                .query_row("SELECT progress FROM books WHERE id = 'saving'", [], |r| {
+                    r.get::<_, f64>(0)
+                })
+                .unwrap(),
+            34.0
+        );
+    }
+
+    #[test]
+    fn interrupted_swap_rebuilds_the_same_ordered_chunks_and_fts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let id = "interrupted-swap";
+        let prose = (0..230)
+            .map(|n| {
+                format!(
+                    "<p>Chapter {n}. {}</p>",
+                    "The ship passed the lighthouse. ".repeat(50)
+                )
+            })
+            .collect::<String>();
+        seed_conversion_with_chapter(&db, id, &format!("<html><body>{prose}</body></html>"));
+        switch_converted_books(&db, "true");
+        let rows = || {
+            db.reader()
+                .prepare(
+                    "SELECT c.chunk_index, c.text, f.seg_text FROM book_chunks c
+                 JOIN book_chunks_fts f ON f.rowid = c.fts_rowid AND f.chunk_id = c.id
+                 WHERE c.book_id = ?1 ORDER BY c.chunk_index",
+                )
+                .unwrap()
+                .query_map([id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(ensure_index(&db, id).unwrap(), IndexStatus::Ready);
+        let expected = rows();
+        assert!(expected.len() > WRITE_BATCH);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt_swap BEFORE INSERT ON book_chunks
+             WHEN NEW.chunk_index = 201 BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+            )
+            .unwrap();
+        assert!(force_reindex(&db, id).is_err());
+        assert_eq!(index_status(&db, id).unwrap(), IndexStatus::Building);
+        assert_eq!(rows(), expected[..WRITE_BATCH]);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER interrupt_swap")
+            .unwrap();
+        let queue = BackgroundJobs::new(1);
+        let worker = db.clone();
+        queue.submit(JobKind::Index, id, Priority::Batch, move || {
+            ensure_index(&worker, id).unwrap();
+        });
+        queue.wait_idle();
+        assert_eq!(index_status(&db, id).unwrap(), IndexStatus::Ready);
+        assert_eq!(rows(), expected);
+        let count = expected.len() as i64;
+        assert_eq!(chunk_rows(&db, id), (count, count));
     }
 
     /// Off, a conversion book is recorded unsupported exactly as it always
