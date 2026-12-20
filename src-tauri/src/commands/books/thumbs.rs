@@ -13,6 +13,7 @@
 //! title until [`schedule_backfill`] fills the gap in the background.
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use super::*;
 
@@ -110,6 +111,9 @@ pub(crate) fn write_replacing(
     bytes: &[u8],
     previous_cover_path: Option<&str>,
 ) -> AppResult<Option<PathBuf>> {
+    let _fs_lock = THUMB_FS_LOCK
+        .lock()
+        .map_err(|_| AppError::Other("thumbnail filesystem lock poisoned".into()))?;
     let Some((thumb, ext)) = render(bytes) else {
         return Ok(None);
     };
@@ -197,6 +201,13 @@ pub(crate) fn write_logged_replacing(
 /// Remove stale thumbnail names once after a cover ingest batch. The directory
 /// is scanned exactly once, regardless of the number of books in the batch.
 pub(crate) fn sweep_stale(local_dir: &Path, db: &Db) {
+    sweep_stale_since(local_dir, db, SystemTime::now());
+}
+
+fn sweep_stale_since(local_dir: &Path, db: &Db, started_at: SystemTime) {
+    let Ok(_fs_lock) = THUMB_FS_LOCK.lock() else {
+        return;
+    };
     let expected: HashSet<String> = {
         let conn = db.reader();
         let Ok(mut statement) = conn.prepare(
@@ -224,6 +235,9 @@ pub(crate) fn sweep_stale(local_dir: &Path, db: &Db) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_file()
+            && fs::metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified < started_at)
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -258,6 +272,7 @@ pub(crate) fn attach(books: &mut [Book], db: &Db) -> Vec<String> {
 /// same book again neither queues it twice nor retries a cover that does not
 /// decode on every refresh.
 static TRIED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static THUMB_FS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub(crate) struct ThumbReady {
@@ -304,22 +319,15 @@ pub(crate) fn backfill_one(db: &Db, book_id: &str) -> Backfill {
 /// Backfill these books' thumbnails on a background thread, one at a time,
 /// and tell the shelf about the ones that were written.
 pub(crate) fn schedule_backfill(app: &AppHandle, ids: Vec<String>) {
-    let ids: Vec<String> = {
-        let Ok(mut tried) = TRIED.lock() else {
-            return;
-        };
-        ids.into_iter()
-            .filter(|id| tried.insert(id.clone()))
-            .collect()
-    };
-    if ids.is_empty() {
-        return;
-    }
     let app = app.clone();
     std::thread::spawn(move || {
         let db = app.state::<Db>();
         let mut ready = Vec::new();
         for id in ids {
+            let claimed = TRIED.lock().is_ok_and(|mut tried| tried.insert(id.clone()));
+            if !claimed {
+                continue;
+            }
             match backfill_one(&db, &id) {
                 Backfill::Ready(thumb) => ready.push(thumb),
                 // Let a later listing try again once the bytes are there.
@@ -338,13 +346,15 @@ pub(crate) fn schedule_backfill(app: &AppHandle, ids: Vec<String>) {
     });
 }
 
-/// Transfer/import variant that does not have an `AppHandle`. The shelf's
-/// visible page still uses `schedule_backfill` and emits the ready event.
-pub(crate) fn schedule_backfill_all_db(db: &Db) {
-    let db = db.clone();
+/// Queue every missing thumbnail after transfer has made cover bytes durable.
+/// Claims happen inside `schedule_backfill`, so a visible shelf request wins
+/// even when this pass has already enumerated the book IDs.
+pub(crate) fn schedule_backfill_all(app: &AppHandle) {
+    let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let ids: Vec<String> = {
+            let db = app.state::<Db>();
             let conn = db.reader();
             let Ok(mut statement) = conn.prepare(
                 "SELECT id FROM books WHERE cover_path IS NOT NULL AND cover_path != 'none'\n                 AND cover_data IS NOT NULL AND LENGTH(cover_data) > 0",
@@ -356,21 +366,7 @@ pub(crate) fn schedule_backfill_all_db(db: &Db) {
             };
             rows.flatten().collect()
         };
-        let Ok(mut tried) = TRIED.lock() else {
-            return;
-        };
-        let ids: Vec<String> = ids
-            .into_iter()
-            .filter(|id| tried.insert(id.clone()))
-            .collect();
-        drop(tried);
-        for id in ids {
-            if matches!(backfill_one(&db, &id), Backfill::NoBytes) {
-                if let Ok(mut tried) = TRIED.lock() {
-                    tried.remove(&id);
-                }
-            }
-        }
+        schedule_backfill(&app, ids);
     });
 }
 
@@ -490,18 +486,25 @@ mod tests {
         let other_cover = SVG.to_vec();
         let other_path = insert_with_cover(&db, "b2", &other_cover, 2);
         let keep = write(dir.path(), "b1", &current, &cover).unwrap().unwrap();
-        let other = write(dir.path(), "b2", &other_path, SVG)
-            .unwrap()
-            .unwrap();
+        let other = write(dir.path(), "b2", &other_path, SVG).unwrap().unwrap();
         let stale = write(dir.path(), "b1", "covers/b1.old.img", SVG)
             .unwrap()
             .unwrap();
+        let started = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let fresh = write(dir.path(), "b3", "covers/b3.fresh.img", SVG)
+            .unwrap()
+            .unwrap();
 
-        sweep_stale(dir.path(), &db);
+        sweep_stale_since(dir.path(), &db, started);
 
         assert!(keep.exists());
         assert!(other.exists());
         assert!(!stale.exists());
+        assert!(
+            fresh.exists(),
+            "a file created during the sweep is preserved"
+        );
     }
 
     #[test]

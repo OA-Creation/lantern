@@ -226,6 +226,7 @@ pub fn transfer_import(
         },
         file,
     )?;
+    crate::commands::books::thumbs::schedule_backfill_all(&app);
     if let Some(engine) = sync_state.engine_snapshot()? {
         if let Err(e) = engine.tick(&db) {
             log::warn!("transfer_import: follow-up sync failed (the watcher retries): {e}");
