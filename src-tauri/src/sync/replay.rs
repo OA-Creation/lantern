@@ -242,6 +242,12 @@ impl ReplayEngine {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_repair(mut self) -> Self {
+        self.repair = true;
+        self.reading_at(ReaderVersions::for_sync_repair(true))
+    }
+
     /// Read as an older build would. Tests only.
     #[cfg(test)]
     pub(crate) fn reading_at(mut self, reader: ReaderVersions) -> Self {

@@ -521,7 +521,13 @@ fn run_conversion_with<R: tauri::Runtime>(
     book_id: &str,
     converter: &dyn Converter,
 ) -> AppResult<()> {
-    run_with_cache(app, book_id, converter, crate::sync::SYNC_REPAIR_ENABLED)
+    #[cfg(test)]
+    let injected = app.try_state::<Box<dyn Converter>>();
+    #[cfg(test)]
+    let converter = injected
+        .as_ref()
+        .map_or(converter, |value| value.inner().as_ref());
+    run_with_cache(app, book_id, converter, Book::repair_enabled(app))
 }
 
 fn run_with_cache<R: tauri::Runtime>(
@@ -915,7 +921,7 @@ pub fn get_converted_book_path<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> AppResult<String> {
     crate::sync::validation::validate_entity_id(&book_id)?;
-    let edition = crate::sync::SYNC_REPAIR_ENABLED
+    let edition = Book::repair_enabled(&app)
         .then(|| query::query_book(&db, &book_id))
         .transpose()?;
     let state = if let Some(book) = &edition {
@@ -2079,7 +2085,8 @@ mod tests {
         let (dir, db) = setup();
         let id = "raw";
         write_source_blob(dir.path(), id);
-        insert_conversion_book(&db, id, "pending", &"ab".repeat(32));
+        let source_hash = source_sha256(&dir.path().join("books/raw.azw3")).unwrap();
+        insert_conversion_book(&db, id, "pending", &source_hash);
         for state in ["pending", "preparing", "failed", "ready"] {
             db.conn
                 .lock()
@@ -2292,6 +2299,66 @@ mod tests {
             !query::probe_with_cache(&db, id, None, query::Probe::Stat, None, true)
                 .unwrap()
                 .available
+        );
+    }
+
+    #[test]
+    fn watched_delivery_retries_only_missing_conversion_after_startup() {
+        use crate::commands::remote_sync::{drive_db, watched_delivery};
+        use crate::sync::{log::EventLog, replay::ReplayEngine};
+        let root = TempDir::new().unwrap();
+        let db = drive_db(root.path());
+        let (app, jobs, _) = mock_conversion_app(&db, 1);
+        app.manage(query::RepairMode);
+        app.manage(Box::new(FakeConverter {
+            bytes: b"EPUB".to_vec(),
+        }) as Box<dyn Converter>);
+        let id = "known";
+        insert_conversion_book(
+            &db,
+            id,
+            "pending",
+            &format!("{:x}", Sha256::digest(b"source")),
+        );
+        let data = db.data_dir().unwrap();
+        let peer = EventLog::open(&data.join("logs/peer-a.jsonl"), "peer-a", false).unwrap();
+        let own = EventLog::open(&data.join("logs/dev-local.jsonl"), "dev-local", false).unwrap();
+        peer.append(EventBody::BookMetadataSet {
+            book: id.into(), field: "file_path".into(), value: "books/replaced.mobi".into(),
+        }, crate::time::now_ms() + 1).unwrap();
+        ReplayEngine::new(data.clone(), "dev-local".into(), std::sync::Arc::new(own))
+            .with_repair().tick(&db).unwrap();
+        crate::commands::books::source_hash_backfill::apply_authority(&db, id, b"source");
+        resume_interrupted_book_conversions(app.handle().clone());
+        jobs.wait_idle();
+        assert_eq!(
+            book_prep_state(&db, id).1.as_deref(),
+            Some("SOURCE_UNAVAILABLE")
+        );
+        let deliver = |bytes: &'static [u8]| {
+            watched_delivery(app.handle(), id, "books/replaced.mobi", move |path| {
+                fs::write(path, bytes).unwrap()
+            })
+        };
+        deliver(b"wrong");
+        jobs.wait_idle();
+        assert_eq!(
+            book_prep_state(&db, id).1.as_deref(),
+            Some("SOURCE_UNAVAILABLE")
+        );
+        deliver(b"source");
+        jobs.wait_idle();
+        assert_eq!(book_prep_state(&db, id).0, "ready");
+        let path =
+            get_converted_book_path(id.into(), app.state(), app.state(), app.handle().clone())
+                .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"EPUB");
+        db.conn.lock().unwrap().execute("UPDATE books SET preparation_state='failed',preparation_error='CONVERSION_EMPTY_OUTPUT'", []).unwrap();
+        assert_eq!(deliver(b"source"), ["downloading", "failed"]);
+        jobs.wait_idle();
+        assert_eq!(
+            book_prep_state(&db, id).1.as_deref(),
+            Some("CONVERSION_EMPTY_OUTPUT")
         );
     }
 }

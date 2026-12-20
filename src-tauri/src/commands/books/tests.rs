@@ -3587,7 +3587,7 @@ fn repair_mode_keeps_conflicting_source_identity_unavailable() {
     )
     .unwrap();
     assert!(!probe.available);
-    assert_eq!(probe.status, "source_unavailable");
+    assert_eq!(probe.status, "missing");
 
     let mut book = super::query::query_book(&db, "source-conflict").unwrap();
     super::query::resolve_paths_with_cache(&mut book, &db, None, false).unwrap();
@@ -3814,4 +3814,64 @@ fn edition_same_size_ocr_replacement_requires_verified_original() {
     fs::write(&original, b"%PDF-1.4 bad edition").unwrap();
     assert!(!probe().available);
     assert!(!keyed_pdf(&db).available);
+}
+
+#[test]
+fn watched_delivery_rejects_wrong_pdf_stale_path_and_missing_row() {
+    use crate::commands::remote_sync::{drive_db, watched_delivery};
+    let root = TempDir::new().unwrap();
+    let db = drive_db(root.path());
+    let app = tauri::test::mock_app();
+    app.manage(db.clone());
+    app.manage(LocalDir(root.path().into()));
+    app.manage(query::RepairMode);
+    insert_book(&db, "pdf", "pdf");
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE books SET file_path='books/test.pdf',source_file_path='books/test.pdf',
+         source_quality='complete',source_sha256=?1",
+            [format!("{:x}", Sha256::digest(b"good"))],
+        )
+        .unwrap();
+    let deliver = |bytes: &'static [u8]| {
+        watched_delivery(app.handle(), "pdf", "books/test.pdf", move |path| {
+            fs::write(path, bytes).unwrap()
+        })
+    };
+    assert_eq!(deliver(b"evil"), ["downloading", "failed"]);
+    let probe = query::probe_with_cache(&db, "pdf", None, query::Probe::Read, None, true).unwrap();
+    assert_eq!(probe.status, "missing");
+    assert_eq!(deliver(b"good"), ["downloading", "ready"]);
+    let changed = db.clone();
+    assert_eq!(
+        watched_delivery(app.handle(), "pdf", "books/test.pdf", move |path| {
+            fs::write(path, b"good").unwrap();
+            changed
+                .conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE books SET file_path='books/new.pdf'", [])
+                .unwrap();
+        }),
+        ["downloading", "failed"]
+    );
+    db.conn
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM books", [])
+        .unwrap();
+    assert_eq!(deliver(b"good"), ["downloading", "failed"]);
+}
+
+#[test]
+fn mismatched_pdf_ends_availability_polling() {
+    let (_dir, db, source, asset) = verified_pdf_fixture();
+    fs::remove_file(asset).unwrap();
+    fs::write(source, b"wrong").unwrap();
+    let result =
+        query::probe_with_cache(&db, "edition", None, query::Probe::Stat, None, true).unwrap();
+    assert!(!result.available);
+    assert_eq!(result.status, "missing");
 }

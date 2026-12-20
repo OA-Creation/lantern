@@ -393,7 +393,7 @@ pub(super) fn run_text_preparation<R: tauri::Runtime>(
     app: &AppHandle<R>,
     book_id: &str,
 ) -> AppResult<()> {
-    run_text_with_cache(app, book_id, crate::sync::SYNC_REPAIR_ENABLED)
+    run_text_with_cache(app, book_id, Book::repair_enabled(app))
 }
 
 fn run_text_with_cache<R: tauri::Runtime>(
@@ -645,7 +645,7 @@ pub fn get_text_book_document<R: tauri::Runtime>(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?
     };
-    if crate::sync::SYNC_REPAIR_ENABLED
+    if Book::repair_enabled(&app)
         && (state.2.is_none() || query::source_identity_unavailable(&db, &book_id)?)
     {
         return Err(AppError::Other("TEXT_PREPARATION_PENDING".into()));
@@ -1101,5 +1101,108 @@ mod tests {
 
         assert!(events.lock().unwrap().is_empty());
         assert!(!prepared_document_path(&db.local_data_dir().unwrap(), "gone").exists());
+    }
+    use crate::commands::remote_sync::{drive_db, watched_delivery};
+
+    #[test]
+    fn watched_delivery_replays_path_queues_text_and_reads_current_document() {
+        use crate::sync::{log::EventLog, replay::ReplayEngine};
+        let root = tempfile::tempdir().unwrap();
+        let db = drive_db(root.path());
+        let (app, jobs, _) = mock_text_app(&db, 1);
+        app.manage(query::RepairMode);
+        let id = "story";
+        insert_text_book(&db, id, "ready", Some(&"a".repeat(64)));
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET format='text'", [])
+            .unwrap();
+        let dir = db.data_dir().unwrap();
+        let peer = EventLog::open(&dir.join("logs/peer-a.jsonl"), "peer-a", false).unwrap();
+        let own = EventLog::open(&dir.join("logs/dev-local.jsonl"), "dev-local", false).unwrap();
+        let rel = "sources/replaced.txt";
+        peer.append(
+            EventBody::BookMetadataSet {
+                book: id.into(),
+                field: "file_path".into(),
+                value: rel.into(),
+            },
+            crate::time::now_ms() + 1,
+        )
+        .unwrap();
+        ReplayEngine::new(dir.clone(), "dev-local".into(), std::sync::Arc::new(own))
+            .with_repair()
+            .tick(&db)
+            .unwrap();
+        let seen = crate::sync::merge::book_source::load(&db.reader(), id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen.quality, "provisional");
+        assert_eq!(seen.source.file_path, rel);
+        let deliver = || {
+            watched_delivery(app.handle(), id, rel, |path| {
+                fs::write(path, b"New text").unwrap()
+            })
+        };
+        assert_eq!(deliver(), ["downloading", "failed"]);
+        assert!(
+            get_text_book_document(id.into(), app.state(), app.state(), app.handle().clone())
+                .is_err()
+        );
+        fs::remove_file(dir.join(rel)).unwrap();
+        source_hash_backfill::apply_authority(&db, id, b"New text");
+        resume_interrupted_text_book_preparations(app.handle().clone());
+        jobs.wait_idle();
+        assert_eq!(
+            book_prep_state(&db, id),
+            ("failed".into(), Some("TEXT_SOURCE_UNAVAILABLE".into()))
+        );
+        assert_eq!(deliver(), ["downloading", "failed"]);
+        jobs.wait_idle();
+        let document =
+            get_text_book_document(id.into(), app.state(), app.state(), app.handle().clone())
+                .unwrap();
+        assert_eq!(document.chunks[0].blocks[0].text, "New text");
+    }
+
+    #[test]
+    fn watched_delivery_retries_only_missing_text_after_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let db = drive_db(root.path());
+        let (app, jobs, _) = mock_text_app(&db, 1);
+        app.manage(query::RepairMode);
+        let id = "known";
+        insert_text_book(
+            &db,
+            id,
+            "pending",
+            Some(&format!("{:x}", Sha256::digest(b"Text"))),
+        );
+        resume_interrupted_text_book_preparations(app.handle().clone());
+        jobs.wait_idle();
+        assert_eq!(
+            book_prep_state(&db, id).1.as_deref(),
+            Some("TEXT_SOURCE_UNAVAILABLE")
+        );
+        let deliver = || {
+            watched_delivery(app.handle(), id, "sources/known.txt", |path| {
+                fs::write(path, b"Text").unwrap()
+            })
+        };
+        deliver();
+        jobs.wait_idle();
+        assert_eq!(book_prep_state(&db, id).0, "ready");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE books SET preparation_state='failed',preparation_error='EMPTY_BOOK'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(deliver(), ["downloading", "failed"]);
+        jobs.wait_idle();
+        assert_eq!(book_prep_state(&db, id).1.as_deref(), Some("EMPTY_BOOK"));
     }
 }
