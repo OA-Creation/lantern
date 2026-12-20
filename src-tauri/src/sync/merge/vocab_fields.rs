@@ -211,6 +211,26 @@ pub(crate) enum Outcome {
     Changed,
 }
 
+pub(crate) fn merge_recording_conflicts(
+    tx: &Transaction,
+    id: &str,
+    initial: Option<&VocabRow>,
+    fields: &[(Field, Clock)],
+) -> AppResult<()> {
+    merge(tx, id, initial, fields, |field, clock| {
+        let alternative = serde_json::to_string(&(field, clock))
+            .map_err(|_| AppError::Other("Invalid vocabulary alternative".into()))?;
+        tx.execute_cached(
+            "INSERT INTO _sync_repair_conflicts(entity,entity_id,book_id,alternative)
+             SELECT 'vocab',id,book_id,?2 FROM vocab_words WHERE id=?1
+             ON CONFLICT(entity,entity_id,alternative) DO NOTHING",
+            params![id, alternative],
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// For adds and snapshots supply the immutable row and all five groups. For
 /// partial events omit untouched groups entirely. A missing word needs replay.
 /// The repair pass can retain an ambiguous loser before the winning write.
@@ -276,7 +296,7 @@ pub(crate) fn merge(
         let group = field.name();
         // Empty optional slots get a clock on creation for a complete snapshot
         // map. They never suppress a real contribution, even an older one.
-        if !inserting && !field.present() {
+        if initial.is_none() && !field.present() {
             continue;
         }
         let normalized;
@@ -312,6 +332,11 @@ pub(crate) fn merge(
                 .ok_or_else(|| AppError::Other("Missing vocabulary clock".into()))?;
             let current = field.read(tx, id)?;
             current.validate()?;
+            // Two empty snapshot slots take the larger clock. A real value
+            // always wins against absence, regardless of the placeholder.
+            if !field.present() && (current.present() || incoming <= &old) {
+                continue;
+            }
             if current.present() {
                 let wins = incoming > &old || (incoming == &old && field > &current);
                 let ambiguous = incoming == &old
