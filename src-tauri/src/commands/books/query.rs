@@ -979,12 +979,15 @@ impl Book {
         relative: &str,
         seen: Observed,
     ) -> AppResult<Delivery> {
+        let Some(mut expected) = book_source::load(&db.reader(), id)? else {
+            return Ok(Delivery::Failed);
+        };
         if seen.source.file_path != relative
-            || book_source::load(&db.reader(), id)?.as_ref() != Some(&seen)
+            || (seen != expected
+                && !source_hash_backfill::verified_completion(db, &seen, &expected)?)
         {
             return Ok(Delivery::Failed);
         }
-        let mut expected = seen;
         let probe = || {
             probe_delivery(
                 db,
@@ -1000,16 +1003,13 @@ impl Book {
         let Some(current) = book_source::load(&db.reader(), id)? else {
             return Ok(Delivery::Failed);
         };
-        if expected.quality == "legacy" && expected.source.source_sha256.is_none() {
-            expected
-                .source
-                .source_sha256
-                .clone_from(&current.source.source_sha256);
-            expected.quality = "complete".into();
-        }
-        if current != expected || current.source.source_sha256.is_none() {
+        if current.source.source_sha256.is_none()
+            || (current != expected
+                && !source_hash_backfill::verified_completion(db, &expected, &current)?)
+        {
             return Ok(Delivery::Failed);
         }
+        expected = current;
         if result.status == "converting" {
             // Wait on SQL state only. Rehash and resolve the artifact once after preparation.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);

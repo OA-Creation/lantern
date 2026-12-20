@@ -153,13 +153,39 @@ pub(super) fn repair_observed(db: &Db, id: &str, seen: Observed) -> AppResult<bo
     commit_hash(db, id, seen, hash)
 }
 
+/// A competing probe may have completed exactly the legacy row we observed.
+pub(super) fn verified_completion(db: &Db, seen: &Observed, current: &Observed) -> AppResult<bool> {
+    if seen.quality != "legacy"
+        || seen.source.source_sha256.is_some()
+        || current.quality != "complete"
+        || seen.clock != current.clock
+        || seen.source.validate_replacement().is_err()
+    {
+        return Ok(false);
+    }
+    let Some(hash) = current.source.source_sha256.as_ref() else {
+        return Ok(false);
+    };
+    let mut source = seen.source.clone();
+    source.source_sha256 = Some(hash.clone());
+    if source != current.source {
+        return Ok(false);
+    }
+    let path = db.resolve_path(&source.file_path)?;
+    Ok(
+        icloud::file_readability(&path) == icloud::FileAvailability::Available
+            && source_sha256(&path).is_ok_and(|actual| &actual == hash),
+    )
+}
+
 fn commit_hash(db: &Db, id: &str, mut seen: Observed, hash: String) -> AppResult<bool> {
     let mut conn = db
         .conn
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?;
     let tx = conn.transaction()?;
-    if book_source::load(&tx, id)?.as_ref() != Some(&seen) {
+    let current = book_source::load(&tx, id)?;
+    if current.as_ref() != Some(&seen) {
         tx.execute(
             "UPDATE books SET preparation_state='pending', preparation_error=NULL
              WHERE id=?1 AND source_sha256 IS NULL AND render_format IN ('text','epub')
@@ -168,7 +194,13 @@ fn commit_hash(db: &Db, id: &str, mut seen: Observed, hash: String) -> AppResult
             [id],
         )?;
         tx.commit()?;
-        return Ok(false);
+        drop(conn);
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        return Ok(current.source.source_sha256.as_ref() == Some(&hash)
+            && verified_completion(db, &seen, &current)?
+            && book_source::load(&db.reader(), id)?.as_ref() == Some(&current));
     }
     if seen.quality != "legacy" {
         return Ok(false);
@@ -381,6 +413,29 @@ mod tests {
             assert_eq!(book.preparation_state, "pending");
             assert!(book.source_sha256.is_none());
         }
+    }
+
+    #[test]
+    fn lost_legacy_hash_commit_rechecks_current_bytes_and_clock() {
+        let (dir, db) = setup();
+        insert_old_book(&db, "b", "pdf", "books/new.pdf");
+        let seen = book_source::load(&db.reader(), "b").unwrap().unwrap();
+        let path = put(&dir, "books/new.pdf", b"new");
+        let hash = source_sha256(&path).unwrap();
+        assert!(repair_one(&db, "b").unwrap());
+        assert!(commit_hash(&db, "b", seen.clone(), hash.clone()).unwrap());
+        fs::write(&path, b"bad").unwrap();
+        assert!(!commit_hash(&db, "b", seen.clone(), hash.clone()).unwrap());
+        fs::write(&path, b"new").unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE book_field_clocks SET updated_at=8 WHERE field='source'",
+                [],
+            )
+            .unwrap();
+        assert!(!commit_hash(&db, "b", seen, hash).unwrap());
     }
 
     #[test]

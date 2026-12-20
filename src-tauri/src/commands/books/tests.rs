@@ -3817,6 +3817,41 @@ fn edition_same_size_ocr_replacement_requires_verified_original() {
 }
 
 #[test]
+fn watched_legacy_pdf_accepts_only_matching_intervening_probe() {
+    use crate::commands::remote_sync::{drive_db, watched_delivery};
+    for tamper in [false, true] {
+        let root = TempDir::new().unwrap();
+        let db = drive_db(root.path());
+        let app = tauri::test::mock_app();
+        app.manage(db.clone());
+        app.manage(LocalDir(root.path().into()));
+        app.manage(query::RepairMode);
+        insert_book(&db, "pdf", "pdf");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET file_path='books/test.pdf'", [])
+            .unwrap();
+        let other = db.clone();
+        let phases = watched_delivery(app.handle(), "pdf", "books/test.pdf", move |path| {
+            fs::write(&path, b"good").unwrap();
+            assert!(
+                query::probe_with_cache(&other, "pdf", None, query::Probe::Stat, None, true)
+                    .unwrap()
+                    .available
+            );
+            if tamper {
+                fs::write(path, b"evil").unwrap();
+            }
+        });
+        assert_eq!(
+            phases,
+            ["downloading", if tamper { "failed" } else { "ready" }]
+        );
+    }
+}
+
+#[test]
 fn watched_delivery_rejects_wrong_pdf_stale_path_and_missing_row() {
     use crate::commands::remote_sync::{drive_db, watched_delivery};
     let root = TempDir::new().unwrap();
