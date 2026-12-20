@@ -2223,6 +2223,11 @@ fn bookmark_with_text_survives_book_delete_as_a_detached_note() {
     );
 
     let events = queued_events(&db);
+    assert_eq!(
+        events.iter().filter(|(kind, _)| kind == "book.delete").count(),
+        1,
+        "repair gate is off, so deletion keeps the legacy book.delete event"
+    );
     let published: Vec<&serde_json::Value> = events
         .iter()
         .filter(|(kind, _)| kind == "note.upsert")

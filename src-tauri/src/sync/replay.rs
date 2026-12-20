@@ -1602,6 +1602,12 @@ fn flush_one_outbox_batch(db: &Db, log: &EventLog) -> AppResult<OutboxBatch> {
         // blocking every other event and every later tick.
         let line_len = log.line_len(&body, row.ts)?;
         if line_len > super::log::MAX_LOG_LINE_BYTES {
+            if crate::sync::SYNC_REPAIR_ENABLED && matches!(body, EventBody::NotePreserve(_)) {
+                return Err(AppError::Other(format!(
+                    "SYNC_EVENT_TOO_LARGE: preserved note {} serialises to {line_len} bytes, over the {}-byte log line limit",
+                    row.id, super::log::MAX_LOG_LINE_BYTES
+                )));
+            }
             ::log::warn!(
                 "sync: dropping outbox row {} (SYNC_EVENT_TOO_LARGE: {line_len} bytes, over the {}-byte log line limit)",
                 row.id,

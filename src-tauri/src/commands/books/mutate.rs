@@ -242,7 +242,60 @@ pub(crate) fn do_delete_book_with_note_policy(
         paths
     };
     sync.with_tx_now(db, |tx, now, events| {
-        if preserve_book_notes {
+        if crate::sync::SYNC_REPAIR_ENABLED && preserve_book_notes {
+            let mut statement = tx.prepare(
+                "SELECT id, anchor_kind, normalized_word, selected_text, content,
+                        content_format, created_at, updated_at, updated_by_device
+                 FROM notes WHERE book_id = ?1 AND scope = 'book'",
+            )?;
+            let rows = statement
+                .query_map(params![id], |row| {
+                    let note_id: String = row.get("id")?;
+                    let anchor_kind: String = row.get("anchor_kind")?;
+                    let content: String = row.get("content")?;
+                    let updated_at: i64 = row.get("updated_at")?;
+                    let updated_by_device: String = row.get("updated_by_device")?;
+                    let value = if anchor_kind == "position" && content.trim().is_empty() {
+                        PreservedValue::Blank(note_id)
+                    } else {
+                        PreservedValue::Note(NotePayload {
+                            id: note_id,
+                            book_id: None,
+                            anchor_kind: if anchor_kind == "position" { "selection".into() } else { anchor_kind },
+                            normalized_word: row.get("normalized_word")?,
+                            scope: "detached".into(),
+                            location: None,
+                            selected_text: row.get("selected_text")?,
+                            content,
+                            content_format: row.get("content_format")?,
+                            created_at: row.get("created_at")?,
+                        })
+                    };
+                    Ok(NotePreservePayload { retained_from: id.to_string(), value, updated_at, updated_by_device, legacy_proof: false })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for preserve in rows {
+                match &preserve.value {
+                    PreservedValue::Note(note) => {
+                        tx.execute(
+                            "UPDATE notes SET book_id = NULL, anchor_kind = ?2, scope = 'detached', location = NULL,
+                             retained_from = ?3, legacy_proof = 0, updated_at = ?4, updated_by_device = ?5
+                             WHERE id = ?1",
+                            params![note.id, note.anchor_kind, id, preserve.updated_at, preserve.updated_by_device],
+                        )?;
+                    }
+                    PreservedValue::Blank(note_id) => {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO blank_positions
+                             (note_id, retained_from, legacy_proof, updated_at, updated_by_device)
+                             VALUES (?1, ?2, 0, ?3, ?4)",
+                            params![note_id, id, preserve.updated_at, preserve.updated_by_device],
+                        )?;
+                    }
+                }
+                events.push(EventBody::NotePreserve(preserve));
+            }
+        } else if preserve_book_notes {
             let detached_notes = {
                 let mut statement = tx.prepare(
                     "SELECT id, anchor_kind, normalized_word, selected_text, content,
@@ -310,7 +363,14 @@ pub(crate) fn do_delete_book_with_note_policy(
         // materialize as orphans on this device or in its next snapshot.
         merge::cascade_delete(tx, entity::BOOK, id, now)?;
         merge::insert_tombstone(tx, entity::BOOK, id, now)?;
-        events.push(EventBody::BookDelete { id: id.to_string() });
+        if crate::sync::SYNC_REPAIR_ENABLED {
+            events.push(EventBody::BookDeletePolicy {
+                id: id.to_string(),
+                note_policy: if preserve_book_notes { NotePolicy::Keep } else { NotePolicy::Drop },
+            });
+        } else {
+            events.push(EventBody::BookDelete { id: id.to_string() });
+        }
         Ok(())
     })?;
 

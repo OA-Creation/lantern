@@ -690,6 +690,19 @@ impl SyncWriter {
             let ts = stamp(&tx, ())?;
             let mut events: Vec<EventBody> = Vec::new();
             let result = f(&tx, ts, &mut events)?;
+            if crate::sync::SYNC_REPAIR_ENABLED {
+                if let Some(log) = log_snapshot.as_ref() {
+                    for body in &events {
+                        let line_len = log.line_len(body, ts)?;
+                        if line_len > super::log::MAX_LOG_LINE_BYTES {
+                            return Err(AppError::Other(format!(
+                                "SYNC_EVENT_TOO_LARGE: event serialises to {line_len} bytes, over the {}-byte log line limit",
+                                super::log::MAX_LOG_LINE_BYTES
+                            )));
+                        }
+                    }
+                }
+            }
             for body in &events {
                 super::book_fields::stamp_local_event(&tx, body, ts, self.self_device())?;
             }

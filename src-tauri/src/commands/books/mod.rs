@@ -22,7 +22,9 @@ use crate::epub;
 use crate::error::{AppError, AppResult};
 use crate::icloud;
 use crate::pdfium;
-use crate::sync::events::{BookImportPayload, EventBody, NotePayload};
+use crate::sync::events::{
+    BookImportPayload, EventBody, NotePayload, NotePolicy, NotePreservePayload, PreservedValue,
+};
 use crate::sync::merge::{self, entity};
 use crate::sync::writer::SyncWriter;
 use crate::LocalDir;
