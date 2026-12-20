@@ -6,11 +6,11 @@ name: iOS TestFlight
 # release.yml calls it (workflow_call) for every stable tag, with "What to
 # Test" rendered from docs/releases/v<version>.md, and with `upload: false` —
 # the unsigned build only — for a pre-release or a rehearsal. The manual
-# button (workflow_dispatch) stays for re-uploads. It needs three repository
-# secrets, all from one App Store Connect API key (Users and Access →
-# Integrations → App Store Connect API, role Admin — Admin is what lets Xcode
-# create and use the cloud-managed distribution certificate, so no .p12 or
-# provisioning profile has to live in this repository):
+# button (workflow_dispatch) stays for re-uploads. Signed builds use:
+#   IOS_DISTRIBUTION_CERTIFICATE           base64 Apple Distribution .p12
+#   IOS_DISTRIBUTION_CERTIFICATE_PASSWORD  password for that .p12
+#   IOS_PROFILE_LANTERN                    base64 App Store profile with iCloud
+# App Store Connect API access for build numbers, upload and distribution:
 #   ASC_KEY_ID     the key's ID
 #   ASC_ISSUER_ID  the issuer ID shown above the key list
 #   ASC_KEY_P8     the full text of the downloaded AuthKey_<ID>.p8
@@ -74,6 +74,12 @@ on:
       ASC_ISSUER_ID:
         required: false
       ASC_KEY_P8:
+        required: false
+      IOS_DISTRIBUTION_CERTIFICATE:
+        required: false
+      IOS_DISTRIBUTION_CERTIFICATE_PASSWORD:
+        required: false
+      IOS_PROFILE_LANTERN:
         required: false
 
 permissions:
@@ -162,6 +168,16 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 150
     steps:
+      - name: Check manual signing secrets
+        env:
+          HAS_CERT: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE != '' }}
+          HAS_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD != '' }}
+          HAS_PROFILE: ${{ secrets.IOS_PROFILE_LANTERN != '' }}
+        run: |
+          if [[ "$HAS_CERT" != true || "$HAS_PASSWORD" != true || "$HAS_PROFILE" != true ]]; then
+            echo "::error::Set IOS_DISTRIBUTION_CERTIFICATE, IOS_DISTRIBUTION_CERTIFICATE_PASSWORD and IOS_PROFILE_LANTERN before uploading."
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           submodules: true
@@ -180,40 +196,85 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: command -v xcodegen || brew install xcodegen
       - run: npm ci
-      - name: Install the App Store Connect key
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-        run: |
-          [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_KEY_P8" ] || { echo "::error::ASC_KEY_ID / ASC_ISSUER_ID / ASC_KEY_P8 secrets are not set"; exit 1; }
-          dir="$HOME/.appstoreconnect/private_keys"
-          mkdir -p "$dir"
-          printf '%s\n' "$ASC_KEY_P8" > "$dir/AuthKey_$ASC_KEY_ID.p8"
-          chmod 600 "$dir/AuthKey_$ASC_KEY_ID.p8"
-          echo "ASC_KEY_PATH=$dir/AuthKey_$ASC_KEY_ID.p8" >> "$GITHUB_ENV"
       - name: Pick the build number
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
+          export ASC_KEY_PATH=$(mktemp)
+          trap 'rm -f "$ASC_KEY_PATH"' EXIT
+          printf '%s\n' "$ASC_KEY_P8" > "$ASC_KEY_PATH"
           next=$(node scripts/testflight-distribute.mjs --next-build-number)
           floor=$((GITHUB_RUN_NUMBER + 1000))
           build=$(( next > floor ? next : floor ))
           echo "ios: highest uploaded + 1 = $next, run floor = $floor, using $build"
           echo "BUILD_NUMBER=$build" >> "$GITHUB_ENV"
-      - name: Build and sign for App Store Connect
+      - name: Install Apple Distribution identity and Lantern profile
         env:
-          # Tauri hands these to xcodebuild -allowProvisioningUpdates, which
-          # signs with the cloud-managed distribution certificate.
-          APPLE_API_KEY: ${{ secrets.ASC_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          IOS_DISTRIBUTION_CERTIFICATE: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE }}
+          IOS_DISTRIBUTION_CERTIFICATE_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          IOS_PROFILE_LANTERN: ${{ secrets.IOS_PROFILE_LANTERN }}
         run: |
-          export APPLE_API_KEY_PATH="$ASC_KEY_PATH"
+          umask 077
+          KC="$RUNNER_TEMP/build.keychain-db"
+          P12="$RUNNER_TEMP/certificate.p12"
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
+          security set-keychain-settings -lut 10800 "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          trap 'rm -f "$P12"' EXIT
+          printf '%s' "$IOS_DISTRIBUTION_CERTIFICATE" | base64 --decode > "$P12"
+          security import "$P12" -k "$KC" -P "$IOS_DISTRIBUTION_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$P12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KC"
+
+          cd "$RUNNER_TEMP"
+          printf '%s' "$IOS_PROFILE_LANTERN" | base64 --decode > Lantern.mobileprovision
+          security cms -D -i Lantern.mobileprovision -o profile.plist
+          uuid=$(plutil -extract UUID raw profile.plist)
+          [[ "$uuid" =~ ^[[:xdigit:]-]{36}$ ]] || exit 1
+          profiles="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$profiles"
+          echo "PROFILE_PATH=$profiles/$uuid.mobileprovision" >> "$GITHUB_ENV"
+          mv Lantern.mobileprovision "$profiles/$uuid.mobileprovision"
+      - name: Build and sign for App Store Connect
+        run: |
+          # Tauri 2.13 and cargo-mobile2 both add provisioning updates to archive.
+          # Scope this wrapper to Tauri, leaving its Rust build script and versioning intact.
+          mkdir "$RUNNER_TEMP/manual"
+          cat > "$RUNNER_TEMP/manual/xcodebuild" <<'PY'
+          #!/usr/bin/env python3
+          import os, pathlib, plistlib, sys
+
+          args = [arg for arg in sys.argv[1:] if arg != "-allowProvisioningUpdates"]
+          if "archive" in args:
+              temp = pathlib.Path(__file__).resolve().parent.parent
+              profile = plistlib.loads((temp / "profile.plist").read_bytes())
+              name = profile["Name"]
+              team = "J622D6994N"
+              bundle = "com.klaragraff.lantern"
+              entitlements = profile["Entitlements"]
+              if (entitlements.get("application-identifier") != f"{team}.{bundle}" or
+                  f"iCloud.{bundle}" not in entitlements.get("com.apple.developer.icloud-container-identifiers", [])):
+                  sys.exit("::error::IOS_PROFILE_LANTERN must cover Lantern and its iCloud container")
+              args.extend(["CODE_SIGN_STYLE=Manual", f"DEVELOPMENT_TEAM={team}",
+                           "CODE_SIGN_IDENTITY=Apple Distribution", f"PROVISIONING_PROFILE_SPECIFIER={name}"])
+              options = dict(method="app-store-connect", signingStyle="manual", teamID=team,
+                             provisioningProfiles={bundle: name}, manageAppVersionAndBuildNumber=False)
+              (temp / "ExportOptions.plist").write_bytes(plistlib.dumps(options))
+          os.execv("/usr/bin/xcodebuild", ["xcodebuild", *args])
+          PY
+          chmod +x "$RUNNER_TEMP/manual/xcodebuild"
           start=$SECONDS
-          npx tauri ios build --target aarch64 --ci --export-method app-store-connect \
+          PATH="$RUNNER_TEMP/manual:$PATH" npx tauri ios build --target aarch64 --ci --archive-only \
             --config "{\"bundle\":{\"iOS\":{\"bundleVersion\":\"$BUILD_NUMBER\"}}}"
+          archive=$(find src-tauri/gen/apple/build -name '*.xcarchive' -type d -print -quit)
+          xcodebuild -exportArchive -archivePath "$archive" -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
           echo "ios: build took $((SECONDS - start))s"
-          ipa=$(find src-tauri/gen/apple/build -name '*.ipa' | head -1)
+          ipa=$(find "$RUNNER_TEMP/export" -name '*.ipa' -print -quit)
           [ -n "$ipa" ] || { echo "::error::no .ipa was produced"; exit 1; }
           ls -lh "$ipa"
           echo "IPA=$ipa" >> "$GITHUB_ENV"
@@ -221,7 +282,13 @@ jobs:
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
+          umask 077
+          dir="$HOME/.appstoreconnect/private_keys"
+          mkdir -p "$dir"
+          printf '%s\n' "$ASC_KEY_P8" > "$dir/AuthKey_$ASC_KEY_ID.p8"
+          echo "ASC_KEY_PATH=$dir/AuthKey_$ASC_KEY_ID.p8" >> "$GITHUB_ENV"
           xcrun altool --validate-app --type ios --file "$IPA" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
           xcrun altool --upload-app --type ios --file "$IPA" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
       - name: Hand the build to the public TestFlight group
@@ -232,8 +299,14 @@ jobs:
           WHAT_TO_TEST: ${{ inputs.what_to_test }}
           SKIP_REVIEW: ${{ inputs.submit_for_review && '0' || '1' }}
         run: node scripts/testflight-distribute.mjs "$BUILD_NUMBER"
-      - if: always()
-        run: rm -rf "$HOME/.appstoreconnect"
+      - name: Remove signing material and App Store Connect key
+        if: always()
+        run: |
+          rm -rf "$HOME/.appstoreconnect"
+          rm -f "$RUNNER_TEMP/Lantern.mobileprovision" "$RUNNER_TEMP/profile.plist"
+          if [ -n "$PROFILE_PATH" ]; then rm -f "$PROFILE_PATH"; fi
+          KC="$RUNNER_TEMP/build.keychain-db"
+          if [ -f "$KC" ]; then security delete-keychain "$KC"; fi
 
   # A build that uploaded but did not reach its groups (for example App Store
   # Connect answered 404 right after processing): hand it over again without
