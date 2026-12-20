@@ -175,10 +175,21 @@ pub fn decide_snapshot(req: Requirement) -> Decision {
 /// What an event of this type requires. The match is exhaustive on purpose:
 /// a new variant does not compile until it has an entry here.
 pub fn event_requirement(body: &EventBody) -> Requirement {
+    event_requirement_mode(body, super::SYNC_REPAIR_ENABLED)
+}
+
+pub(super) fn event_requirement_mode(body: &EventBody, repair: bool) -> Requirement {
     use EventBody as E;
     match body {
+        E::BookDeletePolicy { .. } | E::NotePreserve(_) => Requirement::stop_below(19),
+        E::BookDelete { .. }
+        | E::NoteUpsert(_)
+        | E::NoteDelete { .. }
+        | E::BookmarkAdd(_)
+        | E::BookmarkDelete { .. } => {
+            Requirement::stop_below(if repair { 19 } else { EVENT_BASELINE })
+        }
         E::BookImport(_)
-        | E::BookDelete { .. }
         | E::BookAssetPublish(_)
         | E::BookAssetDelete { .. }
         | E::BookProgressSet { .. }
@@ -188,8 +199,6 @@ pub fn event_requirement(body: &EventBody) -> Requirement {
         | E::HighlightDelete { .. }
         | E::HighlightColorSet { .. }
         | E::HighlightNoteSet { .. }
-        | E::BookmarkAdd(_)
-        | E::BookmarkDelete { .. }
         | E::VocabAdd(_)
         | E::VocabMasterySet { .. }
         | E::VocabDelete { .. }
@@ -197,8 +206,6 @@ pub fn event_requirement(body: &EventBody) -> Requirement {
         | E::VocabDefinitionSet { .. }
         | E::VocabCardSet { .. }
         | E::VocabReviewAppend(_)
-        | E::NoteUpsert(_)
-        | E::NoteDelete { .. }
         | E::WordMarkUpsert(_)
         | E::WordMarkDelete { .. }
         | E::WordMarkExceptionSet(_)
@@ -263,6 +270,11 @@ pub struct SectionRequirement {
 /// `SnapshotState` on purpose: a new section does not compile until it has
 /// an entry here. Empty sections are left out — they ask nothing of a reader.
 pub fn snapshot_sections(state: &SnapshotState) -> Vec<SectionRequirement> {
+    snapshot_sections_mode(state, super::SYNC_REPAIR_ENABLED)
+}
+
+fn snapshot_sections_mode(state: &SnapshotState, repair: bool) -> Vec<SectionRequirement> {
+    let note_req = Requirement::stop_below(if repair { 15 } else { SNAPSHOT_BASELINE });
     let SnapshotState {
         books,
         book_assets,
@@ -271,6 +283,7 @@ pub fn snapshot_sections(state: &SnapshotState) -> Vec<SectionRequirement> {
         vocab_words,
         vocab_review_log,
         notes,
+        blank_positions,
         word_mark_rules,
         word_mark_exceptions,
         lookup_occurrence_marks,
@@ -287,14 +300,19 @@ pub fn snapshot_sections(state: &SnapshotState) -> Vec<SectionRequirement> {
         tombstones,
     } = state;
     let base = Requirement::stop_below(SNAPSHOT_BASELINE);
-    let sections: [(&'static str, bool, Requirement); 21] = [
+    let sections: [(&'static str, bool, Requirement); 22] = [
         ("books", books.is_empty(), base),
         ("book_assets", book_assets.is_empty(), base),
         ("highlights", highlights.is_empty(), base),
-        ("bookmarks", bookmarks.is_empty(), base),
+        ("bookmarks", bookmarks.is_empty(), note_req),
         ("vocab_words", vocab_words.is_empty(), base),
         ("vocab_review_log", vocab_review_log.is_empty(), base),
-        ("notes", notes.is_empty(), base),
+        ("notes", notes.is_empty(), note_req),
+        (
+            "blank_positions",
+            blank_positions.is_empty(),
+            Requirement::stop_below(15),
+        ),
         ("word_mark_rules", word_mark_rules.is_empty(), base),
         (
             "word_mark_exceptions",
@@ -335,8 +353,15 @@ pub fn snapshot_sections(state: &SnapshotState) -> Vec<SectionRequirement> {
 /// (`tombstones.<entity>`). A reader that may skip them uses the names to
 /// leave the right rows out.
 pub fn snapshot_wire_sections(state: &SnapshotState) -> Vec<(String, Requirement)> {
+    snapshot_wire_sections_mode(state, super::SYNC_REPAIR_ENABLED)
+}
+
+pub(super) fn snapshot_wire_sections_mode(
+    state: &SnapshotState,
+    repair: bool,
+) -> Vec<(String, Requirement)> {
     let base = Requirement::stop_below(SNAPSHOT_BASELINE);
-    let mut out: Vec<(String, Requirement)> = snapshot_sections(state)
+    let mut out: Vec<(String, Requirement)> = snapshot_sections_mode(state, repair)
         .into_iter()
         .filter(|section| section.req != base)
         .map(|section| (section.name.to_string(), section.req))
@@ -354,7 +379,7 @@ pub fn snapshot_wire_sections(state: &SnapshotState) -> Vec<(String, Requirement
         }
     }
     for (entity, list) in &state.tombstones {
-        let req = tombstone_list_requirement(entity, list);
+        let req = tombstone_list_requirement(entity, list, repair);
         if !list.is_empty() && req != base {
             out.push((format!("tombstones.{entity}"), req));
         }
@@ -379,8 +404,18 @@ pub fn snapshot_setting_requirement(per_book: bool, key: &str) -> Requirement {
 
 /// What a tombstone list for this entity asks of a snapshot reader. A new
 /// entity type registers its tombstone name here with its section's entry.
-pub fn tombstone_requirement(_entity: &str) -> Requirement {
-    Requirement::stop_below(SNAPSHOT_BASELINE)
+pub fn tombstone_requirement(entity: &str) -> Requirement {
+    tombstone_mode(entity, super::SYNC_REPAIR_ENABLED)
+}
+
+fn tombstone_mode(entity: &str, repair: bool) -> Requirement {
+    Requirement::stop_below(
+        if repair && matches!(entity, "book" | "note" | "bookmark") {
+            15
+        } else {
+            SNAPSHOT_BASELINE
+        },
+    )
 }
 
 /// What one tombstone list asks of a snapshot reader. A reader skips or takes
@@ -389,8 +424,8 @@ pub fn tombstone_requirement(_entity: &str) -> Requirement {
 /// does not whitelist that key rejects the snapshot (`validate_tombstone_id`);
 /// a newly synced key therefore makes the list skippable for such readers.
 /// Skipping every setting tombstone is safe: each one is one key's clock.
-fn tombstone_list_requirement(entity: &str, list: &[TombstoneRow]) -> Requirement {
-    let entity_req = tombstone_requirement(entity);
+fn tombstone_list_requirement(entity: &str, list: &[TombstoneRow], repair: bool) -> Requirement {
+    let entity_req = tombstone_mode(entity, repair);
     if entity != "setting" {
         return entity_req;
     }

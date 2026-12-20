@@ -182,6 +182,8 @@ fn write_then_read_roundtrip() {
             created_at: 1_714_770_000_000,
             updated_at: 1_714_770_000_000,
             updated_by_device: "dev-A".into(),
+            retained_from: None,
+            legacy_proof: false,
         },
     );
     state.book_summaries.insert(
@@ -1018,6 +1020,7 @@ fn a_snapshot_naming_a_non_syncable_setting_tombstone_is_rejected() {
     snapshot.state.tombstones.insert(
         merge::entity::SETTING.to_string(),
         vec![TombstoneRow {
+            note_policy: None,
             id: "reader_theme".into(),
             ts: 9_000,
         }],
@@ -1492,7 +1495,7 @@ fn apply_peer_rejects_invalid_tombstone_metadata() {
         let mut state = SnapshotState::default();
         state
             .tombstones
-            .insert(entity.into(), vec![TombstoneRow { id: id.into(), ts }]);
+            .insert(entity.into(), vec![TombstoneRow { id: id.into(), ts, note_policy: None }]);
         let snapshot = Snapshot {
             v: SNAPSHOT_SCHEMA_VERSION,
             device: "dev-A".into(),
@@ -1831,6 +1834,7 @@ fn snapshot_older_membership_tombstone_keeps_newer_local_readd() {
     snapshot.state.tombstones.insert(
         merge::entity::COLLECTION_BOOK.to_string(),
         vec![TombstoneRow {
+            note_policy: None,
             id: "c1:b1".into(),
             ts: 2_000,
         }],
@@ -3076,6 +3080,7 @@ fn a_reimported_font_outranks_an_older_snapshot_tombstone() {
     snapshot.state.tombstones.insert(
         merge::entity::CUSTOM_FONT.to_string(),
         vec![TombstoneRow {
+            note_policy: None,
             id: FONT_ID.into(),
             ts: 1_000,
         }],
@@ -3830,4 +3835,333 @@ fn repair_repeated_book_delete_respects_stored_note_policy() {
         )
         .unwrap();
     assert_eq!(remaining, "kept");
+}
+
+mod p7 {
+    use super::super::apply::dump_state_mode;
+    use super::*;
+    use std::time::Duration;
+
+    fn position(id: &str, content: &str) -> NotePayload {
+        NotePayload {
+            id: id.into(),
+            book_id: Some("b".into()),
+            scope: "book".into(),
+            anchor_kind: "position".into(),
+            normalized_word: None,
+            location: Some("loc".into()),
+            selected_text: None,
+            content: content.into(),
+            content_format: "plain_text".into(),
+            created_at: 1,
+        }
+    }
+
+    fn policy(choice: NotePolicy) -> Event {
+        Event {
+            v: 19,
+            ..ev(
+                40,
+                "dev-A",
+                EventBody::BookDeletePolicy {
+                    id: "b".into(),
+                    note_policy: choice,
+                },
+            )
+        }
+    }
+
+    fn fallback() -> Event {
+        let mut n = position("n", "old");
+        n.scope = "detached".into();
+        n.anchor_kind = "selection".into();
+        n.location = None;
+        n.book_id = None;
+        Event {
+            v: 19,
+            ..ev(
+                41,
+                "dev-A",
+                EventBody::NotePreserve(NotePreservePayload {
+                    retained_from: "b".into(),
+                    value: PreservedValue::Note(n),
+                    legacy_proof: false,
+                    updated_at: 10,
+                    updated_by_device: "dev-A".into(),
+                }),
+            )
+        }
+    }
+
+    fn deliver(db: &mut Connection, e: &Event) -> AppResult<()> {
+        let tx = db.transaction()?;
+        merge::apply_event_mode(&tx, e, true)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn db() -> Connection {
+        let mut c = open_db();
+        apply_to(&mut c, &[ev(1, "dev-A", import("b"))]);
+        c
+    }
+
+    #[test]
+    fn all_delivery_orders_preserve_original_edit_and_drop_wins() {
+        let events = [
+            policy(NotePolicy::Keep),
+            fallback(),
+            ev(
+                20,
+                "dev-B",
+                EventBody::NoteUpsert(position("n", " latest ")),
+            ),
+        ];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut c = db();
+            let mut pending = false;
+            for i in order {
+                if let Err(e) = deliver(&mut c, &events[i]) {
+                    assert_eq!(i, 1);
+                    assert!(e.to_string().contains("SYNC_NOTE_POLICY_PENDING"));
+                    pending = true;
+                }
+            }
+            if pending {
+                deliver(&mut c, &events[1]).unwrap();
+            }
+            let state = dump_state_mode(&c, true).unwrap();
+            let n = &state.notes["n"];
+            assert_eq!(
+                (&*n.content, n.updated_at, &*n.updated_by_device),
+                (" latest ", 20, "dev-B")
+            );
+            assert_eq!(
+                (
+                    n.book_id.as_ref(),
+                    n.location.as_ref(),
+                    &*n.anchor_kind,
+                    n.retained_from.as_deref()
+                ),
+                (None, None, "selection", Some("b"))
+            );
+            assert!(state.books.is_empty());
+            deliver(&mut c, &policy(NotePolicy::Drop)).unwrap();
+            for e in &events {
+                deliver(&mut c, e).unwrap();
+            }
+            assert!(dump_state_mode(&c, true).unwrap().notes.is_empty());
+        }
+    }
+
+    fn chunks(c: &mut Connection, s: &Snapshot, crash: Option<usize>) {
+        let tx = c.transaction().unwrap();
+        let ApplyStart::Rows(mut rows) = s.begin_apply_mode(&tx, &s.device, true, true).unwrap()
+        else {
+            panic!()
+        };
+        tx.commit().unwrap();
+        for i in 0..20 {
+            let tx = c.transaction().unwrap();
+            let done = rows
+                .step(&tx, &mut ChunkBudget::new(1, Duration::from_secs(30)))
+                .unwrap();
+            if crash == Some(i) {
+                tx.rollback().unwrap();
+                return;
+            }
+            if done {
+                rows.finish(&tx).unwrap();
+                tx.commit().unwrap();
+                return;
+            }
+            tx.commit().unwrap();
+        }
+        panic!("snapshot did not finish");
+    }
+
+    fn compact(c: &Connection) -> Snapshot {
+        let mut s = Snapshot::from_legacy_db(c, "dev-A").unwrap();
+        s.v = 15;
+        s.state = dump_state_mode(c, true).unwrap();
+        serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn one_row_chunks_retry_and_late_legacy_snapshots() {
+        let mut source = db();
+        deliver(&mut source, &policy(NotePolicy::Keep)).unwrap();
+        deliver(&mut source, &fallback()).unwrap();
+        let blank = ev(
+            30,
+            "dev-A",
+            EventBody::BookmarkAdd(BookmarkPayload {
+                id: "empty".into(),
+                book_id: "b".into(),
+                cfi: "loc".into(),
+                label: Some("  ".into()),
+            }),
+        );
+        deliver(&mut source, &blank).unwrap();
+        let s = compact(&source);
+        assert_eq!(s.state.blank_positions["empty"].updated_at, 30);
+        let mut old = Snapshot::from_events(
+            "dev-B",
+            &[
+                ev(1, "dev-B", import("b")),
+                ev(20, "dev-B", EventBody::NoteUpsert(position("n", "latest"))),
+                ev(
+                    25,
+                    "dev-B",
+                    EventBody::NoteUpsert(position("empty", "older")),
+                ),
+            ],
+        )
+        .unwrap();
+        old.state.bookmarks.insert(
+            "legacy".into(),
+            BookmarkRow {
+                book_id: "b".into(),
+                cfi: "loc".into(),
+                label: Some("written".into()),
+                created_at: 2,
+                updated_at: 3,
+            },
+        );
+        for cut in 0..3 {
+            let mut c = open_db();
+            chunks(&mut c, &s, Some(cut));
+            assert_eq!(c.query_row("SELECT count(*) FROM _replay_state WHERE peer_device='dev-A' AND last_snapshot_id IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            chunks(&mut c, &s, None);
+            assert_eq!(dump_state_mode(&c, true).unwrap(), s.state);
+            assert_eq!(
+                c.query_row(
+                    "SELECT last_snapshot_id FROM _replay_state WHERE peer_device='dev-A'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                s.id
+            );
+            chunks(&mut c, &old, None);
+            chunks(&mut c, &s, None);
+            let result = dump_state_mode(&c, true).unwrap();
+            assert_eq!(result.notes["n"].content, "latest");
+            assert_eq!(result.notes["n"].updated_at, 20);
+            assert_eq!(result.notes["legacy"].content, "written");
+            assert_eq!(result.notes["legacy"].scope, "detached");
+            assert!(!result.notes.contains_key("empty"));
+            assert_eq!(result.blank_positions, s.state.blank_positions);
+            deliver(
+                &mut c,
+                &ev(
+                    50,
+                    "dev-A",
+                    EventBody::BookmarkDelete { id: "empty".into() },
+                ),
+            )
+            .unwrap();
+            chunks(&mut c, &s, None);
+            assert!(dump_state_mode(&c, true)
+                .unwrap()
+                .blank_positions
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_or_understamped_inputs_fail_before_writes() {
+        let mut c = db();
+        deliver(&mut c, &policy(NotePolicy::Keep)).unwrap();
+        deliver(&mut c, &fallback()).unwrap();
+        let s = compact(&c);
+        let mut bad = fallback();
+        bad.v = 18;
+        assert!(deliver(&mut c, &bad).is_err());
+        for case in 0..6 {
+            let mut event = fallback();
+            let EventBody::NotePreserve(p) = &mut event.body else {
+                panic!()
+            };
+            let PreservedValue::Note(n) = &mut p.value else {
+                panic!()
+            };
+            match case {
+                0 => p.retained_from = "../b".into(),
+                1 => p.updated_at = -1,
+                2 => p.updated_by_device = "invalid".into(),
+                3 => n.anchor_kind = "position".into(),
+                4 => n.book_id = Some("b".into()),
+                _ => n.location = Some("loc".into()),
+            }
+            assert!(deliver(&mut c, &event).is_err());
+        }
+        for case in 0..6 {
+            let mut bad = s.clone();
+            let n = bad.state.notes.get_mut("n").unwrap();
+            match case {
+                0 => bad.v = 14,
+                1 => n.retained_from = Some("../bad".into()),
+                2 => {
+                    n.retained_from = None;
+                    n.legacy_proof = true;
+                }
+                3 => n.anchor_kind = "position".into(),
+                4 => {
+                    let list = bad.state.tombstones.remove("book").unwrap();
+                    bad.state.tombstones.insert("note".into(), list);
+                }
+                _ => {
+                    bad.state.blank_positions.insert(
+                        "n".into(),
+                        BlankPositionRow {
+                            retained_from: "b".into(),
+                            legacy_proof: false,
+                            updated_at: 2,
+                            updated_by_device: "dev-A".into(),
+                        },
+                    );
+                }
+            }
+            let tx = c.transaction().unwrap();
+            assert!(bad.begin_apply_mode(&tx, "dev-A", true, true).is_err());
+        }
+        assert_eq!(dump_state_mode(&c, true).unwrap(), s.state);
+    }
+}
+
+#[test]
+fn p7_off_mode_omits_repair_state_and_keeps_legacy_delete_semantics() {
+    let mut c = open_db();
+    c.execute_batch(
+        "INSERT INTO _tombstones(entity,id,ts,note_policy) VALUES ('book','b',10,'keep');
+        INSERT INTO blank_positions VALUES ('blank','b',0,1,'migration');",
+    )
+    .unwrap();
+    apply_to(
+        &mut c,
+        &[ev(
+            20,
+            "dev-A",
+            EventBody::BookmarkAdd(BookmarkPayload {
+                id: "bmk".into(),
+                book_id: "b".into(),
+                cfi: "loc".into(),
+                label: Some("late".into()),
+            }),
+        )],
+    );
+    let s = dump_state(&c).unwrap();
+    assert!(s.notes.is_empty());
+    assert!(s.blank_positions.is_empty());
+    assert_eq!(s.tombstones["book"][0].note_policy, None);
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(!json.contains("blank_positions") && !json.contains("note_policy"));
 }

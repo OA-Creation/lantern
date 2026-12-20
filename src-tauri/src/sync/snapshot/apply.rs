@@ -10,7 +10,9 @@ use crate::sync::{merge, validation};
 use super::rows::*;
 use super::{MIN_SUPPORTED_SNAPSHOT_SCHEMA_VERSION, SNAPSHOT_SCHEMA_VERSION};
 
-use crate::sync::events::Event;
+use crate::sync::compat::{decide, Decision, ReaderVersions, Requirement};
+use crate::sync::events::{Event, NotePayload, NotePolicy};
+use crate::sync::merge::kept_notes::{Edit, Value};
 
 fn is_supported_snapshot_schema_version(version: u32) -> bool {
     (MIN_SUPPORTED_SNAPSHOT_SCHEMA_VERSION..=SNAPSHOT_SCHEMA_VERSION).contains(&version)
@@ -197,9 +199,23 @@ impl Snapshot {
         peer_device: &str,
         reread: bool,
     ) -> AppResult<ApplyStart<'_>> {
-        self.validate_for_apply(peer_device)?;
+        self.begin_apply_mode(tx, peer_device, reread, crate::sync::SYNC_REPAIR_ENABLED)
+    }
+
+    pub(super) fn begin_apply_mode(
+        &self,
+        tx: &Transaction,
+        peer_device: &str,
+        reread: bool,
+        repair: bool,
+    ) -> AppResult<ApplyStart<'_>> {
+        self.validate_for_apply(peer_device, repair)?;
         if reread {
-            return Ok(ApplyStart::Rows(SnapshotApply::new(self, peer_device)));
+            return Ok(ApplyStart::Rows(SnapshotApply::new(
+                self,
+                peer_device,
+                repair,
+            )));
         }
         // A compacted log can arrive before the snapshot it depends on.
         // Only a successfully applied snapshot proves coverage of its rows.
@@ -211,14 +227,20 @@ impl Snapshot {
             }
             _ => {}
         }
-        Ok(ApplyStart::Rows(SnapshotApply::new(self, peer_device)))
+        Ok(ApplyStart::Rows(SnapshotApply::new(
+            self,
+            peer_device,
+            repair,
+        )))
     }
 
     /// The checks that refuse a snapshot as a whole. Reads nothing local.
-    fn validate_for_apply(&self, peer_device: &str) -> AppResult<()> {
+    fn validate_for_apply(&self, peer_device: &str, repair: bool) -> AppResult<()> {
         validation::validate_peer_device(peer_device)?;
+        let reserved = ReaderVersions::for_sync_repair(true).snapshot;
+        let extended = decide(Requirement::stop_below(reserved), self.v) == Decision::Apply;
         if self.device != peer_device
-            || !is_supported_snapshot_schema_version(self.v)
+            || !(is_supported_snapshot_schema_version(self.v) || (repair && self.v == reserved))
             || self.id.parse::<Ulid>().is_err()
         {
             return Err(AppError::Other(
@@ -327,7 +349,26 @@ impl Snapshot {
                 updated_by_device: asset.updated_by_device.clone(),
             })?;
         }
+        for (id, b) in &self.state.blank_positions {
+            if !extended || self.state.notes.contains_key(id) {
+                return Err(AppError::Other("SYNC_SNAPSHOT_NOTE_INVALID".into()));
+            }
+            validation::validate_entity_id(id)?;
+            validation::retained_clock(&b.retained_from, b.updated_at, &b.updated_by_device)?;
+        }
         for (id, note) in &self.state.notes {
+            if let Some(origin) = &note.retained_from {
+                if !extended || note.scope != "detached" || note.location.is_some() {
+                    return Err(AppError::Other("SYNC_SNAPSHOT_NOTE_INVALID".into()));
+                }
+                validation::retained_clock(origin, note.updated_at, &note.updated_by_device)?;
+                validation::ensure_valid_sync_timestamp(
+                    note.created_at,
+                    "SYNC_SNAPSHOT_NOTE_INVALID",
+                )?;
+            } else if note.legacy_proof {
+                return Err(AppError::Other("SYNC_SNAPSHOT_NOTE_INVALID".into()));
+            }
             validation::validate_note_fields(
                 id,
                 note.book_id.as_deref(),
@@ -435,6 +476,9 @@ impl Snapshot {
         for (entity, tombstones) in &self.state.tombstones {
             validation::validate_tombstone_entity(entity)?;
             for tombstone in tombstones {
+                if tombstone.note_policy.is_some() && (!extended || entity != "book") {
+                    return Err(AppError::Other("SYNC_SNAPSHOT_TOMBSTONE_INVALID".into()));
+                }
                 validation::validate_tombstone_id(entity, &tombstone.id)?;
                 validation::ensure_valid_sync_timestamp(
                     tombstone.ts,
@@ -505,18 +549,20 @@ impl ChunkBudget {
 pub struct SnapshotApply<'a> {
     snapshot: &'a Snapshot,
     peer: String,
+    repair: bool,
     section: usize,
     item: usize,
 }
 
 /// Number of sections `SnapshotApply::step` walks through.
-const SECTIONS: usize = 21;
+const SECTIONS: usize = 22;
 
 impl<'a> SnapshotApply<'a> {
-    fn new(snapshot: &'a Snapshot, peer: &str) -> Self {
+    fn new(snapshot: &'a Snapshot, peer: &str, repair: bool) -> Self {
         Self {
             snapshot,
             peer: peer.to_string(),
+            repair,
             section: 0,
             item: 0,
         }
@@ -550,7 +596,15 @@ impl<'a> SnapshotApply<'a> {
                         .flat_map(|(entity, list)| list.iter().map(move |t| (entity, t))),
                     start,
                     budget,
-                    |(entity, t)| apply_tombstone(tx, entity, t),
+                    |(entity, t)| match entity.as_str() {
+                        "book" if self.repair => {
+                            merge::delete_with_policy(tx, &t.id, t.ts, t.note_policy)
+                        }
+                        "note" | "bookmark" if self.repair => {
+                            merge::kept_notes::delete_note(tx, &t.id, t.ts)
+                        }
+                        _ => apply_tombstone(tx, entity, t),
+                    },
                 )?,
                 1 => run_section(s.books.iter(), start, budget, |(id, row)| {
                     if merge::is_tombstoned(tx, merge::entity::BOOK, id)? {
@@ -577,6 +631,17 @@ impl<'a> SnapshotApply<'a> {
                 // Pre-065 snapshots only. The id is the note's id, so its
                 // tombstone is filed under `note` — see `merge::insert_tombstone`.
                 4 => run_section(s.bookmarks.iter(), start, budget, |(id, row)| {
+                    if self.repair {
+                        return merge::legacy_position(
+                            tx,
+                            id,
+                            &row.book_id,
+                            &row.cfi,
+                            row.label.as_deref(),
+                            row.created_at,
+                            row.updated_at,
+                        );
+                    }
                     if merge::is_tombstoned(tx, merge::entity::NOTE, id)?
                         || merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)?
                     {
@@ -614,6 +679,29 @@ impl<'a> SnapshotApply<'a> {
                     insert_vocab_review_log(tx, id, row)
                 })?,
                 7 => run_section(s.notes.iter(), start, budget, |(id, row)| {
+                    if self.repair {
+                        return merge::merge_edit(
+                            tx,
+                            Edit {
+                                value: Value::Note(NotePayload {
+                                    id: id.clone(),
+                                    book_id: row.book_id.clone(),
+                                    anchor_kind: row.anchor_kind.clone(),
+                                    normalized_word: row.normalized_word.clone(),
+                                    scope: row.scope.clone(),
+                                    location: row.location.clone(),
+                                    selected_text: row.selected_text.clone(),
+                                    content: row.content.clone(),
+                                    content_format: row.content_format.clone(),
+                                    created_at: row.created_at,
+                                }),
+                                retained_from: row.retained_from.clone(),
+                                legacy_proof: row.legacy_proof,
+                                updated_at: row.updated_at,
+                                updated_by_device: row.updated_by_device.clone(),
+                            },
+                        );
+                    }
                     if merge::is_tombstoned(tx, merge::entity::NOTE, id)? {
                         return Ok(());
                     }
@@ -638,18 +726,28 @@ impl<'a> SnapshotApply<'a> {
                     }
                     upsert_word_mark_exception(tx, id, row)
                 })?,
-                10 => run_section(s.lookup_occurrence_marks.iter(), start, budget, |(id, row)| {
-                    if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
-                        return Ok(());
-                    }
-                    upsert_lookup_occurrence_mark(tx, id, row)
-                })?,
-                11 => run_section(s.auto_highlight_dismissals.iter(), start, budget, |(id, row)| {
-                    if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
-                        return Ok(());
-                    }
-                    upsert_auto_highlight_dismissal(tx, id, row)
-                })?,
+                10 => run_section(
+                    s.lookup_occurrence_marks.iter(),
+                    start,
+                    budget,
+                    |(id, row)| {
+                        if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
+                            return Ok(());
+                        }
+                        upsert_lookup_occurrence_mark(tx, id, row)
+                    },
+                )?,
+                11 => run_section(
+                    s.auto_highlight_dismissals.iter(),
+                    start,
+                    budget,
+                    |(id, row)| {
+                        if merge::is_tombstoned(tx, merge::entity::BOOK, &row.book_id)? {
+                            return Ok(());
+                        }
+                        upsert_auto_highlight_dismissal(tx, id, row)
+                    },
+                )?,
                 12 => run_section(s.pregloss_feedback.values(), start, budget, |row| {
                     upsert_pregloss_feedback(tx, row)
                 })?,
@@ -765,6 +863,18 @@ impl<'a> SnapshotApply<'a> {
                         params![merge::entity::BOOK_SETTING, tombstone_id],
                     )?;
                     upsert_setting(tx, Some(book_id), row)
+                })?,
+                21 => run_section(s.blank_positions.iter(), start, budget, |(id, row)| {
+                    merge::merge_edit(
+                        tx,
+                        Edit {
+                            value: Value::Blank(id.clone()),
+                            retained_from: Some(row.retained_from.clone()),
+                            legacy_proof: row.legacy_proof,
+                            updated_at: row.updated_at,
+                            updated_by_device: row.updated_by_device.clone(),
+                        },
+                    )
                 })?,
                 _ => unreachable!("SECTIONS counts the arms above"),
             };
@@ -1748,6 +1858,10 @@ fn upsert_replay_state(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn dump_state(conn: &Connection) -> AppResult<SnapshotState> {
+    dump_state_mode(conn, crate::sync::SYNC_REPAIR_ENABLED)
+}
+
+pub(super) fn dump_state_mode(conn: &Connection, repair: bool) -> AppResult<SnapshotState> {
     let mut state = SnapshotState::default();
 
     // books — cover_data excluded from snapshots; covers sync via .img files
@@ -1944,12 +2058,18 @@ pub(crate) fn dump_state(conn: &Connection) -> AppResult<SnapshotState> {
     let mut stmt = conn.prepare(
         "SELECT id, book_id, anchor_kind, normalized_word, scope, location,
                 selected_text, content, content_format, created_at, updated_at,
-                updated_by_device FROM notes",
+                updated_by_device,retained_from,legacy_proof FROM notes",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>("id")?,
             NoteRow {
+                retained_from: if repair {
+                    r.get("retained_from")?
+                } else {
+                    None
+                },
+                legacy_proof: repair && r.get("legacy_proof")?,
                 book_id: r.get("book_id")?,
                 anchor_kind: r.get("anchor_kind")?,
                 normalized_word: r.get("normalized_word")?,
@@ -1969,6 +2089,24 @@ pub(crate) fn dump_state(conn: &Connection) -> AppResult<SnapshotState> {
         state.notes.insert(id, note);
     }
     drop(stmt);
+
+    if repair {
+        let mut stmt=conn.prepare("SELECT note_id,retained_from,legacy_proof,updated_at,updated_by_device FROM blank_positions")?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                BlankPositionRow {
+                    retained_from: r.get(1)?,
+                    legacy_proof: r.get(2)?,
+                    updated_at: r.get(3)?,
+                    updated_by_device: r.get(4)?,
+                },
+            ))
+        })? {
+            let (id, b) = row?;
+            state.blank_positions.insert(id, b);
+        }
+    }
 
     // whole-book automatic word markers
     let mut stmt = conn.prepare(
@@ -2315,11 +2453,16 @@ pub(crate) fn dump_state(conn: &Connection) -> AppResult<SnapshotState> {
     drop(stmt);
 
     // _tombstones
-    let mut stmt = conn.prepare("SELECT entity, id, ts FROM _tombstones")?;
+    let mut stmt = conn.prepare("SELECT entity, id, ts,note_policy FROM _tombstones")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>("entity")?,
             TombstoneRow {
+                note_policy: match (repair, r.get::<_, Option<String>>(3)?.as_deref()) {
+                    (true, Some("keep")) => Some(NotePolicy::Keep),
+                    (true, Some("drop")) => Some(NotePolicy::Drop),
+                    _ => None,
+                },
                 id: r.get("id")?,
                 ts: r.get("ts")?,
             },

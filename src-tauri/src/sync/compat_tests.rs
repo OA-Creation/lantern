@@ -1384,3 +1384,78 @@ fn repair_off_queues_and_flushes_legacy_bodies_in_order() {
         assert_eq!(serde_json::to_string(&event.body).unwrap(), body);
     }
 }
+
+
+#[test]
+fn p7_reserved_note_sample_is_invisible_to_the_current_reader() {
+    use super::compat::ReaderVersions;
+    use super::compat_fixture::reserved_note_events;
+    use super::log::{encode_event_line, parse_peer_log};
+    let events = reserved_note_events();
+    let mut bytes = Vec::new();
+    for event in &events {
+        encode_event_line(event, &mut bytes).unwrap();
+    }
+    let old = parse_peer_log(
+        &bytes,
+        Path::new("p7.jsonl"),
+        None,
+        ReaderVersions::for_sync_repair(false).event,
+    )
+    .unwrap();
+    assert_eq!(old.stopped_at, Some(19));
+    assert!(old.items.is_empty());
+    let new = parse_peer_log(
+        &bytes,
+        Path::new("p7.jsonl"),
+        None,
+        ReaderVersions::for_sync_repair(true).event,
+    )
+    .unwrap();
+    assert_eq!(new.items.len(), 2);
+}
+
+
+#[test]
+fn p7_static_requirements_stop_even_with_only_a_legacy_tombstone() {
+    use super::compat::{self, Decision, Requirement};
+    use super::snapshot::TombstoneRow;
+    assert_eq!((NOW.event, NOW.snapshot), (18, 14));
+    for entity in ["book", "note", "bookmark"] {
+        let mut state = SnapshotState::default();
+        state.tombstones.insert(
+            entity.into(),
+            vec![TombstoneRow {
+                id: "b".into(),
+                ts: 2,
+                note_policy: None,
+            }],
+        );
+        assert_eq!(
+            compat::snapshot_requirement(&state),
+            Requirement::stop_below(12)
+        );
+        let reqs = compat::snapshot_wire_sections_mode(&state, true);
+        assert_eq!(
+            reqs,
+            vec![(format!("tombstones.{entity}"), Requirement::stop_below(15))]
+        );
+        assert_eq!(compat::decide_snapshot(reqs[0].1), Decision::Stop);
+    }
+    for event in super::compat_fixture::fixture_events() {
+        if matches!(
+            event.body,
+            EventBody::BookDelete { .. }
+                | EventBody::BookmarkAdd(_)
+                | EventBody::BookmarkDelete { .. }
+                | EventBody::NoteUpsert(_)
+                | EventBody::NoteDelete { .. }
+        ) {
+            assert_eq!(event.v, 16);
+            assert_eq!(
+                compat::event_requirement_mode(&event.body, true),
+                Requirement::stop_below(19)
+            );
+        }
+    }
+}

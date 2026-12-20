@@ -67,6 +67,8 @@ pub struct SnapshotState {
     pub vocab_review_log: BTreeMap<String, VocabReviewLogRow>,
     #[serde(default)]
     pub notes: BTreeMap<String, NoteRow>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blank_positions: BTreeMap<String, BlankPositionRow>,
     #[serde(default)]
     pub word_mark_rules: BTreeMap<String, WordMarkRow>,
     #[serde(default)]
@@ -139,6 +141,7 @@ impl SnapshotState {
             "vocab_words" => self.vocab_words.clear(),
             "vocab_review_log" => self.vocab_review_log.clear(),
             "notes" => self.notes.clear(),
+            "blank_positions" => self.blank_positions.clear(),
             "word_mark_rules" => self.word_mark_rules.clear(),
             "word_mark_exceptions" => self.word_mark_exceptions.clear(),
             "lookup_occurrence_marks" => self.lookup_occurrence_marks.clear(),
@@ -337,6 +340,16 @@ pub struct VocabRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BlankPositionRow {
+    pub retained_from: String,
+    #[serde(default)]
+    pub legacy_proof: bool,
+    pub updated_at: i64,
+    pub updated_by_device: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NoteRow {
     pub book_id: Option<String>,
     pub anchor_kind: String,
@@ -349,6 +362,10 @@ pub struct NoteRow {
     pub created_at: i64,
     pub updated_at: i64,
     pub updated_by_device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_from: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_proof: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -493,6 +510,8 @@ pub struct ChatMessageRow {
 pub struct TombstoneRow {
     pub id: String,
     pub ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_policy: Option<crate::sync::events::NotePolicy>,
 }
 
 /// What `compact_own_log` did. Surfaced so the replay tick can log
