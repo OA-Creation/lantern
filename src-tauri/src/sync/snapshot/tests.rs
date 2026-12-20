@@ -88,7 +88,7 @@ fn audit_b06_replacement_stops_opening_old_ocr() {
 
     // Event alone, then a second replacement. Independent fields survive both.
     let mut event_only = open_db();
-    apply_to(&mut event_only, &[birth.clone()]);
+    apply_to(&mut event_only, std::slice::from_ref(&birth));
     event_only
         .execute(
             "UPDATE books SET title='Original', progress=42 WHERE id='b1'",
