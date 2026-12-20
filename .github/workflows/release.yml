@@ -195,13 +195,17 @@ jobs:
           # earn us was a dependency on OpenSSL's default provider still
           # carrying RC2, which macos-latest dropped, taking two releases'
           # macOS installers with it.
-          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > certificate.p12
-          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-          security set-keychain-settings -t 3600 -u build.keychain
-          security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
+          KC="$RUNNER_TEMP/build.keychain-db"
+          P12="$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
+          security set-keychain-settings -t 3600 -u "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          trap 'rm -f "$P12"' EXIT
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$P12"
+          security import "$P12" -k "$KC" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$P12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KC"
 
       # Also non-fatal, and for the same reason: an identity that imported but
       # is not a Developer ID Application certificate leaves `identity` empty,
@@ -211,7 +215,7 @@ jobs:
         if: steps.import.outcome == 'success'
         continue-on-error: true
         run: |
-          CERT_INFO=$(security find-identity -v -p codesigning build.keychain | grep "Developer ID Application")
+          CERT_INFO=$(security find-identity -v -p codesigning "$RUNNER_TEMP/build.keychain-db" | grep "Developer ID Application")
           CERT_ID=$(echo "$CERT_INFO" | awk -F'"' '{print $2}')
           echo "identity=$CERT_ID" >> "$GITHUB_OUTPUT"
           echo "Certificate: $CERT_ID"
@@ -353,6 +357,12 @@ jobs:
           spctl --assess --type execute -vv "$APP_PATH" 2>&1 | tee "$RUNNER_TEMP/spctl.txt"
           grep -q "source=Notarized Developer ID" "$RUNNER_TEMP/spctl.txt"
           echo "notarized=true" >> "$GITHUB_OUTPUT"
+
+      - name: Delete temporary signing keychain
+        if: always()
+        run: |
+          KC="$RUNNER_TEMP/build.keychain-db"
+          if [ -f "$KC" ]; then security delete-keychain "$KC"; fi
 
   build-windows:
     needs: prepare
