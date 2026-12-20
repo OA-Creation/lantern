@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { readerMenuRows } from "../../components/reader-bindings";
 import type { ReaderInteraction } from "../../components/reader-interaction";
 import type { CardDesignConfigV1 } from "../../components/learning-card";
+import type { CardChip } from "./answer-fold";
 import { readerMenuAction } from "./menu-actions";
 import { supportsNativeTextShare } from "../../services/native-ios-chrome";
 
@@ -16,6 +17,7 @@ export interface OpenLearningCard {
   folded?: boolean;
   /** Its answer is still being written. */
   loading?: boolean;
+  chip?: CardChip;
 }
 
 interface LearningCardsOptions {
@@ -91,10 +93,10 @@ export function useLearningCards({
     setTopLearningCardId(folded[folded.length - 1].id);
   }, []);
 
-  const setLearningCardLoading = useCallback((id: string, loading: boolean) => {
+  const setLearningCardLoading = useCallback((id: string, loading: boolean, chip?: CardChip) => {
     setLearningCards((current) => (
-      current.some((card) => card.id === id && Boolean(card.loading) !== loading)
-        ? current.map((card) => (card.id === id ? { ...card, loading } : card))
+      current.some((card) => card.id === id && (Boolean(card.loading) !== loading || card.chip !== chip))
+        ? current.map((card) => (card.id === id ? { ...card, loading, chip } : card))
         : current
     ));
   }, []);

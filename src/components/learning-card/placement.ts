@@ -1,3 +1,4 @@
+import { MIN_TWO_COLUMN_SLOT } from "../reader-settings.ts";
 import type { SerializableRect } from "../reader-interaction";
 import { NO_INSETS, clampInto, safeBounds, type Insets } from "../anchored-placement.ts";
 
@@ -87,6 +88,17 @@ export function marginDock(
   return null;
 }
 
+export type CardPage = SerializableRect & { spreadLineHeight?: number };
+
+/** The paginator may show one column even when the reader requested two. */
+export function spreadSlot(
+  page: CardPage | null | undefined,
+  readerWidth: number,
+): number | null {
+  if (!page?.spreadLineHeight || readerWidth < MIN_TWO_COLUMN_SLOT * 2) return null;
+  return Math.min(page.width, readerWidth) / 2;
+}
+
 /**
  * Where a card opens for one interaction.
  *
@@ -99,13 +111,30 @@ export function cardPosition(
   readerRect: SerializableRect | DOMRect | null | undefined,
   width: number,
   stackIndex = 0,
-  textRect?: SerializableRect | DOMRect | null,
+  textRect?: CardPage | null,
   insets: Insets = NO_INSETS,
 ): CardPlacement {
   const reader = boundsOrWindow(readerRect, insets);
   const margin = CARD_MARGIN;
   const availableHeight = Math.max(0, reader.height - margin * 2);
   const maxHeight = Math.min(window.innerHeight * 0.75, availableHeight);
+
+  const cascade = Math.min(stackIndex, STACK_STEP_LIMIT) * STACK_STEP;
+  const slot = spreadSlot(textRect, reader.width);
+  if (slot && textRect?.spreadLineHeight) {
+    const gutter = (textRect.left + textRect.right) / 2;
+    const onRight = interaction.anchorRect.left + interaction.anchorRect.width / 2 < gutter;
+    // Reading continues at the top of the right page while the answer arrives.
+    const offset = onRight ? 4 * textRect.spreadLineHeight : 0;
+    // Very short windows still need room for the header and scrollable answer.
+    const bottom = reader.bottom - margin;
+    const top = Math.max(reader.top + margin, Math.min(textRect.top + offset + cascade, bottom - 200));
+    return {
+      left: gutter + (onRight ? slot : -slot) / 2 - width / 2,
+      top,
+      maxHeight: Math.max(0, Math.min(maxHeight, bottom - top)),
+    };
+  }
 
   const docked = marginDock(reader, textRect, width, margin);
   const preferredRight = interaction.anchorRect.right + 8;
@@ -127,7 +156,6 @@ export function cardPosition(
     ? Math.min(interaction.anchorRect.bottom + 8, reader.bottom - maxHeight - margin)
     : Math.max(reader.top + margin, interaction.anchorRect.top - maxHeight - 8);
 
-  const cascade = Math.min(stackIndex, STACK_STEP_LIMIT) * STACK_STEP;
   return {
     // A docked card cascades downward only. Stepping it sideways too would walk
     // the stack straight back onto the text the dock exists to keep clear.
