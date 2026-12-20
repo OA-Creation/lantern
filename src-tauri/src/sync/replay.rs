@@ -4978,9 +4978,13 @@ mod tests {
             .unwrap();
     }
 
-    fn apply_repair_event(env: &Env, mut event: Event) {
+    fn apply_repair_event(env: &Env, event: Event) {
+        apply_repair_event_to_db(&env.db, event);
+    }
+
+    fn apply_repair_event_to_db(db: &Db, mut event: Event) {
         event.v = crate::sync::compat::ReaderVersions::for_sync_repair(true).event;
-        let conn = env.db.conn.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let tx = conn.unchecked_transaction().unwrap();
         crate::sync::merge::apply_event_mode(&tx, &event, true).unwrap();
         tx.commit().unwrap();
@@ -5320,16 +5324,18 @@ mod tests {
 
         // A distinct book on each peer forces both to merge every row from the
         // other's compacted snapshot, including vocabulary and review history.
-        a.engine
-            .own_log
-            .append(import("sentinel-a"), review.updated_at + 1)
-            .unwrap();
-        b.engine
-            .own_log
-            .append(import("sentinel-b"), review.updated_at + 1)
-            .unwrap();
+        apply_repair_event(&a, ev(review.updated_at + 1, "dev-a", import("sentinel-a")));
+        apply_repair_event_to_db(
+            &b.db,
+            ev(review.updated_at + 1, "dev-b", import("sentinel-b")),
+        );
         for (engine, db) in [(&a.engine, &a.db), (&b.engine, &b.db)] {
-            snapshot::compact_own_log(&a.shared, &engine.own_log, db).unwrap();
+            let snapshot = Snapshot::repair_dump(&db.reader(), &engine.self_device);
+            let path = a
+                .shared
+                .join("logs")
+                .join(format!("{}.snapshot.json", engine.self_device));
+            fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
         }
         a.engine.tick(&a.db).unwrap();
         b.engine.tick(&b.db).unwrap();
