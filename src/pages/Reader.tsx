@@ -1931,6 +1931,17 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     || sides.left.mode === "peek" || sides.left.mode === "float" || sides.right.mode === "float",
   );
 
+  useEffect(() => {
+    if (!platform.hasTitleBarInset || !chromeFaded) return;
+    const hideLights = (hidden: boolean) => {
+      void invoke("set_traffic_lights_hidden", { hidden }).catch((error) => {
+        console.warn("Could not update reader window controls", error);
+      });
+    };
+    hideLights(true);
+    return () => hideLights(false);
+  }, [chromeFaded]);
+
   const turnReaderPage = useCallback((direction: "previous" | "next") => {
     setContextMenu(null);
     noteChromeTurn();
@@ -2165,6 +2176,24 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     && readerSettings.readingMode === "paginated"
     && readerSettings.pageTurnAnimation === "curl";
   const isFullscreenCurlHeaderOverlay = isFullscreenCurlSheet && isNarrow;
+
+  // Keep the wide toolbar in flow for the side panels and its hover target.
+  // Only the turning column reaches up behind it, with the same extra inset
+  // inside the sheet so the first line stays put even at non-default zoom.
+  const extendCurlUnderTitleBar = isFullscreenCurlSheet && !isNarrow && platform.hasTitleBarInset;
+  useLayoutEffect(() => {
+    const header = silentHeaderRef.current;
+    const row = readerBodyRowRef.current;
+    if (!extendCurlUnderTitleBar || !book || !header || !row) return;
+    const measure = () => row.style.setProperty("--reader-header-height", `${header.offsetHeight}px`);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    return () => {
+      observer.disconnect();
+      row.style.removeProperty("--reader-header-height");
+    };
+  }, [book, extendCurlUnderTitleBar]);
 
   const spineTextBox = useMemo(
     () => (supportsScrubber && readerSettings.readingMode === "paginated"
@@ -3767,7 +3796,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // footer stop painting over it. The raised bars and cards stay opaque —
   // they sit over the text and need a solid ground of their own.
   const pageColor = backgroundPicture ? "transparent" : themeColors.body;
-  const inFlowChromeClass = isStandaloneWindow
+  const inFlowChromeClass = isStandaloneWindow || platform.hasTitleBarInset
     ? ""
     : backgroundPicture ? "" : "bg-bg-surface";
   // The wide top row. In the library window on macOS it is the window's own
@@ -3788,7 +3817,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       className={`relative flex flex-col h-screen ${backgroundPicture ? "isolate" : "bg-bg-page"}${readerScheme ? ` scheme-${readerScheme}` : ""}`}
       style={{
         ...getReaderThemeVars(readerSettings.theme, readerSettings.customTheme),
-        ...(backgroundPicture ? { backgroundColor: themeColors.body } : null),
+        ...(backgroundPicture || platform.hasTitleBarInset ? { backgroundColor: themeColors.body } : null),
       } as React.CSSProperties}
     >
       <SheetHostContext.Provider value={sheetHost}>
@@ -3797,7 +3826,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           it, still inside the shell so they wear the reader theme, but not
           inside the box that scales. Same size as the shell, and positioned,
           so the raised chrome's absolute bars measure against the same box. */}
-      <div data-reader-stage className="motion-recede relative flex min-h-0 flex-1 flex-col">
+      <div
+        data-reader-stage
+        className="motion-recede relative flex min-h-0 flex-1 flex-col"
+        style={extendCurlUnderTitleBar ? { overflow: "hidden" } : undefined}
+      >
       {backgroundPicture && (
         <div
           aria-hidden
@@ -3832,7 +3865,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         ref={silentHeaderRef}
         className={isFullscreenCurlHeaderOverlay
           ? "pointer-events-none absolute inset-x-0 top-0 z-20"
-          : "shrink-0"}
+          : extendCurlUnderTitleBar ? "relative z-20 shrink-0" : "shrink-0"}
         {...chromeHoverHandlers}
       >
       <header
@@ -3847,7 +3880,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             ? "flex shrink-0 relative select-none pt-[max(0.5rem,var(--spacing-safe-top))] pl-[max(var(--spacing-section),var(--spacing-safe-left))] pr-[max(var(--spacing-section),var(--spacing-safe-right))]"
             : `flex items-center justify-between gap-1 ${wideHeaderBox} shrink-0 relative select-none transition-opacity duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${chromeFaded ? "opacity-0" : ""} ${inFlowChromeClass}`}
         inert={!useNativeReaderChrome && chromeFaded}
-        style={isFullscreenCurlHeaderOverlay ? {
+        style={isFullscreenCurlHeaderOverlay || extendCurlUnderTitleBar ? {
           backgroundColor: "transparent",
           ...(isStandaloneWindow ? { color: themeColors.text } : null),
         } : isStandaloneWindow ? {
@@ -4149,7 +4182,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       {/* `relative` is what the narrow panels position against — see `panelShellClass`. */}
       <div
         ref={readerBodyRowRef}
-        className="relative flex flex-1 overflow-hidden"
+        className={extendCurlUnderTitleBar ? "relative flex min-h-0 flex-1" : "relative flex flex-1 overflow-hidden"}
         style={{ backgroundColor: pageColor }}
       >
         {!isNarrow && (earHoldsCards || (aiStreaming && sidePanel !== "ai")) && (
@@ -4219,6 +4252,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           className="relative flex-1 flex flex-col min-w-0 transition-[translate] duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none"
           style={{
             backgroundColor: pageColor,
+            marginTop: extendCurlUnderTitleBar ? "calc(-1 * var(--reader-header-height))" : undefined,
             // The text stepping aside for a floating right card: a translation,
             // never a reflow. See `placeRightCard`.
             translate: rightShift ? `${-rightShift}px 0` : undefined,
@@ -4235,7 +4269,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   ? (platform.hasTitleBarInset
                     ? "calc(var(--spacing-titlebar-slim) + 56px)"
                     : "calc(var(--spacing-safe-top) + 56px)")
-                  : "48px",
+                  : extendCurlUnderTitleBar ? "calc(var(--reader-header-height) + 48px)" : "48px",
                 "--lantern-sheet-inset-bottom": isNarrow
                   ? "calc(max(0.5rem, var(--spacing-safe-bottom)) + 40px)"
                   : "max(56px, calc(max(0.5rem, var(--spacing-safe-bottom)) + 48px))",
