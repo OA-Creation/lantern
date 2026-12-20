@@ -281,6 +281,10 @@ pub struct VocabReviewLogRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VocabRow {
+    /// Repair-mode evidence for the five independently merged groups. Empty
+    /// means a legacy row whose single row clock must be inferred.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_clocks: BTreeMap<String, crate::sync::merge::vocab_fields::Clock>,
     /// None for a word saved outside any book (词卷 — migration 074). Older
     /// snapshots always carry one, so the default only fires for the new kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]

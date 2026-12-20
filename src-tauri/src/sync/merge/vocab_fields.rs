@@ -8,6 +8,7 @@ use crate::error::{AppError, AppResult};
 use crate::sync::snapshot::VocabRow;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -174,6 +175,32 @@ pub(crate) fn clock(tx: &Transaction, id: &str, group: &str) -> AppResult<Option
             };
             Ok(Clock { evidence, ts: r.get(1)?, device: r.get(2)? })
         }).optional()?)
+}
+
+pub(crate) fn dump_clocks(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> AppResult<BTreeMap<String, Clock>> {
+    let mut stmt = conn.prepare(
+        "SELECT field_group, evidence, ts, device FROM vocab_field_clocks WHERE word_id=?1",
+    )?;
+    let rows = stmt.query_map([id], |r| {
+        let evidence = match r.get::<_, String>(1)?.as_str() {
+            "add" => Evidence::Add,
+            "inferred" => Evidence::Inferred,
+            "explicit" => Evidence::Explicit,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        Ok((
+            r.get::<_, String>(0)?,
+            Clock {
+                evidence,
+                ts: r.get(2)?,
+                device: r.get(3)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<BTreeMap<_, _>, _>>()?)
 }
 
 #[derive(Debug, PartialEq)]

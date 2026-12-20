@@ -1,4 +1,4 @@
-tables 1dc5a90da589d0a2e0be1c0e0bb878faea84c98147a68e159bfdddd89139558c
+tables 114eb0fe63f79a6fd55a6f08d0e2d5576a55b4a61c4cba66c38fe24de024efcf
 events.rs is_syncable_setting: if MARKER_VISIBILITY_KEYS.contains(&key) {
 events.rs is_syncable_setting: return true;
 events.rs is_syncable_setting: }
@@ -522,6 +522,8 @@ snapshot/rows.rs VocabReviewLogRow: #[serde(default, skip_serializing_if = "Opti
 snapshot/rows.rs VocabReviewLogRow: pub fsrs_version: Option<i64>,
 snapshot/rows.rs VocabReviewLogRow: pub created_at: i64,
 snapshot/rows.rs VocabReviewLogRow: pub updated_by_device: String,
+snapshot/rows.rs VocabRow: #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+snapshot/rows.rs VocabRow: pub field_clocks: BTreeMap<String, crate::sync::merge::vocab_fields::Clock>,
 snapshot/rows.rs VocabRow: #[serde(default, skip_serializing_if = "Option::is_none")]
 snapshot/rows.rs VocabRow: pub book_id: Option<String>,
 snapshot/rows.rs VocabRow: pub word: String,

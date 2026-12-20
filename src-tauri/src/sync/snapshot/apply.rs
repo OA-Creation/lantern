@@ -349,6 +349,27 @@ impl Snapshot {
                 updated_by_device: asset.updated_by_device.clone(),
             })?;
         }
+        for (id, row) in &self.state.vocab_words {
+            validation::validate_entity_id(id)?;
+            if repair && !row.field_clocks.is_empty() {
+                const GROUPS: [&str; 5] =
+                    ["definition", "explanation", "card", "membership", "review"];
+                if row.field_clocks.len() != GROUPS.len()
+                    || GROUPS
+                        .iter()
+                        .any(|group| !row.field_clocks.contains_key(*group))
+                {
+                    return Err(AppError::Other("SYNC_SNAPSHOT_VOCAB_CLOCKS_INVALID".into()));
+                }
+                for clock in row.field_clocks.values() {
+                    validation::ensure_valid_sync_timestamp(
+                        clock.ts,
+                        "SYNC_SNAPSHOT_VOCAB_CLOCKS_INVALID",
+                    )?;
+                    validation::validate_peer_device(&clock.device)?;
+                }
+            }
+        }
         for (id, b) in &self.state.blank_positions {
             if !extended || self.state.notes.contains_key(id) {
                 return Err(AppError::Other("SYNC_SNAPSHOT_NOTE_INVALID".into()));
@@ -666,7 +687,11 @@ impl<'a> SnapshotApply<'a> {
                     if merge::is_tombstoned(tx, merge::entity::VOCAB, id)? || book_deleted {
                         return Ok(());
                     }
-                    upsert_vocab(tx, id, row)
+                    if self.repair {
+                        merge::apply_vocab_snapshot(tx, id, row)
+                    } else {
+                        upsert_vocab(tx, id, row)
+                    }
                 })?,
                 6 => run_section(s.vocab_review_log.iter(), start, budget, |(id, row)| {
                     // Only the word's own tombstone is checked, not its book's.
@@ -2010,6 +2035,7 @@ pub(super) fn dump_state_mode(conn: &Connection, repair: bool) -> AppResult<Snap
         Ok((
             r.get::<_, String>("id")?,
             VocabRow {
+                field_clocks: Default::default(),
                 book_id: r.get("book_id")?,
                 word: r.get("word")?,
                 definition: r.get("definition")?,
@@ -2039,7 +2065,10 @@ pub(super) fn dump_state_mode(conn: &Connection, repair: bool) -> AppResult<Snap
         ))
     })?;
     for row in rows {
-        let (id, v) = row?;
+        let (id, mut v) = row?;
+        if repair {
+            v.field_clocks = crate::sync::merge::vocab_fields::dump_clocks(conn, &id)?;
+        }
         state.vocab_words.insert(id, v);
     }
     drop(stmt);
