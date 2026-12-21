@@ -44,7 +44,6 @@ import {
   readingAidEnabled,
 } from "../reading-assistance-events";
 import {
-  WEAVE_IMMERSIVE_PERCENT,
   WEAVE_MAX_PERCENT,
   WEAVE_MIN_PERCENT,
   clampWeavePercent,
@@ -85,6 +84,7 @@ import {
   detectWeavePreset,
   isEnglishAidMasterEnabled,
   vocabAidCopy,
+  weaveDensityHint,
   type EnglishAidMutation,
   type WeavePreset,
 } from "./vocab-aid-presets";
@@ -1193,14 +1193,16 @@ function ReadingAidsView({
   const [preglossEnabled, setPreglossEnabled] = useState(() => readingAidEnabled(settings[PREGLOSS_ENABLED_SETTING_KEY]));
   const [sentenceGlossEnabled, setSentenceGlossEnabled] = useState(() => readingAidEnabled(settings[SENTENCE_GLOSS_ENABLED_SETTING_KEY]));
   const [weaveEnabled, setWeaveEnabled] = useState(() => readingAidEnabled(settings[WEAVE_ENABLED_SETTING_KEY]));
-  const [weaveMode, setWeaveModeState] = useState<WeaveMode>(() => parseWeaveMode(settings[WEAVE_MODE_SETTING_KEY]));
+  const [storedMode, setWeaveModeState] = useState(settings[WEAVE_MODE_SETTING_KEY]);
+  const weaveMode = parseWeaveMode(storedMode);
   const [weaveStyle, setWeaveStyleState] = useState<WeaveStyle>(
     () => parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]),
   );
   const [preglossDensity, setPreglossDensityState] = useState<PreglossDensity>(
     () => parsePreglossDensity(settings[PREGLOSS_DENSITY_SETTING_KEY]),
   );
-  const [weavePercent, setWeavePercentState] = useState(() => parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
+  const [storedPercent, setWeavePercentState] = useState(settings[WEAVE_MAX_PERCENT_SETTING_KEY]);
+  const weavePercent = parseWeavePercent(storedPercent, storedMode);
   const [passiveVocab, setPassiveVocab] = useState<PassiveVocabSettingsValue>(() => parsePassiveVocabSettings(settings));
   const [markerVisibility, setMarkerVisibility] = useState<MarkerVisibility>(() => resolveMarkerVisibility(settings));
   const [lookupNeverFade, setLookupNeverFadeState] = useState(() => settings[LOOKUP_MARKERS_NEVER_FADE_KEY] === "true");
@@ -1212,10 +1214,10 @@ function ReadingAidsView({
     setPreglossEnabled(readingAidEnabled(settings[PREGLOSS_ENABLED_SETTING_KEY]));
     setSentenceGlossEnabled(readingAidEnabled(settings[SENTENCE_GLOSS_ENABLED_SETTING_KEY]));
     setWeaveEnabled(readingAidEnabled(settings[WEAVE_ENABLED_SETTING_KEY]));
-    setWeaveModeState(parseWeaveMode(settings[WEAVE_MODE_SETTING_KEY]));
+    setWeaveModeState(settings[WEAVE_MODE_SETTING_KEY]);
     setWeaveStyleState(parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]));
     setPreglossDensityState(parsePreglossDensity(settings[PREGLOSS_DENSITY_SETTING_KEY]));
-    setWeavePercentState(parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
+    setWeavePercentState(settings[WEAVE_MAX_PERCENT_SETTING_KEY]);
     setPassiveVocab(parsePassiveVocabSettings(settings));
     setMarkerVisibility(resolveMarkerVisibility(settings));
     setLookupNeverFadeState(settings[LOOKUP_MARKERS_NEVER_FADE_KEY] === "true");
@@ -1258,13 +1260,13 @@ function ReadingAidsView({
   const setWeavePercent = (value: number) => {
     const next = clampWeavePercent(value);
     if (next === weavePercent) return;
-    const previous = weavePercent;
-    setWeavePercentState(next);
+    const previous = storedPercent;
+    setWeavePercentState(String(next));
     saveReadingAid(WEAVE_MAX_PERCENT_SETTING_KEY, String(next), () => setWeavePercentState(previous));
   };
   const setWeaveMode = (next: WeaveMode) => {
     if (next === weaveMode) return;
-    const previous = weaveMode;
+    const previous = storedMode;
     setWeaveModeState(next);
     saveReadingAid(WEAVE_MODE_SETTING_KEY, next, () => setWeaveModeState(previous));
   };
@@ -1354,11 +1356,11 @@ function ReadingAidsView({
   };
   const setWeavePreset = (preset: WeavePreset) => {
     const entries = buildWeavePresetSettings(preset);
-    const previousPercent = weavePercent;
-    const previousMode = weaveMode;
+    const previousPercent = storedPercent;
+    const previousMode = storedMode;
     const previousStyle = weaveStyle;
-    setWeavePercentState(parseWeavePercent(entries[WEAVE_MAX_PERCENT_SETTING_KEY]));
-    setWeaveModeState(parseWeaveMode(entries[WEAVE_MODE_SETTING_KEY]));
+    setWeavePercentState(entries[WEAVE_MAX_PERCENT_SETTING_KEY]);
+    setWeaveModeState(entries[WEAVE_MODE_SETTING_KEY]);
     setWeaveStyleState(parseWeaveStyle(entries[WEAVE_SENTENCES_SETTING_KEY], weaveStyle.hint));
     const keys = Object.keys(entries);
     void persist(entries, { toast: true }).then((saved) => {
@@ -1382,7 +1384,9 @@ function ReadingAidsView({
   };
   const englishMasterEnabled = isEnglishAidMasterEnabled(englishAidState, aiConfigured);
   const englishPreset = detectEnglishAidPreset(englishAidState);
-  const weavePreset = detectWeavePreset({ percent: weavePercent, style: weaveStyle });
+  const weaveState = { percent: weavePercent, mode: weaveMode, style: weaveStyle };
+  const weavePreset = detectWeavePreset(weaveState);
+  const densityHint = weaveDensityHint(weavePreset, weaveState);
   const aiMissingFootnote = (
     <span>
       {t("settings.readingAids.aiMissing")}
@@ -1595,7 +1599,7 @@ function ReadingAidsView({
           <>
             <Row
               title={aidCopy.weavePresetTitle}
-              hint={aidCopy.weavePresetHints[weavePreset]}
+              hint={densityHint === "preset" ? aidCopy.weavePresetHints[weavePreset] : t(densityHint, { percent: weavePercent })}
               control={(
                 <Segmented
                   label={aidCopy.weavePresetTitle}
@@ -1631,7 +1635,7 @@ function ReadingAidsView({
                 />
                 <Row
                   title={t("settings.reading.weave.limitTitle")}
-                  hint={t(weavePercent >= WEAVE_IMMERSIVE_PERCENT ? "settings.reading.weave.limitImmersive" : "settings.reading.weave.limitShort")}
+                  hint={t("settings.reading.weave.limitShort")}
                   control={(
                     <div className="flex shrink-0 items-center gap-1 rounded-item bg-bg-input p-1">
                       <button
@@ -1681,6 +1685,7 @@ function ReadingAidsView({
                     <Select
                       className={ROW_CONTROL_WIDTH}
                       label={t("settings.reading.weave.hintTitle")}
+                      hideLabel
                       value={weaveStyle.hint}
                       onChange={(value) => setWeaveHint(value as WeaveHint)}
                       options={[

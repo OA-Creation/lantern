@@ -670,7 +670,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     passiveVocab,
     preglossEnabled,
     weaveEnabled,
+    weaveMode,
     weavePercent,
+    weavePercentExplicit,
     weaveStyle,
     readerBindings,
     readerBindingsRef,
@@ -2403,7 +2405,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     preglossEnabled,
     sentenceGlossEnabled,
     weaveEnabled,
+    weaveMode,
     weavePercent,
+    weavePercentExplicit,
     weaveStyle,
     readerSettingsRef,
     viewRef,
@@ -4397,7 +4401,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   sentenceGlossEnabled={sentenceGlossEnabled}
                   onSentenceGlossTap={openSentenceGlossCard}
                   weaveEnabled={weaveEnabled}
+                  weaveMode={weaveMode}
                   weavePercent={weavePercent}
+                  weavePercentExplicit={weavePercentExplicit}
                   weaveStyle={weaveStyle}
                   onWeaveTap={openWeaveCard}
                 />
