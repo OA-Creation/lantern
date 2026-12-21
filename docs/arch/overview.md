@@ -396,6 +396,7 @@ Lantern supports multiple AI providers through a common streaming interface:
 | Custom (OpenAI-compatible) | `ai::openai_compat` | API key |
 
 The `openai_compat` module handles any endpoint that speaks the OpenAI chat completions API. Ollama and custom providers use this path with a different `base_url`.
+Only requests to `opencode.ai` at `/zen/go` or below include the required `x-opencode-session` header, whose random ID lasts for one app process.
 
 ### 8.2 Streaming via event channels
 
