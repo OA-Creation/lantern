@@ -812,6 +812,7 @@ pub(crate) fn defer_vocab_review_from_reading(
     now: i64,
     device: &str,
 ) -> AppResult<()> {
+    restore_displaced_review(tx, id)?;
     let (word, mastery, mastery_source, mastery_reason, review) = tx.query_row_cached(
         "SELECT word, mastery, mastery_source, mastery_reason,
                 review_count, review_interval_days, last_reviewed_at,
@@ -1151,7 +1152,7 @@ pub(crate) fn add_vocab_word_inner(
     // unique index on (book_id, word) — the conn mutex serializes the
     // whole tx, so the second writer's check sees the first writer's
     // committed row.
-    let vocab = sync.with_tx_now(db, |tx, now, events| {
+    let vocab = sync.with_stamped_tx_finalized(db, |_, now| Ok(now), |tx, now, events| {
         let existing: Option<VocabWord> = if book_id.is_some() {
             let mut stmt = tx.prepare(&format!(
                 "SELECT {SELECT_COLS} FROM vocab_words WHERE book_id IS ?1 AND word = ?2 COLLATE NOCASE LIMIT 1"
@@ -1267,7 +1268,7 @@ pub(crate) fn add_vocab_word_inner(
             book_title: None,
             chapter: None,
         })
-    })?;
+    }, finalized_vocab_word)?;
 
     Ok(vocab)
 }
@@ -1709,24 +1710,43 @@ pub(crate) fn record_vocab_review_inner(
     sync: &SyncWriter,
 ) -> AppResult<VocabWord> {
     let device = sync.self_device().to_string();
-    sync.with_stamped_tx(
+    sync.with_stamped_tx_finalized(
         db,
         |tx, now| {
             if !sync.repair_enabled() {
                 return Ok(now);
             }
             // FSRS and the append-only history need the final time before the write.
-            let prior: Option<i64> = tx.query_row_cached(
-                "SELECT MAX(c.ts) FROM vocab_words w JOIN vocab_field_clocks c ON c.word_id=w.id
-                 WHERE w.word=(SELECT word FROM vocab_words WHERE id=?1) COLLATE NOCASE
-                 AND c.field_group='review'",
-                [id],
-                |row| row.get(0),
-            )?;
-            Ok(now.max(prior.unwrap_or_default().saturating_add(1)))
+            crate::sync::merge::vocab_fields::review_stamp(tx, id, now)
         },
         |tx, now, events| record_vocab_review_in_tx(tx, events, id, rating, now, &device),
+        finalized_vocab_word,
     )
+}
+
+fn finalized_vocab_word(tx: &rusqlite::Transaction, mut word: VocabWord) -> AppResult<VocabWord> {
+    word.updated_at = tx.query_row_cached(
+        "SELECT updated_at FROM vocab_words WHERE id=?1",
+        [&word.id],
+        |row| row.get(0),
+    )?;
+    Ok(word)
+}
+
+fn restore_displaced_review(tx: &rusqlite::Transaction, id: &str) -> AppResult<()> {
+    if let Some(review) = crate::sync::merge::vocab_fields::shadow(tx, id)? {
+        tx.execute_cached(
+            "UPDATE vocab_words SET mastery=?2, mastery_source=?3, mastery_reason=?4
+             WHERE id=?1",
+            params![
+                id,
+                review.mastery,
+                review.mastery_source,
+                review.mastery_reason
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 /// The FSRS review write, factored out of `record_vocab_review_inner` so a
@@ -1746,6 +1766,7 @@ pub(crate) fn record_vocab_review_in_tx(
     now: i64,
     device: &str,
 ) -> AppResult<VocabWord> {
+    restore_displaced_review(tx, id)?;
     let current = tx
         .query_row_cached(
             &format!("SELECT {SELECT_COLS} FROM vocab_words WHERE id = ?1"),
@@ -2267,6 +2288,7 @@ fn preview_vocab_import_words(
     words: &[VocabBackupWord],
     initial_invalid_rows: usize,
     db: &Db,
+    repair: bool,
 ) -> AppResult<(VocabImportPreview, Vec<VocabBackupWord>)> {
     let conn = db.reader();
     let mut known_books = conn.prepare("SELECT EXISTS(SELECT 1 FROM books WHERE id = ?1)")?;
@@ -2286,7 +2308,15 @@ fn preview_vocab_import_words(
     };
 
     for word in words {
-        if !validate_import_word(word) {
+        if !validate_import_word(word)
+            || (repair
+                && word.created_at > 0
+                && crate::sync::validation::ensure_valid_sync_timestamp(
+                    word.created_at,
+                    "SYNC_VOCAB_TIMESTAMP_INVALID",
+                )
+                .is_err())
+        {
             preview.invalid_rows += 1;
             continue;
         }
@@ -2337,7 +2367,8 @@ pub(crate) fn preview_vocab_import_inner(
     db: &Db,
 ) -> AppResult<VocabImportPreview> {
     let (words, invalid_rows) = parse_vocab_import(data, format)?;
-    preview_vocab_import_words(&words, invalid_rows, db).map(|(preview, _)| preview)
+    preview_vocab_import_words(&words, invalid_rows, db, crate::sync::SYNC_REPAIR_ENABLED)
+        .map(|(preview, _)| preview)
 }
 
 pub(crate) fn do_import_vocab_backup(
@@ -2349,7 +2380,8 @@ pub(crate) fn do_import_vocab_backup(
     sync: &SyncWriter,
 ) -> AppResult<VocabImportResult> {
     let (words, invalid_rows) = parse_vocab_import(data, format)?;
-    let (preview, words) = preview_vocab_import_words(&words, invalid_rows, db)?;
+    let (preview, words) =
+        preview_vocab_import_words(&words, invalid_rows, db, sync.repair_enabled())?;
     if dry_run {
         return Ok(VocabImportResult {
             preview,

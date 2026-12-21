@@ -82,6 +82,18 @@ pub(crate) fn shadow(conn: &rusqlite::Connection, id: &str) -> AppResult<Option<
     .transpose()
 }
 
+// Read before stamping any sibling so every copy starts from the same floor.
+pub(crate) fn review_stamp(tx: &Transaction, id: &str, now: i64) -> AppResult<i64> {
+    let prior: Option<i64> = tx.query_row_cached(
+        "SELECT MAX(c.ts) FROM vocab_words w JOIN vocab_field_clocks c ON c.word_id=w.id
+         WHERE w.word=(SELECT word FROM vocab_words WHERE id=?1) COLLATE NOCASE
+         AND c.field_group='review'",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(now.max(prior.unwrap_or_default().saturating_add(1)))
+}
+
 fn synced_review(tx: &rusqlite::Connection, id: &str) -> AppResult<Review> {
     if let Some(review) = shadow(tx, id)? {
         return Ok(review);

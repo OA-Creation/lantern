@@ -199,6 +199,55 @@ pub(super) fn request_snapshot(conn: &rusqlite::Connection) -> AppResult<()> {
     Ok(())
 }
 
+// A glance or retained lookup can infer the initial tier in the add transaction.
+// Manual edits and graded reviews keep their own explicit evidence.
+fn fold_initial_reviews(events: &mut Vec<EventBody>) {
+    let mut adds = HashMap::new();
+    let mut folded = std::collections::HashSet::new();
+    for body in events.iter_mut() {
+        match body {
+            EventBody::VocabAdd(word) => {
+                adds.insert(word.id.clone(), word);
+            }
+            EventBody::VocabMasterySet {
+                id,
+                mastery,
+                mastery_source,
+                mastery_reason,
+                next_review_at,
+                review_count,
+                review_interval_days,
+                last_reviewed_at,
+                last_review_rating,
+                fsrs_stability,
+                fsrs_difficulty,
+                fsrs_version,
+            } if mastery_source == "auto" && *review_count == 0 => {
+                if let Some(word) = adds.get_mut(id) {
+                    word.mastery.clone_from(mastery);
+                    word.mastery_source.clone_from(mastery_source);
+                    word.mastery_reason.clone_from(mastery_reason);
+                    word.next_review_at = *next_review_at;
+                    word.review_count = *review_count;
+                    word.review_interval_days = *review_interval_days;
+                    word.last_reviewed_at = *last_reviewed_at;
+                    word.last_review_rating.clone_from(last_review_rating);
+                    word.fsrs_stability = *fsrs_stability;
+                    word.fsrs_difficulty = *fsrs_difficulty;
+                    word.fsrs_version = *fsrs_version;
+                    folded.insert(id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !folded.is_empty() {
+        events.retain(
+            |body| !matches!(body, EventBody::VocabMasterySet { id, .. } if folded.contains(id)),
+        );
+    }
+}
+
 impl SyncWriter {
     pub(crate) fn repair_enabled(&self) -> bool {
         self.repair
@@ -598,7 +647,12 @@ impl SyncWriter {
     where
         F: FnOnce(&Transaction, &mut Vec<EventBody>) -> AppResult<R>,
     {
-        self.run_tx(db, |_, _| Ok(ts), |tx, _, events| f(tx, events))
+        self.run_tx(
+            db,
+            |_, _| Ok(ts),
+            |tx, _, events| f(tx, events),
+            |_, result| Ok(result),
+        )
     }
 
     /// Test-only: advance this writer's logical clock and return the value,
@@ -666,6 +720,21 @@ impl SyncWriter {
         S: FnOnce(&Transaction, i64) -> AppResult<i64>,
         F: FnOnce(&Transaction, i64, &mut Vec<EventBody>) -> AppResult<R>,
     {
+        self.with_stamped_tx_finalized(db, stamp, f, |_, result| Ok(result))
+    }
+
+    pub(crate) fn with_stamped_tx_finalized<S, F, R, G>(
+        &self,
+        db: &Db,
+        stamp: S,
+        f: F,
+        finalize: G,
+    ) -> AppResult<R>
+    where
+        S: FnOnce(&Transaction, i64) -> AppResult<i64>,
+        F: FnOnce(&Transaction, i64, &mut Vec<EventBody>) -> AppResult<R>,
+        G: FnOnce(&Transaction, R) -> AppResult<R>,
+    {
         self.run_tx(
             db,
             |tx, ()| {
@@ -678,16 +747,18 @@ impl SyncWriter {
                 stamp(tx, now)
             },
             f,
+            finalize,
         )
     }
 
     /// The one transaction runner. `stamp` is called inside the transaction,
     /// after `BEGIN IMMEDIATE`, and picks the timestamp `f` writes at.
     #[cfg_attr(test, track_caller)]
-    fn run_tx<S, F, R>(&self, db: &Db, stamp: S, f: F) -> AppResult<R>
+    fn run_tx<S, F, R, G>(&self, db: &Db, stamp: S, f: F, finalize: G) -> AppResult<R>
     where
         S: FnOnce(&Transaction, ()) -> AppResult<i64>,
         F: FnOnce(&Transaction, i64, &mut Vec<EventBody>) -> AppResult<R>,
+        G: FnOnce(&Transaction, R) -> AppResult<R>,
     {
         let _mutation = self.mutation_guard()?;
         // Snapshot the log handle once. Holding the log mutex across the
@@ -715,8 +786,7 @@ impl SyncWriter {
             let mut events: Vec<EventBody> = Vec::new();
             let result = f(&tx, ts, &mut events)?;
             if self.repair {
-                // Bulk updates and sibling propagation can write the same schedule
-                // twice. Keep the final state and every append-only review.
+                // Keep the final schedule per ID and every append-only review.
                 let mut seen = std::collections::HashSet::new();
                 events.reverse();
                 events.retain(|body| match body {
@@ -724,10 +794,29 @@ impl SyncWriter {
                     _ => true,
                 });
                 events.reverse();
+                fold_initial_reviews(&mut events);
             }
             let latest = latest_stamp_allowed(crate::time::now_ms());
+            let shared_review_floor = if self.repair {
+                let mut floors = HashMap::new();
+                for body in &events {
+                    if let EventBody::VocabMasterySet { id, .. } = body {
+                        floors.insert(
+                            id.clone(),
+                            super::merge::vocab_fields::review_stamp(&tx, id, ts)?,
+                        );
+                    }
+                }
+                floors
+            } else {
+                HashMap::new()
+            };
             for body in &events {
                 let ts = if self.repair {
+                    let ts = match body {
+                        EventBody::VocabMasterySet { id, .. } => shared_review_floor[id],
+                        _ => ts,
+                    };
                     super::merge::vocab_fields::stamp_local(
                         &tx,
                         body,
@@ -738,7 +827,17 @@ impl SyncWriter {
                 } else {
                     ts
                 };
-                if self.repair && should_queue {
+                let vocab = matches!(
+                    body,
+                    EventBody::VocabAdd(_)
+                        | EventBody::VocabMasterySet { .. }
+                        | EventBody::VocabDefinitionSet { .. }
+                        | EventBody::VocabCardSet { .. }
+                        | EventBody::VocabListStatusSet { .. }
+                        | EventBody::VocabDelete { .. }
+                        | EventBody::VocabReviewAppend(_)
+                );
+                if self.repair && (should_queue || vocab) {
                     // Queue-only writers have no log handle. ULIDs are fixed-width.
                     let id = ulid::Ulid::nil().to_string();
                     let probe = if self.repair == super::SYNC_REPAIR_ENABLED {
@@ -752,6 +851,9 @@ impl SyncWriter {
                             self.repair,
                         )
                     };
+                    if vocab {
+                        super::validation::validate_event_mode(&probe, self.self_device(), true)?;
+                    }
                     let len = super::log::encode_event_line(&probe, &mut Vec::new())?;
                     if len > super::log::MAX_LOG_LINE_BYTES {
                         if !matches!(body, EventBody::NotePreserve(_)) {
@@ -786,6 +888,11 @@ impl SyncWriter {
             // events is dropped here when sync is fully disabled — no
             // disk cost for non-iCloud users.
 
+            let result = if self.repair {
+                finalize(&tx, result)?
+            } else {
+                result
+            };
             tx.commit()?;
             result
         }; // db.conn lock released.
