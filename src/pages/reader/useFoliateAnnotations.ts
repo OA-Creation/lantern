@@ -477,6 +477,7 @@ interface UseFoliateAnnotationsOptions {
   weaveEnabled?: boolean;
   /** Weave's ceiling, in percent of a section's words. */
   weavePercent?: number;
+  weavePercentExplicit?: boolean;
   weaveMode?: WeaveMode;
   /** 「整句换成英文」 and 「新词中文提示」. */
   weaveStyle?: WeaveStyle;
@@ -516,6 +517,7 @@ export function useFoliateAnnotations({
   sentenceGlossEnabled = false,
   weaveEnabled = false,
   weavePercent = WEAVE_DEFAULT_PERCENT,
+  weavePercentExplicit = true,
   weaveMode = DEFAULT_WEAVE_MODE,
   weaveStyle = DEFAULT_WEAVE_STYLE,
   readerSettingsRef,
@@ -930,6 +932,7 @@ export function useFoliateAnnotations({
       const anchors = installWeave(doc, withClaimedAnchors(weaveRef.current.get(index) ?? [], claimed), {
         uniformLineHeight: isAutoLineSpacing(lineSpacing) ? AUTO_LINE_SPACING_CJK : Number(lineSpacing),
         percent: weavePercent,
+        percentExplicit: weavePercentExplicit,
         mode: weaveMode,
         style: weaveStyle,
       });
@@ -1312,6 +1315,7 @@ export function useFoliateAnnotations({
     viewRef,
     weaveEnabled,
     weavePercent,
+    weavePercentExplicit,
     weaveMode,
     weaveStyle,
     wordRangeIn,

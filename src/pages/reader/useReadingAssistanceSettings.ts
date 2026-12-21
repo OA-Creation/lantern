@@ -88,6 +88,7 @@ export function useReadingAssistanceSettings() {
   const [sentenceGlossEnabled, setSentenceGlossEnabled] = useState(false);
   const [weaveEnabled, setWeaveEnabled] = useState(false);
   const [weavePercent, setWeavePercent] = useState(WEAVE_DEFAULT_PERCENT);
+  const [weavePercentExplicit, setWeavePercentExplicit] = useState(false);
   const [weaveMode, setWeaveMode] = useState<WeaveMode>(DEFAULT_WEAVE_MODE);
   const [weaveStyle, setWeaveStyle] = useState<WeaveStyle>(DEFAULT_WEAVE_STYLE);
   // Only pregloss density needs a new backend selection. Weave modes share one candidate list.
@@ -99,6 +100,7 @@ export function useReadingAssistanceSettings() {
     setWeaveEnabled(readingAidEnabled(settings[WEAVE_ENABLED_SETTING_KEY]));
     const mode = settings[WEAVE_MODE_SETTING_KEY];
     setWeavePercent(parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY], mode));
+    setWeavePercentExplicit(settings[WEAVE_MAX_PERCENT_SETTING_KEY] !== undefined);
     setWeaveMode(parseWeaveMode(mode));
     setWeaveStyle((current) => {
       const next = parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]);
@@ -202,6 +204,7 @@ export function useReadingAssistanceSettings() {
     weaveEnabled,
     weaveMode,
     weavePercent,
+    weavePercentExplicit,
     weaveStyle,
   };
 }

@@ -370,6 +370,8 @@ export interface WeavePlanOptions {
   canPlace?: (start: number, end: number) => boolean;
   /** The reader's ceiling, in percent of the section's words. */
   percent?: number;
+  /** Whether the saved percent is user-picked or the displayed fallback. */
+  percentExplicit?: boolean;
   style?: WeaveStyle;
   mode?: WeaveMode;
 }
@@ -461,14 +463,28 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
   }
 
   const boundaries = segments(text, options.breaks ?? []);
-  let chosen: Candidate[] = [];
+  const plans = new Map<WeaveMode, Candidate[]>();
   const total = wordCount(text);
-  const approaches = options.mode ? modes.slice(modes.indexOf(mode)).reverse() : [mode];
+  const approaches = options.mode ? [...modes].reverse() : [mode];
   for (const approach of approaches) {
-    const percent = clampWeavePercent(options.percent ?? defaultWeavePercent(options.mode ? approach : undefined));
-    chosen = choose(total, words, sentenceCandidates, boundaries, approach, percent, chosen.length ? chosen : undefined);
-    if (!chosen.length) break;
+    const percent = clampWeavePercent(options.percentExplicit === false && approach !== mode
+      ? defaultWeavePercent(approach)
+      : options.percent ?? defaultWeavePercent(options.mode ? approach : undefined));
+    const harder = modes.slice(modes.indexOf(approach) + 1).map((higher) => plans.get(higher) ?? []).find((plan) => plan.length);
+    plans.set(approach, choose(total, words, sentenceCandidates, boundaries, approach, percent, harder));
   }
+  if (options.mode) {
+    for (let index = 1; index < modes.length; index += 1) {
+      const easier = plans.get(modes[index - 1]) ?? [];
+      const harder = plans.get(modes[index]) ?? [];
+      if (easier.length && harder.length) raiseDifficulty(
+        harder,
+        [...words, ...sentenceCandidates].filter(({ item }) => modes.indexOf(item.minMode ?? "consolidate") <= index),
+        mean(easier),
+      );
+    }
+  }
+  const chosen = plans.get(mode) ?? [];
   chosen.sort((a, b) => a.start - b.start);
 
   const first = new Map<string, Candidate>();
@@ -493,6 +509,31 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
     .filter(({ item }) => item.needsAnchor && hinted(item) && item.glossOrdinal === null)
     .map(({ item, ordinal }) => ({ lemma: item.lemma, quote: item.quote, ordinal }));
   return { placements, anchors };
+}
+
+/** Raise a tied higher-mode plan with an unused same-cost cached candidate. */
+function raiseDifficulty(plan: Candidate[], candidates: Candidate[], easierMean: number) {
+  let score = plan.reduce((sum, candidate) => sum + rank(candidate), 0);
+  while (score / plan.length <= easierMean) {
+    let best: { index: number; replacement: Candidate } | undefined;
+    for (let index = 0; index < plan.length; index += 1) {
+      const current = plan[index];
+      for (const replacement of candidates) {
+        if (rank(replacement) <= rank(current) || replacement.cost !== current.cost
+          || Boolean(replacement.item.sentence) !== Boolean(current.item.sentence)
+          || plan.some((placed, other) => other !== index
+            && placed.start < replacement.end && replacement.start < placed.end)) continue;
+        const nextMean = (score - rank(current) + rank(replacement)) / plan.length;
+        if (nextMean <= easierMean) continue;
+        if (!best || rank(replacement) - rank(current) < rank(best.replacement) - rank(plan[best.index])) {
+          best = { index, replacement };
+        }
+      }
+    }
+    if (!best) return;
+    score += rank(best.replacement) - rank(plan[best.index]);
+    plan[best.index] = best.replacement;
+  }
 }
 
 function choose(
@@ -609,23 +650,46 @@ function choose(
   const harderCost = harder.reduce((sum, candidate) => sum + candidate.cost, 0);
   const harderScore = harder.reduce((sum, item) => sum + rank(item), 0);
   let score = chosen.reduce((sum, item) => sum + rank(item), 0);
-  chosen.sort((a, b) => rank(a) - rank(b) || Number(b.item.sentence) - Number(a.item.sentence)
+  // When a lower mode must make room, shed ordinary words before its sentence
+  // share. Sentence replacements are the learning signal controlled by the
+  // separate sentence switch, so removing all of them to satisfy a count or
+  // difficulty tie defeats that setting.
+  chosen.sort((a, b) => Number(b.item.sentence) - Number(a.item.sentence) || rank(a) - rank(b)
     || Number(b.anchor) - Number(a.anchor));
-  // If there's only one usable sentence, don't turn the switch off just
-  // to break a tie. With only easier words beside it, thinning those words
-  // would actually make the result harder.
-  const firstSentence = chosen.find(({ item }) => item.sentence);
   while (chosen.length > 0) {
-    const last = chosen[chosen.length - 1];
-    const delta = score * harder.length - harderScore * chosen.length;
-    const fewer = chosen.length < harder.length && used < harderCost;
-    const easier = delta < 0 || (delta === 0 && rank(chosen[0]) === rank(last));
-    if (fewer && easier) break;
-    if ((chosen.length === 1 || last === firstSentence) && delta <= 0
-      && chosen.length <= harder.length && used <= harderCost) break;
-    chosen.pop();
-    used -= last.cost;
-    score -= rank(last);
+    const sentenceCount = chosen.filter(({ item }) => item.sentence).length;
+    const singleSentenceTie = sentenceCount === 1 && harderSentences?.length === 1;
+    const sameLevelTie = chosen.every((item) => rank(item) === rank(chosen[0]));
+    const rankCounts = new Map<number, number>();
+    for (const candidate of chosen) rankCounts.set(rank(candidate), (rankCounts.get(rank(candidate)) ?? 0) + 1);
+    const rankKinds = rankCounts.size;
+    const mean = score / chosen.length;
+    const tied = score * harder.length === harderScore * chosen.length;
+    const difficultyOk = mean < harderScore / harder.length || (tied && (singleSentenceTie || sameLevelTie));
+    const countOk = chosen.length < harder.length || (singleSentenceTie && chosen.length === harder.length);
+    if (difficultyOk && countOk && used <= harderCost) break;
+
+    const removals = chosen.map((candidate, index) => {
+      const nextCount = chosen.length - 1;
+      const nextMean = nextCount ? (score - rank(candidate)) / nextCount : 0;
+      const nextScore = score - rank(candidate);
+      const nextTie = nextScore * harder.length === harderScore * nextCount;
+      const nextSameLevelTie = rankKinds === 1
+        || (rankKinds === 2 && rankCounts.get(rank(candidate)) === 1);
+      const nextDifficultyOk = nextMean < harderScore / harder.length
+        || (nextTie && (singleSentenceTie || nextSameLevelTie));
+      const nextCountOk = nextCount < harder.length || (singleSentenceTie && nextCount === harder.length);
+      const nextCostOk = used - candidate.cost <= harderCost;
+      return { candidate, index, nextMean, nextDifficultyOk, nextCountOk: nextCountOk && nextCostOk };
+    });
+    const eligible = removals.filter(({ nextDifficultyOk, nextCountOk }) => nextDifficultyOk && nextCountOk);
+    const pool = eligible.length ? eligible : removals;
+    pool.sort((a, b) => Number(a.candidate.item.sentence) - Number(b.candidate.item.sentence)
+      || a.nextMean - b.nextMean);
+    const [{ candidate, index }] = pool;
+    chosen.splice(index, 1);
+    used -= candidate.cost;
+    score -= rank(candidate);
   }
   return chosen;
 }
@@ -650,7 +714,7 @@ export interface WeaveTextBlock extends PreglossTextBlock {
  * breaks, which also end a sentence, so ordinals count over the whole section
  * as the backend counts them.
  */
-export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[], percent?: number, style: WeaveStyle = DEFAULT_WEAVE_STYLE, mode?: WeaveMode) {
+export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[], percent?: number, style: WeaveStyle = DEFAULT_WEAVE_STYLE, mode?: WeaveMode, percentExplicit?: boolean) {
   const starts: number[] = [];
   let text = "";
   blocks.forEach((block, index) => {
@@ -665,6 +729,7 @@ export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[
   };
   const plan = planWeave(text, items, {
     percent,
+    percentExplicit,
     style,
     mode,
     canPlace: (start, end) => {
@@ -964,7 +1029,7 @@ function nodeHolding(index: TextIndex, start: number, end: number) {
   return -1;
 }
 
-export interface WeaveInstallOptions extends Pick<WeavePlanOptions, "percent" | "style" | "mode"> {
+export interface WeaveInstallOptions extends Pick<WeavePlanOptions, "percent" | "percentExplicit" | "style" | "mode"> {
   /** The reader's line height (unitless); every line is raised to fit a hint. */
   uniformLineHeight?: number;
 }

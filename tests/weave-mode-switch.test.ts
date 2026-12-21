@@ -53,7 +53,7 @@ function reader(fill: () => Promise<VisibleWeave[]>, cached: VisibleWeave[]) {
     run(settings, {
       ...keys, ...scope, settings: { weave_mode: value }, backendChoicesRef,
       parseWeavePercent, parseWeaveMode, setWeaveMode: (next: WeaveMode) => { mode = next; },
-      setWeavePercent: () => {}, setWeaveStyle: () => {},
+      setWeavePercent: () => {}, setWeavePercentExplicit: () => {}, setWeaveStyle: () => {},
     });
     assert.equal(mode, value);
   };

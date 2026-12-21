@@ -672,6 +672,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     weaveEnabled,
     weaveMode,
     weavePercent,
+    weavePercentExplicit,
     weaveStyle,
     readerBindings,
     readerBindingsRef,
@@ -2406,6 +2407,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     weaveEnabled,
     weaveMode,
     weavePercent,
+    weavePercentExplicit,
     weaveStyle,
     readerSettingsRef,
     viewRef,
@@ -4401,6 +4403,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   weaveEnabled={weaveEnabled}
                   weaveMode={weaveMode}
                   weavePercent={weavePercent}
+                  weavePercentExplicit={weavePercentExplicit}
                   weaveStyle={weaveStyle}
                   onWeaveTap={openWeaveCard}
                 />

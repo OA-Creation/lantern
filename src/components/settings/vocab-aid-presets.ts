@@ -70,6 +70,7 @@ export interface WeaveAidState {
   enabled: boolean;
   mode: WeaveMode;
   percent: number;
+  percentExplicit: boolean;
   style: WeaveStyle;
 }
 
@@ -192,6 +193,7 @@ export function parseWeaveAidState(settings: Record<string, string | undefined>)
     enabled: aidEnabled(settings[WEAVE_ENABLED_KEY]),
     mode: parseWeaveMode(settings[WEAVE_MODE_KEY]),
     percent: parseWeavePercent(settings[WEAVE_MAX_PERCENT_KEY], settings[WEAVE_MODE_KEY]),
+    percentExplicit: settings[WEAVE_MAX_PERCENT_KEY] !== undefined,
     style: parseWeaveStyle(settings[WEAVE_SENTENCES_KEY], settings[WEAVE_HINT_KEY]),
   };
 }

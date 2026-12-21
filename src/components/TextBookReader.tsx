@@ -238,6 +238,7 @@ interface TextBookReaderProps {
   weaveEnabled?: boolean;
   /** Weave's ceiling, in percent of a section's words. */
   weavePercent?: number;
+  weavePercentExplicit?: boolean;
   weaveMode?: WeaveMode;
   /** 「整句换成英文」 and 「新词中文提示」. */
   weaveStyle?: WeaveStyle;
@@ -1663,6 +1664,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
   onSentenceGlossTap,
   weaveEnabled = false,
   weavePercent = WEAVE_DEFAULT_PERCENT,
+  weavePercentExplicit = true,
   weaveMode = DEFAULT_WEAVE_MODE,
   weaveStyle = DEFAULT_WEAVE_STYLE,
   onWeaveTap,
@@ -1958,7 +1960,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
           text: block.text,
           heading: block.kind === "heading",
         }));
-      const plan = planWeaveInBlocks(blocks, items, weavePercent, weaveStyle, weaveMode);
+      const plan = planWeaveInBlocks(blocks, items, weavePercent, weaveStyle, weaveMode, weavePercentExplicit);
       for (const entry of plan.placed) {
         const list = byBlock.get(entry.block) ?? [];
         list.push(entry);
@@ -1967,7 +1969,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       if (plan.anchors.length > 0) anchors.push({ section, anchors: plan.anchors });
     }
     return { byBlock, anchors };
-  }, [document, documentBlocks, weaveBySection, weaveEnabled, weaveMode, weavePercent, weaveStyle]);
+  }, [document, documentBlocks, weaveBySection, weaveEnabled, weaveMode, weavePercent, weavePercentExplicit, weaveStyle]);
   const hasWeave = weavePlan.byBlock.size > 0;
 
   // Remember the hints placed for the first time, so they stay where they

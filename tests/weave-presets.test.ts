@@ -83,6 +83,20 @@ const cached: VisibleWeave[] = [
 }));
 const chapter = cached.map((item) => item.quote).join("").repeat(120);
 
+function planBoth(text: string, items: VisibleWeave[], mode: typeof modes[number], settings: Record<string, string | undefined>) {
+  const state = parseWeaveAidState({ ...settings, weave_mode: mode });
+  const options = { mode: state.mode, percent: state.percent, percentExplicit: state.percentExplicit, style: state.style };
+  const epub = planWeave(text, items, options).placements;
+  const txt = planWeaveInBlocks([{ text, start: 0 }], items, state.percent, state.style, state.mode, state.percentExplicit)
+    .placed.map(({ placement }) => placement);
+  assert.deepEqual(txt, epub);
+  return epub;
+}
+
+const averageLevel = (placements: ReturnType<typeof planWeave>["placements"]) =>
+  placements.reduce((sum, placement) => sum + CEFR_INDEX.get(placement.item.level ?? "")!, 0) / placements.length;
+const CEFR_INDEX = new Map([["A1", 0], ["A2", 1], ["B1", 2], ["B2", 3]]);
+
 test("the same cached chapter yields progressively more and harder sentences in both readers", () => {
   const plans = modes.map((mode) => {
     const plan = planWeave(chapter, cached, { mode, percent: 50 });
@@ -192,4 +206,50 @@ test("a single harder sentence stays on when removing easy words would invert th
     assert.equal(plan.filter(({ item }) => item.sentence).length, 1);
     assert.equal(plan.length, plans[2].length);
   }
+});
+
+test("Consolidate keeps an easy sentence share with harder sentence candidates available", () => {
+  const sentences = [
+    { ...cached[0], level: "A2" },
+    { ...cached[1], level: "B1" },
+    { ...cached[2], level: "B2" },
+  ];
+  const umbrella = { ...cached[0], quote: "雨伞", english: "umbrella", sentence: false, level: "A1", isNew: false, priority: 4 };
+  const text = "雨停了。风起了。雾散了。雨伞。雨伞。雨伞。雨伞。".repeat(30);
+  const plans = modes.map((mode) => planBoth(text, [...sentences, umbrella], mode, {
+    weave_max_percent: "35", weave_sentences: "true",
+  }));
+  assert.deepEqual(plans.map((plan) => plan.filter(({ item }) => item.sentence).length), [14, 28, 42]);
+  assert.deepEqual(plans.map((plan) => plan.length), [68, 69, 70]);
+  assert.ok(averageLevel(plans[0]) < averageLevel(plans[1]));
+  assert.ok(averageLevel(plans[1]) < averageLevel(plans[2]));
+});
+
+test("unset ratio uses each level default when comparing sentence difficulty in both readers", () => {
+  const hardSentence = { ...cached[2], quote: "雾散了。", level: "B1" };
+  const easyWord = { ...cached[0], quote: "雨伞", english: "umbrella", sentence: false, level: "A1", isNew: false, priority: 4 };
+  const text = hardSentence.quote + "雨伞。".repeat(120);
+  const plans = modes.map((mode) => planBoth(text, [hardSentence, easyWord], mode, { weave_sentences: "true" }));
+  assert.ok(averageLevel(plans[0]) <= averageLevel(plans[1]), JSON.stringify(plans.map(averageLevel)));
+  assert.ok(averageLevel(plans[1]) <= averageLevel(plans[2]), JSON.stringify(plans.map(averageLevel)));
+});
+
+test("unset ratio uses each level default when comparing word difficulty in both readers", () => {
+  const familiar = { ...cached[0], quote: "雨伞", english: "umbrella", sentence: false, level: "A1", isNew: false, priority: 4 };
+  const fresh = { ...cached[2], quote: "森林", english: "forest", sentence: false, level: "B1", isNew: true, priority: 3, minMode: "mixed" as const };
+  const text = ("雨伞。".repeat(48) + "森林。").repeat(5);
+  const plans = modes.map((mode) => planBoth(text, [familiar, fresh], mode, { weave_sentences: "false" }));
+  assert.ok(averageLevel(plans[0]) < averageLevel(plans[1]), JSON.stringify(plans.map(averageLevel)));
+  assert.ok(averageLevel(plans[1]) < averageLevel(plans[2]), JSON.stringify(plans.map(averageLevel)));
+});
+
+test("mixed replaces a same-cost easy sentence when that is needed to avoid a tie", () => {
+  const repeatedSentences = cached.flatMap((item) => Array.from({ length: 3 }, () => item.quote)).join("");
+  const umbrella = { ...cached[0], quote: "雨伞", english: "umbrella", sentence: false, level: "A1", isNew: false, priority: 4 };
+  const text = repeatedSentences + "雨伞。".repeat(30);
+  const plans = modes.map((mode) => planBoth(text, [...cached, umbrella], mode, {
+    weave_max_percent: "35", weave_sentences: "true",
+  }));
+  assert.ok(averageLevel(plans[0]) < averageLevel(plans[1]));
+  assert.ok(averageLevel(plans[1]) < averageLevel(plans[2]));
 });
