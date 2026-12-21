@@ -19,7 +19,16 @@ type BrowserHost = Window & {
 };
 
 // Run the real panel's focus, dismissal and send handlers against native Ranges.
-function exerciseComposer() {
+async function exerciseComposer() {
+  async function waitFor<T>(read: () => T | null, label: string): Promise<T> {
+    const deadline = performance.now() + 4000;
+    for (;;) {
+      const value = read();
+      if (value !== null) return value;
+      if (performance.now() > deadline) throw new Error(`Missing ${label}, focused=${document.hasFocus()}`);
+      await new Promise(requestAnimationFrame);
+    }
+  }
   const host = window as unknown as BrowserHost;
   const { createRoot, createElement, flushSync, AiPanel, weaveContextOfRange, composerQuoteFromHandoff,
     handoffFromStashedSelection, quotedContextBlock } = host.reader;
@@ -54,7 +63,7 @@ function exerciseComposer() {
     ...weaveContextOfRange(range),
   }, "auto_selection"));
   flushSync(() => root.render(createElement(AiPanel, { active: true, bookId: "book", getSelectionQuote })));
-  const input = document.querySelector("textarea")!;
+  const input = await waitFor(() => document.querySelector("textarea"), "composer");
   const dismiss = () => document.querySelector<HTMLButtonElement>('[aria-label="aiPanel.quoteChip.dismiss"]');
   function select(node: Node, start: number, end: number) {
     range.setStart(node, start);
@@ -63,22 +72,26 @@ function exerciseComposer() {
     flushSync(() => input.focus());
   }
   const suppressed: boolean[] = [];
-  function retry(a: Parameters<typeof select>, b: Parameters<typeof select>) {
+  async function retry(a: Parameters<typeof select>, b: Parameters<typeof select>) {
     select(...a);
-    flushSync(() => dismiss()!.click());
+    const button = await waitFor(dismiss, `dismiss ${range.toString()}`);
+    flushSync(() => button.click());
     select(...a);
+    await new Promise(requestAnimationFrame);
     suppressed.push(!dismiss());
     select(...b);
+    await waitFor(dismiss, `new quote ${range.toString()}`);
     flushSync(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "What about the second?");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    flushSync(() => document.querySelector<HTMLButtonElement>(".composer-send")!.click());
+    const send = await waitFor(() => document.querySelector<HTMLButtonElement>(".composer-send:enabled"), "send");
+    flushSync(() => send.click());
   }
-  retry([sentence, 5, 11], [sentence, 12, 17]);
-  retry([first, 0, 5], [second, 0, 5]);
-  retry([second, 0, 5], [third, 0, 5]);
-  retry([repeat, 0, 5], [repeat, 10, 15]);
+  await retry([sentence, 5, 11], [sentence, 12, 17]);
+  await retry([first, 0, 5], [second, 0, 5]);
+  await retry([second, 0, 5], [third, 0, 5]);
+  await retry([repeat, 0, 5], [repeat, 10, 15]);
   root.unmount();
   return { messages, suppressed, scanChecks, original: clipped.weaveQuote };
 }
@@ -115,14 +128,23 @@ test("dismissing one selection keeps a second word under the same CFI or another
     const targets = await (await fetch(`http://${url.host}/json/list`)).json();
     cdp = new WebSocket(targets.find((target) => target.type === "page").webSocketDebuggerUrl);
     const socket = cdp;
-    const result = await new Promise<ReturnType<typeof exerciseComposer>>((resolve, reject) => {
+    const result = await new Promise<Awaited<ReturnType<typeof exerciseComposer>>>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Composer timed out")), 20000);
-      socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: {
-        expression: "Object.defineProperty(window, 'localStorage', { value: { getItem: () => null, setItem() {} } });\n" + bundle.outputFiles[0].text + "\n(" + exerciseComposer.toString() + ")()", returnByValue: true,
-      } }));
+      // A headless page may be backgrounded, in which case focus() does not
+      // dispatch the focusin event React uses to pick up the selection.
+      socket.onopen = () => socket.send(JSON.stringify({
+        id: 1, method: "Emulation.setFocusEmulationEnabled", params: { enabled: true },
+      }));
       socket.onmessage = ({ data }) => {
+        const { id, result, error } = JSON.parse(data);
+        if (id === 1 && !error) {
+          socket.send(JSON.stringify({ id: 2, method: "Runtime.evaluate", params: {
+            awaitPromise: true, returnByValue: true,
+            expression: "Object.defineProperty(window, 'localStorage', { value: { getItem: () => null, setItem() {} } });\n" + bundle.outputFiles[0].text + "\n(" + exerciseComposer.toString() + ")()",
+          } }));
+          return;
+        }
         clearTimeout(timer);
-        const { result, error } = JSON.parse(data);
         if (error || result.exceptionDetails) reject(new Error(error?.message ?? result.exceptionDetails.exception.description));
         else resolve(result.result.value);
       };
