@@ -2433,6 +2433,8 @@
   "book.cellularConsent.allow": "Download",
   "book.cellularConsent.deny": "Not now",
   "settings.diagnostics.title": "Diagnostics",
+  "settings.general.quit": "Quit Lantern",
+  "settings.general.quitButton": "Quit",
   "settings.diagnostics.revealLogs": "Reveal Logs",
   "settings.diagnostics.revealLogsButton": "Open",
   "settings.danger.title": "Danger zone",

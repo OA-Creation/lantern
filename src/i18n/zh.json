@@ -2433,6 +2433,8 @@
   "book.cellularConsent.allow": "下载",
   "book.cellularConsent.deny": "暂不",
   "settings.diagnostics.title": "诊断",
+  "settings.general.quit": "退出 Lantern",
+  "settings.general.quitButton": "退出",
   "settings.diagnostics.revealLogs": "查看日志",
   "settings.diagnostics.revealLogsButton": "打开",
   "settings.danger.title": "危险操作",

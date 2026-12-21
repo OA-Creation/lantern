@@ -319,94 +319,10 @@ fn boot_sync_engine(
     Ok(())
 }
 
-/// Attach the application menu bar and its event handler.
-///
-/// `Builder::menu` and `Builder::on_menu_event` are `#[cfg(desktop)]` in Tauri,
-/// so calling them unconditionally is a compile error for an ios/android target.
-/// A phone has no menu bar and no Finder/Explorer to reveal logs in, so the
-/// mobile arm is the identity function rather than a reduced menu.
-#[cfg(desktop)]
-fn install_menu(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
-    builder
-        .menu(|handle| {
-            // Start from the per-platform default menu so the standard
-            // App / Edit / View / Window entries stay intact. Only the
-            // Help submenu is augmented — the default Help on macOS is
-            // effectively empty (the About entry lives in the app menu),
-            // so we append a single "Reveal Logs" item there.
-            //
-            // Label is English at boot. Tauri's `.menu()` callback runs
-            // before `.setup()`, so the user-language setting (in the
-            // SQLite `settings` table) isn't readable yet. The i18n keys
-            // (`menu.help.revealLogs`) exist in en.json/zh.json for the
-            // Settings UI; menu localization would mean deferring menu
-            // construction to setup() via `app.set_menu()`. Tracked as a
-            // follow-up.  [[follow-up-220-menu-i18n]]
-            let menu = tauri::menu::Menu::default(handle)?;
-            let label = if cfg!(target_os = "macos") {
-                "Reveal Logs in Finder"
-            } else {
-                "Show Logs in Explorer"
-            };
-            if let Some(help_kind) = menu.get(tauri::menu::HELP_SUBMENU_ID) {
-                if let Some(help) = help_kind.as_submenu() {
-                    let item = tauri::menu::MenuItem::with_id(
-                        handle,
-                        "reveal_logs",
-                        label,
-                        true,
-                        None::<&str>,
-                    )?;
-                    help.append(&item)?;
-                }
-            }
-
-            // "Check for Updates…" belongs in the app submenu — items[0] on
-            // macOS, the "Lantern" menu — directly under About, which is
-            // where a Mac user looks for it. Index 1 is the slot right after
-            // About. Windows/Linux placement is deliberately out of scope for
-            // this pass; the launch auto-check still runs there.
-            //
-            // English at boot for the same reason as the item above.
-            #[cfg(target_os = "macos")]
-            if let Some(app_kind) = menu.items()?.first() {
-                if let Some(app_submenu) = app_kind.as_submenu() {
-                    let item = tauri::menu::MenuItem::with_id(
-                        handle,
-                        "check_for_updates",
-                        "Check for Updates…",
-                        true,
-                        None::<&str>,
-                    )?;
-                    app_submenu.insert(&item, 1)?;
-                }
-            }
-
-            Ok(menu)
-        })
-        .on_menu_event(|app, event| {
-            if event.id() == "reveal_logs" {
-                if let Err(e) = commands::app::reveal_logs(app.clone()) {
-                    log::warn!("menu: reveal_logs failed: {e}");
-                }
-            }
-            // The update UI lives in the main window, which on macOS may be
-            // hidden (red button hides rather than closes), so surface it
-            // before asking it to check — otherwise the click does nothing
-            // visible.
-            if event.id() == "check_for_updates" {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-                let _ = app.emit("menu:check-for-updates", ());
-            }
-        })
-}
-
-#[cfg(mobile)]
-fn install_menu(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
-    builder
+/// Use the normal ExitRequested path so every reader can save progress.
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -470,7 +386,7 @@ pub fn run() {
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_haptics::init());
 
-    let app = install_menu(builder)
+    let app = platform::menu::install(builder)
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Focused(true) = event {
                 // Another device may have changed an AI service meanwhile.
@@ -845,6 +761,7 @@ pub fn run() {
             commands::traffic_lights::read_traffic_lights,
             commands::traffic_lights::e2e_window_action,
             startup_failure::startup_failure,
+            quit_app,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             commands::library_backup::startup_restore_choose,
             #[cfg(not(any(target_os = "ios", target_os = "android")))]

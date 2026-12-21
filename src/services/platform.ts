@@ -68,6 +68,12 @@ export interface PlatformCapabilities {
    * persistence.
    */
   readonly hasWindow: boolean;
+  /** Ctrl+M needs a handler when the desktop has no application menu. */
+  readonly handlesMinimizeShortcut: boolean;
+  /** GTK 3 menu accelerators used to invoke WebKit editing commands directly. */
+  readonly needsEditHistoryShortcuts: boolean;
+  /** Windows formerly offered File → Exit alongside Close. */
+  readonly hasSettingsQuit: boolean;
   /**
    * The window chrome overlaps the content and the top strip has to be left
    * clear for it (macOS traffic lights). No consumer yet — the top strip is
@@ -236,6 +242,9 @@ const ABSENT: Capability = {
   isMobile: false,
   isIOS: false,
   hasWindow: false,
+  handlesMinimizeShortcut: false,
+  hasSettingsQuit: false,
+  needsEditHistoryShortcuts: false,
   hasTitleBarInset: false,
   hasSafeAreaInset: false,
   hasDragDrop: false,
@@ -290,10 +299,10 @@ const BY_PLATFORM: Record<PlatformId, Capability> = {
   macos: { ...DESKTOP, hasTitleBarInset: true, syncMethod: "icloud", syncChannels: ["icloud", "webdav"], hasKeychainSync: true },
   // iCloud sync is macOS ↔ iOS only (D-007). Windows syncs through a WebDAV
   // cloud drive (坚果云 or any WebDAV server; docs/impls/webdav-settings.md).
-  windows: { ...DESKTOP, syncMethod: "webdav", syncChannels: ["webdav"] },
+  windows: { ...DESKTOP, handlesMinimizeShortcut: true, hasSettingsQuit: true, syncMethod: "webdav", syncChannels: ["webdav"] },
   // Not a shipping target — `bundle.targets` is dmg/app/nsis. Reachable only
   // from a development run, and treated as a desktop for that purpose.
-  linux: DESKTOP,
+  linux: { ...DESKTOP, handlesMinimizeShortcut: true, needsEditHistoryShortcuts: true },
   // The app's own ubiquity container is reachable from the sandbox, and it is
   // the other half of the pair macOS syncs with (D-006, D-007).
   ios: {

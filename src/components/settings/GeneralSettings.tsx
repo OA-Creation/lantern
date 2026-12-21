@@ -26,10 +26,10 @@ import { isPaletteRowActivation } from "../command-palette/palette-model";
 import { runReset, type ResetDataSummary, type ResetStep } from "./reset-data";
 
 /**
- * 通用 — the app-shell layer only. Six flat rows, no sub-groups: interface
+ * 通用 — the app-shell layer only. Flat rows: interface
  * language leads (the escape hatch from a wrong language pick has to be the
  * very first thing on the very first section), then theme, display name,
- * auto-update, onboarding replay, and log access — then, set apart at the
+ * auto-update, onboarding replay, log access and (on Windows) Quit — then, set apart at the
  * very bottom, the 危险操作 zone with 重置全部数据.
  *
  * Everything that used to live here about *how Lantern explains English* —
@@ -252,6 +252,23 @@ export default function GeneralSettings({ settings, loading, save, showSavedToas
               }}
             >
               {t("settings.diagnostics.revealLogsButton")}
+            </Button>
+          )}
+        />
+      )}
+
+      {platform.hasSettingsQuit && (
+        <Row
+          title={t("settings.general.quit")}
+          control={(
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                void invoke("quit_app").catch(() => showSavedToast(t("readerSettings.scope.actionFailed")));
+              }}
+            >
+              {t("settings.general.quitButton")}
             </Button>
           )}
         />

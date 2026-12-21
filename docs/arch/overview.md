@@ -455,6 +455,8 @@ The Reader page embeds Foliate.js (EPUB) or PDF.js (PDF) in an iframe. Communica
 - **React → renderer:** navigate to CFI, apply theme, set font/size/margins.
 - **Renderer → React:** text selection (triggers lookup/translation popovers), page turn (triggers progress save), chapter change (updates TOC highlight).
 
+Only macOS installs the native application menu. Windows and Linux keep the reader header free of a second menu bar. The window manager handles Alt+F4. Editing shortcuts stay with the WebView. On GTK 3, Ctrl+Z and Ctrl+Y invoke Undo and Redo on the focused editing document, as the menu did. Both the shell and the focused book document route Ctrl+M to the current window through `services/window-shortcuts.ts`. Settings → General offers Reveal Logs on all desktops and Quit Lantern on Windows, where File → Exit used to close all windows. Quit goes through `ExitRequested` so readers can save progress. Settings → About shows the version and checks for updates.
+
 The reader normally lives in the main window as a route. A reader opened with "Open in new window" is an independent Tauri window. Closing the main window hides it on macOS (standard Mac convention); extra reader windows close normally. The main window reappears on dock icon click.
 
 ## 10. Build and release
