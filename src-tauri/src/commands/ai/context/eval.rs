@@ -673,6 +673,7 @@ fn assemble_learning_card_request(request: &EvalLearningCardRequest) -> Value {
             book_author: request.book_author.as_deref(),
             chapter: request.chapter.as_deref(),
             card_config: &request.card_config,
+            weave_replacements: None,
         },
         EVAL_NOW_MS,
     )

@@ -366,6 +366,7 @@ export default function LearningCardController({
         const response = await invoke<LearningCardResponse>("ai_learning_card", {
           text: interaction.text,
           context: interaction.context,
+          weaveReplacements: interaction.weaveReplacements ?? null,
           kind: interaction.kind,
           bookTitle: opened.bookTitle || null,
           bookAuthor: opened.bookAuthor || null,

@@ -1003,6 +1003,15 @@ fn learning_card_max_tokens(request: &LearningCardRequestShape) -> u32 {
 }
 
 /// What the reader's side sends for one card.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LearningCardReplacement {
+    pub english: String,
+    pub original: String,
+    pub kind: String,
+    pub selected: String,
+}
+
 pub(super) struct LearningCardInput<'a> {
     pub text: &'a str,
     pub context: Option<&'a str>,
@@ -1011,6 +1020,7 @@ pub(super) struct LearningCardInput<'a> {
     pub book_author: Option<&'a str>,
     pub chapter: Option<&'a str>,
     pub card_config: &'a str,
+    pub weave_replacements: Option<&'a [LearningCardReplacement]>,
 }
 
 /// The messages `ai_learning_card` sends, and the module shape its answer is
@@ -1063,10 +1073,13 @@ pub(super) fn assemble_learning_card(
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&memory);
     }
-    let user_payload = serde_json::json!({
+    let mut user_payload = serde_json::json!({
         "selectedText": input.text,
         "surroundingContext": input.context,
     });
+    if let Some(replacements) = input.weave_replacements.filter(|items| !items.is_empty()) {
+        user_payload["readingAssistContext"] = reading_assist_context(replacements).into();
+    }
     let messages = vec![
         ChatMessage {
             role: "system".to_string(),
@@ -1081,6 +1094,17 @@ pub(super) fn assemble_learning_card(
     Ok((messages, request))
 }
 
+fn reading_assist_context(replacements: &[LearningCardReplacement]) -> String {
+    let mut lines = vec!["Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.".to_string()];
+    lines.extend(replacements.iter().map(|item| {
+        format!(
+            "Replacement ({}): {}\nOriginal Chinese: {}\nSelected part: {}",
+            item.kind, item.english, item.original, item.selected
+        )
+    }));
+    lines.join("\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn ai_learning_card(
@@ -1091,6 +1115,7 @@ pub async fn ai_learning_card(
     book_author: Option<String>,
     chapter: Option<String>,
     card_config: String,
+    weave_replacements: Option<Vec<LearningCardReplacement>>,
     request_id: String,
     // The card's own retry button, not an automatic one. A hand-pressed retry
     // is the user saying "try anyway" — cooldowns become ordering hints for
@@ -1131,6 +1156,7 @@ pub async fn ai_learning_card(
             book_author: book_author.as_deref(),
             chapter: chapter.as_deref(),
             card_config: &card_config,
+            weave_replacements: weave_replacements.as_deref(),
         },
         crate::time::now_ms(),
     )?;
@@ -1847,6 +1873,56 @@ mod tests {
     }
 
     #[test]
+    fn learning_card_messages_include_reading_assist_source_only_for_replacements() {
+        let (_dir, db) = library_with_settings(&[]);
+        let replacement = LearningCardReplacement {
+            english: "notice".to_string(),
+            original: "注意到".to_string(),
+            kind: "word".to_string(),
+            selected: "notice".to_string(),
+        };
+        let (with_swap, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "notice",
+                context: Some("notice"),
+                kind: "word",
+                book_title: None,
+                book_author: None,
+                chapter: None,
+                card_config: "",
+                weave_replacements: Some(std::slice::from_ref(&replacement)),
+            },
+            0,
+        )
+        .unwrap();
+        assert!(with_swap[1]
+            .content
+            .contains("Lantern temporarily displays English learning replacements"));
+        assert!(with_swap[1]
+            .content
+            .contains("Do not infer the source edition, its wording or the translator's intent"));
+        assert!(with_swap[1].content.contains("Original Chinese: 注意到"));
+
+        let (without_swap, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "notice",
+                context: Some("notice"),
+                kind: "word",
+                book_title: None,
+                book_author: None,
+                chapter: None,
+                card_config: "",
+                weave_replacements: None,
+            },
+            0,
+        )
+        .unwrap();
+        assert!(!without_swap[1].content.contains("readingAssistContext"));
+    }
+
+    #[test]
     fn learning_card_injects_reader_profile_in_stable_prefix_ahead_of_book_and_memory() {
         let (_dir, db) = library_with_settings(&[
             ("language", "zh-CN"),
@@ -1893,6 +1969,7 @@ mod tests {
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1927,6 +2004,7 @@ mod tests {
                 book_author: Some("Another Author"),
                 chapter: Some("Chapter 9"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1946,6 +2024,7 @@ mod tests {
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1960,6 +2039,7 @@ mod tests {
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1981,6 +2061,7 @@ mod tests {
                     book_author: Some("Edgar Allan Poe"),
                     chapter: Some("Chapter 1"),
                     card_config: "",
+                    weave_replacements: None,
                 },
                 NOW_MS,
             )
@@ -2011,6 +2092,7 @@ mod tests {
             book_author: Some("Lantern"),
             chapter: Some("Chapter 1"),
             card_config: "",
+            weave_replacements: None,
         };
 
         let (empty_msgs, _) = assemble_learning_card(&db_empty, &input, 0).unwrap();
@@ -2055,6 +2137,7 @@ mod tests {
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             0,
         )
