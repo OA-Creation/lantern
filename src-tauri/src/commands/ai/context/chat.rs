@@ -747,11 +747,12 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
         .filter(|word| !word.is_empty())
     {
         Some(word) => {
-            let candidates = grounding::quotes::find_quotes(
+            let candidates = grounding::quotes::find_chat_quotes(
                 db,
                 word,
                 book_id.as_deref().unwrap_or_default(),
                 current_cfi.as_deref(),
+                spoiler_cutoff,
             )
             .unwrap_or_default();
             build_quote_block(&candidates)
@@ -1452,6 +1453,118 @@ mod tests {
         }
         drop(conn);
         (dir, db)
+    }
+
+    #[tokio::test]
+    async fn notice_examples_respect_the_live_discussion_and_each_other_books_position() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (book, position) in [
+                ("Here", "epubcfi(/6/8!/4/2:0)"),
+                ("Elsewhere", "epubcfi(/6/4!/4/2:0)"),
+                ("Broken", "bad"),
+            ] {
+                conn.execute(
+                    "INSERT INTO books (id,title,author,file_path,format,render_format,
+                         current_cfi,created_at,updated_at)
+                     VALUES (?1,?1,'','example.epub','epub','epub',?2,0,0)",
+                    params![book, position],
+                )
+                .unwrap();
+            }
+            for (book, index, section, text) in [
+                ("Here", 0, 1, "I notice a candle."),
+                (
+                    "Here",
+                    1,
+                    1,
+                    "The present paragraph. I notice a hidden door.",
+                ),
+                ("Here", 2, 1, "I notice the ending."),
+                ("Elsewhere", 0, 0, "I notice a lamp."),
+                ("Elsewhere", 1, 1, "I notice a secret."),
+                ("Broken", 0, 0, "I notice a mistake."),
+            ] {
+                conn.execute(
+                    "INSERT INTO book_chunks (id,book_id,chunk_index,section_index,text,snippet,
+                         token_estimate,created_at) VALUES (?1,?2,?3,?4,?5,?5,20,0)",
+                    params![format!("{book}-{index}"), book, index, section, text],
+                )
+                .unwrap();
+            }
+        }
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        for (guard, override_guard, viewport, focus) in [
+            (true, false, Some("The present paragraph."), true),
+            (true, false, None, true),
+            (true, false, None, false),
+            (false, false, None, true),
+            (true, true, None, true),
+        ] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO settings (key,value) VALUES ('ai_spoiler_guard',?1)",
+                    [guard.to_string()],
+                )
+                .unwrap();
+            let assembled = assemble_chat(
+                &db,
+                &env,
+                ChatEnvelope {
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: "Explain this.\n[Selected passage]\nnotice\n[/Selected passage]"
+                            .into(),
+                    }],
+                    book_id: Some("Here".into()),
+                    current_cfi: Some("epubcfi(/6/4!/4/2:0)".into()),
+                    viewport_text: viewport.map(str::to_owned),
+                    focus_word: focus.then(|| "notice".into()),
+                    spoiler_override: Some(override_guard),
+                    ..ChatEnvelope::default()
+                },
+            )
+            .await
+            .unwrap();
+            let prompt = assembled
+                .api_messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<String>();
+            assert_eq!(
+                assembled.result.spoiler_guard.active,
+                guard && !override_guard
+            );
+            assert_eq!(prompt.contains("I notice a lamp."), focus);
+            assert_eq!(
+                prompt.contains("(from: Elsewhere) — Lantern automatic example"),
+                focus
+            );
+            assert!(
+                !prompt.contains("I notice a secret.") && !prompt.contains("I notice a mistake.")
+            );
+            assert!(!prompt.contains("already read") && !prompt.contains("user highlighted"));
+            if guard && !override_guard {
+                assert_eq!(prompt.contains("I notice a candle."), viewport.is_some());
+                assert!(
+                    !prompt.contains("I notice a hidden door.")
+                        && !prompt.contains("I notice the ending.")
+                );
+                assert!(assembled.result.quotes.iter().all(|q| q.section_index == 0
+                    || (q.book_id == "Here" && q.text == "I notice a candle.")));
+            }
+            if focus {
+                assert!(prompt
+                    .contains("Never say the reader supplied, read or marked these examples."));
+                assert!(prompt.contains("only when explicitly identified as such"));
+            } else {
+                assert!(assembled.result.quotes.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

@@ -22,13 +22,9 @@
 //!   [`super::segment::is_cjk`] — the same functions the index itself is
 //!   built with, so a form's tokens and its sentence-level substring check
 //!   both classify CJK the same way the index does.
-//! - **"Already read" boundary**: [`super::spoiler::cutoff_for_position`]
-//!   (plus its `parse_text_offset`/`parse_spine_section` helpers, reused to
-//!   detect a live position this module cannot trust) — the exact function
-//!   `ai_spoiler_guard` uses to turn a render format and a saved position
-//!   into a [`super::retrieve::SpoilerCutoff`]. See `find_quotes` below for
-//!   why this module calls the pure boundary function directly rather than
-//!   `spoiler::resolve_cutoff`.
+//! - **Reading boundary**: validate each book's saved position before applying
+//!   a cutoff. Other books contribute only complete earlier sections or text
+//!   chunks. Chat can also narrow its own book to a live viewport prefix.
 //! - **Sentence splitting**: [`super::chunk::sentence_split`] — the same
 //!   CJK-aware sentence boundaries used when chunks are first built.
 //!
@@ -72,7 +68,9 @@ use serde::{Deserialize, Serialize};
 
 use super::retrieve::SpoilerCutoff;
 use super::segment::{is_cjk, segment_for_fts, SegmentMode};
-use super::spoiler::{cutoff_for_position, parse_spine_section, parse_text_offset};
+#[cfg(test)]
+use super::spoiler::cutoff_for_position;
+use super::spoiler::{parse_spine_section, parse_text_offset};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
@@ -181,16 +179,97 @@ fn book_has_progress(current_cfi: Option<&str>) -> bool {
     current_cfi.is_some_and(|value| !value.trim().is_empty())
 }
 
-/// Whether `value` parses as a position for `render_format`, using the same
-/// parsers `cutoff_for_position` itself uses internally. `cutoff_for_position`
-/// never reports a parse failure — an unparseable value silently becomes
-/// cutoff zero — so this exists purely to let a caller decide *whether* to
-/// trust a value before handing it to that function.
-fn position_parses(render_format: &str, value: &str) -> bool {
-    if render_format == "text" {
-        parse_text_offset(value).is_some()
-    } else {
-        parse_spine_section(value).is_some()
+/// Accept Foliate's bare spine step or its point/range paths. The shared
+/// section parser deliberately stops at the first non-digit, so by itself
+/// it would accept a truncated CFI or an arbitrary suffix as a position.
+fn valid_cfi_path(value: &str) -> bool {
+    let Some(path) = value
+        .strip_prefix("epubcfi(/6/")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let mut tail = path.trim_start_matches(|c: char| c.is_ascii_digit());
+    if let Some(id) = tail.strip_prefix('[') {
+        let Some((_, rest)) = id.split_once(']') else {
+            return false;
+        };
+        tail = rest;
+    }
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(mut tail) = tail.strip_prefix('!') else {
+        return false;
+    };
+    if !tail.starts_with('/') {
+        return false;
+    }
+    let mut commas = 0;
+    while !tail.is_empty() {
+        if let Some(id) = tail.strip_prefix('[') {
+            let Some((_, rest)) = id.split_once(']') else {
+                return false;
+            };
+            tail = rest;
+            continue;
+        }
+        if let Some(rest) = tail.strip_prefix(',') {
+            commas += 1;
+            tail = rest;
+        }
+        let Some(number) = tail.strip_prefix(['/', ':']) else {
+            return false;
+        };
+        tail = number.trim_start_matches(|c: char| c.is_ascii_digit());
+        if tail.len() == number.len() {
+            return false;
+        }
+    }
+    commas == 0 || commas == 2
+}
+
+/// Unlike the general spoiler cutoff, a missing or corrupt position must
+/// never grant access to section zero. PDF sections are zero-based pages.
+fn quote_cutoff(format: &str, position: Option<&str>, pages: Option<i64>) -> Option<SpoilerCutoff> {
+    let value = position?.trim();
+    match format {
+        "text" => {
+            let start = parse_text_offset(value)?;
+            if let Some(range) = value.strip_prefix("textloc:v2:") {
+                let (_, end) = range.split_once(':')?;
+                if end.parse::<i64>().ok()? < start {
+                    return None;
+                }
+            }
+            (start >= 0).then_some(SpoilerCutoff::Character(start))
+        }
+        "epub" | "pdf" => {
+            let section = parse_spine_section(value)?;
+            if !valid_cfi_path(value) {
+                return None;
+            }
+            if pages.is_some_and(|count| section >= count) || (format == "pdf" && pages.is_none()) {
+                return None;
+            }
+            Some(SpoilerCutoff::Section(section))
+        }
+        _ => None,
+    }
+}
+
+/// A position inside a section or chunk gives no evidence about its tail.
+fn before_boundary(cutoff: SpoilerCutoff) -> SpoilerCutoff {
+    match cutoff {
+        SpoilerCutoff::Section(section) => SpoilerCutoff::Section(section.saturating_sub(1)),
+        SpoilerCutoff::SectionPrefix {
+            section,
+            chunk_index,
+        } => SpoilerCutoff::SectionPrefix {
+            section,
+            chunk_index: chunk_index.saturating_sub(1),
+        },
+        offset => offset,
     }
 }
 
@@ -328,31 +407,26 @@ fn contains_form(sentence_lower: &str, form_lower: &str) -> bool {
 /// caller merges in the current book's scope and sorts once.
 fn candidate_books(conn: &rusqlite::Connection) -> AppResult<Vec<BookScope>> {
     let mut statement = conn.prepare(
-        "SELECT id, title, COALESCE(render_format, format) AS render_format, current_cfi, updated_at FROM books",
+        "SELECT id, title, COALESCE(render_format, format) AS render_format, current_cfi, pages, updated_at FROM books",
     )?;
-    let rows: Vec<(String, String, String, Option<String>, i64)> = statement
-        .query_map([], |row| {
-            Ok((
-                row.get("id")?,
-                row.get("title")?,
-                row.get("render_format")?,
-                row.get("current_cfi")?,
-                row.get("updated_at")?,
-            ))
-        })?
-        .collect::<Result<_, _>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, _, _, current_cfi, _)| book_has_progress(current_cfi.as_deref()))
-        .map(
-            |(book_id, title, render_format, current_cfi, updated_at)| BookScope {
-                cutoff: cutoff_for_position(&render_format, current_cfi.as_deref()),
-                book_id,
-                title,
-                updated_at,
-            },
-        )
-        .collect())
+    let mut rows = statement.query([])?;
+    let mut books = Vec::new();
+    while let Some(row) = rows.next()? {
+        let position: Option<String> = row.get("current_cfi")?;
+        if !book_has_progress(position.as_deref()) {
+            continue;
+        }
+        let format: String = row.get("render_format")?;
+        if let Some(cutoff) = quote_cutoff(&format, position.as_deref(), row.get("pages")?) {
+            books.push(BookScope {
+                book_id: row.get("id")?,
+                title: row.get("title")?,
+                cutoff: before_boundary(cutoff),
+                updated_at: row.get("updated_at")?,
+            });
+        }
+    }
+    Ok(books)
 }
 
 /// The `books` columns this module reads, for one book, regardless of whether
@@ -361,18 +435,20 @@ struct BookRow {
     title: String,
     render_format: String,
     current_cfi: Option<String>,
+    pages: Option<i64>,
     updated_at: i64,
 }
 
 fn book_row(conn: &rusqlite::Connection, book_id: &str) -> AppResult<Option<BookRow>> {
     conn.query_row(
-        "SELECT title, COALESCE(render_format, format) AS render_format, current_cfi, updated_at FROM books WHERE id = ?1",
+        "SELECT title, COALESCE(render_format, format) AS render_format, current_cfi, pages, updated_at FROM books WHERE id = ?1",
         params![book_id],
         |row| {
             Ok(BookRow {
                 title: row.get("title")?,
                 render_format: row.get("render_format")?,
                 current_cfi: row.get("current_cfi")?,
+                pages: row.get("pages")?,
                 updated_at: row.get("updated_at")?,
             })
         },
@@ -401,23 +477,21 @@ fn current_book_scope(
         title,
         render_format,
         current_cfi,
+        pages,
         updated_at,
     }) = book_row(conn, book_id)?
     else {
         return Ok(None);
     };
-    let live = current_position
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .filter(|value| position_parses(&render_format, value));
-    let position = live.or(current_cfi.as_deref());
-    if !book_has_progress(position) {
+    let Some(cutoff) = quote_cutoff(&render_format, current_position, pages)
+        .or_else(|| quote_cutoff(&render_format, current_cfi.as_deref(), pages))
+    else {
         return Ok(None);
-    }
+    };
     Ok(Some(BookScope {
         book_id: book_id.to_string(),
         title,
-        cutoff: cutoff_for_position(&render_format, position),
+        cutoff,
         updated_at,
     }))
 }
@@ -430,6 +504,7 @@ struct GlobalHit {
     book_id: String,
     section_href: Option<String>,
     chunk_char_start: Option<i64>,
+    chunk_index: i64,
     section_index: i64,
     char_end: Option<i64>,
     text: String,
@@ -471,8 +546,9 @@ fn matching_chunks_all_books(
         // and the two UNINDEXED identifier columns at 0.0.
         "SELECT book_chunks.book_id, book_chunks.section_href, book_chunks.char_start,
                 book_chunks.section_index, book_chunks.char_end, book_chunks.text,
+                book_chunks.chunk_index,
                 CASE WHEN ?2 THEN (SELECT source_sha256 FROM book_index_state
-                    WHERE book_id = book_chunks.book_id AND status = 'ready') END
+                    WHERE book_id = book_chunks.book_id AND status = 'ready') END AS indexed_hash
          FROM book_chunks_fts
          JOIN book_chunks ON book_chunks.id = book_chunks_fts.chunk_id
            AND book_chunks.book_id = book_chunks_fts.book_id
@@ -494,7 +570,8 @@ fn matching_chunks_all_books(
         }
         *count += 1;
         hits.push(GlobalHit {
-            indexed_hash: row.get(6)?,
+            indexed_hash: row.get("indexed_hash")?,
+            chunk_index: row.get("chunk_index")?,
             book_id,
             section_href: row.get("section_href")?,
             chunk_char_start: row.get("char_start")?,
@@ -603,31 +680,26 @@ fn allocate_quota(per_book: &[Vec<QuoteCandidate>]) -> Vec<QuoteCandidate> {
     selected
 }
 
-/// Find verbatim sentences containing `word` (or one of its known forms)
-/// from portions of the library the reader has already read.
-///
-/// `current_position` is the reader's live position in `current_book_id`,
-/// when the caller has one handy — not necessarily what `books.current_cfi`
-/// has persisted yet, so a valid one is used directly for that one book's
-/// cutoff rather than read back from the database. When it is absent,
-/// blank, or fails to parse for the book's render format, `current_book_id`
-/// falls back to its own persisted `current_cfi` — the same source every
-/// other book uses. Every other book's boundary always comes from its own
-/// last-saved `current_cfi`; a book with no position anywhere is excluded
-/// entirely.
-///
-/// Deliberately calls `spoiler::cutoff_for_position` — the pure boundary
-/// computation — rather than `spoiler::resolve_cutoff`, which additionally
-/// folds in the `ai_spoiler_guard` on/off setting. That setting governs
-/// what chat is willing to *say*; it has no bearing on what this module is
-/// willing to *quote*. A reader who has turned spoiler guard off for chat
-/// has not asked for search results that can spoil ahead of their own
-/// reading position, so this module always enforces the boundary.
+/// Exercise the base position limits without an additional discussion cutoff.
+#[cfg(test)]
 pub fn find_quotes(
     db: &Db,
     word: &str,
     current_book_id: &str,
     current_position: Option<&str>,
+) -> AppResult<Vec<QuoteCandidate>> {
+    find_chat_quotes(db, word, current_book_id, current_position, None)
+}
+
+/// Apply the discussion's additional boundary before extracting sentences,
+/// including their anchors, and before allocating the per-book quota.
+/// A whole-book override never lifts the position limit on other books.
+pub fn find_chat_quotes(
+    db: &Db,
+    word: &str,
+    current_book_id: &str,
+    current_position: Option<&str>,
+    chat_cutoff: Option<SpoilerCutoff>,
 ) -> AppResult<Vec<QuoteCandidate>> {
     super::index::ensure_fts_current_for_db(db)?;
 
@@ -674,12 +746,14 @@ pub fn find_quotes(
                     continue;
                 }
             }
-            // No `.take(MAX_CANDIDATE_CHUNKS_PER_BOOK)` needed here — the SQL
-            // query already capped each book to that many rows via its own
-            // `book_rank` partition, before cutoff filtering ever runs.
+            let discussion = chat_cutoff
+                .filter(|_| book.book_id == current_book_id)
+                .map(before_boundary);
             for hit in book_hits.iter().filter(|hit| {
-                book.cutoff
-                    .allows_complete_chunk(hit.section_index, hit.char_end)
+                let allowed = |limit: SpoilerCutoff| {
+                    limit.allows_complete_chunk_at(hit.section_index, hit.chunk_index, hit.char_end)
+                };
+                allowed(book.cutoff) && discussion.is_none_or(allowed)
             }) {
                 for sentence in sentences_containing(&hit.text, &forms) {
                     if seen.insert(sentence.text.clone()) {
@@ -961,6 +1035,92 @@ mod tests {
     }
 
     // -- end-to-end wiring ----------------------------------------------
+
+    #[test]
+    fn quote_positions_require_a_known_format_and_a_valid_boundary() {
+        for (format, value, pages) in [
+            ("epub", None, None),
+            ("epub", Some("  "), None),
+            ("epub", Some("not a CFI"), None),
+            ("epub", Some("epubcfi(/6/3!/4)"), None),
+            ("epub", Some("epubcfi(/6/8garbage)"), None),
+            ("epub", Some("epubcfi(/6/8/2)"), None),
+            ("epub", Some("epubcfi(/6/8!/4bogus)"), None),
+            ("epub", Some("epubcfi(/6/8!/4"), None),
+            ("epub", Some("epubcfi(/6/8)"), Some(3)),
+            ("text", Some("textloc:v2:30:20"), None),
+            ("text", Some("textloc:v2:30:bad"), None),
+            ("text", Some("textloc:-1"), None),
+            ("pdf", Some("epubcfi(/6/4)"), None),
+            ("pdf", Some("epubcfi(/6/4)"), Some(1)),
+            ("pdf", Some("textloc:120"), Some(3)),
+            ("other", Some("epubcfi(/6/8)"), Some(5)),
+        ] {
+            assert_eq!(
+                quote_cutoff(format, value, pages),
+                None,
+                "{format} {value:?}"
+            );
+        }
+        assert_eq!(
+            quote_cutoff("epub", Some("epubcfi(/6/8[ch4]!/4/2,/1:0,/3:8)"), None),
+            Some(SpoilerCutoff::Section(3))
+        );
+        assert_eq!(
+            quote_cutoff("text", Some("textloc:120"), None),
+            Some(SpoilerCutoff::Character(120))
+        );
+    }
+
+    #[test]
+    fn other_books_contribute_only_prior_sections_pages_and_complete_text_blocks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (book, format, cfi) in [
+                ("novel", "epub", Some("epubcfi(/6/4!/4/2/1:0)")),
+                ("paper", "pdf", Some("epubcfi(/6/4)")),
+                ("story", "text", Some("textloc:v2:50:100")),
+                ("broken", "epub", Some("bad")),
+                ("unopened", "epub", None),
+            ] {
+                conn.execute(
+                    "INSERT INTO books (id,title,author,file_path,format,render_format,
+                         pages,current_cfi,created_at,updated_at)
+                     VALUES (?1,?1,'','example',?2,?2,3,?3,0,0)",
+                    params![book, format, cfi],
+                )
+                .unwrap();
+                for (section, end, text) in [
+                    (0, 50, "Start. I notice a lamp. End."),
+                    (1, 51, "I notice a secret."),
+                    (2, 101, "I notice another secret."),
+                ] {
+                    conn.execute(
+                        "INSERT INTO book_chunks (id,book_id,chunk_index,section_index,char_start,
+                             char_end,text,snippet,token_estimate,created_at)
+                         VALUES (?1,?2,?3,?3,0,?4,?5,?5,15,0)",
+                        params![format!("{book}-{section}"), book, section, end, text],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let examples = find_chat_quotes(&db, "notice", "absent", None, None).unwrap();
+        assert_eq!(
+            examples
+                .iter()
+                .map(|q| q.book_id.as_str())
+                .collect::<Vec<_>>(),
+            ["novel", "paper", "story"]
+        );
+        for example in examples {
+            assert_eq!(example.text, "I notice a lamp.");
+            assert_eq!(example.prefix, "Start.");
+            assert_eq!(example.suffix, "End.");
+        }
+    }
 
     #[test]
     fn finds_quotes_by_form_orders_books_by_recency_and_respects_each_cutoff() {
