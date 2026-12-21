@@ -7,7 +7,7 @@ import { ContinuousReadAloudController } from "../src/components/continuous-read
 import { planSources } from "../src/components/speech/routing.ts";
 import type { createContinuousSpeechPlayer } from "../src/components/speech/continuous-player.ts";
 import type { planSpeechPlayback } from "../src/hooks/useSpeech.ts";
-import type { cancelSpeech, speak } from "../src/components/speech/player.ts";
+import type { cancelSpeech, speak, playerState, subscribeToPlayer, playbackGeneration } from "../src/components/speech/player.ts";
 
 const selected = { speech_source: "custom", tts_protocol: "mimo", tts_mimo_consent: MIMO_CONSENT };
 const mimo = parseSpeechSettings(selected, true);
@@ -37,7 +37,7 @@ const bundle = await build({
     contents: `
       export { createContinuousSpeechPlayer } from "./src/components/speech/continuous-player";
       export { planSpeechPlayback } from "./src/hooks/useSpeech";
-      export { speak, cancelSpeech } from "./src/components/speech/player";
+      export { speak, cancelSpeech, playerState, subscribeToPlayer, playbackGeneration } from "./src/components/speech/player";
     `,
     resolveDir: process.cwd(),
   },
@@ -75,7 +75,7 @@ function host(settings: SpeechSettings, failures: (string | Promise<string>)[] =
     module, exports: module.exports, require: (name: string) => modules[name],
     Blob, URL, setTimeout, clearTimeout,
     window: { speechSynthesis: {
-      getVoices: () => [], cancel() {}, resume() {},
+      getVoices: () => [], cancel() {}, resume() {}, pause() {},
       speak(utterance: { lang: string; onend: () => void }) {
         voices.push(utterance.lang);
         if (media !== "hold") utterance.onend();
@@ -98,6 +98,8 @@ function host(settings: SpeechSettings, failures: (string | Promise<string>)[] =
   const api = module.exports as {
     planSpeechPlayback: typeof planSpeechPlayback; createContinuousSpeechPlayer: typeof createContinuousSpeechPlayer;
     speak: typeof speak; cancelSpeech: typeof cancelSpeech;
+    playerState: typeof playerState; subscribeToPlayer: typeof subscribeToPlayer;
+    playbackGeneration: typeof playbackGeneration;
   };
   return { ...api, protocols, warnings, voices, clips };
 }
@@ -234,3 +236,43 @@ test("stopped, replaced and skipped requests never issue a late warning", async 
     c.stop();
   }
 });
+
+for (const result of ["success", "failure"]) {
+  test(`resuming a held voice then stopping discards a late MiMo word ${result}`, async () => {
+    let release!: (value: string) => void;
+    const pending = new Promise<string>((resolve) => { release = resolve; });
+    const h = host(mimo, [pending], "hold");
+    const c = new ContinuousReadAloudController({
+      first: async () => ({ id: "one", text: "Bonjour.", language: "fr" }),
+      next: async () => null,
+      previous: async () => null,
+      reveal: async () => {},
+    }, h.createContinuousSpeechPlayer("book"));
+    const unsubscribe = h.subscribeToPlayer((state) => {
+      if (state.paused?.ownerId === "book") c.syncPlayerPaused();
+      else if (state.ownerId === "book" && state.status === "playing") c.syncPlayerPlaying();
+    });
+    void c.start();
+    await tick();
+    assert.deepEqual(h.voices, ["fr"]);
+    void h.speak("word", async () => h.planSpeechPlayback("word", "word", mimo));
+    await tick();
+    assert.deepEqual(h.protocols, ["mimo"]);
+    assert.equal(c.snapshot().status, "paused");
+    const word = h.playbackGeneration();
+    c.resume();
+    assert.equal(h.playerState().ownerId, "book");
+    assert.equal(c.snapshot().status, "playing");
+    const resumed = h.playbackGeneration();
+    c.stop();
+    release(result === "failure" ? "SPEECH_MIMO_AUTH" : "");
+    await tick();
+    assert.deepEqual(h.warnings, []);
+    assert.deepEqual(h.clips, []);
+    assert.deepEqual(h.voices, ["fr"]);
+    assert.equal(h.playerState().status, "idle");
+    assert.equal(c.snapshot().status, "idle");
+    assert.ok(word < resumed && resumed < h.playbackGeneration());
+    unsubscribe();
+  });
+}

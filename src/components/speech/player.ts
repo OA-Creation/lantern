@@ -73,8 +73,8 @@ let errorTimer: ReturnType<typeof setTimeout> | null = null;
  * resuming costs no round trip and no second charge on a metered provider.
  */
 interface Run {
-  /** The generation that owns this run; it is stale once `generation` moves on. */
-  token: number;
+  /** Give the queue still awaiting a held utterance a fresh generation. */
+  reactivate: () => void;
   ownerId: string;
   detached: boolean;
   steps: PlaybackStep[];
@@ -248,10 +248,8 @@ export function resumeSpeech() {
 
   if (run.held) {
     run.held = false;
-    // Its queue loop never left the await, so restoring the token it was started
-    // with is what makes that loop live again — no other run shares it.
     stopForeground(true);
-    generation = run.token;
+    run.reactivate();
     active = run;
     publish({ status: "playing", ownerId: run.ownerId, detached: run.detached });
     if (hasSynthesizer()) window.speechSynthesis.resume();
@@ -434,7 +432,7 @@ async function runQueue(token: number, seed: QueueSeed): Promise<void> {
     if (!ahead && steps[index + 1] && steps[index + 1].prefetch !== false) ahead = steps[index + 1]();
 
     const run: Run = {
-      token,
+      reactivate: () => { token = ++generation; },
       ownerId,
       detached,
       steps,
