@@ -49,6 +49,7 @@ pub(in crate::commands::ai) struct ChatEnvelope {
     pub current_cfi: Option<String>,
     pub viewport_text: Option<String>,
     pub viewport_assist: Option<ViewportAssist>,
+    pub viewport_before: Option<String>,
     pub focus_word: Option<String>,
 }
 
@@ -147,6 +148,7 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
         current_cfi,
         viewport_text,
         viewport_assist,
+        viewport_before,
         focus_word,
     } = envelope;
     let mut alias_disclosure: Option<AliasDisclosurePayload> = None;
@@ -380,7 +382,9 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                 db,
                 book_id,
                 current_cfi.as_deref(),
+                current_section_index,
                 original,
+                viewport_before.as_deref(),
                 spoiler_override.unwrap_or(false),
             )?;
             (
@@ -1589,6 +1593,208 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn review_epub_chunk(body: &str) -> grounding::chunk::ChunkDraft {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review.epub");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, contents) in [
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            (
+                "book.opf",
+                r#"<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0" unique-identifier="id"><metadata><dc:identifier id="id">review</dc:identifier><dc:title>Test</dc:title></metadata><manifest><item id="c" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#,
+            ),
+            (
+                "chapter.xhtml",
+                &format!("<html><body>{body}</body></html>"),
+            ),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let mut chunks =
+            grounding::chunk::chunk_sections(grounding::extract::extract_epub(&path).unwrap());
+        assert_eq!(chunks.len(), 1);
+        chunks.remove(0)
+    }
+
+    #[tokio::test]
+    async fn discussion_rechecks_index_gaps_headings_and_positions_after_reopen() {
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        let here = "epubcfi(/6/4!/4/2:0)";
+        for (body, before, position, expect_source) in [
+            (
+                "<div>dance</div><p>SECRETBEFORE</p><p>dance</p><p>SECRETEND</p>",
+                Some(""),
+                here,
+                true,
+            ),
+            (
+                "<div>dance</div><p>SECRETBEFORE</p><p>dance</p>",
+                None,
+                here,
+                true,
+            ),
+            (
+                "<p>dance</p><p>SECRETBEFORE</p><p>dance</p><p>SECRETEND</p>",
+                Some(""),
+                here,
+                true,
+            ),
+            (
+                "<p>dance</p><h2>SECRETHEADING</h2><p>SECRETEND</p>",
+                Some(""),
+                here,
+                true,
+            ),
+            (
+                "<p>Earlier</p><p>dance</p><p>SECRETEND</p>",
+                Some("Earlier"),
+                here,
+                true,
+            ),
+            ("<p>dance!!!</p>", Some(""), here, true),
+            ("", None, "epubcfi(/6/98garbage", false),
+            ("", None, "epubcfi(/6/98)", false),
+            ("", None, "epubcfi(/6/6)", false),
+            ("", None, "epubcfi(/6/4!/4/2,/1:10,/1:2)", false),
+            ("", None, "textloc:v2:64:99999:bad", false),
+            ("", None, "textloc:v2:64:91", false),
+            ("", None, "textloc:v2:94:100", false),
+            ("", None, "textloc:v2:90:64", false),
+            ("", None, "textloc:v2:+64:90", false),
+            ("", None, "textloc:v2:64:69", false),
+            ("", None, "textloc:v2:64:90", true),
+        ] {
+            let (dir, db) = seed_indexed_chat_book();
+            let text_book = position.starts_with("textloc:");
+            let format = if text_book { "text" } else { "epub" };
+            let chunk = review_epub_chunk(if body.is_empty() {
+                "<p>dance SECRETEND</p>"
+            } else {
+                body
+            });
+            if body.starts_with("<div>") {
+                assert!(chunk.text.starts_with("SECRETBEFORE"));
+            }
+            if body.contains("<h2>") {
+                assert_eq!(chunk.section_title.as_deref(), Some("SECRETHEADING"));
+            }
+            {
+                let conn = db.conn.lock().unwrap();
+                conn.execute_batch(
+                    "UPDATE settings SET value='true' WHERE key='ai_spoiler_guard';
+                    UPDATE settings SET value='false' WHERE key='ai_vector_retrieval';",
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE books SET render_format=?1,pages=3,current_cfi=?2 WHERE id='b1'",
+                    params![format, position],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE book_chunks SET text=?1,snippet=?2,section_title=?3,token_estimate=?4,
+                    char_start=?5,char_end=?6 WHERE id='c2'",
+                    params![
+                        chunk.text,
+                        chunk.snippet,
+                        chunk.section_title,
+                        chunk.token_estimate,
+                        text_book.then_some(64),
+                        text_book.then_some(90)
+                    ],
+                )
+                .unwrap();
+                if position == "textloc:v2:94:100" {
+                    conn.execute("INSERT INTO book_chunks (id,book_id,chunk_index,section_index,text,snippet,
+                        char_start,char_end,token_estimate,created_at) VALUES ('c3','b1',3,2,'SECRET','SECRET',94,100,2,0)",[]).unwrap();
+                }
+            }
+            drop(db);
+            for (scope, threshold) in [("section", 10), ("book", 10), ("book", 30000)] {
+                let mut request = ChatEnvelope {
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: "Explain the dance.".into(),
+                    }],
+                    current_section_index: Some(1),
+                    book_id: Some("b1".into()),
+                    current_cfi: Some(position.into()),
+                    scope_override: Some(scope.into()),
+                    viewport_text: Some("dance".into()),
+                    viewport_before: before.map(str::to_owned),
+                    ..ChatEnvelope::default()
+                };
+                for reload in [false, true] {
+                    let db = Db::init(dir.path()).unwrap();
+                    db.conn
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE settings SET value=?1 WHERE key='ai_full_text_threshold'",
+                            [threshold.to_string()],
+                        )
+                        .unwrap();
+                    let turn = assemble_chat(&db, &env, request.clone()).await.unwrap();
+                    let system = turn
+                        .api_messages
+                        .iter()
+                        .filter(|m| m.role.starts_with("system"))
+                        .map(|m| m.content.as_str())
+                        .collect::<String>();
+                    let source = turn.result.sources.iter().find(|s| s.section_index == 1);
+                    assert_eq!(
+                        source.is_some(),
+                        expect_source,
+                        "{position} {body} {scope} {threshold} {reload}: {system}"
+                    );
+                    if !(text_book && expect_source) {
+                        assert!(!system.contains("SECRET"), "{position} {body} {system}");
+                        assert!(turn
+                            .result
+                            .sources
+                            .iter()
+                            .all(|s| !s.snippet.contains("SECRET")
+                                && s.section_title.as_deref() != Some("SECRETHEADING")));
+                    }
+                    if expect_source {
+                        assert!(
+                            system.contains("dance") && source.unwrap().snippet.contains("dance")
+                        );
+                    }
+                    if before == Some("Earlier") {
+                        assert!(system.contains("Earlier"));
+                    }
+                    if scope == "section" && body.contains("!!!") {
+                        let coverage = turn.result.section_context.unwrap();
+                        assert_eq!(coverage.total_tokens, coverage.visible_tokens);
+                        assert_eq!(coverage.coverage, "partial_reading_protection");
+                    }
+                    request.current_cfi = None;
+                    request.previous_route = Some(turn.result.route);
+                    request.previous_section_index = turn.result.section_index;
+                    request.previous_source_hash = turn.result.source_hash;
+                    request.messages.extend([
+                        ChatMessage {
+                            role: "assistant".into(),
+                            content: "A dance.".into(),
+                        },
+                        ChatMessage {
+                            role: "user".into(),
+                            content: "Explain the dance again.".into(),
+                        },
+                    ]);
+                }
+            }
+        }
     }
 
     #[tokio::test]

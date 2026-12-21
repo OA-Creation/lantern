@@ -663,6 +663,7 @@ pub(crate) fn retrieve_section_evidence(
     let total_tokens = all_chunks.iter().fold(0usize, |total, chunk| {
         total.saturating_add(chunk.token_estimate)
     });
+    let mut clipped = false;
     let chunks = all_chunks
         .into_iter()
         // Character cutoffs require a complete chunk. Passing a chunk that
@@ -681,7 +682,12 @@ pub(crate) fn retrieve_section_evidence(
                 )
             })
         })
-        .filter_map(|mut chunk| prefix.is_none_or(|p| p.clip(&mut chunk)).then_some(chunk))
+        .filter_map(|mut chunk| {
+            let length = chunk.text.len();
+            let keep = prefix.is_none_or(|p| p.clip(&mut chunk));
+            clipped |= length != chunk.text.len();
+            keep.then_some(chunk)
+        })
         .collect::<Vec<_>>();
 
     let visible_chunks = chunks.len();
@@ -717,7 +723,7 @@ pub(crate) fn retrieve_section_evidence(
         selected_chunks,
         selected_tokens,
         truncated: selected_chunks < visible_chunks || selected_tokens < visible_tokens,
-        spoiler_limited: visible_chunks < total_chunks || visible_tokens < total_tokens,
+        spoiler_limited: clipped || visible_chunks < total_chunks || visible_tokens < total_tokens,
     })
 }
 

@@ -262,7 +262,7 @@ fn quote_cutoff(format: &str, position: Option<&str>, pages: Option<i64>) -> Opt
 
 /// Check both ends of a TXT range against the index, but only include
 /// complete chunks up to its start. PDF sections are zero-based pages.
-fn quote_cutoff_within(
+pub(super) fn quote_cutoff_within(
     format: &str,
     position: Option<&str>,
     pages: Option<i64>,

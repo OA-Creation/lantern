@@ -1856,6 +1856,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
           currentCfi: bookContext?.currentCfi ?? null,
           viewportText,
           viewportAssist: viewport?.assist ?? null,
+          viewportBefore: viewport?.before ?? null,
           chatId: currentChatId,
           replaceMessageId: continuing ? null : targetAssistant?.dbId ?? null,
           continueMessageId: continuing ? targetAssistant?.dbId ?? null : null,

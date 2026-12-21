@@ -581,13 +581,17 @@ pub fn resolve_cutoff(db: &Db, book_id: &str) -> AppResult<SpoilerResolution> {
 pub(crate) struct EvidencePrefix {
     section: i64,
     starts: std::collections::BTreeMap<i64, usize>,
+    first_safe_byte: usize,
     text: String,
 }
 
 impl EvidencePrefix {
-    fn locate(section: i64, chunks: Vec<(i64, String)>, viewport: &str) -> Option<Self> {
-        // Match the entire screen, taking the earliest occurrence. Fuzzy
-        // matches and partial anchors cannot establish a safe byte boundary.
+    fn locate(
+        section: i64,
+        chunks: Vec<(i64, String)>,
+        viewport: &str,
+        before: Option<&str>,
+    ) -> Option<Self> {
         let compact = |text: &str| {
             text.chars()
                 .filter(|c| !c.is_whitespace())
@@ -607,16 +611,34 @@ impl EvidencePrefix {
             text.push_str(&chunk);
         }
         let normalized = compact(&text);
-        let end = normalized.find(&needle)? + needle.len();
-        let (offset, last) = text
+        // An earlier occurrence may be absent from the index. Without a
+        // matching DOM prefix, only the displayed passage itself is safe.
+        let verified = before.map(compact).filter(|prefix| {
+            normalized
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with(&needle))
+        });
+        let start = match &verified {
+            Some(prefix) => prefix.len(),
+            None => normalized.find(&needle)?,
+        };
+        let mut chars = text
             .char_indices()
             .filter(|(_, c)| !c.is_whitespace())
-            .nth(normalized[..end].chars().count() - 1)?;
+            .skip(normalized[..start].chars().count())
+            .peekable();
+        let first_safe_byte = if verified.is_some() {
+            0
+        } else {
+            chars.peek()?.0
+        };
+        let (offset, last) = chars.nth(needle.chars().count() - 1)?;
         text.truncate(offset + last.len_utf8());
         starts.retain(|_, start| *start < text.len());
         Some(Self {
             section,
             starts,
+            first_safe_byte,
             text,
         })
     }
@@ -634,10 +656,17 @@ impl EvidencePrefix {
         if !chunk.text.starts_with(safe) && !safe.starts_with(&chunk.text) {
             return false;
         }
-        if chunk.text.len() > safe.len() {
+        let skip = self.first_safe_byte.saturating_sub(*start);
+        if skip >= chunk.text.len() {
+            return false;
+        }
+        if skip > 0 || chunk.text.len() > safe.len() {
             chunk.text.truncate(safe.len());
+            chunk.text.drain(..skip);
             chunk.token_estimate = super::chunk::estimate_tokens(&chunk.text);
         }
+        // An EPUB without a TOC may take its title from a later heading.
+        chunk.section_title = None;
         if !chunk.text.starts_with(&chunk.snippet) {
             chunk.snippet = chunk.text.chars().take(super::SNIPPET_MAX_CHARS).collect();
         }
@@ -651,26 +680,67 @@ pub(crate) fn discussion_evidence(
     db: &Db,
     book_id: &str,
     live_cfi: Option<&str>,
+    live_section: Option<i64>,
     original: Option<&str>,
+    before: Option<&str>,
     override_guard: bool,
 ) -> AppResult<(SpoilerResolution, Option<EvidencePrefix>)> {
-    let mut resolution = resolve_chat_cutoff_with_cfi(db, book_id, live_cfi, None)?;
-    if override_guard {
-        resolution.active = false;
-        resolution.cutoff = None;
-    }
-    let Some(SpoilerCutoff::Section(section)) = resolution.cutoff else {
+    let conn = db.reader();
+    let position = read_book_position(&conn, book_id)?;
+    let active = !override_guard && guard_enabled(&conn)?;
+    let mut resolution = SpoilerResolution {
+        active,
+        cutoff: active.then_some(SpoilerCutoff::Section(-1)),
+        progress: position.as_ref().map_or(0, |p| p.progress.clamp(0, 100)),
+    };
+    let Some(position) = position.filter(|_| active) else {
         return Ok((resolution, None));
     };
-    let conn = db.reader();
-    if read_book_position(&conn, book_id)?.is_some_and(|p| p.render_format == "pdf") {
+    let format = position.render_format.as_str();
+    let cfi = select_effective_cfi(live_cfi, position.current_cfi.as_deref());
+    let (pages, last_section, last_end): (Option<i64>, Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT b.pages, c.section_index, c.char_end FROM books b
+         LEFT JOIN book_chunks c ON c.book_id=b.id WHERE b.id=?1 ORDER BY c.chunk_index DESC LIMIT 1",
+        [book_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let upper_bound = match format {
+        "text" => last_end.unwrap_or(-1),
+        "epub" if pages.is_none() => last_section.unwrap_or(-1),
+        _ => i64::MAX,
+    };
+    let Some(valid) = super::quotes::quote_cutoff_within(format, cfi, pages, upper_bound) else {
+        return Ok((resolution, None));
+    };
+    let SpoilerCutoff::Section(section) = valid else {
+        // The shared validator checks both TXT endpoints but returns the
+        // start for quotes. Discussion admits complete blocks to the end.
+        let end = cfi.and_then(parse_text_offset_end).unwrap_or(0);
+        if let Some(section) = live_section {
+            let in_section: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM book_chunks WHERE book_id=?1 AND section_index=?2
+                    AND char_start<=?3 AND char_end>=?3)",
+                params![book_id, section, end],
+                |row| row.get(0),
+            )?;
+            if !in_section {
+                return Ok((resolution, None));
+            }
+        }
+        resolution.cutoff = Some(SpoilerCutoff::Character(end));
+        return Ok((resolution, None));
+    };
+    if live_section.is_some_and(|index| index != section) {
+        return Ok((resolution, None));
+    }
+    if format == "pdf" {
+        resolution.cutoff = Some(valid);
         return Ok((resolution, None));
     }
     let prefix = original
         .filter(|text| !text.trim().is_empty())
         .and_then(|text| {
             let chunks = section_chunk_texts(&conn, book_id, section).ok()?;
-            EvidencePrefix::locate(section, chunks, text)
+            EvidencePrefix::locate(section, chunks, text, before)
         });
     resolution.cutoff = Some(SpoilerCutoff::SectionPrefix {
         section,

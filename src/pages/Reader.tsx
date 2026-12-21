@@ -176,7 +176,7 @@ import ReaderBookmarkEar from "./reader/ReaderBookmarkEar";
 import { canFoldWithPage, foldedEar, isAnchorOffPage } from "./reader/answer-fold";
 import { clearStashedSelection } from "./reader/stashed-selection";
 import {
-  chatViewportOfRange,
+  chatViewportWithPosition,
   type ChatViewport,
   composerQuoteFromHandoff,
   handoffFromInteraction,
@@ -860,7 +860,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         return display ? { display } : undefined;
       }
       const range = viewRef.current?.lastLocation?.range as Range | undefined;
-      return range ? chatViewportOfRange(range) : undefined;
+      return range ? chatViewportWithPosition(range) : undefined;
     } catch {
       return undefined;
     }

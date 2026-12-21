@@ -1358,6 +1358,7 @@ pub async fn ai_chat(
     current_cfi: Option<String>,
     viewport_text: Option<String>,
     viewport_assist: Option<ViewportAssist>,
+    viewport_before: Option<String>,
     // The single word this turn is about, when the reader arrived here by
     // tapping 追问 on a lookup, a translation, or a word explanation. The
     // popovers already hold the word, so it is passed rather than recovered
@@ -1450,6 +1451,7 @@ pub async fn ai_chat(
             current_cfi,
             viewport_text,
             viewport_assist,
+            viewport_before,
             focus_word,
         },
     )

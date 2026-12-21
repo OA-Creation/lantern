@@ -30,6 +30,7 @@ import type { LearningCardResult } from "../components/learning-card/types.ts";
 
 export interface ChatViewport {
   display: string;
+  before?: string;
   assist?: { original: string; replacements: WeaveReplacement[] };
 }
 
@@ -57,6 +58,21 @@ export function chatViewportOfRange(range: Range): ChatViewport | undefined {
   const replacements = weaveContextOfRange(source).weaveReplacements ?? [];
   if (!replacements.length && source === range) return { display };
   return { display, assist: { original: originalTextOfRange(cfiRangeOf(source)).trim(), replacements } };
+}
+
+/** The index can omit an entire paragraph. Only a matching DOM prefix
+ * proves that an indexed occurrence is the one on screen. Local IPC only. */
+export function chatViewportWithPosition(range: Range): ChatViewport | undefined {
+  const viewport = chatViewportOfRange(range);
+  const body = range.startContainer.ownerDocument?.body;
+  if (!viewport || !body?.contains(range.startContainer)) return viewport;
+  const before = cfiRangeOf(range).cloneRange();
+  before.collapse(true);
+  before.setStart(body, 0);
+  const original = originalTextOfRange(before);
+  // On very long sections, fall back to just the visible passage.
+  if (original.length <= 128_000) viewport.before = original;
+  return viewport;
 }
 
 export type AiHandoffSource =

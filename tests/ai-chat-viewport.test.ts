@@ -71,3 +71,51 @@ test("chat captures each live replacement and excludes the unseen end of a trans
     await stopHeadlessChrome({ chrome, cdp, userDataDir });
   }
 });
+
+test("a paginated unindexed div and a paragraph both report an empty prefix before the first dance", async () => {
+  const { readFileSync } = await import("node:fs");
+  const bundle = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      contents: readFileSync("public/foliate-js/paginator.js", "utf8") +
+        '\nexport { getVisibleRange }; export { chatViewportWithPosition } from "./src/services/aiHandoff.ts";',
+    },
+    bundle: true, write: false, globalName: "reader", format: "iife",
+  });
+  const userDataDir = mkdtempSync(join(tmpdir(), "lantern-viewport-"));
+  const chrome = spawnHeadlessChrome(findHeadlessChromium(), buildHeadlessChromeArgs(userDataDir));
+  let cdp: WebSocket | undefined;
+  try {
+    const url = new URL(await waitForBrowserWsUrl(chrome, userDataDir));
+    const targets = await (await fetch(`http://${url.host}/json/list`)).json();
+    cdp = new WebSocket(targets.find((target) => target.type === "page").webSocketDebuggerUrl);
+    const socket = cdp;
+    const result = await new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Viewport capture timed out")), 10000);
+      socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: {
+        returnByValue: true, expression: bundle.outputFiles[0].text + `
+          document.body.style.cssText = 'margin:0;width:300px;height:150px;columns:300px;column-gap:30px;column-fill:auto';
+          ['div','p'].map(tag => {
+            document.body.innerHTML = '<'+tag+' style="break-after:column">dance</'+tag+'><p>SECRETBEFORE</p><p>dance</p><p>SECRETEND</p>';
+            const range = reader.getVisibleRange(document, 0, 300, rect => rect);
+            const first = reader.chatViewportWithPosition(range);
+            range.selectNodeContents(document.body.children[2]);
+            return [first, reader.chatViewportWithPosition(range)];
+          })
+        `,
+      } }));
+      socket.onmessage = ({ data }) => {
+        clearTimeout(timer);
+        const { result, error } = JSON.parse(data);
+        if (error || result.exceptionDetails) reject(new Error(error?.message ?? result.exceptionDetails.exception.description));
+        else resolve(result.result.value);
+      };
+    });
+    assert.deepEqual(result, Array(2).fill([
+      { display: "dance", before: "" },
+      { display: "dance", before: "danceSECRETBEFORE" },
+    ]));
+  } finally {
+    await stopHeadlessChrome({ chrome, cdp, userDataDir });
+  }
+});
