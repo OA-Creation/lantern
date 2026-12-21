@@ -46,10 +46,14 @@ before(async () => {
   server = await createServer({ configFile: "vite.config.harness.ts", server: { port: 0, host: "127.0.0.1" }, logLevel: "error" });
   await server.listen();
   userDataDir = await mkdtemp(join(tmpdir(), "mac-reader-"));
-  chrome = spawnHeadlessChrome(findHeadlessChromium(), buildHeadlessChromeArgs(userDataDir, ["--window-size=1200,1220"]));
+  chrome = spawnHeadlessChrome(findHeadlessChromium(), buildHeadlessChromeArgs(userDataDir));
   const ws = new URL(await waitForBrowserWsUrl(chrome, userDataDir));
   const targets = await (await fetch(`http://${ws.host}/json/list`)).json();
   cdp = await connect(targets.find((t: { type: string }) => t.type === "page").webSocketDebuggerUrl);
+  // Chrome on Linux includes the window frame in --window-size.
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 1200, height: 1220, deviceScaleFactor: 1, mobile: false,
+  });
   await cdp.send("Page.enable");
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
     window.__PERF_OVERRIDES__ = {
