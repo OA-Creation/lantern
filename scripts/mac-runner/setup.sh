@@ -182,13 +182,20 @@ LOCK=/tmp/maple-mac-ci.lock
 # Only a Linux ps may lack ucomm, and its comm is the kernel's name too.
 PS_NAME=ucomm
 if [ "$(uname -s)" = Linux ] && ! ps -p $$ -o ucomm= >/dev/null 2>&1; then PS_NAME=comm; fi
-# 0: the PID has that name. 1: confirmed gone, or another name. 2: the probe
-# failed; nothing may be reclaimed on that.
+# 0: the PID has that name. 1: confirmed ended, or another name. 2: the probe
+# failed; nothing may be reclaimed on that. (`trap - ERR` keeps setup.sh from
+# reporting a probe that may fail as the script stopping.)
 process_is() {
-  local name err rc=0
+  local out stat name err rc=0
   case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
-  if name=$(ps -p "$1" -o "$PS_NAME=" 2>/dev/null); then
+  if out=$(trap - ERR; ps -p "$1" -o stat= -o "$PS_NAME=" 2>/dev/null); then
+    out=${out#"${out%%[! ]*}"}
+    stat=${out%% *}
+    name=${out#"$stat"}
+    name=${name#"${name%%[! ]*}"}
     name=${name%"${name##*[! ]}"}
+    # A zombie keeps its name: it ended, its parent has not collected it yet.
+    case "$stat" in Z*) return 1 ;; esac
     case "$name" in
       '') return 2 ;;
       "$2") return 0 ;;
@@ -198,12 +205,15 @@ process_is() {
   else
     rc=$?
   fi
-  # ps says "no such process" with status 1 and no output at all. Believe it
-  # only if asking again agrees and ps can still see this script.
-  [ "$rc" = 1 ] && [ -z "$name" ] || return 2
+  # ps says "no such process" with status 1 and no output; macOS says of a PID
+  # over its limit that it is too large (Linux PIDs go further and are just
+  # looked up). Believe either only if asking again agrees and ps can still see
+  # this script.
+  [ "$rc" = 1 ] && [ -z "$out" ] || return 2
   rc=0
-  err=$(ps -p "$1" -o "$PS_NAME=" 2>&1) || rc=$?
-  [ "$rc" = 1 ] && [ -z "$err" ] || return 2
+  err=$(trap - ERR; ps -p "$1" -o stat= -o "$PS_NAME=" 2>&1) || rc=$?
+  [ "$rc" = 1 ] || return 2
+  case "$err" in '' | *"process id too large"*) ;; *) return 2 ;; esac
   ps -p $$ -o "$PS_NAME=" >/dev/null 2>&1 || return 2
   return 1
 }
@@ -225,10 +235,10 @@ lock_is_dead() {
   # No pid on record (the first guard wrote it), so nothing ties the lock to
   # one worker: any worker keeps it, and so does a failed or partial listing
   # (one without this script). The guard's own age limit still applies.
-  list=$(ps -axo "user=,pid=,$PS_NAME=") || return 1
+  list=$(trap - ERR; ps -axo "user=,pid=,stat=,$PS_NAME=") || return 1
   printf '%s\n' "$list" | awk -v u="$CI_USER" -v self="$$" '
     $2 == self { seen = 1 }
-    $1 == u && $3 == "Runner.Worker" { worker = 1 }
+    $1 == u && $3 !~ /^Z/ && $4 == "Runner.Worker" { worker = 1 }
     END { exit (seen && !worker) ? 0 : 1 }
   '
 }
