@@ -29,6 +29,8 @@ import { CEFR_LEVELS, type CefrLevel } from "./settings/cefr.ts";
 import type { ReaderInteraction } from "./reader-interaction.ts";
 
 export interface VisibleWeave {
+  /** Lowest eligible approach. One cache read serves all three. */
+  minMode?: WeaveMode;
   /** The exact Chinese text as it appears in the section. */
   quote: string;
   /** What is drawn instead. */
@@ -289,7 +291,11 @@ function wordCount(text: string) {
 
 /** How many words one section may swap at most (a sentence counts its words). */
 export function weaveBudget(text: string, percent = WEAVE_DEFAULT_PERCENT) {
-  return Math.max(1, Math.round(wordCount(text) * (clampWeavePercent(percent) / 100)));
+  return swapBudget(wordCount(text), clampWeavePercent(percent));
+}
+
+function swapBudget(total: number, percent: number) {
+  return Math.max(1, Math.round(total * (percent / 100)));
 }
 
 /** Whether a section reads as Chinese (it gets the uniform line height). */
@@ -379,9 +385,17 @@ function spread<T>(items: T[], want: number): T[] {
   return out;
 }
 
+type Candidate = { item: VisibleWeave; ordinal: number; start: number; end: number; anchor: boolean; cost: number };
+const modes: WeaveMode[] = ["consolidate", "mixed", "stretch"];
+const rank = (candidate: Candidate) => CEFR_LEVELS.indexOf(candidate.item.level as CefrLevel);
+const isNew = ({ item }: Pick<Candidate, "item">) => item.isNew ?? (item.priority >= 1 && item.priority <= 3);
+
+function mean(items: Candidate[]) {
+  return items.length ? items.reduce((sum, candidate) => sum + rank(candidate), 0) / items.length : Infinity;
+}
+
 /** Prefer easy, middle or hard CEFR levels within the actual cache. Keep ties spread out. */
-function byDifficulty<T extends { item: VisibleWeave }>(items: T[], mode: WeaveMode) {
-  const rank = (candidate: T) => CEFR_LEVELS.indexOf(candidate.item.level as CefrLevel);
+function byDifficulty(items: Candidate[], mode: WeaveMode) {
   let low = Infinity;
   let high = -Infinity;
   for (const candidate of items) {
@@ -393,21 +407,38 @@ function byDifficulty<T extends { item: VisibleWeave }>(items: T[], mode: WeaveM
   return items.sort((a, b) => Math.abs(rank(a) - target) - Math.abs(rank(b) - target));
 }
 
-/**
- * Choose what to swap in one section's text.
- *
- * Longer quotes shadow shorter ones they overlap ("犹豫不决" over "犹豫"), so a
- * swap never splits a longer word the backend also knows. Anchor occurrences
- * (where this word's one-time hint lives) go first. The rest go by
- * priority, level preference and how guessable, within the section's
- * budget and at most two per sentence and one per clause. Every occurrence of
- * a word may be swapped — seeing it again is the point.
- */
+// Mix in easier candidates when the next approach had to use easy filler.
+// Keep the preferred order when it already fits, including ties within a band.
+function belowMean(items: Candidate[], ceiling: number) {
+  if (!Number.isFinite(ceiling) || !items.some((item) => rank(item) < ceiling)) return items;
+  const easy = items.filter((item) => rank(item) < ceiling).sort((a, b) => rank(a) - rank(b));
+  const result: Candidate[] = [];
+  const taken = new Set<Candidate>();
+  let balance = 0;
+  let index = 0;
+  for (const item of items) {
+    if (taken.has(item)) continue;
+    while (balance + rank(item) >= ceiling && index < easy.length) {
+      const next = easy[index++];
+      if (taken.has(next)) continue;
+      result.push(next);
+      taken.add(next);
+      balance += rank(next) - ceiling;
+    }
+    if (!taken.has(item)) {
+      result.push(item);
+      taken.add(item);
+      balance += rank(item) - ceiling;
+    }
+  }
+  return result;
+}
+
+/** Find drawable spans once. Compare plans on exactly the same cached text. */
 export function planWeave(text: string, items: VisibleWeave[], options: WeavePlanOptions = {}): WeavePlan {
   const style = options.style ?? DEFAULT_WEAVE_STYLE;
   const mode = options.mode ?? DEFAULT_WEAVE_MODE;
   const seen = new Set<string>();
-  type Candidate = { item: VisibleWeave; ordinal: number; start: number; end: number; anchor: boolean; cost: number };
   const words: Candidate[] = [];
   const sentenceCandidates: Candidate[] = [];
   const wordSeg = items.some((item) => !item.sentence) ? zhWordBoundaries(text) : null;
@@ -429,26 +460,65 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
     });
   }
 
-  const covered = new Uint8Array(text.length);
+  const boundaries = segments(text, options.breaks ?? []);
+  let chosen: Candidate[] = [];
+  const total = wordCount(text);
+  const approaches = options.mode ? modes.slice(modes.indexOf(mode)).reverse() : [mode];
+  for (const approach of approaches) {
+    const percent = clampWeavePercent(options.percent ?? defaultWeavePercent(options.mode ? approach : undefined));
+    chosen = choose(total, words, sentenceCandidates, boundaries, approach, percent, chosen.length ? chosen : undefined);
+    if (!chosen.length) break;
+  }
+  chosen.sort((a, b) => a.start - b.start);
+
+  const first = new Map<string, Candidate>();
+  chosen.forEach((candidate) => {
+    if (!candidate.item.sentence && !first.has(candidate.item.quote)) first.set(candidate.item.quote, candidate);
+  });
+  const hinted = (item: VisibleWeave) => !item.inVocab && !item.sentence && isNew({ item });
+  const placements = chosen.map(({ item, ordinal, start, end, anchor }) => ({
+    item,
+    ordinal,
+    start,
+    end,
+    gloss: hinted(item) && (
+      style.hint === "chapter"
+        ? first.get(item.quote)?.start === start
+        : style.hint === "first" && (anchor || (item.needsAnchor && first.get(item.quote)?.start === start))
+    ),
+    padStart: start > 0 && HAN_CHAR.test(text[start - 1]),
+    padEnd: end < text.length && HAN_CHAR.test(text[end]),
+  }));
+  const anchors = style.hint !== "first" ? [] : [...first.values()]
+    .filter(({ item }) => item.needsAnchor && hinted(item) && item.glossOrdinal === null)
+    .map(({ item, ordinal }) => ({ lemma: item.lemma, quote: item.quote, ordinal }));
+  return { placements, anchors };
+}
+
+function choose(
+  total: number, candidates: Candidate[], sentenceCandidates: Candidate[],
+  { sentence, clause }: ReturnType<typeof segments>, mode: WeaveMode, percent: number, harder?: Candidate[],
+) {
+  const covered = new Uint8Array(sentence.length);
   const isCovered = (candidate: Candidate) => {
     for (let i = candidate.start; i < candidate.end; i += 1) if (covered[i]) return true;
     return false;
   };
   const cover = (candidate: Candidate) => covered.fill(1, candidate.start, candidate.end);
 
-  const { sentence, clause } = segments(text, options.breaks ?? []);
-  const total = wordCount(text);
   const { sentenceShare, newRatio, newShare } = WEAVE_LIMITS[mode];
-  const percent = clampWeavePercent(options.percent ?? defaultWeavePercent(options.mode));
-  const budget = weaveBudget(text, percent);
-  const hasBase = items.some((item) => !item.sentence && !item.isNew);
+  const budget = swapBudget(total, percent);
+  const words = candidates.filter(({ item }) => modes.indexOf(item.minMode ?? "consolidate") <= modes.indexOf(mode));
+  const hasBase = words.some((word) => !isNew(word));
+  const harderSentences = harder?.filter(({ item }) => item.sentence);
+  const nextCount = harderSentences?.length ?? Infinity;
+  const sentenceMax = nextCount > 1 ? nextCount - 1 : nextCount;
   const newCap = newRatio === 0 ? 0 : Math.max(1, Math.round(Math.min(total * newRatio, hasBase ? budget * newShare : budget)));
   const perSentence = new Map<number, number>();
   const perClause = new Map<number, number>();
   const chosen: Candidate[] = [];
   let used = 0;
   let newUsed = 0;
-  const isNew = (candidate: Candidate) => candidate.item.isNew ?? (candidate.item.priority >= 1 && candidate.item.priority <= 3);
   const take = (candidate: Candidate) => {
     chosen.push(candidate);
     cover(candidate);
@@ -461,11 +531,16 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
   };
 
   // Longer quotes win over shorter ones they overlap ("犹豫不决" over "犹豫").
-  const longer = new Uint8Array(text.length);
-  const freeWords = [...words]
+  const longer = new Uint8Array(sentence.length);
+  const fallback: Candidate[] = [];
+  const freeWords = words
     .sort((a, b) => Number(b.anchor) - Number(a.anchor) || (b.end - b.start) - (a.end - a.start) || a.start - b.start)
     .filter((candidate) => {
-      for (let i = candidate.start; i < candidate.end; i += 1) if (longer[i]) return false;
+      for (let i = candidate.start; i < candidate.end; i += 1) {
+        if (!longer[i]) continue;
+        fallback.push(candidate);
+        return false;
+      }
       longer.fill(1, candidate.start, candidate.end);
       return true;
     });
@@ -477,23 +552,25 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
   }
 
   // 2. Prefer the mode’s difficulty, spreading ties through the section.
-  if (style.sentences && sentenceCandidates.length > 0) {
+  if (sentenceCandidates.length > 0) {
     const sentenceBudget = Math.min(budget - used, Math.round(budget * sentenceShare));
     const sentenceLimit = used + sentenceBudget;
     const gap = mode === "stretch" || percent >= WEAVE_IMMERSIVE_PERCENT ? 1 : 2;
     const ordered = [...sentenceCandidates].sort((a, b) => a.start - b.start);
     const average = ordered.reduce((sum, candidate) => sum + candidate.cost, 0) / ordered.length;
-    const takenSentences: number[] = [];
+    const takenSentences = new Set<number>();
     const spaced = spread(ordered, Math.ceil(sentenceBudget / average));
-    for (const candidate of byDifficulty(spaced, mode)) {
+    const orderedByLevel = belowMean(byDifficulty(spaced, mode), mean(harderSentences ?? []));
+    for (const candidate of orderedByLevel) {
+      if (takenSentences.size >= sentenceMax) break;
       // A short chapter may fit one sentence only by borrowing from the word share.
-      const limit = takenSentences.length === 0 ? budget : sentenceLimit;
+      const limit = takenSentences.size === 0 ? budget : sentenceLimit;
       if (used + candidate.cost > limit) continue;
       if (isCovered(candidate)) continue;
       const index = sentence[candidate.start];
       if (sentence[candidate.end - 1] !== index) continue;
-      if (takenSentences.some((other) => Math.abs(other - index) < gap)) continue;
-      takenSentences.push(index);
+      if (takenSentences.has(index) || (gap > 1 && (takenSentences.has(index - 1) || takenSentences.has(index + 1)))) continue;
+      takenSentences.add(index);
       take(candidate);
     }
   }
@@ -516,34 +593,41 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
   const base = rest
     .filter((candidate) => !isNew(candidate) && candidate.item.priority !== 0)
     .sort((a, b) => a.start - b.start);
-  for (const candidate of byDifficulty(spread(base, budget - used), mode)) {
+  const orderedBase = byDifficulty(spread(base, budget - used), mode);
+  for (const candidate of belowMean(orderedBase, mean(harder ?? []))) {
     if (used >= budget) break;
     if (fits(candidate)) take(candidate);
   }
-  chosen.sort((a, b) => a.start - b.start);
-
-  const first = new Map<string, Candidate>();
-  chosen.forEach((candidate) => {
-    if (!candidate.item.sentence && !first.has(candidate.item.quote)) first.set(candidate.item.quote, candidate);
-  });
-  const hinted = (item: VisibleWeave) => !item.inVocab && !item.sentence && isNew({ item } as Candidate);
-  const placements = chosen.map(({ item, ordinal, start, end, anchor }) => ({
-    item,
-    ordinal,
-    start,
-    end,
-    gloss: hinted(item) && (
-      style.hint === "chapter"
-        ? first.get(item.quote)?.start === start
-        : style.hint === "first" && (anchor || (item.needsAnchor && first.get(item.quote)?.start === start))
-    ),
-    padStart: start > 0 && HAN_CHAR.test(text[start - 1]),
-    padEnd: end < text.length && HAN_CHAR.test(text[end]),
-  }));
-  const anchors = style.hint !== "first" ? [] : [...first.values()]
-    .filter(({ item }) => item.needsAnchor && hinted(item) && item.glossOrdinal === null)
-    .map(({ item, ordinal }) => ({ lemma: item.lemma, quote: item.quote, ordinal }));
-  return { placements, anchors };
+  // A longer new word that hit its quota must not mask a legal known word.
+  for (const candidate of fallback) {
+    if (used >= budget) break;
+    if (!isNew(candidate) && fits(candidate)) take(candidate);
+  }
+  if (!harder) return chosen;
+  // A sentence can cost several words. Respect both the number of visible
+  // replacements and the amount of English, also when candidates are sparse.
+  const harderCost = harder.reduce((sum, candidate) => sum + candidate.cost, 0);
+  const harderScore = harder.reduce((sum, item) => sum + rank(item), 0);
+  let score = chosen.reduce((sum, item) => sum + rank(item), 0);
+  chosen.sort((a, b) => rank(a) - rank(b) || Number(b.item.sentence) - Number(a.item.sentence)
+    || Number(b.anchor) - Number(a.anchor));
+  // If there's only one usable sentence, don't turn the switch off just
+  // to break a tie. With only easier words beside it, thinning those words
+  // would actually make the result harder.
+  const firstSentence = chosen.find(({ item }) => item.sentence);
+  while (chosen.length > 0) {
+    const last = chosen[chosen.length - 1];
+    const delta = score * harder.length - harderScore * chosen.length;
+    const fewer = chosen.length < harder.length && used < harderCost;
+    const easier = delta < 0 || (delta === 0 && rank(chosen[0]) === rank(last));
+    if (fewer && easier) break;
+    if ((chosen.length === 1 || last === firstSentence) && delta <= 0
+      && chosen.length <= harder.length && used <= harderCost) break;
+    chosen.pop();
+    used -= last.cost;
+    score -= rank(last);
+  }
+  return chosen;
 }
 
 /** A swap pinned to a span of one text-book block. */

@@ -6,7 +6,7 @@ import {
   parseWeaveAidState,
   weaveDensityHint,
 } from "../src/components/settings/vocab-aid-presets.ts";
-import { planWeave, planWeaveInBlocks, type VisibleWeave } from "../src/components/weave.ts";
+import { parseWeaveMode, planWeave, planWeaveInBlocks, type VisibleWeave } from "../src/components/weave.ts";
 
 test("Rich selects Mixed with a 35% cap and whole sentences enabled", () => {
   assert.deepEqual(buildWeavePresetSettings("rich"), {
@@ -118,7 +118,7 @@ test("words-only plans respect saved ceilings and use level defaults only when u
   const style = { sentences: false, hint: "chapter" } as const;
   const plans = modes.map((mode) => {
     for (const percent of [5, 50]) {
-      assert.equal(planWeave(text, items, { mode, percent, style }).placements.length, 3 * percent);
+      assert.equal(planWeave(text, items, { mode, percent, style }).placements.length, 3 * percent - 2 + modes.indexOf(mode));
     }
     const { placements } = planWeave(text, [...items, ...cached], { mode, style });
     assert.ok(placements.every(({ item }) => !item.sentence));
@@ -143,6 +143,8 @@ test("Stretch allows more new words and prefers the harder ones at equal priorit
 });
 
 test("a saved percent overrides every approach default, including Mixed at 50% vs 35%", () => {
+  assert.equal(parseWeaveMode(undefined), "mixed");
+  assert.equal(parseWeaveMode("stretch"), "stretch");
   assert.equal(parseWeaveAidState({}).percent, 20);
   assert.deepEqual(modes.map((mode) => parseWeaveAidState({ weave_mode: mode }).percent), [15, 35, 50]);
   const count = (percent: string) => {
@@ -153,4 +155,41 @@ test("a saved percent overrides every approach default, including Mixed at 50% v
     return plan.placements.length;
   };
   assert.ok(count("50") > count("35"));
+});
+
+test("a Stretch-only long word can only displace a shorter known word where actually placed", () => {
+  const text = "独立书店。".repeat(40);
+  const known = { ...cached[0], quote: "书店", english: "bookshop", sentence: false, priority: 4, isNew: false };
+  const fresh = { ...known, quote: "独立书店", english: "independent bookshop", level: "B2",
+    priority: 3, isNew: true, minMode: "stretch" as const };
+  const style = { sentences: false, hint: "first" } as const;
+  assert.equal(planWeave(text, [known, fresh], { mode: "stretch", percent: 20, style }).placements.length, 20);
+  const counts = modes.map((mode) => {
+    const items = [known, fresh];
+    const plan = planWeave(text, items, { mode, percent: 20, style });
+    const blocks = planWeaveInBlocks([{ start: 0, text }], items, 20, style, mode);
+    assert.deepEqual(blocks.placed.map(({ placement }) => placement), plan.placements);
+    assert.equal(plan.placements.filter(({ item }) => item === fresh).length, mode === "stretch" ? 4 : 0);
+    assert.equal(new Set(plan.placements.map(({ start }) => Math.floor(start / 5))).size, plan.placements.length);
+    return plan.placements.length;
+  });
+  assert.deepEqual(counts, [18, 19, 20]);
+});
+
+test("a single hard sentence among mostly easy ones still yields rising average difficulty", () => {
+  const text = cached[0].quote.repeat(275) + cached[1].quote.repeat(84) + cached[2].quote;
+  const plans = modes.map((mode) => planWeave(text, cached, { mode, percent: 50 }).placements);
+  const averages = plans.map((plan) => plan.reduce((sum, { item }) => sum + cached.indexOf(item), 0) / plan.length);
+  assert.ok(averages[0] < averages[1] && averages[1] < averages[2], JSON.stringify(averages));
+  assert.deepEqual(plans.map((plan) => plan.length), [42, 84, 127]);
+});
+
+test("a single harder sentence stays on when removing easy words would invert the average", () => {
+  const word = { ...cached[0], quote: "雨伞", english: "umbrella", sentence: false, priority: 4, isNew: false };
+  const text = cached[2].quote + "雨伞。".repeat(120);
+  const plans = modes.map((mode) => planWeave(text, [word, cached[2]], { mode, percent: 50 }).placements);
+  for (const plan of plans) {
+    assert.equal(plan.filter(({ item }) => item.sentence).length, 1);
+    assert.equal(plan.length, plans[2].length);
+  }
 });
