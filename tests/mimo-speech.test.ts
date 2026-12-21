@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { build } from "esbuild";
+import { MIMO_CONSENT, parseSpeechSettings, type SpeechSettings } from "../src/components/speech/types.ts";
+import { planSources } from "../src/components/speech/routing.ts";
+import type { createContinuousSpeechPlayer } from "../src/components/speech/continuous-player.ts";
+import type { planSpeechPlayback } from "../src/hooks/useSpeech.ts";
+import type { cancelSpeech, speak } from "../src/components/speech/player.ts";
+
+const selected = { speech_source: "custom", tts_protocol: "mimo", tts_mimo_consent: MIMO_CONSENT };
+const mimo = parseSpeechSettings(selected);
+const openai = parseSpeechSettings({ speech_source: "custom" });
+
+test("MiMo needs explicit selection and current consent, preserving legacy routes", () => {
+  assert.equal(mimo.mimo?.voice, "mimo_default");
+  for (const language of ["zh", "en"]) {
+    for (const kind of ["word", "phrase", "passage"] as const) {
+      assert.deepEqual(planSources(kind, mimo, language), ["custom", "system"]);
+      for (const change of [{ tts_mimo_consent: "" }, { tts_mimo_consent: "old" },
+        { tts_protocol: "other" }, { speech_source: "system" }]) {
+        assert.deepEqual(planSources(kind, parseSpeechSettings({ ...selected, ...change }), language), ["system"]);
+      }
+    }
+  }
+  assert.deepEqual(planSources("word", mimo, "fr"), ["system"]);
+  assert.deepEqual(planSources("phrase", openai, "zh"), ["system"]);
+  assert.deepEqual(planSources("phrase", openai, "en"), ["custom", "system"]);
+  assert.deepEqual(planSources("word", { ...mimo, source: "auto" }), ["dictionary", "edge", "system"]);
+});
+
+// Bundle the real planner, IPC adapter and both players. Only the host APIs and settings store are simulated.
+const bundle = await build({
+  stdin: {
+    contents: `
+      export { createContinuousSpeechPlayer } from "./src/components/speech/continuous-player";
+      export { planSpeechPlayback } from "./src/hooks/useSpeech";
+      export { speak, cancelSpeech } from "./src/components/speech/player";
+    `,
+    resolveDir: process.cwd(),
+  },
+  plugins: [{
+    name: "settings",
+    setup(b) {
+      b.onResolve({ filter: /settings-store$/ }, () => ({ path: "store", external: true }));
+    },
+  }],
+  bundle: true, packages: "external", platform: "node", format: "cjs", write: false,
+});
+
+function host(settings: SpeechSettings, failures: string[] = []) {
+  const protocols: string[] = [];
+  const warnings: string[] = [];
+  const voices: string[] = [];
+  const clips: { onended: () => void }[] = [];
+  const modules: Record<string, unknown> = {
+    store: { speechSettings: () => settings },
+    react: {},
+    i18next: { t: (key: string | string[], args?: { reason: string }) => args?.reason ?? key[0] },
+    "@tauri-apps/plugin-dialog": { message: async (reason: string) => { warnings.push(reason); } },
+    "@tauri-apps/api/core": {
+      async invoke(command: string, args: { protocol: string }) {
+        assert.equal(command, "speech_custom_audio");
+        protocols.push(args.protocol);
+        const error = failures.shift();
+        if (error) throw error;
+        return [73, 68, 51, 4];
+      },
+    },
+  };
+  const module = { exports: {} };
+  runInNewContext(bundle.outputFiles[0].text, {
+    module, exports: module.exports, require: (name: string) => modules[name],
+    Blob, URL, setTimeout, clearTimeout,
+    window: { speechSynthesis: {
+      getVoices: () => [], cancel() {}, resume() {},
+      speak(utterance: { lang: string; onend: () => void }) {
+        voices.push(utterance.lang);
+        utterance.onend();
+      },
+    } },
+    SpeechSynthesisUtterance: class {},
+    Audio: class {
+      onended = () => {};
+      async play() { clips.push(this); }
+      pause() {}
+      removeAttribute() {}
+      load() {}
+    },
+  });
+  const api = module.exports as {
+    planSpeechPlayback: typeof planSpeechPlayback; createContinuousSpeechPlayer: typeof createContinuousSpeechPlayer;
+    speak: typeof speak; cancelSpeech: typeof cancelSpeech;
+  };
+  return { ...api, protocols, warnings, voices, clips };
+}
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("a selection sends only the intended protocol and never sends text without consent", async () => {
+  const h = host(mimo);
+  for (const text of ["Hello", "你好 world 你好你好"]) {
+    const step = h.planSpeechPlayback(text, "word", mimo)[0];
+    assert.equal((await step()).kind, "audio");
+  }
+  for (const settings of [parseSpeechSettings({ ...selected, tts_mimo_consent: "" }), openai]) {
+    assert.equal((await h.planSpeechPlayback("中文", "word", settings)[0]()).kind, "voice");
+  }
+  assert.equal((await h.planSpeechPlayback("hello", "word", openai)[0]()).kind, "audio");
+  assert.deepEqual(h.protocols, ["mimo", "mimo", "openai"]);
+});
+
+test("only MiMo defers the next chunk until playback ends, and stop prevents the next request", async () => {
+  for (const settings of [mimo, openai]) {
+    const h = host(settings);
+    const steps = h.planSpeechPlayback("word ".repeat(500), "passage", settings);
+    assert.equal(steps.length, 2);
+    const done = h.speak("test", async () => steps, { detached: true });
+    await tick();
+    assert.deepEqual(h.protocols, settings === mimo ? ["mimo"] : ["openai", "openai"]);
+    h.clips[0].onended();
+    await tick();
+    assert.equal(h.protocols.length, 2);
+    h.clips[1].onended();
+    await done;
+    void h.speak("test", async () => steps, { detached: true });
+    await tick();
+    h.cancelSpeech();
+    await tick();
+    assert.equal(h.protocols.length, settings === mimo ? 3 : 4);
+  }
+});
+
+test("continuous reading keeps OpenAI prefetch and never warms MiMo or uploads system speech", async () => {
+  for (const settings of [mimo, openai, parseSpeechSettings({ speech_source: "system" })]) {
+    const h = host(settings);
+    const player = h.createContinuousSpeechPlayer("book");
+    const sentence = { id: "1", text: "Read this." };
+    player.prefetch?.(sentence, 1);
+    await tick();
+    assert.deepEqual(h.protocols, settings === openai ? ["openai"] : []);
+    const done = player.play(sentence, 1);
+    await tick();
+    h.clips[0]?.onended();
+    await done;
+    assert.deepEqual(h.protocols, settings === openai ? ["openai"] : settings === mimo ? ["mimo"] : []);
+    assert.equal(h.voices.length, settings.source === "system" ? 1 : 0);
+  }
+});
+
+test("continuous MiMo warns once, suspends costly retries, and resets on stop", async () => {
+  for (const reason of ["AUTH", "BALANCE", "ACCESS", "LIMIT", "BUSY"]) {
+    const h = host(mimo, Array<string>(5).fill("SPEECH_MIMO_" + reason));
+    const player = h.createContinuousSpeechPlayer("book");
+    for (const id of ["1", "2", "3"]) await player.play({ id, text: "中文" }, 1);
+    assert.deepEqual(h.voices, ["zh", "zh", "zh"]);
+    assert.deepEqual(h.warnings, ["settings.speech.mimo.errors.SPEECH_MIMO_" + reason]);
+    const expected = reason === "LIMIT" ? 2 : reason === "BUSY" ? 3 : 1;
+    assert.equal(h.protocols.length, expected);
+    player.stop();
+    await player.play({ id: "4", text: "English" }, 1);
+    assert.equal(h.protocols.length, expected + 1);
+    assert.equal(h.warnings.length, 2);
+  }
+});

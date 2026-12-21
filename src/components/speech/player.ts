@@ -12,7 +12,7 @@ export type Playback =
  * a list of these, so the audio for a later chunk is not fetched — or paid for,
  * on a metered provider — until playback is actually heading there.
  */
-export type PlaybackStep = () => Promise<Playback>;
+export type PlaybackStep = (() => Promise<Playback>) & { prefetch?: false };
 
 export interface SpeechPlayerState {
   status: SpeechStatus;
@@ -428,7 +428,7 @@ async function runQueue(token: number, seed: QueueSeed): Promise<void> {
     }
 
     // Start the next fetch before playing this one, not after.
-    if (!ahead && index + 1 < steps.length) ahead = steps[index + 1]();
+    if (!ahead && steps[index + 1] && steps[index + 1].prefetch !== false) ahead = steps[index + 1]();
 
     const run: Run = {
       token,
@@ -481,7 +481,7 @@ async function runQueue(token: number, seed: QueueSeed): Promise<void> {
     index += 1;
     offsetMs = 0;
     if (index < steps.length) {
-      current = ahead!;
+      current = ahead ?? steps[index]();
       ahead = null;
     }
   }
