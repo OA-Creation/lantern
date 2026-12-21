@@ -196,7 +196,7 @@ fn take_cfi_number(input: &mut &str) -> Option<i64> {
 }
 
 /// Foliate escapes punctuation in IDs with ^, including ] and ^ itself.
-fn take_cfi_step(input: &mut &str) -> Option<i64> {
+pub(super) fn take_cfi_step(input: &mut &str) -> Option<i64> {
     *input = input.strip_prefix('/')?;
     let index = take_cfi_number(input)?;
     if let Some(id) = input.strip_prefix('[') {

@@ -1612,6 +1612,11 @@ mod tests {
         }
         let env = RecordingChatEnv::new(TurnPreparation::default());
         for (position, valid) in [
+            ("epubcfi(/6/4!/4/2[part/one],,/1:10)", true),
+            ("epubcfi(/6/4!/4/2[part/one],/1:0,/1:10)", true),
+            ("epubcfi(/6/4[part/one]!/4/2[part^]/one],,/1:10)", true),
+            ("epubcfi(/6/4!/4/2[part/one,,/1:10)", false),
+            ("epubcfi(/6/4!/4/1[part/one],,/1:10)", false),
             ("epubcfi(/6/4!/4/2,,/1:10)", true),
             ("epubcfi(/6/4!/4/2,/1:0,/1:10)", true),
             ("epubcfi(/6/4!/4/1,,/1:10)", false),

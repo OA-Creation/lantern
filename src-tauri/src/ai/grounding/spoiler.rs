@@ -697,14 +697,20 @@ impl EvidencePrefix {
 /// starts at the beginning of the common element. For section validation
 /// only, make the implied first child explicit and validate both paths.
 fn foliate_element_start(cfi: &str) -> Option<String> {
-    let (parent, end) = cfi.split_once(",,/")?;
-    let (_, local) = parent.split_once("!/")?;
-    if !local.split('/').all(|step| {
-        let index = step.split_once('[').map_or(step, |(index, _)| index);
-        index.parse::<u64>().is_ok_and(|n| n > 0 && n % 2 == 0)
-    }) {
-        return None;
+    let mut path = cfi.strip_prefix("epubcfi(/6")?;
+    super::quotes::take_cfi_step(&mut path)?;
+    path = path.strip_prefix('!')?;
+    loop {
+        let step = super::quotes::take_cfi_step(&mut path)?;
+        if step <= 0 || step % 2 != 0 {
+            return None;
+        }
+        if !path.starts_with('/') {
+            break;
+        }
     }
+    let parent = &cfi[..cfi.len() - path.len()];
+    let end = path.strip_prefix(",,/")?;
     Some(format!("{parent},/1:0,/{end}"))
 }
 
