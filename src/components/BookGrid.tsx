@@ -1,4 +1,5 @@
 import { memo, useCallback, useState, useEffect, useRef } from "react";
+import ShelfWindow from "./ShelfWindow";
 import { Presence } from "./presence";
 import { isReadingOnlyBook } from "./reader-settings";
 import { AlertCircle } from "./icons.ts";
@@ -66,6 +67,8 @@ const BookCard = memo(function BookCard({
   titleClass, authorClass, autoLine, coverage, onOpen, onContextMenu, onLongPress, onRetry,
 }: BookCardMemoProps) {
   const { t } = useTranslation();
+  // A virtualized card can mount again during the same shelf visit.
+  const [animate] = useState(() => staggerEntrance && !shelfEntranceSpent && index < (entranceSize ?? 0));
   const longPressCover = useRef<HTMLElement | null>(null);
   const longPress = useLongPress((x, y) => onLongPress(book, x, y, longPressCover.current));
   const pending = isPendingPreparation(book);
@@ -82,8 +85,8 @@ const BookCard = memo(function BookCard({
         data-press="none"
         data-haptic={book.file_missing || pending ? undefined : "light"}
         data-located={located ? "" : undefined}
-        className={`block w-full min-w-0 text-left group ${sortable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${staggerEntrance && index < (entranceSize ?? 0) ? "motion-stagger-in" : ""} ${pending ? "cursor-wait" : ""}`}
-        style={staggerEntrance ? ({ "--motion-stagger-index": Math.min(index, STAGGER_CAP) } as React.CSSProperties) : undefined}
+        className={`block w-full min-w-0 text-left group ${sortable ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} ${animate ? "motion-stagger-in" : ""} ${pending ? "cursor-wait" : ""}`}
+        style={animate ? ({ "--motion-stagger-index": Math.min(index, STAGGER_CAP) } as React.CSSProperties) : undefined}
       >
         {/* An unavailable book dims its cover, not its title and author. */}
         <div
@@ -187,6 +190,7 @@ const STAGGER_CAP = 12;
 
 interface BookGridProps {
   books: Book[];
+  total: number;
   hasMore?: boolean;
   loadMore?: () => void;
   loadingMore?: boolean;
@@ -210,7 +214,7 @@ interface BookGridProps {
   locatedBookId?: string | null;
 }
 
-export default function BookGrid({ books, hasMore, loadMore, loadingMore, activeCollectionId, onBooksChanged, columns, trailing, sortable = false, onArrange, locatedBookId }: BookGridProps) {
+export default function BookGrid({ books, total, hasMore, loadMore, loadingMore, activeCollectionId, onBooksChanged, columns, trailing, sortable = false, onArrange, locatedBookId }: BookGridProps) {
   const { t, i18n } = useTranslation();
   const requestOpen = useBookOpenGate();
   const navigate = useNavigate();
@@ -334,8 +338,8 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
 
   return (
     <>
-      <div className={gridClass}>
-        {books.map((book, index) => {
+      <ShelfWindow books={books} total={total} className={gridClass} locatedBookId={locatedBookId} trailing={trailing}>
+        {(book, index) => {
           // Background work getting a new book ready takes the progress
           // line's place until it is done and the book has been opened.
           const auto = autoStatus.statusOf(book.id);
@@ -358,9 +362,8 @@ export default function BookGrid({ books, hasMore, loadMore, loadingMore, active
             onLongPress={handleLongPress}
             onRetry={autoStatus.retry}
           />;
-        })}
-        {trailing}
-      </div>
+        }}
+      </ShelfWindow>
 
       <Presence>{contextMenu && (
         <BookContextMenu

@@ -330,7 +330,7 @@ export default function Home() {
 
   const searchParam = debouncedSearchQuery || undefined;
 
-  const { books, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode, { deferCachedRefresh: deferMountRefresh });
+  const { books, total, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode, { deferCachedRefresh: deferMountRefresh });
   // Warm only the modules after the shelf paints. The screens and their data
   // requests still mount on first use, including if idle hasn't run yet.
   useEffect(() => {
@@ -1069,7 +1069,7 @@ export default function Home() {
     // a wide window always gets the auto-fill grid, whichever of
     // grid2/grid3 happens to be stored, because the button that sets it
     // isn't even on screen there.
-    <BookGrid books={displayBooks} hasMore={hasMore} loadMore={loadMore} loadingMore={loadingMore} sortable={canMoveBooks} activeCollectionId={activeCollectionId} onBooksChanged={handleBooksChanged} onArrange={handleStartArrange} columns={isNarrow ? (viewMode === "grid2" ? 2 : 3) : undefined} trailing={isNarrow ? undefined : importTile} locatedBookId={located} />
+    <BookGrid books={displayBooks} total={total} hasMore={hasMore} loadMore={loadMore} loadingMore={loadingMore} sortable={canMoveBooks} activeCollectionId={activeCollectionId} onBooksChanged={handleBooksChanged} onArrange={handleStartArrange} columns={isNarrow ? (viewMode === "grid2" ? 2 : 3) : undefined} trailing={isNarrow ? undefined : importTile} locatedBookId={located} />
     )}
     </BookSortContext>
   );
@@ -1109,6 +1109,8 @@ export default function Home() {
           empty state below takes only the height left under the header. */}
       <div
         ref={shelfScrollRef}
+        data-shelf-scroll
+        style={viewMode === "list" ? undefined : { overflowAnchor: "none" }}
         onScroll={(event) => { savedShelfScrollTop = event.currentTarget.scrollTop; }}
         className={`flex-1 overflow-auto pb-[max(var(--tabbar-clearance),var(--native-toolbar-clearance,0px),var(--spacing-safe-bottom))] ${shelfShowsNothing ? "flex flex-col" : ""}`}
       >

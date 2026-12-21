@@ -98,15 +98,28 @@ export function useBooks(
     const cache = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache ??= new Map());
     if (!cache.has(queryKey)) setLoading(true);
     try {
-      const page = await invoke<BookPage>("list_books", {
-        filter: filter || null,
-        search: search || null,
-        collectionId: collectionId || null,
-        cursor: null,
-        limit: null,
-        sort: sort || "recent",
-      });
-      if (generation !== generationRef.current) return;
+      // Replace the loaded prefix atomically. Publishing page one first
+      // would clamp the restored scroll position on return from a reader.
+      const depth = cache.get(queryKey)?.books.length ?? 0;
+      const page: BookPage = { books: [], next_cursor: null, total: 0 };
+      do {
+        const batch = await invoke<BookPage>("list_books", {
+          filter: filter || null,
+          search: search || null,
+          collectionId: collectionId || null,
+          cursor: page.next_cursor,
+          // The backend caps large refreshes and supplies the next cursor.
+          limit: depth > 20 ? depth - page.books.length : null,
+          sort: sort || "recent",
+        });
+        if (generation !== generationRef.current) return;
+        if (batch.next_cursor && (!batch.books.length || batch.next_cursor === page.next_cursor)) {
+          throw new Error("Book pagination did not advance");
+        }
+        page.books.push(...batch.books);
+        page.total = batch.total;
+        page.next_cursor = batch.next_cursor;
+      } while (page.next_cursor && page.books.length < depth);
       cache.set(queryKey, page);
       cursorQueryRef.current = queryKey;
       setBooks(page.books);
@@ -138,7 +151,13 @@ export function useBooks(
         sort: sort || "recent",
       });
       if (generation !== generationRef.current || loadingCursorRef.current !== cursor) return;
-      setBooks((prev) => [...prev, ...page.books]);
+      const cache = (useBooks as unknown as { _cache: Map<string, BookPage> })._cache;
+      setBooks((prev) => {
+        const books = [...prev, ...page.books];
+        cache.set(queryKey, { ...page, books });
+        return books;
+      });
+      setTotal(page.total);
       setCursor(page.next_cursor);
       setHasMore(page.next_cursor !== null);
     } catch (err) {
