@@ -1,6 +1,8 @@
 import {
+  useCallback,
   useEffect,
   useRef,
+  useState,
   type Dispatch,
   type MutableRefObject,
   type SetStateAction,
@@ -710,7 +712,14 @@ export function useFoliateView({
   );
   const pdfReadingMode = book?.format === "pdf" ? readerSettings.readingMode : null;
 
-  // The effect's one and only dependency — see `readerOpenKey` for why.
+  // The file can become available one render before the checking screen
+  // gives way to the viewer. A ref write alone would not restart the open.
+  const [container, setContainer] = useState<HTMLDivElement | null>(null);
+  const attachViewer = useCallback((node: HTMLDivElement | null) => {
+    viewerRef.current = node;
+    setContainer(node);
+  }, [viewerRef]);
+
   const openKey = readerOpenKey({
     book,
     isTextBook,
@@ -720,11 +729,10 @@ export function useFoliateView({
   });
 
   useEffect(() => {
-    if (!openKey || !book || !viewerRef.current) return;
+    if (!openKey || !book || !container || container !== viewerRef.current) return;
 
     const interactionGeneration = ++readerInteractionGenerationRef.current;
-    const container = viewerRef.current;
-    container.innerHTML = "";
+    container.replaceChildren();
     loadedInteractionDocumentsRef.current = new WeakSet<Document>();
     reflowAnchorStateRef.current.hold = null;
     reflowAnchorStateRef.current.restoring = false;
@@ -1409,11 +1417,10 @@ export function useFoliateView({
       footnoteStagingHost?.remove();
       setFootnote(null);
     };
-    // `openKey` is the whole dependency on purpose — see the comment where it
-    // is built. Everything else the body reads is either derived from it, or
-    // reached through a ref precisely so it cannot reopen the book.
+    // Only a new host or file key should reopen the book. Settings and
+    // callback identity changes must not restart an in-flight open.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openKey]);
+  }, [openKey, container]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -1745,4 +1752,6 @@ export function useFoliateView({
       observer.disconnect();
     };
   }, [book?.format, bookReady, readerSettingsRef, viewRef, viewerRef, zoomRef]);
+
+  return attachViewer;
 }

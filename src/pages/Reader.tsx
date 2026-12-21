@@ -2883,7 +2883,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     && settingsSettledBookId === bookId
     && !loading;
 
-  useFoliateView({
+  const attachViewer = useFoliateView({
     book,
     bookId,
     bookReady,
@@ -4424,7 +4424,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               ) : null
             ) : (
               <div
-                ref={viewerRef}
+                ref={attachViewer}
                 className="w-full h-full"
                 style={book.format === "pdf" ? { backgroundColor: "#ffffff" } : undefined}
                 onClick={handleViewerHostClick}
