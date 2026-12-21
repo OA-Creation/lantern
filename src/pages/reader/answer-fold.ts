@@ -51,3 +51,9 @@ export function foldedEar(cards: readonly FoldableCard[]): {
   const failed = folded.some((card) => card.chip === "failed");
   return { ...ear, chip: writing ? "pending" : failed ? "failed" : "ready" };
 }
+
+export function cardsForLookup<T extends FoldableCard>(cards: T[], id: string): T[] {
+  // Retire the old spread chip and its request together. A lookup of the
+  // same location can still restore its existing card without starting over.
+  return cards.filter((card) => card.id === id || !card.folded || !card.chip);
+}

@@ -2876,23 +2876,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     };
   }, [readerViewportEl]);
 
-  // The page area, for whoever needs to keep off the text — today the learning
-  // card, which parks itself in a blank side margin when one is wide enough to
-  // hold it. Only the reflowable paginator has margins worth docking in; the
-  // fixed-layout and PDF renderers have no `pageRect` and answer `null`, which
-  // sends the card back to opening beside the word.
-  const getReaderPageRect = useCallback(() => {
-    const renderer = viewRef.current?.renderer;
-    const rect = renderer?.pageRect;
-    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-    const page = serializableRect(rect);
-    if (renderer.scrolled || renderer.heads?.length !== 2) return page;
-    const doc: Document | undefined = renderer.getContents()[0]?.doc;
-    const style = doc?.body && doc.defaultView?.getComputedStyle(doc.body);
-    if (!style || style.writingMode !== "horizontal-tb") return page;
-    return { ...page, spreadLineHeight: parseFloat(style.lineHeight) };
-  }, []);
-
   // Toolbar buttons toggle their own panel open/closed. Traces reopens on
   // whichever of its tabs was last active (tracesTab persists across
   // close/reopen); the AI panel has only the conversation to reopen on.
@@ -5011,7 +4994,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             : undefined}
           config={learningCardConfig}
           readerRect={readerRect}
-          getTextRect={getReaderPageRect}
+          viewRef={viewRef}
           stackIndex={index}
           elevated={card.id === topLearningCardId}
           folded={Boolean(card.folded) && !isNarrow}

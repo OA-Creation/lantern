@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cardPosition, spreadSlot } from "../src/components/learning-card/placement.ts";
+import { cardPosition, measureCardPage, spreadSlot } from "../src/components/learning-card/placement.ts";
 import { DEFAULT_CARD_DESIGN_CONFIG, getResponsiveLearningCardWidth } from "../src/components/learning-card/config.ts";
-import { foldedEar, type FoldableCard } from "../src/pages/reader/answer-fold.ts";
+import { cardsForLookup, foldedEar, type FoldableCard } from "../src/pages/reader/answer-fold.ts";
 
 (globalThis as { window?: unknown }).window = { innerWidth: 1600, innerHeight: 900 };
 
@@ -70,4 +70,55 @@ test("all folded answers must finish and failures never look ready", () => {
   assert.equal(foldedEar([failed, { id: "a", folded: true, loading: true }]).chip, "pending");
   assert.equal(foldedEar([failed, { id: "a", folded: true, chip: "ready" }]).chip, "failed");
   assert.equal(foldedEar([{ id: "a", folded: true, loading: true }]).chip, undefined);
+});
+
+test("a reflowed word switches pages and an offscreen restore keeps its last side", () => {
+  let rect = { left: 10, right: 950, width: 940, top: 100, bottom: 540, height: 440 };
+  let x = 100;
+  const doc = {
+    body: {},
+    defaultView: {
+      getComputedStyle: () => ({ writingMode: "horizontal-tb", lineHeight: "25.6px" }),
+      frameElement: { getBoundingClientRect: () => ({ left: -1000, top: 100 }) },
+    },
+  };
+  const view = {
+    renderer: {
+      get pageRect() { return rect; },
+      heads: [{}, {}],
+      getContents: () => [{ index: 19, doc }],
+    },
+    resolveCFI: () => ({
+      index: 19,
+      anchor: () => ({
+        startContainer: { ownerDocument: doc },
+        getClientRects: () => [{ ...word(x + 1000).anchorRect, top: 100, bottom: 120 }],
+      }),
+    }),
+  } as unknown as import("../src/pages/reader/foliate-types.ts").FoliateView;
+  const lookup = { ...word(x), location: "inquiries" };
+  const first = measureCardPage(view, lookup);
+  const bounds = { left: 0, top: 0, width: 960, right: 960, bottom: 640, height: 640 };
+  assert.ok(cardPosition(lookup, bounds, 446, 0, first).left > 480);
+  rect = { ...rect, right: 1430, width: 1420 };
+  x = 782;
+  const wide = { ...bounds, width: 1440, right: 1440 };
+  const resized = measureCardPage(view, lookup, first);
+  assert.ok(cardPosition(lookup, wide, 600, 0, resized).left + 600 < 720);
+  x = -500;
+  const restored = measureCardPage(view, lookup, resized);
+  assert.ok(cardPosition(lookup, wide, 600, 0, restored).left + 600 < 720);
+});
+
+test("a different lookup retires folded spread answers before late updates", () => {
+  for (const chip of ["pending", "ready"] as const) {
+    const old = { id: "equal", folded: true, chip, loading: chip === "pending" };
+    const current = cardsForLookup([old], "present");
+    assert.equal(foldedEar(current).count, 0);
+    assert.equal(foldedEar(current.map((card) => ({ ...card, chip: "ready" }))).chip, undefined);
+    assert.deepEqual(cardsForLookup([old], "equal"), [old]);
+    const single = { id: "single", folded: true };
+    const visible = { id: "visible", chip };
+    assert.deepEqual(cardsForLookup([single, visible, old], "present"), [single, visible]);
+  }
 });
