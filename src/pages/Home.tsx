@@ -442,8 +442,13 @@ export default function Home() {
       setLocated(locating);
       return;
     }
-    // The refresh an import starts keeps the same depth: wait it out.
-    if (loading || loadingMore || refreshing) return;
+    // A refresh drops the page on its way and keeps the same depth: wait it
+    // out, then ask again.
+    if (refreshing) {
+      locateAskedAt.current = null;
+      return;
+    }
+    if (loading || loadingMore) return;
     if (hasMore && !booksFailed && locateAskedAt.current !== books.length) {
       // Only a request that went out counts as tried.
       if (loadMore()) locateAskedAt.current = books.length;

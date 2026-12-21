@@ -166,7 +166,9 @@ export function useBooks(
 
   /** True when a next-page request went out. */
   const loadMore = useCallback(() => {
-    void recheck; // a dependency for its identity only
+    // Dependencies for its identity only: a settled refresh or a rendered page.
+    void recheck;
+    void view.cursor;
     if (loading || loadingCursorRef.current || view.query !== queryKey ||
         (refreshingRef.current && refreshingRef.current === generationRef.current)) return false;
     // Put the prefix right first; paging resumes once it is published.
@@ -174,7 +176,8 @@ export function useBooks(
       void load(true);
       return false;
     }
-    const cursor = view.cursor;
+    // The cache is ahead of `view` until a new page renders.
+    const cursor = cache.get(queryKey)?.next_cursor;
     if (!cursor) return false;
     const generation = generationRef.current;
     loadingCursorRef.current = cursor;
@@ -190,11 +193,11 @@ export function useBooks(
           sort: sort || "recent",
         });
         if (generation !== generationRef.current || loadingCursorRef.current !== cursor) return;
-        setView((current) => {
-          const books = [...current.books, ...page.books];
-          cache.set(queryKey, { ...page, books });
-          return { query: queryKey, books, total: page.total, cursor: page.next_cursor };
-        });
+        // Written now, not in a state updater: a call or a refresh can come
+        // before the render.
+        const books = [...(cache.get(queryKey)?.books ?? []), ...page.books];
+        cache.set(queryKey, { ...page, books });
+        setView({ query: queryKey, books, total: page.total, cursor: page.next_cursor });
       } catch (err) {
         if (generation === generationRef.current) console.error("Failed to load more books:", err);
       } finally {
@@ -223,13 +226,17 @@ export function useBooks(
     void refresh();
   }, [refresh, deferCachedRefresh, queryKey, cache]);
 
-  useCoverThumbsReady((ready) => setView((current) => {
-    const books = withCoverThumbs(current.books, ready);
-    if (books === current.books) return current;
-    const entry = current.query ? cache.get(current.query) : undefined;
-    if (current.query && entry) cache.set(current.query, { ...entry, books });
-    return { ...current, books };
-  }));
+  useCoverThumbsReady((ready) => {
+    // The cache first, for the same reason: the next page is appended to it.
+    for (const [key, entry] of cache) {
+      const books = withCoverThumbs(entry.books, ready);
+      if (books !== entry.books) cache.set(key, { ...entry, books });
+    }
+    setView((current) => {
+      const books = withCoverThumbs(current.books, ready);
+      return books === current.books ? current : { ...current, books };
+    });
+  });
 
   useLayoutEffect(() => () => {
     generationRef.current += 1;

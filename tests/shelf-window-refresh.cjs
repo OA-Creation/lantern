@@ -18,9 +18,9 @@ const attempts = page => page.evaluate(() => window.log.filter(r => r.start === 
 const sort = (page, mode) => page.locator("select")
   .filter({ has: page.locator('option[value="manual"]') }).selectOption(mode);
 
-async function fill(page) {
+async function fill(page, count = 600) {
   await loaded(page, 20);
-  for (let n = 40; n <= 600; n += 20) {
+  for (let n = 40; n <= count; n += 20) {
     await toEnd(page);
     await loaded(page, n);
   }
@@ -35,6 +35,23 @@ async function remove(page) {
 }
 
 const add = page => page.getByRole("button", { name: "Add a book" }).first().click();
+
+// A second import that lists nothing only refreshes the shelf, here while the
+// search for the first one has a page on the way.
+async function locateThroughRefreshes(page, count) {
+  await fill(page, 200);
+  await page.evaluate(() => { window.mixed = "perf-399"; window.pageDelay = 250; });
+  await add(page);
+  // The import's refresh has read the flags once it asks for the prefix.
+  await page.waitForFunction(() => window.log.some(r => !r.start && r.limit === 200));
+  await page.evaluate(() => { window.refreshOnly = true; });
+  for (let i = 0; i < count; i++) {
+    const seen = await page.evaluate(() => window.pages);
+    await page.waitForFunction(n => window.pages > n, i ? seen : 0);
+    await add(page);
+  }
+  await page.locator("[data-located] h3", { hasText: "Book number 399" }).waitFor();
+}
 
 async function changed(page, change, at599, at600) {
   await fill(page);
@@ -80,6 +97,8 @@ const modes = {
     await page.locator("[data-located] h3", { hasText: "Book number 649" }).waitFor();
     await loaded(page, 660);
   },
+  locateOneRefresh: page => locateThroughRefreshes(page, 1),
+  locateTwoRefreshes: page => locateThroughRefreshes(page, 2),
   async persistent(page) {
     await fill(page);
     await page.evaluate(() => { window.failures = Infinity; window.delay = 300; });
@@ -141,6 +160,8 @@ async function main() {
           window.failures = 0;
           window.failFirst = 0;
           window.delay = 0;
+          window.pageDelay = 0;
+          window.pages = 0;
           overrides.list_books = args => {
             const start = Number(args.cursor || 0);
             window.log.push({ start, limit: args.limit });
@@ -151,6 +172,10 @@ async function main() {
             if (window.failFirst && !start) {
               window.failFirst--;
               return Promise.reject(new Error("First batch failed"));
+            }
+            if (start && !args.limit && window.pageDelay) {
+              window.pages++;
+              return new Promise(resolve => setTimeout(() => resolve(result), window.pageDelay));
             }
             if (start !== 500 || args.limit !== 100) return result;
             const fail = window.failures > 0;
@@ -163,10 +188,11 @@ async function main() {
           };
           overrides.delete_book = args => { manual = manual.filter(id => id !== args.id); return null; };
           overrides.import_book_from_dialog = () => {
+            if (window.refreshOnly) return { imported: [all.get("perf-0")], failures: [], on_shelf: [] };
             const book = { ...all.get("perf-0"), id: "perf-9000", title: "Book number 9000" };
             all.set(book.id, book);
             manual = [book.id, ...manual];
-            return { imported: [book], failures: [], on_shelf: window.mixed ? [all.get("perf-649")] : [] };
+            return { imported: [book], failures: [], on_shelf: window.mixed ? [all.get(window.mixed === true ? "perf-649" : window.mixed)] : [] };
           };
         });
         await page.goto(base);
