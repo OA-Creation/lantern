@@ -70,7 +70,7 @@ use super::retrieve::SpoilerCutoff;
 use super::segment::{is_cjk, segment_for_fts, SegmentMode};
 #[cfg(test)]
 use super::spoiler::cutoff_for_position;
-use super::spoiler::{parse_spine_section, parse_text_offset};
+use super::spoiler::parse_spine_section;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
@@ -179,80 +179,113 @@ fn book_has_progress(current_cfi: Option<&str>) -> bool {
     current_cfi.is_some_and(|value| !value.trim().is_empty())
 }
 
-/// Accept Foliate's bare spine step or its point/range paths. The shared
-/// section parser deliberately stops at the first non-digit, so by itself
-/// it would accept a truncated CFI or an arbitrary suffix as a position.
-fn valid_cfi_path(value: &str) -> bool {
-    let Some(path) = value
-        .strip_prefix("epubcfi(/6/")
-        .and_then(|s| s.strip_suffix(')'))
-    else {
-        return false;
-    };
-    let mut tail = path.trim_start_matches(|c: char| c.is_ascii_digit());
-    if let Some(id) = tail.strip_prefix('[') {
-        let Some((_, rest)) = id.split_once(']') else {
-            return false;
-        };
-        tail = rest;
+/// Foliate and the TXT reader use JS numbers for all position components.
+fn position_number(value: &str) -> Option<i64> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    if tail.is_empty() {
-        return true;
-    }
-    let Some(mut tail) = tail.strip_prefix('!') else {
-        return false;
-    };
-    if !tail.starts_with('/') {
-        return false;
-    }
-    let mut commas = 0;
-    while !tail.is_empty() {
-        if let Some(id) = tail.strip_prefix('[') {
-            let Some((_, rest)) = id.split_once(']') else {
-                return false;
-            };
-            tail = rest;
-            continue;
-        }
-        if let Some(rest) = tail.strip_prefix(',') {
-            commas += 1;
-            tail = rest;
-        }
-        let Some(number) = tail.strip_prefix(['/', ':']) else {
-            return false;
-        };
-        tail = number.trim_start_matches(|c: char| c.is_ascii_digit());
-        if tail.len() == number.len() {
-            return false;
-        }
-    }
-    commas == 0 || commas == 2
+    let n = value.parse().ok()?;
+    (n <= 9_007_199_254_740_991).then_some(n)
 }
 
-/// Unlike the general spoiler cutoff, a missing or corrupt position must
-/// never grant access to section zero. PDF sections are zero-based pages.
+fn take_cfi_number(input: &mut &str) -> Option<i64> {
+    let rest = input.trim_start_matches(|c: char| c.is_ascii_digit());
+    let digits = &input[..input.len() - rest.len()];
+    *input = rest;
+    position_number(digits)
+}
+
+/// Foliate escapes punctuation in IDs with ^, including ] and ^ itself.
+fn take_cfi_step(input: &mut &str) -> Option<i64> {
+    *input = input.strip_prefix('/')?;
+    let index = take_cfi_number(input)?;
+    if let Some(id) = input.strip_prefix('[') {
+        const RESERVED: &str = "^[](),;=";
+        if id.starts_with(']') {
+            return None;
+        }
+        let mut chars = id.chars();
+        loop {
+            match chars.next()? {
+                ']' => break,
+                '^' if RESERVED.contains(chars.next()?) => (),
+                c if RESERVED.contains(c) => return None,
+                _ => (),
+            }
+        }
+        *input = chars.as_str();
+    }
+    Some(index)
+}
+
+fn take_cfi_path(input: &mut &str) -> Option<(Vec<i64>, Option<i64>)> {
+    let mut steps = vec![take_cfi_step(input)?];
+    while input.starts_with('/') {
+        steps.push(take_cfi_step(input)?);
+    }
+    let offset = if let Some(rest) = input.strip_prefix(':') {
+        *input = rest;
+        Some(take_cfi_number(input)?)
+    } else {
+        None
+    };
+    Some((steps, offset))
+}
+
+/// Accept a bare spine step, a point, or two ordered paths relative to a
+/// common parent. Compare numeric indices and terminal offsets, ignoring IDs.
+fn quote_section(value: &str) -> Option<i64> {
+    let section = parse_spine_section(value)?;
+    let mut input = value.strip_prefix("epubcfi(/6")?.strip_suffix(')')?;
+    take_cfi_step(&mut input)?;
+    if input.is_empty() {
+        return Some(section);
+    }
+    input = input.strip_prefix('!')?;
+    let (_, offset) = take_cfi_path(&mut input)?;
+    if input.is_empty() {
+        return Some(section);
+    }
+    if offset.is_some() {
+        return None;
+    }
+    input = input.strip_prefix(',')?;
+    let (start, from) = take_cfi_path(&mut input)?;
+    input = input.strip_prefix(',')?;
+    let (end, to) = take_cfi_path(&mut input)?;
+    (input.is_empty() && (start, from.unwrap_or(0)) <= (end, to.unwrap_or(0))).then_some(section)
+}
+
 fn quote_cutoff(format: &str, position: Option<&str>, pages: Option<i64>) -> Option<SpoilerCutoff> {
-    let value = position?.trim();
+    quote_cutoff_within(format, position, pages, i64::MAX)
+}
+
+/// Check both ends of a TXT range against the index, but only include
+/// complete chunks up to its start. PDF sections are zero-based pages.
+fn quote_cutoff_within(
+    format: &str,
+    position: Option<&str>,
+    pages: Option<i64>,
+    upper_bound: i64,
+) -> Option<SpoilerCutoff> {
+    let value = position?;
     match format {
         "text" => {
-            let start = parse_text_offset(value)?;
-            if let Some(range) = value.strip_prefix("textloc:v2:") {
-                let (_, end) = range.split_once(':')?;
-                if end.parse::<i64>().ok()? < start {
-                    return None;
-                }
-            }
-            (start >= 0).then_some(SpoilerCutoff::Character(start))
+            let (start, end) = if let Some(range) = value.strip_prefix("textloc:v2:") {
+                let (start, end) = range.split_once(':')?;
+                (position_number(start)?, position_number(end)?)
+            } else {
+                let offset = position_number(value.strip_prefix("textloc:")?)?;
+                (offset, offset)
+            };
+            (start <= end && end <= upper_bound).then_some(SpoilerCutoff::Character(start))
         }
         "epub" | "pdf" => {
-            let section = parse_spine_section(value)?;
-            if !valid_cfi_path(value) {
-                return None;
-            }
+            let section = quote_section(value)?;
             if pages.is_some_and(|count| section >= count) || (format == "pdf" && pages.is_none()) {
                 return None;
             }
-            Some(SpoilerCutoff::Section(section))
+            (section <= upper_bound).then_some(SpoilerCutoff::Section(section))
         }
         _ => None,
     }
@@ -405,11 +438,26 @@ fn contains_form(sentence_lower: &str, form_lower: &str) -> bool {
 /// Every book with a saved reading position, each carrying the spoiler
 /// cutoff computed from that position. Order is not meaningful yet — the
 /// caller merges in the current book's scope and sorts once.
-fn candidate_books(conn: &rusqlite::Connection) -> AppResult<Vec<BookScope>> {
+fn candidate_books(
+    conn: &rusqlite::Connection,
+    check_index_bounds: bool,
+) -> AppResult<Vec<BookScope>> {
+    // The index is in reading order. A single reverse lookup on
+    // idx_book_chunks_order gives a conservative limit even if the index
+    // omitted trailing whitespace or empty spine items.
     let mut statement = conn.prepare(
-        "SELECT id, title, COALESCE(render_format, format) AS render_format, current_cfi, pages, updated_at FROM books",
+        "SELECT b.id, b.title, COALESCE(b.render_format, b.format) AS render_format,
+                b.current_cfi, b.pages, b.updated_at,
+                CASE
+                  WHEN ?1 AND COALESCE(b.render_format, b.format) = 'text' THEN
+                    (SELECT char_end FROM book_chunks WHERE book_id = b.id ORDER BY chunk_index DESC LIMIT 1)
+                  WHEN ?1 AND COALESCE(b.render_format, b.format) = 'epub' AND b.pages IS NULL THEN
+                    (SELECT section_index FROM book_chunks WHERE book_id = b.id ORDER BY chunk_index DESC LIMIT 1)
+                  ELSE ?2
+                END AS upper_bound
+         FROM books b WHERE b.current_cfi IS NOT NULL",
     )?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query(params![check_index_bounds, i64::MAX])?;
     let mut books = Vec::new();
     while let Some(row) = rows.next()? {
         let position: Option<String> = row.get("current_cfi")?;
@@ -417,7 +465,12 @@ fn candidate_books(conn: &rusqlite::Connection) -> AppResult<Vec<BookScope>> {
             continue;
         }
         let format: String = row.get("render_format")?;
-        if let Some(cutoff) = quote_cutoff(&format, position.as_deref(), row.get("pages")?) {
+        let Some(upper_bound) = row.get("upper_bound")? else {
+            continue;
+        };
+        if let Some(cutoff) =
+            quote_cutoff_within(&format, position.as_deref(), row.get("pages")?, upper_bound)
+        {
             books.push(BookScope {
                 book_id: row.get("id")?,
                 title: row.get("title")?,
@@ -688,7 +741,13 @@ pub fn find_quotes(
     current_book_id: &str,
     current_position: Option<&str>,
 ) -> AppResult<Vec<QuoteCandidate>> {
-    find_chat_quotes(db, word, current_book_id, current_position, None)
+    find_scoped_quotes(db, word, current_book_id, current_position, None)
+}
+
+/// A discussion always checks other books against the index, including
+/// when its own spoiler guard is off or overridden for the current turn.
+struct Discussion {
+    cutoff: Option<SpoilerCutoff>,
 }
 
 /// Apply the discussion's additional boundary before extracting sentences,
@@ -701,6 +760,24 @@ pub fn find_chat_quotes(
     current_position: Option<&str>,
     chat_cutoff: Option<SpoilerCutoff>,
 ) -> AppResult<Vec<QuoteCandidate>> {
+    find_scoped_quotes(
+        db,
+        word,
+        current_book_id,
+        current_position,
+        Some(Discussion {
+            cutoff: chat_cutoff,
+        }),
+    )
+}
+
+fn find_scoped_quotes(
+    db: &Db,
+    word: &str,
+    current_book_id: &str,
+    current_position: Option<&str>,
+    discussion: Option<Discussion>,
+) -> AppResult<Vec<QuoteCandidate>> {
     super::index::ensure_fts_current_for_db(db)?;
 
     let forms = forms_for_word(db, word)?;
@@ -708,11 +785,10 @@ pub fn find_chat_quotes(
         return Ok(Vec::new());
     }
 
-    // One connection acquisition, two reads, then released — nothing below
-    // this block touches the database again.
+    // Read scopes and hits on one connection before extracting sentences.
     let (mut books, hits) = {
         let conn = db.reader();
-        let mut books: Vec<BookScope> = candidate_books(&conn)?
+        let mut books: Vec<BookScope> = candidate_books(&conn, discussion.is_some())?
             .into_iter()
             .filter(|book| book.book_id != current_book_id)
             .collect();
@@ -722,6 +798,8 @@ pub fn find_chat_quotes(
         let hits = matching_chunks_all_books(&conn, &forms)?;
         (books, hits)
     };
+
+    let chat_cutoff = discussion.and_then(|d| d.cutoff);
 
     // Most-recently-*written* first (see `BookScope::updated_at`), book_id
     // as a deterministic tiebreaker so equal timestamps don't reorder
@@ -1035,6 +1113,43 @@ mod tests {
     }
 
     // -- end-to-end wiring ----------------------------------------------
+
+    #[test]
+    fn other_book_positions_follow_foliate_escaping_and_reader_number_limits() {
+        for valid in [
+            "epubcfi(/6/4[a^]b])",
+            "epubcfi(/6/4!/4/2[a^^^]b^,c^;d^=e^(f^)^[]/1:0)",
+            "epubcfi(/6/4!/4,/2[甲^]乙]/1:10,/10/1:2)",
+        ] {
+            assert_eq!(
+                quote_cutoff("epub", Some(valid), None),
+                Some(SpoilerCutoff::Section(1)),
+                "{valid}"
+            );
+        }
+        for invalid in [
+            "epubcfi(/6/4[escaped^])",
+            "epubcfi(/6/4!/4/2[a^b]/1:0)",
+            "epubcfi(/6/4!/4:1,/1:0,/1:2)",
+            "epubcfi(/6/4!/4/2,/1:2,)",
+            "epubcfi(/6/4!/4/2,/1:2,/1:4/2)",
+            "epubcfi(/6/4!/4/1:9007199254740992)",
+        ] {
+            assert_eq!(quote_cutoff("epub", Some(invalid), None), None, "{invalid}");
+        }
+        for invalid in [
+            "textloc:+40",
+            "textloc:v2:40:120 ",
+            "textloc:v2:40:9007199254740992",
+            "textloc:v2:9007199254740992:9007199254740992",
+        ] {
+            assert_eq!(quote_cutoff("text", Some(invalid), None), None, "{invalid}");
+        }
+        assert_eq!(
+            quote_cutoff("text", Some("textloc:v2:40:9007199254740991"), None),
+            Some(SpoilerCutoff::Character(40))
+        );
+    }
 
     #[test]
     fn quote_positions_require_a_known_format_and_a_valid_boundary() {

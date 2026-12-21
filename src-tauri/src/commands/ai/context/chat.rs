@@ -1456,6 +1456,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn other_book_positions_gate_both_chat_examples_and_jump_metadata() {
+        let (_dir, db) = seed_indexed_chat_book();
+        let examples = [
+            "I notice the origin abroad.",
+            "I notice a second secret abroad.",
+            "I notice a third secret abroad.",
+            "I notice the ending abroad.",
+        ];
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id,title,author,file_path,format,render_format,created_at,updated_at)
+                 VALUES ('b2','Elsewhere','','example','epub','epub',0,0)",
+                [],
+            ).unwrap();
+            for (index, text) in examples.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO book_chunks (id,book_id,chunk_index,section_index,char_start,
+                         char_end,text,snippet,token_estimate,created_at)
+                     VALUES (?1,'b2',?2,?2,40*?2,40*(?2+1),?3,?3,20,0)",
+                    params![format!("other-{index}"), index as i64, text],
+                )
+                .unwrap();
+            }
+        }
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        let mut failures = Vec::new();
+        for (format, pages, position, eligible) in [
+            ("epub", Some(4), "epubcfi(/6/4!/4,:0,:2)", false),
+            ("pdf", Some(4), "epubcfi(/6/4!/4,:0,:2)", false),
+            ("pdf", Some(4), "epubcfi(/6/10)", false),
+            ("epub", Some(4), "epubcfi(/6/4!/4/1:0:2)", false),
+            ("epub", Some(4), "epubcfi(/6/4!/4/1:0/2)", false),
+            ("epub", Some(4), "epubcfi(/6/4!/4/2,/1:10,/1:2)", false),
+            ("epub", Some(4), "epubcfi(/6/4!/4/2,/5:1,/3:2)", false),
+            ("epub", Some(4), "epubcfi(/6/4!/4/2[part^]one]/1:0)", true),
+            (
+                "epub",
+                None,
+                "epubcfi(/6/4[part^]one]!/4/2[a^^b^,c],/1:2,/1:10)",
+                true,
+            ),
+            ("epub", None, "epubcfi(/6/4)", true),
+            ("epub", None, "epubcfi(/6/10)", false),
+            ("epub", None, "epubcfi(/6/999998)", false),
+            ("pdf", Some(4), "epubcfi(/6/4)", true),
+            ("pdf", None, "epubcfi(/6/4)", false),
+            ("text", None, "", false),
+            ("text", None, "textloc:v2:+40:120", false),
+            ("text", None, "textloc:v2:40:+120", false),
+            (
+                "text",
+                None,
+                "textloc:v2:9007199254740992:9007199254740992",
+                false,
+            ),
+            ("text", None, "textloc:v2:999999:999999", false),
+            ("text", None, "textloc:v2:40:161", false),
+            ("text", None, "textloc:161", false),
+            ("text", None, "textloc:40", true),
+            ("text", None, "textloc:v2:39:120", false),
+            ("text", None, "textloc:v2:40:160", true),
+        ] {
+            db.conn.lock().unwrap().execute(
+                "UPDATE books SET format=?1, render_format=?1, pages=?2, current_cfi=?3 WHERE id='b2'",
+                params![format, pages, position],
+            ).unwrap();
+            for (guard, override_guard) in [(true, false), (false, false), (true, true)] {
+                db.conn.lock().unwrap().execute(
+                    "INSERT OR REPLACE INTO settings (key,value) VALUES ('ai_spoiler_guard',?1)",
+                    [guard.to_string()],
+                ).unwrap();
+                let assembled = assemble_chat(
+                    &db,
+                    &env,
+                    ChatEnvelope {
+                        messages: vec![ChatMessage {
+                            role: "user".into(),
+                            content:
+                                "Explain this.\n[Selected passage]\nnotice\n[/Selected passage]"
+                                    .into(),
+                        }],
+                        book_id: Some("b1".into()),
+                        current_cfi: Some("epubcfi(/6/4!/4/2:0)".into()),
+                        focus_word: Some("notice".into()),
+                        spoiler_override: Some(override_guard),
+                        ..ChatEnvelope::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let prompt = assembled
+                    .api_messages
+                    .iter()
+                    .filter(|m| m.role.starts_with("system"))
+                    .map(|m| m.content.as_str())
+                    .collect::<String>();
+                let quotes = &assembled.result.quotes;
+                let expected = &examples[..usize::from(eligible)];
+                let listed: Vec<_> = examples
+                    .iter()
+                    .copied()
+                    .filter(|s| prompt.contains(s))
+                    .collect();
+                let linked: Vec<_> = quotes.iter().map(|q| q.text.as_str()).collect();
+                if listed != expected || linked != expected || prompt.contains("[Q1]") != eligible {
+                    failures.push(format!("{format} {position:?} guard={guard} override={override_guard}: {listed:?} {linked:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
     async fn notice_examples_respect_the_live_discussion_and_each_other_books_position() {
         let dir = tempfile::TempDir::new().unwrap();
         let db = Db::init(dir.path()).unwrap();
