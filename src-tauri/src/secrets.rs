@@ -8,6 +8,8 @@ use crate::error::{AppError, AppResult};
 const SENSITIVE_KEYS: &[&str] = &[
     "ai_api_key",
     "tts_api_key",
+    "tts_mimo_api_key",
+    "tts_mimo_consent",
     "oauth_access_token",
     "oauth_refresh_token",
     "oauth_expires_at",

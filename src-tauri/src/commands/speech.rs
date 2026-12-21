@@ -841,8 +841,128 @@ pub async fn speech_edge_audio(
     Ok(Response::new(audio))
 }
 
+const MIMO_ENDPOINT: &str = "https://api.xiaomimimo.com/v1/chat/completions";
+const MIMO_KEY: &str = "tts_mimo_api_key";
+const MIMO_GRANT: &str = "tts_mimo_consent";
+const MIMO_CONSENT: &str = "api.xiaomimimo.com/v1";
+const MIMO_INVALID: &str = "SPEECH_MIMO_INVALID";
+
+fn speech_key(protocol: Option<&str>) -> AppResult<&'static str> {
+    match protocol {
+        None | Some("openai") => Ok(CUSTOM_KEY_SECRET),
+        Some("mimo") => Ok(MIMO_KEY),
+        _ => Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.into())),
+    }
+}
+
+// A queued playback must never follow a protocol switch to a different host.
+fn check_protocol(db: &Db, secrets: &Secrets, protocol: Option<&str>) -> AppResult<bool> {
+    use crate::commands::settings::get_setting_value;
+    let requested = speech_key(protocol)?;
+    let selected = get_setting_value(db, "tts_protocol")?;
+    if requested != speech_key(selected.as_deref())? {
+        return Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.into()));
+    }
+    if requested == MIMO_KEY {
+        if get_setting_value(db, "speech_source")?.as_deref() != Some("custom")
+            || secrets.get(MIMO_GRANT)?.as_deref() != Some(MIMO_CONSENT)
+        {
+            return Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.into()));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn decode_mimo(body: &[u8]) -> AppResult<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let invalid = || AppError::Other(MIMO_INVALID.into());
+    let result: serde_json::Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let choice = &result["choices"][0];
+    match choice["finish_reason"].as_str() {
+        Some("stop") => {}
+        Some("content_filter") => return Err(AppError::Other("SPEECH_MIMO_FILTER".into())),
+        Some("length") => return Err(AppError::Other("SPEECH_MIMO_LENGTH".into())),
+        _ => return Err(invalid()),
+    }
+    let encoded = choice["message"]["audio"]["data"]
+        .as_str()
+        .ok_or_else(invalid)?;
+    let audio = STANDARD.decode(encoded).map_err(|_| invalid())?;
+    if audio.len() > MAX_AUDIO_BYTES
+        || audio.len() < 11
+        || !(audio.starts_with(b"ID3") || (audio[0] == 0xff && audio[1] & 0xe0 == 0xe0))
+    {
+        return Err(invalid());
+    }
+    Ok(audio)
+}
+
+async fn mimo_audio(db: &Db, secrets: &Secrets, text: &str, endpoint: &str) -> AppResult<Vec<u8>> {
+    use crate::commands::settings::get_setting_value;
+    use serde_json::json;
+
+    let voice = get_setting_value(db, "tts_mimo_voice")?.unwrap_or_else(|| "mimo_default".into());
+    if !matches!(
+        voice.as_str(),
+        "mimo_default" | "冰糖" | "茉莉" | "苏打" | "白桦" | "Mia" | "Chloe" | "Milo" | "Dean"
+    ) {
+        return Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.into()));
+    }
+    let style = get_setting_value(db, "tts_mimo_style")?.unwrap_or_default();
+    let mut messages = vec![json!({"role": "assistant", "content": text})];
+    if !style.trim().is_empty() {
+        messages.insert(0, json!({"role": "user", "content": style.trim()}));
+    }
+    let key = secrets
+        .get(MIMO_KEY)?
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.into()))?;
+    let unavailable = |_| AppError::Other(ERR_SOURCE_UNAVAILABLE.into());
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(unavailable)?;
+    let mut response = client
+        .post(endpoint)
+        .bearer_auth(key)
+        .json(&json!({
+            "model": "mimo-v2.5-tts",
+            "messages": messages,
+            "audio": {"voice": voice, "format": "mp3"},
+            "stream": false,
+        }))
+        .send()
+        .await
+        .map_err(unavailable)?;
+    if !response.status().is_success() {
+        let code = match response.status().as_u16() {
+            401 => "SPEECH_MIMO_AUTH",
+            402 => "SPEECH_MIMO_BALANCE",
+            403 => "SPEECH_MIMO_ACCESS",
+            421 => "SPEECH_MIMO_FILTER",
+            429 => "SPEECH_MIMO_LIMIT",
+            503 => "SPEECH_MIMO_BUSY",
+            _ => ERR_SOURCE_UNAVAILABLE,
+        };
+        return Err(AppError::Other(code.into()));
+    }
+    // Bound the JSON envelope as well as the decoded clip, including chunked responses.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(unavailable)? {
+        if body.len() + chunk.len() > 6 * 1024 * 1024 {
+            return Err(AppError::Other(MIMO_INVALID.into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    decode_mimo(&body)
+}
+
 #[tauri::command]
 pub async fn speech_custom_audio(
+    protocol: Option<String>,
     text: String,
     accent: String,
     db: State<'_, Db>,
@@ -850,20 +970,53 @@ pub async fn speech_custom_audio(
 ) -> AppResult<Response> {
     let accent = Accent::parse(&accent)?;
     let text = normalize_text(&text, MAX_SYNTHESIZER_TEXT_CHARS)?;
-    let config = load_custom_config(&db, &secrets)?;
-    let dir = cache_dir();
-    let (audio, cached) = custom_audio_cached(&dir, &text, accent, &config, &db).await?;
-    if !cached {
-        note_cache_growth(&db, Some(&config), audio.len());
+    custom_audio(
+        &db,
+        &secrets,
+        protocol.as_deref(),
+        &text,
+        accent,
+        MIMO_ENDPOINT,
+        cache_dir,
+    )
+    .await
+    .map(Response::new)
+}
+
+async fn custom_audio(
+    db: &Db,
+    secrets: &Secrets,
+    protocol: Option<&str>,
+    text: &str,
+    accent: Accent,
+    mimo_endpoint: &str,
+    cache: impl FnOnce() -> PathBuf,
+) -> AppResult<Vec<u8>> {
+    if check_protocol(db, secrets, protocol)? {
+        return mimo_audio(db, secrets, text, mimo_endpoint).await;
     }
-    Ok(Response::new(audio))
+    let config = load_custom_config(db, secrets)?;
+    let (audio, cached) = custom_audio_cached(&cache(), text, accent, &config, db).await?;
+    if !cached {
+        note_cache_growth(db, Some(&config), audio.len());
+    }
+    Ok(audio)
 }
 
 /// Metadata-only, like `ai_api_key_configured`: opening settings must never
 /// decrypt the stored key.
 #[tauri::command]
-pub fn speech_custom_key_configured(secrets: State<'_, Secrets>) -> bool {
-    secrets.has_stored_secret_metadata(CUSTOM_KEY_SECRET)
+pub fn speech_custom_key_configured(
+    protocol: Option<String>,
+    consent_version: Option<String>,
+    secrets: State<'_, Secrets>,
+) -> bool {
+    if let Some(version) = consent_version {
+        return protocol.as_deref() == Some("mimo")
+            && version == MIMO_CONSENT
+            && secrets.get(MIMO_GRANT).ok().flatten().as_deref() == Some(MIMO_CONSENT);
+    }
+    speech_key(protocol.as_deref()).is_ok_and(|key| secrets.has_stored_secret_metadata(key))
 }
 
 /// Model discovery for the custom TTS service, mirroring the chat model list.
@@ -951,12 +1104,41 @@ pub fn speech_forget_voice_options(db: State<'_, Db>) -> AppResult<()> {
 
 /// An empty value clears the key, which is how the user disconnects a provider.
 #[tauri::command]
-pub fn set_speech_custom_key(value: String, secrets: State<'_, Secrets>) -> AppResult<()> {
+pub fn set_speech_custom_key(
+    protocol: Option<String>,
+    value: Option<String>,
+    consent_version: Option<String>,
+    secrets: State<'_, Secrets>,
+) -> AppResult<()> {
+    let key = speech_key(protocol.as_deref())?;
+    if key == MIMO_KEY {
+        return set_mimo_key(&secrets, value.as_deref(), consent_version.as_deref());
+    }
+    let value = value.ok_or_else(|| AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.into()))?;
     let cleaned = crate::ai::router::clean_api_key(&value);
     if cleaned.is_empty() {
-        secrets.delete(CUSTOM_KEY_SECRET)
+        secrets.delete(key)
     } else {
-        secrets.set(CUSTOM_KEY_SECRET, &cleaned)
+        secrets.set(key, &cleaned)
+    }
+}
+
+fn set_mimo_key(
+    secrets: &Secrets,
+    value: Option<&str>,
+    consent_version: Option<&str>,
+) -> AppResult<()> {
+    match value {
+        None if consent_version == Some(MIMO_CONSENT) => secrets.set(MIMO_GRANT, MIMO_CONSENT),
+        Some("") => secrets.set_many(&[(MIMO_KEY, None), (MIMO_GRANT, None)]),
+        Some(raw) if secrets.get(MIMO_GRANT)?.as_deref() == Some(MIMO_CONSENT) => {
+            let cleaned = crate::ai::router::clean_api_key(raw);
+            if cleaned.is_empty() || crate::ai::router::clean_api_key(&cleaned) != cleaned {
+                return Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.into()));
+            }
+            secrets.set(MIMO_KEY, &cleaned)
+        }
+        _ => Err(AppError::Other(ERR_CUSTOM_NOT_CONFIGURED.into())),
     }
 }
 
@@ -1689,5 +1871,274 @@ mod tests {
             .unwrap();
         assert!(!uk.is_empty() && !us.is_empty());
         assert_ne!(uk, us);
+    }
+
+    fn mimo_settings(db: &Db, key: &str, value: &str) {
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO settings (key,value) VALUES (?1,?2)",
+                params![key, value],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn mimo_requires_matching_explicit_protocol_source_and_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        assert!(Secrets::is_sensitive_key(MIMO_KEY));
+        assert_eq!(speech_key(None).unwrap(), CUSTOM_KEY_SECRET);
+        assert_eq!(speech_key(Some("mimo")).unwrap(), MIMO_KEY);
+        assert!(!check_protocol(&db, &secrets, None).unwrap());
+        assert!(check_protocol(&db, &secrets, Some("mimo")).is_err());
+        mimo_settings(&db, "tts_protocol", "unknown");
+        assert!(check_protocol(&db, &secrets, None).is_err());
+        mimo_settings(&db, "tts_protocol", "mimo");
+        assert!(check_protocol(&db, &secrets, Some("openai")).is_err());
+        assert!(check_protocol(&db, &secrets, Some("mimo")).is_err());
+        mimo_settings(&db, "speech_source", "custom");
+        assert!(check_protocol(&db, &secrets, Some("mimo")).is_err());
+        // A restored library may contain the old marker. It cannot grant access.
+        mimo_settings(&db, "tts_mimo_consent", MIMO_CONSENT);
+        assert!(check_protocol(&db, &secrets, Some("mimo")).is_err());
+        assert!(set_mimo_key(&secrets, Some("fixture"), None).is_err());
+        set_mimo_key(&secrets, None, Some(MIMO_CONSENT)).unwrap();
+        set_mimo_key(&secrets, Some("fixture"), None).unwrap();
+        assert!(check_protocol(&db, &secrets, Some("mimo")).unwrap());
+        for invalid in [" ", "Bearer Bearer", "Bearer Bearer "] {
+            assert!(set_mimo_key(&secrets, Some(invalid), None).is_err());
+            assert_eq!(secrets.get(MIMO_KEY).unwrap().as_deref(), Some("fixture"));
+        }
+        set_mimo_key(&secrets, Some(""), None).unwrap();
+        assert!(!secrets.has_stored_secret_metadata(MIMO_KEY));
+        assert!(!secrets.has_stored_secret_metadata(MIMO_GRANT));
+        assert!(check_protocol(&db, &secrets, Some("mimo")).is_err());
+        assert!(set_mimo_key(&secrets, Some("replacement"), None).is_err());
+        set_mimo_key(&secrets, None, Some(MIMO_CONSENT)).unwrap();
+        mimo_settings(&db, "speech_source", "system");
+        assert!(check_protocol(&db, &secrets, Some("mimo")).is_err());
+    }
+
+    #[tokio::test]
+    async fn mimo_uses_only_presets_and_never_caches_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        secrets.set(MIMO_KEY, "fixture").unwrap();
+        secrets.set(CUSTOM_KEY_SECRET, "unrelated").unwrap();
+        mimo_settings(&db, "tts_protocol", "mimo");
+        set_mimo_key(&secrets, None, Some(MIMO_CONSENT)).unwrap();
+        mimo_settings(&db, "speech_source", "custom");
+        for style in ["", "  calm  "] {
+            mimo_settings(&db, "tts_mimo_style", style);
+            for _ in 0..2 {
+                let (port, server) = one_shot_server_with_body(200, br#"{"choices":[{"finish_reason":"stop","message":{"audio":{"data":"SUQzBAAAAAAAAAAAAAAA"}}}]}"#, "application/json");
+                let endpoint = format!("http://127.0.0.1:{port}/v1/chat/completions");
+                let audio = custom_audio(
+                    &db,
+                    &secrets,
+                    Some("mimo"),
+                    "你好",
+                    Accent::Us,
+                    &endpoint,
+                    || panic!("MiMo must bypass even the cache lookup"),
+                )
+                .await
+                .unwrap();
+                assert!(audio.starts_with(b"ID3\x04"));
+                let raw = server.join().unwrap();
+                assert!(raw.starts_with("POST /v1/chat/completions "));
+                assert!(raw.to_lowercase().contains("authorization: bearer fixture"));
+                assert!(!raw.contains("unrelated"));
+                let body: serde_json::Value =
+                    serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["model"], "mimo-v2.5-tts");
+                assert_eq!(
+                    body["audio"],
+                    serde_json::json!({"voice":"mimo_default","format":"mp3"})
+                );
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), if style.is_empty() { 1 } else { 2 });
+                assert_eq!(
+                    messages.last().unwrap(),
+                    &serde_json::json!({"role":"assistant","content":"你好"})
+                );
+                if !style.is_empty() {
+                    assert_eq!(
+                        messages[0],
+                        serde_json::json!({"role":"user","content":"calm"})
+                    );
+                }
+                assert!(!dir.path().join(CACHE_DIR_NAME).exists());
+            }
+        }
+        mimo_settings(&db, "tts_mimo_voice", "data:audio/wav;base64,AAAA");
+        let err = mimo_audio(&db, &secrets, "text", "invalid")
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), ERR_CUSTOM_NOT_CONFIGURED);
+    }
+
+    #[tokio::test]
+    async fn mimo_maps_errors_without_returning_provider_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        secrets.set(MIMO_KEY, "fixture").unwrap();
+        for (status, expected) in [
+            (401, "AUTH"),
+            (402, "BALANCE"),
+            (403, "ACCESS"),
+            (421, "FILTER"),
+            (429, "LIMIT"),
+            (503, "BUSY"),
+        ] {
+            let (port, server) =
+                one_shot_server_with_body(status, b"private response", "text/plain");
+            let endpoint = format!("http://127.0.0.1:{port}");
+            let err = mimo_audio(&db, &secrets, "private text", &endpoint)
+                .await
+                .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(err.to_string(), format!("SPEECH_MIMO_{expected}"));
+        }
+    }
+
+    #[test]
+    fn mimo_rejects_incomplete_filtered_empty_invalid_and_oversized_audio() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let decode = |finish: &str, data: &str| {
+            let body = serde_json::json!({"choices":[{"finish_reason":finish,"message":{"audio":{"data":data}}}]});
+            decode_mimo(&serde_json::to_vec(&body).unwrap())
+        };
+        assert!(decode_mimo(b"{").is_err());
+        assert!(decode_mimo(b"{}").is_err());
+        for data in ["", "!", "AAAAAA==", "SUQzBA", "SUQzBA=="] {
+            assert!(decode("stop", data).is_err());
+        }
+        for reason in ["length", "content_filter", "unknown"] {
+            assert!(decode(reason, "SUQzBA==").is_err());
+        }
+        let mut clip = vec![0; MAX_AUDIO_BYTES];
+        clip[..3].copy_from_slice(b"ID3");
+        assert!(decode("stop", &STANDARD.encode(&clip)).is_ok());
+        clip.push(0);
+        assert!(decode("stop", &STANDARD.encode(&clip)).is_err());
+    }
+
+    #[test]
+    fn mimo_metadata_cannot_be_read_or_written_as_ordinary_settings() {
+        use crate::commands::settings::{get_all_settings, get_setting, set_setting};
+        use crate::sync::writer::SyncWriter;
+        use tauri::Manager;
+        let dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(Db::init(dir.path()).unwrap());
+        app.manage(SyncWriter::new("local".into()));
+        app.manage(Secrets::init_in_memory().unwrap());
+        for key in [MIMO_KEY, MIMO_GRANT] {
+            mimo_settings(&app.state::<Db>(), key, "restored");
+            assert!(get_setting(key.into(), app.state()).is_err());
+            assert!(!get_all_settings(app.state(), app.state())
+                .unwrap()
+                .contains_key(key));
+            assert!(set_setting(
+                key.into(),
+                "replacement".into(),
+                app.handle().clone(),
+                app.state(),
+                app.state()
+            )
+            .is_err());
+        }
+        assert!(!speech_custom_key_configured(
+            Some("mimo".into()),
+            Some(MIMO_CONSENT.into()),
+            app.state()
+        ));
+    }
+
+    #[test]
+    fn mimo_clear_rolls_back_both_records_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Secrets::init(&dir.path().to_path_buf()).unwrap();
+        set_mimo_key(&secrets, None, Some(MIMO_CONSENT)).unwrap();
+        set_mimo_key(&secrets, Some("fixture"), None).unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("secrets.db")).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_clear BEFORE DELETE ON secrets WHEN OLD.key='tts_mimo_consent' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+        assert!(set_mimo_key(&secrets, Some(""), None).is_err());
+        assert_eq!(secrets.get(MIMO_KEY).unwrap().as_deref(), Some("fixture"));
+        assert_eq!(
+            secrets.get(MIMO_GRANT).unwrap().as_deref(),
+            Some(MIMO_CONSENT)
+        );
+        conn.execute_batch("DROP TRIGGER reject_clear").unwrap();
+        set_mimo_key(&secrets, Some(""), None).unwrap();
+        assert!(!secrets.has_stored_secret_metadata(MIMO_GRANT));
+    }
+
+    #[tokio::test]
+    async fn mimo_never_redirects_and_caps_chunked_json() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init_in_memory().unwrap();
+        set_mimo_key(&secrets, None, Some(MIMO_CONSENT)).unwrap();
+        set_mimo_key(&secrets, Some("fixture"), None).unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let location = target.local_addr().unwrap();
+        for size in [0, 6 * 1024 * 1024, 6 * 1024 * 1024 + 1] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 4096];
+                assert!(stream.read(&mut buf).unwrap() > 0);
+                if size == 0 {
+                    write!(stream,"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{location}/\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    return;
+                }
+                let json=br#"{"choices":[{"finish_reason":"stop","message":{"audio":{"data":"SUQzBAAAAAAAAAAAAAAA"}}}]}"#;
+                let pad = vec![b' '; size - json.len()];
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                    pad.len()
+                )
+                .unwrap();
+                stream.write_all(&pad).unwrap();
+                write!(stream, "\r\n{:x}\r\n", json.len()).unwrap();
+                stream.write_all(json).unwrap();
+                let _ = stream.write_all(b"\r\n0\r\n\r\n");
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                mimo_audio(&db, &secrets, "fixture", &endpoint),
+            )
+            .await
+            .unwrap();
+            server.join().unwrap();
+            if size == 6 * 1024 * 1024 {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    if size == 0 {
+                        ERR_SOURCE_UNAVAILABLE
+                    } else {
+                        MIMO_INVALID
+                    }
+                );
+            }
+            assert_eq!(
+                target.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
     }
 }
