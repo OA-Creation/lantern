@@ -91,8 +91,49 @@ test("replacement payload compresses repeated pairs while preserving their order
   }));
   const payload = readingAssistReplacementsOf({ weaveReplacements: replacements });
   assert.equal(payload?.pairs.length, 1);
-  assert.equal(payload?.order.length, 400);
-  assert.ok(payload?.order.every((index) => index === 0));
+  assert.deepEqual(payload?.order, [[0, 400]]);
+  assert.equal(payload?.pairs[0].selected, "犹豫");
+});
+
+test("real whole-sentence and repeated-word selections stay within the compact mapping budget", () => {
+  const sentences = Array.from({ length: 88 }, (_, index) => {
+    const day = index + 1;
+    return swap(
+      `On day ${day}, they went for another walk together along the bank of the river.`,
+      `第${day}天他们又一起去了河边散步。`,
+      true,
+    );
+  });
+  const sentenceSelection = select(sentences, sentences[0], sentences.at(-1)!);
+  const sentencePayload = readingAssistReplacementsOf(sentenceSelection);
+  assert.equal(sentenceSelection.weaveReplacements?.length, 88);
+  assert.ok(sentenceSelection.weaveReplacements?.every(({ selected, english }) => selected === english));
+  assert.ok(sentencePayload?.pairs.every((pair) => pair.selected === undefined));
+  assert.equal(sentencePayload?.omittedOccurrenceCount, 0);
+  assert.ok(JSON.stringify(sentencePayload).length < 20_000);
+
+  const repeated = Array.from({ length: 2_001 }, () => swap("go", "出去。"));
+  const wordSelection = select(repeated, repeated[0], repeated.at(-1)!);
+  const wordPayload = readingAssistReplacementsOf(wordSelection);
+  assert.equal(wordSelection.weaveReplacements?.length, 2_001);
+  assert.deepEqual(wordPayload?.order, [[0, 2_001]]);
+  assert.equal(wordPayload?.pairs[0].selected, undefined);
+  assert.equal(wordPayload?.omittedOccurrenceCount, 0);
+});
+
+test("oversized mappings keep a bounded prefix and report the omitted occurrence count", () => {
+  const replacements = Array.from({ length: 430 }, (_, index) => ({
+    kind: "sentence" as const,
+    english: `English sentence ${index}: ${"x".repeat(28)}`,
+    original: `中文原句${index}${"天".repeat(4)}`,
+    selected: `English sentence ${index}: ${"x".repeat(28)}`,
+  }));
+  const payload = readingAssistReplacementsOf({ weaveReplacements: replacements });
+  assert.ok(payload);
+  assert.ok(payload.pairs.length <= 400);
+  assert.ok(JSON.stringify(payload).length < 40_000);
+  assert.ok(payload.omittedOccurrenceCount > 0);
+  assert.match(readingAssistContextOf({ weaveReplacements: replacements }) ?? "", /omitted from this bounded summary/);
 });
 
 test("reading-assist prompt context has the same source explanation for popover first questions", () => {

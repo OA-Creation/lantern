@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { readingAssistReplacementsOf } from "../services/aiHandoff";
+import { attachListenerUnlessCancelled } from "../services/aiStreamListener";
 import type { WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -126,9 +127,8 @@ function useStreamingTranslation(
       requestIdRef.current = requestId;
       setStreamEvent(`ai-translate-chunk-${requestId}`);
 
-      unlistenRef.current = await listen<AiStreamChunk>(
-        `ai-translate-chunk-${requestId}`,
-        (event) => {
+      const listenerReady = await attachListenerUnlessCancelled(
+        listen<AiStreamChunk>(`ai-translate-chunk-${requestId}`, (event) => {
           if (cancelled) return;
           if (event.payload.done) {
             if (event.payload.error) {
@@ -142,8 +142,11 @@ function useStreamingTranslation(
           }
           contentRef.current += event.payload.delta;
           setContent(contentRef.current);
-        }
+        }),
+        () => cancelled,
+        (unlisten) => { unlistenRef.current = unlisten; },
       );
+      if (!listenerReady) return;
 
       try {
         await invoke("ai_translate_passage", {

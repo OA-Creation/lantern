@@ -315,9 +315,10 @@ mod tests {
                 english: "hesitate".into(),
                 original: "犹豫".into(),
                 kind: "word".into(),
-                selected: "hesitate".into(),
+                selected: None,
             }],
-            order: vec![0; 400],
+            order: vec![[0, 400]],
+            omitted_occurrence_count: 0,
         };
         validate_reading_assist_replacements(&replacements).unwrap();
         let messages = assemble_custom_action(
@@ -351,7 +352,8 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            400
+            1
         );
+        assert_eq!(payload["readingAssistReplacements"]["order"][0][1], 400);
     }
 }

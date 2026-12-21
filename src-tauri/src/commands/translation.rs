@@ -479,9 +479,10 @@ mod tests {
                 english: "world".into(),
                 original: "萬物".into(),
                 kind: "word".into(),
-                selected: "world".into(),
+                selected: Some("world".into()),
             }],
-            order: vec![0],
+            order: vec![[0, 1]],
+            omitted_occurrence_count: 0,
         };
         let messages = assemble_translation(
             &db,

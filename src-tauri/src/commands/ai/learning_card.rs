@@ -1009,14 +1009,16 @@ pub struct LearningCardReplacement {
     pub english: String,
     pub original: String,
     pub kind: String,
-    pub selected: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ReadingAssistReplacements {
     pub pairs: Vec<LearningCardReplacement>,
-    pub order: Vec<usize>,
+    pub order: Vec<[usize; 2]>,
+    pub omitted_occurrence_count: usize,
 }
 
 pub(crate) const READING_ASSIST_SOURCE_RULE: &str = "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.";
@@ -1025,16 +1027,26 @@ pub(crate) fn validate_reading_assist_replacements(
     replacements: &ReadingAssistReplacements,
 ) -> AppResult<()> {
     const MAX_PAIRS: usize = 400;
-    const MAX_OCCURRENCES: usize = 2_000;
+    const MAX_RUNS: usize = 2_000;
+    const MAX_OCCURRENCES: usize = 12_000;
     const MAX_PAIR_TEXT_CHARS: usize = 12_000;
     let invalid = || AppError::Other("READING_ASSIST_CONTEXT_INVALID".to_string());
     if replacements.pairs.len() > MAX_PAIRS
-        || replacements.order.len() > MAX_OCCURRENCES
+        || replacements.order.len() > MAX_RUNS
+        || replacements.omitted_occurrence_count > MAX_OCCURRENCES
         || replacements.pairs.is_empty() != replacements.order.is_empty()
         || replacements
             .order
             .iter()
-            .any(|index| *index >= replacements.pairs.len())
+            .any(|[index, count]| *index >= replacements.pairs.len() || *count == 0)
+        || match replacements
+            .order
+            .iter()
+            .try_fold(0usize, |total, [_, count]| total.checked_add(*count))
+        {
+            Some(count) => count > MAX_OCCURRENCES,
+            None => true,
+        }
     {
         return Err(invalid());
     }
@@ -1048,7 +1060,10 @@ pub(crate) fn validate_reading_assist_replacements(
         }
         pair_chars += pair.english.chars().count()
             + pair.original.chars().count()
-            + pair.selected.chars().count();
+            + pair
+                .selected
+                .as_ref()
+                .map_or(0, |text| text.chars().count());
         if pair_chars > MAX_PAIR_TEXT_CHARS {
             return Err(invalid());
         }
@@ -1060,7 +1075,9 @@ pub(crate) fn append_reading_assist_rule<'a>(
     system_prompt: &mut String,
     replacements: Option<&'a ReadingAssistReplacements>,
 ) -> Option<&'a ReadingAssistReplacements> {
-    let data = replacements.filter(|data| !data.order.is_empty() && !data.pairs.is_empty())?;
+    let data = replacements.filter(|data| {
+        (!data.order.is_empty() && !data.pairs.is_empty()) || data.omitted_occurrence_count > 0
+    })?;
     system_prompt.push_str("\n\n");
     system_prompt.push_str(READING_ASSIST_SOURCE_RULE);
     Some(data)
@@ -1939,9 +1956,10 @@ mod tests {
                 english: "notice".to_string(),
                 original: "注意到".to_string(),
                 kind: "word".to_string(),
-                selected: "notice".to_string(),
+                selected: None,
             }],
-            order: vec![0],
+            order: vec![[0, 1]],
+            omitted_occurrence_count: 0,
         };
         let (with_swap, _) = assemble_learning_card(
             &db,
@@ -1982,6 +2000,83 @@ mod tests {
         assert!(!without_swap[1]
             .content
             .contains("readingAssistReplacements"));
+    }
+
+    #[test]
+    fn compact_selection_mappings_keep_legal_long_sentence_and_repeated_word_requests_valid() {
+        let sentence_pairs = (1..=88)
+            .map(|day| {
+                serde_json::json!({
+                    "kind": "sentence",
+                    "english": format!("On day {day}, they went for another walk together along the bank of the river."),
+                    "original": format!("第{day}天他们又一起去了河边散步。"),
+                })
+            })
+            .collect::<Vec<_>>();
+        let sentence_text = (1..=88)
+            .map(|day| format!("On day {day}, they went for another walk together along the bank of the river."))
+            .collect::<String>();
+        assert_eq!(sentence_text.chars().count(), 6_591);
+        checked_learning_text(
+            &sentence_text,
+            LEARNING_CARD_MAX_SOURCE_CHARS,
+            "CUSTOM_ACTION_SOURCE_INVALID",
+        )
+        .unwrap();
+        checked_learning_text(
+            &"天".repeat(800),
+            LEARNING_CARD_MAX_CONTEXT_CHARS,
+            "CUSTOM_ACTION_CONTEXT_INVALID",
+        )
+        .unwrap();
+        let sentence_mapping: ReadingAssistReplacements =
+            serde_json::from_value(serde_json::json!({
+                "pairs": sentence_pairs,
+                "order": (0..88).map(|index| vec![index, 1]).collect::<Vec<_>>(),
+                "omittedOccurrenceCount": 0,
+            }))
+            .unwrap();
+        validate_reading_assist_replacements(&sentence_mapping).unwrap();
+        assert!(sentence_mapping
+            .pairs
+            .iter()
+            .all(|pair| pair.selected.is_none()));
+
+        let repeated_text = "go".repeat(2_001);
+        assert_eq!(repeated_text.chars().count(), 4_002);
+        checked_learning_text(
+            &repeated_text,
+            LEARNING_CARD_MAX_SOURCE_CHARS,
+            "CUSTOM_ACTION_SOURCE_INVALID",
+        )
+        .unwrap();
+        checked_learning_text(
+            &"天".repeat(800),
+            LEARNING_CARD_MAX_CONTEXT_CHARS,
+            "CUSTOM_ACTION_CONTEXT_INVALID",
+        )
+        .unwrap();
+        let repeated_mapping: ReadingAssistReplacements =
+            serde_json::from_value(serde_json::json!({
+                "pairs": [{ "kind": "word", "english": "go", "original": "出去。" }],
+                "order": [[0, 2_001]],
+                "omittedOccurrenceCount": 0,
+            }))
+            .unwrap();
+        validate_reading_assist_replacements(&repeated_mapping).unwrap();
+
+        let summary_only = ReadingAssistReplacements {
+            pairs: Vec::new(),
+            order: Vec::new(),
+            omitted_occurrence_count: 17,
+        };
+        validate_reading_assist_replacements(&summary_only).unwrap();
+        let mut system = String::from("stable prefix");
+        assert!(append_reading_assist_rule(&mut system, Some(&summary_only)).is_some());
+        assert!(system.contains(READING_ASSIST_SOURCE_RULE));
+        let mut reference = String::new();
+        summary_only.append_reference(&mut reference);
+        assert!(reference.contains("omittedOccurrenceCount") && reference.contains("17"));
     }
 
     #[test]

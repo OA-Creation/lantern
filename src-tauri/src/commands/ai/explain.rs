@@ -280,9 +280,10 @@ mod tests {
                 english: "Each period lasts 10,800 years.".into(),
                 original: "每會該一萬八百歲。".into(),
                 kind: "sentence".into(),
-                selected: "period".into(),
+                selected: Some("period".into()),
             }],
-            order: vec![0],
+            order: vec![[0, 1]],
+            omitted_occurrence_count: 0,
         };
         let mapped = assemble_explain(
             &db,

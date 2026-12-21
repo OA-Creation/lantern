@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { readingAssistReplacementsOf } from "../services/aiHandoff";
+import { attachListenerUnlessCancelled } from "../services/aiStreamListener";
 import type { WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
@@ -151,9 +152,8 @@ function useExplainStream(
       const streamEventName = `${customAction ? "ai-custom-action-chunk" : "ai-lookup-chunk"}-${requestId}`;
       setStreamEvent(streamEventName);
 
-      unlistenRef.current = await listen<AiStreamChunk>(
-        streamEventName,
-        (event) => {
+      const listenerReady = await attachListenerUnlessCancelled(
+        listen<AiStreamChunk>(streamEventName, (event) => {
           if (cancelled) return;
           if (event.payload.done) {
             if (event.payload.error) {
@@ -194,8 +194,11 @@ function useExplainStream(
           }
           contentRef.current += event.payload.delta;
           setContent(contentRef.current);
-        }
+        }),
+        () => cancelled,
+        (unlisten) => { unlistenRef.current = unlisten; },
       );
+      if (!listenerReady) return;
 
       try {
         await invoke(customAction ? "ai_custom_action" : "ai_explain", customAction ? {

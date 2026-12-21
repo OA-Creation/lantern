@@ -274,34 +274,62 @@ export interface QuotedContext extends WeaveContext {
 export const READING_ASSIST_SOURCE_RULE = "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.";
 
 export interface ReadingAssistReplacements {
-  pairs: Array<Pick<WeaveReplacement, "kind" | "english" | "original" | "selected">>;
-  order: number[];
+  pairs: Array<Pick<WeaveReplacement, "kind" | "english" | "original"> & { selected?: string }>;
+  order: Array<[index: number, count: number]>;
+  omittedOccurrenceCount: number;
 }
 
 export function readingAssistReplacementsOf(context: WeaveContext): ReadingAssistReplacements | undefined {
   if (!context.weaveReplacements?.length) return undefined;
+  const maxPairs = 400;
+  const maxRuns = 2_000;
+  const maxPairTextChars = 12_000;
   const pairs: ReadingAssistReplacements["pairs"] = [];
   const indices = new Map<string, number>();
-  const order = context.weaveReplacements.map(({ kind, english, original, selected }) => {
+  const order: ReadingAssistReplacements["order"] = [];
+  let pairTextChars = 0;
+  let omittedOccurrenceCount = 0;
+  let omitting = false;
+  for (const { kind, english, original, selected } of context.weaveReplacements) {
+    if (omitting) {
+      omittedOccurrenceCount += 1;
+      continue;
+    }
     const key = JSON.stringify([kind, english, original, selected]);
     let index = indices.get(key);
     if (index === undefined) {
+      const pairChars = english.length + original.length + (selected === english ? 0 : selected.length);
+      if (pairs.length >= maxPairs || pairTextChars + pairChars > maxPairTextChars) {
+        omitting = true;
+        omittedOccurrenceCount += 1;
+        continue;
+      }
       index = pairs.length;
       indices.set(key, index);
-      pairs.push({ kind, english, original, selected });
+      pairs.push({ kind, english, original, ...(selected === english ? {} : { selected }) });
+      pairTextChars += pairChars;
     }
-    return index;
-  });
-  return { pairs, order };
+    const last = order.at(-1);
+    if (last?.[0] === index) {
+      last[1] += 1;
+    } else if (order.length < maxRuns) {
+      order.push([index, 1]);
+    } else {
+      omitting = true;
+      omittedOccurrenceCount += 1;
+    }
+  }
+  return { pairs, order, omittedOccurrenceCount };
 }
 
 export function readingAssistContextOf(context: WeaveContext): string | undefined {
   const compact = readingAssistReplacementsOf(context);
   if (compact) {
-    return [READING_ASSIST_SOURCE_RULE, ...compact.order.map((index) => {
+    return [READING_ASSIST_SOURCE_RULE, ...compact.order.map(([index, count]) => {
       const { kind, english, original, selected } = compact.pairs[index];
-      return `Replacement (${kind}): ${english}\nOriginal Chinese: ${original}\nSelected part: ${selected}`;
-    })].join("\n");
+      const occurrenceNote = count === 1 ? "" : `, ${count} occurrences`;
+      return `Replacement (${kind}${occurrenceNote}): ${english}\nOriginal Chinese: ${original}\nSelected part: ${selected ?? english}`;
+    }), ...(compact.omittedOccurrenceCount ? [`Additional ${compact.omittedOccurrenceCount} reading-assist replacement occurrence(s) omitted from this bounded summary.`] : [])].join("\n");
   }
   const quote = context.weaveQuote?.trim();
   return quote ? `${READING_ASSIST_SOURCE_RULE}\nOriginal Chinese: ${quote} (unpaired; no English alignment available)` : undefined;
