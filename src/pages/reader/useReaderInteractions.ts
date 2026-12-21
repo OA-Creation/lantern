@@ -19,7 +19,7 @@ import {
   tripleClickRangeAtPoint,
   viewportRectForRange,
   visibleTextOfRange,
-  weaveQuoteOfRange,
+  weaveContextOfRange,
   wordRangeAtPoint,
   type ReaderInteraction,
   type ReaderSelectionSnapshot,
@@ -462,7 +462,7 @@ export function useReaderInteractions({
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
         locale,
-        weaveQuote: weaveQuoteOfRange(range),
+        ...weaveContextOfRange(range),
       };
     };
 
@@ -500,7 +500,7 @@ export function useReaderInteractions({
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
         locale,
-        weaveQuote: weaveQuoteOfRange(range),
+        ...weaveContextOfRange(range),
       };
     };
 
@@ -1302,7 +1302,7 @@ export function useReaderInteractions({
         source: "foliate",
         format: bookFormat === "pdf" ? "pdf" : "epub",
         locale,
-        weaveQuote: weaveQuoteOfRange(range),
+        ...weaveContextOfRange(range),
       };
       if (!doubleClickQuickLookupRef.current) {
         if (handleReaderBinding("mouse:double", interaction)) event.preventDefault();
@@ -1381,7 +1381,7 @@ export function useReaderInteractions({
           source: "foliate",
           format: bookFormat === "pdf" ? "pdf" : "epub",
           locale,
-          weaveQuote: weaveQuoteOfRange(range),
+          ...weaveContextOfRange(range),
         } : null;
         if (handleReaderBinding("mouse:triple", interaction)) event.preventDefault();
         return;

@@ -535,6 +535,20 @@ function parseQuotedSources(value: unknown): QuotedSource[] | undefined {
   return quotes.length > 0 ? quotes : undefined;
 }
 
+function parseWeaveReplacements(value: unknown): QuotedContext["weaveReplacements"] {
+  if (!Array.isArray(value)) return undefined;
+  const replacements = value.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const { english, original, selected, kind } = item as Record<string, unknown>;
+    if (typeof english !== "string" || !english.trim()
+      || typeof original !== "string" || !original.trim()
+      || typeof selected !== "string" || !selected.trim() || !english.includes(selected)
+      || (kind !== "word" && kind !== "sentence")) return [];
+    return [{ english, original, selected, kind } as const];
+  });
+  return replacements.length ? replacements : undefined;
+}
+
 function parseQuotedContexts(value: unknown): QuotedContext[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const quotes = value.flatMap((item) => {
@@ -548,6 +562,7 @@ function parseQuotedContexts(value: unknown): QuotedContext[] | undefined {
       sentence: typeof quote.sentence === "string" && quote.sentence.trim() ? quote.sentence : undefined,
       previousSentence: typeof quote.previousSentence === "string" && quote.previousSentence.trim() ? quote.previousSentence : undefined,
       nextSentence: typeof quote.nextSentence === "string" && quote.nextSentence.trim() ? quote.nextSentence : undefined,
+      weaveReplacements: parseWeaveReplacements(quote.weaveReplacements),
       weaveQuote: typeof quote.weaveQuote === "string" && quote.weaveQuote.trim() ? quote.weaveQuote : undefined,
     }];
   });
@@ -701,7 +716,7 @@ export { quotedContextBlock };
  *  context/sentence fields: more than one, or one with fields those lack. */
 function needsQuoteList(contexts: QuotedContext[] | undefined): boolean {
   if (!contexts?.length) return false;
-  return contexts.length > 1 || contexts.some((quote) => Boolean(quote.weaveQuote?.trim()));
+  return contexts.length > 1 || contexts.some((quote) => Boolean(quote.weaveQuote?.trim() || quote.weaveReplacements?.length));
 }
 
 function messageQuotes(message: ChatMessage): QuotedContext[] {
