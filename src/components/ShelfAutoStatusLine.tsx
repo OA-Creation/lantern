@@ -10,7 +10,7 @@ import { Presence, presencePortal } from "./presence";
 import { openSettings } from "./settings-open";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import {
-  formatShelfAutoRunningLine,
+  formatShelfCardProgress,
   type ShelfAutoItem,
   type ShelfAutoView,
 } from "../hooks/useShelfAutoStatus";
@@ -49,6 +49,7 @@ export default function ShelfAutoStatusLine({
   const { t, i18n } = useTranslation();
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const runningLine = view.state === "running" ? formatShelfCardProgress(view, t, i18n.language, compact) : null;
 
   let content: React.ReactNode;
   if (view.state === "running") {
@@ -56,7 +57,7 @@ export default function ShelfAutoStatusLine({
       <>
         <Spinner size="sm" className="text-accent-text" fallback={<WaitRing />} />
         <span className="truncate tabular-nums">
-          {formatShelfAutoRunningLine(view, t, i18n.language, compact)}
+          {runningLine}
         </span>
       </>
     );
@@ -95,7 +96,7 @@ export default function ShelfAutoStatusLine({
         type="button"
         data-shelf-auto={view.state}
         aria-haspopup="dialog"
-        aria-label={`${t("shelfAuto.heading")}: ${t(`shelfAuto.state.${view.state}`)}`}
+        aria-label={`${t("shelfAuto.heading")}: ${runningLine ?? t(`shelfAuto.state.${view.state}`)}`}
         onClick={(event) => {
           event.stopPropagation();
           setAnchor(event.currentTarget.getBoundingClientRect());

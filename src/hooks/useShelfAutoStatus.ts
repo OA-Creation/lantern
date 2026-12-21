@@ -84,18 +84,37 @@ export function wholeBookNoModelNotice(t: Translator, language: string | undefin
   });
 }
 
-/** Active chapter-by-chapter progress when a reading aid is running, else `null`. */
-export function chapterProgressOf(view: ShelfAutoView): { done: number; total: number } | null {
+function activeChapterJob(view: ShelfAutoView) {
   if (view.state !== "running") return null;
-  const active = view.items.find(
+  return view.items.find(
     (item) => CHAPTER_JOBS.has(item.job) && item.state === "running" && typeof item.total === "number" && item.total > 0,
   );
+}
+
+/** Active chapter-by-chapter progress when a reading aid is running, else `null`. */
+export function chapterProgressOf(view: ShelfAutoView): { done: number; total: number } | null {
+  const active = activeChapterJob(view);
   if (!active || typeof active.total !== "number") return null;
   return { done: active.done ?? 0, total: active.total };
 }
 
+/** English books count chapters twice. Name the pass so a reset is unambiguous. */
+export function formatShelfCardProgress(
+  view: ShelfAutoView,
+  t: Translator,
+  language: string | undefined,
+  compact = false,
+): string {
+  const active = activeChapterJob(view);
+  if (active?.job === "pregloss" || active?.job === "sentence_gloss") {
+    const key = active.job === "pregloss" ? "shelfAuto.words" : "shelfAuto.sentences";
+    return t(compact ? `${key}Short` : key, { done: active.done ?? 0, total: active.total });
+  }
+  return formatShelfAutoRunningLine(view, t, language, compact);
+}
+
 /**
- * The running line under a book's title:
+ * Generic progress for a single chapter pass or the remaining items:
  * - While working through chapters: 「整理中 3 / 18 章」 (compact: 「3 / 18 章」;
  *   en: "Getting ready · 3 / 18 chapters").
  * - Otherwise (non-chapter wrap-up jobs or aggregate progress): falls back to
