@@ -869,6 +869,8 @@
   "readerSettings.fontLatin": "西文",
   "readerSettings.fontCjk": "中文",
   "readerSettings.fontUnavailable": "字体不可用",
+  "readerSettings.importedFonts": "导入的字体",
+  "readerSettings.fontNotDownloaded": "{{name}}（本机未下载）",
   "readerSettings.readingMode": "阅读模式",
   "readerSettings.scrolling": "滚动",
   "readerSettings.pageTurning": "翻页",

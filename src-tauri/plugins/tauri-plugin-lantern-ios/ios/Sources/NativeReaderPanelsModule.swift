@@ -50,6 +50,7 @@ private struct SyncReaderTocSheetArgs: Decodable {
 private struct ReaderSelectOptionArgs: Decodable, Equatable {
   let value: String
   let label: String
+  let group: String?
   let disabled: Bool?
 }
 
@@ -1117,6 +1118,8 @@ private final class NativeReaderTypographySheetVC: UIViewController {
     configureMenuRow(container: latinFontRow, label: latinFontLabel, button: latinFontButton)
     latinFontButton.accessibilityIdentifier = "lantern.reader.aa.latinFont"
     configureMenuRow(container: cjkFontRow, label: cjkFontLabel, button: cjkFontButton)
+    cjkFontButton.configuration?.titleLineBreakMode = .byTruncatingTail
+    cjkFontButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     cjkFontButton.accessibilityIdentifier = "lantern.reader.aa.cjkFont"
     fontPickersStack.addArrangedSubview(latinFontRow)
     fontPickersStack.addArrangedSubview(cjkFontRow)
@@ -1762,7 +1765,7 @@ private final class NativeReaderTypographySheetVC: UIViewController {
       )
       button.configuration = cfg
     }
-    let actions = options.map { opt -> UIAction in
+    func action(_ opt: ReaderSelectOptionArgs) -> UIAction {
       var attrs: UIMenuElement.Attributes = []
       if opt.disabled ?? false {
         attrs.insert(.disabled)
@@ -1775,7 +1778,19 @@ private final class NativeReaderTypographySheetVC: UIViewController {
         onSelect(opt.value)
       }
     }
-    button.menu = UIMenu(children: actions)
+    var children: [UIMenuElement] = []
+    var remaining = options[...]
+    while let first = remaining.first {
+      if let group = first.group {
+        let section = remaining.prefix { $0.group == group }
+        children.append(UIMenu(title: group, options: .displayInline, children: section.map(action)))
+        remaining = remaining.dropFirst(section.count)
+      } else {
+        children.append(action(first))
+        remaining = remaining.dropFirst()
+      }
+    }
+    button.menu = UIMenu(children: children)
   }
 
   private func rebuildThemeSwatches(_ themes: [ReaderThemeOptionArgs], selectedId: String) {

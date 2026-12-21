@@ -1,5 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { customFontFamily, setCustomReaderFonts } from "./reader-settings";
+import { useEffect, useSyncExternalStore } from "react";
+import { CJK_UNICODE_RANGE } from "./builtin-fonts.ts";
+import { customCjkFontFamily, customFontFamily, setCustomReaderFonts } from "./reader-settings.ts";
 
 export interface CustomFontRecord {
   id: string;
@@ -29,9 +31,11 @@ let loadedCustomFonts: CustomFontRecord[] = [];
  * selection: see the note on `installCustomFontFaces`.
  */
 export function customFontFaceCss(records: CustomFontRecord[] = loadedCustomFonts) {
-  return records.filter((font) => font.file_available !== false).map((font) => (
-    `@font-face { font-family: ${customFontFamily(font.id)}; src: url("${convertFileSrc(font.file_path)}"); font-display: swap; }`
-  )).join("\n");
+  return records.filter((font) => font.file_available !== false).map((font) => {
+    const source = `src: url("${convertFileSrc(font.file_path)}"); font-display: swap;`;
+    return `@font-face { font-family: ${customFontFamily(font.id)}; ${source} }\n`
+      + `@font-face { font-family: ${customCjkFontFamily(font.id)}; ${source} unicode-range: ${CJK_UNICODE_RANGE}; }`;
+  }).join("\n");
 }
 
 /** Install local font faces into a Foliate chapter document. */
@@ -72,7 +76,11 @@ export function installCustomFontFaces(records: CustomFontRecord[]) {
 let firstLoad: Promise<CustomFontRecord[]> | null = null;
 
 export async function loadCustomFonts() {
+  const previous = loadedCustomFonts;
   const load = invoke<CustomFontRecord[]>("list_custom_fonts").then((records) => {
+    // A newer catalog event can arrive while the list command is in flight.
+    if (previous !== loadedCustomFonts) return loadedCustomFonts;
+    if (JSON.stringify(previous) === JSON.stringify(records)) return previous;
     installCustomFontFaces(records);
     return records;
   });
@@ -83,12 +91,26 @@ export async function loadCustomFonts() {
   return load;
 }
 
+function subscribeToFonts(refresh: () => void) {
+  window.addEventListener("custom-font-faces-loaded", refresh);
+  return () => window.removeEventListener("custom-font-faces-loaded", refresh);
+}
+
+const getFontCatalog = () => loadedCustomFonts;
+
+export function useCustomFonts(open: boolean) {
+  // Replay signals changes to available files. A catalog row alone can arrive
+  // without a signal, so check once when the picker opens as well.
+  useEffect(() => {
+    if (open) void loadCustomFonts().catch((error) => console.error("Failed to load custom fonts:", error));
+  }, [open]);
+  return useSyncExternalStore(subscribeToFonts, getFontCatalog, getFontCatalog);
+}
+
 /**
- * The window's font catalog, installed. Read once per window (`App` starts it
- * at launch) and kept current by the backend's `custom-fonts-changed` event,
- * which `App` installs on arrival — so the reader waits on that first load
- * instead of reading the catalog again for every book it opens.
+ * Wait for the initial catalog instead of re-reading it on every book open.
+ * Picker refreshes and backend events may have updated it in the meantime.
  */
 export function customFontsLoaded(): Promise<CustomFontRecord[]> {
-  return firstLoad ?? loadCustomFonts();
+  return firstLoad ? firstLoad.then(getFontCatalog) : loadCustomFonts();
 }

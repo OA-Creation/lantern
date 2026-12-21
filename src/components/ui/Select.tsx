@@ -94,7 +94,7 @@ export default function Select({ label, hideLabel = false, value, onChange, opti
         }
       >
         {hideLabel && label && <span className="sr-only">{label}</span>}
-        <span className="min-w-0 truncate text-left">{selected?.label ?? placeholder}</span>
+        <span className="min-w-0 truncate text-left" title={selected?.label}>{selected?.label ?? placeholder}</span>
         <ChevronDown size={16} className={`shrink-0 text-text-muted transition-transform duration-[var(--motion-instant)] motion-reduce:transition-none ${open || nativeOpen ? "rotate-180" : ""}`} />
       </button>
 
@@ -117,7 +117,7 @@ export default function Select({ label, hideLabel = false, value, onChange, opti
                 >
                   <Check size={20} className={`shrink-0 ${isActive ? "text-accent-text" : "opacity-0"}`} />
                   <span className="min-w-0 flex-1">
-                    <span className="block">{item.label}</span>
+                    <span className="block wrap-anywhere">{item.label}</span>
                     {item.description && (
                       <span className="mt-0.5 block text-caption font-normal leading-[1.45] text-text-muted">
                         {item.description}

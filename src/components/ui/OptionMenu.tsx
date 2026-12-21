@@ -213,7 +213,7 @@ export default function OptionMenu({ anchorRef, items, value, onSelect, onClose,
               }`}
             >
               <span className="min-w-0 flex-1 text-left">
-                <span className="block truncate">{item.label}</span>
+                <span className="block truncate" title={item.label}>{item.label}</span>
                 {item.description && (
                   <span
                     className={`mt-0.5 block truncate text-caption leading-4 ${

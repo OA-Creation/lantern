@@ -869,6 +869,8 @@
   "readerSettings.fontLatin": "Latin",
   "readerSettings.fontCjk": "Chinese",
   "readerSettings.fontUnavailable": "Unavailable font",
+  "readerSettings.importedFonts": "Imported fonts",
+  "readerSettings.fontNotDownloaded": "{{name}} (not downloaded on this device)",
   "readerSettings.readingMode": "Reading Mode",
   "readerSettings.scrolling": "Scrolling",
   "readerSettings.pageTurning": "Page Turning",
