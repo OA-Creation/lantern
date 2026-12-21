@@ -41,11 +41,21 @@ async function refresh(page, mode) {
     assert.equal(await page.evaluate(() => window.offsets.includes(600)), false);
     return;
   }
-  await page.evaluate(fail => window.finishBatch(fail), mode === "failure");
+  if (mode === "failure") {
+    // The failed refresh leaves the prefix stale: the visible tail refetches it
+    // once, and only then pages on.
+    await page.evaluate(() => {
+      window.failedBatch = window.finishBatch;
+      window.finishBatch(true);
+    });
+    await page.waitForFunction(() => window.finishBatch !== window.failedBatch);
+    assert.equal(await page.evaluate(() => window.offsets.includes(600)), false);
+  }
+  await page.evaluate(() => window.finishBatch());
   await loaded(page, 620);
   assert.equal(await page.evaluate(() => window.offsets.filter(n => n === 600).length), 1);
   const title = await page.locator('[data-shelf-index="599"] h3').innerText();
-  assert.equal(title, mode === "failure" ? "Book number 599" : "Refreshed 599");
+  assert.equal(title, "Refreshed 599");
   await toEnd(page);
   await loaded(page, 640);
 }

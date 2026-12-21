@@ -330,7 +330,7 @@ export default function Home() {
 
   const searchParam = debouncedSearchQuery || undefined;
 
-  const { books, total, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode, { deferCachedRefresh: deferMountRefresh });
+  const { books, total, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refreshing, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode, { deferCachedRefresh: deferMountRefresh });
   // Warm only the modules after the shelf paints. The screens and their data
   // requests still mount on first use, including if idle hasn't run yet.
   useEffect(() => {
@@ -433,8 +433,8 @@ export default function Home() {
 
   // A book an import found on the shelf: pages in until it is listed (the
   // shelf loads a page at a time), then held in its hover look while it
-  // scrolls into view. A filter or search that leaves it out, or a page that
-  // fails to load, ends the search with the notice alone.
+  // scrolls into view. A filter or search that leaves it out, or a page or
+  // refresh that fails, ends the search with the notice alone.
   useEffect(() => {
     if (!locating) return;
     if (books.some((book) => book.id === locating)) {
@@ -442,14 +442,15 @@ export default function Home() {
       setLocated(locating);
       return;
     }
-    if (loading || loadingMore) return;
-    if (hasMore && locateAskedAt.current !== books.length) {
-      locateAskedAt.current = books.length;
-      void loadMore();
+    // The refresh an import starts keeps the same depth: wait it out.
+    if (loading || loadingMore || refreshing) return;
+    if (hasMore && !booksFailed && locateAskedAt.current !== books.length) {
+      // Only a request that went out counts as tried.
+      if (loadMore()) locateAskedAt.current = books.length;
     } else {
       setLocating(null);
     }
-  }, [locating, books, loading, loadingMore, hasMore, loadMore]);
+  }, [locating, books, loading, loadingMore, refreshing, booksFailed, hasMore, loadMore]);
   useEffect(() => {
     if (!located) return;
     document.querySelector("[data-located]")?.scrollIntoView({
