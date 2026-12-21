@@ -5,15 +5,14 @@
 //! the vocabulary book. Every candidate is one of two kinds
 //! (docs: /mnt/project-files/annotation-split-2026-12-08/):
 //!
-//! - a **new** word, a little above the reader (they know it with 20–70%
+//! - a **new** word, a little above the reader (they know it with 10–70%
 //!   probability, or said they don't know it): learnt from the Chinese around
 //!   it, so it carries the small Chinese hint once per book;
 //! - a **base** word the reader knows (70–99.5%), or a whole simple sentence:
 //!   drawn without a hint, it is the English the reader reads fluently.
 //!
-//! The reader's `weave_mode` picks the mix: 巩固 (`consolidate`) only base,
-//! 进阶 (`stretch`) only new, 混合 (`mixed`, the default) both; the page then
-//! keeps new words to a quarter of its budget and at most 2% of the text.
+//! The reader's `weave_mode` selects progressively more and harder words and
+//! sentences. The page sets each mode's sentence share and caps total swaps.
 //!
 //! | priority | what | Chinese hint |
 //! | --- | --- | --- |
@@ -47,8 +46,10 @@ use crate::db::Db;
 use crate::error::AppResult;
 use crate::word_frequency::{lookup_with, FormIndex};
 
-/// Below this the reader probably cannot work the word out.
-const MIN_KNOWN: f64 = 0.2;
+/// Minimum probability of knowing a word in each approach.
+const REVIEW_MIN: f64 = 0.85;
+const MIXED_MIN: f64 = 0.2;
+const STRETCH_MIN: f64 = 0.1;
 /// From here up a word counts as known: a base word, not a new one.
 const BASE_KNOWN: f64 = 0.7;
 /// Above this a word is too easy even to be worth reading in English.
@@ -61,11 +62,11 @@ pub const WEAVE_MODE_KEY: &str = "weave_mode";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeaveMode {
-    /// 巩固: only words the reader knows, and whole sentences.
+    /// 巩固: easiest known words and sentences.
     Consolidate,
-    /// 混合: both; the default.
+    /// 混合: known and edge words, and a wider sentence band; the default.
     Mixed,
-    /// 进阶: only words a little above the reader.
+    /// 进阶: harder edge words and sentences.
     Stretch,
 }
 
@@ -165,35 +166,34 @@ fn priority(
         {
             return None;
         }
-        return (mode != WeaveMode::Stretch).then_some(5);
+        // Keep candidates for planWeave to toggle locally in every mode.
+        return Some(5);
     }
     if in_vocab {
         return Some(0);
     }
-    let priority = match context.overrides.get(&(item.lemma.clone(), String::new())) {
-        Some(false) => 1,
-        Some(true) => 4,
-        None => {
-            let p = probability_known(context.estimate.effective(), difficulty(item, rank));
-            if (BASE_KNOWN..=MAX_KNOWN).contains(&p) {
-                4
-            } else if (MIN_KNOWN..BASE_KNOWN).contains(&p) && item.guess < 3 {
-                if context.used_before.contains(&item.lemma) {
-                    2
-                } else {
-                    3
-                }
-            } else {
-                return None;
-            }
-        }
+    match context.overrides.get(&(item.lemma.clone(), String::new())) {
+        Some(false) => return (mode != WeaveMode::Consolidate).then_some(1),
+        Some(true) => return Some(4),
+        None => {}
+    }
+    let min = match mode {
+        WeaveMode::Consolidate => REVIEW_MIN,
+        WeaveMode::Mixed => MIXED_MIN,
+        WeaveMode::Stretch => STRETCH_MIN,
     };
-    let wanted = match mode {
-        WeaveMode::Consolidate => priority == 4,
-        WeaveMode::Stretch => priority != 4,
-        WeaveMode::Mixed => true,
-    };
-    wanted.then_some(priority)
+    let known = probability_known(context.estimate.effective(), difficulty(item, rank));
+    if !(min..=MAX_KNOWN).contains(&known) {
+        None
+    } else if known >= BASE_KNOWN {
+        Some(4)
+    } else if item.guess >= 3 {
+        None
+    } else if context.used_before.contains(&item.lemma) {
+        Some(2)
+    } else {
+        Some(3)
+    }
 }
 
 pub fn select(
@@ -203,6 +203,11 @@ pub fn select(
 ) -> Vec<VisibleWeave> {
     let mut seen = HashSet::new();
     let mut fresh = HashSet::new();
+    let fresh_limit = if context.mode == WeaveMode::Stretch {
+        2 * MAX_FRESH_NEW_PER_SECTION
+    } else {
+        MAX_FRESH_NEW_PER_SECTION
+    };
     items
         .into_iter()
         .filter_map(|(chunk_char_start, item)| {
@@ -216,10 +221,7 @@ pub fn select(
                 && (context.vocab_hints.contains(&item.lemma)
                     || context.vocab_hints.contains(&item.english.to_lowercase()));
             let priority = priority(&item, context, in_vocab, rank_of(&item.lemma))?;
-            if priority == 3
-                && !fresh.contains(&item.lemma)
-                && fresh.len() >= MAX_FRESH_NEW_PER_SECTION
-            {
+            if priority == 3 && !fresh.contains(&item.lemma) && fresh.len() >= fresh_limit {
                 return None;
             }
             if priority == 3 {
@@ -655,15 +657,30 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_picks_base_words_new_words_or_both() {
+    fn harder_modes_add_harder_words_without_losing_sentences() {
         let mut world = World::new();
         world.mode = WeaveMode::Consolidate;
         assert_eq!(
             summary(&world.run(edge_words(), 0)),
-            vec!["door:4", "heavy:4", "quiet:4", ":5"]
+            vec!["door:4", "heavy:4", ":5"]
+        );
+        world.mode = WeaveMode::Mixed;
+        assert_eq!(
+            summary(&world.run(edge_words(), 0)),
+            vec!["door:4", "hesitate:3", "heavy:4", "quiet:4", ":5"]
         );
         world.mode = WeaveMode::Stretch;
-        assert_eq!(summary(&world.run(edge_words(), 0)), vec!["hesitate:3"]);
+        assert_eq!(
+            summary(&world.run(edge_words(), 0)),
+            vec![
+                "door:4",
+                "hesitate:3",
+                "gaunt:3",
+                "heavy:4",
+                "quiet:4",
+                ":5"
+            ]
+        );
         assert_eq!(WeaveMode::parse(None), WeaveMode::Mixed);
         assert_eq!(WeaveMode::parse(Some("stretch")), WeaveMode::Stretch);
     }
@@ -857,6 +874,35 @@ mod tests {
             params![id, book_id, canonical, alias, kind],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn changing_modes_keeps_cached_v2_sentences_for_the_reader_switch() {
+        let (_dir, db) = setup_book_db();
+        {
+            let conn = db.conn.lock().unwrap();
+            seed_weave_cache(
+                &conn,
+                "book1",
+                0,
+                "c1",
+                2,
+                &[sentence("门忽然打开了。", "The door suddenly opened.")],
+            );
+        }
+        for mode in ["consolidate", "mixed", "stretch"] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                    params![WEAVE_MODE_KEY, mode],
+                )
+                .unwrap();
+            let visible = visible_for(&db, "book1", 0).unwrap();
+            assert_eq!(summary(&visible), vec![":5"]);
+            assert!(visible[0].sentence);
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ import {
   RUBY_GLOSS_SCALE,
 } from "./passive-vocab.ts";
 import { type PreglossTextBlock, type TextIndex } from "./pregloss.ts";
+import { CEFR_LEVELS, type CefrLevel } from "./settings/cefr.ts";
 import type { ReaderInteraction } from "./reader-interaction.ts";
 
 export interface VisibleWeave {
@@ -54,7 +55,7 @@ export interface VisibleWeave {
 
 /** 「新词中文提示」: where a new word's small Chinese hint goes. */
 export type WeaveHint = "first" | "chapter" | "never";
-/** 「学法」, read by the backend (`weave_select`); here only for the settings. */
+/** 「学法」 controls word eligibility in weave_select and local placement here. */
 export type WeaveMode = "consolidate" | "mixed" | "stretch";
 
 export interface WeaveStyle {
@@ -239,16 +240,16 @@ export const WEAVE_MIN_PERCENT = 5;
 export const WEAVE_MAX_PERCENT = 50;
 export const WEAVE_PERCENT_STEP = 5;
 export const WEAVE_IMMERSIVE_PERCENT = 30;
-/**
- * New words, whatever the ceiling: at most a quarter of the swaps and 2% of
- * the text, so 98% of what is read is still understood.
- */
-const NEW_WORD_SHARE = 0.25;
-const NEW_WORD_MAX_RATIO = 0.02;
-/** Single words alone read well up to about this share of the text. */
-const WORD_MAX_RATIO = 0.12;
-/** Below this ceiling (as a share of the text) only words are swapped. */
-const WORDS_ONLY_RATIO = 0.05;
+const WEAVE_LIMITS = {
+  consolidate: { percent: 15, sentenceShare: 0.25, newShare: 0, newRatio: 0 },
+  mixed: { percent: 35, sentenceShare: 0.5, newShare: 0.25, newRatio: 0.02 },
+  stretch: { percent: 50, sentenceShare: 0.75, newShare: 0.5, newRatio: 0.04 },
+};
+
+export function effectiveWeavePercent(mode: WeaveMode, percent: number) {
+  return Math.min(WEAVE_LIMITS[mode].percent, clampWeavePercent(percent));
+}
+
 /** Han characters per Chinese word, to turn characters into words. */
 const HAN_CHARS_PER_WORD = 1.6;
 const MAX_PER_SENTENCE = 2;
@@ -362,6 +363,7 @@ export interface WeavePlanOptions {
   /** The reader's ceiling, in percent of the section's words. */
   percent?: number;
   style?: WeaveStyle;
+  mode?: WeaveMode;
 }
 
 /** `items` in an order that spreads `want` picks evenly through them. */
@@ -375,18 +377,33 @@ function spread<T>(items: T[], want: number): T[] {
   return out;
 }
 
+/** Prefer easy, middle or hard CEFR levels within the actual cache. Keep ties spread out. */
+function byDifficulty<T extends { item: VisibleWeave }>(items: T[], mode: WeaveMode) {
+  const rank = (candidate: T) => CEFR_LEVELS.indexOf(candidate.item.level as CefrLevel);
+  let low = Infinity;
+  let high = -Infinity;
+  for (const candidate of items) {
+    low = Math.min(low, rank(candidate));
+    high = Math.max(high, rank(candidate));
+  }
+  if (low >= high) return items;
+  const target = mode === "consolidate" ? low : mode === "stretch" ? high : (low + high) / 2;
+  return items.sort((a, b) => Math.abs(rank(a) - target) - Math.abs(rank(b) - target));
+}
+
 /**
  * Choose what to swap in one section's text.
  *
  * Longer quotes shadow shorter ones they overlap ("犹豫不决" over "犹豫"), so a
  * swap never splits a longer word the backend also knows. Anchor occurrences
- * (where this word's one-time hint lives) are always swapped; the rest go by
- * priority, then how guessable, then document order, within the section's
+ * (where this word's one-time hint lives) go first. The rest go by
+ * priority, level preference and how guessable, within the section's
  * budget and at most two per sentence and one per clause. Every occurrence of
  * a word may be swapped — seeing it again is the point.
  */
 export function planWeave(text: string, items: VisibleWeave[], options: WeavePlanOptions = {}): WeavePlan {
   const style = options.style ?? DEFAULT_WEAVE_STYLE;
+  const mode = options.mode ?? DEFAULT_WEAVE_MODE;
   const seen = new Set<string>();
   type Candidate = { item: VisibleWeave; ordinal: number; start: number; end: number; anchor: boolean; cost: number };
   const words: Candidate[] = [];
@@ -419,11 +436,11 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
 
   const { sentence, clause } = segments(text, options.breaks ?? []);
   const total = wordCount(text);
-  const percent = clampWeavePercent(options.percent ?? WEAVE_DEFAULT_PERCENT);
+  const { sentenceShare, newRatio, newShare } = WEAVE_LIMITS[mode];
+  const percent = effectiveWeavePercent(mode, options.percent ?? WEAVE_DEFAULT_PERCENT);
   const budget = weaveBudget(text, percent);
   const hasBase = items.some((item) => !item.sentence && !item.isNew);
-  const newCap = Math.max(1, Math.round(Math.min(total * NEW_WORD_MAX_RATIO, hasBase ? budget * NEW_WORD_SHARE : budget)));
-  const wordBudget = Math.min(budget, Math.max(Math.round(budget / 2), Math.round(total * WORDS_ONLY_RATIO)), Math.max(1, Math.round(total * WORD_MAX_RATIO)));
+  const newCap = newRatio === 0 ? 0 : Math.max(1, Math.round(Math.min(total * newRatio, hasBase ? budget * newShare : budget)));
   const perSentence = new Map<number, number>();
   const perClause = new Map<number, number>();
   const chosen: Candidate[] = [];
@@ -451,18 +468,25 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
       return true;
     });
 
-  // 1. Where a word's one-time hint lives: always.
-  freeWords.filter((candidate) => candidate.anchor).forEach(take);
+  // 1. Keep existing hints first, even after lowering the ceiling.
+  for (const candidate of freeWords) {
+    if (used >= budget) break;
+    if (candidate.anchor) take(candidate);
+  }
 
-  // 2. Whole sentences, spread through the section, never two in a row.
+  // 2. Prefer the mode’s difficulty, spreading ties through the section.
   if (style.sentences && sentenceCandidates.length > 0) {
-    const sentenceBudget = budget - wordBudget;
-    const gap = percent >= WEAVE_IMMERSIVE_PERCENT ? 1 : 2;
+    const sentenceBudget = Math.min(budget - used, Math.round(budget * sentenceShare));
+    const sentenceLimit = used + sentenceBudget;
+    const gap = mode === "stretch" || percent >= WEAVE_IMMERSIVE_PERCENT ? 1 : 2;
     const ordered = [...sentenceCandidates].sort((a, b) => a.start - b.start);
     const average = ordered.reduce((sum, candidate) => sum + candidate.cost, 0) / ordered.length;
     const takenSentences: number[] = [];
-    for (const candidate of spread(ordered, Math.ceil(sentenceBudget / Math.max(1, average)))) {
-      if (used + candidate.cost > sentenceBudget + wordsTaken(chosen)) continue;
+    const spaced = spread(ordered, Math.ceil(sentenceBudget / average));
+    for (const candidate of byDifficulty(spaced, mode)) {
+      // A short chapter may fit one sentence only by borrowing from the word share.
+      const limit = takenSentences.length === 0 ? budget : sentenceLimit;
+      if (used + candidate.cost > limit) continue;
       if (isCovered(candidate)) continue;
       const index = sentence[candidate.start];
       if (sentence[candidate.end - 1] !== index) continue;
@@ -481,9 +505,8 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
     if (used >= budget) break;
     if (fits(candidate)) take(candidate);
   }
-  const newWords = rest
-    .filter(isNew)
-    .sort((a, b) => a.item.priority - b.item.priority || a.item.guess - b.item.guess || a.start - b.start);
+  const newWords = rest.filter(isNew).sort((a, b) => a.item.guess - b.item.guess || a.start - b.start);
+  byDifficulty(newWords, mode).sort((a, b) => a.item.priority - b.item.priority);
   for (const candidate of newWords) {
     if (used >= budget || newUsed >= newCap) break;
     if (fits(candidate)) take(candidate);
@@ -491,7 +514,7 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
   const base = rest
     .filter((candidate) => !isNew(candidate) && candidate.item.priority !== 0)
     .sort((a, b) => a.start - b.start);
-  for (const candidate of spread(base, budget - used)) {
+  for (const candidate of byDifficulty(spread(base, budget - used), mode)) {
     if (used >= budget) break;
     if (fits(candidate)) take(candidate);
   }
@@ -521,11 +544,6 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
   return { placements, anchors };
 }
 
-/** The words already spent on single-word swaps (the anchors) before sentences. */
-function wordsTaken(chosen: Array<{ item: VisibleWeave; cost: number }>) {
-  return chosen.filter((candidate) => !candidate.item.sentence).reduce((sum, candidate) => sum + candidate.cost, 0);
-}
-
 /** A swap pinned to a span of one text-book block. */
 export interface BlockWeave {
   placement: WeavePlacement;
@@ -546,7 +564,7 @@ export interface WeaveTextBlock extends PreglossTextBlock {
  * breaks, which also end a sentence, so ordinals count over the whole section
  * as the backend counts them.
  */
-export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[], percent = WEAVE_DEFAULT_PERCENT, style: WeaveStyle = DEFAULT_WEAVE_STYLE) {
+export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[], percent = WEAVE_DEFAULT_PERCENT, style: WeaveStyle = DEFAULT_WEAVE_STYLE, mode: WeaveMode = DEFAULT_WEAVE_MODE) {
   const starts: number[] = [];
   let text = "";
   blocks.forEach((block, index) => {
@@ -562,6 +580,7 @@ export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[
   const plan = planWeave(text, items, {
     percent,
     style,
+    mode,
     canPlace: (start, end) => {
       const index = blockAt(start);
       if (blocks[index].heading) return false;
@@ -859,12 +878,9 @@ function nodeHolding(index: TextIndex, start: number, end: number) {
   return -1;
 }
 
-export interface WeaveInstallOptions {
+export interface WeaveInstallOptions extends Pick<WeavePlanOptions, "percent" | "style" | "mode"> {
   /** The reader's line height (unitless); every line is raised to fit a hint. */
   uniformLineHeight?: number;
-  /** The reader's ceiling, in percent of the section's words. */
-  percent?: number;
-  style?: WeaveStyle;
 }
 
 /** Remove dual-track weave wrappers and English nodes, restoring original Chinese text. */
@@ -900,6 +916,7 @@ export function installWeave(doc: Document, items: VisibleWeave[], options: Weav
   const plan = items.length === 0 ? { placements: [], anchors: [] } : planWeave(index.text, items, {
     breaks: blockBreaks(index),
     percent: options.percent,
+    mode: options.mode,
     style: options.style,
     canPlace: (start, end) => {
       const node = nodeHolding(index, start, end);

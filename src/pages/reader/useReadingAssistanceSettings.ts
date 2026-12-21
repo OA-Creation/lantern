@@ -37,11 +37,14 @@ import {
   readingAidEnabled,
 } from "../../components/reading-assistance-events";
 import {
+  DEFAULT_WEAVE_MODE,
   DEFAULT_WEAVE_STYLE,
   WEAVE_CHANGED_EVENT,
   WEAVE_DEFAULT_PERCENT,
   parseWeavePercent,
+  parseWeaveMode,
   parseWeaveStyle,
+  type WeaveMode,
   type WeaveStyle,
 } from "../../components/weave";
 import { PREGLOSS_CHANGED_EVENT } from "../../components/pregloss";
@@ -86,6 +89,7 @@ export function useReadingAssistanceSettings() {
   const [sentenceGlossEnabled, setSentenceGlossEnabled] = useState(false);
   const [weaveEnabled, setWeaveEnabled] = useState(false);
   const [weavePercent, setWeavePercent] = useState(WEAVE_DEFAULT_PERCENT);
+  const [weaveMode, setWeaveMode] = useState<WeaveMode>(DEFAULT_WEAVE_MODE);
   const [weaveStyle, setWeaveStyle] = useState<WeaveStyle>(DEFAULT_WEAVE_STYLE);
   // The backend reads these two itself; a change means asking it again.
   const backendChoicesRef = useRef<{ mode?: string; density?: string } | null>(null);
@@ -95,6 +99,7 @@ export function useReadingAssistanceSettings() {
     setSentenceGlossEnabled(readingAidEnabled(settings[SENTENCE_GLOSS_ENABLED_SETTING_KEY]));
     setWeaveEnabled(readingAidEnabled(settings[WEAVE_ENABLED_SETTING_KEY]));
     setWeavePercent(parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
+    setWeaveMode(parseWeaveMode(settings[WEAVE_MODE_SETTING_KEY]));
     setWeaveStyle((current) => {
       const next = parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]);
       return next.sentences === current.sentences && next.hint === current.hint ? current : next;
@@ -197,6 +202,7 @@ export function useReadingAssistanceSettings() {
     tripleClickQuickSelectRef,
     tripleClickScopeRef,
     weaveEnabled,
+    weaveMode,
     weavePercent,
     weaveStyle,
   };

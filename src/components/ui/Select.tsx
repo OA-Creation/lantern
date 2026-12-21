@@ -14,6 +14,8 @@ import {
 
 interface SelectProps {
   label?: string;
+  /** Keep the label for accessibility and native sheets while hiding its inline duplicate. */
+  hideLabel?: boolean;
   value: string;
   onChange: (value: string) => void;
   options: OptionMenuItem[];
@@ -28,7 +30,7 @@ interface SelectProps {
   menuMinWidth?: number;
 }
 
-export default function Select({ label, value, onChange, options, className = "", placeholder = "", variant = "field", menuMinWidth }: SelectProps) {
+export default function Select({ label, hideLabel = false, value, onChange, options, className = "", placeholder = "", variant = "field", menuMinWidth }: SelectProps) {
   const [open, setOpen] = useState(false);
   const [nativeOpen, setNativeOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -76,7 +78,7 @@ export default function Select({ label, value, onChange, options, className = ""
 
   return (
     <div className={`relative ${className}`}>
-      {label && (
+      {label && !hideLabel && (
         <label className="block text-callout font-semibold text-text-primary mb-1.5">
           {label}
         </label>
@@ -91,6 +93,7 @@ export default function Select({ label, value, onChange, options, className = ""
             : "w-full h-9 bg-bg-input rounded-full px-3.5 text-body font-medium text-text-primary flex items-center justify-between cursor-pointer border border-transparent hover:border-border transition-colors duration-[var(--motion-instant)] motion-reduce:transition-none"
         }
       >
+        {hideLabel && label && <span className="sr-only">{label}</span>}
         <span className="min-w-0 truncate text-left">{selected?.label ?? placeholder}</span>
         <ChevronDown size={16} className={`shrink-0 text-text-muted transition-transform duration-[var(--motion-instant)] motion-reduce:transition-none ${open || nativeOpen ? "rotate-180" : ""}`} />
       </button>

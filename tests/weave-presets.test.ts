@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildWeavePresetSettings,
+  detectWeavePreset,
+  parseWeaveAidState,
+  weaveDensityHint,
+} from "../src/components/settings/vocab-aid-presets.ts";
+import { effectiveWeavePercent, planWeave, planWeaveInBlocks, type VisibleWeave } from "../src/components/weave.ts";
+
+test("Rich selects Mixed with a 35% cap and whole sentences enabled", () => {
+  assert.deepEqual(buildWeavePresetSettings("rich"), {
+    weave_mode: "mixed",
+    weave_max_percent: "35",
+    weave_sentences: "true",
+  });
+  for (const preset of ["subtle", "moderate", "rich"] as const) {
+    const state = parseWeaveAidState({ ...buildWeavePresetSettings(preset), weave_hint: "never" });
+    assert.equal(weaveDensityHint(detectWeavePreset(state), state), "preset");
+  }
+});
+
+test("old Rich and hand-picked Stretch keep their level and sentence switch", () => {
+  for (const percent of [35, 50]) {
+    const state = parseWeaveAidState({
+      weave_mode: "stretch",
+      weave_max_percent: String(percent),
+      weave_sentences: "true",
+      weave_hint: "chapter",
+    });
+    assert.equal(detectWeavePreset(state), "rich");
+    assert.equal(weaveDensityHint("rich", state), "settings.reading.weave.withSentences");
+    assert.equal(state.mode, "stretch");
+    assert.equal(state.percent, percent);
+    assert.deepEqual(state.style, { sentences: true, hint: "chapter" });
+  }
+});
+
+test("fine-tuned density describes the actual mode and sentence switch, even at 50%", () => {
+  for (const mode of ["mixed", "consolidate", "stretch"]) {
+    for (const sentences of [true, false]) {
+      const state = parseWeaveAidState({
+        weave_mode: mode,
+        weave_max_percent: "50",
+        weave_sentences: String(sentences),
+      });
+      assert.equal(state.mode, mode);
+      assert.equal(state.style.sentences, sentences);
+      assert.equal(state.percent, 50);
+      assert.equal(weaveDensityHint(detectWeavePreset(state), state), sentences
+        ? "settings.reading.weave.withSentences"
+        : "settings.reading.weave.wordsOnly");
+    }
+  }
+});
+
+test("Rich can place a matching sentence before and after raising the cap, unless switched off", () => {
+  const sentence: VisibleWeave = {
+    quote: "雨停了。", english: "The rain stopped.", sentence: true, lemma: "", level: "A1",
+    priority: 5, guess: 1, inVocab: false, glossOrdinal: null, needsAnchor: false,
+  };
+  const text = sentence.quote + "窗外传来鸟鸣。".repeat(30);
+  const rich = buildWeavePresetSettings("rich");
+  for (const percent of [rich.weave_max_percent, "50"]) {
+    const settings = { ...rich, weave_max_percent: percent };
+    const on = parseWeaveAidState(settings);
+    const off = parseWeaveAidState({ ...settings, weave_sentences: "false" });
+    assert.equal(on.mode, "mixed");
+    assert.equal(planWeave(text, [sentence], on).placements.length, 1);
+    assert.equal(planWeave(text, [sentence], off).placements.length, 0);
+    assert.equal(weaveDensityHint("rich", off), "settings.reading.weave.wordsOnly");
+  }
+});
+
+const modes = ["consolidate", "mixed", "stretch"] as const;
+const cached: VisibleWeave[] = [
+  { quote: "雨停了。", english: "The rain stopped.", level: "A1" },
+  { quote: "风起了。", english: "The wind picked up.", level: "A2" },
+  { quote: "雾散了。", english: "The fog cleared.", level: "B1" },
+].map((item) => ({
+  ...item, sentence: true, lemma: "", priority: 5, guess: 1, inVocab: false,
+  glossOrdinal: null, needsAnchor: false,
+}));
+const chapter = cached.map((item) => item.quote).join("").repeat(120);
+
+test("the same cached chapter yields progressively more and harder sentences in both readers", () => {
+  const plans = modes.map((mode) => {
+    const plan = planWeave(chapter, cached, { mode, percent: 50 });
+    const blocks = planWeaveInBlocks([{ text: chapter, start: 0 }], cached, 50, undefined, mode);
+    assert.deepEqual(blocks.placed.map((entry) => entry.placement), plan.placements);
+    return plan.placements;
+  });
+  // 675 estimated words, two per sentence. Total caps 15/35/50%, sentence shares 25/50/75%.
+  assert.deepEqual(plans.map((plan) => plan.length), [12, 59, 127]);
+  const difficulty = plans.map((plan) =>
+    plan.reduce((sum, entry) => sum + cached.indexOf(entry.item), 0) / plan.length);
+  assert.ok(difficulty[0] < difficulty[1] && difficulty[1] < difficulty[2]);
+});
+
+test("whole sentences follow the switch even in Stretch and with only an easy cached sentence", () => {
+  const sentence = cached[0];
+  for (const mode of modes) {
+    for (const sentences of [false, true, false]) {
+      const style = { sentences, hint: "first" } as const;
+      const options = { mode, percent: 35, style };
+      const plan = planWeave(sentence.quote + "窗外传来鸟鸣。".repeat(3), [sentence], options);
+      assert.equal(plan.placements.length, Number(sentences), mode);
+      if (sentences) assert.equal(plan.placements[0].item, sentence);
+    }
+  }
+});
+
+test("words-only plans respect level caps, the reader's lower ceiling and word difficulty", () => {
+  const items = ["雨水", "微风", "浓雾"].map((quote, i) => ({
+    ...cached[i], quote, english: ["rain", "breeze", "fog"][i], sentence: false, isNew: false, priority: 4,
+  }));
+  const text = items.map((item) => item.quote + "。").join("").repeat(80);
+  const style = { sentences: false, hint: "chapter" } as const;
+  const plans = modes.map((mode) => {
+    assert.equal(effectiveWeavePercent(mode, 5), 5);
+    const { placements } = planWeave(text, [...items, ...cached], { mode, percent: 50, style });
+    assert.ok(placements.every(({ item }) => !item.sentence));
+    return placements;
+  });
+  assert.deepEqual(plans.map((plan) => plan.length), [45, 105, 150]);
+  const difficulty = plans.map((plan) =>
+    plan.reduce((sum, entry) => sum + items.findIndex((item) => item.quote === entry.item.quote), 0) / plan.length);
+  assert.ok(difficulty[0] < difficulty[1] && difficulty[1] < difficulty[2]);
+});
+
+test("Stretch allows more new words and prefers the harder ones at equal priority", () => {
+  const items = ["雨水", "微风", "浓雾"].map((quote, i) => ({
+    ...cached[i], quote, english: ["rain", "breeze", "fog"][i], sentence: false, isNew: true,
+    priority: 3, guess: i === 2 ? 2 : 1,
+  }));
+  const text = items.map((item) => item.quote + "。").join("").repeat(80);
+  const plans = modes.map((mode) => planWeave(text, items, { mode, percent: 35 }).placements);
+  assert.deepEqual(plans.map((plan) => plan.length), [0, 6, 12]);
+  assert.ok(plans[1].every(({ item }) => item.level === "A2"));
+  assert.ok(plans[2].every(({ item }) => item.level === "B1"));
+});

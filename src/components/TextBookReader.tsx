@@ -114,10 +114,12 @@ import {
   WEAVE_CFI_IGNORE_ATTRIBUTE,
   WEAVE_DATA_ATTRIBUTE,
   WEAVE_DEFAULT_PERCENT,
+  DEFAULT_WEAVE_MODE,
   WEAVE_EN_ATTRIBUTE,
   WEAVE_HIDDEN_ATTRIBUTE,
   DEFAULT_WEAVE_STYLE,
   type WeaveStyle,
+  type WeaveMode,
   clampWeaveGlossShift,
   isMostlyHan,
   planWeaveInBlocks,
@@ -236,6 +238,7 @@ interface TextBookReaderProps {
   weaveEnabled?: boolean;
   /** Weave's ceiling, in percent of a section's words. */
   weavePercent?: number;
+  weaveMode?: WeaveMode;
   /** 「整句换成英文」 and 「新词中文提示」. */
   weaveStyle?: WeaveStyle;
   /** A tap on a swap's English; `data` is the wrapper's `data-weave` JSON and `tap` carries word / sentence context. */
@@ -1660,6 +1663,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
   onSentenceGlossTap,
   weaveEnabled = false,
   weavePercent = WEAVE_DEFAULT_PERCENT,
+  weaveMode = DEFAULT_WEAVE_MODE,
   weaveStyle = DEFAULT_WEAVE_STYLE,
   onWeaveTap,
 }: TextBookReaderProps, ref) {
@@ -1954,7 +1958,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
           text: block.text,
           heading: block.kind === "heading",
         }));
-      const plan = planWeaveInBlocks(blocks, items, weavePercent, weaveStyle);
+      const plan = planWeaveInBlocks(blocks, items, weavePercent, weaveStyle, weaveMode);
       for (const entry of plan.placed) {
         const list = byBlock.get(entry.block) ?? [];
         list.push(entry);
@@ -1963,7 +1967,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       if (plan.anchors.length > 0) anchors.push({ section, anchors: plan.anchors });
     }
     return { byBlock, anchors };
-  }, [document, documentBlocks, weaveBySection, weaveEnabled, weavePercent, weaveStyle]);
+  }, [document, documentBlocks, weaveBySection, weaveEnabled, weaveMode, weavePercent, weaveStyle]);
   const hasWeave = weavePlan.byBlock.size > 0;
 
   // Remember the hints placed for the first time, so they stay where they

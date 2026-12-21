@@ -44,7 +44,7 @@ import {
   readingAidEnabled,
 } from "../reading-assistance-events";
 import {
-  WEAVE_IMMERSIVE_PERCENT,
+  effectiveWeavePercent,
   WEAVE_MAX_PERCENT,
   WEAVE_MIN_PERCENT,
   clampWeavePercent,
@@ -85,6 +85,7 @@ import {
   detectWeavePreset,
   isEnglishAidMasterEnabled,
   vocabAidCopy,
+  weaveDensityHint,
   type EnglishAidMutation,
   type WeavePreset,
 } from "./vocab-aid-presets";
@@ -1382,7 +1383,10 @@ function ReadingAidsView({
   };
   const englishMasterEnabled = isEnglishAidMasterEnabled(englishAidState, aiConfigured);
   const englishPreset = detectEnglishAidPreset(englishAidState);
-  const weavePreset = detectWeavePreset({ percent: weavePercent, style: weaveStyle });
+  const weaveState = { percent: weavePercent, mode: weaveMode, style: weaveStyle };
+  const weavePreset = detectWeavePreset(weaveState);
+  const densityHint = weaveDensityHint(weavePreset, weaveState);
+  const effectivePercent = effectiveWeavePercent(weaveMode, weavePercent);
   const aiMissingFootnote = (
     <span>
       {t("settings.readingAids.aiMissing")}
@@ -1595,7 +1599,7 @@ function ReadingAidsView({
           <>
             <Row
               title={aidCopy.weavePresetTitle}
-              hint={aidCopy.weavePresetHints[weavePreset]}
+              hint={densityHint === "preset" ? aidCopy.weavePresetHints[weavePreset] : t(densityHint, { percent: effectivePercent })}
               control={(
                 <Segmented
                   label={aidCopy.weavePresetTitle}
@@ -1631,7 +1635,9 @@ function ReadingAidsView({
                 />
                 <Row
                   title={t("settings.reading.weave.limitTitle")}
-                  hint={t(weavePercent >= WEAVE_IMMERSIVE_PERCENT ? "settings.reading.weave.limitImmersive" : "settings.reading.weave.limitShort")}
+                  hint={effectivePercent < weavePercent
+                    ? t("settings.reading.weave.limitImmersive", { percent: effectivePercent })
+                    : t("settings.reading.weave.limitShort")}
                   control={(
                     <div className="flex shrink-0 items-center gap-1 rounded-item bg-bg-input p-1">
                       <button
@@ -1681,6 +1687,7 @@ function ReadingAidsView({
                     <Select
                       className={ROW_CONTROL_WIDTH}
                       label={t("settings.reading.weave.hintTitle")}
+                      hideLabel
                       value={weaveStyle.hint}
                       onChange={(value) => setWeaveHint(value as WeaveHint)}
                       options={[
