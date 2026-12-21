@@ -438,6 +438,7 @@ async fn assemble(request: &EvalRequest) -> Value {
                     book_title: translation.book_title.clone(),
                     book_author: translation.book_author.clone(),
                     chapter: translation.chapter.clone(),
+                    weave_replacements: None,
                 },
                 &translation.target_language,
             );
@@ -794,6 +795,7 @@ fn assemble_explain_request(request: &EvalExplainRequest) -> Value {
             book_title: request.book_title.as_deref(),
             book_author: request.book_author.as_deref(),
             chapter: request.chapter.as_deref(),
+            weave_replacements: None,
         },
     );
     json!({

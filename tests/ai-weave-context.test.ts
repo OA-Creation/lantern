@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { weaveWrapperAttributes } from "../src/components/weave.ts";
 import { weaveContextOfRange } from "../src/components/reader-interaction.ts";
-import { composerQuoteFromHandoff, handoffFromInteraction, handoffFromStashedSelection, quotedContextBlock, readingAssistContextOf } from "../src/services/aiHandoff.ts";
+import { composerQuoteFromHandoff, handoffFromInteraction, handoffFromStashedSelection, quotedContextBlock, readingAssistContextOf, readingAssistReplacementsOf, READING_ASSIST_SOURCE_RULE } from "../src/services/aiHandoff.ts";
 
 (globalThis as { Node?: unknown }).Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
 
@@ -74,6 +74,25 @@ test("first-question popover context repeats the discussion source rule and leav
   assert.match(context ?? "", /Do not infer the source edition, its wording or the translator's intent/);
   assert.match(context ?? "", /Original Chinese: 注意到/);
   assert.equal(readingAssistContextOf({}), undefined);
+});
+
+test("the frontend and Rust source-rule literals stay identical", () => {
+  const rust = readFileSync("src-tauri/src/commands/ai/learning_card.rs", "utf8");
+  const match = rust.match(/READING_ASSIST_SOURCE_RULE: &str = "([^"]+)"/);
+  assert.equal(match?.[1], READING_ASSIST_SOURCE_RULE);
+});
+
+test("replacement payload compresses repeated pairs while preserving their order", () => {
+  const replacements = Array.from({ length: 400 }, () => ({
+    kind: "word" as const,
+    english: "hesitate",
+    original: "犹豫",
+    selected: "犹豫",
+  }));
+  const payload = readingAssistReplacementsOf({ weaveReplacements: replacements });
+  assert.equal(payload?.pairs.length, 1);
+  assert.equal(payload?.order.length, 400);
+  assert.ok(payload?.order.every((index) => index === 0));
 });
 
 test("reading-assist prompt context has the same source explanation for popover first questions", () => {

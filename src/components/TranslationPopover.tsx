@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { readingAssistContextOf } from "../services/aiHandoff";
+import { readingAssistReplacementsOf } from "../services/aiHandoff";
 import type { WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -87,7 +87,7 @@ function useStreamingTranslation(
   bookAuthor: string | undefined,
   chapter: string | undefined,
   cfi: string | undefined,
-  weaveContext: string | undefined,
+  weaveReplacementsJson: string | undefined,
 ) {
   const contentRef = useRef("");
   const [content, setContent] = useState("");
@@ -148,7 +148,8 @@ function useStreamingTranslation(
       try {
         await invoke("ai_translate_passage", {
           text,
-          context: [context, weaveContext].filter(Boolean).join("\n") || null,
+          context: context || null,
+          weaveReplacements: weaveReplacementsJson ? JSON.parse(weaveReplacementsJson) : null,
           // The command takes a plain string and does not read it; an empty one
           // is the honest spelling of "this passage is not in a book".
           bookId: bookId ?? "",
@@ -186,7 +187,7 @@ function useStreamingTranslation(
       unlistenRef.current?.();
       unlistenRef.current = null;
     };
-  }, [text, context, bookAuthor, bookId, bookTitle, cfi, chapter, attempt]);
+  }, [text, context, bookAuthor, bookId, bookTitle, cfi, chapter, attempt, weaveReplacementsJson]);
 
   return {
     content,
@@ -227,7 +228,7 @@ export default function TranslationPopover({
 
   const { content, contentRef, streaming, failure, languageNotConfigured, targetLang, retry, routeSwitch } =
     useStreamingTranslation(text, context, bookId, bookTitle, bookAuthor, chapter, cfi,
-      readingAssistContextOf({ weaveQuote, weaveReplacements }));
+      JSON.stringify(readingAssistReplacementsOf({ weaveQuote, weaveReplacements })));
 
   const allDone = !streaming;
   const hasContent = !!content;

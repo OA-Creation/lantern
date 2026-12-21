@@ -25,6 +25,7 @@ import {
   learningCardCacheEnvelope,
   learningCardCacheSignature,
 } from "./cache";
+import { readingAssistReplacementsOf } from "../../services/aiHandoff";
 import { getResponsiveLearningCardWidth, learningCardFailure } from "./config";
 import { useIsFrontMobileCard } from "./mobileCardStack";
 import { cardPosition, clampCardPoint, measureCardPage, spreadSlot, type CardPage, type CardPoint } from "./placement";
@@ -258,7 +259,8 @@ export default function LearningCardController({
     const requestId = createUuid();
     setStreamEvent(`ai-learning-card-chunk-${requestId}`);
     const card = (JSON.parse(configJson) as CardDesignConfigV1).cards[interaction.kind];
-    const cacheSignature = learningCardCacheSignature(card, JSON.stringify(interaction.weaveReplacements ?? []));
+    const replacements = readingAssistReplacementsOf(interaction);
+    const cacheSignature = learningCardCacheSignature(card, replacements ? JSON.stringify(replacements) : undefined);
     const allowedModuleIds = new Set(
       card.modules
         .filter((module) => module.enabled)
@@ -366,7 +368,7 @@ export default function LearningCardController({
         const response = await invoke<LearningCardResponse>("ai_learning_card", {
           text: interaction.text,
           context: interaction.context,
-          weaveReplacements: interaction.weaveReplacements ?? null,
+          weaveReplacements: replacements ?? null,
           kind: interaction.kind,
           bookTitle: opened.bookTitle || null,
           bookAuthor: opened.bookAuthor || null,

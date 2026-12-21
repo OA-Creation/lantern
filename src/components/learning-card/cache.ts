@@ -29,7 +29,7 @@ export function learningCardCacheSignature(card: CardKindConfig, assistSignature
     card.keyTermCount,
     modules,
     customModules,
-    assistSignature,
+    ...(assistSignature ? [assistSignature] : []),
   ].join("|");
 }
 

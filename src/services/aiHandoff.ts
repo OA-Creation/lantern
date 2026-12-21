@@ -271,16 +271,40 @@ export interface QuotedContext extends WeaveContext {
   nextSentence?: string;
 }
 
+export const READING_ASSIST_SOURCE_RULE = "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.";
+
+export interface ReadingAssistReplacements {
+  pairs: Array<Pick<WeaveReplacement, "kind" | "english" | "original" | "selected">>;
+  order: number[];
+}
+
+export function readingAssistReplacementsOf(context: WeaveContext): ReadingAssistReplacements | undefined {
+  if (!context.weaveReplacements?.length) return undefined;
+  const pairs: ReadingAssistReplacements["pairs"] = [];
+  const indices = new Map<string, number>();
+  const order = context.weaveReplacements.map(({ kind, english, original, selected }) => {
+    const key = JSON.stringify([kind, english, original, selected]);
+    let index = indices.get(key);
+    if (index === undefined) {
+      index = pairs.length;
+      indices.set(key, index);
+      pairs.push({ kind, english, original, selected });
+    }
+    return index;
+  });
+  return { pairs, order };
+}
+
 export function readingAssistContextOf(context: WeaveContext): string | undefined {
-  const replacements = context.weaveReplacements;
-  if (replacements?.length) {
-    return [
-      "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.",
-      ...replacements.map(({ kind, english, original, selected }) => `Replacement (${kind}): ${english}\nOriginal Chinese: ${original}\nSelected part: ${selected}`),
-    ].join("\n");
+  const compact = readingAssistReplacementsOf(context);
+  if (compact) {
+    return [READING_ASSIST_SOURCE_RULE, ...compact.order.map((index) => {
+      const { kind, english, original, selected } = compact.pairs[index];
+      return `Replacement (${kind}): ${english}\nOriginal Chinese: ${original}\nSelected part: ${selected}`;
+    })].join("\n");
   }
   const quote = context.weaveQuote?.trim();
-  return quote ? `Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.\nOriginal Chinese: ${quote} (unpaired; no English alignment available)` : undefined;
+  return quote ? `${READING_ASSIST_SOURCE_RULE}\nOriginal Chinese: ${quote} (unpaired; no English alignment available)` : undefined;
 }
 
 // A quoted reply must not carry the passage marker: the backend routes on

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { readingAssistContextOf } from "../services/aiHandoff";
+import { readingAssistReplacementsOf } from "../services/aiHandoff";
 import type { WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
@@ -78,7 +78,7 @@ function useExplainStream(
   chapter: string | undefined,
   bookId: string,
   cfi: string | undefined,
-  weaveContext: string | undefined,
+  weaveReplacementsJson: string | undefined,
   customAction?: { name: string; prompt: string },
 ) {
   const contentRef = useRef("");
@@ -202,7 +202,8 @@ function useExplainStream(
           name: customAction.name,
           prompt: customAction.prompt,
           text: passage,
-          context: [surrounding, weaveContext].filter(Boolean).join("\n") || null,
+          context: surrounding || null,
+          weaveReplacements: weaveReplacementsJson ? JSON.parse(weaveReplacementsJson) : null,
           bookTitle: bookTitle || null,
           bookAuthor: bookAuthor || null,
           chapter: chapter || null,
@@ -210,7 +211,8 @@ function useExplainStream(
           retry: attempt > 0,
         } : {
           passage,
-          surrounding: [surrounding, weaveContext].filter(Boolean).join("\n") || null,
+          surrounding: surrounding || null,
+          weaveReplacements: weaveReplacementsJson ? JSON.parse(weaveReplacementsJson) : null,
           bookTitle: bookTitle || null,
           bookAuthor: bookAuthor || null,
           chapter: chapter || null,
@@ -239,7 +241,7 @@ function useExplainStream(
       unlistenRef.current?.();
       unlistenRef.current = null;
     };
-  }, [passage, surrounding, bookAuthor, bookTitle, chapter, bookId, cfi, customAction, attempt]);
+  }, [passage, surrounding, bookAuthor, bookTitle, chapter, bookId, cfi, customAction, attempt, weaveReplacementsJson]);
 
   return {
     content,
@@ -336,7 +338,7 @@ export default function ExplainPopover({
     chapter,
     bookId,
     cfi,
-    readingAssistContextOf({ weaveQuote, weaveReplacements }),
+    JSON.stringify(readingAssistReplacementsOf({ weaveQuote, weaveReplacements })),
     customAction,
   );
 

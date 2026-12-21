@@ -1003,13 +1003,77 @@ fn learning_card_max_tokens(request: &LearningCardRequestShape) -> u32 {
 }
 
 /// What the reader's side sends for one card.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LearningCardReplacement {
     pub english: String,
     pub original: String,
     pub kind: String,
     pub selected: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReadingAssistReplacements {
+    pub pairs: Vec<LearningCardReplacement>,
+    pub order: Vec<usize>,
+}
+
+pub(crate) const READING_ASSIST_SOURCE_RULE: &str = "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.";
+
+pub(crate) fn validate_reading_assist_replacements(
+    replacements: &ReadingAssistReplacements,
+) -> AppResult<()> {
+    const MAX_PAIRS: usize = 400;
+    const MAX_OCCURRENCES: usize = 2_000;
+    const MAX_PAIR_TEXT_CHARS: usize = 12_000;
+    let invalid = || AppError::Other("READING_ASSIST_CONTEXT_INVALID".to_string());
+    if replacements.pairs.len() > MAX_PAIRS
+        || replacements.order.len() > MAX_OCCURRENCES
+        || replacements.pairs.is_empty() != replacements.order.is_empty()
+        || replacements
+            .order
+            .iter()
+            .any(|index| *index >= replacements.pairs.len())
+    {
+        return Err(invalid());
+    }
+    let mut pair_chars = 0;
+    for pair in &replacements.pairs {
+        if !matches!(pair.kind.as_str(), "word" | "sentence")
+            || pair.english.trim().is_empty()
+            || pair.original.trim().is_empty()
+        {
+            return Err(invalid());
+        }
+        pair_chars += pair.english.chars().count()
+            + pair.original.chars().count()
+            + pair.selected.chars().count();
+        if pair_chars > MAX_PAIR_TEXT_CHARS {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn append_reading_assist_rule<'a>(
+    system_prompt: &mut String,
+    replacements: Option<&'a ReadingAssistReplacements>,
+) -> Option<&'a ReadingAssistReplacements> {
+    let data = replacements.filter(|data| !data.order.is_empty() && !data.pairs.is_empty())?;
+    system_prompt.push_str("\n\n");
+    system_prompt.push_str(READING_ASSIST_SOURCE_RULE);
+    Some(data)
+}
+
+impl ReadingAssistReplacements {
+    pub(crate) fn append_reference(&self, user_content: &mut String) {
+        // Only strings and integer indices are serialized here.
+        let json = serde_json::to_string(self).expect("reading-assist data is JSON-safe");
+        user_content.push_str("\n\n[Reading-assist replacements]\n");
+        user_content.push_str(&json);
+        user_content.push_str("\n[/Reading-assist replacements]");
+    }
 }
 
 pub(super) struct LearningCardInput<'a> {
@@ -1020,7 +1084,7 @@ pub(super) struct LearningCardInput<'a> {
     pub book_author: Option<&'a str>,
     pub chapter: Option<&'a str>,
     pub card_config: &'a str,
-    pub weave_replacements: Option<&'a [LearningCardReplacement]>,
+    pub weave_replacements: Option<&'a ReadingAssistReplacements>,
 }
 
 /// The messages `ai_learning_card` sends, and the module shape its answer is
@@ -1077,8 +1141,11 @@ pub(super) fn assemble_learning_card(
         "selectedText": input.text,
         "surroundingContext": input.context,
     });
-    if let Some(replacements) = input.weave_replacements.filter(|items| !items.is_empty()) {
-        user_payload["readingAssistContext"] = reading_assist_context(replacements).into();
+    if let Some(replacements) =
+        append_reading_assist_rule(&mut system_prompt, input.weave_replacements)
+    {
+        user_payload["readingAssistReplacements"] = serde_json::to_value(replacements)
+            .map_err(|error| AppError::Other(error.to_string()))?;
     }
     let messages = vec![
         ChatMessage {
@@ -1094,17 +1161,6 @@ pub(super) fn assemble_learning_card(
     Ok((messages, request))
 }
 
-fn reading_assist_context(replacements: &[LearningCardReplacement]) -> String {
-    let mut lines = vec!["Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.".to_string()];
-    lines.extend(replacements.iter().map(|item| {
-        format!(
-            "Replacement ({}): {}\nOriginal Chinese: {}\nSelected part: {}",
-            item.kind, item.english, item.original, item.selected
-        )
-    }));
-    lines.join("\n")
-}
-
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn ai_learning_card(
@@ -1115,7 +1171,7 @@ pub async fn ai_learning_card(
     book_author: Option<String>,
     chapter: Option<String>,
     card_config: String,
-    weave_replacements: Option<Vec<LearningCardReplacement>>,
+    weave_replacements: Option<ReadingAssistReplacements>,
     request_id: String,
     // The card's own retry button, not an automatic one. A hand-pressed retry
     // is the user saying "try anyway" — cooldowns become ordering hints for
@@ -1129,6 +1185,9 @@ pub async fn ai_learning_card(
     db: State<'_, Db>,
     secrets: State<'_, Secrets>,
 ) -> AppResult<LearningCardResponse> {
+    if let Some(replacements) = weave_replacements.as_ref() {
+        validate_reading_assist_replacements(replacements)?;
+    }
     checked_learning_text(
         &text,
         LEARNING_CARD_MAX_SOURCE_CHARS,
@@ -1156,7 +1215,7 @@ pub async fn ai_learning_card(
             book_author: book_author.as_deref(),
             chapter: chapter.as_deref(),
             card_config: &card_config,
-            weave_replacements: weave_replacements.as_deref(),
+            weave_replacements: weave_replacements.as_ref(),
         },
         crate::time::now_ms(),
     )?;
@@ -1875,11 +1934,14 @@ mod tests {
     #[test]
     fn learning_card_messages_include_reading_assist_source_only_for_replacements() {
         let (_dir, db) = library_with_settings(&[]);
-        let replacement = LearningCardReplacement {
-            english: "notice".to_string(),
-            original: "注意到".to_string(),
-            kind: "word".to_string(),
-            selected: "notice".to_string(),
+        let replacements = ReadingAssistReplacements {
+            pairs: vec![LearningCardReplacement {
+                english: "notice".to_string(),
+                original: "注意到".to_string(),
+                kind: "word".to_string(),
+                selected: "notice".to_string(),
+            }],
+            order: vec![0],
         };
         let (with_swap, _) = assemble_learning_card(
             &db,
@@ -1891,18 +1953,15 @@ mod tests {
                 book_author: None,
                 chapter: None,
                 card_config: "",
-                weave_replacements: Some(std::slice::from_ref(&replacement)),
+                weave_replacements: Some(&replacements),
             },
             0,
         )
         .unwrap();
-        assert!(with_swap[1]
-            .content
-            .contains("Lantern temporarily displays English learning replacements"));
-        assert!(with_swap[1]
-            .content
-            .contains("Do not infer the source edition, its wording or the translator's intent"));
-        assert!(with_swap[1].content.contains("Original Chinese: 注意到"));
+        assert!(with_swap[0].content.contains(READING_ASSIST_SOURCE_RULE));
+        assert!(!with_swap[1].content.contains(READING_ASSIST_SOURCE_RULE));
+        assert!(with_swap[1].content.contains("readingAssistReplacements"));
+        assert!(with_swap[1].content.contains("注意到"));
 
         let (without_swap, _) = assemble_learning_card(
             &db,
@@ -1919,7 +1978,10 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(!without_swap[1].content.contains("readingAssistContext"));
+        assert!(!without_swap[0].content.contains(READING_ASSIST_SOURCE_RULE));
+        assert!(!without_swap[1]
+            .content
+            .contains("readingAssistReplacements"));
     }
 
     #[test]
@@ -2150,6 +2212,7 @@ mod tests {
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
+                weave_replacements: None,
             },
         );
 

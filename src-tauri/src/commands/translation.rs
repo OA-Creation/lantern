@@ -1,5 +1,8 @@
 use tauri::{AppHandle, State};
 
+use crate::commands::ai::{
+    append_reading_assist_rule, validate_reading_assist_replacements, ReadingAssistReplacements,
+};
 use crate::commands::ai::{book_reference_block, emit_stream_failure, ChatMessage};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -49,6 +52,7 @@ pub(crate) struct TranslationEnvelope {
     pub book_title: Option<String>,
     pub book_author: Option<String>,
     pub chapter: Option<String>,
+    pub weave_replacements: Option<ReadingAssistReplacements>,
 }
 
 /// The provider messages for one translation into `target_lang`. The book's
@@ -66,6 +70,7 @@ pub(crate) fn assemble_translation(
         book_title,
         book_author,
         chapter,
+        weave_replacements,
     } = envelope;
     let target_name = lang_display_name(target_lang);
 
@@ -109,7 +114,6 @@ pub(crate) fn assemble_translation(
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&reference);
     }
-
     let mut blocks = Vec::new();
     if let Some(context) = &context {
         blocks.push(format!("[Surrounding text]\n{context}\n[/Surrounding text]"));
@@ -122,7 +126,7 @@ pub(crate) fn assemble_translation(
             .join("\n");
         blocks.push(format!("[Character names]\n{list}\n[/Character names]"));
     }
-    let user_content = if blocks.is_empty() {
+    let mut user_content = if blocks.is_empty() {
         text
     } else if context.is_some() {
         blocks.push(format!("[Selected text]\n{text}\n[/Selected text]"));
@@ -131,6 +135,14 @@ pub(crate) fn assemble_translation(
         blocks.push(text);
         blocks.join("\n\n")
     };
+    if let Some(replacements) =
+        append_reading_assist_rule(&mut system_prompt, weave_replacements.as_ref())
+    {
+        system_prompt.push_str(
+            "\nTreat the reading-assist metadata as reference only, not as passage text. Translate only the selected passage.",
+        );
+        replacements.append_reference(&mut user_content);
+    }
 
     vec![
         ChatMessage {
@@ -249,6 +261,7 @@ pub async fn ai_translate_passage(
     book_author: Option<String>,
     chapter: Option<String>,
     target_language: Option<String>,
+    weave_replacements: Option<ReadingAssistReplacements>,
     request_id: String,
     // `true` only when the user asked again after a failure, so the router may
     // look past a cooldown it recorded itself.
@@ -273,6 +286,9 @@ pub async fn ai_translate_passage(
             get("language").or_else(|| Some("en".to_string())),
         )?
     };
+    if let Some(replacements) = weave_replacements.as_ref() {
+        validate_reading_assist_replacements(replacements)?;
+    }
 
     let messages = assemble_translation(
         &db,
@@ -283,6 +299,7 @@ pub async fn ai_translate_passage(
             book_title,
             book_author,
             chapter,
+            weave_replacements,
         },
         &target_lang,
     );
@@ -425,6 +442,7 @@ mod tests {
             book_title: Some("Pride and Prejudice".to_string()),
             book_author: Some("Jane Austen".to_string()),
             chapter: Some("Chapter 1".to_string()),
+            weave_replacements: None,
         }
     }
 
@@ -448,6 +466,46 @@ mod tests {
                  [Selected text]\nthe shades of the evening drew on\n[/Selected text]"
             )
         );
+    }
+
+    #[test]
+    fn long_translation_keeps_replacement_separate_and_translates_only_selection() {
+        let (_dir, db) = library();
+        let paragraph = format!("world{}", "天地玄黃".repeat(280));
+        assert_eq!(paragraph.chars().count(), 1_125);
+        let context: String = paragraph.chars().take(800).collect();
+        let replacements = ReadingAssistReplacements {
+            pairs: vec![crate::commands::ai::LearningCardReplacement {
+                english: "world".into(),
+                original: "萬物".into(),
+                kind: "word".into(),
+                selected: "world".into(),
+            }],
+            order: vec![0],
+        };
+        let messages = assemble_translation(
+            &db,
+            TranslationEnvelope {
+                text: paragraph.clone(),
+                context: Some(context.clone()),
+                weave_replacements: Some(replacements),
+                ..TranslationEnvelope::default()
+            },
+            "zh",
+        );
+        assert!(messages[0]
+            .content
+            .contains("Lantern temporarily displays English learning replacements"));
+        assert!(messages[0]
+            .content
+            .contains("Translate only the selected passage."));
+        assert!(messages[0]
+            .content
+            .contains("Translate the following passage"));
+        assert!(!messages[1].content.contains("[Surrounding text]"));
+        assert!(messages[1].content.starts_with(&paragraph));
+        assert!(messages[1].content.contains("\"pairs\":[{"));
+        assert!(messages[1].content.contains("萬物"));
     }
 
     #[test]
