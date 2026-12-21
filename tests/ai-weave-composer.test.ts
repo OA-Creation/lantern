@@ -7,15 +7,27 @@ import test from "node:test";
 import { build } from "esbuild";
 import { buildHeadlessChromeArgs, findHeadlessChromium, spawnHeadlessChrome, stopHeadlessChrome, waitForBrowserWsUrl } from "./headless-chrome-helper.ts";
 
+type BrowserHost = Window & {
+  reader: typeof import("../src/services/aiHandoff.ts") & {
+    createRoot: typeof import("react-dom/client").createRoot;
+    createElement: typeof import("react").createElement;
+    flushSync: typeof import("react-dom").flushSync;
+    AiPanel: typeof import("../src/components/AiPanel.tsx").default;
+    weaveContextOfRange: typeof import("../src/components/reader-interaction.ts").weaveContextOfRange;
+  };
+  capture: (quotes: import("../src/services/aiHandoff.ts").QuotedContext[]) => void;
+};
+
 // Run the real panel's focus, dismissal and send handlers against native Ranges.
 function exerciseComposer() {
+  const host = window as unknown as BrowserHost;
   const { createRoot, createElement, flushSync, AiPanel, weaveContextOfRange, composerQuoteFromHandoff,
-    handoffFromStashedSelection, quotedContextBlock } = window.reader;
+    handoffFromStashedSelection, quotedContextBlock } = host.reader;
   const book = document.body.appendChild(document.createElement("article"));
-  function swap(original, english, sentence = false) {
+  function swap(original: string, english: string, sentence = false) {
     const p = book.appendChild(document.createElement("p"));
     p.innerHTML = `<span data-weave ${sentence ? "data-weave-sentence" : ""}><span data-weave-hidden>${original}</span><span data-weave-en>${english}</span></span>`;
-    return p.lastChild.lastChild.firstChild;
+    return p.querySelector("[data-weave-en]")!.firstChild!;
   }
   const sentence = swap("每會該一萬八百歲。", "Each period lasts 10,800 years.", true);
   const first = swap("萬物", "world");
@@ -34,34 +46,34 @@ function exerciseComposer() {
   const clipped = weaveContextOfRange(range);
   const scanChecks = checks;
 
-  const messages = [];
-  window.capture = (...args) => messages.push(args[4].contexts.map(quotedContextBlock).join("\n"));
+  const messages: string[] = [];
+  host.capture = (quotes) => messages.push(quotes.map(quotedContextBlock).join("\n"));
   const root = createRoot(document.body.appendChild(document.createElement("div")));
   const getSelectionQuote = () => composerQuoteFromHandoff(handoffFromStashedSelection({
     text: range.toString(), cfi: range.startContainer === sentence ? "same-cfi" : undefined,
     ...weaveContextOfRange(range),
   }, "auto_selection"));
   flushSync(() => root.render(createElement(AiPanel, { active: true, bookId: "book", getSelectionQuote })));
-  const input = document.querySelector("textarea");
-  const dismiss = () => document.querySelector('[aria-label="aiPanel.quoteChip.dismiss"]');
-  function select(node, start, end) {
+  const input = document.querySelector("textarea")!;
+  const dismiss = () => document.querySelector<HTMLButtonElement>('[aria-label="aiPanel.quoteChip.dismiss"]');
+  function select(node: Node, start: number, end: number) {
     range.setStart(node, start);
     range.setEnd(node, end);
     input.blur();
     flushSync(() => input.focus());
   }
-  const suppressed = [];
-  function retry(a, b) {
+  const suppressed: boolean[] = [];
+  function retry(a: Parameters<typeof select>, b: Parameters<typeof select>) {
     select(...a);
-    flushSync(() => dismiss().click());
+    flushSync(() => dismiss()!.click());
     select(...a);
     suppressed.push(!dismiss());
     select(...b);
     flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, "What about the second?");
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "What about the second?");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    flushSync(() => document.querySelector(".composer-send").click());
+    flushSync(() => document.querySelector<HTMLButtonElement>(".composer-send")!.click());
   }
   retry([sentence, 5, 11], [sentence, 12, 17]);
   retry([first, 0, 5], [second, 0, 5]);
@@ -90,7 +102,7 @@ test("dismissing one selection keeps a second word under the same CFI or another
           export const initReactI18next = { type: "3rdParty", init() {} }; export const serializeAnswerMetadata = () => null;
           export const useTranslation = () => ({t: key => key});
           export const useAiChat = () => ({messages: [], chats: [], initialize() {},
-            async send(...args) { window.capture(...args); return true; }});` }));
+            async send(...args) { window.capture(args[4].contexts); return true; }});` }));
       },
     }],
   });
@@ -102,12 +114,13 @@ test("dismissing one selection keeps a second word under the same CFI or another
     const url = new URL(await waitForBrowserWsUrl(chrome, userDataDir));
     const targets = await (await fetch(`http://${url.host}/json/list`)).json();
     cdp = new WebSocket(targets.find((target) => target.type === "page").webSocketDebuggerUrl);
-    const result = await new Promise((resolve, reject) => {
+    const socket = cdp;
+    const result = await new Promise<ReturnType<typeof exerciseComposer>>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Composer timed out")), 20000);
-      cdp.onopen = () => cdp.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: {
+      socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: {
         expression: "Object.defineProperty(window, 'localStorage', { value: { getItem: () => null, setItem() {} } });\n" + bundle.outputFiles[0].text + "\n(" + exerciseComposer.toString() + ")()", returnByValue: true,
       } }));
-      cdp.onmessage = ({ data }) => {
+      socket.onmessage = ({ data }) => {
         clearTimeout(timer);
         const { result, error } = JSON.parse(data);
         if (error || result.exceptionDetails) reject(new Error(error?.message ?? result.exceptionDetails.exception.description));
