@@ -1320,6 +1320,19 @@ pub(super) fn resolve_turn_inheritance(
     }
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ViewportAssist {
+    pub(super) original: String,
+    pub(super) replacements: Vec<ViewportReplacement>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub(super) struct ViewportReplacement {
+    pub kind: String,
+    pub english: String,
+    pub original: String,
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ai_chat(
@@ -1344,6 +1357,7 @@ pub async fn ai_chat(
     scope_override: Option<String>,
     current_cfi: Option<String>,
     viewport_text: Option<String>,
+    viewport_assist: Option<ViewportAssist>,
     // The single word this turn is about, when the reader arrived here by
     // tapping 追问 on a lookup, a translation, or a word explanation. The
     // popovers already hold the word, so it is passed rather than recovered
@@ -1435,6 +1449,7 @@ pub async fn ai_chat(
             scope_override,
             current_cfi,
             viewport_text,
+            viewport_assist,
             focus_word,
         },
     )

@@ -8,7 +8,7 @@ import { useSettings } from "./useSettings";
 import { bookSummaryAutoEnabled } from "../components/settings/book-summary-auto";
 import { effectiveSpoilerGuardEnabled, previousAssistantBeforeLatestUser } from "./aiChatRouting";
 import type { IndexProgress } from "../components/index-state";
-import { quotedContextBlock, type QuotedContext } from "../services/aiHandoff";
+import { quotedContextBlock, type ChatViewport, type QuotedContext } from "../services/aiHandoff";
 
 /** How long an answer keeps its claim on a switch line after it ends. */
 const SWITCH_LINE_GRACE_MS = 30_000;
@@ -975,7 +975,7 @@ interface BookContext {
   /** Live reader position (CFI / textloc) sent per request for spoiler cutoff. */
   currentCfi?: string;
   /** Text currently visible in the reader, captured at send time. */
-  getViewportText?: () => string | undefined;
+  getViewportText?: () => ChatViewport | undefined;
 }
 
 export function useAiChat(bookId?: string, bookContext?: BookContext) {
@@ -1828,7 +1828,8 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
 
       // Captured at send time so it reflects what the user is looking at
       // right now. Sent per request, never persisted with the message.
-      const viewportText = getViewportText?.()?.trim().slice(0, VIEWPORT_TEXT_MAX_CHARS) || null;
+      const viewport = getViewportText?.();
+      const viewportText = viewport?.display.trim().slice(0, VIEWPORT_TEXT_MAX_CHARS) || null;
       const scopeOverride = options?.scope && options.scope !== "auto" ? options.scope : null;
 
       try {
@@ -1854,6 +1855,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
           scopeOverride,
           currentCfi: bookContext?.currentCfi ?? null,
           viewportText,
+          viewportAssist: viewport?.assist ?? null,
           chatId: currentChatId,
           replaceMessageId: continuing ? null : targetAssistant?.dbId ?? null,
           continueMessageId: continuing ? targetAssistant?.dbId ?? null : null,

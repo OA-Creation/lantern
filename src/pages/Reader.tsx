@@ -176,6 +176,8 @@ import ReaderBookmarkEar from "./reader/ReaderBookmarkEar";
 import { canFoldWithPage, foldedEar, isAnchorOffPage } from "./reader/answer-fold";
 import { clearStashedSelection } from "./reader/stashed-selection";
 import {
+  chatViewportOfRange,
+  type ChatViewport,
   composerQuoteFromHandoff,
   handoffFromInteraction,
   handoffFromStashedSelection,
@@ -851,6 +853,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       return undefined;
     }
   }, [isTextBook]);
+  const getChatViewport = useCallback((): ChatViewport | undefined => {
+    try {
+      if (isTextBook) {
+        const display = getViewportText();
+        return display ? { display } : undefined;
+      }
+      const range = viewRef.current?.lastLocation?.range as Range | undefined;
+      return range ? chatViewportOfRange(range) : undefined;
+    } catch {
+      return undefined;
+    }
+  }, [getViewportText, isTextBook]);
   // 「本章」's people list reads the same live position the AI's unread-pages
   // guard does, so nobody shows before the page that names them.
   const readPeoplePosition = useCallback(() => ({
@@ -4646,7 +4660,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                   currentScopeStartIndex={currentScope.start}
                   currentScopeEndIndex={currentScope.end}
                   currentScopeAmbiguous={currentScope.ambiguous}
-                  getViewportText={getViewportText}
+                  getViewportText={getChatViewport}
                   getSelectionQuote={getSelectionQuote}
                   context={aiContext}
                   initialChatId={initialChatId}
@@ -5681,7 +5695,7 @@ const ReaderAiPanelSlot = memo(function ReaderAiPanelSlot({
   currentScopeStartIndex?: number;
   currentScopeEndIndex?: number;
   currentScopeAmbiguous?: boolean;
-  getViewportText: () => string | undefined;
+  getViewportText: () => ChatViewport | undefined;
   getSelectionQuote: () => ComposerQuote | undefined;
   context?: ComposerQuote;
   initialChatId?: string;

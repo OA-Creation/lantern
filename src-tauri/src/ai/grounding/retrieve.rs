@@ -621,6 +621,26 @@ pub fn retrieve_section_range_with_budget(
     budget_tokens: usize,
     cutoff: Option<SpoilerCutoff>,
 ) -> AppResult<SectionRetrieval> {
+    retrieve_section_evidence(
+        conn,
+        book_id,
+        section_start,
+        section_end,
+        budget_tokens,
+        cutoff,
+        None,
+    )
+}
+
+pub(crate) fn retrieve_section_evidence(
+    conn: &Connection,
+    book_id: &str,
+    section_start: i64,
+    section_end: Option<i64>,
+    budget_tokens: usize,
+    cutoff: Option<SpoilerCutoff>,
+    prefix: Option<&super::spoiler::EvidencePrefix>,
+) -> AppResult<SectionRetrieval> {
     let section_end = match section_end {
         Some(value) if value >= section_start => Some(value),
         Some(_) => Some(section_start),
@@ -661,6 +681,7 @@ pub fn retrieve_section_range_with_budget(
                 )
             })
         })
+        .filter_map(|mut chunk| prefix.is_none_or(|p| p.clip(&mut chunk)).then_some(chunk))
         .collect::<Vec<_>>();
 
     let visible_chunks = chunks.len();

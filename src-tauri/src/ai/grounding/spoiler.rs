@@ -576,6 +576,112 @@ pub fn resolve_cutoff(db: &Db, book_id: &str) -> AppResult<SpoilerResolution> {
     })
 }
 
+/// A chat-only, verbatim prefix. Ranked retrieval can merge neighbors into
+/// one citation identified by its *first* chunk, so retain each possible start.
+pub(crate) struct EvidencePrefix {
+    section: i64,
+    starts: std::collections::BTreeMap<i64, usize>,
+    text: String,
+}
+
+impl EvidencePrefix {
+    fn locate(section: i64, chunks: Vec<(i64, String)>, viewport: &str) -> Option<Self> {
+        // Match the entire screen, taking the earliest occurrence. Fuzzy
+        // matches and partial anchors cannot establish a safe byte boundary.
+        let compact = |text: &str| {
+            text.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        };
+        let needle = compact(viewport);
+        if needle.is_empty() {
+            return None;
+        }
+        let mut text = String::new();
+        let mut starts = std::collections::BTreeMap::new();
+        for (index, chunk) in chunks {
+            if !starts.is_empty() {
+                text.push('\n');
+            }
+            starts.insert(index, text.len());
+            text.push_str(&chunk);
+        }
+        let normalized = compact(&text);
+        let end = normalized.find(&needle)? + needle.len();
+        let (offset, last) = text
+            .char_indices()
+            .filter(|(_, c)| !c.is_whitespace())
+            .nth(normalized[..end].chars().count() - 1)?;
+        text.truncate(offset + last.len_utf8());
+        starts.retain(|_, start| *start < text.len());
+        Some(Self {
+            section,
+            starts,
+            text,
+        })
+    }
+
+    pub(crate) fn clip(&self, chunk: &mut super::RetrievedChunk) -> bool {
+        if chunk.section_index != self.section {
+            return chunk.section_index < self.section;
+        }
+        let Some(start) = self.starts.get(&chunk.chunk_index) else {
+            return false;
+        };
+        let safe = &self.text[*start..];
+        // A rebuilt index or a different merge layout must not turn an old
+        // byte count into permission to send different text.
+        if !chunk.text.starts_with(safe) && !safe.starts_with(&chunk.text) {
+            return false;
+        }
+        if chunk.text.len() > safe.len() {
+            chunk.text.truncate(safe.len());
+            chunk.token_estimate = super::chunk::estimate_tokens(&chunk.text);
+        }
+        if !chunk.text.starts_with(&chunk.snippet) {
+            chunk.snippet = chunk.text.chars().take(super::SNIPPET_MAX_CHARS).collect();
+        }
+        true
+    }
+}
+
+/// Other users of the coarse position resolver keep their own fallback.
+/// Discussion evidence requires a proven end even within the last chunk.
+pub(crate) fn discussion_evidence(
+    db: &Db,
+    book_id: &str,
+    live_cfi: Option<&str>,
+    original: Option<&str>,
+    override_guard: bool,
+) -> AppResult<(SpoilerResolution, Option<EvidencePrefix>)> {
+    let mut resolution = resolve_chat_cutoff_with_cfi(db, book_id, live_cfi, None)?;
+    if override_guard {
+        resolution.active = false;
+        resolution.cutoff = None;
+    }
+    let Some(SpoilerCutoff::Section(section)) = resolution.cutoff else {
+        return Ok((resolution, None));
+    };
+    let conn = db.reader();
+    if read_book_position(&conn, book_id)?.is_some_and(|p| p.render_format == "pdf") {
+        return Ok((resolution, None));
+    }
+    let prefix = original
+        .filter(|text| !text.trim().is_empty())
+        .and_then(|text| {
+            let chunks = section_chunk_texts(&conn, book_id, section).ok()?;
+            EvidencePrefix::locate(section, chunks, text)
+        });
+    resolution.cutoff = Some(SpoilerCutoff::SectionPrefix {
+        section,
+        chunk_index: prefix
+            .as_ref()
+            .and_then(|p| p.starts.last_key_value())
+            .map_or(-1, |(&i, _)| i),
+    });
+    Ok((resolution, prefix))
+}
+
 /// Chat's entry point for resolving the spoiler cutoff: same enablement and
 /// position lookup as `resolve_cutoff`, but for EPUB additionally tries to
 /// tighten a whole-chapter `Section` cutoff down to a `SectionPrefix`
