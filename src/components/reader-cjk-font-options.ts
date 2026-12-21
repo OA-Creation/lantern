@@ -23,7 +23,7 @@ export function getReaderCjkFontOptions(
     const translated = t(key);
     return { value: font.id, label: translated === key ? font.label : translated };
   });
-  const group = t("readerSettings.importedFonts");
+  const group = imported.length ? t("readerSettings.importedFonts") : undefined;
   for (const font of imported) {
     const label = font.file_available === false
       ? t("readerSettings.fontNotDownloaded", { name: font.family_name })

@@ -901,8 +901,7 @@ export default function ReadingSettings({
           control={(
             <Select
               className={ROW_CONTROL_WIDTH}
-              label={t("settings.layout.cjkFontFamily")}
-              hideLabel
+              triggerLabel={t("settings.layout.cjkFontFamily")}
               value={cjkFontFamily}
               onChange={(v) => { setCjkFontFamily(v); void persist({ cjk_font_family: v }, { toast: true }); }}
               options={getReaderCjkFontOptions(t, cjkFontFamily, customFonts)}

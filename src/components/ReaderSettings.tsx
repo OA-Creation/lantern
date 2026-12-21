@@ -685,8 +685,7 @@ function ReaderSettings({
         <div className="mt-3 flex flex-col gap-1">
           <span className="text-caption text-text-muted">{t("readerSettings.fontCjk")}</span>
           <Select
-            label={t("readerSettings.fontCjk")}
-            hideLabel
+            triggerLabel={t("readerSettings.fontCjk")}
             value={settings.cjkFont}
             onChange={(v) => update({ cjkFont: v })}
             options={getReaderCjkFontOptions(t, settings.cjkFont, customFonts)}

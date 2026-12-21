@@ -20,6 +20,7 @@ export interface CustomFontRecord {
 }
 
 let loadedCustomFonts: CustomFontRecord[] = [];
+let latestLoad: Promise<CustomFontRecord[]> | null = null;
 
 /**
  * Emit `@font-face` only for fonts whose bytes are actually here. A rule
@@ -60,6 +61,8 @@ export function installCustomFontFacesInDocument(doc: Document, records: CustomF
  * full list: availability is expressed by `file_available`, not by omission.
  */
 export function installCustomFontFaces(records: CustomFontRecord[]) {
+  // A pushed catalog supersedes every read already in flight.
+  latestLoad = Promise.resolve(records);
   loadedCustomFonts = records;
   setCustomReaderFonts(records);
   const styleId = "lantern-custom-font-faces";
@@ -73,21 +76,16 @@ export function installCustomFontFaces(records: CustomFontRecord[]) {
   window.dispatchEvent(new CustomEvent("custom-font-faces-loaded", { detail: records }));
 }
 
-let firstLoad: Promise<CustomFontRecord[]> | null = null;
-
 export async function loadCustomFonts() {
-  const previous = loadedCustomFonts;
   const load = invoke<CustomFontRecord[]>("list_custom_fonts").then((records) => {
-    // A newer catalog event can arrive while the list command is in flight.
-    if (previous !== loadedCustomFonts) return loadedCustomFonts;
-    if (JSON.stringify(previous) === JSON.stringify(records)) return previous;
+    // Opening the picker can start a second read before startup finishes.
+    if (load !== latestLoad) return loadedCustomFonts;
+    if (JSON.stringify(loadedCustomFonts) === JSON.stringify(records)) return loadedCustomFonts;
     installCustomFontFaces(records);
     return records;
   });
-  if (!firstLoad) {
-    firstLoad = load;
-    load.catch(() => { if (firstLoad === load) firstLoad = null; });
-  }
+  latestLoad = load;
+  load.catch(() => { if (latestLoad === load) latestLoad = null; });
   return load;
 }
 
@@ -107,10 +105,7 @@ export function useCustomFonts(open: boolean) {
   return useSyncExternalStore(subscribeToFonts, getFontCatalog, getFontCatalog);
 }
 
-/**
- * Wait for the initial catalog instead of re-reading it on every book open.
- * Picker refreshes and backend events may have updated it in the meantime.
- */
+/** Reuse the latest catalog or pending read instead of re-reading on every book open. */
 export function customFontsLoaded(): Promise<CustomFontRecord[]> {
-  return firstLoad ? firstLoad.then(getFontCatalog) : loadCustomFonts();
+  return latestLoad ?? loadCustomFonts();
 }
