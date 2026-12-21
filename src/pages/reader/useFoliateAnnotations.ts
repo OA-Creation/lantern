@@ -1629,12 +1629,9 @@ export function useFoliateAnnotations({
     else void store.load().catch(() => {});
   }, [bookId, viewRef]);
 
-  const flashNavigationTarget = useCallback(async (cfi: string): Promise<boolean> => {
-    // Centralized here rather than at each caller: every AI/vocab/cross-window
-    // jump that lands on a specific spot goes through this one function, so
-    // pushing once here covers all of them (P1.3). The push happens only once
-    // the jump is known to be feasible — recording a jump that never happened
-    // would send "return" to a place the reader never left.
+  const flashNavigationTarget = useCallback(async (cfi: string, recordJump = true): Promise<boolean> => {
+    // Cross-book arrivals already carry the way back. Ordinary jumps record
+    // their origin here, once the destination is known to be reachable.
     if (isTextBook) {
       const navigateText = textReaderNavigateRef.current;
       if (!navigateText) return false;
@@ -1642,12 +1639,12 @@ export function useFoliateAnnotations({
       const from = currentCfiRef.current;
       const label = getCurrentLabel();
       if (!navigateText(cfi, true)) return false;
-      pushJump(from, label);
+      if (recordJump) pushJump(from, label);
       return true;
     }
     const view = viewRef.current;
     if (!view || !supportsCfiNavigation) return false;
-    pushJump(currentCfiRef.current, getCurrentLabel());
+    if (recordJump) pushJump(currentCfiRef.current, getCurrentLabel());
     await view.goTo(cfi);
     await view.addAnnotation({ value: cfi, color: "#c27aff" }).catch(() => {});
     const token = Date.now() + Math.random();

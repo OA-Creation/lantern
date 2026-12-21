@@ -58,9 +58,11 @@ import { textLocation, type TextBookDocument } from "../components/text-book-loc
 import { citationSearchProbes, type AnchorOutcome, type AnchorTarget } from "./reader/citationNavigation";
 import { anchorQuoteCfi } from "./reader/quoteAnchoring";
 import {
-  crossBookReturnState,
-  parseCrossBookJump,
-  type CrossBookJump,
+  parseBookArrival,
+  quoteRoute,
+  quoteTarget,
+  returnRoute,
+  type BookOrigin,
 } from "./reader/crossBookJump";
 import type { CitedSource, QuotedSource } from "../hooks/useAiChat";
 import {
@@ -402,10 +404,10 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   useEffect(() => {
     if (openedBookId) markShelfAutoStatusSeen(openedBookId).catch(() => {});
   }, [openedBookId]);
-  // The trip that brought the reader into this book from another one's chat,
-  // and the two things that can go wrong with it: the sentence not being
-  // findable in the chapter, and the quoted book no longer being on the shelf.
-  const [crossBookJump, setCrossBookJump] = useState<CrossBookJump | null>(null);
+  const [bookTrail, setBookTrail] = useState<BookOrigin[]>([]);
+  const previousBook = bookTrail[bookTrail.length - 1];
+  const [showQuoteHint, setShowQuoteHint] = useState(false);
+  const quoteRequest = useRef(0);
   const [quoteAnchorMissed, setQuoteAnchorMissed] = useState(false);
   const [quoteJumpUnavailable, setQuoteJumpUnavailable] = useState<string | null>(null);
   const isTextBook = book?.render_format === "text";
@@ -1213,6 +1215,55 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     });
   }, [bookReady, getCurrentJumpLabel, isTextBook, pushJump]);
 
+  // Ignore late lookups (including a second click racing the first) and
+  // never leave the current reader for a deleted book.
+  useEffect(() => () => { quoteRequest.current++; }, []);
+
+  const openQuoteBook = useCallback(async (
+    target: BookOrigin,
+    state: ReturnType<typeof quoteRoute> | NonNullable<ReturnType<typeof returnRoute>>,
+  ) => {
+    const request = ++quoteRequest.current;
+    while (request === quoteRequest.current) {
+      const destination = await getBook(target.bookId).catch(() => null);
+      if (request !== quoteRequest.current) return;
+      if (destination) {
+        // The reader handles cloud placeholders, consent and conversion.
+        navigate(`/reader/${target.bookId}`, { state });
+        return;
+      }
+      // A failed lookup alone doesn't prove deletion. Only discard a return
+      // layer when the library confirms the row is absent.
+      const rows = await invoke<{ id: string }[]>("get_books_metadata", {
+        ids: [target.bookId],
+      }).catch(() => null);
+      if (request !== quoteRequest.current) return;
+      if (!rows || rows.length) {
+        setReaderToast(t("reader.initializationFailed"));
+        return;
+      }
+      if ("crossBookReturn" in state) {
+        const remaining = state.crossBookReturn.trail;
+        setBookTrail(remaining);
+        const next = returnRoute(remaining);
+        if (next) {
+          state = next;
+          target = next.crossBookReturn.from;
+          continue;
+        }
+      }
+      setQuoteJumpUnavailable(target.title);
+      return;
+    }
+  }, [navigate, t]);
+
+  const returnToBook = useCallback(() => {
+    const state = returnRoute(bookTrail);
+    if (!state) return false;
+    void openQuoteBook(state.crossBookReturn.from, state);
+    return true;
+  }, [bookTrail, openQuoteBook]);
+
   /**
    * The return pill / ⌘[ / Alt+← action: pop the last jump and land back on
    * it. Returns whether there was anything to return to, so keyboard handlers
@@ -1220,10 +1271,16 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    */
   const handleJumpBack = useCallback((): boolean => {
     const entry = popJump();
-    if (!entry) return false;
+    if (!entry) return returnToBook();
     goToLocation(entry.location);
     return true;
-  }, [goToLocation, popJump]);
+  }, [goToLocation, popJump, returnToBook]);
+
+  // A chapter document keeps the listener installed before the arrival
+  // effect has populated the trail, sometimes for the whole visit.
+  const jumpBackRef = useRef(handleJumpBack);
+  useLayoutEffect(() => { jumpBackRef.current = handleJumpBack; }, [handleJumpBack]);
+  const onChapterJumpBack = useCallback(() => jumpBackRef.current(), []);
 
   const textReaderPageNavigationRef = useRef<{ prev: () => void; next: () => void } | null>(null);
   const [textNavigationRegistration, setTextNavigationRegistration] = useState(0);
@@ -2385,14 +2442,17 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     [flashNavigationTarget],
   );
 
-  const navigateToSource = useCallback(async (source: AnchorTarget): Promise<AnchorOutcome> => {
+  const navigateToSource = useCallback(async (
+    source: AnchorTarget, recordJump = true, request?: number,
+  ): Promise<AnchorOutcome> => {
     if (isTextBook && source.charStart != null) {
       return await flashNavigationTarget(
         textLocation(source.charStart, source.charEnd ?? source.charStart),
+        recordJump,
       ) ? "anchored" : false;
     }
     if (book?.format === "pdf" && viewRef.current) {
-      pushJump(currentCfiRef.current, getCurrentJumpLabel());
+      if (recordJump) pushJump(currentCfiRef.current, getCurrentJumpLabel());
       await viewRef.current.goTo(source.sectionIndex);
       // A PDF page is the finest address the format offers, so arriving on it
       // is as anchored as a PDF citation ever gets.
@@ -2400,6 +2460,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }
     const view = viewRef.current;
     if (!view) return false;
+    const isCurrent = () => viewRef.current === view
+      && (request == null || request === quoteRequest.current);
     if (Number.isInteger(source.sectionIndex)) {
       for (const probe of citationSearchProbes(source)) {
         try {
@@ -2411,12 +2473,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               break;
             }
           }
+          if (!isCurrent()) return false;
           view.clearSearch();
           if (cfi) {
-            await flashNavigationTarget(cfi);
+            await flashNavigationTarget(cfi, recordJump);
             return "anchored";
           }
         } catch {
+          if (!isCurrent()) return false;
           view.clearSearch();
         }
       }
@@ -2433,12 +2497,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         // for the formats that do, the exact path above has already answered.
       });
       if (anchored) {
-        await flashNavigationTarget(anchored);
+        if (!isCurrent()) return false;
+        await flashNavigationTarget(anchored, recordJump);
         return "anchored";
       }
     }
+    if (!isCurrent()) return false;
     if (source.sectionHref) {
-      pushJump(currentCfiRef.current, getCurrentJumpLabel());
+      if (recordJump) pushJump(currentCfiRef.current, getCurrentJumpLabel());
       await view.goTo(source.sectionHref);
       return "section";
     }
@@ -2747,7 +2813,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     handlePageTurnWheel,
     handleSwipePageTurn,
     handleReaderBinding,
-    onReturnJump: handleJumpBack,
+    onReturnJump: onChapterJumpBack,
     onOpenSearch: handleOpenSearch,
     onOpenChapterPalette: handleToggleChapterPalette,
     onEscape: forwardEscape,
@@ -2950,28 +3016,31 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     if (!isStandaloneWindow) navigate(location.pathname, { replace: true });
   }, [arrivalQuery, bookReady, location.state, location.pathname, navigate, setSidePanel]);
 
-  // Arriving from an example sentence in another book's chat. The jump is kept
-  // in component state because the router state is cleared immediately below —
-  // the return offer has to outlive it, and a reload should not re-run the jump.
+  // Spend each arrival once, including in a standalone reader window.
+  const spentQuoteKey = useRef<string | null>(null);
   useEffect(() => {
-    const jump = parseCrossBookJump(location.state);
-    if (!jump || !bookReady) return;
-    setCrossBookJump(jump);
+    if (!bookReady || !bookId || spentQuoteKey.current === location.key) return;
+    const arrival = parseBookArrival(location.state, bookId);
+    if (!arrival) return;
+    spentQuoteKey.current = location.key;
+    navigate(location.pathname, { replace: true });
+    setBookTrail(arrival.trail);
+    setShowQuoteHint(!!arrival.quote);
     setQuoteAnchorMissed(false);
-    void navigateToSource({
-      sectionIndex: jump.quote.sectionIndex,
-      sectionHref: jump.quote.sectionHref,
-      snippet: jump.quote.text,
-      prefix: jump.quote.prefix,
-      suffix: jump.quote.suffix,
-    }).then((outcome) => {
-      // Landed in the chapter but not on the sentence: say so rather than let
-      // the reader hunt down a page for a line that may not be printed there
-      // quite as the answer quoted it.
-      if (outcome !== "anchored") setQuoteAnchorMissed(true);
-    }).catch(() => setQuoteAnchorMissed(true));
-    if (!isStandaloneWindow) navigate(location.pathname, { replace: true });
-  }, [bookReady, location.state, location.pathname, navigate, navigateToSource]);
+    if (arrival.quote) {
+      const request = quoteRequest.current;
+      void navigateToSource(quoteTarget(arrival.quote), false, request).catch(() => false).then(outcome => {
+        if (request === quoteRequest.current && outcome !== "anchored") setQuoteAnchorMissed(true);
+      });
+    } else if (arrival.restore.page != null && book?.format === "pdf") {
+      viewRef.current?.goTo(arrival.restore.page).catch(() => {});
+    } else if (arrival.restore.cfi) {
+      void flashNavigationTarget(arrival.restore.cfi, false).catch(() => {});
+    }
+  }, [
+    bookReady, bookId, book?.format, location.key, location.state, location.pathname,
+    navigate, navigateToSource, flashNavigationTarget, viewRef,
+  ]);
 
   // Handle source navigation and the optional vocabulary side panel.
   // Supports both location.state (main window) and URL search params (standalone window).
@@ -3125,29 +3194,22 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     closeNarrowPanels();
   }, [closeNarrowPanels, navigateToSource]);
 
-  // Leave for another book, carrying the way back. The target is checked first
-  // rather than navigated to hopefully: a book deleted since the answer was
-  // written would otherwise land the reader on "book not found", with the book
-  // they were actually reading now two steps behind them.
   const navigateToQuote = useCallback((quote: QuotedSource) => {
-    void (async () => {
-      try {
-        await getBook(quote.bookId);
-      } catch {
-        setQuoteJumpUnavailable(quote.bookTitle);
-        return;
-      }
-      const jump: CrossBookJump = {
-        quote,
-        from: {
-          bookId: book?.id ?? "",
-          cfi: currentCfiRef.current ?? undefined,
-          title: book?.title ?? "",
-        },
-      };
-      navigate(`/reader/${quote.bookId}`, { state: { crossBookJump: jump } });
-    })();
-  }, [book?.id, book?.title, navigate]);
+    if (!book || book.id !== bookId) return;
+    if (quote.bookId === book.id) {
+      const request = ++quoteRequest.current;
+      void navigateToSource(quoteTarget(quote), true, request).catch(() => {});
+      return;
+    }
+    // Capture before the asynchronous availability check, even on page zero.
+    const page = liveStore.getState().currentSectionIndex;
+    const from = {
+      bookId: book.id,
+      title: book.title,
+      ...(book.format === "pdf" && page >= 0 ? { page } : { cfi: currentCfiRef.current ?? undefined }),
+    };
+    void openQuoteBook({ bookId: quote.bookId, title: quote.bookTitle }, quoteRoute(quote, from, bookTrail));
+  }, [book, bookId, bookTrail, liveStore, navigateToSource, openQuoteBook]);
 
   const navigateToQuotedSource = useCallback((quote: QuotedSource) => {
     closeNarrowPanels();
@@ -4364,35 +4426,28 @@ function ReaderSession({ bookId }: { bookId?: string }) {
                 that pill offers to undo a jump inside a book the reader knows
                 they are in, and this one is the only thing saying why they are
                 somewhere else. */}
-            {crossBookJump && (
+            {showQuoteHint && previousBook && (
               <div
                 role="status"
                 className="absolute inset-x-0 top-0 z-20 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 border-b border-border bg-bg-surface/95 px-4 py-2 text-caption text-text-muted backdrop-blur"
               >
                 <span>
                   {quoteAnchorMissed
-                    ? t("reader.crossBookJump.arrivedAtChapter", { book: crossBookJump.from.title })
-                    : t("reader.crossBookJump.arrived", { book: crossBookJump.from.title })}
+                    ? t("reader.crossBookJump.arrivedAtChapter", { book: previousBook.title })
+                    : t("reader.crossBookJump.arrived", { book: previousBook.title })}
                 </span>
                 <button
                   type="button"
                   className="cursor-pointer font-medium text-accent-text hover:opacity-70"
-                  onClick={() => {
-                    const target = crossBookJump;
-                    setCrossBookJump(null);
-                    setQuoteAnchorMissed(false);
-                    navigate(`/reader/${target.from.bookId}`, {
-                      state: crossBookReturnState(target),
-                    });
-                  }}
+                  onClick={returnToBook}
                 >
-                  {t("reader.crossBookJump.return", { book: crossBookJump.from.title })}
+                  {t("reader.crossBookJump.return", { book: previousBook.title })}
                 </button>
                 <button
                   type="button"
                   className="cursor-pointer hover:text-text-primary"
                   onClick={() => {
-                    setCrossBookJump(null);
+                    setShowQuoteHint(false);
                     setQuoteAnchorMissed(false);
                   }}
                 >
@@ -4417,8 +4472,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             <ReaderMainReadAloudAndJumpOverlays
               liveStore={liveStore}
               isNarrow={isNarrow}
-              jumpHistoryLabel={jumpHistoryLabel}
-              jumpHistoryVisible={jumpHistoryVisible}
+              jumpHistoryLabel={jumpHistoryLabel ?? previousBook?.title ?? null}
+              jumpHistoryVisible={jumpHistoryLabel != null ? jumpHistoryVisible : !!previousBook}
               onJumpBack={handleJumpBack}
               readAloudBarVisible={readAloudBarVisible}
               continuousReadAloud={continuousReadAloud}
