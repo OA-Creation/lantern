@@ -1152,6 +1152,9 @@ async fn run_reading_aids<R: Runtime>(
                 }
             }
         })?;
+        // Context and aliases track their own activity. Don't leave the last
+        // reading aid looking active throughout both passes.
+        with_runner(|runner| runner.job = None);
         emit(app, book_id);
     }
     Ok(())
