@@ -196,13 +196,25 @@ look() {
 }
 
 # ---- places -----------------------------------------------------------------
+# Installed as a standalone script. comm may include the executable path.
+process_is() {
+  local name
+  case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
+  name=$(ps -p "$1" -o comm= 2>/dev/null) || return 1
+  # A shebang launch can report the script itself instead of its interpreter.
+  case "${name##*/}" in
+    "$2") return 0 ;;
+    mac-ci-turn) [ "$2" = bash ] ;;
+    *) return 1 ;;
+  esac
+}
+WORKER_NAME=Runner.Worker
+[ -z "$FAKE" ] || WORKER_NAME=bash # test-guard.sh runs its stand-in with bash
 # The Runner.Worker above this hook lives exactly as long as the job.
 worker_pid() {
   local p=$PPID i
   for i in 1 2 3 4 5; do
-    case "$(ps -o command= -p "$p" 2>/dev/null)" in
-      *Runner.Worker*) echo "$p"; return 0 ;;
-    esac
+    if alive "$p"; then echo "$p"; return 0; fi
     p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
     [ -n "$p" ] && [ "$p" -gt 1 ] || return 0
   done
@@ -213,8 +225,7 @@ age() { # seconds since a path was last modified
   case "$m" in '' | *[!0-9]*) echo 0 ;; *) echo $(($(date +%s) - m)) ;; esac
 }
 alive() { # still a Runner.Worker, not another process that got the same number
-  case "$(ps -o command= -p "$1" 2>/dev/null)" in *Runner.Worker*) return 0 ;; esac
-  return 1
+  process_is "$1" "$WORKER_NAME"
 }
 
 WORKER=$(worker_pid)
@@ -243,7 +254,7 @@ live() {
   [ -e "$1" ] || return 1
   case "$id" in
     u*) [ "$(age "$1")" -le "$STALE_AFTER" ] ;;
-    L*) case "$(ps -o command= -p "${id#L}" 2>/dev/null)" in *mac-ci-turn*) return 0 ;; esac; return 1 ;;
+    L*) process_is "${id#L}" bash ;;
     *) alive "$id" ;;
   esac
 }

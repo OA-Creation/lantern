@@ -177,7 +177,19 @@ stop_idle_stale() {
 # that started under it may still hold.
 STATE=/tmp/maple-mac-ci.d
 LOCK=/tmp/maple-mac-ci.lock
-is_worker() { case "$(ps -o command= -p "$1" 2>/dev/null)" in *Runner.Worker*) return 0 ;; esac; return 1; }
+# Installed as a standalone script. comm may include the executable path.
+process_is() {
+  local name
+  case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
+  name=$(ps -p "$1" -o comm= 2>/dev/null) || return 1
+  # A shebang launch can report the script itself instead of its interpreter.
+  case "${name##*/}" in
+    "$2") return 0 ;;
+    mac-ci-turn) [ "$2" = bash ] ;;
+    *) return 1 ;;
+  esac
+}
+is_worker() { process_is "$1" Runner.Worker; }
 lock_repo() { sudo cat "$LOCK/owner" 2>/dev/null | awk '{ print $2 }'; }
 lock_is_dead() {
   local repo pid w
@@ -190,8 +202,10 @@ lock_is_dead() {
   [ -n "$repo" ] || return 1
   # No pid on record (the first guard wrote it): the lock is live only if that
   # repository has a worker that is past its guard, i.e. actually running a job.
-  for w in $(ci_ps | grep -F "$(slug "$repo")" | awk '/Runner\.Worker/ { print $2 }' || true); do
-    ps -axo ppid=,command= | awk -v w="$w" '$1 == w && /maple-mac-ci\/guard-/ { found = 1 } END { exit !found }' || return 1
+  for w in $(ps -axo user=,pid=,comm= | awk -v u="$CI_USER" -v repo="$(slug "$repo")" '
+    $1 == u && ($3 == "Runner.Worker" || (index($3, repo) && $3 ~ /\/Runner\.Worker$/)) { print $2 }
+  '); do
+    [ -e "$STATE/want.build.$w" ] || [ -e "$STATE/want.window.$w" ] || return 1
   done
   return 0
 }
@@ -204,7 +218,7 @@ clear_dead_lock() {
   for d in $(sudo sh -c "ls -d $STATE/hold.* $STATE/want.* $STATE/want-excl.* 2>/dev/null" || true); do
     case "${d##*.}" in
       u*) continue ;;
-      L*) case "$(ps -o command= -p "${d##*.L}" 2>/dev/null)" in *mac-ci-turn*) continue ;; esac ;;
+      L*) process_is "${d##*.L}" bash && continue ;;
       *) is_worker "${d##*.}" && continue ;;
     esac
     echo "  清掉一个已经结束的检查留下的名额（$(sudo cat "$d/owner" 2>/dev/null || echo "${d##*.}")）"

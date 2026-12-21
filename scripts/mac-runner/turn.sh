@@ -38,9 +38,9 @@
 # script is interrupted. If it is killed outright, the guards and later turns
 # notice that its process is gone.
 #
-# setup.sh installs it as /usr/local/bin/mac-ci-turn. The name matters: the
-# guards recognise a live turn by `mac-ci-turn` in its command line.
+# setup.sh installs it as /usr/local/bin/mac-ci-turn. Its process name is bash.
 set -u
+FAKE= # test-guard.sh only
 STATE=/tmp/maple-mac-ci.d
 LOCK=/tmp/maple-mac-ci.lock
 CAP_FILE=/usr/local/libexec/maple-mac-ci/slots
@@ -147,13 +147,27 @@ age() {
   m=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
   case "$m" in '' | *[!0-9]*) echo 0 ;; *) echo $(($(date +%s) - m)) ;; esac
 }
+# Installed as a standalone script. comm may include the executable path.
+process_is() {
+  local name
+  case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
+  name=$(ps -p "$1" -o comm= 2>/dev/null) || return 1
+  # A shebang launch can report the script itself instead of its interpreter.
+  case "${name##*/}" in
+    "$2") return 0 ;;
+    mac-ci-turn) [ "$2" = bash ] ;;
+    *) return 1 ;;
+  esac
+}
+WORKER_NAME=Runner.Worker
+[ -z "$FAKE" ] || WORKER_NAME=bash # test-guard.sh runs its stand-in with bash
 live() {
   local id=${1##*.}
   [ -e "$1" ] || return 1
   case "$id" in
     u*) [ "$(age "$1")" -le "$STALE_AFTER" ] ;;
-    L*) case "$(ps -o command= -p "${id#L}" 2>/dev/null)" in *mac-ci-turn*) return 0 ;; esac; return 1 ;;
-    *) case "$(ps -o command= -p "$id" 2>/dev/null)" in *Runner.Worker*) return 0 ;; esac; return 1 ;;
+    L*) process_is "${id#L}" bash ;;
+    *) process_is "$id" "$WORKER_NAME" ;;
   esac
 }
 mkdir -p "$STATE" 2>/dev/null && chmod 1777 "$STATE" 2>/dev/null
@@ -207,8 +221,8 @@ reap_vm_boot_lock() {
       [ "$lock_age" -ge 5 ] && reason="no pid, age ${lock_age}s"
       ;;
     *)
-      if ! ps -p "$pid" >/dev/null 2>&1; then
-        reason="pid $pid gone"
+      if ! process_is "$pid" bash; then
+        reason="pid $pid gone or reused"
       elif [ "$lock_age" -gt $((VM_BOOT_TIMEOUT + 60)) ]; then
         reason="expired after ${lock_age}s"
       fi
