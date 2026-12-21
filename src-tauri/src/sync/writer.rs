@@ -199,15 +199,27 @@ pub(super) fn request_snapshot(conn: &rusqlite::Connection) -> AppResult<()> {
     Ok(())
 }
 
-// A glance or retained lookup can infer the initial tier in the add transaction.
+// A glance or retained lookup can infer initial membership and tier in the add transaction.
 // Manual edits and graded reviews keep their own explicit evidence.
-fn fold_initial_reviews(events: &mut Vec<EventBody>) {
+fn fold_initial_vocab_state(events: &mut Vec<EventBody>) {
     let mut adds = HashMap::new();
-    let mut folded = std::collections::HashSet::new();
-    for body in events.iter_mut() {
+    let mut folded = Vec::new();
+    for (index, body) in events.iter_mut().enumerate() {
         match body {
             EventBody::VocabAdd(word) => {
                 adds.insert(word.id.clone(), word);
+            }
+            EventBody::VocabListStatusSet {
+                id,
+                list_status,
+                card_snapshot: None,
+            } if list_status == "confirmed" => {
+                if let Some(word) = adds.get_mut(id) {
+                    if word.list_status == "watchlist" {
+                        word.list_status.clone_from(list_status);
+                        folded.push(index);
+                    }
+                }
             }
             EventBody::VocabMasterySet {
                 id,
@@ -235,16 +247,14 @@ fn fold_initial_reviews(events: &mut Vec<EventBody>) {
                     word.fsrs_stability = *fsrs_stability;
                     word.fsrs_difficulty = *fsrs_difficulty;
                     word.fsrs_version = *fsrs_version;
-                    folded.insert(id.clone());
+                    folded.push(index);
                 }
             }
             _ => {}
         }
     }
-    if !folded.is_empty() {
-        events.retain(
-            |body| !matches!(body, EventBody::VocabMasterySet { id, .. } if folded.contains(id)),
-        );
+    for index in folded.into_iter().rev() {
+        events.remove(index);
     }
 }
 
@@ -785,6 +795,7 @@ impl SyncWriter {
             let ts = stamp(&tx, ())?;
             let mut events: Vec<EventBody> = Vec::new();
             let result = f(&tx, ts, &mut events)?;
+            let mut shared_review_floor = HashMap::new();
             if self.repair {
                 // Keep the final schedule per ID and every append-only review.
                 let mut seen = std::collections::HashSet::new();
@@ -794,23 +805,17 @@ impl SyncWriter {
                     _ => true,
                 });
                 events.reverse();
-                fold_initial_reviews(&mut events);
-            }
-            let latest = latest_stamp_allowed(crate::time::now_ms());
-            let shared_review_floor = if self.repair {
-                let mut floors = HashMap::new();
+                fold_initial_vocab_state(&mut events);
                 for body in &events {
                     if let EventBody::VocabMasterySet { id, .. } = body {
-                        floors.insert(
-                            id.clone(),
+                        shared_review_floor.insert(
+                            id,
                             super::merge::vocab_fields::review_stamp(&tx, id, ts)?,
                         );
                     }
                 }
-                floors
-            } else {
-                HashMap::new()
-            };
+            }
+            let latest = latest_stamp_allowed(crate::time::now_ms());
             for body in &events {
                 let ts = if self.repair {
                     let ts = match body {

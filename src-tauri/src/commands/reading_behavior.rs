@@ -201,7 +201,6 @@ pub fn record_reading_behavior_batch_inner(
     db: &Db,
     sync: &SyncWriter,
 ) -> AppResult<RecordReadingBehaviorResult> {
-    let device = sync.self_device().to_string();
     sync.with_tx_now(db, |tx, now, events| {
         let mut recorded = 0usize;
         let mut skipped = 0usize;
@@ -271,7 +270,7 @@ pub fn record_reading_behavior_batch_inner(
         }
 
         for book_id in &books_touched {
-            crate::mastery::store::score_book_exposures(tx, events, book_id, now, &device)?;
+            crate::mastery::store::score_book_exposures(tx, events, book_id, now, sync)?;
         }
 
         Ok(RecordReadingBehaviorResult { recorded, skipped })

@@ -810,9 +810,12 @@ pub(crate) fn defer_vocab_review_from_reading(
     reason: &str,
     detail: &str,
     now: i64,
-    device: &str,
+    sync: &SyncWriter,
 ) -> AppResult<()> {
-    restore_displaced_review(tx, id)?;
+    let device = sync.self_device();
+    if sync.repair_enabled() {
+        restore_displaced_review(tx, id)?;
+    }
     let (word, mastery, mastery_source, mastery_reason, review) = tx.query_row_cached(
         "SELECT word, mastery, mastery_source, mastery_reason,
                 review_count, review_interval_days, last_reviewed_at,
@@ -1709,7 +1712,6 @@ pub(crate) fn record_vocab_review_inner(
     db: &Db,
     sync: &SyncWriter,
 ) -> AppResult<VocabWord> {
-    let device = sync.self_device().to_string();
     sync.with_stamped_tx_finalized(
         db,
         |tx, now| {
@@ -1719,7 +1721,7 @@ pub(crate) fn record_vocab_review_inner(
             // FSRS and the append-only history need the final time before the write.
             crate::sync::merge::vocab_fields::review_stamp(tx, id, now)
         },
-        |tx, now, events| record_vocab_review_in_tx(tx, events, id, rating, now, &device),
+        |tx, now, events| record_vocab_review_in_tx(tx, events, id, rating, now, sync),
         finalized_vocab_word,
     )
 }
@@ -1764,9 +1766,12 @@ pub(crate) fn record_vocab_review_in_tx(
     id: &str,
     rating: VocabReviewRating,
     now: i64,
-    device: &str,
+    sync: &SyncWriter,
 ) -> AppResult<VocabWord> {
-    restore_displaced_review(tx, id)?;
+    let device = sync.self_device();
+    if sync.repair_enabled() {
+        restore_displaced_review(tx, id)?;
+    }
     let current = tx
         .query_row_cached(
             &format!("SELECT {SELECT_COLS} FROM vocab_words WHERE id = ?1"),
@@ -5347,7 +5352,7 @@ mod tests {
                     crate::mastery::REASON_READING_SRS_DEFERRAL,
                     "{\"reason\":\"reading_srs_deferral\",\"deferred_days\":7}",
                     ts,
-                    "dev-test",
+                    &sync,
                 )?;
                 Ok(events.clone())
             })
