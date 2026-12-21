@@ -358,13 +358,14 @@ fn seed_library_quotes(db: &Db, quotes: &[LibraryQuote]) {
         conn.execute(
             "INSERT INTO books (
                  id, title, author, file_path, format, render_format, status, progress,
-                 current_cfi, created_at, updated_at
+                 current_cfi, pages, created_at, updated_at
              ) VALUES (?1, ?2, '', '/nonexistent', 'epub', 'epub', 'finished', 100, ?3,
-                       0, 0)",
+                       ?4, 0, 0)",
             params![
                 quote.book_id,
                 quote.book_title,
                 format!("epubcfi(/6/{}!/4/2/1:0)", (quote.section_index + 2) * 2),
+                quote.section_index + 2,
             ],
         )
         .unwrap();
