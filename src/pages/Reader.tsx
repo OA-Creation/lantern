@@ -1219,16 +1219,43 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // never leave the current reader for a deleted book.
   useEffect(() => () => { quoteRequest.current++; }, []);
 
-  const openQuoteBook = useCallback(async (target: BookOrigin, state: object) => {
+  const openQuoteBook = useCallback(async (
+    target: BookOrigin,
+    state: ReturnType<typeof quoteRoute> | NonNullable<ReturnType<typeof returnRoute>>,
+  ) => {
     const request = ++quoteRequest.current;
-    const destination = await getBook(target.bookId).catch(() => null);
-    if (request !== quoteRequest.current) return;
-    if (!destination || destination.available === false) {
+    while (request === quoteRequest.current) {
+      const destination = await getBook(target.bookId).catch(() => null);
+      if (request !== quoteRequest.current) return;
+      if (destination) {
+        // The reader handles cloud placeholders, consent and conversion.
+        navigate(`/reader/${target.bookId}`, { state });
+        return;
+      }
+      // A failed lookup alone doesn't prove deletion. Only discard a return
+      // layer when the library confirms the row is absent.
+      const rows = await invoke<{ id: string }[]>("get_books_metadata", {
+        ids: [target.bookId],
+      }).catch(() => null);
+      if (request !== quoteRequest.current) return;
+      if (!rows || rows.length) {
+        setReaderToast(t("reader.initializationFailed"));
+        return;
+      }
+      if ("crossBookReturn" in state) {
+        const remaining = state.crossBookReturn.trail;
+        setBookTrail(remaining);
+        const next = returnRoute(remaining);
+        if (next) {
+          state = next;
+          target = next.crossBookReturn.from;
+          continue;
+        }
+      }
       setQuoteJumpUnavailable(target.title);
       return;
     }
-    navigate(`/reader/${target.bookId}`, { state });
-  }, [navigate]);
+  }, [navigate, t]);
 
   const returnToBook = useCallback(() => {
     const state = returnRoute(bookTrail);
@@ -1248,6 +1275,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     goToLocation(entry.location);
     return true;
   }, [goToLocation, popJump, returnToBook]);
+
+  // A chapter document keeps the listener installed before the arrival
+  // effect has populated the trail, sometimes for the whole visit.
+  const jumpBackRef = useRef(handleJumpBack);
+  useLayoutEffect(() => { jumpBackRef.current = handleJumpBack; }, [handleJumpBack]);
+  const onChapterJumpBack = useCallback(() => jumpBackRef.current(), []);
 
   const textReaderPageNavigationRef = useRef<{ prev: () => void; next: () => void } | null>(null);
   const [textNavigationRegistration, setTextNavigationRegistration] = useState(0);
@@ -2409,7 +2442,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     [flashNavigationTarget],
   );
 
-  const navigateToSource = useCallback(async (source: AnchorTarget, recordJump = true): Promise<AnchorOutcome> => {
+  const navigateToSource = useCallback(async (
+    source: AnchorTarget, recordJump = true, request?: number,
+  ): Promise<AnchorOutcome> => {
     if (isTextBook && source.charStart != null) {
       return await flashNavigationTarget(
         textLocation(source.charStart, source.charEnd ?? source.charStart),
@@ -2425,6 +2460,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }
     const view = viewRef.current;
     if (!view) return false;
+    const isCurrent = () => viewRef.current === view
+      && (request == null || request === quoteRequest.current);
     if (Number.isInteger(source.sectionIndex)) {
       for (const probe of citationSearchProbes(source)) {
         try {
@@ -2436,13 +2473,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               break;
             }
           }
+          if (!isCurrent()) return false;
           view.clearSearch();
           if (cfi) {
-            if (viewRef.current !== view) return false;
             await flashNavigationTarget(cfi, recordJump);
             return "anchored";
           }
         } catch {
+          if (!isCurrent()) return false;
           view.clearSearch();
         }
       }
@@ -2459,12 +2497,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         // for the formats that do, the exact path above has already answered.
       });
       if (anchored) {
-        if (viewRef.current !== view) return false;
+        if (!isCurrent()) return false;
         await flashNavigationTarget(anchored, recordJump);
         return "anchored";
       }
     }
-    if (viewRef.current !== view) return false;
+    if (!isCurrent()) return false;
     if (source.sectionHref) {
       if (recordJump) pushJump(currentCfiRef.current, getCurrentJumpLabel());
       await view.goTo(source.sectionHref);
@@ -2775,7 +2813,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     handlePageTurnWheel,
     handleSwipePageTurn,
     handleReaderBinding,
-    onReturnJump: handleJumpBack,
+    onReturnJump: onChapterJumpBack,
     onOpenSearch: handleOpenSearch,
     onOpenChapterPalette: handleToggleChapterPalette,
     onEscape: forwardEscape,
@@ -2991,7 +3029,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setQuoteAnchorMissed(false);
     if (arrival.quote) {
       const request = quoteRequest.current;
-      void navigateToSource(quoteTarget(arrival.quote), false).catch(() => false).then(outcome => {
+      void navigateToSource(quoteTarget(arrival.quote), false, request).catch(() => false).then(outcome => {
         if (request === quoteRequest.current && outcome !== "anchored") setQuoteAnchorMissed(true);
       });
     } else if (arrival.restore.page != null && book?.format === "pdf") {
@@ -3159,8 +3197,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const navigateToQuote = useCallback((quote: QuotedSource) => {
     if (!book || book.id !== bookId) return;
     if (quote.bookId === book.id) {
-      quoteRequest.current++;
-      void navigateToSource(quoteTarget(quote)).catch(() => {});
+      const request = ++quoteRequest.current;
+      void navigateToSource(quoteTarget(quote), true, request).catch(() => {});
       return;
     }
     // Capture before the asynchronous availability check, even on page zero.
