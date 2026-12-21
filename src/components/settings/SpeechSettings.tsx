@@ -14,10 +14,10 @@ import Segmented from "../ui/Segmented";
 import Row, { SettingsGroup, SettingsNotice, SettingsSubPageHeader } from "./SettingsRow";
 import { SettingsStackContext } from "./settings-stack";
 import { keepNamesWhole } from "./keep-names-whole";
-import { cleanApiKey } from "../../utils/cleanInput";
 import { useKeyCommit } from "../../hooks/useKeyCommit";
 import { retirementDateLabel, speechModelNotice } from "../../utils/modelCheck";
 import {
+  changeMimoCredential,
   ensureSpeechSettings,
   speechSettings,
   subscribeToSpeechSettings,
@@ -25,7 +25,6 @@ import {
 } from "../speech/settings-store";
 import { accentAvailability, subscribeToVoices } from "../speech/system-voices";
 import {
-  MIMO_CONSENT,
   MIMO_VOICES,
   SPEECH_ACCENT_SETTING_KEY,
   SPEECH_CUSTOM_BASE_URL_KEY,
@@ -124,7 +123,7 @@ export default function SpeechSettings({
   const isMimo = settings.protocol === "mimo";
   const [confirmMimo, setConfirmMimo] = useState(false);
   const [mimoDraft, setMimoDraft] = useState("");
-  const [mimoConfigured, setMimoConfigured] = useState(false);
+  const mimoConfigured = settings.mimo?.configured === true;
   const [savingMimo, setSavingMimo] = useState(false);
   const [keyDraft, setKeyDraft] = useState("");
   const [keyConfigured, setKeyConfigured] = useState(false);
@@ -190,27 +189,15 @@ export default function SpeechSettings({
       });
   };
 
-  useEffect(() => {
-    if (!isMimo) return;
-    let active = true;
-    void invoke<boolean>("speech_custom_key_configured", { protocol: "mimo" })
-      .then((configured) => { if (active) setMimoConfigured(configured); })
-      .catch(() => {});
-    return () => { active = false; };
-  }, [isMimo]);
-
-  const saveMimoKey = async () => {
-    const value = cleanApiKey(mimoDraft);
-    if (mimoDraft.trim() && !value) {
-      showSavedToast(t("readerSettings.scope.actionFailed"));
-      return;
-    }
+  const saveMimoKey = async (value: string | null) => {
     setSavingMimo(true);
     try {
-      // Revoke consent first so even a failed delete cannot enable a later key.
-      if (!value) await updateSpeechSettings({ tts_mimo_consent: "" });
-      await invoke("set_speech_custom_key", { protocol: "mimo", value });
-      setMimoConfigured(Boolean(value));
+      await changeMimoCredential(value);
+      if (value === null) {
+        setConfirmMimo(false);
+        persist({ tts_protocol: "mimo" });
+        return;
+      }
       setMimoDraft("");
       showSavedToast(t(value ? "settings.speech.custom.apiKeySaved" : "settings.speech.custom.apiKeyCleared"));
     } catch {
@@ -524,17 +511,15 @@ export default function SpeechSettings({
         <Dialog
           size="md"
           open={confirmMimo}
+          dismissible={!savingMimo}
           title={t("settings.speech.mimo.title")}
           onClose={() => setConfirmMimo(false)}
           footer={(
             <>
-              <Button variant="secondary" size="sm" onClick={() => setConfirmMimo(false)}>
+              <Button variant="secondary" size="sm" disabled={savingMimo} onClick={() => setConfirmMimo(false)}>
                 {t("settings.speech.mimo.decline")}
               </Button>
-              <Button variant="primary" size="sm" onClick={() => {
-                setConfirmMimo(false);
-                persist({ tts_protocol: "mimo", tts_mimo_consent: MIMO_CONSENT });
-              }}>
+              <Button variant="primary" size="sm" disabled={savingMimo} onClick={() => void saveMimoKey(null)}>
                 {t("settings.speech.mimo.agree")}
               </Button>
             </>
@@ -578,8 +563,8 @@ export default function SpeechSettings({
                       <Button
                         variant="secondary"
                         size="sm"
-                        disabled={savingMimo || (!mimoDraft.trim() && !mimoConfigured)}
-                        onClick={() => void saveMimoKey()}
+                        disabled={savingMimo || (!mimoDraft.trim() && (!mimoConfigured || mimoDraft !== ""))}
+                        onClick={() => void saveMimoKey(mimoDraft)}
                       >
                         {mimoDraft.trim() || !mimoConfigured ? t("common.save") : t("settings.speech.custom.apiKeyClear")}
                       </Button>

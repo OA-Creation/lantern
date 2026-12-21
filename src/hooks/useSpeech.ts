@@ -10,6 +10,7 @@ import {
   cancelSpeech,
   pauseSpeech,
   playerState,
+  playbackGeneration,
   resumeSpeech,
   speak as playerSpeak,
   subscribeToPlayer,
@@ -121,6 +122,7 @@ async function playbackForChunk(
   language?: string,
   rate = settings.rate,
 ): Promise<Playback> {
+  const generation = playbackGeneration();
   for (const [index, route] of plan.entries()) {
     if (route === "system") return systemPlayback(text, settings, language, rate);
     const isLast = index === plan.length - 1;
@@ -138,12 +140,20 @@ async function playbackForChunk(
         case "custom": {
           if (mimoRun?.suspended) continue;
           const blob = await fetchCustomAudio(text, settings.accent, mimoRun ? "mimo" : "openai");
-          mimoRun?.success();
-          return { kind: "audio", text, blob, rate };
+          if (!mimoRun) return { kind: "audio", text, blob, rate };
+          if (generation === playbackGeneration()) mimoRun.success();
+          return {
+            kind: "audio", text, blob, rate,
+            fallback: () => {
+              const voice = systemPlayback(text, settings, language, rate);
+              mimoRun.fail("SPEECH_MIMO_INVALID");
+              return voice;
+            },
+          };
         }
       }
     } catch (error) {
-      mimoRun?.fail(error);
+      if (generation === playbackGeneration()) mimoRun?.fail(error);
     }
   }
   return systemPlayback(text, settings, language, rate);

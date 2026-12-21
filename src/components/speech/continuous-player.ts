@@ -70,8 +70,8 @@ export function createContinuousSpeechPlayer(ownerId: string): ContinuousReadPla
     // silences the sentence it is leaving, and the sentence it is skipping *to*
     // is usually the one already warmed. Throwing it away there would spend a
     // second request on audio that had already been paid for.
-    stop() {
-      mimoRun = createMimoRun();
+    stop(reason) {
+      if (reason !== "skip") mimoRun = createMimoRun();
       cancelSpeech();
     },
   };

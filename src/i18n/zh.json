@@ -1513,7 +1513,7 @@
   "settings.speech.mimo.overseas": "境外隐私政策",
   "settings.speech.mimo.pricing": "小米定价",
   "settings.speech.mimo.keyHint": "仅支持小米 MiMo 普通 API 密钥，不支持套餐密钥",
-  "settings.speech.mimo.local": "密钥和设置只留在本机。音频不写入磁盘，重播可能再次计费。",
+  "settings.speech.mimo.local": "密钥和同意记录不进书库备份。备份包含协议、音色和风格。音频不写入磁盘，重播可能再次计费。",
   "settings.speech.mimo.disabled": "MiMo 已关闭",
   "settings.speech.mimo.enable": "启用 MiMo",
   "settings.speech.mimo.voice": "音色",

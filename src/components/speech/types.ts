@@ -18,7 +18,6 @@ export const MIMO_VOICES = ["mimo_default", "冰糖", "茉莉", "苏打", "白�
 
 export const SPEECH_SETTING_KEYS = [
   "tts_protocol",
-  "tts_mimo_consent",
   "tts_mimo_voice",
   "tts_mimo_style",
   SPEECH_SOURCE_SETTING_KEY,
@@ -55,7 +54,7 @@ export interface SpeechSettings {
   custom: CustomSpeechConfig;
   /** Absent on legacy OpenAI configurations. Unknown protocols fail closed. */
   protocol?: "mimo" | "unknown";
-  mimo?: { consent: boolean; voice: string; style: string };
+  mimo?: { consent: boolean; configured: boolean; voice: string; style: string };
 }
 
 /**
@@ -105,7 +104,7 @@ function parseSource(value: string | undefined): SpeechSourceId {
   return SPEECH_SOURCE_IDS.find((id) => id === value) ?? DEFAULT_SPEECH_SETTINGS.source;
 }
 
-export function parseSpeechSettings(values: Record<string, string | undefined>): SpeechSettings {
+export function parseSpeechSettings(values: Record<string, string | undefined>, consent = false, configured = false): SpeechSettings {
   const source = values[SPEECH_SOURCE_SETTING_KEY];
   const accent = values[SPEECH_ACCENT_SETTING_KEY];
   const rate = Number.parseFloat(values[SPEECH_RATE_SETTING_KEY] ?? "");
@@ -116,9 +115,9 @@ export function parseSpeechSettings(values: Record<string, string | undefined>):
     ...(values.tts_protocol === undefined || values.tts_protocol === "openai" ? {} : {
       protocol: values.tts_protocol === "mimo" ? "mimo" as const : "unknown" as const,
     }),
-    ...(values.tts_protocol === "mimo" || values.tts_mimo_consent === MIMO_CONSENT ? {
+    ...(values.tts_protocol === "mimo" || consent ? {
       mimo: {
-        consent: values.tts_mimo_consent === MIMO_CONSENT,
+        consent, configured,
         voice: values.tts_mimo_voice ?? "mimo_default",
         style: text("tts_mimo_style"),
       },

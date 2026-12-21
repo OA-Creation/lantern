@@ -3,16 +3,18 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { MIMO_CONSENT, parseSpeechSettings, type SpeechSettings } from "../src/components/speech/types.ts";
+import { ContinuousReadAloudController } from "../src/components/continuous-read-aloud.ts";
 import { planSources } from "../src/components/speech/routing.ts";
 import type { createContinuousSpeechPlayer } from "../src/components/speech/continuous-player.ts";
 import type { planSpeechPlayback } from "../src/hooks/useSpeech.ts";
 import type { cancelSpeech, speak } from "../src/components/speech/player.ts";
 
 const selected = { speech_source: "custom", tts_protocol: "mimo", tts_mimo_consent: MIMO_CONSENT };
-const mimo = parseSpeechSettings(selected);
+const mimo = parseSpeechSettings(selected, true);
 const openai = parseSpeechSettings({ speech_source: "custom" });
 
 test("MiMo needs explicit selection and current consent, preserving legacy routes", () => {
+  assert.equal(parseSpeechSettings(selected).mimo?.consent, false, "a library restore cannot grant consent");
   assert.equal(mimo.mimo?.voice, "mimo_default");
   for (const language of ["zh", "en"]) {
     for (const kind of ["word", "phrase", "passage"] as const) {
@@ -48,7 +50,7 @@ const bundle = await build({
   bundle: true, packages: "external", platform: "node", format: "cjs", write: false,
 });
 
-function host(settings: SpeechSettings, failures: string[] = []) {
+function host(settings: SpeechSettings, failures: (string | Promise<string>)[] = [], media?: "reject" | "error" | "hold") {
   const protocols: string[] = [];
   const warnings: string[] = [];
   const voices: string[] = [];
@@ -62,7 +64,7 @@ function host(settings: SpeechSettings, failures: string[] = []) {
       async invoke(command: string, args: { protocol: string }) {
         assert.equal(command, "speech_custom_audio");
         protocols.push(args.protocol);
-        const error = failures.shift();
+        const error = await failures.shift();
         if (error) throw error;
         return [73, 68, 51, 4];
       },
@@ -76,13 +78,18 @@ function host(settings: SpeechSettings, failures: string[] = []) {
       getVoices: () => [], cancel() {}, resume() {},
       speak(utterance: { lang: string; onend: () => void }) {
         voices.push(utterance.lang);
-        utterance.onend();
+        if (media !== "hold") utterance.onend();
       },
     } },
     SpeechSynthesisUtterance: class {},
     Audio: class {
       onended = () => {};
-      async play() { clips.push(this); }
+      onerror = () => {};
+      async play() {
+        clips.push(this);
+        if (media === "reject") throw new Error("decode failed");
+        if (media === "error") this.onerror();
+      }
       pause() {}
       removeAttribute() {}
       load() {}
@@ -161,5 +168,69 @@ test("continuous MiMo warns once, suspends costly retries, and resets on stop", 
     await player.play({ id: "4", text: "English" }, 1);
     assert.equal(h.protocols.length, expected + 1);
     assert.equal(h.warnings.length, 2);
+  }
+});
+
+function controller(h: ReturnType<typeof host>) {
+  const first = { id: "one", text: "你好" };
+  const second = { id: "two", text: "Next sentence." };
+  return new ContinuousReadAloudController({
+    first: async () => first,
+    next: async (s) => s.id === first.id ? second : null,
+    previous: async () => first,
+    reveal: async () => {},
+  }, h.createContinuousSpeechPlayer("book"));
+}
+
+test("manual skips preserve suspension and warning until a new run", async () => {
+  const h = host(mimo, ["SPEECH_MIMO_AUTH", "SPEECH_MIMO_AUTH"], "hold");
+  const c = controller(h);
+  void c.start();
+  await tick();
+  void c.skip("next");
+  await tick();
+  void c.skip("previous");
+  await tick();
+  assert.deepEqual(h.protocols, ["mimo"]);
+  assert.deepEqual(h.voices, ["zh", "en", "zh"]);
+  assert.equal(h.warnings.length, 1);
+  c.stop();
+  void c.start();
+  await tick();
+  assert.equal(h.protocols.length, 2);
+  assert.equal(h.warnings.length, 2);
+  c.stop();
+});
+
+test("MiMo playback rejection or media error speaks the same sentence locally and continues", async () => {
+  for (const mode of ["reject", "error"] as const) {
+    const h = host(mimo, [], mode);
+    const c = controller(h);
+    await c.start();
+    assert.equal(c.snapshot().status, "finished");
+    assert.deepEqual(h.protocols, ["mimo", "mimo"]);
+    assert.deepEqual(h.voices, ["zh", "en"]);
+    assert.deepEqual(h.warnings, ["settings.speech.mimo.errors.SPEECH_MIMO_INVALID"]);
+  }
+});
+
+test("stopped, replaced and skipped requests never issue a late warning", async () => {
+  for (const action of ["stop", "replace", "skip"]) {
+    let release!: (value: string) => void;
+    const pending = new Promise<string>((resolve) => { release = resolve; });
+    const h = host(mimo, [pending]);
+    const c = controller(h);
+    void c.start();
+    await tick();
+    assert.deepEqual(h.protocols, ["mimo"]);
+    if (action === "stop") c.stop();
+    if (action === "replace") void h.speak("replacement", async () => h.planSpeechPlayback("word", "word", mimo));
+    if (action === "skip") void c.skip("next");
+    await tick();
+    release("SPEECH_MIMO_AUTH");
+    await tick();
+    assert.deepEqual(h.warnings, []);
+    assert.deepEqual(h.voices, []);
+    c.stop();
   }
 });

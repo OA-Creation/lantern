@@ -4,7 +4,7 @@ import { SpeechError, type SpeechStatus } from "./types.ts";
 import type { WordTiming } from "./routing";
 
 export type Playback =
-  | { kind: "audio"; text: string; blob: Blob; timings?: WordTiming[]; rate?: number }
+  | { kind: "audio"; text: string; blob: Blob; timings?: WordTiming[]; rate?: number; fallback?: () => Playback }
   | { kind: "voice"; text: string; voice: SpeechSynthesisVoice | null; language?: string; rate: number };
 
 /**
@@ -58,6 +58,9 @@ const listeners = new Set<(value: SpeechPlayerState) => void>();
 const progressListeners = new Set<(value: PlaybackProgress | null) => void>();
 /** Bumped on every new request so stale async work can detect it lost the race. */
 let generation = 0;
+export function playbackGeneration() {
+  return generation;
+}
 let element: HTMLAudioElement | null = null;
 let objectUrl: string | null = null;
 let errorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -467,6 +470,18 @@ async function runQueue(token: number, seed: QueueSeed): Promise<void> {
         if (!isStale()) publishProgress({ ownerId, stepIndex: index, elapsedMs, text, timings });
       });
     } catch {
+      if (!isStale() && !run.abandoned && playback.kind === "audio" && playback.fallback) {
+        // Retry the same step once with its local voice, never another provider request.
+        active = null;
+        offsetMs = 0;
+        try {
+          current = Promise.resolve(playback.fallback());
+        } catch {
+          failed();
+          return;
+        }
+        continue;
+      }
       disown(ahead);
       failed();
       return;

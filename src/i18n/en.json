@@ -1522,7 +1522,7 @@
   "settings.speech.mimo.overseas": "International privacy policy",
   "settings.speech.mimo.pricing": "Xiaomi pricing",
   "settings.speech.mimo.keyHint": "Use a standard MiMo API key. Token Plan keys are unsupported.",
-  "settings.speech.mimo.local": "The key and settings stay on this device. Audio is never saved to disk. Replay may cost extra.",
+  "settings.speech.mimo.local": "Library backups include the protocol, voice and style, but exclude the key and consent. Audio is never saved to disk. Replay may cost extra.",
   "settings.speech.mimo.disabled": "MiMo is off",
   "settings.speech.mimo.enable": "Enable MiMo",
   "settings.speech.mimo.voice": "Voice",
