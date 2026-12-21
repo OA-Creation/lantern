@@ -293,7 +293,11 @@ mod tests {
             },
         );
         let rule = super::super::learning_card::READING_ASSIST_SOURCE_RULE;
-        assert_eq!(mapped[0].content, format!("{}\n\n{rule}", plain[0].content));
+        let schema = super::super::learning_card::READING_ASSIST_FORMAT;
+        assert_eq!(
+            mapped[0].content,
+            format!("{}\n\n{rule}{schema}", plain[0].content)
+        );
         assert!(mapped[1].content.starts_with(&plain[1].content));
         assert!(mapped[1].content.contains("每會該一萬八百歲。"));
         assert!(mapped[1]

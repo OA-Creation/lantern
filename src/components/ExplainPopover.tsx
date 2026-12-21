@@ -198,7 +198,7 @@ function useExplainStream(
         () => cancelled,
         (unlisten) => { unlistenRef.current = unlisten; },
       );
-      if (!listenerReady) return;
+      if (!listenerReady || cancelled) return;
 
       try {
         await invoke(customAction ? "ai_custom_action" : "ai_explain", customAction ? {

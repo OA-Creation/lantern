@@ -10,7 +10,7 @@ import { buildHeadlessChromeArgs, findHeadlessChromium, spawnHeadlessChrome, sto
 async function exerciseRealSelections() {
   const { installWeave, visibleTextOfRange, weaveContextOfRange, readingAssistReplacementsOf } = (window as any).reader;
 
-  function readSelection(text: string, items: Array<Record<string, unknown>>, extra: string) {
+  function readSelection(text: string, items: Array<Record<string, unknown>>, extra: string, wholeParagraph = false) {
     const book = document.createElement("article");
     const paragraph = book.appendChild(document.createElement("p"));
     paragraph.textContent = text;
@@ -24,6 +24,7 @@ async function exerciseRealSelections() {
     const range = document.createRange();
     range.setStart(first, 0);
     range.setEnd(last, last.textContent?.length ?? 0);
+    if (wholeParagraph) range.selectNodeContents(paragraph);
     const selected = visibleTextOfRange(range);
     const context = weaveContextOfRange(range);
     return { selected, replacements: context.weaveReplacements ?? [], compact: readingAssistReplacementsOf(context) };
@@ -58,7 +59,16 @@ async function exerciseRealSelections() {
     needsAnchor: false,
   }], "天".repeat(11_000));
 
+  const longTranslation = readSelection("出去。".repeat(12_001), [{
+    ...sentenceItems[0], quote: "出去", english: "go", lemma: "go",
+    sentence: false, priority: 0, inVocab: true,
+  }], "天".repeat(66_000), true);
+
   return {
+    longTranslation: {
+      visibleChars: longTranslation.selected.length,
+      compact: longTranslation.compact,
+    },
     sentence: {
       visibleChars: sentence.selected.length,
       mappedOccurrences: sentence.replacements.length,
@@ -117,6 +127,14 @@ test("actual installed DOM selections compact before command payload validation"
           expression: `${bundle.outputFiles[0].text}\n(${exerciseRealSelections.toString()})()`,
         },
       }));
+    });
+    assert.deepEqual(result.longTranslation, {
+      visibleChars: 36_003,
+      compact: {
+        pairs: [{ kind: "word", original: "出去", english: "go" }],
+        order: [[0, 12_001]],
+        omittedOccurrenceCount: 0,
+      },
     });
     assert.deepEqual(result.sentence, {
       visibleChars: 6_591,

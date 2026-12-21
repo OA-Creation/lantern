@@ -1023,30 +1023,31 @@ pub struct ReadingAssistReplacements {
 
 pub(crate) const READING_ASSIST_SOURCE_RULE: &str = "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.";
 
+pub(super) const READING_ASSIST_FORMAT: &str = " Each order entry is [zero-based pair index, consecutive count]. Missing selected means the entire English replacement was selected. omittedOccurrenceCount counts omitted trailing occurrences.";
+
 pub(crate) fn validate_reading_assist_replacements(
     replacements: &ReadingAssistReplacements,
 ) -> AppResult<()> {
     const MAX_PAIRS: usize = 400;
     const MAX_RUNS: usize = 2_000;
-    const MAX_OCCURRENCES: usize = 12_000;
     const MAX_PAIR_TEXT_CHARS: usize = 12_000;
     let invalid = || AppError::Other("READING_ASSIST_CONTEXT_INVALID".to_string());
     if replacements.pairs.len() > MAX_PAIRS
         || replacements.order.len() > MAX_RUNS
-        || replacements.omitted_occurrence_count > MAX_OCCURRENCES
         || replacements.pairs.is_empty() != replacements.order.is_empty()
         || replacements
             .order
             .iter()
             .any(|[index, count]| *index >= replacements.pairs.len() || *count == 0)
-        || match replacements
+        // Counts are serialized as integers, never expanded. Bound the runs
+        // and reject arithmetic overflow without limiting the selected text.
+        || replacements
             .order
             .iter()
-            .try_fold(0usize, |total, [_, count]| total.checked_add(*count))
-        {
-            Some(count) => count > MAX_OCCURRENCES,
-            None => true,
-        }
+            .try_fold(replacements.omitted_occurrence_count, |total, [_, count]| {
+                total.checked_add(*count)
+            })
+            .is_none()
     {
         return Err(invalid());
     }
@@ -1080,6 +1081,7 @@ pub(crate) fn append_reading_assist_rule<'a>(
     })?;
     system_prompt.push_str("\n\n");
     system_prompt.push_str(READING_ASSIST_SOURCE_RULE);
+    system_prompt.push_str(READING_ASSIST_FORMAT);
     Some(data)
 }
 

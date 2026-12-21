@@ -146,7 +146,7 @@ function useStreamingTranslation(
         () => cancelled,
         (unlisten) => { unlistenRef.current = unlisten; },
       );
-      if (!listenerReady) return;
+      if (!listenerReady || cancelled) return;
 
       try {
         await invoke("ai_translate_passage", {

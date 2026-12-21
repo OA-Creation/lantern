@@ -207,3 +207,23 @@ test("sentence tap, full sentence and automatic selection survive follow-up hist
     assert.deepEqual(history, [first, "And here?"]);
   }
 });
+
+test("full run budget retains only referenced pairs and can extend the final run", () => {
+  const word = (english: string, original: string) => ({ kind: "word" as const, english, original, selected: english });
+  const go = word("go", "出去");
+  const come = word("come", "回来");
+  const rest = word("rest", "休息");
+  const full = Array.from({ length: 2_000 }, (_, i) => i % 2 ? come : go);
+  for (const tail of [[rest], [come, rest], Array(12_001).fill(go)]) {
+    const weaveReplacements = [...full, ...tail];
+    const compact = readingAssistReplacementsOf({ weaveReplacements })!;
+    assert.equal(compact.order.length, 2_000);
+    assert.equal(compact.pairs.length, 2);
+    assert.deepEqual(new Set(compact.order.map(([index]) => index)), new Set(compact.pairs.keys()));
+    assert.deepEqual(compact.order[1_999], [1, tail[0] === come ? 2 : 1]);
+    assert.equal(compact.omittedOccurrenceCount, tail[0] === come ? 1 : tail.length);
+    const quote = quotedContextBlock({ text: "go。".repeat(12_001), weaveReplacements });
+    assert.ok(Buffer.from(quote).subarray(0, 16_000).toString().includes(`Additional ${compact.omittedOccurrenceCount} reading-assist`));
+  }
+  assert.deepEqual(readingAssistReplacementsOf({ weaveReplacements: Array(12_001).fill(go) })?.order, [[0, 12_001]]);
+});

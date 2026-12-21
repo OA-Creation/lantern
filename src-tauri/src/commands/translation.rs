@@ -510,6 +510,51 @@ mod tests {
     }
 
     #[test]
+    fn long_translations_accept_large_counts_without_expanding_runs() {
+        let (_dir, db) = library();
+        let go = serde_json::json!({"kind": "word", "english": "go", "original": "出去"});
+        let come = serde_json::json!({"kind": "word", "english": "come", "original": "回来"});
+        let alternating = (0..2_000).map(|i| [i % 2, 1]).collect::<Vec<_>>();
+        for (text, pairs, order, omitted) in [
+            (
+                "go。".repeat(12_001),
+                vec![go.clone()],
+                vec![[0, 12_001]],
+                0,
+            ),
+            (
+                "go。come。".repeat(1_000) + &"go。".repeat(12_001),
+                vec![go, come],
+                alternating,
+                12_001,
+            ),
+        ] {
+            let mut mapping: ReadingAssistReplacements =
+                serde_json::from_value(serde_json::json!({
+                    "pairs": pairs,
+                    "order": order,
+                    "omittedOccurrenceCount": omitted,
+                }))
+                .unwrap();
+            validate_reading_assist_replacements(&mapping).unwrap();
+            let mut request = envelope(&text, Some(&text.chars().take(800).collect::<String>()));
+            request.weave_replacements = Some(mapping.clone());
+            let messages = assemble_translation(&db, request, "zh");
+            assert!(messages[0].content.contains("zero-based pair index"));
+            assert!(messages[1].content.starts_with(&text));
+            assert!(messages[1]
+                .content
+                .contains(&serde_json::to_string(&mapping).unwrap()));
+
+            mapping.omitted_occurrence_count = usize::MAX;
+            assert!(validate_reading_assist_replacements(&mapping).is_err());
+            mapping.omitted_occurrence_count = 0;
+            mapping.order[0][0] = mapping.pairs.len();
+            assert!(validate_reading_assist_replacements(&mapping).is_err());
+        }
+    }
+
+    #[test]
     fn a_passage_without_context_or_names_is_sent_as_it_is() {
         let (_dir, db) = library();
         let messages = assemble_translation(&db, envelope("A quiet morning.", None), "zh");
