@@ -2251,7 +2251,6 @@
   "settings.reading.weave.hint.first": "First time in the book",
   "settings.reading.weave.hint.never": "Never",
   "settings.reading.weave.hintTitle": "Chinese above new words",
-  "settings.reading.weave.limitImmersive": "This approach allows up to {{percent}}%, less if fewer words or sentences fit",
   "settings.reading.weave.withSentences": "Up to {{percent}}%, words and whole sentences",
   "settings.reading.weave.wordsOnly": "Up to {{percent}}%, words only",
   "settings.reading.weave.mode.consolidate": "Review",

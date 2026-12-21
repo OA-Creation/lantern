@@ -98,14 +98,14 @@ export function useReadingAssistanceSettings() {
     setPreglossEnabled(readingAidEnabled(settings[PREGLOSS_ENABLED_SETTING_KEY]));
     setSentenceGlossEnabled(readingAidEnabled(settings[SENTENCE_GLOSS_ENABLED_SETTING_KEY]));
     setWeaveEnabled(readingAidEnabled(settings[WEAVE_ENABLED_SETTING_KEY]));
-    setWeavePercent(parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY]));
-    setWeaveMode(parseWeaveMode(settings[WEAVE_MODE_SETTING_KEY]));
+    const mode = settings[WEAVE_MODE_SETTING_KEY];
+    setWeavePercent(parseWeavePercent(settings[WEAVE_MAX_PERCENT_SETTING_KEY], mode));
+    setWeaveMode(parseWeaveMode(mode));
     setWeaveStyle((current) => {
       const next = parseWeaveStyle(settings[WEAVE_SENTENCES_SETTING_KEY], settings[WEAVE_HINT_SETTING_KEY]);
       return next.sentences === current.sentences && next.hint === current.hint ? current : next;
     });
     const previous = backendChoicesRef.current;
-    const mode = settings[WEAVE_MODE_SETTING_KEY];
     const density = settings[PREGLOSS_DENSITY_SETTING_KEY];
     backendChoicesRef.current = { mode, density };
     if (previous && previous.mode !== mode) window.dispatchEvent(new CustomEvent(WEAVE_CHANGED_EVENT));

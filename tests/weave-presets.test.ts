@@ -6,7 +6,7 @@ import {
   parseWeaveAidState,
   weaveDensityHint,
 } from "../src/components/settings/vocab-aid-presets.ts";
-import { effectiveWeavePercent, planWeave, planWeaveInBlocks, type VisibleWeave } from "../src/components/weave.ts";
+import { planWeave, planWeaveInBlocks, type VisibleWeave } from "../src/components/weave.ts";
 
 test("Rich selects Mixed with a 35% cap and whole sentences enabled", () => {
   assert.deepEqual(buildWeavePresetSettings("rich"), {
@@ -90,8 +90,8 @@ test("the same cached chapter yields progressively more and harder sentences in 
     assert.deepEqual(blocks.placed.map((entry) => entry.placement), plan.placements);
     return plan.placements;
   });
-  // 675 estimated words, two per sentence. Total caps 15/35/50%, sentence shares 25/50/75%.
-  assert.deepEqual(plans.map((plan) => plan.length), [12, 59, 127]);
+  // 675 estimated words, two per sentence. User cap 50%, sentence shares 25/50/75%.
+  assert.deepEqual(plans.map((plan) => plan.length), [42, 84, 127]);
   const difficulty = plans.map((plan) =>
     plan.reduce((sum, entry) => sum + cached.indexOf(entry.item), 0) / plan.length);
   assert.ok(difficulty[0] < difficulty[1] && difficulty[1] < difficulty[2]);
@@ -110,15 +110,17 @@ test("whole sentences follow the switch even in Stretch and with only an easy ca
   }
 });
 
-test("words-only plans respect level caps, the reader's lower ceiling and word difficulty", () => {
+test("words-only plans respect saved ceilings and use level defaults only when unset", () => {
   const items = ["雨水", "微风", "浓雾"].map((quote, i) => ({
     ...cached[i], quote, english: ["rain", "breeze", "fog"][i], sentence: false, isNew: false, priority: 4,
   }));
   const text = items.map((item) => item.quote + "。").join("").repeat(80);
   const style = { sentences: false, hint: "chapter" } as const;
   const plans = modes.map((mode) => {
-    assert.equal(effectiveWeavePercent(mode, 5), 5);
-    const { placements } = planWeave(text, [...items, ...cached], { mode, percent: 50, style });
+    for (const percent of [5, 50]) {
+      assert.equal(planWeave(text, items, { mode, percent, style }).placements.length, 3 * percent);
+    }
+    const { placements } = planWeave(text, [...items, ...cached], { mode, style });
     assert.ok(placements.every(({ item }) => !item.sentence));
     return placements;
   });
@@ -138,4 +140,17 @@ test("Stretch allows more new words and prefers the harder ones at equal priorit
   assert.deepEqual(plans.map((plan) => plan.length), [0, 6, 12]);
   assert.ok(plans[1].every(({ item }) => item.level === "A2"));
   assert.ok(plans[2].every(({ item }) => item.level === "B1"));
+});
+
+test("a saved percent overrides every approach default, including Mixed at 50% vs 35%", () => {
+  assert.equal(parseWeaveAidState({}).percent, 20);
+  assert.deepEqual(modes.map((mode) => parseWeaveAidState({ weave_mode: mode }).percent), [15, 35, 50]);
+  const count = (percent: string) => {
+    const state = parseWeaveAidState({ weave_mode: "mixed", weave_max_percent: percent });
+    const plan = planWeave(chapter, cached, state);
+    const blocks = planWeaveInBlocks([{ text: chapter, start: 0 }], cached, state.percent, state.style, state.mode);
+    assert.equal(blocks.placed.length, plan.placements.length);
+    return plan.placements.length;
+  };
+  assert.ok(count("50") > count("35"));
 });

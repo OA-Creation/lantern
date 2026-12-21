@@ -191,7 +191,7 @@ export function parseWeaveAidState(settings: Record<string, string | undefined>)
   return {
     enabled: aidEnabled(settings[WEAVE_ENABLED_KEY]),
     mode: parseWeaveMode(settings[WEAVE_MODE_KEY]),
-    percent: parseWeavePercent(settings[WEAVE_MAX_PERCENT_KEY]),
+    percent: parseWeavePercent(settings[WEAVE_MAX_PERCENT_KEY], settings[WEAVE_MODE_KEY]),
     style: parseWeaveStyle(settings[WEAVE_SENTENCES_KEY], settings[WEAVE_HINT_KEY]),
   };
 }

@@ -2246,7 +2246,6 @@
   "settings.reading.weave.hint.first": "第一次出现",
   "settings.reading.weave.hint.never": "不显示",
   "settings.reading.weave.hintTitle": "新词中文提示",
-  "settings.reading.weave.limitImmersive": "当前学法最多换 {{percent}}%，合适的词句少时会更少",
   "settings.reading.weave.withSentences": "上限 {{percent}}%，可换词和整句",
   "settings.reading.weave.wordsOnly": "上限 {{percent}}%，只换词",
   "settings.reading.weave.mode.consolidate": "巩固",

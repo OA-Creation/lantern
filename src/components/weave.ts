@@ -246,8 +246,9 @@ const WEAVE_LIMITS = {
   stretch: { percent: 50, sentenceShare: 0.75, newShare: 0.5, newRatio: 0.04 },
 };
 
-export function effectiveWeavePercent(mode: WeaveMode, percent: number) {
-  return Math.min(WEAVE_LIMITS[mode].percent, clampWeavePercent(percent));
+/** Untouched settings keep the original 20%. An explicit approach supplies a default only. */
+function defaultWeavePercent(mode?: WeaveMode) {
+  return mode ? WEAVE_LIMITS[mode].percent : WEAVE_DEFAULT_PERCENT;
 }
 
 /** Han characters per Chinese word, to turn characters into words. */
@@ -276,8 +277,9 @@ export function stepWeavePercent(value: number, direction: 1 | -1) {
 }
 
 /** The ceiling from the settings blob; a row never written is the default. */
-export function parseWeavePercent(stored: string | undefined) {
-  return stored ? clampWeavePercent(Number(stored)) : WEAVE_DEFAULT_PERCENT;
+export function parseWeavePercent(stored: string | undefined, mode?: string) {
+  if (stored) return clampWeavePercent(Number(stored));
+  return defaultWeavePercent(mode ? parseWeaveMode(mode) : undefined);
 }
 
 /** About how many Chinese words a text holds. */
@@ -437,7 +439,7 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
   const { sentence, clause } = segments(text, options.breaks ?? []);
   const total = wordCount(text);
   const { sentenceShare, newRatio, newShare } = WEAVE_LIMITS[mode];
-  const percent = effectiveWeavePercent(mode, options.percent ?? WEAVE_DEFAULT_PERCENT);
+  const percent = clampWeavePercent(options.percent ?? defaultWeavePercent(options.mode));
   const budget = weaveBudget(text, percent);
   const hasBase = items.some((item) => !item.sentence && !item.isNew);
   const newCap = newRatio === 0 ? 0 : Math.max(1, Math.round(Math.min(total * newRatio, hasBase ? budget * newShare : budget)));
@@ -564,7 +566,7 @@ export interface WeaveTextBlock extends PreglossTextBlock {
  * breaks, which also end a sentence, so ordinals count over the whole section
  * as the backend counts them.
  */
-export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[], percent = WEAVE_DEFAULT_PERCENT, style: WeaveStyle = DEFAULT_WEAVE_STYLE, mode: WeaveMode = DEFAULT_WEAVE_MODE) {
+export function planWeaveInBlocks(blocks: WeaveTextBlock[], items: VisibleWeave[], percent?: number, style: WeaveStyle = DEFAULT_WEAVE_STYLE, mode?: WeaveMode) {
   const starts: number[] = [];
   let text = "";
   blocks.forEach((block, index) => {
