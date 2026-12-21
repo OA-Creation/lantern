@@ -21,6 +21,7 @@ import ChatComposer, { MenuButton, MenuHeading, MenuRow } from "./composer/ChatC
 import { useJumpToLatest } from "./composer/useJumpToLatest";
 import { ToggleTrack } from "./ui/Toggle";
 import { emptyTitleKey, placeholderKey, type ComposerScene } from "./composer/composer-prompts";
+import type { WeaveReplacement } from "./reader-interaction";
 import { useAiChat } from "../hooks/useAiChat";
 import { usePinnedQuestionScroll } from "../hooks/usePinnedQuestionScroll";
 import { timeAgo } from "../utils/timeAgo";
@@ -96,9 +97,14 @@ interface ComposerQuote {
   focusWord?: string;
   /** The original Chinese behind a swapped (中文替换) passage. */
   weaveQuote?: string;
+  weaveReplacements?: WeaveReplacement[];
 }
 
 function quoteIdentity(quote: ComposerQuote): string {
+  if (quote.weaveReplacements?.length) {
+    const spans = quote.weaveReplacements.map((item) => [item.position, item.original, item.english, item.selected]);
+    return JSON.stringify(["weave", quote.text, spans]);
+  }
   return quote.cfi ? `passage:${quote.cfi}` : `${quote.kind ?? "passage"}:${quote.text}`;
 }
 

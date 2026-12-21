@@ -29,7 +29,12 @@ export interface SelectionSentenceContext {
   nextSentence?: string;
 }
 
+const wrapperIds = new WeakMap<Element, number>();
+let nextWrapperId = 0;
+
 export interface WeaveReplacement {
+  /** Non-enumerable, live selection identity. Never serialized into chat history. */
+  position?: string;
   english: string;
   original: string;
   kind: "word" | "sentence";
@@ -184,11 +189,40 @@ function elementOf(node: Node | null): Element | null {
   return element && typeof element.closest === "function" ? element : null;
 }
 
-/** Whether `range` can touch a swap at all — the common case, a book with none, stays on `toString()`. */
-function rangeTouchesWeave(range: Range): boolean {
-  const ancestor = elementOf(range.commonAncestorContainer);
-  if (!ancestor || typeof ancestor.querySelector !== "function") return false;
-  return Boolean(ancestor.closest(WEAVE_WRAPPER_SELECTOR) || ancestor.querySelector(WEAVE_WRAPPER_SELECTOR));
+function afterSubtree(node: Node, root: Node): Node | null {
+  for (let current: Node | null = node; current && current !== root; current = current.parentNode) {
+    if (current.nextSibling) return current.nextSibling;
+  }
+  return null;
+}
+
+/** Walk only the selected interval, even when its common ancestor is the chapter. */
+function* weaveWrappers(range: Range): Generator<Element> {
+  const root = range.commonAncestorContainer;
+  const ancestor = elementOf(root);
+  if (!ancestor) return;
+  const inside = ancestor.closest(WEAVE_WRAPPER_SELECTOR);
+  if (inside) {
+    yield inside;
+    return;
+  }
+  if (!root.ownerDocument) {
+    // Detached DOM adapters without a traversable node tree.
+    yield* ancestor.querySelectorAll?.(WEAVE_WRAPPER_SELECTOR) ?? [];
+    return;
+  }
+  if (root.nodeType === Node.TEXT_NODE) return;
+  const start = range.startContainer;
+  let node: Node | null = elementOf(start)?.closest(WEAVE_WRAPPER_SELECTOR)
+    ?? (start.nodeType === Node.TEXT_NODE ? start : start.childNodes[range.startOffset] ?? afterSubtree(start, root));
+  while (node && range.intersectsNode(node)) {
+    if (node.nodeType === Node.ELEMENT_NODE && (node as Element).matches(WEAVE_WRAPPER_SELECTOR)) {
+      yield node as Element;
+      node = afterSubtree(node, root);
+    } else {
+      node = node.firstChild ?? afterSubtree(node, root);
+    }
+  }
 }
 
 /** Text of `node` with the parts matching `drop` left out. */
@@ -201,7 +235,7 @@ function textWithout(node: Node, drop: string): string {
 }
 
 function rangeTextWithout(range: Range, drop: string): string {
-  if (!rangeTouchesWeave(range)) return range.toString();
+  if (weaveWrappers(range).next().done) return range.toString();
   // A range wholly inside the dropped part clones to a bare text node with no
   // element left to recognise it by.
   if (elementOf(range.commonAncestorContainer)?.closest(drop)) return "";
@@ -278,26 +312,36 @@ function lastTextNode(node: Node): Text | null {
 /** Clip only the English layer to the selection. A CFI snaps to the whole
  * Chinese anchor, so it cannot tell which word in a sentence was tapped. */
 export function weaveContextOfRange(range: Range): WeaveContext {
-  if (range.collapsed || !rangeTouchesWeave(range)) return {};
-  const ancestor = elementOf(range.commonAncestorContainer);
-  const inside = ancestor?.closest(WEAVE_WRAPPER_SELECTOR);
-  const wrappers = inside ? [inside] : ancestor?.querySelectorAll(WEAVE_WRAPPER_SELECTOR) ?? [];
+  if (range.collapsed) return {};
   const weaveReplacements: WeaveReplacement[] = [];
-  const clip = range.cloneRange();
-  for (const wrapper of wrappers) {
-    if (!range.intersectsNode(wrapper)) continue;
+  let clip: Range | undefined;
+  for (const wrapper of weaveWrappers(range)) {
     const en = wrapper.querySelector(WEAVE_EN_SELECTOR);
     const english = en?.textContent?.trim();
     const original = wrapper.querySelector(WEAVE_HIDDEN_SELECTOR)?.textContent?.trim();
     if (!en || !english || !original || !range.intersectsNode(en)) continue;
+    clip ??= range.cloneRange();
     clip.selectNodeContents(en);
-    if (en.contains(range.startContainer)) clip.setStart(range.startContainer, range.startOffset);
+    const startsInside = en.contains(range.startContainer);
+    if (startsInside) clip.setStart(range.startContainer, range.startOffset);
     if (en.contains(range.endContainer)) clip.setEnd(range.endContainer, range.endOffset);
-    const selected = clip.toString().trim();
-    if (selected) weaveReplacements.push({
+    const part = clip.toString();
+    const selected = part.trim();
+    if (!selected) continue;
+    const id = wrapperIds.get(wrapper) ?? ++nextWrapperId;
+    wrapperIds.set(wrapper, id);
+    // English can contain nested vocabulary marks, so use text offsets.
+    let end = part.length;
+    if (startsInside) {
+      clip.setStart(en, 0);
+      end = clip.toString().length;
+    }
+    const replacement: WeaveReplacement = {
       english, original, selected,
       kind: wrapper.hasAttribute("data-weave-sentence") ? "sentence" : "word",
-    });
+    };
+    Object.defineProperty(replacement, "position", { value: `${id}:${end - part.length}:${end}` });
+    weaveReplacements.push(replacement);
   }
   return weaveReplacements.length ? {
     weaveQuote: weaveReplacements.map((item) => item.original).join(" / "),
