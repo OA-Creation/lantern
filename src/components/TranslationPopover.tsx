@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { readingAssistReplacementsOf } from "../services/aiHandoff";
+import { attachListenerUnlessCancelled } from "../services/aiStreamListener";
+import type { WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { platform } from "../services/platform";
@@ -52,6 +55,7 @@ interface TranslationPopoverProps {
   onClose: () => void;
   /** The original Chinese behind a swapped (中文替换) passage, for the follow-up. */
   weaveQuote?: string;
+  weaveReplacements?: WeaveReplacement[];
   /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
   onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
@@ -83,7 +87,8 @@ function useStreamingTranslation(
   bookTitle: string | undefined,
   bookAuthor: string | undefined,
   chapter: string | undefined,
-  cfi: string | undefined
+  cfi: string | undefined,
+  weaveReplacementsJson: string | undefined,
 ) {
   const contentRef = useRef("");
   const [content, setContent] = useState("");
@@ -122,9 +127,8 @@ function useStreamingTranslation(
       requestIdRef.current = requestId;
       setStreamEvent(`ai-translate-chunk-${requestId}`);
 
-      unlistenRef.current = await listen<AiStreamChunk>(
-        `ai-translate-chunk-${requestId}`,
-        (event) => {
+      const listenerReady = await attachListenerUnlessCancelled(
+        listen<AiStreamChunk>(`ai-translate-chunk-${requestId}`, (event) => {
           if (cancelled) return;
           if (event.payload.done) {
             if (event.payload.error) {
@@ -138,13 +142,17 @@ function useStreamingTranslation(
           }
           contentRef.current += event.payload.delta;
           setContent(contentRef.current);
-        }
+        }),
+        () => cancelled,
+        (unlisten) => { unlistenRef.current = unlisten; },
       );
+      if (!listenerReady || cancelled) return;
 
       try {
         await invoke("ai_translate_passage", {
           text,
           context: context || null,
+          weaveReplacements: weaveReplacementsJson ? JSON.parse(weaveReplacementsJson) : null,
           // The command takes a plain string and does not read it; an empty one
           // is the honest spelling of "this passage is not in a book".
           bookId: bookId ?? "",
@@ -182,7 +190,7 @@ function useStreamingTranslation(
       unlistenRef.current?.();
       unlistenRef.current = null;
     };
-  }, [text, context, bookAuthor, bookId, bookTitle, cfi, chapter, attempt]);
+  }, [text, context, bookAuthor, bookId, bookTitle, cfi, chapter, attempt, weaveReplacementsJson]);
 
   return {
     content,
@@ -209,6 +217,7 @@ export default function TranslationPopover({
   cfi,
   onClose,
   weaveQuote,
+  weaveReplacements,
   onAskFollowUp,
 }: TranslationPopoverProps) {
   const { t } = useTranslation();
@@ -221,7 +230,8 @@ export default function TranslationPopover({
   const isTouch = useCoarsePointer();
 
   const { content, contentRef, streaming, failure, languageNotConfigured, targetLang, retry, routeSwitch } =
-    useStreamingTranslation(text, context, bookId, bookTitle, bookAuthor, chapter, cfi);
+    useStreamingTranslation(text, context, bookId, bookTitle, bookAuthor, chapter, cfi,
+      JSON.stringify(readingAssistReplacementsOf({ weaveQuote, weaveReplacements })));
 
   const allDone = !streaming;
   const hasContent = !!content;
@@ -378,7 +388,7 @@ export default function TranslationPopover({
           <button
             onClick={() => {
               onAskFollowUp(handoffFromStashedSelection(
-                { text, cfi, context, weaveQuote },
+                { text, cfi, context, weaveQuote, weaveReplacements },
                 "translation",
                 { sentenceContext, priorAnalysis: { kind: "translation", text: contentRef.current } },
               ));

@@ -1003,6 +1003,98 @@ fn learning_card_max_tokens(request: &LearningCardRequestShape) -> u32 {
 }
 
 /// What the reader's side sends for one card.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LearningCardReplacement {
+    pub english: String,
+    pub original: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReadingAssistReplacements {
+    pub pairs: Vec<LearningCardReplacement>,
+    pub order: Vec<[usize; 2]>,
+    pub omitted_occurrence_count: usize,
+}
+
+pub(crate) const READING_ASSIST_SOURCE_RULE: &str = "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.";
+
+pub(super) const READING_ASSIST_FORMAT: &str = " Each order entry is [zero-based pair index, consecutive count]. Missing selected means the entire English replacement was selected. omittedOccurrenceCount counts omitted trailing occurrences.";
+
+pub(crate) fn validate_reading_assist_replacements(
+    replacements: &ReadingAssistReplacements,
+) -> AppResult<()> {
+    const MAX_PAIRS: usize = 400;
+    const MAX_RUNS: usize = 2_000;
+    const MAX_PAIR_TEXT_CHARS: usize = 12_000;
+    let invalid = || AppError::Other("READING_ASSIST_CONTEXT_INVALID".to_string());
+    if replacements.pairs.len() > MAX_PAIRS
+        || replacements.order.len() > MAX_RUNS
+        || replacements.pairs.is_empty() != replacements.order.is_empty()
+        || replacements
+            .order
+            .iter()
+            .any(|[index, count]| *index >= replacements.pairs.len() || *count == 0)
+        // Counts are serialized as integers, never expanded. Bound the runs
+        // and reject arithmetic overflow without limiting the selected text.
+        || replacements
+            .order
+            .iter()
+            .try_fold(replacements.omitted_occurrence_count, |total, [_, count]| {
+                total.checked_add(*count)
+            })
+            .is_none()
+    {
+        return Err(invalid());
+    }
+    let mut pair_chars = 0;
+    for pair in &replacements.pairs {
+        if !matches!(pair.kind.as_str(), "word" | "sentence")
+            || pair.english.trim().is_empty()
+            || pair.original.trim().is_empty()
+        {
+            return Err(invalid());
+        }
+        pair_chars += pair.english.chars().count()
+            + pair.original.chars().count()
+            + pair
+                .selected
+                .as_ref()
+                .map_or(0, |text| text.chars().count());
+        if pair_chars > MAX_PAIR_TEXT_CHARS {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn append_reading_assist_rule<'a>(
+    system_prompt: &mut String,
+    replacements: Option<&'a ReadingAssistReplacements>,
+) -> Option<&'a ReadingAssistReplacements> {
+    let data = replacements.filter(|data| {
+        (!data.order.is_empty() && !data.pairs.is_empty()) || data.omitted_occurrence_count > 0
+    })?;
+    system_prompt.push_str("\n\n");
+    system_prompt.push_str(READING_ASSIST_SOURCE_RULE);
+    system_prompt.push_str(READING_ASSIST_FORMAT);
+    Some(data)
+}
+
+impl ReadingAssistReplacements {
+    pub(crate) fn append_reference(&self, user_content: &mut String) {
+        // Only strings and integer indices are serialized here.
+        let json = serde_json::to_string(self).expect("reading-assist data is JSON-safe");
+        user_content.push_str("\n\n[Reading-assist replacements]\n");
+        user_content.push_str(&json);
+        user_content.push_str("\n[/Reading-assist replacements]");
+    }
+}
+
 pub(super) struct LearningCardInput<'a> {
     pub text: &'a str,
     pub context: Option<&'a str>,
@@ -1011,6 +1103,7 @@ pub(super) struct LearningCardInput<'a> {
     pub book_author: Option<&'a str>,
     pub chapter: Option<&'a str>,
     pub card_config: &'a str,
+    pub weave_replacements: Option<&'a ReadingAssistReplacements>,
 }
 
 /// The messages `ai_learning_card` sends, and the module shape its answer is
@@ -1063,10 +1156,16 @@ pub(super) fn assemble_learning_card(
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&memory);
     }
-    let user_payload = serde_json::json!({
+    let mut user_payload = serde_json::json!({
         "selectedText": input.text,
         "surroundingContext": input.context,
     });
+    if let Some(replacements) =
+        append_reading_assist_rule(&mut system_prompt, input.weave_replacements)
+    {
+        user_payload["readingAssistReplacements"] = serde_json::to_value(replacements)
+            .map_err(|error| AppError::Other(error.to_string()))?;
+    }
     let messages = vec![
         ChatMessage {
             role: "system".to_string(),
@@ -1091,6 +1190,7 @@ pub async fn ai_learning_card(
     book_author: Option<String>,
     chapter: Option<String>,
     card_config: String,
+    weave_replacements: Option<ReadingAssistReplacements>,
     request_id: String,
     // The card's own retry button, not an automatic one. A hand-pressed retry
     // is the user saying "try anyway" — cooldowns become ordering hints for
@@ -1104,6 +1204,9 @@ pub async fn ai_learning_card(
     db: State<'_, Db>,
     secrets: State<'_, Secrets>,
 ) -> AppResult<LearningCardResponse> {
+    if let Some(replacements) = weave_replacements.as_ref() {
+        validate_reading_assist_replacements(replacements)?;
+    }
     checked_learning_text(
         &text,
         LEARNING_CARD_MAX_SOURCE_CHARS,
@@ -1131,6 +1234,7 @@ pub async fn ai_learning_card(
             book_author: book_author.as_deref(),
             chapter: chapter.as_deref(),
             card_config: &card_config,
+            weave_replacements: weave_replacements.as_ref(),
         },
         crate::time::now_ms(),
     )?;
@@ -1847,6 +1951,137 @@ mod tests {
     }
 
     #[test]
+    fn learning_card_messages_include_reading_assist_source_only_for_replacements() {
+        let (_dir, db) = library_with_settings(&[]);
+        let replacements = ReadingAssistReplacements {
+            pairs: vec![LearningCardReplacement {
+                english: "notice".to_string(),
+                original: "注意到".to_string(),
+                kind: "word".to_string(),
+                selected: None,
+            }],
+            order: vec![[0, 1]],
+            omitted_occurrence_count: 0,
+        };
+        let (with_swap, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "notice",
+                context: Some("notice"),
+                kind: "word",
+                book_title: None,
+                book_author: None,
+                chapter: None,
+                card_config: "",
+                weave_replacements: Some(&replacements),
+            },
+            0,
+        )
+        .unwrap();
+        assert!(with_swap[0].content.contains(READING_ASSIST_SOURCE_RULE));
+        assert!(!with_swap[1].content.contains(READING_ASSIST_SOURCE_RULE));
+        assert!(with_swap[1].content.contains("readingAssistReplacements"));
+        assert!(with_swap[1].content.contains("注意到"));
+
+        let (without_swap, _) = assemble_learning_card(
+            &db,
+            &LearningCardInput {
+                text: "notice",
+                context: Some("notice"),
+                kind: "word",
+                book_title: None,
+                book_author: None,
+                chapter: None,
+                card_config: "",
+                weave_replacements: None,
+            },
+            0,
+        )
+        .unwrap();
+        assert!(!without_swap[0].content.contains(READING_ASSIST_SOURCE_RULE));
+        assert!(!without_swap[1]
+            .content
+            .contains("readingAssistReplacements"));
+    }
+
+    #[test]
+    fn compact_selection_mappings_keep_legal_long_sentence_and_repeated_word_requests_valid() {
+        let sentence_pairs = (1..=88)
+            .map(|day| {
+                serde_json::json!({
+                    "kind": "sentence",
+                    "english": format!("On day {day}, they went for another walk together along the bank of the river."),
+                    "original": format!("第{day}天他们又一起去了河边散步。"),
+                })
+            })
+            .collect::<Vec<_>>();
+        let sentence_text = (1..=88)
+            .map(|day| format!("On day {day}, they went for another walk together along the bank of the river."))
+            .collect::<String>();
+        assert_eq!(sentence_text.chars().count(), 6_591);
+        checked_learning_text(
+            &sentence_text,
+            LEARNING_CARD_MAX_SOURCE_CHARS,
+            "CUSTOM_ACTION_SOURCE_INVALID",
+        )
+        .unwrap();
+        checked_learning_text(
+            &"天".repeat(800),
+            LEARNING_CARD_MAX_CONTEXT_CHARS,
+            "CUSTOM_ACTION_CONTEXT_INVALID",
+        )
+        .unwrap();
+        let sentence_mapping: ReadingAssistReplacements =
+            serde_json::from_value(serde_json::json!({
+                "pairs": sentence_pairs,
+                "order": (0..88).map(|index| vec![index, 1]).collect::<Vec<_>>(),
+                "omittedOccurrenceCount": 0,
+            }))
+            .unwrap();
+        validate_reading_assist_replacements(&sentence_mapping).unwrap();
+        assert!(sentence_mapping
+            .pairs
+            .iter()
+            .all(|pair| pair.selected.is_none()));
+
+        let repeated_text = "go".repeat(2_001);
+        assert_eq!(repeated_text.chars().count(), 4_002);
+        checked_learning_text(
+            &repeated_text,
+            LEARNING_CARD_MAX_SOURCE_CHARS,
+            "CUSTOM_ACTION_SOURCE_INVALID",
+        )
+        .unwrap();
+        checked_learning_text(
+            &"天".repeat(800),
+            LEARNING_CARD_MAX_CONTEXT_CHARS,
+            "CUSTOM_ACTION_CONTEXT_INVALID",
+        )
+        .unwrap();
+        let repeated_mapping: ReadingAssistReplacements =
+            serde_json::from_value(serde_json::json!({
+                "pairs": [{ "kind": "word", "english": "go", "original": "出去。" }],
+                "order": [[0, 2_001]],
+                "omittedOccurrenceCount": 0,
+            }))
+            .unwrap();
+        validate_reading_assist_replacements(&repeated_mapping).unwrap();
+
+        let summary_only = ReadingAssistReplacements {
+            pairs: Vec::new(),
+            order: Vec::new(),
+            omitted_occurrence_count: 17,
+        };
+        validate_reading_assist_replacements(&summary_only).unwrap();
+        let mut system = String::from("stable prefix");
+        assert!(append_reading_assist_rule(&mut system, Some(&summary_only)).is_some());
+        assert!(system.contains(READING_ASSIST_SOURCE_RULE));
+        let mut reference = String::new();
+        summary_only.append_reference(&mut reference);
+        assert!(reference.contains("omittedOccurrenceCount") && reference.contains("17"));
+    }
+
+    #[test]
     fn learning_card_injects_reader_profile_in_stable_prefix_ahead_of_book_and_memory() {
         let (_dir, db) = library_with_settings(&[
             ("language", "zh-CN"),
@@ -1893,6 +2128,7 @@ mod tests {
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1927,6 +2163,7 @@ mod tests {
                 book_author: Some("Another Author"),
                 chapter: Some("Chapter 9"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1946,6 +2183,7 @@ mod tests {
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1960,6 +2198,7 @@ mod tests {
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             NOW_MS,
         )
@@ -1981,6 +2220,7 @@ mod tests {
                     book_author: Some("Edgar Allan Poe"),
                     chapter: Some("Chapter 1"),
                     card_config: "",
+                    weave_replacements: None,
                 },
                 NOW_MS,
             )
@@ -2011,6 +2251,7 @@ mod tests {
             book_author: Some("Lantern"),
             chapter: Some("Chapter 1"),
             card_config: "",
+            weave_replacements: None,
         };
 
         let (empty_msgs, _) = assemble_learning_card(&db_empty, &input, 0).unwrap();
@@ -2055,6 +2296,7 @@ mod tests {
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
                 card_config: "",
+                weave_replacements: None,
             },
             0,
         )
@@ -2067,6 +2309,7 @@ mod tests {
                 book_title: Some("The House of Usher"),
                 book_author: Some("Edgar Allan Poe"),
                 chapter: Some("Chapter 1"),
+                weave_replacements: None,
             },
         );
 

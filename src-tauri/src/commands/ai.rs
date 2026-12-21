@@ -38,6 +38,7 @@ pub(crate) use context::learner;
 pub use custom_action::*;
 pub use explain::*;
 pub use learning_card::*;
+pub(crate) use learning_card::{append_reading_assist_rule, validate_reading_assist_replacements};
 pub use lookup::*;
 pub use person_aliases::*;
 pub use request_counts::*;

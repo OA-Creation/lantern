@@ -640,6 +640,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     sentenceContext?: SelectionSentenceContext;
     cfi?: string;
     weaveQuote?: string;
+    weaveReplacements?: ReaderInteraction["weaveReplacements"];
   } | null>(null);
   const [customAction, setCustomAction] = useState<{
     interaction: ReaderInteraction;
@@ -2744,6 +2745,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         sentenceContext: selectionSentenceContextOf(interaction),
         cfi: interaction.location,
         weaveQuote: interaction.weaveQuote,
+        weaveReplacements: interaction.weaveReplacements,
       });
     } else if (actionId === "speak") {
       speakSelection(interaction.text, interaction.kind);
@@ -4959,6 +4961,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               sentenceContext: selectionSentenceContextOf(contextMenu),
               cfi: contextMenu.location || undefined,
               weaveQuote: contextMenu.weaveQuote,
+              weaveReplacements: contextMenu.weaveReplacements,
             });
             setContextMenu(null);
           }}
@@ -5195,6 +5198,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             customAction={customAction.action}
             onClose={() => setCustomAction(null)}
             weaveQuote={customAction.interaction.weaveQuote}
+            weaveReplacements={customAction.interaction.weaveReplacements}
             onAskFollowUp={(payload) => {
               handOffToAi(payload);
               openAiChat();
@@ -5219,6 +5223,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           cfi={translation.cfi}
           onClose={() => setTranslation(null)}
           weaveQuote={translation.weaveQuote}
+          weaveReplacements={translation.weaveReplacements}
           onAskFollowUp={(payload) => {
             handOffToAi(payload);
             openAiChat();

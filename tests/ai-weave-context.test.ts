@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { weaveWrapperAttributes } from "../src/components/weave.ts";
 import { weaveContextOfRange } from "../src/components/reader-interaction.ts";
-import { composerQuoteFromHandoff, handoffFromInteraction, handoffFromStashedSelection, quotedContextBlock } from "../src/services/aiHandoff.ts";
+import { composerQuoteFromHandoff, handoffFromInteraction, handoffFromStashedSelection, quotedContextBlock, readingAssistContextOf, readingAssistReplacementsOf, READING_ASSIST_SOURCE_RULE } from "../src/services/aiHandoff.ts";
 
 (globalThis as { Node?: unknown }).Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
 
@@ -66,6 +66,82 @@ test("a repeated word uses only the hit span, and a selection preserves page ord
   const multi = quotedContextBlock({ text: "notice I notice it. not", ...select(page, word, repeated, 0, 3) });
   assert.match(multi, /Original Chinese: 注意到\n[\s\S]*Original Chinese: 我注意到了。\n[\s\S]*Original Chinese: 通知\nSelected part: not\n/);
   assert.doesNotMatch(multi, /注意到 \/ /);
+});
+
+test("first-question popover context repeats the discussion source rule and leaves ordinary text alone", () => {
+  const context = readingAssistContextOf(select(page, word));
+  assert.match(context ?? "", /Lantern temporarily displays English learning replacements/);
+  assert.match(context ?? "", /Do not infer the source edition, its wording or the translator's intent/);
+  assert.match(context ?? "", /Original Chinese: 注意到/);
+  assert.equal(readingAssistContextOf({}), undefined);
+});
+
+test("the frontend and Rust source-rule literals stay identical", () => {
+  const rust = readFileSync("src-tauri/src/commands/ai/learning_card.rs", "utf8");
+  const match = rust.match(/READING_ASSIST_SOURCE_RULE: &str = "([^"]+)"/);
+  assert.equal(match?.[1], READING_ASSIST_SOURCE_RULE);
+});
+
+test("replacement payload compresses repeated pairs while preserving their order", () => {
+  const replacements = Array.from({ length: 400 }, () => ({
+    kind: "word" as const,
+    english: "hesitate",
+    original: "犹豫",
+    selected: "犹豫",
+  }));
+  const payload = readingAssistReplacementsOf({ weaveReplacements: replacements });
+  assert.equal(payload?.pairs.length, 1);
+  assert.deepEqual(payload?.order, [[0, 400]]);
+  assert.equal(payload?.pairs[0].selected, "犹豫");
+});
+
+test("real whole-sentence and repeated-word selections stay within the compact mapping budget", () => {
+  const sentences = Array.from({ length: 88 }, (_, index) => {
+    const day = index + 1;
+    return swap(
+      `On day ${day}, they went for another walk together along the bank of the river.`,
+      `第${day}天他们又一起去了河边散步。`,
+      true,
+    );
+  });
+  const sentenceSelection = select(sentences, sentences[0], sentences.at(-1)!);
+  const sentencePayload = readingAssistReplacementsOf(sentenceSelection);
+  assert.equal(sentenceSelection.weaveReplacements?.length, 88);
+  assert.ok(sentenceSelection.weaveReplacements?.every(({ selected, english }) => selected === english));
+  assert.ok(sentencePayload?.pairs.every((pair) => pair.selected === undefined));
+  assert.equal(sentencePayload?.omittedOccurrenceCount, 0);
+  assert.ok(JSON.stringify(sentencePayload).length < 20_000);
+
+  const repeated = Array.from({ length: 2_001 }, () => swap("go", "出去。"));
+  const wordSelection = select(repeated, repeated[0], repeated.at(-1)!);
+  const wordPayload = readingAssistReplacementsOf(wordSelection);
+  assert.equal(wordSelection.weaveReplacements?.length, 2_001);
+  assert.deepEqual(wordPayload?.order, [[0, 2_001]]);
+  assert.equal(wordPayload?.pairs[0].selected, undefined);
+  assert.equal(wordPayload?.omittedOccurrenceCount, 0);
+});
+
+test("oversized mappings keep a bounded prefix and report the omitted occurrence count", () => {
+  const replacements = Array.from({ length: 430 }, (_, index) => ({
+    kind: "sentence" as const,
+    english: `English sentence ${index}: ${"x".repeat(28)}`,
+    original: `中文原句${index}${"天".repeat(4)}`,
+    selected: `English sentence ${index}: ${"x".repeat(28)}`,
+  }));
+  const payload = readingAssistReplacementsOf({ weaveReplacements: replacements });
+  assert.ok(payload);
+  assert.ok(payload.pairs.length <= 400);
+  assert.ok(JSON.stringify(payload).length < 40_000);
+  assert.ok(payload.omittedOccurrenceCount > 0);
+  assert.match(readingAssistContextOf({ weaveReplacements: replacements }) ?? "", /omitted from this bounded summary/);
+});
+
+test("reading-assist prompt context has the same source explanation for popover first questions", () => {
+  const mapped = readingAssistContextOf(select(page, word));
+  assert.match(mapped ?? "", /Lantern temporarily displays English learning replacements/);
+  assert.match(mapped ?? "", /Do not infer the source edition, its wording or the translator's intent/);
+  assert.match(mapped ?? "", /Original Chinese: 注意到/);
+  assert.equal(readingAssistContextOf({}), undefined);
 });
 
 test("natural English and switching off assist do not inherit cached replacements", () => {
@@ -130,4 +206,24 @@ test("sentence tap, full sentence and automatic selection survive follow-up hist
     const history = [reloaded, { role: "user", content: "And here?" }].map(chat.messageContentForApi);
     assert.deepEqual(history, [first, "And here?"]);
   }
+});
+
+test("full run budget retains only referenced pairs and can extend the final run", () => {
+  const word = (english: string, original: string) => ({ kind: "word" as const, english, original, selected: english });
+  const go = word("go", "出去");
+  const come = word("come", "回来");
+  const rest = word("rest", "休息");
+  const full = Array.from({ length: 2_000 }, (_, i) => i % 2 ? come : go);
+  for (const tail of [[rest], [come, rest], Array(12_001).fill(go)]) {
+    const weaveReplacements = [...full, ...tail];
+    const compact = readingAssistReplacementsOf({ weaveReplacements })!;
+    assert.equal(compact.order.length, 2_000);
+    assert.equal(compact.pairs.length, 2);
+    assert.deepEqual(new Set(compact.order.map(([index]) => index)), new Set(compact.pairs.keys()));
+    assert.deepEqual(compact.order[1_999], [1, tail[0] === come ? 2 : 1]);
+    assert.equal(compact.omittedOccurrenceCount, tail[0] === come ? 1 : tail.length);
+    const quote = quotedContextBlock({ text: "go。".repeat(12_001), weaveReplacements });
+    assert.ok(Buffer.from(quote).subarray(0, 16_000).toString().includes(`Additional ${compact.omittedOccurrenceCount} reading-assist`));
+  }
+  assert.deepEqual(readingAssistReplacementsOf({ weaveReplacements: Array(12_001).fill(go) })?.order, [[0, 12_001]]);
 });

@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { readingAssistReplacementsOf } from "../services/aiHandoff";
+import { attachListenerUnlessCancelled } from "../services/aiStreamListener";
+import type { WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   X,
@@ -48,6 +51,7 @@ interface ExplainPopoverProps {
   customAction?: { name: string; prompt: string };
   /** The original Chinese behind a swapped (中文替换) passage, for the follow-up. */
   weaveQuote?: string;
+  weaveReplacements?: WeaveReplacement[];
   /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
   onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
@@ -75,6 +79,7 @@ function useExplainStream(
   chapter: string | undefined,
   bookId: string,
   cfi: string | undefined,
+  weaveReplacementsJson: string | undefined,
   customAction?: { name: string; prompt: string },
 ) {
   const contentRef = useRef("");
@@ -147,9 +152,8 @@ function useExplainStream(
       const streamEventName = `${customAction ? "ai-custom-action-chunk" : "ai-lookup-chunk"}-${requestId}`;
       setStreamEvent(streamEventName);
 
-      unlistenRef.current = await listen<AiStreamChunk>(
-        streamEventName,
-        (event) => {
+      const listenerReady = await attachListenerUnlessCancelled(
+        listen<AiStreamChunk>(streamEventName, (event) => {
           if (cancelled) return;
           if (event.payload.done) {
             if (event.payload.error) {
@@ -190,8 +194,11 @@ function useExplainStream(
           }
           contentRef.current += event.payload.delta;
           setContent(contentRef.current);
-        }
+        }),
+        () => cancelled,
+        (unlisten) => { unlistenRef.current = unlisten; },
       );
+      if (!listenerReady || cancelled) return;
 
       try {
         await invoke(customAction ? "ai_custom_action" : "ai_explain", customAction ? {
@@ -199,6 +206,7 @@ function useExplainStream(
           prompt: customAction.prompt,
           text: passage,
           context: surrounding || null,
+          weaveReplacements: weaveReplacementsJson ? JSON.parse(weaveReplacementsJson) : null,
           bookTitle: bookTitle || null,
           bookAuthor: bookAuthor || null,
           chapter: chapter || null,
@@ -207,6 +215,7 @@ function useExplainStream(
         } : {
           passage,
           surrounding: surrounding || null,
+          weaveReplacements: weaveReplacementsJson ? JSON.parse(weaveReplacementsJson) : null,
           bookTitle: bookTitle || null,
           bookAuthor: bookAuthor || null,
           chapter: chapter || null,
@@ -235,7 +244,7 @@ function useExplainStream(
       unlistenRef.current?.();
       unlistenRef.current = null;
     };
-  }, [passage, surrounding, bookAuthor, bookTitle, chapter, bookId, cfi, customAction, attempt]);
+  }, [passage, surrounding, bookAuthor, bookTitle, chapter, bookId, cfi, customAction, attempt, weaveReplacementsJson]);
 
   return {
     content,
@@ -266,6 +275,7 @@ export default function ExplainPopover({
   onClose,
   customAction,
   weaveQuote,
+  weaveReplacements,
   onAskFollowUp,
 }: ExplainPopoverProps) {
   const { t } = useTranslation();
@@ -331,6 +341,7 @@ export default function ExplainPopover({
     chapter,
     bookId,
     cfi,
+    JSON.stringify(readingAssistReplacementsOf({ weaveQuote, weaveReplacements })),
     customAction,
   );
 
@@ -511,7 +522,7 @@ export default function ExplainPopover({
           <button
             onClick={() => {
               onAskFollowUp(handoffFromStashedSelection(
-                { text, cfi, context: sentence, weaveQuote },
+                { text, cfi, context: sentence, weaveQuote, weaveReplacements },
                 customAction ? "custom_action" : "explain",
                 { sentenceContext, priorAnalysis: { kind: "explanation", text: contentRef.current } },
               ));
