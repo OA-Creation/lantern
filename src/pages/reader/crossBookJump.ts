@@ -84,7 +84,7 @@ export function quoteRoute(quote: QuotedSource, from: BookOrigin, trail: BookOri
 }
 
 export function returnRoute(trail: BookOrigin[]) {
-  const from = trail.at(-1);
+  const from = trail[trail.length - 1];
   if (!from) return null;
   return { crossBookReturn: { from, trail: trail.slice(0, -1) } };
 }
