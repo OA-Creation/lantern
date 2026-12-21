@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import { useCoarsePointer } from "../../hooks/useCoarsePointer";
+import type { FoliateView } from "../../pages/reader/foliate-types";
+import type { CardChip } from "../../pages/reader/answer-fold";
 import type { PanelSelectionSource } from "../../hooks/usePanelTextSelection";
 import { COPIED_FEEDBACK_MS } from "../../utils/clipboard";
 import { createUuid } from "../../utils/randomUuid";
@@ -25,7 +27,7 @@ import {
 } from "./cache";
 import { getResponsiveLearningCardWidth, learningCardFailure } from "./config";
 import { useIsFrontMobileCard } from "./mobileCardStack";
-import { cardPosition, clampCardPoint, type CardPoint } from "./placement";
+import { cardPosition, clampCardPoint, measureCardPage, spreadSlot, type CardPage, type CardPoint } from "./placement";
 import { NO_INSETS } from "../anchored-placement";
 import { readWindowInsets } from "../viewport-bounds";
 import { cardVocabFields, moduleText, projection } from "./projection.ts";
@@ -82,9 +84,7 @@ interface LearningCardControllerProps {
   chapter?: string;
   config: CardDesignConfigV1;
   readerRect?: SerializableRect | DOMRect | null;
-  /** The page area, in viewport coordinates — read once, when the card opens.
-   *  Lets the card stand in a blank margin instead of over the text. */
-  getTextRect?: () => SerializableRect | null;
+  viewRef?: React.RefObject<FoliateView | null>;
   stackIndex?: number;
   elevated?: boolean;
   /**
@@ -95,7 +95,7 @@ interface LearningCardControllerProps {
    */
   folded?: boolean;
   /** Told whenever the answer starts or finishes being written. */
-  onLoadingChange?: (loading: boolean) => void;
+  onLoadingChange?: (loading: boolean, chip?: CardChip) => void;
   onClose: () => void;
   onFocus?: () => void;
   onLookupWord?: (event: ReactMouseEvent<HTMLElement>) => void;
@@ -137,7 +137,7 @@ export default function LearningCardController({
   chapter,
   config,
   readerRect,
-  getTextRect,
+  viewRef,
   stackIndex = 0,
   elevated = false,
   folded = false,
@@ -192,9 +192,6 @@ export default function LearningCardController({
     modules: {},
   });
   const [loading, setLoading] = useState(true);
-  useEffect(() => {
-    onLoadingChange?.(loading);
-  }, [loading, onLoadingChange]);
   const [thinking, setThinking] = useState(false);
   const [reasoning, setReasoning] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -506,21 +503,45 @@ export default function LearningCardController({
   }, [onClose, mounted]);
 
   const bounds = readerRect ?? null;
-  const availableWidth = bounds?.width ?? window.innerWidth;
+  const [textRect, setTextRect] = useState<CardPage | null>(null);
+  const placed = useRef(false);
+  const lastPage = useRef(textRect);
+  // A paginator reflow can finish after the pane has resized. Coalesce its
+  // relocates and let a turn fold the card before resolving another CFI.
+  useLayoutEffect(() => {
+    const view = viewRef?.current;
+    if (!view || coarsePointer || folded) return;
+    let frame = 0;
+    const refresh = () => {
+      const next = measureCardPage(view, interaction, lastPage.current);
+      if (!next) return;
+      lastPage.current = next;
+      setTextRect(next);
+    };
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(refresh);
+    };
+    refresh();
+    if (!lastPage.current || view.renderer?.scrolled) return;
+    view.addEventListener("relocate", schedule);
+    return () => {
+      cancelAnimationFrame(frame);
+      view.removeEventListener("relocate", schedule);
+    };
+  }, [viewRef, coarsePointer, folded, interaction, bounds]);
+  const readerWidth = bounds?.width ?? window.innerWidth;
+  const slot = spreadSlot(textRect, readerWidth);
+  const chip = !slot ? undefined : loading ? "pending" : error ? "failed" : "ready";
+  useEffect(() => {
+    onLoadingChange?.(loading, chip);
+  }, [loading, chip, onLoadingChange]);
+  const availableWidth = slot ?? readerWidth;
   const width = getResponsiveLearningCardWidth(
     interaction.kind,
     config.cards[interaction.kind],
     availableWidth,
   );
-  // Measured once, on the frame the card opens. Where the card stands is a
-  // decision, not a live binding: re-reading it every render would have the
-  // card jump sides when a panel opens under it, and it can be dragged anyway.
-  //
-  // Coarse pointer skips this pixel geometry entirely. `BottomSheet` pins
-  // itself to the viewport with plain CSS, not `cardPosition`'s desktop
-  // cascade math, so there is nothing here for a touch session to read —
-  // `textRect` is never measured and `cardPosition` is never called.
-  const [textRect] = useState(() => (coarsePointer ? null : (getTextRect?.() ?? null)));
   // The window's own chrome (macOS traffic lights, a phone's status bar): the
   // reader pane runs underneath it, so the card has to be told to stay off it.
   const [insets] = useState(() => (coarsePointer ? NO_INSETS : readWindowInsets()));
@@ -571,6 +592,13 @@ export default function LearningCardController({
       window.removeEventListener("resize", clampCurrent);
     };
   }, [coarsePointer, updatePosition]);
+
+  // A drag belongs to this layout. A new spread or a reopened card gets its own slot.
+  useLayoutEffect(() => {
+    if (folded || !textRect || (placed.current && !slot)) return;
+    placed.current = true;
+    updatePosition({ left: initialPosition.left, top: initialPosition.top });
+  }, [folded, textRect, slot, initialPosition.left, initialPosition.top, updatePosition]);
 
   const onDragPointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (event.button !== 0) return;
@@ -808,9 +836,10 @@ export default function LearningCardController({
       // Folding goes toward the ear on the right edge: a short fade and a few
       // pixels' drift, and the same way back.
       className={[
-        "motion-pop fixed outline-none transition-[opacity,translate,visibility] duration-[var(--motion-fast)] ease-[var(--ease-out-soft)] motion-reduce:transition-none",
+        "motion-pop fixed outline-none transition-[opacity,translate,scale,visibility] duration-[var(--motion-fast)] ease-[var(--ease-out-soft)] motion-reduce:transition-none",
         // The card last touched sits one above its siblings on the float layer.
         elevated ? "z-[calc(var(--layer-float)+1)]" : "z-(--layer-float)",
+        folded && slot ? "scale-90 origin-bottom-right" : "",
         folded ? "invisible pointer-events-none translate-x-3 opacity-0" : "",
       ].join(" ")}
       style={{ left: position.left, top: position.top }}

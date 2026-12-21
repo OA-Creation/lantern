@@ -2945,17 +2945,6 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     };
   }, [readerViewportEl]);
 
-  // The page area, for whoever needs to keep off the text — today the learning
-  // card, which parks itself in a blank side margin when one is wide enough to
-  // hold it. Only the reflowable paginator has margins worth docking in; the
-  // fixed-layout and PDF renderers have no `pageRect` and answer `null`, which
-  // sends the card back to opening beside the word.
-  const getReaderPageRect = useCallback((): SerializableRect | null => {
-    const rect = viewRef.current?.renderer?.pageRect;
-    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-    return serializableRect(rect);
-  }, []);
-
   // Toolbar buttons toggle their own panel open/closed. Traces reopens on
   // whichever of its tabs was last active (tracesTab persists across
   // close/reopen); the AI panel has only the conversation to reopen on.
@@ -4223,6 +4212,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         {!isNarrow && (earHoldsCards || (aiStreaming && sidePanel !== "ai")) && (
           <ReaderBookmarkEar
             holds={earHoldsCards ? "cards" : "conversation"}
+            chip={foldedCards.chip}
             writing={earHoldsCards ? foldedCards.writing : true}
             // Folded cards come back first: they are what the page turn took
             // away. A conversation still answering keeps the ear after that.
@@ -5069,11 +5059,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             : undefined}
           config={learningCardConfig}
           readerRect={readerRect}
-          getTextRect={getReaderPageRect}
+          viewRef={viewRef}
           stackIndex={index}
           elevated={card.id === topLearningCardId}
           folded={Boolean(card.folded) && !isNarrow}
-          onLoadingChange={(loading) => setLearningCardLoading(card.id, loading)}
+          onLoadingChange={(loading, chip) => setLearningCardLoading(card.id, loading, chip)}
           onLookupWord={(event) => lookupWordInPanel(event, card.interaction)}
           onSelectText={(event) => openPanelSelectionMenu(event, card.interaction)}
           onClose={() => closeLearningCard(card.id)}
