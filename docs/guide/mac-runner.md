@@ -274,3 +274,28 @@ and how long it has waited.
 
 `scripts/mac-runner/test-guard.sh` runs these rules with stand-in workers in a
 throwaway directory; the `Mac runner self-test` workflow runs it on the Mac.
+
+### Checking slot owners
+
+For a recorded PID, the queue reads only the kernel's process name with
+`ps -p PID -o stat= -o ucomm=`. It does not use `comm`, which on macOS follows
+`argv[0]` and can be an alias or even an argument. A Linux `ps` without
+`ucomm` falls back to `comm`. Local turns (including VM boot locks) run under
+`bash` (some Linux systems report `mac-ci-turn`). CI jobs use
+`Runner.Worker`. The hooks also read parent PIDs to find the worker.
+
+A marker is stale only when the check is certain: `ps` twice finds no such
+PID while still seeing the caller (on macOS, a PID over 99999 counts), it
+reports a different name, or the process is a zombie (state `Z`: it ended and
+its parent has not collected it). If a probe fails, the marker stays and is
+checked again later. Reuse by another process with the same name is
+indistinguishable until that process exits. Reclaiming a marker never signals
+its owner.
+
+The oldest locks have no PID. Setup clears one only when listing processes
+succeeds and shows no `Runner.Worker` of the CI user. Otherwise the lock
+stays until the guard's 30-minute limit for it. VM capacity accounting still
+counts Tart and XPC processes separately from owner checks.
+
+Run `bash scripts/mac-runner/test-slot-owners.sh` on Linux or macOS to check
+reclamation with simulated PIDs and a temporary queue.

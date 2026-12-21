@@ -38,9 +38,9 @@
 # script is interrupted. If it is killed outright, the guards and later turns
 # notice that its process is gone.
 #
-# setup.sh installs it as /usr/local/bin/mac-ci-turn. The name matters: the
-# guards recognise a live turn by `mac-ci-turn` in its command line.
+# setup.sh installs it as /usr/local/bin/mac-ci-turn. Its process name is bash.
 set -u
+FAKE= # test-guard.sh only
 STATE=/tmp/maple-mac-ci.d
 LOCK=/tmp/maple-mac-ci.lock
 CAP_FILE=/usr/local/libexec/maple-mac-ci/slots
@@ -147,13 +147,60 @@ age() {
   m=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
   case "$m" in '' | *[!0-9]*) echo 0 ;; *) echo $(($(date +%s) - m)) ;; esac
 }
+# Installed as a standalone script. ucomm is the kernel's own name for the
+# process; macOS comm follows argv[0], which a launcher can set to anything.
+# Only a Linux ps may lack ucomm, and its comm is the kernel's name too.
+PS_NAME=ucomm
+if [ "$(uname -s)" = Linux ] && ! ps -p $$ -o ucomm= >/dev/null 2>&1; then PS_NAME=comm; fi
+# 0: the PID has that name. 1: confirmed ended, or another name. 2: the probe
+# failed; nothing may be reclaimed on that. (`trap - ERR` keeps setup.sh from
+# reporting a probe that may fail as the script stopping.)
+process_is() {
+  local out stat name err rc=0
+  case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
+  if out=$(trap - ERR; ps -p "$1" -o stat= -o "$PS_NAME=" 2>/dev/null); then
+    out=${out#"${out%%[! ]*}"}
+    stat=${out%% *}
+    name=${out#"$stat"}
+    name=${name#"${name%%[! ]*}"}
+    name=${name%"${name##*[! ]}"}
+    # A zombie keeps its name: it ended, its parent has not collected it yet.
+    case "$stat" in Z*) return 1 ;; esac
+    case "$name" in
+      '') return 2 ;;
+      "$2") return 0 ;;
+      mac-ci-turn) [ "$2" = bash ] && return 0; return 1 ;; # Linux shebang launch
+      *) return 1 ;;
+    esac
+  else
+    rc=$?
+  fi
+  # ps says "no such process" with status 1 and no output; macOS says of a PID
+  # over its limit that it is too large (Linux PIDs go further and are just
+  # looked up). Believe either only if asking again agrees and ps can still see
+  # this script.
+  [ "$rc" = 1 ] && [ -z "$out" ] || return 2
+  rc=0
+  err=$(trap - ERR; ps -p "$1" -o stat= -o "$PS_NAME=" 2>&1) || rc=$?
+  [ "$rc" = 1 ] || return 2
+  case "$err" in '' | *"process id too large"*) ;; *) return 2 ;; esac
+  ps -p $$ -o "$PS_NAME=" >/dev/null 2>&1 || return 2
+  return 1
+}
+WORKER_NAME=Runner.Worker
+[ -z "$FAKE" ] || WORKER_NAME=bash # test-guard.sh runs its stand-in with bash
+not_gone() { # a failed probe counts as still there
+  local rc=0
+  process_is "$1" "$2" || rc=$?
+  [ "$rc" != 1 ]
+}
 live() {
   local id=${1##*.}
   [ -e "$1" ] || return 1
   case "$id" in
     u*) [ "$(age "$1")" -le "$STALE_AFTER" ] ;;
-    L*) case "$(ps -o command= -p "${id#L}" 2>/dev/null)" in *mac-ci-turn*) return 0 ;; esac; return 1 ;;
-    *) case "$(ps -o command= -p "$id" 2>/dev/null)" in *Runner.Worker*) return 0 ;; esac; return 1 ;;
+    L*) not_gone "${id#L}" bash ;;
+    *) not_gone "$id" "$WORKER_NAME" ;;
   esac
 }
 mkdir -p "$STATE" 2>/dev/null && chmod 1777 "$STATE" 2>/dev/null
@@ -207,8 +254,8 @@ reap_vm_boot_lock() {
       [ "$lock_age" -ge 5 ] && reason="no pid, age ${lock_age}s"
       ;;
     *)
-      if ! ps -p "$pid" >/dev/null 2>&1; then
-        reason="pid $pid gone"
+      if ! not_gone "$pid" bash; then
+        reason="pid $pid gone or reused"
       elif [ "$lock_age" -gt $((VM_BOOT_TIMEOUT + 60)) ]; then
         reason="expired after ${lock_age}s"
       fi
