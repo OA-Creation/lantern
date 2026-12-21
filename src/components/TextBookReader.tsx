@@ -38,7 +38,7 @@ import {
   serializableRect,
   snapshotSelectionRange,
   viewportRectForRange,
-  weaveQuoteOfRange,
+  weaveContextOfRange,
   wordRangeAtPoint,
   type ReaderInteraction,
   type ReaderSelectionSnapshot,
@@ -3134,7 +3134,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
         source: "text",
         format: "text",
         locale,
-        weaveQuote: weaveQuoteOfRange(range),
+        ...weaveContextOfRange(range),
       };
   }, [documentBlocksByStart]);
 

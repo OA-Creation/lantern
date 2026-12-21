@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { build } from "esbuild";
+import { weaveWrapperAttributes } from "../src/components/weave.ts";
+import { weaveContextOfRange } from "../src/components/reader-interaction.ts";
+import { composerQuoteFromHandoff, handoffFromInteraction, handoffFromStashedSelection, quotedContextBlock } from "../src/services/aiHandoff.ts";
+
+(globalThis as { Node?: unknown }).Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+
+// Each rendered occurrence has its own English node, even on a cache hit.
+function swap(english: string, original: string, sentence = false) {
+  const item = JSON.parse(JSON.stringify({
+    english, quote: original, sentence, lemma: english, level: "A2", priority: 1,
+    guess: 1, inVocab: false, glossOrdinal: null, needsAnchor: false,
+  }));
+  const { outer } = weaveWrapperAttributes({
+    item, ordinal: 0, start: 0, end: original.length, gloss: false, padStart: false, padEnd: false,
+  });
+  const en = { textContent: outer["data-weave-text"], contains: (node: unknown) => node === en };
+  return {
+    en,
+    hasAttribute: (name: string) => name in outer,
+    querySelector: (selector: string) => selector === "[data-weave-en]" ? en : { textContent: original },
+  };
+}
+
+type Swap = ReturnType<typeof swap>;
+function select(page: Swap[], first: Swap, last = first, start = 0, end = last.en.textContent.length) {
+  const hits = page.slice(page.indexOf(first), page.indexOf(last) + 1);
+  let text = "";
+  let from = 0;
+  let to = 0;
+  return weaveContextOfRange({
+    commonAncestorContainer: {
+      nodeType: 1,
+      closest: () => first === last && page.includes(first) ? first : null,
+      querySelector: () => page[0],
+      querySelectorAll: () => page,
+    },
+    startContainer: first.en, startOffset: start,
+    endContainer: last.en, endOffset: end,
+    intersectsNode: (node: unknown) => hits.some((item) => node === item || node === item.en),
+    cloneRange: () => ({
+      selectNodeContents(en: Swap["en"]) { text = en.textContent; from = 0; to = text.length; },
+      setStart(_: unknown, offset: number) { from = offset; },
+      setEnd(_: unknown, offset: number) { to = offset; },
+      toString: () => text.slice(from, to),
+    }),
+  } as unknown as Range);
+}
+
+const word = swap("notice", "注意到");
+const sentence = swap("I notice it.", "我注意到了。", true);
+const repeated = swap("notice", "通知");
+const page = [word, sentence, repeated];
+
+test("a repeated word uses only the hit span, and a selection preserves page order", () => {
+  const quote = composerQuoteFromHandoff(handoffFromInteraction({
+    text: "notice", location: "cfi", context: "这份 notice", ...select(page, repeated),
+  }, "context_menu"));
+  const message = quotedContextBlock(quote);
+  assert.match(message, /Replacement \(word\): notice\nOriginal Chinese: 通知\nSelected part: notice/);
+  assert.doesNotMatch(message, /注意到/);
+  const multi = quotedContextBlock({ text: "notice I notice it. not", ...select(page, word, repeated, 0, 3) });
+  assert.match(multi, /Original Chinese: 注意到\n[\s\S]*Original Chinese: 我注意到了。\n[\s\S]*Original Chinese: 通知\nSelected part: not\n/);
+  assert.doesNotMatch(multi, /注意到 \/ /);
+});
+
+test("natural English and switching off assist do not inherit cached replacements", () => {
+  const natural = swap("notice", "");
+  for (const rendered of [page, [], [swap("notice", "告示")]]) {
+    const context = select(rendered, natural);
+    assert.equal(quotedContextBlock({ text: "notice", ...context }), "[Selected passage]\nnotice\n[/Selected passage]");
+    if (rendered.length) {
+      const current = select(rendered, rendered[0]);
+      assert.equal(current.weaveQuote, rendered === page ? "注意到" : "告示");
+    }
+  }
+});
+
+test("legacy Chinese remains unpaired and an assistant reply never becomes a replacement", () => {
+  const legacy = { text: "notice", weaveQuote: "通知 / 注意到" };
+  assert.match(quotedContextBlock(legacy), /Original Chinese: 通知 \/ 注意到 \(unpaired/);
+  assert.doesNotMatch(quotedContextBlock(legacy), /Replacement \(/);
+  assert.doesNotMatch(quotedContextBlock({ ...legacy, kind: "reply" }), /Lantern|通知/);
+});
+
+// Exercise the hook's real history serializer and API formatter offline.
+const bundle = await build({
+  stdin: {
+    contents: readFileSync("src/hooks/useAiChat.ts", "utf8") + "\nexport { messageContentForApi, messageFromRecord };",
+    resolveDir: "src/hooks", loader: "ts",
+  },
+  bundle: true, write: false, format: "cjs", platform: "node",
+  plugins: [{
+    name: "offline-chat",
+    setup(builder) {
+      builder.onResolve({ filter: /^(react|@tauri-apps\/api\/(core|event)|\.\/useSettings)$/ }, ({ path }) => ({ path, namespace: "mock" }));
+      builder.onLoad({ filter: /.*/, namespace: "mock" }, () => ({ contents: "module.exports = {}" }));
+    },
+  }],
+});
+const mod = { exports: {} };
+runInNewContext(bundle.outputFiles[0].text, { module: mod, exports: mod.exports });
+const chat = mod.exports as {
+  messageContentForApi(message: unknown): string;
+  serializeMessageMetadata(metadata: unknown): string | null;
+  messageFromRecord(record: unknown): unknown;
+};
+
+test("sentence tap, full sentence and automatic selection survive follow-up history and reload", () => {
+  for (const whole of [false, true]) {
+    const text = whole ? "I notice it." : "notice";
+    const context = whole ? select(page, sentence) : select(page, sentence, sentence, 2, 8);
+    const quote = composerQuoteFromHandoff(whole
+      ? handoffFromStashedSelection({ text, ...context }, "auto_selection")
+      : handoffFromInteraction({ text, ...context, context: "I notice it.", location: "cfi" }, "learning_card",
+          { priorAnalysis: { kind: "learning_card", summary: "Earlier analysis" } }));
+    const record = { role: "user", content: "Why?", context: text };
+    const contexts = [quote];
+    const first = chat.messageContentForApi({ ...record, contexts, contextAnalysis: quote.analysis });
+    assert.match(first, /Lantern temporarily displays English learning replacements in this Chinese book/);
+    assert.match(first, /Do not infer the source edition, its wording or the translator's intent/);
+    assert.ok(first.includes("Replacement (sentence): I notice it.\nOriginal Chinese: 我注意到了。\nSelected part: " + text + "\n"));
+    if (!whole) assert.match(first, /Earlier analysis/);
+    const metadata = chat.serializeMessageMetadata({ contexts, analysis: quote.analysis });
+    const reloaded = chat.messageFromRecord({ ...record, metadata });
+    const history = [reloaded, { role: "user", content: "And here?" }].map(chat.messageContentForApi);
+    assert.deepEqual(history, [first, "And here?"]);
+  }
+});

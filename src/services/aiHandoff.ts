@@ -17,6 +17,7 @@ import { focusWordFor } from "../components/focus-word.ts";
 import {
   extractSentenceContext,
   type ReaderInteraction,
+  type WeaveContext,
   type SelectionSentenceContext,
 } from "../components/reader-interaction.ts";
 import { formatLearningCardAnalysis } from "../components/learning-card/ai-summary.ts";
@@ -31,7 +32,7 @@ export type AiHandoffSource =
   | "auto_selection"
   | "chat_detail";
 
-export interface AiHandoffPayload {
+export interface AiHandoffPayload extends WeaveContext {
   source: AiHandoffSource;
   /** What the reader selected, as the page shows it. The only part the chip shows. */
   selectedText: string;
@@ -46,8 +47,6 @@ export interface AiHandoffPayload {
   focusWord?: string;
   /** What the surface already told the reader, as plain text (never JSON). */
   priorAnalysis?: string;
-  /** The original Chinese behind a swapped (中文替换) English passage. */
-  weaveQuote?: string;
 }
 
 /** What the surface already showed the reader before they asked a follow-up. */
@@ -58,7 +57,7 @@ export type PriorAnalysis =
   | { kind: "explanation"; text: string }
   | { kind: "translation"; text: string };
 
-export interface AiHandoffExtra {
+export interface AiHandoffExtra extends WeaveContext {
   cfi?: string;
   chapter?: string;
   sectionIndex?: number;
@@ -68,12 +67,11 @@ export interface AiHandoffExtra {
   priorAnalysis?: PriorAnalysis;
   /** Sentence context already worked out by the surface (from the live Range). */
   sentenceContext?: SelectionSentenceContext;
-  weaveQuote?: string;
 }
 
 /** A reader selection that no longer has its `ReaderInteraction`: the one the
  *  composer reads off the page, or the one stashed when a finger dropped it. */
-export interface StashedSelection {
+export interface StashedSelection extends WeaveContext {
   text: string;
   cfi?: string;
   /** The paragraph or snippet around `text`, to find its sentence in. */
@@ -82,11 +80,10 @@ export interface StashedSelection {
   sentence?: string;
   previousSentence?: string;
   nextSentence?: string;
-  weaveQuote?: string;
 }
 
 /** A chip in the composer. `kind: "reply"` quotes the assistant's own words. */
-export interface ComposerQuote {
+export interface ComposerQuote extends WeaveContext {
   text: string;
   kind?: "passage" | "reply";
   cfi?: string;
@@ -95,7 +92,6 @@ export interface ComposerQuote {
   previousSentence?: string;
   nextSentence?: string;
   focusWord?: string;
-  weaveQuote?: string;
 }
 
 function clean(value: string | undefined): string | undefined {
@@ -148,7 +144,7 @@ function build(
   source: AiHandoffSource,
   selectedText: string,
   sentenceContext: SelectionSentenceContext | undefined,
-  base: { cfi?: string; weaveQuote?: string },
+  base: WeaveContext & { cfi?: string },
   extra: AiHandoffExtra,
 ): AiHandoffPayload {
   const text = selectedText.trim();
@@ -168,11 +164,13 @@ function build(
   if (priorAnalysis) payload.priorAnalysis = priorAnalysis;
   const weaveQuote = clean(extra.weaveQuote ?? base.weaveQuote);
   if (weaveQuote) payload.weaveQuote = weaveQuote;
+  const replacements = extra.weaveReplacements ?? base.weaveReplacements;
+  if (replacements?.length) payload.weaveReplacements = replacements;
   return payload;
 }
 
 export function handoffFromInteraction(
-  interaction: Pick<ReaderInteraction, "text" | "context" | "locale" | "sentenceContext" | "location" | "weaveQuote">,
+  interaction: Pick<ReaderInteraction, "text" | "context" | "locale" | "sentenceContext" | "location" | "weaveQuote" | "weaveReplacements">,
   source: AiHandoffSource,
   extra: AiHandoffExtra = {},
 ): AiHandoffPayload {
@@ -181,6 +179,7 @@ export function handoffFromInteraction(
   return build(source, interaction.text, sentenceContext, {
     cfi: interaction.location || undefined,
     weaveQuote: interaction.weaveQuote,
+    weaveReplacements: interaction.weaveReplacements,
   }, extra);
 }
 
@@ -192,10 +191,7 @@ export function handoffFromStashedSelection(
   const given = selection.sentence || selection.previousSentence || selection.nextSentence
     ? { sentence: selection.sentence, previousSentence: selection.previousSentence, nextSentence: selection.nextSentence }
     : extractSentenceContext(selection.text, selection.context, selection.locale);
-  return build(source, selection.text, given, {
-    cfi: selection.cfi,
-    weaveQuote: selection.weaveQuote,
-  }, extra);
+  return build(source, selection.text, given, selection, extra);
 }
 
 /** The composer's chip for a payload. The chip shows `text`; the rest rides along. */
@@ -208,19 +204,19 @@ export function composerQuoteFromHandoff(payload: AiHandoffPayload): ComposerQuo
   if (payload.nextSentence) quote.nextSentence = payload.nextSentence;
   if (payload.focusWord) quote.focusWord = payload.focusWord;
   if (payload.weaveQuote) quote.weaveQuote = payload.weaveQuote;
+  if (payload.weaveReplacements) quote.weaveReplacements = payload.weaveReplacements;
   return quote;
 }
 
 /** A quote as it travels with a turn: a book passage, or the assistant's own
  *  earlier words (`kind: "reply"`). */
-export interface QuotedContext {
+export interface QuotedContext extends WeaveContext {
   text: string;
   kind?: "passage" | "reply";
   cfi?: string;
   sentence?: string;
   previousSentence?: string;
   nextSentence?: string;
-  weaveQuote?: string;
 }
 
 // A quoted reply must not carry the passage marker: the backend routes on
@@ -234,15 +230,23 @@ export function quotedContextBlock(quote: QuotedContext): string {
   const previousSentence = quote.previousSentence?.trim();
   const nextSentence = quote.nextSentence?.trim();
   const weaveQuote = quote.weaveQuote?.trim();
-  if (!sentence && !previousSentence && !nextSentence && !weaveQuote) {
+  const replacements = quote.weaveReplacements;
+  if (!sentence && !previousSentence && !nextSentence && !weaveQuote && !replacements?.length) {
     return `[Selected passage]\n${quote.text}\n[/Selected passage]`;
   }
   const lines = [`Selected text: ${quote.text}`];
   if (sentence) lines.push(`Sentence containing selection: ${sentence}`);
   if (previousSentence) lines.push(`Previous sentence: ${previousSentence}`);
   if (nextSentence) lines.push(`Next sentence: ${nextSentence}`);
-  // The page shows English the reader swapped in for the book's Chinese; the
-  // model compares the two only if it sees what was there.
-  if (weaveQuote) lines.push(`Original Chinese: ${weaveQuote}`);
+  if (replacements?.length || weaveQuote) {
+    lines.push("Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.");
+    if (replacements?.length) {
+      for (const { kind, english, original, selected } of replacements) {
+        lines.push(`Replacement (${kind}): ${english}\nOriginal Chinese: ${original}\nSelected part: ${selected}`);
+      }
+    } else {
+      lines.push(`Original Chinese: ${weaveQuote} (unpaired; no English alignment available)`);
+    }
+  }
   return `[Selected passage]\n${lines.join("\n")}\n[/Selected passage]`;
 }

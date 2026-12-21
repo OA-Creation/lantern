@@ -78,7 +78,7 @@ import {
   rangeLocale,
   sentenceContextForRange,
   serializableRect,
-  weaveQuoteOfRange,
+  weaveContextOfRange,
   withInheritedContext,
   wordRangeAtPoint,
   type ReaderInteraction,
@@ -901,7 +901,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         return composerQuoteFromHandoff(handoffFromStashedSelection({
           text,
           cfi: view?.getCFI(content.index, cfiRangeOf(range)) || undefined,
-          weaveQuote: weaveQuoteOfRange(range),
+          ...weaveContextOfRange(range),
           ...sentenceContext,
         }, "auto_selection"));
       }
@@ -917,6 +917,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         const sentenceContext = sentenceContextForRange(textRange, textSelection, locale);
         return composerQuoteFromHandoff(handoffFromStashedSelection({
           text: textSelection,
+          ...weaveContextOfRange(textRange),
           ...sentenceContext,
         }, "auto_selection"));
       }
