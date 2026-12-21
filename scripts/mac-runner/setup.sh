@@ -177,37 +177,60 @@ stop_idle_stale() {
 # that started under it may still hold.
 STATE=/tmp/maple-mac-ci.d
 LOCK=/tmp/maple-mac-ci.lock
-# Installed as a standalone script. comm may include the executable path.
+# Installed as a standalone script. ucomm is the kernel's own name for the
+# process; macOS comm follows argv[0], which a launcher can set to anything.
+# Only a Linux ps may lack ucomm, and its comm is the kernel's name too.
+PS_NAME=ucomm
+if [ "$(uname -s)" = Linux ] && ! ps -p $$ -o ucomm= >/dev/null 2>&1; then PS_NAME=comm; fi
+# 0: the PID has that name. 1: confirmed gone, or another name. 2: the probe
+# failed; nothing may be reclaimed on that.
 process_is() {
-  local name
+  local name err rc=0
   case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
-  name=$(ps -p "$1" -o comm= 2>/dev/null) || return 1
-  # A shebang launch can report the script itself instead of its interpreter.
-  case "${name##*/}" in
-    "$2") return 0 ;;
-    mac-ci-turn) [ "$2" = bash ] ;;
-    *) return 1 ;;
-  esac
+  if name=$(ps -p "$1" -o "$PS_NAME=" 2>/dev/null); then
+    name=${name%"${name##*[! ]}"}
+    case "$name" in
+      '') return 2 ;;
+      "$2") return 0 ;;
+      mac-ci-turn) [ "$2" = bash ] && return 0; return 1 ;; # Linux shebang launch
+      *) return 1 ;;
+    esac
+  else
+    rc=$?
+  fi
+  # ps says "no such process" with status 1 and no output at all. Believe it
+  # only if asking again agrees and ps can still see this script.
+  [ "$rc" = 1 ] && [ -z "$name" ] || return 2
+  rc=0
+  err=$(ps -p "$1" -o "$PS_NAME=" 2>&1) || rc=$?
+  [ "$rc" = 1 ] && [ -z "$err" ] || return 2
+  ps -p $$ -o "$PS_NAME=" >/dev/null 2>&1 || return 2
+  return 1
 }
-is_worker() { process_is "$1" Runner.Worker; }
+owner_gone() { # PID NAME: confirmed only; a failed probe keeps the marker
+  local rc=0
+  process_is "$1" "$2" || rc=$?
+  [ "$rc" = 1 ]
+}
 lock_repo() { sudo cat "$LOCK/owner" 2>/dev/null | awk '{ print $2 }'; }
 lock_is_dead() {
-  local repo pid w
+  local repo pid list
   sudo test -d "$LOCK" || return 1
   pid=$(sudo cat "$LOCK/pid" 2>/dev/null || true)
   if [ -n "$pid" ]; then
-    if is_worker "$pid"; then return 1; else return 0; fi
+    if owner_gone "$pid" Runner.Worker; then return 0; else return 1; fi
   fi
   repo=$(lock_repo)
   [ -n "$repo" ] || return 1
-  # No pid on record (the first guard wrote it): the lock is live only if that
-  # repository has a worker that is past its guard, i.e. actually running a job.
-  for w in $(ps -axo user=,pid=,comm= | awk -v u="$CI_USER" -v repo="$(slug "$repo")" '
-    $1 == u && ($3 == "Runner.Worker" || (index($3, repo) && $3 ~ /\/Runner\.Worker$/)) { print $2 }
-  '); do
-    [ -e "$STATE/want.build.$w" ] || [ -e "$STATE/want.window.$w" ] || return 1
-  done
-  return 0
+  # No pid on record (the first guard wrote it), so nothing ties the lock to
+  # one worker: any worker keeps it, and so does a failed or partial listing
+  # (one without this script). The guard's own age limit still applies.
+  list=$(ps -axo "user=,pid=,$PS_NAME=") || return 1
+  printf '%s\n' "$list" | awk -v u="$CI_USER" -v self="$$" '
+    $2 == self { seen = 1 }
+    $1 == u && $3 == "Runner.Worker" { worker = 1 }
+    END { exit (seen && !worker) ? 0 : 1 }
+  '
 }
 clear_dead_lock() {
   local d
@@ -218,8 +241,8 @@ clear_dead_lock() {
   for d in $(sudo sh -c "ls -d $STATE/hold.* $STATE/want.* $STATE/want-excl.* 2>/dev/null" || true); do
     case "${d##*.}" in
       u*) continue ;;
-      L*) process_is "${d##*.L}" bash && continue ;;
-      *) is_worker "${d##*.}" && continue ;;
+      L*) owner_gone "${d##*.L}" bash || continue ;;
+      *) owner_gone "${d##*.}" Runner.Worker || continue ;;
     esac
     echo "  清掉一个已经结束的检查留下的名额（$(sudo cat "$d/owner" 2>/dev/null || echo "${d##*.}")）"
     sudo rm -rf "$d"

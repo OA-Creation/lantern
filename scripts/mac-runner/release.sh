@@ -5,18 +5,49 @@ set +e +o pipefail # the runner starts hooks with -e; nothing here may fail the 
 FAKE= # test-guard.sh only
 STATE=/tmp/maple-mac-ci.d
 LOCK=/tmp/maple-mac-ci.lock
-# Installed as a standalone script. comm may include the executable path.
+# Installed as a standalone script. ucomm is the kernel's own name for the
+# process; macOS comm follows argv[0], which a launcher can set to anything.
+# Only a Linux ps may lack ucomm, and its comm is the kernel's name too.
+PS_NAME=ucomm
+if [ "$(uname -s)" = Linux ] && ! ps -p $$ -o ucomm= >/dev/null 2>&1; then PS_NAME=comm; fi
+# 0: the PID has that name. 1: confirmed gone, or another name. 2: the probe
+# failed; nothing may be reclaimed on that.
 process_is() {
-  local name
+  local name err rc=0
   case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
-  name=$(ps -p "$1" -o comm= 2>/dev/null) || return 1
-  [ "${name##*/}" = "$2" ]
+  if name=$(ps -p "$1" -o "$PS_NAME=" 2>/dev/null); then
+    name=${name%"${name##*[! ]}"}
+    case "$name" in
+      '') return 2 ;;
+      "$2") return 0 ;;
+      *) return 1 ;;
+    esac
+  else
+    rc=$?
+  fi
+  # ps says "no such process" with status 1 and no output at all. Believe it
+  # only if asking again agrees and ps can still see this script.
+  [ "$rc" = 1 ] && [ -z "$name" ] || return 2
+  rc=0
+  err=$(ps -p "$1" -o "$PS_NAME=" 2>&1) || rc=$?
+  [ "$rc" = 1 ] && [ -z "$err" ] || return 2
+  ps -p $$ -o "$PS_NAME=" >/dev/null 2>&1 || return 2
+  return 1
 }
 WORKER_NAME=Runner.Worker
 [ -z "$FAKE" ] || WORKER_NAME=bash # test-guard.sh runs its stand-in with bash
 p=$PPID
 for i in 1 2 3 4 5; do
-  if process_is "$p" "$WORKER_NAME"; then
+  # A failed probe is asked again. Still unsure: leave the place, the guards
+  # clear it once the worker is confirmed gone.
+  for try in 1 2 3; do
+    rc=0
+    process_is "$p" "$WORKER_NAME" || rc=$?
+    [ "$rc" = 2 ] || break
+    sleep 1
+  done
+  [ "$rc" != 2 ] || break
+  if [ "$rc" = 0 ]; then
     rm -rf "$STATE/hold.$p" "$STATE/want-excl.$p" "$STATE/want.build.$p" "$STATE/want.window.$p"
     [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$p" ] && rm -rf "$LOCK"
     break

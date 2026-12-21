@@ -147,27 +147,50 @@ age() {
   m=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
   case "$m" in '' | *[!0-9]*) echo 0 ;; *) echo $(($(date +%s) - m)) ;; esac
 }
-# Installed as a standalone script. comm may include the executable path.
+# Installed as a standalone script. ucomm is the kernel's own name for the
+# process; macOS comm follows argv[0], which a launcher can set to anything.
+# Only a Linux ps may lack ucomm, and its comm is the kernel's name too.
+PS_NAME=ucomm
+if [ "$(uname -s)" = Linux ] && ! ps -p $$ -o ucomm= >/dev/null 2>&1; then PS_NAME=comm; fi
+# 0: the PID has that name. 1: confirmed gone, or another name. 2: the probe
+# failed; nothing may be reclaimed on that.
 process_is() {
-  local name
+  local name err rc=0
   case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
-  name=$(ps -p "$1" -o comm= 2>/dev/null) || return 1
-  # A shebang launch can report the script itself instead of its interpreter.
-  case "${name##*/}" in
-    "$2") return 0 ;;
-    mac-ci-turn) [ "$2" = bash ] ;;
-    *) return 1 ;;
-  esac
+  if name=$(ps -p "$1" -o "$PS_NAME=" 2>/dev/null); then
+    name=${name%"${name##*[! ]}"}
+    case "$name" in
+      '') return 2 ;;
+      "$2") return 0 ;;
+      mac-ci-turn) [ "$2" = bash ] && return 0; return 1 ;; # Linux shebang launch
+      *) return 1 ;;
+    esac
+  else
+    rc=$?
+  fi
+  # ps says "no such process" with status 1 and no output at all. Believe it
+  # only if asking again agrees and ps can still see this script.
+  [ "$rc" = 1 ] && [ -z "$name" ] || return 2
+  rc=0
+  err=$(ps -p "$1" -o "$PS_NAME=" 2>&1) || rc=$?
+  [ "$rc" = 1 ] && [ -z "$err" ] || return 2
+  ps -p $$ -o "$PS_NAME=" >/dev/null 2>&1 || return 2
+  return 1
 }
 WORKER_NAME=Runner.Worker
 [ -z "$FAKE" ] || WORKER_NAME=bash # test-guard.sh runs its stand-in with bash
+not_gone() { # a failed probe counts as still there
+  local rc=0
+  process_is "$1" "$2" || rc=$?
+  [ "$rc" != 1 ]
+}
 live() {
   local id=${1##*.}
   [ -e "$1" ] || return 1
   case "$id" in
     u*) [ "$(age "$1")" -le "$STALE_AFTER" ] ;;
-    L*) process_is "${id#L}" bash ;;
-    *) process_is "$id" "$WORKER_NAME" ;;
+    L*) not_gone "${id#L}" bash ;;
+    *) not_gone "$id" "$WORKER_NAME" ;;
   esac
 }
 mkdir -p "$STATE" 2>/dev/null && chmod 1777 "$STATE" 2>/dev/null
@@ -221,7 +244,7 @@ reap_vm_boot_lock() {
       [ "$lock_age" -ge 5 ] && reason="no pid, age ${lock_age}s"
       ;;
     *)
-      if ! process_is "$pid" bash; then
+      if ! not_gone "$pid" bash; then
         reason="pid $pid gone or reused"
       elif [ "$lock_age" -gt $((VM_BOOT_TIMEOUT + 60)) ]; then
         reason="expired after ${lock_age}s"

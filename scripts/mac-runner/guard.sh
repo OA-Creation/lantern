@@ -196,25 +196,50 @@ look() {
 }
 
 # ---- places -----------------------------------------------------------------
-# Installed as a standalone script. comm may include the executable path.
+# Installed as a standalone script. ucomm is the kernel's own name for the
+# process; macOS comm follows argv[0], which a launcher can set to anything.
+# Only a Linux ps may lack ucomm, and its comm is the kernel's name too.
+PS_NAME=ucomm
+if [ "$(uname -s)" = Linux ] && ! ps -p $$ -o ucomm= >/dev/null 2>&1; then PS_NAME=comm; fi
+# 0: the PID has that name. 1: confirmed gone, or another name. 2: the probe
+# failed; nothing may be reclaimed on that.
 process_is() {
-  local name
+  local name err rc=0
   case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
-  name=$(ps -p "$1" -o comm= 2>/dev/null) || return 1
-  # A shebang launch can report the script itself instead of its interpreter.
-  case "${name##*/}" in
-    "$2") return 0 ;;
-    mac-ci-turn) [ "$2" = bash ] ;;
-    *) return 1 ;;
-  esac
+  if name=$(ps -p "$1" -o "$PS_NAME=" 2>/dev/null); then
+    name=${name%"${name##*[! ]}"}
+    case "$name" in
+      '') return 2 ;;
+      "$2") return 0 ;;
+      mac-ci-turn) [ "$2" = bash ] && return 0; return 1 ;; # Linux shebang launch
+      *) return 1 ;;
+    esac
+  else
+    rc=$?
+  fi
+  # ps says "no such process" with status 1 and no output at all. Believe it
+  # only if asking again agrees and ps can still see this script.
+  [ "$rc" = 1 ] && [ -z "$name" ] || return 2
+  rc=0
+  err=$(ps -p "$1" -o "$PS_NAME=" 2>&1) || rc=$?
+  [ "$rc" = 1 ] && [ -z "$err" ] || return 2
+  ps -p $$ -o "$PS_NAME=" >/dev/null 2>&1 || return 2
+  return 1
 }
 WORKER_NAME=Runner.Worker
 [ -z "$FAKE" ] || WORKER_NAME=bash # test-guard.sh runs its stand-in with bash
 # The Runner.Worker above this hook lives exactly as long as the job.
 worker_pid() {
-  local p=$PPID i
+  local p=$PPID i try rc
   for i in 1 2 3 4 5; do
-    if alive "$p"; then echo "$p"; return 0; fi
+    # Missing the worker leaves a place that expires by age: ask again first.
+    for try in 1 2 3 4 5; do
+      rc=0
+      process_is "$p" "$WORKER_NAME" || rc=$?
+      [ "$rc" = 2 ] || break
+      sleep 1
+    done
+    if [ "$rc" = 0 ]; then echo "$p"; return 0; fi
     p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
     [ -n "$p" ] && [ "$p" -gt 1 ] || return 0
   done
@@ -224,8 +249,13 @@ age() { # seconds since a path was last modified
   m=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
   case "$m" in '' | *[!0-9]*) echo 0 ;; *) echo $(($(date +%s) - m)) ;; esac
 }
-alive() { # still a Runner.Worker, not another process that got the same number
-  process_is "$1" "$WORKER_NAME"
+not_gone() { # a failed probe counts as still there
+  local rc=0
+  process_is "$1" "$2" || rc=$?
+  [ "$rc" != 1 ]
+}
+alive() { # not confirmed gone or replaced by another process
+  not_gone "$1" "$WORKER_NAME"
 }
 
 WORKER=$(worker_pid)
@@ -254,7 +284,7 @@ live() {
   [ -e "$1" ] || return 1
   case "$id" in
     u*) [ "$(age "$1")" -le "$STALE_AFTER" ] ;;
-    L*) process_is "${id#L}" bash ;;
+    L*) not_gone "${id#L}" bash ;;
     *) alive "$id" ;;
   esac
 }
