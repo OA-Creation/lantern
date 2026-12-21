@@ -22,6 +22,7 @@ import { useJumpToLatest } from "./composer/useJumpToLatest";
 import { ToggleTrack } from "./ui/Toggle";
 import { emptyTitleKey, placeholderKey, type ComposerScene } from "./composer/composer-prompts";
 import type { WeaveReplacement } from "./reader-interaction";
+import type { ChatViewport } from "../services/aiHandoff";
 import { useAiChat } from "../hooks/useAiChat";
 import { usePinnedQuestionScroll } from "../hooks/usePinnedQuestionScroll";
 import { timeAgo } from "../utils/timeAgo";
@@ -50,7 +51,7 @@ interface AiPanelProps {
   currentScopeEndIndex?: number;
   currentScopeAmbiguous?: boolean;
   currentCfi?: string;
-  getViewportText?: () => string | undefined;
+  getViewportText?: () => ChatViewport | undefined;
   /** The reader's live selection, read when the composer is used. Built by
    *  `services/aiHandoff.ts` like every other quote the reader hands over. */
   getSelectionQuote?: () => ComposerQuote | undefined;

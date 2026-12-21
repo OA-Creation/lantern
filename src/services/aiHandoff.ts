@@ -15,13 +15,65 @@
  */
 import { focusWordFor } from "../components/focus-word.ts";
 import {
+  cfiRangeOf,
   extractSentenceContext,
+  originalTextOfRange,
+  visibleTextOfRange,
+  weaveContextOfRange,
+  type WeaveReplacement,
   type ReaderInteraction,
   type WeaveContext,
   type SelectionSentenceContext,
 } from "../components/reader-interaction.ts";
 import { formatLearningCardAnalysis } from "../components/learning-card/ai-summary.ts";
 import type { LearningCardResult } from "../components/learning-card/types.ts";
+
+export interface ChatViewport {
+  display: string;
+  before?: string;
+  assist?: { original: string; replacements: WeaveReplacement[] };
+}
+
+/** Capture both layers from one live range. Never locate by replacing strings:
+ * identical English can be natural text or several different Chinese spans. */
+export function chatViewportOfRange(range: Range): ChatViewport | undefined {
+  const display = visibleTextOfRange(range).trim();
+  if (!display) return undefined;
+  const end = range.endContainer;
+  const wrapper = (end.nodeType === Node.ELEMENT_NODE ? end as Element : end.parentElement)?.closest("[data-weave]");
+  const english = wrapper?.querySelector("[data-weave-en]");
+  let source = range;
+  if (wrapper && english && range.comparePoint(english, english.childNodes.length) > 0) {
+    // The original precedes its English in the DOM. A partial final
+    // translation must not authorize the rest of the original sentence.
+    const remaining = range.cloneRange();
+    remaining.selectNodeContents(english);
+    if (english.contains(end)) remaining.setStart(end, range.endOffset);
+    if (remaining.toString().trim()) {
+      source = range.cloneRange();
+      source.setEndBefore(wrapper);
+      if (source.collapsed) return { display, assist: { original: "", replacements: [] } };
+    }
+  }
+  const replacements = weaveContextOfRange(source).weaveReplacements ?? [];
+  if (!replacements.length && source === range) return { display };
+  return { display, assist: { original: originalTextOfRange(cfiRangeOf(source)).trim(), replacements } };
+}
+
+/** The index can omit an entire paragraph. Only a matching DOM prefix
+ * proves that an indexed occurrence is the one on screen. Local IPC only. */
+export function chatViewportWithPosition(range: Range): ChatViewport | undefined {
+  const viewport = chatViewportOfRange(range);
+  const body = range.startContainer.ownerDocument?.body;
+  if (!viewport || !body?.contains(range.startContainer)) return viewport;
+  const before = cfiRangeOf(range).cloneRange();
+  before.collapse(true);
+  before.setStart(body, 0);
+  const original = originalTextOfRange(before);
+  // On very long sections, fall back to just the visible passage.
+  if (original.length <= 128_000) viewport.before = original;
+  return viewport;
+}
 
 export type AiHandoffSource =
   | "context_menu"
