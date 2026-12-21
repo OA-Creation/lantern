@@ -84,8 +84,7 @@ export interface ReaderCjkFontOption {
 }
 
 /**
- * The Chinese half of the reader's font pair — independent of `fonts` above,
- * which is Latin-only now that the two are set separately (see `getFontFamily`).
+ * Built-in Chinese options. The picker appends the imported catalog separately.
  *
  * `enhanced` is `"Lantern Enhanced Chinese Serif"` (installed by
  * `installEnhancedFontFace` in enhanced-fonts.ts), listed *ahead* of the
@@ -399,7 +398,7 @@ export function getReaderThemes() {
  *
  * Omitting `cjkId` returns that baked-in chain unchanged — the single-argument
  * call sites (`marker-style.ts`, `useFoliateAnnotations.ts`) predate the CJK
- * setting and must keep rendering exactly as before. Passing one splices the
+ * setting and must keep rendering exactly as before. A built-in id splices the
  * chosen CJK segment in over whichever isolated system face (`CJK_SERIF` or
  * `CJK_SANS`) the baked-in chain already names, keeping the chain's order:
  * Latin family, then CJK family, then the generic keyword.
@@ -420,6 +419,12 @@ export function getFontFamily(fontId: ReaderFont, cjkId?: string): string {
     ? `${customFontFamily(fontId)}, ${CJK_SERIF}, serif`
     : fonts.find((font) => font.id === fontId)?.family ?? "Inter, system-ui, sans-serif";
   if (cjkId === undefined) return base;
+  if (cjkId.startsWith("custom-")) {
+    // Both leading faces are CJK-only. They must precede system-ui and
+    // bilingual Latin choices, which can otherwise claim the Han glyphs.
+    const latin = base.replace(`${CJK_SERIF}, `, "").replace(`${CJK_SANS}, `, "");
+    return `${customCjkFontFamily(cjkId)}, ${CJK_SERIF}, ${latin}`;
+  }
   const cjkFamily = cjkFonts.find((font) => font.id === cjkId)?.family;
   if (!cjkFamily) return base;
   if (base.includes(CJK_SERIF)) return base.replace(CJK_SERIF, cjkFamily);
@@ -449,6 +454,10 @@ export function getReaderFontOptions(
 
 export function customFontFamily(id: string) {
   return `"LanternCustom-${id.replace(/[^a-zA-Z0-9_-]/g, "")}"`;
+}
+
+export function customCjkFontFamily(id: string) {
+  return customFontFamily(`cjk-${id}`);
 }
 
 export function setCustomReaderFonts(customFonts: Array<{ id: string; family_name: string; file_path: string }>) {

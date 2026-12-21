@@ -31,7 +31,7 @@ import {
   withParagraphSpacing,
   type LineSpacing,
 } from "../reader-paragraph-settings";
-import { loadCustomFonts, type CustomFontRecord } from "../custom-fonts";
+import { loadCustomFonts, useCustomFonts, type CustomFontRecord } from "../custom-fonts";
 import {
   PREGLOSS_ENABLED_SETTING_KEY,
   WEAVE_ENABLED_SETTING_KEY,
@@ -263,7 +263,7 @@ export default function ReadingSettings({
   // The input device, not the window width: a desktop window dragged narrow
   // still has the keyboard these two rows are about. See `useCoarsePointer`.
   const coarsePointer = useCoarsePointer();
-  const [customFonts, setCustomFonts] = useState<CustomFontRecord[]>([]);
+  const customFonts = useCustomFonts(!loading && tab === "typography");
   const [fontBusy, setFontBusy] = useState(false);
   const [fontError, setFontError] = useState<string | null>(null);
   const [restoreConfirm, setRestoreConfirm] = useState(false);
@@ -514,21 +514,10 @@ export default function ReadingSettings({
     onStep: (next: number) => void persist({ [key]: String(next) }),
   });
 
-  const refreshCustomFonts = useCallback(async () => {
-    const records = await loadCustomFonts();
-    setCustomFonts(records);
-    return records;
-  }, []);
-
   const selectedCustomFontIsMissing = (records: CustomFontRecord[]) => (
     fontFamily.startsWith("custom-")
     && !records.some((record) => record.id === fontFamily)
   );
-
-  useEffect(() => {
-    if (loading) return;
-    refreshCustomFonts().catch((error) => console.error("Failed to load custom fonts:", error));
-  }, [loading, refreshCustomFonts]);
 
   // A deep link opens the sub-page; moving to another tab leaves it.
   useEffect(() => {
@@ -912,9 +901,10 @@ export default function ReadingSettings({
           control={(
             <Select
               className={ROW_CONTROL_WIDTH}
+              triggerLabel={t("settings.layout.cjkFontFamily")}
               value={cjkFontFamily}
               onChange={(v) => { setCjkFontFamily(v); void persist({ cjk_font_family: v }, { toast: true }); }}
-              options={getReaderCjkFontOptions(t)}
+              options={getReaderCjkFontOptions(t, cjkFontFamily, customFonts)}
             />
           )}
         />
@@ -936,14 +926,14 @@ export default function ReadingSettings({
                   setFontError(null);
                   try {
                     await invoke<CustomFontRecord[]>("import_custom_fonts");
-                    await refreshCustomFonts();
+                    await loadCustomFonts();
                     showSavedToast();
                   } catch (error) {
                     console.error("Failed to import fonts:", error);
                     setFontError(t("settings.layout.fontImportFailed"));
                     // Files picked alongside the one that failed are still
                     // imported, so show them.
-                    await refreshCustomFonts().catch(() => null);
+                    await loadCustomFonts().catch(() => null);
                   } finally {
                     setFontBusy(false);
                   }
@@ -973,7 +963,7 @@ export default function ReadingSettings({
                             setFontError(null);
                             try {
                               await invoke("delete_custom_font", { id: font.id });
-                              const records = await refreshCustomFonts();
+                              const records = await loadCustomFonts();
                               if (selectedCustomFontIsMissing(records)) setFontFamily("system");
                               await refresh();
                               await notifyReadingAssistanceSettingsChanged([
@@ -986,7 +976,7 @@ export default function ReadingSettings({
                               // Re-read the backend after any failure. This also
                               // heals the UI when an older backend reports an
                               // error after already deleting its database row.
-                              const records = await refreshCustomFonts().catch(() => null);
+                              const records = await loadCustomFonts().catch(() => null);
                               await refresh().catch(() => {});
                               if (records && selectedCustomFontIsMissing(records)) {
                                 setFontFamily("system");

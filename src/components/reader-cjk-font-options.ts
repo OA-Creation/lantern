@@ -1,4 +1,5 @@
-import { cjkFonts } from "./reader-settings";
+import type { CustomFontRecord } from "./custom-fonts.ts";
+import { cjkFonts } from "./reader-settings.ts";
 
 /**
  * 中文字体下拉的选项。
@@ -14,10 +15,23 @@ import { cjkFonts } from "./reader-settings";
  */
 export function getReaderCjkFontOptions(
   t: (key: string, options?: Record<string, unknown>) => string,
-): { value: string; label: string }[] {
-  return cjkFonts.map((font) => {
+  selected: string,
+  imported: readonly CustomFontRecord[],
+) {
+  const options: { value: string; label: string; group?: string }[] = cjkFonts.map((font) => {
     const key = `readerSettings.cjkFontNames.${font.id}`;
     const translated = t(key);
     return { value: font.id, label: translated === key ? font.label : translated };
   });
+  const group = imported.length ? t("readerSettings.importedFonts") : undefined;
+  for (const font of imported) {
+    const label = font.file_available === false
+      ? t("readerSettings.fontNotDownloaded", { name: font.family_name })
+      : font.family_name;
+    options.push({ value: font.id, label, group });
+  }
+  if (selected.startsWith("custom-") && !imported.some((font) => font.id === selected)) {
+    options.push({ value: selected, label: t("readerSettings.fontUnavailable"), group });
+  }
+  return options;
 }
