@@ -1464,3 +1464,15 @@ fn a_credential_entry_has_exactly_its_fixed_fields() {
     }
     assert_eq!(seen, 1);
 }
+
+#[test]
+fn mimo_key_and_consent_never_enter_credential_records() {
+    let device = Device::new();
+    device.secrets.set(TTS_SECRET, "openai-fixture").unwrap();
+    let before = read_local(&device.db, &device.secrets).unwrap().records;
+    assert_eq!(before[TTS_ID]["key"], "openai-fixture");
+    device.secrets.set("tts_mimo_api_key", "mimo-fixture").unwrap();
+    device.secrets.set("tts_mimo_consent", "local-grant").unwrap();
+    let after = read_local(&device.db, &device.secrets).unwrap().records;
+    assert_eq!(serde_json::to_vec(&before).unwrap(), serde_json::to_vec(&after).unwrap());
+}

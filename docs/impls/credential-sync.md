@@ -32,7 +32,7 @@ Local storage does not change: profiles and credentials stay in `lantern.db`, ke
   A choice travels when it names a profile that travels, or when it is empty (list order; follow
   the discussion model; no background work). A record without one of the keys (an older build)
   leaves this device's choice as it is
-- `tts.custom` — OpenAI-compatible read-aloud endpoint, model, voices, speed and key. Xiaomi MiMo uses a separate local key in `secrets.db` (`tts_mimo_api_key`). The protocol, MiMo consent, voice and style stay on the device and do not enter this record.
+- `tts.custom` — OpenAI-compatible read-aloud endpoint, model, voices, speed and key. Xiaomi MiMo uses a separate local key in `secrets.db` (`tts_mimo_api_key`). Consent lives alongside the key in `secrets.db` and is removed in the same transaction when the key is cleared. Neither enters credential sync or library backups. The protocol, voice and style are ordinary preferences included in library backups, outside this sync record.
 
 Each record in a store is wrapped as `{"v":1,"changed_at":<ms>,"device":<id>,"data":{…}}`; the
 digest (SHA-256 of the canonical `data`) is what is compared. Each device keeps, in `secrets.db`:

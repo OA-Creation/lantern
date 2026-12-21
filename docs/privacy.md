@@ -31,7 +31,7 @@ API 密钥和登录令牌单独存在本机的另一个文件里，不和书库�
 「发音来源」默认是「自动」：单词和词组先用有道词典的真人录音（把这个词发给有道），有道没有录音时，用微软 Edge 的神经语音；整句整段用 Edge 语音（把要读的文字发给微软）。Edge 语音不是微软正式开放的接口。都失败时，用本机的系统语音。
 
 - 选「自定义 TTS 服务」，要读的文字发给你填的那个服务。
-- 小米 MiMo 默认关闭。你同意并选择后，朗读的文字和可选风格指令会直接发给小米。连续朗读可能逐句发送整章。MiMo 密钥和设置只留在本机，音频只在内存中播放，重播可能再次计费。
+- 小米 MiMo 默认关闭。你同意并选择后，朗读的文字和可选风格指令会直接发给小米。连续朗读可能逐句发送整章。MiMo 密钥和同意记录不同步，也不进入书库备份。书库备份会包含协议、音色和风格。音频只在内存中播放，重播可能再次计费。
 - 选「系统语音」，完全在本机，什么都不发。
 - 在「设置 › AI › 语音」的「发音来源」里改。
 
@@ -128,7 +128,7 @@ When you click or tap a word, Lantern sends that word or phrase (not the sentenc
 Voice source is Automatic by default: words and phrases first use Youdao's human recordings (the word is sent to Youdao), falling back to Microsoft Edge's neural voices when Youdao has none; sentences and passages use Edge voices (the text being read is sent to Microsoft). The Edge voice service is not an official public Microsoft API. If both fail, your system's own voices are used.
 
 - With a custom TTS service, the text is sent to the service you entered.
-- Xiaomi MiMo is off by default. Once you agree and select it, Lantern sends the text and optional style instructions directly to Xiaomi. Continuous reading can send an entire chapter sentence by sentence. MiMo settings and the API key stay on this device. Audio stays in memory for playback, so replay may incur another charge.
+- Xiaomi MiMo is off by default. Once you agree and select it, Lantern sends the text and optional style instructions directly to Xiaomi. Continuous reading can send an entire chapter sentence by sentence. The MiMo key and consent never sync or enter library backups. Library backups include the protocol, voice and style. Audio stays in memory for playback, so replay may incur another charge.
 - With system voices, everything stays on the device.
 - Change it under Voice source in Settings › AI › Speech.
 
