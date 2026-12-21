@@ -4,13 +4,13 @@
 
 ## 中文
 
-最后更新：2026 年 12 月 10 日。适用于 Lantern 的 Mac、Windows、iPhone 和安卓版本。
+最后更新：2026 年 12 月 21 日。适用于 Lantern 的 Mac、Windows、iPhone 和安卓版本。
 
 ### 简单说
 
 - Lantern 没有自己的服务器，不收集使用数据，没有广告、统计或跟踪代码。
 - 你的书、笔记和学习记录存在你的设备上；打开同步后，存进你自己的 iCloud 或网盘。
-- 只有用到下面这些功能时，相关内容才会离开设备：查词（有道）、朗读（有道、微软）、AI（你自己接入的服务）、同步（你的 iCloud 或网盘）、检查更新和下载（GitHub）。每一项都写了怎么关。
+- 只有用到下面这些功能时，相关内容才会离开设备：查词（有道）、朗读（有道、微软或你选择的服务）、AI（你自己接入的服务）、同步（你的 iCloud 或网盘）、检查更新和下载（GitHub）。每一项都写了怎么关。
 - 联网时，对方都会看到你的网络地址（IP），这是联网本身决定的。
 
 ### 存在设备上的
@@ -31,6 +31,7 @@ API 密钥和登录令牌单独存在本机的另一个文件里，不和书库�
 「发音来源」默认是「自动」：单词和词组先用有道词典的真人录音（把这个词发给有道），有道没有录音时，用微软 Edge 的神经语音；整句整段用 Edge 语音（把要读的文字发给微软）。Edge 语音不是微软正式开放的接口。都失败时，用本机的系统语音。
 
 - 选「自定义 TTS 服务」，要读的文字发给你填的那个服务。
+- 小米 MiMo 默认关闭。你同意并选择后，朗读的文字和可选风格指令会直接发给小米。连续朗读可能逐句发送整章。MiMo 密钥和设置只留在本机，音频只在内存中播放，重播可能再次计费。
 - 选「系统语音」，完全在本机，什么都不发。
 - 在「设置 › AI › 语音」的「发音来源」里改。
 
@@ -69,7 +70,7 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 
 ### AI 服务和密钥的同步
 
-默认开着：你的 AI 服务设置连同 API 密钥，在你自己的设备之间端到端加密同步，只有你的设备能解开。自定义朗读服务和搜索模型的设置和密钥也一样。
+默认开着：你的 AI 服务设置连同 API 密钥，在你自己的设备之间端到端加密同步，只有你的设备能解开。兼容 OpenAI 的自定义朗读服务和搜索模型的设置和密钥也一样。
 
 - 苹果设备之间经过 iCloud 钥匙串，由 Apple 加密和传送，要打开 iCloud 钥匙串。
 - Windows、安卓，以及同时打开了网盘同步的苹果设备之间经过你的网盘：上传前，先用只存在你设备上的同步密钥加密（AES-256-GCM）。这把同步密钥从不上传，靠你自己抄写配对码带到另一台设备；网盘里只有加密后的数据。
@@ -100,13 +101,13 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 
 ## English
 
-Last updated: December 10, 2026. Covers Lantern on Mac, Windows, iPhone and Android.
+Last updated: December 21, 2026. Covers Lantern on Mac, Windows, iPhone and Android.
 
 ### In short
 
 - Lantern has no servers of its own. It collects no usage data and has no ads, analytics or tracking code.
 - Your books, notes and learning records stay on your devices. With sync on, they go to your own iCloud or cloud drive.
-- Something leaves your device only when you use one of the features below: lookup (Youdao), read-aloud (Youdao, Microsoft), AI (a service you connect yourself), sync (your iCloud or cloud drive), and update checks and downloads (GitHub). Each section says how to turn it off.
+- Something leaves your device only when you use one of the features below: lookup (Youdao), read-aloud (Youdao, Microsoft or your chosen service), AI (a service you connect yourself), sync (your iCloud or cloud drive), and update checks and downloads (GitHub). Each section says how to turn it off.
 - Any service you connect to sees your network (IP) address; that is how the internet works.
 
 ### What stays on your device
@@ -127,6 +128,7 @@ When you click or tap a word, Lantern sends that word or phrase (not the sentenc
 Voice source is Automatic by default: words and phrases first use Youdao's human recordings (the word is sent to Youdao), falling back to Microsoft Edge's neural voices when Youdao has none; sentences and passages use Edge voices (the text being read is sent to Microsoft). The Edge voice service is not an official public Microsoft API. If both fail, your system's own voices are used.
 
 - With a custom TTS service, the text is sent to the service you entered.
+- Xiaomi MiMo is off by default. Once you agree and select it, Lantern sends the text and optional style instructions directly to Xiaomi. Continuous reading can send an entire chapter sentence by sentence. MiMo settings and the API key stay on this device. Audio stays in memory for playback, so replay may incur another charge.
 - With system voices, everything stays on the device.
 - Change it under Voice source in Settings › AI › Speech.
 
@@ -165,7 +167,7 @@ When you turn sync off, Lantern first copies your books back to this device. The
 
 ### Syncing AI services and keys
 
-On by default: your AI service settings, with their API keys, sync end to end encrypted between your own devices, and only your devices can open them. The custom read-aloud service and the search model, with their keys, sync the same way.
+On by default: your AI service settings, with their API keys, sync end to end encrypted between your own devices, and only your devices can open them. The OpenAI-compatible read-aloud service and the search model, with their keys, sync the same way.
 
 - Between Apple devices through iCloud Keychain, which Apple encrypts and carries; iCloud Keychain must be on.
 - Between Windows, Android, and Apple devices that also use cloud drive sync, through your cloud drive: everything is encrypted before upload (AES-256-GCM) with a sync key that exists only on your devices. That key is never uploaded; you carry it to another device yourself as a pairing code. The drive holds only encrypted data.
