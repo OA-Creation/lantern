@@ -87,13 +87,15 @@ export function useBooks(
   const [cursor, setCursor] = useState<string | null>(cached?.next_cursor ?? null);
   const [hasMore, setHasMore] = useState(cached ? cached.next_cursor !== null : false);
   const generationRef = useRef(0);
+  // Keep the published cursor during refresh. Settling even a failed refresh
+  // gives the sentinel a new callback to recheck an already-visible tail.
+  const [settledGeneration, setSettledGeneration] = useState(0);
   const loadingCursorRef = useRef<string | null>(null);
   const cursorQueryRef = useRef<string | null>(cached ? queryKey : null);
 
   const refresh = useCallback(async () => {
     const generation = ++generationRef.current;
     loadingCursorRef.current = null;
-    cursorQueryRef.current = null;
     setLoadingMore(false);
     const cache = ((useBooks as unknown as { _cache?: Map<string, BookPage> })._cache ??= new Map());
     if (!cache.has(queryKey)) setLoading(true);
@@ -132,12 +134,16 @@ export function useBooks(
       console.error("Failed to load books:", err);
       setFailed(true);
     } finally {
-      if (generation === generationRef.current) setLoading(false);
+      if (generation === generationRef.current) {
+        setSettledGeneration(generation);
+        setLoading(false);
+      }
     }
   }, [filter, search, collectionId, sort, queryKey]);
 
   const loadMore = useCallback(async () => {
-    if (!cursor || loading || loadingCursorRef.current || cursorQueryRef.current !== queryKey) return;
+    if (!cursor || loading || loadingCursorRef.current || cursorQueryRef.current !== queryKey ||
+        settledGeneration !== generationRef.current) return;
     const generation = generationRef.current;
     loadingCursorRef.current = cursor;
     setLoadingMore(true);
@@ -168,7 +174,7 @@ export function useBooks(
         setLoadingMore(false);
       }
     }
-  }, [cursor, filter, search, collectionId, sort, loading, queryKey]);
+  }, [cursor, filter, search, collectionId, sort, loading, queryKey, settledGeneration]);
 
   const reorderVisible = useCallback((from: number, to: number) => {
     setBooks((current) => {

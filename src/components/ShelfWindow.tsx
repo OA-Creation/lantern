@@ -58,6 +58,7 @@ export default function ShelfWindow({ books, total, className, locatedBookId, tr
   const [drag, setDrag] = useState<string | null>(null);
   const anchor = useRef(windows.get(books)?.anchor ?? { index: 0, delta: 0 });
   const restore = useRef<number | null>(null);
+  const bottomCount = useRef<number | null>(null);
   useDndMonitor({
     onDragStart: ({ active }) => setDrag(String(active.id)),
     onDragEnd: () => setDrag(null),
@@ -78,6 +79,26 @@ export default function ShelfWindow({ books, total, className, locatedBookId, tr
     if (index >= 0) rows.add(Math.floor(index / columns));
   }
 
+  // Let native Tab order choose the entry control, including the last
+  // secondary button on reverse entry. Only pin a boundary for that key.
+  useLayoutEffect(() => {
+    const el = grid.current!;
+    const prepare = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Tab" || event.defaultPrevented || el.contains(document.activeElement)) return;
+      const index = event.shiftKey ? count - 1 : 0;
+      if (!el.querySelector(`[data-shelf-index="${index}"]`)) flushSync(() => setFocus(index));
+    };
+    const release = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Tab" && !el.contains(document.activeElement)) setFocus(null);
+    };
+    document.addEventListener("keydown", prepare);
+    document.addEventListener("keyup", release);
+    return () => {
+      document.removeEventListener("keydown", prepare);
+      document.removeEventListener("keyup", release);
+    };
+  }, [count]);
+
   useLayoutEffect(() => {
     const el = grid.current!;
     const scroll = el.closest<HTMLElement>("[data-shelf-scroll]")!;
@@ -93,6 +114,11 @@ export default function ShelfWindow({ books, total, className, locatedBookId, tr
       const first = Math.max(0, row - OVERSCAN);
       const last = rowAt(offsets, top + scroll.clientHeight) + OVERSCAN;
       if (first !== range.first || last !== range.last) setRange({ first, last });
+    };
+    const onScroll = () => {
+      // Capture the edge before newly mounted rows replace their estimates.
+      bottomCount.current = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 1 ? count : null;
+      update();
     };
     const measure = () => {
       const width = el.clientWidth;
@@ -127,16 +153,21 @@ export default function ShelfWindow({ books, total, className, locatedBookId, tr
           heights[row] = height;
         }
       }
-      if (restore.current !== null) {
+      const keepBottom = heights && bottomCount.current === count;
+      if (keepBottom) {
+        scroll.scrollTop = scroll.scrollHeight;
+        restore.current = null;
+      } else if (restore.current !== null) {
         scroll.scrollTop += el.getBoundingClientRect().top - scroll.getBoundingClientRect().top + restore.current;
         restore.current = null;
       }
+      if (bottomCount.current !== count) bottomCount.current = null;
       update();
       if (heights) {
         const next = { ...layout, heights };
         const row = anchor.current.index / columns;
         const top = offsetsFor(next, count)[row];
-        if (top !== offsets[row]) restore.current = top + anchor.current.delta;
+        if (!keepBottom && top !== offsets[row]) restore.current = top + anchor.current.delta;
         setLayout(next);
       }
     };
@@ -148,10 +179,10 @@ export default function ShelfWindow({ books, total, className, locatedBookId, tr
     for (const cell of cells) {
       if (Number(cell.dataset.shelfIndex) % columns === 0) observer.observe(cell);
     }
-    scroll.addEventListener("scroll", update);
+    scroll.addEventListener("scroll", onScroll);
     return () => {
       observer.disconnect();
-      scroll.removeEventListener("scroll", update);
+      scroll.removeEventListener("scroll", onScroll);
     };
   });
 
