@@ -466,18 +466,29 @@ export function planWeave(text: string, items: VisibleWeave[], options: WeavePla
   const plans = new Map<WeaveMode, Candidate[]>();
   const total = wordCount(text);
   const approaches = options.mode ? [...modes].reverse() : [mode];
+  // With one hard sentence and uniform easier words, every extra word lowers
+  // the mean. Share the smallest plan that fits the sentence across levels.
+  const singleHardSentence = sentenceCandidates.length === 1 && words.length > 0
+    && rank(sentenceCandidates[0]) > rank(words[0]) && words.every((word) => rank(word) === rank(words[0]));
   for (const approach of approaches) {
     const percent = clampWeavePercent(options.percentExplicit === false && approach !== mode
       ? defaultWeavePercent(approach)
       : options.percent ?? defaultWeavePercent(options.mode ? approach : undefined));
     const harder = modes.slice(modes.indexOf(approach) + 1).map((higher) => plans.get(higher) ?? []).find((plan) => plan.length);
+    if (singleHardSentence && harder?.includes(sentenceCandidates[0])) {
+      const shared = choose(total, words, sentenceCandidates, boundaries, approach, percent);
+      if (shared.includes(sentenceCandidates[0])) {
+        for (const level of modes.slice(modes.indexOf(approach))) plans.set(level, shared);
+        continue;
+      }
+    }
     plans.set(approach, choose(total, words, sentenceCandidates, boundaries, approach, percent, harder));
   }
   if (options.mode) {
     for (let index = 1; index < modes.length; index += 1) {
       const easier = plans.get(modes[index - 1]) ?? [];
       const harder = plans.get(modes[index]) ?? [];
-      if (easier.length && harder.length) raiseDifficulty(
+      if (easier.length && harder.length && easier !== harder) raiseDifficulty(
         harder,
         [...words, ...sentenceCandidates].filter(({ item }) => modes.indexOf(item.minMode ?? "consolidate") <= index),
         mean(easier),

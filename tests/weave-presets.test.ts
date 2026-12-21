@@ -230,8 +230,29 @@ test("unset ratio uses each level default when comparing sentence difficulty in 
   const easyWord = { ...cached[0], quote: "雨伞", english: "umbrella", sentence: false, level: "A1", isNew: false, priority: 4 };
   const text = hardSentence.quote + "雨伞。".repeat(120);
   const plans = modes.map((mode) => planBoth(text, [hardSentence, easyWord], mode, { weave_sentences: "true" }));
+  assert.deepEqual(plans.map((plan) => plan.filter(({ item }) => item.sentence).length), [1, 1, 1]);
+  assert.deepEqual(plans.map((plan) => plan.length), [22, 22, 22]);
   assert.ok(averageLevel(plans[0]) <= averageLevel(plans[1]), JSON.stringify(plans.map(averageLevel)));
   assert.ok(averageLevel(plans[1]) <= averageLevel(plans[2]), JSON.stringify(plans.map(averageLevel)));
+
+  // The sentence costs two words. A short section may only fit it in the higher levels.
+  const short = hardSentence.quote + "雨伞。".repeat(5);
+  const limited = modes.map((mode) => planBoth(short, [hardSentence, easyWord], mode, { weave_sentences: "true" }));
+  assert.deepEqual(limited.map((plan) => plan.filter(({ item }) => item.sentence).length), [0, 1, 1]);
+  assert.deepEqual(limited.map((plan) => plan.length), [1, 2, 2]);
+});
+
+test("same-level cached words keep strictly increasing counts when difficulty cannot rise", () => {
+  const words = ["雨伞", "森林", "微风"].map((quote, index) => ({
+    ...cached[0], quote, english: ["umbrella", "forest", "breeze"][index], sentence: false,
+    level: "A1", isNew: false, priority: 4,
+  }));
+  const text = words.map(({ quote }) => `${quote}。`).join("").repeat(80);
+  const plans = modes.map((mode) => planBoth(text, words, mode, {
+    weave_max_percent: "35", weave_sentences: "false",
+  }));
+  assert.deepEqual(plans.map((plan) => plan.length), [103, 104, 105]);
+  assert.deepEqual(plans.map(averageLevel), [0, 0, 0]);
 });
 
 test("unset ratio uses each level default when comparing word difficulty in both readers", () => {
