@@ -27,6 +27,7 @@ import {
 } from "../../components/reader-interaction";
 import { bindingFromKeyboardEvent } from "../../components/reader-bindings";
 import { dismissTopOutsideLayer } from "../../components/outside-dismiss";
+import { handleWindowShortcut } from "../../services/window-shortcuts";
 import { appZoomCommandFor, nextAppZoom } from "../../services/app-zoom";
 import { persistAppZoom, readAppZoom } from "../../services/app-zoom-window";
 import { clickCountGraceMs } from "./click-grace";
@@ -853,6 +854,7 @@ export function useReaderInteractions({
     doc.addEventListener("webkitmouseforcedown", preserveSystemForceClick);
 
     doc.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (handleWindowShortcut(event)) return;
       if ((event.target as Element | null)?.closest("input,textarea,select,[contenteditable='true']")) return;
       if (forwardReaderContextMenuKey(event)) {
         event.preventDefault();

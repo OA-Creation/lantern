@@ -222,6 +222,7 @@ The router's pages, generated from `src/App.tsx`:
 | `icloud_query.rs` | `NSMetadataQuery` as a second wake-up for the sync watcher |
 | `ios_chrome.rs` | Native iOS UIKit & Liquid Glass chrome plugin registration (`tauri-plugin-lantern-ios`) |
 | `keychain.rs` | iCloud Keychain as the AI-service record store |
+| `menu.rs` | macOS application menu and its log and update actions |
 | `mod.rs` | The platform facade: ordinary functions, one per difference |
 | `network.rs` | Metered-connection detection |
 | `open_files.rs` | Books opened from the file manager on Windows and Linux: launch arguments, and a second launch handing them to the running app |

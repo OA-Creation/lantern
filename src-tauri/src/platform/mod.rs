@@ -15,6 +15,7 @@ pub mod icloud;
 pub mod icloud_query;
 pub mod ios_chrome;
 pub mod keychain;
+pub mod menu;
 pub mod network;
 pub mod open_files;
 pub mod paths;
