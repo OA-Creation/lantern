@@ -333,11 +333,20 @@ export class View extends HTMLElement {
         this.tts = null
         this.mediaOverlay = null
     }
-    goToTextStart() {
-        return this.goTo(this.book.landmarks
+    async goToTextStart() {
+        let target = this.book.landmarks
             ?.find(m => m.type.includes('bodymatter') || m.type.includes('text'))
-            ?.href ?? this.book.sections.findIndex(s => s.linear !== 'no'),
-            { throwOnError: true })
+            ?.href
+        let resolved = target ? await this.resolveNavigation(target) : null
+        // A guide can point outside the spine. Only fall back for a bad
+        // target; loading a valid section must still report its own errors.
+        if (!this.book.sections[resolved?.index]) {
+            target = this.book.sections.findIndex(s => s.linear !== 'no')
+            resolved = { index: target }
+        }
+        await this.renderer.goTo(resolved)
+        this.history.pushState(target)
+        return resolved
     }
     async init({ lastLocation, showTextStart }) {
         const resolved = lastLocation ? this.resolveNavigation(lastLocation) : null
@@ -513,8 +522,6 @@ export class View extends HTMLElement {
             if (options.history !== false) this.history.pushState(target)
             return resolved
         } catch(e) {
-            // An initial navigation has no previous page to fall back to.
-            if (options.throwOnError) throw e
             console.error(e)
             console.error(`Could not go to ${target}`)
         }

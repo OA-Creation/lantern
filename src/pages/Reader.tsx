@@ -1197,6 +1197,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    * whole-book fraction (the unit the scrubber itself works in).
    */
   const handleScrubberCommit = useCallback((fraction: number) => {
+    if (!bookReady) return;
     if (isTextBook) {
       const textReader = textBookReaderRef.current;
       if (!textReader) return;
@@ -1210,7 +1211,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     view.goToFraction(fraction).catch((error: unknown) => {
       logIgnoredError("reader.scrubber-navigate", error);
     });
-  }, [getCurrentJumpLabel, isTextBook, pushJump]);
+  }, [bookReady, getCurrentJumpLabel, isTextBook, pushJump]);
 
   /**
    * The return pill / ⌘[ / Alt+← action: pop the last jump and land back on
@@ -4617,6 +4618,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       {useNativeReaderChrome ? (
         <>
           <NativeReaderChromeBridge
+            bookReady={bookReady}
             liveStore={liveStore}
             readoutStore={readoutStore}
             bookTitle={book.title}
@@ -4674,6 +4676,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         </>
       ) : isNarrow ? (
         <NarrowRaisedChrome
+          bookReady={bookReady}
           liveStore={liveStore}
           readoutStore={readoutStore}
           bookTitle={book.title}
@@ -5837,6 +5840,7 @@ const FullscreenCurlMarginalsBridge = memo(function FullscreenCurlMarginalsBridg
 });
 
 const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
+  bookReady,
   liveStore,
   readoutStore,
   bookTitle,
@@ -5857,6 +5861,7 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
   onCloseChrome,
   onToggleAiPanel,
 }: {
+  bookReady: boolean;
   liveStore: ReaderLiveStore;
   readoutStore: ProgressReadoutStore;
   bookTitle: string;
@@ -5974,11 +5979,9 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
           }`}
           onClick={(event) => event.stopPropagation()}
         >
-          {/* The scrubber is unconditional here: a reader who has
-              deliberately raised the controls is asking to move through
-              the book. */}
+          {/* Reserve the track's height while the first page is laid out. */}
           {supportsScrubber && (
-            <div className="px-4 pt-3.5">
+            <div inert={!bookReady} className={`px-4 pt-3.5 ${bookReady ? "" : "invisible"}`}>
               <ProgressScrubber
                 raised
                 progress={progress}
@@ -5992,7 +5995,7 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
               is the same control as the one in the silent strip, and it
               should not move when the chrome comes up. */}
           <div className="relative flex min-h-10 items-center justify-center gap-2 px-3 text-caption tabular-nums text-text-secondary">
-            <ReaderProgressReadoutControl
+            {bookReady && <ReaderProgressReadoutControl
               liveStore={liveStore}
               readoutStore={readoutStore}
               supportsScrubber={supportsScrubber}
@@ -6003,7 +6006,7 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
               compact={false}
               enabled={chromeOpen}
               onCycle={onCycleProgressReadout}
-            />
+            />}
             {bookFormat === "pdf" && (
               <div className="absolute right-2 top-1/2 -translate-y-1/2">{pdfZoomControls}</div>
             )}
@@ -6037,6 +6040,7 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
 });
 
 const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
+  bookReady,
   liveStore,
   readoutStore,
   bookTitle,
@@ -6060,6 +6064,7 @@ const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
   onCloseChrome,
   onToggleAiPanel,
 }: {
+  bookReady: boolean;
   liveStore: ReaderLiveStore;
   readoutStore: ProgressReadoutStore;
   bookTitle: string;
@@ -6232,11 +6237,11 @@ const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
       backLabel: t("reader.returnToLibrary"),
       aiLabel: t("reader.aiAssistant"),
       aiActive: sidePanel === "ai",
-      supportsScrubber,
+      supportsScrubber: bookReady && supportsScrubber,
       progress,
-      readoutText,
-      readoutInteractive: supportsScrubber,
-      readoutAccessibilityLabel: t("reader.progressReadout.toggleLabel"),
+      readoutText: bookReady ? readoutText : "",
+      readoutInteractive: bookReady && supportsScrubber,
+      readoutAccessibilityLabel: bookReady ? t("reader.progressReadout.toggleLabel") : "",
       scrubberTicks,
       pdfZoom: bookFormat === "pdf"
         ? { label: zoom === "fit" ? t("reader.zoom.fit") : `${zoom}%`, isFit: zoom === "fit" }
@@ -6251,6 +6256,7 @@ const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
     void syncNativeReaderChrome(payload);
   }, [
     bookFormat,
+    bookReady,
     bookTitle,
     chromeActions,
     chromeOpen,
