@@ -1991,6 +1991,17 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     || sides.left.mode === "peek" || sides.left.mode === "float" || sides.right.mode === "float",
   );
 
+  useEffect(() => {
+    if (!platform.hasTitleBarInset || !chromeFaded) return;
+    const hideLights = (hidden: boolean) => {
+      void invoke("set_traffic_lights_hidden", { hidden }).catch((error) => {
+        console.warn("Could not update reader window controls", error);
+      });
+    };
+    hideLights(true);
+    return () => hideLights(false);
+  }, [chromeFaded]);
+
   const turnReaderPage = useCallback((direction: "previous" | "next") => {
     setContextMenu(null);
     noteChromeTurn();
@@ -2225,6 +2236,35 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     && readerSettings.readingMode === "paginated"
     && readerSettings.pageTurnAnimation === "curl";
   const isFullscreenCurlHeaderOverlay = isFullscreenCurlSheet && isNarrow;
+
+  // Keep layout, overlays and foliate's orientation query below the toolbar.
+  // Only the sheet paints into the title bar. Its added height is blank margin.
+  const extendCurlUnderTitleBar = isFullscreenCurlSheet && !isNarrow && platform.hasTitleBarInset;
+  useLayoutEffect(() => {
+    const header = silentHeaderRef.current;
+    const view = viewRef.current;
+    const renderer = view?.renderer;
+    if (!extendCurlUnderTitleBar || !bookReady || !header || !view || !(renderer instanceof HTMLElement)) return;
+    const measure = () => view.style.setProperty("--reader-header-height", `${header.offsetHeight}px`);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    // The paginator normally queries its own orientation. Use the unextended
+    // view instead so a nearly square spread keeps both columns.
+    view.style.setProperty("container-type", "size");
+    renderer.style.setProperty("container-type", "normal");
+    renderer.style.setProperty("top", "calc(-1 * var(--reader-header-height))");
+    renderer.style.setProperty("height", "calc(100% + var(--reader-header-height))");
+    renderer.style.setProperty("--lantern-sheet-inset-top", "calc(var(--reader-header-height) + 48px)");
+    return () => {
+      observer.disconnect();
+      view.style.removeProperty("--reader-header-height");
+      view.style.removeProperty("container-type");
+      for (const name of ["container-type", "top", "height", "--lantern-sheet-inset-top"]) {
+        renderer.style.removeProperty(name);
+      }
+    };
+  }, [bookReady, extendCurlUnderTitleBar]);
 
   const spineTextBox = useMemo(
     () => (supportsScrubber && readerSettings.readingMode === "paginated"
@@ -3825,7 +3865,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // footer stop painting over it. The raised bars and cards stay opaque —
   // they sit over the text and need a solid ground of their own.
   const pageColor = backgroundPicture ? "transparent" : themeColors.body;
-  const inFlowChromeClass = isStandaloneWindow
+  const inFlowChromeClass = isStandaloneWindow || platform.hasTitleBarInset
     ? ""
     : backgroundPicture ? "" : "bg-bg-surface";
   // The wide top row. In the library window on macOS it is the window's own
@@ -3834,6 +3874,33 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // reader keeps the system's default lights and its slimmer strip.
   const wideHeaderBox = resolveWideReaderHeaderBoxClass(platform, isStandaloneWindow);
   const toolSize = isStandaloneWindow ? "md" : "toolbar";
+
+  // Keep the Mac popover above the scrim even when the curl toolbar creates
+  // a stacking context. Switching animations must not remount an open panel.
+  const separateSettings = platform.hasTitleBarInset && !isNarrow;
+  const settingsPanel = (
+    <ReaderSettings
+      open={settingsOpen}
+      onClose={closeReaderSettings}
+      anchorRef={settingsAnchorRef}
+      measureTextRect={measureReaderTextRect}
+      settings={readerSettings}
+      globalSettings={globalReaderSettings}
+      onSettingsChange={handleReaderSettingsChange}
+      capabilities={capabilities}
+      passiveVocab={passiveVocab}
+      passiveVocabAvailable={passiveVocabAvailable}
+      onPassiveVocabChange={handlePassiveVocabChange}
+      onOpenPassiveVocabSettings={openPassiveVocabSettings}
+      bookId={bookId}
+      bookOverrides={bookOverrides}
+      onRestoreBookOverrides={restoreBookOverrides}
+      onUndoRestoreBookOverrides={undoRestoreBookOverrides}
+      onPromoteBookOverrides={promoteBookOverrides}
+      onUndoPromoteBookOverrides={undoPromoteBookOverrides}
+      onClearLookupMarks={bookId ? clearLookupMarks : undefined}
+    />
+  );
 
 
   // `relative` on the shell is the containing block for the raised chrome. The
@@ -3846,7 +3913,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       className={`relative flex flex-col h-screen ${backgroundPicture ? "isolate" : "bg-bg-page"}${readerScheme ? ` scheme-${readerScheme}` : ""}`}
       style={{
         ...getReaderThemeVars(readerSettings.theme, readerSettings.customTheme),
-        ...(backgroundPicture ? { backgroundColor: themeColors.body } : null),
+        ...(backgroundPicture || platform.hasTitleBarInset ? { backgroundColor: themeColors.body } : null),
       } as React.CSSProperties}
     >
       <SheetHostContext.Provider value={sheetHost}>
@@ -3855,7 +3922,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           it, still inside the shell so they wear the reader theme, but not
           inside the box that scales. Same size as the shell, and positioned,
           so the raised chrome's absolute bars measure against the same box. */}
-      <div data-reader-stage className="motion-recede relative flex min-h-0 flex-1 flex-col">
+      <div
+        data-reader-stage
+        className="motion-recede relative flex min-h-0 flex-1 flex-col"
+        style={extendCurlUnderTitleBar ? { overflow: "hidden" } : undefined}
+      >
       {backgroundPicture && (
         <div
           aria-hidden
@@ -3890,7 +3961,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         ref={silentHeaderRef}
         className={isFullscreenCurlHeaderOverlay
           ? "pointer-events-none absolute inset-x-0 top-0 z-20"
-          : "shrink-0"}
+          : extendCurlUnderTitleBar ? "relative z-20 shrink-0" : "shrink-0"}
         {...chromeHoverHandlers}
       >
       <header
@@ -3905,7 +3976,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             ? "flex shrink-0 relative select-none pt-[max(0.5rem,var(--spacing-safe-top))] pl-[max(var(--spacing-section),var(--spacing-safe-left))] pr-[max(var(--spacing-section),var(--spacing-safe-right))]"
             : `flex items-center justify-between gap-1 ${wideHeaderBox} shrink-0 relative select-none transition-opacity duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none ${chromeFaded ? "opacity-0" : ""} ${inFlowChromeClass}`}
         inert={!useNativeReaderChrome && chromeFaded}
-        style={isFullscreenCurlHeaderOverlay ? {
+        style={isFullscreenCurlHeaderOverlay || extendCurlUnderTitleBar ? {
           backgroundColor: "transparent",
           ...(isStandaloneWindow ? { color: themeColors.text } : null),
         } : isStandaloneWindow ? {
@@ -4178,36 +4249,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             onClearLookupMarks={bookId ? clearLookupMarks : undefined}
           />
         ) : (
-          <ReaderSettings
-            open={settingsOpen}
-            onClose={closeReaderSettings}
-            anchorRef={settingsAnchorRef}
-            measureTextRect={measureReaderTextRect}
-            settings={readerSettings}
-            globalSettings={globalReaderSettings}
-            onSettingsChange={handleReaderSettingsChange}
-            capabilities={capabilities}
-            passiveVocab={passiveVocab}
-            passiveVocabAvailable={passiveVocabAvailable}
-            onPassiveVocabChange={handlePassiveVocabChange}
-            onOpenPassiveVocabSettings={openPassiveVocabSettings}
-            bookId={bookId}
-            bookOverrides={bookOverrides}
-            onRestoreBookOverrides={restoreBookOverrides}
-            onUndoRestoreBookOverrides={undoRestoreBookOverrides}
-            onPromoteBookOverrides={promoteBookOverrides}
-            onUndoPromoteBookOverrides={undoPromoteBookOverrides}
-            onClearLookupMarks={bookId ? clearLookupMarks : undefined}
-          />
+          !separateSettings && settingsPanel
         )}
       </header>
       </div>
+
+      {separateSettings && settingsPanel}
 
       {/* Body */}
       {/* `relative` is what the narrow panels position against — see `panelShellClass`. */}
       <div
         ref={readerBodyRowRef}
-        className="relative flex flex-1 overflow-hidden"
+        className={extendCurlUnderTitleBar ? "relative flex min-h-0 flex-1" : "relative flex flex-1 overflow-hidden"}
         style={{ backgroundColor: pageColor }}
       >
         {!isNarrow && (earHoldsCards || (aiStreaming && sidePanel !== "ai")) && (
@@ -4289,6 +4342,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             className="reader-page-viewport flex-1 relative overflow-hidden"
             style={{
               backgroundColor: pageColor,
+              ...(extendCurlUnderTitleBar ? { overflow: "visible" } : null),
               ...(isFullscreenCurlSheet ? {
                 "--lantern-sheet-inset-top": isNarrow
                   ? (platform.hasTitleBarInset
