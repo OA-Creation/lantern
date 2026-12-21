@@ -397,6 +397,10 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
             (false, None, 0, None)
         };
 
+    let quote_cutoff = evidence_prefix
+        .as_ref()
+        .map(|prefix| prefix.quote_boundary())
+        .or(spoiler_cutoff);
     let mut excerpts = Vec::new();
     let mut overview = None;
     let mut full_text = false;
@@ -764,7 +768,7 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                 word,
                 book_id.as_deref().unwrap_or_default(),
                 current_cfi.as_deref(),
-                spoiler_cutoff,
+                quote_cutoff,
             )
             .unwrap_or_default();
             build_quote_block(&candidates)
@@ -1595,6 +1599,202 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    #[tokio::test]
+    async fn foliate_element_start_preserves_evidence_but_not_the_next_paragraph() {
+        let (_dir, db) = seed_indexed_chat_book();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE settings SET value='true' WHERE key='ai_spoiler_guard';
+                 UPDATE settings SET value='false' WHERE key='ai_vector_retrieval';
+                 UPDATE book_chunks SET text='We notice. SECRETTAIL', snippet='We notice. SECRETTAIL' WHERE id='c2';"
+            ).unwrap();
+        }
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        for (position, valid) in [
+            ("epubcfi(/6/4!/4/2,,/1:10)", true),
+            ("epubcfi(/6/4!/4/2,/1:0,/1:10)", true),
+            ("epubcfi(/6/4!/4/1,,/1:10)", false),
+            ("epubcfi(/6/4!/4/2,,/1:10:2)", false),
+            ("epubcfi(/6/4!/4/2,,/1:9007199254740992)", false),
+            ("epubcfi(/6/6!/4/2,,/1:10)", false),
+        ] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE books SET current_cfi=?1 WHERE id='b1'", [position])
+                .unwrap();
+            for (scope, threshold) in [("section", 10), ("book", 10), ("book", 30000)] {
+                db.conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE settings SET value=?1 WHERE key='ai_full_text_threshold'",
+                        [threshold.to_string()],
+                    )
+                    .unwrap();
+                for live in [true, false] {
+                    let turn = assemble_chat(
+                        &db,
+                        &env,
+                        ChatEnvelope {
+                            messages: vec![ChatMessage {
+                                role: "user".into(),
+                                content: "Explain the dance.".into(),
+                            }],
+                            book_id: Some("b1".into()),
+                            current_section_index: Some(1),
+                            current_cfi: live.then(|| position.into()),
+                            scope_override: Some(scope.into()),
+                            viewport_text: Some("We notice.".into()),
+                            viewport_before: Some(String::new()),
+                            ..ChatEnvelope::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let system = turn
+                        .api_messages
+                        .iter()
+                        .filter(|m| m.role.starts_with("system"))
+                        .map(|m| m.content.as_str())
+                        .collect::<String>();
+                    assert_eq!(
+                        turn.result
+                            .sources
+                            .iter()
+                            .any(|s| s.snippet == "We notice."),
+                        valid,
+                        "{position} {scope} {threshold} {system}"
+                    );
+                    assert!(!system.contains("SECRETTAIL"));
+                    if valid {
+                        assert!(system.contains("We notice."));
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_screen_match_never_authorizes_unverified_quote_chunks() {
+        let (_dir, db) = seed_indexed_chat_book();
+        let filler = "字".repeat(348);
+        let body=format!("<div>We </div><div style='break-after:column'>留意.</div><p>I notice a SECRETPLOT.</p><p>{filler}</p><p>We 留意.</p><p>SECRETTAIL</p>");
+        let (blocks, section_title) = grounding::extract::chapter_blocks(&body);
+        let chunks = grounding::chunk::chunk_sections(vec![grounding::SectionText {
+            section_index: 1,
+            section_href: None,
+            section_title,
+            blocks,
+        }]);
+        assert_eq!(chunks[0].text, "I notice a SECRETPLOT.");
+        assert!(chunks[2].text.starts_with("We 留意."));
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE settings SET value='true' WHERE key='ai_spoiler_guard';
+                 UPDATE settings SET value='false' WHERE key='ai_vector_retrieval';
+                 INSERT INTO books (id,title,author,file_path,format,render_format,created_at,updated_at,current_cfi,pages)
+                 VALUES ('b2','Elsewhere','','example','epub','epub',0,0,'epubcfi(/6/4)',2);
+                 INSERT INTO book_chunks (id,book_id,chunk_index,section_index,text,snippet,token_estimate,created_at)
+                 VALUES ('other','b2',0,0,'I notice a lamp.','I notice a lamp.',5,0);"
+            ).unwrap();
+            for (i, chunk) in chunks.iter().enumerate() {
+                conn.execute("INSERT INTO book_chunks (id,book_id,chunk_index,section_index,text,snippet,token_estimate,created_at)
+                    VALUES (?1,'b1',?2,1,?3,?3,?4,0)",params![format!("review-{i}"),i+3,chunk.text,chunk.token_estimate]).unwrap();
+            }
+        }
+        let env = RecordingChatEnv::new(TurnPreparation::default());
+        let verified=format!("The gentleman declined to join the country dance, calling the assembly tedious.I notice a SECRETPLOT.{filler}");
+        for (scope, threshold) in [
+            (Some("section"), 10),
+            (Some("book"), 10),
+            (Some("book"), 30000),
+            (None, 10),
+        ] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE settings SET value=?1 WHERE key='ai_full_text_threshold'",
+                    [threshold.to_string()],
+                )
+                .unwrap();
+            for (before, focus, original, allowed) in [
+                (Some(""), true, "We 留意.", false),
+                (None, true, "We 留意.", false),
+                (Some("unmatched"), true, "We 留意.", false),
+                (Some(verified.as_str()), true, "We 留意.", true),
+                (Some(""), false, "We 留意.", false),
+                (Some(""), true, "unmatched", false),
+            ] {
+                let question = if scope.is_some() {
+                    "Explain notice."
+                } else {
+                    "Explain this.\n[Selected passage]\nnotice\n[/Selected passage]"
+                };
+                let turn = assemble_chat(
+                    &db,
+                    &env,
+                    ChatEnvelope {
+                        messages: vec![ChatMessage {
+                            role: "user".into(),
+                            content: question.into(),
+                        }],
+                        book_id: Some("b1".into()),
+                        current_section_index: Some(1),
+                        current_cfi: Some("epubcfi(/6/4!/4,/2,/4/1:3)".into()),
+                        scope_override: scope.map(str::to_owned),
+                        viewport_text: Some("We notice.".into()),
+                        viewport_before: before.map(str::to_owned),
+                        viewport_assist: Some(ViewportAssist {
+                            original: original.into(),
+                            replacements: vec![ViewportReplacement {
+                                kind: "word".into(),
+                                english: "notice".into(),
+                                original: "留意".into(),
+                            }],
+                        }),
+                        focus_word: focus.then(|| "notice".into()),
+                        ..ChatEnvelope::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let system = turn
+                    .api_messages
+                    .iter()
+                    .filter(|m| m.role.starts_with("system"))
+                    .map(|m| m.content.as_str())
+                    .collect::<String>();
+                assert_eq!(
+                    system.contains("SECRETPLOT"),
+                    allowed,
+                    "{scope:?} {before:?} {system}"
+                );
+                assert_eq!(
+                    turn.result
+                        .quotes
+                        .iter()
+                        .any(|q| q.text.contains("SECRETPLOT")),
+                    allowed
+                );
+                assert_eq!(
+                    turn.result
+                        .quotes
+                        .iter()
+                        .any(|q| q.text == "I notice a lamp."),
+                    focus
+                );
+                assert!(!system.contains("SECRETTAIL"));
+                if scope.is_none() {
+                    assert!(turn.result.sources.is_empty());
+                }
+            }
+        }
+    }
+
     fn review_epub_chunk(body: &str) -> grounding::chunk::ChunkDraft {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
@@ -2092,6 +2292,7 @@ mod tests {
                     book_id: Some("Here".into()),
                     current_cfi: Some("epubcfi(/6/4!/4/2:0)".into()),
                     viewport_text: viewport.map(str::to_owned),
+                    viewport_before: viewport.map(|_| "I notice a candle.".into()),
                     focus_word: focus.then(|| "notice".into()),
                     spoiler_override: Some(override_guard),
                     ..ChatEnvelope::default()

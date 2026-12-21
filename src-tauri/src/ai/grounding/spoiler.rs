@@ -582,6 +582,7 @@ pub(crate) struct EvidencePrefix {
     section: i64,
     starts: std::collections::BTreeMap<i64, usize>,
     first_safe_byte: usize,
+    verified_before: bool,
     text: String,
 }
 
@@ -639,8 +640,26 @@ impl EvidencePrefix {
             section,
             starts,
             first_safe_byte,
+            verified_before: verified.is_some(),
             text,
         })
+    }
+
+    /// Quotes exclude the boundary itself. A fallback text match proves
+    /// nothing about earlier chunks, even when the match starts at byte 0.
+    pub(crate) fn quote_boundary(&self) -> SpoilerCutoff {
+        if self.verified_before {
+            self.cutoff()
+        } else {
+            SpoilerCutoff::Section(self.section)
+        }
+    }
+
+    fn cutoff(&self) -> SpoilerCutoff {
+        SpoilerCutoff::SectionPrefix {
+            section: self.section,
+            chunk_index: self.starts.last_key_value().map_or(-1, |(&i, _)| i),
+        }
     }
 
     pub(crate) fn clip(&self, chunk: &mut super::RetrievedChunk) -> bool {
@@ -674,6 +693,21 @@ impl EvidencePrefix {
     }
 }
 
+/// Foliate's buildRange removes the whole start path when the range
+/// starts at the beginning of the common element. For section validation
+/// only, make the implied first child explicit and validate both paths.
+fn foliate_element_start(cfi: &str) -> Option<String> {
+    let (parent, end) = cfi.split_once(",,/")?;
+    let (_, local) = parent.split_once("!/")?;
+    if !local.split('/').all(|step| {
+        let index = step.split_once('[').map_or(step, |(index, _)| index);
+        index.parse::<u64>().is_ok_and(|n| n > 0 && n % 2 == 0)
+    }) {
+        return None;
+    }
+    Some(format!("{parent},/1:0,/{end}"))
+}
+
 /// Other users of the coarse position resolver keep their own fallback.
 /// Discussion evidence requires a proven end even within the last chunk.
 pub(crate) fn discussion_evidence(
@@ -698,6 +732,10 @@ pub(crate) fn discussion_evidence(
     };
     let format = position.render_format.as_str();
     let cfi = select_effective_cfi(live_cfi, position.current_cfi.as_deref());
+    let expanded = cfi
+        .filter(|_| format == "epub")
+        .and_then(foliate_element_start);
+    let cfi = expanded.as_deref().or(cfi);
     let (pages, last_section, last_end): (Option<i64>, Option<i64>, Option<i64>) = conn.query_row(
         "SELECT b.pages, c.section_index, c.char_end FROM books b
          LEFT JOIN book_chunks c ON c.book_id=b.id WHERE b.id=?1 ORDER BY c.chunk_index DESC LIMIT 1",
@@ -742,13 +780,13 @@ pub(crate) fn discussion_evidence(
             let chunks = section_chunk_texts(&conn, book_id, section).ok()?;
             EvidencePrefix::locate(section, chunks, text, before)
         });
-    resolution.cutoff = Some(SpoilerCutoff::SectionPrefix {
-        section,
-        chunk_index: prefix
-            .as_ref()
-            .and_then(|p| p.starts.last_key_value())
-            .map_or(-1, |(&i, _)| i),
-    });
+    resolution.cutoff = Some(prefix.as_ref().map_or(
+        SpoilerCutoff::SectionPrefix {
+            section,
+            chunk_index: -1,
+        },
+        EvidencePrefix::cutoff,
+    ));
     Ok((resolution, prefix))
 }
 
