@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { readingAssistContextOf } from "../services/aiHandoff";
+import type { WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   X,
@@ -48,6 +50,7 @@ interface ExplainPopoverProps {
   customAction?: { name: string; prompt: string };
   /** The original Chinese behind a swapped (中文替换) passage, for the follow-up. */
   weaveQuote?: string;
+  weaveReplacements?: WeaveReplacement[];
   /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
   onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
@@ -75,6 +78,7 @@ function useExplainStream(
   chapter: string | undefined,
   bookId: string,
   cfi: string | undefined,
+  weaveContext: string | undefined,
   customAction?: { name: string; prompt: string },
 ) {
   const contentRef = useRef("");
@@ -198,7 +202,7 @@ function useExplainStream(
           name: customAction.name,
           prompt: customAction.prompt,
           text: passage,
-          context: surrounding || null,
+          context: [surrounding, weaveContext].filter(Boolean).join("\n") || null,
           bookTitle: bookTitle || null,
           bookAuthor: bookAuthor || null,
           chapter: chapter || null,
@@ -206,7 +210,7 @@ function useExplainStream(
           retry: attempt > 0,
         } : {
           passage,
-          surrounding: surrounding || null,
+          surrounding: [surrounding, weaveContext].filter(Boolean).join("\n") || null,
           bookTitle: bookTitle || null,
           bookAuthor: bookAuthor || null,
           chapter: chapter || null,
@@ -266,6 +270,7 @@ export default function ExplainPopover({
   onClose,
   customAction,
   weaveQuote,
+  weaveReplacements,
   onAskFollowUp,
 }: ExplainPopoverProps) {
   const { t } = useTranslation();
@@ -331,6 +336,7 @@ export default function ExplainPopover({
     chapter,
     bookId,
     cfi,
+    readingAssistContextOf({ weaveQuote, weaveReplacements }),
     customAction,
   );
 
@@ -511,7 +517,7 @@ export default function ExplainPopover({
           <button
             onClick={() => {
               onAskFollowUp(handoffFromStashedSelection(
-                { text, cfi, context: sentence, weaveQuote },
+                { text, cfi, context: sentence, weaveQuote, weaveReplacements },
                 customAction ? "custom_action" : "explain",
                 { sentenceContext, priorAnalysis: { kind: "explanation", text: contentRef.current } },
               ));

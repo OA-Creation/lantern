@@ -271,6 +271,18 @@ export interface QuotedContext extends WeaveContext {
   nextSentence?: string;
 }
 
+export function readingAssistContextOf(context: WeaveContext): string | undefined {
+  const replacements = context.weaveReplacements;
+  if (replacements?.length) {
+    return [
+      "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.",
+      ...replacements.map(({ kind, english, original, selected }) => `Replacement (${kind}): ${english}\nOriginal Chinese: ${original}\nSelected part: ${selected}`),
+    ].join("\n");
+  }
+  const quote = context.weaveQuote?.trim();
+  return quote ? `Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.\nOriginal Chinese: ${quote} (unpaired; no English alignment available)` : undefined;
+}
+
 // A quoted reply must not carry the passage marker: the backend routes on
 // that literal string, and the selected-context route would present the
 // assistant's own earlier words as the book's source text for this turn.
@@ -290,15 +302,7 @@ export function quotedContextBlock(quote: QuotedContext): string {
   if (sentence) lines.push(`Sentence containing selection: ${sentence}`);
   if (previousSentence) lines.push(`Previous sentence: ${previousSentence}`);
   if (nextSentence) lines.push(`Next sentence: ${nextSentence}`);
-  if (replacements?.length || weaveQuote) {
-    lines.push("Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.");
-    if (replacements?.length) {
-      for (const { kind, english, original, selected } of replacements) {
-        lines.push(`Replacement (${kind}): ${english}\nOriginal Chinese: ${original}\nSelected part: ${selected}`);
-      }
-    } else {
-      lines.push(`Original Chinese: ${weaveQuote} (unpaired; no English alignment available)`);
-    }
-  }
+  const assistContext = readingAssistContextOf({ weaveQuote, weaveReplacements: replacements });
+  if (assistContext) lines.push(assistContext);
   return `[Selected passage]\n${lines.join("\n")}\n[/Selected passage]`;
 }

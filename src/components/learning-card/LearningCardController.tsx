@@ -258,7 +258,7 @@ export default function LearningCardController({
     const requestId = createUuid();
     setStreamEvent(`ai-learning-card-chunk-${requestId}`);
     const card = (JSON.parse(configJson) as CardDesignConfigV1).cards[interaction.kind];
-    const cacheSignature = learningCardCacheSignature(card);
+    const cacheSignature = learningCardCacheSignature(card, JSON.stringify(interaction.weaveReplacements ?? []));
     const allowedModuleIds = new Set(
       card.modules
         .filter((module) => module.enabled)

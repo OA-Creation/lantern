@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { readingAssistContextOf } from "../services/aiHandoff";
+import type { WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { platform } from "../services/platform";
@@ -52,6 +54,7 @@ interface TranslationPopoverProps {
   onClose: () => void;
   /** The original Chinese behind a swapped (中文替换) passage, for the follow-up. */
   weaveQuote?: string;
+  weaveReplacements?: WeaveReplacement[];
   /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
   onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
@@ -83,7 +86,8 @@ function useStreamingTranslation(
   bookTitle: string | undefined,
   bookAuthor: string | undefined,
   chapter: string | undefined,
-  cfi: string | undefined
+  cfi: string | undefined,
+  weaveContext: string | undefined,
 ) {
   const contentRef = useRef("");
   const [content, setContent] = useState("");
@@ -144,7 +148,7 @@ function useStreamingTranslation(
       try {
         await invoke("ai_translate_passage", {
           text,
-          context: context || null,
+          context: [context, weaveContext].filter(Boolean).join("\n") || null,
           // The command takes a plain string and does not read it; an empty one
           // is the honest spelling of "this passage is not in a book".
           bookId: bookId ?? "",
@@ -209,6 +213,7 @@ export default function TranslationPopover({
   cfi,
   onClose,
   weaveQuote,
+  weaveReplacements,
   onAskFollowUp,
 }: TranslationPopoverProps) {
   const { t } = useTranslation();
@@ -221,7 +226,8 @@ export default function TranslationPopover({
   const isTouch = useCoarsePointer();
 
   const { content, contentRef, streaming, failure, languageNotConfigured, targetLang, retry, routeSwitch } =
-    useStreamingTranslation(text, context, bookId, bookTitle, bookAuthor, chapter, cfi);
+    useStreamingTranslation(text, context, bookId, bookTitle, bookAuthor, chapter, cfi,
+      readingAssistContextOf({ weaveQuote, weaveReplacements }));
 
   const allDone = !streaming;
   const hasContent = !!content;
@@ -378,7 +384,7 @@ export default function TranslationPopover({
           <button
             onClick={() => {
               onAskFollowUp(handoffFromStashedSelection(
-                { text, cfi, context, weaveQuote },
+                { text, cfi, context, weaveQuote, weaveReplacements },
                 "translation",
                 { sentenceContext, priorAnalysis: { kind: "translation", text: contentRef.current } },
               ));

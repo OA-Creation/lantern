@@ -27,6 +27,17 @@ test("reuses a stored card when the card design is unchanged", () => {
   );
 });
 
+test("does not reuse a card across reading-assist replacements", () => {
+  const card = wordCard();
+  const withSwap = learningCardCacheSignature(card, JSON.stringify([
+    { kind: "word", english: "notice", original: "注意到", selected: "notice" },
+  ]));
+  const withoutSwap = learningCardCacheSignature(card);
+  assert.notEqual(withSwap, withoutSwap);
+  const stored = learningCardCacheEnvelope(result, withSwap);
+  assert.equal(cachedLearningCardResult(stored, "word", withoutSwap), null);
+});
+
 test("drops a stored card once the card design changes", () => {
   const stored = learningCardCacheEnvelope(result, learningCardCacheSignature(wordCard()));
 

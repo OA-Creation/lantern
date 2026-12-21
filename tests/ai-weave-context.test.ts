@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { weaveWrapperAttributes } from "../src/components/weave.ts";
 import { weaveContextOfRange } from "../src/components/reader-interaction.ts";
-import { composerQuoteFromHandoff, handoffFromInteraction, handoffFromStashedSelection, quotedContextBlock } from "../src/services/aiHandoff.ts";
+import { composerQuoteFromHandoff, handoffFromInteraction, handoffFromStashedSelection, quotedContextBlock, readingAssistContextOf } from "../src/services/aiHandoff.ts";
 
 (globalThis as { Node?: unknown }).Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
 
@@ -66,6 +66,22 @@ test("a repeated word uses only the hit span, and a selection preserves page ord
   const multi = quotedContextBlock({ text: "notice I notice it. not", ...select(page, word, repeated, 0, 3) });
   assert.match(multi, /Original Chinese: 注意到\n[\s\S]*Original Chinese: 我注意到了。\n[\s\S]*Original Chinese: 通知\nSelected part: not\n/);
   assert.doesNotMatch(multi, /注意到 \/ /);
+});
+
+test("first-question popover context repeats the discussion source rule and leaves ordinary text alone", () => {
+  const context = readingAssistContextOf(select(page, word));
+  assert.match(context ?? "", /Lantern temporarily displays English learning replacements/);
+  assert.match(context ?? "", /Do not infer the source edition, its wording or the translator's intent/);
+  assert.match(context ?? "", /Original Chinese: 注意到/);
+  assert.equal(readingAssistContextOf({}), undefined);
+});
+
+test("reading-assist prompt context has the same source explanation for popover first questions", () => {
+  const mapped = readingAssistContextOf(select(page, word));
+  assert.match(mapped ?? "", /Lantern temporarily displays English learning replacements/);
+  assert.match(mapped ?? "", /Do not infer the source edition, its wording or the translator's intent/);
+  assert.match(mapped ?? "", /Original Chinese: 注意到/);
+  assert.equal(readingAssistContextOf({}), undefined);
 });
 
 test("natural English and switching off assist do not inherit cached replacements", () => {
