@@ -155,6 +155,28 @@ fn continuing_request_body_for(
     body
 }
 
+fn is_opencode_go(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("opencode.ai"))
+            && (url.path() == "/zen/go" || url.path().starts_with("/zen/go/"))
+    })
+}
+
+fn chat_request(base_url: &str, endpoint: &str, api_key: &str) -> reqwest::RequestBuilder {
+    let mut request = crate::ai::http_client().post(endpoint);
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    if is_opencode_go(base_url) {
+        // OpenCode Go rejects inference without a session ID. Reuse it until the app exits.
+        static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let session = SESSION.get_or_init(|| uuid::Uuid::new_v4().to_string());
+        request = request.header("x-opencode-session", session);
+    }
+    request
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_chat<R: Runtime>(
     app: &AppHandle<R>,
@@ -171,7 +193,6 @@ pub async fn stream_chat<R: Runtime>(
     emitted: Arc<AtomicBool>,
     usage: Arc<Mutex<Option<serde_json::Value>>>,
 ) -> AppResult<()> {
-    let client = crate::ai::http_client();
     let url = crate::ai::compat_endpoint(base_url, "chat/completions");
 
     // "OpenAI-compatible" covers everything from OpenAI itself to a local
@@ -222,12 +243,7 @@ pub async fn stream_chat<R: Runtime>(
             }
         }
 
-        let mut request = client
-            .post(prefix_endpoint.unwrap_or(url.as_str()))
-            .json(&body);
-        if !api_key.is_empty() {
-            request = request.bearer_auth(api_key);
-        }
+        let request = chat_request(base_url, prefix_endpoint.unwrap_or(&url), api_key).json(&body);
 
         let response = tokio::time::timeout(crate::ai::FIRST_BYTE_TIMEOUT, request.send())
             .await
@@ -586,6 +602,51 @@ fn process_data<R: Runtime>(
 mod tests {
     use super::*;
     use crate::ai::continuation::{ASSISTANT_PREFIX, CONTINUE_INSTRUCTION};
+
+    #[test]
+    fn opencode_go_requires_the_exact_host_and_path_segments() {
+        for base in [
+            "https://opencode.ai/zen/go",
+            "https://OpenCode.AI/zen/go/",
+            "https://opencode.ai:8443/zen/go/v1",
+            "https://opencode.ai/zen/go?region=us",
+        ] {
+            assert!(is_opencode_go(base), "{base}");
+        }
+        for base in [
+            "https://opencode.ai/zen/",
+            "https://opencode.ai/zen/gopher",
+            "https://opencode.ai/zen/Go",
+            "https://opencode.ai/proxy/zen/go/",
+            "https://opencode.ai/zen/?next=/zen/go",
+            "https://example.com/zen/go",
+            "https://evil-opencode.ai/zen/go",
+            "https://opencode.ai.example.com/zen/go",
+            "https://api.opencode.ai/zen/go",
+            "opencode.ai/zen/go",
+        ] {
+            assert!(!is_opencode_go(base), "{base}");
+        }
+    }
+
+    #[test]
+    fn only_opencode_go_requests_share_a_process_session() {
+        let build = |base: &str| {
+            let endpoint = crate::ai::compat_endpoint(base, "chat/completions");
+            chat_request(base, &endpoint, "").build().unwrap()
+        };
+        let first = build("https://opencode.ai/zen/go");
+        let session = &first.headers()["x-opencode-session"];
+        assert!(uuid::Uuid::try_parse(session.to_str().unwrap()).is_ok());
+        let next = build("https://OpenCode.AI:8443/zen/go/v1/");
+        assert_eq!(next.headers()["x-opencode-session"], *session);
+        for base in [
+            "https://opencode.ai/zen/",
+            "https://evil-opencode.ai/zen/go",
+        ] {
+            assert!(!build(base).headers().contains_key("x-opencode-session"));
+        }
+    }
 
     fn message(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
