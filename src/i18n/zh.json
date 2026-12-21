@@ -311,6 +311,8 @@
   "reader.loading": "正在打开…",
   "reader.bookNotFound": "找不到这本书",
   "reader.preparingBook": "正在准备这本书…",
+  "reader.layingOutPage": "正在排版…",
+  "reader.firstPageFailed": "没能显示正文。再试一次吧。",
   "reader.initializationFailed": "无法打开这本书",
   "reader.pdfInvalidTitle": "PDF 文件已损坏或不完整",
   "reader.pdfInvalidDescription": "Lantern 读不出这份 PDF 的内部结构，文件里记录每一页位置的部分可能缺失或损坏。",

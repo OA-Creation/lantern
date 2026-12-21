@@ -253,6 +253,7 @@ import {
 import { NativeReaderSearchBridge } from "./reader/NativeReaderSearchBridge";
 import { resolveWideReaderHeaderBoxClass, TOP_INSET_SLIM as TOP_INSET } from "../utils/top-inset";
 import Spinner from "../components/ui/Spinner";
+import LoadingNote from "../components/ui/LoadingNote";
 import { markShelfAutoStatusSeen } from "../hooks/useShelfAutoStatus";
 
 // The reader header reserves room for whatever the OS puts above it. On macOS
@@ -1196,6 +1197,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    * whole-book fraction (the unit the scrubber itself works in).
    */
   const handleScrubberCommit = useCallback((fraction: number) => {
+    if (!bookReady) return;
     if (isTextBook) {
       const textReader = textBookReaderRef.current;
       if (!textReader) return;
@@ -1209,7 +1211,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     view.goToFraction(fraction).catch((error: unknown) => {
       logIgnoredError("reader.scrubber-navigate", error);
     });
-  }, [getCurrentJumpLabel, isTextBook, pushJump]);
+  }, [bookReady, getCurrentJumpLabel, isTextBook, pushJump]);
 
   /**
    * The return pill / ⌘[ / Alt+← action: pop the last jump and land back on
@@ -2450,6 +2452,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     dbSettingsLoadedRef.current = null;
     skipFrontMatterRef.current = true;
     setSettingsSettledBookId(null);
+    setOpenedRendition({});
     const cachedBook = getCachedBook(bookId);
     setLoading(true);
     setFailedBookId(null);
@@ -3297,6 +3300,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }
   };
 
+  const layingOutEpub = !bookReady && readerFormat === "epub"
+    && capabilities.supportsReflowSettings && openedRendition.bookId === bookId && !!bookId;
   if (readerError) {
     // A parser error describes what the reader could not make of the bytes; if
     // the bytes were never there, that description is a red herring, so the
@@ -3365,7 +3370,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             {t(invalidPdf ? "reader.pdfInvalidTitle" : "reader.initializationFailed")}
           </p>
           <p className="mt-2 text-body leading-5 text-text-muted break-words">
-            {fileProblem ? fileMessage : invalidPdf ? t("reader.pdfInvalidDescription") : readerError.detail}
+            {fileProblem ? fileMessage : invalidPdf ? t("reader.pdfInvalidDescription")
+              : layingOutEpub ? t("reader.firstPageFailed") : readerError.detail}
           </p>
           {/* The structure names above the raw parser message: enough to act on
               (repair and re-export rebuilds them) without putting three PDF
@@ -3373,7 +3379,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               A file problem gets the same disclosure, but only the raw message
               — the structure explanation is about a PDF's insides, and the file
               never got far enough to have any. */}
-          {(invalidPdf || (fileProblem && readerError.detail)) && (
+          {(invalidPdf || ((fileProblem || layingOutEpub) && readerError.detail)) && (
             <details className="mx-auto mt-3 max-w-[520px] text-left">
               <summary className="cursor-pointer text-center text-caption text-text-secondary">
                 {t("reader.errorDetails")}
@@ -3653,7 +3659,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
    * what a fixed-height strip must not do. Same state, same handler, same text
    * in both — only the box differs.
    */
-  const progressReadout = (compact: boolean, enabled = true) => (
+  const progressReadout = (compact: boolean, enabled = true) => bookReady && (
     <ReaderProgressReadoutControl
       liveStore={liveStore}
       readoutStore={readoutStore}
@@ -4334,10 +4340,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               </div>
             ) : null}
             {!bookReady && (
-              <div className="absolute inset-0 z-20 bg-bg-surface flex items-center justify-center">
+              <div role="status" className="absolute inset-0 z-20 bg-bg-surface flex items-center justify-center">
                 <div className="flex flex-col items-center gap-3">
                   <Spinner size="lg" className="text-text-muted" />
-                  <span className="text-callout text-text-muted">{t("reader.preparingBook")}</span>
+                  <LoadingNote className="text-callout text-text-muted">
+                    {t(layingOutEpub ? "reader.layingOutPage" : "reader.preparingBook")}
+                  </LoadingNote>
                   {showStuckHint && (
                     <button
                       type="button"
@@ -4610,6 +4618,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       {useNativeReaderChrome ? (
         <>
           <NativeReaderChromeBridge
+            bookReady={bookReady}
             liveStore={liveStore}
             readoutStore={readoutStore}
             bookTitle={book.title}
@@ -4667,6 +4676,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
         </>
       ) : isNarrow ? (
         <NarrowRaisedChrome
+          bookReady={bookReady}
           liveStore={liveStore}
           readoutStore={readoutStore}
           bookTitle={book.title}
@@ -5830,6 +5840,7 @@ const FullscreenCurlMarginalsBridge = memo(function FullscreenCurlMarginalsBridg
 });
 
 const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
+  bookReady,
   liveStore,
   readoutStore,
   bookTitle,
@@ -5850,6 +5861,7 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
   onCloseChrome,
   onToggleAiPanel,
 }: {
+  bookReady: boolean;
   liveStore: ReaderLiveStore;
   readoutStore: ProgressReadoutStore;
   bookTitle: string;
@@ -5967,11 +5979,9 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
           }`}
           onClick={(event) => event.stopPropagation()}
         >
-          {/* The scrubber is unconditional here: a reader who has
-              deliberately raised the controls is asking to move through
-              the book. */}
+          {/* Reserve the track's height while the first page is laid out. */}
           {supportsScrubber && (
-            <div className="px-4 pt-3.5">
+            <div inert={!bookReady} className={`px-4 pt-3.5 ${bookReady ? "" : "invisible"}`}>
               <ProgressScrubber
                 raised
                 progress={progress}
@@ -5985,7 +5995,7 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
               is the same control as the one in the silent strip, and it
               should not move when the chrome comes up. */}
           <div className="relative flex min-h-10 items-center justify-center gap-2 px-3 text-caption tabular-nums text-text-secondary">
-            <ReaderProgressReadoutControl
+            {bookReady && <ReaderProgressReadoutControl
               liveStore={liveStore}
               readoutStore={readoutStore}
               supportsScrubber={supportsScrubber}
@@ -5996,7 +6006,7 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
               compact={false}
               enabled={chromeOpen}
               onCycle={onCycleProgressReadout}
-            />
+            />}
             {bookFormat === "pdf" && (
               <div className="absolute right-2 top-1/2 -translate-y-1/2">{pdfZoomControls}</div>
             )}
@@ -6030,6 +6040,7 @@ const NarrowRaisedChrome = memo(function NarrowRaisedChrome({
 });
 
 const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
+  bookReady,
   liveStore,
   readoutStore,
   bookTitle,
@@ -6053,6 +6064,7 @@ const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
   onCloseChrome,
   onToggleAiPanel,
 }: {
+  bookReady: boolean;
   liveStore: ReaderLiveStore;
   readoutStore: ProgressReadoutStore;
   bookTitle: string;
@@ -6225,11 +6237,11 @@ const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
       backLabel: t("reader.returnToLibrary"),
       aiLabel: t("reader.aiAssistant"),
       aiActive: sidePanel === "ai",
-      supportsScrubber,
+      supportsScrubber: bookReady && supportsScrubber,
       progress,
-      readoutText,
-      readoutInteractive: supportsScrubber,
-      readoutAccessibilityLabel: t("reader.progressReadout.toggleLabel"),
+      readoutText: bookReady ? readoutText : "",
+      readoutInteractive: bookReady && supportsScrubber,
+      readoutAccessibilityLabel: bookReady ? t("reader.progressReadout.toggleLabel") : "",
       scrubberTicks,
       pdfZoom: bookFormat === "pdf"
         ? { label: zoom === "fit" ? t("reader.zoom.fit") : `${zoom}%`, isFit: zoom === "fit" }
@@ -6244,6 +6256,7 @@ const NativeReaderChromeBridge = memo(function NativeReaderChromeBridge({
     void syncNativeReaderChrome(payload);
   }, [
     bookFormat,
+    bookReady,
     bookTitle,
     chromeActions,
     chromeOpen,
