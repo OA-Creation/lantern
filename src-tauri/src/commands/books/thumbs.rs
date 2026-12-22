@@ -112,12 +112,14 @@ pub(crate) fn write_replacing(
     bytes: &[u8],
     previous_cover_path: Option<&str>,
 ) -> AppResult<Option<PathBuf>> {
-    let _fs_lock = THUMB_FS_LOCK
-        .lock()
-        .map_err(|_| AppError::Other("thumbnail filesystem lock poisoned".into()))?;
+    // Decode and scale before taking the lock: only the file swap needs it,
+    // and several queued backfills may render at once.
     let Some((thumb, ext)) = render(bytes) else {
         return Ok(None);
     };
+    let _fs_lock = THUMB_FS_LOCK
+        .lock()
+        .map_err(|_| AppError::Other("thumbnail filesystem lock poisoned".into()))?;
     let dir = thumb_dir(local_dir);
     fs::create_dir_all(&dir)?;
     let stem = stem(book_id, cover_path);
@@ -363,19 +365,28 @@ fn backfill_claimed(db: &Db, book_id: &str) -> Option<ThumbReady> {
     }
 }
 
-/// Every book whose cover bytes are stored. Missing thumbnails among them are
-/// found by the claim in each job, which skips the ones already done.
-fn books_with_cover_bytes(db: &Db) -> Vec<String> {
-    let conn = db.reader();
-    let Ok(mut statement) = conn.prepare(
-        "SELECT id FROM books WHERE cover_path IS NOT NULL AND cover_path != 'none'\n                 AND cover_data IS NOT NULL AND LENGTH(cover_data) > 0",
-    ) else {
+/// Books whose cover bytes are stored but whose thumbnail file is missing.
+fn books_missing_thumbnails(db: &Db) -> Vec<String> {
+    let Ok(local_dir) = db.local_data_dir() else {
         return Vec::new();
     };
-    let Ok(rows) = statement.query_map([], |row| row.get(0)) else {
-        return Vec::new();
+    let rows: Vec<(String, String)> = {
+        let conn = db.reader();
+        let Ok(mut statement) = conn.prepare(
+            "SELECT id, cover_path FROM books WHERE cover_path IS NOT NULL AND cover_path != 'none'
+                 AND cover_data IS NOT NULL AND LENGTH(cover_data) > 0",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
     };
-    rows.flatten().collect()
+    rows.into_iter()
+        .filter(|(id, cover_path)| existing(&local_dir, id, cover_path).is_none())
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// Queue every missing thumbnail after transfer has made cover bytes durable.
@@ -389,7 +400,7 @@ pub(crate) fn schedule_backfill_all<R: tauri::Runtime>(app: &AppHandle<R>) {
         ALL_BOOKS,
         Priority::Batch,
         move || {
-            let ids = books_with_cover_bytes(&app.state::<Db>());
+            let ids = books_missing_thumbnails(&app.state::<Db>());
             queue_backfill(&app, ids, Priority::Batch);
         },
     );

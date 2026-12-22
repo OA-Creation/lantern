@@ -1000,9 +1000,19 @@ fn progress_event_name(book_id: &str) -> String {
 /// Queue the computation. Someone pressed "compute" and is waiting, so it goes
 /// in the waiting tier; the same book already queued is not computed twice.
 fn spawn_computation<R: tauri::Runtime>(app: AppHandle<R>, db: Db, book_id: String) {
+    queue_computation(app, db, book_id, Priority::Waiting);
+}
+
+/// Queue one book's computation; its row is already `'running'`.
+fn queue_computation<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    db: Db,
+    book_id: String,
+    priority: Priority,
+) {
     let jobs = app.state::<BackgroundJobs>().inner().clone();
     let id = book_id.clone();
-    jobs.submit(JobKind::Coverage, &id, Priority::Waiting, move || {
+    jobs.submit(JobKind::Coverage, &id, priority, move || {
         let progress_event = progress_event_name(&book_id);
         let reporter = {
             let app = app.clone();
@@ -1026,6 +1036,35 @@ fn spawn_computation<R: tauri::Runtime>(app: AppHandle<R>, db: Db, book_id: Stri
         };
         let _ = app.emit(&event_name(&book_id), result);
     });
+}
+
+/// Books whose coverage row says `'running'` with no job behind it: the app
+/// quit, or was killed in the background, while the computation was queued or
+/// running, or the job panicked. Nothing else clears that mark, and the
+/// details page offers no "compute" button while it shows progress.
+pub(crate) fn interrupted_book_ids(db: &Db) -> AppResult<Vec<String>> {
+    let conn = db.reader();
+    let mut statement = conn.prepare(
+        "SELECT c.book_id FROM book_reader_coverage c JOIN books b ON b.id = c.book_id
+         WHERE c.status = 'running' ORDER BY c.book_id",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(ids)
+}
+
+/// At launch: queue again every coverage computation the last run left behind.
+pub fn resume_interrupted_book_coverage<R: tauri::Runtime>(app: AppHandle<R>) {
+    let db = app.state::<Db>().inner().clone();
+    match interrupted_book_ids(&db) {
+        Ok(book_ids) => {
+            for book_id in book_ids {
+                queue_computation(app.clone(), db.clone(), book_id, Priority::Batch);
+            }
+        }
+        Err(error) => log::warn!("reader coverage: startup scan failed: {error}"),
+    }
 }
 
 #[tauri::command(async)]

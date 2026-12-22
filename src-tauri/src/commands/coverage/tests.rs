@@ -741,3 +741,29 @@ fn computation_runs_through_the_job_queue_once_per_queued_book() {
     let row = load(&db, "queued-book").unwrap();
     assert_ne!(row.status, CoverageStatus::Running);
 }
+
+/// A computation lost while queued (quit, kill, panic) leaves its row
+/// `'running'`; launch queues it again and the row finishes.
+#[test]
+fn launch_resumes_coverage_left_running() {
+    use crate::background_jobs::BackgroundJobs;
+    use tauri::Manager;
+
+    let (_directory, db) = test_db();
+    insert_book(&db, "left-running", "Left", 0);
+    mark_running(&db, "left-running").unwrap();
+    assert_eq!(interrupted_book_ids(&db).unwrap(), ["left-running"]);
+
+    let jobs = BackgroundJobs::new(1);
+    let app = tauri::test::mock_app();
+    assert!(app.manage(db.clone()));
+    assert!(app.manage(jobs.clone()));
+    resume_interrupted_book_coverage(app.handle().clone());
+    jobs.wait_idle();
+
+    assert_ne!(
+        load(&db, "left-running").unwrap().status,
+        CoverageStatus::Running
+    );
+    assert!(interrupted_book_ids(&db).unwrap().is_empty());
+}

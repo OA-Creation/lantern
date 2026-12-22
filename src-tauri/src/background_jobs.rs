@@ -24,9 +24,8 @@
 //! Exit leaves nothing half-done in the database: queued jobs just vanish with
 //! the process. Callers that mark a book before queueing it (difficulty's
 //! `'running'` row, conversion and text preparation's `'pending'` /
-//! `'preparing'` rows) re-queue those books on the next launch. Coverage leaves its row
-//! `'running'`, as it did before it was queued; the next request recomputes it.
-//! A lost thumbnail is retried by the next shelf listing.
+//! `'preparing'` rows, coverage's `'running'` row) re-queue those books on
+//! the next launch. A lost thumbnail is retried by the next shelf listing.
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
