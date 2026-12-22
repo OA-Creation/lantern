@@ -38,7 +38,7 @@ The map an agent reads instead of the whole repository: what each directory owns
 | --- | --- |
 | `.agents/` | Coordinator rules (`.agents/rules/`) and workflow skills shared by every assistant (`/release`, `/ship`, `/bug`, `/feature`); `.claude/skills` mirrors the skills |
 | `.cargo/` | Cargo settings for the workspace root |
-| `.claude/` | Claude Code settings, launch config and the skill mirror |
+| `.claude/` | Claude Code settings, path-scoped rules, launch config and the skill mirror |
 | `.github/` | CI: workflows, their helper scripts, the shared test-assets action, issue templates |
 | `assets/` | Source art: the app icon sources (`icon-src/`) and README screenshots |
 | `design/` | The Pencil design file; the current visual rules live in `src/index.css` and the docs, not here |
