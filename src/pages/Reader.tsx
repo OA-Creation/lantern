@@ -4,6 +4,7 @@ import type { ComponentProps, MouseEvent as ReactMouseEvent, ReactNode } from "r
 import type DictionaryPanel from "../components/DictionaryPanel";
 import type ReaderNotesPanel from "../components/ReaderNotesPanel";
 import { useParams, useNavigate, useLocation } from "react-router";
+import { stepsOutOfReader } from "../utils/reader-exit";
 import { useTranslation } from "react-i18next";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -392,7 +393,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     closeAllNativeReaderPanelsImmediate();
     closeNativeReaderSearchSheetImmediate();
     const idx = (window.history.state as { idx?: number } | null)?.idx;
-    if (typeof idx === "number" && idx > 0) void navigate(-1);
+    // Over every book a jump stacked on top, not back into the last one.
+    const steps = typeof idx === "number" ? stepsOutOfReader(idx) : null;
+    if (steps) void navigate(-steps);
     else void navigate("/");
   }, [navigate]);
   const openMainLibrary = useCallback(() => {
