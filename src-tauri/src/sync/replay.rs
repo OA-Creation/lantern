@@ -202,6 +202,9 @@ pub struct ReplayEngine {
     /// worth persisting; a font is either present or it is not.) The engine
     /// emits `custom-fonts-changed` when this set changes across a tick.
     available_fonts: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Waiting parked notes seen at the last legacy detach-pair scan. A new
+    /// scan runs only when more are waiting (`repair::scan_detach_pairs`).
+    detach_scan_waiting: std::sync::atomic::AtomicI64,
     /// Versions this engine reads at. Always `ReaderVersions::CURRENT` outside
     /// tests, which lower it to play an older build.
     reader: ReaderVersions,
@@ -226,6 +229,7 @@ impl ReplayEngine {
             app_handle: None,
             cancelled: std::sync::atomic::AtomicBool::new(false),
             available_fonts: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            detach_scan_waiting: std::sync::atomic::AtomicI64::new(0),
             reader: ReaderVersions::CURRENT,
             repair: super::SYNC_REPAIR_ENABLED,
             snapshot_chunk_rows: REPLAY_BATCH_EVENTS,
@@ -463,6 +467,12 @@ impl ReplayEngine {
             })?;
 
         let events_applied = events_applied + self.retry_deferred_updates(db)?;
+        if self.repair {
+            // Best effort: a failed scan leaves the edits parked, as before.
+            if let Err(e) = self.scan_detach_pairs(db) {
+                ::log::warn!("sync: legacy detach scan failed: {e}");
+            }
+        }
         let events_applied = events_applied + self.retry_parked_notes(db)?;
         let covers_ingested = ingest_peer_covers(&self.shared_dir, db);
         if covers_ingested > 0 {
@@ -1047,6 +1057,32 @@ impl ReplayEngine {
             }
         }
         Ok(applied)
+    }
+
+    /// Prove kept notes from old-version deletes once edits wait on them.
+    fn scan_detach_pairs(&self, db: &Db) -> AppResult<()> {
+        use std::sync::atomic::Ordering;
+        let waiting: i64 = db.reader().query_row(
+            "SELECT count(*) FROM _parked_notes WHERE ready = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        if waiting <= self.detach_scan_waiting.load(Ordering::Relaxed) {
+            self.detach_scan_waiting.store(waiting, Ordering::Relaxed);
+            return Ok(());
+        }
+        let mut paths = vec![self.own_log.path().to_path_buf()];
+        paths.extend(
+            discover_peers(&self.shared_dir)?
+                .into_values()
+                .filter_map(|p| p.log_path),
+        );
+        let proved = repair::scan_detach_pairs(db, &paths)?;
+        if proved > 0 {
+            ::log::info!("sync: proved {proved} kept note(s) from old book deletes");
+        }
+        self.detach_scan_waiting.store(waiting, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Retry note edits parked behind an unknown origin policy once a
@@ -5701,6 +5737,55 @@ mod tests {
                 note_content(&env, "n1").as_deref(),
                 kept.then_some("kept offline")
             );
+        }
+    }
+
+    /// An old build that kept the notes left a detach pair in its log: the
+    /// detached upsert and the delete at one timestamp. That proves the note
+    /// ID, so the parked edit lands in the same tick. Without the note's
+    /// earlier in-book upsert the pair proves nothing and the edit waits.
+    #[test]
+    fn legacy_detach_pair_proves_a_kept_note_and_lands_its_parked_edit() {
+        for with_home in [true, false] {
+            let mut env = setup("dev-c");
+            env.engine = env.engine.with_repair();
+            let mut a = vec![ev(10, "dev-a", import("b1"))];
+            if with_home {
+                a.push(ev(12, "dev-a", note_event("n1", Some("b1"), "first")));
+            }
+            a.push(ev(20, "dev-a", note_event("n1", None, "first")));
+            // Same instant, so it needs its own (later) event id.
+            a.push(Event {
+                id: "01HYZX00000000000000000015".into(),
+                ..ev(20, "dev-a", EventBody::BookDelete { id: "b1".into() })
+            });
+            let b = [Event {
+                v: 19,
+                ..ev(
+                    30,
+                    "dev-b",
+                    preserve_event("n1", "b1", "kept offline", 25, "dev-b"),
+                )
+            }];
+            write_peer_log(&env.shared, "dev-a", &a);
+            write_peer_log(&env.shared, "dev-b", &b);
+            env.engine.tick(&env.db).unwrap();
+            if with_home {
+                assert_eq!(parked_notes(&env), []);
+                assert_eq!(note_content(&env, "n1").as_deref(), Some("kept offline"));
+                let proof: (Option<String>, bool) = env
+                    .conn()
+                    .query_row(
+                        "SELECT retained_from, legacy_proof FROM notes WHERE id='n1'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(proof, (Some("b1".into()), true));
+            } else {
+                assert_eq!(parked_notes(&env), [("n1".to_string(), false)]);
+                assert_eq!(note_content(&env, "n1").as_deref(), Some("first"));
+            }
         }
     }
 
