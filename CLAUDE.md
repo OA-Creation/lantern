@@ -8,44 +8,48 @@
 
 ## Working rules (from 2026-12-22)
 
-These replace earlier rules on models, PR size, threads and review wherever they disagree; maple's later words win. Releases, spending money, speaking publicly and deleting maple's files still need maple's confirmation.
+These replace earlier rules on models, PR size, threads and review wherever they disagree; maple's later words win. Releases, tags, spending money, speaking publicly, deleting maple's files and changing the UI design still need maple's confirmation.
 
 **Models.** Three tiers only: **Sonnet medium → Opus low → Opus high** (no Opus medium, Sonnet high, advisor or opusplan). Set model and effort explicitly whenever a thread or subagent starts.
 
 | Work | Model |
 | --- | --- |
-| Code with a clear goal, testable, ≤ ~600 lines | Sonnet medium |
+| Writing code (the default, and whenever unsure) | Opus low |
+| Small fix (≤ 200 lines) with the change already spelled out, adding tests, copy and explanatory text, moving code | Sonnet medium |
 | Code touching sync, migrations, backup/restore, deletion, credentials/privacy, concurrency/races, several modules, or a bug of unknown cause | Opus low |
 | New UI, mockups, spatial layout; planning, splitting work, coordination; ordinary PR review | Opus low |
 | High-risk PR review (see Review) | Opus high, in a separate thread |
 | Screenshot-vs-mockup checks, copy edits from comments, long docs and ledgers, repeated verification, driving a computer or web page | Sonnet medium |
 
-**Escalate** when a review still leaves must-fix items, or the same test fails after two fixes: stop, write down what was tried, and hand over to a new Opus low thread (never switch models inside a thread — the whole conversation is re-read at full price). If Opus low fails once, Opus high looks for the root cause. The same problem fixed a third time within 72 hours: stop patching, have an Opus low thread find the root cause, then fix it once.
+**Escalate.** Work written by Sonnet that fails one review goes straight to a new Opus low thread. Otherwise escalate when a review still leaves must-fix items, or the same test fails after two fixes: stop, write down what was tried, and hand over to a new Opus low thread (never switch models inside a thread — the whole conversation is re-read at full price). If Opus low fails once, Opus high looks for the root cause. The same problem fixed a third time within 72 hours: stop patching, have an Opus low thread find the root cause, then fix it once.
 
-**One topic, one PR** (replaces "one task, one PR"). A topic is something that is accepted and reverted together: one thread, one branch, one PR.
-- Size: 200–600 changed lines including tests (lock files, generated files and the i18n tables don't count). Expected past 800: split before starting.
-- Combine small fixes to the same page, module or cause, small follow-ups from one review, and the same kind of test fix — up to ~600 lines, never waiting more than half a day to fill up.
+**One topic, one PR** (replaces "one task, one PR"). A topic is something that is accepted and reverted together: one branch, one PR.
+- Size: 300–500 changed lines including tests when the PR is opened, at most 800 after review fixes (lock files, generated files and the i18n tables don't count). Won't fit: split before starting. Pure moves, deletions and docs-only changes have no line limit.
+- Under 300: combine with work on the same topic (small fixes to the same page, module or cause, follow-ups from one review, the same kind of test fix). If there is nothing to combine, open it alone: don't wait for filler and don't mix in unrelated changes.
 - Keep apart: high-risk and ordinary changes; what needs maple's decision and what does not; unrelated topics; pure moves and behaviour changes.
 - Topics that touch the same file run one after another, never in two threads at once. Don't stack PRs; if unavoidable, two levels at most.
 
 **Threads** (saves tokens, keeps the prompt cache):
 - Fix model and effort at the start; put rules and the task brief first and don't keep rewriting them.
 - Write, self-test, review and fix in one stretch, ideally within an hour; fixes go back to the same thread.
-- A thread idle for over an hour with more than ~70K tokens of conversation is not woken: start a new one with the brief, the PR link and the list of fixes. Reuse a finished thread for the next topic only when it touches the same files and the conversation is under ~80K.
+- Small changes may follow one another in the same thread, each with its own branch and PR.
+- A thread stopped for over an hour is not woken: start a new one with the brief, the PR link and the list of fixes.
 - **No repeated status checks.** After opening a PR, subscribe to its events and enable auto-merge, then end the turn. Waiting on Mac results works the same way.
 - Full logs go to a file; the conversation keeps only failures and totals. Search first, then read the parts you need.
 - Test and review everything locally, then push once. Don't merge `main` to catch up, only to resolve a real conflict.
 - A thread reports four things: result, PR, what is unverified, who needs to do what.
 
-**Review.** Every PR is reviewed, never by its author.
+**Review.** Every PR is reviewed, never by its author, by a freshly started reviewer that gets only the task brief and the diff.
 - Ordinary PR: the writing thread runs the read-only `reviewer` agent (`.claude/agents/reviewer.md`, Opus low). Save the task brief and `git diff origin/main...HEAD` as two temporary files and pass only their paths, no explanation of your own. Paste the result into the PR as it is.
 - High-risk PR — sync and sharing, database migrations, backup/restore, import/export, deletion, credentials/privacy, signing and releases, test thresholds or CI: the coordinator opens a separate Opus high review thread and reads the full diff before queueing.
 - At most one full review plus one review of the fixes. More than 5 must-fix items, or a failed second review: escalate as above.
 - Report only what breaks, loses data, leaks, or misses the brief — no style.
 - UI PRs: after self-testing, screenshot with a fixed window size, data, language and scheme (Playwright in the cloud), run the `ui-check` agent on the 2–3 most changed screens, fix, screenshot and check again, then send to review; put mockup, screenshots and the diff table in the PR. Animation, gestures, scrolling and focus need frame sequences, UI tests or a real device, not static screenshots.
-- On merge, leave one line in the PR: `model/effort | total lines | review rounds | must-fix count | threads | escalated?`
+- On merge, leave one line in the PR: `model/effort | total lines | review rounds | must-fix count | threads | escalated? | lines at opening | must-fix in first review?`
 
-**Lantern specifics.** Sync and database changes are written by Opus low and reviewed by Opus high. Only one thread edits `src/pages/Reader.tsx` at a time. New keys in `src/i18n/en.json` and `zh.json` go in at their alphabetical position. Keep total changes under 600 lines where possible. Mac work (builds, unit tests, simulators, VMs) goes through `mac-ci-turn`, once on a PR's final commit after review, not on every small commit.
+**Merging.** A PR that has passed its review and checks, doesn't change the UI design and releases nothing is merged directly (enable auto-merge) without asking maple. This includes sync changes, which still need the separate Opus high review and the Mac checks that cover them. If a permission check blocks the merge, don't work around it: report it to the coordinator.
+
+**Lantern specifics.** Sync and database changes are written by Opus low and reviewed by Opus high. Only one thread edits `src/pages/Reader.tsx` at a time. New keys in `src/i18n/en.json` and `zh.json` go in at their alphabetical position. Mac work (builds, unit tests, simulators, VMs) goes through `mac-ci-turn`, once on a PR's final commit after review, not on every small commit.
 
 ## Stack
 
