@@ -122,6 +122,11 @@ export default function SpeechSettings({
   }, [onSubPageChange, stack]);
   const [settings, setSettings] = useState(speechSettings);
   const [load, setLoad] = useState(speechSettingsLoad);
+  const [retrying, setRetrying] = useState(false);
+  const retry = () => {
+    setRetrying(true);
+    void ensureSpeechSettings({ mimoState: true }).finally(() => setRetrying(false));
+  };
   const [rate, setRate] = useState(() => speechSettings().rate);
   const [custom, setCustom] = useState(() => speechSettings().custom);
   const isMimo = settings.protocol === "mimo";
@@ -187,6 +192,9 @@ export default function SpeechSettings({
   useEffect(refreshCache, [refreshCache]);
 
   const persist = (values: Record<string, string>) => {
+    // Before stored values land a control only knows the default; saving it
+    // would overwrite what is stored.
+    if (speechSettingsLoad() !== "loaded") return;
     updateSpeechSettings(values)
       .then(() => showSavedToast())
       .catch((error) => {
@@ -327,11 +335,10 @@ export default function SpeechSettings({
     if (event.key === "Enter") event.currentTarget.blur();
   };
 
-  // After a failed read every control would show a default, and moving one
-  // would save that default over what is stored. (While the read is still in
-  // flight the fields already hold back their own writes.)
+  // After a failed read every control would show only a default. The notice
+  // stays (busy) through a retry until a read lands.
   if (load === "failed") {
-    return <SettingsLoadFailed busy={false} onRetry={() => void ensureSpeechSettings({ mimoState: true })} />;
+    return <SettingsLoadFailed busy={retrying} onRetry={retry} />;
   }
 
   if (customOpen) {

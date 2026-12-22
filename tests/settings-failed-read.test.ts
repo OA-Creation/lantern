@@ -246,12 +246,15 @@ test("the speech page shows no controls after a failed read, and retry shows the
     const before = document.querySelector('input[type="range"]');
     before?.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true }));
     const retry = Boolean(button("Retry"));
+    button("Retry")?.click();
+    await sleep(300);
+    const afterFailedRetry = { slider: Boolean(document.querySelector('input[type="range"]')), retry: Boolean(button("Retry")) };
     stored = { speech_rate: "1.3" };
     failing = false;
     button("Retry")?.click();
     await sleep(500);
     const slider = document.querySelector('input[type="range"]');
-    return { shownBefore: Boolean(before), retry, value: slider?.value ?? null, writes };
+    return { shownBefore: Boolean(before), retry, afterFailedRetry, value: slider?.value ?? null, writes };
   `);
-  assert.deepEqual(result, { shownBefore: false, retry: true, value: "1.3", writes: [] });
+  assert.deepEqual(result, { shownBefore: false, retry: true, afterFailedRetry: { slider: false, retry: true }, value: "1.3", writes: [] });
 });

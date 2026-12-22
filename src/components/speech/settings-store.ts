@@ -126,7 +126,6 @@ export function ensureSpeechSettings({ mimoState = false } = {}): Promise<void> 
     return loading.then(refreshMimoConsent);
   }
   watched ||= mimoState;
-  if (load === "failed") setLoad("pending");
   const attempt: Promise<void> = (async () => {
     const all = await getAllSettings();
     raw = all;
