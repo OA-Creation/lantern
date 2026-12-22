@@ -336,6 +336,16 @@ fn equal_clock_snapshot_sources_keep_both_editions_in_any_order() {
         assert_eq!(alternatives.len(), 2);
         assert!(alternatives.iter().any(|a| a.contains("b1-one")));
         assert!(alternatives.iter().any(|a| a.contains("b1-two")));
+        // Receiving either snapshot again changes nothing.
+        for snapshot in order {
+            let mut again = snapshot.clone();
+            again.id = ulid::Ulid::new().to_string();
+            receive(&mut db, &again);
+        }
+        assert_eq!(
+            state(&db),
+            ("conflicting".to_string(), alternatives.clone())
+        );
         seen.push(alternatives);
         deliver(&mut db, &source_event(30, "books/b1-three.epub", "33"));
         assert_eq!(state(&db).0, "complete");
@@ -359,6 +369,75 @@ fn equal_clock_snapshot_sources_keep_both_editions_in_any_order() {
     receive(&mut db, &mobi);
     assert_eq!(state(&db), ("complete".to_string(), Vec::new()));
     assert_eq!(source_path(&db), "books/b1-one.epub");
+
+    // A same-clock copy without a hash (a peer that has not hashed the book
+    // yet) is skipped and changes nothing.
+    let mut unhashed = two.clone();
+    unhashed.id = ulid::Ulid::new().to_string();
+    unhashed.state.books.get_mut("b1").unwrap().source_sha256 = None;
+    receive(&mut db, &unhashed);
+    assert_eq!(state(&db), ("complete".to_string(), Vec::new()));
+    assert_eq!(source_path(&db), "books/b1-one.epub");
+}
+
+/// The usual snapshot case: both peers share the same file at the same
+/// source clock. Receiving the peer's snapshot, once or again, never marks a
+/// conflict or records an alternative.
+#[test]
+fn equal_clock_snapshot_of_the_same_file_changes_nothing() {
+    use super::apply::dump_state_mode;
+
+    fn deliver(db: &mut Connection, event: &Event) {
+        let tx = db.transaction().unwrap();
+        merge::apply_event_mode(&tx, event, true).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let birth = ev(10, "dev-A", import("b1"));
+    let source = source_event(20, "books/b1-one.epub", "11");
+    let repair_v = crate::sync::compat::ReaderVersions::for_sync_repair(true).snapshot;
+    let mut sender = open_db();
+    deliver(&mut sender, &birth);
+    deliver(&mut sender, &source);
+    let snapshot = Snapshot {
+        v: repair_v,
+        writer_v: Some(repair_v),
+        state: dump_state_mode(&sender, true).unwrap(),
+        ..Snapshot::from_legacy_db(&sender, "dev-A").unwrap()
+    };
+    let snapshot: Snapshot =
+        serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let mut db = open_db();
+    deliver(&mut db, &birth);
+    deliver(&mut db, &source);
+    let before = dump_state_mode(&db, true).unwrap();
+    for round in 0..2 {
+        let mut copy = snapshot.clone();
+        if round == 1 {
+            copy.id = ulid::Ulid::new().to_string();
+        }
+        let tx = db.transaction().unwrap();
+        let ApplyStart::Rows(mut rows) = copy.begin_apply_mode(&tx, "dev-A", false, true).unwrap()
+        else {
+            panic!("expected a new snapshot")
+        };
+        assert!(rows.step(&tx, &mut ChunkBudget::unbounded()).unwrap());
+        rows.finish(&tx).unwrap();
+        tx.commit().unwrap();
+        let quality: String = db
+            .query_row("SELECT source_quality FROM books WHERE id='b1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(quality, "complete");
+        let conflicts: i64 = db
+            .query_row("SELECT count(*) FROM _sync_repair_conflicts", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(conflicts, 0);
+        assert_eq!(dump_state_mode(&db, true).unwrap().books, before.books);
+    }
 }
 
 #[test]

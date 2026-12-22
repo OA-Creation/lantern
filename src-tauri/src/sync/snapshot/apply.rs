@@ -1161,15 +1161,19 @@ pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow, repair: bool)
     }
     for (field, clock) in &r.field_clocks {
         let wins = book_fields::wins(tx, id, field, clock.updated_at, &clock.updated_by_device)?;
-        // A source at exactly the current clock comes from a historical split
-        // library (as in `merge::apply_book_source`): offer it only as
-        // complete evidence, so it can finish a provisional row or keep both
-        // editions as a recoverable conflict, but never resolve one.
-        let equal_source = !wins
-            && repair
-            && field == "source"
-            && crate::sync::merge::book_source::load(tx, id)?
-                .is_some_and(|seen| seen.clock == *clock);
+        // A source at exactly the current clock (as in
+        // `merge::apply_book_source`) is offered only as complete evidence: it
+        // can finish a provisional row or keep both editions as a recoverable
+        // conflict, but never resolve one. In snapshots this is the usual
+        // case, not only split libraries: every shared book carries the clock
+        // both peers already hold.
+        let seen = match !wins && repair && field == "source" {
+            true => {
+                crate::sync::merge::book_source::load(tx, id)?.filter(|seen| seen.clock == *clock)
+            }
+            false => None,
+        };
+        let equal_source = seen.is_some();
         if !wins && !equal_source {
             continue;
         }
@@ -1188,11 +1192,20 @@ pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow, repair: bool)
                     conversion_version: r.conversion_version,
                 };
                 use crate::sync::merge::book_source::{apply, Evidence};
-                if equal_source {
-                    // Same-clock evidence the source rules refuse (another
-                    // format, no hash) is left out on its own: refused, the
-                    // whole snapshot would retry on every tick, and it could
-                    // never win this clock anyway.
+                if let Some(seen) = &seen {
+                    // A copy without a hash (a peer that has not hashed an old
+                    // book yet) carries nothing to complete or compare: skip
+                    // it quietly. Another format can never replace this one.
+                    if source.source_sha256.is_none() {
+                        continue;
+                    }
+                    if source.source_format != seen.source.source_format {
+                        ::log::warn!("sync: ignoring an incompatible same-clock source for {id}");
+                        continue;
+                    }
+                    // Anything else the source rules refuse is left out on
+                    // its own: refused, the whole snapshot would retry on
+                    // every tick, and it could never win this clock anyway.
                     tx.execute_batch("SAVEPOINT equal_source")?;
                     match apply(tx, id, clock, Evidence::Complete(source)) {
                         Ok(_) => tx.execute_batch("RELEASE equal_source")?,
