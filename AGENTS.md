@@ -11,11 +11,11 @@ Find the row for your change and read those docs before writing code. You do not
 | Anything: where does it live? | [`docs/arch/map.md`](docs/arch/map.md) | `npm run check:docs` (the map covers every directory) |
 | How the parts fit (runtime, data model, sync, AI) | [`docs/arch/overview.md`](docs/arch/overview.md) | — |
 | Anything a reader sees: a new screen, dialog, menu, button, a new style | [`docs/design/ui.md`](docs/design/ui.md) (tokens, shared components, same kind same look, and «a style the spec does not cover»: ask maple with pictures first) | `npm run check:design` |
-| Colours, light and dark | [`docs/design/ui.md`](docs/design/ui.md#colour); CLAUDE.md "Light and dark are scopes"; [`docs/impls/color-scheme-scope.md`](docs/impls/color-scheme-scope.md) | `npm run check:design`; `scripts/check-color-scheme.mjs`; `npm run smoke:ci` (contrast) |
-| Font sizes | CLAUDE.md "Font sizes"; [`docs/impls/type-scale.md`](docs/impls/type-scale.md); [`docs/design/ui.md`](docs/design/ui.md#type) | `scripts/check-type-scale.mjs` |
+| Colours, light and dark | [`docs/design/ui.md`](docs/design/ui.md#colour); [`.claude/rules/ui.md`](.claude/rules/ui.md) "Light and dark are scopes"; [`docs/impls/color-scheme-scope.md`](docs/impls/color-scheme-scope.md) | `npm run check:design`; `scripts/check-color-scheme.mjs`; `npm run smoke:ci` (contrast) |
+| Font sizes | [`.claude/rules/ui.md`](.claude/rules/ui.md) "Font sizes"; [`docs/impls/type-scale.md`](docs/impls/type-scale.md); [`docs/design/ui.md`](docs/design/ui.md#type) | `scripts/check-type-scale.mjs` |
 | Radius, shadows, spacing, menus, dialogs, page headers | [`docs/design/ui.md`](docs/design/ui.md) | `npm run check:design` |
 | Motion: entrances, exits, selection, page changes | [`docs/design/motion.md`](docs/design/motion.md) | `npm run check:design` |
-| Settings screens | CLAUDE.md "Settings rows"; [`docs/impls/settings-redesign.md`](docs/impls/settings-redesign.md) | `scripts/check-settings-selection.mjs`; `npm run smoke:ci` (hint overflow) |
+| Settings screens | [`.claude/rules/ui.md`](.claude/rules/ui.md) "Settings rows"; [`docs/impls/settings-redesign.md`](docs/impls/settings-redesign.md) | `scripts/check-settings-selection.mjs`; `npm run smoke:ci` (hint overflow) |
 | Icons | `src/components/icons.ts` | ESLint (`no-restricted-imports`) |
 | User-facing text, names of things | [`docs/design/copy.md`](docs/design/copy.md); "Engineering Conventions" below | `npm run check:design`; `tests/i18n-keys.test.ts` |
 | Code that differs by OS | "Platform differences" below; `src/services/platform.ts`; `src-tauri/src/platform/mod.rs` | ESLint; `scripts/check-platform-cfg.mjs` |

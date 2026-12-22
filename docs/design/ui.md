@@ -372,7 +372,7 @@ hand-made filled button, switch or native `<select>` outside them.
 <!-- /map -->
 
 Outside `ui/`: `PageHeader.tsx` (a page's title row), `settings/SettingsRow.tsx`
-(every settings row; rules S1 to S5 in `CLAUDE.md`), `settings/ConfirmDialog.tsx`
+(every settings row; rules S1 to S5 in `.claude/rules/ui.md`), `settings/ConfirmDialog.tsx`
 (a yes/no question on the `sm` dialog), `presence.tsx` (layers that leave with
 an animation), `use-modal-keys.ts` (focus, Tab and Escape in a modal layer),
 `layer-stack.ts` (which open layer the keyboard belongs to), `icons.ts` (every

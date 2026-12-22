@@ -79,7 +79,7 @@ file.
 
 ## Settings hints
 
-Rule S2 in `CLAUDE.md`: a hint is one line in every language (on the desktop
+Rule S2 in `.claude/rules/ui.md`: a hint is one line in every language (on the desktop
 about 36 Chinese or 75 Latin characters), sits under the title and control, and
 has no full stop. Skip it when the title already says it. `npm run smoke:ci`
 fails a hint that wraps.
