@@ -26,6 +26,8 @@ let configured = false;
 let revision = 0;
 let current: SpeechSettings = DEFAULT_SPEECH_SETTINGS;
 let loading: Promise<void> | null = null;
+/** True once the first settings read has landed (or failed); until then the engine is unknown. */
+let loaded = false;
 /** The settings page shows MiMo's consent and key state even when unselected. */
 let watched = false;
 let reading: Promise<void> | null = null;
@@ -80,9 +82,14 @@ function refreshMimoConsent(): Promise<void> {
   return read;
 }
 
-/** The MiMo state read in flight, which playback waits for; null when settled. */
+/**
+ * What playback waits for before choosing an engine: the window's first
+ * settings read, then any MiMo state read in flight. Null when settled, so a
+ * press during startup never falls back to the system voice by mistake.
+ */
 export function speechSettingsPending(): Promise<void> | null {
-  return reading && reading.then(() => speechSettingsPending() ?? undefined);
+  const waiting = !loaded && loading ? loading : reading;
+  return waiting && waiting.then(() => speechSettingsPending() ?? undefined);
 }
 
 // A settings broadcast can prompt a reread, but can never grant consent.
@@ -138,12 +145,15 @@ export function ensureSpeechSettings({ mimoState = false } = {}): Promise<void> 
   // A failed read clears `loading` so the next call reads again instead of
   // leaving every control on defaults for the life of the window.
   loading = attempt.then(
-    () => {
-      if (watched || mimoSelected()) return refreshMimoConsent();
+    async () => {
+      if (watched || mimoSelected()) await refreshMimoConsent();
+      loaded = true;
     },
     (error) => {
       console.error("Failed to load speech settings:", error);
-      if (load !== "loaded") {
+      if (load === "loaded") {
+        loaded = true;
+      } else {
         loading = null;
         setLoad("failed");
       }
