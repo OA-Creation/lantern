@@ -312,7 +312,7 @@ export default function SpeechSettings({
                 value={custom.baseUrl}
                 placeholder="https://api.example.com/v1"
                 onChange={(event) => setCustom((current) => ({ ...current, baseUrl: event.target.value }))}
-                onBlur={() => persist({ [SPEECH_CUSTOM_BASE_URL_KEY]: custom.baseUrl.trim() })}
+                onBlur={() => { if (custom.baseUrl.trim() !== settings.custom.baseUrl) persist({ [SPEECH_CUSTOM_BASE_URL_KEY]: custom.baseUrl.trim() }); }}
                 onKeyDown={commitOnEnter}
               />
             )}
@@ -332,7 +332,7 @@ export default function SpeechSettings({
                       : []
                   }
                   onChange={(model) => setCustom((current) => ({ ...current, model }))}
-                  onCommit={(model) => persist({ [SPEECH_CUSTOM_MODEL_KEY]: model.trim() })}
+                  onCommit={(model) => { if (model.trim() !== settings.custom.model) persist({ [SPEECH_CUSTOM_MODEL_KEY]: model.trim() }); }}
                   onRefresh={() => void fetchModels()}
                   refreshing={loadingModels}
                   refreshLabel={t("settings.speech.custom.fetchModels")}
@@ -397,7 +397,7 @@ export default function SpeechSettings({
                   placeholder="nova"
                   groups={voiceGroups}
                   onChange={(value) => setCustom((current) => ({ ...current, voiceUs: value }))}
-                  onCommit={(value) => persist({ [SPEECH_CUSTOM_VOICE_US_KEY]: value.trim() })}
+                  onCommit={(value) => { if (value.trim() !== settings.custom.voiceUs) persist({ [SPEECH_CUSTOM_VOICE_US_KEY]: value.trim() }); }}
                 />
               </div>
             )}
@@ -413,7 +413,7 @@ export default function SpeechSettings({
                   placeholder={custom.voiceUs || "alloy"}
                   groups={voiceGroups}
                   onChange={(value) => setCustom((current) => ({ ...current, voiceUk: value }))}
-                  onCommit={(value) => persist({ [SPEECH_CUSTOM_VOICE_UK_KEY]: value.trim() })}
+                  onCommit={(value) => { if (value.trim() !== settings.custom.voiceUk) persist({ [SPEECH_CUSTOM_VOICE_UK_KEY]: value.trim() }); }}
                 />
               </div>
             )}
