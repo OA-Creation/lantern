@@ -1973,7 +1973,14 @@ fn lantern_effort(level: &str) -> String {
 ///   OpenRouter's level names; `null` means no allowlist, so nothing is
 ///   stored. https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties
 ///
-/// OpenAI, DeepSeek, Ollama and LM Studio list no levels (checked 12-07).
+/// - DeepSeek: `effort.supported_levels` (`none` is left out of the list but
+///   turns thinking off). https://api-docs.deepseek.com/api/list-models
+///
+/// Ollama states levels per model in `/api/show` `thinking.values`
+/// (`probe_ollama_capabilities`). LM Studio states them in its own
+/// `/api/v1/models` (`capabilities.reasoning.allowed_options`), which Lantern
+/// does not read yet; its OpenAI-shaped `/v1/models` has none. OpenAI's list
+/// has none either (checked 12-22).
 #[cfg(test)]
 fn effort_reports(provider: &str, value: &serde_json::Value) -> Vec<(String, Vec<String>, bool)> {
     effort_reports_for(provider, None, value)
@@ -1990,6 +1997,10 @@ fn effort_reports_for(
     let Some(items) = value.get("data").and_then(serde_json::Value::as_array) else {
         return crate::ai::reasoning::gemini_native_effort_reports(base_url, value);
     };
+    let is_deepseek = provider == "deepseek"
+        || base_url
+            .map(|url| crate::ai::reasoning::base_url_host(Some(url)))
+            .is_some_and(|host| host == "deepseek.com" || host.ends_with(".deepseek.com"));
     let mut reports = Vec::new();
     for item in items.iter().take(2_000) {
         let Some(id) = item
@@ -2022,6 +2033,35 @@ fn effort_reports_for(
                 }
             }
             reports.push((id.to_string(), options, supported));
+        } else if let Some(levels) = item
+            .pointer("/effort/supported_levels")
+            .and_then(serde_json::Value::as_array)
+            .filter(|_| is_deepseek)
+        {
+            // DeepSeek leaves `none` out of the list; it turns thinking off.
+            let mut options = vec!["none".to_string()];
+            for level in levels.iter().filter_map(serde_json::Value::as_str) {
+                let level = level.trim().to_ascii_lowercase();
+                if level.is_empty()
+                    || level.len() > 32
+                    || !level
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    continue;
+                }
+                let level = lantern_effort(&level);
+                if !options.contains(&level) {
+                    options.push(level);
+                }
+            }
+            options.sort_by_key(|level| {
+                ["none", "minimal", "low", "medium", "high", "x-high", "max"]
+                    .iter()
+                    .position(|known| known == level)
+                    .unwrap_or(usize::MAX)
+            });
+            reports.push((id.to_string(), options, true));
         } else if let Some(levels) = item
             .get("reasoning")
             .and_then(|value| value.get("supported_efforts"))
@@ -6711,6 +6751,25 @@ mod tests {
         );
         let openai = serde_json::json!({"data": [{"id": "gpt-5", "object": "model", "created": 1, "owned_by": "openai"}]});
         assert!(effort_reports("openai", &openai).is_empty());
+    }
+
+    #[test]
+    fn deepseek_model_list_states_levels() {
+        let list = serde_json::json!({"object": "list", "data": [
+            {"id": "deepseek-v4-flash", "object": "model", "owned_by": "deepseek",
+             "effort": {"supported_levels": ["max", "high", "low"], "default_level": "high"}},
+            {"id": "deepseek-chat", "object": "model", "owned_by": "deepseek"}
+        ]});
+        assert_eq!(
+            effort_reports("deepseek", &list),
+            vec![(
+                "deepseek-v4-flash".to_string(),
+                vec!["none".to_string(), "low".into(), "high".into(), "max".into()],
+                true
+            )]
+        );
+        // Another service's `effort` field is not read as DeepSeek's.
+        assert!(effort_reports("custom", &list).is_empty());
     }
 
     #[test]

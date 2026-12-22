@@ -5,7 +5,8 @@
 //! 1. **Service metadata (Level 1)**: native capabilities reported by the
 //!    endpoint's model list or model-info API (Anthropic `capabilities.effort`,
 //!    OpenRouter / LiteLLM `reasoning.supported_efforts` & `supported_parameters`,
-//!    Gemini native `thinking`, Ollama `/api/show` `capabilities`).
+//!    Gemini native `thinking`, DeepSeek `effort.supported_levels`, Ollama
+//!    `/api/show` `thinking.values` / `capabilities`).
 //! 2. **Offline catalog (Level 2)**: zero-network classification by
 //!    `(provider, base_url_host, normalized_model_id)` into `NonReasoning`,
 //!    `Hybrid`, `PureReasoning`, `FixedReasoning`, or `Unknown`.
@@ -512,6 +513,13 @@ pub fn compat_reasoning_dialect(
     CompatReasoningDialect::OpenAiEffort
 }
 
+/// Ollama models whose `think` takes level names rather than a boolean.
+/// https://docs.ollama.com/capabilities/thinking
+fn ollama_names_think_levels(model: &str) -> bool {
+    let norm = normalize_model_id(model);
+    norm == "gpt-oss" || norm.starts_with("gpt-oss-") || norm.starts_with("gpt-oss:")
+}
+
 /// Apply reasoning parameters onto an OpenAI-compatible chat-completions JSON body.
 /// Returns `true` if any reasoning field was injected.
 pub fn apply_openai_compat_reasoning(
@@ -526,7 +534,15 @@ pub fn apply_openai_compat_reasoning(
     };
     match compat_reasoning_dialect(provider, base_url, model) {
         CompatReasoningDialect::OllamaThink => {
-            body["think"] = json!(effort != "none");
+            // `think` takes a boolean, or one of the level names a model lists
+            // in `/api/show`. Only gpt-oss is known to name levels; any other
+            // model may take booleans only (and a level saved before this
+            // build could be anything), so it keeps getting `true`.
+            body["think"] = match effort {
+                "none" => json!(false),
+                "low" | "medium" | "high" if ollama_names_think_levels(model) => json!(effort),
+                _ => json!(true),
+            };
             true
         }
         CompatReasoningDialect::DashScope => {
@@ -827,12 +843,49 @@ pub(crate) fn gemini_native_effort_reports(
     reports
 }
 
-/// Parse Ollama `/api/show` JSON (`{ "capabilities": ["completion", "thinking"] }`).
-/// Returns `Some((options, supported))` when `capabilities` is an array.
+/// Parse Ollama `/api/show` JSON. Newer Ollama names what `think` takes in
+/// `thinking.values` (`false` / `true`, or the model's own level names such
+/// as gpt-oss's `low` / `medium` / `high`); older ones only list `"thinking"`
+/// in `capabilities`. Returns `Some((options, supported))` when either is there.
+/// https://docs.ollama.com/api-reference/show-model-details
 pub(crate) fn parse_ollama_show_capabilities(
     model: &str,
     value: &serde_json::Value,
 ) -> Option<(Vec<String>, bool)> {
+    if let Some(values) = value
+        .pointer("/thinking/values")
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut options = Vec::new();
+        if values.iter().any(|v| v.as_bool() == Some(false)) {
+            options.push("none".to_string());
+        }
+        let mut levels: Vec<String> = values
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(|level| level.trim().to_ascii_lowercase())
+            .filter(|level| {
+                !level.is_empty()
+                    && level.len() <= 32
+                    && level
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && !matches!(level.as_str(), "none" | "enabled" | "default")
+            })
+            .take(12)
+            .collect();
+        levels.dedup();
+        if levels.is_empty() && !options.is_empty() && values.iter().any(|v| v.as_bool() == Some(true)) {
+            levels.push("enabled".to_string());
+        }
+        if levels.is_empty() {
+            // `[false]` alone: the model does not think. `[true]` alone: it
+            // always thinks and has nothing to choose.
+            return Some((Vec::new(), false));
+        }
+        options.extend(levels);
+        return Some((options, true));
+    }
     let caps = value.get("capabilities")?.as_array()?;
     let has_thinking = caps
         .iter()
@@ -1259,6 +1312,13 @@ mod tests {
         let mut ollama_on = json!({ "model": "qwen3:8b" });
         apply_openai_compat_reasoning(&mut ollama_on, "ollama", "http://localhost:11434", "qwen3:8b", Some("enabled"));
         assert_eq!(ollama_on["think"], true);
+        let mut ollama_level = json!({ "model": "gpt-oss:20b" });
+        apply_openai_compat_reasoning(&mut ollama_level, "ollama", "http://localhost:11434", "gpt-oss:20b", Some("high"));
+        assert_eq!(ollama_level["think"], "high");
+        // A boolean-only model keeps `true` for any level, saved or offered.
+        let mut ollama_bool = json!({ "model": "qwen3:8b" });
+        apply_openai_compat_reasoning(&mut ollama_bool, "ollama", "http://localhost:11434", "qwen3:8b", Some("high"));
+        assert_eq!(ollama_bool["think"], true);
 
         // Default injects nothing
         let mut def = json!({ "model": "o3" });
@@ -1357,6 +1417,29 @@ mod tests {
         let show_no = json!({ "capabilities": ["completion", "tools"] });
         assert_eq!(
             parse_ollama_show_capabilities("llama3.2:latest", &show_no),
+            Some((Vec::new(), false))
+        );
+
+        // Newer Ollama: `thinking.values` names what `think` takes.
+        let toggle = json!({
+            "capabilities": ["completion", "thinking"],
+            "thinking": { "values": [false, true], "default": true }
+        });
+        assert_eq!(
+            parse_ollama_show_capabilities("gemma4:latest", &toggle),
+            Some((vec_strings(&["none", "enabled"]), true))
+        );
+        let levels = json!({
+            "capabilities": ["completion", "thinking"],
+            "thinking": { "values": ["low", "medium", "high"], "default": "medium" }
+        });
+        assert_eq!(
+            parse_ollama_show_capabilities("gpt-oss:20b", &levels),
+            Some((vec_strings(&["low", "medium", "high"]), true))
+        );
+        let off_only = json!({ "capabilities": ["completion"], "thinking": { "values": [false] } });
+        assert_eq!(
+            parse_ollama_show_capabilities("llama3.2:latest", &off_only),
             Some((Vec::new(), false))
         );
     }
