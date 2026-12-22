@@ -4469,7 +4469,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               </div>
             ) : null}
             {!bookReady && (
-              <div role="status" className="absolute inset-0 z-20 bg-bg-surface flex items-center justify-center">
+              <div role="status" aria-busy="true" className="absolute inset-0 z-20 bg-bg-surface flex items-center justify-center">
                 <div className="flex flex-col items-center gap-3">
                   <Spinner size="lg" className="text-text-muted" />
                   <LoadingNote className="text-callout text-text-muted">
