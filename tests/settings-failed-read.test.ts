@@ -219,6 +219,24 @@ test("making a meaning the main one does not drop the other words' choices after
   assert.deepEqual(result, { offered: true, writes: [] });
 });
 
+test("the search model page offers no form to test after its own read fails", async (t) => {
+  const result = await run(t, 'import EmbeddingSettings from "./src/components/settings/EmbeddingSettings";', `
+    let probes = 0;
+    Object.defineProperty(answers, "ai_embedding_probe", { enumerable: true, get: () => { probes += 1; return { ok: true }; } });
+    answers.ai_vector_retrieval_status = { available: false, reason: "requires_compatible_provider" };
+    render(<EmbeddingSettings />);
+    await sleep(500);
+    const before = { inputs: document.querySelectorAll("input").length, probes, writes: [...writes] };
+    stored = { ai_embedding_endpoint: "http://stored.example/v1/embeddings" };
+    failing = false;
+    button(en["common.retry"]).click();
+    await sleep(500);
+    const shown = [...document.querySelectorAll("input")].some((i) => i.value === stored.ai_embedding_endpoint);
+    return { before, shown };
+  `);
+  assert.deepEqual(result, { before: { inputs: 0, probes: 0, writes: [] }, shown: true });
+});
+
 test("tabbing across the speech rate slider after a failed read saves no default", async (t) => {
   const result = await run(t, 'import SpeechSettings from "./src/components/settings/SpeechSettings";', `
     answers.speech_voice_options = { options: [] };

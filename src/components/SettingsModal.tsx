@@ -80,8 +80,7 @@ import {
 } from "./phone-swipe-engine";
 import { runCompositorSpring, type CompositorSpring, type SpringTrack } from "./compositor-spring";
 import Block from "./ui/Block";
-import Button from "./ui/Button";
-import { SettingsNotice } from "./settings/SettingsRow";
+import SettingsLoadFailed from "./settings/SettingsLoadFailed";
 
 export type { SettingsSection } from "./settings-destination";
 
@@ -1731,18 +1730,7 @@ export default function SettingsModal({
     // Until the stored settings are read, a row could only show a default as if
     // it were the reader's choice, and −/+ would step from it and save.
     if (!loaded && section !== "advanced" && section !== "about") {
-      return failed ? (
-        <SettingsNotice
-          tone="danger"
-          action={(
-            <Button variant="secondary" size="sm" disabled={loading} onClick={() => void refresh()}>
-              {t("common.retry")}
-            </Button>
-          )}
-        >
-          {t("settings.loadFailed")}
-        </SettingsNotice>
-      ) : null;
+      return failed ? <SettingsLoadFailed busy={loading} onRetry={() => void refresh()} /> : null;
     }
     switch (section) {
       case "general": return <GeneralSettings {...settingsProps} />;
