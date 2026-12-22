@@ -5269,6 +5269,757 @@ mod tests {
     }
 
     #[test]
+    fn audit_b08_definition_and_review_converge_after_snapshots() {
+        use crate::commands::vocab::{
+            add_vocab_word_inner, record_vocab_review_inner, set_definition, VocabReviewRating,
+        };
+
+        let mut a = setup("dev-a");
+        a.engine = a.engine.with_repair();
+        let log = Arc::new(
+            EventLog::open(a.engine.own_log.path(), "dev-a", false)
+                .unwrap()
+                .with_repair(),
+        );
+        a.engine.own_log = log;
+        let mut b = device_on(&a.shared, a._dir.path(), "dev-b");
+        b.engine = b.engine.with_repair();
+        let log = Arc::new(
+            EventLog::open(b.engine.own_log.path(), "dev-b", false)
+                .unwrap()
+                .with_repair(),
+        );
+        b.engine.own_log = log;
+        let wa = queued_writer("dev-a").with_repair();
+        let wb = queued_writer("dev-b").with_repair();
+        let word = add_vocab_word_inner(
+            None,
+            "word",
+            "old",
+            None,
+            None,
+            None,
+            None,
+            Some("quiz".into()),
+            None,
+            &a.db,
+            &wa,
+        )
+        .unwrap();
+        flush_outbox_for_repair(&a.db, &a.engine.own_log).unwrap();
+        b.engine.tick(&b.db).unwrap();
+        assert!(set_definition(&a.db, &wa, &word.id, "revised").unwrap());
+        let changed = synced_state(&a).vocab_words[&word.id].updated_at;
+        set_clock_floor(&b.db, changed);
+        let review =
+            record_vocab_review_inner(&word.id, VocabReviewRating::Good, &b.db, &wb).unwrap();
+        assert!(review.updated_at > changed);
+        a.engine.tick(&a.db).unwrap();
+        b.engine.tick(&b.db).unwrap();
+        a.engine.tick(&a.db).unwrap();
+
+        for db in [&a.db, &b.db] {
+            let state = Snapshot::repair_dump(&db.reader(), "audit").state;
+            assert_eq!(state.vocab_words[&word.id].definition, "revised");
+            assert_eq!(state.vocab_words[&word.id].review_count, 1);
+        }
+
+        // Each sentinel is visible only through its peer's snapshot.
+        for (engine, db, sentinel) in [
+            (&a.engine, &a.db, "sentinel-a"),
+            (&b.engine, &b.db, "sentinel-b"),
+        ] {
+            let mut event = ev(review.updated_at + 1, &engine.self_device, import(sentinel));
+            event.v = crate::sync::compat::ReaderVersions::for_sync_repair(true).event;
+            {
+                let conn = db.conn.lock().unwrap();
+                let tx = conn.unchecked_transaction().unwrap();
+                crate::sync::merge::apply_event_mode(&tx, &event, true).unwrap();
+                tx.commit().unwrap();
+            }
+            let snapshot = Snapshot::repair_dump(&db.reader(), &engine.self_device);
+            let path = a
+                .shared
+                .join("logs")
+                .join(format!("{}.snapshot.json", engine.self_device));
+            fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        }
+        a.engine.tick(&a.db).unwrap();
+        b.engine.tick(&b.db).unwrap();
+        let rows = [&a.db, &b.db].map(|db| {
+            let state = Snapshot::repair_dump(&db.reader(), "audit").state;
+            assert!(state.books.contains_key("sentinel-a"));
+            assert!(state.books.contains_key("sentinel-b"));
+            let row = &state.vocab_words[&word.id];
+            assert_eq!(row.definition, "revised");
+            let clocks = row.field_clocks.as_ref().unwrap();
+            assert_eq!(clocks.len(), crate::sync::merge::vocab_fields::GROUPS.len());
+            for group in crate::sync::merge::vocab_fields::GROUPS {
+                assert!(clocks.contains_key(group), "missing {group} clock");
+            }
+            assert_eq!(
+                (
+                    row.review_count,
+                    row.updated_at,
+                    row.updated_by_device.as_str()
+                ),
+                (1, review.updated_at, "dev-b")
+            );
+            assert_eq!(state.vocab_review_log.len(), 1);
+            let history = state.vocab_review_log.values().next().unwrap();
+            assert_eq!(history.vocab_word_id, word.id);
+            assert_eq!(history.reviewed_at, review.updated_at);
+            assert_eq!(history.updated_by_device, "dev-b");
+            (row.clone(), state.vocab_review_log)
+        });
+        assert_eq!(rows[0], rows[1]);
+    }
+
+    #[test]
+    fn legacy_snapshot_skips_out_of_range_unknown_vocab_json() {
+        let env = setup("dev-a");
+        let path = env._dir.path().join("v14.json");
+        let peer = env._dir.path().join("peer.json");
+        let mut snapshot = Snapshot::repair_dump(&env.db.reader(), "dev-a");
+        let mut wire = serde_json::to_value(&snapshot).unwrap();
+        wire["v"] = serde_json::json!(14);
+        wire["state"]["vocab_words"] = serde_json::json!({
+            "v1": {
+                "word":"x", "definition":"y", "context_sentence":null, "cfi":null,
+                "mastery":"learning", "review_count":0, "next_review_at":null,
+                "review_interval_days":0, "last_reviewed_at":null,
+                "last_review_rating":null, "fsrs_stability":null,
+                "fsrs_difficulty":null, "fsrs_version":1, "list_status":"confirmed",
+                "card_snapshot":null, "source":"import", "source_label":null,
+                "confirmed_at":1, "created_at":1, "updated_at":1,
+                "updated_by_device":"dev-a", "future":0
+            }
+        });
+        let encoded = serde_json::to_string(&wire)
+            .unwrap()
+            .replace(r#""future":0"#, r#""field_clocks":1e400"#);
+        fs::write(&path, encoded).unwrap();
+        snapshot = Snapshot::read_from(&path).unwrap();
+        snapshot.write_import_atomic(&peer, "dev-b").unwrap();
+        assert!(!fs::read_to_string(&peer).unwrap().contains("field_clocks"));
+        let conn = env.db.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(snapshot.begin_apply_mode(&tx, "dev-a", true, false).is_ok());
+        assert!(snapshot.begin_apply_mode(&tx, "dev-a", true, true).is_err());
+        snapshot.v = 15;
+        assert!(snapshot.begin_apply_mode(&tx, "dev-a", true, true).is_err());
+        Snapshot::read_from(&peer)
+            .unwrap()
+            .apply_peer(&tx, "dev-a")
+            .unwrap();
+        assert_eq!(
+            tx.query_row(
+                "SELECT definition FROM vocab_words WHERE id='v1'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "y"
+        );
+    }
+
+    mod p12_review {
+        use super::*;
+        use crate::commands::vocab::*;
+        use crate::sync::writer::SyncWriter;
+
+        fn pair() -> (Env, Device, SyncWriter) {
+            let mut a = setup("dev-z");
+            let mut b = device_on(&a.shared, a._dir.path(), "dev-a");
+            a.engine = a.engine.with_repair();
+            b.engine = b.engine.with_repair();
+            for engine in [&mut a.engine, &mut b.engine] {
+                engine.own_log = Arc::new(
+                    EventLog::open(engine.own_log.path(), &engine.self_device, false)
+                        .unwrap()
+                        .with_repair(),
+                );
+            }
+            push_outbox_row(&a, 1000, &import("book"));
+            a.engine.tick(&a.db).unwrap();
+            b.engine.tick(&b.db).unwrap();
+            (a, b, queued_writer("dev-z").with_repair())
+        }
+
+        fn publish(a: &Env, b: &Device) {
+            flush_outbox_for_repair(&a.db, &a.engine.own_log).unwrap();
+            b.engine.tick(&b.db).unwrap();
+        }
+
+        fn add(db: &Db, w: &SyncWriter) -> VocabWord {
+            add_vocab_word_inner(
+                Some("book"),
+                "word",
+                "old",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                db,
+                w,
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn rereview_mcp_good_before_schema_102() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("library.db");
+            Db::run_migrations_up_to(&rusqlite::Connection::open(&path).unwrap(), 101).unwrap();
+            let db = Db::open_readwrite(&path).unwrap();
+            let w = queued_writer("dev-z");
+            let id = repair_quiz_word(&db, &w);
+            let word = record_vocab_review_inner(&id, VocabReviewRating::Good, &db, &w).unwrap();
+            assert_eq!(word.review_count, 1);
+            let log = EventLog::open(&dir.path().join("dev-z.jsonl"), "dev-z", false).unwrap();
+            assert_eq!(flush_outbox(&db, &log).unwrap(), 3);
+        }
+
+        fn disabled_after_clear(defer: bool) {
+            let (a, b, w) = pair();
+            let id = repair_quiz_word(&a.db, &w);
+            w.with_tx_now(&a.db, |tx, now, events| {
+                set_auto_mastery(
+                    tx, events, &id, "new", "familiar", "reason", "{}", now, "dev-z",
+                )
+            })
+            .unwrap();
+            publish(&a, &b);
+            crate::commands::coverage::clear_vocab_profile_mode(
+                &a.db,
+                "dev-z",
+                crate::time::now_ms(),
+                |_, _| {},
+                true,
+            )
+            .unwrap();
+            let w = queued_writer("dev-z");
+            if defer {
+                w.with_tx_now(&a.db, |tx, now, events| {
+                    defer_vocab_review_from_reading(
+                        tx,
+                        events,
+                        &id,
+                        ReadingSrsUpdate {
+                            next_review_at: now + 86400000,
+                            review_interval_days: 1,
+                            fsrs_stability: Some(1.0),
+                        },
+                        "reason",
+                        "{}",
+                        now,
+                        &w,
+                    )
+                })
+                .unwrap();
+            } else {
+                record_vocab_review_inner(&id, VocabReviewRating::Good, &a.db, &w).unwrap();
+            }
+            let bodies: Vec<EventBody> = read_outbox(&a.db.reader(), 10)
+                .unwrap()
+                .into_iter()
+                .map(|row| serde_json::from_str(&row.body_json).unwrap())
+                .collect();
+            assert!(bodies
+                .iter()
+                .any(|body| matches!(body, EventBody::VocabMasterySet {
+                mastery, mastery_source, mastery_reason: None, ..
+            } if mastery == "new" && mastery_source == "manual")));
+            let state = snapshot::dump_state(&a.db.reader()).unwrap();
+            let row = &state.vocab_words[&id];
+            assert_eq!((&*row.mastery, &*row.mastery_source), ("new", "manual"));
+            assert!(row.mastery_reason.is_none());
+        }
+
+        #[test]
+        fn rereview_disabled_good_ignores_shadow() {
+            disabled_after_clear(false);
+        }
+
+        #[test]
+        fn rereview_disabled_deferral_ignores_shadow() {
+            disabled_after_clear(true);
+        }
+
+        #[test]
+        fn rereview_retained_lookup_queues_one_confirmed_add() {
+            use crate::commands::lookup_history::{save_lookup_record_inner, LookupInput};
+            let (a, b, w) = pair();
+            let lookup = || {
+                save_lookup_record_inner(
+                    LookupInput {
+                        book_id: "book".into(),
+                        lookup_text: "word".into(),
+                        context_sentence: None,
+                        chapter: None,
+                        cfi: Some("epubcfi(/6/2)".into()),
+                        definition: "old".into(),
+                        context_explanation: None,
+                        result_json: None,
+                        provider_profile_id: None,
+                        model: None,
+                    },
+                    &a.db,
+                    &w,
+                )
+                .unwrap()
+            };
+            lookup();
+            lookup();
+            publish(&a, &b);
+            lookup();
+            assert!(read_outbox(&a.db.reader(), 10).unwrap().iter().any(|row| {
+                matches!(serde_json::from_str::<EventBody>(&row.body_json).unwrap(),
+                    EventBody::VocabListStatusSet { list_status, .. } if list_status == "confirmed")
+            }));
+            let state = Snapshot::repair_dump(&a.db.reader(), "audit").state;
+            let id = state.vocab_words.keys().next().unwrap();
+            remove_vocab_word_inner(id, &a.db, &w).unwrap();
+            publish(&a, &b);
+            lookup();
+            let rows = read_outbox(&a.db.reader(), 10).unwrap();
+            assert_eq!(rows.len(), 1);
+            let EventBody::VocabAdd(add) = serde_json::from_str(&rows[0].body_json).unwrap() else {
+                panic!("missing add")
+            };
+            assert_eq!(add.list_status, "confirmed");
+            publish(&a, &b);
+            let mut fresh = setup("dev-fresh");
+            fresh.engine = fresh.engine.with_repair();
+            let snapshot = Snapshot::repair_dump(&a.db.reader(), "dev-z");
+            fs::write(
+                fresh.shared.join("logs/dev-z.snapshot.json"),
+                serde_json::to_vec(&snapshot).unwrap(),
+            )
+            .unwrap();
+            fresh.engine.tick(&fresh.db).unwrap();
+            for db in [&a.db, &b.db, &fresh.db] {
+                let state = Snapshot::repair_dump(&db.reader(), "audit").state;
+                let row = &state.vocab_words[&add.id];
+                let clocks = row.field_clocks.as_ref().unwrap();
+                assert_eq!(row.confirmed_at, Some(row.created_at));
+                assert_eq!(clocks["membership"], clocks["definition"]);
+                assert_eq!(clocks["membership"].ts, row.created_at);
+            }
+        }
+
+        fn after_clear(defer: bool) {
+            let (a, b, w) = pair();
+            let id = repair_quiz_word(&a.db, &w);
+            w.with_tx_now(&a.db, |tx, now, events| {
+                set_auto_mastery(
+                    tx, events, &id, "new", "familiar", "reason", "{}", now, "dev-z",
+                )
+            })
+            .unwrap();
+            publish(&a, &b);
+            crate::commands::coverage::clear_vocab_profile_mode(
+                &a.db,
+                "dev-z",
+                crate::time::now_ms(),
+                |_, _| {},
+                true,
+            )
+            .unwrap();
+            if defer {
+                w.with_tx_now(&a.db, |tx, now, events| {
+                    defer_vocab_review_from_reading(
+                        tx,
+                        events,
+                        &id,
+                        ReadingSrsUpdate {
+                            next_review_at: now + 86400000,
+                            review_interval_days: 1,
+                            fsrs_stability: Some(1.0),
+                        },
+                        "reason",
+                        "{}",
+                        now,
+                        &w,
+                    )
+                })
+                .unwrap();
+            } else {
+                record_vocab_review_inner(&id, VocabReviewRating::Good, &a.db, &w).unwrap();
+            }
+            publish(&a, &b);
+            for db in [&b.db, &a.db] {
+                let state = Snapshot::repair_dump(&db.reader(), "audit").state;
+                let row = &state.vocab_words[&id];
+                assert!(row.next_review_at.is_some());
+                assert_eq!(
+                    (
+                        &*row.mastery,
+                        &*row.mastery_source,
+                        row.mastery_reason.as_deref()
+                    ),
+                    ("familiar", "auto", Some("{}"))
+                );
+                assert!(crate::sync::merge::vocab_fields::shadow(&db.reader(), &id)
+                    .unwrap()
+                    .is_none());
+            }
+        }
+        #[test]
+        fn keep_after_clear() {
+            after_clear(false)
+        }
+        #[test]
+        fn deferral_after_clear() {
+            after_clear(true)
+        }
+
+        #[test]
+        fn invalid_overwrite_keeps_original_and_replays_neighbor() {
+            let (a, b, w) = pair();
+            let id = repair_quiz_word(&a.db, &w);
+            publish(&a, &b);
+            let csv="backup_schema,backup_version,id,book_id,word,definition,context_sentence,context_explanation,cfi,mastery,review_count,next_review_at,review_interval_days,last_reviewed_at,last_review_rating,fsrs_stability,fsrs_difficulty,fsrs_version,created_at,updated_at,source,source_label\n\
+            lantern-vocabulary,1,q1,,word,replaced,,,,new,0,,0,,,,,1,4102444800000,1600000000000,quiz,quiz\n\
+            lantern-vocabulary,1,q2,,neighbor,valid,,,,new,0,,0,,,,,1,1600000000000,1600000000000,quiz,quiz\n";
+            let run = |dry| {
+                do_import_vocab_backup(
+                    csv,
+                    VocabImportFormat::Csv,
+                    VocabImportConflictPolicy::Overwrite,
+                    dry,
+                    &a.db,
+                    &w,
+                )
+                .unwrap()
+            };
+            let preview = run(true).preview;
+            let result = run(false);
+            publish(&a, &b);
+            assert_eq!(
+                (
+                    preview.invalid_rows,
+                    result.preview.invalid_rows,
+                    result.replaced,
+                    result.imported
+                ),
+                (1, 1, 0, 1)
+            );
+            for db in [&a.db, &b.db] {
+                let state = Snapshot::repair_dump(&db.reader(), "audit").state;
+                assert_eq!(state.vocab_words[&id].definition, "old");
+                assert!(state.vocab_words.values().any(|v| v.word == "neighbor"));
+            }
+        }
+
+        #[test]
+        fn invalid_card_rolls_back_even_offline() {
+            let (a, b, w) = pair();
+            let id = repair_quiz_word(&a.db, &w);
+            for writer in [&SyncWriter::new("dev-z".into()).with_repair(), &w] {
+                assert!(set_card(&a.db, writer, &id, &"x".repeat(16385), None, None).is_err());
+            }
+            publish(&a, &b);
+            for db in [&a.db, &b.db] {
+                assert_eq!(
+                    Snapshot::repair_dump(&db.reader(), "audit")
+                        .state
+                        .vocab_words[&id]
+                        .definition,
+                    "old"
+                );
+            }
+        }
+
+        #[test]
+        fn sibling_schedules_share_a_winner() {
+            let (a, b, w) = pair();
+            let first = repair_quiz_word(&a.db, &w);
+            let now = crate::time::now_ms();
+            set_clock_floor(&a.db, now + 60000);
+            update_vocab_mastery_inner(&first, "learning", None, &a.db, &w).unwrap();
+            set_clock_floor(&a.db, 0);
+            let w = queued_writer("dev-z").with_repair();
+            let second = add(&a.db, &w).id;
+            assert_ne!(first, second);
+            publish(&a, &b);
+            set_clock_floor(&a.db, now + 10000);
+            set_clock_floor(&b.db, now + 20000);
+            update_vocab_mastery_inner(&first, "mastered", Some(now + 90000), &a.db, &w).unwrap();
+            update_vocab_mastery_inner(
+                &second,
+                "familiar",
+                Some(now + 80000),
+                &b.db,
+                &queued_writer("dev-a").with_repair(),
+            )
+            .unwrap();
+            publish(&a, &b);
+            a.engine.tick(&a.db).unwrap();
+            for db in [&a.db, &b.db] {
+                let state = Snapshot::repair_dump(&db.reader(), "audit").state;
+                for id in [&first, &second] {
+                    let row = &state.vocab_words[id];
+                    assert_eq!(
+                        (&*row.mastery, row.next_review_at),
+                        ("mastered", Some(now + 90000))
+                    );
+                    assert_eq!(
+                        row.field_clocks.as_ref().unwrap()["review"],
+                        state.vocab_words[&first].field_clocks.as_ref().unwrap()["review"]
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn promotion_returns_final_aggregate() {
+            let (a, b, w) = pair();
+            let id = w
+                .with_tx_now(&a.db, |tx, now, events| {
+                    create_watchlist_word_from_glance(
+                        tx, events, "book", "word", "old", None, None, now, "dev-z",
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            let future = crate::time::now_ms() + 60000;
+            set_clock_floor(&a.db, future);
+            update_vocab_mastery_inner(&id, "learning", None, &a.db, &w).unwrap();
+            set_clock_floor(&a.db, 0);
+            let result = add(&a.db, &queued_writer("dev-z").with_repair());
+            publish(&a, &b);
+            for db in [&a.db, &b.db] {
+                let state = Snapshot::repair_dump(&db.reader(), "audit").state;
+                let row = &state.vocab_words[&id];
+                assert_eq!(result.updated_at, row.updated_at);
+                assert!(row.confirmed_at.unwrap() < future);
+            }
+        }
+        #[test]
+        fn review_returns_final_aggregate() {
+            let (a, b, w) = pair();
+            let id = repair_quiz_word(&a.db, &w);
+            let future = crate::time::now_ms() + 60000;
+            set_clock_floor(&a.db, future);
+            set_definition(&a.db, &w, &id, "later").unwrap();
+            set_clock_floor(&a.db, 0);
+            let result = record_vocab_review_inner(
+                &id,
+                VocabReviewRating::Good,
+                &a.db,
+                &queued_writer("dev-z").with_repair(),
+            )
+            .unwrap();
+            publish(&a, &b);
+            for db in [&a.db, &b.db] {
+                let state = Snapshot::repair_dump(&db.reader(), "audit").state;
+                assert_eq!(result.updated_at, state.vocab_words[&id].updated_at);
+                assert!(state.vocab_review_log.values().next().unwrap().reviewed_at < future);
+            }
+        }
+
+        #[test]
+        fn retained_lookups_promote_in_add() {
+            use crate::commands::lookup_history::{save_lookup_record_inner, LookupInput};
+            let (a, b, w) = pair();
+            let lookup = || {
+                save_lookup_record_inner(
+                    LookupInput {
+                        book_id: "book".into(),
+                        lookup_text: "word".into(),
+                        context_sentence: None,
+                        chapter: None,
+                        cfi: Some("epubcfi(/6/2)".into()),
+                        definition: "old".into(),
+                        context_explanation: None,
+                        result_json: None,
+                        provider_profile_id: None,
+                        model: None,
+                    },
+                    &a.db,
+                    &w,
+                )
+                .unwrap()
+            };
+            for _ in 0..3 {
+                lookup();
+            }
+            let state = Snapshot::repair_dump(&a.db.reader(), "audit").state;
+            let id = state.vocab_words.keys().next().unwrap();
+            remove_vocab_word_inner(id, &a.db, &w).unwrap();
+            publish(&a, &b);
+            lookup();
+            publish(&a, &b);
+            for db in [&a.db, &b.db] {
+                let state = Snapshot::repair_dump(&db.reader(), "audit").state;
+                let row = state.vocab_words.values().next().unwrap();
+                assert_eq!(row.list_status, "confirmed");
+                let clocks = row.field_clocks.as_ref().unwrap();
+                assert_eq!(clocks["review"], clocks["definition"]);
+                assert_eq!(row.confirmed_at, Some(clocks["membership"].ts));
+            }
+        }
+
+        #[test]
+        fn fourth_glance_publishes_final_add() {
+            use crate::commands::dictionary_glance::{record_dictionary_glance_inner, GlanceInput};
+            let (a, b, w) = pair();
+            for _ in 0..4 {
+                record_dictionary_glance_inner(
+                    GlanceInput {
+                        book_id: "book".into(),
+                        word: "word".into(),
+                        definition: "old".into(),
+                        context_sentence: None,
+                        cfi: None,
+                    },
+                    &a.db,
+                    &w,
+                )
+                .unwrap();
+            }
+            publish(&a, &b);
+            for db in [&a.db, &b.db] {
+                let state = Snapshot::repair_dump(&db.reader(), "audit").state;
+                let row = state.vocab_words.values().next().unwrap();
+                assert_eq!((&*row.mastery, &*row.mastery_source), ("learning", "auto"));
+                let clocks = row.field_clocks.as_ref().unwrap();
+                assert_eq!(clocks["review"], clocks["definition"]);
+            }
+        }
+    }
+
+    fn repair_quiz_word(db: &Db, writer: &crate::sync::writer::SyncWriter) -> String {
+        crate::commands::vocab::add_vocab_word_inner(
+            None,
+            "word",
+            "old",
+            None,
+            None,
+            None,
+            None,
+            Some("quiz".into()),
+            None,
+            db,
+            writer,
+        )
+        .unwrap()
+        .id
+    }
+
+    #[test]
+    fn repair_profile_clear_only_resets_local_auto_mastery() {
+        use crate::commands::vocab::{
+            set_auto_mastery, set_definition, update_vocab_mastery_inner,
+        };
+        let env = setup("dev-a");
+        let db = &env.db;
+        let writer = queued_writer("dev-a").with_repair();
+        let id = repair_quiz_word(db, &writer);
+        writer
+            .with_tx_now(db, |tx, now, events| {
+                set_auto_mastery(
+                    tx, events, &id, "new", "learning", "reason", "{}", now, "dev-a",
+                )
+            })
+            .unwrap();
+        let dump = || {
+            Snapshot::repair_dump(&db.reader(), "dev-a")
+                .state
+                .vocab_words[&id]
+                .clone()
+        };
+        let pending = || {
+            db.reader()
+                .query_row("SELECT count(*) FROM _pending_publish", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let before = dump();
+        let count = pending();
+        assert_eq!(before.mastery_source, "auto");
+        crate::commands::coverage::clear_vocab_profile_mode(
+            db,
+            "dev-a",
+            crate::time::now_ms(),
+            |_, _| {},
+            true,
+        )
+        .unwrap();
+        assert_eq!(pending(), count);
+        assert_eq!(before, dump());
+        assert_eq!(
+            db.reader()
+                .query_row(
+                    "SELECT mastery, mastery_source FROM vocab_words WHERE id=?1",
+                    [&id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                )
+                .unwrap(),
+            ("new".into(), "manual".into())
+        );
+        set_definition(db, &writer, &id, "revised").unwrap();
+        assert_eq!(dump().mastery, "learning");
+        update_vocab_mastery_inner(&id, "mastered", None, db, &writer).unwrap();
+        assert_eq!(dump().mastery, "mastered");
+        assert!(crate::sync::merge::vocab_fields::shadow(&db.reader(), &id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn repair_skew_only_lifts_touched_groups_and_rejects_unsafe_stamps() {
+        use crate::commands::vocab::{
+            record_vocab_review_inner, set_definition, VocabReviewRating,
+        };
+        let env = setup("dev-a");
+        let db = &env.db;
+        let writer = queued_writer("dev-a").with_repair();
+        let id = repair_quiz_word(db, &writer);
+        let future = crate::time::now_ms() + 60_000;
+        set_clock_floor(db, future);
+        let first = record_vocab_review_inner(&id, VocabReviewRating::Good, db, &writer).unwrap();
+        set_clock_floor(db, 0);
+        let writer = queued_writer("dev-a").with_repair();
+        set_definition(db, &writer, &id, "revised").unwrap();
+        let dump = || Snapshot::repair_dump(&db.reader(), "dev-a").state;
+        let state = dump();
+        let row = &state.vocab_words[&id];
+        assert_eq!(row.updated_at, first.updated_at);
+        assert!(row.field_clocks.as_ref().unwrap()["definition"].ts < future);
+        let second = record_vocab_review_inner(&id, VocabReviewRating::Good, db, &writer).unwrap();
+        assert_eq!(second.updated_at, first.updated_at + 1);
+        let state = dump();
+        assert_eq!(state.vocab_review_log.len(), 2);
+        assert!(state
+            .vocab_review_log
+            .values()
+            .any(|r| r.reviewed_at == second.updated_at));
+        let unsafe_ts = crate::time::now_ms() + crate::sync::validation::MAX_FUTURE_CLOCK_SKEW_MS;
+        let result = writer.with_stamped_tx(
+            db,
+            |_, _| Ok(unsafe_ts),
+            |tx, now, events| {
+                crate::commands::vocab::record_vocab_review_in_tx(
+                    tx,
+                    events,
+                    &id,
+                    VocabReviewRating::Good,
+                    now,
+                    &writer,
+                )
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(dump().vocab_review_log, state.vocab_review_log);
+        assert_eq!(dump().vocab_words, state.vocab_words);
+    }
+
+    #[test]
     fn repair_preserves_offline_created_note_and_original_edit_clock() {
         let env = setup("dev-a");
         apply_repair_event(&env, ev(1, "dev-a", import("b1")));

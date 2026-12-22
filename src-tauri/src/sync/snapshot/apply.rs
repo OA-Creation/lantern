@@ -19,6 +19,15 @@ fn is_supported_snapshot_schema_version(version: u32) -> bool {
 }
 
 impl Snapshot {
+    #[cfg(test)]
+    pub(in crate::sync) fn repair_dump(conn: &Connection, device: &str) -> Self {
+        Self {
+            v: 15,
+            state: dump_state_mode(conn, true).unwrap(),
+            ..Self::from_legacy_db(conn, device).unwrap()
+        }
+    }
+
     /// Build a snapshot from an event sequence. Used by compaction (own log
     /// → own snapshot) and by tests. Folds events into an in-memory DB via
     /// `merge::apply_event`, then dumps the materialized rows back out as
@@ -2071,7 +2080,13 @@ pub(super) fn dump_state_mode(conn: &Connection, repair: bool) -> AppResult<Snap
     for row in rows {
         let (id, mut v) = row?;
         if repair {
-            v.field_clocks = Some(crate::sync::merge::vocab_fields::dump_clocks(conn, &id)?);
+            v.field_clocks = Some(merge::vocab_fields::dump_clocks(conn, &id)?);
+            // A local profile clear changes only these three columns.
+            if let Some(review) = merge::vocab_fields::shadow(conn, &id)? {
+                v.mastery = review.mastery;
+                v.mastery_source = review.mastery_source;
+                v.mastery_reason = review.mastery_reason;
+            }
         }
         state.vocab_words.insert(id, v);
     }
