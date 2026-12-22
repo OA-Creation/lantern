@@ -578,7 +578,7 @@ pub(crate) fn do_update_reading_progress(
     Ok(should_finish)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_pages(id: String, pages: i32, db: State<'_, Db>) -> AppResult<()> {
     // Local-only — `pages` is derived from the book file on this device and
     // not part of the sync contract. Plain DB write, no SyncWriter.
@@ -643,7 +643,7 @@ fn do_mark_finished(db: &Db, sync: &SyncWriter, id: &str) -> AppResult<()> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mark_finished(id: String, db: State<'_, Db>, sync: State<'_, SyncWriter>) -> AppResult<()> {
     do_mark_finished(&db, &sync, &id)
 }
@@ -707,7 +707,7 @@ pub(crate) fn do_update_book(
     query_book(db, id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_status(
     id: String,
     status: String,
@@ -718,7 +718,7 @@ pub fn update_book_status(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_metadata(
     id: String,
     title: String,

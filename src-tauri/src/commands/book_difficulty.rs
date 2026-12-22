@@ -873,7 +873,7 @@ pub fn compute_book_difficulty(
 /// Record — or clear, with `None` — the reader's own judgment. The computed
 /// distribution stays visible underneath it; this is an annotation, not a
 /// replacement.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_book_difficulty_override(
     book_id: String,
     value: Option<String>,

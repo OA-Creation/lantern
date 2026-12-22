@@ -696,7 +696,7 @@ fn record_feedback(db: &Db, sync: &SyncWriter, input: &SentenceFeedbackInput) ->
 /// "这句我懂" on a sentence translation, or a hand translation of a sentence
 /// nothing translated. Pins that sentence for every book on every device and
 /// moves the threshold. Never touches the declared level.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sentence_gloss_feedback(
     input: SentenceFeedbackInput,
     db: State<'_, Db>,
