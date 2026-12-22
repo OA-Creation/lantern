@@ -14,7 +14,7 @@ import { buildHeadlessChromeArgs, findHeadlessChromium } from "./headless-chrome
  * `get_all_settings` failing must not look like "nothing stored": nothing may
  * write on its own then, and no control may save the default it shows.
  */
-async function run(t: { after: (fn: () => void) => void }, imports: string, script: string) {
+async function run(t: { after: (fn: () => void) => void }, imports: string, script: string, width = 1200) {
   const dir = mkdtempSync(join(tmpdir(), "lantern-settings-failed-read-"));
   assertSafeTestDataDir(dir);
   t.after(() => rmSync(dir, { recursive: true }));
@@ -61,7 +61,7 @@ async function run(t: { after: (fn: () => void) => void }, imports: string, scri
     .filter((arg) => !arg.startsWith("--remote-debugging-port") && arg !== "about:blank");
   const output = spawnSync(
     findHeadlessChromium(),
-    [...args, "--window-size=1200,900", "--virtual-time-budget=5000", "--dump-dom", pathToFileURL(page).href],
+    [...args, `--window-size=${width},900`, "--virtual-time-budget=5000", "--dump-dom", pathToFileURL(page).href],
     { encoding: "utf8", timeout: 30000 },
   );
   assert.equal(output.status, 0, output.stderr);
@@ -97,6 +97,26 @@ test("学习 writes nothing after a failed read, and reads again when reopened",
   `);
   assert.deepEqual(result, { shown: false, failed: [], after: [], recovered: true });
 });
+
+for (const [layout, width] of [["desktop", 1200], ["phone", 500]] as const) {
+  test(`a failed read says so in the ${layout} pane, and 重试 reads again`, async (t) => {
+    const result = await run(t, MODAL_IMPORTS, `
+      stored = { translation_language: "ja", cefr_level: "C1" };
+      render(<Host />);
+      await sleep(500);
+      const said = () => document.body.textContent.includes(en["settings.loadFailed"]);
+      const first = said();
+      button(en["common.retry"]).click();
+      await sleep(300);
+      const stillFailing = said() && !button(en["common.retry"]).disabled;
+      failing = false;
+      button(en["common.retry"]).click();
+      await sleep(500);
+      return { first, stillFailing, after: said(), writes, shown: document.body.textContent.includes(en["settings.learner.translationLanguage"]) };
+    `, width);
+    assert.deepEqual(result, { first: true, stillFailing: true, after: false, writes: [], shown: true });
+  });
+}
 
 test("first-run onboarding does not appear after a failed read", async (t) => {
   const result = await run(t, `

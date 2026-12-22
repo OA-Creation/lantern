@@ -80,6 +80,8 @@ import {
 } from "./phone-swipe-engine";
 import { runCompositorSpring, type CompositorSpring, type SpringTrack } from "./compositor-spring";
 import Block from "./ui/Block";
+import Button from "./ui/Button";
+import { SettingsNotice } from "./settings/SettingsRow";
 
 export type { SettingsSection } from "./settings-destination";
 
@@ -489,8 +491,8 @@ export default function SettingsModal({
   }, [cancelPhoneSprings, releaseStackDragging, settingsSwipeBridge]);
   const [toolsPreview, setToolsPreview] = useState<ToolsPreviewState | null>(null);
   const [passiveVocabPreview, setPassiveVocabPreview] = useState<PassiveVocabPreviewState | null>(null);
-  const { settings, loading, loaded, refresh, save, saveBulk } = useSettings();
-  // A failed read leaves the panes empty; opening settings again reads again.
+  const { settings, loading, loaded, failed, refresh, save, saveBulk } = useSettings();
+  // A failed read is also tried again each time settings are opened.
   useEffect(() => {
     if (open && !loading && !loaded) void refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per opening
@@ -1728,7 +1730,20 @@ export default function SettingsModal({
   const renderSection = (section: SettingsSection, view: SettingsView | undefined, isActive: boolean): ReactNode => {
     // Until the stored settings are read, a row could only show a default as if
     // it were the reader's choice, and −/+ would step from it and save.
-    if (!loaded && section !== "advanced" && section !== "about") return null;
+    if (!loaded && section !== "advanced" && section !== "about") {
+      return failed ? (
+        <SettingsNotice
+          tone="danger"
+          action={(
+            <Button variant="secondary" size="sm" disabled={loading} onClick={() => void refresh()}>
+              {t("common.retry")}
+            </Button>
+          )}
+        >
+          {t("settings.loadFailed")}
+        </SettingsNotice>
+      ) : null;
+    }
     switch (section) {
       case "general": return <GeneralSettings {...settingsProps} />;
       // 用户画像, a tab of AI. Renders the same full-page component it always
