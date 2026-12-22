@@ -26,6 +26,8 @@ let configured = false;
 let revision = 0;
 let current: SpeechSettings = DEFAULT_SPEECH_SETTINGS;
 let loading: Promise<void> | null = null;
+/** True once a successful read, with the MiMo state it asks for, is done; until then the engine is unknown. */
+let settled = false;
 /** The settings page shows MiMo's consent and key state even when unselected. */
 let watched = false;
 let reading: Promise<void> | null = null;
@@ -33,7 +35,6 @@ const listeners = new Set<(value: SpeechSettings) => void>();
 /** Whether stored values have been read; until then `current` is only defaults. */
 export type SpeechSettingsLoad = "pending" | "loaded" | "failed";
 let load: SpeechSettingsLoad = "pending";
-let listening = false;
 const loadListeners = new Set<(value: SpeechSettingsLoad) => void>();
 
 function setLoad(value: SpeechSettingsLoad) {
@@ -80,9 +81,15 @@ function refreshMimoConsent(): Promise<void> {
   return read;
 }
 
-/** The MiMo state read in flight, which playback waits for; null when settled. */
+/**
+ * What playback waits for before choosing an engine: the window's first
+ * settings read (or the retry of a failed one), then any MiMo state read in
+ * flight. Null when settled, so a press during startup never falls back to the
+ * system voice by mistake. A failed read clears `loading` and so releases it.
+ */
 export function speechSettingsPending(): Promise<void> | null {
-  return reading && reading.then(() => speechSettingsPending() ?? undefined);
+  const waiting = !settled && loading ? loading : reading;
+  return waiting && waiting.then(() => speechSettingsPending() ?? undefined);
 }
 
 // A settings broadcast can prompt a reread, but can never grant consent.
@@ -119,14 +126,11 @@ export function ensureSpeechSettings({ mimoState = false } = {}): Promise<void> 
     return loading.then(refreshMimoConsent);
   }
   watched ||= mimoState;
-  if (load === "failed") setLoad("pending");
-  const attempt: Promise<void> = (async () => {
+  const attempt = (async () => {
     const all = await getAllSettings();
     raw = all;
     publish();
     setLoad("loaded");
-    if (listening) return;
-    listening = true;
     await listenForSettingsChanged((values) => {
       const changed = SPEECH_SETTING_KEYS.some((key) => key in values);
       if (changed) raw = applySettingsChange(raw, values);
@@ -134,16 +138,20 @@ export function ensureSpeechSettings({ mimoState = false } = {}): Promise<void> 
       if (stale && (watched || mimoSelected())) void refreshMimoConsent();
       if (changed) publish();
     });
+    if (watched || mimoSelected()) await refreshMimoConsent();
   })();
   // A failed read clears `loading` so the next call reads again instead of
-  // leaving every control on defaults for the life of the window.
+  // leaving every control on defaults for the life of the window. `load` stays
+  // "failed" until a read lands, so a retry never shows those defaults either.
   loading = attempt.then(
     () => {
-      if (watched || mimoSelected()) return refreshMimoConsent();
+      settled = true;
     },
     (error) => {
       console.error("Failed to load speech settings:", error);
-      if (load !== "loaded") {
+      if (load === "loaded") {
+        settled = true;
+      } else {
         loading = null;
         setLoad("failed");
       }

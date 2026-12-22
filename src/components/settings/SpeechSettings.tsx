@@ -122,6 +122,7 @@ export default function SpeechSettings({
   }, [onSubPageChange, stack]);
   const [settings, setSettings] = useState(speechSettings);
   const [load, setLoad] = useState(speechSettingsLoad);
+  const [retrying, setRetrying] = useState(false);
   const [rate, setRate] = useState(() => speechSettings().rate);
   const [custom, setCustom] = useState(() => speechSettings().custom);
   const isMimo = settings.protocol === "mimo";
@@ -328,10 +329,14 @@ export default function SpeechSettings({
   };
 
   // After a failed read every control would show a default, and moving one
-  // would save that default over what is stored. (While the read is still in
-  // flight the fields already hold back their own writes.)
+  // would save that default over what is stored. (While the first read is still
+  // in flight the fields already hold back their own writes.)
   if (load === "failed") {
-    return <SettingsLoadFailed busy={false} onRetry={() => void ensureSpeechSettings({ mimoState: true })} />;
+    const retry = () => {
+      setRetrying(true);
+      void ensureSpeechSettings({ mimoState: true }).finally(() => setRetrying(false));
+    };
+    return <SettingsLoadFailed busy={retrying} onRetry={retry} />;
   }
 
   if (customOpen) {

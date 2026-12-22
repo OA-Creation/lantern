@@ -3,6 +3,7 @@
 # as the CI jobs.
 #
 #   mac-ci-turn [--build|--window|--alone|--vm [--vm-name NAME]] [--wait SECONDS] <command> [args...]
+#   mac-ci-turn --help | -h    print this text and exit; takes no place
 #
 # The self-hosted runners (scripts/mac-runner) share the Mac through places in
 # /tmp/maple-mac-ci.d; guard.sh gives them to jobs: at most CAP at a time
@@ -69,12 +70,15 @@ while :; do
     --vm) KIND=vm; shift ;;
     --vm-name) VM_NAME=${2:?--vm-name needs a VM name}; shift 2 ;;
     --wait) WAIT=${2:?--wait needs a number of seconds}; shift 2 ;;
+    --help | -h) sed -n '2,/^set -u$/{/^#/p;}' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
 [ $# -gt 0 ] || { sed -n '2,6p' "$0"; exit 64; }
-CAP=$(cat "$CAP_FILE" 2>/dev/null)
-case "$CAP" in [1-9] | [1-9][0-9]) ;; *) CAP=2 ;; esac
+resolve_cap() { # read again on every look at the queue, so a change reaches waiting turns
+  CAP=$(cat "$CAP_FILE" 2>/dev/null)
+  case "$CAP" in [1-9] | [1-9][0-9]) ;; *) CAP=2 ;; esac
+}
 resolve_vm_cap() {
   local v
   VM_CAP=2
@@ -419,6 +423,7 @@ busy() { # $1: tart running count, $2: Virtualization XPC count; sets WHO
     out="$out$(cat "$LOCK/owner" 2>/dev/null || echo 'an old lock'); "
   fi
   running=$((n_build + n_window + n_alone))
+  resolve_cap
   free=$((CAP - running))
   [ -z "$out" ] && [ "$KIND" != alone ] && [ "$KIND" != vm ] && [ "$free" -le 0 ] && out="$running jobs running, $CAP at most; "
   if [ "$KIND" = vm ]; then
