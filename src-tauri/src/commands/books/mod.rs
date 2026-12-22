@@ -77,6 +77,7 @@ pub use convert_prepare::{
 };
 pub(crate) use format::source_sha256;
 pub(crate) use source_hash_backfill::spawn_on_start as spawn_source_hash_backfill;
+pub(crate) use source_hash_backfill::verify_legacy_hash;
 #[allow(unused_imports)]
 pub(crate) use import::{
     announce_open_request, do_import_epub, do_import_from_path, do_import_pdf, do_import_text,
