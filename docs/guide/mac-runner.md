@@ -12,8 +12,8 @@
    (1–5 minutes, zero external downloads, never steal foreground focus), then
    push a PR and auto-merge to `main` once GitHub's Linux/Windows fast checks
    (`CI ok`, `Queue ok`, with 0 GitHub Mac CI) are green.
-2. **Real-window UI tests:** run in Tart macOS VMs only, never on the Mac's own
-   desktop.
+2. **Real-window UI tests:** run by hand in a Tart macOS VM only, never on the
+   Mac's own desktop. No CI job runs them now.
 3. **Official releases:** always triggered via a Git tag on GitHub Actions
    (`release-tag.yml` → `release.yml` / `ios-testflight.yml`) to build, sign,
    notarize, and package all four platforms (macOS, Windows, Android, iOS

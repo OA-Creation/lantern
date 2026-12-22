@@ -2,7 +2,7 @@
 
 > **Current Mac CI & release policy (2026-12-09):**
 > 1. **Daily development & merges:** run incremental builds and headless unit tests locally in parallel isolated worktrees via `mac-ci-turn` (1–5 min, zero external downloads, never steal foreground focus), then push PRs through GitHub Linux/Windows fast checks (`CI ok` + `Queue ok`, with `MAC_CI_ENABLED` off by default → 0 GitHub Mac CI) and auto-merge to `main`.
-> 2. **Real-window UI tests:** run in Tart macOS VMs only, never on the Mac's own desktop.
+> 2. **Real-window UI tests:** run by hand in a Tart macOS VM only, never on the Mac's own desktop. No CI job runs them now.
 > 3. **Official releases:** always tag on GitHub (`release-tag.yml` → `release.yml` / `ios-testflight.yml`) so GitHub Actions builds, signs, notarizes, and packages all four platforms in the cloud — never build release packages locally. Legacy `macci` self-hosted runners are decommissioned.
 
 Adopted 2026-12-03. Every pull request runs the cheap checks and merges when they pass. The
@@ -79,8 +79,8 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
   `release-candidate.yml`, `warm-caches.yml`, `e2e-sync-interop.yml`, and each
   mixed workflow while keeping Windows, Linux, and Android jobs running). Daily
   macOS builds and headless tests run locally in isolated worktrees via
-  `mac-ci-turn` without stealing foreground focus; real-window UI tests run in
-  Tart VMs; official releases (`release-tag.yml` / `release.yml` /
+  `mac-ci-turn` without stealing foreground focus; real-window UI tests are run
+  by hand in a Tart VM; official releases (`release-tag.yml` / `release.yml` /
   `ios-testflight.yml` `upload` and `distribute`) remain on GitHub Actions and
   are unaffected by `MAC_CI_ENABLED`. When `MAC_CI_ENABLED=true`, `mac-route.yml`
   and `docs/guide/mac-runner.md` govern runner selection.
@@ -133,6 +133,12 @@ check (`e2e-open-with.yml`) keeps its macOS half in its own job: it opens books 
   normal), alternate before/after, several rounds, take the median.
 - **Release:** the commit a release is tagged from must pass `release-candidate.yml`, which runs the same end-to-end rows plus the sync rows.
 
+**A green batch may have tested nothing.** A `batch-verify.yml` run that stops at its first job
+(fewer than 3 commits since the last green batch or the last attempt) also ends in success, even
+right after a red one. Before calling `main` verified, check that the run's end-to-end jobs ran.
+Look at the nightly `android-smoke.yml` run every morning and before a release: most pull
+requests never run it, and on 2026-12-20 it stayed red for two nights until it blocked the queue.
+
 ## Caches
 
 The repository has 10 GB of Actions cache. Past that GitHub deletes the entries used longest
@@ -162,11 +168,6 @@ dufs over HTTPS every time, and the 坚果云 test account as well when the secr
 `LANTERN_NUTSTORE_USER` / `LANTERN_NUTSTORE_PASSWORD` are set (a fresh folder under
 `lantern-ci/`, deleted afterwards; about a hundred requests a run against the free plan's 600
 per 30 minutes). A red night is read like a red batch, below.
-
-**A green batch may have tested nothing.** A push that stops at the first job (fewer than 3 commits)
-also ends in success. Before calling `main` verified, check that the run's end-to-end jobs ran.
-Look at the nightly `android-smoke.yml` run every morning and before a release: most pull
-requests never run it, and on 2026-12-20 it stayed red for two nights until it blocked the queue.
 
 ## When a batch fails
 
