@@ -75,7 +75,15 @@ clean
 echo "4. repositories take turns within a lane"
 worker w0 4 window r1; sleep 1; worker w1 2 window r1; sleep 1; worker w2 2 window r2; wait
 after w2 w0 && after w1 w2 && ok "r2 went before r1's second job: r1 had just been served" || bad "r1 ran twice in a row while r2 waited (w1 $(t w1.start), w2 $(t w2.start))"
-grep -q "another repository's turn" "$T/w1.log" && ok "log says it is another repository's turn" || bad "w1's log does not say whose turn it was"
+clean
+# As in section 13: above, a free place with r2 still waiting lasts only until
+# w2's next poll. A stand-in marker holds it, once r1 has just been served.
+worker w0 1 window r1; wait
+echo test_r2 >"$T/state/want.window.u1"
+worker w1 1 window r1; sleep 4
+[ ! -e "$T/w1.start" ] && grep -q "another repository's turn in the window lane" "$T/w1.log" && ok "log says it is another repository's turn" || bad "w1's log does not say whose turn it was: $(tr '\n' ' ' <"$T/w1.log")"
+rm -f "$T/state/want.window.u1"; wait
+ran w1 && ok "and runs once that job is no longer waiting" || bad "w1 never ran"
 clean
 
 echo "5. a place whose job died is cleared and the next job runs within a minute"
