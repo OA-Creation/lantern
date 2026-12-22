@@ -464,3 +464,13 @@ layout state, private `#view`/`#container`/`#lastLayout` fields, and
 `search.js` uses the matched range’s node indices to join the first and last
 fragments with all intervening text. Separate nodes can have identical text.
 Covered by `tests/epub-search-excerpt.test.ts`.
+
+## Restoring a finished search
+
+`view.restoreSearch(cfis)` clears the current search marks, then marks the
+given hits again without walking the book. Lantern's search panel keeps a
+finished search while it is closed (closing clears the marks); reopening it on
+the same query calls this instead of `search()`. Each CFI is filed under its
+section through `resolveCFI`, so `#createOverlayer` draws the marks of sections
+that load later, exactly as for a live search. A CFI that does not resolve is
+skipped.
