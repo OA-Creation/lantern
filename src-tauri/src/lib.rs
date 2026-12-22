@@ -660,6 +660,7 @@ pub fn run() {
             commands::offline_dictionary::resume_pending(app.handle());
             commands::books::resume_interrupted_book_conversions(app.handle().clone());
             commands::book_difficulty::resume_interrupted_book_difficulty(app.handle().clone());
+            commands::coverage::resume_interrupted_book_coverage(app.handle().clone());
             commands::shelf_auto_status::resume(app.handle().clone());
             // A discussion answer the app quit in the middle of keeps what it
             // wrote, marked 上次没写完. Before the webview can ask a new
