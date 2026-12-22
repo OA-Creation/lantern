@@ -1004,15 +1004,20 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // `placeRightCard`). A float with no room beside the text is laid out pinned
   // — "seated" — without becoming the reader's pin preference.
   const [rightFit, setRightFit] = useState<RightCardPlacement | null>(null);
-  const rightSeated = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "pinned";
-  const rightShift = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "float" ? rightFit.shift : 0;
   // The left card showing search must not cover the hits the reader walks
   // through: while it floats it is laid out pinned — "seated" — the way a
   // right card with no room is, without becoming the pin preference. Nothing
   // is measured, so the other side opening or closing cannot leave it over
-  // the text; the page beside a seated card is the same as beside a pinned one.
+  // the text.
   const leftSeated = !isNarrow && !useNativeReaderChrome
     && sides.left.mode === "float" && sides.left.view === "search";
+  // `rightFit` was measured for the page as it was when the right card opened;
+  // a seated left card narrows it. A floating right card sits down too then,
+  // rather than float or shift by that stale measurement.
+  const rightSeated = !isNarrow && sides.right.mode === "float" && (rightFit?.mode === "pinned" || leftSeated);
+  const rightShift = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "float" && !leftSeated
+    ? rightFit.shift
+    : 0;
   const rightLayoutMode = rightSeated ? "pinned" : sides.right.mode;
   const leftSlot = slotWidth(leftSeated ? { ...sides.left, mode: "pinned" } : sides.left, LEFT_CARD_WIDTH, isNarrow);
   const rightSlot = slotWidth({ ...sides.right, mode: rightLayoutMode }, panelWidth ?? RIGHT_CARD_WIDTH, isNarrow);
