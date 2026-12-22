@@ -1199,6 +1199,10 @@ pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow, repair: bool)
                         Err(e) if tx.is_autocommit() => return Err(e),
                         Err(e) => {
                             tx.execute_batch("ROLLBACK TO equal_source; RELEASE equal_source")?;
+                            if !matches!(&e, AppError::Other(code) if code == "SYNC_BOOK_SOURCE_INVALID")
+                            {
+                                return Err(e);
+                            }
                             ::log::warn!("sync: leaving out a same-clock book source: {e}");
                         }
                     }
