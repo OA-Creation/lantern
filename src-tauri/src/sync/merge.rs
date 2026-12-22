@@ -1310,7 +1310,21 @@ fn apply_book_source(
     // it can finish a provisional row or keep both editions as a recoverable
     // conflict, but never resolve one. Arrival order then cannot pick a side.
     let equal = !super::book_fields::wins(tx, &payload.book, "source", event.ts, &event.device)?;
-    if equal && book_source::load(tx, &payload.book)?.is_none_or(|seen| seen.clock != clock) {
+    let current = book_source::load(tx, &payload.book)?;
+    if equal && current.as_ref().is_none_or(|seen| seen.clock != clock) {
+        return Ok(());
+    }
+    // A same-clock copy that could never replace this one (another format, no
+    // hash) is skipped as before, so it cannot hold back this peer's log.
+    if equal
+        && current.as_ref().is_some_and(|seen| {
+            payload.source_sha256.is_none() || payload.source_format != seen.source.source_format
+        })
+    {
+        ::log::warn!(
+            "sync: ignoring an incompatible same-clock source for {}",
+            payload.book
+        );
         return Ok(());
     }
     let source = book_source::Source {
@@ -3231,9 +3245,9 @@ mod tests {
         split_sources_converge(false);
     }
 
-    /// A source event may not change the book's format at any clock. A
-    /// same-clock one is refused exactly like a newer one, so both arrival
-    /// orders still end on the same valid edition.
+    /// A source event may not change the book's format. A same-clock one is
+    /// skipped without failing the log; both arrival orders still end on the
+    /// same valid edition.
     #[test]
     fn equal_clock_source_with_another_format_is_refused_like_a_newer_one() {
         split_sources_converge(true);
@@ -3291,8 +3305,10 @@ mod tests {
             for event in order.into_iter().chain(order) {
                 let tx = conn.transaction().unwrap();
                 let result = apply_event_mode(&tx, event, true);
-                if mobi && std::ptr::eq(event, &two) {
-                    assert!(result.is_err());
+                if mobi && std::ptr::eq(event, &two) && result.is_err() {
+                    // Only as the newer arrival, as before this change.
+                    drop(tx);
+                    assert_eq!(state(&conn).0, "legacy");
                     continue;
                 }
                 result.unwrap();
