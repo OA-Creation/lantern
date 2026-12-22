@@ -109,6 +109,8 @@ import {
   readerColorScheme,
 } from "./reader/reader-theme";
 import { ReadingProgressWriter } from "./reader/reading-progress-writer";
+import { usePeerProgress } from "./reader/usePeerProgress";
+import PeerProgressNotice from "./reader/PeerProgressNotice";
 import { flushBookProgress, retainReadingProgress } from "./reader/reader-exit";
 import { notifyBookOpenReady, syncBookOpenBackground } from "../utils/book-open-morph";
 import { enqueueByKey, highlightsQueueKey, wordMarksQueueKey } from "../utils/write-queue";
@@ -1224,6 +1226,20 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     pushJump(currentCfiRef.current, getCurrentJumpLabel());
     goToLocation(cfi);
   }, [getCurrentJumpLabel, goToLocation, pushJump]);
+
+  // Another device read further while this book was open: offer the jump and
+  // keep this older page from overwriting that progress (`usePeerProgress`).
+  const readerPosition = useCallback(() => {
+    const cfi = currentCfiRef.current;
+    return cfi ? { progress: liveStore.getState().progress, cfi } : null;
+  }, [liveStore]);
+  const peerProgress = usePeerProgress({
+    bookId,
+    writer: progressWriter,
+    openedCfi: book && book.id === bookId ? book.current_cfi : undefined,
+    currentPosition: readerPosition,
+    navigate: navigateToCfi,
+  });
 
   /**
    * The P1.6 scrubber's commit — fired once, on pointer release (or a
@@ -5278,6 +5294,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       )}</Presence>
 
       <Presence>{readerToast && <Toast>{readerToast}</Toast>}</Presence>
+      <PeerProgressNotice peer={peerProgress.peer} onJump={peerProgress.jump} onStay={peerProgress.stay} />
       <ReaderDiagnosticsPanel
         open={diagnosticsPanelOpen}
         onClose={() => setDiagnosticsPanelOpen(false)}
