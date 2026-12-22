@@ -212,11 +212,17 @@ jobs:
 
   # sync::SYNC_REPAIR_ENABLED is off in every shipped build. This runs the
   # repair-sensitive tests with it on, so the switch is tested long before it
-  # is flipped. Not required yet: ci-ok does not wait on it, so a red run
-  # shows here without blocking the queue; failures are tracked until the switch's PR makes it required. RUSTFLAGS (not a Cargo
-  # feature) because `--all-features` in the backend job must stay off.
+  # is flipped. Not required yet: ci-ok does not wait on it. It runs only on a
+  # push to main and on a manual run, never on a pull request or in the merge
+  # queue: it takes about 10 minutes of a runner, runners are scarce, and the
+  # queue drops a pull request whose checks time out waiting for one. A red
+  # run therefore shows on main's commits, not on pull requests. The PR that
+  # makes it required removes the `if:` (ci-ok counts a skipped job as not
+  # green). RUSTFLAGS (not a Cargo feature) because `--all-features` in the
+  # backend job must stay off.
   sync-repair-on:
     name: Sync repair on (not required)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     defaults:
       run:
