@@ -4450,6 +4450,88 @@ mod p7 {
         }
     }
 
+    /// A snapshot whose kept rows name an origin with no known policy here
+    /// parks those rows and finishes, instead of failing whole on every tick;
+    /// the policy wakes them and they land (Keep) or stay out (Drop).
+    #[test]
+    fn snapshot_rows_with_unknown_policy_park_and_wake() {
+        let mut source = db();
+        deliver(&mut source, &policy(NotePolicy::Keep)).unwrap();
+        deliver(&mut source, &fallback()).unwrap();
+        let blank = Event {
+            v: 19,
+            ..ev(
+                30,
+                "dev-A",
+                EventBody::NotePreserve(NotePreservePayload {
+                    retained_from: "b".into(),
+                    value: PreservedValue::Blank("empty".into()),
+                    legacy_proof: false,
+                    updated_at: 30,
+                    updated_by_device: "dev-A".into(),
+                }),
+            )
+        };
+        deliver(&mut source, &blank).unwrap();
+        let mut s = compact(&source);
+        // The receiver has not seen the delete: no policy for `b` arrives.
+        s.state.tombstones.remove("book");
+        assert_eq!(s.state.notes["n"].retained_from.as_deref(), Some("b"));
+        assert!(s.state.blank_positions.contains_key("empty"));
+        for (choice, kept) in [(NotePolicy::Keep, true), (NotePolicy::Drop, false)] {
+            let mut c = open_db();
+            chunks(&mut c, &s, None);
+            chunks(&mut c, &s, None); // a re-read does not park twice
+            let parked = |c: &Connection| -> Vec<(String, String, bool, String)> {
+                let mut stmt = c
+                    .prepare(
+                        "SELECT note, book, ready, event_json FROM _parked_notes ORDER BY note",
+                    )
+                    .unwrap();
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            let rows = parked(&c);
+            assert_eq!(
+                rows.iter().map(|r| (&*r.0, &*r.1, r.2)).collect::<Vec<_>>(),
+                [("empty", "b", false), ("n", "b", false)]
+            );
+            assert!(dump_state_mode(&c, true).unwrap().notes.is_empty());
+            assert_eq!(
+                c.query_row(
+                    "SELECT last_snapshot_id FROM _replay_state WHERE peer_device='dev-A'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                s.id
+            );
+
+            deliver(&mut c, &ev(35, "dev-A", import("b"))).unwrap();
+            deliver(
+                &mut c,
+                &ev(36, "dev-A", EventBody::BookDelete { id: "b".into() }),
+            )
+            .unwrap();
+            deliver(&mut c, &policy(choice)).unwrap();
+            let rows = parked(&c);
+            assert!(rows.iter().all(|r| r.2), "the policy wakes every row");
+            // What replay's parked-note retry does for each ready row.
+            for (_, _, _, json) in rows {
+                let e: Event = serde_json::from_str(&json).unwrap();
+                deliver(&mut c, &e).unwrap();
+            }
+            let state = dump_state_mode(&c, true).unwrap();
+            assert_eq!(
+                state.notes.get("n").map(|n| &*n.content),
+                kept.then_some("old")
+            );
+            assert_eq!(state.blank_positions.contains_key("empty"), kept);
+        }
+    }
+
     #[test]
     fn malformed_or_understamped_inputs_fail_before_writes() {
         let mut c = db();

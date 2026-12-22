@@ -718,7 +718,7 @@ impl<'a> SnapshotApply<'a> {
                 })?,
                 7 => run_section(s.notes.iter(), start, budget, |(id, row)| {
                     if self.repair {
-                        return merge::merge_edit(
+                        return merge_or_park(
                             tx,
                             Edit {
                                 value: Value::Note(NotePayload {
@@ -903,16 +903,17 @@ impl<'a> SnapshotApply<'a> {
                     upsert_setting(tx, Some(book_id), row)
                 })?,
                 21 => run_section(s.blank_positions.iter(), start, budget, |(id, row)| {
-                    merge::merge_edit(
-                        tx,
-                        Edit {
-                            value: Value::Blank(id.clone()),
-                            retained_from: Some(row.retained_from.clone()),
-                            legacy_proof: row.legacy_proof,
-                            updated_at: row.updated_at,
-                            updated_by_device: row.updated_by_device.clone(),
-                        },
-                    )
+                    let edit = Edit {
+                        value: Value::Blank(id.clone()),
+                        retained_from: Some(row.retained_from.clone()),
+                        legacy_proof: row.legacy_proof,
+                        updated_at: row.updated_at,
+                        updated_by_device: row.updated_by_device.clone(),
+                    };
+                    match self.repair {
+                        true => merge_or_park(tx, edit),
+                        false => merge::merge_edit(tx, edit),
+                    }
                 })?,
                 _ => unreachable!("SECTIONS counts the arms above"),
             };
@@ -948,6 +949,78 @@ impl<'a> SnapshotApply<'a> {
         upsert_replay_state(tx, &self.peer, Some(&snapshot.id), new_event_id.as_deref())?;
         Ok(ApplyOutcome::Applied)
     }
+}
+
+/// Merge one kept-note row of a snapshot. When its origin book has no known
+/// note policy yet, the row waits in `_parked_notes` (as the event that
+/// carries the same edit) instead of failing the whole snapshot, which would
+/// otherwise retry in full on every tick and never land while the policy is
+/// missing. Replay wakes and retries it like a parked event.
+fn merge_or_park(tx: &Transaction, edit: Edit) -> AppResult<()> {
+    tx.execute_batch("SAVEPOINT snapshot_note")?;
+    let err = match merge::merge_edit(tx, edit.clone()) {
+        Ok(()) => return Ok(tx.execute_batch("RELEASE snapshot_note")?),
+        Err(e) if tx.is_autocommit() => return Err(e),
+        Err(e) => e,
+    };
+    tx.execute_batch("ROLLBACK TO snapshot_note; RELEASE snapshot_note")?;
+    let Some(ev) = parked_event(edit) else {
+        return Err(err);
+    };
+    let Some((book, note)) = merge::pending_note_origin(tx, &ev.body, &err)? else {
+        return Err(err);
+    };
+    let json = serde_json::to_string(&ev)
+        .map_err(|e| AppError::Other(format!("serialize parked note: {e}")))?;
+    tx.execute_cached(
+        "INSERT INTO _parked_notes (device, event_id, ts, book, note, event_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(device, event_id) DO NOTHING",
+        params![ev.device, ev.id, ev.ts, book, note, json],
+    )?;
+    Ok(())
+}
+
+/// The event that replays `edit` exactly: a retained edit is a
+/// `note.preserve`; an origin-scoped note without `retained_from` is the
+/// `note.upsert` its author wrote. The ID is fixed per (note, clock), so the
+/// same row in a later snapshot of the peer does not park twice, and the
+/// event passes replay's envelope check when it is retried.
+fn parked_event(edit: Edit) -> Option<Event> {
+    use crate::sync::events::{EventBody, NotePreservePayload, PreservedValue};
+    use sha2::Digest as _;
+    let note = match &edit.value {
+        Value::Note(n) => n.id.clone(),
+        Value::Blank(id) => id.clone(),
+    };
+    // Replay validates the envelope: the ID must be a ULID. Its time part is
+    // the edit's clock, its random part a hash of the note ID.
+    let hash = sha2::Sha256::digest(note.as_bytes());
+    let random = u128::from_be_bytes(hash[..16].try_into().expect("32-byte digest"));
+    let id = Ulid::from_parts(u64::try_from(edit.updated_at).unwrap_or(0), random).to_string();
+    let body = match (edit.retained_from, edit.value) {
+        (Some(retained_from), value) => EventBody::NotePreserve(NotePreservePayload {
+            retained_from,
+            value: match value {
+                Value::Note(n) => PreservedValue::Note(n),
+                Value::Blank(id) => PreservedValue::Blank(id),
+            },
+            updated_at: edit.updated_at,
+            updated_by_device: edit.updated_by_device.clone(),
+            legacy_proof: edit.legacy_proof,
+        }),
+        (None, Value::Note(n)) => EventBody::NoteUpsert(n),
+        // A blank position always names its origin; there is nothing to park.
+        (None, Value::Blank(_)) => return None,
+    };
+    Some(Event {
+        id,
+        ts: edit.updated_at,
+        device: edit.updated_by_device,
+        // `note.preserve` needs the repair version; only repair parks.
+        v: ReaderVersions::for_sync_repair(true).event,
+        body,
+        extra: Default::default(),
+    })
 }
 
 /// Apply `apply` to the items of one section from index `start` on, until the
