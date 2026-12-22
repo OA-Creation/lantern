@@ -26,6 +26,9 @@ let configured = false;
 let revision = 0;
 let current: SpeechSettings = DEFAULT_SPEECH_SETTINGS;
 let loading: Promise<void> | null = null;
+/** The settings page shows MiMo's consent and key state even when unselected. */
+let watched = false;
+let reading: Promise<void> | null = null;
 const listeners = new Set<(value: SpeechSettings) => void>();
 
 function publish() {
@@ -44,8 +47,25 @@ export function subscribeToSpeechSettings(listener: (value: SpeechSettings) => v
   };
 }
 
+const mimoSelected = () => raw.tts_protocol === "mimo";
+
+// Only for MiMo users and the settings page: opening a book asks nothing.
+// Until a read lands, consent stays whatever it was, "none" to begin with.
+function refreshMimoConsent(): Promise<void> {
+  const read = readMimoConsent().finally(() => {
+    if (reading === read) reading = null;
+  });
+  reading = read;
+  return read;
+}
+
+/** The MiMo state read in flight, which playback waits for; null when settled. */
+export function speechSettingsPending(): Promise<void> | null {
+  return reading && reading.then(() => speechSettingsPending() ?? undefined);
+}
+
 // A settings broadcast can prompt a reread, but can never grant consent.
-async function refreshMimoConsent() {
+async function readMimoConsent() {
   const request = ++revision;
   const granted = await invoke<boolean>("speech_custom_key_configured", {
     protocol: "mimo", consentVersion: MIMO_CONSENT,
@@ -71,19 +91,25 @@ export async function changeMimoCredential(value: string | null) {
   }
 }
 
-export function ensureSpeechSettings(): Promise<void> {
-  if (loading) return loading;
+export function ensureSpeechSettings({ mimoState = false } = {}): Promise<void> {
+  if (loading) {
+    if (!mimoState) return loading;
+    watched = true;
+    return loading.then(refreshMimoConsent);
+  }
+  watched ||= mimoState;
   loading = (async () => {
     const all = await getAllSettings();
     raw = all;
     publish();
     await listenForSettingsChanged((values) => {
-      if ("tts_mimo_consent" in values) void refreshMimoConsent();
-      if (!SPEECH_SETTING_KEYS.some((key) => key in values)) return;
-      raw = applySettingsChange(raw, values);
-      publish();
+      const changed = SPEECH_SETTING_KEYS.some((key) => key in values);
+      if (changed) raw = applySettingsChange(raw, values);
+      const stale = "tts_mimo_consent" in values || "tts_protocol" in values;
+      if (stale && (watched || mimoSelected())) void refreshMimoConsent();
+      if (changed) publish();
     });
-    await refreshMimoConsent();
+    if (watched || mimoSelected()) await refreshMimoConsent();
   })().catch((error) => {
     console.error("Failed to load speech settings:", error);
   });
@@ -93,6 +119,7 @@ export function ensureSpeechSettings(): Promise<void> {
 /** Applies optimistically so a replay uses the new accent without waiting. */
 export function updateSpeechSettings(values: Record<string, string>): Promise<void> {
   raw = { ...raw, ...values };
+  if ("tts_protocol" in values && mimoSelected()) void refreshMimoConsent();
   publish();
   return enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, async () => {
     await invoke("set_settings_bulk", { settings: values });

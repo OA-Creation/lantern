@@ -26,6 +26,7 @@ import {
 import {
   ensureSpeechSettings,
   speechSettings,
+  speechSettingsPending,
   subscribeToSpeechSettings,
   updateSpeechSettings,
 } from "../components/speech/settings-store";
@@ -240,7 +241,10 @@ export function useSpeech(): UseSpeech {
     if (!trimmed) return;
     void playerSpeak(
       ownerId,
-      async () => planSpeechPlayback(trimmed, kind, speechSettings()),
+      async () => {
+        await speechSettingsPending?.();
+        return planSpeechPlayback(trimmed, kind, speechSettings());
+      },
       { detached: playbackDetaches(kind) },
     );
   }, [ownerId]);
