@@ -70,7 +70,7 @@ async function exerciseReader() {
   const { invoke } = await import("/harness/tauri/core.ts" as string);
   const { emit } = await import("/harness/tauri/event.ts" as string);
   const out: Record<string, string> = {};
-  for (const style of ["slide", "cover", "book", "none"]) {
+  for (const style of ["slide", "cover", "curl", "light", "none"]) {
     await invoke("set_setting", { key: "page_turn_animation", value: style });
     await emit("settings-changed", { values: { page_turn_animation: style } });
     await sleep(300);
@@ -196,7 +196,7 @@ test("rapid page turns", { timeout: 90000 }, async t => {
   chrome.once("error", error => results.emit("error", error));
   const [result] = await once(results, "result", { signal: t.signal });
   assert.equal(result.get("error"), null);
-  for (const style of ["slide", "cover", "book", "none"]) {
+  for (const style of ["slide", "cover", "curl", "light", "none"]) {
     await t.test(`six quick presses turn six pages (${style})`, () => {
       assert.equal(result.get(style), "6", `ms=${result.get(style + "Ms")}`);
     });
