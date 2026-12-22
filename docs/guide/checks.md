@@ -60,7 +60,7 @@ Other guards that are not `check-*` scripts:
 | `indexes` | `docs/impls`, `docs/guide`, `docs/features`, `docs/roadmap` or `docs/releases` holds a file its README does not list | List it, or archive it with `node scripts/archive-doc.mjs` |
 | `map` | A directory is missing from `docs/arch/map.md`, a row names a gone one, or a row has no description | `--fix` adds or removes rows; write the description yourself |
 | `generated` | A table between `<!-- generated: … -->` markers no longer matches the code | `--fix` regenerates it; never edit those tables by hand |
-| `facts` | A number a rule states (CLAUDE.md's type scale, `ROW_CONTROL_WIDTH`) differs from the code | Bring the code back, or ask maple to change the rule's words — rule text is maple's |
+| `facts` | A number a rule states (the type scale in `.claude/rules/ui.md`, `ROW_CONTROL_WIDTH`) differs from the code | Bring the code back, or ask maple to change the rule's words — rule text is maple's |
 | `archive` | A file under an `archive/` lacks the 「历史记录，不要据此改代码」 banner | `--fix` adds it; `archive-doc.mjs` adds it when moving |
 
 ## Design (`npm run check:design`)

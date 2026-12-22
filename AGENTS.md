@@ -11,11 +11,11 @@ Find the row for your change and read those docs before writing code. You do not
 | Anything: where does it live? | [`docs/arch/map.md`](docs/arch/map.md) | `npm run check:docs` (the map covers every directory) |
 | How the parts fit (runtime, data model, sync, AI) | [`docs/arch/overview.md`](docs/arch/overview.md) | — |
 | Anything a reader sees: a new screen, dialog, menu, button, a new style | [`docs/design/ui.md`](docs/design/ui.md) (tokens, shared components, same kind same look, and «a style the spec does not cover»: ask maple with pictures first) | `npm run check:design` |
-| Colours, light and dark | [`docs/design/ui.md`](docs/design/ui.md#colour); CLAUDE.md "Light and dark are scopes"; [`docs/impls/color-scheme-scope.md`](docs/impls/color-scheme-scope.md) | `npm run check:design`; `scripts/check-color-scheme.mjs`; `npm run smoke:ci` (contrast) |
-| Font sizes | CLAUDE.md "Font sizes"; [`docs/impls/type-scale.md`](docs/impls/type-scale.md); [`docs/design/ui.md`](docs/design/ui.md#type) | `scripts/check-type-scale.mjs` |
+| Colours, light and dark | [`docs/design/ui.md`](docs/design/ui.md#colour); [`.claude/rules/ui.md`](.claude/rules/ui.md) "Light and dark are scopes"; [`docs/impls/color-scheme-scope.md`](docs/impls/color-scheme-scope.md) | `npm run check:design`; `scripts/check-color-scheme.mjs`; `npm run smoke:ci` (contrast) |
+| Font sizes | [`.claude/rules/ui.md`](.claude/rules/ui.md) "Font sizes"; [`docs/impls/type-scale.md`](docs/impls/type-scale.md); [`docs/design/ui.md`](docs/design/ui.md#type) | `scripts/check-type-scale.mjs` |
 | Radius, shadows, spacing, menus, dialogs, page headers | [`docs/design/ui.md`](docs/design/ui.md) | `npm run check:design` |
 | Motion: entrances, exits, selection, page changes | [`docs/design/motion.md`](docs/design/motion.md) | `npm run check:design` |
-| Settings screens | CLAUDE.md "Settings rows"; [`docs/impls/settings-redesign.md`](docs/impls/settings-redesign.md) | `scripts/check-settings-selection.mjs`; `npm run smoke:ci` (hint overflow) |
+| Settings screens | [`.claude/rules/ui.md`](.claude/rules/ui.md) "Settings rows"; [`docs/impls/settings-redesign.md`](docs/impls/settings-redesign.md) | `scripts/check-settings-selection.mjs`; `npm run smoke:ci` (hint overflow) |
 | Icons | `src/components/icons.ts` | ESLint (`no-restricted-imports`) |
 | User-facing text, names of things | [`docs/design/copy.md`](docs/design/copy.md); "Engineering Conventions" below | `npm run check:design`; `tests/i18n-keys.test.ts` |
 | Code that differs by OS | "Platform differences" below; `src/services/platform.ts`; `src-tauri/src/platform/mod.rs` | ESLint; `scripts/check-platform-cfg.mjs` |
@@ -64,22 +64,6 @@ Frontend: React 19, TypeScript, Tailwind CSS 4, Vite, React Router. Backend: Tau
   2. Run `git status --short` before every commit. Files you didn't touch are another session's in-flight work — leave them alone: no stash, no checkout, no restore. They are uncommitted on purpose, pending human review.
   3. `src/i18n/zh.json` and `src/i18n/en.json` are the highest-risk files — several sessions add keys to them at once. Edit them only with targeted in-place replacements (never rewrite the whole file), and before committing run `git diff --cached src/i18n/` to confirm every staged key is yours; `git restore --staged` anything that isn't. (Staging these files whole has twice swept a concurrent session's keys into an unrelated commit.)
 
-## Subagent Dispatch
-
-Codex sessions only. Claude sessions follow `CLAUDE.md` § Working rules (models, one topic per PR, threads, review).
-
-- Explicitly set both model and reasoning effort for every subagent; do not inherit the parent session's settings by default.
-- Default to `gpt-6.1-sol` for delegated work. Use the following task-based reasoning defaults and minimums; do not use `gpt-6-luna`.
-
-| Task | Model | Reasoning effort |
-| --- | --- | --- |
-| Read-only code search, call-chain summaries, information gathering, existing test execution | `gpt-6.1-sol` minimum | `low` minimum |
-| Implementation, bug fixes, refactoring, optimization, test changes | `gpt-6.1-sol` minimum | `high` minimum |
-| Review, design, tradeoff analysis, complex diagnosis or high-risk implementation | `gpt-6.1-sol` | `high` minimum |
-
-- Use `xhigh` only when the task's risk or lack of machine-verifiable acceptance justifies it. Enable `gpt-6-astra` only when the user explicitly requests it or when a specific task cannot progress with `gpt-6.1-sol`; do not make Astra the default. Escalate an individual task when needed instead of assigning every subagent the most expensive configuration. Keep cross-source synthesis and final judgment in the main conversation.
-- Subagents must not stage, commit, push, or publish. The main agent reviews their changes and validation results, requests follow-up work as needed, and handles focused commits under this guide.
-
 ## Commands
 
 | Task | Command |
@@ -91,9 +75,7 @@ Codex sessions only. Claude sessions follow `CLAUDE.md` § Working rules (models
 
 While developing, run the smallest check that covers the change: typecheck + lint for frontend, the relevant `cargo test` target for Rust, sync-focused tests first for sync changes. Before handing a pull request over, run the full unit suites of the side you changed on the final commit and put the totals in the PR.
 
-**Pull request size.** One topic per pull request — something accepted and reverted together. Open it at 300–400 changed lines including tests and keep it at most 600 after review fixes (lock files, generated files and the i18n tables do not count); if it won't fit, split it before starting. Under 300, combine work on the same topic, but don't wait for filler or mix in unrelated changes. Pure moves, deletions and docs-only changes have no line limit. Keep high-risk and ordinary changes, and pure moves and behaviour changes, in separate PRs. Don't change an existing test to make a change pass; when one really has to change, say why in the PR.
-
-**Verification cadence.** Daily development runs in parallel local worktrees with incremental builds and headless unit tests via `mac-ci-turn` (1–5 min, no external downloads, never steal foreground focus), then PRs pass GitHub Linux/Windows fast checks (`ci.yaml`, Reader marks gate where it applies, and Windows/Linux/Android queue checks; `MAC_CI_ENABLED` is off by default so GitHub runs zero Mac CI) and auto-merge to `main`. Tests that open real macOS windows or take the mouse, keyboard or foreground run only inside Tart VMs, never on the Mac's own desktop; the legacy `macci` self-hosted runners are decommissioned. Every pull request is reviewed by someone other than its author. High-risk changes — sync and sharing, database migrations, backup/restore, import/export, deletion, credentials/privacy, signing and releases, test thresholds or CI — get a separate high-effort review, and whoever queues the pull request reads the whole diff first. Official releases always run on GitHub Actions from a tag (`release-tag.yml` → `release.yml` / `ios-testflight.yml`, unaffected by `MAC_CI_ENABLED`) to build, sign, notarize, and ship all four platforms — never build release packages locally. See `docs/guide/verification.md` and `docs/guide/mac-runner.md`.
+**Verification cadence.** Daily development runs in parallel local worktrees with incremental builds and headless unit tests via `mac-ci-turn` (1–5 min, no external downloads, never steal foreground focus), then PRs pass GitHub Linux/Windows fast checks (`ci.yaml`, Reader marks gate where it applies, and Windows/Linux/Android queue checks; `MAC_CI_ENABLED` is off by default so GitHub runs zero Mac CI) and auto-merge to `main`. Tests that open real macOS windows or take the mouse, keyboard or foreground run only inside Tart VMs, never on the Mac's own desktop; the legacy `macci` self-hosted runners are decommissioned. Official releases always run on GitHub Actions from a tag (`release-tag.yml` → `release.yml` / `ios-testflight.yml`, unaffected by `MAC_CI_ENABLED`) to build, sign, notarize, and ship all four platforms — never build release packages locally. See `docs/guide/verification.md` and `docs/guide/mac-runner.md`.
 
 **iOS runtime checks.** `tauri ios dev` embeds the frontend into the Rust binary at compile time, so a cached `lantern` crate ships the *old* bundle no matter how many times the app reinstalls — the app runs, opens books, and logs normally, just from stale code. After changing frontend code, run `cd src-tauri && cargo clean -p lantern` before rebuilding, and confirm what actually shipped with `strings -a <installed>/Lantern.app/Lantern | grep -o 'index-[A-Za-z0-9_-]*\.js'` — it must match the hash in `dist/assets/`. Logs live in the simulator's `Library/Logs/com.klaragraff.lantern-dev/lantern.log`, which is **shared across reinstalls**: always read only past the last `lantern start` marker.
 

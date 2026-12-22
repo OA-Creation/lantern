@@ -89,6 +89,7 @@ const lineOf = (text, index) => text.slice(0, index).split("\n").length;
 export const CURRENT = [
   "AGENTS.md",
   "CLAUDE.md",
+  /^\.claude\/rules\/[^/]+\.md$/,
   "docs/README.md",
   /^docs\/arch\/[^/]+\.md$/,
   /^docs\/design\/[^/]+\.md$/,
@@ -567,14 +568,14 @@ async function checkGenerated() {
  */
 const FACTS = [
   {
-    doc: "CLAUDE.md",
+    doc: ".claude/rules/ui.md",
     what: "the type scale",
     fromDoc: (text) => Object.fromEntries([...text.matchAll(/`text-([a-z]+)` (\d+)/g)].map((m) => [m[1], m[2]])),
     fromCode: () => Object.fromEntries([...read("src/index.css").matchAll(/^\s*--text-([a-z]+):\s*(\d+)px;/gm)].map((m) => [m[1], m[2]])),
     code: "src/index.css",
   },
   {
-    doc: "CLAUDE.md",
+    doc: ".claude/rules/ui.md",
     what: "ROW_CONTROL_WIDTH",
     fromDoc: (text) => ({ ROW_CONTROL_WIDTH: /`ROW_CONTROL_WIDTH` \((\d+)\)/.exec(text)?.[1] }),
     fromCode: () => ({ ROW_CONTROL_WIDTH: /export const ROW_CONTROL_WIDTH\s*=\s*"[^"]*\bw-\[(\d+)px\]/.exec(read("src/components/settings/types.ts"))?.[1] }),

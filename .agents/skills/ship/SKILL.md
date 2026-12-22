@@ -17,7 +17,7 @@ Commit current changes, open a PR, enable auto-merge, and let the merge queue sq
 
 4. Create a PR with `gh pr create` — short title, summary bullets, test plan.
 
-5. The review happens before the push: the diff has already been reviewed by someone other than its author and the must-fix items are fixed (`CLAUDE.md` § Working rules → Review; high-risk changes get a separate high-effort review).
+5. The review happens before the push: the diff has already been reviewed by someone other than its author and the must-fix items are fixed (`CLAUDE.md` § Working rules; high-risk changes get a separate high-effort review).
 
 6. Don't poll the checks. Subscribe to the PR's events, enable auto-merge (it waits for `CI ok` and the fast Linux checks) and end the turn.
 
