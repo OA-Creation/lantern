@@ -3,8 +3,8 @@
 > Shared conventions live in [`AGENTS.md`](AGENTS.md) — read it first. It is the repo-wide guide for every assistant (Claude Code, Codex, others). This file only holds Claude-specific extras.
 >
 > Two things in `AGENTS.md` matter most and are easy to get wrong:
-> - **One clone per machine.** On maple's Mac work in `/Users/OA/Creation/lantern`; other clones there are stale. Cloud sessions work in their own container clone and land by branch + PR.
-> - **Land through the merge queue.** `main` refuses direct pushes: open a PR, then enable auto-merge once its fast checks pass; the queue runs the slow checks and merges.
+> - **One worktree per task.** On maple's Mac never edit code in the main clone; cloud sessions work in their own container clone. Both land by branch + PR.
+> - **Land through the merge queue.** `main` refuses direct pushes: open a PR, then enable auto-merge once its fast checks pass and its review is done; the queue runs the slow checks and merges.
 
 ## Stack
 
@@ -13,7 +13,7 @@
 - **EPUB rendering:** foliate-js (vendored in `/public/foliate-js/` — edit in place, see its `LANTERN.md`)
 - **i18n:** i18next + react-i18next (`src/i18n/en.json`, `src/i18n/zh.json`)
 - **Icons:** Phosphor, imported only through `src/components/icons.ts` (thin ink lines, one weight; `AiMark` is the assistant's mark, not sparkles)
-- **CI:** GitHub Actions — `ci.yaml` (pushes to `main`, PRs and the merge queue), `queue.yml` (slow Linux/Windows/Android checks, merge queue only; GitHub Mac CI is paused with `MAC_CI_ENABLED` off, daily macOS builds/headless tests run locally in isolated worktrees via `mac-ci-turn`, and real-window UI tests wait for Tart VMs), `release.yml` & `ios-testflight.yml` (tag-triggered cloud builds/signing for all four platforms, unaffected by `MAC_CI_ENABLED`), `release-tag.yml` (one-click release: tags on GitHub, then runs `release.yml`)
+- **CI:** GitHub Actions — `ci.yaml` (pushes to `main`, PRs and the merge queue), `queue.yml` (slow Linux/Windows/Android checks, merge queue only; GitHub Mac CI is paused with `MAC_CI_ENABLED` off, daily macOS builds/headless tests run locally in isolated worktrees via `mac-ci-turn`, and real-window UI tests are run by hand in a Tart VM), `release.yml` & `ios-testflight.yml` (tag-triggered cloud builds/signing for all four platforms, unaffected by `MAC_CI_ENABLED`), `release-tag.yml` (one-click release: tags on GitHub, then runs `release.yml`)
 
 ## Project Layout
 
