@@ -53,6 +53,30 @@ async function locateThroughRefreshes(page, count) {
   await page.locator("[data-located] h3", { hasText: "Book number 399" }).waitFor();
 }
 
+// Covers that arrive for listed books must not cost the reader their place.
+async function coverThenReturn(page) {
+  await fill(page, 200);
+  await scroll(page).evaluate(el => { el.scrollTop = 3400; });
+  await settle(page);
+  await page.evaluate(() => {
+    for (const { event, handler } of window.listeners) {
+      if (event === "cover-thumbs-ready") handler({ payload: [{ id: "perf-70", path: "/app-data/cover-thumbs/new.jpg" }] });
+    }
+  });
+  await settle(page);
+  // A started book opens straight into the reader, without the first-open card.
+  const index = await scroll(page).evaluate(el => [...el.querySelectorAll("[data-shelf-index]")]
+    .find(cell => cell.dataset.shelfIndex % 9 === 5 &&
+      cell.getBoundingClientRect().top >= el.getBoundingClientRect().top).dataset.shelfIndex);
+  await page.locator(`[data-shelf-index="${index}"] button`).first().click();
+  await page.waitForURL(`**/reader/perf-${index}`);
+  await scroll(page).waitFor({ state: "detached" });
+  await page.goBack();
+  await loaded(page, 200);
+  await page.waitForTimeout(1000);
+  assert.equal(await scroll(page).evaluate(el => el.scrollTop), 3400);
+}
+
 async function changed(page, change, at599, at600) {
   await fill(page);
   await page.evaluate(() => { window.failures = 1; });
@@ -99,6 +123,8 @@ const modes = {
   },
   locateOneRefresh: page => locateThroughRefreshes(page, 1),
   locateTwoRefreshes: page => locateThroughRefreshes(page, 2),
+  coverReturn: coverThenReturn,
+  coverReturnPhone: coverThenReturn,
   async persistent(page) {
     await fill(page);
     await page.evaluate(() => { window.failures = Infinity; window.delay = 300; });
@@ -140,7 +166,7 @@ async function main() {
   try {
     browser = await launch({ headless: true });
     for (const [mode, run] of Object.entries(modes)) {
-      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      const page = await browser.newPage({ viewport: { width: mode.endsWith("Phone") ? 390 : 1440, height: 900 } });
       page.setDefaultTimeout(5000);
       try {
         await page.addInitScript(shelfInit, { n: 800, coverB64: "", mode: "file" });
@@ -156,12 +182,22 @@ async function main() {
             next = result.next_cursor;
           } while (next);
           let manual = [...all.keys()];
+          for (const [i, book] of [...all.values()].entries()) {
+            if (i % 9 === 5) Object.assign(book, { progress: 22, status: "reading" });
+          }
           window.log = [];
           window.failures = 0;
           window.failFirst = 0;
           window.delay = 0;
           window.pageDelay = 0;
           window.pages = 0;
+          // The harness event bus keeps its listeners in a Set; note them to send events.
+          window.listeners = [];
+          const keep = Set.prototype.add;
+          Set.prototype.add = function (value) {
+            if (value?.event && value.handler) window.listeners.push(value);
+            return keep.call(this, value);
+          };
           overrides.list_books = args => {
             const start = Number(args.cursor || 0);
             window.log.push({ start, limit: args.limit });

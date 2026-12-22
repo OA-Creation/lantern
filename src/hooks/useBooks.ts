@@ -232,9 +232,12 @@ export function useBooks(
       const books = withCoverThumbs(entry.books, ready);
       if (books !== entry.books) cache.set(key, { ...entry, books });
     }
+    // The view takes the cache's own array: the shelf finds its saved layout by
+    // that identity when the reader comes back.
     setView((current) => {
-      const books = withCoverThumbs(current.books, ready);
-      return books === current.books ? current : { ...current, books };
+      const entry = current.query ? cache.get(current.query) : undefined;
+      return !entry || entry.books === current.books ? current
+        : { ...current, books: entry.books, total: entry.total, cursor: entry.next_cursor };
     });
   });
 
