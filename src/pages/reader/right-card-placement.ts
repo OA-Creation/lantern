@@ -36,16 +36,17 @@ export function placeRightCard(
 }
 
 /**
- * The same rule for the left card while it shows search: the reader walks from
- * hit to hit with the card open, so the card must not sit on the words it
- * found. Mirrored — the card takes the left of the page and the text steps
- * right, keeping `MIN_KEPT_MARGIN` on its right.
+ * Where the left card may float while it shows search: the reader walks from
+ * hit to hit with it open, so it must not sit on the words it found. It floats
+ * over the left margin when the margin has the room, and otherwise sits down.
+ * Unlike the right card it never moves the text: the two cards could then
+ * push the page in opposite directions.
  */
 export function placeLeftCard(
   viewportWidth: number,
   text: { left: number; right: number } | null,
   cardWidth: number = LEFT_CARD_WIDTH,
 ): RightCardPlacement {
-  const mirrored = text ? { left: viewportWidth - text.right, right: viewportWidth - text.left } : null;
-  return placeRightCard(viewportWidth, mirrored, cardWidth);
+  if (!text || !(viewportWidth > 0) || text.right <= text.left) return { mode: "pinned" };
+  return text.left >= cardWidth + CARD_INSET * 2 ? { mode: "float", shift: 0 } : { mode: "pinned" };
 }

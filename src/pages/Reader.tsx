@@ -1004,17 +1004,19 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // `placeRightCard`). A float with no room beside the text is laid out pinned
   // — "seated" — without becoming the reader's pin preference.
   const [rightFit, setRightFit] = useState<RightCardPlacement | null>(null);
-  const rightSeated = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "pinned";
-  const rightShift = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "float" ? rightFit.shift : 0;
-  const rightLayoutMode = rightSeated ? "pinned" : sides.right.mode;
-  // The left card showing search follows the same rule (see `placeLeftCard`):
-  // the reader steps through hits with it open, so it must not cover them.
-  // When the right card already moves the text, the left one sits down.
+  // The left card showing search must not cover the hits the reader walks
+  // through either (see `placeLeftCard`): it floats over a wide enough margin
+  // or sits down, and never moves the text. While it floats, a floating right
+  // card sits down too rather than shift the text under it.
   const [leftFit, setLeftFit] = useState<RightCardPlacement | null>(null);
   const leftSearchFloats = !isNarrow && !useNativeReaderChrome
     && sides.left.mode === "float" && sides.left.view === "search";
-  const leftSeated = leftSearchFloats && leftFit !== null && (leftFit.mode === "pinned" || rightShift > 0);
-  const leftShift = leftSearchFloats && leftFit?.mode === "float" && rightShift === 0 ? leftFit.shift : 0;
+  const leftSeated = leftSearchFloats && leftFit?.mode === "pinned";
+  const rightSeated = !isNarrow && sides.right.mode === "float" && (rightFit?.mode === "pinned" || leftSearchFloats);
+  const rightShift = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "float" && !leftSearchFloats
+    ? rightFit.shift
+    : 0;
+  const rightLayoutMode = rightSeated ? "pinned" : sides.right.mode;
   const leftSlot = slotWidth(leftSeated ? { ...sides.left, mode: "pinned" } : sides.left, LEFT_CARD_WIDTH, isNarrow);
   const rightSlot = slotWidth({ ...sides.right, mode: rightLayoutMode }, panelWidth ?? RIGHT_CARD_WIDTH, isNarrow);
   const previousSlotsRef = useRef({ left: leftSlot, right: rightSlot });
@@ -3214,11 +3216,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }
     const bounds = readerViewportRef.current?.getBoundingClientRect();
     const text = measureReaderTextRect();
-    setLeftFit(placeLeftCard(
+    const next = placeLeftCard(
       bounds?.width ?? 0,
       text && bounds ? { left: text.left - bounds.left, right: text.right - bounds.left } : null,
-    ));
-  }, [leftSearchFloats, measureReaderTextRect]);
+    );
+    // Measured again when the right side settles or leaves, which changes the
+    // page's width — possibly mid-reflow, so a card that sat down stays down.
+    setLeftFit((previous) => (previous?.mode === "pinned" ? previous : next));
+  }, [leftSearchFloats, sides.right.mode, measureReaderTextRect]);
 
   const handlePassiveVocabChange = useCallback((enabled: boolean) => {
     const previous = passiveVocab;
@@ -4374,7 +4379,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             backgroundColor: pageColor,
             // The text stepping aside for a floating right card: a translation,
             // never a reflow. See `placeRightCard`.
-            translate: rightShift || leftShift ? `${leftShift - rightShift}px 0` : undefined,
+            translate: rightShift ? `${-rightShift}px 0` : undefined,
           }}
         >
           <main

@@ -156,8 +156,10 @@ export default function BookSearchPanel({
   const finishedSearchRef = useRef<{ bookId: string; query: string; groups: SearchChapterGroup[] } | null>(null);
   const lastClickedCfiRef = useRef<string | null>(null);
   useEffect(() => { lastClickedCfiRef.current = lastClickedCfi; }, [lastClickedCfi]);
-  /** Enter pressed before the typed query ran: go to the first hit once one arrives. */
-  const pendingFirstHitRef = useRef(false);
+  /** Enter pressed before the typed query ran: go to that query's first hit once one arrives. */
+  const pendingFirstHitRef = useRef<string | null>(null);
+  /** Which query `rawGroups` belong to, and whether its search has finished. */
+  const [resultsFor, setResultsFor] = useState<{ query: string; done: boolean } | null>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
 
   const { highlights } = useHighlights(bookId);
@@ -188,8 +190,9 @@ export default function BookSearchPanel({
     setActiveQuery("");
     setRawGroups([]);
     setLastClickedCfi(null);
+    setResultsFor(null);
     finishedSearchRef.current = null;
-    pendingFirstHitRef.current = false;
+    pendingFirstHitRef.current = null;
   }, [bookId]);
 
   // epubcfi.js lives in /public, so it comes in through the module bridge the
@@ -229,9 +232,12 @@ export default function BookSearchPanel({
     // Closing keeps what the panel shows: the reader clears the marks in the
     // text, and reopening puts them back (below) or searches again.
     if (!open) return;
+    // An Enter for a query the reader has since typed past no longer stands.
+    if (pendingFirstHitRef.current !== activeQuery) pendingFirstHitRef.current = null;
     const finished = finishedSearchRef.current;
     if (finished && finished.bookId === bookId && finished.query === activeQuery && isSearchableQuery(activeQuery)) {
       setRawGroups(finished.groups);
+      setResultsFor({ query: activeQuery, done: true });
       if (searchEngine) {
         searchEngine.restoreSearch?.(finished.groups.flatMap((group) => group.hits.map((hit) => hit.cfi)));
         searchEngine.setActiveSearch(lastClickedCfiRef.current);
@@ -240,6 +246,7 @@ export default function BookSearchPanel({
     }
     setRawGroups([]);
     setLastClickedCfi(null);
+    setResultsFor(null);
     if (!searchEngine) return;
     if (!isSearchableQuery(activeQuery)) {
       // Nothing left to show — and nothing left to show it in, either: drop
@@ -249,6 +256,7 @@ export default function BookSearchPanel({
     }
     finishedSearchRef.current = null;
     const collected: SearchChapterGroup[] = [];
+    setResultsFor({ query: activeQuery, done: false });
     setIsSearching(true);
     const iterator = searchEngine.search({ query: activeQuery });
     activeSearchIteratorRef.current = iterator;
@@ -268,6 +276,7 @@ export default function BookSearchPanel({
         }
         if (searchGenerationRef.current !== generation) return;
         finishedSearchRef.current = { bookId, query: activeQuery, groups: collected };
+        setResultsFor({ query: activeQuery, done: true });
         setIsSearching(false);
         setSearchProgress(null);
       },
@@ -276,6 +285,7 @@ export default function BookSearchPanel({
           activeSearchIteratorRef.current = null;
         }
         if (searchGenerationRef.current === generation) {
+          setResultsFor({ query: activeQuery, done: true });
           setIsSearching(false);
           setSearchProgress(null);
         }
@@ -322,16 +332,19 @@ export default function BookSearchPanel({
   };
 
   // Enter on a query that had not run yet: the first hit, as soon as it is found.
+  // Only results of that query count: until its search starts, `rawGroups`
+  // still hold the previous query's.
   useEffect(() => {
-    if (!pendingFirstHitRef.current) return;
+    const pending = pendingFirstHitRef.current;
+    if (pending === null || resultsFor?.query !== pending) return;
     const first = stepSearchHit(displayGroups, null, 1);
     if (first) {
-      pendingFirstHitRef.current = false;
+      pendingFirstHitRef.current = null;
       goToHitRef.current(first);
-    } else if (!isSearching && activeQuery === query) {
-      pendingFirstHitRef.current = false;
+    } else if (resultsFor.done) {
+      pendingFirstHitRef.current = null;
     }
-  }, [displayGroups, isSearching, activeQuery, query]);
+  }, [displayGroups, resultsFor]);
 
   // Keep the current hit in sight in the list as 上一个 / 下一个 walk past it.
   useEffect(() => {
@@ -353,7 +366,7 @@ export default function BookSearchPanel({
     event.preventDefault();
     if (query !== activeQuery) {
       // Skip the rest of the pause: Enter means "search now".
-      pendingFirstHitRef.current = isSearchableQuery(query);
+      pendingFirstHitRef.current = isSearchableQuery(query) ? query : null;
       setActiveQuery(query);
       return;
     }

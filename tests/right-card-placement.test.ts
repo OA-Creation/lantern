@@ -31,9 +31,10 @@ test("the left search card mirrors the rule: it floats over a wide enough left m
   assert.deepEqual(placeLeftCard(1600, { left: 480, right: 1120 }), { mode: "float", shift: 0 });
 });
 
-test("the text steps right by what the left margin lacks, if the right can spare it", () => {
-  // Slot 272 + 16 = 288; left margin 200, right margin 400.
-  assert.deepEqual(placeLeftCard(1280, { left: 200, right: 880 }), { mode: "float", shift: 88 });
+test("a left margin short of the card makes it sit down; the text never moves for it", () => {
+  // Slot 272 + 16 = 288; left margin 287, plenty of room on the right.
+  assert.deepEqual(placeLeftCard(1280, { left: 287, right: 800 }), { mode: "pinned" });
+  assert.deepEqual(placeLeftCard(1280, { left: 288, right: 800 }), { mode: "float", shift: 0 });
 });
 
 test("text filling the page makes the left search card sit down", () => {
