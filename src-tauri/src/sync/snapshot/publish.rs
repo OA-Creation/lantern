@@ -61,9 +61,25 @@ pub fn publish_requested_snapshot(
     // compaction health keeps the reason and the upload pause.
     compact_own_log_forced(shared_dir, log, db)?;
 
-    let conn = lock(db)?;
+    let cleared = {
+        let conn = lock(db)?;
+        retire_covered(&conn, log, &covered)?
+    };
+    ::log::info!(
+        "sync: forced snapshot published, {} oversized preserved notes retired from the outbox",
+        covered.len()
+    );
+    Ok(ForcedPublish::Published {
+        retired_rows: covered.len(),
+        cleared,
+    })
+}
+
+/// After the snapshot is on disk: drop the rows it carries and clear the
+/// request, unless a preserved note it does not carry is still queued.
+fn retire_covered(conn: &Connection, log: &EventLog, covered: &HashSet<String>) -> AppResult<bool> {
     let tx = conn.unchecked_transaction()?;
-    for id in &covered {
+    for id in covered {
         tx.execute("DELETE FROM _pending_publish WHERE id = ?1", params![id])?;
     }
     // A preserved note queued after the dump set the flag again in its own
@@ -79,14 +95,7 @@ pub fn publish_requested_snapshot(
     if !cleared {
         log.compaction_health().upload_paused = true;
     }
-    ::log::info!(
-        "sync: forced snapshot published, {} oversized preserved notes retired from the outbox",
-        covered.len()
-    );
-    Ok(ForcedPublish::Published {
-        retired_rows: covered.len(),
-        cleared,
-    })
+    Ok(cleared)
 }
 
 fn lock(db: &Db) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
@@ -204,7 +213,9 @@ mod tests {
         fn request(&self, capture_pending: i64) {
             self.sql(&format!(
                 "INSERT INTO _sync_repair (id, capture_pending, publish_pending)
-                 VALUES (1, {capture_pending}, 1)"
+                 VALUES (1, {capture_pending}, 1)
+                 ON CONFLICT(id) DO UPDATE SET capture_pending = excluded.capture_pending,
+                     publish_pending = 1"
             ));
         }
 
@@ -255,7 +266,11 @@ mod tests {
         let env = Env::new();
         env.add_book("b1");
         assert_eq!(env.publish().unwrap(), ForcedPublish::NotRequested);
-        env.sql("INSERT INTO _sync_repair (id, publish_pending) VALUES (1, 0)");
+        // A build with the gate on has already activated in `Db::init`.
+        env.sql(
+            "INSERT INTO _sync_repair (id, capture_pending, publish_pending) VALUES (1, 0, 0)
+             ON CONFLICT(id) DO UPDATE SET capture_pending = 0, publish_pending = 0",
+        );
         assert_eq!(env.publish().unwrap(), ForcedPublish::NotRequested);
         env.sql("UPDATE _sync_repair SET publish_pending = 1");
         assert_eq!(
@@ -396,5 +411,34 @@ mod tests {
             ForcedPublish::Published { cleared: true, .. }
         ));
         assert_eq!(env.scalar("SELECT count(*) FROM _pending_publish"), 0);
+    }
+
+    #[test]
+    fn a_preserved_note_queued_after_the_dump_keeps_the_request() {
+        let env = Env::new();
+        env.request(0);
+        env.queue_oversized_preserve("early");
+        let covered = oversized_preserve_rows(&env.db.conn.lock().unwrap(), &env.log).unwrap();
+        // Queued while the snapshot was being written: not in `covered`.
+        env.queue_oversized_preserve("late");
+
+        let cleared = retire_covered(&env.db.conn.lock().unwrap(), &env.log, &covered).unwrap();
+        assert!(!cleared);
+        assert_eq!(
+            env.scalar("SELECT count(*) FROM _pending_publish WHERE id = 'row-late'"),
+            1
+        );
+        assert_eq!(env.scalar("SELECT count(*) FROM _pending_publish"), 1);
+        assert_eq!(env.scalar("SELECT publish_pending FROM _sync_repair"), 1);
+        assert!(upload_pause(&env.log).is_some());
+
+        // The next pass carries the late one and clears the request.
+        assert!(matches!(
+            env.publish().unwrap(),
+            ForcedPublish::Published {
+                retired_rows: 1,
+                cleared: true
+            }
+        ));
     }
 }
