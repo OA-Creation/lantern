@@ -101,11 +101,15 @@ pub enum BookSource {
 /// grounding index picks between the two through
 /// [`resolve_grounding_source`].
 pub fn resolve_book_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
+    resolve_with_repair(db, book_id, crate::sync::SYNC_REPAIR_ENABLED)
+}
+
+fn resolve_with_repair(db: &Db, book_id: &str, keyed: bool) -> AppResult<BookSource> {
     let row = {
         let conn = db.reader();
         conn.query_row(
             "SELECT file_path, source_file_path, COALESCE(source_format, format),
-                    COALESCE(render_format, format), source_sha256
+                    COALESCE(render_format, format), source_sha256, source_quality
              FROM books WHERE id = ?1",
             params![book_id],
             |row| {
@@ -115,15 +119,21 @@ pub fn resolve_book_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             },
         )
         .optional()?
     };
-    let Some((file_path, source_file_path, source_format, render_format, stored_sha256)) = row
+    let Some((file_path, source_file_path, source_format, render_format, stored_sha256, quality)) =
+        row
     else {
         return Ok(BookSource::Missing);
     };
+
+    if keyed && (quality == "conflicting" || stored_sha256.is_none()) {
+        return Ok(BookSource::Unsupported { stored_sha256: None });
+    }
 
     let format = source_format.to_ascii_lowercase();
     if !is_readable_format(&format) {
@@ -147,6 +157,13 @@ pub fn resolve_book_source(db: &Db, book_id: &str) -> AppResult<BookSource> {
             stored_sha256.clone(),
         )
     };
+
+    if keyed
+        && (crate::icloud::file_readability(&path) != crate::icloud::FileAvailability::Available
+            || source_sha256(&path).ok() != resolved_sha256)
+    {
+        return Ok(BookSource::Unsupported { stored_sha256: None });
+    }
 
     let sha256 = resolved_sha256
         .filter(|hash| !hash.is_empty())
@@ -180,11 +197,14 @@ pub fn resolve_readable_source(db: &Db, book_id: &str) -> AppResult<BookSource> 
 }
 
 pub(crate) fn readable_with_cache(db: &Db, book_id: &str, keyed: bool) -> AppResult<BookSource> {
-    let stored_sha256 = match resolve_book_source(db, book_id)? {
+    let stored_sha256 = match resolve_with_repair(db, book_id, keyed)? {
         BookSource::Unsupported { stored_sha256 } => stored_sha256,
         resolved => return Ok(resolved),
     };
 
+    if keyed && stored_sha256.is_none() {
+        return Ok(BookSource::Unsupported { stored_sha256 });
+    }
     let local_dir = db
         .local_dir
         .lock()

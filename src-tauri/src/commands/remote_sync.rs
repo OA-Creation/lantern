@@ -545,6 +545,12 @@ pub enum DriveFetch {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Verified,
+    Failed,
+}
+
 /// Bring one book file down for the reader (package 10: books on demand).
 ///
 /// Several polls of the same book share one fetch. `watch`: the reader's
@@ -559,6 +565,22 @@ pub fn fetch_book_for_reader<R: tauri::Runtime>(
     rel: String,
     watch: Option<&str>,
 ) -> DriveFetch {
+    fetch_with(app, book_id, rel, watch, |state, rel| {
+        let client = state.with(RemoteSyncHandle::clone_sender)?;
+        Some(async move { client.fetch(&rel).await })
+    })
+}
+
+fn fetch_with<R: tauri::Runtime, F>(
+    app: &AppHandle<R>,
+    book_id: &str,
+    rel: String,
+    watch: Option<&str>,
+    transfer: impl FnOnce(&RemoteSyncState, String) -> Option<F>,
+) -> DriveFetch
+where
+    F: std::future::Future<Output = Result<bool, RemoteError>> + Send + 'static,
+{
     use crate::icloud::download::{event_name, BookDownloadProgress, DownloadPhase};
     let Some(state) = app.try_state::<RemoteSyncState>() else { return DriveFetch::Failed };
     let in_flight = state.fetching.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&rel);
@@ -603,14 +625,28 @@ pub fn fetch_book_for_reader<R: tauri::Runtime>(
     if !first {
         return DriveFetch::Fetching;
     }
-    let Some(client) = state.with(RemoteSyncHandle::clone_sender) else {
-        state.fetching.lock().unwrap_or_else(|e| e.into_inner()).remove(&rel);
+    let Some(download) = transfer(&state, rel.clone()) else {
+        state
+            .fetching
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rel);
         return DriveFetch::Failed;
     };
+    let keyed = crate::commands::books::Book::repair_enabled(app);
+    let observed = keyed
+        .then(|| {
+            let db = app.try_state::<Db>()?;
+            let conn = db.reader();
+            crate::sync::merge::book_source::load(&conn, book_id)
+                .ok()
+                .flatten()
+        })
+        .flatten();
     let app = app.clone();
     let book_id = book_id.to_string();
     tauri::async_runtime::spawn(async move {
-        let result = client.fetch(&rel).await;
+        let result = download.await;
         let failure = match &result {
             Ok(true) => None,
             Ok(false) => Some(FetchFailure::NotOnDrive),
@@ -621,6 +657,11 @@ pub fn fetch_book_for_reader<R: tauri::Runtime>(
                 Some(FetchFailure::Failed)
             }
         };
+        let mut delivery = if keyed {
+            Delivery::Failed
+        } else {
+            Delivery::Verified
+        };
         if failure.is_none() {
             // Landed after the book was deleted here (review L2): the
             // library no longer uses it, so it does not stay.
@@ -629,14 +670,38 @@ pub fn fetch_book_for_reader<R: tauri::Runtime>(
             {
                 if matches!(blob_in_use(&db, &rel), Ok(false)) {
                     let _ = fs::remove_file(dir.join(&rel));
-                    app.state::<RemoteSyncState>().with(|h| h.forget_removed(vec![rel.clone()]));
+                    app.state::<RemoteSyncState>()
+                        .with(|h| h.forget_removed(vec![rel.clone()]));
+                } else if let Some(seen) = observed {
+                    let handle = app.clone();
+                    let id = book_id.clone();
+                    let delivered = rel.clone();
+                    let repair = tauri::async_runtime::spawn_blocking(move || {
+                        crate::commands::books::Book::after_drive_delivery(
+                            &handle,
+                            &handle.state::<Db>(),
+                            &id,
+                            &delivered,
+                            seen,
+                        )
+                    })
+                    .await;
+                    if let Ok(Ok(outcome)) = repair {
+                        delivery = outcome;
+                    }
                 }
             }
         }
-        let error = failure.map(|f| match f {
-            FetchFailure::NotOnDrive => crate::icloud::download::ERROR_FILE_MISSING,
-            FetchFailure::Failed => crate::icloud::download::ERROR_DOWNLOAD_FAILED,
-        });
+        // Only transport failures enter the drive retry cooldown.
+        let error = failure
+            .map(|f| match f {
+                FetchFailure::NotOnDrive => crate::icloud::download::ERROR_FILE_MISSING,
+                FetchFailure::Failed => crate::icloud::download::ERROR_DOWNLOAD_FAILED,
+            })
+            .or_else(|| {
+                (delivery != Delivery::Verified)
+                    .then_some(crate::icloud::download::ERROR_FILE_UNREADABLE)
+            });
         let state = app.state::<RemoteSyncState>();
         if let Some(failure) = failure {
             state
@@ -1132,6 +1197,73 @@ pub async fn remove_peer(app: &AppHandle, device_uuid: &str, delete_unreadable: 
     let local_dir = app.state::<LocalDir>().0.clone();
     let own = app.state::<DeviceIdentity>().device_uuid.clone();
     crate::sync::peers::delete_peer(&migration::webdav_data_dir(&local_dir), device_uuid, &own)
+}
+
+
+#[cfg(test)]
+pub(crate) fn watched_delivery(
+    app: &AppHandle<tauri::test::MockRuntime>,
+    id: &str,
+    rel: &str,
+    write: impl FnOnce(PathBuf) + Send + 'static,
+) -> Vec<String> {
+    use tauri::Listener;
+    let dir = app.state::<Db>().data_dir().unwrap();
+    assert!(dir.starts_with(std::env::temp_dir()));
+    app.manage(RemoteSyncState::default());
+    let request = Uuid::new_v4().to_string();
+    let (send, recv) = std::sync::mpsc::channel();
+    app.listen(
+        crate::icloud::download::event_name(&request),
+        move |event| {
+            let value: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            send.send((
+                value["phase"].as_str().unwrap().to_owned(),
+                value["done"] == true,
+            ))
+            .unwrap();
+        },
+    );
+    assert_eq!(
+        fetch_with(app, id, rel.to_owned(), Some(&request), |_, path| {
+            Some(async move {
+                let file = dir.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                write(file);
+                Ok(true)
+            })
+        }),
+        DriveFetch::Fetching
+    );
+    let mut phases = Vec::new();
+    loop {
+        let (phase, done) = recv
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        phases.push(phase);
+        if done {
+            return phases;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn drive_db(root: &Path) -> Db {
+    assert!(root.starts_with(std::env::temp_dir()));
+    let data = migration::set_webdav_dir(root).unwrap();
+    migration::set_sync_enabled(root, true).unwrap();
+    write_account(
+        root,
+        &RemoteAccount {
+            provider: PROVIDER_NUTSTORE.into(),
+            server_url: "https://example.invalid".into(),
+            username: "fixture".into(),
+            move_overwrite_refused: false,
+            alongside_icloud: false,
+        },
+    )
+    .unwrap();
+    Db::init_split(root, &data).unwrap().0
 }
 
 #[cfg(test)]
