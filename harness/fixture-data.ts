@@ -695,11 +695,9 @@ export const SETTINGS: Record<string, string> = {
   ai_vector_retrieval: "false",
   reading_mode: "paginated",
   // This device has had its reading-mode default settled already (App.tsx
-  // writes it once, a few seconds after startup). Without it every harness
+  // writes each marker once, seconds after startup). Without them every harness
   // load writes it again, inside the perf probes' open window (perf budgets).
   reading_mode_default_v1: "1",
-  // A settled install: without it the app writes this one-time marker 5s after
-  // launch, which the perf probes then count against opening a book.
   reading_mode_default_v2: "1",
   font_family: "Bookerly",
   font_size: "18",
