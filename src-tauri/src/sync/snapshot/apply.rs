@@ -977,9 +977,14 @@ fn merge_or_park(tx: &Transaction, peer: &str, edit: Edit) -> AppResult<()> {
     };
     // Fixed per (note, clock), so a re-read of the snapshot, or the same row
     // in a later snapshot of the peer, does not park twice. A ULID like event
-    // IDs: time part the edit's clock, random part a hash of the note ID.
+    // IDs: time part the edit's clock, random part a hash of the note ID and
+    // the clock's device, so two devices' edits in one millisecond both park.
     use sha2::Digest as _;
-    let hash = sha2::Sha256::digest(note.as_bytes());
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(note.as_bytes());
+    hasher.update([0]);
+    hasher.update(edit.updated_by_device.as_bytes());
+    let hash = hasher.finalize();
     let random = u128::from_be_bytes(hash[..16].try_into().expect("32-byte digest"));
     let id = Ulid::from_parts(u64::try_from(edit.updated_at).unwrap_or(0), random).to_string();
     let ts = edit.updated_at;
