@@ -440,5 +440,8 @@ mod tests {
                 cleared: true
             }
         ));
+        assert_eq!(env.scalar("SELECT count(*) FROM _pending_publish"), 0);
+        assert_eq!(env.scalar("SELECT publish_pending FROM _sync_repair"), 0);
+        assert!(upload_pause(&env.log).is_none());
     }
 }
