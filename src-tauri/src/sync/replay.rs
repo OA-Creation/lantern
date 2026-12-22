@@ -205,6 +205,8 @@ pub struct ReplayEngine {
     /// Waiting parked notes seen at the last legacy detach-pair scan. A new
     /// scan runs only when more are waiting (`repair::scan_detach_pairs`).
     detach_scan_waiting: std::sync::atomic::AtomicI64,
+    /// Detach-pair proofs found in this tick's validated peer logs.
+    detach_proofs: std::sync::Mutex<Vec<(String, String)>>,
     /// Versions this engine reads at. Always `ReaderVersions::CURRENT` outside
     /// tests, which lower it to play an older build.
     reader: ReaderVersions,
@@ -230,6 +232,7 @@ impl ReplayEngine {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             available_fonts: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             detach_scan_waiting: std::sync::atomic::AtomicI64::new(0),
+            detach_proofs: std::sync::Mutex::new(Vec::new()),
             reader: ReaderVersions::CURRENT,
             repair: super::SYNC_REPAIR_ENABLED,
             snapshot_chunk_rows: REPLAY_BATCH_EVENTS,
@@ -697,6 +700,7 @@ impl ReplayEngine {
             }
         }
         let mut peer_logs: Vec<(String, Vec<LogItem>)> = Vec::new();
+        let mut peer_proofs: Vec<(String, String)> = Vec::new();
         for (device, files) in peers {
             let Some(log_path) = &files.log_path else {
                 continue;
@@ -768,7 +772,21 @@ impl ReplayEngine {
                 ::log::warn!("sync: rejecting invalid event log for peer {device}");
                 continue;
             }
+            if self.repair {
+                // Reuse the read and validated log: no second file read.
+                peer_proofs.extend(repair::legacy_detach_proofs(events.iter().filter_map(
+                    |item| match item {
+                        LogItem::Event(event) => Some(event),
+                        LogItem::Skipped { .. } => None,
+                    },
+                )));
+            }
             peer_logs.push((device.clone(), events));
+        }
+        if self.repair {
+            if let Ok(mut proofs) = self.detach_proofs.lock() {
+                *proofs = peer_proofs;
+            }
         }
 
         // -- Phase B — apply snapshots, each in chunked write transactions. --
@@ -1071,13 +1089,12 @@ impl ReplayEngine {
             self.detach_scan_waiting.store(waiting, Ordering::Relaxed);
             return Ok(());
         }
-        let mut paths = vec![self.own_log.path().to_path_buf()];
-        paths.extend(
-            discover_peers(&self.shared_dir)?
-                .into_values()
-                .filter_map(|p| p.log_path),
-        );
-        let proved = repair::scan_detach_pairs(db, &paths)?;
+        let peers = self
+            .detach_proofs
+            .lock()
+            .map(|proofs| proofs.clone())
+            .unwrap_or_default();
+        let proved = repair::scan_detach_pairs(db, self.own_log.path(), peers)?;
         if proved > 0 {
             ::log::info!("sync: proved {proved} kept note(s) from old book deletes");
         }

@@ -24,8 +24,9 @@
 //! An old build that kept a book's notes wrote, in one transaction and at one
 //! timestamp, a detached `NoteUpsert` for each note and then the
 //! `BookDelete`. When edits are parked, replay calls [`scan_detach_pairs`] to
-//! find those pairs in the logs still on disk and prove each note ID. Only a
-//! note whose latest earlier upsert in the same log put it in that book counts.
+//! find those pairs in its own log and in the peer logs it just read and
+//! validated, and prove each note ID. Only a note whose latest earlier upsert
+//! in the same log put it in that book counts.
 //! A compacted log has lost the pair, and its edits stay parked.
 
 use crate::db::Db;
@@ -33,7 +34,7 @@ use crate::error::{AppError, AppResult};
 use crate::sync::events::{Event, EventBody};
 use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::Duration;
 
 const BOOK_PAGE: i64 = 50;
@@ -174,7 +175,9 @@ pub fn spawn_on_start(db: Db) {
 }
 
 /// Note IDs and the book each was provably kept from, for one device's log.
-pub(crate) fn legacy_detach_proofs(events: &[Event]) -> Vec<(String, String)> {
+pub(crate) fn legacy_detach_proofs<'a>(
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Vec<(String, String)> {
     let mut home: HashMap<&str, &str> = HashMap::new();
     let mut detached: Vec<(i64, &str, &str)> = Vec::new();
     let mut deletes: HashSet<(i64, &str)> = HashSet::new();
@@ -206,18 +209,19 @@ pub(crate) fn legacy_detach_proofs(events: &[Event]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Read each log, prove the detached notes it explains, and wake their parked
-/// edits. Unreadable or not-downloaded logs are skipped. Returns notes proved.
-pub(crate) fn scan_detach_pairs(db: &Db, logs: &[PathBuf]) -> AppResult<usize> {
-    let mut proofs = Vec::new();
-    for path in logs {
-        if crate::icloud::file_readability(path) != crate::icloud::FileAvailability::Available {
-            continue;
-        }
-        match crate::sync::log::read_own_log_file(path) {
-            Ok(events) => proofs.extend(legacy_detach_proofs(&events)),
-            Err(error) => ::log::warn!("sync repair: skipped {}: {error}", path.display()),
-        }
+/// Prove the detached notes that `peers` (from this tick's validated peer
+/// logs) and this device's own log explain, and wake their parked edits.
+/// Returns notes proved.
+pub(crate) fn scan_detach_pairs(
+    db: &Db,
+    own_log: &Path,
+    peers: Vec<(String, String)>,
+) -> AppResult<usize> {
+    let mut proofs = peers;
+    // The own log is local and has no size cap for its own reader.
+    match crate::sync::log::read_own_log_file(own_log) {
+        Ok(events) => proofs.extend(legacy_detach_proofs(&events)),
+        Err(error) => ::log::warn!("sync repair: skipped own log: {error}"),
     }
     if proofs.is_empty() {
         return Ok(0);
@@ -233,7 +237,8 @@ pub(crate) fn scan_detach_pairs(db: &Db, logs: &[PathBuf]) -> AppResult<usize> {
         // policy is unknown, and never against a different recorded origin.
         let changed = tx.execute(
             "UPDATE notes SET retained_from = ?2, legacy_proof = 1
-             WHERE id = ?1 AND book_id IS NULL AND scope = 'detached' AND legacy_proof = 0
+             WHERE id = ?1 AND book_id IS NULL AND scope = 'detached' AND location IS NULL
+               AND legacy_proof = 0
                AND (retained_from IS NULL OR retained_from = ?2)
                AND EXISTS (SELECT 1 FROM _tombstones
                            WHERE entity = 'book' AND id = ?2 AND note_policy IS NULL)",
@@ -535,5 +540,70 @@ mod tests {
             scalar::<i64>(&db, "SELECT capture_pending FROM _sync_repair"),
             0
         );
+    }
+
+    /// Only a still-detached, unproved, location-free row with no other
+    /// origin, for a book deleted without a recorded policy, takes a proof.
+    #[test]
+    fn a_proof_never_overrides_what_the_library_already_knows() {
+        let (dir, db) = setup();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO _tombstones (entity, id, ts) VALUES ('book','b1',5), ('book','kept',5);
+                 UPDATE _tombstones SET note_policy='keep' WHERE id='kept';
+                 INSERT INTO notes (id, book_id, anchor_kind, scope, location, content,
+                     content_format, created_at, updated_at, updated_by_device) VALUES
+                    ('ok', NULL, 'selection', 'detached', NULL, 'c', 'plain_text', 1, 5, 'dev-a'),
+                    ('policy', NULL, 'selection', 'detached', NULL, 'c', 'plain_text', 1, 5, 'dev-a'),
+                    ('placed', NULL, 'selection', 'detached', 'cfi', 'c', 'plain_text', 1, 5, 'dev-a'),
+                    ('global', NULL, 'selection', 'global', NULL, 'c', 'plain_text', 1, 5, 'dev-a'),
+                    ('elsewhere', NULL, 'selection', 'detached', NULL, 'c', 'plain_text', 1, 5, 'dev-a');
+                 UPDATE notes SET retained_from='b9' WHERE id='elsewhere';
+                 INSERT INTO _parked_notes (device, event_id, ts, book, note, event_json) VALUES
+                    ('dev-b','e1',6,'b1','ok','{}'), ('dev-b','e2',6,'b1','placed','{}'),
+                    ('dev-b','e3',6,'kept','policy','{}');",
+            )
+            .unwrap();
+        let proofs = ["ok", "placed", "global", "elsewhere"]
+            .map(|n| (n.to_string(), "b1".to_string()))
+            .into_iter()
+            .chain([("policy".to_string(), "kept".to_string())])
+            .collect();
+        let missing = dir.path().join("no-own-log.jsonl");
+        assert_eq!(scan_detach_pairs(&db, &missing, proofs).unwrap(), 1);
+        let rows: Vec<(String, Option<String>, bool)> = db
+            .reader()
+            .prepare("SELECT id, retained_from, legacy_proof FROM notes ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let row =
+            |id: &str, from: Option<&str>, proof| (id.to_string(), from.map(Into::into), proof);
+        assert_eq!(
+            rows,
+            [
+                row("elsewhere", Some("b9"), false),
+                row("global", None, false),
+                row("ok", Some("b1"), true),
+                row("placed", None, false),
+                row("policy", None, false),
+            ]
+        );
+        let ready: Vec<String> = db
+            .reader()
+            .prepare("SELECT note FROM _parked_notes WHERE ready = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ready, ["ok"]);
+        // A second scan changes nothing.
+        let again = vec![("ok".to_string(), "b1".to_string())];
+        assert_eq!(scan_detach_pairs(&db, &missing, again).unwrap(), 0);
     }
 }
