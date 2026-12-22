@@ -5,6 +5,7 @@ import { Activity, AlertCircle, Check } from "../icons.ts";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
 import DetailedHint from "../ui/DetailedHint";
+import SettingsLoadFailed from "./SettingsLoadFailed";
 import DisclosureSummary from "../ui/Disclosure";
 import Input from "../ui/Input";
 import Toggle from "../ui/Toggle";
@@ -189,7 +190,7 @@ function errorText(error: unknown): string {
 export default function EmbeddingSettings() {
   const { t, i18n } = useTranslation();
   const isZh = (i18n.language || "").toLowerCase().startsWith("zh");
-  const { settings, loading: settingsLoading, save: saveSetting } = useSettings();
+  const { settings, loading: settingsLoading, loaded, failed, refresh: refreshSettings, save: saveSetting } = useSettings();
   const [availability, setAvailability] = useState<VectorAvailability>({
     available: false,
     reason: "requires_compatible_provider",
@@ -752,6 +753,12 @@ export default function EmbeddingSettings() {
       </Row>
     </>
   );
+
+  // This page reads for itself. Without that read the fields hold defaults, and
+  // a passing test would save them over the stored address and model.
+  if (!loaded) {
+    return failed ? <SettingsLoadFailed busy={settingsLoading} onRetry={() => void refreshSettings()} /> : null;
+  }
 
   return (
     <div className="pb-6">
