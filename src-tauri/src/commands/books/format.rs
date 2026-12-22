@@ -649,19 +649,15 @@ pub(crate) fn source_sha256(path: &Path) -> AppResult<String> {
 struct FileStamp {
     len: u64,
     modified: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    dev_ino_ctime: (u64, u64, i64, i64),
+    extra: Option<(u64, u64, i64, i64)>,
 }
 
 impl FileStamp {
     fn of(meta: &fs::Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
         Self {
             len: meta.len(),
             modified: meta.modified().ok(),
-            #[cfg(unix)]
-            dev_ino_ctime: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            extra: crate::platform::file_identity::extra_stamp(meta),
         }
     }
 }

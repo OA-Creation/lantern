@@ -11,6 +11,7 @@ mod android;
 pub mod background_task;
 pub mod book_intake;
 pub mod calibre;
+pub mod file_identity;
 pub mod icloud;
 pub mod icloud_query;
 pub mod ios_chrome;
