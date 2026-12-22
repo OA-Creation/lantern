@@ -4534,6 +4534,35 @@ mod p7 {
         }
     }
 
+    /// Two edits of one note at the same millisecond by different devices
+    /// park as two rows: the clock's device is part of the parked ID.
+    #[test]
+    fn same_clock_edits_from_two_devices_both_park() {
+        let mut source = db();
+        deliver(&mut source, &policy(NotePolicy::Keep)).unwrap();
+        deliver(&mut source, &fallback()).unwrap();
+        let mut first = compact(&source);
+        first.state.tombstones.remove("book");
+        first.state.blank_positions.clear();
+        let mut second = first.clone();
+        second.id = ulid::Ulid::new().to_string();
+        let row = second.state.notes.get_mut("n").unwrap();
+        row.updated_by_device = "dev-Z".into();
+        row.content = "other".into();
+        let mut c = open_db();
+        chunks(&mut c, &first, None);
+        chunks(&mut c, &second, None);
+        let parked: Vec<(String, i64)> = c
+            .prepare("SELECT note, ts FROM _parked_notes ORDER BY event_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let ts = first.state.notes["n"].updated_at;
+        assert_eq!(parked, [("n".to_string(), ts), ("n".to_string(), ts)]);
+    }
+
     #[test]
     fn malformed_or_understamped_inputs_fail_before_writes() {
         let mut c = db();
