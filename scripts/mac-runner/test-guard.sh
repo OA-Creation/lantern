@@ -424,8 +424,8 @@ LOG
 cat >"$T/vm-bin/lsof" <<LSOF
 #!/bin/bash
 if [ "\$#" = 5 ] && [ "\$1 \$2 \$3 \$5" = "-nPw -a -p -Fn" ]; then
-  cat "$T/fake/lsof.\$4" 2>/dev/null
-  exit
+  cat "$T/fake/lsof.\$4" 2>/dev/null || exit 1
+  exit "\$(cat "$T/fake/lsof.\$4.rc" 2>/dev/null || echo 0)"
 fi
 echo "unexpected lsof args: \$*" >&2
 exit 2
@@ -521,6 +521,15 @@ set_vm_counts 1 2; vm_macos 90001
 vm_count_case 75 "tart=1, xpc=2" "a VM whose open files cannot be read takes a place"
 set_vm_counts 1 2; vm_macos 90001; vm_files 90002 /x/AVPLocks/a.AVPLock /x/shared/boot/vmlinuz
 vm_count_case 75 "tart=1, xpc=2" "a macOS VM with a Linux kernel open in a shared folder takes a place"
+set_vm_counts 1 2; vm_macos 90001; vm_files 90002 /x/nvram.bin /x/shared/boot/vmlinuz-6.12
+vm_count_case 75 "tart=1, xpc=2" "nvram.bin alone marks a macOS VM"
+set_vm_counts 1 2; vm_macos 90001; vm_linux 90002; echo 1 >"$T/fake/lsof.90002.rc"
+vm_count_case 75 "tart=1, xpc=2" "a file list that lsof could not finish frees no place"
+set_vm_counts 0 2; vm_linux 90001; vm_linux 90002
+HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin-notart:/usr/bin:/bin" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-nolsof.log" 2>&1; rc=$?
+[ "$rc" = 75 ] && grep -q "tart=0, xpc=2" "$T/vm-nolsof.log" && ok "without lsof every VM takes a place" ||
+  bad "without lsof: rc=$rc log=$(tr '\n' ' ' <"$T/vm-nolsof.log")"
+clean_vm
 set_vm_counts 1 2; vm_macos 90001; vm_files 90002 /x/vmlinuz.txt /x/vmlinuz/readme
 vm_count_case 75 "tart=1, xpc=2" "a file merely named like a Linux kernel does not free a place"
 

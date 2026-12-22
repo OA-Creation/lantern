@@ -368,12 +368,13 @@ run_vm_once() { # runs "$@" with FIFO tee; sets status and VM_LAST_VZ_ERR
   fi
 }
 # 0 only when VirtualMachine XPC helper $1 certainly runs Linux: it holds a Linux
-# kernel (vmlinuz) open and nothing only a macOS guest has (its AVPLock, or
-# Tart's nvram.bin; a macOS guest may have a vmlinuz open in a shared folder).
+# kernel (vmlinuz) open and nothing a macOS guest has (its AVPLock, or Tart's
+# nvram.bin; a macOS guest may have a vmlinuz open in a shared folder).
 # Anything else, a missing or failing lsof included, is not known to be Linux.
 vm_is_linux() {
-  command -v lsof >/dev/null 2>&1 || return 1
-  lsof -nPw -a -p "$1" -Fn 2>/dev/null | awk '
+  local files
+  files=$(lsof -nPw -a -p "$1" -Fn 2>/dev/null) || return 1
+  printf '%s\n' "$files" | awk '
     /^n.*\/vmlinuz(-[^\/]*)?$/ { linux = 1 }
     /^n.*(\.AVPLock|\/nvram\.bin)$/ { mac = 1 }
     END { exit !(linux && !mac) }'
