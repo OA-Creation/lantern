@@ -8,6 +8,7 @@ import {
 } from "../settings-events";
 import {
   DEFAULT_SPEECH_SETTINGS,
+  MIMO_CONSENT,
   parseSpeechSettings,
   SPEECH_SETTING_KEYS,
   type SpeechSettings,
@@ -20,12 +21,15 @@ import {
  * existing cross-window settings broadcast.
  */
 let raw: Record<string, string> = {};
+let consent = false;
+let configured = false;
+let revision = 0;
 let current: SpeechSettings = DEFAULT_SPEECH_SETTINGS;
 let loading: Promise<void> | null = null;
 const listeners = new Set<(value: SpeechSettings) => void>();
 
 function publish() {
-  current = parseSpeechSettings(raw);
+  current = parseSpeechSettings(raw, consent, configured);
   for (const listener of listeners) listener(current);
 }
 
@@ -40,6 +44,33 @@ export function subscribeToSpeechSettings(listener: (value: SpeechSettings) => v
   };
 }
 
+// A settings broadcast can prompt a reread, but can never grant consent.
+async function refreshMimoConsent() {
+  const request = ++revision;
+  const granted = await invoke<boolean>("speech_custom_key_configured", {
+    protocol: "mimo", consentVersion: MIMO_CONSENT,
+  }).catch(() => false);
+  const hasKey = granted === true && await invoke<boolean>("speech_custom_key_configured", {
+    protocol: "mimo",
+  }).catch(() => false);
+  if (request === revision) {
+    configured = hasKey === true;
+    consent = granted === true;
+    publish();
+  }
+}
+
+export async function changeMimoCredential(value: string | null) {
+  try {
+    await invoke("set_speech_custom_key", {
+      protocol: "mimo", value, consentVersion: value === null ? MIMO_CONSENT : null,
+    });
+  } finally {
+    await refreshMimoConsent();
+    await notifySettingsChanged({ tts_mimo_consent: null }).catch(() => {});
+  }
+}
+
 export function ensureSpeechSettings(): Promise<void> {
   if (loading) return loading;
   loading = (async () => {
@@ -47,10 +78,12 @@ export function ensureSpeechSettings(): Promise<void> {
     raw = all;
     publish();
     await listenForSettingsChanged((values) => {
+      if ("tts_mimo_consent" in values) void refreshMimoConsent();
       if (!SPEECH_SETTING_KEYS.some((key) => key in values)) return;
       raw = applySettingsChange(raw, values);
       publish();
     });
+    await refreshMimoConsent();
   })().catch((error) => {
     console.error("Failed to load speech settings:", error);
   });
