@@ -25,8 +25,8 @@ Merge when these are green:
 | `dependency-audit.yml` (when a lock file changes): `cargo audit --deny warnings` and the full `npm audit`, exceptions only from `src-tauri/.cargo/audit.toml`; also weekly and on `main`, where a red run opens an issue | Linux |
 | Reader marks gate (count budgets, when `src/pages/reader/**` etc. change) | Linux |
 | Android compile check (where its paths apply) | Linux |
-| Local checks by the author (typecheck, lint, full unit suites on the final commit) and an independent review of the diff | — |
-| UI changes: the check thread samples the 2–3 most changed screens (phone and desktop, one image each, after only). A new style that needs maple's call gets numbered before/after pictures instead | thread container |
+| Local checks by the author (typecheck, lint, full unit suites on the final commit) and a review of the diff by someone other than the author (`CLAUDE.md` § Working rules) | — |
+| UI changes: the writing thread screenshots the 2–3 most changed screens (fixed window, data, language and scheme) and compares them with the approved mockup through the `ui-check` agent before review. A new style that needs maple's call gets numbered before/after pictures instead | thread container |
 
 The end-to-end workflows no longer run on the pull request: they run once in the merge queue
 (next section). To see one early, dispatch it on the branch (`workflow_dispatch`).
@@ -186,7 +186,7 @@ per 30 minutes). A red night is read like a red batch, below.
 
 ## High-risk changes: verify before merging
 
-Every pull request is reviewed independently. For sync, data structure (migrations, backup/restore, import/export) and credentials/privacy, and for changes to existing tests or CI, whoever queues it also reads the whole diff first. The merge queue runs the end-to-end workflows whose paths the
+Every pull request is reviewed by someone other than its author. High-risk changes — sync and sharing, migrations, backup/restore, import/export, deletion, credentials/privacy, signing and releases, test thresholds or CI — get a separate high-effort review, and whoever queues it reads the whole diff first. The merge queue runs the end-to-end workflows whose paths the
 change touches before it lands; their `paths:` lists include the high-risk paths. Where none
 does, dispatch the one or two workflows that cover the change on the branch before enabling
 auto-merge, not `batch-verify.yml`, which runs on `main` only.
