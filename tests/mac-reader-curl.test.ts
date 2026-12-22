@@ -1,6 +1,6 @@
 // @browser-test
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -10,6 +10,7 @@ import {
   buildHeadlessChromeArgs, findHeadlessChromium, spawnHeadlessChrome,
   stopHeadlessChrome, waitForBrowserWsUrl,
 } from "./headless-chrome-helper.ts";
+import { longEpub } from "./long-epub-fixture.ts";
 
 let server: Awaited<ReturnType<typeof createServer>>;
 let chrome: ReturnType<typeof spawnHeadlessChrome>;
@@ -43,9 +44,14 @@ async function clickButton(label: string) {
 }
 
 before(async () => {
+  userDataDir = await mkdtemp(join(tmpdir(), "mac-reader-"));
+  // A book with pages to turn (the harness default is one spread long).
+  // Read by the harness when the server starts (`vite.config.harness.ts`).
+  const epub = join(userDataDir, "willows-long.epub");
+  await writeFile(epub, longEpub());
+  process.env.HARNESS_EPUB = epub;
   server = await createServer({ configFile: "vite.config.harness.ts", server: { port: 0, host: "127.0.0.1" }, logLevel: "error" });
   await server.listen();
-  userDataDir = await mkdtemp(join(tmpdir(), "mac-reader-"));
   chrome = spawnHeadlessChrome(findHeadlessChromium(), buildHeadlessChromeArgs(userDataDir));
   const ws = new URL(await waitForBrowserWsUrl(chrome, userDataDir));
   const targets = await (await fetch(`http://${ws.host}/json/list`)).json();
@@ -90,6 +96,37 @@ test("Mac curl retains both columns at 1200 × 1220", async () => {
 
 test("Mac curl leaves the cross-book return controls below the toolbar", async () => {
   assert.ok(await read('document.querySelector("main [role=status] button").getBoundingClientRect().top >= document.querySelector("header").getBoundingClientRect().bottom'));
+});
+
+test("Mac curl turns the whole window: toolbar and spine step back for the first turn", async () => {
+  await openReader(false);
+  const spine = 'document.querySelector("[data-reader-spine]")';
+  assert.equal(await read('document.querySelector("header").inert'), false);
+  assert.ok(await read(`!!${spine}`));
+  // Watch the turn frame by frame: while the curl runs, nothing static may
+  // stand over the paper. The toolbar fades on this first turn (not the
+  // second) and the spine goes; the spine comes back once the page lands.
+  await read(`(() => {
+    window.__curlSeen = [];
+    document.querySelector("foliate-view").renderer.addEventListener("curl-state", event => {
+      requestAnimationFrame(() => window.__curlSeen.push({
+        active: event.detail.active,
+        headerInert: document.querySelector("header").inert,
+        spineOpacity: ${spine}?.style.opacity ?? null,
+      }));
+    });
+  })()`);
+  await read('window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }))');
+  await until("window.__curlSeen.some(s => !s.active)");
+  const seen = await read("window.__curlSeen") as Array<{ active: boolean; headerInert: boolean; spineOpacity: string | null }>;
+  const during = seen.find(s => s.active)!;
+  assert.ok(during, JSON.stringify(seen));
+  assert.equal(during.spineOpacity, "0");
+  const landed = seen.at(-1)!;
+  // The fade is a React state change, so it is asserted once the page lands
+  // rather than on the curl's first frame.
+  assert.equal(landed.headerInert, true);
+  assert.equal(landed.spineOpacity, "");
 });
 
 test("Mac curl settings receive pointer clicks through the dismissal layer", async () => {

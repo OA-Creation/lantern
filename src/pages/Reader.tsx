@@ -2017,6 +2017,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const {
     faded: chromeFaded,
     noteTurn: noteChromeTurn,
+    noteSheetTurn: noteChromeSheetTurn,
     hoverHandlers: chromeHoverHandlers,
   } = useChromeFade(
     isNarrow || settingsOpen || exportOpen
@@ -3316,9 +3317,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // Full-screen sheet curl synchronization: hide the static interactive outer
   // chrome synchronously on frame 0 of any curl drag/turn (avoiding React
   // re-render latency or double-rendered text). On narrow phones both the
-  // overlaid silent top strip and bottom readout hand off to the sheet; on
-  // desktop the window toolbar stays in-flow above ReaderLeftSide / AiPanel
-  // and only the center-column bottom footer hands off to the sheet.
+  // overlaid silent top strip and bottom readout hand off to the sheet. On a
+  // wide screen the bottom footer hands off the same way, and the left spine
+  // steps back for the turn so nothing stands still over the turning paper.
+  // On macOS the sheet also runs under the toolbar (`extendCurlUnderTitleBar`),
+  // so the toolbar fades as the turn starts — the whole window turns as one
+  // page, as on the phone. A pointer on the toolbar still holds it up.
   useEffect(() => {
     const setOuterChromeHidden = (active: boolean) => {
       if (silentHeaderRef.current) {
@@ -3327,6 +3331,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       if (silentFooterRef.current) {
         silentFooterRef.current.style.visibility = active ? "hidden" : "";
       }
+      const spine = readerBodyRowRef.current?.querySelector<HTMLElement>("[data-reader-spine]");
+      if (spine) spine.style.opacity = active && !isNarrow ? "0" : "";
+      if (active && extendCurlUnderTitleBar) noteChromeSheetTurn();
     };
     if (!bookReady || !isFullscreenCurlSheet) {
       setOuterChromeHidden(false);
@@ -3343,7 +3350,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       renderer.removeEventListener("curl-state", onCurlState);
       setOuterChromeHidden(false);
     };
-  }, [bookReady, isFullscreenCurlHeaderOverlay, isFullscreenCurlSheet]);
+  }, [
+    bookReady,
+    extendCurlUnderTitleBar,
+    isFullscreenCurlHeaderOverlay,
+    isFullscreenCurlSheet,
+    isNarrow,
+    noteChromeSheetTurn,
+  ]);
 
   const curlReadAloudBarVisible = continuousReadAloudAvailable
     && continuousReadAloud.state.status !== "idle"
