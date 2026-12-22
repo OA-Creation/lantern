@@ -30,6 +30,27 @@ let loading: Promise<void> | null = null;
 let watched = false;
 let reading: Promise<void> | null = null;
 const listeners = new Set<(value: SpeechSettings) => void>();
+/** Whether stored values have been read; until then `current` is only defaults. */
+export type SpeechSettingsLoad = "pending" | "loaded" | "failed";
+let load: SpeechSettingsLoad = "pending";
+let listening = false;
+const loadListeners = new Set<(value: SpeechSettingsLoad) => void>();
+
+function setLoad(value: SpeechSettingsLoad) {
+  load = value;
+  for (const listener of loadListeners) listener(value);
+}
+
+export function speechSettingsLoad(): SpeechSettingsLoad {
+  return load;
+}
+
+export function subscribeToSpeechSettingsLoad(listener: (value: SpeechSettingsLoad) => void): () => void {
+  loadListeners.add(listener);
+  return () => {
+    loadListeners.delete(listener);
+  };
+}
 
 function publish() {
   current = parseSpeechSettings(raw, consent, configured);
@@ -98,10 +119,14 @@ export function ensureSpeechSettings({ mimoState = false } = {}): Promise<void> 
     return loading.then(refreshMimoConsent);
   }
   watched ||= mimoState;
-  loading = (async () => {
+  if (load === "failed") setLoad("pending");
+  const attempt: Promise<void> = (async () => {
     const all = await getAllSettings();
     raw = all;
     publish();
+    setLoad("loaded");
+    if (listening) return;
+    listening = true;
     await listenForSettingsChanged((values) => {
       const changed = SPEECH_SETTING_KEYS.some((key) => key in values);
       if (changed) raw = applySettingsChange(raw, values);
@@ -109,10 +134,21 @@ export function ensureSpeechSettings({ mimoState = false } = {}): Promise<void> 
       if (stale && (watched || mimoSelected())) void refreshMimoConsent();
       if (changed) publish();
     });
-    if (watched || mimoSelected()) await refreshMimoConsent();
-  })().catch((error) => {
-    console.error("Failed to load speech settings:", error);
-  });
+  })();
+  // A failed read clears `loading` so the next call reads again instead of
+  // leaving every control on defaults for the life of the window.
+  loading = attempt.then(
+    () => {
+      if (watched || mimoSelected()) return refreshMimoConsent();
+    },
+    (error) => {
+      console.error("Failed to load speech settings:", error);
+      if (load !== "loaded") {
+        loading = null;
+        setLoad("failed");
+      }
+    },
+  );
   return loading;
 }
 

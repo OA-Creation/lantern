@@ -11,6 +11,7 @@ import Select from "../ui/Select";
 import Slider from "../ui/Slider";
 import Toggle from "../ui/Toggle";
 import Segmented from "../ui/Segmented";
+import SettingsLoadFailed from "./SettingsLoadFailed";
 import Row, { SettingsGroup, SettingsNotice, SettingsSubPageHeader } from "./SettingsRow";
 import { SettingsStackContext } from "./settings-stack";
 import { keepNamesWhole } from "./keep-names-whole";
@@ -20,7 +21,9 @@ import {
   changeMimoCredential,
   ensureSpeechSettings,
   speechSettings,
+  speechSettingsLoad,
   subscribeToSpeechSettings,
+  subscribeToSpeechSettingsLoad,
   updateSpeechSettings,
 } from "../speech/settings-store";
 import { accentAvailability, subscribeToVoices } from "../speech/system-voices";
@@ -118,6 +121,7 @@ export default function SpeechSettings({
     if (!stack || stack.isActive) onSubPageChange?.(null);
   }, [onSubPageChange, stack]);
   const [settings, setSettings] = useState(speechSettings);
+  const [load, setLoad] = useState(speechSettingsLoad);
   const [rate, setRate] = useState(() => speechSettings().rate);
   const [custom, setCustom] = useState(() => speechSettings().custom);
   const isMimo = settings.protocol === "mimo";
@@ -135,6 +139,8 @@ export default function SpeechSettings({
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const [voiceHints, setVoiceHints] = useState<SpeechVoiceHints>(NO_VOICE_HINTS);
+
+  useEffect(() => subscribeToSpeechSettingsLoad(setLoad), []);
 
   useEffect(() => {
     ensureSpeechSettings({ mimoState: true });
@@ -320,6 +326,13 @@ export default function SpeechSettings({
   const commitOnEnter = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter") event.currentTarget.blur();
   };
+
+  // After a failed read every control would show a default, and moving one
+  // would save that default over what is stored. (While the read is still in
+  // flight the fields already hold back their own writes.)
+  if (load === "failed") {
+    return <SettingsLoadFailed busy={false} onRetry={() => void ensureSpeechSettings({ mimoState: true })} />;
+  }
 
   if (customOpen) {
     const openaiFields = !settings.protocol && (

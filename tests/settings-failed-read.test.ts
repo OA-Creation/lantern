@@ -237,16 +237,21 @@ test("the search model page offers no form to test after its own read fails", as
   assert.deepEqual(result, { before: { inputs: 0, probes: 0, writes: [] }, shown: true });
 });
 
-test("tabbing across the speech rate slider after a failed read saves no default", async (t) => {
+test("the speech page shows no controls after a failed read, and retry shows the stored rate", async (t) => {
   const result = await run(t, 'import SpeechSettings from "./src/components/settings/SpeechSettings";', `
     answers.speech_voice_options = { options: [] };
     answers.speech_cache_stats = { bytes: 0, files: 0 };
     render(<SpeechSettings showSavedToast={() => {}} />);
     await sleep(500);
+    const before = document.querySelector('input[type="range"]');
+    before?.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true }));
+    const retry = Boolean(button("Retry"));
+    stored = { speech_rate: "1.3" };
+    failing = false;
+    button("Retry")?.click();
+    await sleep(500);
     const slider = document.querySelector('input[type="range"]');
-    slider?.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true }));
-    await sleep(300);
-    return { shown: Boolean(slider), writes };
+    return { shownBefore: Boolean(before), retry, value: slider?.value ?? null, writes };
   `);
-  assert.deepEqual(result, { shown: true, writes: [] });
+  assert.deepEqual(result, { shownBefore: false, retry: true, value: "1.3", writes: [] });
 });
