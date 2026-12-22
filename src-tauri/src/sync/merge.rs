@@ -1062,6 +1062,8 @@ pub(super) fn pending_note_origin(
             },
             Some(p.retained_from.clone()),
         ),
+        // Bookmarks are position notes since 065 and merge the same way.
+        EventBody::BookmarkAdd(p) => (&p.id, Some(p.book_id.clone())),
         _ => return Ok(None),
     };
     let book = match book {

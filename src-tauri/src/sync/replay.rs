@@ -1061,7 +1061,12 @@ impl ReplayEngine {
             let page = {
                 let reader = db.reader();
                 let mut stmt = reader.prepare_cached(PARKED_READY)?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
                 rows.collect::<Result<Vec<_>, _>>()?
             };
             if page.is_empty() {
@@ -1072,9 +1077,20 @@ impl ReplayEngine {
                 .lock()
                 .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
             let tx = conn.transaction()?;
-            for json in page {
-                let event: Event = serde_json::from_str(&json)
-                    .map_err(|e| AppError::Other(format!("parked sync event: {e}")))?;
+            for (key, json) in page {
+                let event: Event = match serde_json::from_str(&json) {
+                    Ok(event) => event,
+                    Err(e) => {
+                        // Leave it stored but asleep, so one bad row cannot
+                        // fail every tick.
+                        ::log::warn!("sync: unreadable parked note {}: {e}", key.1);
+                        tx.execute_cached(
+                            "UPDATE _parked_notes SET ready = 0 WHERE device = ?1 AND event_id = ?2",
+                            params![key.0, key.1],
+                        )?;
+                        continue;
+                    }
+                };
                 tx.execute_batch("SAVEPOINT parked_note")?;
                 let done = match merge::apply_event_mode(&tx, &event, true) {
                     Ok(()) => {
@@ -1257,7 +1273,7 @@ const DEFERRED_EXPIRED: &str =
     "SELECT EXISTS(SELECT 1 FROM _deferred_updates WHERE queued_at <= ?1)";
 const DEFERRED_READY: &str = "SELECT event_json FROM _deferred_updates WHERE ready = 1
      ORDER BY ts, device, event_id LIMIT 32";
-const PARKED_READY: &str = "SELECT event_json FROM _parked_notes WHERE ready = 1
+const PARKED_READY: &str = "SELECT device, event_id, event_json FROM _parked_notes WHERE ready = 1
      ORDER BY ts, device, event_id LIMIT 32";
 const DEFERRED_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Longest one replay batch holds the write connection before committing and
@@ -1306,7 +1322,7 @@ fn apply_event_in_savepoint_mode(
                 params![ev.device, ev.id, ev.ts, target.entity, target.id, target.chat, json,
                         merge::superseding_field(&ev.body), crate::time::now_ms()],
             )?;
-        } else if let Err(e) = merge::apply_event_mode(tx, ev, repair) {
+        } else if let Err(e) = apply_parkable(tx, ev, repair) {
             // A kept note whose origin has no known policy waits locally, so
             // the peer's later events keep flowing (a policy may never come).
             let origin = match repair {
@@ -1327,6 +1343,21 @@ fn apply_event_in_savepoint_mode(
         bump_event_watermark(tx, &ev.device, &ev.id)
     })();
     finish_savepoint(tx, applied)
+}
+
+/// Apply `ev` in an inner savepoint so a note edit that is about to be
+/// parked leaves nothing half written, even if a merge path ever writes
+/// before it reports the pending policy.
+fn apply_parkable(tx: &rusqlite::Transaction, ev: &Event, repair: bool) -> AppResult<()> {
+    tx.execute_batch("SAVEPOINT replay_parkable")?;
+    match merge::apply_event_mode(tx, ev, repair) {
+        Ok(()) => Ok(tx.execute_batch("RELEASE replay_parkable")?),
+        Err(e) if tx.is_autocommit() => Err(e),
+        Err(e) => {
+            tx.execute_batch("ROLLBACK TO replay_parkable; RELEASE replay_parkable")?;
+            Err(e)
+        }
+    }
 }
 
 /// Release the `replay_event` savepoint on success, roll back to it on a
@@ -5562,6 +5593,64 @@ mod tests {
                 kept.then_some("kept offline")
             );
         }
+    }
+
+    /// A legacy bookmark (a position note since 065) parks like a note, and
+    /// a book delete that lands after the edit wakes it.
+    #[test]
+    fn legacy_bookmark_parks_and_wakes_when_the_policy_follows() {
+        let mut env = setup("dev-c");
+        env.engine = env.engine.with_repair();
+        let bookmark = EventBody::BookmarkAdd(BookmarkPayload {
+            id: "bm1".into(),
+            book_id: "b1".into(),
+            cfi: "cfi".into(),
+            label: Some("mark".into()),
+        });
+        let a = [
+            ev(10, "dev-a", import("b1")),
+            ev(20, "dev-a", EventBody::BookDelete { id: "b1".into() }),
+            Event {
+                v: 19,
+                ..policy_event("b1", NotePolicy::Keep, 50, "dev-a")
+            },
+        ];
+        let b = [ev(30, "dev-b", bookmark), ev(40, "dev-b", import("later"))];
+        write_peer_log(&env.shared, "dev-a", &a[..2]);
+        write_peer_log(&env.shared, "dev-b", &b);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(watermarks(&env, "dev-b").1.as_ref(), Some(&b[1].id));
+        assert_eq!(book_count(&env), 1);
+        assert_eq!(parked_notes(&env), [("bm1".to_string(), false)]);
+        write_peer_log(&env.shared, "dev-a", &a);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(parked_notes(&env), []);
+        assert_eq!(note_content(&env, "bm1").as_deref(), Some("mark"));
+    }
+
+    /// An edit parked before its origin has any tombstone wakes on the delete.
+    #[test]
+    fn edit_parked_before_the_book_delete_wakes_on_it() {
+        let mut env = setup("dev-c");
+        env.engine = env.engine.with_repair();
+        let pres = Event {
+            v: 19,
+            ..ev(30, "dev-b", preserve_event("n1", "b1", "kept", 25, "dev-b"))
+        };
+        write_peer_log(&env.shared, "dev-b", std::slice::from_ref(&pres));
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(parked_notes(&env), [("n1".to_string(), false)]);
+        let a = [
+            ev(40, "dev-a", EventBody::BookDelete { id: "b1".into() }),
+            Event {
+                v: 19,
+                ..policy_event("b1", NotePolicy::Keep, 50, "dev-a")
+            },
+        ];
+        write_peer_log(&env.shared, "dev-a", &a);
+        env.engine.tick(&env.db).unwrap();
+        assert_eq!(parked_notes(&env), []);
+        assert_eq!(note_content(&env, "n1").as_deref(), Some("kept"));
     }
 
     /// A deleted note retires its parked edit instead of leaving it waiting.
