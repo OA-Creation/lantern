@@ -13,11 +13,11 @@ const clamp = (raw: string) => Math.max(200, Math.min(10000, parseInt(raw, 10) |
  */
 export default function ProfileSoftLimitRow({ onSaved }: { onSaved: () => void }) {
   const { t } = useTranslation();
-  const { settings, loading, save } = useSettings();
+  const { settings, loaded, save } = useSettings();
   const [value, setValue] = useState("1200");
   useLayoutEffect(() => {
-    if (!loading && settings[KEY]) setValue(settings[KEY]);
-  }, [settings, loading]);
+    if (loaded && settings[KEY]) setValue(settings[KEY]);
+  }, [settings, loaded]);
   const commit = async (raw: string) => {
     const normalized = String(clamp(raw));
     setValue(normalized);
@@ -25,7 +25,7 @@ export default function ProfileSoftLimitRow({ onSaved }: { onSaved: () => void }
     await save(KEY, normalized).catch(() => {});
     onSaved();
   };
-  if (loading) return null;
+  if (!loaded) return null;
   return (
     <SettingsRow
       title={t("settings.learner.profileSoftLimit")}

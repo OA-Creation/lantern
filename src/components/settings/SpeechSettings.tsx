@@ -644,7 +644,8 @@ export default function SpeechSettings({
             step={SPEECH_RATE_RANGE.step}
             value={rate}
             onChange={setRate}
-            onChangeEnd={(value) => persist({ [SPEECH_RATE_SETTING_KEY]: String(value) })}
+            // Tabbing onto the slider ends a "change" too: only a new value is saved.
+            onChangeEnd={(value) => { if (value !== settings.rate) persist({ [SPEECH_RATE_SETTING_KEY]: String(value) }); }}
             label={t("settings.speech.rate")}
             displayValue={`${formatRate(rate)}x`}
           />

@@ -490,6 +490,11 @@ export default function SettingsModal({
   const [toolsPreview, setToolsPreview] = useState<ToolsPreviewState | null>(null);
   const [passiveVocabPreview, setPassiveVocabPreview] = useState<PassiveVocabPreviewState | null>(null);
   const { settings, loading, loaded, refresh, save, saveBulk } = useSettings();
+  // A failed read leaves the panes empty; opening settings again reads again.
+  useEffect(() => {
+    if (open && !loading && !loaded) void refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per opening
+  }, [open]);
   const modalRef = useRef<HTMLDivElement>(null);
   const paneRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);

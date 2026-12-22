@@ -43,7 +43,7 @@ import ModelCheckNotice from "./ModelCheckNotice";
 import { missingKeyState, wantsMissingKeyNotice, type MissingKeyPeer } from "./missing-key";
 import type { SettingsProps } from "./types";
 import { platform } from "../../services/platform";
-import { useSettings } from "../../hooks/useSettings";
+import { getAllSettings, useSettings } from "../../hooks/useSettings";
 import { useModelChecks } from "../../hooks/useModelChecks";
 import { modelNoticeFor } from "../../utils/modelCheck";
 import { rechargePageKey, rechargeUrlFor } from "../../utils/aiFailure";
@@ -607,10 +607,14 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   const autoAssignRoles = useCallback(
     async (nextProfiles: readonly AiProfile[], nextCredentials: Record<string, AiCredential[]>) => {
       const nextUsable = computeUsable(nextProfiles, nextCredentials);
+      // Read here, not from `settingsRef`: an unread or failed read looks like
+      // "no role chosen" and would overwrite the stored choices.
+      const stored = await getAllSettings().catch(() => null);
+      if (!stored) return;
       const updates = autoAssignRoleUpdates({
         profiles: nextProfiles,
         usable: nextUsable,
-        settings: settingsRef.current,
+        settings: stored,
       });
       if (Object.keys(updates).length > 0) {
         await saveSettings(updates);

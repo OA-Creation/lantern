@@ -1,0 +1,214 @@
+// @browser-test
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { assertSafeTestDataDir } from "../scripts/lib/test-data-guard.mjs";
+import { buildHeadlessChromeArgs, findHeadlessChromium } from "./headless-chrome-helper.ts";
+
+/**
+ * `get_all_settings` failing must not look like "nothing stored": nothing may
+ * write on its own then, and no control may save the default it shows.
+ */
+async function run(t: { after: (fn: () => void) => void }, imports: string, script: string) {
+  const dir = mkdtempSync(join(tmpdir(), "lantern-settings-failed-read-"));
+  assertSafeTestDataDir(dir);
+  t.after(() => rmSync(dir, { recursive: true }));
+  await build({
+    bundle: true, jsx: "automatic", outfile: join(dir, "fixture.js"),
+    define: { "process.env.NODE_ENV": '"production"', "import.meta.env": "{}", __APP_VERSION__: '"0.0.0"' },
+    loader: { ".png": "dataurl", ".svg": "dataurl" },
+    stdin: {
+      loader: "tsx", resolveDir: process.cwd(),
+      contents: `
+        import { createRoot } from "react-dom/client";
+        import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+        import i18n from "i18next";
+        import { initReactI18next } from "react-i18next";
+        import en from "./src/i18n/en.json";
+        ${imports}
+
+        i18n.use(initReactI18next).init({ lng: "en", resources: { en: { translation: en } } });
+        const writes = [];
+        let stored = {};
+        let failing = true;
+        const answers = {};
+        mockWindows("main");
+        mockIPC((command, args) => {
+          if (command === "get_all_settings") {
+            return failing ? Promise.reject(new Error("db locked")) : Promise.resolve({ ...stored });
+          }
+          if (command === "set_setting") writes.push([args.key, args.value]);
+          if (command === "set_settings_bulk") writes.push(...Object.entries(args.settings));
+          if (command in answers) return answers[command];
+          return command.includes("list") ? [] : null;
+        }, { shouldMockEvents: true });
+
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const button = (text) => [...document.querySelectorAll("button")].find((b) => b.textContent.includes(text));
+        const render = (node) => createRoot(document.getElementById("app")).render(node);
+        (async () => { ${script} })().then((result) => { document.body.textContent = JSON.stringify(result); }, (error) => { document.body.textContent = JSON.stringify({ error: String(error.stack) }); });
+      `,
+    },
+  });
+  const page = join(dir, "index.html");
+  writeFileSync(page, '<!doctype html><meta charset="utf-8"><body><div id="app"></div><script>window.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } } };</script><script src="fixture.js"></script></body>');
+  const args = buildHeadlessChromeArgs(join(dir, "profile"))
+    .filter((arg) => !arg.startsWith("--remote-debugging-port") && arg !== "about:blank");
+  const output = spawnSync(
+    findHeadlessChromium(),
+    [...args, "--window-size=1200,900", "--virtual-time-budget=5000", "--dump-dom", pathToFileURL(page).href],
+    { encoding: "utf8", timeout: 30000 },
+  );
+  assert.equal(output.status, 0, output.stderr);
+  const body = output.stdout.match(/<body[^>]*>(\{.*\})<\/body>/s)?.[1];
+  assert.ok(body, output.stderr + output.stdout.slice(-1500));
+  return JSON.parse(body);
+}
+
+const MODAL_IMPORTS = `
+  import { useState } from "react";
+  import { MemoryRouter } from "react-router";
+  import SettingsModal from "./src/components/SettingsModal";
+  function Host() {
+    const [open, setOpen] = useState(true);
+    window.setOpen = setOpen;
+    return <MemoryRouter><SettingsModal open={open} onClose={() => {}} initialSection="learning" /></MemoryRouter>;
+  }
+`;
+
+test("学习 writes nothing after a failed read, and reads again when reopened", async (t) => {
+  const result = await run(t, MODAL_IMPORTS, `
+    stored = { translation_language: "ja", cefr_level: "C1" };
+    render(<Host />);
+    await sleep(500);
+    const shown = document.body.textContent.includes(en["settings.learner.translationLanguage"]);
+    const failed = [...writes];
+    failing = false;
+    window.setOpen(false);
+    await sleep(300);
+    window.setOpen(true);
+    await sleep(500);
+    return { shown, failed, after: writes, recovered: document.body.textContent.includes(en["settings.learner.translationLanguage"]) };
+  `);
+  assert.deepEqual(result, { shown: false, failed: [], after: [], recovered: true });
+});
+
+test("first-run onboarding does not appear after a failed read", async (t) => {
+  const result = await run(t, `
+    import { MemoryRouter } from "react-router";
+    import BookOpenGateProvider from "./src/components/BookOpenGateProvider";
+    import OnboardingCard from "./src/components/onboarding/OnboardingCard";
+  `, `
+    render(<MemoryRouter><BookOpenGateProvider><OnboardingCard /></BookOpenGateProvider></MemoryRouter>);
+    await sleep(500);
+    return { dialog: Boolean(document.querySelector('[role="dialog"]')), writes };
+  `);
+  assert.deepEqual(result, { dialog: false, writes: [] });
+});
+
+test("a book the system asked to open is not held back by a failed read", async (t) => {
+  const result = await run(t, `
+    import { emit } from "@tauri-apps/api/event";
+    import { MemoryRouter } from "react-router";
+    import BookOpenGateProvider from "./src/components/BookOpenGateProvider";
+    import OpenRequests from "./src/components/OpenRequests";
+  `, `
+    let asked = 0;
+    answers.take_open_request = "b1";
+    Object.defineProperty(answers, "get_book", { enumerable: true, get: () => { asked += 1; return null; } });
+    render(<MemoryRouter><BookOpenGateProvider><OpenRequests /></BookOpenGateProvider></MemoryRouter>);
+    await sleep(200);
+    await emit("book-open-requested");
+    await sleep(300);
+    return { asked: asked > 0 };
+  `);
+  assert.deepEqual(result, { asked: true });
+});
+
+for (const [name, path, element] of [
+  ["讨论 toggles", "DiscussionSettings", "<DiscussionSettings />"],
+  ["profile length row", "ProfileSoftLimitRow", "<ProfileSoftLimitRow onSaved={() => {}} />"],
+  ["background start card", "BackgroundStartCard", "<BackgroundStartCard />"],
+]) {
+  test(`the ${name} offer nothing to click after a failed read`, async (t) => {
+    const result = await run(t, `import ${path} from "./src/components/settings/${path}";`, `
+      answers.ai_list_profiles = ["p1", "p2"].map((id) => ({ id, label: id, provider: "openai", model: id, enabled: true }));
+      render(${element});
+      await sleep(500);
+      return { controls: document.querySelectorAll("button, input").length, writes };
+    `);
+    assert.deepEqual(result, { controls: 0, writes: [] });
+  });
+}
+
+test("turning a model on does not reassign roles when the stored choices cannot be read", async (t) => {
+  const result = await run(t, 'import AiSettings from "./src/components/settings/AiSettings";', `
+    const profile = (id, model, enabled) => ({
+      id, label: id, provider: "ollama", base_url: "http://localhost:11434", model, enabled,
+      auth_mode: "api_key", priority: id === "p1" ? 0 : 1, temperature: 0.3, api_mode: "auto", reasoning_effort: null,
+      reasoning_effort_all_features: false, keep_alive: null, state: "ok", cooldown_until: null, last_error_kind: null,
+      last_used_at: null, last_latency_ms: null,
+    });
+    answers.ai_list_profiles = [profile("p1", "model-a", true), profile("p2", "model-b", false)];
+    answers.openai_oauth_status = { connected: false };
+    render(<AiSettings showSavedToast={() => {}} />);
+    await sleep(500);
+    button("2 models").click();
+    await sleep(300);
+    button("model-b")?.click();
+    await sleep(300);
+    const toggle = document.querySelector('[data-ai-page="model"] [role="switch"]');
+    toggle?.click();
+    await sleep(500);
+    return { toggled: Boolean(toggle), writes };
+  `);
+  assert.deepEqual(result, { toggled: true, writes: [] });
+});
+
+test("making a meaning the main one does not drop the other words' choices after a failed read", async (t) => {
+  const result = await run(t, `
+    import { MemoryRouter } from "react-router";
+    import BookOpenGateProvider from "./src/components/BookOpenGateProvider";
+    import DictionaryContent from "./src/components/DictionaryContent";
+  `, `
+    const row = (id, book) => ({
+      id, book_id: book, book_title: book, word: "lantern", definition: "a light " + id, context_sentence: null,
+      context_explanation: null, cfi: null, mastery: "new", mastery_source: "manual", mastery_reason: null,
+      list_status: "confirmed", review_count: 0, next_review_at: null, review_interval_days: 0,
+      created_at: 1, updated_at: 1, last_reviewed_at: null, last_review_rating: null,
+    });
+    answers.list_all_vocab_words = [row("r1", "b1"), row("r2", "b2")];
+    answers.list_all_lookup_records = { records: [], next_cursor: null, total: 0, books: [] };
+    answers.list_notes = { notes: [] };
+    render(<MemoryRouter><BookOpenGateProvider><DictionaryContent /></BookOpenGateProvider></MemoryRouter>);
+    await sleep(500);
+    [...document.querySelectorAll("span")].find((s) => s.textContent === "lantern")?.click();
+    await sleep(300);
+    button("other definition")?.click();
+    await sleep(200);
+    const make = button(en["vocab.merged.makePrimary"]);
+    make?.click();
+    await sleep(300);
+    return { offered: Boolean(make), writes };
+  `);
+  assert.deepEqual(result, { offered: true, writes: [] });
+});
+
+test("tabbing across the speech rate slider after a failed read saves no default", async (t) => {
+  const result = await run(t, 'import SpeechSettings from "./src/components/settings/SpeechSettings";', `
+    answers.speech_voice_options = { options: [] };
+    answers.speech_cache_stats = { bytes: 0, files: 0 };
+    render(<SpeechSettings showSavedToast={() => {}} />);
+    await sleep(500);
+    const slider = document.querySelector('input[type="range"]');
+    slider?.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true }));
+    await sleep(300);
+    return { shown: Boolean(slider), writes };
+  `);
+  assert.deepEqual(result, { shown: true, writes: [] });
+});
