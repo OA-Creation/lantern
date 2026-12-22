@@ -6,6 +6,7 @@ use std::process::Command;
 const PDFIUM_VERSION: &str = "chromium/7857";
 
 fn main() {
+    guard_sync_repair_test_cfg();
     emit_build_metadata();
     // Must run before `tauri_build::build()` — Tauri validates that any
     // `bundle.macOS.frameworks` / `bundle.resources` paths exist at config
@@ -207,5 +208,17 @@ fn cleanup_empty_parents(extracted: &Path, stop_at: &Path) {
             break;
         }
         cur = p.parent();
+    }
+}
+
+/// `--cfg lantern_sync_repair_test` turns `sync::SYNC_REPAIR_ENABLED` on for
+/// test builds only (CI job `Sync repair on`). A release build with it would
+/// write sync data that shipped versions cannot read, so it fails here.
+fn guard_sync_repair_test_cfg() {
+    println!("cargo::rustc-check-cfg=cfg(lantern_sync_repair_test)");
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    let on = env::var("CARGO_CFG_LANTERN_SYNC_REPAIR_TEST").is_ok();
+    if on && env::var("PROFILE").as_deref() == Ok("release") {
+        panic!("lantern_sync_repair_test is for test builds only; remove it from RUSTFLAGS");
     }
 }
