@@ -1053,6 +1053,7 @@ impl ReplayEngine {
     /// trigger marked them ready. Each runs in its own savepoint; one that
     /// still cannot land goes back to waiting for the next wake.
     fn retry_parked_notes(&self, db: &Db) -> AppResult<usize> {
+        use crate::sync::snapshot::ParkedSnapshotEdit;
         if !self.repair {
             return Ok(0);
         }
@@ -1078,8 +1079,14 @@ impl ReplayEngine {
                 .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
             let tx = conn.transaction()?;
             for (key, json) in page {
-                let event: Event = match serde_json::from_str(&json) {
-                    Ok(event) => event,
+                // A snapshot row parks as its edit (see `merge_or_park`),
+                // anything else as the event that carried it.
+                let parked = match serde_json::from_str::<ParkedSnapshotEdit>(&json) {
+                    Ok(row) => Ok(Err(row.snapshot_edit)),
+                    Err(_) => serde_json::from_str::<Event>(&json).map(Ok),
+                };
+                let parked = match parked {
+                    Ok(parked) => parked,
                     Err(e) => {
                         // Leave it stored but asleep, so one bad row cannot
                         // fail every tick.
@@ -1092,7 +1099,11 @@ impl ReplayEngine {
                     }
                 };
                 tx.execute_batch("SAVEPOINT parked_note")?;
-                let done = match merge::apply_event_mode(&tx, &event, true) {
+                let result = match &parked {
+                    Ok(event) => merge::apply_event_mode(&tx, event, true),
+                    Err(edit) => merge::merge_edit(&tx, edit.clone()),
+                };
+                let done = match result {
                     Ok(()) => {
                         tx.execute_batch("RELEASE parked_note")?;
                         applied += 1;
@@ -1100,8 +1111,14 @@ impl ReplayEngine {
                     }
                     Err(e) => {
                         tx.execute_batch("ROLLBACK TO parked_note; RELEASE parked_note")?;
-                        if merge::pending_note_origin(&tx, &event.body, &e)?.is_none() {
-                            ::log::warn!("sync: parked note {} still fails: {e}", event.id);
+                        let pending = match &parked {
+                            Ok(event) => {
+                                merge::pending_note_origin(&tx, &event.body, &e)?.is_some()
+                            }
+                            Err(_) => merge::is_note_policy_pending(&e),
+                        };
+                        if !pending {
+                            ::log::warn!("sync: parked note {} still fails: {e}", key.1);
                         }
                         false
                     }
@@ -1112,7 +1129,7 @@ impl ReplayEngine {
                     } else {
                         "UPDATE _parked_notes SET ready = 0 WHERE device = ?1 AND event_id = ?2"
                     },
-                    params![event.device, event.id],
+                    params![key.0, key.1],
                 )?;
             }
             tx.commit()?;
@@ -5546,6 +5563,98 @@ mod tests {
             .query_row("SELECT content FROM notes WHERE id=?1", [id], |r| r.get(0))
             .optional()
             .unwrap()
+    }
+
+    /// Snapshot rows whose origin policy is unknown park too, as their edits:
+    /// their clock device is often `"migration"` (old notes, pre-065
+    /// bookmarks), which no event envelope accepts. The real tick retries
+    /// them once the policy lands.
+    #[test]
+    fn snapshot_rows_with_migration_clocks_park_and_land_on_tick() {
+        use crate::sync::snapshot::{BookmarkRow, NoteRow};
+        for (choice, kept) in [(NotePolicy::Keep, true), (NotePolicy::Drop, false)] {
+            let mut env = setup("dev-c");
+            env.engine = env.engine.with_repair();
+            let mut log = vec![
+                ev(10, "dev-a", import("b1")),
+                ev(20, "dev-a", EventBody::BookDelete { id: "b1".into() }),
+            ];
+            write_peer_log(&env.shared, "dev-a", &log);
+            // The delete lands first, its policy unknown (a legacy tombstone).
+            env.engine.tick(&env.db).unwrap();
+            let note = |scope: &str, retained: bool, content: &str| NoteRow {
+                book_id: (!retained).then(|| "b1".into()),
+                anchor_kind: if retained { "selection" } else { "position" }.into(),
+                normalized_word: None,
+                scope: scope.into(),
+                location: (!retained).then(|| "loc".into()),
+                selected_text: retained.then(|| "quote".into()),
+                content: content.into(),
+                content_format: "plain_text".into(),
+                created_at: 1,
+                updated_at: 5,
+                updated_by_device: "migration".into(),
+                retained_from: retained.then(|| "b1".into()),
+                legacy_proof: false,
+            };
+            let mut snap = Snapshot::from_events("dev-b", &[]).unwrap();
+            snap.v = 15;
+            snap.id = "01HYZX00000000000000000100".into();
+            snap.state
+                .notes
+                .insert("n1".into(), note("detached", true, "kept text"));
+            snap.state
+                .notes
+                .insert("n2".into(), note("book", false, "scoped text"));
+            snap.state.bookmarks.insert(
+                "bm1".into(),
+                BookmarkRow {
+                    book_id: "b1".into(),
+                    cfi: "loc".into(),
+                    label: Some("mark".into()),
+                    created_at: 2,
+                    updated_at: 3,
+                },
+            );
+            // As a repair build writes it: `write_atomic` here stamps the
+            // version of this (switch-off) build.
+            fs::write(
+                env.shared.join("logs/dev-b.snapshot.json"),
+                serde_json::to_vec(&snap).unwrap(),
+            )
+            .unwrap();
+            write_peer_log(&env.shared, "dev-b", &[]);
+            env.engine.tick(&env.db).unwrap();
+            assert_eq!(
+                parked_notes(&env),
+                [
+                    ("bm1".to_string(), false),
+                    ("n1".to_string(), false),
+                    ("n2".to_string(), false)
+                ]
+            );
+            assert_eq!(watermarks(&env, "dev-b").0.as_ref(), Some(&snap.id));
+            // A second tick reads nothing new and parks nothing twice.
+            env.engine.tick(&env.db).unwrap();
+            assert_eq!(parked_notes(&env).len(), 3);
+
+            log.push(Event {
+                v: 19,
+                ..policy_event("b1", choice, 30, "dev-a")
+            });
+            write_peer_log(&env.shared, "dev-a", &log);
+            env.engine.tick(&env.db).unwrap();
+            assert_eq!(parked_notes(&env), [], "every row landed or retired");
+            assert_eq!(
+                note_content(&env, "n1").as_deref(),
+                kept.then_some("kept text")
+            );
+            assert_eq!(
+                note_content(&env, "n2").as_deref(),
+                kept.then_some("scoped text")
+            );
+            assert_eq!(note_content(&env, "bm1").as_deref(), kept.then_some("mark"));
+        }
     }
 
     /// A kept note whose origin policy is unknown no longer blocks its peer:
