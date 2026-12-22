@@ -137,7 +137,7 @@ export default function SpeechSettings({
   const [voiceHints, setVoiceHints] = useState<SpeechVoiceHints>(NO_VOICE_HINTS);
 
   useEffect(() => {
-    ensureSpeechSettings();
+    ensureSpeechSettings({ mimoState: true });
     return subscribeToSpeechSettings((value) => {
       setSettings(value);
       setRate(value.rate);

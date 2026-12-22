@@ -8,7 +8,7 @@ import {
   speak,
   subscribeToPlayer,
 } from "./player";
-import { speechSettings } from "./settings-store";
+import { speechSettings, speechSettingsPending } from "./settings-store";
 import type { ContinuousReadPlayer, ContinuousReadSentence } from "../continuous-read-aloud";
 import type { SpeechSettings } from "./types";
 
@@ -49,12 +49,19 @@ export function createContinuousSpeechPlayer(ownerId: string): ContinuousReadPla
           }
         };
         const unsubscribe = subscribeToPlayer(watch);
-        const settings = speechSettings();
+        const pending = speechSettingsPending?.();
+        let settings = speechSettings();
         void speak(
           ownerId,
-          async () => usesMimo(settings)
-            ? planFor(sentence, settings, rate)()
-            : ahead.take({ id: sentence.id, settings }, planFor(sentence, settings, rate), rate),
+          async () => {
+            if (pending) {
+              await pending;
+              settings = speechSettings();
+            }
+            return usesMimo(settings)
+              ? planFor(sentence, settings, rate)()
+              : ahead.take({ id: sentence.id, settings }, planFor(sentence, settings, rate), rate);
+          },
           { detached: true },
         ).catch((error) => settle(error instanceof Error ? error : new Error(String(error))));
       });
