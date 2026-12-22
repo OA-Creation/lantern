@@ -330,7 +330,7 @@ export default function Home() {
 
   const searchParam = debouncedSearchQuery || undefined;
 
-  const { books, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode, { deferCachedRefresh: deferMountRefresh });
+  const { books, total, loading, failed: booksFailed, hasMore, loadMore, loadingMore, refreshing, refresh, reorderVisible } = useBooks(statusFilter, searchParam, collectionId, sortMode, { deferCachedRefresh: deferMountRefresh });
   // Warm only the modules after the shelf paints. The screens and their data
   // requests still mount on first use, including if idle hasn't run yet.
   useEffect(() => {
@@ -433,8 +433,8 @@ export default function Home() {
 
   // A book an import found on the shelf: pages in until it is listed (the
   // shelf loads a page at a time), then held in its hover look while it
-  // scrolls into view. A filter or search that leaves it out, or a page that
-  // fails to load, ends the search with the notice alone.
+  // scrolls into view. A filter or search that leaves it out, or a page or
+  // refresh that fails, ends the search with the notice alone.
   useEffect(() => {
     if (!locating) return;
     if (books.some((book) => book.id === locating)) {
@@ -442,14 +442,20 @@ export default function Home() {
       setLocated(locating);
       return;
     }
+    // A refresh drops the page on its way and keeps the same depth: wait it
+    // out, then ask again.
+    if (refreshing) {
+      locateAskedAt.current = null;
+      return;
+    }
     if (loading || loadingMore) return;
-    if (hasMore && locateAskedAt.current !== books.length) {
-      locateAskedAt.current = books.length;
-      void loadMore();
+    if (hasMore && !booksFailed && locateAskedAt.current !== books.length) {
+      // Only a request that went out counts as tried.
+      if (loadMore()) locateAskedAt.current = books.length;
     } else {
       setLocating(null);
     }
-  }, [locating, books, loading, loadingMore, hasMore, loadMore]);
+  }, [locating, books, loading, loadingMore, refreshing, booksFailed, hasMore, loadMore]);
   useEffect(() => {
     if (!located) return;
     document.querySelector("[data-located]")?.scrollIntoView({
@@ -1069,7 +1075,7 @@ export default function Home() {
     // a wide window always gets the auto-fill grid, whichever of
     // grid2/grid3 happens to be stored, because the button that sets it
     // isn't even on screen there.
-    <BookGrid books={displayBooks} hasMore={hasMore} loadMore={loadMore} loadingMore={loadingMore} sortable={canMoveBooks} activeCollectionId={activeCollectionId} onBooksChanged={handleBooksChanged} onArrange={handleStartArrange} columns={isNarrow ? (viewMode === "grid2" ? 2 : 3) : undefined} trailing={isNarrow ? undefined : importTile} locatedBookId={located} />
+    <BookGrid books={displayBooks} total={total} hasMore={hasMore} loadMore={loadMore} loadingMore={loadingMore} sortable={canMoveBooks} activeCollectionId={activeCollectionId} onBooksChanged={handleBooksChanged} onArrange={handleStartArrange} columns={isNarrow ? (viewMode === "grid2" ? 2 : 3) : undefined} trailing={isNarrow ? undefined : importTile} locatedBookId={located} />
     )}
     </BookSortContext>
   );
@@ -1109,6 +1115,8 @@ export default function Home() {
           empty state below takes only the height left under the header. */}
       <div
         ref={shelfScrollRef}
+        data-shelf-scroll
+        style={viewMode === "list" ? undefined : { overflowAnchor: "none" }}
         onScroll={(event) => { savedShelfScrollTop = event.currentTarget.scrollTop; }}
         className={`flex-1 overflow-auto pb-[max(var(--tabbar-clearance),var(--native-toolbar-clearance,0px),var(--spacing-safe-bottom))] ${shelfShowsNothing ? "flex flex-col" : ""}`}
       >
