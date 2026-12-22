@@ -1878,6 +1878,9 @@ export class Paginator extends HTMLElement {
     // the start opens the previous one at its end. How far the push has gone.
     #edgePull = new EdgePull()
     #locked = false // while true, prevent any further navigation
+    // LANTERN: set by `finishTurn()` — the reader pressed again before this
+    // turn landed, so it lands without animating. Cleared as each turn starts.
+    #finishRequested = false
     #turnQueue = new PageTurnQueue()
     #styles
     #styleMap = new WeakMap()
@@ -4420,8 +4423,11 @@ export class Paginator extends HTMLElement {
         }
         // FIXME: vertical-rl only, not -lr
         const finalOffset = this.scrolled && this.#vertical ? -targetOffset : targetOffset
+        // LANTERN: a turn asked to finish (`finishTurn`) lands without animating.
+        const animate = (reason === 'snap' || smooth) && this.hasAttribute('animated')
+            && !this.#finishRequested
         if (this.#isScrollSnapActive()) {
-            if ((reason === 'snap' || smooth) && this.hasAttribute('animated'))
+            if (animate)
                 return this.#animateNativeScrollSnapTo(finalOffset, reason)
             this.#settleScrollAnim?.()
             this.#clearSnapSettleTimer()
@@ -4431,7 +4437,7 @@ export class Paginator extends HTMLElement {
             this.#afterScroll(reason)
             return
         }
-        if ((reason === 'snap' || smooth) && this.hasAttribute('animated'))
+        if (animate)
             return this.#animateScrollTo(finalOffset, reason, velocity)
         else {
             // LANTERN: same as scrollBy — land any in-flight turn animation
@@ -4890,6 +4896,7 @@ export class Paginator extends HTMLElement {
     async #turnPage(dir, distance) {
         return this.#turnQueue.run(async () => {
             this.#locked = true
+            this.#finishRequested = false
             try {
                 const prev = dir === -1
                 const shouldGo = await (prev
@@ -4902,11 +4909,22 @@ export class Paginator extends HTMLElement {
                 // non-animated turn — cover/book/vertical/fade run inside
                 // `document.startViewTransition`'s update callback, where an
                 // unconditional 100ms sleep froze the screen for ~6 frames per turn.
-                if (shouldGo) await wait(100)
+                if (shouldGo && !this.#finishRequested) await wait(100)
             } finally {
                 this.#locked = false
+                // A finish request ends with its turn: a later drag snap-back
+                // or pinch settle animates as usual.
+                this.#finishRequested = false
             }
         })
+    }
+    // LANTERN: lands the turn in flight on its target page now, and lets the
+    // rest of that turn (say, a chapter still loading) run without animating,
+    // so a quick next press starts at once (`page-turn-dispatcher.ts`).
+    finishTurn() {
+        if (!this.#locked) return
+        this.#finishRequested = true
+        this.#settleScrollAnim?.()
     }
     prev(distance) {
         return this.#turnPage(-1, distance)
