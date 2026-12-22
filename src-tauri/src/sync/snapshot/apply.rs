@@ -1160,7 +1160,17 @@ pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow, repair: bool)
         return Ok(());
     }
     for (field, clock) in &r.field_clocks {
-        if !book_fields::wins(tx, id, field, clock.updated_at, &clock.updated_by_device)? {
+        let wins = book_fields::wins(tx, id, field, clock.updated_at, &clock.updated_by_device)?;
+        // A source at exactly the current clock comes from a historical split
+        // library (as in `merge::apply_book_source`): offer it only as
+        // complete evidence, so it can finish a provisional row or keep both
+        // editions as a recoverable conflict, but never resolve one.
+        let equal_source = !wins
+            && repair
+            && field == "source"
+            && crate::sync::merge::book_source::load(tx, id)?
+                .is_some_and(|seen| seen.clock == *clock);
+        if !wins && !equal_source {
             continue;
         }
         if field == "source" {
@@ -1177,12 +1187,24 @@ pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow, repair: bool)
                     render_format: r.render_format.clone().unwrap_or_else(|| r.format.clone()),
                     conversion_version: r.conversion_version,
                 };
-                crate::sync::merge::book_source::apply(
-                    tx,
-                    id,
-                    clock,
-                    crate::sync::merge::book_source::Evidence::Authoritative(source),
-                )?;
+                use crate::sync::merge::book_source::{apply, Evidence};
+                if equal_source {
+                    // Same-clock evidence the source rules refuse (another
+                    // format, no hash) is left out on its own: refused, the
+                    // whole snapshot would retry on every tick, and it could
+                    // never win this clock anyway.
+                    tx.execute_batch("SAVEPOINT equal_source")?;
+                    match apply(tx, id, clock, Evidence::Complete(source)) {
+                        Ok(_) => tx.execute_batch("RELEASE equal_source")?,
+                        Err(e) if tx.is_autocommit() => return Err(e),
+                        Err(e) => {
+                            tx.execute_batch("ROLLBACK TO equal_source; RELEASE equal_source")?;
+                            ::log::warn!("sync: leaving out a same-clock book source: {e}");
+                        }
+                    }
+                    continue;
+                }
+                apply(tx, id, clock, Evidence::Authoritative(source))?;
             } else {
                 upsert_book_source(tx, id, r)?;
             }
