@@ -11,7 +11,9 @@
 //! 2. **Vocabulary clocks.** A seeded `inferred` clock on a word that was
 //!    never edited or reviewed after it was added is really the add itself,
 //!    so it becomes `add` at the creation time. Any later local or peer stamp
-//!    has already replaced the `inferred` row and is left alone.
+//!    has already replaced the `inferred` row and is left alone. Clocks whose
+//!    device is the old `migration` default stay `inferred`: validation only
+//!    accepts that device on inferred evidence.
 //! 3. The flag and cursor clear in the same transaction as step 2.
 //!
 //! Book tombstones with an unknown note policy have no local evidence to
@@ -22,8 +24,13 @@
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use rusqlite::{params, OptionalExtension};
+use std::time::Duration;
 
 const BOOK_PAGE: i64 = 50;
+/// Same pacing as the startup hash backfill: activation, reread and forced
+/// publication already make the first enabled launch busy.
+const STARTUP_DELAY: Duration = Duration::from_secs(30);
+const BOOK_PAUSE: Duration = Duration::from_millis(100);
 const BOOK_PREFIX: &str = "book:";
 
 /// Returns `None` when activation has not happened or capture already finished.
@@ -76,6 +83,7 @@ fn finish(db: &Db) -> AppResult<()> {
         "UPDATE vocab_field_clocks AS c SET evidence = 'add', ts = w.created_at
          FROM vocab_words AS w
          WHERE c.word_id = w.id AND c.evidence = 'inferred'
+           AND c.device <> 'migration'
            AND c.ts = w.updated_at AND w.updated_at = w.created_at
            AND w.review_count = 0 AND w.last_reviewed_at IS NULL;
          UPDATE _sync_repair SET capture_pending = 0, capture_cursor = NULL WHERE id = 1;",
@@ -89,6 +97,7 @@ fn finish(db: &Db) -> AppResult<()> {
 /// sources it marked complete.
 pub(crate) fn run_capture(
     db: &Db,
+    pause: Duration,
     verify: impl Fn(&Db, &str) -> AppResult<bool>,
 ) -> AppResult<usize> {
     let Some(start) = cursor(db)? else {
@@ -96,12 +105,17 @@ pub(crate) fn run_capture(
     };
     let mut after = start.strip_prefix(BOOK_PREFIX).unwrap_or("").to_string();
     let mut verified = 0;
+    let mut checked = 0;
     loop {
         let page = legacy_books_after(db, &after)?;
         if page.is_empty() {
             break;
         }
         for id in page {
+            if checked > 0 {
+                std::thread::sleep(pause);
+            }
+            checked += 1;
             // Unreadable or different files already return false. An error is
             // the database itself, so stop and retry this book next launch.
             if verify(db, &id)? {
@@ -121,7 +135,8 @@ pub fn spawn_on_start(db: Db) {
         return;
     }
     std::thread::spawn(move || {
-        match run_capture(&db, crate::commands::books::verify_legacy_hash) {
+        std::thread::sleep(STARTUP_DELAY);
+        match run_capture(&db, BOOK_PAUSE, crate::commands::books::verify_legacy_hash) {
             Ok(0) => {}
             Ok(count) => ::log::info!("sync repair: capture verified {count} book source(s)"),
             Err(error) => {
@@ -196,7 +211,16 @@ mod tests {
             b"recorded edition",
         );
         book(&dir, &db, "absent", None, b"never downloaded");
-        assert_eq!(run_capture(&db, verify_legacy_hash).unwrap(), 1);
+        const CLOCK: &str = "SELECT updated_at || ':' || updated_by_device FROM book_field_clocks
+                             WHERE book_id='match' AND field='source'";
+        let before: (String, i64) = (
+            scalar(&db, CLOCK),
+            scalar(&db, "SELECT count(*) FROM _pending_publish"),
+        );
+        assert_eq!(
+            run_capture(&db, Duration::ZERO, verify_legacy_hash).unwrap(),
+            1
+        );
         assert_eq!(quality(&db, "match"), "complete");
         assert_eq!(quality(&db, "stale"), "legacy");
         assert_eq!(quality(&db, "absent"), "legacy");
@@ -208,20 +232,18 @@ mod tests {
             0
         );
         assert!(scalar::<Option<String>>(&db, "SELECT capture_cursor FROM _sync_repair").is_none());
-        // The source clock does not move, so nothing is re-published.
+        // The source clock does not move and nothing is queued for peers.
+        assert_eq!(scalar::<String>(&db, CLOCK), before.0);
         assert_eq!(
-            scalar::<i64>(
-                &db,
-                "SELECT updated_at FROM book_field_clocks WHERE book_id='match' AND field='source'"
-            ),
-            scalar::<i64>(
-                &db,
-                "SELECT updated_at FROM book_field_clocks WHERE book_id='stale' AND field='source'"
-            )
+            scalar::<i64>(&db, "SELECT count(*) FROM _pending_publish"),
+            before.1
         );
         // Finished capture never runs again, even if a new legacy row appears.
         book(&dir, &db, "later", Some(b"x"), b"x");
-        assert_eq!(run_capture(&db, verify_legacy_hash).unwrap(), 0);
+        assert_eq!(
+            run_capture(&db, Duration::ZERO, verify_legacy_hash).unwrap(),
+            0
+        );
         assert_eq!(quality(&db, "later"), "legacy");
     }
 
@@ -234,7 +256,7 @@ mod tests {
         // A previous launch died after checking "a".
         save_cursor(&db, "book:a").unwrap();
         let seen = RefCell::new(Vec::new());
-        let failed = run_capture(&db, |db, id| {
+        let failed = run_capture(&db, Duration::ZERO, |db, id| {
             seen.borrow_mut().push(id.to_string());
             if id == "c" {
                 return Err(AppError::Other("database busy".into()));
@@ -252,7 +274,10 @@ mod tests {
             scalar::<i64>(&db, "SELECT capture_pending FROM _sync_repair"),
             1
         );
-        assert_eq!(run_capture(&db, verify_legacy_hash).unwrap(), 1);
+        assert_eq!(
+            run_capture(&db, Duration::ZERO, verify_legacy_hash).unwrap(),
+            1
+        );
         assert_eq!(quality(&db, "a"), "legacy");
         assert_eq!(quality(&db, "b"), "complete");
         assert_eq!(quality(&db, "c"), "complete");
@@ -272,14 +297,20 @@ mod tests {
                 "INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at)
                     VALUES ('new','manual','fresh','d',5,5), ('edited','manual','changed','d',5,9),
                            ('reviewed','manual','studied','d',5,5);
+                 INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at,updated_by_device)
+                    VALUES ('old','manual','legacy','d',5,5,'migration');
                  UPDATE vocab_words SET review_count=1 WHERE id='reviewed';
                  INSERT INTO vocab_field_clocks(word_id,field_group,ts,device,evidence) VALUES
                     ('new','definition',5,'dev','inferred'), ('new','review',7,'dev','explicit'),
                     ('edited','definition',9,'dev','inferred'),
-                    ('reviewed','definition',5,'dev','inferred');",
+                    ('reviewed','definition',5,'dev','inferred');
+                 INSERT INTO vocab_field_clocks(word_id,field_group,ts,device,evidence)
+                    SELECT 'old', g, 5, 'migration', 'inferred' FROM (SELECT 'definition' g
+                    UNION ALL SELECT 'explanation' UNION ALL SELECT 'card'
+                    UNION ALL SELECT 'membership' UNION ALL SELECT 'review');",
             )
             .unwrap();
-        run_capture(&db, |_, _| Ok(false)).unwrap();
+        run_capture(&db, Duration::ZERO, |_, _| Ok(false)).unwrap();
         let rows: Vec<(String, String, String, i64)> = db
             .reader()
             .prepare("SELECT word_id,field_group,evidence,ts FROM vocab_field_clocks ORDER BY 1,2")
@@ -295,9 +326,17 @@ mod tests {
                 row("edited", "definition", "inferred", 9),
                 row("new", "definition", "add", 5),
                 row("new", "review", "explicit", 7),
+                row("old", "card", "inferred", 5),
+                row("old", "definition", "inferred", 5),
+                row("old", "explanation", "inferred", 5),
+                row("old", "membership", "inferred", 5),
+                row("old", "review", "inferred", 5),
                 row("reviewed", "definition", "inferred", 5),
             ]
         );
+        // Peers must still accept every published clock map.
+        let clocks = crate::sync::merge::vocab_fields::dump_clocks(&db.reader(), "old").unwrap();
+        crate::sync::validation::vocab_clocks(&clocks).unwrap();
     }
 
     #[test]
@@ -305,7 +344,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db = Db::init(dir.path()).unwrap();
         book(&dir, &db, "a", Some(b"a"), b"a");
-        let verified = run_capture(&db, |_, _| panic!("must not classify")).unwrap();
+        let verified =
+            run_capture(&db, Duration::ZERO, |_, _| panic!("must not classify")).unwrap();
         assert_eq!(verified, 0);
         assert_eq!(quality(&db, "a"), "legacy");
     }
