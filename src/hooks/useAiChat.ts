@@ -9,6 +9,7 @@ import { bookSummaryAutoEnabled } from "../components/settings/book-summary-auto
 import { effectiveSpoilerGuardEnabled, previousAssistantBeforeLatestUser } from "./aiChatRouting";
 import type { IndexProgress } from "../components/index-state";
 import { quotedContextBlock, type ChatViewport, type QuotedContext } from "../services/aiHandoff";
+import { readBookAiState } from "../services/book-ai-state";
 
 /** How long an answer keeps its claim on a switch line after it ends. */
 const SWITCH_LINE_GRACE_MS = 30_000;
@@ -1110,7 +1111,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       return null;
     }
     try {
-      const next = await invoke<BookAiState>("get_book_ai_state", { bookId });
+      const next = await readBookAiState<BookAiState>(bookId);
       if (bookIdRef.current === bookId) setBookAiState(next);
       return next;
     } catch {
