@@ -297,6 +297,8 @@ export interface TextBookPageNavigation {
 export interface TextBookSearchSource {
   search: (opts: { query: string; matchCase?: boolean }) => AsyncGenerator<FoliateSearchYield>;
   clearSearch: () => void;
+  /** Only the active hit is drawn in a text book, so there is nothing else to put back. */
+  restoreSearch?: (locations: string[]) => void;
   setActiveSearch: (location: string | null) => void;
 }
 

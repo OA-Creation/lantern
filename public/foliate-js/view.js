@@ -644,6 +644,26 @@ export class View extends HTMLElement {
                     overlayer?.remove(item.value)
         this.#searchResults.clear()
     }
+    // LANTERN: put a finished search's matches back without walking the book
+    // again — the search panel keeps its results while it is closed, and
+    // closing it clears these marks.
+    restoreSearch(cfis) {
+        this.clearSearch()
+        for (const cfi of cfis) {
+            let index
+            try {
+                index = this.resolveCFI(cfi)?.index
+            } catch {
+                continue
+            }
+            if (index == null) continue
+            let list = this.#searchResults.get(index)
+            if (!list) this.#searchResults.set(index, list = [])
+            const item = { value: SEARCH_PREFIX + cfi }
+            list.push(item)
+            this.addAnnotation(item).catch(() => {})
+        }
+    }
     setActiveSearch(cfi) {
         if (this.#activeSearch === cfi) return
         this.#activeSearch = cfi

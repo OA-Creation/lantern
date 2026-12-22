@@ -167,7 +167,7 @@ import {
 } from "./reader/spread-reflow-transition";
 import { useDockMorph } from "./reader/useDockMorph";
 import { LEFT_CARD_WIDTH, RIGHT_CARD_WIDTH, slotWidth } from "./reader/reader-sides";
-import { placeRightCard, type RightCardPlacement } from "./reader/right-card-placement";
+import { placeLeftCard, placeRightCard, type RightCardPlacement } from "./reader/right-card-placement";
 import { useLingering } from "./reader/useLingering";
 import ReaderRightSide from "./reader/ReaderRightSide";
 import { spineSegments } from "./reader/reader-spine";
@@ -1007,7 +1007,15 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const rightSeated = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "pinned";
   const rightShift = !isNarrow && sides.right.mode === "float" && rightFit?.mode === "float" ? rightFit.shift : 0;
   const rightLayoutMode = rightSeated ? "pinned" : sides.right.mode;
-  const leftSlot = slotWidth(sides.left, LEFT_CARD_WIDTH, isNarrow);
+  // The left card showing search follows the same rule (see `placeLeftCard`):
+  // the reader steps through hits with it open, so it must not cover them.
+  // When the right card already moves the text, the left one sits down.
+  const [leftFit, setLeftFit] = useState<RightCardPlacement | null>(null);
+  const leftSearchFloats = !isNarrow && !useNativeReaderChrome
+    && sides.left.mode === "float" && sides.left.view === "search";
+  const leftSeated = leftSearchFloats && leftFit !== null && (leftFit.mode === "pinned" || rightShift > 0);
+  const leftShift = leftSearchFloats && leftFit?.mode === "float" && rightShift === 0 ? leftFit.shift : 0;
+  const leftSlot = slotWidth(leftSeated ? { ...sides.left, mode: "pinned" } : sides.left, LEFT_CARD_WIDTH, isNarrow);
   const rightSlot = slotWidth({ ...sides.right, mode: rightLayoutMode }, panelWidth ?? RIGHT_CARD_WIDTH, isNarrow);
   const previousSlotsRef = useRef({ left: leftSlot, right: rightSlot });
   useLayoutEffect(() => {
@@ -3199,6 +3207,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       rightCardWidthRef.current,
     ));
   }, [rightOpensFloating, measureReaderTextRect]);
+  useLayoutEffect(() => {
+    if (!leftSearchFloats) {
+      setLeftFit(null);
+      return;
+    }
+    const bounds = readerViewportRef.current?.getBoundingClientRect();
+    const text = measureReaderTextRect();
+    setLeftFit(placeLeftCard(
+      bounds?.width ?? 0,
+      text && bounds ? { left: text.left - bounds.left, right: text.right - bounds.left } : null,
+    ));
+  }, [leftSearchFloats, measureReaderTextRect]);
 
   const handlePassiveVocabChange = useCallback((enabled: boolean) => {
     const previous = passiveVocab;
@@ -4320,9 +4340,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             textArea={readerViewportEl}
             footerArea={silentFooterEl}
             textBox={spineTextBox}
-            slotWidth={useNativeReaderChrome
-              ? 0
-              : slotWidth(sides.left, LEFT_CARD_WIDTH, false)}
+            slotWidth={useNativeReaderChrome ? 0 : leftSlot}
             slotRef={leftSlotRef}
             chapterCount={tocChapterCount}
             canSearch={Boolean(supportsSearch && bookId)}
@@ -4356,7 +4374,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             backgroundColor: pageColor,
             // The text stepping aside for a floating right card: a translation,
             // never a reflow. See `placeRightCard`.
-            translate: rightShift ? `${-rightShift}px 0` : undefined,
+            translate: rightShift || leftShift ? `${leftShift - rightShift}px 0` : undefined,
           }}
         >
           <main

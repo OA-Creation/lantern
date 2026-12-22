@@ -1,4 +1,4 @@
-import { CARD_INSET, RIGHT_CARD_WIDTH } from "./reader-sides.ts";
+import { CARD_INSET, LEFT_CARD_WIDTH, RIGHT_CARD_WIDTH } from "./reader-sides.ts";
 
 /** What the page keeps on its left when the text steps aside (design §11). */
 export const MIN_KEPT_MARGIN = 96;
@@ -33,4 +33,19 @@ export function placeRightCard(
   const shift = Math.ceil(slot - rightMargin);
   if (shift <= text.left - MIN_KEPT_MARGIN) return { mode: "float", shift };
   return { mode: "pinned" };
+}
+
+/**
+ * The same rule for the left card while it shows search: the reader walks from
+ * hit to hit with the card open, so the card must not sit on the words it
+ * found. Mirrored — the card takes the left of the page and the text steps
+ * right, keeping `MIN_KEPT_MARGIN` on its right.
+ */
+export function placeLeftCard(
+  viewportWidth: number,
+  text: { left: number; right: number } | null,
+  cardWidth: number = LEFT_CARD_WIDTH,
+): RightCardPlacement {
+  const mirrored = text ? { left: viewportWidth - text.right, right: viewportWidth - text.left } : null;
+  return placeRightCard(viewportWidth, mirrored, cardWidth);
 }

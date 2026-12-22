@@ -54,6 +54,8 @@ async function loadBundledModule<T>(entryPoint: string): Promise<T> {
             export const platform = () => "macos";
             export const Search = noop;
             export const SearchX = noop;
+            export const ChevronDown = noop;
+            export const ChevronUp = noop;
           `,
           loader: "js",
         }));

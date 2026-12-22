@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from "react";
 import { useTranslation } from "react-i18next";
-import { Search, SearchX } from "./icons.ts";
+import { ChevronDown, ChevronUp, Search, SearchX } from "./icons.ts";
 import { useHighlights } from "../hooks/useBookmarks";
 import { useDictionary } from "../hooks/useDictionary";
 import { logIgnoredError } from "../utils/logIgnoredError";
@@ -9,6 +9,8 @@ import {
   createSearchFilter,
   isSearchableQuery,
   normalizeExcerpt,
+  searchHitPosition,
+  stepSearchHit,
   type BookSearchScope,
   type CfiModule,
   type SearchChapterGroup,
@@ -147,6 +149,16 @@ export default function BookSearchPanel({
   const [lastClickedCfi, setLastClickedCfi] = useState<string | null>(null);
   const searchGenerationRef = useRef(0);
   const activeSearchIteratorRef = useRef<AsyncIterator<FoliateSearchYield> | null>(null);
+  /**
+   * The last search that ran to the end, so reopening the panel on the same
+   * query shows it again instead of walking the whole book a second time.
+   */
+  const finishedSearchRef = useRef<{ bookId: string; query: string; groups: SearchChapterGroup[] } | null>(null);
+  const lastClickedCfiRef = useRef<string | null>(null);
+  useEffect(() => { lastClickedCfiRef.current = lastClickedCfi; }, [lastClickedCfi]);
+  /** Enter pressed before the typed query ran: go to the first hit once one arrives. */
+  const pendingFirstHitRef = useRef(false);
+  const resultsRef = useRef<HTMLDivElement>(null);
 
   const { highlights } = useHighlights(bookId);
   const { words } = useDictionary(bookId);
@@ -176,6 +188,8 @@ export default function BookSearchPanel({
     setActiveQuery("");
     setRawGroups([]);
     setLastClickedCfi(null);
+    finishedSearchRef.current = null;
+    pendingFirstHitRef.current = false;
   }, [bookId]);
 
   // epubcfi.js lives in /public, so it comes in through the module bridge the
@@ -210,17 +224,31 @@ export default function BookSearchPanel({
     const previousIterator = activeSearchIteratorRef.current;
     activeSearchIteratorRef.current = null;
     abortSearchIterator(previousIterator);
-    setRawGroups([]);
-    setLastClickedCfi(null);
     setSearchProgress(null);
     setIsSearching(false);
-    if (!open || !searchEngine) return;
+    // Closing keeps what the panel shows: the reader clears the marks in the
+    // text, and reopening puts them back (below) or searches again.
+    if (!open) return;
+    const finished = finishedSearchRef.current;
+    if (finished && finished.bookId === bookId && finished.query === activeQuery && isSearchableQuery(activeQuery)) {
+      setRawGroups(finished.groups);
+      if (searchEngine) {
+        searchEngine.restoreSearch?.(finished.groups.flatMap((group) => group.hits.map((hit) => hit.cfi)));
+        searchEngine.setActiveSearch(lastClickedCfiRef.current);
+      }
+      return;
+    }
+    setRawGroups([]);
+    setLastClickedCfi(null);
+    if (!searchEngine) return;
     if (!isSearchableQuery(activeQuery)) {
       // Nothing left to show — and nothing left to show it in, either: drop
       // whatever matches the previous query annotated in the text.
       searchEngine.clearSearch();
       return;
     }
+    finishedSearchRef.current = null;
+    const collected: SearchChapterGroup[] = [];
     setIsSearching(true);
     const iterator = searchEngine.search({ query: activeQuery });
     activeSearchIteratorRef.current = iterator;
@@ -231,6 +259,7 @@ export default function BookSearchPanel({
       },
       onGroup: (group) => {
         if (searchGenerationRef.current !== generation) return;
+        collected.push(group);
         setRawGroups((prev) => [...prev, group]);
       },
       onDone: () => {
@@ -238,6 +267,7 @@ export default function BookSearchPanel({
           activeSearchIteratorRef.current = null;
         }
         if (searchGenerationRef.current !== generation) return;
+        finishedSearchRef.current = { bookId, query: activeQuery, groups: collected };
         setIsSearching(false);
         setSearchProgress(null);
       },
@@ -258,7 +288,7 @@ export default function BookSearchPanel({
       }
       cancel();
     };
-  }, [activeQuery, open, textSearchRef, viewRef]);
+  }, [activeQuery, bookId, open, textSearchRef, viewRef]);
 
   const scopeLocations = useMemo(() => {
     if (scope === "highlights") return highlights.map((highlight) => highlight.cfi_range);
@@ -275,7 +305,60 @@ export default function BookSearchPanel({
   const displayGroups = useMemo(() => filterGroups(rawGroups), [filterGroups, rawGroups]);
 
   const resultCount = countHits(displayGroups);
+  const resultPosition = searchHitPosition(displayGroups, lastClickedCfi);
   const hasQuery = isSearchableQuery(query);
+
+  const goToHit = (cfi: string) => {
+    setLastClickedCfi(cfi);
+    (viewRef.current ?? textSearchRef?.current)?.setActiveSearch(cfi);
+    onNavigateToCfi(cfi);
+  };
+  const goToHitRef = useRef(goToHit);
+  useEffect(() => { goToHitRef.current = goToHit; });
+
+  const stepHit = (step: 1 | -1) => {
+    const target = stepSearchHit(displayGroups, lastClickedCfi, step);
+    if (target) goToHit(target);
+  };
+
+  // Enter on a query that had not run yet: the first hit, as soon as it is found.
+  useEffect(() => {
+    if (!pendingFirstHitRef.current) return;
+    const first = stepSearchHit(displayGroups, null, 1);
+    if (first) {
+      pendingFirstHitRef.current = false;
+      goToHitRef.current(first);
+    } else if (!isSearching && activeQuery === query) {
+      pendingFirstHitRef.current = false;
+    }
+  }, [displayGroups, isSearching, activeQuery, query]);
+
+  // Keep the current hit in sight in the list as 上一个 / 下一个 walk past it.
+  useEffect(() => {
+    if (!open || !lastClickedCfi) return;
+    resultsRef.current
+      ?.querySelector<HTMLElement>("[data-search-hit-current]")
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [open, lastClickedCfi]);
+
+  const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    event.stopPropagation();
+    if (event.key === "Escape") {
+      // A search field empties itself on Esc. Here Esc closes the panel, and
+      // the query and its results stay for the next time it opens.
+      event.preventDefault();
+      return;
+    }
+    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    if (query !== activeQuery) {
+      // Skip the rest of the pause: Enter means "search now".
+      pendingFirstHitRef.current = isSearchableQuery(query);
+      setActiveQuery(query);
+      return;
+    }
+    stepHit(event.shiftKey ? -1 : 1);
+  };
 
   // Literal `t()` calls so the i18n key-usage scan (tests/i18n-keys.test.ts)
   // can see them — a key built from a template string would be invisible to it.
@@ -286,12 +369,6 @@ export default function BookSearchPanel({
   };
 
   if (!open) return null;
-
-  const handleResultClick = (cfi: string) => {
-    setLastClickedCfi(cfi);
-    (viewRef.current ?? textSearchRef?.current)?.setActiveSearch(cfi);
-    onNavigateToCfi(cfi);
-  };
 
   return (
     // Width and docking belong to the reader, not here — see the same note in
@@ -318,7 +395,7 @@ export default function BookSearchPanel({
             type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => event.stopPropagation()}
+            onKeyDown={handleInputKeyDown}
             placeholder={t("reader.search.placeholder")}
             autoComplete="off"
             autoCorrect="off"
@@ -344,11 +421,37 @@ export default function BookSearchPanel({
           ))}
         </div>
         {hasQuery && (
-          <p className="text-caption text-text-muted leading-4">
-            {isSearching
-              ? t("reader.search.progress", { percent: Math.round((searchProgress ?? 0) * 100) })
-              : t("reader.search.resultCount", { count: resultCount })}
-          </p>
+          <div className="flex items-center gap-1">
+            <p className="flex-1 min-w-0 truncate text-caption text-text-muted leading-4" aria-live="polite">
+              {isSearching
+                ? t("reader.search.progress", { percent: Math.round((searchProgress ?? 0) * 100) })
+                : resultPosition > 0
+                  ? t("reader.search.resultPosition", { current: resultPosition, total: resultCount })
+                  : t("reader.search.resultCount", { count: resultCount })}
+            </p>
+            {resultCount > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => stepHit(-1)}
+                  aria-label={t("reader.search.previous")}
+                  title={t("reader.search.previous")}
+                  className="size-[26px] touch:size-9 shrink-0 flex items-center justify-center rounded-full text-text-muted hover:bg-bg-input cursor-pointer transition-colors"
+                >
+                  <ChevronUp size={14} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stepHit(1)}
+                  aria-label={t("reader.search.next")}
+                  title={t("reader.search.next")}
+                  className="size-[26px] touch:size-9 shrink-0 flex items-center justify-center rounded-full text-text-muted hover:bg-bg-input cursor-pointer transition-colors"
+                >
+                  <ChevronDown size={14} />
+                </button>
+              </>
+            )}
+          </div>
         )}
       </div>
 
@@ -362,7 +465,7 @@ export default function BookSearchPanel({
         </div>
       )}
 
-      <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3">
+      <div ref={resultsRef} className="flex-1 min-h-0 overflow-y-auto px-3 py-3">
         {!hasQuery ? (
           <div className="empty-state px-4">
             <div className="size-12 rounded-full bg-bg-input flex items-center justify-center mb-3">
@@ -396,7 +499,9 @@ export default function BookSearchPanel({
                       <button
                         key={hit.cfi}
                         type="button"
-                        onClick={() => handleResultClick(hit.cfi)}
+                        data-search-hit-current={isActive ? "" : undefined}
+                        aria-current={isActive ? "true" : undefined}
+                        onClick={() => goToHit(hit.cfi)}
                         className={`block w-full text-left rounded-[var(--radius-item)] px-2 py-1.5 transition-colors ${
                           isActive ? "bg-accent-bg" : "hover:bg-bg-input"
                         }`}
