@@ -1301,7 +1301,16 @@ fn apply_book_source(
     event: &Event,
     payload: &BookSourcePayload,
 ) -> AppResult<()> {
-    if !super::book_fields::wins(tx, &payload.book, "source", event.ts, &event.device)? {
+    let clock = super::book_fields::FieldClock {
+        updated_at: event.ts,
+        updated_by_device: event.device.clone(),
+    };
+    // A newer source is authoritative. One at exactly the current clock comes
+    // from a historical split library: offer it only as complete evidence, so
+    // it can finish a provisional row or keep both editions as a recoverable
+    // conflict, but never resolve one. Arrival order then cannot pick a side.
+    let equal = !super::book_fields::wins(tx, &payload.book, "source", event.ts, &event.device)?;
+    if equal && book_source::load(tx, &payload.book)?.is_none_or(|seen| seen.clock != clock) {
         return Ok(());
     }
     let source = book_source::Source {
@@ -1313,15 +1322,12 @@ fn apply_book_source(
         render_format: payload.render_format.clone(),
         conversion_version: payload.conversion_version,
     };
-    book_source::apply(
-        tx,
-        &payload.book,
-        &super::book_fields::FieldClock {
-            updated_at: event.ts,
-            updated_by_device: event.device.clone(),
-        },
-        book_source::Evidence::Authoritative(source),
-    )?;
+    let evidence = if equal {
+        book_source::Evidence::Complete(source)
+    } else {
+        book_source::Evidence::Authoritative(source)
+    };
+    book_source::apply(tx, &payload.book, &clock, evidence)?;
     Ok(())
 }
 
@@ -3215,6 +3221,71 @@ mod tests {
             genre: None,
             pages: Some(100),
         })
+    }
+
+    /// Two split libraries wrote different editions at one source clock.
+    /// Either arrival order keeps both as alternatives and marks the source
+    /// conflicting; repeats change nothing; a newer source resolves it.
+    #[test]
+    fn equal_clock_split_sources_keep_both_editions_in_any_order() {
+        let source = |ts: i64, path: &str, hash: &str| {
+            let mut event = ev(
+                ts,
+                "dev-a",
+                EventBody::BookSourceSet(BookSourcePayload {
+                    book: "b1".into(),
+                    file_path: path.into(),
+                    source_file_path: path.into(),
+                    source_sha256: Some(hash.into()),
+                    format: "epub".into(),
+                    source_format: "epub".into(),
+                    render_format: "epub".into(),
+                    conversion_version: 0,
+                }),
+            );
+            event.v = 19;
+            event
+        };
+        let one = source(20, "books/b1-one.epub", &"11".repeat(32));
+        let two = source(20, "books/b1-two.epub", &"22".repeat(32));
+        let state = |conn: &Connection| -> (String, Vec<String>) {
+            let quality = conn
+                .query_row("SELECT source_quality FROM books WHERE id='b1'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let mut stmt = conn
+                .prepare("SELECT alternative FROM _sync_repair_conflicts WHERE entity_id='b1' ORDER BY 1")
+                .unwrap();
+            let alternatives = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            (quality, alternatives)
+        };
+        let mut seen = Vec::new();
+        for order in [[&one, &two], [&two, &one]] {
+            let mut conn = open_db();
+            apply_all(&mut conn, &[ev(10, "dev-a", import_book("b1"))]);
+            for event in order.into_iter().chain(order) {
+                let tx = conn.transaction().unwrap();
+                apply_event_mode(&tx, event, true).unwrap();
+                tx.commit().unwrap();
+            }
+            let (quality, alternatives) = state(&conn);
+            assert_eq!(quality, "conflicting");
+            assert_eq!(alternatives.len(), 2);
+            assert!(alternatives.iter().any(|a| a.contains("b1-one")));
+            assert!(alternatives.iter().any(|a| a.contains("b1-two")));
+            seen.push(alternatives);
+            let newer = source(30, "books/b1-two.epub", &"22".repeat(32));
+            let tx = conn.transaction().unwrap();
+            apply_event_mode(&tx, &newer, true).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(state(&conn).0, "complete");
+        }
+        assert_eq!(seen[0], seen[1]);
     }
 
     #[test]
