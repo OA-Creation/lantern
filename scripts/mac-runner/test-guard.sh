@@ -167,6 +167,18 @@ ran next && [ $(($(t next.start) - s)) -lt 30 ] && ok "a killed local run does n
 clean
 bash "$T/mac-ci-turn" sh -c 'exit 7' >/dev/null 2>&1; [ $? = 7 ] && ok "passes the command's exit status on" || bad "exit status lost"
 clean
+for flag in --help -h; do
+  bash "$T/mac-ci-turn" "$flag" >"$T/turn.log" 2>&1; rc=$?
+  [ "$rc" = 0 ] && grep -q -- "--vm-name NAME" "$T/turn.log" && ! grep -q "set -u\|you have" "$T/turn.log" &&
+    ok "$flag prints the usage and takes no place" || bad "$flag: exit $rc, $(head -3 "$T/turn.log" | tr '\n' ' ')"
+done
+echo 1 >"$T/slots"
+worker a 8 build r1; sleep 2
+turn sh -c "date +%s >$T/l.start"
+sleep 2; [ ! -e "$T/l.start" ] || bad "slots=1: local run did not queue"
+echo 2 >"$T/slots"; wait
+[ "$(t l.start)" -lt "$(t a.end)" ] && ok "a queued local run sees slots raised while it waits" || bad "slots raised while queued: start $(t l.start), a end $(t a.end)"
+clean
 
 echo "11. odds and ends"
 rm -f "$T/slots"; worker q 1 build r1; wait
