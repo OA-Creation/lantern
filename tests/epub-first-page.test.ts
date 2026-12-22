@@ -124,8 +124,13 @@ test("EPUB first page", { timeout: 60000 }, async t => {
       name: "first-page-probe",
       transformIndexHtml: () => [{
         tag: "script", injectTo: "head-prepend",
+        // ASCII only: prepended, this script pushes `<meta charset>` past the
+        // first 1024 bytes the browser scans for it, so the page's encoding
+        // is a guess. Guessed wrong, "…" and "分页测试" in here no longer
+        // match the page and the waits time out with the text on screen.
         children: `(${exerciseReader.toString()})().catch(e => ({ error: String(e) }))
-          .then(data => fetch("/__result?" + new URLSearchParams(data)))`,
+          .then(data => fetch("/__result?" + new URLSearchParams(data)))`
+          .replace(/[^\x00-\x7f]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`),
       }],
       configureServer(vite) {
         vite.middlewares.use("/__result", (req, res) => {
