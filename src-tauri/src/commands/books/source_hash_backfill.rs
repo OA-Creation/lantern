@@ -211,6 +211,40 @@ fn commit_hash(db: &Db, id: &str, mut seen: Observed, hash: String) -> AppResult
     Ok(changed)
 }
 
+/// Historical capture: a stored legacy hash proves the edition only while
+/// this device's own copy still has exactly those bytes. A missing, unreadable
+/// or different file leaves the row legacy for later evidence.
+pub(crate) fn verify_legacy_hash(db: &Db, id: &str) -> AppResult<bool> {
+    let Some(seen) = book_source::load(&db.reader(), id)? else {
+        return Ok(false);
+    };
+    let Some(stored) = seen.source.source_sha256.clone() else {
+        return Ok(false);
+    };
+    if seen.quality != "legacy" || seen.source.validate_replacement().is_err() {
+        return Ok(false);
+    }
+    let Ok(path) = db.resolve_path(&seen.source.file_path) else {
+        return Ok(false);
+    };
+    if icloud::file_readability(&path) != icloud::FileAvailability::Available
+        || !source_sha256(&path).is_ok_and(|actual| actual == stored)
+    {
+        return Ok(false);
+    }
+    let mut conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    let tx = conn.transaction()?;
+    if book_source::load(&tx, id)?.as_ref() != Some(&seen) {
+        return Ok(false);
+    }
+    let changed = book_source::apply(&tx, id, &seen.clock, Evidence::Complete(seen.source))?;
+    tx.commit()?;
+    Ok(changed)
+}
+
 /// Starts one run in the background, some way into the session. Called from
 /// `lib.rs`'s `setup`, unconditionally: there is nothing to spend and nothing
 /// for the reader to switch off.

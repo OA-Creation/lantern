@@ -1,1 +1,312 @@
 //! One-time reconciliation of legacy sync evidence.
+//!
+//! Activation (`Db::activate_sync_repair`) sets `capture_pending`. This pass
+//! consumes it once, in the background, and can stop at any point:
+//!
+//! 1. **Book sources.** Each `legacy` row with a stored hash is checked against
+//!    this device's own file, hashed outside the lock, in id order. A match
+//!    marks the source `complete` at its existing clock. `capture_cursor`
+//!    records the last book checked, so a restart resumes after it. Rows
+//!    without a hash are left to the startup hash backfill.
+//! 2. **Vocabulary clocks.** A seeded `inferred` clock on a word that was
+//!    never edited or reviewed after it was added is really the add itself,
+//!    so it becomes `add` at the creation time. Any later local or peer stamp
+//!    has already replaced the `inferred` row and is left alone.
+//! 3. The flag and cursor clear in the same transaction as step 2.
+//!
+//! Book tombstones with an unknown note policy have no local evidence to
+//! classify: before activation no writer sets `retained_from` or
+//! `legacy_proof`, and the old detach events carried no policy. They stay
+//! unknown, and replay parks kept-note edits behind them (`_parked_notes`).
+
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
+use rusqlite::{params, OptionalExtension};
+
+const BOOK_PAGE: i64 = 50;
+const BOOK_PREFIX: &str = "book:";
+
+/// Returns `None` when activation has not happened or capture already finished.
+fn cursor(db: &Db) -> AppResult<Option<String>> {
+    let conn = db.reader();
+    if !conn.table_exists(None, "_sync_repair")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT COALESCE(capture_cursor, '') FROM _sync_repair
+             WHERE id = 1 AND capture_pending = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn legacy_books_after(db: &Db, after: &str) -> AppResult<Vec<String>> {
+    let conn = db.reader();
+    let mut stmt = conn.prepare(
+        "SELECT id FROM books WHERE source_quality = 'legacy' AND source_sha256 IS NOT NULL
+           AND id > ?1 ORDER BY id LIMIT ?2",
+    )?;
+    let ids = stmt
+        .query_map(params![after, BOOK_PAGE], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(ids)
+}
+
+fn save_cursor(db: &Db, value: &str) -> AppResult<()> {
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    conn.execute(
+        "UPDATE _sync_repair SET capture_cursor = ?1 WHERE id = 1 AND capture_pending = 1",
+        [value],
+    )?;
+    Ok(())
+}
+
+fn finish(db: &Db) -> AppResult<()> {
+    let mut conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "UPDATE vocab_field_clocks AS c SET evidence = 'add', ts = w.created_at
+         FROM vocab_words AS w
+         WHERE c.word_id = w.id AND c.evidence = 'inferred'
+           AND c.ts = w.updated_at AND w.updated_at = w.created_at
+           AND w.review_count = 0 AND w.last_reviewed_at IS NULL;
+         UPDATE _sync_repair SET capture_pending = 0, capture_cursor = NULL WHERE id = 1;",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Runs capture to completion. `verify` classifies one legacy book source and
+/// is `commands::books::verify_legacy_hash` in production. Returns how many
+/// sources it marked complete.
+pub(crate) fn run_capture(
+    db: &Db,
+    verify: impl Fn(&Db, &str) -> AppResult<bool>,
+) -> AppResult<usize> {
+    let Some(start) = cursor(db)? else {
+        return Ok(0);
+    };
+    let mut after = start.strip_prefix(BOOK_PREFIX).unwrap_or("").to_string();
+    let mut verified = 0;
+    loop {
+        let page = legacy_books_after(db, &after)?;
+        if page.is_empty() {
+            break;
+        }
+        for id in page {
+            // Unreadable or different files already return false. An error is
+            // the database itself, so stop and retry this book next launch.
+            if verify(db, &id)? {
+                verified += 1;
+            }
+            save_cursor(db, &format!("{BOOK_PREFIX}{id}"))?;
+            after = id;
+        }
+    }
+    finish(db)?;
+    Ok(verified)
+}
+
+/// Starts capture in the background when repair is on and capture is pending.
+pub fn spawn_on_start(db: Db) {
+    if !crate::sync::SYNC_REPAIR_ENABLED {
+        return;
+    }
+    std::thread::spawn(move || {
+        match run_capture(&db, crate::commands::books::verify_legacy_hash) {
+            Ok(0) => {}
+            Ok(count) => ::log::info!("sync repair: capture verified {count} book source(s)"),
+            Err(error) => {
+                ::log::warn!("sync repair: capture stopped, resumes next launch: {error}")
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::books::{source_sha256, verify_legacy_hash};
+    use std::cell::RefCell;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn setup() -> (TempDir, Db) {
+        let dir = TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("INSERT INTO _sync_repair (id, publish_pending) VALUES (1, 0)")
+            .unwrap();
+        (dir, db)
+    }
+
+    fn book(dir: &TempDir, db: &Db, id: &str, bytes: Option<&[u8]>, hash_of: &[u8]) {
+        let rel = format!("books/{id}.epub");
+        if let Some(bytes) = bytes {
+            let path = dir.path().join(&rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+        }
+        let scratch = dir.path().join("hash-scratch");
+        fs::write(&scratch, hash_of).unwrap();
+        let hash = source_sha256(&scratch).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO books (id, title, author, file_path, source_file_path, source_sha256,
+                    format, status, progress, created_at, updated_at)
+                 VALUES (?1, 'Book', 'Author', ?2, ?2, ?3, 'epub', 'reading', 0, 1, 7)",
+                params![id, rel, hash],
+            )
+            .unwrap();
+    }
+
+    fn scalar<T: rusqlite::types::FromSql>(db: &Db, sql: &str) -> T {
+        db.reader().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn quality(db: &Db, id: &str) -> String {
+        db.reader()
+            .query_row("SELECT source_quality FROM books WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn only_a_matching_local_copy_proves_a_legacy_source() {
+        let (dir, db) = setup();
+        book(&dir, &db, "match", Some(b"same"), b"same");
+        book(
+            &dir,
+            &db,
+            "stale",
+            Some(b"other edition"),
+            b"recorded edition",
+        );
+        book(&dir, &db, "absent", None, b"never downloaded");
+        assert_eq!(run_capture(&db, verify_legacy_hash).unwrap(), 1);
+        assert_eq!(quality(&db, "match"), "complete");
+        assert_eq!(quality(&db, "stale"), "legacy");
+        assert_eq!(quality(&db, "absent"), "legacy");
+        assert_eq!(
+            scalar::<i64>(
+                &db,
+                "SELECT capture_pending + publish_pending FROM _sync_repair"
+            ),
+            0
+        );
+        assert!(scalar::<Option<String>>(&db, "SELECT capture_cursor FROM _sync_repair").is_none());
+        // The source clock does not move, so nothing is re-published.
+        assert_eq!(
+            scalar::<i64>(
+                &db,
+                "SELECT updated_at FROM book_field_clocks WHERE book_id='match' AND field='source'"
+            ),
+            scalar::<i64>(
+                &db,
+                "SELECT updated_at FROM book_field_clocks WHERE book_id='stale' AND field='source'"
+            )
+        );
+        // Finished capture never runs again, even if a new legacy row appears.
+        book(&dir, &db, "later", Some(b"x"), b"x");
+        assert_eq!(run_capture(&db, verify_legacy_hash).unwrap(), 0);
+        assert_eq!(quality(&db, "later"), "legacy");
+    }
+
+    #[test]
+    fn an_interrupted_capture_resumes_after_its_cursor() {
+        let (dir, db) = setup();
+        for id in ["a", "b", "c"] {
+            book(&dir, &db, id, Some(id.as_bytes()), id.as_bytes());
+        }
+        // A previous launch died after checking "a".
+        save_cursor(&db, "book:a").unwrap();
+        let seen = RefCell::new(Vec::new());
+        let failed = run_capture(&db, |db, id| {
+            seen.borrow_mut().push(id.to_string());
+            if id == "c" {
+                return Err(AppError::Other("database busy".into()));
+            }
+            verify_legacy_hash(db, id)
+        });
+        assert!(failed.is_err());
+        assert_eq!(seen.take(), ["b", "c"]);
+        // The failed book was not passed over: the next launch starts at it.
+        assert_eq!(
+            scalar::<String>(&db, "SELECT capture_cursor FROM _sync_repair"),
+            "book:b"
+        );
+        assert_eq!(
+            scalar::<i64>(&db, "SELECT capture_pending FROM _sync_repair"),
+            1
+        );
+        assert_eq!(run_capture(&db, verify_legacy_hash).unwrap(), 1);
+        assert_eq!(quality(&db, "a"), "legacy");
+        assert_eq!(quality(&db, "b"), "complete");
+        assert_eq!(quality(&db, "c"), "complete");
+        assert_eq!(
+            scalar::<i64>(&db, "SELECT capture_pending FROM _sync_repair"),
+            0
+        );
+    }
+
+    #[test]
+    fn untouched_inferred_word_clocks_become_adds() {
+        let (_dir, db) = setup();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at)
+                    VALUES ('new','manual','fresh','d',5,5), ('edited','manual','changed','d',5,9),
+                           ('reviewed','manual','studied','d',5,5);
+                 UPDATE vocab_words SET review_count=1 WHERE id='reviewed';
+                 INSERT INTO vocab_field_clocks(word_id,field_group,ts,device,evidence) VALUES
+                    ('new','definition',5,'dev','inferred'), ('new','review',7,'dev','explicit'),
+                    ('edited','definition',9,'dev','inferred'),
+                    ('reviewed','definition',5,'dev','inferred');",
+            )
+            .unwrap();
+        run_capture(&db, |_, _| Ok(false)).unwrap();
+        let rows: Vec<(String, String, String, i64)> = db
+            .reader()
+            .prepare("SELECT word_id,field_group,evidence,ts FROM vocab_field_clocks ORDER BY 1,2")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let row = |w: &str, g: &str, e: &str, ts| (w.into(), g.into(), e.into(), ts);
+        assert_eq!(
+            rows,
+            [
+                row("edited", "definition", "inferred", 9),
+                row("new", "definition", "add", 5),
+                row("new", "review", "explicit", 7),
+                row("reviewed", "definition", "inferred", 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_runs_before_activation() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        book(&dir, &db, "a", Some(b"a"), b"a");
+        let verified = run_capture(&db, |_, _| panic!("must not classify")).unwrap();
+        assert_eq!(verified, 0);
+        assert_eq!(quality(&db, "a"), "legacy");
+    }
+}
