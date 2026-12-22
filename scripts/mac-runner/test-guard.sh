@@ -75,12 +75,22 @@ clean
 echo "4. repositories take turns within a lane"
 worker w0 4 window r1; sleep 1; worker w1 2 window r1; sleep 1; worker w2 2 window r2; wait
 after w2 w0 && after w1 w2 && ok "r2 went before r1's second job: r1 had just been served" || bad "r1 ran twice in a row while r2 waited (w1 $(t w1.start), w2 $(t w2.start))"
-grep -q "another repository's turn" "$T/w1.log" && ok "log says it is another repository's turn" || bad "w1's log does not say whose turn it was"
+clean
+# As in section 13: above, a free place with r2 still waiting lasts only until
+# w2's next poll. A stand-in marker holds it, once r1 has just been served.
+worker w0 1 window r1; wait
+echo test_r2 >"$T/state/want.window.u1"
+worker w1 1 window r1; sleep 4
+[ ! -e "$T/w1.start" ] && grep -q "another repository's turn in the window lane" "$T/w1.log" && ok "log says it is another repository's turn" || bad "w1's log does not say whose turn it was: $(tr '\n' ' ' <"$T/w1.log")"
+rm -f "$T/state/want.window.u1"; wait
+ran w1 && ok "and runs once that job is no longer waiting" || bad "w1 never ran"
 clean
 
 echo "5. a place whose job died is cleared and the next job runs within a minute"
 worker dead 300 window r1; sleep 2
+dead_pid=$(pgrep -f "$T/Runner.Worker dead" | head -1); left=$(pgrep -P "$dead_pid")
 pkill -KILL -f "$T/Runner.Worker dead" # the worker dies; release.sh never runs
+[ -n "$left" ] && kill $left # its sleep lives on otherwise
 s=$(date +%s); worker next 1 window r2; wait
 took=$(($(t next.start) - s))
 ran next && [ "$took" -lt 60 ] && ok "next job started after ${took}s" || bad "next job did not start within 60s"
@@ -160,8 +170,10 @@ worker a 6 window r1; sleep 1
 bash "$T/mac-ci-turn" --window --wait 2 true >"$T/turn.log" 2>&1; rc=$?
 [ "$rc" = 75 ] && [ "$(ls "$T/state" | grep -c 'L[0-9]')" = 0 ] && ok "--wait gives up with 75 and leaves nothing" || bad "--wait: exit $rc, state $(ls "$T/state" | tr '\n' ' ')"
 wait; clean
-turn sleep 300; sleep 2
-pkill -KILL -f "$T/mac-ci-turn sleep 300"; pkill -f "sleep 300"
+turn sleep 300; turn_pid=$!; sleep 2
+# Only the sleep this turn started: a name match would hit every one on the Mac.
+left=$(pgrep -P "$turn_pid"); kill -KILL "$turn_pid"
+[ -n "$left" ] && kill $left
 s=$(date +%s); worker next 1 window r1; wait
 ran next && [ $(($(t next.start) - s)) -lt 30 ] && ok "a killed local run does not hold up the next job" || bad "killed local run blocked the next job"
 clean
@@ -232,7 +244,14 @@ clean
 echo 1 >"$T/slots"
 worker a 4 build r1; sleep 1; worker x 2 window r1; sleep 1; worker y 2 build r2; wait
 after x y && after y a && ok "with one place, r2's build went before r1's window job queued earlier" || bad "r1's window job took the place (x $(t x.start), y $(t y.start))"
-grep -q "of a repository that goes first" "$T/x.log" && ok "log says it waits for a repository that goes first" || bad "x's log does not say why: $(tr '\n' ' ' <"$T/x.log")"
+clean
+# The log line needs a free place with the better job still waiting; above, that
+# lasts only until y's next poll. A stand-in marker holds that state still.
+mkdir -p "$T/state"; echo test_r2 >"$T/state/want.build.u1"
+worker x 1 window r1; sleep 4
+[ ! -e "$T/x.start" ] && grep -q "for a build job of a repository that goes first" "$T/x.log" && ok "log says it waits for a repository that goes first" || bad "x's log does not say why: $(tr '\n' ' ' <"$T/x.log")"
+rm -f "$T/state/want.build.u1"; wait
+ran x && ok "and runs once that job is no longer waiting" || bad "x never ran"
 clean
 echo none >"$T/first"
 worker w0 4 window r2; sleep 1; worker w1 2 window r1; sleep 1; worker w2 2 window r2; wait
