@@ -106,9 +106,11 @@ pub(crate) enum ClaudeNoThinking {
     /// `thinking: {type: "disabled"}` — every model before the ones below.
     Disabled,
     /// Thinking cannot be turned off; the closest request is the lowest effort
-    /// (Opus 5.5 onwards, Fable / Mythos).
+    /// (Opus 5.5 onwards, Sonnet 5.6 onwards, Fable / Mythos). Sonnet 5.6
+    /// answers both `disabled` and `between_tools` with a 400 at every effort.
+    /// https://platform.claude.com/docs/en/build-with-claude/effort
     LowestEffort,
-    /// Claude Sonnet 5.5 onwards: `thinking: {type: "between_tools"}`.
+    /// Claude Sonnet 5.5 only: `thinking: {type: "between_tools"}`.
     BetweenTools,
 }
 
@@ -119,6 +121,7 @@ pub(crate) fn claude_no_thinking(model: &str) -> ClaudeNoThinking {
     match claude.family.as_str() {
         "fable" | "mythos" => ClaudeNoThinking::LowestEffort,
         "opus" if claude.at_least(5, 5) => ClaudeNoThinking::LowestEffort,
+        "sonnet" if claude.at_least(5, 6) => ClaudeNoThinking::LowestEffort,
         "sonnet" if claude.at_least(5, 5) => ClaudeNoThinking::BetweenTools,
         _ => ClaudeNoThinking::Disabled,
     }
