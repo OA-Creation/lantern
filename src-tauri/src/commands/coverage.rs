@@ -25,7 +25,9 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::background_jobs::{BackgroundJobs, JobKind, Priority};
 
 use crate::commands::book_difficulty::{self, DifficultyStatus, WordTally};
 use crate::commands::lookup_history::normalize;
@@ -995,8 +997,12 @@ fn progress_event_name(book_id: &str) -> String {
     format!("book-coverage-progress-{book_id}")
 }
 
-fn spawn_computation(app: AppHandle, db: Db, book_id: String) {
-    tauri::async_runtime::spawn_blocking(move || {
+/// Queue the computation. Someone pressed "compute" and is waiting, so it goes
+/// in the waiting tier; the same book already queued is not computed twice.
+fn spawn_computation<R: tauri::Runtime>(app: AppHandle<R>, db: Db, book_id: String) {
+    let jobs = app.state::<BackgroundJobs>().inner().clone();
+    let id = book_id.clone();
+    jobs.submit(JobKind::Coverage, &id, Priority::Waiting, move || {
         let progress_event = progress_event_name(&book_id);
         let reporter = {
             let app = app.clone();
