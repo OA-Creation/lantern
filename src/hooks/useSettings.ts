@@ -14,6 +14,9 @@ import {
 export function useSettings() {
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  // Stays true through a later `refresh`: what is on screen is still a read
+  // value, so nothing has to be taken down while it is read again.
+  const [loaded, setLoaded] = useState(false);
   const enqueue = useCallback(
     (write: () => Promise<void>) => enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, write),
     [],
@@ -28,6 +31,7 @@ export function useSettings() {
       console.error("Failed to load settings:", err);
     } finally {
       setLoading(false);
+      setLoaded(true);
     }
   }, []);
 
@@ -64,7 +68,7 @@ export function useSettings() {
     await notifySettingsChanged({ [key]: value }).catch(() => {});
   }), [enqueue]);
 
-  return { settings, loading, refresh, saveBulk, save };
+  return { settings, loading, loaded, refresh, saveBulk, save };
 }
 
 let sharedRead: Promise<Record<string, string>> | null = null;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Stepper from "../ui/Stepper";
 import SettingsRow from "./SettingsRow";
@@ -15,7 +15,7 @@ export default function ProfileSoftLimitRow({ onSaved }: { onSaved: () => void }
   const { t } = useTranslation();
   const { settings, loading, save } = useSettings();
   const [value, setValue] = useState("1200");
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!loading && settings[KEY]) setValue(settings[KEY]);
   }, [settings, loading]);
   const commit = async (raw: string) => {
@@ -25,6 +25,7 @@ export default function ProfileSoftLimitRow({ onSaved }: { onSaved: () => void }
     await save(KEY, normalized).catch(() => {});
     onSaved();
   };
+  if (loading) return null;
   return (
     <SettingsRow
       title={t("settings.learner.profileSoftLimit")}

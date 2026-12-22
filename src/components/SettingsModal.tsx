@@ -489,7 +489,7 @@ export default function SettingsModal({
   }, [cancelPhoneSprings, releaseStackDragging, settingsSwipeBridge]);
   const [toolsPreview, setToolsPreview] = useState<ToolsPreviewState | null>(null);
   const [passiveVocabPreview, setPassiveVocabPreview] = useState<PassiveVocabPreviewState | null>(null);
-  const { settings, loading, refresh, save, saveBulk } = useSettings();
+  const { settings, loading, loaded, refresh, save, saveBulk } = useSettings();
   const modalRef = useRef<HTMLDivElement>(null);
   const paneRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -1721,6 +1721,9 @@ export default function SettingsModal({
   );
 
   const renderSection = (section: SettingsSection, view: SettingsView | undefined, isActive: boolean): ReactNode => {
+    // Until the stored settings are read, a row could only show a default as if
+    // it were the reader's choice, and −/+ would step from it and save.
+    if (!loaded && section !== "advanced" && section !== "about") return null;
     switch (section) {
       case "general": return <GeneralSettings {...settingsProps} />;
       // 用户画像, a tab of AI. Renders the same full-page component it always

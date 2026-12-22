@@ -1,6 +1,6 @@
 import { createSettingsSaveFeedback, runSettingsSave } from "./settings-save-feedback";
 import { Presence } from "../presence";
-import { useCallback, useContext, useState, useEffect, useRef } from "react";
+import { useCallback, useContext, useLayoutEffect, useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, ChevronRight, Download, Minus, Plus, RotateCcw, Trash2 } from "../icons.ts";
 import { invoke } from "@tauri-apps/api/core";
@@ -400,7 +400,7 @@ export default function ReadingSettings({
     }
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (loading || hydratedRef.current) return;
     applyGroups(READING_REHYDRATION_GROUPS.map((group) => group.id), settings);
     appliedRef.current = appliedSnapshot(READING_REHYDRATION_KEYS, settings);
