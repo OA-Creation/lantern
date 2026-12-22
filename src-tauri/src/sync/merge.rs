@@ -3228,6 +3228,18 @@ mod tests {
     /// conflicting; repeats change nothing; a newer source resolves it.
     #[test]
     fn equal_clock_split_sources_keep_both_editions_in_any_order() {
+        split_sources_converge(false);
+    }
+
+    /// A source event may not change the book's format at any clock. A
+    /// same-clock one is refused exactly like a newer one, so both arrival
+    /// orders still end on the same valid edition.
+    #[test]
+    fn equal_clock_source_with_another_format_is_refused_like_a_newer_one() {
+        split_sources_converge(true);
+    }
+
+    fn split_sources_converge(mobi: bool) {
         let source = |ts: i64, path: &str, hash: &str| {
             let mut event = ev(
                 ts,
@@ -3247,7 +3259,15 @@ mod tests {
             event
         };
         let one = source(20, "books/b1-one.epub", &"11".repeat(32));
-        let two = source(20, "books/b1-two.epub", &"22".repeat(32));
+        let mut two = source(20, "books/b1-two.epub", &"22".repeat(32));
+        if let EventBody::BookSourceSet(p) = &mut two.body {
+            if mobi {
+                p.file_path = "books/b1-two.mobi".into();
+                p.source_file_path = p.file_path.clone();
+                p.format = "mobi".into();
+                p.source_format = "mobi".into();
+            }
+        }
         let state = |conn: &Connection| -> (String, Vec<String>) {
             let quality = conn
                 .query_row("SELECT source_quality FROM books WHERE id='b1'", [], |r| {
@@ -3270,8 +3290,23 @@ mod tests {
             apply_all(&mut conn, &[ev(10, "dev-a", import_book("b1"))]);
             for event in order.into_iter().chain(order) {
                 let tx = conn.transaction().unwrap();
-                apply_event_mode(&tx, event, true).unwrap();
+                let result = apply_event_mode(&tx, event, true);
+                if mobi && std::ptr::eq(event, &two) {
+                    assert!(result.is_err());
+                    continue;
+                }
+                result.unwrap();
                 tx.commit().unwrap();
+            }
+            if mobi {
+                assert_eq!(state(&conn), ("complete".to_string(), Vec::new()));
+                let path: String = conn
+                    .query_row("SELECT file_path FROM books WHERE id='b1'", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(path, "books/b1-one.epub");
+                continue;
             }
             let (quality, alternatives) = state(&conn);
             assert_eq!(quality, "conflicting");
@@ -3279,13 +3314,15 @@ mod tests {
             assert!(alternatives.iter().any(|a| a.contains("b1-one")));
             assert!(alternatives.iter().any(|a| a.contains("b1-two")));
             seen.push(alternatives);
-            let newer = source(30, "books/b1-two.epub", &"22".repeat(32));
+            let newer = source(30, "books/b1-one.epub", &"33".repeat(32));
             let tx = conn.transaction().unwrap();
             apply_event_mode(&tx, &newer, true).unwrap();
             tx.commit().unwrap();
             assert_eq!(state(&conn).0, "complete");
         }
-        assert_eq!(seen[0], seen[1]);
+        if !mobi {
+            assert_eq!(seen[0], seen[1]);
+        }
     }
 
     #[test]
