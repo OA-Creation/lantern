@@ -18,8 +18,8 @@
 # it acquires the machine-wide VM boot lock (/tmp/mac-ci-vm-boot.lock) before
 # counting live `tart run` processes (via pgrep -f, never invoking `tart list`
 # or `tart get` so DiskImages2 shared locks on ASIF disks are never taken),
-# lingering Virtualization.framework VirtualMachine XPC processes,
-# and concurrent --vm holds, and enforces a VM_COOLDOWN pause (0–3600 s,
+# lingering Virtualization.framework VirtualMachine XPC processes (all but
+# those known to run Linux, see vm_is_linux), and concurrent --vm holds, and enforces a VM_COOLDOWN pause (0–3600 s,
 # priority: env MAC_CI_VM_COOLDOWN > /tmp/maple-mac-ci.d/vm-cooldown >
 # /usr/local/libexec/maple-mac-ci/vm-cooldown > default 120) triggered only
 # by VM stops (recorded in /tmp/maple-mac-ci.d/vm-last-stop when a --vm hold
@@ -367,12 +367,26 @@ run_vm_once() { # runs "$@" with FIFO tee; sets status and VM_LAST_VZ_ERR
     status=$?
   fi
 }
+# 0 only when VirtualMachine XPC helper $1 certainly runs Linux: it holds a Linux
+# kernel (vmlinuz) open and nothing only a macOS guest has (its AVPLock, or
+# Tart's nvram.bin; a macOS guest may have a vmlinuz open in a shared folder).
+# Anything else, a missing or failing lsof included, is not known to be Linux.
+vm_is_linux() {
+  command -v lsof >/dev/null 2>&1 || return 1
+  lsof -nPw -a -p "$1" -Fn 2>/dev/null | awk '
+    /^n.*\/vmlinuz(-[^\/]*)?$/ { linux = 1 }
+    /^n.*(\.AVPLock|\/nvram\.bin)$/ { mac = 1 }
+    END { exit !(linux && !mac) }'
+}
 vm_xpc_count() {
   # Only count VirtualMachine XPC helpers, not AppleVirtualPlatformIdentity vzplugins.
+  # The limit is for macOS guests: a Linux VM of another app (the Claude desktop
+  # app keeps one running) takes no place.
   command -v pgrep >/dev/null 2>&1 || { echo 0; return; }
-  local n
-  n=$(pgrep -f 'com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine' 2>/dev/null | awk 'NF { n++ } END { print n + 0 }')
-  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  local n=0 pid
+  for pid in $(pgrep -f 'com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine' 2>/dev/null); do
+    vm_is_linux "$pid" || n=$((n + 1))
+  done
   echo "$n"
 }
 earlier() { # is live want file $1 earlier in the queue than $WANT?

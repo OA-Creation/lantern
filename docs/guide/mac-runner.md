@@ -296,7 +296,10 @@ its owner.
 The oldest locks have no PID. Setup clears one only when listing processes
 succeeds and shows no `Runner.Worker` of the CI user. Otherwise the lock
 stays until the guard's 30-minute limit for it. VM capacity accounting still
-counts Tart and XPC processes separately from owner checks.
+counts Tart and XPC processes separately from owner checks. The VM limit is
+for macOS guests: an XPC process that holds a Linux kernel (`vmlinuz`) open and
+no macOS guest file, such as the Claude desktop app's VM, takes no place. A VM
+whose system cannot be told takes one.
 
 Run `bash scripts/mac-runner/test-slot-owners.sh` on Linux or macOS to check
 reclamation with simulated PIDs and a temporary queue.

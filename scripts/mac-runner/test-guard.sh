@@ -421,7 +421,16 @@ fi
 echo "unexpected log args: \$*" >&2
 exit 2
 LOG
-chmod +x "$T/vm-bin/tart" "$T/vm-bin/nc" "$T/vm-bin/pgrep" "$T/vm-bin/log"
+cat >"$T/vm-bin/lsof" <<LSOF
+#!/bin/bash
+if [ "\$#" = 5 ] && [ "\$1 \$2 \$3 \$5" = "-nPw -a -p -Fn" ]; then
+  cat "$T/fake/lsof.\$4" 2>/dev/null
+  exit
+fi
+echo "unexpected lsof args: \$*" >&2
+exit 2
+LSOF
+chmod +x "$T/vm-bin/tart" "$T/vm-bin/nc" "$T/vm-bin/pgrep" "$T/vm-bin/log" "$T/vm-bin/lsof"
 cp "$T/vm-bin/pgrep" "$T/vm-bin-notart/pgrep"
 cp "$T/vm-bin/nc" "$T/vm-bin-notart/nc"
 cp "$T/vm-bin/log" "$T/vm-bin-notart/log"
@@ -429,7 +438,7 @@ set_vm_counts() { echo "$1" >"$T/fake/tart-running"; echo "$2" >"$T/fake/xpc-cou
 set_vm_ssh_ready() { echo "$2" >"$T/fake/vm-ip.$1"; : >"$T/fake/ssh-ready.$2"; }
 clean_vm() {
   clean_turn
-  rm -rf "$T/vm-home" "$T/vm-tmp" "$T/fake/tart-probe.calls" "$T/fake"/vm-ip.* "$T/fake"/ssh-ready.* "$T/fake/log-output" "$T/fake/log-rc" "$T/fake/retry.count"
+  rm -rf "$T/vm-home" "$T/vm-tmp" "$T/fake/tart-probe.calls" "$T/fake"/vm-ip.* "$T/fake"/ssh-ready.* "$T/fake"/lsof.* "$T/fake/log-output" "$T/fake/log-rc" "$T/fake/retry.count"
   mkdir -p "$T/vm-home" "$T/vm-tmp"
 }
 vm_turn_job() { # script name seconds [extra-turn-flags...]
@@ -492,6 +501,28 @@ set_vm_counts 1 1
 wait
 ran vx && ok "--vm starts once lingering XPC exits and cooldown passes" || bad "--vm did not start after XPC dropped"
 clean_vm
+
+# 15c2. A Linux VM of another app takes no place; macOS guests and VMs that cannot be told do.
+vm_files() { local pid=$1; shift; { echo "p$pid"; printf 'n%s\n' "$@"; } >"$T/fake/lsof.$pid"; } # pid file...
+vm_linux() { vm_files "$1" /dev/null "/Users/x/Application Support/Claude/vm_bundles/claudevm.bundle/vmlinuz" /x/rootfs.img; }
+vm_macos() { vm_files "$1" /x/vms/ci/nvram.bin /private/var/folders/T/AVPLocks/f32e.AVPLock /x/vms/ci/disk.img; }
+vm_count_case() { # wanted-rc wanted-log-text description
+  HOME="$T/vm-home" TMPDIR="$T/vm-tmp" PATH="$T/vm-bin:$PATH" bash "$T/mac-ci-turn" --vm --wait 2 true >"$T/vm-os.log" 2>&1; rc=$?
+  [ "$rc" = "$1" ] && grep -q "$2" "$T/vm-os.log" && ok "$3" || bad "$3: rc=$rc log=$(tr '\n' ' ' <"$T/vm-os.log")"
+  clean_vm
+}
+set_vm_counts 1 2; vm_linux 90001; vm_macos 90002
+vm_count_case 0 "you have a VM place" "--vm starts beside one macOS VM and one Linux VM"
+set_vm_counts 2 3; vm_linux 90001; vm_macos 90002; vm_macos 90003
+vm_count_case 75 "tart=2, xpc=2" "--vm still waits at two macOS VMs beside a Linux VM"
+set_vm_counts 1 2; vm_macos 90001; vm_files 90002 /dev/null /x/rootfs.img
+vm_count_case 75 "tart=1, xpc=2" "a VM of unknown system takes a place"
+set_vm_counts 1 2; vm_macos 90001
+vm_count_case 75 "tart=1, xpc=2" "a VM whose open files cannot be read takes a place"
+set_vm_counts 1 2; vm_macos 90001; vm_files 90002 /x/AVPLocks/a.AVPLock /x/shared/boot/vmlinuz
+vm_count_case 75 "tart=1, xpc=2" "a macOS VM with a Linux kernel open in a shared folder takes a place"
+set_vm_counts 1 2; vm_macos 90001; vm_files 90002 /x/vmlinuz.txt /x/vmlinuz/readme
+vm_count_case 75 "tart=1, xpc=2" "a file merely named like a Linux kernel does not free a place"
 
 # 15d. Concurrent --vm runs respect VM_CAP (default 2) once boot lock is released via SSH, plus vms override.
 set_vm_counts 0 0
