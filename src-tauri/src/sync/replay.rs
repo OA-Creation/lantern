@@ -5818,7 +5818,7 @@ mod tests {
         };
 
         paused_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(BATCH_PAUSE_WAIT)
             .expect("flush should pause after batch 1");
 
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -5850,6 +5850,11 @@ mod tests {
         assert_eq!(books, expected, "each event published once in order");
         assert!(logged.windows(2).all(|w| w[0].id < w[1].id));
     }
+
+    /// How long a test waits for the first 1,000-event outbox batch to reach
+    /// the log. Only an upper bound: it returns as soon as the batch lands.
+    /// 5 s timed out on a busy machine running the whole suite in parallel.
+    const BATCH_PAUSE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
     /// `ReplayEngine::tick` also takes a per-batch permit during Phase 0 so a
     /// large outbox drain inside a tick stops cleanly between batches on iOS
@@ -5914,7 +5919,7 @@ mod tests {
         };
 
         paused_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(BATCH_PAUSE_WAIT)
             .expect("tick should pause after batch 1");
 
         std::thread::sleep(std::time::Duration::from_millis(50));
