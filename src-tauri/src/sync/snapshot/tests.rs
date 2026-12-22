@@ -4552,15 +4552,39 @@ mod p7 {
         let mut c = open_db();
         chunks(&mut c, &first, None);
         chunks(&mut c, &second, None);
-        let parked: Vec<(String, i64)> = c
-            .prepare("SELECT note, ts FROM _parked_notes ORDER BY event_id")
+        let parked: Vec<(String, i64, String)> = c
+            .prepare("SELECT note, ts, event_json FROM _parked_notes ORDER BY event_id")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
         let ts = first.state.notes["n"].updated_at;
-        assert_eq!(parked, [("n".to_string(), ts), ("n".to_string(), ts)]);
+        let mut devices = Vec::new();
+        let mut edits = Vec::new();
+        for (note, at, json) in parked {
+            assert_eq!((&*note, at), ("n", ts));
+            let row: super::super::ParkedSnapshotEdit = serde_json::from_str(&json).unwrap();
+            devices.push(row.snapshot_edit.updated_by_device.clone());
+            edits.push(row.snapshot_edit);
+        }
+        devices.sort();
+        assert_eq!(devices, ["dev-A", "dev-Z"]);
+        // Retried once the policy lands, the larger device wins the tie.
+        deliver(&mut c, &ev(35, "dev-A", import("b"))).unwrap();
+        deliver(
+            &mut c,
+            &ev(36, "dev-A", EventBody::BookDelete { id: "b".into() }),
+        )
+        .unwrap();
+        deliver(&mut c, &policy(NotePolicy::Keep)).unwrap();
+        for edit in edits {
+            let tx = c.transaction().unwrap();
+            crate::sync::merge::merge_edit(&tx, edit).unwrap();
+            tx.commit().unwrap();
+        }
+        let n = &dump_state_mode(&c, true).unwrap().notes["n"];
+        assert_eq!((&*n.content, &*n.updated_by_device), ("other", "dev-Z"));
     }
 
     #[test]
