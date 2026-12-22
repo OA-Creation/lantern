@@ -276,6 +276,7 @@ fn run_loop_with_config(
                 {
                     last_idle_compact_check = Some(Instant::now());
                     let _ = maybe_idle_compact(&db, &engine, &config, crate::time::now_ms());
+                    publish_if_requested(&db, &engine, &config);
                 }
                 continue;
             }
@@ -333,6 +334,7 @@ fn run_loop_with_config(
         if let Err(e) = engine.tick(&db) {
             log::error!("sync watcher: tick failed: {e}");
         }
+        publish_if_requested(&db, &engine, &config);
         let finished = Instant::now();
         last_tick_at = Some(finished);
         last_activity = finished;
@@ -465,6 +467,29 @@ fn maybe_idle_compact(
             true
         }
         Ok(_) | Err(_) => false,
+    }
+}
+
+/// Answer a forced-publication request (`_sync_repair.publish_pending`)
+/// once the outbox flush of a tick has run. Outside the tick mutex, like
+/// idle compaction. A failed attempt waits out the compaction cooldown.
+fn publish_if_requested(db: &Db, engine: &ReplayEngine, config: &LoopConfig) {
+    let recently_failed = engine
+        .own_log
+        .compaction_health()
+        .last_failure
+        .is_some_and(|at| at.elapsed() < config.idle_compact_cooldown);
+    if recently_failed {
+        return;
+    }
+    let _permit = crate::lifecycle::gate().permit();
+    if let Err(e) = snapshot::publish_requested_snapshot(
+        &engine.shared_dir,
+        &engine.own_log,
+        db,
+        crate::sync::SYNC_REPAIR_ENABLED,
+    ) {
+        log::warn!("sync watcher: forced snapshot publication failed: {e}");
     }
 }
 

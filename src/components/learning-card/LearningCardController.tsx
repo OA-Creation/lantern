@@ -478,9 +478,11 @@ export default function LearningCardController({
   // effect would arm nothing and never run again: no focus, no Escape, no Tab
   // trap, for as long as the sheet is open.
   const mounted = !coarsePointer || isFrontMobileCard;
+  // `folded` is in the list for the same reason: a card the ear brings back
+  // must take focus again, or its Escape listener never hears a key.
   useEffect(() => {
     const wrapper = wrapperRef.current;
-    if (!wrapper) return;
+    if (!wrapper || folded) return;
     // The card itself takes focus, not its first control.
     //
     // Focusing the first control (the pronounce button, as it happens) drew a
@@ -503,7 +505,7 @@ export default function LearningCardController({
     };
     wrapper.addEventListener("keydown", onKeyDown);
     return () => wrapper.removeEventListener("keydown", onKeyDown);
-  }, [onClose, mounted]);
+  }, [onClose, mounted, folded]);
 
   const bounds = readerRect ?? null;
   const [textRect, setTextRect] = useState<CardPage | null>(null);
