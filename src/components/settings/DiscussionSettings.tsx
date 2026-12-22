@@ -13,8 +13,9 @@ import { useSettings } from "../../hooks/useSettings";
  */
 export default function DiscussionSettings() {
   const { t } = useTranslation();
-  const { settings, save } = useSettings();
+  const { settings, loading, save } = useSettings();
   const toggle = (key: string) => (enabled: boolean) => void save(key, enabled ? "true" : "false");
+  if (loading) return null;
 
   return (
     <div className="pb-6 pt-2">
