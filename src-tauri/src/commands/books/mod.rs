@@ -75,7 +75,7 @@ pub use convert_prepare::{
     book_conversion_available, get_converted_book_path, resume_interrupted_book_conversions,
     retry_book_conversion, schedule_pending_book_conversions,
 };
-pub(crate) use format::source_sha256;
+pub(crate) use format::{source_sha256, source_sha256_cached};
 pub(crate) use source_hash_backfill::spawn_on_start as spawn_source_hash_backfill;
 #[allow(unused_imports)]
 pub(crate) use import::{

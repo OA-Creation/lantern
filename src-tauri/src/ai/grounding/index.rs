@@ -13,7 +13,9 @@ use super::source::{
 };
 use super::INDEX_VERSION;
 use crate::background_jobs::{BackgroundJobs, JobKind, Priority};
+#[cfg(test)]
 use crate::commands::books::source_sha256;
+use crate::commands::books::source_sha256_cached;
 use crate::db::{ConnMutex, Db};
 use crate::error::{AppError, AppResult};
 
@@ -196,7 +198,7 @@ pub fn current_source_sha256(db: &Db, book_id: &str) -> AppResult<Option<String>
         {
             return Ok(Some(hash));
         }
-        if let Ok(hash) = source_sha256(&resolved.absolute_path) {
+        if let Ok(hash) = source_sha256_cached(&resolved.absolute_path) {
             if !hash.trim().is_empty() {
                 return Ok(Some(hash));
             }
@@ -218,7 +220,7 @@ pub fn current_source_sha256(db: &Db, book_id: &str) -> AppResult<Option<String>
         return Ok(Some(hash));
     }
     let path = db.resolve_path(source_file_path.as_deref().unwrap_or(&file_path))?;
-    Ok(source_sha256(&path)
+    Ok(source_sha256_cached(&path)
         .ok()
         .filter(|hash| !hash.trim().is_empty()))
 }
