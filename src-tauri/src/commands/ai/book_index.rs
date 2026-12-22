@@ -1140,7 +1140,7 @@ fn update_summary_content(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_overview(
     book_id: String,
     content: String,
@@ -1150,7 +1150,7 @@ pub fn update_book_overview(
     update_summary_content(&db, &sync, &book_id, None, content)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_book_section_summary(
     book_id: String,
     section_index: i64,

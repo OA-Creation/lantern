@@ -520,6 +520,8 @@ pub(crate) fn set_enabled_for_test(db: &Db, job_id: &str, enabled: bool) {
 /// Turning a job *on* also clears its dismissal: the reader answering the
 /// upgrade prompt with "yes" should not leave behind a stored "no" that
 /// suppresses the prompt forever if they later switch it off again.
+// Stays on the main thread: the frontend sends these toggles without
+// awaiting, and off-thread writes could land out of order.
 #[tauri::command]
 pub fn set_auto_analysis_enabled<R: tauri::Runtime>(
     job_id: String,
@@ -538,6 +540,8 @@ pub fn set_auto_analysis_enabled<R: tauri::Runtime>(
 /// new reader starts with the whole list on and turns off what they do not
 /// want, on the screen that lists it). An existing reader's switches are
 /// never touched by an upgrade; only this explicit call changes them all.
+// Stays on the main thread: the frontend sends these toggles without
+// awaiting, and off-thread writes could land out of order.
 #[tauri::command]
 pub fn set_all_auto_analysis_enabled<R: tauri::Runtime>(
     enabled: bool,
@@ -562,7 +566,7 @@ pub(crate) fn set_all_enabled_inner(db: &Db, enabled: bool) -> AppResult<AutoAna
 /// The count is the whole basis of the offer, so it is kept even while the
 /// job is enabled — a reader who turns automatic analysis off later should
 /// not have their history reset to zero and be re-asked from scratch.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn note_manual_analysis_run(
     job_id: String,
     db: State<'_, Db>,
@@ -575,7 +579,7 @@ pub fn note_manual_analysis_run(
 /// One refusal is permanent for that job. The prompt exists to catch someone
 /// who has clearly found the feature useful; asking a second time after a no
 /// is the nagging the whole product is built to avoid.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn dismiss_auto_analysis_recommendation(
     job_id: String,
     db: State<'_, Db>,
