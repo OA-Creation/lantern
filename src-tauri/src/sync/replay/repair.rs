@@ -20,10 +20,21 @@
 //! classify: before activation no writer sets `retained_from` or
 //! `legacy_proof`, and the old detach events carried no policy. They stay
 //! unknown, and replay parks kept-note edits behind them (`_parked_notes`).
+//!
+//! An old build that kept a book's notes wrote, in one transaction and at one
+//! timestamp, a detached `NoteUpsert` for each note and then the
+//! `BookDelete`. When edits are parked, replay calls [`scan_detach_pairs`] to
+//! find those pairs in its own log and in the peer logs it just read and
+//! validated, and prove each note ID. Only a note whose latest earlier upsert
+//! in the same log put it in that book counts.
+//! A compacted log has lost the pair, and its edits stay parked.
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+use crate::sync::events::{Event, EventBody};
 use rusqlite::{params, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 const BOOK_PAGE: i64 = 50;
@@ -32,6 +43,9 @@ const BOOK_PAGE: i64 = 50;
 const STARTUP_DELAY: Duration = Duration::from_secs(30);
 const BOOK_PAUSE: Duration = Duration::from_millis(100);
 const BOOK_PREFIX: &str = "book:";
+/// The previous launch stopped on this book with an error. Retry it once;
+/// a second error skips it so one row cannot hold capture back forever.
+const FAILED_PREFIX: &str = "fail:";
 
 /// Returns `None` when activation has not happened or capture already finished.
 fn cursor(db: &Db) -> AppResult<Option<String>> {
@@ -49,14 +63,14 @@ fn cursor(db: &Db) -> AppResult<Option<String>> {
         .optional()?)
 }
 
-fn legacy_books_after(db: &Db, after: &str) -> AppResult<Vec<String>> {
+fn legacy_books_after(db: &Db, after: &str, inclusive: bool) -> AppResult<Vec<String>> {
     let conn = db.reader();
     let mut stmt = conn.prepare(
         "SELECT id FROM books WHERE source_quality = 'legacy' AND source_sha256 IS NOT NULL
-           AND id > ?1 ORDER BY id LIMIT ?2",
+           AND (id > ?1 OR (?3 AND id = ?1)) ORDER BY id LIMIT ?2",
     )?;
     let ids = stmt
-        .query_map(params![after, BOOK_PAGE], |r| r.get(0))?
+        .query_map(params![after, BOOK_PAGE, inclusive], |r| r.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
     Ok(ids)
 }
@@ -103,11 +117,17 @@ pub(crate) fn run_capture(
     let Some(start) = cursor(db)? else {
         return Ok(0);
     };
-    let mut after = start.strip_prefix(BOOK_PREFIX).unwrap_or("").to_string();
+    let failed = start.strip_prefix(FAILED_PREFIX).map(str::to_string);
+    let mut after = match &failed {
+        Some(id) => id.clone(),
+        None => start.strip_prefix(BOOK_PREFIX).unwrap_or("").to_string(),
+    };
+    let mut inclusive = failed.is_some();
     let mut verified = 0;
     let mut checked = 0;
     loop {
-        let page = legacy_books_after(db, &after)?;
+        let page = legacy_books_after(db, &after, inclusive)?;
+        inclusive = false;
         if page.is_empty() {
             break;
         }
@@ -117,9 +137,17 @@ pub(crate) fn run_capture(
             }
             checked += 1;
             // Unreadable or different files already return false. An error is
-            // the database itself, so stop and retry this book next launch.
-            if verify(db, &id)? {
-                verified += 1;
+            // the database itself: stop and retry this book next launch, once.
+            match verify(db, &id) {
+                Ok(true) => verified += 1,
+                Ok(false) => {}
+                Err(error) if failed.as_deref() == Some(id.as_str()) => {
+                    ::log::warn!("sync repair: capture skips book {id} after two errors: {error}");
+                }
+                Err(error) => {
+                    save_cursor(db, &format!("{FAILED_PREFIX}{id}"))?;
+                    return Err(error);
+                }
             }
             save_cursor(db, &format!("{BOOK_PREFIX}{id}"))?;
             after = id;
@@ -144,6 +172,88 @@ pub fn spawn_on_start(db: Db) {
             }
         }
     });
+}
+
+/// Note IDs and the book each was provably kept from, for one device's log.
+pub(crate) fn legacy_detach_proofs<'a>(
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Vec<(String, String)> {
+    let mut home: HashMap<&str, &str> = HashMap::new();
+    let mut detached: Vec<(i64, &str, &str)> = Vec::new();
+    let mut deletes: HashSet<(i64, &str)> = HashSet::new();
+    for event in events {
+        match &event.body {
+            EventBody::NoteUpsert(note) if note.scope == "book" => {
+                if let Some(book) = note.book_id.as_deref() {
+                    home.insert(note.id.as_str(), book);
+                }
+            }
+            EventBody::NoteUpsert(note) if note.scope == "detached" && note.book_id.is_none() => {
+                if let Some(book) = home.remove(note.id.as_str()) {
+                    detached.push((event.ts, note.id.as_str(), book));
+                }
+            }
+            EventBody::NoteUpsert(note) => {
+                home.remove(note.id.as_str());
+            }
+            EventBody::BookDelete { id } => {
+                deletes.insert((event.ts, id.as_str()));
+            }
+            _ => {}
+        }
+    }
+    detached
+        .into_iter()
+        .filter(|(ts, _, book)| deletes.contains(&(*ts, *book)))
+        .map(|(_, note, book)| (note.to_string(), book.to_string()))
+        .collect()
+}
+
+/// Prove the detached notes that `peers` (from this tick's validated peer
+/// logs) and this device's own log explain, and wake their parked edits.
+/// Returns notes proved.
+pub(crate) fn scan_detach_pairs(
+    db: &Db,
+    own_log: &Path,
+    peers: Vec<(String, String)>,
+) -> AppResult<usize> {
+    let mut proofs = peers;
+    // The own log is local and has no size cap for its own reader.
+    match crate::sync::log::read_own_log_file(own_log) {
+        Ok(events) => proofs.extend(legacy_detach_proofs(&events)),
+        Err(error) => ::log::warn!("sync repair: skipped own log: {error}"),
+    }
+    if proofs.is_empty() {
+        return Ok(0);
+    }
+    let mut conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    let tx = conn.transaction()?;
+    let mut proved = 0;
+    for (note, book) in proofs {
+        // Only a still-detached local row, only for a deleted book whose
+        // policy is unknown, and never against a different recorded origin.
+        let changed = tx.execute(
+            "UPDATE notes SET retained_from = ?2, legacy_proof = 1
+             WHERE id = ?1 AND book_id IS NULL AND scope = 'detached' AND location IS NULL
+               AND legacy_proof = 0
+               AND (retained_from IS NULL OR retained_from = ?2)
+               AND EXISTS (SELECT 1 FROM _tombstones
+                           WHERE entity = 'book' AND id = ?2 AND note_policy IS NULL)",
+            params![note, book],
+        )?;
+        if changed > 0 {
+            tx.execute(
+                "UPDATE _parked_notes SET ready = 1 WHERE note = ?1 AND book = ?2",
+                params![note, book],
+            )?;
+            proved += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(proved)
 }
 
 #[cfg(test)]
@@ -265,10 +375,10 @@ mod tests {
         });
         assert!(failed.is_err());
         assert_eq!(seen.take(), ["b", "c"]);
-        // The failed book was not passed over: the next launch starts at it.
+        // The failed book was not passed over: the next launch retries it.
         assert_eq!(
             scalar::<String>(&db, "SELECT capture_cursor FROM _sync_repair"),
-            "book:b"
+            "fail:c"
         );
         assert_eq!(
             scalar::<i64>(&db, "SELECT capture_pending FROM _sync_repair"),
@@ -348,5 +458,152 @@ mod tests {
             run_capture(&db, Duration::ZERO, |_, _| panic!("must not classify")).unwrap();
         assert_eq!(verified, 0);
         assert_eq!(quality(&db, "a"), "legacy");
+    }
+
+    fn upsert(ts: i64, id: &str, book: Option<&str>) -> Event {
+        use crate::sync::events::NotePayload;
+        Event {
+            id: format!("{ts}-{id}-{}", book.unwrap_or("none")),
+            ts,
+            device: "dev-a".into(),
+            v: 18,
+            body: EventBody::NoteUpsert(NotePayload {
+                id: id.into(),
+                book_id: book.map(str::to_string),
+                anchor_kind: "selection".into(),
+                normalized_word: None,
+                scope: if book.is_some() { "book" } else { "detached" }.into(),
+                location: None,
+                selected_text: None,
+                content: "c".into(),
+                content_format: "plain_text".into(),
+                created_at: 1,
+            }),
+            extra: Default::default(),
+        }
+    }
+
+    fn delete(ts: i64, book: &str) -> Event {
+        Event {
+            id: format!("{ts}-del-{book}"),
+            ts,
+            device: "dev-a".into(),
+            v: 18,
+            body: EventBody::BookDelete { id: book.into() },
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn only_a_same_instant_pair_with_a_known_home_is_proof() {
+        let log = [
+            upsert(1, "kept", Some("b1")),
+            upsert(1, "other", Some("b2")),
+            upsert(1, "late", Some("b1")),
+            upsert(1, "moved", Some("b1")),
+            upsert(2, "moved", None),
+            upsert(5, "kept", None),
+            upsert(5, "other", None),
+            upsert(5, "orphan", None),
+            delete(5, "b1"),
+            upsert(6, "late", None),
+        ];
+        // "other" lived in a different book, "orphan" has no known home,
+        // "late" was detached after the delete and "moved" well before it.
+        assert_eq!(
+            legacy_detach_proofs(&log),
+            [("kept".to_string(), "b1".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_book_that_keeps_failing_is_skipped_on_the_second_launch() {
+        let (dir, db) = setup();
+        for id in ["a", "b"] {
+            book(&dir, &db, id, Some(id.as_bytes()), id.as_bytes());
+        }
+        let broken = |db: &Db, id: &str| {
+            if id == "a" {
+                return Err(AppError::Other("corrupt row".into()));
+            }
+            verify_legacy_hash(db, id)
+        };
+        assert!(run_capture(&db, Duration::ZERO, broken).is_err());
+        assert_eq!(
+            scalar::<String>(&db, "SELECT capture_cursor FROM _sync_repair"),
+            "fail:a"
+        );
+        assert_eq!(run_capture(&db, Duration::ZERO, broken).unwrap(), 1);
+        assert_eq!(quality(&db, "a"), "legacy");
+        assert_eq!(quality(&db, "b"), "complete");
+        assert_eq!(
+            scalar::<i64>(&db, "SELECT capture_pending FROM _sync_repair"),
+            0
+        );
+    }
+
+    /// Only a still-detached, unproved, location-free row with no other
+    /// origin, for a book deleted without a recorded policy, takes a proof.
+    #[test]
+    fn a_proof_never_overrides_what_the_library_already_knows() {
+        let (dir, db) = setup();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO _tombstones (entity, id, ts) VALUES ('book','b1',5), ('book','kept',5);
+                 UPDATE _tombstones SET note_policy='keep' WHERE id='kept';
+                 INSERT INTO notes (id, book_id, anchor_kind, scope, location, content,
+                     content_format, created_at, updated_at, updated_by_device) VALUES
+                    ('ok', NULL, 'selection', 'detached', NULL, 'c', 'plain_text', 1, 5, 'dev-a'),
+                    ('policy', NULL, 'selection', 'detached', NULL, 'c', 'plain_text', 1, 5, 'dev-a'),
+                    ('placed', NULL, 'selection', 'detached', 'cfi', 'c', 'plain_text', 1, 5, 'dev-a'),
+                    ('global', NULL, 'selection', 'global', NULL, 'c', 'plain_text', 1, 5, 'dev-a'),
+                    ('elsewhere', NULL, 'selection', 'detached', NULL, 'c', 'plain_text', 1, 5, 'dev-a');
+                 UPDATE notes SET retained_from='b9' WHERE id='elsewhere';
+                 INSERT INTO _parked_notes (device, event_id, ts, book, note, event_json) VALUES
+                    ('dev-b','e1',6,'b1','ok','{}'), ('dev-b','e2',6,'b1','placed','{}'),
+                    ('dev-b','e3',6,'kept','policy','{}');",
+            )
+            .unwrap();
+        let proofs = ["ok", "placed", "global", "elsewhere"]
+            .map(|n| (n.to_string(), "b1".to_string()))
+            .into_iter()
+            .chain([("policy".to_string(), "kept".to_string())])
+            .collect();
+        let missing = dir.path().join("no-own-log.jsonl");
+        assert_eq!(scan_detach_pairs(&db, &missing, proofs).unwrap(), 1);
+        let rows: Vec<(String, Option<String>, bool)> = db
+            .reader()
+            .prepare("SELECT id, retained_from, legacy_proof FROM notes ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let row =
+            |id: &str, from: Option<&str>, proof| (id.to_string(), from.map(Into::into), proof);
+        assert_eq!(
+            rows,
+            [
+                row("elsewhere", Some("b9"), false),
+                row("global", None, false),
+                row("ok", Some("b1"), true),
+                row("placed", None, false),
+                row("policy", None, false),
+            ]
+        );
+        let ready: Vec<String> = db
+            .reader()
+            .prepare("SELECT note FROM _parked_notes WHERE ready = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ready, ["ok"]);
+        // A second scan changes nothing.
+        let again = vec![("ok".to_string(), "b1".to_string())];
+        assert_eq!(scan_detach_pairs(&db, &missing, again).unwrap(), 0);
     }
 }
