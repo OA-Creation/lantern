@@ -14,8 +14,10 @@ import {
 export function useSettings() {
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
-  // Stays true through a later `refresh`: what is on screen is still a read
-  // value, so nothing has to be taken down while it is read again.
+  // True once a read has succeeded, and stays true through a later `refresh`:
+  // what is on screen is still a read value. After a failed read it stays false
+  // — the empty `settings` then means "unknown", not "nothing stored", so
+  // nothing may write or show defaults from it.
   const [loaded, setLoaded] = useState(false);
   const enqueue = useCallback(
     (write: () => Promise<void>) => enqueueByKey(GLOBAL_SETTINGS_QUEUE_KEY, write),
@@ -27,11 +29,11 @@ export function useSettings() {
     try {
       const result = await getAllSettings();
       setSettings(result);
+      setLoaded(true);
     } catch (err) {
       console.error("Failed to load settings:", err);
     } finally {
       setLoading(false);
-      setLoaded(true);
     }
   }, []);
 

@@ -55,14 +55,14 @@ function markOffered() {
  */
 export default function OnboardingCard() {
   const { t } = useTranslation();
-  const { settings, loading, save, saveBulk } = useSettings();
+  const { settings, loaded, save, saveBulk } = useSettings();
   // The same door a cover click goes through, so a first book gets its open
   // card like any other unread book (the 12-05 audit, item 11).
   const requestOpen = useBookOpenGate();
 
   const [offered, setOffered] = useState(readOffered);
-  const onboarding = !loading && shouldShowOnboarding(settings);
-  const aidsOnly = !loading && !onboarding && shouldOfferReadingAids(settings, offered);
+  const onboarding = loaded && shouldShowOnboarding(settings);
+  const aidsOnly = loaded && !onboarding && shouldOfferReadingAids(settings, offered);
   const visible = onboarding || aidsOnly;
 
   const [step, setStep] = useState<OnboardingStep>(1);
