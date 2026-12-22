@@ -2,7 +2,7 @@
 
 > **Current Mac CI & release policy (2026-12-09):**
 > 1. **Daily development & merges:** run incremental builds and headless unit tests locally in parallel isolated worktrees via `mac-ci-turn` (1–5 min, zero external downloads, never steal foreground focus), then push PRs through GitHub Linux/Windows fast checks (`CI ok` + `Queue ok`, with `MAC_CI_ENABLED` off by default → 0 GitHub Mac CI) and auto-merge to `main`.
-> 2. **Real-window UI tests:** paused until Tart macOS VMs are ready (then enable with `MAC_CI_ENABLED=true`).
+> 2. **Real-window UI tests:** run in Tart macOS VMs only, never on the Mac's own desktop.
 > 3. **Official releases:** always tag on GitHub (`release-tag.yml` → `release.yml` / `ios-testflight.yml`) so GitHub Actions builds, signs, notarizes, and packages all four platforms in the cloud — never build release packages locally. Legacy `macci` self-hosted runners are decommissioned.
 
 Adopted 2026-12-03. Every pull request runs the cheap checks and merges when they pass. The
@@ -25,7 +25,7 @@ Merge when these are green:
 | `dependency-audit.yml` (when a lock file changes): `cargo audit --deny warnings` and the full `npm audit`, exceptions only from `src-tauri/.cargo/audit.toml`; also weekly and on `main`, where a red run opens an issue | Linux |
 | Reader marks gate (count budgets, when `src/pages/reader/**` etc. change) | Linux |
 | Android compile check (where its paths apply) | Linux |
-| Local checks by the author thread (typecheck, lint, unit tests); no independent review except the three kinds under High-risk | — |
+| Local checks by the author (typecheck, lint, full unit suites on the final commit) and an independent review of the diff | — |
 | UI changes: the check thread samples the 2–3 most changed screens (phone and desktop, one image each, after only). A new style that needs maple's call gets numbered before/after pictures instead | thread container |
 
 The end-to-end workflows no longer run on the pull request: they run once in the merge queue
@@ -79,7 +79,7 @@ pull request re-ran its checks, and the Mac runners were full of re-runs of the 
   `release-candidate.yml`, `warm-caches.yml`, `e2e-sync-interop.yml`, and each
   mixed workflow while keeping Windows, Linux, and Android jobs running). Daily
   macOS builds and headless tests run locally in isolated worktrees via
-  `mac-ci-turn` without stealing foreground focus; real-window UI tests wait for
+  `mac-ci-turn` without stealing foreground focus; real-window UI tests run in
   Tart VMs; official releases (`release-tag.yml` / `release.yml` /
   `ios-testflight.yml` `upload` and `distribute`) remain on GitHub Actions and
   are unaffected by `MAC_CI_ENABLED`. When `MAC_CI_ENABLED=true`, `mac-route.yml`
@@ -163,6 +163,11 @@ dufs over HTTPS every time, and the 坚果云 test account as well when the secr
 `lantern-ci/`, deleted afterwards; about a hundred requests a run against the free plan's 600
 per 30 minutes). A red night is read like a red batch, below.
 
+**A green batch may have tested nothing.** A push that stops at the first job (fewer than 3 commits)
+also ends in success. Before calling `main` verified, check that the run's end-to-end jobs ran.
+Look at the nightly `android-smoke.yml` run every morning and before a release: most pull
+requests never run it, and on 2026-12-20 it stayed red for two nights until it blocked the queue.
+
 ## When a batch fails
 
 1. **Read the log first.** If the failing test lines up with the files one commit changed,
@@ -180,7 +185,7 @@ per 30 minutes). A red night is read like a red batch, below.
 
 ## High-risk changes: verify before merging
 
-Independent review (one round, Opus) only for sync, data structure (migrations, backup/restore, import/export) and credentials/privacy; the rest of the table is covered by the end-to-end run. The merge queue runs the end-to-end workflows whose paths the
+Every pull request is reviewed independently. For sync, data structure (migrations, backup/restore, import/export) and credentials/privacy, and for changes to existing tests or CI, whoever queues it also reads the whole diff first. The merge queue runs the end-to-end workflows whose paths the
 change touches before it lands; their `paths:` lists include the high-risk paths. Where none
 does, dispatch the one or two workflows that cover the change on the branch before enabling
 auto-merge, not `batch-verify.yml`, which runs on `main` only.
