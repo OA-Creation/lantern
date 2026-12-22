@@ -175,7 +175,7 @@
 
 ## 八、分步计划 Part 1：动效与手势修复（Day 2–7）
 
-> **2026-12-16 进度摘要（`v4.2.0`）：** Day 2.2、Day 5（已转正为 iPhone 默认翻页）、Day 6 已完成；Day 2.0 / 2.1 / 3 仅余前端接通 `setPinchEnabled` 与 Android 平板宽屏 Aa 遮罩尾项；Day 4 原型已实现且在 A/B 中落选（留作隐藏开关，待 maple 拍板清理）；Day 7 还欠 Android 端动效回归与 iPhone 真机 Instruments 基准记录。
+> **2026-12-16 进度摘要（`v4.2.0`）：** Day 2.2、Day 5（已转正为 iPhone 默认翻页）、Day 6 已完成；Day 2.0 / 2.1 / 3 仅余前端接通 `setPinchEnabled` 与 Android 平板宽屏 Aa 遮罩尾项；Day 4 原型在 A/B 中落选，已清理删除；Day 7 还欠 Android 端动效回归与 iPhone 真机 Instruments 基准记录。
 > 所有变更限定在粗指针 / 移动端路径（`useCoarsePointer` / `useIsNarrow` / `platform.isMobile`），macOS 与 Windows 桌面端行为不受影响。标注 **`[仅真机可验]`** 的步骤必须由 maple 或真机验证环节完成（模拟器触控不走 UIKit 手势识别且无 ProMotion 120 Hz）。
 
 | 阶段 | 状态（2026-12-16） | 具体任务 | 修改文件 | 复用组件 / API | 验收方式 | 真机依赖 |
