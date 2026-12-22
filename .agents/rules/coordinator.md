@@ -28,14 +28,14 @@ description: Antigravity coordinator workflow, model floor, verification tiers, 
   - `main` 禁止直推；互不依赖的改动各开独立分支、各提独立 PR。
   - 严禁 `git add .` / `-A` / `-u`，只暂存明确修改路径；修改 `src/i18n/en.json` 与 `src/i18n/zh.json` 只做定点替换，提交前跑 `git diff --cached src/i18n/` 核对。
   - 提交标题遵循 `type(scope): ...`（如 `fix(sync): ...`），提交说明注明 `Antigravity 起草`。
-  - 开发中跑覆盖改动的最小自测，交活前在最终提交上跑所改一侧的全量单测（前端 `npx tsc --noEmit`、`npm run lint`、`npm run test:unit`；Rust `cargo check` 与相关 `cargo test`；文档 `npm run check:docs`）与 PR 快检查（`CI ok`）全绿后，直接开启 squash `auto-merge` 入合并队列（`gh api -X PUT repos/OA-Creation/lantern/pulls/<号>/ccr/auto_merge -f merge_method=squash`），入队后不再轮询盯守，合入后告知。
+  - 开发中跑覆盖改动的最小自测，交活前在最终提交上跑所改一侧的全量单测（前端 `npx tsc --noEmit`、`npm run lint`、`npm run test:unit`；Rust `cargo check` 与 `cargo test`；文档 `npm run check:docs`）；PR 快检查（`CI ok`）全绿且独立审查通过后，开启 squash `auto-merge` 入合并队列（`gh api -X PUT repos/OA-Creation/lantern/pulls/<号>/ccr/auto_merge -f merge_method=squash`），入队后不再轮询盯守，合入后告知。
 - **测试纪律与高风险审查**：
   - **严禁为变绿修改或删除已有测试、严禁加 `skip`**；测试与需求真有冲突时停下汇报清楚。
   - 每个 PR 都要独立审查 diff；触及**同步协议、数据结构（迁移 / 备份 / 导入导出）、密钥与隐私**三类高风险改动，或修改已有测试 / CI 配置时，入队的人还要自己读完整 diff。
 
 ## 4. 验证分流、发版与跨仓边界
 - **当前 Mac CI 与日常合并规程**（细则见 [`docs/guide/verification.md`](../../docs/guide/verification.md) 与 [`docs/guide/mac-runner.md`](../../docs/guide/mac-runner.md)）：
-  1. **日常开发与合并**：统一走「本机多 worktree 并行 + 本地 `mac-ci-turn` 增量编译与无头单测（1–5 分钟、零外网下载、严禁弹窗抢焦点）→ 推 PR 仅过 GitHub Linux / Windows 快速检查（`MAC_CI_ENABLED` 默认关闭，0 GitHub Mac CI）直接开启 squash `auto-merge` 合入 `main`」。
+  1. **日常开发与合并**：统一走「本机多 worktree 并行 + 本地 `mac-ci-turn` 增量编译与无头单测（1–5 分钟、零外网下载、严禁弹窗抢焦点）→ 推 PR 仅过 GitHub Linux / Windows 快速检查（`MAC_CI_ENABLED` 默认关闭，0 GitHub Mac CI）→ 独立审查通过后开启 squash `auto-merge` 合入 `main`」。
   2. **真窗口 UI 测试**：只在 Tart 虚拟机里手动跑，不在本机桌面跑；目前没有 CI 自动跑它们。
   3. **正式发版**：一律走 tag 由 GitHub 云端流水线（`release-tag.yml` / `release.yml` / `ios-testflight.yml`）编译、签名、公证并出四端包（macOS / Windows / Android / iOS TestFlight），不用本机编发版包，且不受 `MAC_CI_ENABLED` 拦截；旧 `macci` 自托管运行器已摘除。
 - **分级验证范围**：

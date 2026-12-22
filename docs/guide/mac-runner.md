@@ -12,8 +12,8 @@
    (1–5 minutes, zero external downloads, never steal foreground focus), then
    push a PR and auto-merge to `main` once GitHub's Linux/Windows fast checks
    (`CI ok`, `Queue ok`, with 0 GitHub Mac CI) are green.
-2. **Real-window UI tests:** run by hand in a Tart macOS VM only, never on the
-   Mac's own desktop. No CI job runs them now.
+2. **Real-window macOS UI tests:** run by hand in a Tart macOS VM only, never on
+   the Mac's own desktop. No CI job runs them on macOS now.
 3. **Official releases:** always triggered via a Git tag on GitHub Actions
    (`release-tag.yml` → `release.yml` / `ios-testflight.yml`) to build, sign,
    notarize, and package all four platforms (macOS, Windows, Android, iOS
@@ -238,8 +238,8 @@ rules live in the guard on the Mac, in one place for all repositories.
     runs (`1`–`99`, default `2`), so multiple headless builds/tests (or `1`
     window run alongside `slots - 1` builds) run in parallel.
   - **`--window`**: takes the single `window` place (at most 1 globally,
-    alongside up to `slots - 1` builds), for real windows, GUI tests, or the
-    simulator.
+    alongside up to `slots - 1` builds), for real windows and GUI tests
+    (inside a Tart VM only), or the simulator.
   - **`--alone`**: takes the whole Mac exclusively (waits for all running work
     to finish and holds off every new run until it ends), for a timing that
     nothing may disturb.

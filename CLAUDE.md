@@ -4,7 +4,7 @@
 >
 > Two things in `AGENTS.md` matter most and are easy to get wrong:
 > - **One worktree per task.** On maple's Mac never edit code in the main clone; cloud sessions work in their own container clone. Both land by branch + PR.
-> - **Land through the merge queue.** `main` refuses direct pushes: open a PR, then enable auto-merge once its fast checks pass; the queue runs the slow checks and merges.
+> - **Land through the merge queue.** `main` refuses direct pushes: open a PR, then enable auto-merge once its fast checks pass and its review is done; the queue runs the slow checks and merges.
 
 ## Stack
 

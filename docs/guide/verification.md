@@ -2,7 +2,7 @@
 
 > **Current Mac CI & release policy (2026-12-09):**
 > 1. **Daily development & merges:** run incremental builds and headless unit tests locally in parallel isolated worktrees via `mac-ci-turn` (1–5 min, zero external downloads, never steal foreground focus), then push PRs through GitHub Linux/Windows fast checks (`CI ok` + `Queue ok`, with `MAC_CI_ENABLED` off by default → 0 GitHub Mac CI) and auto-merge to `main`.
-> 2. **Real-window UI tests:** run by hand in a Tart macOS VM only, never on the Mac's own desktop. No CI job runs them now.
+> 2. **Real-window macOS UI tests:** run by hand in a Tart macOS VM only, never on the Mac's own desktop. No CI job runs them on macOS now.
 > 3. **Official releases:** always tag on GitHub (`release-tag.yml` → `release.yml` / `ios-testflight.yml`) so GitHub Actions builds, signs, notarizes, and packages all four platforms in the cloud — never build release packages locally. Legacy `macci` self-hosted runners are decommissioned.
 
 Adopted 2026-12-03. Every pull request runs the cheap checks and merges when they pass. The
@@ -128,7 +128,7 @@ check (`e2e-open-with.yml`) keeps its macOS half in its own job: it opens books 
   baseline's own spread, confirmed by a second round (same standard as 2026-12-02). Measure
   on Linux first; go to the Mac only for what Linux cannot measure.
 - **Mac (L3):** one handoff per batch, not per pull request. Checks that take the foreground
-  run at night. For timing on the Mac: on mains power, no other build running, lid open and
+  run inside a Tart VM, never on its desktop. For timing on the Mac: on mains power, no other build running, lid open and
   screen unlocked, discard a round with an obvious outlier (such as a first load far above
   normal), alternate before/after, several rounds, take the median.
 - **Release:** the commit a release is tagged from must pass `release-candidate.yml`, which runs the same end-to-end rows plus the sync rows.
@@ -137,7 +137,7 @@ check (`e2e-open-with.yml`) keeps its macOS half in its own job: it opens books 
 (fewer than 3 commits since the last green batch or the last attempt) also ends in success, even
 right after a red one. Before calling `main` verified, check that the run's end-to-end jobs ran.
 Look at the nightly `android-smoke.yml` run every morning and before a release: most pull
-requests never run it, and on 2026-12-20 it stayed red for two nights until it blocked the queue.
+requests never run it, and from 2026-12-20 it was red two nights running before anyone noticed.
 
 ## Caches
 
