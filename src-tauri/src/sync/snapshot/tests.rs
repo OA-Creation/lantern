@@ -4520,8 +4520,10 @@ mod p7 {
             assert!(rows.iter().all(|r| r.2), "the policy wakes every row");
             // What replay's parked-note retry does for each ready row.
             for (_, _, _, json) in rows {
-                let e: Event = serde_json::from_str(&json).unwrap();
-                deliver(&mut c, &e).unwrap();
+                let row: super::super::ParkedSnapshotEdit = serde_json::from_str(&json).unwrap();
+                let tx = c.transaction().unwrap();
+                crate::sync::merge::merge_edit(&tx, row.snapshot_edit).unwrap();
+                tx.commit().unwrap();
             }
             let state = dump_state_mode(&c, true).unwrap();
             assert_eq!(

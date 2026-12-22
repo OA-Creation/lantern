@@ -1046,8 +1046,7 @@ pub(super) fn pending_note_origin(
     err: &AppError,
 ) -> AppResult<Option<(String, String)>> {
     use super::events::PreservedValue;
-    use kept_notes::Value;
-    if !matches!(err, AppError::Other(code) if code == NOTE_POLICY_PENDING) {
+    if !is_note_policy_pending(err) {
         return Ok(None);
     }
     let (id, book) = match body {
@@ -1066,6 +1065,41 @@ pub(super) fn pending_note_origin(
         EventBody::BookmarkAdd(p) => (&p.id, Some(p.book_id.clone())),
         _ => return Ok(None),
     };
+    origin_of(tx, id, book)
+}
+
+pub(super) fn is_note_policy_pending(err: &AppError) -> bool {
+    matches!(err, AppError::Other(code) if code == NOTE_POLICY_PENDING)
+}
+
+/// `pending_note_origin` for an edit read from a snapshot row.
+pub(super) fn pending_edit_origin(
+    tx: &Transaction,
+    edit: &kept_notes::Edit,
+    err: &AppError,
+) -> AppResult<Option<(String, String)>> {
+    use kept_notes::Value;
+    if !is_note_policy_pending(err) {
+        return Ok(None);
+    }
+    let (id, book) = match &edit.value {
+        Value::Note(n) => (
+            &n.id,
+            edit.retained_from
+                .clone()
+                .or_else(|| (n.scope == "book").then(|| n.book_id.clone()).flatten()),
+        ),
+        Value::Blank(id) => (id, edit.retained_from.clone()),
+    };
+    origin_of(tx, id, book)
+}
+
+fn origin_of(
+    tx: &Transaction,
+    id: &str,
+    book: Option<String>,
+) -> AppResult<Option<(String, String)>> {
+    use kept_notes::Value;
     let book = match book {
         Some(book) => Some(book),
         None => kept_notes::load(tx, id)?.and_then(|e| match e.value {
@@ -1073,7 +1107,7 @@ pub(super) fn pending_note_origin(
             _ => e.retained_from,
         }),
     };
-    Ok(book.map(|book| (book, id.clone())))
+    Ok(book.map(|book| (book, id.to_owned())))
 }
 
 pub(super) fn legacy_position(
@@ -1087,25 +1121,37 @@ pub(super) fn legacy_position(
 ) -> AppResult<()> {
     merge_edit(
         tx,
-        kept_notes::Edit {
-            value: kept_notes::Value::Note(NotePayload {
-                id: id.into(),
-                book_id: Some(book.into()),
-                anchor_kind: "position".into(),
-                normalized_word: None,
-                scope: "book".into(),
-                location: Some(cfi.into()),
-                selected_text: None,
-                content: label.unwrap_or_default().into(),
-                content_format: "plain_text".into(),
-                created_at,
-            }),
-            retained_from: None,
-            legacy_proof: false,
-            updated_at,
-            updated_by_device: "migration".into(),
-        },
+        legacy_position_edit(id, book, cfi, label, created_at, updated_at),
     )
+}
+
+/// The kept-note edit a pre-065 bookmark stands for.
+pub(super) fn legacy_position_edit(
+    id: &str,
+    book: &str,
+    cfi: &str,
+    label: Option<&str>,
+    created_at: i64,
+    updated_at: i64,
+) -> kept_notes::Edit {
+    kept_notes::Edit {
+        value: kept_notes::Value::Note(NotePayload {
+            id: id.into(),
+            book_id: Some(book.into()),
+            anchor_kind: "position".into(),
+            normalized_word: None,
+            scope: "book".into(),
+            location: Some(cfi.into()),
+            selected_text: None,
+            content: label.unwrap_or_default().into(),
+            content_format: "plain_text".into(),
+            created_at,
+        }),
+        retained_from: None,
+        legacy_proof: false,
+        updated_at,
+        updated_by_device: "migration".into(),
+    }
 }
 
 fn apply_book_delete(tx: &Transaction, event: &Event, id: &str) -> AppResult<()> {
