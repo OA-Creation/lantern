@@ -253,6 +253,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (101, include_str!("../migrations/101_source_quality.sql")),
     (102, include_str!("../migrations/102_vocab_clocks.sql")),
     (103, include_str!("../migrations/103_sync_repair.sql")),
+    (104, include_str!("../migrations/104_parked_notes.sql")),
 ];
 
 fn register_sqlite_vec() {

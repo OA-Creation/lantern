@@ -1027,12 +1027,53 @@ pub(super) fn delete_with_policy(
     )
 }
 
-// Never acknowledge an unresolved origin. P13 schedules durable retries.
+pub(super) const NOTE_POLICY_PENDING: &str = "SYNC_NOTE_POLICY_PENDING";
+
+// Never acknowledge an unresolved origin. Replay parks the event durably
+// (`_parked_notes`) and retries it once the origin's policy or a proof lands.
 pub(super) fn merge_edit(tx: &Transaction, edit: kept_notes::Edit) -> AppResult<()> {
     match kept_notes::merge(tx, edit)? {
         kept_notes::Outcome::Done => Ok(()),
-        kept_notes::Outcome::Defer => Err(AppError::Other("SYNC_NOTE_POLICY_PENDING".into())),
+        kept_notes::Outcome::Defer => Err(AppError::Other(NOTE_POLICY_PENDING.into())),
     }
+}
+
+/// The (origin book, note ID) a deferred note edit waits on, or `None` when
+/// `err` is not a pending note policy or the event carries no note edit.
+pub(super) fn pending_note_origin(
+    tx: &Transaction,
+    body: &EventBody,
+    err: &AppError,
+) -> AppResult<Option<(String, String)>> {
+    use super::events::PreservedValue;
+    use kept_notes::Value;
+    if !matches!(err, AppError::Other(code) if code == NOTE_POLICY_PENDING) {
+        return Ok(None);
+    }
+    let (id, book) = match body {
+        EventBody::NoteUpsert(n) => (
+            &n.id,
+            (n.scope == "book").then(|| n.book_id.clone()).flatten(),
+        ),
+        EventBody::NotePreserve(p) => (
+            match &p.value {
+                PreservedValue::Note(n) => &n.id,
+                PreservedValue::Blank(id) => id,
+            },
+            Some(p.retained_from.clone()),
+        ),
+        // Bookmarks are position notes since 065 and merge the same way.
+        EventBody::BookmarkAdd(p) => (&p.id, Some(p.book_id.clone())),
+        _ => return Ok(None),
+    };
+    let book = match book {
+        Some(book) => Some(book),
+        None => kept_notes::load(tx, id)?.and_then(|e| match e.value {
+            Value::Note(n) if n.scope == "book" => n.book_id,
+            _ => e.retained_from,
+        }),
+    };
+    Ok(book.map(|book| (book, id.clone())))
 }
 
 pub(super) fn legacy_position(
