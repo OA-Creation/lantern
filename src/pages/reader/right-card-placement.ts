@@ -1,4 +1,4 @@
-import { CARD_INSET, LEFT_CARD_WIDTH, RIGHT_CARD_WIDTH } from "./reader-sides.ts";
+import { CARD_INSET, RIGHT_CARD_WIDTH } from "./reader-sides.ts";
 
 /** What the page keeps on its left when the text steps aside (design §11). */
 export const MIN_KEPT_MARGIN = 96;
@@ -33,20 +33,4 @@ export function placeRightCard(
   const shift = Math.ceil(slot - rightMargin);
   if (shift <= text.left - MIN_KEPT_MARGIN) return { mode: "float", shift };
   return { mode: "pinned" };
-}
-
-/**
- * Where the left card may float while it shows search: the reader walks from
- * hit to hit with it open, so it must not sit on the words it found. It floats
- * over the left margin when the margin has the room, and otherwise sits down.
- * Unlike the right card it never moves the text: the two cards could then
- * push the page in opposite directions.
- */
-export function placeLeftCard(
-  viewportWidth: number,
-  text: { left: number; right: number } | null,
-  cardWidth: number = LEFT_CARD_WIDTH,
-): RightCardPlacement {
-  if (!text || !(viewportWidth > 0) || text.right <= text.left) return { mode: "pinned" };
-  return text.left >= cardWidth + CARD_INSET * 2 ? { mode: "float", shift: 0 } : { mode: "pinned" };
 }
