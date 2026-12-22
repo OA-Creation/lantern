@@ -13,12 +13,12 @@ const code = transformSync(readFileSync("src/components/speech/settings-store.ts
 }).code;
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-function createStore(settings: Record<string, string> = {}) {
+function createStore(settings: Record<string, string> = {}, load: Promise<void> = Promise.resolve()) {
   const backend = { granted: false, configured: false, reads: 0, fail: false };
   let broadcast = (_values: Record<string, string | null>) => {};
   const imports: Record<string, unknown> = {
     "./types": types,
-    "../../hooks/useSettings": { getAllSettings: async () => ({ ...settings }) },
+    "../../hooks/useSettings": { getAllSettings: async () => { await load; return { ...settings }; } },
     "../../utils/write-queue": { enqueueByKey: (_key: string, run: () => Promise<void>) => run() },
     "../settings-events": {
       listenForSettingsChanged: async (listener: typeof broadcast) => { broadcast = listener; },
@@ -94,4 +94,50 @@ test("a state that cannot be read counts as no consent", async () => {
   broadcast({ tts_mimo_consent: null });
   await store.speechSettingsPending();
   assert.deepEqual(state(), [false, false]);
+});
+
+test("a press while the window's settings are still loading waits for them", async () => {
+  let release = () => {};
+  const load = new Promise<void>((resolve) => { release = resolve; });
+  const { store, backend } = createStore({ tts_protocol: "mimo" }, load);
+  Object.assign(backend, { granted: true, configured: true });
+  void store.ensureSpeechSettings();
+  assert.equal(store.speechSettings().mimo?.consent ?? false, false, "defaults until the read lands");
+  const pending = store.speechSettingsPending();
+  assert.ok(pending, "playback must wait instead of using the default engine");
+  let done = false;
+  void pending.then(() => { done = true; });
+  await settle();
+  assert.equal(done, false);
+  release();
+  await pending;
+  assert.equal(store.speechSettings().mimo?.consent, true);
+  assert.equal(store.speechSettingsPending(), null);
+});
+
+test("settings that fail to load still release a waiting press", async () => {
+  const { store } = createStore({}, Promise.reject(new Error("unreadable")));
+  void store.ensureSpeechSettings();
+  const pending = store.speechSettingsPending();
+  assert.ok(pending);
+  await pending;
+  assert.equal(store.speechSettingsPending(), null);
+});
+
+test("revoking and then reselecting MiMo plans with the latest state", async () => {
+  const { store, backend, state, broadcast } = createStore({ tts_protocol: "mimo" });
+  Object.assign(backend, { granted: true, configured: true });
+  await store.ensureSpeechSettings();
+  assert.deepEqual(state(), [true, true]);
+  Object.assign(backend, { granted: false, configured: false });
+  broadcast({ tts_mimo_consent: null });
+  void store.updateSpeechSettings({ tts_protocol: "system" });
+  Object.assign(backend, { granted: true, configured: true });
+  void store.updateSpeechSettings({ tts_protocol: "mimo" });
+  await store.speechSettingsPending();
+  assert.deepEqual(state(), [true, true], "the reread after reselecting wins");
+  Object.assign(backend, { granted: false, configured: false });
+  broadcast({ tts_mimo_consent: null });
+  await store.speechSettingsPending();
+  assert.deepEqual(state(), [false, false], "a revocation after reselecting still lands");
 });

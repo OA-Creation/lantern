@@ -1046,8 +1046,7 @@ pub(super) fn pending_note_origin(
     err: &AppError,
 ) -> AppResult<Option<(String, String)>> {
     use super::events::PreservedValue;
-    use kept_notes::Value;
-    if !matches!(err, AppError::Other(code) if code == NOTE_POLICY_PENDING) {
+    if !is_note_policy_pending(err) {
         return Ok(None);
     }
     let (id, book) = match body {
@@ -1066,6 +1065,41 @@ pub(super) fn pending_note_origin(
         EventBody::BookmarkAdd(p) => (&p.id, Some(p.book_id.clone())),
         _ => return Ok(None),
     };
+    origin_of(tx, id, book)
+}
+
+pub(super) fn is_note_policy_pending(err: &AppError) -> bool {
+    matches!(err, AppError::Other(code) if code == NOTE_POLICY_PENDING)
+}
+
+/// `pending_note_origin` for an edit read from a snapshot row.
+pub(super) fn pending_edit_origin(
+    tx: &Transaction,
+    edit: &kept_notes::Edit,
+    err: &AppError,
+) -> AppResult<Option<(String, String)>> {
+    use kept_notes::Value;
+    if !is_note_policy_pending(err) {
+        return Ok(None);
+    }
+    let (id, book) = match &edit.value {
+        Value::Note(n) => (
+            &n.id,
+            edit.retained_from
+                .clone()
+                .or_else(|| (n.scope == "book").then(|| n.book_id.clone()).flatten()),
+        ),
+        Value::Blank(id) => (id, edit.retained_from.clone()),
+    };
+    origin_of(tx, id, book)
+}
+
+fn origin_of(
+    tx: &Transaction,
+    id: &str,
+    book: Option<String>,
+) -> AppResult<Option<(String, String)>> {
+    use kept_notes::Value;
     let book = match book {
         Some(book) => Some(book),
         None => kept_notes::load(tx, id)?.and_then(|e| match e.value {
@@ -1073,7 +1107,7 @@ pub(super) fn pending_note_origin(
             _ => e.retained_from,
         }),
     };
-    Ok(book.map(|book| (book, id.clone())))
+    Ok(book.map(|book| (book, id.to_owned())))
 }
 
 pub(super) fn legacy_position(
@@ -1087,25 +1121,37 @@ pub(super) fn legacy_position(
 ) -> AppResult<()> {
     merge_edit(
         tx,
-        kept_notes::Edit {
-            value: kept_notes::Value::Note(NotePayload {
-                id: id.into(),
-                book_id: Some(book.into()),
-                anchor_kind: "position".into(),
-                normalized_word: None,
-                scope: "book".into(),
-                location: Some(cfi.into()),
-                selected_text: None,
-                content: label.unwrap_or_default().into(),
-                content_format: "plain_text".into(),
-                created_at,
-            }),
-            retained_from: None,
-            legacy_proof: false,
-            updated_at,
-            updated_by_device: "migration".into(),
-        },
+        legacy_position_edit(id, book, cfi, label, created_at, updated_at),
     )
+}
+
+/// The kept-note edit a pre-065 bookmark stands for.
+pub(super) fn legacy_position_edit(
+    id: &str,
+    book: &str,
+    cfi: &str,
+    label: Option<&str>,
+    created_at: i64,
+    updated_at: i64,
+) -> kept_notes::Edit {
+    kept_notes::Edit {
+        value: kept_notes::Value::Note(NotePayload {
+            id: id.into(),
+            book_id: Some(book.into()),
+            anchor_kind: "position".into(),
+            normalized_word: None,
+            scope: "book".into(),
+            location: Some(cfi.into()),
+            selected_text: None,
+            content: label.unwrap_or_default().into(),
+            content_format: "plain_text".into(),
+            created_at,
+        }),
+        retained_from: None,
+        legacy_proof: false,
+        updated_at,
+        updated_by_device: "migration".into(),
+    }
 }
 
 fn apply_book_delete(tx: &Transaction, event: &Event, id: &str) -> AppResult<()> {
@@ -1255,7 +1301,30 @@ fn apply_book_source(
     event: &Event,
     payload: &BookSourcePayload,
 ) -> AppResult<()> {
-    if !super::book_fields::wins(tx, &payload.book, "source", event.ts, &event.device)? {
+    let clock = super::book_fields::FieldClock {
+        updated_at: event.ts,
+        updated_by_device: event.device.clone(),
+    };
+    // A newer source is authoritative. One at exactly the current clock comes
+    // from a historical split library: offer it only as complete evidence, so
+    // it can finish a provisional row or keep both editions as a recoverable
+    // conflict, but never resolve one. Arrival order then cannot pick a side.
+    let equal = !super::book_fields::wins(tx, &payload.book, "source", event.ts, &event.device)?;
+    let current = book_source::load(tx, &payload.book)?;
+    if equal && current.as_ref().is_none_or(|seen| seen.clock != clock) {
+        return Ok(());
+    }
+    // A same-clock copy that could never replace this one (another format, no
+    // hash) is skipped as before, so it cannot hold back this peer's log.
+    if equal
+        && current.as_ref().is_some_and(|seen| {
+            payload.source_sha256.is_none() || payload.source_format != seen.source.source_format
+        })
+    {
+        ::log::warn!(
+            "sync: ignoring an incompatible same-clock source for {}",
+            payload.book
+        );
         return Ok(());
     }
     let source = book_source::Source {
@@ -1267,15 +1336,12 @@ fn apply_book_source(
         render_format: payload.render_format.clone(),
         conversion_version: payload.conversion_version,
     };
-    book_source::apply(
-        tx,
-        &payload.book,
-        &super::book_fields::FieldClock {
-            updated_at: event.ts,
-            updated_by_device: event.device.clone(),
-        },
-        book_source::Evidence::Authoritative(source),
-    )?;
+    let evidence = if equal {
+        book_source::Evidence::Complete(source)
+    } else {
+        book_source::Evidence::Authoritative(source)
+    };
+    book_source::apply(tx, &payload.book, &clock, evidence)?;
     Ok(())
 }
 
@@ -3169,6 +3235,110 @@ mod tests {
             genre: None,
             pages: Some(100),
         })
+    }
+
+    /// Two split libraries wrote different editions at one source clock.
+    /// Either arrival order keeps both as alternatives and marks the source
+    /// conflicting; repeats change nothing; a newer source resolves it.
+    #[test]
+    fn equal_clock_split_sources_keep_both_editions_in_any_order() {
+        split_sources_converge(false);
+    }
+
+    /// A source event may not change the book's format. A same-clock one is
+    /// skipped without failing the log; both arrival orders still end on the
+    /// same valid edition.
+    #[test]
+    fn equal_clock_source_with_another_format_is_refused_like_a_newer_one() {
+        split_sources_converge(true);
+    }
+
+    fn split_sources_converge(mobi: bool) {
+        let source = |ts: i64, path: &str, hash: &str| {
+            let mut event = ev(
+                ts,
+                "dev-a",
+                EventBody::BookSourceSet(BookSourcePayload {
+                    book: "b1".into(),
+                    file_path: path.into(),
+                    source_file_path: path.into(),
+                    source_sha256: Some(hash.into()),
+                    format: "epub".into(),
+                    source_format: "epub".into(),
+                    render_format: "epub".into(),
+                    conversion_version: 0,
+                }),
+            );
+            event.v = 19;
+            event
+        };
+        let one = source(20, "books/b1-one.epub", &"11".repeat(32));
+        let mut two = source(20, "books/b1-two.epub", &"22".repeat(32));
+        if let EventBody::BookSourceSet(p) = &mut two.body {
+            if mobi {
+                p.file_path = "books/b1-two.mobi".into();
+                p.source_file_path = p.file_path.clone();
+                p.format = "mobi".into();
+                p.source_format = "mobi".into();
+            }
+        }
+        let state = |conn: &Connection| -> (String, Vec<String>) {
+            let quality = conn
+                .query_row("SELECT source_quality FROM books WHERE id='b1'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let mut stmt = conn
+                .prepare("SELECT alternative FROM _sync_repair_conflicts WHERE entity_id='b1' ORDER BY 1")
+                .unwrap();
+            let alternatives = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            (quality, alternatives)
+        };
+        let mut seen = Vec::new();
+        for order in [[&one, &two], [&two, &one]] {
+            let mut conn = open_db();
+            apply_all(&mut conn, &[ev(10, "dev-a", import_book("b1"))]);
+            for event in order.into_iter().chain(order) {
+                let tx = conn.transaction().unwrap();
+                let result = apply_event_mode(&tx, event, true);
+                if mobi && std::ptr::eq(event, &two) && result.is_err() {
+                    // Only as the newer arrival, as before this change.
+                    drop(tx);
+                    assert_eq!(state(&conn).0, "legacy");
+                    continue;
+                }
+                result.unwrap();
+                tx.commit().unwrap();
+            }
+            if mobi {
+                assert_eq!(state(&conn), ("complete".to_string(), Vec::new()));
+                let path: String = conn
+                    .query_row("SELECT file_path FROM books WHERE id='b1'", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(path, "books/b1-one.epub");
+                continue;
+            }
+            let (quality, alternatives) = state(&conn);
+            assert_eq!(quality, "conflicting");
+            assert_eq!(alternatives.len(), 2);
+            assert!(alternatives.iter().any(|a| a.contains("b1-one")));
+            assert!(alternatives.iter().any(|a| a.contains("b1-two")));
+            seen.push(alternatives);
+            let newer = source(30, "books/b1-one.epub", &"33".repeat(32));
+            let tx = conn.transaction().unwrap();
+            apply_event_mode(&tx, &newer, true).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(state(&conn).0, "complete");
+        }
+        if !mobi {
+            assert_eq!(seen[0], seen[1]);
+        }
     }
 
     #[test]

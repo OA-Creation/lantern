@@ -235,7 +235,8 @@ rules live in the guard on the Mac, in one place for all repositories.
   test script) goes through `mac-ci-turn [--build|--window|--alone] [--wait SECONDS] <command>`,
   ahead of waiting CI jobs and held until the command ends:
   - **Default / `--build`**: takes one `build` place up to `slots` concurrent
-    runs (`1`–`99`, default `2`), so multiple headless builds/tests (or `1`
+    runs (`1`–`99`, default `2`; a queued turn reads `slots` again while it
+    waits), so multiple headless builds/tests (or `1`
     window run alongside `slots - 1` builds) run in parallel.
   - **`--window`**: takes the single `window` place (at most 1 globally,
     alongside up to `slots - 1` builds), for real windows and GUI tests
@@ -245,6 +246,7 @@ rules live in the guard on the Mac, in one place for all repositories.
     nothing may disturb.
   - **`--wait SECONDS`** (e.g. `--wait 600`): gives up (exit 75) if no place
     comes free in time.
+  - **`--help`** / **`-h`**: prints the usage and exits without queueing.
   Do not wait for "no `Runner.Worker` process" instead: a job
   that is only queueing has one too. On 2026-12-04 a CI job, an `xcodebuild`
   and two test scripts started by hand ran together and macOS put the

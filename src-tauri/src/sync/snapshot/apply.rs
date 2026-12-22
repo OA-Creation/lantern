@@ -666,14 +666,17 @@ impl<'a> SnapshotApply<'a> {
                 // tombstone is filed under `note` — see `merge::insert_tombstone`.
                 4 => run_section(s.bookmarks.iter(), start, budget, |(id, row)| {
                     if self.repair {
-                        return merge::legacy_position(
+                        return merge_or_park(
                             tx,
-                            id,
-                            &row.book_id,
-                            &row.cfi,
-                            row.label.as_deref(),
-                            row.created_at,
-                            row.updated_at,
+                            &self.peer,
+                            merge::legacy_position_edit(
+                                id,
+                                &row.book_id,
+                                &row.cfi,
+                                row.label.as_deref(),
+                                row.created_at,
+                                row.updated_at,
+                            ),
                         );
                     }
                     if merge::is_tombstoned(tx, merge::entity::NOTE, id)?
@@ -718,8 +721,9 @@ impl<'a> SnapshotApply<'a> {
                 })?,
                 7 => run_section(s.notes.iter(), start, budget, |(id, row)| {
                     if self.repair {
-                        return merge::merge_edit(
+                        return merge_or_park(
                             tx,
+                            &self.peer,
                             Edit {
                                 value: Value::Note(NotePayload {
                                     id: id.clone(),
@@ -903,16 +907,17 @@ impl<'a> SnapshotApply<'a> {
                     upsert_setting(tx, Some(book_id), row)
                 })?,
                 21 => run_section(s.blank_positions.iter(), start, budget, |(id, row)| {
-                    merge::merge_edit(
-                        tx,
-                        Edit {
-                            value: Value::Blank(id.clone()),
-                            retained_from: Some(row.retained_from.clone()),
-                            legacy_proof: row.legacy_proof,
-                            updated_at: row.updated_at,
-                            updated_by_device: row.updated_by_device.clone(),
-                        },
-                    )
+                    let edit = Edit {
+                        value: Value::Blank(id.clone()),
+                        retained_from: Some(row.retained_from.clone()),
+                        legacy_proof: row.legacy_proof,
+                        updated_at: row.updated_at,
+                        updated_by_device: row.updated_by_device.clone(),
+                    };
+                    match self.repair {
+                        true => merge_or_park(tx, &self.peer, edit),
+                        false => merge::merge_edit(tx, edit),
+                    }
                 })?,
                 _ => unreachable!("SECTIONS counts the arms above"),
             };
@@ -948,6 +953,54 @@ impl<'a> SnapshotApply<'a> {
         upsert_replay_state(tx, &self.peer, Some(&snapshot.id), new_event_id.as_deref())?;
         Ok(ApplyOutcome::Applied)
     }
+}
+
+/// Merge one kept-note row of a snapshot. When its origin book has no known
+/// note policy yet, the row waits in `_parked_notes` instead of failing the
+/// whole snapshot, which would otherwise retry in full on every tick and
+/// never land while the policy is missing. Replay wakes and retries it like
+/// a parked event.
+///
+/// The row parks as its `Edit` (`ParkedSnapshotEdit`), not as an event: its
+/// clock device can be `"migration"`, which no event envelope accepts, and
+/// the retry must merge it exactly as this call would have.
+fn merge_or_park(tx: &Transaction, peer: &str, edit: Edit) -> AppResult<()> {
+    tx.execute_batch("SAVEPOINT snapshot_note")?;
+    let err = match merge::merge_edit(tx, edit.clone()) {
+        Ok(()) => return Ok(tx.execute_batch("RELEASE snapshot_note")?),
+        Err(e) if tx.is_autocommit() => return Err(e),
+        Err(e) => e,
+    };
+    tx.execute_batch("ROLLBACK TO snapshot_note; RELEASE snapshot_note")?;
+    let Some((book, note)) = merge::pending_edit_origin(tx, &edit, &err)? else {
+        return Err(err);
+    };
+    // Fixed per (note, clock), so a re-read of the snapshot, or the same row
+    // in a later snapshot of the peer, does not park twice. A ULID like event
+    // IDs: time part the edit's clock, random part a hash of the note ID.
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(note.as_bytes());
+    let random = u128::from_be_bytes(hash[..16].try_into().expect("32-byte digest"));
+    let id = Ulid::from_parts(u64::try_from(edit.updated_at).unwrap_or(0), random).to_string();
+    let ts = edit.updated_at;
+    let json = serde_json::to_string(&ParkedSnapshotEdit {
+        snapshot_edit: edit,
+    })
+    .map_err(|e| AppError::Other(format!("serialize parked note: {e}")))?;
+    tx.execute_cached(
+        "INSERT INTO _parked_notes (device, event_id, ts, book, note, event_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(device, event_id) DO NOTHING",
+        params![peer, id, ts, book, note, json],
+    )?;
+    Ok(())
+}
+
+/// A snapshot row in `_parked_notes.event_json`. The single key keeps it
+/// apart from a parked event, which never has it.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::sync) struct ParkedSnapshotEdit {
+    pub snapshot_edit: Edit,
 }
 
 /// Apply `apply` to the items of one section from index `start` on, until the

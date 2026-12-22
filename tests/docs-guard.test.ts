@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { drift, globToRegExp, overrides, refsOnly } from "../scripts/check-doc-drift.mjs";
-import { isArchived, mapEntries, mapRows, withArchiveBanner } from "../scripts/check-docs.mjs";
+import { isArchived, mapEntries, mapRows, missingFactFiles, withArchiveBanner } from "../scripts/check-docs.mjs";
 
 // Paths built in pieces, so the docs check's scan for stale `docs/…` names in code skips these fixtures.
 const doc = (...parts: string[]) => ["docs", ...parts].join("/");
@@ -65,4 +65,14 @@ test("a diff that only repoints a doc path is not a code change", () => {
   assert.ok(!refsOnly(`--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-let a = 1;\n+let a = 2;\n`));
   assert.ok(!refsOnly(`${moved(doc("a.md"), doc("archive", "a.md"))}@@ -9 +9 @@\n-old()\n+new()\n`));
   assert.ok(!refsOnly(""));
+});
+
+test("a fact whose rule or code file is gone is reported, once per file", () => {
+  const facts = [
+    { doc: "rules.md", code: "a.css" },
+    { doc: "rules.md", code: "b.ts" },
+  ];
+  assert.deepEqual(missingFactFiles(facts, (file: string) => file !== "rules.md"), ["rules.md"]);
+  assert.deepEqual(missingFactFiles(facts, (file: string) => file !== "b.ts"), ["b.ts"]);
+  assert.deepEqual(missingFactFiles(), []);
 });

@@ -2003,6 +2003,10 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
     setContainerWidth((current) => current === container.clientWidth ? current : container.clientWidth);
   }, [settings.fontSize, settings.margins, settings.pageColumns, settings.readingMode]);
 
+  // Scrolled mode reserves the scrollbar gutter (see the container's className). On Windows
+  // WebView2 the scrollbar takes layout width, and without the gutter a book whose height sits
+  // near the viewport kept flipping it on and off: width -> font size/columns -> height ->
+  // scrollbar -> width, about once a frame, each loop logging a ResizeObserver warning.
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -3780,7 +3784,7 @@ const TextBookReader = forwardRef<TextBookReaderHandle, TextBookReaderProps>(fun
       data-reader-theme={settings.theme}
       className={`text-book-reader h-full overscroll-contain ${isPaginated
         ? "overflow-x-auto overflow-y-hidden [&::-webkit-scrollbar]:hidden"
-        : "overflow-y-auto overflow-x-hidden"}`}
+        : "overflow-y-auto overflow-x-hidden [scrollbar-gutter:stable]"}`}
       style={typography}
       onClickCapture={handleTextClickCapture}
       onClick={handleTextClick}

@@ -692,6 +692,8 @@ pub fn run() {
                 app.state::<Db>().inner().clone(),
                 app.handle().clone(),
             );
+            // One-time classification of legacy sync evidence (repair on only).
+            sync::replay::repair::spawn_on_start(app.state::<Db>().inner().clone());
             ai::grounding::index::schedule_fts_rebuild(app.handle().clone());
             credential_sync::spawn(app.handle().clone());
 
