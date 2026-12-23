@@ -29,6 +29,41 @@ export function longEpub(): Buffer {
 <html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><title>The River Bank</title></head>
 <body><h1>The River Bank</h1>${body}</body></html>`],
   ];
+  return storedZip(files);
+}
+
+// The same public-domain text split into `chapters` short chapters of
+// `paragraphs` paragraphs each, for turning across chapter boundaries.
+export function chapteredEpub(chapters: number, paragraphs: number): Buffer {
+  const paragraph = "The Rat said nothing, but stooped and unfastened a rope and hauled on it; "
+    + "then lightly stepped into a little boat which the Mole had not observed. It was painted blue "
+    + "outside and white within, and was just the size for two animals.";
+  const ids = Array.from({ length: chapters }, (_, i) => i + 1);
+  const chapter = (n: number) => `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><title>Chapter ${n}</title></head>
+<body><h1>Chapter ${n}</h1>${Array.from({ length: paragraphs }, (_, i) =>
+    `<p>${n}.${i + 1}. ${paragraph}</p>`).join("\n")}</body></html>`;
+  return storedZip([
+    ["mimetype", "application/epub+zip"],
+    ["META-INF/container.xml", `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>
+<rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`],
+    ["EPUB/package.opf", `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id" xml:lang="en">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:uuid:lantern-chapter-turn</dc:identifier>
+<dc:title>The Wind in the Willows</dc:title><dc:language>en</dc:language>
+<meta property="dcterms:modified">2026-12-23T00:00:00Z</meta></metadata>
+<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+${ids.map(n => `<item id="c${n}" href="c${n}.xhtml" media-type="application/xhtml+xml"/>`).join("\n")}</manifest>
+<spine>${ids.map(n => `<itemref idref="c${n}"/>`).join("")}</spine></package>`],
+    ["EPUB/nav.xhtml", `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head>
+<body><nav epub:type="toc"><ol>${ids.map(n => `<li><a href="c${n}.xhtml">Chapter ${n}</a></li>`).join("")}</ol></nav></body></html>`],
+    ...ids.map(n => [`EPUB/c${n}.xhtml`, chapter(n)] as [string, string]),
+  ]);
+}
+
+function storedZip(files: Array<[string, string]>): Buffer {
   const locals: Buffer[] = [];
   const centrals: Buffer[] = [];
   let offset = 0;

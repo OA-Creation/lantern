@@ -1193,6 +1193,71 @@ export const anchorTarget = (anchor, doc, onStale) => {
     }
 }
 
+// LANTERN: keeps the section after the one on screen loaded ahead of time, so
+// turning past a chapter's last page does not wait for it to be unzipped and
+// rewritten into a blob first. One section at most: `settle` is called after
+// each section is shown, with the section after it (or null). The paginator
+// takes the prefetched load (`take`) instead of loading the section again, so
+// each section is still loaded once and unloaded once (the EPUB loader
+// counts references per file). A prefetch the reader did not use is unloaded
+// once its load has finished, so a load still in flight is never orphaned.
+export const createSectionPrefetch = ({ load, unload }) => {
+    let held = null
+    let closed = false
+    const release = () => {
+        if (!held) return
+        const { index, promise } = held
+        held = null
+        promise.then(() => unload(index), () => {})
+    }
+    return {
+        settle(next) {
+            // A section still opening when the book closed prefetches nothing.
+            if (closed || (held && held.index === next)) return
+            release()
+            if (next == null) return
+            const entry = { index: next, promise: null }
+            entry.promise = Promise.resolve().then(() => load(next))
+            entry.promise.catch(() => {
+                if (held === entry) held = null
+            })
+            held = entry
+        },
+        // The load for `index`, if it was prefetched; the caller now owns it.
+        take(index) {
+            if (!held || held.index !== index) return null
+            const { promise } = held
+            held = null
+            return promise
+        },
+        // The paginator is going away: give back what it did not show.
+        clear() {
+            closed = true
+            release()
+        },
+        get held() {
+            return held?.index ?? null
+        },
+    }
+}
+
+// LANTERN: where to pin the outgoing chapter's view while the next chapter
+// loads underneath it, and what part of it to keep showing. All rects are
+// viewport rects: the view element (`view`), the scrolling container
+// (`port`), and the positioned wrapper that will hold the pinned view
+// (`wrap`). The view stays where it is on screen, cut down to the page in
+// view, so neither the blank edge page nor its neighbours slide in with it.
+export const computeHeldViewBox = ({ view, port, wrap }) => ({
+    left: view.left - wrap.left,
+    top: view.top - wrap.top,
+    width: view.width,
+    height: view.height,
+    clip: {
+        left: Math.max(0, port.left - view.left),
+        right: Math.max(0, view.left + view.width - (port.left + port.width)),
+    },
+})
+
 export class PageTurnQueue {
     #tail
     run(task) {
@@ -1882,6 +1947,16 @@ export class Paginator extends HTMLElement {
     // turn landed, so it lands without animating. Cleared as each turn starts.
     #finishRequested = false
     #turnQueue = new PageTurnQueue()
+    // LANTERN: the next chapter, loaded before the reader reaches it.
+    #sectionPrefetch = createSectionPrefetch({
+        load: index => this.sections[index]?.load?.(),
+        unload: index => this.sections[index]?.unload?.(),
+    })
+    // LANTERN: the outgoing chapter's view, pinned on screen across a
+    // chapter-boundary turn until the next one is laid out (`#holdOutgoingView`).
+    #heldView = null
+    // LANTERN: a new section's document is loading or laying out (`#displaySection`).
+    #sectionLoading = false
     #styles
     #styleMap = new WeakMap()
     #mediaQuery = matchMedia('(prefers-color-scheme: dark)')
@@ -3423,7 +3498,8 @@ export class Paginator extends HTMLElement {
     #createView() {
         if (this.#view) {
             this.#view.destroy()
-            this.#container.removeChild(this.#view.element)
+            // A pinned outgoing view stays on screen until the new one is laid out.
+            if (this.#view.element !== this.#heldView) this.#container.removeChild(this.#view.element)
         }
         this.#view = new View({
             container: this,
@@ -4746,6 +4822,10 @@ export class Paginator extends HTMLElement {
         // 1 is not of type 'Node'", an unhandled rejection of the scroll that
         // got here (seen in the Android smoke run of 2026-12-05).
         if (!this.#view?.document?.body) return
+        // LANTERN: while the next section lays out, `#index` still names the
+        // one before it, so a relocate now would pair the old index with the
+        // new document's text. The section's own navigation scroll follows.
+        if (this.#sectionLoading) return
         const range = this.#getVisibleRange()
         // LANTERN: a relayout of the open section (a gloss or a font that
         // changed line heights) scrolls back to the anchor. When that leaves
@@ -4797,9 +4877,20 @@ export class Paginator extends HTMLElement {
         this.dispatchEvent(new CustomEvent('relocate', { detail }))
     }
     async #display(promise) {
-        const { index, src, anchor, onLoad, select } = await promise
+        const { index, src, anchor, onLoad, select, hold = 0 } = await promise
         const hasFocus = this.#view?.document?.hasFocus()
-        if (src) {
+        const held = src && hold ? this.#holdOutgoingView() : null
+        try {
+            await this.#displaySection({ index, src, anchor, onLoad, select })
+        } finally {
+            if (held) await this.#releaseHeldView(held, hold)
+        }
+        this.#sectionPrefetch.settle(this.#adjacentIndex(1) ?? null)
+        if (hasFocus) this.focusView()
+    }
+    async #displaySection({ index, src, anchor, onLoad, select }) {
+        if (src) try {
+            this.#sectionLoading = true
             this.#sectionSrc = src
             this.#coverReady = false
             this.#coverDirty = true
@@ -4829,6 +4920,8 @@ export class Paginator extends HTMLElement {
                 },
             }))
             this.#view = view
+        } finally {
+            this.#sectionLoading = false
         }
         this.#index = index
         this.removeAttribute('data-scroll-snap-selecting')
@@ -4837,12 +4930,110 @@ export class Paginator extends HTMLElement {
             this.dispatchEvent(new CustomEvent('stale-anchor', { detail: { index, error } })))
         await this.scrollToAnchor(target, select)
         this.#scheduleCoverSync()
-        if (hasFocus) this.focusView()
+    }
+    // LANTERN: a page turn past a chapter's edge used to slide into the
+    // blank edge page and only then load the next chapter, so the reader saw
+    // an empty page for the whole turn and the load. Instead the outgoing
+    // view stays pinned where it is, showing the page the reader was on,
+    // while the next chapter loads and lays out underneath; then it turns
+    // away (`#releaseHeldView`). Horizontal paginated books only, as the
+    // cover and curl layers.
+    #canHoldAcrossSections(dir) {
+        return !this.scrolled && !this.#vertical && !this.#rtl
+            && this.scrollProp === 'scrollLeft'
+            && !this.#isScrollSnapActive()
+            && this.#adjacentIndex(dir) != null
+    }
+    #holdOutgoingView() {
+        const element = this.#view?.element
+        if (!element?.isConnected || !this.#containerWrap) return null
+        this.#settleScrollAnim?.()
+        this.#clearDragTransform()
+        const box = computeHeldViewBox({
+            view: element.getBoundingClientRect(),
+            port: this.#container.getBoundingClientRect(),
+            wrap: this.#containerWrap.getBoundingClientRect(),
+        })
+        if (!(box.width > 0) || !(box.height > 0)) return null
+        // `#container` is not positioned, so the pinned view is placed in
+        // `#container-wrap`: it no longer scrolls with the container or adds
+        // to its width, and the iframe is not moved (which would reload it).
+        Object.assign(element.style, {
+            position: 'absolute',
+            boxSizing: 'border-box',
+            margin: '0',
+            left: `${box.left}px`,
+            top: `${box.top}px`,
+            width: `${box.width}px`,
+            height: `${box.height}px`,
+            clipPath: `inset(0 ${box.clip.right}px 0 ${box.clip.left}px)`,
+            zIndex: '1',
+            pointerEvents: 'none',
+            willChange: 'transform',
+        })
+        // The book's own background may be transparent; the next chapter
+        // must not show through the page that hides it.
+        const background = this.#background?.style.background
+            || this.#coverClip?.style.background
+            || getComputedStyle(this).getPropertyValue('--color-bg-surface').trim()
+        if (background) element.style.background = background
+        this.#heldView = element
+        return element
+    }
+    async #releaseHeldView(element, dir) {
+        const done = () => {
+            if (this.#heldView === element) this.#heldView = null
+            element.remove()
+        }
+        const moved = this.#view?.element
+        const style = this.getAttribute('turn-style')
+        const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false
+        const width = this.size
+        if (!moved || moved === element || style === 'none' || !this.hasAttribute('animated')
+            || this.#finishRequested || document.hidden || reducedMotion
+            || typeof element.animate !== 'function' || !(width > 0)) {
+            done()
+            return
+        }
+        // Cover and curl: the page in view lifts off and uncovers the next.
+        // Slide and light: both pages move together.
+        const turnStyle = this.#turnStyle
+        const profile = getPageTurnProfile(turnStyle)
+        const timing = {
+            duration: computeSettleDuration({ turnStyle, remainFraction: 1, velocity: 0 }),
+            easing: profile.easing,
+            fill: 'forwards',
+        }
+        const anims = [element.animate(
+            [{ transform: 'translate3d(0, 0, 0)' }, { transform: `translate3d(${-dir * width}px, 0, 0)` }],
+            timing,
+        )]
+        if (turnStyle === 'slide' || turnStyle === 'light') anims.push(moved.animate(
+            [{ transform: `translate3d(${dir * width}px, 0, 0)` }, { transform: 'translate3d(0, 0, 0)' }],
+            timing,
+        ))
+        await new Promise(resolve => {
+            const settle = () => {
+                if (this.#settleScrollAnim === settle) this.#settleScrollAnim = null
+                for (const anim of anims) {
+                    anim.onfinish = null
+                    anim.oncancel = null
+                    anim.cancel()
+                }
+                done()
+                resolve()
+            }
+            // `finishTurn`, a drag, or the next turn lands it at once.
+            this.#settleScrollAnim = settle
+            anims[0].onfinish = settle
+            anims[0].oncancel = settle
+        })
+        if (this.#coverDirty) this.#scheduleCoverSync()
     }
     #canGoToIndex(index) {
         return index >= 0 && index <= this.sections.length - 1
     }
-    async #goTo({ index, anchor, select}) {
+    async #goTo({ index, anchor, select, hold = 0 }) {
         if (index === this.#index) await this.#display({ index, anchor, select })
         else {
             const oldIndex = this.#index
@@ -4851,8 +5042,10 @@ export class Paginator extends HTMLElement {
                 this.setStyles(this.#styles)
                 this.dispatchEvent(new CustomEvent('load', { detail }))
             }
-            const src = await this.sections[index].load()
-            await this.#display({ index, src, anchor, onLoad, select })
+            const prefetched = this.#sectionPrefetch.take(index)
+            const src = (prefetched && await prefetched.catch(() => null))
+                || await this.sections[index].load()
+            await this.#display({ index, src, anchor, onLoad, select, hold })
         }
     }
     async goTo(target) {
@@ -4869,6 +5062,9 @@ export class Paginator extends HTMLElement {
         }
         if (this.atStart) return
         const page = this.page - 1
+        // LANTERN: don't turn onto the blank edge page; the previous chapter
+        // loads under the page in view instead (`#holdOutgoingView`).
+        if (page <= 0 && this.#canHoldAcrossSections(-1)) return true
         return this.#scrollToPage(page, 'page', true).then(() => page <= 0)
     }
     #scrollNext(distance) {
@@ -4881,6 +5077,7 @@ export class Paginator extends HTMLElement {
         if (this.atEnd) return
         const page = this.page + 1
         const pages = this.pages
+        if (page >= pages - 1 && this.#canHoldAcrossSections(1)) return true
         return this.#scrollToPage(page, 'page', true).then(() => page >= pages - 1)
     }
     get atStart() {
@@ -4904,6 +5101,7 @@ export class Paginator extends HTMLElement {
                 if (shouldGo) await this.#goTo({
                     index: this.#adjacentIndex(dir),
                     anchor: prev ? () => 1 : () => 0,
+                    hold: this.#canHoldAcrossSections(dir) ? dir : 0,
                 })
                 // LANTERN: only wait after a chapter-boundary load, not on every
                 // non-animated turn — cover/book/vertical/fade run inside
@@ -5005,6 +5203,9 @@ export class Paginator extends HTMLElement {
         this.#observer.disconnect()
         this.#view?.destroy()
         this.#view = null
+        this.#heldView?.remove()
+        this.#heldView = null
+        this.#sectionPrefetch.clear()
         this.sections[this.#index]?.unload?.()
         this.#mediaQuery.removeEventListener('change', this.#mediaQueryListener)
     }
