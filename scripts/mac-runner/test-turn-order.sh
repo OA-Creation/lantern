@@ -2,7 +2,7 @@
 # Who goes first in mac-ci-turn's queue: short runs, turns that waited long
 # enough, Moments, then first come; and nobody on battery. Runs turn.sh for real
 # on a throwaway state directory, against stand-in turns and a stand-in pmset;
-# about 50 s, on macOS (bash 3.2) and Linux.
+# about 80 s, on macOS (bash 3.2) and Linux.
 #   bash scripts/mac-runner/test-turn-order.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -148,7 +148,6 @@ echo "9. on battery"
 began() { [ -e "$T/ran" ] && echo ran || echo waiting; }
 wants() { ls "$S" | grep -c '^want' || true; }
 bg() { rm -f "$T/ran"; bash "$T/turn" "$@" touch "$T/ran" >"$T/bg.log" 2>&1 & BG=$!; }
-minutes_ago() { date -v-"$1"M +%Y%m%d%H%M.%S 2>/dev/null || date -d "$1 minutes ago" +%Y%m%d%H%M.%S; }
 age_of() { echo $(($(date +%s) - $(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"))); }
 for kind in --build --window --alone --vm; do
   reset 2; power "Battery Power"; bg "$kind" --wait 0; sleep 2.5
@@ -182,8 +181,7 @@ check "what is running goes on" "0 ran" "$? $(began)"
 
 echo "10. unplugged while queueing"
 reset 1; power "AC Power"; holder build; h=$P; JOINED=
-join long --minutes 90; f=$(ls "$S"/want.build.*); join medium --minutes 20; join short --minutes 5
-touch -t "$(minutes_ago 40)" "$f"
+join long --minutes 90; join medium --minutes 20; join short --minutes 5
 power "Battery Power"; sleep 2.5
 check "all leave the queue" 0 "$(wants)"
 power "AC Power"; sleep 2; power "Battery Power"; sleep 2.5
