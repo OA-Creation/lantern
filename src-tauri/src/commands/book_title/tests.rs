@@ -51,6 +51,7 @@ fn removed_pieces_take_only_their_own_brackets_and_separators_with_them() {
             "遥远的救世主",
         ),
         ("好好说话-马薇薇", "name author", "好好说话"),
+        ("活着_余华_", "name author", "活着"),
         (
             "[Z-Library] Emma - Jane Austen",
             "label name author",
@@ -77,6 +78,9 @@ fn any_choice_of_pieces_keeps_the_others_whole() {
         "[Z-Library] Emma: A Novel - Jane Austen",
         "甲】乙（丙：丁]戊——己，，庚（",
         "：（甲）《乙》 - ",
+        "某书（精装，全）余华著",
+        "活着_余华_",
+        "活着——余华——",
         "",
     ] {
         let all = pieces(title);
@@ -89,6 +93,9 @@ fn any_choice_of_pieces_keeps_the_others_whole() {
             let kept = (0..all.len()).filter(|index| !is_gone(index));
             let kept: Vec<&str> = kept.map(|index| all[index]).collect();
             assert_eq!(pieces(&new), kept, "{title} without {gone:?}");
+            assert!(is_balanced(&new), "{title} -> {new}");
+            let loose = |c: char| c.is_whitespace() || LOOSE.contains(c);
+            assert!(!new.starts_with(loose) && !new.ends_with(loose), "{new}");
         }
     }
 }
@@ -136,6 +143,7 @@ fn a_volume_or_an_edition_is_never_removed() {
         "冰与火之歌：卷一",
         "算法导论（原书第3版）",
         "围城（修订版）",
+        "围城（全新修订版权威译本）",
         "鬼吹灯（二）",
         "鬼吹灯（Ⅱ）",
         "鬼吹灯（２）",

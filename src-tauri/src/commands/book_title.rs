@@ -70,8 +70,13 @@ fn spans(title: &str) -> Vec<Range<usize>> {
                 open = open.saturating_sub(1);
                 let mut mark = title[start..position].chars();
                 let one = mark.next().filter(|c| is_cjk(*c) && !is_count(*c));
-                if one.is_some() && mark.next().is_none() && after.is_some_and(is_cjk) {
-                    start -= title[..start].chars().next_back().map_or(0, char::len_utf8);
+                let opened = title[..start].chars().next_back();
+                if one.is_some()
+                    && mark.next().is_none()
+                    && opened.is_some_and(|c| is_pair(c, character))
+                    && after.is_some_and(is_cjk)
+                {
+                    start -= opened.map_or(0, char::len_utf8);
                     continue;
                 }
             }
@@ -117,7 +122,7 @@ fn without(title: &str, gone: &[usize]) -> Option<String> {
         left = close_gap(&left, title, &mut from)?;
     }
     left.push_str(&title[from..]);
-    let new = left.trim();
+    let new = left.trim_matches(|c: char| c.is_whitespace() || LOOSE.contains(c));
     let new = unwrapped(new).unwrap_or(new);
 
     let mut kept: Vec<&str> = pieces(title);
@@ -127,7 +132,23 @@ fn without(title: &str, gone: &[usize]) -> Option<String> {
         !gone.contains(&(index - 1))
     });
     // 「2001」 without "A Space Odyssey" names nothing.
-    (pieces(new) == kept && new.chars().any(char::is_alphabetic)).then(|| new.to_string())
+    let whole = pieces(new) == kept && is_balanced(new);
+    (whole && new.chars().any(char::is_alphabetic)).then(|| new.to_string())
+}
+
+fn is_pair(open: char, close: char) -> bool {
+    let place = |set: &str, side| set.chars().position(|c| c == side);
+    place(OPEN, open).is_some_and(|at| place(CLOSE, close) == Some(at))
+}
+
+fn is_balanced(title: &str) -> bool {
+    let mut open = Vec::new();
+    title.chars().all(|c| {
+        if OPEN.contains(c) {
+            open.push(c);
+        }
+        !CLOSE.contains(c) || open.pop().is_some_and(|before| is_pair(before, c))
+    }) && open.is_empty()
 }
 
 /// Join what stands before and after a removed piece. Moves `from` past what
@@ -145,8 +166,7 @@ fn close_gap(left: &str, title: &str, from: &mut usize) -> Option<String> {
             if is(after, LOOSE) {
                 *from = skip(after);
             } else if is(after, CLOSE) {
-                let place = |set: &str, side| set.chars().position(|c| Some(c) == side);
-                if place(OPEN, before) != place(CLOSE, after) {
+                if !is_pair(before?, after?) {
                     return None;
                 }
                 left = shorter;
@@ -196,7 +216,7 @@ fn is_numbered(piece: &str) -> bool {
         || chars
             .windows(2)
             .any(|pair| unit(pair[0]) && is_count(pair[1]) || is_count(pair[0]) && unit(pair[1]))
-        || piece.replace("出版", "").replace("版权", "").contains('版')
+        || piece.replace("出版", "").contains('版')
     {
         return true;
     }
