@@ -910,7 +910,9 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
                     emit(app, book_id);
                 }
             };
-            context::ensure_context_lines(app, &db, &secrets, book_id, Some(&report)).await
+            context::ensure_context_lines(app, &db, &secrets, book_id, Some(&report))
+                .await
+                .map(|_| ())
         } else if entry.whole_book {
             emit(app, book_id);
             let already_built = aliases::list_person_aliases(&db.reader(), book_id)

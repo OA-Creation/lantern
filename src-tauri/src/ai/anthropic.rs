@@ -277,7 +277,7 @@ pub async fn stream_chat<R: Runtime>(
         .await
         .map_err(|_| AppError::Ai("AI_STREAM_IDLE_TIMEOUT".to_string()))?
     {
-        let chunk = chunk.map_err(|e| AppError::Ai(format!("AI_STREAM_INTERRUPTED: {e}")))?;
+        let chunk = chunk.map_err(crate::ai::stream_interrupted)?;
         for data in decoder.push(&chunk)? {
             if process_data(app, event_name, &data, &emitted, &usage, &mut state)? {
                 return Ok(());
@@ -306,11 +306,10 @@ struct ChatStreamState {
 /// stream that never produced text is not an answer at all. Without this an
 /// Anthropic reply truncated at `max_tokens` was reported as success.
 fn validate_completion(state: &ChatStreamState) -> AppResult<()> {
-    if matches!(
-        state.stop_reason.as_deref(),
-        Some("max_tokens") | Some("refusal")
-    ) {
-        return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string()));
+    match state.stop_reason.as_deref() {
+        Some("max_tokens") => return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string())),
+        Some("refusal") => return Err(crate::ai::content_refused()),
+        _ => {}
     }
     if state.saw_text {
         return Ok(());
