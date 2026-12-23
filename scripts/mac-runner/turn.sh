@@ -647,6 +647,7 @@ while :; do
     started=$((started + now - last_mains))
     last_mains=$now
     said=
+    PREV_VM_USED= # a VM that stopped meanwhile did not stop just now
     rejoin_queue
     echo "mac-ci-turn: 不用再等插电，继续排队" >&2
     # Let the others come back too, or the first to notice would go first.

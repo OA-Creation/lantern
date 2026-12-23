@@ -16,6 +16,10 @@ sed -e "s|^STATE=.*|STATE=$S|" -e "s|^LOCK=.*|LOCK=$T/lock|" -e "s|^CAP_FILE=.*|
   -e "s|^VM_BOOT_LOCK=.*|VM_BOOT_LOCK=$T/boot|" -e "s|^PMSET=.*|PMSET=$T/pmset|" -e "s|/usr/local/libexec/maple-mac-ci/|$T/|" "$HERE/turn.sh" >"$T/turn"
 printf '#!/bin/bash\ncat "%s/power" 2>/dev/null\n' "$T" >"$T/pmset"
 chmod +x "$T/pmset"
+mkdir "$T/bin" # no real VM of this Mac is counted
+printf '#!/bin/bash\nexit 1\n' >"$T/bin/pgrep"
+chmod +x "$T/bin/pgrep"
+PATH="$T/bin:$PATH"
 power() { printf "Now drawing from '%s'\n -InternalBattery-0 (id=1)\t80%%; discharging\n" "$1" >"$T/power.new"; mv "$T/power.new" "$T/power"; }
 mkdir "$T/other" "$T/moments"
 git init -q "$T/moments"
@@ -156,6 +160,9 @@ for kind in --build --window --alone --vm; do
 done
 reset 1; power "Battery Power"; bg --wait 0; sleep 1.5; holder build; power "AC Power"; wait "$BG"
 check "plugged in but busy: --wait counts again" "75 waiting" "$? $(began)"
+reset 2; echo 1 >"$S/vm-max"; power "AC Power"; stand_in; mkdir "$S/hold-vm.L$P"
+bg --vm --wait 20; sleep 2; power "Battery Power"; sleep 2; kill "$P"; sleep 1; power "AC Power"; wait "$BG"
+check "a VM that stopped on battery starts no new cooldown" "0 ran" "$? $(began)"
 reset 2; power "Battery Power"; bg; sleep 1.5
 echo no >"$S/on-battery"; sleep 1.5
 check "on-battery=no changes nothing" waiting "$(began)"
