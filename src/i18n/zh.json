@@ -3379,7 +3379,7 @@
   "reviewBoard.pile.longUnseen.title": "很久没再遇到的词",
   "reviewBoard.pile.longUnseen.reason": "加进了生词本，但书里一直没再出现过。没有故事可讲，所以放在这儿——你想练的时候再点。",
   "settings.general.autoCheckUpdates": "自动检查更新",
-  "settings.general.autoCheckUpdatesHint": "启动时看一眼有没有新版本，你不点就不下载",
+  "settings.general.autoCheckUpdatesHint": "启动时看一眼有没有新版本，开着时每天再看一次；你不点就不下载",
   "settings.general.haptics": "触感反馈",
   "settings.general.hapticsHint": "点按按钮和开关时手机轻轻震一下",
   "update.toast.available": "Lantern v{{version}} 可以更新了",

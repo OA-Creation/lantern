@@ -34,6 +34,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::Engine;
 use serde::Serialize;
@@ -51,6 +52,10 @@ const PROGRESS_EVENT: &str = "update:download-progress";
 /// arrives in ~32 KB chunks; forwarding every one would put a thousand-plus
 /// events through the bridge to move a progress bar a fraction of a pixel.
 const PROGRESS_STRIDE: u64 = 256 * 1024;
+
+/// The plugin sets no timeout of its own. A connection cut off by sleep would
+/// otherwise leave a check pending forever and block every later one.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,10 +169,12 @@ fn write_atomically(dir: &Path, version: &str, bytes: &[u8]) -> AppResult<()> {
 }
 
 async fn fetch_update(app: &AppHandle) -> AppResult<Option<Update>> {
-    app.updater()
-        .map_err(|e| AppError::Other(format!("updater unavailable: {e}")))?
-        .check()
+    let updater = app
+        .updater()
+        .map_err(|e| AppError::Other(format!("updater unavailable: {e}")))?;
+    tokio::time::timeout(CHECK_TIMEOUT, updater.check())
         .await
+        .map_err(|_| AppError::Other("update check timed out".into()))?
         .map_err(|e| AppError::Other(format!("update check failed: {e}")))
 }
 
