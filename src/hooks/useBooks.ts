@@ -391,6 +391,11 @@ export async function coverImagePreview(imagePath: string): Promise<ArrayBuffer>
   return invoke("cover_image_preview", { imagePath });
 }
 
+/** The title the book came with, or null when the shelf still shows it. */
+export async function originalBookTitle(bookId: string): Promise<string | null> {
+  return invoke("original_book_title", { bookId });
+}
+
 export async function updateBookCover(id: string, imagePath: string): Promise<void> {
   return invoke("update_book_cover", { id, imagePath });
 }

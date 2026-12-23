@@ -25,7 +25,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use super::ai::ChatMessage;
 use super::books::normalize_book_title;
@@ -374,6 +374,24 @@ fn check_messages(title: &str, author: &str, proposal: &Proposal) -> Vec<ChatMes
     let data =
         json!({ "title": title, "author": author, "short": proposal.title, "removed": removed });
     ask(CHECK_PROMPT, data)
+}
+
+/// The title the book came with, when the shelf shows another one: what
+/// 「恢复原书名」 puts back. Known only on the device that imported or cleaned it.
+#[tauri::command(async)]
+pub fn original_book_title(book_id: String, db: State<'_, Db>) -> AppResult<Option<String>> {
+    original_title(&db.reader(), &book_id)
+}
+
+fn original_title(conn: &Connection, book_id: &str) -> AppResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT original_title FROM books
+             WHERE id = ?1 AND trim(original_title) <> '' AND original_title <> title",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 /// How long an import may take between dating the book and storing it.
