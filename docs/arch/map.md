@@ -174,6 +174,7 @@ The router's pages, generated from `src/App.tsx`:
 | Path | What it owns |
 | --- | --- |
 | `ai/` | AI commands: chat, explain, lookup, learning cards, book index, routing |
+| `book_title/` | Tests for cleaning a title during 「整理整本书」 (the code is `book_title.rs`) |
 | `books/` | Import, conversion, queries, thumbnails, PDF text |
 | `coverage/` | Tests for book coverage (the command is `coverage.rs`) |
 | `level_observation/` | Tests for level observation (the command is `level_observation.rs`) |
