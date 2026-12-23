@@ -7,7 +7,7 @@ pub struct ChatMessage {
 }
 
 mod answer;
-mod book_index;
+pub(crate) mod book_index;
 mod chat;
 mod complete_text;
 pub(crate) mod context;
