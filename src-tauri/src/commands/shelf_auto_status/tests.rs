@@ -457,12 +457,12 @@ mod flow {
     use crate::secrets::Secrets;
     use crate::sync::writer::SyncWriter;
 
+    /// Both answers about the title 「活着【必读】」: 必读 may go.
+    const TITLE: u8 = 9;
     const REFUSE: u8 = 0;
     const ANSWER: u8 = 1;
     /// A finished reply the reading aids cannot read.
     const BABBLE: u8 = 2;
-    /// Both answers about the title 「活着【必读】」: 必读 may go.
-    const TITLE: u8 = 3;
 
     #[derive(Default)]
     struct Fake {
@@ -628,6 +628,83 @@ mod flow {
     }
 
     #[tokio::test]
+    async fn a_whole_book_run_cleans_the_title_once_and_a_failure_leaves_it_for_later() {
+        let fake = Arc::new(Fake::default());
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let retitle = |title: &str| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE books SET title = ?1, original_title = ?1", [title])
+                .unwrap();
+        };
+        let title = || -> String {
+            db.reader()
+                .query_row("SELECT title FROM books", [], |row| row.get(0))
+                .unwrap()
+        };
+        let handled = || {
+            let ledger = read_ledger(&db.reader());
+            ledger["flow-book"].done.contains(&"book_title".to_string())
+        };
+        let calls = || fake.calls.swap(0, Ordering::SeqCst);
+        retitle("活着【必读】");
+
+        // A book only followed, not asked for as a whole, keeps its title.
+        follow(&db, "flow-book", Entry::default());
+        tidy_title(app.handle(), "flow-book").await;
+        assert_eq!((handled(), calls()), (false, 0));
+
+        // A refused key: the title waits, and the book is not called stopped.
+        queue_whole_book_inner(&db, &["flow-book".to_string()]).unwrap();
+        tidy_title(app.handle(), "flow-book").await;
+        assert_eq!(title(), "活着【必读】");
+        assert!(!handled());
+        assert_ne!(statuses(&db)[0].state, AutoState::Failed);
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE ai_credentials SET state = 'active', cooldown_until = NULL;
+                 UPDATE ai_profiles SET state = 'active', cooldown_until = NULL;",
+            )
+            .unwrap();
+        // Words instead of an answer: the title waits as well.
+        fake.mode.store(BABBLE, Ordering::SeqCst);
+        tidy_title(app.handle(), "flow-book").await;
+        assert!(!handled());
+
+        fake.mode.store(TITLE, Ordering::SeqCst);
+        calls();
+        tidy_title(app.handle(), "flow-book").await;
+        assert_eq!((title().as_str(), handled(), calls()), ("活着", true, 2));
+        tidy_title(app.handle(), "flow-book").await;
+        assert_eq!(calls(), 0, "asked once");
+    }
+
+    #[tokio::test]
+    async fn marks_around_a_whole_title_go_without_asking_a_model() {
+        let fake = Arc::new(Fake::default());
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE books SET title = '《围城》', original_title = '《围城》'")
+            .unwrap();
+        queue_whole_book_inner(&db, &["flow-book".to_string()]).unwrap();
+        tidy_title(app.handle(), "flow-book").await;
+        let titles: (String, String) = db
+            .reader()
+            .query_row("SELECT title, original_title FROM books", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(titles, ("围城".to_string(), "《围城》".to_string()));
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn a_refused_key_stops_the_book_and_a_retry_runs_it_through() {
         let _turn = context::lock_context_run_for_test().await;
         let fake = Arc::new(Fake::default());
@@ -738,83 +815,6 @@ mod flow {
         run_until_finished(app.handle(), "flow-book").await;
         assert_eq!(state_of(&db, "pregloss").state, AutoState::Done);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "the search vectors alone");
-    }
-
-    #[tokio::test]
-    async fn a_whole_book_run_cleans_the_title_once_and_a_failure_leaves_it_for_later() {
-        let fake = Arc::new(Fake::default());
-        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
-        let retitle = |title: &str| {
-            db.conn
-                .lock()
-                .unwrap()
-                .execute("UPDATE books SET title = ?1, original_title = ?1", [title])
-                .unwrap();
-        };
-        let title = || -> String {
-            db.reader()
-                .query_row("SELECT title FROM books", [], |row| row.get(0))
-                .unwrap()
-        };
-        let handled = || {
-            let ledger = read_ledger(&db.reader());
-            ledger["flow-book"].done.contains(&"book_title".to_string())
-        };
-        let calls = || fake.calls.swap(0, Ordering::SeqCst);
-        retitle("活着【必读】");
-
-        // A book only followed, not asked for as a whole, keeps its title.
-        follow(&db, "flow-book", Entry::default());
-        tidy_title(app.handle(), "flow-book").await;
-        assert_eq!((handled(), calls()), (false, 0));
-
-        // A refused key: the title waits, and the book is not called stopped.
-        queue_whole_book_inner(&db, &["flow-book".to_string()]).unwrap();
-        tidy_title(app.handle(), "flow-book").await;
-        assert_eq!(title(), "活着【必读】");
-        assert!(!handled());
-        assert_ne!(statuses(&db)[0].state, AutoState::Failed);
-
-        db.conn
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "UPDATE ai_credentials SET state = 'active', cooldown_until = NULL;
-                 UPDATE ai_profiles SET state = 'active', cooldown_until = NULL;",
-            )
-            .unwrap();
-        // Words instead of an answer: the title waits as well.
-        fake.mode.store(BABBLE, Ordering::SeqCst);
-        tidy_title(app.handle(), "flow-book").await;
-        assert!(!handled());
-
-        fake.mode.store(TITLE, Ordering::SeqCst);
-        calls();
-        tidy_title(app.handle(), "flow-book").await;
-        assert_eq!((title().as_str(), handled(), calls()), ("活着", true, 2));
-        tidy_title(app.handle(), "flow-book").await;
-        assert_eq!(calls(), 0, "asked once");
-    }
-
-    #[tokio::test]
-    async fn marks_around_a_whole_title_go_without_asking_a_model() {
-        let fake = Arc::new(Fake::default());
-        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
-        db.conn
-            .lock()
-            .unwrap()
-            .execute_batch("UPDATE books SET title = '《围城》', original_title = '《围城》'")
-            .unwrap();
-        queue_whole_book_inner(&db, &["flow-book".to_string()]).unwrap();
-        tidy_title(app.handle(), "flow-book").await;
-        let titles: (String, String) = db
-            .reader()
-            .query_row("SELECT title, original_title FROM books", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(titles, ("围城".to_string(), "《围城》".to_string()));
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
