@@ -14,15 +14,20 @@ The line under a book's title and author, where reading progress sits:
 | Running | small spinner + 整理中 3/5 | denominator = jobs that apply to this book and are on |
 | Waiting | dashed ring + 等待整理 | queued behind another book, or its text is still being prepared |
 | Done | ✓ 整理好了 | until the book is first opened; a book already being read goes straight back to its progress |
-| Stopped | 整理停下了 · 查看 (danger text) | a job failed, or background work is held for the reader (no balance, refused key…) |
+| Broke off | dashed ring + 稍后接着整理 | a job broke off (connection, busy service) and is tried again by itself |
+| Stopped | 整理停下了 · 查看 (danger text) | only what the reader has to put right: no balance, a refused key, no model… |
 | Anything else | unchanged | no background model, every switch off, or a book the shelf is not following |
 
-The phone's three-across shelf shortens to 「3/5」, 「等待」, 「停下了」.
+The phone's three-across shelf shortens to 「3/5」, 「等待」, 「稍后」, 「停下了」.
 The list view puts the same line at the row's right, beside the title.
 
 The line is a button of its own (the cover still opens the book). It opens
 the per-job list: title, 「后台整理 · 完成 3 项，共 5 项」, one row per job
-(好了 · 12 / 30 章 · 120 / 640 段 · 等待 · 停下了). A stopped book adds the
+(好了 · 12 / 30 章 · 120 / 640 段 · 等待 · 稍后再试 · 跳过 3 段 · 停下了). A job
+tried again to its limit goes on without the parts it could not get: the book
+is 「整理好了，跳过 3 段」 on its line (「有跳过」 when several jobs have gaps; the
+phone keeps 「整理好了」), with a quiet note and 「重试」. A book waiting for its next try
+says why, and offers 「现在再试」. A stopped book adds the
 reason (the same sentence a failed request uses) and 「去设置」 / 「重试」.
 Desktop: a popover under the line. Touch: a bottom sheet.
 
