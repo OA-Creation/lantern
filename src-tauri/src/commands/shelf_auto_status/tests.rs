@@ -918,7 +918,7 @@ mod flow {
             done: done.iter().map(|job| job.to_string()).collect(),
             ..Entry::default()
         };
-        follow(&db, "flow-book", entry(&WHOLE_BOOK_JOBS[..5]));
+        follow(&db, "flow-book", entry(&WHOLE_BOOK_JOBS[..4]));
         run_until_finished(app.handle(), "flow-book").await;
         assert_eq!(state_of(&db, SUMMARY_JOB).state, AutoState::Skipped);
         let overview = summarize::load_book_overview(&db, "flow-book").unwrap();
@@ -929,7 +929,7 @@ mod flow {
         queue_whole_book_inner(&db, &["flow-book".to_string()]).unwrap();
         run_until_finished(app.handle(), "flow-book").await;
         assert_eq!(state_of(&db, SUMMARY_JOB).state, AutoState::Done);
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "chapter and overview");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 3, "chapter, overview, aliases");
 
         // As 4.3.0 left a chapter past its limit: the opening lines, done.
         let last = book_text(&db).pop().unwrap();
@@ -1173,5 +1173,88 @@ mod flow {
         assert!(one.unwrap().is_none() && two.unwrap().is_none() && turn);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 4, "the last three, the overview");
         assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
+    }
+
+    #[tokio::test]
+    async fn one_part_of_the_aliases_failing_is_later_the_only_one_asked_for() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        index::ensure_index(&db, "flow-book").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for section in 0..3 {
+                conn.execute(
+                    "INSERT INTO book_summaries (id, book_id, scope, section_index, content, language,
+                         source_sha256, created_at, updated_at, user_edited)
+                     VALUES (?1, 'flow-book', 'section', ?1, ?2, 'en', 'x', 1, 1, 0)",
+                    params![
+                        section,
+                        format!("Chapter {}, paragraph 0. {}", section + 1, "word ".repeat(9_000))
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let run = async |mode: u8| {
+            fake.mode.store(mode, Ordering::SeqCst);
+            fake.calls.store(0, Ordering::SeqCst);
+            let secrets = app.state::<Secrets>();
+            let result =
+                aliases::complete_person_aliases(app.handle(), &db, &secrets, "flow-book").await;
+            (result.is_ok(), fake.calls.load(Ordering::SeqCst))
+        };
+        assert_eq!(run(REFUSE_CHAPTER_TWO).await, (false, 3), "the third is asked for too");
+        assert_eq!(run(ANSWER).await, (true, 1));
+        assert_eq!(run(ANSWER).await, (true, 0));
+    }
+
+    #[tokio::test]
+    async fn aliases_wait_for_summaries_that_are_to_be_tried_again() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        fake.mode.store(ANSWER, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let retry = Retry {
+            tries: 1,
+            at: crate::time::now_ms() + 60_000,
+            error: "x".to_string(),
+        };
+        let entry = Entry {
+            whole_book: true,
+            gaps_checked: true,
+            done: WHOLE_BOOK_JOBS[..4].iter().map(|job| job.to_string()).collect(),
+            retry: [(SUMMARY_JOB.to_string(), retry)].into(),
+            ..Entry::default()
+        };
+        follow(&db, "flow-book", entry);
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, aliases::JOB_ID).state, AutoState::Queued);
+        time_passes(&db);
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, SUMMARY_JOB).state, AutoState::Done);
+        assert_eq!(state_of(&db, aliases::JOB_ID).state, AutoState::Done);
+
+        // Nor are they made while the reader has something to put right first,
+        // unless the summaries came from somewhere else.
+        let stopped = || {
+            update_ledger(&db, |ledger| {
+                let entry = ledger.get_mut("flow-book").unwrap();
+                entry.done.retain(|job| job != SUMMARY_JOB && job != aliases::JOB_ID);
+                entry.failed.insert(SUMMARY_JOB.to_string(), "x".to_string());
+            })
+            .unwrap();
+        };
+        stopped();
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, aliases::JOB_ID).state, AutoState::Done);
+        stopped();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM book_summaries", [])
+            .unwrap();
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, aliases::JOB_ID).state, AutoState::Queued);
     }
 }

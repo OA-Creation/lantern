@@ -36,6 +36,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
 
+use super::chunk::estimate_tokens;
 use super::paid;
 use super::segment::is_cjk;
 use crate::ai::router::{self, AiRequestPurpose, AiRetryMode};
@@ -581,6 +582,10 @@ fn extract_json_array(text: &str) -> Option<&str> {
     (end > start).then(|| &text[start..=end])
 }
 
+fn parse_groups(text: &str) -> Option<Vec<RawAliasGroup>> {
+    serde_json::from_str(extract_json_array(text)?).ok()
+}
+
 fn book_meta(conn: &Connection, book_id: &str) -> AppResult<(String, String, Option<String>)> {
     conn.query_row(
         "SELECT title, author, language FROM books WHERE id = ?1",
@@ -591,18 +596,18 @@ fn book_meta(conn: &Connection, book_id: &str) -> AppResult<(String, String, Opt
 }
 
 /// The book's chapter-level summaries, already written by
-/// `grounding::summarize` and joined in reading order. Reused rather than
+/// `grounding::summarize`, in reading order. Reused rather than
 /// rereading the book, per the doc's explicit instruction — this pass runs
 /// once per book and a whole novel is a lot of tokens to spend finding names
 /// that a few paragraphs of summary already names.
-fn section_summaries(conn: &Connection, book_id: &str) -> AppResult<String> {
+fn section_summaries(conn: &Connection, book_id: &str) -> AppResult<Vec<String>> {
     let mut statement = conn.prepare(
         "SELECT content FROM book_summaries WHERE book_id = ?1 AND scope = 'section' ORDER BY section_index",
     )?;
     let parts = statement
         .query_map(params![book_id], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(parts.join("\n\n"))
+    Ok(parts)
 }
 
 fn build_messages(
@@ -1202,9 +1207,38 @@ fn evaluate_attempt(
 /// of silently retrying forever.
 const MAX_BUILD_ATTEMPTS: u32 = 3;
 
-/// The output cap the build call asks for. Part of what its cached reply is
-/// keyed on (`paid::input_sha256`), so it lives in one place.
-const BUILD_MAX_TOKENS: u32 = 2_000;
+/// The output ceiling of the build call: far above a list of names, only there
+/// for a model that never stops.
+const BUILD_MAX_TOKENS: u32 = 8_000;
+
+/// What cached replies are keyed on (`paid::input_sha256`): the ceiling up to
+/// 4.3.0, so that what was paid for then still counts.
+const BUILD_KEY_MAX_TOKENS: u32 = 2_000;
+
+/// How much of the summaries one call reads. Most books fit into one.
+const PART_TOKENS: usize = 12_000;
+
+/// Who asks for a build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Build {
+    /// The automatic pass runs on every index update, with the same summaries
+    /// as last time unless the book changed: what is paid for is used.
+    Automatic,
+    /// Asked for by hand for the whole book: that too, but no switch applies.
+    WholeBook,
+    /// The rebuild button: handing back the same reply would make it do
+    /// nothing.
+    Afresh,
+}
+
+impl Build {
+    fn origin(self) -> &'static str {
+        match self {
+            Self::Automatic => "auto",
+            Self::WholeBook | Self::Afresh => "user",
+        }
+    }
+}
 
 /// Shared by both callers below: the automatic trigger passes `origin =
 /// "auto"`, the reader's own rebuild button passes `origin = "user"`.
@@ -1285,10 +1319,7 @@ fn classify_reply(
     book_id: &str,
     text: &str,
 ) -> AppResult<AttemptResult> {
-    let Some(json_slice) = extract_json_array(text) else {
-        return Ok(AttemptResult::Unreadable);
-    };
-    let Ok(raw) = serde_json::from_str::<Vec<RawAliasGroup>>(json_slice) else {
+    let Some(raw) = parse_groups(text) else {
         return Ok(AttemptResult::Unreadable);
     };
     Ok(AttemptResult::Parsed(evaluate_attempt(
@@ -1296,104 +1327,232 @@ fn classify_reply(
     )?))
 }
 
-/// Returns how many model calls it took. Neither caller needs the number —
-/// both discard it — but a measurement of this pass does: "the build worked"
-/// and "the build worked on the third try" describe very different odds, and
-/// the retry budget can only be judged against the second.
-async fn run_build_pass<R: Runtime>(
+/// One part of the summaries, asked about until a reply can be used. Returns
+/// its groups and how many model calls it took.
+async fn answer_part<R: Runtime>(
     app: &AppHandle<R>,
     db: &Db,
     secrets: &Secrets,
     book_id: &str,
-    origin: &str,
-) -> AppResult<u32> {
-    let (title, author, language) = book_meta(&db.reader(), book_id)?;
-    let summaries = section_summaries(&db.reader(), book_id)?;
-    let messages = build_messages(&title, &author, language.as_deref(), &summaries);
-    let key = paid::keyer(db, paid::Kind::PersonAliases, None)
-        .map(|keyer| keyer.key(&messages, Some(BUILD_MAX_TOKENS)));
-
-    // The automatic pass runs on every index update, with the same summaries
-    // as last time unless the book changed; a reply already paid for is
-    // judged again exactly as a fresh one would be, and used if it still
-    // commits. The reader's own rebuild button always asks afresh — handing
-    // back the same reply would make it do nothing.
-    if let Some(key) = key.as_ref().filter(|_| origin == "auto") {
-        let conn = db
-            .conn
+    build: Build,
+    messages: &[ChatMessage],
+    key: Option<&paid::Key>,
+) -> AppResult<(Vec<RawAliasGroup>, u32)> {
+    let locked = || {
+        db.conn
             .lock()
-            .map_err(|error| AppError::Other(error.to_string()))?;
+            .map_err(|error| AppError::Other(error.to_string()))
+    };
+    // A reply already paid for is judged again exactly as a fresh one would
+    // be, and used if it still commits.
+    if let Some(key) = key.filter(|_| build != Build::Afresh) {
+        let conn = locked()?;
         if let Some(reply) = paid::lookup(&conn, book_id, key)? {
-            if let AttemptResult::Parsed(AttemptOutcome::Commit(rows)) =
+            if let AttemptResult::Parsed(AttemptOutcome::Commit(_)) =
                 classify_reply(&conn, db, book_id, &reply)?
             {
-                commit_auto_aliases(&conn, book_id, &rows)?;
-                return Ok(0);
+                return Ok((parse_groups(&reply).unwrap_or_default(), 0));
             }
         }
     }
-
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        let (reply, result) = attempt_build(app, db, secrets, book_id, origin, &messages).await?;
+        // The book can be removed, or the switch turned off, between calls.
+        let exists = db.reader().query_row(
+            "SELECT EXISTS (SELECT 1 FROM books WHERE id = ?1)",
+            params![book_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !exists || (build == Build::Automatic && !person_aliases_enabled(db)) {
+            return Err(AppError::Other("AI_REQUEST_CANCELLED".to_string()));
+        }
+        let (reply, result) =
+            attempt_build(app, db, secrets, book_id, build.origin(), messages).await?;
         match result {
-            // Deliberately no write at all on either failing branch — not even
-            // `clear_auto_aliases`. That call only ever runs in the `Commit`
-            // branch below, so a run that never produces a usable response
-            // leaves `book_person_aliases` exactly as it was before this call
-            // started: a prior successful build's rows, or nothing. The reader
-            // sees an error, never a table that used to have names in it and
-            // now doesn't because a retry cleared it out from under a failed
-            // attempt.
-            //
             // Which error the reader sees is decided by the *last* attempt, not
             // by whichever failure came first: it is the one whose response
             // they could ask us about.
-            AttemptResult::Unreadable => {
-                if attempt >= MAX_BUILD_ATTEMPTS {
-                    return Err(AppError::Ai("PERSON_ALIASES_AI_INVALID".to_string()));
-                }
+            AttemptResult::Unreadable if attempt >= MAX_BUILD_ATTEMPTS => {
+                return Err(AppError::Ai("PERSON_ALIASES_AI_INVALID".to_string()));
             }
-            AttemptResult::Parsed(AttemptOutcome::Unusable) => {
-                if attempt >= MAX_BUILD_ATTEMPTS {
-                    return Err(AppError::Ai("PERSON_ALIASES_AI_UNUSABLE".to_string()));
-                }
+            AttemptResult::Parsed(AttemptOutcome::Unusable) if attempt >= MAX_BUILD_ATTEMPTS => {
+                return Err(AppError::Ai("PERSON_ALIASES_AI_UNUSABLE".to_string()));
             }
-            AttemptResult::Parsed(AttemptOutcome::Commit(rows)) => {
-                let conn = db
-                    .conn
-                    .lock()
-                    .map_err(|error| AppError::Other(error.to_string()))?;
-                commit_auto_aliases(&conn, book_id, &rows)?;
-                if let Some(key) = &key {
-                    paid::store(&conn, book_id, key, &reply)?;
-                    paid::keep_only(
-                        &conn,
-                        book_id,
-                        paid::Kind::PersonAliases,
-                        std::slice::from_ref(&key.input_sha256),
-                    )?;
+            AttemptResult::Unreadable | AttemptResult::Parsed(AttemptOutcome::Unusable) => {}
+            AttemptResult::Parsed(AttemptOutcome::Commit(_)) => {
+                if let Some(key) = key {
+                    paid::store(&*locked()?, book_id, key, &reply)?;
                 }
-                return Ok(attempt);
+                return Ok((parse_groups(&reply).unwrap_or_default(), attempt));
             }
         }
     }
 }
 
-/// Replace the book's automatic aliases with one committed reply's rows.
-fn commit_auto_aliases(
+/// Returns how many model calls it took. Neither caller needs the number —
+/// both discard it — but a measurement of this pass does: "the build worked"
+/// and "the build worked on the third try" describe very different odds, and
+/// the retry budget can only be judged against the second.
+///
+/// A long book's summaries are asked about in parts. A part that fails does
+/// not take the others with it: their people are added to what is there, the
+/// error is returned, and the next run asks only for that part. Until every
+/// part is answered nothing that was there is cleared, so the reader never
+/// sees a table that used to have names in it and now doesn't.
+async fn run_build_pass<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    build: Build,
+) -> AppResult<u32> {
+    let (title, author, language) = book_meta(&db.reader(), book_id)?;
+    let parts = summary_parts(section_summaries(&db.reader(), book_id)?);
+    let keyer = paid::keyer(db, paid::Kind::PersonAliases, None);
+    let mut used = Vec::new();
+    let mut calls = 0;
+    let mut groups = Vec::new();
+    let mut left: Option<AppError> = None;
+    for part in &parts {
+        let messages = build_messages(&title, &author, language.as_deref(), part);
+        let key = keyer
+            .as_ref()
+            .map(|keyer| keyer.key(&messages, Some(BUILD_KEY_MAX_TOKENS)));
+        used.extend(key.iter().map(|key| key.input_sha256.clone()));
+        match answer_part(app, db, secrets, book_id, build, &messages, key.as_ref()).await {
+            Ok((found, took)) => {
+                calls += took;
+                groups.push(found);
+            }
+            Err(error) => {
+                let stop = router::stops_batch(&error)
+                    || router::route_failure_kind(&error) == Some("network")
+                    || error.to_string().contains("AI_REQUEST_CANCELLED");
+                // A refusal is final; it does not hide a failure that another
+                // try can mend.
+                if left.is_none() || stop || !router::is_about_this_request(&error) {
+                    left = Some(error);
+                }
+                if stop {
+                    break;
+                }
+            }
+        }
+    }
+    let groups = merge_groups(groups);
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    let rows = match evaluate_attempt(&conn, db, book_id, &groups)? {
+        AttemptOutcome::Commit(rows) => rows,
+        AttemptOutcome::Unusable => Vec::new(),
+    };
+    if let Some(error) = left {
+        add_auto_aliases(&conn, book_id, &rows)?;
+        return Err(error);
+    }
+    clear_auto_aliases(&conn, book_id)?;
+    add_auto_aliases(&conn, book_id, &rows)?;
+    if !used.is_empty() {
+        paid::keep_only(&conn, book_id, paid::Kind::PersonAliases, &used)?;
+    }
+    Ok(calls)
+}
+
+/// The summaries joined into parts of about `PART_TOKENS`. A book without
+/// summaries is one empty part.
+fn summary_parts(summaries: Vec<String>) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut used = 0;
+    for summary in summaries {
+        let tokens = estimate_tokens(&summary);
+        if used > 0 && used + tokens > PART_TOKENS {
+            parts.push(String::new());
+            used = 0;
+        }
+        let part = parts.last_mut().expect("never empty");
+        if used > 0 {
+            part.push_str("\n\n");
+        }
+        part.push_str(&summary);
+        used += tokens.max(1);
+    }
+    parts
+}
+
+/// The same person named in several parts, made one: groups whose canonical is
+/// the same, or is among the other's aliases ("Elizabeth" in one part,
+/// "Elizabeth Bennet" with alias "Elizabeth" in the next). Left apart, every
+/// shared nickname would look like it stood for two people. Two groups of one
+/// reply are two people, and nothing joins them.
+fn merge_groups(parts: Vec<Vec<RawAliasGroup>>) -> Vec<RawAliasGroup> {
+    let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+    let names = |group: &RawAliasGroup, name: &str| {
+        same(&group.canonical, name) || group.aliases.iter().any(|alias| same(alias, name))
+    };
+    // Each with the parts it was named in.
+    let mut merged: Vec<(HashSet<usize>, RawAliasGroup)> = Vec::new();
+    for (part, groups) in parts.into_iter().enumerate() {
+        for group in groups {
+            let of_others = |known: &&(HashSet<usize>, RawAliasGroup)| !known.0.contains(&part);
+            let mut found: Vec<usize> = (0..merged.len())
+                .filter(|index| {
+                    let known = &merged[*index];
+                    of_others(&known)
+                        && (names(&known.1, &group.canonical) || names(&group, &known.1.canonical))
+                })
+                .collect();
+            let named_in: usize = found.iter().map(|index| merged[*index].0.len()).sum();
+            let parts: HashSet<_> = found.iter().flat_map(|index| &merged[*index].0).collect();
+            if parts.len() < named_in {
+                // It touches several people one reply told apart: it is the one
+                // of the same name, if any.
+                found.retain(|index| same(&merged[*index].1.canonical, &group.canonical));
+                found.truncate(1);
+            }
+            let Some((&first, others)) = found.split_first() else {
+                merged.push((HashSet::from([part]), group));
+                continue;
+            };
+            let mut joining = vec![(HashSet::from([part]), group)];
+            for &index in others.iter().rev() {
+                joining.push(merged.remove(index));
+            }
+            let (parts, known) = &mut merged[first];
+            for (more, group) in joining {
+                parts.extend(more);
+                // The fuller name stands for the person: "Rose" alone is also a
+                // word, and would be turned down with everyone called so.
+                let words = |name: &str| name.split_whitespace().count();
+                let mut canonical = group.canonical;
+                if words(&canonical) > words(&known.canonical) {
+                    known.aliases.retain(|alias| !same(alias, &canonical));
+                    std::mem::swap(&mut canonical, &mut known.canonical);
+                }
+                for name in std::iter::once(canonical).chain(group.aliases) {
+                    if !names(known, &name) {
+                        known.aliases.push(name);
+                    }
+                }
+            }
+        }
+    }
+    merged.into_iter().map(|(_, group)| group).collect()
+}
+
+/// Add rows to the book's automatic aliases.
+fn add_auto_aliases(
     conn: &Connection,
     book_id: &str,
     rows: &[(String, String, i64)],
 ) -> AppResult<()> {
-    clear_auto_aliases(conn, book_id)?;
     let now = crate::time::now_ms();
     for (canonical, alias, mentions) in rows {
         let id = uuid::Uuid::new_v4().to_string();
-        // DO NOTHING, not DO UPDATE: the only way this can conflict, right
-        // after `clear_auto_aliases` wiped every prior `'auto'` row, is a
-        // `'user'` row already sitting on this exact (alias, canonical) pair —
+        // DO NOTHING, not DO UPDATE: besides a row that says the same, this
+        // can conflict with a `'user'` row already sitting on this exact (alias, canonical) pair —
         // and a reader's own correction must never be overwritten by a fresh
         // guess that happens to land on the same words.
         //
@@ -1475,7 +1634,7 @@ pub async fn ensure_person_aliases<R: Runtime>(
     let Some(_guard) = RunGuard::claim(book_id) else {
         return Ok(());
     };
-    run_build_pass(app, db, secrets, book_id, "auto")
+    run_build_pass(app, db, secrets, book_id, Build::Automatic)
         .await
         .map(|_| ())
 }
@@ -1497,7 +1656,22 @@ pub async fn build_person_aliases<R: Runtime>(
             "PERSON_ALIASES_ALREADY_RUNNING".to_string(),
         ));
     };
-    run_build_pass(app, db, secrets, book_id, "user")
+    run_build_pass(app, db, secrets, book_id, Build::Afresh)
+        .await
+        .map(|_| ())
+}
+
+/// For 「整理整本书」: whatever the switch says, and with what is paid for.
+pub async fn complete_person_aliases<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+) -> AppResult<()> {
+    let Some(_guard) = RunGuard::claim(book_id) else {
+        return Err(AppError::Other("AI_STILL_BUSY".to_string()));
+    };
+    run_build_pass(app, db, secrets, book_id, Build::WholeBook)
         .await
         .map(|_| ())
 }
@@ -2498,6 +2672,58 @@ mod tests {
             )
             .unwrap();
         (directory, db)
+    }
+
+    #[test]
+    fn summaries_are_cut_into_parts_without_losing_any() {
+        assert_eq!(summary_parts(Vec::new()), [""]);
+        let short = vec!["One.".to_string(), "Two.".to_string()];
+        assert_eq!(summary_parts(short), ["One.\n\nTwo."]);
+        let long: Vec<_> = (0..500).map(|n| format!("<{n}> {}", "word ".repeat(200))).collect();
+        let parts = summary_parts(long);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|part| estimate_tokens(part) < PART_TOKENS + 1_000));
+        let all = parts.concat();
+        assert!((0..500).all(|n| all.contains(&format!("<{n}>"))));
+    }
+
+    #[test]
+    fn one_person_named_in_two_parts_stays_one() {
+        let group = |canonical: &str, aliases: &[&str]| RawAliasGroup {
+            canonical: canonical.to_string(),
+            aliases: aliases.iter().map(|alias| alias.to_string()).collect(),
+        };
+        let merged = merge_groups(vec![
+            vec![group("Elizabeth", &["Lizzy"]), group("Darcy", &["Mr. Darcy"])],
+            vec![group("Elizabeth Bennet", &["elizabeth", "Eliza"])],
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].canonical, "Elizabeth Bennet");
+        assert_eq!(merged[0].aliases, ["Lizzy", "Elizabeth", "Eliza"]);
+
+        // Known by two names from two parts, until a third joins them.
+        let merged = merge_groups(vec![
+            vec![group("Lizzy", &[])],
+            vec![group("Elizabeth", &[])],
+            vec![group("Elizabeth Bennet", &["Lizzy", "Elizabeth"])],
+        ]);
+        assert_eq!(merged.len(), 1);
+
+        // The same, with one of the two already under the full name.
+        let merged = merge_groups(vec![
+            vec![group("Lizzy", &["Eliza"])],
+            vec![group("Elizabeth Bennet", &[])],
+            vec![group("Elizabeth Bennet", &["Lizzy", "Eliza"])],
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].canonical, "Elizabeth Bennet");
+
+        // Two people one reply tells apart stay two.
+        let two = vec![
+            group("Catherine", &[]),
+            group("Catherine Linton", &["Catherine"]),
+        ];
+        assert_eq!(merge_groups(vec![two]).len(), 2);
     }
 
     /// Inserts a `kind = 'name'` row (the column's own default) — every
@@ -4795,7 +5021,7 @@ mod live_tests {
                     snapshot(&conn, &lab.book_id)
                 };
                 let verdict =
-                    match run_build_pass(handle, &lab.db, &lab.secrets, &lab.book_id, "user").await
+                    match run_build_pass(handle, &lab.db, &lab.secrets, &lab.book_id, Build::Afresh).await
                     {
                         Ok(attempts) => {
                             let rows = {
