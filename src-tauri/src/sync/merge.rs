@@ -2681,6 +2681,13 @@ fn cascade_delete_custom_font(tx: &Transaction, id: &str, ts: i64) -> AppResult<
          WHERE key = 'font_family' AND value = ?1",
         params![id, ts],
     )?;
+    // The Chinese font is local-only (no event of its own), so this is the
+    // only way a peer's delete reaches it.
+    tx.execute_cached(
+        "UPDATE settings SET value = 'system', updated_at = MAX(updated_at, ?2)
+         WHERE key = 'cjk_font_family' AND value = ?1",
+        params![id, ts],
+    )?;
     tx.execute_cached(
         "UPDATE book_settings SET value = 'system', updated_at = MAX(updated_at, ?2)
          WHERE key = 'font' AND value = ?1",
@@ -6693,7 +6700,7 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO settings (key, value) VALUES ('font_family', ?1)",
+            "INSERT INTO settings (key, value) VALUES ('font_family', ?1), ('cjk_font_family', ?1)",
             params![FONT_ID],
         )
         .unwrap();
@@ -6723,6 +6730,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(global, "system");
+        let cjk: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'cjk_font_family'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cjk, "system", "the Chinese font falls back like the Latin one");
         let per_book: String = conn
             .query_row(
                 "SELECT value FROM book_settings WHERE book_id = 'b1' AND key = 'font'",
