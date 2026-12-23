@@ -17,6 +17,21 @@ interface SavedPosition {
 let nextSequence = 0;
 const newestPosition = new Map<string, number>();
 const bookWrites = new Map<string, Promise<boolean>>();
+// Every position this device opened at, queued or saved, per book, across
+// reader sessions (A → B → A can land an older session's write after the new
+// one opened), so a stored position this device wrote is never mistaken for
+// another device's. Bounded: the oldest are forgotten first.
+const OWN_POSITIONS_PER_BOOK = 256;
+const ownPositions = new Map<string, Set<string>>();
+function rememberOwn(bookId: string, cfi: string): void {
+  let seen = ownPositions.get(bookId);
+  if (!seen) ownPositions.set(bookId, seen = new Set());
+  seen.delete(cfi);
+  seen.add(cfi);
+  if (seen.size > OWN_POSITIONS_PER_BOOK) seen.delete(seen.values().next().value as string);
+}
+/** Page turns after the notice that count as answering "stay here". */
+export const HOLD_TURNS_AS_STAY = 2;
 
 export class ReadingProgressWriter {
   private pending: Position | null = null;
@@ -32,7 +47,7 @@ export class ReadingProgressWriter {
    * other device's newer progress (a page turn carries a newer clock and
    * would win last-writer-wins everywhere).
    */
-  private holds = new Map<string, number>();
+  private holds = new Map<string, { floor: number; turns: number; last: string }>();
   private holdReleased: ((bookId: string) => void) | null = null;
 
   /**
@@ -57,6 +72,7 @@ export class ReadingProgressWriter {
    * emit a new `update_reading_progress` write and refresh LWW `updated_at`.
    */
   setBaseline(bookId: string, progress: number, cfi: string): void {
+    rememberOwn(bookId, cfi);
     const latestSeq = newestPosition.get(bookId) ?? 0;
     this.lastSaved.set(bookId, { progress, cfi, sequence: latestSeq });
     if (
@@ -71,24 +87,38 @@ export class ReadingProgressWriter {
     }
   }
 
-  /** Whether `cfi` is a position this writer loaded, queued or saved. */
+  /** Whether `cfi` is a position this device opened at, queued or saved. */
   knows(bookId: string, cfi: string): boolean {
-    return this.lastSaved.get(bookId)?.cfi === cfi
-      || (this.pending?.bookId === bookId && this.pending.cfi === cfi)
-      || (this.inFlightPosition?.bookId === bookId && this.inFlightPosition.cfi === cfi);
+    return ownPositions.get(bookId)?.has(cfi) ?? false;
   }
 
-  /** Write nothing for `bookId` below `floor` until `releaseHold`. */
-  holdBelow(bookId: string, floor: number): void {
-    this.holds.set(bookId, floor);
-    if (this.pending?.bookId === bookId && this.pending.progress < floor) this.clearTimer();
+  /** Whether a save of `bookId` is on its way to the library right now. */
+  isWriting(bookId: string): boolean {
+    return this.inFlightPosition?.bookId === bookId;
+  }
+
+  /**
+   * Write nothing for `bookId` at or below `floor` until `releaseHold`, the
+   * reader reads past it, or turns `HOLD_TURNS_AS_STAY` pages without
+   * answering (reading on here is staying here: their own reading is never
+   * dropped).
+   */
+  holdBelow(bookId: string, floor: number, currentCfi: string): void {
+    const held = this.holds.get(bookId);
+    this.holds.set(bookId, held ? { ...held, floor } : { floor, turns: 0, last: currentCfi });
+    if (this.pending?.bookId === bookId) this.clearTimer();
   }
 
   isHeld(bookId: string): boolean {
     return this.holds.has(bookId);
   }
 
-  /** Called when reading on past the floor lifts a hold by itself. */
+  private lift(bookId: string): void {
+    this.holds.delete(bookId);
+    this.holdReleased?.(bookId);
+  }
+
+  /** Called when reading on lifts a hold by itself. */
   onHoldReleased(listener: ((bookId: string) => void) | null): void {
     this.holdReleased = listener;
   }
@@ -147,11 +177,9 @@ export class ReadingProgressWriter {
    */
   queue(bookId: string, progress: number, cfi: string): void {
     const latestSeq = newestPosition.get(bookId) ?? 0;
-    const floor = this.holds.get(bookId);
-    if (floor !== undefined && progress >= floor) {
-      this.holds.delete(bookId);
-      this.holdReleased?.(bookId);
-    }
+    rememberOwn(bookId, cfi);
+    const hold = this.holds.get(bookId);
+    if (hold && progress > hold.floor) this.lift(bookId);
 
     if (
       this.pending
@@ -211,8 +239,18 @@ export class ReadingProgressWriter {
     }
     const pending = this.pending;
     if (!pending) return true;
-    // Held: keep it, so answering "stay here" can still write it.
-    if (this.holds.has(pending.bookId)) return true;
+    const hold = this.holds.get(pending.bookId);
+    if (hold) {
+      // A page is counted when it settles here (the save timer), not per
+      // relocate: one turn into a new chapter relocates twice.
+      if (pending.cfi !== hold.last) {
+        hold.turns += 1;
+        hold.last = pending.cfi;
+      }
+      // Held: keep it, so answering "stay here" can still write it.
+      if (hold.turns < HOLD_TURNS_AS_STAY) return true;
+      this.lift(pending.bookId);
+    }
     this.pending = null;
     this.inFlightPosition = pending;
     this.inFlight = this.write(pending, bookWrites.get(pending.bookId));

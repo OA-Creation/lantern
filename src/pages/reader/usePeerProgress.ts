@@ -13,6 +13,8 @@ interface Options {
   openedCfi: string | null | undefined;
   /** Where the reader is now; null until the book has laid out. */
   currentPosition: () => ReaderPosition | null;
+  /** The book has laid out: a tick that landed before this is checked now. */
+  ready: boolean;
   /** Go to a location, keeping a way back. */
   navigate: (cfi: string) => void;
 }
@@ -29,7 +31,7 @@ interface Options {
  * jump there, and nothing behind it is written until they answer or read past
  * it. Never jumps by itself: the page under the reader's eyes stays put.
  */
-export function usePeerProgress({ bookId, writer, openedCfi, currentPosition, navigate }: Options) {
+export function usePeerProgress({ bookId, writer, openedCfi, currentPosition, ready, navigate }: Options) {
   // Keyed by book, so a notice never outlives the book it was about.
   const [offer, setOffer] = useState<{ bookId: string; position: PeerPosition } | null>(null);
   const peer = offer && offer.bookId === bookId ? offer.position : null;
@@ -39,6 +41,8 @@ export function usePeerProgress({ bookId, writer, openedCfi, currentPosition, na
     openedRef.current = openedCfi ?? null;
     positionRef.current = currentPosition;
   });
+
+  const checkRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!bookId) return;
@@ -56,12 +60,12 @@ export function usePeerProgress({ bookId, writer, openedCfi, currentPosition, na
           current,
           (cfi) => cfi === openedRef.current || writer.knows(bookId, cfi),
         );
-        if (ahead) {
-          writer.holdBelow(bookId, ahead.progress);
+        if (ahead && current.cfi) {
+          writer.holdBelow(bookId, ahead.progress, current.cfi);
           setPeer(ahead);
         } else if (writer.isHeld(bookId)) {
           // The other device went back behind this page: nothing left to offer.
-          writer.releaseHold(bookId, true);
+          writer.releaseHold(bookId, true, current.cfi ? { progress: current.progress, cfi: current.cfi } : undefined);
           setPeer(null);
         }
       }, () => {});
@@ -69,9 +73,14 @@ export function usePeerProgress({ bookId, writer, openedCfi, currentPosition, na
     writer.onHoldReleased((released) => {
       if (released === bookId) setPeer(null);
     });
+    checkRef.current = check;
+    // A tick between reading the book and this listener taking effect would
+    // otherwise go unseen: check once it is listening.
     const unlisten = listen("sync-applied", check);
+    unlisten.then(() => { if (!cancelled) check(); }, () => {});
     return () => {
       cancelled = true;
+      checkRef.current = null;
       writer.onHoldReleased(null);
       // Leaving with the question open keeps the other device's position.
       writer.releaseHold(bookId, false);
@@ -79,10 +88,19 @@ export function usePeerProgress({ bookId, writer, openedCfi, currentPosition, na
     };
   }, [bookId, writer]);
 
+  // A tick that landed while the book was still laying out found no page to
+  // compare with; check again as soon as there is one.
+  useEffect(() => {
+    if (ready) checkRef.current?.();
+  }, [bookId, ready]);
+
   const jump = useCallback(() => {
     if (!bookId || !peer) return;
+    // An older save still on its way would land after the other device's
+    // position; without a baseline the arrival is written again over it.
+    const writing = writer.isWriting(bookId);
     writer.releaseHold(bookId, false);
-    writer.setBaseline(bookId, peer.progress, peer.cfi);
+    if (!writing) writer.setBaseline(bookId, peer.progress, peer.cfi);
     setOffer(null);
     navigate(peer.cfi);
   }, [bookId, navigate, peer, writer]);

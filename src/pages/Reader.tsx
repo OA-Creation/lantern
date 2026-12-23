@@ -1238,6 +1238,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     writer: progressWriter,
     openedCfi: book && book.id === bookId ? book.current_cfi : undefined,
     currentPosition: readerPosition,
+    ready: bookReady,
     navigate: navigateToCfi,
   });
 

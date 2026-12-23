@@ -60,12 +60,17 @@ function writerHost() {
       clearTimeout(id: number) { timers.delete(id); },
     },
   });
-  return { writer: new module.exports.ReadingProgressWriter(), writes };
+  return {
+    writer: new module.exports.ReadingProgressWriter(),
+    another: () => new module.exports.ReadingProgressWriter(),
+    writes,
+    host,
+  };
 }
 
 test("a held book writes nothing behind the other device's position, even on exit", async () => {
   const { writer, writes } = writerHost();
-  writer.holdBelow("b1", 60);
+  writer.holdBelow("b1", 60, "c20");
   writer.queue("b1", 21, "c21");
   assert.equal(await writer.flush(), true);
   assert.deepEqual(writes, []);
@@ -80,7 +85,7 @@ test("reading past the other device's position lifts the hold and saves", async 
   const { writer, writes } = writerHost();
   const released: string[] = [];
   writer.onHoldReleased((bookId) => released.push(bookId));
-  writer.holdBelow("b1", 60);
+  writer.holdBelow("b1", 60, "c20");
   writer.queue("b1", 21, "c21");
   writer.queue("b1", 61, "c61");
   assert.deepEqual(released, ["b1"]);
@@ -93,7 +98,7 @@ test("staying here saves this page, even one already saved before", async () => 
   const { writer, writes } = writerHost();
   writer.queue("b1", 20, "c20");
   await writer.flush();
-  writer.holdBelow("b1", 60);
+  writer.holdBelow("b1", 60, "c20");
   writer.releaseHold("b1", true, { progress: 20, cfi: "c20" });
   await writer.flush();
   assert.deepEqual(writes, [["b1", 20, "c20"], ["b1", 20, "c20"]]);
@@ -101,18 +106,68 @@ test("staying here saves this page, even one already saved before", async () => 
 
 test("other books are not held", async () => {
   const { writer, writes } = writerHost();
-  writer.holdBelow("b1", 60);
+  writer.holdBelow("b1", 60, "c20");
   writer.queue("b2", 5, "x5");
   await writer.flush();
   assert.deepEqual(writes, [["b2", 5, "x5"]]);
 });
 
-test("knows the positions it queued or saved", async () => {
-  const { writer } = writerHost();
-  writer.queue("b1", 20, "c20");
-  assert.equal(writer.knows("b1", "c20"), true);
+test("knows every position this device queued, saved or opened at, across sessions", async () => {
+  const { writer, another } = writerHost();
+  writer.queue("b1", 40, "c40");
   await writer.flush();
-  assert.equal(writer.knows("b1", "c20"), true);
+  // Jumping back from the contents: the 40 % saved earlier is still this
+  // device's own, not another device's.
+  writer.queue("b1", 10, "c10");
+  assert.equal(writer.knows("b1", "c40"), true);
+  assert.equal(writer.knows("b1", "c10"), true);
+  // A → B → A: a new session for the same book knows the old session's saves.
+  const next = another();
+  assert.equal(next.knows("b1", "c40"), true);
+  next.setBaseline("b1", 12, "c12");
+  assert.equal(writer.knows("b1", "c12"), true);
   assert.equal(writer.knows("b1", "c60"), false);
-  assert.equal(writer.knows("b2", "c20"), false);
+  assert.equal(writer.knows("b2", "c40"), false);
+});
+
+test("reading on without answering counts as staying here after two settled pages", async () => {
+  const { writer, writes } = writerHost();
+  const released: string[] = [];
+  writer.onHoldReleased((bookId) => released.push(bookId));
+  writer.holdBelow("b1", 60, "c20");
+  writer.queue("b1", 20, "c20"); // the same page again: not a turn
+  await writer.flush();
+  // One turn into a new chapter relocates twice; it is still one page.
+  writer.queue("b1", 21, "c21-section");
+  writer.queue("b1", 21, "c21");
+  await writer.flush();
+  assert.deepEqual(writes, []);
+  assert.equal(writer.isHeld("b1"), true);
+  writer.queue("b1", 22, "c22");
+  await writer.flush();
+  assert.deepEqual(released, ["b1"]);
+  assert.deepEqual(writes, [["b1", 22, "c22"]]);
+});
+
+test("the same percent as the other device is not reading past it", async () => {
+  const { writer, writes } = writerHost();
+  writer.holdBelow("b1", 60, "c59");
+  writer.queue("b1", 60, "c60a");
+  await writer.flush();
+  assert.deepEqual(writes, []);
+  assert.equal(writer.isHeld("b1"), true);
+});
+
+test("says when a save of the book is on its way", async () => {
+  const { writer, host } = writerHost();
+  let finish!: () => void;
+  host.write = () => new Promise((resolve) => { finish = () => resolve(false); });
+  writer.queue("b1", 20, "c20");
+  const flushing = writer.flush();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(writer.isWriting("b1"), true);
+  assert.equal(writer.isWriting("b2"), false);
+  finish();
+  await flushing;
+  assert.equal(writer.isWriting("b1"), false);
 });
