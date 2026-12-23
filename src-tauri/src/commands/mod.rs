@@ -8,6 +8,7 @@ pub mod auto_highlights;
 mod book_cost_measure;
 pub mod book_difficulty;
 pub mod book_difficulty_backfill;
+pub mod book_title;
 pub mod bookmarks;
 pub mod books;
 pub mod chats;
