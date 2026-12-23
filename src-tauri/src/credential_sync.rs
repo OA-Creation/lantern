@@ -1586,6 +1586,21 @@ pub fn ai_config_sync_set_enabled(
     db: tauri::State<'_, Db>,
     secrets: tauri::State<'_, Secrets>,
 ) -> AppResult<()> {
+    set_enabled(&db, secrets.inner().clone(), enabled).map(drop)
+}
+
+/// Write the switch, then forget what was synced on a thread of its own.
+///
+/// Forgetting waits for [`RUN_LOCK`], which a pass holds through the whole
+/// Keychain and drive round (a drive request may take minutes to time out).
+/// This command runs on the main thread, so waiting here froze the window
+/// for as long as the pass took. The order is kept: the forget still lands
+/// after the running pass and before the pass the nudge asks for.
+fn set_enabled(
+    db: &Db,
+    secrets: Secrets,
+    enabled: bool,
+) -> AppResult<std::thread::JoinHandle<()>> {
     db.conn
         .lock()
         .map_err(|e| AppError::Other(e.to_string()))?
@@ -1594,16 +1609,25 @@ pub fn ai_config_sync_set_enabled(
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![ENABLED_SETTING, if enabled { "true" } else { "false" }],
         )?;
-    // Turning it back on later is then a fresh join: nothing is deleted,
-    // and where both sides have a version the later edit wins.
-    let _guard = RUN_LOCK
-        .lock()
-        .map_err(|e| AppError::Other(e.to_string()))?;
-    forget_synced(&secrets, None)?;
-    if enabled {
-        nudge();
-    }
-    Ok(())
+    std::thread::Builder::new()
+        .name("ai-config-sync-switch".into())
+        .spawn(move || {
+            // Turning it back on later is then a fresh join: nothing is
+            // deleted, and where both sides have a version the later edit
+            // wins.
+            let Ok(_guard) = RUN_LOCK.lock() else {
+                log::warn!("credential sync: run lock poisoned; switch not applied");
+                return;
+            };
+            if let Err(error) = forget_synced(&secrets, None) {
+                log::warn!("credential sync: could not reset after the switch: {error}");
+                return;
+            }
+            if enabled {
+                nudge();
+            }
+        })
+        .map_err(|e| AppError::Other(e.to_string()))
 }
 
 #[tauri::command]

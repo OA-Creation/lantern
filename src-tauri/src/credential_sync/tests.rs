@@ -1476,3 +1476,30 @@ fn mimo_key_and_consent_never_enter_credential_records() {
     let after = read_local(&device.db, &device.secrets).unwrap().records;
     assert_eq!(serde_json::to_vec(&before).unwrap(), serde_json::to_vec(&after).unwrap());
 }
+
+#[test]
+fn the_switch_returns_while_a_pass_holds_the_run_lock() {
+    let store = FakeStore::default();
+    let mac = Device::new();
+    mac.add_profile("Gateway", "sk-test-1111");
+    mac.sync(&store);
+    let synced = |device: &Device| synced_view(&device.secrets, "fake").unwrap().len();
+    assert!(synced(&mac) > 0, "the pass left bookkeeping to forget");
+
+    // A pass in progress: Keychain and drive rounds hold this for as long as
+    // they take, a drive request up to minutes.
+    let pass = RUN_LOCK.lock().unwrap();
+    let started = std::time::Instant::now();
+    let forget = set_enabled(&mac.db, mac.secrets.clone(), false).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "the main-thread command waited for the pass"
+    );
+    assert!(!is_enabled(&mac.db), "the switch itself is written at once");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(synced(&mac) > 0, "nothing is forgotten under a running pass");
+
+    drop(pass);
+    forget.join().unwrap();
+    assert_eq!(synced(&mac), 0, "forgotten once the pass let go");
+}
