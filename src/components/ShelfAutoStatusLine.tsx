@@ -10,7 +10,9 @@ import { Presence, presencePortal } from "./presence";
 import { openSettings } from "./settings-open";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import {
+  formatShelfAutoDoneLine,
   formatShelfCardProgress,
+  skippedPartsOf,
   type ShelfAutoItem,
   type ShelfAutoView,
 } from "../hooks/useShelfAutoStatus";
@@ -27,7 +29,7 @@ function WaitRing() {
 
 /**
  * The line under a book's title while background work gets it ready: 整理中
- * 3/5 · 等待整理 · 整理好了 · 整理停下了 · 查看. A button of its own (the
+ * 3/5 · 等待整理 · 稍后接着整理 · 整理好了 · 整理停下了 · 查看. A button of its own (the
  * cover still opens the book) that opens the per-job list.
  *
  * `compact` is the phone's three-across shelf, where 「整理中 3/5」 becomes
@@ -50,6 +52,7 @@ export default function ShelfAutoStatusLine({
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const runningLine = view.state === "running" ? formatShelfCardProgress(view, t, i18n.language, compact) : null;
+  const spokenLine = runningLine ?? (view.state === "done" ? formatShelfAutoDoneLine(view, t) : t(`shelfAuto.state.${view.state}`));
 
   let content: React.ReactNode;
   if (view.state === "running") {
@@ -61,18 +64,18 @@ export default function ShelfAutoStatusLine({
         </span>
       </>
     );
-  } else if (view.state === "queued") {
+  } else if (view.state === "queued" || view.state === "retrying") {
     content = (
       <>
         <WaitRing />
-        <span className="truncate">{compact ? t("shelfAuto.queuedShort") : t("shelfAuto.queued")}</span>
+        <span className="truncate">{t(`shelfAuto.${view.state}${compact ? "Short" : ""}`)}</span>
       </>
     );
   } else if (view.state === "done") {
     content = (
       <span className="flex min-w-0 items-center gap-1 text-success-text">
         <Check size={12} className="shrink-0" />
-        <span className="truncate">{t("shelfAuto.done")}</span>
+        <span className="truncate tabular-nums">{formatShelfAutoDoneLine(view, t, compact)}</span>
       </span>
     );
   } else {
@@ -96,7 +99,7 @@ export default function ShelfAutoStatusLine({
         type="button"
         data-shelf-auto={view.state}
         aria-haspopup="dialog"
-        aria-label={`${t("shelfAuto.heading")}: ${runningLine ?? t(`shelfAuto.state.${view.state}`)}`}
+        aria-label={`${t("shelfAuto.heading")}: ${spokenLine}`}
         onClick={(event) => {
           event.stopPropagation();
           setAnchor(event.currentTarget.getBoundingClientRect());
@@ -128,6 +131,10 @@ export default function ShelfAutoStatusLine({
 function itemValue(item: ShelfAutoItem, t: (key: string, values?: Record<string, unknown>) => string) {
   if (item.state === "done") return <span className="text-success-text">{t("shelfAuto.item.done")}</span>;
   if (item.state === "failed") return <span className="text-danger-text">{t("shelfAuto.item.stopped")}</span>;
+  if (item.state === "retrying") return <span>{t("shelfAuto.item.retrying")}</span>;
+  if (item.state === "skipped") {
+    return <span className="tabular-nums">{skippedPartsOf(item, t) ?? t("shelfAuto.item.skipped")}</span>;
+  }
   if (item.total) {
     const key = item.job === "grounding_context" ? "shelfAuto.item.passages" : "shelfAuto.item.chapters";
     return <span className="tabular-nums">{t(key, { done: item.done ?? 0, total: item.total })}</span>;
@@ -159,7 +166,8 @@ function ShelfAutoDetails({
   const { t } = useTranslation();
   const coarse = useCoarsePointer();
   const total = view.items.length;
-  const stoppedOn = view.items.find((item) => item.state === "failed" && item.error);
+  const stoppedOn = view.items.find((item) => item.state === view.state && item.error);
+  const skipped = view.items.some((item) => item.state === "skipped");
   const reason = view.hold
     ? aiFailureSentence({ kind: view.hold.kind as never, code: null, services: [view.hold] }, t)
     : stoppedOn
@@ -179,6 +187,27 @@ function ShelfAutoDetails({
           </li>
         ))}
       </ul>
+      {view.state === "retrying" && (
+        <>
+          {reason && <p className="mt-2 text-caption text-text-secondary">{reason}</p>}
+          <p className="mt-1 text-caption text-text-secondary">{t("shelfAuto.retryingNote")}</p>
+          <div className="mt-3 flex justify-end">
+            <Button variant="secondary" size="sm" onClick={onRetry}>
+              {t("shelfAuto.retryNow")}
+            </Button>
+          </div>
+        </>
+      )}
+      {view.state === "done" && skipped && (
+        <>
+          <p className="mt-2 text-caption text-text-secondary">{t("shelfAuto.skippedNote")}</p>
+          <div className="mt-3 flex justify-end">
+            <Button variant="secondary" size="sm" onClick={onRetry}>
+              {t("common.retry")}
+            </Button>
+          </div>
+        </>
+      )}
       {view.state === "failed" && (
         <>
           {reason && <p className="mt-2 text-caption text-danger-text">{reason}</p>}

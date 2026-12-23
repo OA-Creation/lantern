@@ -8,7 +8,7 @@ import type { AiServiceFailure } from "../utils/aiFailure.ts";
 import { afterBookReturnMorph, isBookReturnMorphActive } from "../utils/book-return-morph.ts";
 
 /** Mirrors the backend's `AutoState` (`commands/shelf_auto_status.rs`). */
-export type ShelfAutoState = "queued" | "running" | "done" | "failed";
+export type ShelfAutoState = "queued" | "running" | "retrying" | "done" | "skipped" | "failed";
 
 /** Mirrors `AutoItem`: one job for one book. */
 export interface ShelfAutoItem {
@@ -17,7 +17,7 @@ export interface ShelfAutoItem {
   /** Units finished and in all: chunks for the passage locators, chapters for a reading aid. */
   done?: number;
   total?: number;
-  /** The error a stopped job stopped on, as the backend wrote it. */
+  /** What stopped the job, broke it off, or kept its skipped parts from it, as the backend wrote it. */
   error?: string;
 }
 
@@ -141,6 +141,26 @@ export function formatShelfAutoRunningLine(
   return compact
     ? t("shelfAuto.countOnly", { done: view.finished, total })
     : t("shelfAuto.running", { done: view.finished, total });
+}
+
+/** 「跳过 12 段」, or `null` for a skipped job that has no parts to count. */
+export function skippedPartsOf(item: ShelfAutoItem, t: Translator): string | null {
+  const count = (item.total ?? 0) - (item.done ?? 0);
+  if (item.state !== "skipped" || count <= 0) return null;
+  if (item.job === "grounding_context") return t("shelfAuto.item.skippedPassages", { count });
+  return CHAPTER_JOBS.has(item.job) ? t("shelfAuto.item.skippedChapters", { count }) : null;
+}
+
+/**
+ * The line of a finished book: 「整理好了」, and what it goes without when that
+ * is one count. Passages and chapters do not add up, so two jobs with gaps
+ * say only that some parts were skipped.
+ */
+export function formatShelfAutoDoneLine(view: ShelfAutoView, t: Translator, compact = false): string {
+  const skipped = view.items.filter((item) => item.state === "skipped");
+  if (compact || skipped.length === 0) return t("shelfAuto.done");
+  const what = skipped.length === 1 ? skippedPartsOf(skipped[0], t) : null;
+  return what ? t("shelfAuto.doneSkipped", { what }) : t("shelfAuto.doneSkippedMixed");
 }
 
 /** Whether the shelf line should be drawn for this book at all. */
@@ -301,7 +321,7 @@ export function useShelfAutoStatus(): {
     }
     if (!wasHeld.current) return;
     wasHeld.current = false;
-    const stopped = [...rowsRef.current.values()].filter((row) => row.state === "failed").map((row) => row.bookId);
+    const stopped = [...rowsRef.current.values()].filter((row) => row.state === "failed" || row.state === "retrying").map((row) => row.bookId);
     if (stopped.length > 0) retryShelfAutoStatus(stopped).catch(() => {});
   }, [hold]);
 

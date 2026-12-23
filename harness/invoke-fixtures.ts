@@ -1789,7 +1789,9 @@ export const FIXTURES: Record<string, Fixture> = {
   ],
   // `?shelfauto=demo` (with `&bgmodel=…`): the shelf's background-work lines —
   // the unread book getting ready, the text book waiting, the book being read
-  // stopped on its quota; `?shelfauto=done`: the unread book ready.
+  // stopped on its quota; `?shelfauto=done`: the unread book ready;
+  // `?shelfauto=retry`: broken off and waiting for its next try, and ready
+  // with a few parts skipped.
   list_shelf_auto_status: (a: Args) => {
     const mode = new URLSearchParams(window.location.search).get("shelfauto");
     if (!mode) return [];
@@ -1801,6 +1803,33 @@ export const FIXTURES: Record<string, Fixture> = {
       }));
     const rows = mode === "done"
       ? [{ bookId: "book-pdf-unread", state: "done", items: items(["done", "done", "done", "done", "done"]) }]
+      : mode === "retry"
+      ? [
+        {
+          bookId: "book-pdf-unread",
+          state: "retrying",
+          items: items(["done", "retrying", "done", "done", "done"], {
+            1: {
+              done: 640,
+              total: 9361,
+              error: `AI error: AI_ROUTE_FAILED ${JSON.stringify({
+                kind: "interrupted",
+                services: [{ profileId: "p1", label: "Claude", provider: "anthropic", model: "claude-haiku-5-5", kind: "interrupted" }],
+              })}`,
+            },
+            3: { done: 30, total: 30 },
+          }),
+        },
+        {
+          bookId: "book-text-reading",
+          state: "done",
+          wholeBook: true,
+          items: items(["done", "skipped", "done", "done", "done"], {
+            1: { done: 9349, total: 9361, error: "AI_EMPTY_RESPONSE" },
+            3: { done: 30, total: 30 },
+          }),
+        },
+      ]
       : [
         {
           bookId: "book-pdf-unread",
