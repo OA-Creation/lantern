@@ -424,9 +424,10 @@ resolve_max_wait() { # one value for every turn, so read from a file, not the en
 # "sequence group first"; an older mac-ci-turn writes the sequence alone, which
 # counts as a long run. (An older one reading ours goes by the files' times.)
 ahead() {
-  # Empty to begin with: a turn that gives up may remove its file at any moment.
+  # A turn that gives up may remove its file at any moment.
   local seq='' group='' first='' mine=1 theirs=1
   read -r seq group first 2>/dev/null <"$1"
+  [ -e "$1" ] || return 1 # -ot would call a missing file older
   [ "$MY_AGE" -lt "$MAX_WAIT" ] || mine=0
   [ "$(age "$1")" -lt "$MAX_WAIT" ] || theirs=0
   [ "$theirs" = "$mine" ] || { [ "$theirs" = 0 ]; return; }
