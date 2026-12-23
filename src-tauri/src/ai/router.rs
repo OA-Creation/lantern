@@ -1080,6 +1080,15 @@ fn is_cancelled(error: &AppError) -> bool {
     error.to_string().contains("AI_REQUEST_CANCELLED")
 }
 
+/// Whether the service turned down what this one request says or how long it
+/// is: sending it again gets the same answer, and other requests are fine.
+pub(crate) fn is_about_this_request(error: &AppError) -> bool {
+    matches!(
+        classify_error(error),
+        AiErrorKind::Policy | AiErrorKind::ContextTooLong
+    )
+}
+
 /// Whether a failed background request means the rest of its batch would
 /// fail the same way: no allowance or balance left, a key the service
 /// refuses or a region it does not serve, a model it does not have, nothing

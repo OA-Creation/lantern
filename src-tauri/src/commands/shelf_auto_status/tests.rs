@@ -303,9 +303,21 @@ fn the_ledger_stays_off_the_sync_whitelist() {
 /// the book with the error the shelf shows, and after 「重试」 the same book
 /// runs through. Chat answers one fixed line, so the alias pass may reject
 /// it; the locators and the reading aids still finish.
+#[test]
+fn only_the_settings_an_aid_is_cached_by_count_as_its_own() {
+    let (_dir, db) = test_db();
+    let read = || ["weave", "sentence_gloss", "pregloss"].map(|job| answer_settings(&db, job));
+    let before = read();
+    set(&db, "explanation_mode", "english_by_level");
+    let after = read();
+    assert_eq!(before[0], after[0], "weave goes by none of them");
+    assert_ne!(before[1], after[1]);
+    assert_ne!(before[2], after[2]);
+}
+
 mod flow {
     use std::io::Write;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use tauri::Manager;
@@ -315,7 +327,18 @@ mod flow {
     use crate::secrets::Secrets;
     use crate::sync::writer::SyncWriter;
 
-    async fn fake_model(refuse: Arc<AtomicBool>) -> String {
+    const REFUSE: u8 = 0;
+    const ANSWER: u8 = 1;
+    /// A finished reply the reading aids cannot read.
+    const BABBLE: u8 = 2;
+
+    #[derive(Default)]
+    struct Fake {
+        mode: AtomicU8,
+        calls: AtomicUsize,
+    }
+
+    async fn fake_model(fake: Arc<Fake>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -323,7 +346,7 @@ mod flow {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let refuse = Arc::clone(&refuse);
+                let fake = Arc::clone(&fake);
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0u8; 8192];
@@ -346,14 +369,18 @@ mod flow {
                             break;
                         }
                     }
-                    let response = if refuse.load(Ordering::SeqCst) {
+                    fake.calls.fetch_add(1, Ordering::SeqCst);
+                    let mode = fake.mode.load(Ordering::SeqCst);
+                    let response = if mode == REFUSE {
                         let body = r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#;
                         format!(
                             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         )
                     } else {
-                        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Mr. Bennet at Longbourn\"}}]}\n\ndata: [DONE]\n\n";
+                        let reply = if mode == BABBLE { "Mr. Bennet at Longbourn" } else { "{\"items\":[]}" };
+                        let delta = serde_json::json!({"choices": [{"delta": {"content": reply}}]});
+                        let body = format!("data: {delta}\n\ndata: [DONE]\n\n");
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -414,15 +441,14 @@ mod flow {
             .clone()
     }
 
-    #[tokio::test]
-    async fn a_refused_key_stops_the_book_and_a_retry_runs_it_through() {
-        let _turn = context::lock_context_run_for_test().await;
+    type TestApp = tauri::App<tauri::test::MockRuntime>;
+
+    async fn flow_book(fake: Arc<Fake>) -> (TempDir, Db, TestApp) {
         let directory = TempDir::new().unwrap();
         write_book(directory.path());
         let db = Db::init(directory.path()).unwrap();
         let secrets = Secrets::init_in_memory().unwrap();
-        let refuse = Arc::new(AtomicBool::new(true));
-        let base = fake_model(Arc::clone(&refuse)).await;
+        let base = fake_model(Arc::clone(&fake)).await;
         let profile = crate::ai::router::create_profile_with_api_mode(
             &db,
             "Fake".into(),
@@ -462,6 +488,14 @@ mod flow {
         app.manage(db.clone());
         app.manage(secrets);
         app.manage(SyncWriter::new("dev-A".to_string()));
+        (directory, db, app)
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_stops_the_book_and_a_retry_runs_it_through() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
         follow(&db, "flow-book", Entry::default());
 
         // Waiting before its turn.
@@ -475,7 +509,7 @@ mod flow {
         assert!(context.error.is_some());
 
         // 「重试」 with a working key.
-        refuse.store(false, Ordering::SeqCst);
+        fake.mode.store(ANSWER, Ordering::SeqCst);
         // The reader puts in a working key: the stored one is usable again.
         db.conn
             .lock()
@@ -508,5 +542,41 @@ mod flow {
                 .all(|item| item.job != "weave"),
             "an English book does not count the Chinese aid"
         );
+    }
+
+    #[tokio::test]
+    async fn an_aid_with_gaps_is_not_called_done_and_a_retry_fills_them() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        fake.mode.store(BABBLE, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        follow(&db, "flow-book", Entry::default());
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, context::JOB_ID).state, AutoState::Done);
+        for job in ["pregloss", "sentence_gloss"] {
+            let item = state_of(&db, job);
+            assert_eq!(item.state, AutoState::Failed, "{job}");
+            assert!(item.done < item.total, "{item:?}");
+        }
+
+        fake.calls.store(0, Ordering::SeqCst);
+        fake.mode.store(ANSWER, Ordering::SeqCst);
+        update_ledger(&db, |ledger| {
+            ledger.get_mut("flow-book").unwrap().failed.clear()
+        })
+        .unwrap();
+        run_until_finished(app.handle(), "flow-book").await;
+        for job in ["pregloss", "sentence_gloss"] {
+            let item = state_of(&db, job);
+            assert_eq!((item.state, item.done), (AutoState::Done, item.total));
+        }
+        assert!(fake.calls.load(Ordering::SeqCst) > 0);
+
+        // Everything is answered: going through again asks for nothing.
+        fake.calls.store(0, Ordering::SeqCst);
+        follow(&db, "flow-book", Entry::default());
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, "pregloss").state, AutoState::Done);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "the search vectors alone");
     }
 }

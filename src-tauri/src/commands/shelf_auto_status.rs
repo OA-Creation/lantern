@@ -43,7 +43,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
-use crate::ai::grounding::{aliases, context, index, summarize, vector};
+use crate::ai::grounding::{aliases, context, extract::SectionText, index, summarize, vector};
+use crate::ai::router;
+use crate::commands::ai::learner::LearnerSettings;
+use crate::commands::pregloss::{self, CallFailures, Filled, PreglossChunk};
+use crate::commands::{sentence_gloss, weave};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
@@ -116,6 +120,9 @@ const NOT_READY_MAX_TRIES: u32 = 600;
 
 /// The shortest gap between two progress events from one long job.
 const PROGRESS_EVENT_GAP: Duration = Duration::from_millis(800);
+
+/// Sections in a row a reading aid may fail on before the pass gives up.
+const SECTION_FAILURE_BUDGET: u32 = 5;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
@@ -1018,6 +1025,59 @@ async fn refresh_embeddings_after_context(db: &Db, secrets: &Secrets, book_id: &
     }
 }
 
+/// The book as `job` sends it: each section's chunks, by section index.
+fn aid_chunks(job: &str, sections: &[SectionText]) -> Vec<(i64, Vec<PreglossChunk>)> {
+    let budget = if job == weave::JOB_ID {
+        weave::CHUNK_TOKEN_BUDGET
+    } else {
+        pregloss::CHUNK_TOKEN_BUDGET
+    };
+    sections
+        .iter()
+        .map(|section| {
+            let chunks = pregloss::chunk_section(&section.blocks, budget);
+            (section.section_index, chunks)
+        })
+        .collect()
+}
+
+/// `(missing, answered)` chunks of `job`, section by section.
+fn aid_gaps(
+    db: &Db,
+    book_id: &str,
+    job: &str,
+    book: &[(i64, Vec<PreglossChunk>)],
+) -> AppResult<Vec<(i64, i64)>> {
+    book.iter()
+        .map(|(section, chunks)| {
+            if job == weave::JOB_ID {
+                weave::count_answers(db, book_id, *section, chunks)
+            } else if job == pregloss::JOB_ID {
+                pregloss::count_answers(db, book_id, *section, chunks)
+            } else {
+                sentence_gloss::count_answers(db, book_id, *section, chunks)
+            }
+        })
+        .collect()
+}
+
+/// What of the reader's settings `job`'s answers are cached by.
+fn answer_settings(db: &Db, job: &str) -> Option<String> {
+    let learner = LearnerSettings::load(db);
+    if job == weave::JOB_ID {
+        None
+    } else if job == pregloss::JOB_ID {
+        pregloss::cache_variant(&learner)
+    } else {
+        sentence_gloss::cache_variant(&learner).map(str::to_string)
+    }
+}
+
+fn in_all(gaps: &[(i64, i64)]) -> (i64, i64) {
+    gaps.iter()
+        .fold((0, 0), |all, gap| (all.0 + gap.0, all.1 + gap.1))
+}
+
 /// The reading aids, section by section through the whole book.
 async fn run_reading_aids<R: Runtime>(
     app: &AppHandle<R>,
@@ -1027,7 +1087,6 @@ async fn run_reading_aids<R: Runtime>(
     entry: &Entry,
 ) -> AppResult<()> {
     use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
-    use crate::commands::{pregloss, sentence_gloss, weave};
 
     let language: Option<String> = db
         .reader()
@@ -1080,73 +1139,105 @@ async fn run_reading_aids<R: Runtime>(
         } else {
             Vec::new()
         };
+        let book = aid_chunks(job, &sections);
         let mut applied = false;
-        let mut stopped = None;
+        let mut error: Option<AppError> = None;
+        let mut filled = 0;
+        let mut failed_in_a_row = 0;
+        let mut broke_off = false;
+        let calls = CallFailures::default();
         let mut last = Instant::now() - PROGRESS_EVENT_GAP;
-        for (position, section) in sections.iter().enumerate() {
+        for part in &book {
             // A switch turned off mid-book stops automatic runs at the next
             // section; explicit 「整理整本书」 runs through to the end.
             if !entry.whole_book && !crate::commands::auto_analysis::is_enabled(&db.reader(), job) {
                 return Ok(());
             }
+            let (section, chunks) = part;
+            let had_gaps = in_all(&aid_gaps(db, book_id, job, std::slice::from_ref(part))?).0 > 0;
+            let settings = answer_settings(db, job);
             let outcome = if job == weave::JOB_ID {
-                let chunks = pregloss::chunk_section(&section.blocks, weave::CHUNK_TOKEN_BUDGET);
-                weave::fill_chunks(
-                    app,
-                    db,
-                    secrets,
-                    book_id,
-                    section.section_index,
-                    &chunks,
-                    &hint,
-                )
-                .await
+                weave::fill_chunks(app, db, secrets, &calls, book_id, *section, chunks, &hint).await
+            } else if job == pregloss::JOB_ID {
+                pregloss::fill_chunks(app, db, secrets, &calls, book_id, *section, chunks).await
             } else {
-                let chunks = pregloss::chunk_section(&section.blocks, pregloss::CHUNK_TOKEN_BUDGET);
-                if job == pregloss::JOB_ID {
-                    pregloss::fill_chunks(app, db, secrets, book_id, section.section_index, &chunks)
-                        .await
-                } else {
-                    sentence_gloss::fill_chunks(
-                        app,
-                        db,
-                        secrets,
-                        book_id,
-                        section.section_index,
-                        &chunks,
-                    )
-                    .await
-                }
+                sentence_gloss::fill_chunks(app, db, secrets, &calls, book_id, *section, chunks).await
             };
-            match outcome {
-                Ok(fits) => applied |= fits,
-                Err(error) => {
-                    stopped = Some(error.to_string());
-                    break;
+            let outcome = outcome.unwrap_or_else(|error| Filled {
+                fits: true,
+                halt: false,
+                error: Some(error),
+            });
+            applied |= outcome.fits;
+            // Answers written while the reader changed the settings they go by
+            // are filed under the old ones: not a gap this pass left.
+            let resettled = outcome.error.is_none() && answer_settings(db, job) != settings;
+            if resettled || in_all(&aid_gaps(db, book_id, job, std::slice::from_ref(part))?).0 == 0 {
+                if had_gaps {
+                    failed_in_a_row = 0;
                 }
+                filled += 1;
+                update_ledger(db, |ledger| {
+                    if let Some(entry) = ledger.get_mut(book_id) {
+                        let progress = entry.progress.entry(job.to_string()).or_default();
+                        // Going through again must not count back.
+                        *progress = [progress[0].max(filled), total];
+                    }
+                })?;
+                if last.elapsed() >= PROGRESS_EVENT_GAP {
+                    last = Instant::now();
+                    emit(app, book_id);
+                }
+                continue;
             }
-            let done = position as i64 + 1;
-            update_ledger(db, |ledger| {
-                if let Some(entry) = ledger.get_mut(book_id) {
-                    entry.progress.insert(job.to_string(), [done, total]);
-                }
-            })?;
-            if last.elapsed() >= PROGRESS_EVENT_GAP {
-                last = Instant::now();
-                emit(app, book_id);
+            // A refused passage says nothing about the next section.
+            let refused = outcome
+                .error
+                .as_ref()
+                .is_some_and(router::is_about_this_request);
+            if !refused || error.is_none() {
+                error = outcome.error;
+            }
+            if !refused {
+                failed_in_a_row += 1;
+            }
+            if outcome.halt || failed_in_a_row >= SECTION_FAILURE_BUDGET {
+                broke_off = true;
+                break;
             }
         }
+        // Context and aliases track their own activity. Don't leave the last
+        // reading aid looking active throughout both passes.
+        with_runner(|runner| runner.job = None);
+        if !applied {
+            update_ledger(db, |ledger| {
+                if let Some(entry) = ledger.get_mut(book_id) {
+                    entry.progress.remove(job);
+                    entry.skipped.push(job.to_string());
+                }
+            })?;
+            emit(app, book_id);
+            continue;
+        }
+        let gaps = aid_gaps(db, book_id, job, &book)?;
+        let whole = gaps.iter().filter(|(missing, _)| *missing == 0).count() as i64;
+        // Counted section by section: the reader may have changed the settings
+        // the answers go by since the first ones were filled.
+        let incomplete = broke_off || filled < total;
+        let stopped = (incomplete && in_all(&gaps).0 > 0).then(|| {
+            // The model answered, but with nothing that could be read.
+            error.map_or("AI_EMPTY_RESPONSE".to_string(), |error| error.to_string())
+        });
         update_ledger(db, |ledger| {
             let Some(entry) = ledger.get_mut(book_id) else {
                 return;
             };
-            match &stopped {
+            entry
+                .progress
+                .insert(job.to_string(), [whole.max(filled), total]);
+            match stopped {
                 Some(error) => {
-                    entry.failed.insert(job.to_string(), error.clone());
-                }
-                None if !applied => {
-                    entry.progress.remove(job);
-                    entry.skipped.push(job.to_string());
+                    entry.failed.insert(job.to_string(), error);
                 }
                 None => {
                     entry.failed.remove(job);
@@ -1154,9 +1245,6 @@ async fn run_reading_aids<R: Runtime>(
                 }
             }
         })?;
-        // Context and aliases track their own activity. Don't leave the last
-        // reading aid looking active throughout both passes.
-        with_runner(|runner| runner.job = None);
         emit(app, book_id);
     }
     Ok(())
