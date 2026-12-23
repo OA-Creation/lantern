@@ -1062,6 +1062,10 @@ async fn work<R: Runtime>(app: AppHandle<R>) {
         });
         let Some(book_id) = next else { return };
         emit(&app, &book_id);
+        // Once per turn in the queue, not on every wait for the book's text.
+        if !not_ready.contains_key(&book_id) {
+            tidy_title(&app, &book_id).await;
+        }
         let outcome = run_book(&app, &book_id).await;
         with_runner(|runner| {
             runner.current = None;
@@ -1087,6 +1091,34 @@ async fn work<R: Runtime>(app: AppHandle<R>) {
         }
         wake_for_retry(&app, &book_id);
         emit(&app, &book_id);
+    }
+}
+
+/// 「整理整本书」 also takes marketing text out of the title, first, so the
+/// later jobs already read the clean one. Not a counted step: a title that
+/// could not be looked at never stops the book, and waits for the next run.
+async fn tidy_title<R: Runtime>(app: &AppHandle<R>, book_id: &str) {
+    use crate::commands::book_title;
+
+    let db = app.state::<Db>().inner().clone();
+    let wanted = read_ledger(&db.reader())
+        .get(book_id)
+        .is_some_and(|entry| {
+            entry.whole_book && !entry.done.iter().any(|done| done == book_title::JOB_ID)
+        });
+    if !wanted {
+        return;
+    }
+    let marked = match book_title::clean_title(app, book_id).await {
+        Ok(()) => update_ledger(&db, |ledger| {
+            if let Some(entry) = ledger.get_mut(book_id) {
+                entry.done.push(book_title::JOB_ID.to_string());
+            }
+        }),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = marked {
+        log::warn!("shelf auto status: title of {book_id} not looked at: {error}");
     }
 }
 

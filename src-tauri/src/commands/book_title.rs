@@ -14,17 +14,37 @@
 //! 3. Asked separately, without seeing the first answer, the model finds no
 //!    removed piece that could tell the book from another (`confirms`).
 //!
-//! This file only judges a title. Nothing calls it yet; writing the title and
-//! the call from 「整理整本书」 come next.
-#![allow(dead_code)]
+//! Only a title nobody has written since the book came in is changed
+//! (`untouched_clock`), so putting the old title back also sticks. The old
+//! title is kept in `books.original_title` on this device.
 
 use std::ops::Range;
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use super::ai::ChatMessage;
+use super::books::normalize_book_title;
+use crate::ai::router::{self, AiRequestPurpose, AiRetryMode};
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
+use crate::secrets::Secrets;
+use crate::sync::events::EventBody;
+use crate::sync::writer::SyncWriter;
+
+/// The calls' tag in `ai_usage_records.feature`, and the ledger's mark that
+/// this book's title has been handled.
+pub const JOB_ID: &str = "book_title";
+
+/// Only a stop for a runaway answer; a reply itself is under 300 tokens.
+const MAX_TOKENS: u32 = 2_000;
+
+/// Longer than any real title: not worth asking about.
+const MAX_TITLE_CHARS: usize = 300;
 
 const SORT_PROMPT: &str = include_str!("book_title/sort_prompt.txt");
 const CHECK_PROMPT: &str = include_str!("book_title/check_prompt.txt");
@@ -261,8 +281,14 @@ fn parse<T: DeserializeOwned>(reply: &str) -> Option<T> {
     serde_json::from_str(json).ok()
 }
 
+/// A reply that is no answer (a refusal in words, a piece left out): the title
+/// may be asked about again, unlike one the model answered "leave it" for.
+fn unreadable() -> AppError {
+    AppError::Other("BOOK_TITLE_REPLY_UNREADABLE".to_string())
+}
+
 /// Read the answer to the first question (`sort_messages`).
-fn propose(title: &str, reply: &str) -> Option<Proposal> {
+fn propose(title: &str, reply: &str) -> AppResult<Option<Proposal>> {
     #[derive(Deserialize)]
     struct Sorted {
         n: usize,
@@ -273,14 +299,14 @@ fn propose(title: &str, reply: &str) -> Option<Proposal> {
         pieces: Vec<Sorted>,
         sure: bool,
     }
-    let reply: Reply = parse(reply)?;
+    let reply: Reply = parse(reply).ok_or_else(unreadable)?;
     let pieces = pieces(title);
     let in_order = reply.pieces.iter().map(|piece| piece.n);
-    if !reply.sure
-        || !in_order.eq(1..=pieces.len())
-        || !reply.pieces.iter().any(|piece| piece.kind == "name")
-    {
-        return None;
+    if !in_order.eq(1..=pieces.len()) {
+        return Err(unreadable());
+    }
+    if !reply.sure || !reply.pieces.iter().any(|piece| piece.kind == "name") {
+        return Ok(None);
     }
     let gone: Vec<usize> = reply
         .pieces
@@ -289,17 +315,17 @@ fn propose(title: &str, reply: &str) -> Option<Proposal> {
         .map(|piece| piece.n - 1)
         .collect();
     if gone.is_empty() || gone.iter().any(|&index| is_numbered(pieces[index])) {
-        return None;
+        return Ok(None);
     }
-    Some(Proposal {
-        title: without(title, &gone)?,
+    Ok(without(title, &gone).map(|title| Proposal {
+        title,
         removed: gone.iter().map(|&at| pieces[at].to_string()).collect(),
-    })
+    }))
 }
 
 /// Read the answer to the second question (`check_messages`): true only when
 /// it says of every removed piece that it tells no books apart.
-fn confirms(proposal: &Proposal, reply: &str) -> bool {
+fn confirms(proposal: &Proposal, reply: &str) -> AppResult<bool> {
     #[derive(Deserialize)]
     struct Answer {
         n: usize,
@@ -309,10 +335,12 @@ fn confirms(proposal: &Proposal, reply: &str) -> bool {
     struct Reply {
         answers: Vec<Answer>,
     }
-    parse::<Reply>(reply).is_some_and(|reply| {
-        let in_order = reply.answers.iter().map(|answer| answer.n);
-        in_order.eq(1..=proposal.removed.len()) && reply.answers.iter().all(|a| !a.apart)
-    })
+    let reply: Reply = parse(reply).ok_or_else(unreadable)?;
+    let in_order = reply.answers.iter().map(|answer| answer.n);
+    if !in_order.eq(1..=proposal.removed.len()) {
+        return Err(unreadable());
+    }
+    Ok(reply.answers.iter().all(|answer| !answer.apart))
 }
 
 fn numbered_list<S: AsRef<str>>(pieces: &[S]) -> Vec<serde_json::Value> {
@@ -346,6 +374,167 @@ fn check_messages(title: &str, author: &str, proposal: &Proposal) -> Vec<ChatMes
     let data =
         json!({ "title": title, "author": author, "short": proposal.title, "removed": removed });
     ask(CHECK_PROMPT, data)
+}
+
+/// How long an import may take between dating the book and storing it.
+const IMPORT_MS: i64 = 60_000;
+
+/// The title's clock, if nobody has written the title since the book came in.
+///
+/// Every field clock of a book starts at one shared stamp, and no write stamps
+/// the title together with the page count, description or cover, so a clock
+/// that still matches one of those has not moved. Migration 077 set the clocks
+/// of older books from the whole row, which hides an earlier edit, here or on
+/// a device that has not synced it yet. So the clock must also date from the
+/// import, and the title must be the one the file came with where that is
+/// known. Anything unclear counts as edited: the title stays.
+fn untouched_clock(conn: &Connection, book_id: &str) -> AppResult<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT t.updated_at FROM book_field_clocks t JOIN books b ON b.id = t.book_id
+             WHERE t.book_id = ?1 AND t.field = 'title'
+               AND abs(t.updated_at - b.created_at) <= ?2
+               AND COALESCE(b.original_title, b.title) = b.title
+               AND EXISTS (SELECT 1 FROM book_field_clocks o
+                    WHERE o.book_id = t.book_id AND o.updated_at = t.updated_at
+                      AND o.updated_by_device = t.updated_by_device
+                      AND o.field IN ('pages', 'description', 'cover_path'))",
+            params![book_id, IMPORT_MS],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Whether another book on the shelf goes by `new`, alone or as one piece of
+/// its title: beside 「三体：死神永生」, 「三体」 would no longer say which book
+/// this is. A second copy of this same book does not count.
+fn taken(conn: &Connection, book_id: &str, old: &str, new: &str) -> AppResult<bool> {
+    let wanted = normalize_book_title(new);
+    if wanted.is_none() {
+        return Ok(true);
+    }
+    let before = normalize_book_title(old);
+    let mut statement =
+        conn.prepare("SELECT title, COALESCE(original_title, '') FROM books WHERE id != ?1")?;
+    let mut rows = statement.query(params![book_id])?;
+    while let Some(row) = rows.next()? {
+        let (title, original): (String, String) = (row.get(0)?, row.get(1)?);
+        let copy = [&title, &original]
+            .iter()
+            .any(|name| normalize_book_title(name) == before);
+        let named = std::iter::once(title.as_str()).chain(pieces(&title));
+        if !copy && named.map(normalize_book_title).any(|name| name == wanted) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Write the new title, unless the title moved while the model was thinking.
+///
+/// The write is stamped just after the title's birth, not now: any edit a
+/// person made, even one on another device that has not arrived yet, is later
+/// and wins.
+fn replace_title(
+    db: &Db,
+    sync: &SyncWriter,
+    book_id: &str,
+    old: &str,
+    new: &str,
+) -> AppResult<bool> {
+    let stamp = |tx: &Transaction, now: i64| {
+        Ok(untouched_clock(tx, book_id)?.map_or(now, |clock| clock.saturating_add(1)))
+    };
+    sync.with_stamped_tx(db, stamp, |tx, _, events| {
+        if untouched_clock(tx, book_id)?.is_none() || taken(tx, book_id, old, new)? {
+            return Ok(false);
+        }
+        // The clocks move with the event (`book_fields::stamp_local_event`).
+        let changed = tx.execute(
+            "UPDATE books SET title = ?1, original_title = ?2 WHERE id = ?3 AND title = ?2",
+            params![new, old, book_id],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        events.push(EventBody::BookMetadataSet {
+            book: book_id.to_string(),
+            field: "title".into(),
+            value: serde_json::Value::String(new.to_string()),
+        });
+        Ok(true)
+    })
+}
+
+/// Look at one book's title once. `Err` means the model gave no answer and the
+/// title may be tried again; every `Ok` is a final answer.
+pub async fn clean_title<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<()> {
+    let db = app.state::<Db>().inner().clone();
+    let (title, author, language): (String, String, Option<String>) = {
+        let conn = db.reader();
+        if untouched_clock(&conn, book_id)?.is_none() {
+            return Ok(());
+        }
+        conn.query_row(
+            "SELECT title, author, language FROM books WHERE id = ?1",
+            params![book_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?
+    };
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Ok(());
+    }
+    let new = if pieces(&title).len() > 1 {
+        let sorted = answer(
+            app,
+            &db,
+            &sort_messages(&title, &author, language.as_deref()),
+        )
+        .await?;
+        let Some(proposal) = propose(&title, &sorted)? else {
+            return Ok(());
+        };
+        // Known already: no need for the second question.
+        if taken(&db.reader(), book_id, &title, &proposal.title)? {
+            return Ok(());
+        }
+        let checked = answer(app, &db, &check_messages(&title, &author, &proposal)).await?;
+        confirms(&proposal, &checked)?.then_some(proposal.title)
+    } else {
+        // Nothing to take out but the marks around it: no model needed.
+        unwrapped(&title).map(str::to_string)
+    };
+    let Some(new) = new else { return Ok(()) };
+    if replace_title(&db, &app.state::<SyncWriter>(), book_id, &title, &new)? {
+        let _ = app.emit(
+            "book-metadata-changed",
+            json!({ "id": book_id, "title": new, "author": author }),
+        );
+    }
+    Ok(())
+}
+
+async fn answer<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    messages: &[ChatMessage],
+) -> AppResult<String> {
+    let secrets = app.state::<Secrets>().inner().clone();
+    let completion = router::complete_with_failover(
+        app,
+        db,
+        &secrets,
+        messages,
+        Some(MAX_TOKENS),
+        AiRequestPurpose::BackgroundAnalysis,
+        AiRetryMode::Automatic,
+        None,
+        None,
+        "user",
+        JOB_ID,
+    )
+    .await?;
+    Ok(completion.text)
 }
 
 #[cfg(test)]
