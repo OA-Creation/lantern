@@ -1005,7 +1005,9 @@ async fn run_index_update(
         enter_phase(app, book_id, IndexPhase::Summarize);
         let fail = IndexRunFailure::at(IndexPhase::Summarize);
         let state = grounding::summarize::get_book_ai_state(db, book_id).map_err(&fail)?;
-        if !state.has_summaries || state.summaries_stale {
+        let unfinished =
+            grounding::summarize::unfinished(&db.reader(), book_id).map_err(&fail)?;
+        if !state.has_summaries || state.summaries_stale || unfinished {
             let request_id = format!("index-update-{}", uuid::Uuid::new_v4());
             crate::ai::router::register_request(&request_id);
             // Held across the await so that a stop, which drops that future
@@ -1024,7 +1026,10 @@ async fn run_index_update(
                 .await
                 .map_err(&fail)
             };
-            race_stop(stop, IndexPhase::Summarize, summaries).await?;
+            let left = race_stop(stop, IndexPhase::Summarize, summaries).await?;
+            if let Some(error) = left {
+                log::warn!("some chapters of {book_id} went without a summary: {error}");
+            }
             true
         } else {
             false
@@ -1192,7 +1197,7 @@ pub async fn ai_regenerate_book_summaries(
     )
     .await;
     crate::ai::router::finish_request(&request_id);
-    result
+    result.and_then(|left| left.map_or(Ok(()), Err))
 }
 
 /// What the context-lines row in settings should show. `None` means "nothing

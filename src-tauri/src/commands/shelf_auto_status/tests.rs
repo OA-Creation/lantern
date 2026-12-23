@@ -461,6 +461,12 @@ mod flow {
     const ANSWER: u8 = 1;
     /// A finished reply the reading aids cannot read.
     const BABBLE: u8 = 2;
+    /// Answers all but the second chapter, which it refuses to read.
+    const REFUSE_CHAPTER_TWO: u8 = 3;
+    /// Answers until the key stops working at the second chapter.
+    const KEY_GONE_AT_CHAPTER_TWO: u8 = 4;
+    /// Answers the chapters, refuses the overview.
+    const REFUSE_OVERVIEW: u8 = 5;
 
     #[derive(Default)]
     struct Fake {
@@ -501,7 +507,18 @@ mod flow {
                     }
                     fake.calls.fetch_add(1, Ordering::SeqCst);
                     let mode = fake.mode.load(Ordering::SeqCst);
-                    let response = if mode == REFUSE {
+                    let request = String::from_utf8_lossy(&request);
+                    let chapter_two = request.contains("Chapter 2, paragraph 0");
+                    let overview = request.contains("coherent book overview");
+                    let response = if (mode == REFUSE_CHAPTER_TWO && chapter_two)
+                        || (mode == REFUSE_OVERVIEW && overview)
+                    {
+                        let body = r#"{"error":{"message":"refused","type":"invalid_request_error","code":"content_filter"}}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if mode == REFUSE || (mode == KEY_GONE_AT_CHAPTER_TWO && chapter_two) {
                         let body = r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#;
                         format!(
                             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -805,5 +822,179 @@ mod flow {
             .await
             .unwrap();
         assert!(!read_ledger(&db.reader())["flow-book"].gaps_checked);
+    }
+
+    #[tokio::test]
+    async fn a_chapter_without_a_summary_is_skipped_and_later_the_only_one_asked_for() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        fake.mode.store(REFUSE_CHAPTER_TWO, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let entry = |done: &[&str]| Entry {
+            whole_book: true,
+            done: done.iter().map(|job| job.to_string()).collect(),
+            ..Entry::default()
+        };
+        follow(&db, "flow-book", entry(&WHOLE_BOOK_JOBS[..5]));
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, SUMMARY_JOB).state, AutoState::Skipped);
+        let overview = summarize::load_book_overview(&db, "flow-book").unwrap();
+        assert_eq!(overview.unwrap().sections.len(), 1, "no opening lines instead");
+
+        fake.mode.store(ANSWER, Ordering::SeqCst);
+        fake.calls.store(0, Ordering::SeqCst);
+        queue_whole_book_inner(&db, &["flow-book".to_string()]).unwrap();
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, SUMMARY_JOB).state, AutoState::Done);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "chapter and overview");
+
+        // As 4.3.0 left a chapter past its limit: the opening lines, done.
+        let last = book_text(&db).pop().unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE book_summaries SET content = ?1 WHERE scope = 'section' AND section_index = ?2",
+                params![summarize::short_section_summary(&last), last[0].section_index],
+            )
+            .unwrap();
+        follow(&db, "flow-book", entry(&WHOLE_BOOK_JOBS));
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, SUMMARY_JOB).state, AutoState::Done);
+        let overview = summarize::load_book_overview(&db, "flow-book").unwrap().unwrap();
+        assert!(overview.sections.iter().all(|section| !section.content.starts_with("Chapter")));
+    }
+
+    /// The chunks of `flow-book`, chapter by chapter.
+    fn book_text(db: &Db) -> Vec<Vec<summarize::SummaryChunk>> {
+        let conn = db.reader();
+        let mut statement = conn
+            .prepare(
+                "SELECT section_index, text FROM book_chunks ORDER BY section_index, chunk_index",
+            )
+            .unwrap();
+        let chunks: Vec<_> = statement
+            .query_map([], |row| {
+                Ok(summarize::SummaryChunk {
+                    section_index: row.get(0)?,
+                    section_title: None,
+                    text: row.get(1)?,
+                    token_estimate: 0,
+                })
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        chunks
+            .chunk_by(|a, b| a.section_index == b.section_index)
+            .map(<[_]>::to_vec)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_book_removed_during_a_summary_run_is_not_read_on() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        fake.mode.store(ANSWER, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let secrets = app.state::<Secrets>().inner().clone();
+        index::ensure_index(&db, "flow-book").unwrap();
+        // The first saved chapter takes the book with it.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER gone AFTER INSERT ON ai_result_cache
+                 BEGIN DELETE FROM book_index_state; END;",
+            )
+            .unwrap();
+        let result = summarize::generate_book_summaries(
+            app.handle(), &db, &secrets, "flow-book", "run", false, "user",
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn what_a_broken_off_summary_run_wrote_is_kept_and_not_paid_for_again() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let secrets = app.state::<Secrets>().inner().clone();
+        index::ensure_index(&db, "flow-book").unwrap();
+        let run = async |mode: u8| {
+            // A key the reader has put right.
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "UPDATE ai_credentials SET state = 'active', cooldown_until = NULL;
+                     UPDATE ai_profiles SET state = 'active', cooldown_until = NULL;",
+                )
+                .unwrap();
+            fake.mode.store(mode, Ordering::SeqCst);
+            fake.calls.store(0, Ordering::SeqCst);
+            let result = summarize::generate_book_summaries(
+                app.handle(), &db, &secrets, "flow-book", "run", false, "user",
+            )
+            .await;
+            (result, fake.calls.load(Ordering::SeqCst))
+        };
+        let chapters = || -> i64 {
+            db.reader()
+                .query_row(
+                    "SELECT COUNT(*) FROM book_summaries WHERE scope = 'section'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        assert!(run(REFUSE_OVERVIEW).await.0.is_err());
+        assert_eq!(chapters(), 2);
+        let (result, calls) = run(ANSWER).await;
+        assert!(result.unwrap().is_none());
+        assert_eq!(calls, 1, "only the overview");
+
+        // Written anew by hand, and the key goes half way.
+        assert!(run(KEY_GONE_AT_CHAPTER_TWO).await.0.is_err());
+        assert!(summarize::unfinished(&db.reader(), "flow-book").unwrap());
+        assert_eq!(run(ANSWER).await.1, 2, "the second chapter and the overview");
+        assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
+        assert_eq!(run(ANSWER).await.1, 3, "a new rewrite asks for all of it");
+
+        // A key gone half way, then another language: all of it is new.
+        assert!(run(KEY_GONE_AT_CHAPTER_TWO).await.0.is_err());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('language', 'zh')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(run(ANSWER).await.1, 3);
+
+        // One chapter filled in, but no overview of it: that is still to do.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM ai_result_cache;
+                 DELETE FROM book_summaries WHERE scope = 'section' AND section_index = (
+                     SELECT MAX(section_index) FROM book_chunks);",
+            )
+            .unwrap();
+        assert!(run(REFUSE_OVERVIEW).await.0.is_err());
+        assert_eq!(chapters(), 2);
+        assert!(summarize::unfinished(&db.reader(), "flow-book").unwrap());
+        assert_eq!(run(ANSWER).await.1, 1, "only the overview");
+        assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
+
+        // A chapter that fails keeps its summary, and the caller hears of it.
+        let (result, _) = run(REFUSE_CHAPTER_TWO).await;
+        assert!(result.unwrap().is_some());
+        assert_eq!(chapters(), 2);
     }
 }

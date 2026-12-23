@@ -129,11 +129,22 @@ impl Keyer {
 }
 
 pub(crate) fn lookup(conn: &Connection, book_id: &str, key: &Key) -> AppResult<Option<String>> {
+    lookup_since(conn, book_id, key, i64::MIN)
+}
+
+/// An answer that came at `since` or later.
+pub(crate) fn lookup_since(
+    conn: &Connection,
+    book_id: &str,
+    key: &Key,
+    since: i64,
+) -> AppResult<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT output FROM ai_result_cache
-             WHERE book_id = ?1 AND kind = ?2 AND input_sha256 = ?3 AND model = ?4",
-            params![book_id, key.kind.as_db(), key.input_sha256, key.model],
+             WHERE book_id = ?1 AND kind = ?2 AND input_sha256 = ?3 AND model = ?4
+               AND created_at >= ?5",
+            params![book_id, key.kind.as_db(), key.input_sha256, key.model, since],
             |row| row.get(0),
         )
         .optional()?)
@@ -155,6 +166,15 @@ pub(crate) fn store(conn: &Connection, book_id: &str, key: &Key, output: &str) -
         ],
     )?;
     Ok(())
+}
+
+/// How many answers of `kind` the book has on file.
+pub(crate) fn count(conn: &Connection, book_id: &str, kind: Kind) -> AppResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM ai_result_cache WHERE book_id = ?1 AND kind = ?2",
+        params![book_id, kind.as_db()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Drop this book's entries of one kind whose input is not in `keep` — called

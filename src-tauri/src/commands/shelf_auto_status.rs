@@ -48,7 +48,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
-use crate::ai::grounding::{aliases, context, extract::SectionText, index, summarize, vector};
+use crate::ai::grounding::{aliases, context, extract::SectionText, index, paid, summarize, vector};
 use crate::ai::router;
 use crate::commands::ai::learner::LearnerSettings;
 use crate::commands::pregloss::{self, CallFailures, Filled, PreglossChunk};
@@ -566,6 +566,7 @@ fn aliases_item(book_id: &str, entry: &Entry) -> AutoItem {
     settled(entry, item(job, AutoState::Queued))
 }
 
+/// Whether the overview and every chapter's summary are there.
 fn has_fresh_summary(conn: &Connection, book_id: &str) -> AppResult<bool> {
     let source_hash: Option<String> = conn
         .query_row(
@@ -585,7 +586,7 @@ fn has_fresh_summary(conn: &Connection, book_id: &str) -> AppResult<bool> {
     Ok(matches!(
         (source_hash.as_deref(), summary_hash.as_deref()),
         (Some(source), Some(summary)) if !source.is_empty() && source == summary
-    ))
+    ) && !summarize::unfinished(conn, book_id)?)
 }
 
 fn summary_item(
@@ -605,10 +606,15 @@ fn summary_item(
     if runner.current.as_deref() == Some(book_id) && runner.job.as_deref() == Some(job) {
         return Ok(item(job, AutoState::Running));
     }
-    if has_fresh_summary(conn, book_id)? {
-        return Ok(item(job, AutoState::Done));
+    let item = settled(entry, item(job, AutoState::Queued));
+    if item.state != AutoState::Done && has_fresh_summary(conn, book_id)? {
+        return Ok(AutoItem {
+            state: AutoState::Done,
+            error: None,
+            ..item
+        });
     }
-    Ok(settled(entry, item(job, AutoState::Queued)))
+    Ok(item)
 }
 
 /// One followed book, or `None` when nothing that applies to it is on.
@@ -1162,7 +1168,7 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         }
     }
 
-    let entry = reopen_context(&db, book_id, entry)?;
+    let entry = reopen_gaps(&db, book_id, entry)?;
 
     if entry.whole_book {
         run_reading_aids(app, &db, &secrets, book_id, &entry).await?;
@@ -1241,11 +1247,13 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         }
         with_runner(|runner| runner.job = Some(SUMMARY_JOB.to_string()));
         emit(app, book_id);
-        let outcome = if has_fresh_summary(&db.reader(), book_id)? {
-            Ok(())
+        let pass = if has_fresh_summary(&db.reader(), book_id)? {
+            Pass::whole(Ok(()))
         } else {
+            let answers = || paid::count(&db.reader(), book_id, paid::Kind::Summary);
+            let before = answers()?;
             let request_id = format!("whole-book-summary-{book_id}");
-            summarize::generate_book_summaries(
+            let error = summarize::generate_book_summaries(
                 app,
                 &db,
                 &secrets,
@@ -1255,9 +1263,15 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
                 "user",
             )
             .await
+            .unwrap_or_else(Some);
+            Pass {
+                missing: error.is_some(),
+                wrote: answers()? > before,
+                error,
+            }
         };
         with_runner(|runner| runner.job = None);
-        record_pass(app, &db, book_id, SUMMARY_JOB, &Pass::whole(outcome))?;
+        record_pass(app, &db, book_id, SUMMARY_JOB, &pass)?;
     }
 
     if !entry.whole_book {
@@ -1300,20 +1314,30 @@ fn worth_filling((missing, answered): (i64, i64)) -> bool {
     missing > 0 && missing <= answered
 }
 
-/// Take the passage locators of a book prepared by an older version up again
-/// where they left gaps. The reading aids check theirs in `run_reading_aids`.
-fn reopen_context(db: &Db, book_id: &str, mut entry: Entry) -> AppResult<Entry> {
-    let job = context::JOB_ID;
-    if entry.whole_book
-        && !entry.gaps_checked
-        && entry.has_done(job)
-        && !entry.partial.contains_key(job)
-        && worth_filling(context_gaps(&db.reader(), book_id)?)
+/// Take the passage locators and the summaries of a book prepared by an older
+/// version up again where they left gaps: chapters past the old limit hold
+/// only their opening lines. The reading aids check theirs in
+/// `run_reading_aids`.
+fn reopen_gaps(db: &Db, book_id: &str, mut entry: Entry) -> AppResult<Entry> {
+    if !entry.whole_book || entry.gaps_checked {
+        return Ok(entry);
+    }
+    let finished = |job: &str| entry.has_done(job) && !entry.partial.contains_key(job);
+    let mut open = Vec::new();
+    if finished(context::JOB_ID) && worth_filling(context_gaps(&db.reader(), book_id)?) {
+        open.push(context::JOB_ID);
+    }
+    if finished(SUMMARY_JOB)
+        && summarize::load_book_overview(db, book_id)?.is_some()
+        && !has_fresh_summary(&db.reader(), book_id)?
     {
-        entry.done.retain(|done| done != job);
+        open.push(SUMMARY_JOB);
+    }
+    if !open.is_empty() {
+        entry.done.retain(|done| !open.contains(&done.as_str()));
         update_ledger(db, |ledger| {
             if let Some(entry) = ledger.get_mut(book_id) {
-                entry.done.retain(|done| done != job);
+                entry.done.retain(|done| !open.contains(&done.as_str()));
             }
         })?;
     }
