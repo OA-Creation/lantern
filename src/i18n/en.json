@@ -3379,7 +3379,7 @@
   "reviewBoard.pile.longUnseen.title": "Words you haven't run into in a while",
   "reviewBoard.pile.longUnseen.reason": "Saved, but never seen again in the book. There's no story to tell here, so it just waits — tap in whenever you want the practice.",
   "settings.general.autoCheckUpdates": "Check for updates automatically",
-  "settings.general.autoCheckUpdatesHint": "Looks for a new version at launch; nothing downloads until you say so",
+  "settings.general.autoCheckUpdatesHint": "Checks at launch and daily while open; nothing downloads until you say so",
   "settings.general.haptics": "Haptic feedback",
   "settings.general.hapticsHint": "A light tap from the phone when you press buttons and switches",
   "update.toast.available": "Lantern v{{version}} is available",

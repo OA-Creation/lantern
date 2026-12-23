@@ -183,7 +183,7 @@ export default function GeneralSettings({ settings, loading, save, showSavedToas
 
       {/* The only update control anywhere in Settings. Everything else about
           an update happens in the toast; this row just decides whether the
-          launch check runs at all. Gone where there is no updater to run. */}
+          automatic check runs at all. Gone where there is no updater to run. */}
       {platform.hasUpdater && (
         <Row
           title={t("settings.general.autoCheckUpdates")}

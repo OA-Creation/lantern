@@ -79,7 +79,7 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 
 ### 检查更新和下载
 
-- Mac 和 Windows 版启动时会去 GitHub 看有没有新版本，只取一个说明最新版本的小文件，不带你的书和学习数据；你点了更新，安装包才从 GitHub 下载。安卓版同样会检查，有新版本时给出下载链接。在「设置 › 通用」关掉「自动检查更新」。iPhone 版通过 TestFlight 或 App Store 更新，Lantern 自己不检查。
+- Mac 和 Windows 版启动时、以及一直开着时大约每天一次，会去 GitHub 看有没有新版本，只取一个说明最新版本的小文件，不带你的书和学习数据；你点了更新，安装包才从 GitHub 下载。安卓版同样会检查，有新版本时给出下载链接。在「设置 › 通用」关掉「自动检查更新」。iPhone 版通过 TestFlight 或 App Store 更新，Lantern 自己不检查。
 - 离线词典和扫描件 OCR 的组件，都是你点了下载才从 GitHub 下载。
 
 ### 其他
@@ -176,7 +176,7 @@ On by default: your AI service settings, with their API keys, sync end to end en
 
 ### Update checks and downloads
 
-- On Mac and Windows, Lantern checks GitHub for a new version at startup, fetching one small file that names the latest version and sending none of your books or learning data; an update downloads from GitHub only when you choose to install it. The Android version checks the same way and offers a download link. Turn off Check for updates automatically in Settings › General. The iPhone version updates through TestFlight or the App Store; Lantern itself does not check.
+- On Mac and Windows, Lantern checks GitHub for a new version at startup and about once a day while it stays open, fetching one small file that names the latest version and sending none of your books or learning data; an update downloads from GitHub only when you choose to install it. The Android version checks the same way and offers a download link. Turn off Check for updates automatically in Settings › General. The iPhone version updates through TestFlight or the App Store; Lantern itself does not check.
 - The offline dictionary and the scanned-PDF OCR component download from GitHub only when you choose to download them.
 
 ### Other
