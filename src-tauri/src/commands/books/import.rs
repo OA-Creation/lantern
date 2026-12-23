@@ -1591,7 +1591,7 @@ pub(crate) fn find_replace_candidate(
     let matched_ids: Vec<String> = {
         let conn = db.reader();
         let mut stmt = conn.prepare(
-            "SELECT id, title, author FROM books
+            "SELECT id, title, author, COALESCE(original_title, '') FROM books
              WHERE LOWER(COALESCE(source_format, format)) = LOWER(?1)",
         )?;
         let rows = stmt.query_map(params![source_format], |row| {
@@ -1599,12 +1599,18 @@ pub(crate) fn find_replace_candidate(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?;
         let mut ids = Vec::new();
         for row in rows {
-            let (id, existing_title, existing_author) = row?;
-            if normalize_book_title(&existing_title).as_deref() != Some(norm_title.as_str()) {
+            // A file still carries the title the book had before it was cleaned
+            // (`commands::book_title`).
+            let (id, existing_title, existing_author, original_title) = row?;
+            if ![&existing_title, &original_title]
+                .iter()
+                .any(|title| normalize_book_title(title).as_deref() == Some(norm_title.as_str()))
+            {
                 continue;
             }
             let existing_norm_author = normalize_book_author(&existing_author);
@@ -2585,6 +2591,20 @@ mod replace_tests {
         // Exact normalized match + same format hits book1.
         let found = find_replace_candidate(&db, "  《DUNE》 ", "Herbert, Frank", "epub").unwrap();
         assert_eq!(found.as_ref().map(|b| b.id.as_str()), Some(book1.id.as_str()));
+
+        // A title cleaned since the import still matches the file's own title.
+        let rename = |title: &str| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE books SET title = ?1 WHERE id = ?2", params![title, book1.id])
+                .unwrap();
+        };
+        rename("Cleaned");
+        assert!(find_replace_candidate(&db, "Dune", "Frank Herbert", "epub")
+            .unwrap()
+            .is_some());
+        rename("Dune");
 
         // Different format must not match.
         assert!(find_replace_candidate(&db, "Dune", "Frank Herbert", "pdf")

@@ -585,6 +585,14 @@ export default function Home() {
     return () => { unlisten.then((fn) => fn()); };
   }, []);
 
+  // 「整理整本书」 may have cleaned a title in the background.
+  useEffect(() => {
+    const unlisten = listen("book-metadata-changed", () => {
+      refreshRef.current();
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, []);
+
   // Native drag/drop imports are handled by Rust so a webview command never
   // receives an arbitrary absolute path. This listener only owns the visual
   // drop state.
