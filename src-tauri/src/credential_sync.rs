@@ -1084,6 +1084,14 @@ pub fn reconcile(
     store: &dyn RecordStore,
     device: &str,
 ) -> AppResult<Outcome> {
+    // Checked again here, under the run lock and after any network the
+    // caller did first (the drive's `prepare`): the switch can be turned off
+    // while a pass waits on the Keychain or the drive, and the window no
+    // longer blocks meanwhile. Reading local state after that would send an
+    // edit or a deletion made "only on this device" to every other one.
+    if !is_enabled(db) {
+        return Ok(Outcome::default());
+    }
     let store_name = store.name();
     let now = crate::time::now_ms();
 
@@ -1449,6 +1457,10 @@ pub fn run_once(app: &AppHandle, with_drive: bool) {
     let Ok(_guard) = RUN_LOCK.lock() else {
         return;
     };
+    // Switched off while this pass waited for the lock.
+    if !is_enabled(&db) {
+        return;
+    }
     let mut changed_here = false;
 
     if crate::platform::keychain::on_this_platform() {

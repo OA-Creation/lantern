@@ -1503,3 +1503,37 @@ fn the_switch_returns_while_a_pass_holds_the_run_lock() {
     forget.join().unwrap();
     assert_eq!(synced(&mac), 0, "forgotten once the pass let go");
 }
+
+#[test]
+fn a_pass_that_finds_the_switch_off_sends_nothing() {
+    let store = FakeStore::default();
+    let mac = Device::new();
+    let phone = Device::new();
+    let (_, credential) = mac.add_profile("Gateway", "sk-test-1111");
+    mac.sync(&store);
+    phone.sync(&store);
+    assert_eq!(phone.key_of(&credential).as_deref(), Some("sk-test-1111"));
+
+    // Switched off while a pass was still waiting on the Keychain or the
+    // drive, then the key deleted "only on this device". The forget that
+    // follows the switch has not run yet: the pass still holds the lock.
+    mac.db
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO settings (key, value) VALUES (?1, 'false')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![ENABLED_SETTING],
+        )
+        .unwrap();
+    router::delete_credential(&mac.db, &mac.secrets, &credential).unwrap();
+    assert_eq!(mac.sync(&store), Outcome::default());
+
+    phone.sync(&store);
+    assert_eq!(
+        phone.key_of(&credential).as_deref(),
+        Some("sk-test-1111"),
+        "the other device keeps its key"
+    );
+}
