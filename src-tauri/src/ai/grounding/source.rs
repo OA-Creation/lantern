@@ -28,7 +28,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rusqlite::{params, OptionalExtension};
 
 use super::extract::{extract_epub, extract_pdf, extract_text_book, SectionText};
+#[cfg(test)]
 use crate::commands::books::source_sha256;
+use crate::commands::books::source_sha256_cached;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
@@ -160,7 +162,7 @@ fn resolve_with_repair(db: &Db, book_id: &str, keyed: bool) -> AppResult<BookSou
 
     if keyed
         && (crate::icloud::file_readability(&path) != crate::icloud::FileAvailability::Available
-            || source_sha256(&path).ok() != resolved_sha256)
+            || source_sha256_cached(&path).ok() != resolved_sha256)
     {
         return Ok(BookSource::Unsupported { stored_sha256: None });
     }
@@ -168,7 +170,8 @@ fn resolve_with_repair(db: &Db, book_id: &str, keyed: bool) -> AppResult<BookSou
     let sha256 = resolved_sha256
         .filter(|hash| !hash.is_empty())
         .unwrap_or_else(|| {
-            source_sha256(&path).unwrap_or_else(|_| stored_sha256.clone().unwrap_or_default())
+            source_sha256_cached(&path)
+                .unwrap_or_else(|_| stored_sha256.clone().unwrap_or_default())
         });
 
     Ok(BookSource::Ready(ResolvedSource {
@@ -215,14 +218,14 @@ pub(crate) fn readable_with_cache(db: &Db, book_id: &str, keyed: bool) -> AppRes
         let Some(path) = crate::commands::books::reader_artifact(&local_dir, &book, true) else {
             return Ok(BookSource::Unsupported { stored_sha256 });
         };
-        let hash = source_sha256(&path)?;
+        let hash = source_sha256_cached(&path)?;
         (path, Some(hash))
     } else {
         if !crate::commands::books::converted_artifact_exists(&local_dir, book_id) {
             return Ok(BookSource::Unsupported { stored_sha256 });
         }
         let path = crate::commands::books::converted_document_path(&local_dir, book_id);
-        let sha256 = source_sha256(&path)
+        let sha256 = source_sha256_cached(&path)
             .ok()
             .filter(|hash| !hash.is_empty())
             .or(stored_sha256);

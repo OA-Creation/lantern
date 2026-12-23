@@ -218,6 +218,7 @@ The router's pages, generated from `src/App.tsx`:
 | `background_task.rs` | Extra time to finish sync after the app leaves the screen |
 | `book_intake.rs` | Books handed over by the OS as something other than a path |
 | `calibre.rs` | Where Calibre's `ebook-convert` may be installed on each OS |
+| `file_identity.rs` | What identifies one version of a file beyond size and mtime (Unix inode, ctime) |
 | `icloud.rs` | iCloud Drive presence checks |
 | `icloud_query.rs` | `NSMetadataQuery` as a second wake-up for the sync watcher |
 | `ios_chrome.rs` | Native iOS UIKit & Liquid Glass chrome plugin registration (`tauri-plugin-lantern-ios`) |
