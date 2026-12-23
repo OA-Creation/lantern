@@ -146,7 +146,7 @@ export default function EditMetadataModal({
             />
             {originalTitle && originalTitle !== trimmedTitle && (
               <div className="mt-2 flex items-center justify-between gap-3">
-                <p className="min-w-0 text-caption leading-4 text-text-muted">
+                <p className="min-w-0 break-words text-caption leading-4 text-text-muted">
                   {t("editInfo.originalTitle", { title: originalTitle })}
                 </p>
                 <Button type="button" variant="secondary" size="sm" onClick={() => setTitle(originalTitle)}>

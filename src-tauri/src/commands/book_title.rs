@@ -384,14 +384,18 @@ pub fn original_book_title(book_id: String, db: State<'_, Db>) -> AppResult<Opti
 }
 
 fn original_title(conn: &Connection, book_id: &str) -> AppResult<Option<String>> {
-    Ok(conn
+    let titles: Option<(Option<String>, String)> = conn
         .query_row(
-            "SELECT original_title FROM books
-             WHERE id = ?1 AND trim(original_title) <> '' AND original_title <> title",
+            "SELECT original_title, title FROM books WHERE id = ?1",
             params![book_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?)
+        .optional()?;
+    // The dialog saves a title without the spaces around it.
+    Ok(titles.and_then(|(original, title)| {
+        let original = original?.trim().to_string();
+        (!original.is_empty() && original != title.trim()).then_some(original)
+    }))
 }
 
 /// How long an import may take between dating the book and storing it.
