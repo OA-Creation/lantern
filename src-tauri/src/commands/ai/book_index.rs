@@ -456,7 +456,7 @@ fn enter_phase<R: tauri::Runtime>(app: &AppHandle<R>, book_id: &str, phase: Inde
     emit_index_progress(app, book_id, IndexProgress::running(phase, 0, 0));
 }
 
-fn background_setup_failed(error: &AppError) -> bool {
+pub(crate) fn background_setup_failed(error: &AppError) -> bool {
     let message = error.to_string();
     message.contains("AI_BACKGROUND_NOT_CONFIGURED") || message.contains("AI_PROFILE_NOT_AVAILABLE")
 }

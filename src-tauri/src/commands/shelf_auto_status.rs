@@ -33,6 +33,11 @@
 //!   shelf in one call; `shelf-auto-status` carries the id of a book whose
 //!   state moved, so the shelf refreshes that one card instead of polling.
 //!
+//! A job that breaks off is tried again by itself, later each time, while the
+//! other jobs go on (`settle`). At the limit what is still missing is skipped
+//! and the book counts as ready; only what the reader has to put right (a
+//! refused key, no balance) stops a job.
+//!
 //! A book leaves the ledger once everything is done and it has been opened.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -121,6 +126,15 @@ const NOT_READY_MAX_TRIES: u32 = 600;
 /// The shortest gap between two progress events from one long job.
 const PROGRESS_EVENT_GAP: Duration = Duration::from_millis(800);
 
+/// The waits before a job that broke off is tried again. A pass that got
+/// something done starts them over; after the last, what is missing is skipped.
+const RETRY_WAITS_MS: [i64; 4] = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+
+/// The wait while no service can be reached, or one stays busy whatever we
+/// do. Neither says anything about the job, so they use up no tries.
+const OFFLINE_WAIT_MS: i64 = 2 * 60_000;
+const BUSY_WAIT_MS: i64 = 60 * 60_000;
+
 /// Sections in a row a reading aid may fail on before the pass gives up.
 const SECTION_FAILURE_BUDGET: u32 = 5;
 
@@ -132,7 +146,7 @@ struct Entry {
     /// AI jobs that finished for this book.
     #[serde(default)]
     done: Vec<String>,
-    /// AI jobs that stopped, with the error they stopped on.
+    /// AI jobs that stopped for the reader, with the error they stopped on.
     #[serde(default)]
     failed: BTreeMap<String, String>,
     /// AI jobs that cannot apply: no text to index, or not the language a
@@ -146,6 +160,174 @@ struct Entry {
     /// keeps 「✓ 整理好了」 visible on the shelf even after the book is opened.
     #[serde(default)]
     whole_book: bool,
+    /// AI jobs that broke off and wait for their next try.
+    #[serde(default)]
+    retry: BTreeMap<String, Retry>,
+    /// AI jobs in `done` that finished without some of their parts, and why.
+    #[serde(default)]
+    partial: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Retry {
+    /// Passes in a row that got nothing done.
+    tries: u32,
+    /// When the next one is due, in ms.
+    at: i64,
+    error: String,
+}
+
+impl Entry {
+    fn has_done(&self, job: &str) -> bool {
+        self.done.iter().any(|done| done == job)
+    }
+
+    /// Whether the runner should take `job` up now.
+    fn is_due(&self, job: &str, now: i64) -> bool {
+        !self.has_done(job)
+            && !self.skipped.iter().any(|skipped| skipped == job)
+            && !self.failed.contains_key(job)
+            // A due time further off than any wait means the clock was moved.
+            && self
+                .retry
+                .get(job)
+                .is_none_or(|retry| retry.at <= now || retry.at > now + BUSY_WAIT_MS)
+    }
+
+    /// `job` does not apply to this book.
+    fn skip(&mut self, job: &str) {
+        self.retry.remove(job);
+        self.failed.remove(job);
+        if !self.skipped.iter().any(|skipped| skipped == job) {
+            self.skipped.push(job.to_string());
+        }
+    }
+
+    /// Whether `job` is one this book gets: a book prepared by hand gets all
+    /// but the passage locators whatever the switches say
+    /// (`ensure_context_lines` minds its own).
+    fn wants(&self, conn: &Connection, job: &str) -> bool {
+        (self.whole_book && job != context::JOB_ID)
+            || crate::commands::auto_analysis::is_enabled(conn, job)
+    }
+
+    fn finish(&mut self, job: &str) {
+        if !self.has_done(job) {
+            self.done.push(job.to_string());
+        }
+    }
+
+    /// The reader asks again: everything that is not finished is due now.
+    fn try_again(&mut self) {
+        self.failed.clear();
+        self.retry.clear();
+        let partial = std::mem::take(&mut self.partial);
+        self.done.retain(|job| !partial.contains_key(job));
+    }
+}
+
+/// What one pass over a job came to.
+struct Pass {
+    /// Something of the job is still undone.
+    missing: bool,
+    /// The pass got some of it done.
+    wrote: bool,
+    error: Option<AppError>,
+}
+
+impl Pass {
+    /// For a job that is done as a whole or not at all.
+    fn whole(outcome: AppResult<()>) -> Self {
+        Self {
+            missing: outcome.is_err(),
+            wrote: false,
+            error: outcome.err(),
+        }
+    }
+}
+
+/// What a failure asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Remedy {
+    /// The reader has to do something first.
+    Reader,
+    /// Nothing but time, for as long as it takes.
+    Wait(i64),
+    /// Another try, a limited number of times.
+    Again,
+    /// Another try would end the same way.
+    Skip,
+}
+
+fn remedy(error: &AppError) -> Remedy {
+    let kind = router::route_failure_kind(error);
+    let text = error.to_string();
+    if kind == Some("still_busy") || text.contains("AI_STILL_BUSY") {
+        Remedy::Wait(BUSY_WAIT_MS)
+    } else if kind == Some("network") {
+        Remedy::Wait(OFFLINE_WAIT_MS)
+    } else if router::stops_batch(error)
+        || crate::commands::ai::book_index::background_setup_failed(error)
+    {
+        Remedy::Reader
+    } else if router::is_about_this_request(error) || text.contains("AI_REQUEST_CANCELLED") {
+        Remedy::Skip
+    } else {
+        Remedy::Again
+    }
+}
+
+/// Write down what a pass over `job` came to: finished, tried again later,
+/// finished without what could not be had, or stopped for the reader.
+fn settle(entry: &mut Entry, job: &str, pass: &Pass, now: i64) {
+    entry.failed.remove(job);
+    entry.partial.remove(job);
+    let before = entry.retry.remove(job).map_or(0, |retry| retry.tries);
+    if !pass.missing {
+        return entry.finish(job);
+    }
+    let (remedy, error) = match &pass.error {
+        Some(error) => (remedy(error), error.to_string()),
+        // The model answered, but with nothing that could be read.
+        None => (Remedy::Again, "AI_EMPTY_RESPONSE".to_string()),
+    };
+    let tries = if pass.wrote { 1 } else { before + 1 };
+    let (tries, wait) = match remedy {
+        Remedy::Reader => {
+            entry.failed.insert(job.to_string(), error);
+            return;
+        }
+        Remedy::Wait(wait) => (if pass.wrote { 0 } else { before }, Some(wait)),
+        Remedy::Again => (tries, RETRY_WAITS_MS.get(tries as usize - 1).copied()),
+        Remedy::Skip => (tries, None),
+    };
+    match wait {
+        Some(wait) => {
+            let at = now + wait;
+            entry.retry.insert(job.to_string(), Retry { tries, at, error });
+        }
+        None => {
+            log::warn!("shelf auto status: {job} goes on without some parts: {error}");
+            entry.partial.insert(job.to_string(), error);
+            entry.finish(job);
+        }
+    }
+}
+
+fn record_pass<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    book_id: &str,
+    job: &str,
+    pass: &Pass,
+) -> AppResult<()> {
+    update_ledger(db, |ledger| {
+        if let Some(entry) = ledger.get_mut(book_id) {
+            settle(entry, job, pass, crate::time::now_ms());
+        }
+    })?;
+    emit(app, book_id);
+    Ok(())
 }
 
 type Ledger = BTreeMap<String, Entry>;
@@ -224,7 +406,11 @@ pub enum AutoState {
     Queued,
     Running,
     Done,
-    /// Stopped on an error; `error` says which.
+    /// Broke off on `error`, and is tried again by itself.
+    Retrying,
+    /// Finished without the parts `error` kept it from.
+    Skipped,
+    /// Stopped on an error the reader has to put right; `error` says which.
     Failed,
 }
 
@@ -251,7 +437,8 @@ fn is_false(value: &bool) -> bool {
 pub struct ShelfAutoStatus {
     pub book_id: String,
     /// The book as a whole: running if anything is, else stopped if anything
-    /// stopped, else done if everything is, else waiting.
+    /// stopped, else done if everything is done or skipped, else waiting, for
+    /// its turn or for the next try.
     pub state: AutoState,
     pub items: Vec<AutoItem>,
     /// True when the book was explicitly prepared via 「整理整本书」.
@@ -292,12 +479,34 @@ fn difficulty_item(conn: &Connection, book_id: &str) -> AppResult<Option<AutoIte
         "too_short" | "unsupported" => None,
         "done" => Some(item(DIFFICULTY, AutoState::Done)),
         "running" => Some(item(DIFFICULTY, AutoState::Running)),
+        // Nothing the reader can put right, and the book reads fine without.
         "failed" => Some(AutoItem {
             error: Some(error.unwrap_or_default()),
-            ..item(DIFFICULTY, AutoState::Failed)
+            ..item(DIFFICULTY, AutoState::Skipped)
         }),
         _ => Some(item(DIFFICULTY, AutoState::Queued)),
     })
+}
+
+/// `item`, a job that is not running, as the ledger has it.
+fn settled(entry: &Entry, item: AutoItem) -> AutoItem {
+    let job = item.job.as_str();
+    let (state, error) = if let Some(error) = entry.failed.get(job) {
+        (AutoState::Failed, Some(error))
+    } else if let Some(retry) = entry.retry.get(job) {
+        (AutoState::Retrying, Some(&retry.error))
+    } else if let Some(error) = entry.partial.get(job) {
+        (AutoState::Skipped, Some(error))
+    } else if entry.has_done(job) {
+        (AutoState::Done, None)
+    } else {
+        (AutoState::Queued, None)
+    };
+    AutoItem {
+        state,
+        error: error.cloned(),
+        ..item
+    }
 }
 
 fn context_item(conn: &Connection, book_id: &str, entry: &Entry) -> AppResult<AutoItem> {
@@ -314,19 +523,13 @@ fn context_item(conn: &Connection, book_id: &str, entry: &Entry) -> AppResult<Au
         total: (total > 0).then_some(total),
         ..item(job, state)
     };
-    if let Some(error) = entry.failed.get(job) {
-        return Ok(AutoItem {
-            error: Some(error.clone()),
-            ..counted(AutoState::Failed)
-        });
-    }
     if context::running_book().as_deref() == Some(book_id) {
         return Ok(counted(AutoState::Running));
     }
-    if entry.done.iter().any(|done| done == job) || (total > 0 && done == total) {
+    if total > 0 && done == total {
         return Ok(counted(AutoState::Done));
     }
-    Ok(counted(AutoState::Queued))
+    Ok(settled(entry, counted(AutoState::Queued)))
 }
 
 fn reading_item(book_id: &str, job: &str, entry: &Entry, runner: &RunnerView) -> AutoItem {
@@ -336,36 +539,18 @@ fn reading_item(book_id: &str, job: &str, entry: &Entry, runner: &RunnerView) ->
         total: (total > 0).then_some(total),
         ..item(job, state)
     };
-    if let Some(error) = entry.failed.get(job) {
-        return AutoItem {
-            error: Some(error.clone()),
-            ..counted(AutoState::Failed)
-        };
-    }
     if runner.current.as_deref() == Some(book_id) && runner.job.as_deref() == Some(job) {
         return counted(AutoState::Running);
     }
-    if entry.done.iter().any(|done| done == job) {
-        return counted(AutoState::Done);
-    }
-    counted(AutoState::Queued)
+    settled(entry, counted(AutoState::Queued))
 }
 
 fn aliases_item(book_id: &str, entry: &Entry) -> AutoItem {
     let job = aliases::JOB_ID;
-    if let Some(error) = entry.failed.get(job) {
-        return AutoItem {
-            error: Some(error.clone()),
-            ..item(job, AutoState::Failed)
-        };
-    }
     if aliases::is_building(book_id) {
         return item(job, AutoState::Running);
     }
-    if entry.done.iter().any(|done| done == job) {
-        return item(job, AutoState::Done);
-    }
-    item(job, AutoState::Queued)
+    settled(entry, item(job, AutoState::Queued))
 }
 
 fn has_fresh_summary(conn: &Connection, book_id: &str) -> AppResult<bool> {
@@ -397,12 +582,6 @@ fn summary_item(
     runner: &RunnerView,
 ) -> AppResult<AutoItem> {
     let job = SUMMARY_JOB;
-    if let Some(error) = entry.failed.get(job) {
-        return Ok(AutoItem {
-            error: Some(error.clone()),
-            ..item(job, AutoState::Failed)
-        });
-    }
     if let Some((done, total)) = summarize::overview_in_progress(book_id) {
         return Ok(AutoItem {
             done: (total > 0).then_some(done as i64),
@@ -413,10 +592,10 @@ fn summary_item(
     if runner.current.as_deref() == Some(book_id) && runner.job.as_deref() == Some(job) {
         return Ok(item(job, AutoState::Running));
     }
-    if entry.done.iter().any(|done| done == job) || has_fresh_summary(conn, book_id)? {
+    if has_fresh_summary(conn, book_id)? {
         return Ok(item(job, AutoState::Done));
     }
-    Ok(item(job, AutoState::Queued))
+    Ok(settled(entry, item(job, AutoState::Queued)))
 }
 
 /// One followed book, or `None` when nothing that applies to it is on.
@@ -478,10 +657,12 @@ fn book_status(
         AutoState::Running
     } else if any(AutoState::Failed) {
         AutoState::Failed
-    } else if items.iter().all(|item| item.state == AutoState::Done) {
-        AutoState::Done
-    } else {
+    } else if any(AutoState::Queued) {
         AutoState::Queued
+    } else if any(AutoState::Retrying) {
+        AutoState::Retrying
+    } else {
+        AutoState::Done
     };
     Ok(Some(ShelfAutoStatus {
         book_id: book_id.to_string(),
@@ -606,8 +787,8 @@ fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>
             let entry = ledger.entry(book_id.clone()).or_default();
             entry.whole_book = true;
             entry.seen = false;
-            entry.failed.clear();
             entry.skipped.clear();
+            entry.try_again();
         }
     })?;
     Ok(existing)
@@ -654,7 +835,7 @@ pub fn retry_shelf_auto_status(
         let mut followed = Vec::new();
         for book_id in &book_ids {
             if let Some(entry) = ledger.get_mut(book_id) {
-                entry.failed.clear();
+                entry.try_again();
                 followed.push(book_id.clone());
             }
         }
@@ -695,6 +876,8 @@ struct Runner {
     current: Option<String>,
     job: Option<String>,
     active: bool,
+    /// Books with a timer running for their next try, and when it fires.
+    wakes: BTreeMap<String, i64>,
 }
 
 static RUNNER: Mutex<Option<Runner>> = Mutex::new(None);
@@ -761,6 +944,16 @@ pub fn queue_weave_upgrade<R: Runtime>(app: &AppHandle<R>, book_id: &str) {
 /// Queue again whatever the last run left unfinished. At launch.
 pub fn resume<R: Runtime>(app: AppHandle<R>) {
     let db = app.state::<Db>().inner().clone();
+    // Stops recorded before failed jobs were tried again by themselves.
+    if let Err(error) = update_ledger(&db, |ledger| {
+        for entry in ledger.values_mut() {
+            entry
+                .failed
+                .retain(|_, error| remedy(&AppError::Other(error.clone())) == Remedy::Reader);
+        }
+    }) {
+        log::warn!("shelf auto status: could not update the ledger: {error}");
+    }
     let statuses = match load_statuses(&db, None, &RunnerView::default()) {
         Ok(statuses) => statuses,
         Err(error) => {
@@ -770,15 +963,79 @@ pub fn resume<R: Runtime>(app: AppHandle<R>) {
     };
     for status in statuses {
         // A stop waits for 「重试」 or for the model to answer again.
-        if status.state == AutoState::Queued || status.state == AutoState::Running {
+        let unfinished = status.items.iter().any(|item| {
+            use AutoState::{Queued, Retrying, Running};
+            matches!(item.state, Queued | Running | Retrying)
+        });
+        if unfinished {
             push(&app, status.book_id);
         }
     }
 }
 
+/// When the next try of any of the book's jobs is due, if it still gets one.
+/// Never sooner than the first wait: a run that could not take a due job up
+/// would otherwise be started again at once, for ever.
+fn next_try(db: &Db, book_id: &str, now: i64) -> Option<i64> {
+    let conn = db.reader();
+    let on_shelf = conn
+        .prepare("SELECT 1 FROM books WHERE id = ?1")
+        .and_then(|mut statement| statement.exists(params![book_id]));
+    if !matches!(on_shelf, Ok(true)) {
+        return None;
+    }
+    let entry = read_ledger(&conn).remove(book_id)?;
+    let waiting = entry.retry.iter().filter(|(job, _)| entry.wants(&conn, job));
+    let at = waiting.map(|(_, retry)| retry.at).min()?;
+    Some(at.clamp(now + RETRY_WAITS_MS[0], now + BUSY_WAIT_MS))
+}
+
+/// Queue the book again when its next try is due. One timer per book: when it
+/// fires, whatever is still to come sets the next.
+fn wake_for_retry<R: Runtime>(app: &AppHandle<R>, book_id: &str) {
+    let Some(at) = next_try(&app.state::<Db>(), book_id, crate::time::now_ms()) else {
+        return;
+    };
+    let set = with_runner(|runner| {
+        if runner.wakes.get(book_id).is_some_and(|wake| *wake <= at) {
+            return false;
+        }
+        runner.wakes.insert(book_id.to_string(), at);
+        true
+    });
+    if !set {
+        return;
+    }
+    let (app, book_id) = (app.clone(), book_id.to_string());
+    tauri::async_runtime::spawn(async move {
+        // In short steps against the clock: a timer stands still while the
+        // computer sleeps.
+        loop {
+            let left = at - crate::time::now_ms();
+            // Further off than any wait: the clock was set back.
+            if left <= 0 || left > BUSY_WAIT_MS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(left.min(30_000) as u64)).await;
+        }
+        let current = with_runner(|runner| {
+            let current = runner.wakes.get(&book_id) == Some(&at);
+            if current {
+                runner.wakes.remove(&book_id);
+            }
+            current
+        });
+        if current {
+            push(&app, book_id);
+        }
+    });
+}
+
 fn push<R: Runtime>(app: &AppHandle<R>, book_id: String) {
     let start = with_runner(|runner| {
-        if runner.current.as_deref() != Some(&book_id) && !runner.queue.contains(&book_id) {
+        // Also while the book is being worked on: that run no longer looks at
+        // the jobs it has been past.
+        if !runner.queue.contains(&book_id) {
             runner.queue.push_back(book_id.clone());
         }
         let start = !runner.active;
@@ -819,11 +1076,16 @@ async fn work<R: Runtime>(app: AppHandle<R>) {
                 *tries += 1;
                 if *tries < NOT_READY_MAX_TRIES {
                     tokio::time::sleep(NOT_READY_RETRY).await;
-                    with_runner(|runner| runner.queue.push_back(book_id.clone()));
+                    with_runner(|runner| {
+                        if !runner.queue.contains(&book_id) {
+                            runner.queue.push_back(book_id.clone());
+                        }
+                    });
                 }
             }
             Err(error) => log::warn!("shelf auto status: {book_id} could not run: {error}"),
         }
+        wake_for_retry(&app, &book_id);
         emit(&app, &book_id);
     }
 }
@@ -872,7 +1134,9 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
                     } else {
                         &ALL_JOBS
                     };
-                    entry.skipped = jobs.iter().map(|job| job.to_string()).collect();
+                    for job in jobs {
+                        entry.skip(job);
+                    }
                 }
             })?;
             return Ok(Ran::Finished);
@@ -884,16 +1148,10 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
     }
 
     for job in AI_JOBS {
-        if entry.done.iter().any(|done| done == job) || entry.skipped.iter().any(|s| s == job) {
+        if !entry.is_due(job, crate::time::now_ms()) {
             continue;
         }
-        if !entry.whole_book && !crate::commands::auto_analysis::is_enabled(&db.reader(), job) {
-            continue;
-        }
-        if entry.whole_book
-            && job == context::JOB_ID
-            && !crate::commands::auto_analysis::is_enabled(&db.reader(), job)
-        {
+        if !entry.wants(&db.reader(), job) {
             continue;
         }
         // Another run (the index manager, the whole-library batch, a
@@ -908,7 +1166,7 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         if busy {
             return Ok(Ran::NotReady);
         }
-        let outcome = if job == context::JOB_ID {
+        let pass = if job == context::JOB_ID {
             let last = Mutex::new(Instant::now() - PROGRESS_EVENT_GAP);
             let report = |_: usize, _: usize| {
                 let mut last = last.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -917,50 +1175,46 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
                     emit(app, book_id);
                 }
             };
-            context::ensure_context_lines(app, &db, &secrets, book_id, Some(&report))
-                .await
-                .map(|_| ())
+            let (before, _) = context_gaps(&db.reader(), book_id)?;
+            let error =
+                context::ensure_context_lines(app, &db, &secrets, book_id, Some(&report))
+                    .await
+                    .unwrap_or_else(Some);
+            let (after, _) = context_gaps(&db.reader(), book_id)?;
+            // Left undone without a reason: switched off part-way, or another
+            // run got in first. Neither finishes the job.
+            if after > 0 && error.is_none() {
+                if entry.wants(&db.reader(), job) {
+                    return Ok(Ran::NotReady);
+                }
+                continue;
+            }
+            Pass {
+                missing: after > 0,
+                wrote: after < before,
+                error,
+            }
         } else if entry.whole_book {
             emit(app, book_id);
             let already_built = aliases::list_person_aliases(&db.reader(), book_id)
                 .map(|groups| !groups.is_empty())
                 .unwrap_or(false);
-            if already_built {
+            Pass::whole(if already_built {
                 Ok(())
             } else {
                 aliases::build_person_aliases(app, &db, &secrets, book_id).await
-            }
+            })
         } else {
             emit(app, book_id);
-            aliases::ensure_person_aliases(app, &db, &secrets, book_id).await
+            Pass::whole(aliases::ensure_person_aliases(app, &db, &secrets, book_id).await)
         };
-        let stopped = outcome.as_ref().err().map(ToString::to_string);
-        update_ledger(&db, |ledger| {
-            let Some(entry) = ledger.get_mut(book_id) else {
-                return;
-            };
-            match &stopped {
-                None => {
-                    entry.failed.remove(job);
-                    if !entry.done.iter().any(|done| done == job) {
-                        entry.done.push(job.to_string());
-                    }
-                }
-                Some(error) => {
-                    entry.failed.insert(job.to_string(), error.clone());
-                }
-            }
-        })?;
-        emit(app, book_id);
-        if job == context::JOB_ID && stopped.is_none() {
+        record_pass(app, &db, book_id, job, &pass)?;
+        if job == context::JOB_ID && (pass.wrote || !pass.missing) {
             refresh_embeddings_after_context(&db, &secrets, book_id).await;
         }
     }
 
-    if entry.whole_book
-        && !entry.done.iter().any(|done| done == SUMMARY_JOB)
-        && !entry.skipped.iter().any(|skipped| skipped == SUMMARY_JOB)
-    {
+    if entry.whole_book && entry.is_due(SUMMARY_JOB, crate::time::now_ms()) {
         if summarize::overview_in_progress(book_id).is_some() {
             return Ok(Ran::NotReady);
         }
@@ -982,24 +1236,7 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
             .await
         };
         with_runner(|runner| runner.job = None);
-        let stopped = outcome.as_ref().err().map(ToString::to_string);
-        update_ledger(&db, |ledger| {
-            let Some(entry) = ledger.get_mut(book_id) else {
-                return;
-            };
-            match &stopped {
-                None => {
-                    entry.failed.remove(SUMMARY_JOB);
-                    if !entry.done.iter().any(|done| done == SUMMARY_JOB) {
-                        entry.done.push(SUMMARY_JOB.to_string());
-                    }
-                }
-                Some(error) => {
-                    entry.failed.insert(SUMMARY_JOB.to_string(), error.clone());
-                }
-            }
-        })?;
-        emit(app, book_id);
+        record_pass(app, &db, book_id, SUMMARY_JOB, &Pass::whole(outcome))?;
     }
 
     if !entry.whole_book {
@@ -1023,6 +1260,16 @@ async fn refresh_embeddings_after_context(db: &Db, secrets: &Secrets, book_id: &
     if let Err(error) = vector::ensure_embeddings(db, book_id, &source, None).await {
         log::warn!("shelf auto status: embedding refresh failed for {book_id}: {error}");
     }
+}
+
+/// Passages without an identity sentence, and passages with one.
+fn context_gaps(conn: &Connection, book_id: &str) -> AppResult<(i64, i64)> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) - COUNT(context_line), COUNT(context_line)
+         FROM book_chunks WHERE book_id = ?1",
+        params![book_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
 }
 
 /// The book as `job` sends it: each section's chunks, by section index.
@@ -1097,29 +1344,44 @@ async fn run_reading_aids<R: Runtime>(
         )
         .optional()?
         .flatten();
+    let now = crate::time::now_ms();
     let jobs: Vec<&str> = {
         let conn = db.reader();
         READING_JOBS
             .into_iter()
             .filter(|job| {
-                (entry.whole_book || crate::commands::auto_analysis::is_enabled(&conn, job))
+                entry.wants(&conn, job)
                     && fits_language(job, language.as_deref())
-                    && !entry.done.iter().any(|done| done == job)
-                    && !entry.skipped.iter().any(|skipped| skipped == job)
+                    && entry.is_due(job, now)
             })
             .collect()
     };
-    if jobs.is_empty() {
-        return Ok(());
-    }
-    let sections = match resolve_readable_source(db, book_id)? {
-        BookSource::Ready(source) => extract_source_text(db, book_id, &source)?,
-        _ => {
-            update_ledger(db, |ledger| {
+    let source = if jobs.is_empty() {
+        Ok(None)
+    } else {
+        match resolve_readable_source(db, book_id) {
+            Ok(BookSource::Ready(source)) => extract_source_text(db, book_id, &source).map(Some),
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    let sections = match source {
+        Ok(Some(sections)) => sections,
+        Ok(None) => {
+            return update_ledger(db, |ledger| {
                 if let Some(entry) = ledger.get_mut(book_id) {
-                    entry.skipped.extend(jobs.iter().map(|job| job.to_string()));
+                    for job in &jobs {
+                        entry.skip(job);
+                    }
                 }
-            })?;
+            });
+        }
+        Err(error) => {
+            let text = error.to_string();
+            for job in jobs {
+                let pass = Pass::whole(Err(AppError::Other(text.clone())));
+                record_pass(app, db, book_id, job, &pass)?;
+            }
             return Ok(());
         }
     };
@@ -1140,6 +1402,7 @@ async fn run_reading_aids<R: Runtime>(
             Vec::new()
         };
         let book = aid_chunks(job, &sections);
+        let (before, _) = in_all(&aid_gaps(db, book_id, job, &book)?);
         let mut applied = false;
         let mut error: Option<AppError> = None;
         let mut filled = 0;
@@ -1150,7 +1413,7 @@ async fn run_reading_aids<R: Runtime>(
         for part in &book {
             // A switch turned off mid-book stops automatic runs at the next
             // section; explicit 「整理整本书」 runs through to the end.
-            if !entry.whole_book && !crate::commands::auto_analysis::is_enabled(&db.reader(), job) {
+            if !entry.wants(&db.reader(), job) {
                 return Ok(());
             }
             let (section, chunks) = part;
@@ -1190,15 +1453,12 @@ async fn run_reading_aids<R: Runtime>(
                 }
                 continue;
             }
-            // A refused passage says nothing about the next section.
-            let refused = outcome
-                .error
-                .as_ref()
-                .is_some_and(router::is_about_this_request);
-            if !refused || error.is_none() {
+            let next = outcome.error.as_ref().map_or(Remedy::Again, remedy);
+            if next != Remedy::Skip || error.is_none() {
                 error = outcome.error;
             }
-            if !refused {
+            // A refused passage says nothing about the next section.
+            if next != Remedy::Skip {
                 failed_in_a_row += 1;
             }
             if outcome.halt || failed_in_a_row >= SECTION_FAILURE_BUDGET {
@@ -1213,7 +1473,7 @@ async fn run_reading_aids<R: Runtime>(
             update_ledger(db, |ledger| {
                 if let Some(entry) = ledger.get_mut(book_id) {
                     entry.progress.remove(job);
-                    entry.skipped.push(job.to_string());
+                    entry.skip(job);
                 }
             })?;
             emit(app, book_id);
@@ -1221,31 +1481,22 @@ async fn run_reading_aids<R: Runtime>(
         }
         let gaps = aid_gaps(db, book_id, job, &book)?;
         let whole = gaps.iter().filter(|(missing, _)| *missing == 0).count() as i64;
-        // Counted section by section: the reader may have changed the settings
-        // the answers go by since the first ones were filled.
-        let incomplete = broke_off || filled < total;
-        let stopped = (incomplete && in_all(&gaps).0 > 0).then(|| {
-            // The model answered, but with nothing that could be read.
-            error.map_or("AI_EMPTY_RESPONSE".to_string(), |error| error.to_string())
-        });
+        let (after, _) = in_all(&gaps);
         update_ledger(db, |ledger| {
-            let Some(entry) = ledger.get_mut(book_id) else {
-                return;
-            };
-            entry
-                .progress
-                .insert(job.to_string(), [whole.max(filled), total]);
-            match stopped {
-                Some(error) => {
-                    entry.failed.insert(job.to_string(), error);
-                }
-                None => {
-                    entry.failed.remove(job);
-                    entry.done.push(job.to_string());
-                }
+            if let Some(entry) = ledger.get_mut(book_id) {
+                entry
+                    .progress
+                    .insert(job.to_string(), [whole.max(filled), total]);
             }
         })?;
-        emit(app, book_id);
+        let pass = Pass {
+            // Counted section by section: the reader may have changed the
+            // settings the answers go by since the first ones were filled.
+            missing: (broke_off || filled < total) && after > 0,
+            wrote: after < before,
+            error,
+        };
+        record_pass(app, db, book_id, job, &pass)?;
     }
     Ok(())
 }

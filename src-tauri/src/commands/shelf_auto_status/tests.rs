@@ -303,6 +303,129 @@ fn the_ledger_stays_off_the_sync_whitelist() {
 /// the book with the error the shelf shows, and after 「重试」 the same book
 /// runs through. Chat answers one fixed line, so the alias pass may reject
 /// it; the locators and the reading aids still finish.
+fn failure(kind: &str) -> AppError {
+    AppError::Ai(format!(
+        r#"AI_ROUTE_FAILED {{"kind":"{kind}","services":[]}}"#
+    ))
+}
+
+fn pass(wrote: bool, kind: &str) -> Pass {
+    Pass {
+        missing: true,
+        wrote,
+        error: Some(failure(kind)),
+    }
+}
+
+#[test]
+fn a_broken_off_job_waits_longer_each_time_then_goes_on_without_the_rest() {
+    let mut entry = Entry::default();
+    let job = context::JOB_ID;
+    for (tries, wait) in RETRY_WAITS_MS.iter().enumerate() {
+        settle(&mut entry, job, &pass(false, "interrupted"), 1_000);
+        assert_eq!(entry.retry[job].tries as usize, tries + 1);
+        assert_eq!(entry.retry[job].at, 1_000 + wait);
+        assert!(!entry.is_due(job, 1_000));
+        assert!(entry.is_due(job, 1_000 + wait));
+    }
+    let mut progressed = entry.clone();
+    settle(&mut progressed, job, &pass(true, "interrupted"), 0);
+    assert_eq!(progressed.retry[job].tries, 1, "getting on starts it over");
+
+    settle(&mut entry, job, &pass(false, "interrupted"), 0);
+    assert!(entry.retry.is_empty() && entry.failed.is_empty());
+    assert!(entry.has_done(job) && entry.partial.contains_key(job));
+
+    entry.try_again();
+    assert!(entry.is_due(job, 0) && entry.partial.is_empty());
+}
+
+#[test]
+fn being_offline_uses_up_no_tries_and_the_reader_is_asked_only_for_what_is_theirs() {
+    let job = context::JOB_ID;
+    let mut entry = Entry::default();
+    settle(&mut entry, job, &pass(false, "interrupted"), 0);
+    for _ in 0..50 {
+        settle(&mut entry, job, &pass(false, "network"), 0);
+    }
+    settle(&mut entry, job, &pass(false, "still_busy"), 0);
+    assert_eq!(entry.retry[job].tries, 1);
+    assert_eq!(entry.retry[job].at, BUSY_WAIT_MS);
+
+    settle(&mut entry, job, &pass(true, "network"), 0);
+    assert_eq!(entry.retry[job].tries, 0, "it got something done first");
+
+    for kind in ["quota", "credential_invalid", "model_not_found"] {
+        let mut entry = Entry::default();
+        settle(&mut entry, job, &pass(true, kind), 0);
+        assert!(entry.failed.contains_key(job), "{kind}");
+        assert!(!entry.is_due(job, i64::MAX));
+    }
+    let mut entry = Entry::default();
+    settle(&mut entry, job, &pass(true, "policy"), 0);
+    assert!(entry.partial.contains_key(job), "a refusal is not repeated");
+}
+
+#[test]
+fn a_waiting_job_reads_as_retrying_and_a_skipped_one_leaves_the_book_ready() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    difficulty(&db, "book", "failed");
+    let mut entry = Entry {
+        done: ALL_JOBS.iter().skip(1).map(|job| job.to_string()).collect(),
+        ..Entry::default()
+    };
+    settle(&mut entry, context::JOB_ID, &pass(false, "interrupted"), 0);
+    follow(&db, "book", entry.clone());
+    let list = statuses(&db);
+    assert_eq!(list[0].state, AutoState::Retrying);
+    assert_eq!(list[0].items[1].state, AutoState::Retrying);
+    assert!(list[0].items[1].error.is_some());
+
+    settle(&mut entry, context::JOB_ID, &pass(false, "policy"), 0);
+    follow(&db, "book", entry);
+    let list = statuses(&db);
+    assert_eq!(list[0].state, AutoState::Done);
+    assert_eq!(list[0].items[0].state, AutoState::Skipped);
+    assert_eq!(list[0].items[1].state, AutoState::Skipped);
+}
+
+#[test]
+fn only_a_job_the_book_still_gets_sets_a_timer_and_never_a_due_one() {
+    let (_dir, db) = test_db();
+    insert_book(&db, "book");
+    let mut entry = Entry::default();
+    settle(&mut entry, context::JOB_ID, &pass(false, "interrupted"), 0);
+    follow(&db, "book", entry.clone());
+    follow(&db, "gone", entry.clone());
+    let now = 10 * BUSY_WAIT_MS;
+    let soon = now + RETRY_WAITS_MS[0];
+    assert_eq!(next_try(&db, "book", now), Some(soon), "overdue, not at once");
+    assert_eq!(next_try(&db, "gone", now), None, "no longer on the shelf");
+
+    crate::commands::auto_analysis::set_enabled_inner(&db, context::JOB_ID, false).unwrap();
+    assert_eq!(next_try(&db, "book", now), None, "switched off");
+    crate::commands::auto_analysis::set_enabled_inner(&db, context::JOB_ID, true).unwrap();
+    entry.skip(context::JOB_ID);
+    follow(&db, "book", entry);
+    assert_eq!(next_try(&db, "book", now), None, "does not apply any more");
+}
+
+#[test]
+fn preparing_the_whole_book_again_takes_up_what_was_skipped() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    let mut entry = Entry::default();
+    settle(&mut entry, context::JOB_ID, &pass(false, "policy"), 0);
+    settle(&mut entry, "pregloss", &pass(false, "interrupted"), 0);
+    follow(&db, "book", entry);
+    queue_whole_book_inner(&db, &["book".to_string()]).unwrap();
+    let entry = read_ledger(&db.reader()).remove("book").unwrap();
+    assert!(entry.is_due(context::JOB_ID, 0) && entry.is_due("pregloss", 0));
+}
+
 #[test]
 fn only_the_settings_an_aid_is_cached_by_count_as_its_own() {
     let (_dir, db) = test_db();
@@ -520,7 +643,7 @@ mod flow {
             )
             .unwrap();
         update_ledger(&db, |ledger| {
-            ledger.get_mut("flow-book").unwrap().failed.clear()
+            ledger.get_mut("flow-book").unwrap().try_again()
         })
         .unwrap();
         run_until_finished(app.handle(), "flow-book").await;
@@ -544,25 +667,50 @@ mod flow {
         );
     }
 
+    /// Make every waiting job due, as the timer does.
+    fn time_passes(db: &Db) {
+        update_ledger(db, |ledger| {
+            for retry in ledger.get_mut("flow-book").unwrap().retry.values_mut() {
+                retry.at = 0;
+            }
+        })
+        .unwrap();
+    }
+
     #[tokio::test]
-    async fn an_aid_with_gaps_is_not_called_done_and_a_retry_fills_them() {
+    async fn an_aid_with_gaps_is_tried_again_skipped_and_later_filled() {
         let _turn = context::lock_context_run_for_test().await;
         let fake = Arc::new(Fake::default());
         fake.mode.store(BABBLE, Ordering::SeqCst);
         let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        crate::commands::auto_analysis::set_enabled_inner(&db, aliases::JOB_ID, false).unwrap();
         follow(&db, "flow-book", Entry::default());
+
         run_until_finished(app.handle(), "flow-book").await;
         assert_eq!(state_of(&db, context::JOB_ID).state, AutoState::Done);
         for job in ["pregloss", "sentence_gloss"] {
+            assert_eq!(state_of(&db, job).state, AutoState::Retrying);
+        }
+
+        // Not due yet: another run leaves it alone and pays for nothing.
+        let calls = fake.calls.load(Ordering::SeqCst);
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), calls);
+
+        for _ in RETRY_WAITS_MS {
+            assert_eq!(state_of(&db, "pregloss").state, AutoState::Retrying);
+            time_passes(&db);
+            run_until_finished(app.handle(), "flow-book").await;
+        }
+        for job in ["pregloss", "sentence_gloss"] {
             let item = state_of(&db, job);
-            assert_eq!(item.state, AutoState::Failed, "{job}");
+            assert_eq!(item.state, AutoState::Skipped);
             assert!(item.done < item.total, "{item:?}");
         }
 
-        fake.calls.store(0, Ordering::SeqCst);
         fake.mode.store(ANSWER, Ordering::SeqCst);
         update_ledger(&db, |ledger| {
-            ledger.get_mut("flow-book").unwrap().failed.clear()
+            ledger.get_mut("flow-book").unwrap().try_again()
         })
         .unwrap();
         run_until_finished(app.handle(), "flow-book").await;
@@ -570,7 +718,6 @@ mod flow {
             let item = state_of(&db, job);
             assert_eq!((item.state, item.done), (AutoState::Done, item.total));
         }
-        assert!(fake.calls.load(Ordering::SeqCst) > 0);
 
         // Everything is answered: going through again asks for nothing.
         fake.calls.store(0, Ordering::SeqCst);
