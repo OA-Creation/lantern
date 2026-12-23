@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { open } from "@tauri-apps/plugin-dialog";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -6,7 +6,7 @@ import { ImagePlus } from "./icons.ts";
 import Button from "./ui/Button";
 import Dialog from "./ui/Dialog";
 import Input from "./ui/Input";
-import { coverImagePreview, updateBookCover, updateBookMetadata } from "../hooks/useBooks";
+import { coverImagePreview, originalBookTitle, updateBookCover, updateBookMetadata } from "../hooks/useBooks";
 import { pickedFilePath } from "../utils/picked-file";
 import { COVER_IMAGE_EXTENSIONS, needsConvertedPreview } from "../utils/cover-image";
 import Spinner from "./ui/Spinner";
@@ -35,6 +35,15 @@ export default function EditMetadataModal({
   const [coverPath, setCoverPath] = useState<string | null>(null);
   const [coverPreview, setCoverPreview] = useState<string | null>(currentCover ?? null);
   const [error, setError] = useState<string | null>(null);
+  const [originalTitle, setOriginalTitle] = useState<string | null>(null);
+
+  useEffect(() => {
+    let current = true;
+    originalBookTitle(bookId)
+      .then((original) => { if (current) setOriginalTitle(original); })
+      .catch((err) => console.error("Failed to read the original title:", err));
+    return () => { current = false; };
+  }, [bookId]);
 
   const trimmedTitle = title.trim();
   const unchanged =
@@ -135,6 +144,16 @@ export default function EditMetadataModal({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
             />
+            {originalTitle && originalTitle !== trimmedTitle && (
+              <div className="mt-2 flex items-center justify-between gap-3">
+                <p className="min-w-0 break-words text-caption leading-4 text-text-muted">
+                  {t("editInfo.originalTitle", { title: originalTitle })}
+                </p>
+                <Button type="button" variant="secondary" size="sm" onClick={() => setTitle(originalTitle)}>
+                  {t("editInfo.restoreTitle")}
+                </Button>
+              </div>
+            )}
           </div>
           <div>
             <label className="block text-body font-medium text-text-secondary mb-1.5">

@@ -870,6 +870,8 @@
   "editInfo.changeCover": "Change cover",
   "editInfo.coverHint": "JPEG, PNG, WebP, GIF, BMP, TIFF, or HEIC up to 10 MB",
   "editInfo.saveFailed": "Could not save. Check the image format and try again.",
+  "editInfo.originalTitle": "Original title: {{title}}",
+  "editInfo.restoreTitle": "Restore original title",
   "editInfo.cancel": "Cancel",
   "editInfo.save": "Save",
   "readerSettings.font": "Font",

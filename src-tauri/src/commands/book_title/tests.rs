@@ -268,12 +268,28 @@ fn a_change_keeps_the_old_title_and_is_sent_to_other_devices_once() {
     assert_eq!(events.len(), 1);
     assert!(events[0].contains("活着") && !events[0].contains("必读"));
 
+    let original = |id: &str| original_title(&db.reader(), id).unwrap();
+    assert_eq!(original("b1").as_deref(), Some("活着【必读】"));
+
     // The reader puts the old title back: it is theirs now.
     super::super::books::do_update_book("b1", Some("活着【必读】"), None, None, None, &db, &sync)
         .unwrap();
     assert!(untouched_clock(&db.reader(), "b1").unwrap().is_none());
     assert!(!replace_title(&db, &sync, "b1", "活着【必读】", "活着").unwrap());
     assert_eq!(titles(&db, "b1").0, "活着【必读】");
+    assert_eq!(original("b1"), None);
+    // Spaces a file had around its title make no other title.
+    let set = |value: &str| {
+        let conn = db.conn.lock().unwrap();
+        conn.execute("UPDATE books SET original_title = ?1", [value])
+            .unwrap();
+    };
+    set(" 活着【必读】 ");
+    assert_eq!(original("b1"), None);
+    set(" 活着 ");
+    assert_eq!(original("b1").as_deref(), Some("活着"));
+    set("  ");
+    assert_eq!(original("b1"), None);
 }
 
 #[test]
