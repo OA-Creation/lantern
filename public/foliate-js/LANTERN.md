@@ -484,3 +484,27 @@ the same query calls this instead of `search()`. Each CFI is filed under its
 section through `resolveCFI`, so `#createOverlayer` draws the marks of sections
 that load later, exactly as for a live search. A CFI that does not resolve is
 skipped.
+
+## Turning across a chapter boundary
+
+Upstream turns past a section's last page by sliding into the blank edge page
+and only then loading the next section, so the reader sees an empty page for
+the turn and the load. In `paginator.js`:
+
+- After each section is shown, `createSectionPrefetch` loads the next one.
+  `#goTo` takes that load (`take`) instead of loading again, so the EPUB
+  loader still counts one reference per section; an unused prefetch is
+  unloaded once its load finishes, and nothing is prefetched after `destroy`.
+- A key or tap turn (`#turnPage`) that would land on the edge page returns
+  straight away. `#holdOutgoingView` pins the outgoing view where it is (it
+  becomes absolutely positioned in `#container-wrap`; the iframe is not moved,
+  which would reload it), clipped to the page in view and given an opaque
+  background. The next section loads and lays out underneath, then
+  `#releaseHeldView` turns the pinned page away in the turn style (cover and
+  curl lift it off, slide and light move both pages; `none`, reduced motion
+  and `finishTurn` swap at once).
+- While a new section's document loads (`#sectionLoading`), `#afterScroll`
+  sends no relocate: `#index` still names the old section then.
+
+Finger drags (`snap`), vertical and RTL books, scroll-snap and scrolled mode
+keep upstream's behaviour.
