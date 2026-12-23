@@ -418,14 +418,16 @@ vm_xpc_count() {
 resolve_max_wait() { # one value for every turn, so read from a file, not the environment
   MAX_WAIT=$(cat "$MAX_WAIT_FILE" 2>/dev/null)
   case "$MAX_WAIT" in '' | *[!0-9]* | ??????*) MAX_WAIT=$MAX_WAIT_DEFAULT ;; esac
+  MY_AGE=$(age "$WANT")
 }
 # Does the live turn behind want file $1 go before this one? Its file holds
 # "sequence group first"; an older mac-ci-turn writes the sequence alone, which
 # counts as a long run. (An older one reading ours goes by the files' times.)
 ahead() {
-  local seq group first mine=1 theirs=1
+  # Empty to begin with: a turn that gives up may remove its file at any moment.
+  local seq='' group='' first='' mine=1 theirs=1
   read -r seq group first 2>/dev/null <"$1"
-  [ "$(age "$WANT")" -lt "$MAX_WAIT" ] || mine=0
+  [ "$MY_AGE" -lt "$MAX_WAIT" ] || mine=0
   [ "$(age "$1")" -lt "$MAX_WAIT" ] || theirs=0
   [ "$theirs" = "$mine" ] || { [ "$theirs" = 0 ]; return; }
   if [ "$mine" = 1 ]; then

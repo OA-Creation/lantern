@@ -94,6 +94,16 @@ reset 1; waiter build 31 "50 1 0"; kill "$P"; wait "$P" 2>/dev/null
 check "a turn that died waiting holds nobody up" 0 "$(turn)"
 check "and its marker is cleared" "" "$(ls "$S" | grep '^want' || true)"
 
+# One that gives up removes its file, perhaps just as another turn looks at it.
+sed -n -e '/^age()/,/^}/p' -e '/^ahead()/,/^}/p' "$T/turn" >"$T/functions"
+check "one that leaves while being looked at ends nobody's turn" "not ahead" "$(
+  set -u
+  . "$T/functions"
+  WANT=$S/want.build.L1 MY_SEQ=5 MY_GROUP=3 MY_FIRST=1 MY_AGE=5 MAX_WAIT=1800
+  touch "$WANT"
+  if ahead "$S/gone"; then echo ahead; else echo "not ahead"; fi 2>&1
+)"
+
 echo "6. windows"
 reset 2; holder window; waiter window 31 "50 3 1"
 check "a window run past its limit, lane taken: a long build still goes" 0 "$(turn)"
