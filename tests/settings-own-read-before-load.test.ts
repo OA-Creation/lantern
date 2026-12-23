@@ -117,7 +117,8 @@ for (const [name, settle] of [["slow", ""], ["failed", "fail(); await sleep(200)
       await leaveAll();
       return { count, writes };
     `);
-    assert.deepEqual(result, { count: 4, writes: [] });
+    // A failed read now replaces the page with a retry notice: no fields left to leave.
+    assert.deepEqual(result, { count: name === "failed" ? 0 : 4, writes: [] });
   });
 }
 

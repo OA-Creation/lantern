@@ -819,6 +819,7 @@
   "settings.offlineDictionary.orderOnline": "先查有道",
   "settings.offlineDictionary.orderLocal": "先查离线词典",
   "settings.offlineDictionary.orderShort": "先查离线词典时，查到的词不发给有道",
+  "settings.loadFailed": "设置没能读出来。",
   "settings.lookup.groupClick": "点词",
   "settings.lookup.groupDictionaries": "词典",
   "settings.lookup.clickHint": "联网查有道词典",

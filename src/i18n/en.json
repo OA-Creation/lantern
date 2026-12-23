@@ -819,6 +819,7 @@
   "settings.offlineDictionary.orderOnline": "Youdao first",
   "settings.offlineDictionary.orderLocal": "Offline dictionaries first",
   "settings.offlineDictionary.orderShort": "With offline first, words found offline are never sent to Youdao",
+  "settings.loadFailed": "Couldn't load your settings.",
   "settings.lookup.groupClick": "Clicking a word",
   "settings.lookup.groupDictionaries": "Dictionaries",
   "settings.lookup.clickHint": "Looks the word up in Youdao online",

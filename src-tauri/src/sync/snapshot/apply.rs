@@ -977,9 +977,14 @@ fn merge_or_park(tx: &Transaction, peer: &str, edit: Edit) -> AppResult<()> {
     };
     // Fixed per (note, clock), so a re-read of the snapshot, or the same row
     // in a later snapshot of the peer, does not park twice. A ULID like event
-    // IDs: time part the edit's clock, random part a hash of the note ID.
+    // IDs: time part the edit's clock, random part a hash of the note ID and
+    // the clock's device, so two devices' edits in one millisecond both park.
     use sha2::Digest as _;
-    let hash = sha2::Sha256::digest(note.as_bytes());
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(note.as_bytes());
+    hasher.update([0]);
+    hasher.update(edit.updated_by_device.as_bytes());
+    let hash = hasher.finalize();
     let random = u128::from_be_bytes(hash[..16].try_into().expect("32-byte digest"));
     let id = Ulid::from_parts(u64::try_from(edit.updated_at).unwrap_or(0), random).to_string();
     let ts = edit.updated_at;
@@ -1155,7 +1160,21 @@ pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow, repair: bool)
         return Ok(());
     }
     for (field, clock) in &r.field_clocks {
-        if !book_fields::wins(tx, id, field, clock.updated_at, &clock.updated_by_device)? {
+        let wins = book_fields::wins(tx, id, field, clock.updated_at, &clock.updated_by_device)?;
+        // A source at exactly the current clock (as in
+        // `merge::apply_book_source`) is offered only as complete evidence: it
+        // can finish a provisional row or keep both editions as a recoverable
+        // conflict, but never resolve one. In snapshots this is the usual
+        // case, not only split libraries: every shared book carries the clock
+        // both peers already hold.
+        let seen = match !wins && repair && field == "source" {
+            true => {
+                crate::sync::merge::book_source::load(tx, id)?.filter(|seen| seen.clock == *clock)
+            }
+            false => None,
+        };
+        let equal_source = seen.is_some();
+        if !wins && !equal_source {
             continue;
         }
         if field == "source" {
@@ -1172,12 +1191,37 @@ pub(super) fn upsert_book(tx: &Transaction, id: &str, r: &BookRow, repair: bool)
                     render_format: r.render_format.clone().unwrap_or_else(|| r.format.clone()),
                     conversion_version: r.conversion_version,
                 };
-                crate::sync::merge::book_source::apply(
-                    tx,
-                    id,
-                    clock,
-                    crate::sync::merge::book_source::Evidence::Authoritative(source),
-                )?;
+                use crate::sync::merge::book_source::{apply, Evidence};
+                if let Some(seen) = &seen {
+                    // A copy without a hash (a peer that has not hashed an old
+                    // book yet) carries nothing to complete or compare: skip
+                    // it quietly. Another format can never replace this one.
+                    if source.source_sha256.is_none() {
+                        continue;
+                    }
+                    if source.source_format != seen.source.source_format {
+                        ::log::warn!("sync: ignoring an incompatible same-clock source for {id}");
+                        continue;
+                    }
+                    // Anything else the source rules refuse is left out on
+                    // its own: refused, the whole snapshot would retry on
+                    // every tick, and it could never win this clock anyway.
+                    tx.execute_batch("SAVEPOINT equal_source")?;
+                    match apply(tx, id, clock, Evidence::Complete(source)) {
+                        Ok(_) => tx.execute_batch("RELEASE equal_source")?,
+                        Err(e) if tx.is_autocommit() => return Err(e),
+                        Err(e) => {
+                            tx.execute_batch("ROLLBACK TO equal_source; RELEASE equal_source")?;
+                            if !matches!(&e, AppError::Other(code) if code == "SYNC_BOOK_SOURCE_INVALID")
+                            {
+                                return Err(e);
+                            }
+                            ::log::warn!("sync: leaving out a same-clock book source: {e}");
+                        }
+                    }
+                    continue;
+                }
+                apply(tx, id, clock, Evidence::Authoritative(source))?;
             } else {
                 upsert_book_source(tx, id, r)?;
             }

@@ -33,6 +33,8 @@ test("declining leaves OpenAI intact, accepting isolates the key, clearing it re
     },
     ensureSpeechSettings() {},
     subscribeToSpeechSettings(listener: typeof notify) { notify = listener; },
+    speechSettingsLoad: () => "loaded" as const,
+    subscribeToSpeechSettingsLoad: () => () => {},
     async updateSpeechSettings(values: Record<string, string>) {
       writes.push(values);
       Object.assign(raw, values);

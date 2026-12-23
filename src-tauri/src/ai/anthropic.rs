@@ -972,8 +972,14 @@ mod tests {
         let body = none("claude-sonnet-5-5");
         assert_eq!(body["thinking"]["type"], "between_tools");
         assert!(body.get("output_config").is_none());
-        // Opus 5.5 and Fable cannot stop thinking: lowest effort instead.
-        for model in ["claude-opus-5-5", "claude-fable-5-2"] {
+        // Opus 5.5, Sonnet 5.6 and Fable cannot stop thinking (Sonnet 5.6
+        // refuses `between_tools` too): lowest effort instead.
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "us.anthropic.claude-sonnet-5-6",
+            "claude-fable-5-2",
+        ] {
             let body = none(model);
             assert!(body.get("thinking").is_none(), "{model}");
             assert_eq!(body["output_config"]["effort"], "low", "{model}");

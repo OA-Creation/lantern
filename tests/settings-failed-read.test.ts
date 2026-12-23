@@ -14,7 +14,7 @@ import { buildHeadlessChromeArgs, findHeadlessChromium } from "./headless-chrome
  * `get_all_settings` failing must not look like "nothing stored": nothing may
  * write on its own then, and no control may save the default it shows.
  */
-async function run(t: { after: (fn: () => void) => void }, imports: string, script: string) {
+async function run(t: { after: (fn: () => void) => void }, imports: string, script: string, width = 1200) {
   const dir = mkdtempSync(join(tmpdir(), "lantern-settings-failed-read-"));
   assertSafeTestDataDir(dir);
   t.after(() => rmSync(dir, { recursive: true }));
@@ -61,7 +61,7 @@ async function run(t: { after: (fn: () => void) => void }, imports: string, scri
     .filter((arg) => !arg.startsWith("--remote-debugging-port") && arg !== "about:blank");
   const output = spawnSync(
     findHeadlessChromium(),
-    [...args, "--window-size=1200,900", "--virtual-time-budget=5000", "--dump-dom", pathToFileURL(page).href],
+    [...args, `--window-size=${width},900`, "--virtual-time-budget=5000", "--dump-dom", pathToFileURL(page).href],
     { encoding: "utf8", timeout: 30000 },
   );
   assert.equal(output.status, 0, output.stderr);
@@ -97,6 +97,26 @@ test("学习 writes nothing after a failed read, and reads again when reopened",
   `);
   assert.deepEqual(result, { shown: false, failed: [], after: [], recovered: true });
 });
+
+for (const [layout, width] of [["desktop", 1200], ["phone", 500]] as const) {
+  test(`a failed read says so in the ${layout} pane, and 重试 reads again`, async (t) => {
+    const result = await run(t, MODAL_IMPORTS, `
+      stored = { translation_language: "ja", cefr_level: "C1" };
+      render(<Host />);
+      await sleep(500);
+      const said = () => document.body.textContent.includes(en["settings.loadFailed"]);
+      const first = said();
+      button(en["common.retry"]).click();
+      await sleep(300);
+      const stillFailing = said() && !button(en["common.retry"]).disabled;
+      failing = false;
+      button(en["common.retry"]).click();
+      await sleep(500);
+      return { first, stillFailing, after: said(), writes, shown: document.body.textContent.includes(en["settings.learner.translationLanguage"]) };
+    `, width);
+    assert.deepEqual(result, { first: true, stillFailing: true, after: false, writes: [], shown: true });
+  });
+}
 
 test("first-run onboarding does not appear after a failed read", async (t) => {
   const result = await run(t, `
@@ -199,16 +219,42 @@ test("making a meaning the main one does not drop the other words' choices after
   assert.deepEqual(result, { offered: true, writes: [] });
 });
 
-test("tabbing across the speech rate slider after a failed read saves no default", async (t) => {
+test("the search model page offers no form to test after its own read fails", async (t) => {
+  const result = await run(t, 'import EmbeddingSettings from "./src/components/settings/EmbeddingSettings";', `
+    let probes = 0;
+    Object.defineProperty(answers, "ai_embedding_probe", { enumerable: true, get: () => { probes += 1; return { ok: true }; } });
+    answers.ai_vector_retrieval_status = { available: false, reason: "requires_compatible_provider" };
+    render(<EmbeddingSettings />);
+    await sleep(500);
+    const before = { inputs: document.querySelectorAll("input").length, probes, writes: [...writes] };
+    stored = { ai_embedding_endpoint: "http://stored.example/v1/embeddings" };
+    failing = false;
+    button(en["common.retry"]).click();
+    await sleep(500);
+    const shown = [...document.querySelectorAll("input")].some((i) => i.value === stored.ai_embedding_endpoint);
+    return { before, shown };
+  `);
+  assert.deepEqual(result, { before: { inputs: 0, probes: 0, writes: [] }, shown: true });
+});
+
+test("the speech page shows no controls after a failed read, and retry shows the stored rate", async (t) => {
   const result = await run(t, 'import SpeechSettings from "./src/components/settings/SpeechSettings";', `
     answers.speech_voice_options = { options: [] };
     answers.speech_cache_stats = { bytes: 0, files: 0 };
     render(<SpeechSettings showSavedToast={() => {}} />);
     await sleep(500);
-    const slider = document.querySelector('input[type="range"]');
-    slider?.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true }));
+    const before = document.querySelector('input[type="range"]');
+    before?.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true }));
+    const retry = Boolean(button("Retry"));
+    button("Retry")?.click();
     await sleep(300);
-    return { shown: Boolean(slider), writes };
+    const afterFailedRetry = { slider: Boolean(document.querySelector('input[type="range"]')), retry: Boolean(button("Retry")) };
+    stored = { speech_rate: "1.3" };
+    failing = false;
+    button("Retry")?.click();
+    await sleep(500);
+    const slider = document.querySelector('input[type="range"]');
+    return { shownBefore: Boolean(before), retry, afterFailedRetry, value: slider?.value ?? null, writes };
   `);
-  assert.deepEqual(result, { shown: true, writes: [] });
+  assert.deepEqual(result, { shownBefore: false, retry: true, afterFailedRetry: { slider: false, retry: true }, value: "1.3", writes: [] });
 });

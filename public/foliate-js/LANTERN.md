@@ -465,6 +465,16 @@ layout state, private `#view`/`#container`/`#lastLayout` fields, and
 fragments with all intervening text. Separate nodes can have identical text.
 Covered by `tests/epub-search-excerpt.test.ts`.
 
+## Finishing a turn early
+
+`paginator.js`'s `finishTurn()` lands the page turn in flight on its target
+page at once (slide, cover or curl), and the rest of that turn — a chapter
+still loading, say — runs without animating. The reader calls it when another
+page-turn press arrives mid-animation (`src/components/page-turn-dispatcher.ts`
+via `finishActivePageTurn` in `page-turn-transition.ts`), so quick presses
+each turn a page. The request is cleared when the turn starts and ends; drag
+snap-backs and pinch settles never see it.
+
 ## Restoring a finished search
 
 `view.restoreSearch(cfis)` clears the current search marks, then marks the
