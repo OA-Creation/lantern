@@ -92,14 +92,15 @@ pub const ALL_JOBS: [&str; 5] = [
 
 /// Every job included when the reader asks for 「整理整本书」: reading aids
 /// across every chapter first (so chapter progress advances immediately), then
-/// discussion retrieval context, person aliases, and book/section summaries.
+/// discussion retrieval context, book/section summaries, and the person
+/// aliases, which are made from the summaries.
 pub const WHOLE_BOOK_JOBS: [&str; 6] = [
     READING_JOBS[0],
     READING_JOBS[1],
     READING_JOBS[2],
     AI_JOBS[0],
-    AI_JOBS[1],
     SUMMARY_JOB,
+    AI_JOBS[1],
 ];
 
 /// Whether a reading aid is for a book in `language` (the book's own
@@ -235,7 +236,11 @@ impl Entry {
         self.failed.clear();
         self.retry.clear();
         let partial = std::mem::take(&mut self.partial);
-        self.done.retain(|job| !partial.contains_key(job));
+        // The aliases are made from the summaries.
+        let summaries = partial.contains_key(SUMMARY_JOB);
+        self.done.retain(|job| {
+            !(partial.contains_key(job) || (summaries && job == aliases::JOB_ID))
+        });
     }
 }
 
@@ -806,6 +811,9 @@ fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>
             let entry = ledger.entry(book_id.clone()).or_default();
             entry.whole_book = true;
             entry.seen = false;
+            // Those from the import know the title alone. Nothing is paid for
+            // again where the summaries are the ones they were made from.
+            entry.done.retain(|job| job != aliases::JOB_ID);
             entry.skipped.clear();
             entry.try_again();
             entry.gaps_checked = false;
@@ -1210,7 +1218,7 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         if !entry.is_due(job, crate::time::now_ms()) {
             continue;
         }
-        if !entry.wants(&db.reader(), job) {
+        if !entry.wants(&db.reader(), job) || (entry.whole_book && job == aliases::JOB_ID) {
             continue;
         }
         // Another run (the index manager, the whole-library batch, a
@@ -1253,19 +1261,13 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
                 wrote: after < before,
                 error,
             }
-        } else if entry.whole_book {
-            emit(app, book_id);
-            let already_built = aliases::list_person_aliases(&db.reader(), book_id)
-                .map(|groups| !groups.is_empty())
-                .unwrap_or(false);
-            Pass::whole(if already_built {
-                Ok(())
-            } else {
-                aliases::build_person_aliases(app, &db, &secrets, book_id).await
-            })
         } else {
             emit(app, book_id);
-            Pass::whole(aliases::ensure_person_aliases(app, &db, &secrets, book_id).await)
+            let outcome = aliases::ensure_person_aliases(app, &db, &secrets, book_id).await;
+            if !entry.wants(&db.reader(), job) {
+                continue;
+            }
+            Pass::whole(outcome)
         };
         record_pass(app, &db, book_id, job, &pass)?;
         if job == context::JOB_ID && (pass.wrote || !pass.missing) {
@@ -1302,7 +1304,42 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
             }
         };
         with_runner(|runner| runner.job = None);
+        if pass.wrote {
+            update_ledger(&db, |ledger| {
+                if let Some(entry) = ledger.get_mut(book_id) {
+                    entry.done.retain(|job| job != aliases::JOB_ID);
+                }
+            })?;
+        }
         record_pass(app, &db, book_id, SUMMARY_JOB, &pass)?;
+    }
+
+    // Made from the summaries: while some of those are to come, wait.
+    let latest = read_ledger(&db.reader())
+        .remove(book_id)
+        .unwrap_or_default();
+    // The index manager can have written them in the meantime.
+    let summaries_to_come = (latest.retry.contains_key(SUMMARY_JOB)
+        || latest.failed.contains_key(SUMMARY_JOB))
+        && !has_fresh_summary(&db.reader(), book_id)?;
+    if entry.whole_book
+        && !summaries_to_come
+        && latest.is_due(aliases::JOB_ID, crate::time::now_ms())
+    {
+        if aliases::is_building(book_id) {
+            return Ok(Ran::NotReady);
+        }
+        let answers = || paid::count(&db.reader(), book_id, paid::Kind::PersonAliases);
+        let before = answers()?;
+        with_runner(|runner| runner.job = Some(aliases::JOB_ID.to_string()));
+        emit(app, book_id);
+        let outcome = aliases::complete_person_aliases(app, &db, &secrets, book_id).await;
+        with_runner(|runner| runner.job = None);
+        let pass = Pass {
+            wrote: answers()? > before,
+            ..Pass::whole(outcome)
+        };
+        record_pass(app, &db, book_id, aliases::JOB_ID, &pass)?;
     }
 
     if !entry.whole_book {
@@ -1363,6 +1400,10 @@ fn reopen_gaps(db: &Db, book_id: &str, mut entry: Entry) -> AppResult<Entry> {
         && !has_fresh_summary(&db.reader(), book_id)?
     {
         open.push(SUMMARY_JOB);
+    }
+    // Older versions made the aliases before the summaries they are made from.
+    if finished(aliases::JOB_ID) {
+        open.push(aliases::JOB_ID);
     }
     if !open.is_empty() {
         entry.done.retain(|done| !open.contains(&done.as_str()));
@@ -1705,8 +1746,8 @@ mod s9_tests {
                 "pregloss",
                 "sentence_gloss",
                 context::JOB_ID,
-                aliases::JOB_ID,
                 SUMMARY_JOB,
+                aliases::JOB_ID,
             ]
         );
 
@@ -1719,8 +1760,8 @@ mod s9_tests {
                 DIFFICULTY,
                 "weave",
                 context::JOB_ID,
-                aliases::JOB_ID,
                 SUMMARY_JOB,
+                aliases::JOB_ID,
             ]
         );
     }
@@ -1779,8 +1820,8 @@ mod s9_tests {
                 DIFFICULTY,
                 "pregloss",
                 "sentence_gloss",
-                aliases::JOB_ID,
                 SUMMARY_JOB,
+                aliases::JOB_ID,
             ]
         );
     }
