@@ -37,9 +37,11 @@ export function usePeerProgress({ bookId, writer, openedCfi, currentPosition, re
   const peer = offer && offer.bookId === bookId ? offer.position : null;
   const openedRef = useRef(openedCfi ?? null);
   const positionRef = useRef(currentPosition);
+  const readyRef = useRef(ready);
   useLayoutEffect(() => {
     openedRef.current = openedCfi ?? null;
     positionRef.current = currentPosition;
+    readyRef.current = ready;
   });
 
   const checkRef = useRef<(() => void) | null>(null);
@@ -53,7 +55,9 @@ export function usePeerProgress({ bookId, writer, openedCfi, currentPosition, re
       const ticket = ++checking;
       void getBook(bookId).then((stored) => {
         if (cancelled || ticket !== checking) return;
-        const current = positionRef.current();
+        // Before layout the page's progress reads 0; the check on layout
+        // (below) covers a tick that lands meanwhile.
+        const current = readyRef.current ? positionRef.current() : null;
         if (!current) return;
         const ahead = peerPositionAhead(
           stored,

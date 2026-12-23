@@ -36,6 +36,8 @@ export const HOLD_TURNS_AS_STAY = 2;
 export class ReadingProgressWriter {
   private pending: Position | null = null;
   private timer: number | null = null;
+  /** Counts settled pages while a book is held, whether or not autosave is on. */
+  private settleTimer: number | null = null;
   private inFlight: Promise<boolean> | null = null;
   private inFlightPosition: Position | null = null;
   private lastSaved = new Map<string, SavedPosition>();
@@ -113,6 +115,24 @@ export class ReadingProgressWriter {
     return this.holds.has(bookId);
   }
 
+  /**
+   * Count `pending` as a page read while its book is held, and lift the hold
+   * at `HOLD_TURNS_AS_STAY`. A page counts when it settles (the settle timer,
+   * or a flush on leaving), not per relocate: one turn into a new chapter
+   * relocates twice. Returns whether the book is still held.
+   */
+  private stillHeld(pending: Position): boolean {
+    const hold = this.holds.get(pending.bookId);
+    if (!hold) return false;
+    if (pending.cfi !== hold.last) {
+      hold.turns += 1;
+      hold.last = pending.cfi;
+    }
+    if (hold.turns < HOLD_TURNS_AS_STAY) return true;
+    this.lift(pending.bookId);
+    return false;
+  }
+
   private lift(bookId: string): void {
     this.holds.delete(bookId);
     this.holdReleased?.(bookId);
@@ -180,6 +200,14 @@ export class ReadingProgressWriter {
     rememberOwn(bookId, cfi);
     const hold = this.holds.get(bookId);
     if (hold && progress > hold.floor) this.lift(bookId);
+    else if (hold && this.settleTimer === null) {
+      this.settleTimer = window.setTimeout(() => {
+        this.settleTimer = null;
+        if (this.pending && !this.stillHeld(this.pending) && this.autoSave && this.timer === null && !this.inFlight) {
+          this.schedule(250);
+        }
+      }, 750);
+    }
 
     if (
       this.pending
@@ -239,18 +267,8 @@ export class ReadingProgressWriter {
     }
     const pending = this.pending;
     if (!pending) return true;
-    const hold = this.holds.get(pending.bookId);
-    if (hold) {
-      // A page is counted when it settles here (the save timer), not per
-      // relocate: one turn into a new chapter relocates twice.
-      if (pending.cfi !== hold.last) {
-        hold.turns += 1;
-        hold.last = pending.cfi;
-      }
-      // Held: keep it, so answering "stay here" can still write it.
-      if (hold.turns < HOLD_TURNS_AS_STAY) return true;
-      this.lift(pending.bookId);
-    }
+    // Held: keep it, so answering "stay here" can still write it.
+    if (this.stillHeld(pending)) return true;
     this.pending = null;
     this.inFlightPosition = pending;
     this.inFlight = this.write(pending, bookWrites.get(pending.bookId));

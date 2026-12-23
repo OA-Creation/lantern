@@ -62,9 +62,15 @@ function writerHost() {
   });
   return {
     writer: new module.exports.ReadingProgressWriter(),
-    another: () => new module.exports.ReadingProgressWriter(),
+    another: (autoSave = true) => new module.exports.ReadingProgressWriter(undefined, autoSave),
     writes,
     host,
+    /** Fire every timer due now: the reader's pages settling. */
+    settle() {
+      const due = [...timers.values()];
+      timers.clear();
+      due.forEach((fire) => fire());
+    },
   };
 }
 
@@ -147,6 +153,32 @@ test("reading on without answering counts as staying here after two settled page
   await writer.flush();
   assert.deepEqual(released, ["b1"]);
   assert.deepEqual(writes, [["b1", 22, "c22"]]);
+});
+
+test("with autosave off, two settled pages still count as staying here", async () => {
+  const { another, writes, settle } = writerHost();
+  const writer = another(false);
+  writer.holdBelow("b1", 60, "c20");
+  writer.queue("b1", 21, "c21");
+  settle();
+  writer.queue("b1", 22, "c22");
+  settle();
+  assert.equal(writer.isHeld("b1"), false);
+  assert.deepEqual(writes, []);
+  // Autosave off saves on leaving: the page read here is written.
+  await writer.flush();
+  assert.deepEqual(writes, [["b1", 22, "c22"]]);
+});
+
+test("with autosave off, one page then leaving keeps the other device's position", async () => {
+  const { another, writes, settle } = writerHost();
+  const writer = another(false);
+  writer.holdBelow("b1", 60, "c20");
+  writer.queue("b1", 21, "c21");
+  settle();
+  await writer.flush();
+  assert.deepEqual(writes, []);
+  assert.equal(writer.isHeld("b1"), true);
 });
 
 test("the same percent as the other device is not reading past it", async () => {
