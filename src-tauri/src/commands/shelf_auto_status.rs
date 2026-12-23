@@ -166,6 +166,10 @@ struct Entry {
     /// AI jobs in `done` that finished without some of their parts, and why.
     #[serde(default)]
     partial: BTreeMap<String, String>,
+    /// `done` has been checked for the gaps 4.3.0 and older left in it
+    /// without a word.
+    #[serde(default)]
+    gaps_checked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +204,15 @@ impl Entry {
         self.failed.remove(job);
         if !self.skipped.iter().any(|skipped| skipped == job) {
             self.skipped.push(job.to_string());
+        }
+    }
+
+    /// The book cannot be read (any more): what it already has stays.
+    fn skip_unfinished(&mut self, jobs: &[&str]) {
+        for job in jobs {
+            if !self.has_done(job) {
+                self.skip(job);
+            }
         }
     }
 
@@ -789,6 +802,7 @@ fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>
             entry.seen = false;
             entry.skipped.clear();
             entry.try_again();
+            entry.gaps_checked = false;
         }
     })?;
     Ok(existing)
@@ -961,13 +975,21 @@ pub fn resume<R: Runtime>(app: AppHandle<R>) {
             return;
         }
     };
+    let ledger = read_ledger(&db.reader());
     for status in statuses {
         // A stop waits for 「重试」 or for the model to answer again.
         let unfinished = status.items.iter().any(|item| {
             use AutoState::{Queued, Retrying, Running};
             matches!(item.state, Queued | Running | Retrying)
         });
-        if unfinished {
+        let unchecked = ledger
+            .get(&status.book_id)
+            .is_some_and(|entry| entry.whole_book && !entry.gaps_checked)
+            && matches!(
+                index::index_status(&db, &status.book_id),
+                Ok(index::IndexStatus::Ready)
+            );
+        if unfinished || unchecked {
             push(&app, status.book_id);
         }
     }
@@ -1129,19 +1151,18 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         index::IndexStatus::Unsupported | index::IndexStatus::Failed => {
             update_ledger(&db, |ledger| {
                 if let Some(entry) = ledger.get_mut(book_id) {
-                    let jobs: &[&str] = if entry.whole_book {
+                    entry.skip_unfinished(if entry.whole_book {
                         &WHOLE_BOOK_JOBS
                     } else {
                         &ALL_JOBS
-                    };
-                    for job in jobs {
-                        entry.skip(job);
-                    }
+                    });
                 }
             })?;
             return Ok(Ran::Finished);
         }
     }
+
+    let entry = reopen_context(&db, book_id, entry)?;
 
     if entry.whole_book {
         run_reading_aids(app, &db, &secrets, book_id, &entry).await?;
@@ -1272,6 +1293,33 @@ fn context_gaps(conn: &Connection, book_id: &str) -> AppResult<(i64, i64)> {
     )?)
 }
 
+/// Whether a finished job has gaps to go back for. Mostly gaps is something
+/// else: the book was indexed anew, or the reader changed the language of
+/// their explanations, and nobody asked to pay for all of it again.
+fn worth_filling((missing, answered): (i64, i64)) -> bool {
+    missing > 0 && missing <= answered
+}
+
+/// Take the passage locators of a book prepared by an older version up again
+/// where they left gaps. The reading aids check theirs in `run_reading_aids`.
+fn reopen_context(db: &Db, book_id: &str, mut entry: Entry) -> AppResult<Entry> {
+    let job = context::JOB_ID;
+    if entry.whole_book
+        && !entry.gaps_checked
+        && entry.has_done(job)
+        && !entry.partial.contains_key(job)
+        && worth_filling(context_gaps(&db.reader(), book_id)?)
+    {
+        entry.done.retain(|done| done != job);
+        update_ledger(db, |ledger| {
+            if let Some(entry) = ledger.get_mut(book_id) {
+                entry.done.retain(|done| done != job);
+            }
+        })?;
+    }
+    Ok(entry)
+}
+
 /// The book as `job` sends it: each section's chunks, by section index.
 fn aid_chunks(job: &str, sections: &[SectionText]) -> Vec<(i64, Vec<PreglossChunk>)> {
     let budget = if job == weave::JOB_ID {
@@ -1344,15 +1392,17 @@ async fn run_reading_aids<R: Runtime>(
         )
         .optional()?
         .flatten();
+    let check_gaps = entry.whole_book && !entry.gaps_checked;
     let now = crate::time::now_ms();
-    let jobs: Vec<&str> = {
+    let mut jobs: Vec<&str> = {
         let conn = db.reader();
         READING_JOBS
             .into_iter()
             .filter(|job| {
                 entry.wants(&conn, job)
                     && fits_language(job, language.as_deref())
-                    && entry.is_due(job, now)
+                    && (entry.is_due(job, now)
+                        || (check_gaps && entry.has_done(job) && !entry.partial.contains_key(*job)))
             })
             .collect()
     };
@@ -1370,21 +1420,38 @@ async fn run_reading_aids<R: Runtime>(
         Ok(None) => {
             return update_ledger(db, |ledger| {
                 if let Some(entry) = ledger.get_mut(book_id) {
-                    for job in &jobs {
-                        entry.skip(job);
-                    }
+                    entry.skip_unfinished(&jobs);
+                    // Not on a run that did not check: the reader may have
+                    // asked for the whole book since it started.
+                    entry.gaps_checked |= check_gaps;
                 }
             });
         }
         Err(error) => {
             let text = error.to_string();
-            for job in jobs {
+            for job in jobs.into_iter().filter(|job| !entry.has_done(job)) {
                 let pass = Pass::whole(Err(AppError::Other(text.clone())));
                 record_pass(app, db, book_id, job, &pass)?;
             }
             return Ok(());
         }
     };
+    if check_gaps {
+        let mut whole = Vec::new();
+        for job in jobs.iter().filter(|job| entry.has_done(job)) {
+            let gaps = aid_gaps(db, book_id, job, &aid_chunks(job, &sections))?;
+            if !worth_filling(in_all(&gaps)) {
+                whole.push(*job);
+            }
+        }
+        jobs.retain(|job| !whole.contains(job));
+        update_ledger(db, |ledger| {
+            if let Some(entry) = ledger.get_mut(book_id) {
+                entry.done.retain(|done| !jobs.contains(&done.as_str()));
+                entry.gaps_checked = true;
+            }
+        })?;
+    }
     let total = sections.len() as i64;
     for job in jobs {
         with_runner(|runner| runner.job = Some(job.to_string()));
