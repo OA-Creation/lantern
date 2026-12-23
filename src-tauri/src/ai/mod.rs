@@ -35,6 +35,28 @@ pub(crate) fn http_client() -> &'static reqwest::Client {
 pub(crate) const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 pub(crate) const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// The service answered, and the answer is that its content rules will not
+/// let this text through. Worded as the error-body form of the same refusal,
+/// so the router reads both as `policy`: asking again gets the same.
+pub(crate) fn content_refused() -> crate::error::AppError {
+    crate::error::AppError::Ai("AI_RESPONSE_REFUSED code=content_filter".to_string())
+}
+
+/// The reply was under way and its connection ended. reqwest's own sentence
+/// is the same for every cause ("error decoding response body"), so the log
+/// gets the chain under it: a reset, an HTTP/2 GOAWAY, an early end of file.
+pub(crate) fn stream_interrupted(error: reqwest::Error) -> crate::error::AppError {
+    let error = error.without_url();
+    let mut causes = Vec::new();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        causes.push(cause.to_string());
+        source = cause.source();
+    }
+    log::warn!("ai: reply broke off: {}", causes.join(": "));
+    crate::error::AppError::Ai(format!("AI_STREAM_INTERRUPTED: {error}"))
+}
+
 const MAX_PROVIDER_ERROR_BYTES: usize = 64 * 1024;
 
 /// A Claude model named in a model id, however a gateway spells it:
