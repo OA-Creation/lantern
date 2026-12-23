@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -25,9 +25,8 @@ pub const BOOK_SUMMARY_JOB_ID: &str = "book_summary";
 
 pub const SUMMARY_BATCH_TOKENS: usize = 6_000;
 const SUMMARY_SHORT_SECTION_TOKENS: usize = 200;
-/// How many calls a run nobody asked for by hand may make. The chapters beyond
-/// it are left out, never filled in with their opening lines.
-const SUMMARY_AUTO_MAX_CALLS: usize = 200;
+/// How many chapters past the reader's a run nobody asked for by hand covers.
+const SECTIONS_AHEAD: i64 = 3;
 /// What one overview call reads. The summaries of a very long book are first
 /// condensed in groups of `SUMMARY_BATCH_TOKENS`.
 const OVERVIEW_INPUT_TOKENS: usize = 24_000;
@@ -63,6 +62,9 @@ pub struct BookAiState {
     pub index_status: IndexStatus,
     pub has_summaries: bool,
     pub summaries_stale: bool,
+    /// The chapter the reader is in, once it or the next has no summary: the
+    /// overview is to be carried on.
+    pub summaries_due: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,6 +87,34 @@ fn in_flight() -> &'static Mutex<HashMap<String, (usize, usize)>> {
 /// `Some((done, total))` while this book's overview is being written.
 pub fn overview_in_progress(book_id: &str) -> Option<(usize, usize)> {
     in_flight().lock().ok()?.get(book_id).copied()
+}
+
+/// One run a book at a time: two would write over each other's chapters.
+pub struct Turn(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>);
+
+impl Turn {
+    /// `None` while another run is at the book.
+    pub fn now(book_id: &str) -> Option<Self> {
+        book_turn(book_id).try_lock_owned().ok().map(Self)
+    }
+}
+
+/// What a run is for.
+pub enum Run {
+    /// Nobody asked by hand: the chapters up to the reader's and
+    /// `SECTIONS_AHEAD` more. It does not wait for another run.
+    Follow(Turn),
+    /// The whole book, as far as it is missing.
+    Fill,
+    /// The whole book, again if it is all there.
+    Rewrite { overwrite_edited: bool },
+}
+
+fn book_turn(book_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static TURNS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let turns = TURNS.get_or_init(Default::default);
+    let mut turns = turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    turns.entry(book_id.to_string()).or_default().clone()
 }
 
 /// Holds a book's in-flight entry for one `generate_book_summaries` run and
@@ -422,8 +452,9 @@ fn summary_payload(input: SummaryPayloadInput<'_>) -> BookSummaryPayload {
 /// The chapters a run ends without a summary for.
 #[derive(Default)]
 struct Finish {
-    /// All of them: nothing, or only their opening lines.
-    empty: HashSet<i64>,
+    /// The rows with only their opening lines, by id: a summary that came from
+    /// another device in the meantime is not one of them.
+    opening: HashSet<String>,
     /// Those that were asked for and failed.
     failed: HashSet<i64>,
 }
@@ -441,7 +472,7 @@ struct Finish {
 ///
 /// `rows` are written into what is there. The run's last call passes `finish`,
 /// which clears what the book has no use for any more: generated summaries of
-/// an older text, the chapters in `finish.empty`, and with `overwrite_edited`
+/// an older text, the rows in `finish.opening`, and with `overwrite_edited`
 /// the reader's own of an older text, unless the chapter failed and has nothing
 /// to put in their place.
 ///
@@ -512,13 +543,13 @@ fn persist_summaries(
             tx.execute(
                 "DELETE FROM book_summaries WHERE book_id = ?1 AND (
                      (user_edited = 0 AND (source_sha256 <> ?2
-                          OR section_index IN (SELECT value FROM json_each(?3))))
+                          OR id IN (SELECT value FROM json_each(?3))))
                   OR (?4 AND source_sha256 <> ?2
                           AND COALESCE(section_index, -1) NOT IN (SELECT value FROM json_each(?5))))",
                 params![
                     book_id,
                     source_sha256,
-                    serde_json::json!(finish.empty).to_string(),
+                    serde_json::json!(finish.opening).to_string(),
                     overwrite_edited,
                     serde_json::json!(finish.failed).to_string(),
                 ],
@@ -674,6 +705,7 @@ fn set_rewrite(db: &Db, book_id: &str, value: Option<String>) -> AppResult<()> {
 }
 
 struct CurrentSection {
+    id: String,
     overview: SectionOverview,
     updated_at: i64,
     updated_by_device: Option<String>,
@@ -687,7 +719,7 @@ fn current_sections(
     source_sha256: &str,
 ) -> AppResult<BTreeMap<i64, CurrentSection>> {
     let mut statement = conn.prepare(
-        "SELECT section_index, section_title, content, updated_at, updated_by_device,
+        "SELECT id, section_index, section_title, content, updated_at, updated_by_device,
                 user_edited
          FROM book_summaries
          WHERE book_id = ?1 AND scope = 'section' AND source_sha256 = ?2",
@@ -697,6 +729,7 @@ fn current_sections(
         Ok((
             section_index,
             CurrentSection {
+                id: row.get("id")?,
                 overview: SectionOverview {
                     section_index,
                     section_title: row.get("section_title")?,
@@ -713,8 +746,8 @@ fn current_sections(
 
 /// Summarize the book, chapter by chapter, then as a whole.
 ///
-/// A book with work left gets only that; one that has everything is written
-/// anew. Each chapter is saved as it is written, so a run that breaks off is
+/// A book with work left gets only that; `Run::Rewrite` writes one that has
+/// everything anew. Each chapter is saved as it is written, so a run that breaks off is
 /// gone on with, not begun again. A chapter that fails keeps the summary it
 /// had, or is left out, and the rest go on: `Ok(Some(error))` says so, and the
 /// next run asks only for what is missing. The overview says what it covers.
@@ -724,12 +757,21 @@ pub async fn generate_book_summaries<R: Runtime>(
     secrets: &Secrets,
     book_id: &str,
     request_id: &str,
-    overwrite_edited: bool,
-    origin: &str,
+    run: Run,
 ) -> AppResult<Option<AppError>> {
     if index_status(db, book_id)? != IndexStatus::Ready {
         return Err(AppError::Other("AI_INDEX_NOT_READY".to_string()));
     }
+    let follows = matches!(run, Run::Follow(_));
+    let origin = if follows { "auto" } else { "user" };
+    let (rewrites, overwrite_edited) = match run {
+        Run::Rewrite { overwrite_edited } => (true, overwrite_edited),
+        _ => (false, false),
+    };
+    let _turn = match run {
+        Run::Follow(turn) => turn,
+        _ => Turn(book_turn(book_id).lock_owned().await),
+    };
     let _in_flight = InFlightGuard::start(book_id);
     let state = get_book_ai_state(db, book_id)?;
     let missing = missing_sections(&db.reader(), book_id)?;
@@ -742,6 +784,7 @@ pub async fn generate_book_summaries<R: Runtime>(
     } else {
         match open {
             Some(Ok(since)) if since > 0 || !overwrite_edited => Some(since),
+            _ if !rewrites => Some(0),
             None if !overwrite_edited && !missing.is_empty() => Some(0),
             _ => Some(crate::time::now_ms()),
         }
@@ -766,7 +809,14 @@ pub async fn generate_book_summaries<R: Runtime>(
     };
     let sync = app.state::<SyncWriter>();
     let mut current = current_sections(&db.reader(), book_id, &source_sha256)?;
-    current.retain(|section, _| !missing.contains(section));
+    let mut opening = HashMap::new();
+    current.retain(|section, row| {
+        let stays = !missing.contains(section);
+        if !stays {
+            opening.insert(*section, std::mem::take(&mut row.id));
+        }
+        stays
+    });
     let stands = |section: &i64| {
         current.get(section).is_some_and(|current| {
             !(overwrite_edited && current.user_edited)
@@ -786,6 +836,11 @@ pub async fn generate_book_summaries<R: Runtime>(
     }
     let in_all = grouped.len();
     let is_edited = |section: i64| existing_edited.contains_key(&("section".to_string(), section));
+    let horizon = if follows {
+        super::spoiler::reading_section(&db.reader(), book_id)? + SECTIONS_AHEAD
+    } else {
+        i64::MAX
+    };
     let calls_for = |chunks: &[SummaryChunk]| {
         let tokens: usize = chunks.iter().map(|chunk| chunk.token_estimate).sum();
         if tokens < SUMMARY_SHORT_SECTION_TOKENS {
@@ -796,20 +851,20 @@ pub async fn generate_book_summaries<R: Runtime>(
     };
     let estimated_calls = grouped
         .iter()
-        .filter(|(section, _)| !is_edited(**section) && !stands(section))
+        .filter(|(section, _)| {
+            **section <= horizon && !is_edited(**section) && !stands(section)
+        })
         .map(|(_, (_, chunks))| calls_for(chunks))
         .sum::<usize>();
-    let limit = if origin == "auto" {
-        SUMMARY_AUTO_MAX_CALLS
-    } else {
-        usize::MAX
-    };
-    let total = estimated_calls.min(limit) + 1;
+    let total = estimated_calls + 1;
     let mut done = 0;
     let mut sections = Vec::new();
     let mut unsaved = Vec::new();
     let mut finish = Finish::default();
     let mut any_stood = false;
+    let mut wrote = false;
+    // A rewrite leaves chapters past the horizon for later.
+    let mut held_back = false;
     let mut left: Option<AppError> = None;
     let mut failed_in_a_row = 0;
     let row = |section: Option<&SectionOverview>, content: &str, model: Option<String>| {
@@ -836,6 +891,7 @@ pub async fn generate_book_summaries<R: Runtime>(
             // Written again so that it counts for this text of the book.
             if missing.contains(&section_index) {
                 unsaved.push(row(Some(&section), &section.content, edited.model.clone()));
+                wrote = true;
             }
             sections.push(section);
             continue;
@@ -846,16 +902,20 @@ pub async fn generate_book_summaries<R: Runtime>(
             sections.push(before.clone());
             continue;
         }
+        if section_index > horizon {
+            match before {
+                Some(before) => {
+                    held_back = true;
+                    sections.push(before.clone());
+                }
+                None => finish.opening.extend(opening.remove(&section_index)),
+            }
+            continue;
+        }
         let calls = calls_for(&chunks);
         let mut model = None;
         let content = if calls == 0 {
             short_section_summary(&chunks)
-        } else if done + calls > limit {
-            match before {
-                Some(before) => sections.push(before.clone()),
-                None => _ = finish.empty.insert(section_index),
-            }
-            continue;
         } else {
             let mut ask = async |source: String| {
                 complete_summary_reusing(
@@ -914,7 +974,7 @@ pub async fn generate_book_summaries<R: Runtime>(
                 match before {
                     Some(before) => sections.push(before.clone()),
                     None => {
-                        finish.empty.insert(section_index);
+                        finish.opening.extend(opening.remove(&section_index));
                         finish.failed.insert(section_index);
                     }
                 }
@@ -929,13 +989,21 @@ pub async fn generate_book_summaries<R: Runtime>(
             content,
         };
         unsaved.push(row(Some(&section), &section.content, model));
+        wrote = true;
         sections.push(section);
         if calls > 0 {
             persist_summaries(db, &sync, &unsaved, overwrite_edited, None)?;
             unsaved.clear();
         }
     }
+    if began == Some(0) && open.is_none() && !wrote {
+        // Not one chapter more: the overview on file says all there is.
+        set_rewrite(db, book_id, None)?;
+        emit_progress(app, book_id, total, total, "done");
+        return Ok(left);
+    }
     if sections.is_empty() {
+        emit_progress(app, book_id, total, total, "done");
         return left.map_or(Ok(None), Err);
     }
     let edited_book = existing_edited.get(&("book".to_string(), -1));
@@ -998,7 +1066,7 @@ pub async fn generate_book_summaries<R: Runtime>(
     unsaved.push(row(None, &book_summary, Some(book_model)));
     persist_summaries(db, &sync, &unsaved, overwrite_edited, Some(&finish))?;
     // What failed for a passing reason is all the next run asks for.
-    if began.is_some() && left.as_ref().is_none_or(router::is_about_this_request) {
+    if began.is_some() && !held_back && left.as_ref().is_none_or(router::is_about_this_request) {
         set_rewrite(db, book_id, None)?;
     }
     // Only a book with every chapter written has no use for older answers.
@@ -1058,10 +1126,21 @@ pub fn get_book_ai_state(db: &Db, book_id: &str) -> AppResult<BookAiState> {
         )
         .optional()?;
     let has_summaries = summary_hash.is_some();
+    let summaries_stale = has_summaries && summary_hash != source_hash;
+    let summaries_due = if has_summaries && !summaries_stale {
+        let section = super::spoiler::reading_section(&conn, book_id)?;
+        missing_sections(&conn, book_id)?
+            .iter()
+            .any(|missing| *missing <= section + 1)
+            .then_some(section)
+    } else {
+        None
+    };
     Ok(BookAiState {
         index_status,
         has_summaries,
-        summaries_stale: has_summaries && summary_hash != source_hash,
+        summaries_stale,
+        summaries_due,
     })
 }
 
@@ -1474,7 +1553,7 @@ mod tests {
         let (_dir, db, sync) = summary_db();
         seed_edited(&db, "section", Some(3), "mine");
         let finish = Finish {
-            empty: HashSet::from([3]),
+            opening: HashSet::new(),
             failed: HashSet::from([3]),
         };
         let rows = [generated("book", None, "gen book")];

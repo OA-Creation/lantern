@@ -909,7 +909,7 @@ mod flow {
             )
             .unwrap();
         let result = summarize::generate_book_summaries(
-            app.handle(), &db, &secrets, "flow-book", "run", false, "user",
+            app.handle(), &db, &secrets, "flow-book", "run", summarize::Run::Fill,
         )
         .await;
         assert!(result.is_err());
@@ -936,7 +936,7 @@ mod flow {
             fake.mode.store(mode, Ordering::SeqCst);
             fake.calls.store(0, Ordering::SeqCst);
             let result = summarize::generate_book_summaries(
-                app.handle(), &db, &secrets, "flow-book", "run", false, "user",
+                app.handle(), &db, &secrets, "flow-book", "run", summarize::Run::Rewrite { overwrite_edited: false },
             )
             .await;
             (result, fake.calls.load(Ordering::SeqCst))
@@ -996,5 +996,99 @@ mod flow {
         let (result, _) = run(REFUSE_CHAPTER_TWO).await;
         assert!(result.unwrap().is_some());
         assert_eq!(chapters(), 2);
+    }
+
+    #[tokio::test]
+    async fn summaries_nobody_asked_for_follow_the_reader_and_a_run_by_hand_does_the_rest() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        fake.mode.store(ANSWER, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let secrets = app.state::<Secrets>().inner().clone();
+        index::ensure_index(&db, "flow-book").unwrap();
+        // Ten chapters: the second one eight times more.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8)
+                 INSERT INTO book_chunks (id, book_id, chunk_index, section_index, text, snippet,
+                     token_estimate, created_at)
+                 SELECT id || '-' || i, book_id, chunk_index + i * 1000, section_index + i,
+                     text || i, snippet, token_estimate, 0
+                 FROM book_chunks, n WHERE section_index = (SELECT MAX(section_index) FROM book_chunks);",
+            )
+            .unwrap();
+        let read_to = |cfi: &str| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE books SET current_cfi = ?1", params![cfi])
+                .unwrap();
+        };
+        let due = || {
+            summarize::get_book_ai_state(&db, "flow-book")
+                .unwrap()
+                .summaries_due
+        };
+        let run = async |what: summarize::Run| {
+            fake.calls.store(0, Ordering::SeqCst);
+            summarize::generate_book_summaries(
+                app.handle(), &db, &secrets, "flow-book", "run", what,
+            )
+            .await
+            .unwrap();
+            fake.calls.load(Ordering::SeqCst)
+        };
+
+        let follow = || summarize::Run::Follow(summarize::Turn::now("flow-book").unwrap());
+        read_to("epubcfi(/6/2!/4/2:0)");
+        assert_eq!(run(follow()).await, 5, "the first four chapters, the overview");
+        assert_eq!(due(), None);
+        assert_eq!(run(follow()).await, 0, "nothing new, no new overview");
+        read_to("epubcfi(/6/8!/4/2:0)");
+        assert_eq!(due(), Some(3));
+        assert_eq!(run(follow()).await, 4, "three more, the overview");
+        // Seven chapters are written, three of them read: with the spoiler
+        // guard on, a discussion gets those three and no overview.
+        let resolution =
+            crate::ai::grounding::spoiler::resolve_cutoff(&db, "flow-book").unwrap();
+        let seen = summarize::load_section_overview_before_current(
+            &db,
+            "flow-book",
+            resolution.cutoff.unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(seen.content, "");
+        let chapters: Vec<_> = seen.sections.iter().map(|one| one.section_index).collect();
+        assert_eq!(chapters, [0, 1, 2]);
+        assert_eq!(due(), None);
+        assert!(summarize::unfinished(&db.reader(), "flow-book").unwrap());
+        // A rewrite broken off in another language is not begun again unasked.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, '5 xx of-old')",
+                params![summarize::rewrite_key("flow-book")],
+            )
+            .unwrap();
+        assert_eq!(run(follow()).await, 0, "answers on file will do");
+        fake.calls.store(0, Ordering::SeqCst);
+        // Two at once: the second finds everything written, and one nobody
+        // asked for does not begin.
+        let (one, two, turn) = tokio::join!(
+            summarize::generate_book_summaries(
+                app.handle(), &db, &secrets, "flow-book", "one", summarize::Run::Fill,
+            ),
+            summarize::generate_book_summaries(
+                app.handle(), &db, &secrets, "flow-book", "two", summarize::Run::Fill,
+            ),
+            async { summarize::Turn::now("flow-book").is_none() },
+        );
+        assert!(one.unwrap().is_none() && two.unwrap().is_none() && turn);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 4, "the last three, the overview");
+        assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
     }
 }

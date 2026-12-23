@@ -534,6 +534,34 @@ fn read_book_position(conn: &Connection, book_id: &str) -> AppResult<Option<Book
         .optional()?)
 }
 
+/// The chapter the reader is in, whatever the spoiler guard says. A position
+/// that names no chapter (a PDF's) is placed by how much of the book is read.
+pub(crate) fn reading_section(conn: &Connection, book_id: &str) -> AppResult<i64> {
+    let Some(position) = read_book_position(conn, book_id)? else {
+        return Ok(0);
+    };
+    let cfi = position.current_cfi.unwrap_or_default();
+    if let Some(section) = parse_spine_section(&cfi) {
+        return Ok(section);
+    }
+    let at = parse_text_offset(&cfi).filter(|_| position.render_format == "text");
+    let section: Option<i64> = match at {
+        Some(offset) => conn.query_row(
+            "SELECT MAX(section_index) FROM book_chunks WHERE book_id = ?1 AND char_start <= ?2",
+            params![book_id, offset],
+            |row| row.get(0),
+        )?,
+        None => conn.query_row(
+            "SELECT MAX(section_index) FROM book_chunks WHERE book_id = ?1
+               AND chunk_index <= (SELECT MAX(chunk_index) FROM book_chunks WHERE book_id = ?1)
+                                  * ?2 / 100",
+            params![book_id, position.progress.clamp(0, 100)],
+            |row| row.get(0),
+        )?,
+    };
+    Ok(section.unwrap_or(0))
+}
+
 /// Whether the spoiler guard is enabled: the single global `ai_spoiler_guard`
 /// setting (defaulting to enabled when absent). Legacy per-book
 /// `book_spoiler_guard_*` rows are cleaned by migration 097 and ignored here so
@@ -1294,5 +1322,33 @@ mod tests {
                 chunk_index: -1
             }
         );
+    }
+
+    #[test]
+    fn the_chapter_being_read_is_found_for_every_kind_of_book() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO books (id, title, author, file_path, format, status, progress, created_at, updated_at)
+             VALUES ('b', 'T', 'A', 'books/b', 'epub', 'reading', 50, 1, 1);
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 9)
+             INSERT INTO book_chunks (id, book_id, chunk_index, section_index, char_start, text,
+                 snippet, token_estimate, created_at)
+             SELECT i, 'b', i, i, i * 100, 'x', 'x', 1, 1 FROM n;",
+        )
+        .unwrap();
+        let at = |format: &str, cfi: &str| {
+            conn.execute(
+                "UPDATE books SET render_format = ?1, current_cfi = ?2",
+                params![format, cfi],
+            )
+            .unwrap();
+            reading_section(&conn, "b").unwrap()
+        };
+        assert_eq!(at("epub", "epubcfi(/6/14!/4/2:0)"), 6);
+        assert_eq!(at("text", "textloc:250"), 2);
+        assert_eq!(at("pdf", "page:5"), 4, "half of the book");
+        assert_eq!(reading_section(&conn, "gone").unwrap(), 0);
     }
 }

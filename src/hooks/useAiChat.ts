@@ -307,11 +307,14 @@ interface SummaryProgressEvent {
   done: number;
   total: number;
   phase: "sections" | "book" | "done" | "error";
+  refused?: boolean;
 }
 
 export interface BookAiState {
   indexStatus: "ready" | "building" | "failed" | "unsupported" | "missing";
   hasSummaries: boolean;
+  /** The chapter being read, once it or the next has no summary yet. */
+  summariesDue?: number | null;
   summariesStale: boolean;
 }
 
@@ -979,6 +982,12 @@ interface BookContext {
   getViewportText?: () => ChatViewport | undefined;
 }
 
+/**
+ * Book and chapter the overview was asked to follow the reader to this session,
+ * or `<book>:refused` where the model would write nothing at all.
+ */
+const summariesAsked = new Set<string>();
+
 export function useAiChat(bookId?: string, bookContext?: BookContext) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = useState(false);
@@ -1127,7 +1136,17 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       if (automatic) overviewWantedAfterIndexRef.current = true;
       return;
     }
-    if (state.hasSummaries && !state.summariesStale) return;
+    let asked = `${bookId}:refused`;
+    if (state.hasSummaries && !state.summariesStale) {
+      // The overview follows the reader. Asked once for each chapter, so that
+      // one the model refuses is not asked for again with every message.
+      const due = automatic ? state.summariesDue ?? null : null;
+      asked = `${bookId}:${due}`;
+      if (due === null || summariesAsked.has(asked)) return;
+      summariesAsked.add(asked);
+    } else if (automatic && summariesAsked.has(asked)) {
+      return;
+    }
     overviewWantedAfterIndexRef.current = false;
     const requestId = `summary-${createUuid()}`;
     summaryRequestIdRef.current = requestId;
@@ -1136,8 +1155,11 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
       await invoke("ai_prepare_book", { bookId, requestId, automatic });
     } catch (error) {
       summaryRequestIdRef.current = null;
-      // Switched off since the snapshot was taken: nothing ran, nothing failed.
-      if (String(error).includes("BOOK_SUMMARY_AUTO_DISABLED")) setSummaryProgress(null);
+      // Switched off since the snapshot was taken, or another run is at this
+      // book: nothing ran, nothing failed.
+      const underWay = String(error).includes("BOOK_SUMMARY_UNDER_WAY");
+      if (underWay) summariesAsked.delete(asked);
+      if (underWay || String(error).includes("BOOK_SUMMARY_AUTO_DISABLED")) setSummaryProgress(null);
       else setSummaryProgress({ done: 0, total: 0, phase: "error" });
     }
   }, [bookId, refreshBookAiState]);
@@ -1177,6 +1199,8 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
     track(listen<SummaryProgressEvent>(`ai-summary-progress-${bookId}`, (event) => {
       if (disposed) return;
       setSummaryProgress(event.payload);
+      // Every chapter in reach was refused: the same answer waits next time.
+      if (event.payload.refused) summariesAsked.add(`${bookId}:refused`);
       if (event.payload.phase === "done" || event.payload.phase === "error") {
         summaryRequestIdRef.current = null;
         void refreshBookAiState();

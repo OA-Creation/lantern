@@ -1259,8 +1259,7 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
                 &secrets,
                 book_id,
                 &request_id,
-                false,
-                "user",
+                summarize::Run::Fill,
             )
             .await
             .unwrap_or_else(Some);

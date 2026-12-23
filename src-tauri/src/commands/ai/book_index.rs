@@ -98,7 +98,14 @@ pub fn ai_prepare_book(
     {
         return Err(AppError::Other("BOOK_SUMMARY_AUTO_DISABLED".to_string()));
     }
-    let origin = if automatic { "auto" } else { "user" };
+    let run = if automatic {
+        grounding::summarize::Run::Follow(
+            grounding::summarize::Turn::now(&book_id)
+                .ok_or_else(|| AppError::Other("BOOK_SUMMARY_UNDER_WAY".to_string()))?,
+        )
+    } else {
+        grounding::summarize::Run::Fill
+    };
     crate::ai::router::register_request(&request_id);
     let db = db.inner().clone();
     let secrets = secrets.inner().clone();
@@ -110,8 +117,7 @@ pub fn ai_prepare_book(
             &secrets,
             &book_id,
             &request_id,
-            false,
-            origin,
+            run,
         )
         .await
         {
@@ -119,7 +125,10 @@ pub fn ai_prepare_book(
                 let event_name = format!("ai-summary-progress-{book_id}");
                 let _ = task_app.emit(
                     &event_name,
-                    serde_json::json!({ "done": 0, "total": 0, "phase": "error" }),
+                    serde_json::json!({
+                        "done": 0, "total": 0, "phase": "error",
+                        "refused": crate::ai::router::is_about_this_request(&error),
+                    }),
                 );
                 log::warn!("book overview generation failed for {book_id}: {error}");
             }
@@ -1020,8 +1029,7 @@ async fn run_index_update(
                     secrets,
                     book_id,
                     &request_id,
-                    false,
-                    "user",
+                    grounding::summarize::Run::Fill,
                 )
                 .await
                 .map_err(&fail)
@@ -1192,8 +1200,9 @@ pub async fn ai_regenerate_book_summaries(
         &secrets,
         &book_id,
         &request_id,
-        overwrite_edited.unwrap_or(false),
-        "user",
+        grounding::summarize::Run::Rewrite {
+            overwrite_edited: overwrite_edited.unwrap_or(false),
+        },
     )
     .await;
     crate::ai::router::finish_request(&request_id);
