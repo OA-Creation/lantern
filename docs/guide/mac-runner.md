@@ -256,6 +256,21 @@ rules live in the guard on the Mac, in one place for all repositories.
     the limit 15 minutes, `0` restores plain first come, first served, and
     removing the file (or a reboot) restores 30; no password needed.
     `bash scripts/mac-runner/test-turn-order.sh` checks these rules.
+  - **On battery** (`pmset -g batt`) no new turn starts, in any mode; what is
+    running goes on. A waiting turn says so once, leaves the queue, so it holds
+    up nothing, and returns to its old place about 3 seconds after the Mac is
+    plugged in. Battery time counts neither for `--wait` (even `--wait 0` waits
+    for power) nor for the 30 minutes: otherwise every turn would be past them
+    after a long unplugged spell and short runs would lose their lead. No
+    battery, a UPS, Linux or an unreadable answer is mains power. `echo run >
+    /tmp/maple-mac-ci.d/on-battery` turns the rule off at once, for waiting
+    turns too, with no password; removing the file (or a reboot) turns it back
+    on. CI jobs (`guard.sh`) and turns started by an older version ignore it.
+  - **Changing the rules**: values change through the files above, which are
+    read as plain data and never run. New logic means a new
+    `/usr/local/bin/mac-ci-turn`, owned by root, and so maple's password:
+    logic loaded from a directory a user can write to could be replaced by any
+    program of that user.
   - **`--wait SECONDS`** (e.g. `--wait 600`): gives up (exit 75) if no place
     comes free in time.
   - **`--help`** / **`-h`**: prints the usage and exits without queueing.

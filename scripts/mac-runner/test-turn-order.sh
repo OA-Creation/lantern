@@ -1,7 +1,8 @@
 #!/bin/bash
 # Who goes first in mac-ci-turn's queue: short runs, turns that waited long
-# enough, Moments, then first come. Runs turn.sh for real on a throwaway state
-# directory, against stand-in turns; about 15 s, on macOS (bash 3.2) and Linux.
+# enough, Moments, then first come; and nobody on battery. Runs turn.sh for real
+# on a throwaway state directory, against stand-in turns and a stand-in pmset;
+# about 80 s, on macOS (bash 3.2) and Linux.
 #   bash scripts/mac-runner/test-turn-order.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -12,7 +13,14 @@ trap '[ -z "$PIDS" ] || kill $PIDS 2>/dev/null; rm -rf "$T"' EXIT
 unset MAC_CI_MINUTES
 S=$T/state
 sed -e "s|^STATE=.*|STATE=$S|" -e "s|^LOCK=.*|LOCK=$T/lock|" -e "s|^CAP_FILE=.*|CAP_FILE=$T/slots|" \
-  -e "s|^VM_BOOT_LOCK=.*|VM_BOOT_LOCK=$T/boot|" -e "s|/usr/local/libexec/maple-mac-ci/|$T/|" "$HERE/turn.sh" >"$T/turn"
+  -e "s|^VM_BOOT_LOCK=.*|VM_BOOT_LOCK=$T/boot|" -e "s|^PMSET=.*|PMSET=$T/pmset|" -e "s|/usr/local/libexec/maple-mac-ci/|$T/|" "$HERE/turn.sh" >"$T/turn"
+printf '#!/bin/bash\ncat "%s/power" 2>/dev/null\n' "$T" >"$T/pmset"
+chmod +x "$T/pmset"
+mkdir "$T/bin" # no real VM of this Mac is counted
+printf '#!/bin/bash\nexit 1\n' >"$T/bin/pgrep"
+chmod +x "$T/bin/pgrep"
+PATH="$T/bin:$PATH"
+power() { printf "Now drawing from '%s'\n -InternalBattery-0 (id=1)\t80%%; discharging\n" "$1" >"$T/power.new"; mv "$T/power.new" "$T/power"; }
 mkdir "$T/other" "$T/moments"
 git init -q "$T/moments"
 git -C "$T/moments" remote add origin https://github.com/OA-Creation/moments-photo-memory.git
@@ -135,6 +143,59 @@ kill "$P"
 wait $JOINED 2>/dev/null
 check "order" "old1 old2 short medium long" "$(tr '\n' ' ' <"$T/order" | sed 's/ $//')"
 check "nothing is left behind" "local.seq" "$(ls "$S")"
+
+echo "9. on battery"
+began() { [ -e "$T/ran" ] && echo ran || echo waiting; }
+wants() { ls "$S" | grep -c '^want' || true; }
+bg() { rm -f "$T/ran"; bash "$T/turn" "$@" touch "$T/ran" >"$T/bg.log" 2>&1 & BG=$!; }
+age_of() { echo $(($(date +%s) - $(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"))); }
+for kind in --build --window --alone --vm; do
+  reset 2; power "Battery Power"; bg "$kind" --wait 0; sleep 2.5
+  check "$kind --wait 0 waits past its limit" "waiting" "$(began)"
+  check "it says so once" 1 "$(grep -c 在用电池，等插电 "$T/bg.log")"
+  check "it holds no place, queue spot or boot lock" "local.seq" "$(ls "$S"; ls -d "$T/boot" 2>/dev/null)"
+  power "AC Power"; wait "$BG"
+  check "it runs once plugged in" "0 ran" "$? $(began)"
+done
+reset 1; power "Battery Power"; bg --wait 0; sleep 1.5; holder build; power "AC Power"; wait "$BG"
+check "plugged in but busy: --wait counts again" "75 waiting" "$? $(began)"
+reset 2; echo 1 >"$S/vm-max"; power "AC Power"; stand_in; mkdir "$S/hold-vm.L$P"
+bg --vm --wait 20; sleep 2; power "Battery Power"; sleep 2; kill "$P"; sleep 1; power "AC Power"; wait "$BG"
+check "a VM that stopped on battery starts no new cooldown" "0 ran" "$? $(began)"
+reset 2; power "Battery Power"; bg; sleep 1.5
+echo no >"$S/on-battery"; sleep 1.5
+check "on-battery=no changes nothing" waiting "$(began)"
+echo run >"$S/on-battery"; wait "$BG"
+check "on-battery=run lets a waiting turn go" "0 ran" "$? $(began)"
+check "and a new one at once" 0 "$(turn)"
+for p in "UPS Power" "AC Power" "nonsense"; do
+  reset 2; power "$p"; check "$p is mains power" 0 "$(turn)"
+done
+rm -f "$T/power"; check "so is no answer" 0 "$(turn)"
+reset 2; power "Battery Power"; bg; sleep 1.5; kill -TERM "$BG"; wait "$BG"
+check "cancelled while waiting: gone at once" "130 waiting local.seq" "$? $(began) $(ls "$S")"
+reset 2; power "AC Power"; rm -f "$T/ran"
+bash "$T/turn" sh -c "sleep 3; touch '$T/ran'" >"$T/bg.log" 2>&1 & BG=$!
+sleep 1; power "Battery Power"; wait "$BG"
+check "what is running goes on" "0 ran" "$? $(began)"
+
+echo "10. unplugged while queueing"
+reset 1; power "AC Power"; holder build; h=$P; JOINED=
+join long --minutes 90; join medium --minutes 20; join short --minutes 5
+power "Battery Power"; sleep 2.5
+check "all leave the queue" 0 "$(wants)"
+power "AC Power"; sleep 2; power "Battery Power"; sleep 2.5
+check "plugged in for a moment: all leave again" "0 hold.L$h" "$(wants) $(ls "$S" | grep hold)"
+kill "$h"; sleep 1; power "AC Power"
+# shellcheck disable=SC2086
+wait $JOINED
+check "back on mains, short goes first" "short medium long" "$(tr '\n' ' ' <"$T/order" | sed 's/ $//')"
+check "nothing is left behind" "local.seq" "$(ls "$S")"
+reset 1; power "AC Power"; holder build; bg; sleep 3
+power "Battery Power"; sleep 6; power "AC Power"; sleep 2.5
+a=$(age_of "$S/want.build.L$BG")
+check "battery time is not waiting time, time before it is (3-8 s of 11)" yes "$([ "$a" -ge 3 ] && [ "$a" -le 8 ] && echo yes || echo "$a")"
+kill "$BG"; wait "$BG" 2>/dev/null
 
 [ "$fail" = 0 ] && echo "ALL PASSED" || { cat "$T/log"; echo "SOME FAILED"; }
 exit "$fail"

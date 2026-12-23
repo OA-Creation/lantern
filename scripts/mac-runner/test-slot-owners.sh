@@ -69,7 +69,7 @@ PS
 printf '#!/bin/bash\necho 900010\n' >"$T/pgrep"
 chmod +x "$T/ps" "$T/pgrep"
 export MAC_CI_VM_MAX=1
-sed -e "s|/tmp/maple-mac-ci.d|$T/state|g" -e "s|/tmp/maple-mac-ci.lock|$T/lock|g" \
+sed -e "s|^PMSET=.*|PMSET=false|" -e "s|/tmp/maple-mac-ci.d|$T/state|g" -e "s|/tmp/maple-mac-ci.lock|$T/lock|g" \
     -e "s|/usr/local/libexec/maple-mac-ci/|$T/|g" -e "s|/tmp/mac-ci-vm-boot.lock|$T/boot|g" \
     "$here/turn.sh" >"$T/turn"
 if grep -Eq '/tmp/(maple-mac-ci|mac-ci-vm-boot)|/usr/local/libexec/' "$T/turn"; then
