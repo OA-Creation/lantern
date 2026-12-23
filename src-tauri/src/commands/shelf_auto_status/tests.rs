@@ -438,6 +438,13 @@ fn only_the_settings_an_aid_is_cached_by_count_as_its_own() {
     assert_ne!(before[2], after[2]);
 }
 
+#[test]
+fn only_a_minority_of_gaps_is_gone_back_for() {
+    assert!(!worth_filling((0, 9)));
+    assert!(worth_filling((3, 9)));
+    assert!(!worth_filling((9, 0)), "a changed language is not a gap");
+}
+
 mod flow {
     use std::io::Write;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -725,5 +732,78 @@ mod flow {
         run_until_finished(app.handle(), "flow-book").await;
         assert_eq!(state_of(&db, "pregloss").state, AutoState::Done);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "the search vectors alone");
+    }
+
+    #[tokio::test]
+    async fn a_book_an_older_version_called_ready_gets_only_its_gaps_filled() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        fake.mode.store(ANSWER, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        follow(&db, "flow-book", Entry::default());
+        run_until_finished(app.handle(), "flow-book").await;
+        let gap = |sql: &str| db.conn.lock().unwrap().execute(sql, []).unwrap();
+        assert_eq!(
+            gap("DELETE FROM pregloss_cache WHERE rowid = (SELECT MAX(rowid) FROM pregloss_cache)"),
+            1
+        );
+        // As 4.3.0 wrote it: everything done, and no word of the gap.
+        let old = |whole_book| Entry {
+            whole_book,
+            done: WHOLE_BOOK_JOBS.iter().map(|job| job.to_string()).collect(),
+            ..Entry::default()
+        };
+        let calls = fake.calls.load(Ordering::SeqCst);
+
+        follow(&db, "flow-book", old(false));
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), calls, "not asked for by hand");
+
+        follow(&db, "flow-book", old(true));
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), calls + 1);
+        assert_eq!(state_of(&db, "pregloss").state, AutoState::Done);
+
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), calls + 1, "checked once");
+    }
+
+    #[tokio::test]
+    async fn a_ready_book_that_cannot_be_read_any_more_stays_ready() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        let (directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        std::fs::remove_file(directory.path().join("books/book.epub")).unwrap();
+        difficulty(&db, "flow-book", "done");
+        follow(
+            &db,
+            "flow-book",
+            Entry {
+                whole_book: true,
+                done: WHOLE_BOOK_JOBS.iter().map(|job| job.to_string()).collect(),
+                ..Entry::default()
+            },
+        );
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(statuses(&db)[0].state, AutoState::Done);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_did_not_look_for_gaps_does_not_say_it_did() {
+        let _turn = context::lock_context_run_for_test().await;
+        let (_directory, db, app) = flow_book(Arc::new(Fake::default())).await;
+        let earlier = Entry {
+            done: ALL_JOBS.iter().map(|job| job.to_string()).collect(),
+            ..Entry::default()
+        };
+        follow(&db, "flow-book", earlier.clone());
+        // Asked for by hand while the earlier run is under way.
+        queue_whole_book_inner(&db, &["flow-book".to_string()]).unwrap();
+        let secrets = app.state::<Secrets>().inner().clone();
+        run_reading_aids(app.handle(), &db, &secrets, "flow-book", &earlier)
+            .await
+            .unwrap();
+        assert!(!read_ledger(&db.reader())["flow-book"].gaps_checked);
     }
 }
