@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getBook } from "../../hooks/useBooks";
+import { syncTickedSince, syncTickMark } from "../../services/sync-ticks";
 import type { ReadingProgressWriter } from "./reading-progress-writer";
 import { peerPositionAhead, type PeerPosition, type ReaderPosition } from "./peer-progress";
 
@@ -51,12 +52,16 @@ export function usePeerProgress({ bookId, writer, openedCfi, currentPosition, re
     const setPeer = (position: PeerPosition | null) => setOffer(position && { bookId, position });
     let cancelled = false;
     let checking = 0;
+    // The reader read the stored position when the book opened, about now. The
+    // two checks below read it again only if a tick may have landed since.
+    const opened = syncTickMark();
     const check = () => {
+      // Before layout there is no page to compare with; the check on layout
+      // (below) covers a tick that lands meanwhile.
+      if (!readyRef.current) return;
       const ticket = ++checking;
       void getBook(bookId).then((stored) => {
         if (cancelled || ticket !== checking) return;
-        // Before layout the page's progress reads 0; the check on layout
-        // (below) covers a tick that lands meanwhile.
         const current = readyRef.current ? positionRef.current() : null;
         if (!current) return;
         const ahead = peerPositionAhead(
@@ -77,11 +82,12 @@ export function usePeerProgress({ bookId, writer, openedCfi, currentPosition, re
     writer.onHoldReleased((released) => {
       if (released === bookId) setPeer(null);
     });
-    checkRef.current = check;
+    const checkIfTicked = () => { if (syncTickedSince(opened)) check(); };
+    checkRef.current = checkIfTicked;
     // A tick between reading the book and this listener taking effect would
-    // otherwise go unseen: check once it is listening.
+    // otherwise go unseen: check once it is listening, if one landed.
     const unlisten = listen("sync-applied", check);
-    unlisten.then(() => { if (!cancelled) check(); }, () => {});
+    unlisten.then(() => { if (!cancelled) checkIfTicked(); }, () => {});
     return () => {
       cancelled = true;
       checkRef.current = null;
