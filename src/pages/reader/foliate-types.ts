@@ -75,6 +75,11 @@ export interface FoliateView extends HTMLElement {
     matchWholeWords?: boolean;
   }): AsyncGenerator<FoliateSearchYield>;
   clearSearch(): void;
+  /**
+   * Lantern addition: clears, then marks these earlier search hits again
+   * without running the search — for a search panel reopened on results it kept.
+   */
+  restoreSearch?(cfis: string[]): void;
   setActiveSearch(cfi: string | null): void;
   setSearchAccent(color: string): void;
   refreshSearchHighlights(): void;

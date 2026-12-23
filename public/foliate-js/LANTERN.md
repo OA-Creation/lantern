@@ -474,3 +474,13 @@ page-turn press arrives mid-animation (`src/components/page-turn-dispatcher.ts`
 via `finishActivePageTurn` in `page-turn-transition.ts`), so quick presses
 each turn a page. The request is cleared when the turn starts and ends; drag
 snap-backs and pinch settles never see it.
+
+## Restoring a finished search
+
+`view.restoreSearch(cfis)` clears the current search marks, then marks the
+given hits again without walking the book. Lantern's search panel keeps a
+finished search while it is closed (closing clears the marks); reopening it on
+the same query calls this instead of `search()`. Each CFI is filed under its
+section through `resolveCFI`, so `#createOverlayer` draws the marks of sections
+that load later, exactly as for a live search. A CFI that does not resolve is
+skipped.
