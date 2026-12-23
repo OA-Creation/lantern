@@ -614,30 +614,115 @@ pub async fn pregloss_section<R: Runtime>(
         from_char,
         to_char,
     );
-    fill_chunks(&app, &db, &secrets, &book_id, section_index, &chunks).await?;
+    let calls = CallFailures::default();
+    fill_chunks(
+        &app,
+        &db,
+        &secrets,
+        &calls,
+        &book_id,
+        section_index,
+        &chunks,
+    )
+    .await?;
     visible_for(&db, &book_id, section_index)
 }
 
+/// What one `fill_chunks` came to. A call that failed is no error of the
+/// section's: the chunks around it are answered and kept, and the next pass
+/// asks only for what is missing.
+#[derive(Debug, Default)]
+pub(crate) struct Filled {
+    /// The section is in this job's language.
+    pub fits: bool,
+    /// Further calls would end the same way.
+    pub halt: bool,
+    /// Why a chunk went without an answer, the reason worth another try first.
+    pub error: Option<AppError>,
+}
+
+/// Collects the failures of a run's calls, and sends no more of them
+/// once every other call would end the same way: the service refuses them
+/// all, or could not be reached twice running.
+#[derive(Default)]
+pub(crate) struct CallFailures(Mutex<Failures>);
+
+#[derive(Default)]
+struct Failures {
+    error: Option<AppError>,
+    refused: bool,
+    /// Calls in a row, up to the last one, that reached no service.
+    unreached: u32,
+}
+
+impl CallFailures {
+    fn state(&self) -> std::sync::MutexGuard<'_, Failures> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(crate) fn check(&self) -> AppResult<()> {
+        let state = self.state();
+        if state.refused || state.unreached >= 2 {
+            return Err(AppError::Other("AI_BATCH_STOPPED".to_string()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn keep(&self, answer: AppResult<String>) -> AppResult<String> {
+        use crate::ai::router;
+        let mut state = self.state();
+        match &answer {
+            Ok(_) => state.unreached = 0,
+            Err(error) => {
+                state.refused |= router::stops_batch(error);
+                if router::route_failure_kind(error) == Some("network") {
+                    state.unreached += 1;
+                } else {
+                    state.unreached = 0;
+                }
+                if state.error.is_none() || !router::is_about_this_request(error) {
+                    state.error = Some(AppError::Other(error.to_string()));
+                }
+            }
+        }
+        drop(state);
+        answer
+    }
+
+    /// What the section just worked on came to. The count of calls that
+    /// reached no service goes on into the next one.
+    pub(crate) fn section_done(&self) -> Filled {
+        Filled {
+            fits: true,
+            halt: self.check().is_err(),
+            error: self.state().error.take(),
+        }
+    }
+}
+
 /// Generates and caches whatever these chunks of one section are missing.
-/// `false` when the section is not in this job's language and nothing was
+/// `fits` is false when the section is not in this job's language and nothing was
 /// asked. Shared by the command and the whole-book run
 /// (`commands::shelf_auto_status`); the caller checks the switch.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fill_chunks<R: Runtime>(
     app: &AppHandle<R>,
     db: &Db,
     secrets: &Secrets,
+    calls: &CallFailures,
     book_id: &str,
     section_index: i64,
     chunks: &[PreglossChunk],
-) -> AppResult<bool> {
+) -> AppResult<Filled> {
     if !mostly_latin(chunks) {
-        return Ok(false);
+        return Ok(Filled::default());
     }
     let (db_ref, secrets_ref) = (db, secrets);
     ensure_chunks(db_ref, book_id, section_index, chunks, |messages| {
         let app = app.clone();
         async move {
-            crate::ai::router::complete_with_failover_cached(
+            calls.check()?;
+            let answer = crate::ai::router::complete_with_failover_cached(
                 &app,
                 db_ref,
                 secrets_ref,
@@ -657,16 +742,69 @@ pub(crate) async fn fill_chunks<R: Runtime>(
                 None,
             )
             .await
-            .map(|completion| completion.text)
+            .map(|completion| completion.text);
+            calls.keep(answer)
         }
     })
     .await?;
-    Ok(true)
+    Ok(calls.section_done())
+}
+
+/// How many of these chunks have no answer yet, and how many have one, as the
+/// reader's settings stand now. `(0, 0)` for a section `fill_chunks` skips.
+pub(crate) fn count_answers(
+    db: &Db,
+    book_id: &str,
+    section_index: i64,
+    chunks: &[PreglossChunk],
+) -> AppResult<(i64, i64)> {
+    if !mostly_latin(chunks) {
+        return Ok((0, 0));
+    }
+    let learner = LearnerSettings::load(db);
+    let variant = cache_variant(&learner);
+    let conn = db.reader();
+    let (mut missing, mut answered) = (0, 0);
+    for chunk in chunks {
+        let hash = variant_hash(&chunk.hash, variant.as_deref());
+        if cached(&conn, book_id, section_index, &hash)?.is_some() {
+            answered += 1;
+        } else {
+            missing += 1;
+        }
+    }
+    Ok((missing, answered))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calls_stop_after_two_unreached_and_a_passing_drop_halts_nothing() {
+        let network = || {
+            let text = r#"AI_ROUTE_FAILED {"kind":"network","services":[]}"#;
+            Err(AppError::Ai(text.to_string()))
+        };
+        let calls = CallFailures::default();
+        let _ = calls.keep(network());
+        assert!(calls.check().is_ok());
+        let _ = calls.keep(Ok(String::new()));
+        let _ = calls.keep(network());
+        assert!(calls.check().is_ok(), "an answer in between starts it over");
+        let _ = calls.keep(network());
+        assert!(calls.check().is_err());
+
+        // One section's last call was unreached: the next section is still
+        // asked, and stops at its first if that is unreached too.
+        let calls = CallFailures::default();
+        let _ = calls.keep(network());
+        let filled = calls.section_done();
+        assert!(!filled.halt && filled.error.is_some());
+        let _ = calls.keep(network());
+        assert!(calls.section_done().halt);
+    }
+
     use std::cell::Cell;
     use tempfile::TempDir;
 
@@ -1290,17 +1428,35 @@ mod tests {
         let chunks = chunk_section(&[block(PASSAGE, 0)], CHUNK_TOKEN_BUDGET);
 
         assert!(
-            fill_chunks(app.handle(), &db, &secrets, "book1", 1, &chunks)
-                .await
-                .unwrap()
+            fill_chunks(
+                app.handle(),
+                &db,
+                &secrets,
+                &CallFailures::default(),
+                "book1",
+                1,
+                &chunks
+            )
+            .await
+            .unwrap()
+            .fits
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Second pass on the exact same chunk hits `pregloss_cache` with zero provider calls.
         assert!(
-            fill_chunks(app.handle(), &db, &secrets, "book1", 1, &chunks)
-                .await
-                .unwrap()
+            fill_chunks(
+                app.handle(),
+                &db,
+                &secrets,
+                &CallFailures::default(),
+                "book1",
+                1,
+                &chunks
+            )
+            .await
+            .unwrap()
+            .fits
         );
         assert_eq!(
             calls.load(Ordering::SeqCst),

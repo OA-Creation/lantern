@@ -885,7 +885,10 @@ fn apply_task_outcome(
                 );
                 return Err(error);
             }
-            *left = Some(error);
+            // Of several, the one worth another try is the one to report.
+            if !about_this_passage || left.is_none() {
+                *left = Some(error);
+            }
         }
     }
     Ok(())
