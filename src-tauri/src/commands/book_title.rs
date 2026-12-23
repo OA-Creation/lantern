@@ -137,20 +137,24 @@ fn unwrapped(title: &str) -> Option<&str> {
     (!inner.is_empty() && !inner.contains(['《', '》'])).then_some(inner)
 }
 
-/// Whether a piece carries a volume, set, edition or language: never removed,
-/// whatever the model says.
+/// Whether a piece carries a volume, set, edition, language or another kind of
+/// book (a script, a comic, selected stories): never removed, whatever the
+/// model says.
 fn tells_books_apart(piece: &str) -> bool {
     const EDITIONS: &str =
         "修订 增订 校订 校注 译注 插图 图文 漫画 绘本 注音 双语 中英 英汉 英文 中文 \
         日文 法文 德文 俄文 英语 汉语 日语 法语 德语 俄语 语版 文版 繁体 简体 原版 \
         译本 全译 青少 少儿 节选 精简 缩写 未删 珍藏 纪念版 典藏 精装 平装 套装 全集 \
         选集 合集 部曲 前传 后传 外传 番外 续 增补 对照 全套 无删 韩文 韩语 修訂 增訂 \
-        插圖 雙語 全譯 譯本 繁體 簡體 典藏 精裝 平裝 套裝 選集 前傳 後傳 外傳 續 增補 對照 無刪";
+        插圖 雙語 全譯 譯本 繁體 簡體 典藏 精裝 平裝 套裝 選集 前傳 後傳 外傳 續 增補 對照 無刪 \
+        剧本 脚本 导读 解读 笔记 习题 练习 摘要 精选 文集 诗集 画集 故事集 附录 附册 别册 特装 限定 签名";
     const ENGLISH_EDITIONS: &str =
         "edition ed abridged unabridged annotated illustrated revised expanded updated \
         bilingual translated translation omnibus trilogy box boxed boxset collected \
         prequel sequel hardcover paperback english chinese spanish french german \
-        italian japanese korean portuguese russian complete collection version print graphic";
+        italian japanese korean portuguese russian complete collection version print graphic \
+        novels novellas stories tales poems plays essays letters works screenplay script \
+        manga comic comics workbook companion summary uncut";
     const PARTS: [&str; 7] = ["volume", "vol", "book", "part", "season", "episode", "no"];
     const COUNTS: [&str; 13] = [
         "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "first",
@@ -241,7 +245,7 @@ fn tells_books_apart(piece: &str) -> bool {
 fn may_go(piece: &str, author: &str) -> bool {
     const PLAIN: &str = "畅销 推荐 必读 奖 豆瓣 高分 好评 代表作 经典 原著 热播 电影 影视 口碑 \
         销量 万册 榜 出版 文库 书系 丛书 译丛 暢銷 推薦 必讀 獎 經典 bestseller bestselling \
-        memoir biography winner prize award finalist picture movie netflix library epub mobi \
+        memoir biography winner prize award finalist picture movie netflix z-library epub mobi \
         azw3 pdf recommended";
     if tells_books_apart(piece) {
         return false;
