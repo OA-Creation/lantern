@@ -14,7 +14,7 @@ quiet
 place() { # the scripts as setup.sh installs them, pointed at the throwaway state
   sed -e "s|^STATE=[^ ]*|STATE=$T/state|" -e "s|^LOCK=[^ ]*|LOCK=$T/lock|" -e "s|^CAP_FILE=.*|CAP_FILE=$T/slots|" \
     -e "s|^VM_CAP_FILE=.*|VM_CAP_FILE=$T/vms|" -e "s|^VM_COOLDOWN_FILE=.*|VM_COOLDOWN_FILE=$T/vm-cooldown|" \
-    -e "s|^VM_BOOT_LOCK=.*|VM_BOOT_LOCK=$T/vm-boot.lock|" \
+    -e "s|^VM_BOOT_LOCK=.*|VM_BOOT_LOCK=$T/vm-boot.lock|" -e "s|^PMSET=.*|PMSET=false|" \
     -e "s|^FAKE=[^ ]*|FAKE=$T/fake|" -e "s|^BUSY_WAIT=[0-9]*|BUSY_WAIT=6|" "$@"
 }
 for repo in r1 r2; do

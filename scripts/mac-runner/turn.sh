@@ -48,6 +48,12 @@
 # /tmp/maple-mac-ci.d/max-wait changes that limit (seconds; 0 is plain first
 # come, first served). Nothing running is ever stopped.
 #
+# On battery no turn starts: each leaves the queue, so it holds up nobody, and
+# takes its old place again once the Mac is on mains power. That time counts
+# neither for --wait (so even --wait 0 waits for power) nor for the 30 minutes.
+# What is already running goes on. `echo run >/tmp/maple-mac-ci.d/on-battery`
+# lets turns start on battery, waiting ones included; removing it ends that.
+#
 # setup.sh installs it as /usr/local/bin/mac-ci-turn. Its process name is bash.
 set -u
 FAKE= # test-guard.sh only
@@ -70,6 +76,9 @@ VM_LAST_STOP=$STATE/vm-last-stop
 STALE_AFTER=1800
 MAX_WAIT_FILE=$STATE/max-wait
 MAX_WAIT_DEFAULT=1800
+ON_BATTERY_FILE=$STATE/on-battery
+PMSET=pmset
+POWER_SETTLE=3 # seconds for every waiting turn to be back in the queue
 WAIT=
 MINUTES=${MAC_CI_MINUTES:-}
 VM_NAME=
@@ -552,6 +561,28 @@ busy() { # $1: tart running count, $2: Virtualization XPC count; sets WHO
 
   WHO=$out
 }
+# Only a clear "Battery Power" counts: no battery, no pmset (Linux), a UPS or
+# an unreadable answer is mains power.
+on_battery() {
+  [ "$(cat "$ON_BATTERY_FILE" 2>/dev/null)" != run ] || return 1
+  case "$("$PMSET" -g batt 2>/dev/null)" in *"'Battery Power'"*) return 0 ;; esac
+  return 1
+}
+join_queue() { # inside the mutex
+  if ! printf '%s\n' "${MY_SEQ:--} $MY_GROUP $MY_FIRST" 2>/dev/null >"$WANT"; then
+    leave
+    echo "mac-ci-turn: cannot write to $STATE; run scripts/mac-runner/setup.sh start once. Not running." >&2
+    exit 73
+  fi
+  chmod 644 "$WANT" 2>/dev/null
+}
+rejoin_queue() { # after battery: the same place, its file dated $started so its age leaves the battery time out
+  enter
+  join_queue
+  # macOS date first: GNU's -r wants a file and fails.
+  TZ=UTC0 touch -t "$(TZ=UTC0 date -r "$started" +%Y%m%d%H%M.%S 2>/dev/null || TZ=UTC0 date -d "@$started" +%Y%m%d%H%M.%S)" "$WANT"
+  leave
+}
 give_back() {
   if [ -n "$VM_RETRY_SLEEP_PID" ]; then
     kill "$VM_RETRY_SLEEP_PID" 2>/dev/null
@@ -590,17 +621,40 @@ if echo "$seq" 2>/dev/null >"$STATE/local.seq"; then
   chmod 666 "$STATE/local.seq" 2>/dev/null
   MY_SEQ=$seq
 fi
-if ! printf '%s\n' "${MY_SEQ:--} $MY_GROUP $MY_FIRST" 2>/dev/null >"$WANT"; then
-  leave
-  echo "mac-ci-turn: cannot write to $STATE; run scripts/mac-runner/setup.sh start once. Not running." >&2
-  exit 73
-fi
-chmod 644 "$WANT" 2>/dev/null
+join_queue
 leave
 
 started=$(date +%s)
 said=
+# Battery time runs from the last look on mains power, so that a Mac unplugged
+# and put to sleep at once does not count its sleep as waiting.
+last_mains=$started
+battery=0
 while :; do
+  if on_battery; then
+    if [ "$battery" = 0 ]; then
+      battery=1
+      rm -f "$WANT"
+      echo "mac-ci-turn: 在用电池，等插电（插电后自动继续，这段时间不算进 --wait）" >&2
+    fi
+    sleep 1 &
+    wait $!
+    continue
+  fi
+  now=$(date +%s)
+  if [ "$battery" = 1 ]; then
+    battery=0
+    started=$((started + now - last_mains))
+    last_mains=$now
+    said=
+    rejoin_queue
+    echo "mac-ci-turn: 不用再等插电，继续排队" >&2
+    # Let the others come back too, or the first to notice would go first.
+    sleep "$POWER_SETTLE" &
+    wait $!
+    continue
+  fi
+  last_mains=$now
   vm_xpc=0
   VM_TART_RUNNING=0
   if [ "$KIND" = vm ]; then
