@@ -2,7 +2,7 @@
 # mac-ci-turn: run something heavy by hand on maple's Mac, in the same queue
 # as the CI jobs.
 #
-#   mac-ci-turn [--build|--window|--alone|--vm [--vm-name NAME]] [--wait SECONDS] <command> [args...]
+#   mac-ci-turn [--build|--window|--alone|--vm [--vm-name NAME]] [--minutes N] [--wait SECONDS] <command> [args...]
 #   mac-ci-turn --help | -h    print this text and exit; takes no place
 #
 # The self-hosted runners (scripts/mac-runner) share the Mac through places in
@@ -39,6 +39,15 @@
 # script is interrupted. If it is killed outright, the guards and later turns
 # notice that its process is gone.
 #
+# Say how long the command should take with --minutes N (or MAC_CI_MINUTES=N,
+# which an older mac-ci-turn ignores): of the turns waiting, short ones (up to
+# 10 minutes) go first, then medium ones (up to 30), then long ones and those
+# that do not say. Within one of these groups the Moments repository goes
+# first, then whoever came first. A turn that has waited 30 minutes goes ahead
+# of all that have not, so none is passed over for ever; the file
+# /tmp/maple-mac-ci.d/max-wait changes that limit (seconds; 0 is plain first
+# come, first served). Nothing running is ever stopped.
+#
 # setup.sh installs it as /usr/local/bin/mac-ci-turn. Its process name is bash.
 set -u
 FAKE= # test-guard.sh only
@@ -59,7 +68,10 @@ VM_BOOT_TIMEOUT=180
 VM_LOCK_RETRY_DELAY=30
 VM_LAST_STOP=$STATE/vm-last-stop
 STALE_AFTER=1800
+MAX_WAIT_FILE=$STATE/max-wait
+MAX_WAIT_DEFAULT=1800
 WAIT=
+MINUTES=${MAC_CI_MINUTES:-}
 VM_NAME=
 KIND=build
 while :; do
@@ -69,12 +81,25 @@ while :; do
     --alone) KIND=alone; shift ;;
     --vm) KIND=vm; shift ;;
     --vm-name) VM_NAME=${2:?--vm-name needs a VM name}; shift 2 ;;
+    --minutes) MINUTES=${2:?--minutes needs a number of minutes}; shift 2 ;;
     --wait) WAIT=${2:?--wait needs a number of seconds}; shift 2 ;;
     --help | -h) sed -n '2,/^set -u$/{/^#/p;}' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
 [ $# -gt 0 ] || { sed -n '2,6p' "$0"; exit 64; }
+# This turn's place in the order: its length group, then 0 for Moments.
+MY_GROUP=3
+MY_FIRST=1
+case "$MINUTES" in
+  '') ;;
+  [0-9] | [0-9][0-9] | [0-9][0-9][0-9] | [0-9][0-9][0-9][0-9])
+    if [ "$MINUTES" -le 10 ]; then MY_GROUP=1; elif [ "$MINUTES" -le 30 ]; then MY_GROUP=2; fi
+    ;;
+  *) echo "mac-ci-turn: '$MINUTES' is not a whole number of minutes; queueing as a long run" >&2 ;;
+esac
+repo=$(git config --get remote.origin.url 2>/dev/null)
+case "${repo##*[/:]}" in moments-photo-memory | moments-photo-memory.git) MY_FIRST=0 ;; esac
 resolve_cap() { # read again on every look at the queue, so a change reaches waiting turns
   CAP=$(cat "$CAP_FILE" 2>/dev/null)
   case "$CAP" in [1-9] | [1-9][0-9]) ;; *) CAP=2 ;; esac
@@ -148,7 +173,7 @@ VM_LAST_VZ_ERR=0
 WHO=
 age() {
   local m
-  m=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
+  m=$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null) # GNU first: its -f prints something else
   case "$m" in '' | *[!0-9]*) echo 0 ;; *) echo $(($(date +%s) - m)) ;; esac
 }
 # Installed as a standalone script. ucomm is the kernel's own name for the
@@ -390,16 +415,29 @@ vm_xpc_count() {
   done
   echo "$n"
 }
-earlier() { # is live want file $1 earlier in the queue than $WANT?
-  local other
-  if [ -n "$MY_SEQ" ]; then
-    other=$(cat "$1" 2>/dev/null)
-    case "$other" in
-      '' | *[!0-9]*) ;;
-      *) [ "$other" -lt "$MY_SEQ" ]; return ;;
-    esac
+resolve_max_wait() { # one value for every turn, so read from a file, not the environment
+  MAX_WAIT=$(cat "$MAX_WAIT_FILE" 2>/dev/null)
+  case "$MAX_WAIT" in '' | *[!0-9]* | ??????*) MAX_WAIT=$MAX_WAIT_DEFAULT ;; esac
+}
+# Does the live turn behind want file $1 go before this one? Its file holds
+# "sequence group first"; an older mac-ci-turn writes the sequence alone, which
+# counts as a long run. (An older one reading ours goes by the files' times.)
+ahead() {
+  local seq group first mine=1 theirs=1
+  read -r seq group first 2>/dev/null <"$1"
+  [ "$(age "$WANT")" -lt "$MAX_WAIT" ] || mine=0
+  [ "$(age "$1")" -lt "$MAX_WAIT" ] || theirs=0
+  [ "$theirs" = "$mine" ] || { [ "$theirs" = 0 ]; return; }
+  if [ "$mine" = 1 ]; then
+    case "$group" in 1 | 2) ;; *) group=3 ;; esac
+    [ "$group" = "$MY_GROUP" ] || { [ "$group" -lt "$MY_GROUP" ]; return; }
+    [ "$first" = 0 ] || first=1
+    [ "$first" = "$MY_FIRST" ] || { [ "$first" = 0 ]; return; }
   fi
-  [ "$1" -ot "$WANT" ]
+  case "$MY_SEQ:$seq" in
+    :* | *: | *:*[!0-9]*) [ "$1" -ot "$WANT" ] ;;
+    *) [ "$seq" -lt "$MY_SEQ" ] ;;
+  esac
 }
 busy() { # $1: tart running count, $2: Virtualization XPC count; sets WHO
   local vm_tart=${1:-0} vm_xpc=${2:-0}
@@ -466,45 +504,46 @@ busy() { # $1: tart running count, $2: Virtualization XPC count; sets WHO
     fi
   fi
 
-  # Earlier local turns still waiting go first (FIFO). A waiting --alone holds
-  # off all later arrivals so it cannot be starved; a waiting --window reserves
+  # Local turns ahead of this one (see ahead) go first. A waiting --alone holds
+  # off all those behind it so it cannot be starved; a waiting --window reserves
   # one place only when the window lane is actually free, so builds can keep
   # using free build places while a window run is already in progress.
+  resolve_max_wait
   for d in "$STATE"/want.alone.L* "$STATE"/want-excl.L*; do
     [ "$d" = "$WANT" ] && continue
-    live "$d" && earlier "$d" && e_alone=$((e_alone + 1))
+    live "$d" && ahead "$d" && e_alone=$((e_alone + 1))
   done
   for d in "$STATE"/want.window.L*; do
     [ "$d" = "$WANT" ] && continue
-    live "$d" && earlier "$d" && e_window=$((e_window + 1))
+    live "$d" && ahead "$d" && e_window=$((e_window + 1))
   done
   for d in "$STATE"/want.build.L*; do
     [ "$d" = "$WANT" ] && continue
-    live "$d" && earlier "$d" && e_build=$((e_build + 1))
+    live "$d" && ahead "$d" && e_build=$((e_build + 1))
   done
   for d in "$STATE"/want.vm.L*; do
     [ "$d" = "$WANT" ] && continue
-    live "$d" && earlier "$d" && e_vm=$((e_vm + 1))
+    live "$d" && ahead "$d" && e_vm=$((e_vm + 1))
   done
 
   if [ "$e_alone" -gt 0 ]; then
-    out="${out}an earlier local --alone run; "
+    out="${out}a local --alone run ahead in the queue; "
   elif [ "$KIND" = alone ]; then
-    [ $((e_window + e_build + e_vm)) -gt 0 ] && out="${out}an earlier local run; "
+    [ $((e_window + e_build + e_vm)) -gt 0 ] && out="${out}a local run ahead in the queue; "
   elif [ "$KIND" = vm ]; then
     if [ "$vm_free" -gt 0 ] && [ "$cool_left" -le 0 ] && [ "$e_vm" -ge "$vm_free" ]; then
-      out="${out}an earlier local --vm run; "
+      out="${out}a local --vm run ahead in the queue; "
     fi
   elif [ "$KIND" = window ]; then
     if [ "$e_window" -gt 0 ]; then
-      out="${out}an earlier local --window run; "
+      out="${out}a local --window run ahead in the queue; "
     elif [ "$free" -gt 0 ] && [ "$e_build" -ge "$free" ]; then
-      out="${out}an earlier local run; "
+      out="${out}a local run ahead in the queue; "
     fi
   else
     [ "$n_window" = 0 ] && [ "$e_window" -gt 0 ] && need_win=1
     if [ "$free" -gt 0 ] && [ $((e_build + need_win)) -ge "$free" ]; then
-      out="${out}an earlier local run; "
+      out="${out}a local run ahead in the queue; "
     fi
   fi
 
@@ -548,7 +587,7 @@ if echo "$seq" 2>/dev/null >"$STATE/local.seq"; then
   chmod 666 "$STATE/local.seq" 2>/dev/null
   MY_SEQ=$seq
 fi
-if ! printf '%s\n' "$MY_SEQ" 2>/dev/null >"$WANT"; then
+if ! printf '%s\n' "${MY_SEQ:--} $MY_GROUP $MY_FIRST" 2>/dev/null >"$WANT"; then
   leave
   echo "mac-ci-turn: cannot write to $STATE; run scripts/mac-runner/setup.sh start once. Not running." >&2
   exit 73

@@ -232,7 +232,7 @@ rules live in the guard on the Mac, in one place for all repositories.
   that reads none of them (`xcodebuild`: pass `-jobs "$MAPLE_MAC_CORES"`) is
   not limited.
 - **Something heavy run by hand** (a local build, unit test, simulator run, or
-  test script) goes through `mac-ci-turn [--build|--window|--alone] [--wait SECONDS] <command>`,
+  test script) goes through `mac-ci-turn [--build|--window|--alone] [--minutes N] [--wait SECONDS] <command>`,
   ahead of waiting CI jobs and held until the command ends:
   - **Default / `--build`**: takes one `build` place up to `slots` concurrent
     runs (`1`–`99`, default `2`; a queued turn reads `slots` again while it
@@ -244,6 +244,18 @@ rules live in the guard on the Mac, in one place for all repositories.
   - **`--alone`**: takes the whole Mac exclusively (waits for all running work
     to finish and holds off every new run until it ends), for a timing that
     nothing may disturb.
+  - **`--minutes N`** (e.g. `mac-ci-turn --minutes 5 npm test`): how long the
+    command should take. Turns waiting go in this order: up to 10 minutes, up
+    to 30, longer or not said; within each group the Moments repository first
+    (known by the `origin` of the directory it is run in), then first come. A
+    turn that has waited 30 minutes goes ahead of all that have not, so give a
+    long run no `--wait` below that. Split a long test run into short turns
+    where it can be split. `MAC_CI_MINUTES=5` in the environment says the same
+    and is ignored by a version without `--minutes`, which would take the
+    option for the command. `echo 900 > /tmp/maple-mac-ci.d/max-wait` makes
+    the limit 15 minutes, `0` restores plain first come, first served, and
+    removing the file (or a reboot) restores 30; no password needed.
+    `bash scripts/mac-runner/test-turn-order.sh` checks these rules.
   - **`--wait SECONDS`** (e.g. `--wait 600`): gives up (exit 75) if no place
     comes free in time.
   - **`--help`** / **`-h`**: prints the usage and exits without queueing.
