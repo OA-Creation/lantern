@@ -48,6 +48,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
+use crate::ai::grounding::relations::collect;
 use crate::ai::grounding::{aliases, context, extract::SectionText, index, paid, summarize, vector};
 use crate::ai::router;
 use crate::commands::ai::learner::LearnerSettings;
@@ -81,6 +82,9 @@ pub const READING_JOBS: [&str; 3] = [
 /// Whole-book overview and section summaries, included in 「整理整本书」.
 pub const SUMMARY_JOB: &str = summarize::BOOK_SUMMARY_JOB_ID;
 
+/// Who is what to whom, included in 「整理整本书」.
+pub const RELATIONS_JOB: &str = collect::JOB_ID;
+
 /// Every job the shelf counts, in the order the runner takes them.
 pub const ALL_JOBS: [&str; 5] = [
     AI_JOBS[0],
@@ -92,15 +96,16 @@ pub const ALL_JOBS: [&str; 5] = [
 
 /// Every job included when the reader asks for 「整理整本书」: reading aids
 /// across every chapter first (so chapter progress advances immediately), then
-/// discussion retrieval context, book/section summaries, and the person
-/// aliases, which are made from the summaries.
-pub const WHOLE_BOOK_JOBS: [&str; 6] = [
+/// discussion retrieval context, book/section summaries, the person aliases,
+/// which are made from the summaries, and the relationships between people.
+pub const WHOLE_BOOK_JOBS: [&str; 7] = [
     READING_JOBS[0],
     READING_JOBS[1],
     READING_JOBS[2],
     AI_JOBS[0],
     SUMMARY_JOB,
     AI_JOBS[1],
+    RELATIONS_JOB,
 ];
 
 /// Whether a reading aid is for a book in `language` (the book's own
@@ -171,6 +176,12 @@ struct Entry {
     /// without a word.
     #[serde(default)]
     gaps_checked: bool,
+    /// The order for the relationships: which press of 「整理整本书」 it was, made
+    /// with their switch on and no other order standing. Turning the switch
+    /// off takes it back, so that turning it on again spends nothing, and a
+    /// book prepared by an older version is not billed for them unasked.
+    #[serde(default)]
+    relations: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,11 +229,15 @@ impl Entry {
     }
 
     /// Whether `job` is one this book gets: a book prepared by hand gets all
-    /// but the passage locators whatever the switches say
-    /// (`ensure_context_lines` minds its own).
+    /// but the passage locators and the relationships whatever the switches
+    /// say (those two mind their own).
     fn wants(&self, conn: &Connection, job: &str) -> bool {
-        (self.whole_book && job != context::JOB_ID)
-            || crate::commands::auto_analysis::is_enabled(conn, job)
+        let on = || crate::commands::auto_analysis::is_enabled(conn, job);
+        match job {
+            RELATIONS_JOB => self.whole_book && self.relations.is_some() && on(),
+            context::JOB_ID => on(),
+            _ => self.whole_book || on(),
+        }
     }
 
     fn finish(&mut self, job: &str) {
@@ -378,15 +393,49 @@ fn write_ledger(conn: &Connection, ledger: &Ledger) -> AppResult<()> {
     Ok(())
 }
 
+/// The relationships' switch was turned off: no order for them stands any
+/// more. Written together with the switch.
+pub(crate) fn take_back_relations(conn: &Connection) -> AppResult<()> {
+    let mut ledger = read_ledger(conn);
+    let before = ledger.clone();
+    for entry in ledger.values_mut() {
+        entry.relations = None;
+        entry.retry.remove(RELATIONS_JOB);
+        entry.failed.remove(RELATIONS_JOB);
+        entry.partial.remove(RELATIONS_JOB);
+    }
+    if ledger != before {
+        write_ledger(conn, &ledger)?;
+    }
+    Ok(())
+}
+
+/// Have the shelf read its books again: they may have lost a job.
+pub(crate) fn emit_whole_books<R: Runtime>(app: &AppHandle<R>, db: &Db) {
+    let ledger = read_ledger(&db.reader());
+    for (book_id, _) in ledger.iter().filter(|(_, entry)| entry.whole_book) {
+        emit(app, book_id);
+    }
+}
+
 /// Read, change and write the ledger under the write lock.
 fn update_ledger<T>(db: &Db, change: impl FnOnce(&mut Ledger) -> T) -> AppResult<T> {
+    update_ledger_with(db, |_, ledger| change(ledger))
+}
+
+/// The same for a change that depends on a setting: read under the lock too,
+/// it can't be changed in between.
+fn update_ledger_with<T>(
+    db: &Db,
+    change: impl FnOnce(&Connection, &mut Ledger) -> T,
+) -> AppResult<T> {
     let conn = db
         .conn
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?;
     let mut ledger = read_ledger(&conn);
     let before = ledger.clone();
-    let result = change(&mut ledger);
+    let result = change(&conn, &mut ledger);
     if ledger != before {
         write_ledger(&conn, &ledger)?;
     }
@@ -641,13 +690,9 @@ fn book_status(
     let active_jobs: Vec<&str> = if entry.whole_book {
         WHOLE_BOOK_JOBS
             .into_iter()
-            .filter(|job| {
-                // `ensure_context_lines` enforces its own auto_analysis gate,
-                // so omit it when the reader switched it off rather than
-                // reporting a stuck or fake-done row.
-                *job != context::JOB_ID
-                    || crate::commands::auto_analysis::is_enabled(conn, context::JOB_ID)
-            })
+            // One that is switched off is left out rather than reported as a
+            // stuck or fake-done row.
+            .filter(|job| entry.wants(conn, job))
             .collect()
     } else {
         jobs.to_vec()
@@ -806,14 +851,24 @@ fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>
     if existing.is_empty() {
         return Ok(Vec::new());
     }
-    update_ledger(db, |ledger| {
+    update_ledger_with(db, |conn, ledger| {
+        let relations = crate::commands::auto_analysis::is_enabled(conn, RELATIONS_JOB);
         for book_id in &existing {
             let entry = ledger.entry(book_id.clone()).or_default();
             entry.whole_book = true;
+            // An order that stands is the one being worked on: a new one would
+            // give up requests that are on their way, and pay for them again.
+            let order = entry.relations.take().filter(|_| relations);
+            entry.relations =
+                relations.then(|| order.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
             entry.seen = false;
             // Those from the import know the title alone. Nothing is paid for
             // again where the summaries are the ones they were made from.
-            entry.done.retain(|job| job != aliases::JOB_ID);
+            // The relationships go with an index that was rebuilt; what is
+            // there is not asked for again.
+            entry
+                .done
+                .retain(|job| job != aliases::JOB_ID && job != RELATIONS_JOB);
             entry.skipped.clear();
             entry.try_again();
             entry.gaps_checked = false;
@@ -825,8 +880,8 @@ fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>
 /// 「重试」 or 「整理整本书」 (`whole_book = Some(true)`):
 /// - Without `whole_book`: forget what stopped and queue followed books again.
 /// - With `whole_book = Some(true)`: explicitly queue the whole-book suite
-///   (every chapter's reading aids, passage locators, person aliases, and
-///   book/section summaries) for each requested book.
+///   (every chapter's reading aids, passage locators, person aliases,
+///   book/section summaries, and relationships) for each requested book.
 #[tauri::command(async)]
 pub fn retry_shelf_auto_status(
     book_ids: Vec<String>,
@@ -1342,6 +1397,44 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         record_pass(app, &db, book_id, aliases::JOB_ID, &pass)?;
     }
 
+    // As it is now: the jobs before this one take long.
+    let latest = read_ledger(&db.reader())
+        .remove(book_id)
+        .unwrap_or_default();
+    if latest.wants(&db.reader(), RELATIONS_JOB)
+        && latest.is_due(RELATIONS_JOB, crate::time::now_ms())
+    {
+        with_runner(|runner| runner.job = Some(RELATIONS_JOB.to_string()));
+        emit(app, book_id);
+        let order = latest.relations;
+        let stands = |ledger: &Ledger| {
+            let entry = ledger.get(book_id);
+            entry.is_some_and(|entry| entry.relations == order)
+        };
+        let run = collect::Run::WholeBook;
+        let wanted = |conn: &Connection| stands(&read_ledger(conn));
+        let outcome = collect::collect(app, &db, &secrets, book_id, run, wanted).await;
+        with_runner(|runner| runner.job = None);
+        let pass = match outcome {
+            Ok(outcome) => Pass {
+                missing: outcome.missing,
+                wrote: outcome.wrote,
+                error: outcome.error,
+            },
+            Err(error) => Pass::whole(Err(error)),
+        };
+        // What came of an order that was taken back says nothing about one
+        // made since.
+        update_ledger(&db, |ledger| {
+            if stands(ledger) {
+                if let Some(entry) = ledger.get_mut(book_id) {
+                    settle(entry, RELATIONS_JOB, &pass, crate::time::now_ms());
+                }
+            }
+        })?;
+        emit(app, book_id);
+    }
+
     if !entry.whole_book {
         run_reading_aids(app, &db, &secrets, book_id, &entry).await?;
     }
@@ -1748,6 +1841,7 @@ mod s9_tests {
                 context::JOB_ID,
                 SUMMARY_JOB,
                 aliases::JOB_ID,
+                RELATIONS_JOB,
             ]
         );
 
@@ -1762,6 +1856,7 @@ mod s9_tests {
                 context::JOB_ID,
                 SUMMARY_JOB,
                 aliases::JOB_ID,
+                RELATIONS_JOB,
             ]
         );
     }

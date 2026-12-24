@@ -39,6 +39,9 @@ Desktop: a popover under the line. Touch: a bottom sheet.
   reading aids, run section by section through the whole book. Opening a
   chapter before its turn still runs that chapter first; both paths share
   one cache, so nothing is paid for twice.
+- `book_relations` (`src-tauri/src/ai/grounding/relations/`): counted for a book
+  asked for with 「整理整本书」, when its switch is on. A book prepared before
+  the job existed is not billed for it until that is pressed again.
 - Not counted: `book_summary` (first discussion), `reading_review` (book
   finished), the daily and batch jobs.
 
