@@ -295,7 +295,9 @@ fn a_passage_is_saved_once_and_a_failed_one_can_be_asked_again() {
             .map(|passage| (passage.key, passage.done))
             .collect::<Vec<_>>()
     };
-    let rows = [relation("b1-c0")];
+    let mut implied = relation("b1-c0");
+    implied.tie_word = String::new();
+    let rows = [relation("b1-c0"), implied];
     assert!(save(&db, "p0", "b1-c1", &PassageResult::Failed).unwrap());
     assert_eq!(state(), [("p0".to_string(), false)]);
     assert!(save(&db, "p0", "b1-c1", &done(&rows)).unwrap());
@@ -303,11 +305,11 @@ fn a_passage_is_saved_once_and_a_failed_one_can_be_asked_again() {
     assert!(!save(&db, "p0", "b1-c1", &done(&[])).unwrap());
     assert!(!save(&db, "p0", "b1-c1", &PassageResult::Failed).unwrap());
     assert_eq!(state(), [("p0".to_string(), true)]);
-    assert_eq!(seen(&db, ReadUpTo::WholeBook)[0], 1);
+    assert_eq!(seen(&db, ReadUpTo::WholeBook)[0], 2);
 
     // Another cut of the same text replaces the rows and their changes.
     let sql = "INSERT INTO book_relation_changes
-               SELECT 'x', id, book_id, 'false', 'q', NULL, 1, 2, NULL, NULL FROM book_relations";
+               SELECT 'x-' || id, id, book_id, 'false', 'q', NULL, 1, 2, NULL, NULL FROM book_relations";
     db.conn.lock().unwrap().execute(sql, []).unwrap();
     assert!(save(&db, "v2", "b1-c0", &done(&[])).unwrap());
     assert_eq!(state(), [("v2".to_string(), true)]);

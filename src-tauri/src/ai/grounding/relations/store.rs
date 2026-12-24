@@ -315,13 +315,17 @@ pub(crate) fn save_passage(
     } = result
     {
         let span = params![book_id, first.chunk_index, last.chunk_index];
+        // By where they are quoted too: an implied tie counts from the end of
+        // its passage, which may lie past these chunks.
+        let covered = "SELECT id FROM book_relations WHERE book_id = ?1
+             AND (chunk_index BETWEEN ?2 AND ?3 OR chunk_id IN (SELECT id FROM book_chunks
+                  WHERE book_id = ?1 AND chunk_index BETWEEN ?2 AND ?3))";
         tx.execute(
-            "DELETE FROM book_relation_changes WHERE relation_id IN (SELECT id FROM book_relations
-             WHERE book_id = ?1 AND chunk_index BETWEEN ?2 AND ?3)",
+            &format!("DELETE FROM book_relation_changes WHERE relation_id IN ({covered})"),
             span,
         )?;
         tx.execute(
-            "DELETE FROM book_relations WHERE book_id = ?1 AND chunk_index BETWEEN ?2 AND ?3",
+            &format!("DELETE FROM book_relations WHERE id IN ({covered})"),
             span,
         )?;
         tx.execute(
