@@ -84,6 +84,7 @@ Loose files in this directory are one component or one small module each; the su
 | `learning-card/` | The cards that open beside a looked-up word or sentence (explain, pregloss, sentence gloss, weave) |
 | `onboarding/` | First-run steps and the hints that follow them |
 | `people-graph/` | The people around one person, drawn as a graph (not opened from the app yet) |
+| `person-card/` | The parts of the character card: what it loads, and its relationship rows (drawn by `ReaderXrayPanel`) |
 | `profile/` | The learner profile editor and its dialogs |
 | `qa/` | The 讨论 (Discuss) workspace's conversation list and timeline |
 | `review/` | The review board and its piles |
