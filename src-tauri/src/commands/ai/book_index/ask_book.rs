@@ -355,6 +355,11 @@ fn list_books(
 mod tests {
     use super::*;
 
+    /// `PREPARING` is one list for the whole process, and stopping it stops
+    /// every run in it. A test that stops it and a test that needs its own run
+    /// to finish take turns.
+    static PREPARING_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn source() -> vector::EmbeddingSource {
         vector::EmbeddingSource {
             profile_id: "p".into(),
@@ -527,6 +532,7 @@ mod tests {
 
     #[test]
     fn turning_the_switch_off_stops_only_what_opening_a_book_started() {
+        let _turn = PREPARING_TURN.blocking_lock();
         let (mine, stopped) = watch::channel(false);
         let mine = Arc::new(mine);
         let (other, untouched) = watch::channel(false);
@@ -590,6 +596,7 @@ mod tests {
     /// then on with a service that refuses, then with one that answers.
     #[tokio::test]
     async fn opening_a_book_gets_it_ready_only_with_the_switch_on() {
+        let _turn = PREPARING_TURN.lock().await;
         let book_id = "ask-usher";
         let dir = tempfile::TempDir::new().unwrap();
         let db = Db::init(dir.path()).unwrap();
