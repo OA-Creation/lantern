@@ -1662,7 +1662,7 @@ export default function SettingsModal({
             data-settings-pane={interactive ? `${pane.section}:${pane.view ?? ""}` : undefined}
             data-haptic="light"
             data-press="none"
-            className="flex w-full cursor-pointer items-center gap-3 rounded-lg border-b border-border-light px-3 py-2.5 text-left last:border-b-0 hover:bg-bg-input active:bg-bg-input touch:py-3"
+            className="flex w-full cursor-pointer items-center gap-3 border-b border-border-light px-3 py-2.5 text-left last:border-b-0 hover:bg-bg-input active:bg-bg-input touch:py-3"
           >
             <Icon className="size-4 shrink-0 text-text-muted touch:size-[18px]" />
             <span className="min-w-0 flex-1">

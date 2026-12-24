@@ -476,7 +476,7 @@ function TodayTile({ icon, title, detail, onClick, accent = false }: {
         {icon}
       </span>
       <span className="flex w-full min-w-0 flex-1 flex-col gap-1">
-        <span className="line-clamp-2 break-keep text-body font-semibold leading-snug text-text-primary md:truncate md:text-body md:leading-normal">{title}</span>
+        <span className="line-clamp-2 break-keep wrap-anywhere text-body font-semibold leading-snug text-text-primary md:truncate md:text-body md:leading-normal">{title}</span>
         {typeof detail === "string" ? <span className="truncate text-caption text-text-muted">{detail}</span> : detail}
       </span>
     </button>

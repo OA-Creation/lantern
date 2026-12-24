@@ -464,7 +464,7 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
         {platform.hasCellularReachability && (
           <>
             <div className={SETTINGS_ROW}>
-              <div className="min-w-0 flex-1">
+              <div className={SETTINGS_ROW_TEXT}>
                 <p className="text-callout font-medium text-text-primary tracking-[-0.15px]">
                   {t("settings.library.cellularConsent.label")}
                 </p>

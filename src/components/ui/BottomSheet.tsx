@@ -611,8 +611,13 @@ export default function BottomSheet({
     inReaderHost: host !== null,
     allowReaderFrost,
   });
+  // The floor on the half stop is for a keyboard on a small phone: 55% of what
+  // is left there is shorter than the header, a quote and the message box, and
+  // the box was cut off along its bottom edge.
   const heightClass = detents
-    ? detent === "full" ? "h-[calc(100%-var(--spacing-safe-top)-12px)]" : "h-[55%]"
+    ? detent === "full"
+      ? "h-[calc(100%-var(--spacing-safe-top)-12px)]"
+      : "h-[55%] min-h-[min(232px,calc(100%-var(--spacing-safe-top)-12px))]"
     : "max-h-[85vh]";
   const scrimStyle = visible ? { backfaceVisibility: "hidden" as const } : undefined;
   // Entrance, exit, drag, and detent settles all write `transform` directly on
