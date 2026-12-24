@@ -1,5 +1,7 @@
+use std::sync::atomic::AtomicUsize;
+
 use super::*;
-use crate::ai::grounding::relations::store::{relations, ReadUpTo, Relation};
+use crate::ai::grounding::relations::store::{relations, Relation};
 
 const SISTERS: &str = r#"{"type":"sibling","a":"Jane","b":"Elizabeth","word":"sister","by":"narrator","quote":"Jane was the sister of Elizabeth."}"#;
 
@@ -70,26 +72,26 @@ impl Asked {
     }
 }
 
-/// Ask about each passage in turn. How many came to nothing.
+/// Run with an answer for each section, one request at a time.
 async fn run(
     db: &Db,
     run: Run<'_>,
     asked: &Asked,
     answer: impl Fn(usize) -> AppResult<String>,
-) -> usize {
-    let started = crate::time::now_ms();
-    let calls = CallFailures::default();
-    let ask = |messages: Vec<ChatMessage>| {
-        let answer = answer(asked.note(&messages));
-        async { answer }
-    };
-    let cuts = still_to_ask(&db.reader(), "b", run).unwrap();
-    let mut unusable = 0;
-    for cut in cuts {
-        let done = ask_one(db, "b", run, started, &cut, "m", &calls, &ask).await;
-        unusable += usize::from(!done.unwrap());
-    }
-    unusable
+) -> Outcome {
+    collect_with(
+        db,
+        "b",
+        run,
+        1,
+        || {},
+        |messages| {
+            let answer = answer(asked.note(&messages));
+            async { answer }
+        },
+    )
+    .await
+    .unwrap()
 }
 
 /// A request no service answered, for this reason.
@@ -117,6 +119,45 @@ fn passages_are_whole_chunks_of_one_section_up_to_the_limit() {
 }
 
 #[tokio::test]
+async fn following_the_reader_starts_with_the_person_and_stops_ahead_of_them() {
+    let (_dir, db) = library();
+    let asked = Asked::default();
+    let darcy = ["Darcy".to_string()];
+    let names = Run::Follow { names: &darcy };
+    let outcome = run(&db, names, &asked, |_| Ok(SISTERS.into())).await;
+    assert!(outcome.wrote && !outcome.missing && outcome.error.is_none());
+    // Darcy's passage, the rest read so far from the nearest back, then ahead.
+    assert_eq!(asked.take(), [1, 2, 0, 3, 4, 5]);
+    assert_eq!(collected(&db).len(), 6);
+
+    // Nothing is asked about twice.
+    run(&db, names, &asked, |_| unreachable!("must not be asked")).await;
+    run(&db, Run::WholeBook, &asked, |_| {
+        unreachable!("must not be asked")
+    })
+    .await;
+    assert_eq!(asked.take(), [0; 0]);
+}
+
+#[tokio::test]
+async fn a_reader_at_the_start_leaves_later_chapters_unasked() {
+    let (_dir, db) = library();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE books SET current_cfi = 'epubcfi(/6/2!/4/2:0)'", [])
+        .unwrap();
+    let asked = Asked::default();
+    run(&db, Run::Follow { names: &[] }, &asked, |_| {
+        Ok("NONE".into())
+    })
+    .await;
+    assert_eq!(asked.take(), [0, 1, 2, 3]);
+    run(&db, Run::WholeBook, &asked, |_| Ok("NONE".into())).await;
+    assert_eq!(asked.take(), [4, 5]);
+}
+
+#[tokio::test]
 async fn an_unusable_answer_is_left_alone_until_the_whole_book_is_asked_for() {
     let (_dir, db) = library();
     let asked = Asked::default();
@@ -129,17 +170,148 @@ async fn an_unusable_answer_is_left_alone_until_the_whole_book_is_asked_for() {
         )),
         _ => Ok(SISTERS.to_string()),
     };
-    assert_eq!(run(&db, follow, &asked, answer).await, 3);
+    let outcome = run(&db, follow, &asked, answer).await;
+    assert!(outcome.missing && outcome.wrote);
     assert_eq!(asked.take().len(), 6);
     assert_eq!(collected(&db).len(), 3);
 
     run(&db, follow, &asked, answer).await;
     assert_eq!(asked.take(), [0; 0]);
     a_moment_later(&db);
-    let answer = |_| Ok(SISTERS.into());
-    assert_eq!(run(&db, Run::WholeBook, &asked, answer).await, 0);
+    let outcome = run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
+    assert!(!outcome.missing);
     assert_eq!(asked.take(), [1, 2, 3]);
     assert_eq!(collected(&db).len(), 6);
+}
+
+#[tokio::test]
+async fn offline_the_run_stops_and_the_next_one_takes_up_the_rest() {
+    let (_dir, db) = library();
+    let asked = Asked::default();
+    let outcome = run(&db, Run::WholeBook, &asked, |section| match section {
+        0 => Ok(SISTERS.into()),
+        _ => refuse("network"),
+    })
+    .await;
+    assert!(outcome.missing && outcome.wrote);
+    assert!(outcome.error.unwrap().to_string().contains("network"));
+    assert_eq!(asked.take(), [0, 1, 2]);
+    assert!(unread_before(&db.reader(), "b", ReadUpTo::WholeBook).unwrap());
+
+    run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
+    assert_eq!(asked.take(), [1, 2, 3, 4, 5]);
+    assert!(!unread_before(&db.reader(), "b", ReadUpTo::WholeBook).unwrap());
+}
+
+#[tokio::test]
+async fn stopped_in_the_middle_it_keeps_what_was_done() {
+    let (_dir, db) = library();
+    let asked = Asked::default();
+    let stuck = collect_with(
+        &db,
+        "b",
+        Run::WholeBook,
+        1,
+        || {},
+        |messages| {
+            let section = asked.note(&messages);
+            async move {
+                if section == 2 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(SISTERS.to_string())
+            }
+        },
+    );
+    let stopped = tokio::time::timeout(std::time::Duration::from_millis(500), stuck).await;
+    assert!(stopped.is_err());
+    assert_eq!(asked.take(), [0, 1, 2]);
+    assert_eq!(collected(&db).len(), 2);
+
+    // As after a restart: only the rest is asked about.
+    run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
+    assert_eq!(asked.take(), [2, 3, 4, 5]);
+    assert_eq!(collected(&db).len(), 6);
+}
+
+#[tokio::test]
+async fn the_same_passage_asked_for_twice_at_once_is_one_request() {
+    for (answer, rows) in [(SISTERS, 6), ("I cannot help with that.", 0)] {
+        let (_dir, db) = library();
+        let (calls, saved) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let one = || {
+            collect_with(
+                &db,
+                "b",
+                Run::WholeBook,
+                4,
+                || {
+                    saved.fetch_add(1, Ordering::Relaxed);
+                },
+                |_| async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Ok(answer.to_string())
+                },
+            )
+        };
+        let (first, second) = tokio::join!(one(), one());
+        assert_eq!(first.unwrap().missing, rows == 0);
+        assert_eq!(second.unwrap().missing, rows == 0);
+        assert_eq!(calls.into_inner(), 6);
+        assert!(saved.into_inner() >= rows);
+        assert_eq!(collected(&db).len(), rows);
+    }
+}
+
+#[tokio::test]
+async fn a_passage_another_run_failed_on_meanwhile_is_not_asked_about_again() {
+    let (_dir, db) = library();
+    let (slow, quick) = (Asked::default(), Asked::default());
+    // The first run is held up at its first passage; the second goes past it.
+    let go = tokio::sync::Notify::new();
+    let first = collect_with(
+        &db,
+        "b",
+        Run::WholeBook,
+        1,
+        || {},
+        |messages| {
+            let section = slow.note(&messages);
+            let go = &go;
+            async move {
+                if section == 0 {
+                    go.notified().await;
+                }
+                Ok("NONE".to_string())
+            }
+        },
+    );
+    let second = async {
+        // Follows from the end back, so that it meets the first run last.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE books SET current_cfi = 'epubcfi(/6/12!/4/2:0)'", [])
+            .unwrap();
+        let follow = Run::Follow { names: &[] };
+        let wake = |section| {
+            if section == 1 {
+                go.notify_one();
+            }
+            Ok("I cannot help with that.".to_string())
+        };
+        run(&db, follow, &quick, wake).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert!(first.unwrap().missing && second.missing);
+    assert_eq!(slow.take(), [0]);
+    assert_eq!(quick.take(), [5, 4, 3, 2, 1]);
+
+    // A run that starts after that is a new try.
+    a_moment_later(&db);
+    run(&db, Run::WholeBook, &slow, |_| Ok("NONE".into())).await;
+    assert_eq!(slow.take(), [1, 2, 3, 4, 5]);
 }
 
 /// Wherever in a run another one's unusable answer lands, it is not bought
@@ -211,6 +383,171 @@ fn a_moment_later(db: &Db) {
         [],
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn an_index_made_anew_or_another_model_is_no_reason_to_ask_again() {
+    let (_dir, db) = library();
+    let asked = Asked::default();
+    let follow = Run::Follow { names: &[] };
+    let answer = |section| match section {
+        1 => Ok("I cannot help with that.".to_string()),
+        2 => refuse("policy"),
+        _ => Ok(SISTERS.to_string()),
+    };
+    run(&db, follow, &asked, answer).await;
+    assert_eq!(asked.take().len(), 6);
+    a_moment_later(&db);
+    index(&db, "second");
+    db.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE ai_profiles SET model = 'model-b'", [])
+        .unwrap();
+    assert!(run(&db, follow, &asked, answer).await.missing);
+    assert_eq!(asked.take(), [0; 0]);
+    assert_eq!(collected(&db).len(), 4);
+    // The two that came to nothing are tried again when somebody asks.
+    run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
+    assert_eq!(asked.take(), [1, 2]);
+}
+
+#[tokio::test]
+async fn an_unusable_answer_for_an_index_rebuilt_meanwhile_is_not_bought_again() {
+    let (_dir, db) = library();
+    let (calls, sent) = (AtomicUsize::new(0), tokio::sync::Notify::new());
+    let go = tokio::sync::Notify::new();
+    let collect = || {
+        collect_with(
+            &db,
+            "b",
+            Run::WholeBook,
+            6,
+            || {},
+            |_| async {
+                // All six of the first run are on their way before any comes back.
+                if calls.fetch_add(1, Ordering::Relaxed) == 5 {
+                    sent.notify_one();
+                }
+                if calls.load(Ordering::Relaxed) <= 6 {
+                    go.notified().await;
+                }
+                Ok("I cannot help with that.".to_string())
+            },
+        )
+    };
+    let first = collect();
+    let second = async {
+        sent.notified().await;
+        index(&db, "second");
+        let answers = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            for _ in 0..6 {
+                go.notify_one();
+                tokio::task::yield_now().await;
+            }
+            go.notify_waiters();
+        };
+        tokio::join!(collect(), answers).0
+    };
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .unwrap();
+    assert!(first.unwrap().error.is_some());
+    assert!(second.unwrap().missing);
+    assert_eq!(calls.into_inner(), 6);
+}
+
+#[tokio::test]
+async fn a_refused_key_stops_the_run_and_marks_nothing_failed() {
+    let (_dir, db) = library();
+    let asked = Asked::default();
+    let outcome = run(&db, Run::WholeBook, &asked, |_| {
+        refuse("credential_invalid")
+    })
+    .await;
+    assert!(outcome.missing && !outcome.wrote && outcome.error.is_some());
+    assert_eq!(asked.take(), [0]);
+    let follow = Run::Follow { names: &[] };
+    run(&db, follow, &asked, |_| Ok(SISTERS.into())).await;
+    assert_eq!(asked.take().len(), 6);
+}
+
+#[tokio::test]
+async fn an_answer_for_a_book_deleted_meanwhile_leaves_nothing() {
+    let (_dir, db) = library();
+    let asked = Asked::default();
+    run(&db, Run::WholeBook, &asked, |_| {
+        let conn = db.conn.lock().unwrap();
+        for table in ["book_index_state", "book_chunks", "books"] {
+            conn.execute(&format!("DELETE FROM {table}"), []).unwrap();
+        }
+        Ok(SISTERS.into())
+    })
+    .await;
+    assert_eq!(asked.take(), [0]);
+    assert!(collected(&db).is_empty());
+    assert_eq!(
+        paid::count(&db.reader(), "b", paid::Kind::Relations).unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_rebuilt_index_uses_what_was_paid_for() {
+    let (_dir, db) = library();
+    let asked = Asked::default();
+    run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
+    asked.take();
+    index(&db, "second");
+    assert!(collected(&db).is_empty());
+    run(&db, Run::WholeBook, &asked, |_| {
+        unreachable!("must not be asked")
+    })
+    .await;
+    assert_eq!(asked.take(), [0; 0]);
+    let rows = collected(&db);
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|row| row.chunk_id.starts_with("second")));
+}
+
+#[tokio::test]
+async fn an_answer_that_comes_after_a_rebuild_is_not_saved_under_the_old_text() {
+    let (_dir, db) = library();
+    let asked = Asked::default();
+    let outcome = run(&db, Run::WholeBook, &asked, |section| {
+        if section == 0 {
+            index(&db, "second");
+        }
+        Ok(SISTERS.into())
+    })
+    .await;
+    // The old cut is given up; what was paid for is there for the next run.
+    assert!(outcome.missing && !outcome.wrote);
+    assert_eq!(asked.take(), [0]);
+    assert!(collected(&db).is_empty());
+    run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
+    assert_eq!(asked.take(), [1, 2, 3, 4, 5]);
+    assert_eq!(collected(&db).len(), 6);
+}
+
+#[tokio::test]
+async fn a_few_words_are_not_sent() {
+    let (_dir, db) = library();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE book_chunks SET token_estimate = 12 WHERE chunk_index = 0",
+            [],
+        )
+        .unwrap();
+    let asked = Asked::default();
+    let outcome = run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
+    assert!(!outcome.missing);
+    assert_eq!(asked.take(), [1, 2, 3, 4, 5]);
 }
 
 #[tokio::test]

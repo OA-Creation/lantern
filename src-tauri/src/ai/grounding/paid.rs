@@ -120,6 +120,11 @@ pub(crate) fn keyer(db: &Db, kind: Kind, profile_id: Option<&str>) -> Option<Key
     })
 }
 
+/// The background model's name, where one is chosen.
+pub(crate) fn background_model(db: &Db) -> Option<String> {
+    pinned_model(&db.reader(), None)
+}
+
 impl Keyer {
     pub(crate) fn key(&self, messages: &[ChatMessage], max_tokens: Option<u32>) -> Key {
         Key {
