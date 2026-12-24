@@ -580,7 +580,7 @@ export default function ReaderXrayPanel({
             <div className="grid gap-2">
               {result.relationPaths.map((path) => (
                 <div key={`${path.target}:${path.label}`} className="rounded-lg border border-border p-3">
-                  <div className="flex items-center gap-2 text-body font-semibold text-text-primary"><Route size={14} className="shrink-0" /><span className="min-w-0 break-words">{result.title} → <PersonLink name={path.target} onOpen={openPerson}>{path.target}</PersonLink></span></div>
+                  <div className="flex items-center gap-2 text-body font-semibold text-text-primary"><Route size={14} className="shrink-0" /><span className="min-w-0 break-words">{result.title} → <PersonLink name={path.nameInBook} onOpen={openPerson}>{path.target}</PersonLink></span></div>
                   <div className="mt-1 text-caption font-medium text-accent-text">{path.label}</div>
                   <p className="mt-1 text-caption leading-5 text-text-secondary">{path.explanation}</p>
                 </div>
@@ -607,9 +607,12 @@ export default function ReaderXrayPanel({
                 <ul className="divide-y divide-border-light">
                   {result.relations.slice(0, allRelations ? undefined : XRAY_RELATIONS_SHOWN).map((relation, index) => (
                     <li key={`${index}:${relation.name}`} className="break-words pb-2 text-caption leading-5 text-text-secondary">
-                      <PersonLink name={relation.name} onOpen={openPerson} className="inline-block max-w-full pb-0.5 pt-2 text-body font-semibold">
+                      <PersonLink name={relation.nameInBook} onOpen={openPerson} className="inline-block max-w-full pb-0.5 pt-2 text-body font-semibold">
                         {relation.name}
                       </PersonLink>
+                      {relation.nameInBook && relation.nameInBook !== relation.name ? (
+                        <span className="ml-1.5 text-caption text-text-muted">{relation.nameInBook}</span>
+                      ) : null}
                       <p>{relation.description}</p>
                     </li>
                   ))}
@@ -691,12 +694,14 @@ const selectedText = () => window.getSelection()?.toString() ?? "";
  * under the pointer.
  */
 function PersonLink({ name, onOpen, className = "", children }: {
-  name: string;
+  /** The name to open; without one this is plain text. */
+  name?: string | null;
   onOpen(name: string): void;
   className?: string;
   children: ReactNode;
 }) {
   const selectedBeforeRef = useRef("");
+  if (!name) return <span className={`text-text-primary ${className}`}>{children}</span>;
   return (
     <span
       role="link"
