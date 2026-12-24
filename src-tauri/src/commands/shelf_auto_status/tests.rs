@@ -471,6 +471,8 @@ mod flow {
     const NO_TIES: u8 = 6;
     /// The same, but it takes its time.
     const NO_TIES_SLOWLY: u8 = 7;
+    /// The same, but it refuses the first chapter at once.
+    const NO_TIES_REFUSE_ONE: u8 = 8;
     /// Answers the chapters, refuses the overview.
     const REFUSE_OVERVIEW: u8 = 5;
 
@@ -513,13 +515,15 @@ mod flow {
                     }
                     fake.calls.fetch_add(1, Ordering::SeqCst);
                     let mode = fake.mode.load(Ordering::SeqCst);
-                    if mode == NO_TIES_SLOWLY {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
                     let request = String::from_utf8_lossy(&request);
                     let chapter_two = request.contains("Chapter 2, paragraph 0");
+                    let chapter_one = request.contains("Chapter 1, paragraph 0");
+                    if mode == NO_TIES_SLOWLY || (mode == NO_TIES_REFUSE_ONE && !chapter_one) {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
                     let overview = request.contains("coherent book overview");
                     let response = if (mode == REFUSE_CHAPTER_TWO && chapter_two)
+                        || (mode == NO_TIES_REFUSE_ONE && chapter_one)
                         || (mode == REFUSE_OVERVIEW && overview)
                     {
                         let body = r#"{"error":{"message":"refused","type":"invalid_request_error","code":"content_filter"}}"#;
@@ -536,7 +540,7 @@ mod flow {
                     } else {
                         let reply = match mode {
                             BABBLE => "Mr. Bennet at Longbourn",
-                            NO_TIES | NO_TIES_SLOWLY => "NONE",
+                            NO_TIES | NO_TIES_SLOWLY | NO_TIES_REFUSE_ONE => "NONE",
                             TITLE => r#"{"pieces":[{"n":1,"kind":"name"},{"n":2,"kind":"praise"}],"sure":true,"answers":[{"n":1,"apart":false}]}"#,
                             _ => "{\"items\":[]}",
                         };
@@ -1023,6 +1027,38 @@ mod flow {
             .query_row("SELECT COUNT(*) FROM book_relation_passages", [], |row| row.get(0))
             .unwrap();
         assert!(calls() == 0 && kept > 0);
+    }
+
+    #[tokio::test]
+    async fn an_index_made_anew_during_a_run_brings_the_relationships_back() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        fake.mode.store(NO_TIES_REFUSE_ONE, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let passages = || -> i64 {
+            let count = "SELECT COUNT(*) FROM book_relation_passages WHERE state = 'done'";
+            db.reader().query_row(count, [], |row| row.get(0)).unwrap()
+        };
+        press(&db);
+        let meanwhile = async {
+            while fake.calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let gone = "DELETE FROM book_index_state; DELETE FROM book_chunks;";
+            db.conn.lock().unwrap().execute_batch(gone).unwrap();
+        };
+        tokio::join!(run_until_finished(app.handle(), "flow-book"), meanwhile);
+        assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Retrying);
+        assert_eq!(passages(), 0);
+
+        fake.mode.store(NO_TIES, Ordering::SeqCst);
+        fake.calls.store(0, Ordering::SeqCst);
+        time_passes(&db);
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Done);
+        // The second chapter's answer was on file; only the refused one is asked for.
+        assert_eq!((passages(), fake.calls.load(Ordering::SeqCst)), (2, 1));
     }
 
     #[tokio::test]

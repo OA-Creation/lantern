@@ -279,20 +279,21 @@ impl Pass {
     }
 }
 
-/// What a failure asks for.
-#[derive(Debug, PartialEq, Eq)]
-enum Remedy {
-    /// The reader has to do something first.
-    Reader,
-    /// Nothing but time, for as long as it takes.
-    Wait(i64),
-    /// Another try, a limited number of times.
-    Again,
+/// What a failure asks for, the least first: of several failures in one pass
+/// the greatest decides.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Remedy {
     /// Another try would end the same way.
     Skip,
+    /// Another try, a limited number of times.
+    Again,
+    /// Nothing but time, for as long as it takes.
+    Wait(i64),
+    /// The reader has to do something first.
+    Reader,
 }
 
-fn remedy(error: &AppError) -> Remedy {
+pub(crate) fn remedy(error: &AppError) -> Remedy {
     let kind = router::route_failure_kind(error);
     let text = error.to_string();
     if kind == Some("still_busy") || text.contains("AI_STILL_BUSY") {
@@ -1417,9 +1418,9 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         with_runner(|runner| runner.job = None);
         let pass = match outcome {
             Ok(outcome) => Pass {
-                missing: outcome.missing,
+                missing: outcome.failure.is_some(),
                 wrote: outcome.wrote,
-                error: outcome.error,
+                error: outcome.failure,
             },
             Err(error) => Pass::whole(Err(error)),
         };

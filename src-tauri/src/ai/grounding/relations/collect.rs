@@ -21,6 +21,7 @@ use crate::ai::grounding::{paid, spoiler, summarize::SECTIONS_AHEAD};
 use crate::ai::router::{self, AiRequestPurpose, AiRetryMode, PromptCacheMode};
 use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss::CallFailures;
+use crate::commands::shelf_auto_status::remedy;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
@@ -175,14 +176,40 @@ fn still_to_ask(conn: &Connection, book_id: &str, run: Run<'_>) -> AppResult<Vec
     Ok(cuts)
 }
 
-/// What a run came to.
+/// What a run came to. Its parts are put together with `add`: in whatever
+/// order they end, the same is tried again. Only the words the reader is told
+/// may differ, between two failures that ask for the same.
 #[derive(Debug, Default)]
 pub(crate) struct Outcome {
-    /// Some passages of the run are not done.
-    pub(crate) missing: bool,
-    /// At least one was, by this run.
+    /// Some of it was done by this run.
     pub(crate) wrote: bool,
-    pub(crate) error: Option<AppError>,
+    /// Why the rest is missing; `None` when nothing is. Of several reasons, the
+    /// one that asks for the most (`remedy`): it decides what is tried again,
+    /// and is what the reader is told.
+    pub(crate) failure: Option<AppError>,
+    /// The next request or its answer would be lost too.
+    pub(super) stopped: bool,
+}
+
+impl Outcome {
+    /// For something that broke off: no answer, or one that was not saved.
+    pub(super) fn broken(error: AppError) -> Self {
+        Self {
+            wrote: false,
+            // What can't be saved is not worth paying for.
+            stopped: matches!(error, AppError::Db(_)),
+            failure: Some(error),
+        }
+    }
+
+    pub(super) fn add(&mut self, next: Outcome) {
+        self.wrote |= next.wrote;
+        self.stopped |= next.stopped;
+        let asks = |failure: &Option<AppError>| failure.as_ref().map(remedy);
+        if asks(&next.failure) > asks(&self.failure) {
+            self.failure = next.failure;
+        }
+    }
 }
 
 /// The same thing asked for twice at once is one request: the second waits,
@@ -206,8 +233,7 @@ pub(super) fn turn(db: &Db, book_id: &str, key: &str) -> Arc<tokio::sync::Mutex<
     })
 }
 
-/// Ask about one passage and save what holds up. `false` when the answer
-/// could not be used.
+/// Ask about one passage and save what holds up.
 #[allow(clippy::too_many_arguments)]
 async fn ask_one<F, Fut>(
     db: &Db,
@@ -217,7 +243,7 @@ async fn ask_one<F, Fut>(
     model: &str,
     calls: &CallFailures,
     ask: &F,
-) -> AppResult<bool>
+) -> AppResult<Outcome>
 where
     F: Fn(Vec<ChatMessage>) -> Fut,
     Fut: Future<Output = AppResult<String>>,
@@ -234,7 +260,10 @@ where
     let on_file = {
         let conn = db.reader();
         if store::passage_state(&conn, book_id, &cut.key)? == Some(true) {
-            return Ok(true);
+            return Ok(Outcome {
+                wrote: true,
+                ..Outcome::default()
+            });
         }
         if !store::is_current(&conn, book_id, first)? {
             return Err(not_ready());
@@ -248,6 +277,7 @@ where
             || cut.answered != Some(asked.at)
             || read(&asked.output).is_some()
     });
+    let mut refused = None;
     let (answer, model, is_new) = match on_file {
         Some(asked) => (asked.output, asked.model, false),
         None if cut.tokens < SHORT_PASSAGE_TOKENS => ("NONE".to_string(), String::new(), false),
@@ -258,6 +288,7 @@ where
                 // Refused, or broken off at the limit: asked again, this passage
                 // would most likely come to the same, and be paid for.
                 Err(error) if router::is_about_this_answer(&error) => {
+                    refused = Some(error);
                     (String::new(), model.to_string(), true)
                 }
                 Err(error) => return Err(error),
@@ -298,7 +329,12 @@ where
     if !store::save_passage(&mut conn, book_id, &passage, &result)? {
         return Err(not_ready());
     }
-    Ok(relations.is_some())
+    let unusable = || refused.unwrap_or_else(|| AppError::Other("AI_EMPTY_RESPONSE".to_string()));
+    Ok(Outcome {
+        wrote: relations.is_some(),
+        failure: relations.is_none().then(unusable),
+        stopped: false,
+    })
 }
 
 /// Everything of a run but the request itself. Dropping it stops it; what was
@@ -324,29 +360,17 @@ where
         .map(|cut| async move { ask_one(db, book_id, run, &cut, model, calls, ask).await })
         .buffer_unordered(parallel.max(1));
     while let Some(done) = answers.next().await {
-        match done {
-            Ok(true) => {
-                outcome.wrote = true;
-                saved();
-            }
-            Ok(false) => outcome.missing = true,
-            Err(error) => {
-                outcome.missing = true;
-                let unsaved = matches!(error, AppError::Db(_));
-                outcome.error.get_or_insert(error);
-                // What can't be saved is not worth paying for: the requests
-                // that wait for a slot are dropped before they get one.
-                if unsaved {
-                    break;
-                }
-            }
+        let done = done.unwrap_or_else(Outcome::broken);
+        if done.wrote {
+            saved();
+        }
+        outcome.add(done);
+        // The requests that wait for a slot are dropped before they get one.
+        if outcome.stopped {
+            break;
         }
     }
     drop(answers);
-    // The reason a call failed says more than that the rest were not made.
-    if let Some(error) = calls.section_done().error {
-        outcome.error = Some(error);
-    }
     Ok(outcome)
 }
 
