@@ -46,6 +46,14 @@ first.
 - A cold start through Open with may import before the shelf listens, so the
   "importing" toast can be missed; the book is on the shelf when it loads.
 
+## When a book does not arrive
+
+Release builds log each step, with counts and the kind of error only, never a
+file's name or address. Logcat, tag `book-intake`: `open with: N file(s)
+arrived, listening=…` (missing: the request never reached the plugin), `could
+not read a file: <exception>` and `handed to the importer`. `lantern.log`:
+`book intake: received N file(s), M unreadable`.
+
 ## Checks
 
 - Unit: `platform::book_intake::tests` (path shape, cleanup, payload).

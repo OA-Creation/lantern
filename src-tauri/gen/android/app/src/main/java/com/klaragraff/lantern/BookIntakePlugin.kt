@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
@@ -235,6 +236,8 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
     invoke.resolve()
     BookIntakeIntents.listen(onOffer)
     takeOffered()
+    // Books that came through `onNewIntent` while there was no handler yet.
+    deliverPending()
   }
 
   override fun onDestroy(activity: AppCompatActivity) {
@@ -244,15 +247,21 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
 
   private fun takeOffered() {
     val uris = BookIntakeIntents.drain(onOffer).flatMap { urisOf(it) }
-    if (uris.isEmpty()) return
-    synchronized(lock) { pending.addAll(uris) }
-    deliverPending()
+    offered(uris)
   }
 
   override fun onNewIntent(intent: Intent) {
-    val uris = urisOf(intent)
+    offered(urisOf(intent))
+  }
+
+  /** Logged on arrival, so a request that got lost and a file that could not be read look different. */
+  private fun offered(uris: List<Uri>) {
     if (uris.isEmpty()) return
-    synchronized(lock) { pending.addAll(uris) }
+    val listening = synchronized(lock) {
+      pending.addAll(uris)
+      handler != null
+    }
+    Log.i(LOG_TAG, "open with: ${uris.size} file(s) arrived, listening=$listening")
     deliverPending()
   }
 
@@ -267,8 +276,9 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
     Thread {
       try {
         channel.send(copyAll(uris))
+        Log.i(LOG_TAG, "open with: ${uris.size} file(s) handed to the importer")
       } catch (ex: Exception) {
-        Logger.error("book-intake: could not deliver opened books: ${ex.message}")
+        Log.e(LOG_TAG, "open with: could not hand over: ${ex.javaClass.simpleName}")
       }
     }.start()
   }
@@ -311,7 +321,7 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
     (if (Build.VERSION.SDK_INT >= 33) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
     else intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)) ?: emptyList()
 
-  /** `{ files: [{ path, name }], failures: [{ name, error }] }` */
+  /** `{ files: [{ path, name }], failures: [{ name, error, reason }] }` */
   private fun copyAll(uris: List<Uri>): JSObject {
     val files = JSArray()
     val failures = JSArray()
@@ -324,10 +334,14 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
           put("name", name)
         })
       } catch (ex: Exception) {
-        Logger.error("book-intake: could not read $uri: ${ex.message}")
+        // The kind of error only: its message can hold the file's address.
+        // android.util.Log, because Tauri's Logger is silent in release builds.
+        val reason = ex.javaClass.simpleName
+        Log.w(LOG_TAG, "could not read a file: $reason")
         failures.put(JSObject().apply {
           put("name", name)
           put("error", "BOOK_IMPORT_READ_FAILED")
+          put("reason", reason)
         })
       }
     }
@@ -381,6 +395,7 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
 
   companion object {
     @Volatile private var swept = false
+    private const val LOG_TAG = "book-intake"
     /** Exports waiting for the share sheet, under `cacheDir`. */
     private const val EXPORT_DIR = "transfer-out"
     /** Mobile's IMPORTABLE_BOOK_EXTENSIONS (src-tauri/src/commands/books/mod.rs). */
