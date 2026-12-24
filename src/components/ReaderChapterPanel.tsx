@@ -43,6 +43,8 @@ interface ReaderChapterPanelProps {
   positionKey?: string;
   onNavigate: (cfi: string) => void;
   onOpenChat: (chatId: string) => void;
+  /** Show who this is, as far as the reader has read. */
+  onOpenPerson: (name: string) => void;
   /** The whole-book lists, which used to be this card's tabs. */
   onShowWholeBook: (tab: Exclude<TracesTab, "chapter">) => void;
 }
@@ -62,6 +64,7 @@ export default function ReaderChapterPanel({
   positionKey,
   onNavigate,
   onOpenChat,
+  onOpenPerson,
   onShowWholeBook,
 }: ReaderChapterPanelProps) {
   const { t } = useTranslation();
@@ -212,20 +215,27 @@ export default function ReaderChapterPanel({
           <Section title={t("reader.chapter.people")} count={people.length}>
             <div className="flex flex-wrap gap-1.5">
               {newcomers.map((person) => (
-                <span
+                <button
                   key={person.canonical}
+                  type="button"
                   title={t("reader.chapter.peopleNew")}
-                  className="inline-flex items-center gap-1 rounded-full border border-accent/40 bg-accent-bg px-2.5 py-1 text-body text-text-primary"
+                  onClick={() => onOpenPerson(person.canonical)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-accent/40 bg-accent-bg px-2.5 py-1 text-body text-text-primary transition-colors hover:border-accent"
                 >
                   <span aria-hidden className="size-1.5 rounded-full bg-accent" />
                   {person.canonical}
                   <span className="sr-only">{t("reader.chapter.peopleNew")}</span>
-                </span>
+                </button>
               ))}
               {shownEarlier.map((person) => (
-                <span key={person.canonical} className="rounded-full border border-border px-2.5 py-1 text-body text-text-secondary">
+                <button
+                  key={person.canonical}
+                  type="button"
+                  onClick={() => onOpenPerson(person.canonical)}
+                  className="cursor-pointer rounded-full border border-border px-2.5 py-1 text-body text-text-secondary transition-colors hover:border-accent/40 hover:bg-accent-bg hover:text-text-primary"
+                >
                   {person.canonical}
-                </span>
+                </button>
               ))}
               {earlier.length > shownEarlier.length && (
                 <button

@@ -51,9 +51,12 @@ const SAFE_CACHE_LIMIT = 50;
 
 const safeCache = new Map<string, { location: string; result: XrayCardResult }>();
 
+/** What the card is about, and the text around it. No location: nothing was picked in the text. */
+export type XraySubject = Pick<ReaderInteraction, "text" | "context" | "location">;
+
 interface ReaderXrayPanelProps {
   bookId: string;
-  interaction: ReaderInteraction | null;
+  interaction: XraySubject | null;
   getCurrentLocation(): string | null;
   currentChapter?: string;
   progress: number;
@@ -108,7 +111,7 @@ export default function ReaderXrayPanel({
   const requestRef = useRef<string | null>(null);
   const loadGenerationRef = useRef(0);
   /** The pick this trail started from, and where the reader was then. */
-  const originRef = useRef<{ bookId: string; interaction: ReaderInteraction | null; guard: boolean; location: string } | null>(null);
+  const originRef = useRef<{ bookId: string; interaction: XraySubject | null; guard: boolean; location: string } | null>(null);
   const panelRef = useRef<HTMLElement>(null);
   const cfiModuleRef = useRef<CfiModule | null>(null);
   const pollAttemptRef = useRef(0);
