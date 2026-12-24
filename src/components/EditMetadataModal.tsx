@@ -6,7 +6,7 @@ import { ImagePlus } from "./icons.ts";
 import Button from "./ui/Button";
 import Dialog from "./ui/Dialog";
 import Input from "./ui/Input";
-import { coverImagePreview, originalBookTitle, updateBookCover, updateBookMetadata } from "../hooks/useBooks";
+import { coverImagePreview, originalBookTitle, suggestedBookTitle, updateBookCover, updateBookMetadata } from "../hooks/useBooks";
 import { pickedFilePath } from "../utils/picked-file";
 import { COVER_IMAGE_EXTENSIONS, needsConvertedPreview } from "../utils/cover-image";
 import Spinner from "./ui/Spinner";
@@ -36,12 +36,16 @@ export default function EditMetadataModal({
   const [coverPreview, setCoverPreview] = useState<string | null>(currentCover ?? null);
   const [error, setError] = useState<string | null>(null);
   const [originalTitle, setOriginalTitle] = useState<string | null>(null);
+  const [suggestedTitle, setSuggestedTitle] = useState<string | null>(null);
 
   useEffect(() => {
     let current = true;
     originalBookTitle(bookId)
       .then((original) => { if (current) setOriginalTitle(original); })
       .catch((err) => console.error("Failed to read the original title:", err));
+    suggestedBookTitle(bookId)
+      .then((suggested) => { if (current) setSuggestedTitle(suggested); })
+      .catch((err) => console.error("Failed to read the suggested title:", err));
     return () => { current = false; };
   }, [bookId]);
 
@@ -49,6 +53,13 @@ export default function EditMetadataModal({
   const unchanged =
     trimmedTitle === currentTitle && author.trim() === currentAuthor && !coverPath;
   const canSave = trimmedTitle.length > 0 && !unchanged && !saving;
+
+  // A suggestion is only made while the shelf shows the original title, so there is one offer at most.
+  const offer = originalTitle
+    ? { title: originalTitle, label: t("editInfo.originalTitle", { title: originalTitle }), action: t("editInfo.restoreTitle") }
+    : suggestedTitle
+      ? { title: suggestedTitle, label: t("editInfo.suggestedTitle", { title: suggestedTitle }), action: t("editInfo.useTitle") }
+      : null;
 
   const titleRef = useRef<HTMLInputElement>(null);
 
@@ -144,13 +155,13 @@ export default function EditMetadataModal({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
             />
-            {originalTitle && originalTitle !== trimmedTitle && (
+            {offer && offer.title !== trimmedTitle && (
               <div className="mt-2 flex items-center justify-between gap-3">
                 <p className="min-w-0 break-words text-caption leading-4 text-text-muted">
-                  {t("editInfo.originalTitle", { title: originalTitle })}
+                  {offer.label}
                 </p>
-                <Button type="button" variant="secondary" size="sm" onClick={() => setTitle(originalTitle)}>
-                  {t("editInfo.restoreTitle")}
+                <Button type="button" variant="secondary" size="sm" onClick={() => setTitle(offer.title)}>
+                  {offer.action}
                 </Button>
               </div>
             )}

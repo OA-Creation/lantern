@@ -701,6 +701,38 @@ mod flow {
     }
 
     #[tokio::test]
+    async fn a_title_that_may_have_been_edited_is_only_suggested_and_asked_about_once() {
+        let fake = Arc::new(Fake::default());
+        fake.mode.store(TITLE, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE books SET title = '活着【必读】', original_title = NULL;
+                 UPDATE book_field_clocks SET updated_at = updated_at + 86400000;",
+            )
+            .unwrap();
+        for calls in [2, 0] {
+            // Again after the reader opened the book, which clears the ledger.
+            update_ledger(&db, |ledger| ledger.clear()).unwrap();
+            queue_whole_book_inner(&db, &["flow-book".to_string()]).unwrap();
+            tidy_title(app.handle(), "flow-book").await;
+            assert_eq!(fake.calls.swap(0, Ordering::SeqCst), calls);
+        }
+        let title: String = db
+            .reader()
+            .query_row("SELECT title FROM books", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(title, "活着【必读】");
+        let offered = crate::commands::book_title::suggested_book_title(
+            "flow-book".to_string(),
+            app.state::<Db>(),
+        );
+        assert_eq!(offered.unwrap().as_deref(), Some("活着"));
+    }
+
+    #[tokio::test]
     async fn marks_around_a_whole_title_go_without_asking_a_model() {
         let fake = Arc::new(Fake::default());
         let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;

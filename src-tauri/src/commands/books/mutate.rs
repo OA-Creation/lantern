@@ -660,6 +660,7 @@ pub(crate) fn do_update_book(
     let device = sync.self_device().to_string();
     sync.with_tx_now(db, |tx, now, events| {
         if let Some(t) = title {
+            crate::commands::book_title::keep_original(tx, id, t)?;
             tx.execute(
                 "UPDATE books SET title = ?1, updated_at = ?2, updated_by_device = ?3 WHERE id = ?4",
                 params![t, now, device, id],

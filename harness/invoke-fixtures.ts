@@ -521,6 +521,7 @@ export const FIXTURES: Record<string, Fixture> = {
   update_book_metadata: null,
   update_book_cover: null,
   original_book_title: () => null,
+  suggested_book_title: () => null,
   cover_image_preview: () => new ArrayBuffer(0),
   /**
    * The parsed text book. Offsets are computed from the block texts here rather
