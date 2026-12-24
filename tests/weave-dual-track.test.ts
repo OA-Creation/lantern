@@ -807,3 +807,22 @@ test("TextBookReader.tsx implements dual-track weave, outer <mark>, [data-weave-
   assert.match(source, /navigateToLocation\(anchor, false, "auto"\)/);
   assert.match(source, /if \(!container \|\| !document \|\| !progressReadyRef\.current \|\| weaveReanchoringRef\.current\) return;/);
 });
+
+test("EPUB weave plans with the same percent source as the TXT reader", () => {
+  const paragraph = "雨停了。风起了。雾散了。雨伞。".repeat(120);
+  const items = [
+    makeItem("雨伞", "umbrella", { level: "A1", priority: 4 }),
+    makeItem("雨停了。", "It stopped raining.", { level: "A1", priority: 5, sentence: true }),
+    makeItem("风起了。", "The wind blew.", { level: "A2", priority: 5, sentence: true }),
+    makeItem("雾散了。", "The fog lifted.", { level: "B1", priority: 5, sentence: true }),
+  ];
+  const swapped = (percentExplicit: boolean) => {
+    const options = { percent: 10, percentExplicit, mode: "consolidate" as const };
+    const { doc, body } = createFakeDocument([paragraph]);
+    installWeave(doc, items, options);
+    const drawn = body.querySelectorAll(`[${WEAVE_EN_ATTRIBUTE}]`).map((node) => node.textContent);
+    assert.deepEqual(drawn, planWeave(paragraph, items, options).placements.map(({ item }) => item.english));
+    return drawn;
+  };
+  assert.notDeepEqual(swapped(false), swapped(true));
+});
