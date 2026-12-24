@@ -878,8 +878,11 @@ export const FIXTURES: Record<string, Fixture> = {
    * ---------------------------------------------------------------- */
   get_cached_lookup: null,
   // The home page's 「上次读到」 shows this chapter and the words looked up in it.
-  current_chapter: ({ bookId }: Args) =>
-    LOOKUP_RECORDS.find((r) => r.book_id === bookId && r.chapter)?.chapter ?? null,
+  current_chapter: ({ bookId }: Args) => {
+    const lookups = LOOKUP_RECORDS.filter((r) => r.book_id === bookId);
+    const chapter = lookups.find((r) => r.chapter)?.chapter;
+    return chapter ? { chapter, lookups } : null;
+  },
   list_all_lookup_records: ({ bookId }: Args) => {
     const records = LOOKUP_RECORDS.filter((r) => bookId == null || r.book_id === bookId);
     return {

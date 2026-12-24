@@ -337,13 +337,8 @@ function ContinueCard({ book, now, refreshKey, deferRefresh = false }: { book: B
   useEffect(() => {
     if (deferRefresh) return;
     let alive = true;
-    void (async () => {
-      const chapter = await invoke<string | null>("current_chapter", { bookId: book.id });
-      if (!chapter) return null;
-      // The newest page of lookups only: the words shown are the last ones.
-      const page = await invoke<{ records: LookupRecord[] }>("list_all_lookup_records", { search: null, bookId: book.id, cursor: null, limit: 40 });
-      return { chapter, words: chapterLookups(page.records, chapter) };
-    })()
+    invoke<{ chapter: string; lookups: LookupRecord[] } | null>("current_chapter", { bookId: book.id })
+      .then((found) => found && { chapter: found.chapter, words: chapterLookups(found.lookups, found.chapter) })
       .then((next) => {
         if (!alive) return;
         cachedChapterWords.set(book.id, next);

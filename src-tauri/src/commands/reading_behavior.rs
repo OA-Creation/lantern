@@ -15,6 +15,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::commands::lookup_history::{query_all_lookup_records, LookupRecord};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::mastery::{is_screen_too_fast, median_words_per_minute, ScreenPace};
@@ -414,13 +415,25 @@ pub fn current_chapter_inner(book_id: &str, db: &Db, device: &str) -> AppResult<
     Ok(Some(chapter.to_string()))
 }
 
+#[derive(Debug, Serialize)]
+pub struct CurrentChapter {
+    pub chapter: String,
+    /// The newest lookups in the book, of any chapter.
+    pub lookups: Vec<LookupRecord>,
+}
+
+/// One call for both: the home page asks while the app starts.
 #[tauri::command(async)]
 pub fn current_chapter(
     book_id: String,
     db: State<'_, Db>,
     sync: State<'_, SyncWriter>,
-) -> AppResult<Option<String>> {
-    current_chapter_inner(&book_id, &db, sync.self_device())
+) -> AppResult<Option<CurrentChapter>> {
+    let Some(chapter) = current_chapter_inner(&book_id, &db, sync.self_device())? else {
+        return Ok(None);
+    };
+    let lookups = query_all_lookup_records(None, Some(book_id), None, Some(40), &db)?.records;
+    Ok(Some(CurrentChapter { chapter, lookups }))
 }
 
 /// The numerator for `docs/impls/archive/reading-flow-decisions-2026-08-06.md` §2.2's
