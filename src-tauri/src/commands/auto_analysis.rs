@@ -233,6 +233,11 @@ const LEGACY_SUMMARIES_AUTO_KEY: &str = "ai_summaries_auto";
 /// last run is fresh.
 const MANUAL_RUNS_BEFORE_RECOMMENDING: i64 = 4;
 
+/// Jobs no screen uses yet, so the reader is not offered a switch that does
+/// nothing (maple, 2026-12-24). They stay in `JOBS`; when one gets its screen,
+/// take it out of here and say what it sends in docs/privacy.md.
+const UNLISTED: &[&str] = &[crate::commands::review_pile_ai::JOB_ID];
+
 fn job(id: &str) -> AppResult<&'static AutoAnalysisJob> {
     JOBS.iter()
         .find(|job| job.id == id)
@@ -441,6 +446,15 @@ fn console_inner(db: &Db, since_ms: i64) -> AppResult<AutoAnalysisConsole> {
     })
 }
 
+/// What the reader sees: the console without the jobs in `UNLISTED`.
+fn listed_console(db: &Db, since_ms: i64) -> AppResult<AutoAnalysisConsole> {
+    let mut console = console_inner(db, since_ms)?;
+    console
+        .jobs
+        .retain(|view| !UNLISTED.contains(&view.id.as_str()));
+    Ok(console)
+}
+
 fn view_of(db: &Db, job_id: &str) -> AppResult<AutoAnalysisJobView> {
     let job = job(job_id)?;
     console_inner(db, 0)?
@@ -454,7 +468,7 @@ fn view_of(db: &Db, job_id: &str) -> AppResult<AutoAnalysisJobView> {
 /// `since_ms`.
 #[tauri::command]
 pub fn auto_analysis_console(since_ms: i64, db: State<'_, Db>) -> AppResult<AutoAnalysisConsole> {
-    console_inner(&db, since_ms)
+    listed_console(&db, since_ms)
 }
 
 pub(crate) fn set_enabled_inner(
@@ -577,9 +591,13 @@ pub fn set_all_auto_analysis_enabled<R: tauri::Runtime>(
 
 pub(crate) fn set_all_enabled_inner(db: &Db, enabled: bool) -> AppResult<AutoAnalysisConsole> {
     for job in JOBS {
+        // Nobody is asked about an unlisted job, so "all on" is not a yes to it.
+        if enabled && UNLISTED.contains(&job.id) {
+            continue;
+        }
         set_enabled_inner(db, job.id, enabled)?;
     }
-    console_inner(db, 0)
+    listed_console(db, 0)
 }
 
 /// Count one by-hand run of an analysis, and say whether its page should now
@@ -683,16 +701,30 @@ mod tests {
     }
 
     #[test]
-    fn all_on_turns_on_every_job_including_the_ones_that_ship_off() {
+    fn all_on_turns_on_every_listed_job_and_no_other() {
         let (_dir, db) = setup();
-        assert!(!is_enabled(
-            &db.reader(),
-            crate::commands::review_pile_ai::JOB_ID
-        ));
+        set_all_enabled_inner(&db, false).unwrap();
         let console = set_all_enabled_inner(&db, true).unwrap();
         assert!(console.jobs.iter().all(|job| job.enabled));
-        assert_eq!(console.jobs.len(), JOBS.len());
-        assert!(JOBS.iter().all(|job| is_enabled(&db.reader(), job.id)));
+        assert_eq!(console.jobs.len(), JOBS.len() - UNLISTED.len());
+        for job in JOBS {
+            assert_eq!(
+                is_enabled(&db.reader(), job.id),
+                !UNLISTED.contains(&job.id)
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_without_a_screen_is_not_listed_but_all_off_still_turns_it_off() {
+        let (_dir, db) = setup();
+        let hidden = crate::commands::review_pile_ai::JOB_ID;
+        set_enabled_inner(&db, hidden, true).unwrap();
+        let console = listed_console(&db, 0).unwrap();
+        assert!(console.jobs.iter().all(|job| job.id != hidden));
+        let console = set_all_enabled_inner(&db, false).unwrap();
+        assert!(console.jobs.iter().all(|job| job.id != hidden));
+        assert!(!is_enabled(&db.reader(), hidden));
     }
 
     #[test]
