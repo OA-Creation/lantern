@@ -9,6 +9,7 @@ import {
   PILL_HEIGHT,
   type EgoLayout,
   type GraphRelation,
+  type Spot,
 } from "../src/components/people-graph/ego-layout.ts";
 
 const MAC = { width: 870, height: 640 };
@@ -176,4 +177,25 @@ test("the same people in new arrays, or in a new size, keep their seats however 
     assert.equal(Math.sign(Math.round(now.x - 650)), Math.sign(Math.round(spot.x - MAC.width / 2)), id);
     assert.equal(Math.sign(Math.round(now.y - 330)), Math.sign(Math.round(spot.y - MAC.height / 2)), id);
   }
+});
+
+test("a selected person's word keeps to the other person's half, or to where the line leaves the panel", () => {
+  const size = { width: 800, height: 600 };
+  const line = { relation: relation("Jane", "Bennet"), word: "husband" };
+  const word = (jane: Spot, bennet: Spot) =>
+    layoutSelection({ size, spots: new Map([["Jane", jane], ["Bennet", bennet]]) }, "Jane", [line]).words[0];
+  const near = word({ x: 150, y: 300 }, { x: 700, y: 300 })!;
+  assert.ok(near.x >= 425);
+  // Both at the same edge: there is no room on the line, and the other side of Jane is not an answer.
+  assert.equal(word({ x: 20, y: 300 }, { x: -80, y: 500 }), null);
+  // Steep and close to the side: the word's width leaves no place far enough from Jane.
+  assert.equal(word({ x: 730, y: 300 }, { x: 790, y: -50 }), null);
+  // The start of the line is hidden by Jane's own name, so half of what shows is further out.
+  const short = word({ x: 700, y: 100 }, { x: 880, y: -100 });
+  assert.ok(short === null || short.x >= 757);
+  // A name half outside: the line ends at the name, not at the edge of the panel.
+  const phone = { size: { width: 390, height: 440 }, spots: new Map([["Jane", { x: 195, y: 220 }], ["Bennet", { x: 391, y: 220 }]]) };
+  assert.ok(layoutSelection(phone, "Jane", [{ ...line, word: "父亲" }]).words[0]);
+  const leaving = word({ x: 300, y: 300 }, { x: 1600, y: 300 })!;
+  assert.ok(leaving.x > 600 && leaving.x < 800);
 });

@@ -1,33 +1,9 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useLayoutEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { useGesture } from "@use-gesture/react";
 import { useTranslation } from "react-i18next";
-import { motionDuration, motionEasing, prefersReducedMotion } from "../motion";
 import Button from "../ui/Button";
-import {
-  bringIn,
-  cameraOn,
-  cameraOnAll,
-  layoutBook,
-  movedBy,
-  onScreen,
-  openingCamera,
-  viewBook,
-  wordsOnLines,
-  WORDS_ZOOM,
-  zoomedAt,
-  type Camera,
-} from "./book-layout";
-import {
-  layoutSelection,
-  otherEnd,
-  personToward,
-  pillWidth,
-  PILL_HEIGHT,
-  type GraphPerson,
-  type GraphRelation,
-  type GraphSize,
-  type Spot,
-} from "./ego-layout";
+import { bringIn, cameraOnAll, layoutBook, movedBy, onScreen, openingCamera, zoomedAt, type Block, type Camera } from "./book-layout";
+import { DETAILS, otherEnd, personToward, pillWidth, PILL_HEIGHT, type GraphPerson, type GraphRelation, type GraphSize, type Spot } from "./ego-layout";
 import { DetailsButton, GroupKey, LineKinds, PillName } from "./graph-parts";
 import { DASH, GROUP_CLASS, nameClass, PAGE_KEYS } from "./graph-constants";
 import { groupsAround } from "./groups";
@@ -35,8 +11,8 @@ import { useRelationWords } from "./relation-words";
 import { useLetGo } from "./use-let-go";
 
 interface BookGraphProps {
-  /** Whose surroundings the sheet opens on. */
-  currentId?: string;
+  /** The person in the middle, who decides everybody's group and place. */
+  currentId: string;
   /** Already cut at the reading position, unless the reader asked for the whole book. */
   people: readonly GraphPerson[];
   relations: readonly GraphRelation[];
@@ -48,11 +24,23 @@ interface BookGraphProps {
 
 const STEP = 1.4;
 const at = ({ x, y }: Spot) => `translate(${x}px, ${y}px) translate(-50%, -50%)`;
+const GLIDE = "transition-transform duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none";
+
+/** 「查看详情」 under a name, or over it at the bottom of the panel. */
+function besides({ x, y }: Spot, zoom: number, size: GraphSize) {
+  const off = (PILL_HEIGHT / 2) * zoom + 4;
+  return {
+    ...DETAILS,
+    left: Math.max(8, Math.min(size.width - DETAILS.width - 8, x - DETAILS.width / 2)),
+    top: y + off + DETAILS.height + 4 > size.height ? y - off - DETAILS.height : y + off,
+  };
+}
 
 /**
- * Everyone at once, on a sheet to drag and zoom. Text keeps its size: zooming
- * in moves people apart, which makes room for more names and then for the words
- * on the lines. A tap selects, as around one person, and moves nothing.
+ * Everyone at once, each with their name, on a sheet to drag and zoom. People
+ * stand in blocks by what they are to the person in the middle. Lines would
+ * cross everywhere, so there are none until somebody is selected, and then
+ * only theirs. A tap selects, as around one person, and moves nobody.
  */
 export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, onOpenRelation }: BookGraphProps) {
   const { t } = useTranslation();
@@ -60,21 +48,27 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
   const hintId = useId();
   const stage = useRef<HTMLDivElement>(null);
   const pills = useRef(new Map<string, HTMLButtonElement>());
-  const flight = useRef<Animation | null>(null);
   const [size, setSize] = useState<GraphSize | null>(null);
   const [moved, setCamera] = useState<Camera | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
-  // Placing hundreds of people takes a while: the same content in new arrays must not do it again.
-  const content = useMemo(() => JSON.stringify([people, relations]), [people, relations]);
-  const book = useMemo(() => layoutBook(...JSON.parse(content) as [GraphPerson[], GraphRelation[]]), [content]);
+  /** Whether the sheet glides to where it goes. It must not lag behind a finger. */
+  const [glides, setGlides] = useState(false);
+  const [shownFor, setShownFor] = useState(currentId);
+  // Somebody else in the middle is another sheet, seen from its opening again.
+  if (shownFor !== currentId) {
+    setShownFor(currentId);
+    setCamera(null);
+    setPicked(null);
+    setGlides(true);
+  }
 
-  const current = currentId === undefined ? undefined : book.people.get(currentId);
-  const groups = useMemo(() => (currentId === undefined ? new Map() as ReturnType<typeof groupsAround> : groupsAround(currentId, relations)), [currentId, relations]);
-  const all = size && cameraOnAll(book, size);
-  const home = size && openingCamera(book, size, current);
+  const names = useMemo(() => new Map(people.map((person) => [person.id, person])), [people]);
+  const groups = useMemo(() => groupsAround(currentId, relations), [currentId, relations]);
+  const book = useMemo(() => size && layoutBook(currentId, people, relations, groups, size), [currentId, people, relations, groups, size]);
+  const all = book && cameraOnAll(book, size!);
+  const home = book && openingCamera(book, size!, currentId);
   const camera = moved ?? home;
-  const selectedId = picked !== null && book.people.has(picked) ? picked : null;
-  const view = size && camera ? viewBook(book, camera, size, selectedId) : null;
+  const selectedId = picked !== null && names.has(picked) ? picked : null;
 
   useLayoutEffect(() => {
     const element = stage.current!;
@@ -90,59 +84,26 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
     return () => observer.disconnect();
   }, []);
 
-  const land = () => {
-    flight.current?.cancel();
-    flight.current = null;
-  };
-  useEffect(() => land, []);
-
-  /** Goes there in one move; a finger on the sheet stops it. */
   const flyTo = (to: Camera) => {
-    land();
-    if (!camera || prefersReducedMotion() || typeof Animation === "undefined") {
-      setCamera(to);
-      return;
-    }
-    const from = camera;
-    // The opening camera stands on the current person, who may change before the first step.
-    setCamera(from);
-    const clock = new Animation(new KeyframeEffect(null, null, {
-      duration: motionDuration("base"), easing: motionEasing("out-soft"), fill: "forwards",
-    }));
-    clock.finished.catch(() => undefined);
-    clock.play();
-    flight.current = clock;
-    const step = () => {
-      if (flight.current !== clock) return;
-      const progress = clock.effect?.getComputedTiming().progress ?? 0;
-      if (progress >= 1) {
-        flight.current = null;
-        setCamera(to);
-        return;
-      }
-      const between = (a: number, b: number) => a + (b - a) * progress;
-      setCamera({ x: between(from.x, to.x), y: between(from.y, to.y), zoom: from.zoom * (to.zoom / from.zoom) ** progress });
-      requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
+    setGlides(true);
+    setCamera(to);
   };
-
   const furthest = all?.zoom ?? 1;
   const change = (next: (last: Camera) => Camera) => {
-    land();
+    setGlides(false);
     if (home) setCamera((last) => next(last ?? home));
   };
   useGesture({
     onDrag: ({ delta: [dx, dy], pinching, cancel, tap }) => {
       if (pinching) cancel();
-      else if (!tap) change((last) => movedBy(last, dx, dy, book));
+      else if (!tap && book) change((last) => movedBy(last, dx, dy, book));
     },
     onWheel: ({ event, delta: [dx, dy], last: over }) => {
       event.preventDefault();
       // The end of a scroll comes with the last event once more.
       if (over) return;
       if (!event.ctrlKey) {
-        change((last) => movedBy(last, -dx, -dy, book));
+        if (book) change((last) => movedBy(last, -dx, -dy, book));
         return;
       }
       // A trackpad pinch in Chromium, or Ctrl with a mouse wheel, whose notches are far bigger.
@@ -156,7 +117,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
       const box = stage.current!.getBoundingClientRect();
       const point = { x: x - box.left, y: y - box.top };
       const before = first || !memo ? { scale: 1, point } : memo as { scale: number; point: Spot };
-      if (size) {
+      if (size && book) {
         change((last) => movedBy(
           zoomedAt(last, scale / before.scale, point, size, furthest),
           point.x - before.point.x, point.y - before.point.y, book,
@@ -180,17 +141,16 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
     setPicked(null);
   });
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.altKey || event.ctrlKey || event.metaKey || !view || !camera || !size) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || !book || !camera || !size) return;
     if (event.key === "+" || event.key === "=") zoomBy(STEP);
     else if (event.key === "-") zoomBy(1 / STEP);
     else if (event.key.startsWith("Arrow")) {
       const from = (event.target as HTMLElement).dataset.person ?? selectedId ?? currentId;
-      const next = from !== undefined && view.named.has(from) ? personToward(view.named, from, event.key) : view.named.keys().next().value;
+      const next = personToward(book.spots, from, event.key);
       if (next !== undefined) {
         focusPerson(next);
-        const { x, y } = view.named.get(next)!;
-        const [edgeX, edgeY] = [pillWidth(size.width) / 2, PILL_HEIGHT / 2];
-        if (x < edgeX || y < edgeY || x > size.width - edgeX || y > size.height - edgeY) flyTo({ ...book.people.get(next)!, zoom: camera.zoom });
+        const whole = bringIn(camera, book.spots.get(next)!, size);
+        if (whole !== camera) flyTo(whole);
       }
     } else if (event.target !== event.currentTarget || !PAGE_KEYS.has(event.key)) return;
     // The reader behind turns pages with these keys.
@@ -198,15 +158,10 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
     event.stopPropagation();
   };
 
-  /** The card opens, and its person moves to the middle at the same time. */
-  const openPerson = (id: string) => {
-    if (camera) flyTo({ ...book.people.get(id)!, zoom: camera.zoom });
-    onOpenPerson(id);
-  };
   const onClick = (event: MouseEvent<HTMLDivElement>) => {
     const pressed = event.target as Element;
     const pill = pressed.closest<HTMLElement>("[data-person]");
-    const id = pill?.dataset.person ?? pressed.closest<SVGElement>("[data-dot]")?.dataset.dot;
+    const id = pill?.dataset.person;
     if (id === undefined) {
       if (pressed === event.currentTarget) setPicked(null);
       return;
@@ -214,17 +169,17 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
     // WebKit does not focus a button on click.
     pill?.focus({ preventScroll: true });
     if (id === selectedId) {
-      openPerson(id);
+      onOpenPerson(id);
       return;
     }
     setPicked(id);
-    if (!camera || !size) return;
+    if (!book || !camera || !size) return;
     // Half off the panel there is no room beside them for the button.
-    const whole = bringIn(camera, book.people.get(id)!, size, pillWidth(size.width));
+    const whole = bringIn(camera, book.spots.get(id)!, size);
     if (whole !== camera) flyTo(whole);
   };
 
-  // Someone can be dragged off the panel while the keyboard is on them.
+  // Someone can leave with a later read while the keyboard is on them.
   const pillRef = useCallback((pill: HTMLButtonElement) => {
     const id = pill.dataset.person!;
     pills.current.set(id, pill);
@@ -234,36 +189,19 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
     };
   }, []);
 
-  // The buttons about the selection come and go one by one, perhaps while the keyboard is on them.
+  // The button about the selection goes with it, perhaps while the keyboard is on it.
   const extraRef = useCallback((extra: HTMLSpanElement) => () => {
     if (extra.contains(document.activeElement)) stage.current?.focus({ preventScroll: true });
   }, []);
 
-  const touches = ({ a, b }: GraphRelation) => a === selectedId || b === selectedId;
-  const own = selectedId === null ? [] : book.relations.filter(touches);
-  const related = new Set(own.map((relation) => otherEnd(relation, selectedId!)));
-  const selectedSpot = selectedId !== null ? view?.named.get(selectedId) : undefined;
-  const buttonShown = size && camera && selectedSpot
-    && selectedSpot.x > 0 && selectedSpot.y > 0 && selectedSpot.x < size.width && selectedSpot.y < size.height;
-  const ownLines = own.map((relation) => ({ relation, word: words(relation, selectedId!) }));
-  const placed = buttonShown ? layoutSelection({
-    size,
-    dots: new Set([...related].filter((id) => !view!.named.has(id))),
-    spots: new Map([...view!.named, ...[...related].map((id) => [id, onScreen(book.people.get(id)!, camera, size)] as const)]),
-  }, selectedId!, ownLines) : null;
-  const lineWords = placed
-    ? ownLines.flatMap(({ relation, word }, index) => placed.words[index] ? [{ key: relation.id, word, spot: placed.words[index] }] : [])
-    : selectedId === null && view && camera!.zoom >= WORDS_ZOOM ? wordsOnLines(view, words) : [];
-  const readable = ({ relation }: { relation: GraphRelation }) => {
-    const spot = view!.named.get(otherEnd(relation, selectedId!));
-    return !!spot && spot.x > 0 && spot.y > 0 && spot.x < size!.width && spot.y < size!.height;
-  };
-  const underName = new Map(placed ? ownLines.filter((line, index) => !placed.words[index] && readable(line))
-    .map(({ relation, word }) => [otherEnd(relation, selectedId!), word]) : []);
-  // Neither the line nor a name has room for the word: the row below says it.
-  const elsewhere = ownLines.filter((line, index) => placed && !placed.words[index] && !readable(line))
-    .map(({ relation, word }) => ({ id: relation.id, name: book.people.get(otherEnd(relation, selectedId!))!.person.name, word }));
-  const tabStop = [selectedId, currentId, view?.named.keys().next().value].find((id) => typeof id === "string" && view?.named.has(id));
+  // Under every name: what they are to the person selected, or else to the one in the middle.
+  const seenFrom = selectedId ?? currentId;
+  const own = (book?.relations ?? []).filter(({ a, b }) => a === seenFrom || b === seenFrom);
+  const underName = new Map(own.map((relation) => [otherEnd(relation, seenFrom), words(relation, seenFrom)]));
+  const selectedSpot = selectedId !== null && book && camera ? onScreen(book.spots.get(selectedId)!, camera, size!) : undefined;
+  const buttonShown = selectedSpot
+    && selectedSpot.x > 0 && selectedSpot.y > 0 && selectedSpot.x < size!.width && selectedSpot.y < size!.height;
+  const title = ({ kind }: Block) => t(`peopleGraph.group.${kind}`);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -284,69 +222,67 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
           }}
           onClick={onClick}
         >
-          {view && camera ? (
-            <svg aria-hidden="true" className="pointer-events-none absolute inset-0 size-full">
-              {view.lines.map(({ relation, from, to, quiet }) => {
-                const ends = { x1: from.x, y1: from.y, x2: to.x, y2: to.y };
-                const mine = touches(relation);
+          {book && camera ? (
+            <div
+              className={`pointer-events-none absolute left-0 top-0 size-0 ${glides ? GLIDE : ""}`}
+              style={{ transform: `translate(${size!.width / 2 - camera.x * camera.zoom}px, ${size!.height / 2 - camera.y * camera.zoom}px) scale(${camera.zoom})`, transformOrigin: "0 0" }}
+            >
+              {book.blocks.map((block) => {
+                const { kind, left, top, width, height } = block;
                 return (
-                  <g key={relation.id} className={mine ? "stroke-accent-text" : selectedId === null && !quiet ? "stroke-text-muted" : "stroke-border"}>
-                    <line {...ends} strokeWidth={relation.kind === "inferred" ? 2.2 : mine ? 1.6 : 1} strokeDasharray={DASH[relation.kind]} strokeLinecap="round" />
-                    {mine || (selectedId === null && !quiet && camera.zoom >= 1) ? (
-                      <line {...ends} stroke="transparent" strokeWidth={16} className="pointer-events-auto cursor-pointer" onClick={() => onOpenRelation(relation.id)} />
-                    ) : null}
-                  </g>
+                  <div key={kind} aria-hidden="true" className="absolute" style={{ left, top, width, height }}>
+                    <div className={`absolute inset-0 rounded-card opacity-30 ${kind === "other" ? "bg-bg-input" : GROUP_CLASS[kind].ground}`} />
+                    <p className="absolute inset-x-0 bottom-full truncate pb-1 text-center text-caption font-semibold text-text-secondary">{title(block)}</p>
+                  </div>
                 );
               })}
-              {[...view.dots].map(([id, { x, y }]) => (
-                <g key={id} data-dot={id} className="pointer-events-auto cursor-pointer">
-                  <circle cx={x} cy={y} r={14} fill="transparent" />
-                  <circle cx={x} cy={y} r={4} className={related.has(id) ? "fill-accent-text" : groups.has(id) ? GROUP_CLASS[groups.get(id)!].dot : "fill-text-muted"} />
-                </g>
-              ))}
-            </svg>
+              {selectedId !== null ? (
+                <svg aria-hidden="true" className="absolute left-0 top-0 size-px overflow-visible stroke-accent-text">
+                  {own.map((relation) => {
+                    const [from, to] = [book.spots.get(relation.a)!, book.spots.get(relation.b)!];
+                    const ends = { x1: from.x, y1: from.y, x2: to.x, y2: to.y };
+                    return (
+                      <g key={relation.id}>
+                        <line {...ends} strokeWidth={relation.kind === "inferred" ? 2.2 : 1.6} strokeDasharray={DASH[relation.kind]} strokeLinecap="round" />
+                        <line {...ends} stroke="transparent" strokeWidth={16} className="pointer-events-auto cursor-pointer" onClick={() => onOpenRelation(relation.id)} />
+                      </g>
+                    );
+                  })}
+                </svg>
+              ) : null}
+              {[...book.spots].map(([id, spot]) => {
+                const person = names.get(id)!;
+                const selected = id === selectedId;
+                const group = groups.get(id);
+                const word = underName.get(id);
+                const label = [person.name, id !== currentId && t(`peopleGraph.group.${group ?? "other"}`), word].filter(Boolean).join(" · ");
+                return (
+                  <button
+                    key={id}
+                    ref={pillRef}
+                    type="button"
+                    data-person={id}
+                    tabIndex={id === seenFrom ? 0 : -1}
+                    aria-pressed={selected}
+                    aria-current={id === currentId || undefined}
+                    aria-label={label}
+                    title={label}
+                    className={`pointer-events-auto absolute left-0 top-0 flex flex-col items-center justify-center px-1 ${GLIDE} ${nameClass({ group, centre: id === currentId, selected, faded: selectedId !== null && !selected && !underName.has(id) })}`}
+                    style={{ width: pillWidth(size!.width), height: PILL_HEIGHT, transform: at(spot) }}
+                  >
+                    <PillName>{person.name}</PillName>
+                    {word ? <span className={`max-w-full truncate text-caption ${selectedId === null ? "text-text-secondary" : "font-medium text-text-primary"}`}>{word}</span> : null}
+                  </button>
+                );
+              })}
+            </div>
           ) : null}
-          {view && size ? [...view.named].map(([id, spot]) => {
-            const { person } = book.people.get(id)!;
-            const selected = id === selectedId;
-            const group = groups.get(id);
-            const label = [person.name, group && t(`peopleGraph.group.${group}`), underName.get(id)].filter(Boolean).join(" · ");
-            const faded = selectedId !== null && !selected && !related.has(id);
-            return (
-              <button
-                key={id}
-                ref={pillRef}
-                type="button"
-                data-person={id}
-                tabIndex={id === tabStop ? 0 : -1}
-                aria-pressed={selected}
-                aria-current={id === currentId || undefined}
-                aria-label={label}
-                title={label}
-                className={`absolute left-0 top-0 flex flex-col items-center justify-center px-1 ${nameClass({ group, centre: id === currentId, selected, faded })}`}
-                style={{ width: pillWidth(size.width), height: PILL_HEIGHT, transform: at(spot) }}
-              >
-                <PillName>{person.name}</PillName>
-                {underName.has(id) ? <span className="max-w-full truncate text-caption font-medium text-text-primary">{underName.get(id)}</span> : null}
-              </button>
-            );
-          }) : null}
-          {lineWords.map(({ key, word, spot }) => (
-            <span
-              key={key}
-              aria-hidden="true"
-              className={`pointer-events-none absolute left-0 top-0 truncate rounded-full bg-bg-surface px-1.5 text-caption ${selectedId === null ? "text-text-muted" : "text-accent-text"}`}
-              style={{ maxWidth: pillWidth(size!.width), transform: at(spot) }}
-            >
-              {word}
-            </span>
-          ))}
-          {placed && selectedId !== null ? (
+          {buttonShown && selectedId !== null ? (
             <DetailsButton
               key={selectedId}
-              person={book.people.get(selectedId)!.person}
-              style={placed.details}
-              onOpenPerson={openPerson}
+              person={names.get(selectedId)!}
+              style={besides(selectedSpot, camera!.zoom, size!)}
+              onOpenPerson={onOpenPerson}
             />
           ) : null}
         </div>
@@ -357,31 +293,19 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
         <Button size="sm" variant="secondary" aria-label={t("peopleGraph.closer")} onClick={() => zoomBy(STEP)}>+</Button>
         <Button size="sm" variant="secondary" aria-label={t("peopleGraph.further")} onClick={() => zoomBy(1 / STEP)}>−</Button>
         <Button size="sm" variant="secondary" onClick={() => all && flyTo(all)}>{t("peopleGraph.all")}</Button>
-        {selectedId !== null ? (
-          <>
-            {current && selectedId !== currentId ? (
-              <span ref={extraRef}>
-                <Button size="sm" variant="secondary" onClick={() => onPath(selectedId)}>{t("peopleGraph.pathTo", { name: current.person.name })}</Button>
-              </span>
-            ) : null}
-            {elsewhere.map(({ id, name, word }) => (
-              <span key={id} ref={extraRef}>
-                <button type="button" className="tap-44 cursor-pointer text-caption text-text-secondary hover:text-accent-text" onClick={() => onOpenRelation(id)}>
-                  {name}
-                  <span className="ml-1 text-text-muted">{word}</span>
-                </button>
-              </span>
-            ))}
-          </>
-        ) : current ? (
-          <Button size="sm" variant="secondary" onClick={() => flyTo(cameraOn(current))}>{t("peopleGraph.backToCurrent", { name: current.person.name })}</Button>
+        {selectedId !== null && selectedId !== currentId ? (
+          <span ref={extraRef}>
+            <Button size="sm" variant="secondary" onClick={() => onPath(selectedId)}>{t("peopleGraph.pathTo", { name: names.get(currentId)?.name ?? "" })}</Button>
+          </span>
+        ) : home && moved ? (
+          <span ref={extraRef}>
+            <Button size="sm" variant="secondary" onClick={() => flyTo(home)}>{t("peopleGraph.backToCurrent", { name: names.get(currentId)?.name ?? "" })}</Button>
+          </span>
         ) : null}
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 text-caption text-text-muted">
         <GroupKey shown={new Set(groups.values())} />
         <LineKinds />
-        {book.alone > 0 ? <span>{t("peopleGraph.unconnected", { count: book.alone })}</span> : null}
-        {view && view.dots.size > 0 ? <span>{t("peopleGraph.dots")}</span> : null}
       </div>
     </div>
   );
