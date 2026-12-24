@@ -49,6 +49,19 @@ export function xrayAbout(trail: readonly XrayStep[], scope: string, subject?: s
   return [path, subject && short(subject, 160), scope].filter(Boolean).join(" · ");
 }
 
+/**
+ * The name in what the reader picked: a right click in speech takes the quote
+ * marks and the full stop along (“Bingley.”), and nobody is known by those. The
+ * stop of an initial or a short form stays (J. P., Jr.).
+ */
+export function pickedName(text: string): string {
+  const words = text.replace(/\s+/g, " ").trim();
+  const inner = words.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, "");
+  if (!inner) return words;
+  const stop = words.startsWith(`${inner}.`, words.indexOf(inner));
+  return stop && /(?:^|[^\p{L}])(?:\p{Lu}|[JS]r|Esq)$/u.test(inner) ? `${inner}.` : inner;
+}
+
 function isXrayStepFor(step: XrayStep, entity: string): boolean {
   const wanted = entity.toLocaleLowerCase();
   return [step.entity, step.title].some((name) => name?.trim().toLocaleLowerCase() === wanted);

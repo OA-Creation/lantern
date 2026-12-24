@@ -27,6 +27,7 @@ import {
   xrayAbout,
   xrayStepName,
   type XrayStep,
+  pickedName,
 } from "./xray-card";
 import SelectablePress from "./SelectablePress";
 import Spinner from "./ui/Spinner";
@@ -174,7 +175,7 @@ export default function ReaderXrayPanel({
       location: getCurrentLocation() || interaction?.location || "",
     };
     scrollsRef.current = [];
-    show(interaction ? [{ entity: interaction.text.replace(/\s+/g, " "), wholeBook: false }] : []);
+    show(interaction ? [{ entity: pickedName(interaction.text), wholeBook: false }] : []);
   }, [bookId, getCurrentLocation, interaction, show, spoilerGuardEnabled]);
 
   useEffect(() => () => { originRef.current = null; }, []);
