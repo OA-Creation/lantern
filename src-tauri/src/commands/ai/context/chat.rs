@@ -287,7 +287,11 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
             .prepare_turn(&latest_instruction, book_language.as_deref(), &anti_leakage)
             .await;
         route = match prep.scope {
-            Some(intent::IntentScope::Passage) if has_viewport => ChatRoute::ViewportContext,
+            Some(intent::IntentScope::Passage)
+                if has_viewport && !has_quoted_reply(latest_question) =>
+            {
+                ChatRoute::ViewportContext
+            }
             Some(intent::IntentScope::Section) => {
                 if effective_section_index.is_some() {
                     ChatRoute::CurrentSection
@@ -594,6 +598,7 @@ pub(in crate::commands::ai) async fn assemble_chat<E: ChatEnv>(
                                     full_text: use_full_text,
                                     rewrite: turn_rewrite,
                                     adaptive_rewrite,
+                                    quoted_reply: quoted_reply_search_text(&question.content),
                                 },
                                 &mut disclose,
                             )

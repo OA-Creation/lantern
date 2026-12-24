@@ -366,6 +366,7 @@ export default function LearningCardView({
                 {reasoningOpen && (
                   <div
                     ref={reasoningRef}
+                    data-ai-surface="lookup_card"
                     aria-busy={thinking}
                     className="mt-1.5 max-h-28 overflow-y-auto whitespace-pre-wrap text-caption leading-[17px] text-text-muted"
                   >
@@ -380,14 +381,16 @@ export default function LearningCardView({
                 )}
               </div>
             )}
-            <LearningCardModules
-              card={card}
-              kind={result.kind}
-              content={result.modules}
-              loading={loading}
-              highlightedModuleId={highlightedModuleId}
-              animateChanges={animateModuleChanges}
-            />
+            <div data-ai-surface="lookup_card">
+              <LearningCardModules
+                card={card}
+                kind={result.kind}
+                content={result.modules}
+                loading={loading}
+                highlightedModuleId={highlightedModuleId}
+                animateChanges={animateModuleChanges}
+              />
+            </div>
             {/* Preserve readable modules while reporting the specific failure below them. */}
             {partial && (
               <div

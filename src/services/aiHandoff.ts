@@ -23,6 +23,7 @@ import {
   type WeaveReplacement,
   type ReaderInteraction,
   type WeaveContext,
+  type AiSurface,
   type SelectionSentenceContext,
 } from "../components/reader-interaction.ts";
 import { formatLearningCardAnalysis } from "../components/learning-card/ai-summary.ts";
@@ -99,6 +100,8 @@ export interface AiHandoffPayload extends WeaveContext {
   focusWord?: string;
   /** What the surface already told the reader, as plain text (never JSON). */
   priorAnalysis?: string;
+  /** Set when `selectedText` is the AI's writing rather than the book's. */
+  aiSurface?: AiSurface;
 }
 
 /** What the surface already showed the reader before they asked a follow-up. */
@@ -132,6 +135,7 @@ export interface StashedSelection extends WeaveContext {
   sentence?: string;
   previousSentence?: string;
   nextSentence?: string;
+  aiSurface?: AiSurface;
 }
 
 /** A chip in the composer. `kind: "reply"` quotes the assistant's own words. */
@@ -144,6 +148,8 @@ export interface ComposerQuote extends WeaveContext {
   previousSentence?: string;
   nextSentence?: string;
   focusWord?: string;
+  /** With `kind: "reply"`: which AI-written text the words were selected in. */
+  surface?: AiSurface;
 }
 
 function clean(value: string | undefined): string | undefined {
@@ -196,7 +202,7 @@ function build(
   source: AiHandoffSource,
   selectedText: string,
   sentenceContext: SelectionSentenceContext | undefined,
-  base: WeaveContext & { cfi?: string },
+  base: WeaveContext & { cfi?: string; aiSurface?: AiSurface },
   extra: AiHandoffExtra,
 ): AiHandoffPayload {
   const text = selectedText.trim();
@@ -205,6 +211,7 @@ function build(
     selectedText: text,
     ...sentenceFields(text, extra.sentenceContext ?? sentenceContext),
   };
+  if (base.aiSurface) payload.aiSurface = base.aiSurface;
   const cfi = extra.cfi ?? base.cfi;
   if (cfi) payload.cfi = cfi;
   const chapter = clean(extra.chapter);
@@ -222,7 +229,7 @@ function build(
 }
 
 export function handoffFromInteraction(
-  interaction: Pick<ReaderInteraction, "text" | "context" | "locale" | "sentenceContext" | "location" | "weaveQuote" | "weaveReplacements">,
+  interaction: Pick<ReaderInteraction, "text" | "context" | "locale" | "sentenceContext" | "location" | "weaveQuote" | "weaveReplacements" | "aiSurface">,
   source: AiHandoffSource,
   extra: AiHandoffExtra = {},
 ): AiHandoffPayload {
@@ -232,6 +239,7 @@ export function handoffFromInteraction(
     cfi: interaction.location || undefined,
     weaveQuote: interaction.weaveQuote,
     weaveReplacements: interaction.weaveReplacements,
+    aiSurface: interaction.aiSurface,
   }, extra);
 }
 
@@ -249,6 +257,10 @@ export function handoffFromStashedSelection(
 /** The composer's chip for a payload. The chip shows `text`; the rest rides along. */
 export function composerQuoteFromHandoff(payload: AiHandoffPayload): ComposerQuote {
   const quote: ComposerQuote = { text: payload.selectedText };
+  if (payload.aiSurface) {
+    quote.kind = "reply";
+    quote.surface = payload.aiSurface;
+  }
   if (payload.cfi) quote.cfi = payload.cfi;
   if (payload.priorAnalysis) quote.analysis = payload.priorAnalysis;
   if (payload.sentence) quote.sentence = payload.sentence;
@@ -269,7 +281,13 @@ export interface QuotedContext extends WeaveContext {
   sentence?: string;
   previousSentence?: string;
   nextSentence?: string;
+  surface?: AiSurface;
 }
+
+const SURFACE_LINES: Record<AiSurface, string> = {
+  answer: "From: an answer in this discussion",
+  lookup_card: "From: the lookup card's explanation",
+};
 
 export const READING_ASSIST_SOURCE_RULE = "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.";
 
@@ -339,7 +357,9 @@ export function readingAssistContextOf(context: WeaveContext): string | undefine
 // assistant's own earlier words as the book's source text for this turn.
 export function quotedContextBlock(quote: QuotedContext): string {
   if (quote.kind === "reply") {
-    return `[Quoted from your earlier reply]\n${quote.text}\n[/Quoted from your earlier reply]`;
+    const lines = quote.surface ? [SURFACE_LINES[quote.surface], `Selected text: ${quote.text}`] : [quote.text];
+    if (quote.surface && quote.sentence?.trim()) lines.push(`Sentence containing selection: ${quote.sentence.trim()}`);
+    return `[Quoted from your earlier reply]\n${lines.join("\n")}\n[/Quoted from your earlier reply]`;
   }
   const sentence = quote.sentence?.trim();
   const previousSentence = quote.previousSentence?.trim();

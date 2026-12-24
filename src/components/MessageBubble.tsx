@@ -214,7 +214,7 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
   const quotes = msg.contexts?.length
     ? msg.contexts
     : msg.context
-      ? [{ text: msg.context, kind: msg.contextKind, cfi: msg.contextCfi }]
+      ? [{ text: msg.context, kind: msg.contextKind, cfi: msg.contextCfi, surface: undefined }]
       : [];
 
   if (msg.role === "assistant") {
@@ -266,7 +266,7 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
     };
 
     return (
-      <div ref={bubbleRef} className={`group bg-bg-surface rounded-xl px-[13px] py-[13px] ${ANSWER_WIDTH}`}>
+      <div ref={bubbleRef} data-ai-surface="answer" className={`group bg-bg-surface rounded-xl px-[13px] py-[13px] ${ANSWER_WIDTH}`}>
         {showReasoning && (
           <div className={msg.content ? "mb-2" : ""}>
             <button
@@ -495,7 +495,7 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
                 exactly the confusion the separate context kind exists to avoid. */}
             {quote.kind === "reply" && (
               <p className="text-caption font-medium text-text-muted">
-                {t("aiPanel.quoteChip.replyLabel")}
+                {t(quote.surface === "lookup_card" ? "aiPanel.quoteChip.lookupCardLabel" : "aiPanel.quoteChip.replyLabel")}
               </p>
             )}
             <p className="text-caption italic text-text-muted line-clamp-2">

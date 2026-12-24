@@ -757,6 +757,7 @@
   "explain.cachedAt": "Explained {{when}}",
   "explain.reexplain": "Re-explain",
   "aiPanel.quoteChip.dismiss": "Remove quote",
+  "aiPanel.quoteChip.lookupCardLabel": "Quoting the lookup card",
   "aiPanel.quoteChip.replyLabel": "Quoting this reply",
   "contextMenu.explain": "Explain",
   "contextMenu.translate": "Translate",
