@@ -43,7 +43,7 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    fn as_db(self) -> &'static str {
+    pub(crate) fn as_db(self) -> &'static str {
         match self {
             Self::ContextLine => "context_line",
             Self::Summary => "summary",
@@ -195,6 +195,17 @@ pub(crate) fn asked(
 }
 
 pub(crate) fn store(conn: &Connection, book_id: &str, key: &Key, output: &str) -> AppResult<()> {
+    store_at(conn, book_id, key, output, crate::time::now_ms())
+}
+
+/// `store`, as an answer that came at `at`.
+pub(crate) fn store_at(
+    conn: &Connection,
+    book_id: &str,
+    key: &Key,
+    output: &str,
+    at: i64,
+) -> AppResult<()> {
     conn.execute(
         "INSERT INTO ai_result_cache (book_id, kind, input_sha256, model, output, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -206,7 +217,7 @@ pub(crate) fn store(conn: &Connection, book_id: &str, key: &Key, output: &str) -
             key.input_sha256,
             key.model,
             output,
-            crate::time::now_ms()
+            at
         ],
     )?;
     Ok(())

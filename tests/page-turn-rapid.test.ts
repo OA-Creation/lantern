@@ -37,7 +37,11 @@ async function exerciseReader() {
       get_book: (_args, original) => ({ ...original(), current_cfi: null, progress: 0 }),
     },
   });
-  type Paginator = Element & { page: number; pages: number };
+  type Paginator = Element & {
+    page: number;
+    pages: number;
+    goTo(target: { index: number; anchor: number }): Promise<void>;
+  };
   const paginator = () => {
     const view = document.querySelector("foliate-view") as (Element & { renderer?: Paginator }) | null;
     const renderer = view?.renderer;
@@ -74,6 +78,9 @@ async function exerciseReader() {
     await invoke("set_setting", { key: "page_turn_animation", value: style });
     await emit("settings-changed", { values: { page_turn_animation: style } });
     await sleep(300);
+    // Each style starts on the first page. One after another they need 30
+    // pages, and how many the book has depends on the system's fonts.
+    await renderer.goTo({ index: 0, anchor: 0 });
     const before = await settledPage();
     const startedAt = performance.now();
     for (let i = 0; i < 6; i += 1) {

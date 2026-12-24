@@ -314,7 +314,8 @@ async fn complete_summary_reusing<R: Runtime>(
             .lock()
             .map_err(|error| AppError::Other(error.to_string()))?;
         check_text(&conn, book_id, &reuse.source_sha256)?;
-        paid::store(&conn, book_id, &key, &summary)?;
+        // Never before the rewrite it belongs to: that would pay for it again.
+        paid::store_at(&conn, book_id, &key, &summary, crate::time::now_ms().max(reuse.since))?;
     }
     Ok((summary, model))
 }
@@ -682,6 +683,23 @@ fn open_rewrite(
     }))
 }
 
+/// When a rewrite that begins now began: after every summary this device wrote
+/// for the book and every answer it has on file. The clock alone does not say
+/// so. Synced rows are stamped by a clock that never stands still and can run
+/// ahead of it, and what is on file would then pass for the rewrite's own.
+fn rewrite_start(conn: &rusqlite::Connection, book_id: &str, device: &str) -> AppResult<i64> {
+    let last: i64 = conn.query_row(
+        "SELECT MAX(
+             (SELECT COALESCE(MAX(updated_at), 0) FROM book_summaries
+              WHERE book_id = ?1 AND updated_by_device = ?2),
+             (SELECT COALESCE(MAX(created_at), 0) FROM ai_result_cache
+              WHERE book_id = ?1 AND kind = ?3))",
+        params![book_id, device, paid::Kind::Summary.as_db()],
+        |row| row.get(0),
+    )?;
+    Ok(crate::time::now_ms().max(last + 1))
+}
+
 pub(crate) fn rewrite_key(book_id: &str) -> String {
     format!("summary_rewrite_{book_id}")
 }
@@ -773,6 +791,7 @@ pub async fn generate_book_summaries<R: Runtime>(
         _ => Turn(book_turn(book_id).lock_owned().await),
     };
     let _in_flight = InFlightGuard::start(book_id);
+    let sync = app.state::<SyncWriter>();
     let state = get_book_ai_state(db, book_id)?;
     let missing = missing_sections(&db.reader(), book_id)?;
     let language = crate::commands::ai::context::language::stored_locale_code(&db.reader());
@@ -786,7 +805,7 @@ pub async fn generate_book_summaries<R: Runtime>(
             Some(Ok(since)) if since > 0 || !overwrite_edited => Some(since),
             _ if !rewrites => Some(0),
             None if !overwrite_edited && !missing.is_empty() => Some(0),
-            _ => Some(crate::time::now_ms()),
+            _ => Some(rewrite_start(&db.reader(), book_id, sync.self_device())?),
         }
     };
     if began.map(Ok) != open {
@@ -807,7 +826,6 @@ pub async fn generate_book_summaries<R: Runtime>(
     } else {
         load_edited_summaries(&db.reader(), book_id)?
     };
-    let sync = app.state::<SyncWriter>();
     let mut current = current_sections(&db.reader(), book_id, &source_sha256)?;
     let mut opening = HashMap::new();
     current.retain(|section, row| {
