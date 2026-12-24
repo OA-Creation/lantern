@@ -86,6 +86,7 @@ export function toGraph(t: TFunction, saved: Pick<SavedPeopleRelations, "people"
       id: relation.id,
       a: relation.a,
       b: relation.b,
+      type: relation.type,
       wordFromA: past(words.b),
       wordFromB: past(words.a),
       // What the story casts doubt on is no longer plainly so.

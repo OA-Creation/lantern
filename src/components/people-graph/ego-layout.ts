@@ -14,6 +14,8 @@ export interface GraphRelation {
   wordFromA: string;
   wordFromB: string;
   kind: RelationKind;
+  /** The saved type; `a` is the `type` of `b`. */
+  type?: string;
   /** Who said it, for `kind: "said"`. */
   speaker?: string;
   sectionTitle: string;

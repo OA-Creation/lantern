@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { animateCompositor, cancelCompositorAnimation, COMPOSITOR_CURVES, motionDuration, motionEasing, prefersReducedMotion } from "../motion";
 import { Presence, usePresenceState } from "../presence";
@@ -15,8 +15,9 @@ import {
   type GraphSize,
   type Spot,
 } from "./ego-layout";
-import { DetailsButton, LineKinds, PillName } from "./graph-parts";
-import { DASH, PAGE_KEYS } from "./graph-constants";
+import { DetailsButton, GroupKey, LineKinds, PillName } from "./graph-parts";
+import { DASH, nameClass, PAGE_KEYS } from "./graph-constants";
+import { groupsAround, type PersonGroup } from "./groups";
 import { useRelationWords } from "./relation-words";
 import { useLetGo } from "./use-let-go";
 
@@ -37,8 +38,9 @@ interface PeopleGraphProps {
 const transformAt = (spot: Spot, width: number) =>
   `translate(${spot.x - width / 2}px, ${spot.y - PILL_HEIGHT / 2}px)`;
 
-function Pill({ person, word, wordFromSelected, label, spot, width, centre, selected, faded, tabStop, onPick, pills }: {
+function Pill({ person, group, word, wordFromSelected, label, spot, width, centre, selected, faded, tabStop, onPick, pills }: {
   person: GraphPerson;
+  group?: PersonGroup;
   word?: string;
   /** The word is about the selected person, not the one in the middle. */
   wordFromSelected: boolean;
@@ -82,12 +84,12 @@ function Pill({ person, word, wordFromSelected, label, spot, width, centre, sele
       aria-current={centre || undefined}
       aria-pressed={selected}
       title={person.name}
-      className={`absolute left-0 top-0 flex flex-col items-center justify-center rounded-menu border px-1 ${selected ? "border-accent-text" : centre ? "border-transparent" : "border-border"} ${centre ? "bg-accent-bg" : "bg-bg-surface hover:bg-bg-input"} ${faded ? "text-text-muted" : centre || selected ? "text-accent-text" : "text-text-primary"}`}
+      className={`absolute left-0 top-0 flex flex-col items-center justify-center px-1 ${nameClass({ group, centre, selected, faded })}`}
       style={{ width, height: PILL_HEIGHT, transform: transformAt(spot, width) }}
       onClick={onPick}
     >
       <PillName>{person.name}</PillName>
-      {word ? <span className={`max-w-full truncate text-caption ${wordFromSelected ? "text-accent-text" : "text-text-muted"}`}>{word}</span> : null}
+      {word ? <span className={`max-w-full truncate text-caption ${wordFromSelected ? "font-medium text-text-primary" : "text-text-secondary"}`}>{word}</span> : null}
     </button>
   );
 }
@@ -119,6 +121,7 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
     setKept(new Map([...kept, ...people.filter((person) => next.spots.has(person.id)).map((person) => [person.id, person] as const)]));
   }
   const layout = drawn?.layout;
+  const groups = useMemo(() => groupsAround(centreId, relations), [centreId, relations]);
 
   useLayoutEffect(() => {
     const element = stage.current!;
@@ -290,6 +293,7 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
               {spot ? (
                 <Pill
                   person={person}
+                  group={groups.get(person.id)}
                   word={underName.get(person.id) ?? word}
                   wordFromSelected={underName.has(person.id)}
                   label={[person.name, word, relation && source(relation)].filter(Boolean).join(" · ")}
@@ -330,6 +334,7 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
         {layout ? t("peopleGraph.centred", { name: centreName, count: layout.near.length }) : null}
       </p>
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 text-caption text-text-muted">
+        <GroupKey shown={new Set(layout?.near.map(({ person }) => groups.get(person.id)))} />
         <LineKinds />
         {layout && layout.hidden > 0 ? <span>{t("peopleGraph.more", { count: layout.hidden })}</span> : null}
         {layout ? (

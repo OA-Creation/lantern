@@ -102,6 +102,18 @@ mask's `#000` is not a colour (a mask reads only opacity) and is fine.
 | `--color-danger-text` | `text-danger-text` | `#a8362b` | `#f08a7c` |
 | `--color-on-danger` | `text-on-danger` | `#ffffff` | `#151311` |
 | `--color-warning` | `bg-warning` / `text-warning` / `border-warning` | `#a2731c` | `#e0a75a` |
+| `--color-group-elder` | `bg-group-elder` / `text-group-elder` / `border-group-elder` | `#cfe0f0` | `#24384c` |
+| `--color-group-elder-edge` | `bg-group-elder-edge` / `text-group-elder-edge` / `border-group-elder-edge` | `#8fb1d0` | `#4a6c8c` |
+| `--color-group-peer` | `bg-group-peer` / `text-group-peer` / `border-group-peer` | `#cdeae6` | `#1f3f3c` |
+| `--color-group-peer-edge` | `bg-group-peer-edge` / `text-group-peer-edge` / `border-group-peer-edge` | `#83bdb5` | `#43786f` |
+| `--color-group-younger` | `bg-group-younger` / `text-group-younger` / `border-group-younger` | `#dcebc4` | `#33421f` |
+| `--color-group-younger-edge` | `bg-group-younger-edge` / `text-group-younger-edge` / `border-group-younger-edge` | `#a5c178` | `#667f40` |
+| `--color-group-partner` | `bg-group-partner` / `text-group-partner` / `border-group-partner` | `#f7d3dc` | `#4d2933` |
+| `--color-group-partner-edge` | `bg-group-partner-edge` / `text-group-partner-edge` / `border-group-partner-edge` | `#dc96a8` | `#8f5061` |
+| `--color-group-friend` | `bg-group-friend` / `text-group-friend` / `border-group-friend` | `#f8e6b0` | `#463a18` |
+| `--color-group-friend-edge` | `bg-group-friend-edge` / `text-group-friend-edge` / `border-group-friend-edge` | `#d9bb62` | `#857033` |
+| `--color-group-foe` | `bg-group-foe` / `text-group-foe` / `border-group-foe` | `#ddd3ec` | `#392e4c` |
+| `--color-group-foe-edge` | `bg-group-foe-edge` / `text-group-foe-edge` / `border-group-foe-edge` | `#ab98cc` | `#6b5a8c` |
 | `--color-link` | `text-link` | `#1f5fa8` | `#7fb2f0` |
 | `--color-link-light` | `text-link-light` | `#3b7bc7` | `#a6c8f5` |
 | `--color-overlay` | `bg-overlay` | `rgba(31, 27, 22, 0.45)` | `rgba(15, 12, 10, 0.72)` |
