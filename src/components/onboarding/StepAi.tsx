@@ -9,13 +9,13 @@ import Tag from "../ui/Tag";
 import ModelPickList from "../settings/ModelPickList";
 import { KeyField, ListStatus, ServiceKeyFields } from "../settings/ServiceKeyFields";
 import { useModelListing } from "../settings/useModelListing";
-import type { NewServiceTarget } from "../settings/ai-add-target";
+import type { NewServiceKind, NewServiceTarget } from "../settings/ai-add-target";
 import { useServiceDraft } from "../settings/useServiceDraft";
 import { ROLE_ESTIMATE } from "../settings/ai-roles";
 import { commonModelsFor, estimateYuan, formatYuan, knownModel, modelDisplayName } from "../settings/ai-prices";
 import { AI_PRESETS } from "../settings/aiPresets";
 import { saveSettingsBulk } from "../../hooks/useSettings";
-import { openSettings } from "../settings-open";
+import { openSettingsToConnect } from "../settings-open";
 import { platform } from "../../services/platform";
 import { cleanApiKey, cleanText } from "../../utils/cleanInput";
 import { announceAiConfigChange } from "./ai-configured";
@@ -122,10 +122,10 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
     onSkip();
   };
 
-  const chooseOtherProvider = () => {
+  const chooseOtherProvider = (provider: NewServiceKind) => {
     discard();
     onSkip();
-    openSettings("services");
+    openSettingsToConnect(provider);
   };
 
   const roleOptions = (role: "lookup" | "discussion") => picked.map((id) => {
@@ -288,7 +288,7 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
                   <span className="min-w-0 truncate text-caption font-medium text-text-primary">{t(preset.nameKey)}</span>
                   <button
                     type="button"
-                    onClick={chooseOtherProvider}
+                    onClick={() => chooseOtherProvider(preset.provider as NewServiceKind)}
                     className="shrink-0 text-caption font-medium text-text-secondary hover:text-text-primary"
                   >
                     {t("onboarding.step3.configureInSettings")}

@@ -28,6 +28,7 @@ import AiServiceDetail from "./AiServiceDetail";
 import AiRoleRows, { AI_ROLES_MANUAL_KEY, autoAssignRoleUpdates } from "./AiRoleRows";
 import AddModelDialog, { type AddModelStart } from "./AddModelDialog";
 import type { AddModelTarget, NewServiceKind } from "./ai-add-target";
+import { takeConnectRequest } from "../settings-open";
 import ConnectServiceFlow, { type ConnectStep } from "./ConnectServiceFlow";
 import { useServiceDraft } from "./useServiceDraft";
 import { type AiConnectionTestResult, type AiCredential, type AiEffortHints, type AiProfile, type OAuthStatus } from "./ai-profile";
@@ -52,7 +53,12 @@ import { cleanText } from "../../utils/cleanInput";
 import { announceAiConfigChange } from "../onboarding/ai-configured";
 import AutoAnalysisIntro from "../onboarding/AutoAnalysisIntro";
 import BackgroundStartCard from "./BackgroundStartCard";
-import { AUTO_ANALYSIS_INTRO_KEY, shouldIntroduceAutoAnalysis } from "../onboarding/onboarding-state";
+import {
+  AUTO_ANALYSIS_INTRO_KEY,
+  AUTO_ANALYSIS_INTRO_PENDING,
+  isAutoAnalysisIntroPending,
+  shouldIntroduceAutoAnalysis,
+} from "../onboarding/onboarding-state";
 
 interface AiSettingsProps extends SettingsProps {
   onSaveRef?: (save: (() => void) | null) => void;
@@ -266,7 +272,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   // 「重新检测」 on a service a request found a problem with (E2b), by its key.
   const [retestingKey, setRetestingKey] = useState<string | null>(null);
   const [graceNow, setGraceNow] = useState(() => Date.now());
-  const [introduceAuto, setIntroduceAuto] = useState(false);
+  const introduceAuto = isAutoAnalysisIntroPending(settings);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const profilesRef = useRef<AiProfile[]>([]);
   const savedProfilesRef = useRef<AiProfile[]>([]);
@@ -726,6 +732,13 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setLocalConnectStep(step);
   }, [discardDraft]);
 
+  // Settings opened to connect a service already picked elsewhere (引导第三步).
+  useEffect(() => {
+    if (stackRef.current && !stackRef.current.isActive) return;
+    const kind = takeConnectRequest();
+    if (kind) startConnect(kind);
+  }, [startConnect]);
+
   const addModels = useCallback(async (target: AddModelTarget, models: string[]) => {
     if (models.length === 0) return;
     setError(null);
@@ -945,7 +958,6 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   }, [replaceProfiles, replaceSavedProfiles]);
 
   const dismissAutoIntro = useCallback(() => {
-    setIntroduceAuto(false);
     void saveSetting(AUTO_ANALYSIS_INTRO_KEY, "true");
   }, [saveSetting]);
 
@@ -1007,7 +1019,9 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       // one read answers for every model the service serves.
       if (result.success) void recheckModel(tested.id);
       // A working service is the first moment there is anything to disclose.
-      if (result.success && shouldIntroduceAutoAnalysis(settings)) setIntroduceAuto(true);
+      if (result.success && shouldIntroduceAutoAnalysis(settingsRef.current)) {
+        void saveSetting(AUTO_ANALYSIS_INTRO_KEY, AUTO_ANALYSIS_INTRO_PENDING).catch(() => {});
+      }
     } catch (nextError) {
       setError(errorText(nextError));
     } finally {

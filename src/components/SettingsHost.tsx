@@ -9,6 +9,7 @@ import {
 import {
   getSettingsDrawer,
   listenForOpenSettings,
+  noteSettingsOpen,
   onPreloadSettingsModal,
 } from "./settings-open";
 import type { SettingsHomeId } from "./settings/settings-sections";
@@ -48,6 +49,7 @@ export default function SettingsHost() {
     setFromDrawer(Boolean(meta.fromDrawer));
     if (meta.focusDisplayName) setFocusDisplayNameNonce((n) => n + 1);
     setOpen(true);
+    noteSettingsOpen(true);
     setOpened(true);
   }), []);
 
@@ -61,6 +63,7 @@ export default function SettingsHost() {
         setListHome(undefined);
         setFromDrawer(false);
         setOpen(true);
+        noteSettingsOpen(true);
         setOpened(true);
       }
     };
@@ -77,6 +80,7 @@ export default function SettingsHost() {
         onClose={(reason) => {
           const wasFromDrawer = fromDrawer;
           setOpen(false);
+          noteSettingsOpen(false);
           setDestination("root");
           setListHome(undefined);
           setFromDrawer(false);

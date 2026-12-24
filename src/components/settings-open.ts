@@ -1,6 +1,8 @@
+import { useSyncExternalStore } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 import { normalizeSettingsDestination, type SettingsDestination } from "./settings-destination";
+import type { NewServiceKind } from "./settings/ai-add-target";
 import type { SettingsHomeId } from "./settings/settings-sections";
 import type { SpringTrack } from "./compositor-spring";
 
@@ -104,11 +106,55 @@ export function parseOpenSettingsPayload(
  * A bare `"root"` call on a narrow Home screen opens the settings drawer.
  */
 export function openSettings(destination: SettingsDestination = "root") {
+  connectRequest = null;
   if (destination === "root" && activeDrawer) {
     activeDrawer.open();
     return;
   }
   window.dispatchEvent(new CustomEvent(OPEN_SETTINGS_EVENT, { detail: destination }));
+}
+
+/** The service a surface outside Settings asked to connect, until 模型 opens on it. */
+let connectRequest: NewServiceKind | null = null;
+
+/** Open 模型 with 接入服务 already on `kind`, so the reader does not pick it twice. */
+export function openSettingsToConnect(kind: NewServiceKind) {
+  openSettings({ section: "services", view: "models" });
+  connectRequest = kind;
+}
+
+/** Hands the asked-for service over once. */
+export function takeConnectRequest(): NewServiceKind | null {
+  const kind = connectRequest;
+  connectRequest = null;
+  return kind;
+}
+
+export interface SettingsPresence {
+  readonly open: boolean;
+  /** How many times settings has been asked for, also while already open. */
+  readonly openings: number;
+}
+
+let settingsPresence: SettingsPresence = { open: false, openings: 0 };
+const presenceListeners = new Set<() => void>();
+
+/** `SettingsHost` says when the modal comes up and goes away. */
+export function noteSettingsOpen(open: boolean): void {
+  settingsPresence = { open, openings: settingsPresence.openings + (open ? 1 : 0) };
+  for (const listener of presenceListeners) listener();
+}
+
+function subscribePresence(listener: () => void): () => void {
+  presenceListeners.add(listener);
+  return () => {
+    presenceListeners.delete(listener);
+  };
+}
+
+/** Whether settings is up in this window, for cards that must not cover it or be covered by it. */
+export function useSettingsPresence(): SettingsPresence {
+  return useSyncExternalStore(subscribePresence, () => settingsPresence);
 }
 
 /** Open a settings sub-page (or home list) handed off from the phone settings drawer. */
