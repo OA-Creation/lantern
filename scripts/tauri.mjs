@@ -11,8 +11,8 @@
 // and builds with LANTERN_BUILD_CHANNEL=stable go through untouched, and
 // scripts/check-release-name.sh fails a release that carries a test name.
 //
-// `npx tauri build` skips this file, so `beforeBuildCommand` runs
-// `node scripts/tauri.mjs check-name`, which stops an unnamed build.
+// `npx tauri build` skips this file, so `beforeBuildCommand` and
+// `beforeBundleCommand` run `node scripts/tauri.mjs check-name`, which stops an unnamed build.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
@@ -30,7 +30,7 @@ export function isRelease(env) {
 /** Where the overlay goes and for which platform, or null when nothing is packaged. */
 export function packagedBuild(args) {
   if (args[0] === "build" || args[0] === "bundle") return { platform: "desktop", at: 1 };
-  if ((args[0] === "ios" || args[0] === "android") && args[1] === "build") return { platform: args[0], at: 2 };
+  if ((args[0] === "ios" || args[0] === "android") && (args[1] === "build" || args[1] === "run")) return { platform: args[0], at: 2 };
   return null;
 }
 
@@ -124,7 +124,7 @@ function main() {
 
   const child = spawn(process.execPath, [path.join(ROOT, "node_modules/@tauri-apps/cli/tauri.js"), ...args], { stdio: "inherit" });
   // Ctrl-C reaches the child too; stay alive to clean up after it.
-  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => child.kill(signal));
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
   child.on("exit", (code, signal) => {
     cleanUp();
     process.exit(code ?? 128 + (constants.signals[signal] ?? 1));

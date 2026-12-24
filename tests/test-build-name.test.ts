@@ -14,6 +14,9 @@ test("only commands that package an app get a test name", () => {
   assert.deepEqual(packagedBuild(["build", "--debug"]), { platform: "desktop", at: 1 });
   assert.deepEqual(packagedBuild(["ios", "build", "--", "x"]), { platform: "ios", at: 2 });
   assert.deepEqual(packagedBuild(["android", "build"]), { platform: "android", at: 2 });
+  // `run` builds a packaged app and installs it on a device.
+  assert.deepEqual(packagedBuild(["ios", "run"]), { platform: "ios", at: 2 });
+  assert.deepEqual(packagedBuild(["android", "run"]), { platform: "android", at: 2 });
   for (const args of [[], ["dev"], ["ios", "dev"], ["ios", "xcode-script"], ["signer", "generate"]]) {
     assert.equal(packagedBuild(args), null, args.join(" "));
   }
@@ -49,6 +52,7 @@ test("the released app keeps its plain name in every checked-in file", () => {
   assert.equal(config.identifier, "com.klaragraff.lantern");
   assert.equal(config.plugins.lantern, undefined);
   assert.match(config.build.beforeBuildCommand, /^node scripts\/tauri\.mjs check-name && /);
+  assert.match(config.build.beforeBundleCommand, /^node scripts\/tauri\.mjs check-name$/);
   // An interrupted iPhone test build could leave its name here.
   assert.doesNotMatch(read("src-tauri/gen/apple/lantern_iOS/Info.plist"), /CFBundleDisplayName|测试版/);
 });
