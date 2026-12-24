@@ -144,7 +144,7 @@ fn what_the_story_took_back_is_not_a_fact_and_a_guess_is_marked_as_one() {
     let (_dir, db) = library();
     let friend = ("Mr. Denny", "Mr. Wickham");
     save_relation(&db, 0, "friend", friend, "Mr. Denny");
-    let read = || view::people_relations(&db.reader(), "b", ReadUpTo::WholeBook).unwrap();
+    let read = || view::people_relations(&db.reader(), "b", ReadUpTo::WholeBook, true).unwrap();
     let mut known = read();
     let plain = "Mr. Denny is a friend of Mr. Wickham";
     assert_eq!(facts_about(&known, "Mr. Wickham"), [plain]);

@@ -59,7 +59,7 @@ fn chunk_4_reads(db: &Db, text: &str) {
 /// What somebody sees who has read sections 0 to `section`.
 fn after(db: &Db, section: i64) -> PeopleRelations {
     let upto = ReadUpTo::Position(SpoilerCutoff::Section(section));
-    people_relations(&db.reader(), "b", upto).unwrap()
+    people_relations(&db.reader(), "b", upto, false).unwrap()
 }
 
 fn shown(found: &PeopleRelations) -> Vec<(&str, &str, &str, &str)> {
@@ -312,4 +312,235 @@ fn the_picked_text_is_one_person_or_nobody() {
     assert_eq!(of("Miss Bennet"), None);
     assert_eq!(of("Janet"), None);
     assert_eq!(of("  "), None);
+}
+
+fn names_of(found: &PeopleRelations, name: &str) -> Vec<String> {
+    let mut people = found.people.iter();
+    let person = people.find(|person| person.names.iter().any(|one| one == name));
+    let mut names = person.unwrap().names.clone();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_chinese_given_name_is_the_one_person_met_who_has_it() {
+    let (_dir, db) = library();
+    relate(
+        &db,
+        "r1",
+        1,
+        "stated",
+        ("賈母", "grandparent", "黛玉", "外孫女"),
+    );
+    relate(&db, "r2", 2, "stated", ("林黛玉", "friend", "金釧", "友"));
+    relate(
+        &db,
+        "r3",
+        3,
+        "stated",
+        ("王夫人", "master", "金釧兒", "丫鬟"),
+    );
+    assert_eq!(names_of(&after(&db, 1), "黛玉"), ["黛玉"]);
+
+    let found = after(&db, 3);
+    assert_eq!(names_of(&found, "黛玉"), ["林黛玉", "黛玉"]);
+    assert_eq!(names_of(&found, "金釧"), ["金釧", "金釧兒"]);
+    // By the fuller name, and what the book said plainly stays plain.
+    assert_eq!(
+        shown(&found)[0],
+        ("賈母", "grandparent", "林黛玉", "stated")
+    );
+}
+
+#[test]
+fn a_given_name_two_people_have_is_joined_to_neither_once_both_are_met() {
+    let (_dir, db) = library();
+    relate(&db, "r1", 1, "stated", ("賈寶玉", "friend", "秦鐘", "友"));
+    relate(&db, "r2", 2, "stated", ("寶玉", "friend", "襲人", "友"));
+    relate(&db, "r3", 7, "stated", ("甄寶玉", "friend", "賈政", "友"));
+    // Nothing of the second one shows before the reader is there.
+    assert_eq!(names_of(&after(&db, 6), "寶玉"), ["寶玉", "賈寶玉"]);
+    assert_eq!(names_of(&after(&db, 7), "寶玉"), ["寶玉"]);
+
+    // Also when what stands before it is no family name known here.
+    let (_dir, db) = library();
+    for (id, name) in [("r1", "賈寶玉"), ("r2", "寶玉"), ("r3", "璉寶玉")] {
+        relate(&db, id, 1, "stated", (name, "friend", "秦鐘", "友"));
+    }
+    assert_eq!(names_of(&after(&db, 1), "寶玉"), ["寶玉"]);
+}
+
+#[test]
+fn people_who_only_look_alike_stay_apart() {
+    let (_dir, db) = library();
+    for (id, a, b) in [
+        // What anybody may be called, and a title before it.
+        ("r1", "夫人", "王夫人"),
+        ("r2", "二姐", "尤二姐"),
+        ("r3", "二奶奶", "璉二奶奶"),
+        ("r4", "行者", "孫行者"),
+        ("o1", "太醫", "王太醫"),
+        ("o2", "太尉", "高太尉"),
+        ("o3", "教頭", "林教頭"),
+        ("o4", "知府", "王知府"),
+        ("o5", "真人", "張真人"),
+        ("o6", "押司", "宋押司"),
+        ("o7", "经理", "王经理"),
+        ("o8", "老板", "王老板"),
+        ("o9", "上校", "雷上校"),
+        // No family name before it.
+        ("r5", "魔王", "混世魔王"),
+        ("r6", "葛朗", "老葛朗"),
+        // Not in other languages: Mary is not Mary King.
+        ("r7", "Jane", "Jane Bennet"),
+        ("r8", "Elizabeth Bennet", "Lizzy"),
+        ("r9", "Mary", "Mary King"),
+    ] {
+        // Each beside a third person, so that only the names speak.
+        relate(&db, id, 1, "stated", (a, "friend", "某某", "友"));
+        relate(
+            &db,
+            &format!("{id}b"),
+            1,
+            "stated",
+            (b, "friend", "某某", "友"),
+        );
+    }
+    // One who is tied to the other is somebody else.
+    relate(&db, "s", 1, "stated", ("李逵", "enemy", "張李逵", "仇"));
+    let found = after(&db, 1);
+    assert!(found.people.iter().all(|person| person.names.len() == 1));
+    assert_eq!(found.people.len(), 39);
+}
+
+fn alias(db: &Db, source: &str, canonical: &str, alias: &str) {
+    let conn = db.conn.lock().unwrap();
+    conn.execute(
+        "INSERT INTO book_person_aliases (id, book_id, canonical, alias, source, created_at)
+         VALUES (?1 || ?2, 'b', ?1, ?2, ?3, 1)",
+        params![canonical, alias, source],
+    )
+    .unwrap();
+}
+
+fn whole(db: &Db) -> PeopleRelations {
+    people_relations(&db.reader(), "b", ReadUpTo::WholeBook, true).unwrap()
+}
+
+#[test]
+fn the_alias_table_joins_all_it_knows_only_for_the_whole_book() {
+    let (_dir, db) = library();
+    for (id, name) in [
+        ("r1", "Lizzy"),
+        ("r2", "Elizabeth"),
+        ("r3", "Riddle"),
+        ("r4", "Voldemort"),
+        ("r5", "林姑娘"),
+        ("r6", "颦兒"),
+    ] {
+        relate(&db, id, 1, "stated", (name, "friend", "Harry", "friend"));
+    }
+    alias(&db, "auto", "Elizabeth", "lizzy");
+    alias(&db, "auto", "Voldemort", "Riddle");
+    // Joined through a name no relationship prints.
+    alias(&db, "auto", "林黛玉", "林姑娘");
+    alias(&db, "auto", "林黛玉", "颦兒");
+
+    let so_far = after(&db, 1);
+    assert_eq!(names_of(&so_far, "Lizzy"), ["Elizabeth", "Lizzy"]);
+    assert_eq!(names_of(&so_far, "Riddle"), ["Riddle"]);
+    assert_eq!(names_of(&so_far, "颦兒"), ["颦兒"]);
+
+    let whole = whole(&db);
+    assert_eq!(names_of(&whole, "Riddle"), ["Riddle", "Voldemort"]);
+    assert_eq!(names_of(&whole, "颦兒"), ["林姑娘", "颦兒"]);
+    // Both said the same of Harry: one line is left of the two.
+    assert_eq!(whole.relations.len(), 3);
+}
+
+#[test]
+fn an_alias_of_several_people_joins_nobody_unless_the_reader_said_who() {
+    let (_dir, db) = library();
+    for (id, name) in [("r1", "Miss Bennet"), ("r2", "Jane"), ("r3", "Elizabeth")] {
+        relate(&db, id, 1, "stated", (name, "friend", "Darcy", "friend"));
+    }
+    alias(&db, "auto", "Jane", "Miss Bennet");
+    alias(&db, "auto", "Elizabeth", "Miss Bennet");
+    assert_eq!(names_of(&whole(&db), "Miss Bennet"), ["Miss Bennet"]);
+
+    let conn = db.conn.lock().unwrap();
+    let sql = "UPDATE book_person_aliases SET source = 'user' WHERE canonical = 'Jane'";
+    conn.execute(sql, []).unwrap();
+    drop(conn);
+    // Taught, it counts while reading as well.
+    assert_eq!(names_of(&after(&db, 1), "Jane"), ["Jane", "Miss Bennet"]);
+}
+
+#[test]
+fn the_alias_table_never_makes_one_of_two_who_are_tied_to_each_other() {
+    let (_dir, db) = library();
+    relate(&db, "r1", 1, "stated", ("Tom", "sibling", "Thomas", "twin"));
+    alias(&db, "auto", "Thomas", "Tom");
+    assert_eq!(whole(&db).people.len(), 2);
+}
+
+#[test]
+fn a_name_that_heads_a_group_of_its_own_is_not_the_longer_one_too() {
+    let (_dir, db) = library();
+    for (id, name) in [
+        ("r1", "Catherine"),
+        ("r2", "Mrs. Linton"),
+        ("r3", "Catherine Linton"),
+    ] {
+        relate(&db, id, 1, "stated", (name, "friend", "Nelly", "friend"));
+    }
+    alias(&db, "auto", "Catherine", "Mrs. Linton");
+    alias(&db, "auto", "Catherine Linton", "Catherine");
+    for found in [whole(&db), after(&db, 1)] {
+        assert_eq!(names_of(&found, "Catherine Linton"), ["Catherine Linton"]);
+    }
+    assert_eq!(
+        names_of(&whole(&db), "Catherine"),
+        ["Catherine", "Mrs. Linton"]
+    );
+
+    // Also when all the table has of the first is another spelling.
+    let conn = db.conn.lock().unwrap();
+    let sql = "UPDATE book_person_aliases SET alias = 'CATHERINE' WHERE canonical = 'Catherine'";
+    conn.execute(sql, []).unwrap();
+    drop(conn);
+    assert_eq!(names_of(&whole(&db), "Catherine"), ["Catherine"]);
+}
+
+#[test]
+fn two_spellings_of_one_name_in_the_table_are_one_person() {
+    let (_dir, db) = library();
+    for (id, name) in [("r1", "O'Brien"), ("r2", "O\u{2019}Brien")] {
+        relate(&db, id, 1, "stated", (name, "friend", "Winston", "friend"));
+    }
+    alias(&db, "auto", "O'Brien", "O\u{2019}Brien");
+    assert_eq!(whole(&db).people.len(), 2);
+}
+
+#[test]
+fn what_the_reader_taught_counts_beside_another_spelling_of_the_same_name() {
+    let (_dir, db) = library();
+    for (id, name) in [("r1", "Fitz"), ("r2", "Mr. Darcy")] {
+        relate(&db, id, 1, "stated", (name, "friend", "Jane", "friend"));
+    }
+    alias(&db, "auto", "Mr. Darcy", "MR. DARCY");
+    alias(&db, "user", "Mr. Darcy", "Fitz");
+    assert_eq!(names_of(&after(&db, 1), "Fitz"), ["Fitz", "Mr. Darcy"]);
+}
+
+#[test]
+fn who_may_see_the_whole_book_gets_all_joins_in_rows_that_stop_earlier() {
+    let (_dir, db) = library();
+    for (id, name) in [("r1", "Riddle"), ("r2", "Voldemort")] {
+        relate(&db, id, 1, "stated", (name, "enemy", "Harry", "enemy"));
+    }
+    alias(&db, "auto", "Voldemort", "Riddle");
+    let upto = ReadUpTo::Position(SpoilerCutoff::Section(1));
+    let found = people_relations(&db.reader(), "b", upto, true).unwrap();
+    assert_eq!(names_of(&found, "Riddle"), ["Riddle", "Voldemort"]);
 }

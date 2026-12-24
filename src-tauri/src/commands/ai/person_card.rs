@@ -251,7 +251,7 @@ pub(in crate::commands::ai) fn gather(db: &Db, ask: &CardAsk) -> AppResult<Gathe
         ReadUpTo::WholeBook
     };
 
-    let known = view::people_relations(&conn, book_id, upto)?;
+    let known = view::people_relations(&conn, book_id, upto, !cutoff_active)?;
     let person = view::person_of(&known.people, &ask.entity);
     let person = person.and_then(|id| known.people.iter().find(|person| person.id == id));
     let (title, names) = match person {
@@ -315,7 +315,7 @@ pub(in crate::commands::ai) fn gather(db: &Db, ask: &CardAsk) -> AppResult<Gathe
                 section: source.section_index,
                 chunk_index: *index,
             };
-            view::people_relations(&conn, book_id, ReadUpTo::Position(there))?
+            view::people_relations(&conn, book_id, ReadUpTo::Position(there), !cutoff_active)?
         }
         None => view::PeopleRelations::default(),
     };
