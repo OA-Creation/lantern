@@ -98,7 +98,8 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
     if (book && shownBook && moved && sameSheet) setCamera(carriedOver(moved, shownBook, book, size!, picked));
   }
   const all = book && cameraOnAll(book, size!);
-  const home = book && openingCamera(book, size!, openedOn);
+  // On a phone the picture of every tie would open with people cut off at the side, and nothing to say so.
+  const home = book && (web && narrow ? cameraOnAll(book, size!) : openingCamera(book, size!, openedOn));
   const camera = moved ?? home;
   const selectedId = picked !== null && book?.spots.has(picked) ? picked : null;
 
