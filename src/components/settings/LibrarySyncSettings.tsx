@@ -353,7 +353,9 @@ export default function LibrarySyncSettings({ settings, save, showSavedToast }: 
     () => showSavedToast(),
   );
 
-  const showFolderRow = platform.hasFileReveal && !onDriveAlone;
+  // With sync off the row is only worth its place while a folder from before
+  // is still there to open.
+  const showFolderRow = platform.hasFileReveal && !onDriveAlone && (syncOn || Boolean(status?.shared_dir));
   const hasDiagnosticsContent = Boolean(
     showFolderRow
     || syncOn
