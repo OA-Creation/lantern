@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::ai::grounding::{self, IndexStatus};
 use crate::background_jobs::{BackgroundJobs, JobKind, Priority, Submitted};
+use crate::commands::shelf_auto_status::on_index_ready;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
@@ -15,8 +16,9 @@ use crate::secrets::Secrets;
 /// concurrent build. A second press while the first is still queued answers
 /// `Building`; the queued rebuild is the one that runs.
 #[tauri::command]
-pub async fn ai_reindex_book(
+pub async fn ai_reindex_book<R: tauri::Runtime>(
     book_id: String,
+    app: AppHandle<R>,
     db: State<'_, Db>,
     jobs: State<'_, BackgroundJobs>,
 ) -> AppResult<IndexStatus> {
@@ -25,7 +27,11 @@ pub async fn ai_reindex_book(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let id = book_id.clone();
     let submitted = jobs.submit(JobKind::ForcedIndex, &id, Priority::Waiting, move || {
-        let _ = sender.send(grounding::index::force_reindex(&db, &book_id));
+        let status = grounding::index::force_reindex(&db, &book_id);
+        if matches!(status, Ok(IndexStatus::Ready)) {
+            on_index_ready(&app, &db, &book_id);
+        }
+        let _ = sender.send(status);
     });
     if submitted != Submitted::Queued {
         return Ok(IndexStatus::Building);
@@ -63,6 +69,7 @@ pub async fn ai_reindex_converted_books<R: tauri::Runtime>(
                 Ok(IndexStatus::Building) => {
                     grounding::index::schedule_index(app.clone(), book_id.clone(), Priority::Batch)
                 }
+                Ok(IndexStatus::Ready) => on_index_ready(&app, &db, book_id),
                 Ok(_) => {}
                 Err(error) => log::warn!("grounding index failed for {book_id}: {error}"),
             }
@@ -922,6 +929,7 @@ async fn run_index_update(
     let mut embeddings_updated = false;
     let mut background_setup_failure = None;
     if status == grounding::index::IndexStatus::Ready {
+        on_index_ready(app, db, book_id);
         // One reporter per phase, built from the phase it belongs to, so the
         // two long loops below cannot end up publishing under each other's
         // step number.

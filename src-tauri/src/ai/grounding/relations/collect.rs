@@ -154,6 +154,25 @@ pub(crate) fn unread_before(conn: &Connection, book_id: &str, upto: ReadUpTo) ->
     Ok(false)
 }
 
+/// `(missing, answered)`: the passages nobody has asked about on this index,
+/// without and with an answer on file.
+pub(crate) fn unasked(conn: &Connection, book_id: &str) -> AppResult<(i64, i64)> {
+    let (mut missing, mut answered) = (0, 0);
+    for cut in cut_book(conn, book_id)? {
+        if cut.tokens < SHORT_PASSAGE_TOKENS
+            || store::passage_state(conn, book_id, &cut.key)?.is_some()
+        {
+            continue;
+        }
+        if paid::asked(conn, book_id, paid::Kind::Relations, &cut.key)?.is_some() {
+            answered += 1;
+        } else {
+            missing += 1;
+        }
+    }
+    Ok((missing, answered))
+}
+
 /// What a run is for.
 #[derive(Clone, Copy)]
 pub(crate) enum Run<'a> {
@@ -163,6 +182,9 @@ pub(crate) enum Run<'a> {
     Follow { names: &'a [String] },
     /// 「整理整本书」.
     WholeBook,
+    /// The whole book again, for an index made anew: from the answers on file,
+    /// of whatever use they were, and asking only where there is none.
+    Restore,
 }
 
 /// The passages `run` still has to ask about, in the order it asks.
@@ -294,7 +316,7 @@ where
     // An answer that could not be used is an answer too, except to a
     // 「整理整本书」 that began after it.
     let on_file = on_file.filter(|asked| {
-        matches!(run, Run::Follow { .. })
+        !matches!(run, Run::WholeBook)
             || cut.answered != Some(asked.at)
             || read(&asked.output).is_some()
     });
@@ -346,10 +368,11 @@ where
     if !store::save_passage(&mut conn, book_id, &passage, &result)? {
         return Err(not_ready());
     }
+    let given_up = !is_new && matches!(run, Run::Restore);
     let unusable = || refused.unwrap_or_else(|| AppError::Other("AI_EMPTY_RESPONSE".to_string()));
     Ok(Outcome {
         wrote: relations.is_some(),
-        failure: relations.is_none().then(unusable),
+        failure: (relations.is_none() && !given_up).then(unusable),
         stopped: false,
     })
 }
@@ -462,7 +485,7 @@ pub(crate) async fn collect<R: Runtime>(
     wanted: impl Fn(&Connection) -> bool,
 ) -> AppResult<Outcome> {
     let origin = match run {
-        Run::Follow { .. } => "auto",
+        Run::Follow { .. } | Run::Restore => "auto",
         Run::WholeBook => "user",
     };
     let event = format!("ai-relations-{book_id}");
