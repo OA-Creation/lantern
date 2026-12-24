@@ -54,5 +54,5 @@ import { recordRouteEntry, resetRouteEntriesForTest, stepsOutOfReader } from "..
 test("an unfolded learning card re-arms its focus and Escape", () => {
   const src = readFileSync("src/components/learning-card/LearningCardController.tsx", "utf8");
   assert.match(src, /if \(!wrapper \|\| folded\) return;/);
-  assert.match(src, /\}, \[onClose, mounted, folded\]\);/);
+  assert.match(src, /\}, \[mounted, folded\]\);/);
 });
