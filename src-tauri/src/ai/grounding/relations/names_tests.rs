@@ -1,6 +1,10 @@
+use std::sync::Mutex;
+
 use super::*;
-use crate::ai::grounding::relations::store::{save_passage, NewRelation, Passage, PassageResult};
-use crate::db::Db;
+use crate::ai::grounding::relations::store::{
+    name_links, relations, save_passage, NewRelation, Passage, PassageResult,
+};
+use crate::ai::grounding::retrieve::SpoilerCutoff;
 
 const BOOK: [&str; 4] = [
     "Mr. Bennet had five daughters. Elizabeth had more quickness than her sisters.",
@@ -255,6 +259,341 @@ fn part_of_a_longer_name_is_not_the_name_whether_or_not_that_one_is_on_file() {
     }
     let (text, all) = ("甄寶玉來了，寶玉笑道。", ["寶玉", "甄寶玉"]);
     assert_eq!(place_alone(text, "寶玉", &all), text.rfind("寶玉"));
+}
+
+#[test]
+fn only_a_plain_same_is_one_person() {
+    let answer = "1. Ann / Mr. Ann: same\n2: different\n3. unsure";
+    assert_eq!(
+        read_verdicts(answer, &[("Ann", "Mr. Ann"); 4]),
+        [Some("same"), Some("different"), Some("unsure"), None]
+    );
+    for answer in [
+        "Same.",
+        "1. same\n1. different",
+        "1. Same family name, but different people",
+        "1. same or different: unsure",
+        "1. same? No, different",
+        "1. different? No, same",
+        "1. same?",
+        "1. Ann / Mr. Ann / Anna: same",
+        "1. Ann / Mr. Ann: same family name",
+        "1. same\n2 different people: father and son",
+        "1. same\n2. different",
+        "1. same\nCorrection: 1. different",
+        "1. same\n(though he may be the father)",
+    ] {
+        let verdict = read_verdicts(answer, &[("Ann", "Mr. Ann")])[0].unwrap_or("unsure");
+        assert_eq!(verdict, "unsure", "{answer}");
+    }
+}
+
+/// Settle the names with one answer for every request, and give what was sent.
+async fn settle(db: &Db, answer: &str) -> (Outcome, Vec<String>) {
+    let sent = Mutex::new(Vec::new());
+    let outcome = settle_names(db, "b", |messages| {
+        sent.lock().unwrap().push(messages[1].content.clone());
+        async { Ok(answer.to_string()) }
+    })
+    .await
+    .unwrap();
+    (outcome, sent.into_inner().unwrap())
+}
+
+/// Who is one person for a reader who has read these chapters.
+fn joined(db: &Db, chapter: i64) -> Vec<Vec<String>> {
+    let conn = db.reader();
+    let upto = ReadUpTo::Position(SpoilerCutoff::Section(chapter));
+    let mut people = people(
+        &name_links(&conn, "b", upto).unwrap(),
+        &relations(&conn, "b", upto).unwrap(),
+    );
+    people.iter_mut().for_each(|names| names.sort());
+    people
+}
+
+#[tokio::test]
+async fn a_short_form_joins_from_where_both_have_been_shown() {
+    let (_dir, db) = library(&[ELIZABETH, LIZZY]);
+    let (outcome, sent) = settle(&db, "1. same").await;
+    assert!(outcome.wrote && outcome.failure.is_none());
+    assert_eq!(sent.len(), 1);
+    assert!(joined(&db, 0).is_empty());
+    assert_eq!(joined(&db, 1), [["Elizabeth", "Lizzy"]]);
+    // Settled: nothing more to ask.
+    assert!(settle(&db, "").await.1.is_empty());
+}
+
+#[tokio::test]
+async fn anything_but_a_plain_same_leaves_two_people() {
+    for answer in [
+        "1. unsure",
+        "1: different",
+        "1. same\n1. different",
+        "Same.",
+        "1. Same family name, but different people",
+        "1. same or different: unsure",
+        "1. same? No, different",
+    ] {
+        let (_dir, db) = library(&[ELIZABETH, LIZZY]);
+        let (outcome, _) = settle(&db, answer).await;
+        assert!(joined(&db, 3).is_empty(), "{answer}");
+        assert!(outcome.failure.is_none());
+        // Settled all the same: it is not paid for again.
+        assert!(settle(&db, "1. same").await.1.is_empty(), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_passage_that_only_implies_it_joins_them_at_its_end() {
+    let (_dir, db) = library(&[]);
+    {
+        let mut conn = db.conn.lock().unwrap();
+        conn.execute("DELETE FROM book_relation_passages", [])
+            .unwrap();
+        let told = new_row(
+            "same_person",
+            "Darcy",
+            "Mr. Wickham",
+            "",
+            2,
+            "steward to Darcy",
+        );
+        let passage = Passage {
+            key: "both",
+            first_chunk_id: "c2",
+            last_chunk_id: "c3",
+        };
+        let result = PassageResult::Done {
+            relations: &[told],
+            model: "m",
+            prompt_version: 1,
+        };
+        assert!(save_passage(&mut conn, "b", &passage, &result).unwrap());
+    }
+    assert_eq!(settle(&db, "1. same").await.1.len(), 1);
+    assert!(joined(&db, 2).is_empty());
+    assert_eq!(joined(&db, 3).len(), 1);
+    assert!(settle(&db, "1. same").await.1.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_request_is_taken_apart_and_costs_only_the_pair_it_is_about() {
+    let (_dir, db) = library(&[
+        ELIZABETH,
+        LIZZY,
+        (
+            "friend",
+            "Elizabeth",
+            "Elizabeth Bennet",
+            3,
+            "met Jane Bennet",
+        ),
+        ("friend", "Wickham", "Mr. Wickham", 2, "Wickham was his son"),
+        ("friend", "Darcy", "Jane Bennet", 3, "met Jane Bennet"),
+        ("friend", "Darcy", "Jane", 3, "met Jane Bennet"),
+    ]);
+    let sent = Mutex::new(0);
+    let refuse = || async {
+        settle_names(&db, "b", |messages| {
+            *sent.lock().unwrap() += 1;
+            let refused = messages[1].content.contains("Lizzy");
+            async move {
+                if refused {
+                    let failure = r#"AI_ROUTE_FAILED {"kind":"policy","services":[]}"#;
+                    return Err(AppError::Ai(failure.to_string()));
+                }
+                Ok("1. different".to_string())
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let outcome = refuse().await;
+    assert!(outcome.failure.is_none() && outcome.wrote);
+    let links = name_links(&db.reader(), "b", ReadUpTo::WholeBook).unwrap();
+    let verdict = |name: &str| links.iter().find(|link| link.name_b == name).unwrap();
+    assert_eq!(verdict("Lizzy").verdict, "unsure");
+    let before = *sent.lock().unwrap();
+    refuse().await;
+    assert_eq!(*sent.lock().unwrap(), before, "asked once");
+}
+
+#[tokio::test]
+async fn an_index_made_anew_brings_the_answers_back_and_a_deleted_book_asks_nothing() {
+    let (_dir, db) = library(&[ELIZABETH, LIZZY]);
+    settle(&db, "1. same").await;
+    let run = |sql: &str| db.conn.lock().unwrap().execute_batch(sql).unwrap();
+    run("DELETE FROM book_name_links");
+    let (outcome, sent) = settle(&db, "").await;
+    assert!(outcome.wrote && sent.is_empty());
+    assert_eq!(joined(&db, 1).len(), 1);
+
+    run("DELETE FROM book_name_links; DELETE FROM ai_result_cache;
+         UPDATE book_chunks SET text = REPLACE(text, 'had', 'has')");
+    let outcome = settle_names(&db, "b", |_| {
+        run("DELETE FROM book_index_state; DELETE FROM books;");
+        async { Ok("1. same".to_string()) }
+    })
+    .await
+    .unwrap();
+    assert!(!outcome.wrote);
+    assert_eq!(
+        paid::count(&db.reader(), "b", paid::Kind::PersonNames).unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn another_model_is_no_reason_to_ask_about_two_names_again() {
+    let (_dir, db) = library(&[ELIZABETH, LIZZY]);
+    let run = |sql: &str| db.conn.lock().unwrap().execute_batch(sql).unwrap();
+    for answer in ["1. unsure", "1. same"] {
+        run("DELETE FROM ai_result_cache; DELETE FROM book_name_links");
+        assert_eq!(settle(&db, answer).await.1.len(), 1);
+        for change in [
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_background_profile_id', 'gone')",
+            "DELETE FROM book_name_links",
+        ] {
+            run(change);
+            assert!(settle(&db, "1. same").await.1.is_empty(), "{answer}, {change}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn names_that_are_not_alike_need_a_passage_that_says_so() {
+    let provis = "the man named Provis";
+    let tie = ("friend", "Darcy", "Provis", 3, provis);
+    let (_dir, db) = library(&[tie]);
+    assert!(settle(&db, "1. same").await.1.is_empty());
+
+    let told = ("same_person", "Mr. Wickham", "Provis", 3, provis);
+    let (_dir, db) = library(&[told]);
+    let (_, sent) = settle(&db, "1. same").await;
+    assert_eq!(sent.len(), 1);
+    assert!(joined(&db, 2).is_empty());
+    assert_eq!(joined(&db, 3), [["Mr. Wickham", "Provis"]]);
+}
+
+#[tokio::test]
+async fn a_passage_that_says_so_is_asked_about_after_an_unsure_answer() {
+    let called = (
+        "same_person",
+        "Elizabeth",
+        "Lizzy",
+        3,
+        "whom her father called Lizzy",
+    );
+    let (_dir, db) = library(&[ELIZABETH, LIZZY, called]);
+    let sent = Mutex::new(0);
+    settle_names(&db, "b", |messages| {
+        *sent.lock().unwrap() += 1;
+        let told = messages[1].content.contains("whom her father");
+        async move { Ok(if told { "1. same" } else { "1. unsure" }.to_string()) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*sent.lock().unwrap(), 2);
+    assert!(joined(&db, 2).is_empty());
+    assert_eq!(joined(&db, 3).len(), 1);
+}
+
+#[tokio::test]
+async fn two_found_to_be_different_stay_so_whatever_a_later_passage_says() {
+    let called = (
+        "same_person",
+        "Elizabeth",
+        "Lizzy",
+        3,
+        "whom her father called Lizzy",
+    );
+    let (_dir, db) = library(&[ELIZABETH, LIZZY, called]);
+    let link = Evidence {
+        chunk_id: "c1".to_string(),
+        bytes: 0..BOOK[1].len(),
+    };
+    let save = |verdict| {
+        let mut conn = db.conn.lock().unwrap();
+        let names = ("Elizabeth", "Lizzy");
+        store::save_name_link(&mut conn, "b", names, verdict, &link, "c1").unwrap()
+    };
+    assert!(save("different"));
+    assert!(!save("unsure") && !save("same"));
+    assert!(settle(&db, "1. same").await.1.is_empty());
+    assert!(joined(&db, 3).is_empty());
+}
+
+#[tokio::test]
+async fn an_index_made_anew_keeps_apart_two_who_were_found_to_be_different() {
+    let called = |chunk, quote| ("same_person", "Darcy", "Wickham", chunk, quote);
+    let forget = |db: &Db| {
+        let conn = db.conn.lock().unwrap();
+        conn.execute("DELETE FROM book_name_links", []).unwrap();
+    };
+    // Alike, and a passage that calls them one person.
+    let lizzy = (
+        "same_person",
+        "Elizabeth",
+        "Lizzy",
+        3,
+        "whom her father called Lizzy",
+    );
+    let (_dir, db) = library(&[ELIZABETH, LIZZY, lizzy]);
+    assert_eq!(settle(&db, "1. different").await.1.len(), 1);
+    forget(&db);
+    assert!(settle(&db, "1. same").await.1.is_empty());
+    assert!(joined(&db, 3).is_empty());
+
+    // Not alike, by the later of two passages.
+    let later = called(3, "the man named Provis");
+    let earlier = called(2, "steward to Darcy, and Wickham");
+    let (_dir, db) = library(&[later]);
+    assert_eq!(settle(&db, "1. different").await.1.len(), 1);
+    {
+        let mut conn = db.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM book_relation_passages WHERE passage_key = 'c2'",
+            [],
+        )
+        .unwrap();
+        let passage = Passage {
+            key: "c2",
+            first_chunk_id: "c2",
+            last_chunk_id: "c2",
+        };
+        let result = PassageResult::Done {
+            relations: &[new_row(earlier.0, earlier.1, earlier.2, "x", 2, earlier.4)],
+            model: "m",
+            prompt_version: 1,
+        };
+        assert!(save_passage(&mut conn, "b", &passage, &result).unwrap());
+    }
+    forget(&db);
+    assert!(settle(&db, "1. same").await.1.is_empty());
+    assert!(joined(&db, 3).is_empty());
+}
+
+#[tokio::test]
+async fn two_found_to_be_different_stay_so_when_other_sentences_show_them_first() {
+    let (_dir, db) = library(&[ELIZABETH, LIZZY]);
+    let run = |sql: &str| db.conn.lock().unwrap().execute_batch(sql).unwrap();
+    assert_eq!(settle(&db, "1. different").await.1.len(), 1);
+    run("DELETE FROM book_name_links; UPDATE book_chunks SET text = 'Elizabeth sat. ' || text WHERE id = 'c0'");
+    assert!(settle(&db, "1. same").await.1.is_empty());
+    assert!(joined(&db, 3).is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_request_leaves_the_pairs_for_later() {
+    let (_dir, db) = library(&[ELIZABETH, LIZZY]);
+    let outcome = settle_names(&db, "b", |_| async {
+        Err(AppError::Other("AI_NETWORK".to_string()))
+    })
+    .await
+    .unwrap();
+    assert!(!outcome.wrote && outcome.failure.is_some());
+    assert_eq!(settle(&db, "1. same").await.1.len(), 1);
 }
 
 #[test]

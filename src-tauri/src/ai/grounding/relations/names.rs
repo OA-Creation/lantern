@@ -8,16 +8,28 @@
 //! knows the book would give a disguise away.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::ops::Range;
 
 use rusqlite::{params, Connection};
 
-use super::checks::SAME_PERSON;
+use super::checks::{MAX_OUTPUT_TOKENS, SAME_PERSON};
+use super::collect::{turn, Outcome};
 use super::store::{self, name_at, Evidence, NameLink, ReadUpTo, Relation};
-use crate::ai::grounding::segment::is_cjk;
+use crate::ai::grounding::{paid, segment::is_cjk};
+use crate::ai::router;
 use crate::commands::ai::ChatMessage;
-use crate::error::AppResult;
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
 
+/// Each pair brings a chunk of the book with it.
+const PAIRS_PER_REQUEST: usize = 8;
+/// Off until a model can be trusted with it: tried on Haiku with 103 pairs from
+/// five books, it joined 3 of the 21 that are two people, two of them because
+/// the book calls both by the plain name.
+pub(super) const ASK: bool = false;
+/// How many places one run asks about the same two names by.
+const PLACES_PER_RUN: usize = 3;
 /// Characters of a sentence shown on either side of the name.
 const SHOWN_CHARS: usize = 160;
 
@@ -45,8 +57,10 @@ struct Pair {
     /// The shorter name and its first sentence, where that comes before.
     earlier: Option<(String, String)>,
     evidence: Evidence,
-    /// The chunk that has to be read before the two may be joined.
+    /// The chunk that has to be read before the two may be joined, and which
+    /// one of the book it is.
     known_after: String,
+    known_at: i64,
 }
 
 struct Text {
@@ -311,6 +325,7 @@ fn by_shared_chunk(book: &[Text], names: (&str, &str), all: &[&str]) -> Option<P
             bytes: sentence(&chunk.text, at..at + name.len()),
         },
         known_after: chunk.id.clone(),
+        known_at: chunk.chunk_index,
     })
 }
 
@@ -331,6 +346,7 @@ fn by_passage(book: &[Text], names: (&str, &str), row: &Relation) -> Option<Pair
             bytes: at..at + row.quote.len(),
         },
         known_after: known.id.clone(),
+        known_at: known.chunk_index,
     })
 }
 
@@ -358,6 +374,201 @@ fn messages(pairs: &[&Pair]) -> Vec<ChatMessage> {
         message("system", PROMPT.to_string()),
         message("user", lines.join("\n\n")),
     ]
+}
+
+/// The verdict on each pair, `None` where the answer has none that is clear.
+/// The word has to stand alone: "same family name", "different? No, same". Any
+/// other line after the first verdict may take one back, and so may a number
+/// nobody asked about: then nothing counts.
+fn read_verdicts(answer: &str, names: &[(&str, &str)]) -> Vec<Option<&'static str>> {
+    let count = names.len();
+    let mut verdicts: Vec<BTreeSet<&'static str>> = vec![BTreeSet::new(); count];
+    let mut begun = false;
+    for line in answer.lines() {
+        let words: Vec<&str> = line
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let Some(number) = words.first() else {
+            continue;
+        };
+        let Ok(number) = number.parse::<usize>() else {
+            if begun {
+                return vec![None; count];
+            }
+            continue;
+        };
+        begun = true;
+        let index = number.wrapping_sub(1);
+        let Some(slot) = verdicts.get_mut(index) else {
+            return vec![None; count];
+        };
+        // Models like to repeat the names: "1. Darcy / Mr. Darcy: same".
+        let (a, b) = names[index];
+        let again = line.replacen(&format!("{a} / {b}"), "", 1);
+        let words: Vec<&str> = again
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .skip(1)
+            .collect();
+        let plain = !again.contains(['?', '？']) && words.len() == 1;
+        let word = plain.then(|| words[0].to_lowercase());
+        slot.insert(match word.as_deref() {
+            Some("same") => "same",
+            Some("different") => "different",
+            _ => "unsure",
+        });
+    }
+    verdicts
+        .into_iter()
+        .map(|said| said.first().copied().filter(|_| said.len() == 1))
+        .collect()
+}
+
+/// Settle the names nobody has settled yet.
+pub(super) async fn settle_names<F, Fut>(db: &Db, book_id: &str, ask: F) -> AppResult<Outcome>
+where
+    F: Fn(Vec<ChatMessage>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    let turn = turn(db, book_id, "names");
+    let _turn = turn.lock().await;
+    let mut outcome = Outcome::default();
+    // What is unsure by one place is asked about by the next.
+    for _ in 0..PLACES_PER_RUN {
+        let asked = ask_once(db, book_id, &ask, &mut outcome).await?;
+        if asked == 0 || outcome.failure.is_some() {
+            break;
+        }
+    }
+    Ok(outcome)
+}
+
+/// Ask about each open pair by one place. How many pairs that were.
+async fn ask_once<F, Fut>(
+    db: &Db,
+    book_id: &str,
+    ask: &F,
+    outcome: &mut Outcome,
+) -> AppResult<usize>
+where
+    F: Fn(Vec<ChatMessage>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    let model = paid::background_model(db).unwrap_or_default();
+    let open = open_pairs(&db.reader(), book_id)?;
+    // Kept pair by pair, since the next request has other pairs in it.
+    let key = |pair: &Pair| {
+        let alone = messages(std::slice::from_ref(&pair));
+        paid::input_sha256(&alone, Some(MAX_OUTPUT_TOKENS))
+    };
+    // "different" is kept by the names too: which sentences show a name first
+    // may change with the names on file, and it stands whatever they are.
+    let by_names = |(a, b): &(String, String)| {
+        let content = format!("{a}\n{b}");
+        let role = "names".to_string();
+        paid::input_sha256(&[ChatMessage { role, content }], None)
+    };
+    let mut save = |pair: &Pair, verdict: &str, is_new: bool| -> AppResult<()> {
+        let mut keys = Vec::new();
+        if is_new {
+            keys.push(key(pair));
+            keys.extend((verdict == "different").then(|| by_names(&pair.names)));
+        }
+        let mut conn = db
+            .conn
+            .lock()
+            .map_err(|error| AppError::Other(error.to_string()))?;
+        let tx = conn.transaction()?;
+        for input_sha256 in keys {
+            let key = paid::Key {
+                kind: paid::Kind::PersonNames,
+                input_sha256,
+                model: model.clone(),
+            };
+            paid::store_for_book(&tx, book_id, &key, verdict)?;
+        }
+        tx.commit()?;
+        let names = (&*pair.names.0, &*pair.names.1);
+        outcome.wrote |= store::save_name_link(
+            &mut conn,
+            book_id,
+            names,
+            verdict,
+            &pair.evidence,
+            &pair.known_after,
+        )?;
+        Ok(())
+    };
+
+    let mut to_ask = Vec::new();
+    let kind = paid::Kind::PersonNames;
+    for places in &open {
+        if paid::asked(&db.reader(), book_id, kind, &by_names(&places[0].names))?.is_some() {
+            save(&places[0], "different", false)?;
+            continue;
+        }
+        let mut on_file = Vec::new();
+        for pair in places {
+            let asked = paid::asked(&db.reader(), book_id, kind, &key(pair))?;
+            on_file.push((pair, asked.map(|asked| asked.output)));
+        }
+        // An index made anew has lost the links, not the answers: one that
+        // settled the two, by whichever place, settles them again.
+        let find = |wanted: Option<&str>| {
+            let mut on_file = on_file.iter();
+            on_file.find(|(_, verdict)| verdict.as_deref() == wanted)
+        };
+        if let Some((pair, _)) = find(Some("same")) {
+            save(pair, "same", false)?;
+        } else if let Some((pair, _)) = find(None) {
+            to_ask.push(*pair);
+        }
+    }
+    // In the order of the book, so that a request doesn't show sentences from
+    // chapters far apart.
+    let place = |pair: &&Pair| pair.known_at;
+    to_ask.sort_by_key(place);
+    let asked = to_ask.len();
+    let mut requests: Vec<Vec<&Pair>> = to_ask
+        .chunks(PAIRS_PER_REQUEST)
+        .map(<[&Pair]>::to_vec)
+        .collect();
+    requests.reverse();
+    let mut error = None;
+    while let Some(mut some) = requests.pop() {
+        if !store::is_current(&db.reader(), book_id, &some[0].evidence.chunk_id)? {
+            error = Some(AppError::Other("AI_INDEX_NOT_READY".to_string()));
+            break;
+        }
+        let verdicts = match ask(messages(&some)).await {
+            Ok(answer) => {
+                let names: Vec<_> = some
+                    .iter()
+                    .map(|pair| (&*pair.names.0, &*pair.names.1))
+                    .collect();
+                read_verdicts(&answer, &names)
+            }
+            // One pair can have a whole request refused.
+            Err(error) if router::is_about_this_answer(&error) => vec![None; some.len()],
+            Err(other) => {
+                error = Some(other);
+                break;
+            }
+        };
+        if some.len() > 1 && verdicts.iter().all(Option::is_none) {
+            let rest = some.split_off(some.len() / 2);
+            requests.extend([rest, some]);
+            continue;
+        }
+        for (pair, verdict) in some.into_iter().zip(verdicts) {
+            // No clear answer is an answer: they stay two.
+            save(pair, verdict.unwrap_or("unsure"), true)?;
+        }
+    }
+    outcome.stopped = error.is_some();
+    outcome.failure = error;
+    Ok(asked)
 }
 
 /// The names of each person who goes by more than one, from what the reader
