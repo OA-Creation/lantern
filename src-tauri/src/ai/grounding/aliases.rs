@@ -878,13 +878,58 @@ fn gap_is_plain_space(chars: &[char], from: usize, to: usize) -> bool {
     from <= to && chars[from..to].iter().all(|&character| character == ' ')
 }
 
+/// Abbreviations that carry their full stop inside a name.
+const NAME_ABBREVIATIONS: &[&str] = &[
+    "mr", "mrs", "ms", "messrs", "mme", "mlle", "dr", "prof", "rev", "hon", "st", "sr", "jr",
+    "esq", "capt", "col", "gen", "lt", "maj", "sgt", "cpl", "adm", "gov", "sen",
+];
+
+/// Whether the token's full stop closes a sentence ("Lizzy.") rather than an
+/// abbreviation or an initial ("Mr.", "J."). A closing single quote may follow
+/// it, and an ellipsis always closes.
+fn ends_sentence(token: &str) -> bool {
+    let token = token.trim_end_matches('\'');
+    if token.ends_with("..") {
+        return true;
+    }
+    token.strip_suffix('.').is_some_and(|word| {
+        word.chars().count() > 1
+            && !word.contains('.')
+            && !NAME_ABBREVIATIONS.contains(&word.to_lowercase().as_str())
+    })
+}
+
+/// Words a sentence or a letter opens with, and "I". Hardly ever in a name,
+/// and those that often are one (Will, May, Grace, Miss) stay out.
+const NEVER_IN_NAME: &[&str] = &[
+    "i", "he", "she", "it", "we", "you", "they", "his", "her", "its", "my", "your", "our", "their",
+    "this", "that", "these", "those", "a", "the", "and", "but", "or", "nor", "so", "yet", "for",
+    "if", "as", "at", "by", "in", "of", "on", "to", "from", "with", "without", "upon", "after",
+    "before", "when", "while", "where", "what", "who", "whom", "whose", "why", "how", "which",
+    "because", "though", "although", "since", "until", "unless", "then", "there", "here", "now",
+    "not", "no", "yes", "oh", "ah", "is", "was", "are", "were", "did", "does", "had", "has",
+    "have", "can", "could", "would", "should", "shall", "must", "might", "let", "dear", "dearest",
+    "poor",
+];
+
+fn can_be_in_name(token: &str) -> bool {
+    // "It's" is "it" here and "Don't" is no name, but "O'Brien" stays whole.
+    let word = match token.split_once('\'') {
+        Some((_, "t")) => return false,
+        Some((word, rest)) if !starts_uppercase(rest) => word,
+        _ => token,
+    };
+    starts_uppercase(token) && !NEVER_IN_NAME.contains(&word.to_lowercase().as_str())
+}
+
 /// Grows the token span `[left, right)` outward across `tokens` for as long
 /// as the next token is capitalized, or is a `NAME_CONNECTORS` word
 /// immediately followed (on that same side) by a capitalized token — "van"
 /// alone at the edge of a run is never included on its own, only "van
 /// Beethoven" together, so a stray lowercase preposition can never dangle
 /// off the end of an extracted name. Only ever grows outward from the
-/// caller's own `[left, right)`; never shrinks it.
+/// caller's own `[left, right)`; never shrinks it. A sentence end or a word
+/// that is only capitalized for opening a sentence ("But Lizzy") stops it.
 fn expand_name_run(
     tokens: &[NameToken],
     chars: &[char],
@@ -893,9 +938,10 @@ fn expand_name_run(
 ) -> (usize, usize) {
     while right < tokens.len()
         && gap_is_plain_space(chars, tokens[right - 1].end, tokens[right].start)
+        && !ends_sentence(&tokens[right - 1].text)
     {
         let token = &tokens[right];
-        if starts_uppercase(&token.text) {
+        if can_be_in_name(&token.text) {
             right += 1;
         } else if is_connector(&token.text)
             && right + 1 < tokens.len()
@@ -907,9 +953,12 @@ fn expand_name_run(
             break;
         }
     }
-    while left > 0 && gap_is_plain_space(chars, tokens[left - 1].end, tokens[left].start) {
+    while left > 0
+        && gap_is_plain_space(chars, tokens[left - 1].end, tokens[left].start)
+        && !ends_sentence(&tokens[left - 1].text)
+    {
         let token = &tokens[left - 1];
-        if starts_uppercase(&token.text) {
+        if can_be_in_name(&token.text) {
             left -= 1;
         } else if left >= 2
             && is_connector(&token.text)
@@ -977,7 +1026,8 @@ fn name_runs_for_alias(conn: &Connection, book_id: &str, alias: &str) -> AppResu
             // trimmed once at the very end, on the assembled string, so it
             // strips a genuinely trailing sentence period without touching
             // an internal one like "Mr."'s.
-            let run = run.trim_end_matches('.').to_string();
+            // A closing single quote after it goes too.
+            let run = run.trim_end_matches(['.', '\'']).to_string();
             if !run.is_empty() && !runs.contains(&run) {
                 runs.push(run);
             }
@@ -3290,6 +3340,63 @@ mod tests {
     }
 
     // --- build pass: change C (recovering a person the model missed) -------
+
+    #[test]
+    fn a_name_run_stops_at_a_sentence_end_and_at_words_no_name_holds() {
+        let run_at = |text: &str, alias: &str| {
+            let chars: Vec<char> = text.chars().collect();
+            let tokens = name_tokens(&chars);
+            let words: Vec<String> = alias.split_whitespace().map(str::to_lowercase).collect();
+            let start = find_token_span(&tokens, &words, 0).unwrap();
+            let (left, right) = expand_name_run(&tokens, &chars, start, start + words.len());
+            chars[tokens[left].start..tokens[right - 1].end]
+                .iter()
+                .collect::<String>()
+        };
+        assert_eq!(
+            run_at("It was for Lizzy. Mr. Bingley had gone.", "Bingley"),
+            "Mr. Bingley"
+        );
+        assert_eq!(
+            run_at("With Mr. Bingley I have no quarrel.", "Bingley"),
+            "Mr. Bingley"
+        );
+        for opening in ["But", "Dear", "To", "Of", "When"] {
+            assert_eq!(
+                run_at(&format!("{opening} Lizzy stayed."), "Lizzy"),
+                "Lizzy"
+            );
+        }
+        assert_eq!(
+            run_at("'It was for Lizzy.' Mr. Bingley had gone.", "Bingley"),
+            "Mr. Bingley"
+        );
+        assert_eq!(
+            run_at("It was for Lizzy... Mr. Bingley had gone.", "Bingley"),
+            "Mr. Bingley"
+        );
+        assert_eq!(
+            run_at("With Mr. Bingley I'll have no quarrel.", "Bingley"),
+            "Mr. Bingley"
+        );
+        for opening in ["It's", "That's", "I'm", "He's", "Don't"] {
+            assert_eq!(run_at(&format!("{opening} Lizzy."), "Lizzy."), "Lizzy.");
+        }
+        assert_eq!(run_at("Then Kate O'Brien spoke.", "Kate"), "Kate O'Brien");
+        assert_eq!(
+            run_at("Then Fitzwilliam D'Arcy spoke.", "Fitzwilliam"),
+            "Fitzwilliam D'Arcy"
+        );
+        assert_eq!(run_at("Then J. R. Bennet spoke.", "Bennet"), "J. R. Bennet");
+        assert_eq!(
+            run_at("Poor Miss Jane Bennet spoke.", "Bennet"),
+            "Miss Jane Bennet"
+        );
+        assert_eq!(
+            run_at("We met Dr. Will Grey at St. James.", "Grey"),
+            "Dr. Will Grey"
+        );
+    }
 
     #[test]
     fn an_alias_shared_by_two_full_names_gains_a_second_canonical() {
