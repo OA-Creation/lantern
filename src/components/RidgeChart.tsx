@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import type { RidgeBar } from "./book-open-card-view";
+import { fitRidgeBars, type RidgeBar } from "./book-open-card-view";
 
 /**
  * The bar-only half of the Book Open Card's "which chapter is hardest" block
@@ -33,7 +33,7 @@ export default function RidgeChart({
   return (
     <div className={className}>
       <div className="flex h-12 items-stretch gap-[2px]" role="img" aria-hidden="true">
-        {bars.map((bar) => (
+        {fitRidgeBars(bars).map((bar) => (
           <div
             key={bar.sectionOrder}
             className="relative flex h-full min-w-[2px] flex-1 flex-col justify-end"

@@ -49,6 +49,7 @@ import { modelNoticeFor } from "../../utils/modelCheck";
 import { rechargePageKey, rechargeUrlFor } from "../../utils/aiFailure";
 import { useRetryOnReturn } from "../../hooks/useRetryOnReturn";
 import { cleanText } from "../../utils/cleanInput";
+import { announceAiConfigChange } from "../onboarding/ai-configured";
 import AutoAnalysisIntro from "../onboarding/AutoAnalysisIntro";
 import BackgroundStartCard from "./BackgroundStartCard";
 import { AUTO_ANALYSIS_INTRO_KEY, shouldIntroduceAutoAnalysis } from "../onboarding/onboarding-state";
@@ -386,6 +387,13 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     onDirtyChange?.(dirtyIds.size > 0);
   }, [dirtyIds, onDirtyChange]);
 
+  // The library banner and the reading rows ask again on this. Not while a
+  // save is running: a toggle shows its new state before the write is done.
+  useEffect(() => {
+    if (loading || busyId !== null) return;
+    announceAiConfigChange();
+  }, [busyId, credentials, loading, savedProfiles]);
+
   // A request that hit an unsupported level clears it server-side and may have
   // just learned the real ones, so pull both back in.
   useEffect(() => {
@@ -493,6 +501,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       reasoningEffortAllFeatures: profile.reasoning_effort_all_features,
       keepAlive: profile.keep_alive?.trim() || null,
     });
+    announceAiConfigChange();
     const nextSavedProfiles = updateOne(savedProfilesRef.current, saved.id, saved);
     savedProfilesRef.current = nextSavedProfiles;
     // A debounced save may resolve after the user has resumed typing. Only
@@ -763,6 +772,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setError(null);
     try {
       await invoke("ai_set_service_key", { profileIds: ids, value });
+      announceAiConfigChange();
       const refreshed = await Promise.all(ids.map((id) => refreshCredentials(id)));
       const [first] = refreshed;
       const nextCredentials = { ...credentialsRef.current };
@@ -822,6 +832,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     try {
       // Also clears every job that was pointed at one of its models.
       await invoke("ai_delete_service", { profileIds: ids });
+      announceAiConfigChange();
       forgetProfiles(ids);
       closeServicePage();
       await refreshSettings();
@@ -840,6 +851,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setError(null);
     try {
       await invoke("ai_delete_profile", { id });
+      announceAiConfigChange();
       forgetProfiles([id]);
       // A choice left pointing at a deleted model goes back to its default.
       for (const key of PROFILE_CHOICE_KEYS) {
@@ -877,6 +889,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       );
       if (Object.keys(moved).length > 0) await saveSettings(moved);
       await invoke("ai_delete_profile", { id: profile.id });
+      announceAiConfigChange();
       forgetProfiles([profile.id]);
       showSavedToast(t("settings.ai.modelCheck.switched", { model: twin.model }));
     } catch (nextError) {
@@ -896,6 +909,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       await enqueueByKey(`ai-profile:${id}`, () =>
         invoke("ai_set_profile_enabled", { id, enabled }),
       );
+      announceAiConfigChange();
       if (enabled) await autoAssignRoles(profilesRef.current, credentialsRef.current);
     } catch (nextError) {
       replaceProfiles(updateOne(profilesRef.current, id, { enabled: previous }));
@@ -1071,7 +1085,9 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setOauthLoading(true);
     setError(null);
     try {
-      setOauthStatus(await invoke<OAuthStatus>("openai_oauth_login"));
+      const status = await invoke<OAuthStatus>("openai_oauth_login");
+      announceAiConfigChange();
+      setOauthStatus(status);
       markHealthStale(profilesRef.current.filter((profile) => profile.auth_mode === "oauth").map((profile) => profile.id));
       showSavedToast(t("settings.ai.oauthSuccess"));
     } catch (nextError) {
@@ -1086,6 +1102,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
     setError(null);
     try {
       await invoke("openai_oauth_logout");
+      announceAiConfigChange();
       setOauthStatus({ connected: false, account_id: null });
       markHealthStale(profilesRef.current.filter((profile) => profile.auth_mode === "oauth").map((profile) => profile.id));
     } catch (nextError) {

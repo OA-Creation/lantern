@@ -269,6 +269,20 @@ export function classifyRidge(
   return { kind: "peak", bars, peakSectionOrder: peak.sectionOrder, peakTitle: peak.chapterTitle };
 }
 
+/** Most bars the card has room for: at 2px each plus a 2px gap, more run off its edge. */
+export const MAX_RIDGE_BARS = 72;
+
+/** Merges neighbours so a long book still fits. The hardest section of each
+ *  group stands for it, so the peak never disappears. */
+export function fitRidgeBars(bars: readonly RidgeBar[], max = MAX_RIDGE_BARS): RidgeBar[] {
+  if (bars.length <= max) return [...bars];
+  return Array.from({ length: max }, (_, index) =>
+    bars
+      .slice(Math.floor((index * bars.length) / max), Math.floor(((index + 1) * bars.length) / max))
+      .reduce((best, bar) => (bar.heightPercent > best.heightPercent ? bar : best)),
+  );
+}
+
 export function estimateRemainingWords(totalTokens: number, progress: number): number {
   const clamped = Math.min(Math.max(progress, 0), 1);
   return Math.max(0, Math.round(totalTokens * (1 - clamped)));

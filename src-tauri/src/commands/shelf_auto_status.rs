@@ -508,8 +508,8 @@ fn is_false(value: &bool) -> bool {
 pub struct ShelfAutoStatus {
     pub book_id: String,
     /// The book as a whole: running if anything is, else stopped if anything
-    /// stopped, else done if everything is done or skipped, else waiting, for
-    /// its turn or for the next try.
+    /// stopped, else waiting for the next try if anything is (that line has the
+    /// reason and the button), else waiting its turn, else done.
     pub state: AutoState,
     pub items: Vec<AutoItem>,
     /// True when the book was explicitly prepared via 「整理整本书」.
@@ -730,10 +730,10 @@ fn book_status(
         AutoState::Running
     } else if any(AutoState::Failed) {
         AutoState::Failed
-    } else if any(AutoState::Queued) {
-        AutoState::Queued
     } else if any(AutoState::Retrying) {
         AutoState::Retrying
+    } else if any(AutoState::Queued) {
+        AutoState::Queued
     } else {
         AutoState::Done
     };

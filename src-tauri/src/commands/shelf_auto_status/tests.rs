@@ -392,6 +392,19 @@ fn a_waiting_job_reads_as_retrying_and_a_skipped_one_leaves_the_book_ready() {
 }
 
 #[test]
+fn a_job_waiting_to_retry_shows_over_the_ones_queued_behind_it() {
+    let (_dir, db) = test_db();
+    choose_background(&db);
+    insert_book(&db, "book");
+    let mut entry = Entry::default();
+    settle(&mut entry, context::JOB_ID, &pass(false, "interrupted"), 0);
+    follow(&db, "book", entry);
+    let list = statuses(&db);
+    assert!(list[0].items.iter().any(|item| item.state == AutoState::Queued));
+    assert_eq!(list[0].state, AutoState::Retrying);
+}
+
+#[test]
 fn only_a_job_the_book_still_gets_sets_a_timer_and_never_a_due_one() {
     let (_dir, db) = test_db();
     insert_book(&db, "book");
