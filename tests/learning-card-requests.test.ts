@@ -215,6 +215,20 @@ test("a split card counts once in its model's record", () => {
   assert.deepEqual(answersByModel([{ by, lost: true }, { by, lost: false }]), [{ by, lost: true }]);
 });
 
+test("a module the model wrote past is no longer waited for, until it is asked for again", async () => {
+  const ids = WORD_IDS.slice(0, 4);
+  const seen: LearningModuleId[][] = [];
+  const { transport } = backend(({ ids: asked, requestId }, stream) => {
+    if (requestId !== "r0") return whole(asked);
+    // The second is left out on the way to the third; the fourth never comes.
+    stream(`{"modules":{"${ids[0]}":{"summary":"a"},`);
+    stream(`"${ids[2]}":{"summary":"c"}`);
+    return { ...whole([ids[0], ids[2]]), complete: false, missing: [ids[3]] };
+  });
+  await askCard(transport, asking(ids, { onWaiting: (waiting) => seen.push(waiting) }));
+  assert.deepEqual(seen, [ids, ids.slice(1), [ids[3]], [], [ids[3]], []]);
+});
+
 test("every part's text stays with its own part: one, two or three requests, and a retry of the lost ones", async () => {
   const all = [...WORD_IDS, ...customIds(8)];
   const own = (modules: Record<string, { summary?: string }>, ids: LearningModuleId[]) => {

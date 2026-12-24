@@ -21,7 +21,7 @@ import {
   getResponsiveLearningCardWidth,
 } from "./config";
 import LearningCardActions from "./LearningCardActions";
-import LearningCardModules from "./LearningCardModules";
+import LearningCardModules, { type CardWriting } from "./LearningCardModules";
 import LearningCardNotes from "./LearningCardNotes";
 import PronounceButton from "../speech/PronounceButton";
 import { receiptParts, type LearningCardReceipt } from "./receipt";
@@ -43,6 +43,8 @@ interface LearningCardViewProps {
   availableWidth?: number;
   maxHeight?: string | number;
   loading?: boolean;
+  /** Which modules are still being written; the reader's card only. */
+  writing?: CardWriting;
   /** The model is reasoning and has not started its answer yet. */
   thinking?: boolean;
   /** What the model has thought so far, streamed as it arrives. */
@@ -129,6 +131,7 @@ export default function LearningCardView({
   availableWidth,
   maxHeight = "75dvh",
   loading = false,
+  writing,
   thinking = false,
   reasoning = "",
   error = null,
@@ -387,6 +390,8 @@ export default function LearningCardView({
                 kind={result.kind}
                 content={result.modules}
                 loading={loading}
+                writing={writing}
+                name={result.sourceText}
                 highlightedModuleId={highlightedModuleId}
                 animateChanges={animateModuleChanges}
               />
