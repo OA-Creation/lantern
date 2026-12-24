@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import {
   ANCHOR_GAP,
   EDGE_MARGIN,
+  MIN_CLEAR_HEIGHT,
   clampInto,
   placeAnchored,
   pointBox,
@@ -138,6 +139,42 @@ describe("placeAnchored", () => {
   it("a point anchor works the same as a box", () => {
     const placed = placeAnchored({ anchor: pointBox(300, 200), size: CARD, bounds: safeBounds(VIEWPORT), gap: 0 });
     assert.deepEqual(placed, { side: "below", left: 300, top: 200 });
+  });
+});
+
+describe("keepClear", () => {
+  const small = safeBounds({ width: 375, height: 667 }, { top: 20, right: 0, bottom: 0, left: 0 });
+  const tall = { width: 300, height: 480 };
+  const place = (top: number, bounds = small, size = tall) =>
+    placeAnchored({ anchor: word(100, top), size, bounds, side: "right", keepClear: true });
+
+  it("cuts a card that fits on no side to the roomier one, leaving the word in view", () => {
+    const high = place(200);
+    assert.equal(high.side, "below");
+    assert.equal(high.top, 220 + ANCHOR_GAP);
+    assert.equal(high.top + high.maxHeight!, small.bottom);
+
+    const low = place(450);
+    assert.equal(low.side, "above");
+    assert.equal(low.top, small.top);
+    assert.equal(low.top + low.maxHeight!, 450 - ANCHOR_GAP);
+  });
+
+  it("leaves a card that fits alone", () => {
+    assert.equal(place(100, small, CARD).maxHeight, undefined);
+  });
+
+  it("covers the word when neither side leaves a readable card", () => {
+    const landscape = safeBounds({ width: 400, height: 375 });
+    const placed = place(170, landscape);
+    assert.ok(170 - ANCHOR_GAP - landscape.top < MIN_CLEAR_HEIGHT);
+    assert.equal(placed.maxHeight, undefined);
+    assert.equal(placed.top, landscape.top);
+  });
+
+  it("is only for the cards that ask for it", () => {
+    const placed = placeAnchored({ anchor: word(100, 200), size: tall, bounds: small });
+    assert.equal(placed.maxHeight, undefined);
   });
 });
 

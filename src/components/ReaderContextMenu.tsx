@@ -564,11 +564,11 @@ export default function ReaderContextMenu({
       ref={menuRef}
       role="menu"
       aria-label={text}
-      className={`motion-pop surface-menu fixed flex flex-col z-(--layer-popover) max-h-[calc(100dvh-var(--spacing-safe-top)-var(--spacing-safe-bottom)-16px)] max-w-[calc(100vw-16px)] overflow-y-auto ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
+      className={`motion-pop surface-menu group/menu fixed flex flex-col z-(--layer-popover) max-h-[calc(100dvh-var(--spacing-safe-top)-var(--spacing-safe-bottom)-16px)] max-w-[calc(100vw-16px)] overflow-y-auto ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
       style={{ left: anchorRect.right, top: anchorRect.bottom + 8 }}
     >
       {/* Cut short on a small phone, the card scrolls what the word means and keeps its buttons in reach. */}
-      <div className={showDictionary || gloss ? "min-h-24 shrink overflow-y-auto" : "hidden"}>
+      <div className={showDictionary || gloss ? "shrink overflow-y-auto group-data-[cut]/menu:min-h-24" : "hidden"}>
       {showDictionary ? (
         <DictionaryCard
           word={text}
@@ -654,7 +654,7 @@ export default function ReaderContextMenu({
         )
       ) : null}
       </div>
-      <div className="shrink-0">
+      <div className={showDictionary || gloss ? "shrink-0 border-border-light group-data-[cut]/menu:border-t group-data-[cut]/menu:pt-1" : "shrink-0"}>
       {layout ? (
         <>
           {layout.lead ? renderRow(layout.lead, { isDefault: true }) : null}

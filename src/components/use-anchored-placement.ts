@@ -11,7 +11,10 @@ export interface AnchoredPlacementOptions {
   within?: RectLike | null;
   /** Point the entry animation's transform origin at the anchor. */
   growFromAnchor?: boolean;
-  /** Cut the card's height rather than cover the anchor. It has to scroll inside. */
+  /**
+   * Cut the card's height rather than cover the anchor. It has to scroll inside,
+   * and carries `data-cut` while it is shorter than what it holds.
+   */
   keepClear?: boolean;
 }
 
@@ -49,17 +52,25 @@ export function useAnchoredPlacement(
       : { left: wLeft, top: wTop, right: wRight, bottom: wBottom };
     const place = () => {
       // Measured at its full height, or a card once cut could never grow back.
-      if (keepClear) element.style.maxHeight = "";
+      if (keepClear) {
+        element.style.maxHeight = "";
+        element.removeAttribute("data-cut");
+      }
+      const bounds = readFloatingBounds(withinBox);
+      const height = element.offsetHeight;
       const { left, top, maxHeight } = placeAnchored({
         anchor: anchorBox,
-        size: { width: element.offsetWidth, height: element.offsetHeight },
-        bounds: readFloatingBounds(withinBox),
+        size: { width: element.offsetWidth, height },
+        bounds,
         side,
         align,
         gap,
         keepClear,
       });
       if (maxHeight !== undefined) element.style.maxHeight = `${maxHeight}px`;
+      if (keepClear && (maxHeight !== undefined || height + 1 > bounds.bottom - bounds.top)) {
+        element.setAttribute("data-cut", "");
+      }
       element.style.left = `${left}px`;
       element.style.top = `${top}px`;
       if (growFromAnchor) {
