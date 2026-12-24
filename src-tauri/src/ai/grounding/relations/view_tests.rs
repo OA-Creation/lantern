@@ -386,6 +386,8 @@ fn people_who_only_look_alike_stay_apart() {
         ("o5", "真人", "張真人"),
         ("o6", "押司", "宋押司"),
         ("o7", "经理", "王经理"),
+        ("o8", "老板", "王老板"),
+        ("o9", "上校", "雷上校"),
         // No family name before it.
         ("r5", "魔王", "混世魔王"),
         ("r6", "葛朗", "老葛朗"),
@@ -408,5 +410,5 @@ fn people_who_only_look_alike_stay_apart() {
     relate(&db, "s", 1, "stated", ("李逵", "enemy", "張李逵", "仇"));
     let found = after(&db, 1);
     assert!(found.people.iter().all(|person| person.names.len() == 1));
-    assert_eq!(found.people.len(), 35);
+    assert_eq!(found.people.len(), 39);
 }
