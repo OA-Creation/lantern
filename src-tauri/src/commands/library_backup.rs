@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -127,6 +127,8 @@ struct Inner {
     /// When the daily automatic backup last tried, so a failing folder is
     /// retried hourly rather than every minute.
     last_daily_attempt: Mutex<Option<std::time::Instant>>,
+    /// Numbers the status snapshots in the order they were begun.
+    revision: AtomicU64,
 }
 
 #[derive(Clone, Default)]
@@ -134,6 +136,9 @@ pub struct LibraryBackup(Arc<Inner>);
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct LibraryBackupStatus {
+    /// Rises with every snapshot. Command replies and events reach the page
+    /// over separate paths, so the page keeps the highest one it has seen.
+    pub revision: u64,
     pub dir: Option<String>,
     pub online: bool,
     pub auto: bool,
@@ -1046,9 +1051,14 @@ fn now_ms() -> i64 {
 }
 
 fn status_of(db: &Db, state: &LibraryBackup) -> LibraryBackupStatus {
+    // Taken before anything is read, so a snapshot begun after a change always
+    // outranks those begun before it. The last event of a run is begun after
+    // the run has ended and therefore wins over every status of that run.
+    let revision = state.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
     let dir = configured_dir(db);
     let (copied, total) = *state.0.progress.lock().expect("progress mutex");
     LibraryBackupStatus {
+        revision,
         online: dir.as_deref().is_some_and(Path::is_dir),
         dir: dir.map(|path| path.to_string_lossy().into_owned()),
         auto: auto_enabled(db),
@@ -1994,6 +2004,16 @@ mod tests {
         let (fresh, restored) = restore_fresh(backup.path(), &snapshots_in(backup.path())[0]);
         assert_eq!(count(&restored.reader(), "books"), 2);
         assert!(fresh.path().join("books/b.epub").is_file());
+    }
+
+    #[test]
+    fn a_later_status_always_has_a_higher_revision() {
+        let (_library, _backup, db) = setup();
+        let state = LibraryBackup::default();
+        let first = status_of(&db, &state);
+        let second = status_of(&db, &state.clone());
+        assert!(first.revision > 0);
+        assert!(second.revision > first.revision);
     }
 
     #[test]

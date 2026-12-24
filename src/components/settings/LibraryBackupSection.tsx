@@ -10,21 +10,9 @@ import { platform } from "../../services/platform";
 import TransferSection from "./TransferSection";
 import RestoreBackupDialog, { type RestorePreview } from "./RestoreBackupDialog";
 import { restoreErrorKey } from "./restore-backup";
+import { newerBackupStatus, type LibraryBackupStatus } from "./library-backup-status";
 import { SETTINGS_ROW } from "./types";
 import ProgressBar from "../ui/ProgressBar";
-
-export interface LibraryBackupStatus {
-  dir: string | null;
-  online: boolean;
-  auto: boolean;
-  running: boolean;
-  copied: number;
-  total: number;
-  last_at: number | null;
-  books_backed_up: number;
-  books_unavailable: number;
-  error: string | null;
-}
 
 const KNOWN_ERRORS = ["LIBRARY_BACKUP_INSIDE_LIBRARY", "LIBRARY_BACKUP_WRITE_FAILED"];
 
@@ -46,27 +34,34 @@ export default function LibraryBackupSection() {
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoreRowError, setRestoreRowError] = useState<string | null>(null);
 
+  const show = useCallback(
+    (next: LibraryBackupStatus) => setStatus((shown) => newerBackupStatus(shown, next)),
+    [],
+  );
+
   const refresh = useCallback(async () => {
     try {
-      setStatus(await invoke<LibraryBackupStatus>("library_backup_status"));
+      show(await invoke<LibraryBackupStatus>("library_backup_status"));
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [show]);
 
   useEffect(() => {
     void refresh();
-    const unlisten = listen<LibraryBackupStatus>("library-backup-changed", (event) => setStatus(event.payload));
+    const unlisten = listen<LibraryBackupStatus>("library-backup-changed", (event) => show(event.payload));
+    // A run that ended before the listener was in place sent its last event to nobody.
+    void unlisten.then(refresh, () => undefined);
     return () => {
       unlisten.then((fn) => fn());
     };
-  }, [refresh]);
+  }, [refresh, show]);
 
   const act = async (run: () => Promise<LibraryBackupStatus | null | void>) => {
     setActionError(null);
     try {
       const next = await run();
-      if (next) setStatus(next);
+      if (next) show(next);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     }
