@@ -47,6 +47,8 @@ const NARROW_BELOW = 640;
 export const PILL_HEIGHT = 48;
 const EDGE = 8;
 const BUTTON_GAP = 4;
+/** A line shorter than this shows too few dashes or dots to tell them from a whole line. */
+const SHORT_LINE = 24;
 
 export function isNarrow(width: number): boolean {
   return width < NARROW_BELOW;
@@ -59,16 +61,29 @@ export function pillWidth(width: number): number {
 // Column and row of the grid places a narrow panel uses for n people, clockwise from the top.
 const GRID_PLACES = [[1, 0], [2, 0], [2, 1], [2, 2], [1, 2], [0, 2], [0, 1], [0, 0]];
 const GRID_PICKS = [[], [0], [2, 6], [0, 3, 5], [1, 3, 5, 7], [0, 1, 3, 5, 7], [1, 2, 3, 5, 6, 7], [0, 1, 2, 3, 5, 6, 7], [0, 1, 2, 3, 4, 5, 6, 7]];
+/** The same without the two places beside the middle, as far as the others are enough. */
+const SPREAD_PICKS = [[], [0], [0, 4], [0, 3, 5], [1, 3, 5, 7], [0, 1, 3, 5, 7], [0, 1, 3, 4, 5, 7], GRID_PICKS[7], GRID_PICKS[8]];
 
 function places(count: number, { width, height }: GraphSize): Spot[] {
   const centre = { x: width / 2, y: height / 2 };
   const reachX = centre.x - pillWidth(width) / 2 - EDGE;
   const reachY = centre.y - PILL_HEIGHT / 2 - EDGE;
   if (isNarrow(width)) {
-    return GRID_PICKS[count].map((pick) => ({
-      x: centre.x + (GRID_PLACES[pick][0] - 1) * reachX,
-      y: centre.y + (GRID_PLACES[pick][1] - 1) * reachY,
-    }));
+    // On a small phone nothing but a stub of a line fits beside the middle, so names go over and under it.
+    const spread = reachX - pillWidth(width) < SHORT_LINE && reachY >= PILL_HEIGHT + SHORT_LINE;
+    // With 7 or 8 people two stay beside it: one a little up, one a little down, and clear of the lines to the corners.
+    const corner = (reachY * (reachX - pillWidth(width) / 2)) / reachX;
+    const lift = spread ? Math.max(0, corner - PILL_HEIGHT / 2 - EDGE) : 0;
+    // Six fit the same way, which leaves room for a line between any two of them.
+    const beside = (1 - PILL_HEIGHT / Math.max(PILL_HEIGHT, lift)) * Math.hypot(reachX, lift);
+    const picks = spread && !(count === 6 && beside >= SHORT_LINE) ? SPREAD_PICKS : GRID_PICKS;
+    return picks[count].map((pick) => {
+      const [column, row] = GRID_PLACES[pick];
+      return {
+        x: centre.x + (column - 1) * reachX,
+        y: centre.y + (row - 1) * reachY + (row === 1 ? (column - 1) * lift : 0),
+      };
+    });
   }
   return Array.from({ length: count }, (_, index) => {
     const angle = -Math.PI / 2 + ((index + (count % 2 ? 0 : 0.5)) * 2 * Math.PI) / count;

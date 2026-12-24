@@ -76,9 +76,37 @@ test("the first relation of a pair is the one drawn, and a relation with oneself
   assert.deepEqual(layout.between.map((item) => item.relation.id), ["pair"]);
 });
 
+test("on a small phone the lines from the middle are long enough to tell dashes from dots", () => {
+  for (const size of [{ width: 375, height: 453 }, { width: 320, height: 360 }, PHONE]) {
+    // 320 points has no room for a line beside the middle, which only 7 or 8 people need.
+    for (let count = 1; count <= (size.width < 375 ? 6 : 8); count += 1) {
+      const layout = star(count, size);
+      assert.equal(layout.near.length, count);
+      const centre = layout.spots.get("Darcy")!;
+      for (const { person } of layout.near) {
+        const end = layout.spots.get(person.id)!;
+        const [x, y] = [Math.abs(end.x - centre.x), Math.abs(end.y - centre.y)];
+        const hidden = Math.min(pillWidth(size.width) / 2 / x, PILL_HEIGHT / 2 / y);
+        assert.ok((1 - 2 * hidden) * Math.hypot(x, y) >= 24, `${count} people, ${size.width} wide`);
+      }
+    }
+  }
+});
+
+test("on a small phone six people leave room for a line between any two of them", () => {
+  for (const size of [{ width: 375, height: 453 }, PHONE]) {
+    const spots = [...star(6, size).spots.values()];
+    spots.forEach((from, index) => spots.slice(index + 1).forEach((to) => {
+      const [x, y] = [Math.abs(from.x - to.x), Math.abs(from.y - to.y)];
+      const hidden = Math.min(pillWidth(size.width) / 2 / x, PILL_HEIGHT / 2 / y);
+      assert.ok((1 - 2 * hidden) * Math.hypot(x, y) >= 24, `${size.width} wide`);
+    }));
+  }
+});
+
 test("on a phone no line from the middle runs behind another name", () => {
-  for (let count = 1; count <= 8; count += 1) {
-    const layout = star(count, PHONE);
+  for (const size of [PHONE, { width: 375, height: 453 }, { width: 320, height: 208 }, { width: 430, height: 560 }]) for (let count = 1; count <= 8; count += 1) {
+    const layout = star(count, size);
     const centre = layout.spots.get("Darcy")!;
     for (const { person } of layout.near) {
       const end = layout.spots.get(person.id)!;
@@ -87,7 +115,7 @@ test("on a phone no line from the middle runs behind another name", () => {
         for (let step = 0; step <= 40; step += 1) {
           const x = centre.x + ((end.x - centre.x) * step) / 40;
           const y = centre.y + ((end.y - centre.y) * step) / 40;
-          assert.ok(Math.abs(x - spot.x) > pillWidth(390) / 2 || Math.abs(y - spot.y) > PILL_HEIGHT / 2);
+          assert.ok(Math.abs(x - spot.x) > pillWidth(size.width) / 2 || Math.abs(y - spot.y) > PILL_HEIGHT / 2);
         }
       }
     }
