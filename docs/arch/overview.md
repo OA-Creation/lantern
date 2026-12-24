@@ -554,6 +554,8 @@ The 2026-12 performance round ([review](../reviews/archive/performance-architect
 
 `ai_result_cache` (migration 086, local only, never synced) stores grounding sentences, summaries and alias replies under a hash of the full request + output limit + model name. Embeddings that are still valid are parked in `book_chunk_vector_pool` during a re-chunk and moved back by input hash. A forced rebuild of unchanged text makes 0 model calls (test `paid::tests::rebuild::a_forced_rebuild_buys_nothing_twice`). Manual "regenerate" buttons still call the model. The vector index keeps one copy per chunk (`book_chunk_embeddings`, scanned per book).
 
+Relationships between a book's people (migration 105, `src-tauri/src/ai/grounding/relations/`) are local derived data too: four tables that are never synced and are cleared, by trigger, the moment the book's index is given up. Every row carries the position of its quote, read from the indexed text and never from the model, and every read takes how far the reader has got.
+
 ### 12.4 Measuring
 
 `scripts/perf/` holds the probes and the large fixture (300-book shelf, up to 5,000 words, a 256 KB-section book, a 21,000-row synced library). `scripts/perf/run.sh frontend|backend` runs them; `run.sh compare <ref>` builds both sides and alternates them; `budgets.mjs` holds the count limits that CI enforces. See [`scripts/perf/README.md`](../../scripts/perf/README.md). Hard limits only go on counts (commands, Ranges, repaints, rows, bytes); times are recorded, compared before a release, never gated.

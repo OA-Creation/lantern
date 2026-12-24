@@ -254,6 +254,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (102, include_str!("../migrations/102_vocab_clocks.sql")),
     (103, include_str!("../migrations/103_sync_repair.sql")),
     (104, include_str!("../migrations/104_parked_notes.sql")),
+    (105, include_str!("../migrations/105_book_relations.sql")),
 ];
 
 fn register_sqlite_vec() {
@@ -2144,6 +2145,57 @@ mod tests {
             assert_eq!(summary.as_deref(), summary_after, "seeded {seeded:?}");
             assert_eq!(background_after, background_before, "seeded {seeded:?}");
         }
+    }
+
+    /// Migration 105 on a library with an indexed book: nothing already there
+    /// changes. Then the version before it opens the upgraded library, and its
+    /// own statements still work and still clear the rows it knows nothing of.
+    #[test]
+    fn test_migration_105_keeps_the_library_and_lets_the_older_version_open_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        let conn = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&conn, 104).unwrap();
+        conn.execute_batch(
+            "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES ('b1','T','A','books/b1.epub','reading',42,1,1);
+             INSERT INTO book_index_state (book_id, source_sha256, index_version, chunk_count, status, indexed_at)
+                 VALUES ('b1','sha',1,1,'ready',1);
+             INSERT INTO book_chunks (id, book_id, chunk_index, section_index, text, snippet, token_estimate, created_at)
+                 VALUES ('c1','b1',0,0,'body','body',1,1);",
+        )
+        .unwrap();
+        let count = |conn: &Connection, table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        Db::run_migrations_on(&conn).unwrap();
+        for table in ["books", "book_index_state", "book_chunks"] {
+            assert_eq!(count(&conn, table), 1, "{table}");
+        }
+        conn.execute_batch(
+            "INSERT INTO book_relation_passages VALUES ('b1','p',0,0,0,'done');
+             INSERT INTO book_name_links VALUES ('b1','a','b','same','q',0,0,NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let older = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&older, 104).unwrap();
+        older
+            .execute(
+                "UPDATE book_index_state SET status = 'building' WHERE book_id = 'b1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(count(&older, "book_relation_passages"), 0);
+        assert_eq!(count(&older, "book_name_links"), 0);
+        older
+            .execute("DELETE FROM book_index_state WHERE book_id = 'b1'", [])
+            .unwrap();
+        assert_eq!(count(&older, "books"), 1);
     }
 
     /// Migration 086 on a library that still has the vec0 chunk-vector table,
