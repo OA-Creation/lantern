@@ -287,3 +287,9 @@ test("the edge-back reset leaves the Home bar faded while the settings drawer is
   assert.match(edgeBack, /guard let view = box\.view, !isHeldByOpenDrawer\(view\) else \{ continue \}/);
   assert.match(bridge, /isDrawerOpen && drawerFadeViews\.contains/);
 });
+
+test("the Home bar redraws its buttons when the theme changes", () => {
+  const nav = readFileSync("src-tauri/plugins/tauri-plugin-lantern-ios/ios/Sources/NativeNavBarModule.swift", "utf8");
+  const theme = nav.slice(nav.indexOf("func themeDidChange("), nav.indexOf("func overlaySuppressionDidChange("));
+  assert.match(theme, /refreshAppearance\(\)[\s\S]*rebuildAllItems\(\)/);
+});
