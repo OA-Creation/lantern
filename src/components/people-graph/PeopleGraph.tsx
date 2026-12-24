@@ -15,9 +15,10 @@ import {
   type GraphSize,
   type Spot,
 } from "./ego-layout";
-import { LineKinds, PersonCard } from "./graph-parts";
+import { LineKinds, PersonCard, PillName } from "./graph-parts";
 import { DASH, PAGE_KEYS } from "./graph-constants";
 import { useRelationWords } from "./relation-words";
+import { useLetGo } from "./use-let-go";
 
 interface PeopleGraphProps {
   centreId: string;
@@ -81,11 +82,11 @@ function Pill({ person, word, wordFromSelected, label, spot, width, centre, sele
       aria-current={centre || undefined}
       aria-pressed={selected}
       title={person.name}
-      className={`absolute left-0 top-0 flex flex-col items-center justify-center rounded-menu border px-2 ${selected ? "border-accent-text" : centre ? "border-transparent" : "border-border"} ${centre ? "bg-accent-bg" : "bg-bg-surface hover:bg-bg-input"} ${faded ? "text-text-muted" : centre || selected ? "text-accent-text" : "text-text-primary"}`}
+      className={`absolute left-0 top-0 flex flex-col items-center justify-center rounded-menu border px-1 ${selected ? "border-accent-text" : centre ? "border-transparent" : "border-border"} ${centre ? "bg-accent-bg" : "bg-bg-surface hover:bg-bg-input"} ${faded ? "text-text-muted" : centre || selected ? "text-accent-text" : "text-text-primary"}`}
       style={{ width, height: PILL_HEIGHT, transform: transformAt(spot, width) }}
       onClick={onPick}
     >
-      <span className="max-w-full truncate text-body font-semibold">{person.name}</span>
+      <PillName>{person.name}</PillName>
       {word ? <span className={`max-w-full truncate text-caption ${wordFromSelected ? "text-accent-text" : "text-text-muted"}`}>{word}</span> : null}
     </button>
   );
@@ -197,14 +198,11 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
     return () => cancelAnimationFrame(frame);
   }, [layout]);
 
+  useLetGo(selectedId !== null, stage, () => {
+    pills.current.get(selectedId!)?.focus({ preventScroll: true });
+    setSelectedId(null);
+  });
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape" && selectedId) {
-      event.preventDefault();
-      event.stopPropagation();
-      pills.current.get(selectedId)?.focus({ preventScroll: true });
-      setSelectedId(null);
-      return;
-    }
     // From blank space or the card, the keys start at the person in question.
     const id = (event.target as HTMLElement).dataset.person ?? selectedId ?? centreId;
     if (!layout || event.altKey || event.ctrlKey || event.metaKey) return;
