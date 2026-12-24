@@ -1,0 +1,268 @@
+use super::*;
+use crate::ai::grounding::retrieve::SpoilerCutoff;
+use crate::db::Db;
+
+/// A book of ten one-chunk sections, "Chapter 0" to "Chapter 9".
+fn library() -> (tempfile::TempDir, Db) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::init(dir.path()).unwrap();
+    let conn = db.conn.lock().unwrap();
+    conn.execute_batch(
+        "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+         VALUES ('b', 'T', 'A', 'books/b.epub', 'reading', 0, 1, 1);
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 9)
+         INSERT INTO book_chunks (id, book_id, chunk_index, section_index, section_title,
+             section_href, text, snippet, token_estimate, created_at)
+         SELECT 'c' || i, 'b', i, i, 'Chapter ' || i, 'ch' || i || '.xhtml', 'text', '', 8, 1
+         FROM n;",
+    )
+    .unwrap();
+    drop(conn);
+    (dir, db)
+}
+
+/// `a` is the `kind` of `b`, by `word`, as the text of chunk `at` shows.
+fn relate(db: &Db, id: &str, at: i64, basis: &str, (a, kind, b, word): (&str, &str, &str, &str)) {
+    let conn = db.conn.lock().unwrap();
+    conn.execute(
+        "INSERT INTO book_relations VALUES (?1, 'b', ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6,
+             'quote of ' || ?1, 'c' || ?7, ?7, ?7, NULL, NULL, 'm', 1, 1)",
+        params![id, kind, a, b, word, basis, at],
+    )
+    .unwrap();
+}
+
+fn link(db: &Db, at: i64, a: &str, b: &str, verdict: &str) {
+    let conn = db.conn.lock().unwrap();
+    conn.execute(
+        "INSERT INTO book_name_links VALUES ('b', ?1, ?2, ?3, 'q', ?4, ?4, NULL)",
+        params![a, b, verdict, at],
+    )
+    .unwrap();
+}
+
+fn change(db: &Db, id: &str, relation: &str, at: i64, status: &str) {
+    let conn = db.conn.lock().unwrap();
+    conn.execute(
+        "INSERT INTO book_relation_changes VALUES (?1, ?2, 'b', ?3, 'taken back', NULL, ?4, ?4, NULL, NULL)",
+        params![id, relation, status, at],
+    )
+    .unwrap();
+}
+
+fn chunk_4_reads(db: &Db, text: &str) {
+    let conn = db.conn.lock().unwrap();
+    let sql = "UPDATE book_chunks SET text = ?1 WHERE id = 'c4'";
+    conn.execute(sql, [text]).unwrap();
+}
+
+/// What somebody sees who has read sections 0 to `section`.
+fn after(db: &Db, section: i64) -> PeopleRelations {
+    let upto = ReadUpTo::Position(SpoilerCutoff::Section(section));
+    people_relations(&db.reader(), "b", upto).unwrap()
+}
+
+fn shown(found: &PeopleRelations) -> Vec<(&str, &str, &str, &str)> {
+    let name = |id: &str| {
+        let person = found.people.iter().find(|person| person.id == id);
+        person.unwrap().name.as_str()
+    };
+    let ties = found.relations.iter();
+    ties.map(|tie| (name(&tie.a), &*tie.tie_type, name(&tie.b), &*tie.kind))
+        .collect()
+}
+
+#[test]
+fn a_join_later_in_the_book_does_not_show_in_the_rows_before_it() {
+    let (_dir, db) = library();
+    relate(
+        &db,
+        "r1",
+        1,
+        "stated",
+        ("Lizzy", "sibling", "Jane", "sister"),
+    );
+    relate(
+        &db,
+        "r2",
+        2,
+        "stated",
+        ("Elizabeth Bennet", "friend", "Charlotte", "friend"),
+    );
+    link(&db, 5, "Elizabeth Bennet", "Lizzy", "same");
+
+    let early = after(&db, 4);
+    assert_eq!(
+        shown(&early),
+        [
+            ("Lizzy", "sibling", "Jane", "stated"),
+            ("Elizabeth Bennet", "friend", "Charlotte", "stated"),
+        ]
+    );
+    let late = after(&db, 5);
+    assert_eq!(late.people.len(), 3);
+    // What is open on the screen under either id is found again.
+    for person in &early.people[..3] {
+        let mut now = late.people.iter();
+        assert!(now.any(|joined| joined.names.contains(&person.id)));
+    }
+    assert_eq!(late.people[0].name, "Elizabeth Bennet");
+    assert_eq!(late.relations[1].a, "Lizzy");
+}
+
+#[test]
+fn nobody_and_nothing_from_further_on_is_there() {
+    let (_dir, db) = library();
+    relate(&db, "r1", 1, "said", ("Ann", "relative", "Bob", "aunt"));
+    relate(&db, "r2", 7, "stated", ("Ann", "parent", "Bob", "mother"));
+    relate(&db, "r3", 7, "stated", ("Carl", "enemy", "Bob", "enemy"));
+    change(&db, "x", "r1", 7, "false");
+
+    let early = after(&db, 6);
+    assert_eq!(shown(&early), [("Ann", "relative", "Bob", "said")]);
+    assert_eq!(early.people.len(), 2);
+    assert_eq!(early.relations[0].change, None);
+
+    let late = after(&db, 7);
+    assert_eq!(late.relations.len(), 3);
+    assert_eq!(late.relations[0].change.as_ref().unwrap().status, "false");
+    assert_eq!(
+        late.relations[0].section_title.as_deref(),
+        Some("Chapter 1")
+    );
+    assert_eq!(late.relations[0].section_href.as_deref(), Some("ch1.xhtml"));
+}
+
+#[test]
+fn what_the_book_says_twice_is_one_tie_shown_by_the_plainest_words() {
+    let (_dir, db) = library();
+    relate(&db, "r1", 1, "inferred", ("Ann", "sibling", "Bob", ""));
+    relate(&db, "r2", 2, "stated", ("Bob", "sibling", "Ann", "brother"));
+    relate(&db, "r3", 3, "said", ("Ann", "sibling", "Bob", "sister"));
+    // Which way round matters for these, and which relative it is.
+    relate(&db, "r4", 3, "stated", ("Ann", "love", "Carl", "loved"));
+    relate(&db, "r5", 3, "stated", ("Carl", "love", "Ann", "loved"));
+    relate(&db, "r6", 3, "stated", ("Dora", "relative", "Bob", "aunt"));
+    relate(
+        &db,
+        "r7",
+        3,
+        "stated",
+        ("Dora", "relative", "Bob", "cousin"),
+    );
+
+    assert_eq!(after(&db, 1).relations[0].id, "r1");
+    let found = after(&db, 9);
+    let ids: Vec<&str> = found.relations.iter().map(|tie| &*tie.id).collect();
+    assert_eq!(ids, ["r2", "r4", "r5", "r6", "r7"]);
+}
+
+#[test]
+fn a_tie_taken_back_is_not_shown_as_true_by_an_earlier_repeat() {
+    let (_dir, db) = library();
+    relate(&db, "r1", 1, "stated", ("Ann", "spouse", "Bob", "wife"));
+    relate(&db, "r2", 2, "said", ("Ann", "spouse", "Bob", "wife"));
+    relate(&db, "r3", 3, "stated", ("Ann", "spouse", "Bob", "wife"));
+    change(&db, "x1", "r2", 4, "doubted");
+    change(&db, "x2", "r2", 5, "false");
+    relate(&db, "r4", 6, "stated", ("Ann", "spouse", "Bob", "wife"));
+
+    let found = after(&db, 5);
+    assert_eq!(found.relations.len(), 1);
+    // The last change holds.
+    assert_eq!(found.relations[0].change.as_ref().unwrap().status, "false");
+    // Said once more after that, it is a tie again.
+    let ids: Vec<_> = after(&db, 9).relations.into_iter().map(|t| t.id).collect();
+    assert_eq!(ids, ["r2", "r4"]);
+}
+
+#[test]
+fn within_one_chunk_the_text_decides_what_came_first() {
+    let (_dir, db) = library();
+    chunk_4_reads(
+        &db,
+        "quote of r3. quote of r2, but no, taken back! quote of r3",
+    );
+    relate(&db, "r1", 1, "stated", ("Ann", "spouse", "Bob", "wife"));
+    relate(&db, "r2", 4, "stated", ("Ann", "spouse", "Bob", "wife"));
+    relate(&db, "r3", 4, "stated", ("Ann", "spouse", "Bob", "wife"));
+    change(&db, "x1", "r1", 4, "doubted");
+    change(&db, "x2", "r2", 4, "false");
+
+    let found = after(&db, 4).relations;
+    let ids: Vec<&str> = found.iter().map(|tie| &*tie.id).collect();
+    assert_eq!(ids, ["r2", "r3"]);
+    assert_eq!(found[0].change.as_ref().unwrap().status, "false");
+}
+
+#[test]
+fn a_plain_name_joined_only_later_makes_no_certain_tie() {
+    let (_dir, db) = library();
+    let son = |name| (name, "sibling", "Ann", "brother");
+    relate(&db, "r1", 1, "stated", son("George"));
+    link(&db, 5, "George", "Mr. George", "same");
+    assert_eq!(after(&db, 4).relations[0].kind, "stated");
+    assert_eq!(after(&db, 6).relations[0].kind, "inferred");
+    // Said again once it is clear who George is.
+    relate(&db, "r2", 7, "stated", son("George"));
+    let found = after(&db, 7);
+    assert_eq!(
+        (found.relations.len(), &*found.relations[0].kind),
+        (1, "stated")
+    );
+}
+
+#[test]
+fn a_name_that_was_clear_stays_certain_when_a_fuller_one_joins() {
+    let (_dir, db) = library();
+    let stated = |id, at, tie| relate(&db, id, at, "stated", tie);
+    stated("r1", 1, ("Mr. Darcy", "friend", "Ann", "friend"));
+    stated("r2", 1, ("Lizzy", "sibling", "Ann", "sister"));
+    stated("r3", 3, ("Darcy", "enemy", "Ann", "enemy"));
+    link(&db, 2, "Darcy", "Mr. Darcy", "same");
+    link(&db, 5, "Fitzwilliam Darcy", "Mr. Darcy", "same");
+    link(&db, 5, "Elizabeth", "Lizzy", "same");
+    let found = after(&db, 9);
+    assert!(found.relations.iter().all(|tie| tie.kind == "stated"));
+    assert_eq!(found.relations.len(), 3);
+}
+
+#[test]
+fn a_change_whose_words_stand_in_an_earlier_chunk_covers_all_of_its_own() {
+    let (_dir, db) = library();
+    chunk_4_reads(&db, "and quote of r2");
+    relate(&db, "r1", 1, "stated", ("Ann", "spouse", "Bob", "wife"));
+    relate(&db, "r2", 4, "stated", ("Ann", "spouse", "Bob", "wife"));
+    change(&db, "x", "r1", 4, "false");
+    let found = after(&db, 4).relations;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].change.as_ref().unwrap().status, "false");
+}
+
+#[test]
+fn a_repeat_whose_words_stand_before_the_change_does_not_undo_it() {
+    let (_dir, db) = library();
+    chunk_4_reads(&db, "it was taken back");
+    relate(&db, "r1", 1, "stated", ("Ann", "spouse", "Bob", "wife"));
+    // Saved at chunk 4, though its words are not there.
+    relate(&db, "r2", 4, "inferred", ("Ann", "spouse", "Bob", ""));
+    change(&db, "x", "r1", 4, "false");
+    let found = after(&db, 4).relations;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].change.as_ref().unwrap().status, "false");
+}
+
+#[test]
+fn two_names_of_one_person_are_no_tie() {
+    let (_dir, db) = library();
+    relate(
+        &db,
+        "r1",
+        1,
+        "stated",
+        ("Lizzy", "same_person", "Eliza", ""),
+    );
+    let found = after(&db, 9);
+    assert!(found.relations.is_empty());
+    assert_eq!(found.people.len(), 2);
+}
