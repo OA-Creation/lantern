@@ -2035,7 +2035,7 @@
   "settings.mcp.manualTitle": "Fill it in yourself",
   "settings.mcp.manualHint": "If that AI cannot edit files, add this JSON to its MCP config",
   "settings.mcp.copyJson": "Copy JSON",
-  "settings.mcp.setupPrompt": "Please connect the Lantern ebook reader to your MCP. Once it is connected you can read my library, notes, highlights, and vocabulary from Lantern.\n\nServer name: lantern\nCommand: {{path}}\nArguments: mcp\n\nThe standard JSON configuration is:\n{{json}}\n\nRegister it the way your client expects: if you can run terminal commands, register it from the command line; otherwise merge the block above into your client's MCP configuration file. After registering, reload MCP, then call the query_books tool and list the book titles you can see, so we know it is connected.",
+  "settings.mcp.setupPrompt": "Please connect the Lantern ebook reader to your MCP. Once it is connected you can read my library, notes, highlights, and vocabulary from Lantern.\n\nServer name: {{name}}\nCommand: {{path}}\nArguments: mcp\n\nThe standard JSON configuration is:\n{{json}}\n\nRegister it the way your client expects: if you can run terminal commands, register it from the command line; otherwise merge the block above into your client's MCP configuration file. After registering, reload MCP, then call the query_books tool and list the book titles you can see, so we know it is connected.",
   "settings.mcp.copied": "Copied",
   "settings.mcp.writeAccess": "Allow write access",
   "settings.mcp.writeAccessSub": "Import or delete books, manage collections, edit metadata, build indexes",

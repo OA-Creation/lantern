@@ -2026,7 +2026,7 @@
   "settings.mcp.manualTitle": "自己填配置",
   "settings.mcp.manualHint": "那个 AI 不能改文件时，把这段 JSON 加进它的 MCP 配置",
   "settings.mcp.copyJson": "复制 JSON",
-  "settings.mcp.setupPrompt": "请把 Lantern 阅读器接入你的 MCP。接好之后，你就能读到我在 Lantern 里的书库、笔记、划线和生词。\n\n服务器名称：lantern\n启动命令：{{path}}\n启动参数：mcp\n\n对应的标准 JSON 配置是：\n{{json}}\n\n请按你所在客户端的方式完成注册：如果你能执行终端命令，就用命令行注册；否则直接把上面这段合并进客户端的 MCP 配置文件。注册完成后重新加载 MCP，然后调用 query_books 工具，把你读到的书名列给我看，确认已经接上。",
+  "settings.mcp.setupPrompt": "请把 Lantern 阅读器接入你的 MCP。接好之后，你就能读到我在 Lantern 里的书库、笔记、划线和生词。\n\n服务器名称：{{name}}\n启动命令：{{path}}\n启动参数：mcp\n\n对应的标准 JSON 配置是：\n{{json}}\n\n请按你所在客户端的方式完成注册：如果你能执行终端命令，就用命令行注册；否则直接把上面这段合并进客户端的 MCP 配置文件。注册完成后重新加载 MCP，然后调用 query_books 工具，把你读到的书名列给我看，确认已经接上。",
   "settings.mcp.copied": "已复制",
   "settings.mcp.writeAccess": "允许写入权限",
   "settings.mcp.writeAccessSub": "可批量导入或删除书、管理书单、改元数据、建本地索引",

@@ -39,6 +39,14 @@ test("a Mac test build is an app of its own, away from the released app's data",
   assert.equal(overlay("ios", "4.3.0", "2154", { plist: "x" }).identifier, undefined);
 });
 
+test("the text copied for an AI client names the entry its JSON does", () => {
+  for (const locale of ["en", "zh"]) {
+    const prompt = JSON.parse(read(`src/i18n/${locale}.json`))["settings.mcp.setupPrompt"];
+    assert.match(prompt, /\{\{name\}\}/);
+    assert.doesNotMatch(prompt, /\blantern\b/);
+  }
+});
+
 test("an iPhone test build puts 测试版 first on the Home Screen and keeps Xcode's names", () => {
   const config = overlay("ios", "4.3.0", "2154", { plist: "/tmp/Info.plist" });
   assert.equal(config.productName, undefined);
