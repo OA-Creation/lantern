@@ -60,6 +60,10 @@ pub enum AutoAnalysisTrigger {
     /// see `ai::grounding::summarize`, the one job that uses this today. A
     /// book nobody discusses is never summarised.
     DiscussionStarted,
+    /// Once per book, the first time the reader opens the card of a person in
+    /// it — see `ai::grounding::relations`. A book nobody asks about the
+    /// people of costs nothing.
+    PersonCardOpened,
 }
 
 /// Whether a job makes the app work better, or makes it fit this reader
@@ -204,6 +208,14 @@ pub const JOBS: &[AutoAnalysisJob] = &[
         // the AI page; it joined this registry so that one list holds every
         // automatic spend (see `LEGACY_SUMMARIES_AUTO_KEY`).
         trigger: AutoAnalysisTrigger::DiscussionStarted,
+        layer: AutoAnalysisLayer::Feature,
+        default_enabled: true,
+    },
+    AutoAnalysisJob {
+        // Its switch also holds for a book prepared by hand, as the passage
+        // locators' does: it reads the whole text with a thinking model.
+        id: crate::ai::grounding::relations::collect::JOB_ID,
+        trigger: AutoAnalysisTrigger::PersonCardOpened,
         layer: AutoAnalysisLayer::Feature,
         default_enabled: true,
     },
@@ -452,10 +464,11 @@ pub(crate) fn set_enabled_inner(
 ) -> AppResult<AutoAnalysisJobView> {
     let job = job(job_id)?;
     {
-        let conn = db
+        let mut conn = db
             .conn
             .lock()
             .map_err(|error| AppError::Other(error.to_string()))?;
+        let conn = conn.transaction()?;
         write_setting(
             &conn,
             &enabled_key(job.id),
@@ -476,7 +489,10 @@ pub(crate) fn set_enabled_inner(
             // must not erase the fact that it was tried. This is the "used
             // it and liked it" side of the used/never-opened distinction.
             write_setting(&conn, &ever_enabled_key(job.id), "true")?;
+        } else if job.id == crate::commands::shelf_auto_status::RELATIONS_JOB {
+            crate::commands::shelf_auto_status::take_back_relations(&conn)?;
         }
+        conn.commit()?;
     }
     view_of(db, job.id)
 }
@@ -526,12 +542,16 @@ pub(crate) fn set_enabled_for_test(db: &Db, job_id: &str, enabled: bool) {
 pub fn set_auto_analysis_enabled<R: tauri::Runtime>(
     job_id: String,
     enabled: bool,
-    _app: tauri::AppHandle<R>,
+    app: tauri::AppHandle<R>,
     db: State<'_, Db>,
 ) -> AppResult<AutoAnalysisJobView> {
     // Importing or toggling switches never queues the whole library for remote
     // LLM calls (S9); readers explicitly ask for a book via 「整理整本书」.
-    set_enabled_inner(&db, &job_id, enabled)
+    let view = set_enabled_inner(&db, &job_id, enabled)?;
+    if job_id == crate::commands::shelf_auto_status::RELATIONS_JOB {
+        crate::commands::shelf_auto_status::emit_whole_books(&app, &db);
+    }
+    Ok(view)
 }
 
 /// Flip every job's switch at once: the checklist's 「全部关闭」, and the
@@ -545,12 +565,14 @@ pub fn set_auto_analysis_enabled<R: tauri::Runtime>(
 #[tauri::command]
 pub fn set_all_auto_analysis_enabled<R: tauri::Runtime>(
     enabled: bool,
-    _app: tauri::AppHandle<R>,
+    app: tauri::AppHandle<R>,
     db: State<'_, Db>,
 ) -> AppResult<AutoAnalysisConsole> {
     // Same S9 rule: toggling all switches never launches whole-library remote
     // LLM jobs in the background.
-    set_all_enabled_inner(&db, enabled)
+    let console = set_all_enabled_inner(&db, enabled)?;
+    crate::commands::shelf_auto_status::emit_whole_books(&app, &db);
+    Ok(console)
 }
 
 pub(crate) fn set_all_enabled_inner(db: &Db, enabled: bool) -> AppResult<AutoAnalysisConsole> {

@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 use crate::ai::grounding::relations::store::{relations, Relation};
@@ -567,4 +567,64 @@ async fn no_service_or_a_wrong_address_leaves_the_passage_unasked() {
         let on_file = paid::asked(&conn, "b", paid::Kind::Relations, &cuts[0].key).unwrap();
         assert!(on_file.is_none(), "{kind}");
     }
+}
+
+#[tokio::test]
+async fn a_run_no_longer_wanted_sends_nothing_that_was_still_waiting() {
+    let (_dir, db) = library();
+    // The service takes two at once; the other four wait for their turn.
+    let (slots, sent) = (tokio::sync::Semaphore::new(2), AtomicUsize::new(0));
+    let wanted = AtomicBool::new(true);
+    let run = collect_with(
+        &db,
+        "b",
+        Run::WholeBook,
+        6,
+        || {},
+        |_| async {
+            let _slot = slots.acquire().await.unwrap();
+            if sent.fetch_add(1, Ordering::Relaxed) == 1 {
+                wanted.store(false, Ordering::Relaxed);
+            }
+            tokio::time::sleep(STILL_WANTED_EVERY * 4).await;
+            Ok(SISTERS.to_string())
+        },
+    );
+    let outcome = while_wanted(run, || wanted.load(Ordering::Relaxed)).await;
+    assert!(outcome.is_err());
+    tokio::time::sleep(STILL_WANTED_EVERY).await;
+    assert_eq!(sent.into_inner(), 2);
+    assert!(unread_before(&db.reader(), "b", ReadUpTo::WholeBook).unwrap());
+}
+
+#[tokio::test]
+async fn when_nothing_can_be_saved_nothing_more_is_asked() {
+    let (_dir, db) = library();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON ai_result_cache
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    // The service takes two at once; the other four wait for their turn.
+    let (slots, sent) = (tokio::sync::Semaphore::new(2), AtomicUsize::new(0));
+    let outcome = collect_with(
+        &db,
+        "b",
+        Run::WholeBook,
+        6,
+        || {},
+        |_| async {
+            let _slot = slots.acquire().await.unwrap();
+            sent.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(SISTERS.to_string())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(outcome.missing && matches!(outcome.error, Some(AppError::Db(_))));
+    assert_eq!(sent.into_inner(), 2);
 }

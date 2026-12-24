@@ -1706,6 +1706,7 @@ export const FIXTURES: Record<string, Fixture> = {
       ["sentence_gloss", "chapter_opened", true, 64, 190_000],
       ["weave", "chapter_opened", true, 0, 0],
       ["book_summary", "discussion_started", true, 45, 130_000],
+      ["book_relations", "person_card_opened", true, 20, 104_000],
     ].map(([id, trigger, enabled, autoCalls, autoTokens]) => ({
       id, trigger, enabled, everEnabled: enabled || id === "review_pile_curation", autoCalls, autoTokens,
       manualRuns: id === "review_pile_curation" ? 6 : 0,

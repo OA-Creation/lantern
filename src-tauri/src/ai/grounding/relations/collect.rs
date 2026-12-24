@@ -8,24 +8,31 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use futures::StreamExt;
 use rusqlite::{params, Connection};
+use tauri::{AppHandle, Emitter, Runtime};
 
 use super::checks::{read_answer, PassageChunk, MAX_OUTPUT_TOKENS, PROMPT, PROMPT_VERSION};
 use super::store::{self, find_word, Passage, PassageResult, ReadUpTo};
 use crate::ai::grounding::{paid, spoiler, summarize::SECTIONS_AHEAD};
-use crate::ai::router;
+use crate::ai::router::{self, AiRequestPurpose, AiRetryMode, PromptCacheMode};
 use crate::commands::ai::ChatMessage;
 use crate::commands::pregloss::CallFailures;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+use crate::secrets::Secrets;
+
+/// Auto-analysis job id and `ai_usage_records.feature` tag.
+pub const JOB_ID: &str = "book_relations";
 
 const PASSAGE_TOKENS: usize = 3_000;
 /// A title page or a dedication relates nobody.
 const SHORT_PASSAGE_TOKENS: usize = 50;
+/// How often a run looks whether it is still wanted.
+const STILL_WANTED_EVERY: Duration = Duration::from_millis(250);
 
 /// One passage as it is asked about.
 struct Cut {
@@ -308,37 +315,105 @@ where
     let cuts = still_to_ask(&db.reader(), book_id, run)?;
     let model = paid::background_model(db).unwrap_or_default();
     let calls = CallFailures::default();
-    let (missing, wrote) = (AtomicBool::new(false), AtomicBool::new(false));
-    let other = Mutex::new(None);
-    futures::stream::iter(&cuts)
-        .for_each_concurrent(parallel.max(1), |cut| async {
-            match ask_one(db, book_id, run, started, cut, &model, &calls, &ask).await {
-                Ok(true) => {
-                    wrote.store(true, Ordering::Relaxed);
-                    saved();
-                }
-                Ok(false) => missing.store(true, Ordering::Relaxed),
-                Err(error) => {
-                    missing.store(true, Ordering::Relaxed);
-                    other
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .get_or_insert(error);
+    let mut outcome = Outcome::default();
+    let (model, calls, ask) = (&model, &calls, &ask);
+    let mut answers = futures::stream::iter(cuts)
+        .map(|cut| async move { ask_one(db, book_id, run, started, &cut, model, calls, ask).await })
+        .buffer_unordered(parallel.max(1));
+    while let Some(done) = answers.next().await {
+        match done {
+            Ok(true) => {
+                outcome.wrote = true;
+                saved();
+            }
+            Ok(false) => outcome.missing = true,
+            Err(error) => {
+                outcome.missing = true;
+                let unsaved = matches!(error, AppError::Db(_));
+                outcome.error.get_or_insert(error);
+                // What can't be saved is not worth paying for: the requests
+                // that wait for a slot are dropped before they get one.
+                if unsaved {
+                    break;
                 }
             }
-        })
-        .await;
+        }
+    }
+    drop(answers);
     // The reason a call failed says more than that the rest were not made.
-    let error = calls.section_done().error;
-    Ok(Outcome {
-        missing: missing.into_inner(),
-        wrote: wrote.into_inner(),
-        error: error.or_else(|| {
-            other
-                .into_inner()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        }),
-    })
+    if let Some(error) = calls.section_done().error {
+        outcome.error = Some(error);
+    }
+    Ok(outcome)
+}
+
+/// `run`, dropped once it is no longer `wanted`: its requests may be waiting
+/// for a slot, and would go out later.
+async fn while_wanted<T>(
+    run: impl Future<Output = AppResult<T>>,
+    wanted: impl Fn() -> bool,
+) -> AppResult<T> {
+    let withdrawn = async {
+        while wanted() {
+            tokio::time::sleep(STILL_WANTED_EVERY).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = withdrawn => Err(AppError::Other("AI_REQUEST_CANCELLED".to_string())),
+        outcome = run => outcome,
+    }
+}
+
+/// Collect what `run` asks for. Each saved passage is announced as
+/// `ai-relations-{book_id}`, without a word on how many are to come. The run
+/// stops when the job's switch is turned off, or when it is no longer
+/// `wanted`.
+pub(crate) async fn collect<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    run: Run<'_>,
+    wanted: impl Fn(&Connection) -> bool,
+) -> AppResult<Outcome> {
+    let origin = match run {
+        Run::Follow { .. } => "auto",
+        Run::WholeBook => "user",
+    };
+    let event = format!("ai-relations-{book_id}");
+    let parallel = router::index_context_concurrency(db);
+    let saved = || {
+        let _ = app.emit(&event, ());
+    };
+    let wanted = || {
+        let conn = db.reader();
+        crate::commands::auto_analysis::is_enabled(&conn, JOB_ID) && wanted(&conn)
+    };
+    let wanted = &wanted;
+    let run = collect_with(db, book_id, run, parallel, saved, |messages| async move {
+        if !wanted() {
+            return Err(AppError::Other("AI_REQUEST_CANCELLED".to_string()));
+        }
+        router::complete_with_failover_cached(
+            app,
+            db,
+            secrets,
+            &messages,
+            Some(MAX_OUTPUT_TOKENS),
+            AiRequestPurpose::BackgroundUtility,
+            AiRetryMode::Automatic,
+            None,
+            None,
+            origin,
+            JOB_ID,
+            PromptCacheMode::SystemOnly,
+            None,
+        )
+        .await
+        .map(|completion| completion.text)
+    });
+    while_wanted(run, wanted).await
 }
 
 #[cfg(test)]

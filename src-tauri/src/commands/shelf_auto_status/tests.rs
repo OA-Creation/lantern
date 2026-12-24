@@ -467,6 +467,10 @@ mod flow {
     const REFUSE_CHAPTER_TWO: u8 = 3;
     /// Answers until the key stops working at the second chapter.
     const KEY_GONE_AT_CHAPTER_TWO: u8 = 4;
+    /// Reads the book for relationships and finds none.
+    const NO_TIES: u8 = 6;
+    /// The same, but it takes its time.
+    const NO_TIES_SLOWLY: u8 = 7;
     /// Answers the chapters, refuses the overview.
     const REFUSE_OVERVIEW: u8 = 5;
 
@@ -509,6 +513,9 @@ mod flow {
                     }
                     fake.calls.fetch_add(1, Ordering::SeqCst);
                     let mode = fake.mode.load(Ordering::SeqCst);
+                    if mode == NO_TIES_SLOWLY {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
                     let request = String::from_utf8_lossy(&request);
                     let chapter_two = request.contains("Chapter 2, paragraph 0");
                     let overview = request.contains("coherent book overview");
@@ -529,6 +536,7 @@ mod flow {
                     } else {
                         let reply = match mode {
                             BABBLE => "Mr. Bennet at Longbourn",
+                            NO_TIES | NO_TIES_SLOWLY => "NONE",
                             TITLE => r#"{"pieces":[{"n":1,"kind":"name"},{"n":2,"kind":"praise"}],"sure":true,"answers":[{"n":1,"apart":false}]}"#,
                             _ => "{\"items\":[]}",
                         };
@@ -937,12 +945,173 @@ mod flow {
         assert!(!read_ledger(&db.reader())["flow-book"].gaps_checked);
     }
 
+    /// 「整理整本书」, with the other jobs done.
+    fn press(db: &Db) {
+        queue_whole_book_inner(db, &["flow-book".to_string()]).unwrap();
+        update_ledger(db, |ledger| {
+            let entry = ledger.get_mut("flow-book").unwrap();
+            WHOLE_BOOK_JOBS[..6].iter().for_each(|job| entry.finish(job));
+            entry.gaps_checked = true;
+        })
+        .unwrap();
+    }
+
+    fn listed(db: &Db) -> bool {
+        let list = statuses(db);
+        list[0].items.iter().any(|item| item.job == RELATIONS_JOB)
+    }
+
+    fn switch(db: &Db, on: bool) {
+        crate::commands::auto_analysis::set_enabled_inner(db, RELATIONS_JOB, on).unwrap();
+    }
+
+    #[tokio::test]
+    async fn relationships_are_collected_only_when_the_whole_book_is_asked_for_with_them_on() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        fake.mode.store(NO_TIES, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let calls = || fake.calls.swap(0, Ordering::SeqCst);
+        let switch = |on| switch(&db, on);
+        let press = || press(&db);
+        let listed = || listed(&db);
+
+        // As the version before wrote it: prepared, and no word of the job.
+        let prepared = Entry {
+            whole_book: true,
+            gaps_checked: true,
+            done: WHOLE_BOOK_JOBS[..6].iter().map(|job| job.to_string()).collect(),
+            ..Entry::default()
+        };
+        follow(&db, "flow-book", prepared);
+        run_until_finished(app.handle(), "flow-book").await;
+        assert!(calls() == 0 && !listed());
+
+        // Asked for with the switch off: turning it on later starts nothing.
+        switch(false);
+        press();
+        switch(true);
+        run_until_finished(app.handle(), "flow-book").await;
+        assert!(calls() == 0 && !listed());
+
+        press();
+        assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Queued);
+        fake.mode.store(BABBLE, Ordering::SeqCst);
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Retrying);
+        let passages = calls();
+        assert!(passages > 0);
+
+        fake.mode.store(NO_TIES, Ordering::SeqCst);
+        time_passes(&db);
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Done);
+        assert_eq!(calls(), passages);
+
+        // Asked for again once the index was made anew: taken up, and paid for already.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM book_relation_passages", [])
+            .unwrap();
+        press();
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Done);
+        let kept: i64 = db
+            .reader()
+            .query_row("SELECT COUNT(*) FROM book_relation_passages", [], |row| row.get(0))
+            .unwrap();
+        assert!(calls() == 0 && kept > 0);
+    }
+
+    #[tokio::test]
+    async fn switching_the_relationships_off_takes_the_order_back() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let calls = || fake.calls.swap(0, Ordering::SeqCst);
+
+        // While it waits for its turn, and while it waits for its next try.
+        press(&db);
+        for mode in [NO_TIES, BABBLE] {
+            fake.mode.store(mode, Ordering::SeqCst);
+            if mode == BABBLE {
+                run_until_finished(app.handle(), "flow-book").await;
+                assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Retrying);
+                assert!(calls() > 0);
+            }
+            switch(&db, false);
+            assert!(!listed(&db));
+            switch(&db, true);
+            run_until_finished(app.handle(), "flow-book").await;
+            assert!(calls() == 0 && !listed(&db));
+            press(&db);
+        }
+    }
+
+    #[tokio::test]
+    async fn pressing_again_during_a_run_pays_for_nothing_twice() {
+        let _turn = context::lock_context_run_for_test().await;
+        let mut paid = Vec::new();
+        for again in [false, true] {
+            let fake = Arc::new(Fake::default());
+            fake.mode.store(NO_TIES_SLOWLY, Ordering::SeqCst);
+            let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+            press(&db);
+            let meanwhile = async {
+                while again && fake.calls.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                if again {
+                    press(&db);
+                }
+            };
+            tokio::join!(run_until_finished(app.handle(), "flow-book"), meanwhile);
+            assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Done);
+            paid.push(fake.calls.load(Ordering::SeqCst));
+        }
+        assert!(paid[0] > 0);
+        assert_eq!(paid[0], paid[1]);
+    }
+
+    #[tokio::test]
+    async fn an_order_made_during_a_run_whose_own_was_taken_back_stands() {
+        let _turn = context::lock_context_run_for_test().await;
+        for again in [false, true] {
+            let fake = Arc::new(Fake::default());
+            fake.mode.store(NO_TIES_SLOWLY, Ordering::SeqCst);
+            let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+            press(&db);
+            let meanwhile = async {
+                while fake.calls.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                switch(&db, false);
+                switch(&db, true);
+                if again {
+                    press(&db);
+                }
+            };
+            tokio::join!(run_until_finished(app.handle(), "flow-book"), meanwhile);
+            assert_eq!(listed(&db), again);
+            let entry = read_ledger(&db.reader()).remove("flow-book").unwrap();
+            assert!(!entry.has_done(RELATIONS_JOB) && !entry.partial.contains_key(RELATIONS_JOB));
+            if again {
+                assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Queued);
+                run_until_finished(app.handle(), "flow-book").await;
+                assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Done);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_chapter_without_a_summary_is_skipped_and_later_the_only_one_asked_for() {
         let _turn = context::lock_context_run_for_test().await;
         let fake = Arc::new(Fake::default());
         fake.mode.store(REFUSE_CHAPTER_TWO, Ordering::SeqCst);
         let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        // Its requests are not the ones counted here.
+        crate::commands::auto_analysis::set_enabled_inner(&db, RELATIONS_JOB, false).unwrap();
         let entry = |done: &[&str]| Entry {
             whole_book: true,
             done: done.iter().map(|job| job.to_string()).collect(),
