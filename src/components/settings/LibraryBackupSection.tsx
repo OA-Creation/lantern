@@ -50,6 +50,8 @@ export default function LibraryBackupSection() {
   useEffect(() => {
     void refresh();
     const unlisten = listen<LibraryBackupStatus>("library-backup-changed", (event) => show(event.payload));
+    // A run that ended before the listener was in place sent its last event to nobody.
+    void unlisten.then(refresh, () => undefined);
     return () => {
       unlisten.then((fn) => fn());
     };

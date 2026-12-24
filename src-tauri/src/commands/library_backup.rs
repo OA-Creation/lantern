@@ -1051,8 +1051,9 @@ fn now_ms() -> i64 {
 }
 
 fn status_of(db: &Db, state: &LibraryBackup) -> LibraryBackupStatus {
-    // Taken before anything is read: a snapshot with a higher number was begun
-    // later, so it cannot miss a change this one already shows as finished.
+    // Taken before anything is read, so a snapshot begun after a change always
+    // outranks those begun before it. The last event of a run is begun after
+    // the run has ended and therefore wins over every status of that run.
     let revision = state.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
     let dir = configured_dir(db);
     let (copied, total) = *state.0.progress.lock().expect("progress mutex");
