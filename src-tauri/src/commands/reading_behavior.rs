@@ -379,26 +379,28 @@ pub fn list_word_exposures(book_id: String, db: State<'_, Db>) -> AppResult<Vec<
 
 /// The part of a CFI that names the section: everything before the path inside
 /// it. `epubcfi(/6/72!/4/2,/1:0,/1:9)` and `epubcfi(/6/72)` both give `/6/72`.
-fn cfi_section(cfi: &str) -> &str {
-    let inner = cfi.strip_prefix("epubcfi(").unwrap_or(cfi);
-    inner.split(['!', ',', ')']).next().unwrap_or(inner)
+/// `None` for the `textloc:` places of text books, which name no section.
+fn cfi_section(cfi: &str) -> Option<&str> {
+    cfi.strip_prefix("epubcfi(")?.split(['!', ',', ')']).next()
 }
 
 /// The chapter the reader is in now: that of the newest screen read here.
 ///
-/// `None` when that screen is in another section than the saved position. The
-/// screens stay on this device and the position syncs, so a book read further
-/// elsewhere would otherwise be shown with an old chapter.
-pub fn current_chapter_inner(book_id: &str, db: &Db) -> AppResult<Option<String>> {
+/// The screens stay on this device and the position syncs, so `None` when
+/// another device saved the position last: the chapter it reached is not known
+/// here. `None` too when the screen is in another section than the position.
+pub fn current_chapter_inner(book_id: &str, db: &Db, device: &str) -> AppResult<Option<String>> {
     let conn = db.reader();
     let newest: Option<(Option<String>, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT s.chapter, s.cfi, b.current_cfi
-               FROM reading_screen_dwells s JOIN books b ON b.id = s.book_id
-              WHERE s.book_id = ?1
+               FROM reading_screen_dwells s
+               JOIN books b ON b.id = s.book_id
+               JOIN book_field_clocks c ON c.book_id = b.id AND c.field = 'progress'
+              WHERE s.book_id = ?1 AND c.updated_by_device = ?2
               ORDER BY s.started_at DESC
               LIMIT 1",
-            params![book_id],
+            params![book_id, device],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
@@ -413,8 +415,12 @@ pub fn current_chapter_inner(book_id: &str, db: &Db) -> AppResult<Option<String>
 }
 
 #[tauri::command(async)]
-pub fn current_chapter(book_id: String, db: State<'_, Db>) -> AppResult<Option<String>> {
-    current_chapter_inner(&book_id, &db)
+pub fn current_chapter(
+    book_id: String,
+    db: State<'_, Db>,
+    sync: State<'_, SyncWriter>,
+) -> AppResult<Option<String>> {
+    current_chapter_inner(&book_id, &db, sync.self_device())
 }
 
 /// The numerator for `docs/impls/archive/reading-flow-decisions-2026-08-06.md` §2.2's
@@ -578,13 +584,16 @@ mod tests {
     #[test]
     fn current_chapter_follows_the_newest_screen_in_the_saved_section() {
         let (_dir, db, sync) = test_db();
-        let chapter = || current_chapter_inner("book-1", &db).unwrap();
-        let save_position = |cfi: &str| {
-            db.conn
-                .lock()
-                .unwrap()
-                .execute("UPDATE books SET current_cfi = ?1", params![cfi])
+        let chapter = || current_chapter_inner("book-1", &db, "dev-test").unwrap();
+        let save_position = |cfi: &str, device: &str| {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("UPDATE books SET current_cfi = ?1", params![cfi])
                 .unwrap();
+            conn.execute(
+                "UPDATE book_field_clocks SET updated_by_device = ?1 WHERE field = 'progress'",
+                params![device],
+            )
+            .unwrap();
         };
         assert_eq!(chapter(), None);
 
@@ -598,12 +607,27 @@ mod tests {
         record_reading_behavior_batch_inner(&[later, earlier], &db, &sync).unwrap();
         assert_eq!(chapter(), None, "no saved position yet");
 
-        save_position("epubcfi(/6/36!/4/2,/10,/12/1:3)");
+        save_position("epubcfi(/6/36!/4/2,/10,/12/1:3)", "dev-test");
         assert_eq!(chapter().as_deref(), Some("XVI"));
 
-        // Read further on another device: this device's screen is out of date.
-        save_position("epubcfi(/6/3!/4/2)");
+        // Read further on another device: even in the same section the chapter
+        // may be a later one, and this device cannot tell.
+        save_position("epubcfi(/6/36!/4/2,/90,/92/1:3)", "dev-other");
         assert_eq!(chapter(), None);
+
+        // The newest screen is not stored yet.
+        save_position("epubcfi(/6/3!/4/2)", "dev-test");
+        assert_eq!(chapter(), None);
+
+        // A text book names no section; a relayout moves the screen's place.
+        let mut text = screen(&["dawn"], &[], 0, 0);
+        text.chapter = Some("第三回".to_string());
+        text.cfi = Some("textloc:v2:900:900".to_string());
+        text.started_at = 7_000;
+        text.ended_at = 8_000;
+        record_reading_behavior_batch_inner(&[text], &db, &sync).unwrap();
+        save_position("textloc:v2:880:880", "dev-test");
+        assert_eq!(chapter().as_deref(), Some("第三回"));
     }
 
     #[test]

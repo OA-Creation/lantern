@@ -116,6 +116,14 @@ function quoteIdentity(quote: ComposerQuote): string {
   return quote.cfi ? `passage:${quote.cfi}` : `${quote.kind ?? "passage"}:${quote.text}`;
 }
 
+/** Whether two quotes are the same passage. In a text book the live selection
+ *  has no location while the quote handed over from it has one. */
+function samePassage(a: ComposerQuote, b: ComposerQuote): boolean {
+  return quoteIdentity(a) === quoteIdentity(b)
+    || (!(a.cfi && b.cfi) && a.text === b.text && (a.kind ?? "passage") === (b.kind ?? "passage")
+      && !a.weaveReplacements?.length && !b.weaveReplacements?.length);
+}
+
 function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, currentSectionIndex, currentScopeStartIndex, currentScopeEndIndex, currentScopeAmbiguous, currentCfi, getViewportText, getSelectionQuote, context, initialChatId, onContextConsumed, onNavigateToCfi, onNavigateToSource, onNavigateToQuote, onLookupWord, onSelectText, onStreamingChange, atChapterEnd = false, nativeHeader = false, showNativeCloseButton = true, onNativeClose }: AiPanelProps) {
   const { t } = useTranslation();
   const coarsePointer = useCoarsePointer();
@@ -367,7 +375,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
   }, [addQuote]);
 
   // Explicit quotes, plus the reader selection once the composer picked it up.
-  const quoteChips = autoQuote && !pendingQuotes.some((quote) => quoteIdentity(quote) === quoteIdentity(autoQuote))
+  const quoteChips = autoQuote && !pendingQuotes.some((quote) => samePassage(quote, autoQuote))
     ? [...pendingQuotes, autoQuote]
     : pendingQuotes;
   const trail = useReadingTrail(bookId);

@@ -199,7 +199,7 @@ const HomeDashboard = memo(function HomeDashboard({ userName, dueForReviewCount,
         </TitlebarActions>
       </header>
 
-      {book && <ContinueCard book={book} now={now} deferRefresh={deferRefresh} />}
+      {book && <ContinueCard book={book} now={now} refreshKey={refreshKey} deferRefresh={deferRefresh} />}
 
       <section aria-label={t("home.today.label")} className="flex flex-col gap-2">
         {nativeChrome && isNarrow && (
@@ -326,7 +326,7 @@ function weekTitle(t: (key: string, options?: Record<string, unknown>) => string
   return minutes === 0 ? t("home.today.weekHoursOnly", { hours }) : t("home.today.weekHours", { hours, minutes });
 }
 
-function ContinueCard({ book, now, deferRefresh = false }: { book: Book; now: Date; deferRefresh?: boolean }) {
+function ContinueCard({ book, now, refreshKey, deferRefresh = false }: { book: Book; now: Date; refreshKey: HomeDashboardProps["refreshKey"]; deferRefresh?: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const openInReader = useOpenBook();
@@ -351,7 +351,7 @@ function ContinueCard({ book, now, deferRefresh = false }: { book: Book; now: Da
       })
       .catch(() => { if (alive) setChapterWords(null); });
     return () => { alive = false; };
-  }, [book.id, book.current_cfi, deferRefresh]);
+  }, [book.id, book.current_cfi, refreshKey, deferRefresh]);
 
   const progress = Math.round(book.progress);
   const liveLeft = minutesLeft(
