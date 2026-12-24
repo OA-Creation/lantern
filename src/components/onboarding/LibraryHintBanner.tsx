@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getAllSettings } from "../../hooks/useSettings";
 import { AlertCircle } from "../icons.ts";
+import { listenForSettingsChanged } from "../settings-events";
 import { openSettings } from "../settings-open";
 import { isCefrLevelUnset } from "./onboarding-state";
-import { fetchAiConfigured } from "./ai-configured";
+import { AI_CONFIG_CHANGED_EVENT, fetchAiConfigured } from "./ai-configured";
 
 type Reason = "aiNotConfigured" | "levelNotSet" | null;
 
@@ -59,10 +60,12 @@ export default function LibraryHintBanner() {
     void check();
     const onFocus = () => void check();
     window.addEventListener("focus", onFocus);
-    window.addEventListener("lantern:ai-config-changed", onFocus);
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, onFocus);
+    const unlisten = listenForSettingsChanged(onFocus);
     return () => {
+      void unlisten.then((stop) => stop()).catch(() => {});
       window.removeEventListener("focus", onFocus);
-      window.removeEventListener("lantern:ai-config-changed", onFocus);
+      window.removeEventListener(AI_CONFIG_CHANGED_EVENT, onFocus);
     };
   }, [check]);
 

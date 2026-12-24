@@ -10,8 +10,10 @@ import {
   classifyRidge,
   disclosureRows,
   estimateRemainingWords,
+  fitRidgeBars,
   formatApproxHours,
   isScannedPdf,
+  MAX_RIDGE_BARS,
   openSurface,
   referenceBookComparison,
   roundPercent,
@@ -202,6 +204,21 @@ test("a peak well above the median names the hardest titled chapter", () => {
     assert.equal(state.peakTitle, "Chapter Two");
     assert.equal(state.bars.length, 3);
   }
+});
+
+test("a book with hundreds of chapters fits the card and keeps its peak", () => {
+  const bars = Array.from({ length: 370 }, (_, index) => ({
+    sectionOrder: index,
+    heightPercent: index === 251 ? 100 : 24 + (index % 7),
+    tier: index === 251 ? ("hi" as const) : ("none" as const),
+    chapterTitle: null,
+  }));
+  const fitted = fitRidgeBars(bars);
+  assert.equal(fitted.length, MAX_RIDGE_BARS);
+  assert.deepEqual(fitted.filter((bar) => bar.tier === "hi").map((bar) => bar.sectionOrder), [251]);
+  const orders = fitted.map((bar) => bar.sectionOrder);
+  assert.deepEqual(orders, [...new Set(orders)].sort((a, b) => a - b));
+  assert.deepEqual(fitRidgeBars(bars.slice(0, 40)), bars.slice(0, 40));
 });
 
 test("a peak with no chapter title falls back to unavailable rather than a machine index", () => {

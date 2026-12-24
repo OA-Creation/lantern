@@ -2,6 +2,9 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { isAiConfigured, type AiCredentialLike, type AiProfileLike } from "./onboarding-state";
 
+/** Sent on `window` once an AI service, model or key has been saved here. */
+export const AI_CONFIG_CHANGED_EVENT = "lantern:ai-config-changed";
+
 /**
  * Whether this device has an AI service a person can actually use — the one
  * definition onboarding, the library hint, the X-ray panel and the 阅读辅助
@@ -24,8 +27,9 @@ export async function fetchAiConfigured(): Promise<boolean | null> {
 }
 
 /**
- * `fetchAiConfigured` once on mount, and again when the window regains focus
- * (the reader may have gone off to set a key up elsewhere). `null` until the
+ * `fetchAiConfigured` once on mount, again when the AI settings change, and
+ * again when the window regains focus (the reader may have gone off to set a
+ * key up elsewhere). `null` until the
  * first answer, and whenever the check fails.
  */
 export function useAiConfigured(): boolean | null {
@@ -39,9 +43,11 @@ export function useAiConfigured(): boolean | null {
     };
     check();
     window.addEventListener("focus", check);
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, check);
     return () => {
       live = false;
       window.removeEventListener("focus", check);
+      window.removeEventListener(AI_CONFIG_CHANGED_EVENT, check);
     };
   }, []);
   return configured;

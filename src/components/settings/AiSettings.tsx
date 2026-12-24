@@ -49,6 +49,7 @@ import { modelNoticeFor } from "../../utils/modelCheck";
 import { rechargePageKey, rechargeUrlFor } from "../../utils/aiFailure";
 import { useRetryOnReturn } from "../../hooks/useRetryOnReturn";
 import { cleanText } from "../../utils/cleanInput";
+import { AI_CONFIG_CHANGED_EVENT } from "../onboarding/ai-configured";
 import AutoAnalysisIntro from "../onboarding/AutoAnalysisIntro";
 import BackgroundStartCard from "./BackgroundStartCard";
 import { AUTO_ANALYSIS_INTRO_KEY, shouldIntroduceAutoAnalysis } from "../onboarding/onboarding-state";
@@ -385,6 +386,13 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   useEffect(() => {
     onDirtyChange?.(dirtyIds.size > 0);
   }, [dirtyIds, onDirtyChange]);
+
+  // The library banner and the reading rows ask again on this. Not while a
+  // save is running: a toggle shows its new state before the write is done.
+  useEffect(() => {
+    if (loading || busyId !== null) return;
+    window.dispatchEvent(new CustomEvent(AI_CONFIG_CHANGED_EVENT));
+  }, [busyId, credentials, loading, savedProfiles]);
 
   // A request that hit an unsupported level clears it server-side and may have
   // just learned the real ones, so pull both back in.
