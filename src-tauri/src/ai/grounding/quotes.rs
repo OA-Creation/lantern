@@ -292,7 +292,7 @@ pub(super) fn quote_cutoff_within(
 }
 
 /// A position inside a section or chunk gives no evidence about its tail.
-fn before_boundary(cutoff: SpoilerCutoff) -> SpoilerCutoff {
+pub(crate) fn before_boundary(cutoff: SpoilerCutoff) -> SpoilerCutoff {
     match cutoff {
         SpoilerCutoff::Section(section) => SpoilerCutoff::Section(section.saturating_sub(1)),
         SpoilerCutoff::SectionPrefix {

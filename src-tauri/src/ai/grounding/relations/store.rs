@@ -1,16 +1,23 @@
 //! The four relationship tables (migration 105).
 //!
 //! Every read takes how far the reader has got, with the whole book as a
-//! choice somebody wrote down, so no caller can forget to say.
+//! choice somebody wrote down, so no caller can forget to say. And every
+//! position comes from the indexed text, never from the caller or the model: a
+//! row names a chunk and a byte range in it, and the quote and its place are
+//! read from there.
 
-use rusqlite::{params, Connection, Row};
+use std::ops::Range;
 
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+
+use crate::ai::grounding::quotes::before_boundary;
 use crate::ai::grounding::retrieve::SpoilerCutoff;
-use crate::error::AppResult;
+use crate::ai::grounding::segment::is_cjk;
+use crate::error::{AppError, AppResult};
 
 /// How far a read may see. A cutoff is as fine as `SpoilerCutoff` is: an EPUB
-/// prefix admits the whole chunk it names, so a caller whose reader is still
-/// inside that chunk passes the one before it.
+/// prefix admits the whole chunk it names. For a reader's own position use
+/// `reader_at`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadUpTo {
     WholeBook,
@@ -18,6 +25,14 @@ pub(crate) enum ReadUpTo {
 }
 
 impl ReadUpTo {
+    /// What a reader at this position has certainly read. A position says
+    /// which chunk (or, for want of better, which section) they are in, not
+    /// how much of it is behind them, so that one is left out. Everything
+    /// shown to a reader goes through here.
+    pub(crate) fn reader_at(position: SpoilerCutoff) -> Self {
+        Self::Position(before_boundary(position))
+    }
+
     fn admits(self, section_index: i64, chunk_index: i64, char_end: Option<i64>) -> bool {
         match self {
             Self::WholeBook => true,
@@ -100,16 +115,31 @@ pub(crate) fn relations(
     book_id: &str,
     upto: ReadUpTo,
 ) -> AppResult<Vec<Relation>> {
-    let sql = "SELECT * FROM book_relations WHERE book_id = ?1
-               ORDER BY chunk_index, char_start, rowid";
+    // With each row, where the passage it was read from ends.
+    let sql = "SELECT r.*, e.section_index AS end_section, e.chunk_index AS end_chunk,
+                      e.char_end AS end_char
+               FROM book_relations r
+               LEFT JOIN book_chunks q ON q.id = r.chunk_id
+               LEFT JOIN book_relation_passages p ON p.book_id = r.book_id AND p.state = 'done'
+                    AND q.chunk_index BETWEEN p.first_chunk_index AND p.last_chunk_index
+               LEFT JOIN book_chunks e ON e.book_id = p.book_id
+                    AND e.chunk_index = p.last_chunk_index
+               WHERE r.book_id = ?1
+               ORDER BY r.chunk_index, r.char_start, r.rowid";
     read(conn, sql, book_id, upto, |row| {
+        // The note is the model's own wording, after all of the passage.
+        let note_due = match row.get("end_section")? {
+            Some(section) => upto.admits(section, row.get("end_chunk")?, row.get("end_char")?),
+            None => upto == ReadUpTo::WholeBook,
+        };
+        let note = |text: Option<String>| text.filter(|_| note_due);
         Ok(Relation {
             id: row.get("id")?,
             kind: row.get("type")?,
             a_printed: row.get("a_printed")?,
             b_printed: row.get("b_printed")?,
             tie_word: row.get("tie_word")?,
-            note: row.get("note")?,
+            note: note(row.get("note")?),
             note_language: row.get("note_language")?,
             said_by: row.get("said_by")?,
             basis: row.get("basis")?,
@@ -175,6 +205,309 @@ pub(crate) fn passages(
             done: row.get::<_, String>("state")? == "done",
         })
     })
+}
+
+/// Where in the indexed text a quote stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Evidence {
+    pub(crate) chunk_id: String,
+    /// Bytes of the chunk's text.
+    pub(crate) bytes: Range<usize>,
+}
+
+/// A run of whole chunks of one section, as it was asked about.
+pub(crate) struct Passage<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) first_chunk_id: &'a str,
+    pub(crate) last_chunk_id: &'a str,
+}
+
+pub(crate) struct NewRelation {
+    pub(crate) kind: String,
+    pub(crate) a_printed: String,
+    pub(crate) b_printed: String,
+    pub(crate) tie_word: String,
+    pub(crate) note: Option<String>,
+    pub(crate) note_language: Option<String>,
+    pub(crate) said_by: Option<String>,
+    pub(crate) basis: String,
+    pub(crate) quote: Evidence,
+}
+
+pub(crate) enum PassageResult<'a> {
+    Failed,
+    Done {
+        relations: &'a [NewRelation],
+        model: &'a str,
+        prompt_version: i64,
+    },
+}
+
+struct Chunk {
+    section_index: i64,
+    chunk_index: i64,
+    char_start: Option<i64>,
+    char_end: Option<i64>,
+    text: String,
+}
+
+/// A chunk of the index as it stands. `None` once the book was rebuilt or
+/// deleted: chunk ids are new with every rebuild.
+fn current_chunk(tx: &Transaction<'_>, book_id: &str, id: &str) -> AppResult<Option<Chunk>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT c.section_index, c.chunk_index, c.char_start, c.char_end, c.text
+             FROM book_chunks c JOIN book_index_state s ON s.book_id = c.book_id
+             WHERE c.id = ?1 AND c.book_id = ?2 AND s.status = 'ready'",
+        )?
+        .query_row(params![id, book_id], |row| {
+            Ok(Chunk {
+                section_index: row.get(0)?,
+                chunk_index: row.get(1)?,
+                char_start: row.get(2)?,
+                char_end: row.get(3)?,
+                text: row.get(4)?,
+            })
+        })
+        .optional()?)
+}
+
+fn outside() -> AppError {
+    AppError::Other("quote is not in the text it was read from".into())
+}
+
+impl Chunk {
+    fn quote(&self, bytes: &Range<usize>) -> AppResult<&str> {
+        let quote = self.text.get(bytes.clone());
+        quote.filter(|quote| !quote.is_empty()).ok_or_else(outside)
+    }
+
+    /// Book-wide UTF-16 offsets of a byte range of the text. Blocks are
+    /// trimmed and rejoined when a chunk is cut, so the two only line up when
+    /// the lengths agree; otherwise the whole chunk's range stands in, which
+    /// shows a row a little late and never early.
+    fn offsets(&self, bytes: &Range<usize>) -> (Option<i64>, Option<i64>) {
+        let units = |text: &str| text.encode_utf16().count() as i64;
+        match (self.char_start, self.char_end) {
+            (Some(start), Some(end)) if end - start == units(&self.text) => (
+                Some(start + units(&self.text[..bytes.start])),
+                Some(start + units(&self.text[..bytes.end])),
+            ),
+            whole => whole,
+        }
+    }
+}
+
+/// Whether `text` prints `name` by byte `end`: as a word of its own, except
+/// where the script runs its words together.
+pub(crate) fn find_word(text: &str, name: &str, end: usize) -> bool {
+    let letter = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && !is_cjk(c));
+    let split = |left: Option<char>, right: Option<char>| !(letter(left) && letter(right));
+    !name.is_empty()
+        && text.match_indices(name).any(|(at, _)| {
+            let after = at + name.len();
+            after <= end
+                && split(text[..at].chars().next_back(), name.chars().next())
+                && split(name.chars().next_back(), text[after..].chars().next())
+        })
+}
+
+/// Whether the book prints `name` before byte `end` of `chunk`.
+fn printed_by(
+    tx: &Transaction<'_>,
+    book_id: &str,
+    name: &str,
+    chunk: &Chunk,
+    end: usize,
+) -> AppResult<bool> {
+    if find_word(&chunk.text, name, end) {
+        return Ok(true);
+    }
+    let mut statement = tx.prepare_cached(
+        "SELECT text FROM book_chunks
+         WHERE book_id = ?1 AND chunk_index < ?2 AND instr(text, ?3) > 0
+         ORDER BY chunk_index DESC",
+    )?;
+    let mut rows = statement.query(params![book_id, chunk.chunk_index, name])?;
+    while let Some(row) = rows.next()? {
+        if find_word(&row.get::<_, String>(0)?, name, usize::MAX) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Save what one passage gave, replacing whatever earlier passages said about
+/// the same chunks. `false`, with nothing written, when the text it was read
+/// from is no longer the book's index, or the passage is already done.
+pub(crate) fn save_passage(
+    conn: &mut Connection,
+    book_id: &str,
+    passage: &Passage<'_>,
+    result: &PassageResult<'_>,
+) -> AppResult<bool> {
+    let tx = conn.transaction()?;
+    let (Some(first), Some(last)) = (
+        current_chunk(&tx, book_id, passage.first_chunk_id)?,
+        current_chunk(&tx, book_id, passage.last_chunk_id)?,
+    ) else {
+        return Ok(false);
+    };
+    let done: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM book_relation_passages
+         WHERE book_id = ?1 AND passage_key = ?2 AND state = 'done')",
+        params![book_id, passage.key],
+        |row| row.get(0),
+    )?;
+    if done {
+        return Ok(false);
+    }
+    let range = first.chunk_index..=last.chunk_index;
+    let state = if let PassageResult::Done {
+        relations,
+        model,
+        prompt_version,
+    } = result
+    {
+        let span = params![book_id, first.chunk_index, last.chunk_index];
+        // By where they are quoted too: an implied tie counts from the end of
+        // its passage, which may lie past these chunks.
+        let covered = "SELECT id FROM book_relations WHERE book_id = ?1
+             AND (chunk_index BETWEEN ?2 AND ?3 OR chunk_id IN (SELECT id FROM book_chunks
+                  WHERE book_id = ?1 AND chunk_index BETWEEN ?2 AND ?3))";
+        tx.execute(
+            &format!("DELETE FROM book_relation_changes WHERE relation_id IN ({covered})"),
+            span,
+        )?;
+        tx.execute(
+            &format!("DELETE FROM book_relations WHERE id IN ({covered})"),
+            span,
+        )?;
+        tx.execute(
+            "DELETE FROM book_relation_passages WHERE book_id = ?1
+             AND first_chunk_index <= ?3 AND last_chunk_index >= ?2",
+            span,
+        )?;
+        for relation in *relations {
+            let chunk = current_chunk(&tx, book_id, &relation.quote.chunk_id)?
+                .filter(|chunk| range.contains(&chunk.chunk_index));
+            let Some(chunk) = chunk else {
+                return Err(outside());
+            };
+            let quote = chunk.quote(&relation.quote.bytes)?;
+            let (char_start, mut char_end) = chunk.offsets(&relation.quote.bytes);
+            let mut chunk_index = chunk.chunk_index;
+            // The model read all of the passage. A tie it only implies may rest
+            // on what follows the quote, and so may a name the book has not
+            // printed by then: those are known once all of it is read.
+            let mut known = !relation.tie_word.is_empty();
+            for name in [&relation.a_printed, &relation.b_printed]
+                .into_iter()
+                .chain(&relation.said_by)
+            {
+                known = known && printed_by(&tx, book_id, name, &chunk, relation.quote.bytes.end)?;
+            }
+            if !known {
+                (chunk_index, char_end) = (last.chunk_index, last.char_end);
+            }
+            tx.prepare_cached(
+                "INSERT INTO book_relations (id, book_id, type, a_printed, b_printed, tie_word,
+                     note, note_language, said_by, basis, quote, chunk_id, section_index,
+                     chunk_index, char_start, char_end, model, prompt_version, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            )?
+            .execute(params![
+                uuid::Uuid::new_v4().to_string(),
+                book_id,
+                relation.kind,
+                relation.a_printed,
+                relation.b_printed,
+                relation.tie_word,
+                relation.note,
+                relation.note_language,
+                relation.said_by,
+                relation.basis,
+                quote,
+                relation.quote.chunk_id,
+                chunk.section_index,
+                chunk_index,
+                char_start,
+                char_end,
+                model,
+                prompt_version,
+                crate::time::now_ms(),
+            ])?;
+        }
+        "done"
+    } else {
+        "failed"
+    };
+    tx.execute(
+        "INSERT INTO book_relation_passages
+             (book_id, passage_key, section_index, first_chunk_index, last_chunk_index, state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(book_id, passage_key) DO UPDATE SET state = excluded.state",
+        params![
+            book_id,
+            passage.key,
+            first.section_index,
+            first.chunk_index,
+            last.chunk_index,
+            state
+        ],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Save what was found out about two names. `false`, with nothing written,
+/// when the text it was read from is no longer the book's index, or what is
+/// on file stands. The verdict and its quote are only ever replaced together,
+/// so a join never counts from before the text that shows it. "same" is not
+/// taken back, and moves only to an earlier proof.
+pub(crate) fn save_name_link(
+    conn: &mut Connection,
+    book_id: &str,
+    names: (&str, &str),
+    verdict: &str,
+    evidence: &Evidence,
+) -> AppResult<bool> {
+    let (name_a, name_b) = if names.0 <= names.1 {
+        names
+    } else {
+        (names.1, names.0)
+    };
+    let tx = conn.transaction()?;
+    let Some(chunk) = current_chunk(&tx, book_id, &evidence.chunk_id)? else {
+        return Ok(false);
+    };
+    let quote = chunk.quote(&evidence.bytes)?;
+    let (_, char_end) = chunk.offsets(&evidence.bytes);
+    let written = tx.execute(
+        "INSERT INTO book_name_links
+             (book_id, name_a, name_b, verdict, quote, section_index, chunk_index, char_end)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(book_id, name_a, name_b) DO UPDATE SET
+             verdict = excluded.verdict, quote = excluded.quote,
+             section_index = excluded.section_index, chunk_index = excluded.chunk_index,
+             char_end = excluded.char_end
+         WHERE verdict <> 'same'
+            OR (excluded.verdict = 'same'
+                AND (excluded.chunk_index, COALESCE(excluded.char_end, 0))
+                  < (chunk_index, COALESCE(char_end, 0)))",
+        params![
+            book_id,
+            name_a,
+            name_b,
+            verdict,
+            quote,
+            chunk.section_index,
+            chunk.chunk_index,
+            char_end
+        ],
+    )?;
+    tx.commit()?;
+    Ok(written == 1)
 }
 
 #[cfg(test)]
