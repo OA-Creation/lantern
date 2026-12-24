@@ -94,7 +94,7 @@ fn chunks(card: &Gathered) -> Vec<&str> {
 /// All that may be sent of the book.
 fn sent(card: &Gathered) -> String {
     let now_reading = card.now_reading.as_ref().map(|part| &part.text);
-    format!("{:?}\n{now_reading:?}", card.texts)
+    format!("{:?}\n{now_reading:?}\n{:?}", card.texts, card.known)
 }
 
 #[test]
@@ -110,6 +110,7 @@ fn only_what_lies_before_the_passage_the_reader_is_in_is_shown_or_sent() {
     );
     let card = card(&db, "Mr. Wickham", 4, Some("Then Mr. Wickham left."));
     assert_eq!(chunks(&card), ["c0", "c2", "c3"]);
+    assert_eq!(card.known.relations.len(), 1);
     for later in ["Then Mr. Wickham left", "came back", "Lydia"] {
         assert!(!sent(&card).contains(later), "{later}");
     }

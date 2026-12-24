@@ -215,7 +215,7 @@ impl Outcome {
 
 /// The same thing asked for twice at once is one request: the second waits,
 /// and finds what the first came to.
-pub(super) fn turn(db: &Db, book_id: &str, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn turn(db: &Db, book_id: &str, key: &str) -> Arc<tokio::sync::Mutex<()>> {
     type Turns = HashMap<(usize, String, String), Weak<tokio::sync::Mutex<()>>>;
     static TURNS: OnceLock<Mutex<Turns>> = OnceLock::new();
     let mut turns = TURNS
