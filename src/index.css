@@ -610,7 +610,8 @@
   /* Retained non-reader Web BottomSheets use Tier-2 frosted glass (blur(24px)
      saturate(180%), max 2 translucent layers on screen). */
   .sheet-frosted {
-    background-color: var(--menu-tint);
+    /* Over a book the tint is its paper's (`getReaderThemeVars`). */
+    background-color: var(--sheet-tint, var(--menu-tint));
     -webkit-backdrop-filter: var(--menu-filter);
     backdrop-filter: var(--menu-filter);
     box-shadow:
