@@ -1,0 +1,98 @@
+import type { TFunction } from "i18next";
+import type { GraphPerson, GraphRelation, RelationKind } from "./ego-layout";
+
+export interface SavedPerson extends GraphPerson {
+  /** Every name the reader has seen to be this person's. */
+  names: string[];
+}
+
+/** One tie: `a` is the `type` of `b`. */
+export interface SavedRelation {
+  id: string;
+  a: string;
+  b: string;
+  type: string;
+  /** The book's own word for it, or "". */
+  tieWord: string;
+  kind: RelationKind;
+  speaker: string | null;
+  note: string | null;
+  quote: string;
+  chunkId: string;
+  sectionIndex: number;
+  chunkIndex: number;
+  charStart: number | null;
+  charEnd: number | null;
+  sectionTitle: string | null;
+  sectionHref: string | null;
+  /** What the story says of it later on, as far as the reader has got. */
+  change: { status: "doubted" | "false" | "ended" | "changed"; quote: string; speaker: string | null } | null;
+}
+
+/** The answer of `book_people_relations`, already cut at the reading position. */
+export interface SavedPeopleRelations {
+  people: SavedPerson[];
+  relations: SavedRelation[];
+  /** The person named by the text the reader pressed. */
+  picked: string | null;
+  scope: "safe" | "wholeBook";
+  /** Part of what the reader has read is still to be looked through. */
+  unread: boolean;
+  collecting: boolean;
+}
+
+/** What each side of a tie is to the other, or null for a type this version doesn't know. */
+export function tieWords(t: TFunction, type: string): { a: string; b: string } | null {
+  const both = (word: string) => ({ a: word, b: word });
+  switch (type) {
+    case "parent": return { a: t("peopleGraph.tie.parent"), b: t("peopleGraph.tie.child") };
+    case "grandparent": return { a: t("peopleGraph.tie.grandparent"), b: t("peopleGraph.tie.grandchild") };
+    case "teacher": return { a: t("peopleGraph.tie.teacher"), b: t("peopleGraph.tie.student") };
+    case "master": return { a: t("peopleGraph.tie.master"), b: t("peopleGraph.tie.servant") };
+    case "love": return { a: t("peopleGraph.tie.admirer"), b: t("peopleGraph.tie.loved") };
+    case "spouse": return both(t("peopleGraph.tie.spouse"));
+    case "sibling": return both(t("peopleGraph.tie.sibling"));
+    case "relative": return both(t("peopleGraph.tie.relative"));
+    case "friend": return both(t("peopleGraph.tie.friend"));
+    case "enemy": return both(t("peopleGraph.tie.enemy"));
+    default: return null;
+  }
+}
+
+/**
+ * The person an id stands for now. Two people can turn out to be one while passages come in, and then
+ * one of the two ids is gone, but it is still one of that person's names.
+ */
+export function personNow(people: readonly SavedPerson[], id: string): SavedPerson | undefined {
+  return people.find((person) => person.id === id) ?? people.find((person) => person.names.includes(id));
+}
+
+/** The saved relationships as the graph draws them. */
+export function toGraph(t: TFunction, saved: Pick<SavedPeopleRelations, "people" | "relations">): { people: GraphPerson[]; relations: GraphRelation[] } {
+  // The graph draws one line for two people, the first one here: what holds now goes before
+  // what is in doubt or over, and then the plainest.
+  const standing = ({ change, kind }: SavedRelation) =>
+    (change?.status === "ended" ? 6 : change ? 3 : 0) + ["stated", "said", "inferred"].indexOf(kind);
+  const relations = [...saved.relations].sort((one, other) => standing(one) - standing(other)).flatMap((relation): GraphRelation[] => {
+    const words = tieWords(t, relation.type);
+    const status = relation.change?.status;
+    // Not true after all, or replaced by another tie that has a row of its own.
+    if (!words || status === "false" || status === "changed") return [];
+    const past = (word: string) => (status === "ended" ? t("peopleGraph.past", { word }) : word);
+    return [{
+      id: relation.id,
+      a: relation.a,
+      b: relation.b,
+      wordFromA: past(words.b),
+      wordFromB: past(words.a),
+      // What the story casts doubt on is no longer plainly so.
+      kind: status === "doubted" && relation.kind === "stated" ? "inferred" : relation.kind,
+      speaker: relation.speaker ?? undefined,
+      sectionTitle: relation.sectionTitle ?? "",
+      quote: relation.quote,
+    }];
+  });
+  const tied = new Set(relations.flatMap((relation) => [relation.a, relation.b]));
+  const people = saved.people.filter((person) => tied.has(person.id)).map(({ id, name }) => ({ id, name }));
+  return { people, relations };
+}
