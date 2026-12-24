@@ -32,12 +32,12 @@ test("a panel over the book is tinted with the ground its content paints", async
   for (const theme of [...OWN_GROUNDS, "eye-care-green", "custom"]) {
     const vars = themeVars(theme, custom);
     assert.ok(vars, theme);
-    assert.equal(vars["--sheet-tint"], `rgba(${rgb(vars["--color-bg-muted"]).join(", ")}, 0.96)`, theme);
+    assert.equal(vars["--sheet-tint"], `rgba(${rgb(vars["--color-bg-muted"]).join(", ")}, 0.99)`, theme);
   }
   assert.ok(themeVars("custom", custom)?.["--sheet-tint"].startsWith("rgba(217, 228, 241,"));
   // A colour that cannot be read never reaches the sheet as NaN.
   const broken = themeVars("custom", { color: "not a colour", opacity: 100 })?.["--sheet-tint"];
-  assert.match(broken ?? "", /^rgba\(\d+, \d+, \d+, 0\.96\)$/);
+  assert.match(broken ?? "", /^rgba\(\d+, \d+, \d+, 0\.99\)$/);
   assert.equal(themeVars("no-such-theme"), undefined);
 });
 

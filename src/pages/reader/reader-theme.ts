@@ -114,10 +114,10 @@ const GLASS_TINT: Record<ColorScheme, string> = {
  * glass is tinted with the paper's `--color-bg-muted`, the ground the notes and
  * people panels paint themselves and the one the desktop's side card has. Not
  * the surface tone, which is what an answer in the discussion is filled with.
- * Denser than the app's `--menu-tint`, because the page behind is dimmed and
- * would darken a light sheet.
+ * Almost solid, unlike the app's `--menu-tint`: the page behind is dimmed, and at
+ * 0.96 it still left light panels a visible step darker than what they hold.
  */
-const SHEET_ALPHA = 0.96;
+const SHEET_ALPHA = 0.99;
 
 function sheetTint(ground: string): string | undefined {
   const match = /^#([0-9a-f]{6})$/i.exec(ground);
