@@ -18,6 +18,7 @@ import {
 import { LineKinds, PersonCard } from "./graph-parts";
 import { DASH, PAGE_KEYS } from "./graph-constants";
 import { useRelationWords } from "./relation-words";
+import { useLetGo } from "./use-let-go";
 
 interface PeopleGraphProps {
   centreId: string;
@@ -197,14 +198,11 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
     return () => cancelAnimationFrame(frame);
   }, [layout]);
 
+  useLetGo(selectedId !== null, stage, () => {
+    pills.current.get(selectedId!)?.focus({ preventScroll: true });
+    setSelectedId(null);
+  });
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape" && selectedId) {
-      event.preventDefault();
-      event.stopPropagation();
-      pills.current.get(selectedId)?.focus({ preventScroll: true });
-      setSelectedId(null);
-      return;
-    }
     // From blank space or the card, the keys start at the person in question.
     const id = (event.target as HTMLElement).dataset.person ?? selectedId ?? centreId;
     if (!layout || event.altKey || event.ctrlKey || event.metaKey) return;

@@ -1,0 +1,180 @@
+import { useMemo, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import { useIsNarrow } from "../../hooks/useIsNarrow";
+import { X } from "../icons.ts";
+import { Presence } from "../presence";
+import BottomSheet from "../ui/BottomSheet";
+import Button from "../ui/Button";
+import Segmented from "../ui/Segmented";
+import Spinner from "../ui/Spinner";
+import { useKeyLayer } from "../use-key-layer";
+import { BookGraph } from "./BookGraph";
+import { PeopleGraph } from "./PeopleGraph";
+import { useRelationWords } from "./relation-words";
+import { personNow, toGraph, type SavedPeopleRelations, type SavedRelation } from "./saved-relations";
+import { stepTo, trailNow } from "./trail";
+
+interface PeopleGraphPanelProps {
+  open: boolean;
+  onClose: () => void;
+  /** Whom it opens on, and moves to when the card beside it turns to somebody else. */
+  personId: string;
+  /** Null until the first read is done. A later read may replace it while the panel is open. */
+  saved: SavedPeopleRelations | null;
+  onOpenPerson: (id: string) => void;
+  /** 「看这一句」: go to where the book shows this tie. */
+  onShowSentence: (relation: SavedRelation) => void;
+}
+
+type View = "near" | "all";
+
+/**
+ * The relationship graph beside the person card: around one person, or
+ * everyone met so far. It floats over the page in the nearest positioned box,
+ * so opening it moves no text; on a phone it is a sheet.
+ */
+export function PeopleGraphPanel(props: PeopleGraphPanelProps) {
+  const { t } = useTranslation();
+  const narrow = useIsNarrow();
+  const { open, onClose } = props;
+  useKeyLayer(open && !narrow, { onEscape: onClose });
+  const close = (
+    <button
+      type="button"
+      aria-label={t("common.close")}
+      onClick={onClose}
+      className="tap-44 grid size-7 place-items-center rounded-full text-text-muted hover:bg-bg-input hover:text-text-primary"
+    >
+      <X size={16} />
+    </button>
+  );
+  if (narrow) {
+    return (
+      <BottomSheet open={open} onClose={onClose} title={t("peopleGraph.title")} detents initialDetent="full" scroll={false} inline>
+        <Graphs {...props} corner={close} />
+      </BottomSheet>
+    );
+  }
+  return (
+    <Presence open={open}>
+      <section
+        aria-label={t("peopleGraph.title")}
+        className="motion-float surface-menu absolute inset-y-4 right-4 z-30 flex w-[min(760px,calc(100%_-_32px))] flex-col overflow-hidden"
+      >
+        <div className="flex h-[45px] shrink-0 items-center justify-between pl-4 pr-3">
+          <h2 className="text-callout font-semibold text-text-primary">{t("peopleGraph.title")}</h2>
+          {close}
+        </div>
+        <Graphs {...props} />
+      </section>
+    </Presence>
+  );
+}
+
+function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: PeopleGraphPanelProps & { corner?: ReactNode }) {
+  const { t } = useTranslation();
+  const { source } = useRelationWords();
+  const [view, setView] = useState<View>("near");
+  const [trail, setTrail] = useState<string[]>([personId]);
+  const [relationId, setRelationId] = useState<string | null>(null);
+  const [lastPerson, setLastPerson] = useState(personId);
+  const graph = useMemo(() => saved && toGraph(t, saved), [saved, t]);
+
+  const known = saved?.people ?? [];
+  const path = saved ? trailNow(known, trail) : trail;
+  const goTo = (id: string) => {
+    setRelationId(null);
+    setTrail(stepTo(path, id));
+  };
+  // The card turned to somebody else, from here or by itself. A new id for the same person is no turn.
+  if (lastPerson !== personId) {
+    setLastPerson(personId);
+    const [before, after] = [lastPerson, personId].map((id) => personNow(known, id)?.id ?? id);
+    if (before !== after) goTo(after);
+  }
+
+  if (!saved || !graph) {
+    return <div className="grid min-h-0 flex-1 place-items-center"><Spinner /></div>;
+  }
+
+  const centre = personNow(known, path.at(-1) ?? personId);
+  if (!centre) {
+    return <p className="grid min-h-0 flex-1 place-items-center px-6 text-center text-callout text-text-muted">{t("peopleGraph.alone")}</p>;
+  }
+  const tied = graph.people.some(({ id }) => id === centre.id);
+  const people = tied ? graph.people : [...graph.people, { id: centre.id, name: centre.name }];
+  const chosen = saved.relations.find(({ id }) => id === relationId);
+  const chosenSource = graph.relations.find(({ id }) => id === relationId);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="relative flex shrink-0 justify-center px-4 pb-2">
+        <Segmented<View>
+          label={t("peopleGraph.view")}
+          options={[
+            { value: "near", label: t("peopleGraph.viewNear") },
+            { value: "all", label: t(saved.scope === "wholeBook" ? "peopleGraph.viewBook" : "peopleGraph.viewSoFar") },
+          ]}
+          value={view}
+          onChange={(next) => {
+            setRelationId(null);
+            setView(next);
+          }}
+        />
+        {corner ? <div className="absolute right-3 top-1">{corner}</div> : null}
+      </div>
+      {saved.unread && saved.collecting ? (
+        <p role="status" className="shrink-0 px-4 pb-2 text-center text-caption text-text-muted">{t("peopleGraph.unread")}</p>
+      ) : null}
+      {/* A drag moves the sheet of people, and must not pull the panel down with it. */}
+      <div className="min-h-0 flex-1" data-sheet-no-drag={view === "all" ? "" : undefined}>
+        {view === "near" ? (
+          <PeopleGraph
+            centreId={centre.id}
+            previousCentreId={path.at(-2)}
+            people={people}
+            relations={graph.relations}
+            onOpenPerson={(id) => {
+              goTo(id);
+              onOpenPerson(id);
+            }}
+            onCentre={goTo}
+            onOpenRelation={setRelationId}
+          />
+        ) : (
+          <BookGraph
+            currentId={tied ? centre.id : undefined}
+            people={graph.people}
+            relations={graph.relations}
+            onOpenPerson={(id) => {
+              goTo(id);
+              onOpenPerson(id);
+            }}
+            onCentre={(id) => {
+              goTo(id);
+              setView("near");
+            }}
+            onOpenRelation={setRelationId}
+          />
+        )}
+      </div>
+      {chosen && chosenSource ? (
+        <div aria-live="polite" className="flex shrink-0 items-start gap-3 border-t border-border-light px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <p className="line-clamp-4 select-text text-callout text-text-primary">{chosen.quote}</p>
+            <p className="mt-1 text-caption text-text-muted">{source(chosenSource)}</p>
+          </div>
+          <Button size="sm" variant="secondary" onClick={() => onShowSentence(chosen)}>{t("peopleGraph.showSentence")}</Button>
+          <button
+            type="button"
+            aria-label={t("peopleGraph.closeSentence")}
+            onClick={() => setRelationId(null)}
+            className="tap-44 grid size-7 shrink-0 place-items-center rounded-full text-text-muted hover:bg-bg-input hover:text-text-primary"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}

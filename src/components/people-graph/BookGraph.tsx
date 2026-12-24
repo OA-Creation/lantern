@@ -29,6 +29,7 @@ import {
 import { LineKinds, PersonCard } from "./graph-parts";
 import { DASH, PAGE_KEYS } from "./graph-constants";
 import { useRelationWords } from "./relation-words";
+import { useLetGo } from "./use-let-go";
 
 interface BookGraphProps {
   /** Whose surroundings the sheet opens on. */
@@ -167,13 +168,13 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onCentre
     if (camera && size) flyTo(zoomedAt(camera, factor, { x: size.width / 2, y: size.height / 2 }, size, furthest));
   };
   const focusPerson = (id: string) => pills.current.get(id)?.focus({ preventScroll: true });
+  useLetGo(selectedId !== null, stage, () => {
+    focusPerson(selectedId!);
+    setPicked(null);
+  });
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.altKey || event.ctrlKey || event.metaKey || !view || !camera || !size) return;
-    if (event.key === "Escape") {
-      if (selectedId === null) return;
-      focusPerson(selectedId);
-      setPicked(null);
-    } else if (event.key === "+" || event.key === "=") zoomBy(STEP);
+    if (event.key === "+" || event.key === "=") zoomBy(STEP);
     else if (event.key === "-") zoomBy(1 / STEP);
     else if (event.key.startsWith("Arrow")) {
       const from = (event.target as HTMLElement).dataset.person ?? selectedId ?? currentId;
