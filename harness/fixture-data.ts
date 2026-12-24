@@ -754,6 +754,8 @@ export function resolveSettings(): Record<string, string> {
   const bgModel = params.get("bgmodel");
   if (bgModel === "none") delete settings.ai_background_profile_id;
   else if (bgModel) settings.ai_background_profile_id = "profile-1";
+  // `?askbook=demo` or `failing` (see `invoke-fixtures.ts`): 问整本书 turned on.
+  if (["demo", "failing"].includes(params.get("askbook") ?? "")) settings.ai_vector_retrieval = "true";
   // `?aimodels=demo` (see `invoke-fixtures.ts`): Terra for discussions, Luna
   // for lookups and the background work.
   if (params.get("aimodels") === "demo") {

@@ -64,6 +64,15 @@ import {
 } from "./promo/content";
 import { JANE_EYRE_DIFFICULTY, MOBY_DICK_DIFFICULTY, MOBY_DICK_SECTIONS } from "./promo/difficulty.generated";
 
+const ASK_BOOK = new URLSearchParams(window.location.search).get("askbook") ?? "";
+const ASK_BOOKS = [
+  ["The Wind in the Willows", "ready", 12, 12],
+  ["Pride and Prejudice", "preparing", 11, 30],
+  ["Emma", "waiting", 0, 55],
+  ["Dracula", "failed", 4, 27],
+  ["Plates of British Birds", "unreadable", 0, 0],
+].map(([title, state, chaptersDone, chaptersTotal]) => ({ bookId: title, title, state, chaptersDone, chaptersTotal }));
+
 type Args = Record<string, unknown>;
 type Fixture = unknown | ((args: Args) => unknown);
 
@@ -1077,7 +1086,13 @@ export const FIXTURES: Record<string, Fixture> = {
   // only works with an embedding model behind it — so the promo shelf has one.
   ai_vector_retrieval_status: isShooting()
     ? { available: true, reason: null, dimensions: 1536, model: "harness-embed-3" }
-    : { available: false, reason: "harness", dimensions: null, model: null },
+    : ASK_BOOK === "demo"
+      ? { available: true, reason: null, dimensions: 1536, model: "harness-embed-3" }
+      : { available: false, reason: ASK_BOOK === "unsupported" ? "requires_compatible_provider" : "harness", dimensions: null, model: null },
+  // `?askbook=demo`: 问整本书 on, with a book in each state (`failing`,
+  // `unsupported`: a service that cannot do it).
+  ai_ask_books: () => ASK_BOOK === "demo" ? ASK_BOOKS : [],
+  ai_prepare_opened_book: null,
   /**
    * `IndexDetails` as `IndexManagerModal.tsx` declares it. `sections` and
    * `chunks` must be arrays: the modal calls `.some()` on `sections` during
@@ -2006,6 +2021,11 @@ let AI_STORE: AiStore | null = null;
 /** The AI models and keys as the harness's settings pages have left them, built on first use from the URL. */
 function aiStore(): AiStore {
   if (AI_STORE) return AI_STORE;
+  if (ASK_BOOK === "unsupported") {
+    const profile = demoProfile("demo-claude", 0, { label: "Claude", provider: "anthropic", base_url: "https://api.anthropic.com", model: "claude-sonnet-5" });
+    AI_STORE = { profiles: [profile], credentials: { [profile.id]: demoCredentials(profile.id) }, next: 0 };
+    return AI_STORE;
+  }
   if (demoModels()) {
     const profiles = DEMO_PROFILES.map((profile) => ({ ...profile }));
     AI_STORE = { profiles, credentials: Object.fromEntries(profiles.map((profile) => [profile.id, demoCredentials(profile.id)])), next: 0 };
