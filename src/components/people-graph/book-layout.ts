@@ -1,4 +1,4 @@
-import { forceCollide, forceLink, forceManyBody, forceSimulation, forceX, forceY } from "d3-force";
+import { forceCollide, forceLink, forceManyBody, forceSimulation, forceX, forceY, type SimulationNodeDatum } from "d3-force";
 import { otherEnd, PILL_HEIGHT, type GraphPerson, type GraphRelation, type GraphSize, type Spot } from "./ego-layout.ts";
 
 /** From this zoom on the words on the lines are shown too. */
@@ -35,6 +35,43 @@ function clearFrom(p: Spot, q: Spot): number {
   return Math.min((NAME_WIDTH + 4) / Math.abs(p.x - q.x), (PILL_HEIGHT + 4) / Math.abs(p.y - q.y));
 }
 
+/** Up to this many people stand closer together, so that more of them open in view. */
+const SMALL_CAST = 40;
+/** Up to this many people a line also keeps clear of everybody it does not concern; beyond it, that takes too long. */
+const CLEAR_LINES_FOR = 160;
+
+/** Pushes people out from under lines between others: such a line would seem to end at them. */
+function offOthersLines(nodes: SimulationNodeDatum[], lines: readonly (readonly [number, number])[]) {
+  return (alpha: number) => {
+    // Still strong at the end, when the other forces have died down.
+    const strength = Math.max(alpha, 0.5);
+    for (const [i, j] of lines) {
+      const [a, b] = [nodes[i], nodes[j]];
+      const [dx, dy] = [b.x! - a.x!, b.y! - a.y!];
+      const long = dx * dx + dy * dy || 1;
+      for (const [k, node] of nodes.entries()) {
+        if (k === i || k === j) continue;
+        const along = ((node.x! - a.x!) * dx + (node.y! - a.y!) * dy) / long;
+        if (along < 0.05 || along > 0.95) continue;
+        const [offX, offY] = [node.x! - a.x! - along * dx, node.y! - a.y! - along * dy];
+        // Straight on the line: to its left, always the same way.
+        const far = Math.hypot(offX, offY);
+        const [toX, toY] = far > 0.01 ? [offX / far, offY / far] : [-dy / Math.sqrt(long), dx / Math.sqrt(long)];
+        // A name is wide and low, so a steep line needs more room beside it than a level one above it.
+        const room = Math.abs(toX) * (NAME_WIDTH / 2) + Math.abs(toY) * (PILL_HEIGHT / 2 / FLATTEN) + GAP;
+        if (far >= room) continue;
+        const push = (room - far) * strength;
+        node.vx! += toX * push;
+        node.vy! += toY * push;
+        for (const end of [a, b]) {
+          end.vx! -= (toX * push) / 2;
+          end.vy! -= (toY * push) / 2;
+        }
+      }
+    }
+  };
+}
+
 /**
  * Places everyone on one sheet, tied people near each other. The same input
  * always gives the same sheet. A relation whose person is not in `people` is
@@ -54,12 +91,16 @@ export function layoutBook(people: readonly GraphPerson[], relations: readonly G
   const nodes = [...known.values()].filter((person) => ties.has(person.id))
     .sort((p, q) => ties.get(q.id)! - ties.get(p.id)!)
     .map((person) => ({ id: person.id, person, x: undefined as number | undefined, y: undefined as number | undefined }));
+  const place = new Map(nodes.map(({ id }, index) => [id, index]));
+  const lines = nodes.length > CLEAR_LINES_FOR ? [] : drawn.map(({ a, b }) => [place.get(a)!, place.get(b)!] as const);
+  const small = nodes.length <= SMALL_CAST;
   forceSimulation(nodes)
     .force("link", forceLink<(typeof nodes)[number], { source: string; target: string }>(
       drawn.map(({ a, b }) => ({ source: a, target: b })),
-    ).id((node) => node.id).distance(180))
-    .force("apart", forceManyBody().strength(-500).distanceMax(900))
+    ).id((node) => node.id).distance(small ? 150 : 180))
+    .force("apart", forceManyBody().strength(small ? -200 : -500).distanceMax(900))
     .force("names", forceCollide((NAME_WIDTH + GAP) / 2 + 2).iterations(3))
+    .force("lines", offOthersLines(nodes, lines))
     .force("x", forceX(0).strength(0.05))
     .force("y", forceY(0).strength(0.07))
     .stop()
@@ -100,6 +141,24 @@ export function cameraOnAll({ people }: BookLayout, size: GraphSize): Camera {
     Math.max(1, size.height - PILL_HEIGHT - 2 * GAP) / Math.max(1, bottom - top),
   );
   return { x: (left + right) / 2, y: (top + bottom) / 2, zoom };
+}
+
+/** Where the sheet opens: on everyone, if all their names fit, and else with the current person in the middle. */
+export function openingCamera(book: BookLayout, size: GraphSize, current: Spot | undefined): Camera {
+  const all = cameraOnAll(book, size);
+  const named = Math.max(...[...book.people.values()].map(({ namedFrom }) => namedFrom));
+  if (!current || named <= all.zoom) return all;
+  // No closer than it takes to name everyone, so that as many as possible are in view.
+  return { ...cameraOn(current), zoom: Math.min(OPENING_ZOOM, Math.max(all.zoom, named)) };
+}
+
+/** The camera moved just far enough for a name half off the panel to stand on it whole. */
+export function bringIn(camera: Camera, spot: Spot, size: GraphSize, nameWidth: number): Camera {
+  const { x, y } = onScreen(spot, camera, size);
+  const inside = (value: number, half: number, length: number) => Math.max(half + GAP, Math.min(length - half - GAP, value));
+  const dx = x - inside(x, nameWidth / 2, size.width);
+  const dy = y - inside(y, PILL_HEIGHT / 2, size.height);
+  return dx === 0 && dy === 0 ? camera : { x: camera.x + dx / camera.zoom, y: camera.y + dy / camera.zoom, zoom: camera.zoom };
 }
 
 /** Zooms by `factor` while the sheet stays put under one point of the panel. */

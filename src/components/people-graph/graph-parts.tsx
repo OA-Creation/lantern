@@ -54,6 +54,11 @@ export function PersonCard({ person, style, centreName, relation, relationWord, 
   );
 }
 
+/** A person's name on their place. A long one is set smaller, so that a phone shows it whole. */
+export function PillName({ children }: { children: string }) {
+  return <span className={`max-w-full truncate font-semibold ${children.length > 13 ? "text-caption" : "text-body"}`}>{children}</span>;
+}
+
 /** What a solid, a dashed and a dotted line mean. */
 export function LineKinds() {
   const { t } = useTranslation();

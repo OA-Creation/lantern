@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  bringIn,
   cameraOn,
   cameraOnAll,
   layoutBook,
   movedBy,
   onScreen,
+  openingCamera,
   viewBook,
   wordsOnLines,
   zoomedAt,
@@ -131,4 +133,46 @@ test("a selected person's word keeps to the other person's half, or to where the
   assert.ok(layoutSelection(phone, "Jane", [{ ...line, word: "父亲" }]).words[0]);
   const leaving = word({ x: 300, y: 300 }, { x: 1600, y: 300 })!;
   assert.ok(leaving.x > 600 && leaving.x < 800);
+});
+
+test("in a small cast no line runs under the name of somebody it does not concern", () => {
+  const ties = "Mr. Bennet>Lizzy Mrs. Bennet>Lizzy Lizzy>Jane Lizzy>Charlotte Darcy>Lizzy Bingley>Darcy Caroline>Bingley Bingley>Jane Wickham>Darcy Collins>Mr. Bennet Catherine>Collins Lizzy>Wickham Mr. Bennet>Mrs. Bennet"
+    .split(/ (?=[^>]*>)/).map((tie) => tie.split(">"));
+  const cast = [...new Set(ties.flat())].map((id) => ({ id, name: id }));
+  const book = layoutBook(cast, ties.map(([a, b], index) => ({ id: `${index}`, a, b, wordFromA: "", wordFromB: "", kind: "stated", sectionTitle: "" })));
+  for (const { a, b } of book.relations) {
+    const [from, to] = [book.people.get(a)!, book.people.get(b)!];
+    for (const [id, spot] of book.people) {
+      if (id === a || id === b) continue;
+      for (let share = 0; share <= 1; share += 0.01) {
+        const x = Math.abs(from.x + (to.x - from.x) * share - spot.x);
+        const y = Math.abs(from.y + (to.y - from.y) * share - spot.y);
+        assert.ok(x >= 75 || y >= 24, `${a} to ${b} runs under ${id}`);
+      }
+    }
+  }
+});
+
+test("a small cast opens as a whole, a large one on the person the reader came from", () => {
+  const star = (count: number) => {
+    const cast = Array.from({ length: count }, (_, index) => ({ id: `${index}`, name: `${index}` }));
+    return layoutBook(cast, cast.slice(1).map(({ id }) => ({ id: `t${id}`, a: "0", b: id, wordFromA: "", wordFromB: "", kind: "stated" as const, sectionTitle: "" })));
+  };
+  const size = { width: 760, height: 560 };
+  const small = star(4);
+  assert.deepEqual(openingCamera(small, size, small.people.get("1")), cameraOnAll(small, size));
+  const large = star(60);
+  const { x, y } = large.people.get("1")!;
+  const opening = openingCamera(large, size, { x, y });
+  assert.deepEqual([opening.x, opening.y], [x, y]);
+  assert.ok(opening.zoom > cameraOnAll(large, size).zoom && opening.zoom <= cameraOn({ x, y }).zoom);
+  assert.deepEqual(openingCamera(large, size, undefined), cameraOnAll(large, size));
+});
+
+test("a name half off the panel comes in whole, and one that is on it moves nothing", () => {
+  const camera = { x: 0, y: 0, zoom: 0.8 };
+  assert.equal(bringIn(camera, { x: 100, y: 50 }, PHONE, 114), camera);
+  const spot = { x: 230, y: -270 };
+  const { x, y } = onScreen(spot, bringIn(camera, spot, PHONE, 114), PHONE);
+  assert.ok(x + 57 < PHONE.width && x > PHONE.width / 2 && y - PILL_HEIGHT / 2 > 0);
 });

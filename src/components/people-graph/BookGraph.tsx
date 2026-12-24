@@ -4,11 +4,13 @@ import { useTranslation } from "react-i18next";
 import { motionDuration, motionEasing, prefersReducedMotion } from "../motion";
 import Button from "../ui/Button";
 import {
+  bringIn,
   cameraOn,
   cameraOnAll,
   layoutBook,
   movedBy,
   onScreen,
+  openingCamera,
   viewBook,
   wordsOnLines,
   WORDS_ZOOM,
@@ -26,7 +28,7 @@ import {
   type GraphSize,
   type Spot,
 } from "./ego-layout";
-import { LineKinds, PersonCard } from "./graph-parts";
+import { LineKinds, PersonCard, PillName } from "./graph-parts";
 import { DASH, PAGE_KEYS } from "./graph-constants";
 import { useRelationWords } from "./relation-words";
 import { useLetGo } from "./use-let-go";
@@ -67,7 +69,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onCentre
   const current = currentId === undefined ? undefined : book.people.get(currentId);
   const all = size && cameraOnAll(book, size);
   const home = current ? cameraOn(current) : all;
-  const camera = moved ?? home;
+  const camera = moved ?? (size && openingCamera(book, size, current));
   const selectedId = picked !== null && book.people.has(picked) ? picked : null;
   const view = size && camera ? viewBook(book, camera, size, selectedId) : null;
 
@@ -167,6 +169,13 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onCentre
   const zoomBy = (factor: number) => {
     if (camera && size) flyTo(zoomedAt(camera, factor, { x: size.width / 2, y: size.height / 2 }, size, furthest));
   };
+  const select = (id: string) => {
+    setPicked(id);
+    if (!camera || !size) return;
+    // Half off the panel there is no room beside them for the card.
+    const whole = bringIn(camera, book.people.get(id)!, size, pillWidth(size.width));
+    if (whole !== camera) flyTo(whole);
+  };
   const focusPerson = (id: string) => pills.current.get(id)?.focus({ preventScroll: true });
   useLetGo(selectedId !== null, stage, () => {
     focusPerson(selectedId!);
@@ -263,7 +272,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onCentre
                 );
               })}
               {[...view.dots].map(([id, { x, y }]) => (
-                <g key={id} className="pointer-events-auto cursor-pointer" onClick={() => setPicked(id)}>
+                <g key={id} className="pointer-events-auto cursor-pointer" onClick={() => select(id)}>
                   <circle cx={x} cy={y} r={14} fill="transparent" />
                   <circle cx={x} cy={y} r={4} className={related.has(id) ? "fill-accent-text" : "fill-text-muted"} />
                 </g>
@@ -284,16 +293,16 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onCentre
                 aria-pressed={selected}
                 aria-current={id === currentId || undefined}
                 title={person.name}
-                className={`absolute left-0 top-0 flex flex-col items-center justify-center rounded-menu border px-2 ${selected ? "border-accent-text" : id === currentId ? "border-transparent" : "border-border"} ${id === currentId ? "bg-accent-bg" : "bg-bg-surface"} ${faded ? "text-text-muted" : selected || id === currentId ? "text-accent-text" : "text-text-primary"}`}
+                className={`absolute left-0 top-0 flex flex-col items-center justify-center rounded-menu border px-1 ${selected ? "border-accent-text" : id === currentId ? "border-transparent" : "border-border"} ${id === currentId ? "bg-accent-bg" : "bg-bg-surface"} ${faded ? "text-text-muted" : selected || id === currentId ? "text-accent-text" : "text-text-primary"}`}
                 style={{ width: pillWidth(size.width), height: PILL_HEIGHT, transform: at(spot) }}
                 onClick={(event) => {
                   // WebKit does not focus a button on click.
                   event.currentTarget.focus({ preventScroll: true });
                   if (selected) onOpenPerson(id);
-                  else setPicked(id);
+                  else select(id);
                 }}
               >
-                <span className="max-w-full truncate text-body font-semibold">{person.name}</span>
+                <PillName>{person.name}</PillName>
                 {underName.has(id) ? <span className="max-w-full truncate text-caption text-accent-text">{underName.get(id)}</span> : null}
               </button>
             );
