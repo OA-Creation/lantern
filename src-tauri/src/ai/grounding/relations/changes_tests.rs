@@ -1,9 +1,12 @@
+use std::sync::Mutex;
+
 use rusqlite::params;
 
 use super::*;
 use crate::ai::grounding::relations::store::{
     changes, relations, save_passage, Evidence, NewRelation, Passage, PassageResult,
 };
+use crate::ai::grounding::retrieve::SpoilerCutoff;
 
 const BOOK: [&str; 4] = [
     "Darcy ruined Wickham, said Wickham. Charlotte was the friend of Elizabeth.",
@@ -111,9 +114,122 @@ fn passages(db: &Db, chapters: std::ops::Range<usize>) {
     }
 }
 
+/// Run, answering by the chapter; what was sent, and what came of it.
+async fn run(db: &Db, answer: impl Fn(&str) -> AppResult<String>) -> (Vec<String>, Outcome) {
+    let sent = Mutex::new(Vec::new());
+    let ask = |messages: Vec<ChatMessage>| {
+        let answer = answer(&messages[1].content);
+        sent.lock().unwrap().push(messages[1].content.clone());
+        async { answer }
+    };
+    let outcome = follow_changes(db, "b", 1, || {}, ask).await.unwrap();
+    (sent.into_inner().unwrap(), outcome)
+}
+
+fn letter(message: &str) -> AppResult<String> {
+    Ok(if message.contains("squandered") {
+        "1. doubted: \"He squandered it all\"".to_string()
+    } else {
+        "1. same".to_string()
+    })
+}
+
 fn statuses(db: &Db, upto: ReadUpTo) -> Vec<String> {
     let changes = changes(&db.reader(), "b", upto).unwrap();
     changes.into_iter().map(|change| change.status).collect()
+}
+
+#[tokio::test]
+async fn a_chapter_is_asked_about_once_when_all_before_its_end_is_there() {
+    let (_dir, db) = library();
+    let (sent, outcome) = run(&db, letter).await;
+    assert_eq!(sent.len(), 2);
+    assert!(outcome.wrote && outcome.failure.is_none());
+    // Both rows the note stands for.
+    assert_eq!(statuses(&db, ReadUpTo::WholeBook), ["doubted", "doubted"]);
+
+    // Nothing is asked or written twice.
+    let (sent, outcome) = run(&db, letter).await;
+    assert!(sent.is_empty() && !outcome.wrote);
+
+    // The last chapter follows once its passage was asked about.
+    passages(&db, 3..4);
+    assert_eq!(run(&db, letter).await.0.len(), 1);
+}
+
+#[tokio::test]
+async fn a_change_is_known_only_when_its_chapter_is_read() {
+    let (_dir, db) = library();
+    run(&db, letter).await;
+    for (section, wanted) in [(1, 0), (2, 0), (3, 2)] {
+        let at = ReadUpTo::reader_at(SpoilerCutoff::Section(section));
+        assert_eq!(statuses(&db, at).len(), wanted, "in section {section}");
+    }
+}
+
+#[tokio::test]
+async fn an_index_made_anew_takes_the_answers_on_file() {
+    let (_dir, db) = library();
+    run(&db, letter).await;
+    index(&db, "second");
+    assert!(statuses(&db, ReadUpTo::WholeBook).is_empty());
+    passages(&db, 0..3);
+    let (sent, outcome) = run(&db, letter).await;
+    assert!(sent.is_empty() && outcome.wrote);
+    assert_eq!(statuses(&db, ReadUpTo::WholeBook), ["doubted", "doubted"]);
+}
+
+#[tokio::test]
+async fn a_failed_request_is_asked_again_and_a_refused_one_is_not() {
+    let (_dir, db) = library();
+    let refuse = |kind: &str| {
+        let failure = serde_json::json!({"kind": kind, "services": []});
+        Err(AppError::Ai(format!("AI_ROUTE_FAILED {failure}")))
+    };
+    let (sent, outcome) = run(&db, |_| refuse("credential_invalid")).await;
+    assert!(!sent.is_empty() && outcome.failure.is_some());
+    let (sent, outcome) = run(&db, |_| refuse("policy")).await;
+    assert_eq!((sent.len(), outcome.failure.is_some()), (2, false));
+    assert!(run(&db, letter).await.0.is_empty());
+}
+
+#[tokio::test]
+async fn an_index_rebuilt_during_a_refused_request_is_noticed() {
+    let (_dir, db) = library();
+    let (sent, outcome) = run(&db, |message| {
+        // The last chapter there is to ask about, and no other request is out.
+        if message.contains("squandered") {
+            index(&db, "second");
+            return Ok("I can't help with that.".to_string());
+        }
+        letter(message)
+    })
+    .await;
+    assert_eq!(sent.len(), 2);
+    let failure = outcome.failure.unwrap().to_string();
+    assert_eq!(failure, not_ready().to_string());
+}
+
+#[tokio::test]
+async fn an_answer_for_a_book_rebuilt_or_deleted_meanwhile_changes_nothing() {
+    for gone in ["index", "book"] {
+        let (_dir, db) = library();
+        let (_, outcome) = run(&db, |message| {
+            if gone == "index" {
+                index(&db, "second");
+            } else {
+                let conn = db.conn.lock().unwrap();
+                conn.execute_batch(
+                    "DELETE FROM book_index_state; DELETE FROM book_chunks; DELETE FROM books;",
+                )
+                .unwrap();
+            }
+            letter(message)
+        })
+        .await;
+        assert!(outcome.failure.is_some() && !outcome.wrote);
+        assert!(statuses(&db, ReadUpTo::WholeBook).is_empty());
+    }
 }
 
 #[test]

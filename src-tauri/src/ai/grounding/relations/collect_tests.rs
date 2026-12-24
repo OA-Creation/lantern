@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 use crate::ai::grounding::relations::store::{relations, Relation};
+use crate::commands::shelf_auto_status::Remedy;
 
 const SISTERS: &str = r#"{"type":"sibling","a":"Jane","b":"Elizabeth","word":"sister","by":"narrator","quote":"Jane was the sister of Elizabeth."}"#;
 
@@ -633,41 +634,148 @@ async fn when_nothing_can_be_saved_nothing_more_is_asked() {
     assert_eq!(sent.into_inner(), 2);
 }
 
+#[tokio::test]
+async fn a_refused_passage_does_not_keep_later_chapters_from_being_followed() {
+    for (kind, followed) in [
+        ("policy", 5),
+        // No answer: the chapters before it can still be followed.
+        ("interrupted", 2),
+        ("credential_invalid", 0),
+    ] {
+        let (_dir, db) = library();
+        let notes = AtomicUsize::new(0);
+        let ask = |messages: Vec<ChatMessage>| {
+            let text = &messages[1].content;
+            let answer = if text.starts_with("Notes:") {
+                notes.fetch_add(1, Ordering::SeqCst);
+                Ok("1. same".to_string())
+            } else if text.starts_with("Part 3") {
+                refuse(kind)
+            } else {
+                Ok(SISTERS.to_string())
+            };
+            async { answer }
+        };
+        let outcome = all_steps(&db, "b", Run::WholeBook, 1, || {}, ask)
+            .await
+            .unwrap();
+        assert_eq!(notes.load(Ordering::SeqCst), followed, "{kind}");
+        assert!(outcome.wrote && outcome.failure.is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_does_not_hide_what_stops_the_run() {
+    let cut_off = r#"AI_ROUTE_FAILED {"kind":"protocol","cut_off":true,"services":[]}"#;
+    for unsaved in [false, true] {
+        let (_dir, db) = library();
+        let notes = AtomicUsize::new(0);
+        let asked = AtomicUsize::new(0);
+        let ask = |messages: Vec<ChatMessage>| {
+            let nth = asked.fetch_add(1, Ordering::SeqCst);
+            if messages[1].content.starts_with("Notes:") {
+                notes.fetch_add(1, Ordering::SeqCst);
+            }
+            if unsaved && nth == 4 {
+                let conn = db.conn.lock().unwrap();
+                conn.execute_batch(
+                    "CREATE TRIGGER full BEFORE INSERT ON ai_result_cache
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+                .unwrap();
+            }
+            async move {
+                // Sent together, the one cut off comes back after the refused key.
+                match nth {
+                    0..=2 => Ok(SISTERS.to_string()),
+                    3 if !unsaved => refuse("credential_invalid"),
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err(AppError::Ai(cut_off.to_string()))
+                    }
+                }
+            }
+        };
+        let outcome = all_steps(&db, "b", Run::WholeBook, 2, || {}, ask)
+            .await
+            .unwrap();
+        assert!(outcome.stopped && outcome.failure.is_some());
+        assert_eq!(notes.load(Ordering::SeqCst), 0, "unsaved: {unsaved}");
+        if unsaved {
+            assert!(matches!(outcome.failure, Some(AppError::Db(_))));
+        } else {
+            let error = outcome.failure.unwrap();
+            let kind = router::route_failure_kind(&error);
+            assert_eq!(kind, Some("credential_invalid"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_chapter_refused_does_not_change_why_a_passage_is_missing() {
+    let (_dir, db) = library();
+    let ask = |messages: Vec<ChatMessage>| {
+        let text = &messages[1].content;
+        let answer = if text.starts_with("Notes:") {
+            refuse("policy")
+        } else if text.starts_with("Part 3") {
+            Ok("I cannot help with that.".to_string())
+        } else {
+            Ok(SISTERS.to_string())
+        };
+        async { answer }
+    };
+    let outcome = all_steps(&db, "b", Run::WholeBook, 1, || {}, ask)
+        .await
+        .unwrap();
+    // The passage's answer could not be read, so it is tried again.
+    assert_eq!(remedy(outcome.failure.as_ref().unwrap()), Remedy::Again);
+    assert!(!outcome.stopped && outcome.failure.is_some());
+}
+
 /// The index is made anew while the run is out: the rows are gone, and only
 /// another try brings them back. A refusal in the same run, whether it came
 /// before or after, must not end the job as "nothing more to be had".
 #[tokio::test]
 async fn an_index_made_anew_is_not_hidden_by_a_refusal() {
     let mut wrong = Vec::new();
-    for refusal in ["first", "last"] {
-        let (_dir, db) = library();
-        let nth = AtomicUsize::new(0);
-        let ask = |_| {
-            let nth = nth.fetch_add(1, Ordering::SeqCst);
-            let db = &db;
-            async move {
-                match (nth, refusal) {
-                    (0, "first") => refuse("policy"),
-                    (1, "last") => {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        refuse("policy")
+    for step in ["passages", "changes"] {
+        for refusal in ["first", "last"] {
+            let (_dir, db) = library();
+            let nth = AtomicUsize::new(0);
+            let ask = |messages: Vec<ChatMessage>| {
+                let notes = messages[1].content.starts_with("Notes:");
+                let nth = if notes == (step == "changes") {
+                    nth.fetch_add(1, Ordering::SeqCst)
+                } else {
+                    usize::MAX
+                };
+                let db = &db;
+                async move {
+                    match (nth, refusal) {
+                        (0, "first") => refuse("policy"),
+                        (1, "last") => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            refuse("policy")
+                        }
+                        (0 | 1, _) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            index(db, "second");
+                            Ok("1. same".to_string())
+                        }
+                        _ if notes => Ok("1. same".to_string()),
+                        _ => Ok(SISTERS.to_string()),
                     }
-                    (0 | 1, _) => {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        index(db, "second");
-                        Ok(SISTERS.to_string())
-                    }
-                    _ => Ok(SISTERS.to_string()),
                 }
+            };
+            let outcome = all_steps(&db, "b", Run::WholeBook, 2, || {}, ask)
+                .await
+                .unwrap();
+            assert!(collected(&db).len() < 6, "the rows are gone");
+            let error = outcome.failure.unwrap().to_string();
+            if !error.contains("AI_INDEX_NOT_READY") {
+                wrong.push(format!("{step}, refusal {refusal}: {error}"));
             }
-        };
-        let outcome = collect_with(&db, "b", Run::WholeBook, 2, || {}, ask)
-            .await
-            .unwrap();
-        assert!(collected(&db).len() < 6, "the rows are gone");
-        let error = outcome.failure.unwrap().to_string();
-        if !error.contains("AI_INDEX_NOT_READY") {
-            wrong.push(format!("refusal {refusal}: {error}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -706,4 +814,28 @@ fn of_two_failures_the_one_that_asks_for_more_decides() {
         assert!(both(route(less), route(more)).contains(more));
         assert!(both(route(more), route(less)).contains(more));
     }
+}
+
+/// Every kind of step keeps what the ones before it did.
+#[tokio::test]
+async fn a_later_step_that_breaks_off_does_not_forget_what_was_written() {
+    let (_dir, db) = library();
+    let answered = AtomicUsize::new(0);
+    let saved = || {
+        // The last passage is in; the index goes before the chapters.
+        if answered.fetch_add(1, Ordering::SeqCst) == 5 {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM book_index_state", []).unwrap();
+            conn.execute("DELETE FROM book_chunks", []).unwrap();
+        }
+    };
+    let ask = |_| async { Ok(SISTERS.to_string()) };
+    let outcome = all_steps(&db, "b", Run::WholeBook, 1, saved, ask)
+        .await
+        .unwrap();
+    assert!(outcome.wrote);
+    assert_eq!(
+        outcome.failure.unwrap().to_string(),
+        not_ready().to_string()
+    );
 }

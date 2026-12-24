@@ -3,17 +3,24 @@
 //!
 //! One request a chapter, about the earlier relationships whose two people
 //! both appear in it. A chapter waits until every passage before its end was
-//! asked about, so that it is asked once, with all of them.
+//! asked about, so that it is asked once, with all of them. Every answer is on
+//! file (`paid`), and the saved changes are made from there.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 
-use super::checks::{locate, PassageChunk, SAME_PERSON};
-use super::collect::{cut_sections, first_unasked};
+use futures::StreamExt;
+
+use super::checks::{locate, PassageChunk, MAX_OUTPUT_TOKENS, SAME_PERSON};
+use super::collect::{cut_sections, first_unasked, not_ready, sum_up, turn, Outcome};
 use super::store::{self, find_word, NewChange, ReadUpTo, Relation};
+use crate::ai::grounding::paid;
 use crate::ai::grounding::segment::is_cjk;
+use crate::ai::router;
 use crate::commands::ai::ChatMessage;
+use crate::commands::pregloss::CallFailures;
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 /// A chapter longer than this is asked about in parts.
 const CHAPTER_TOKENS: usize = 12_000;
@@ -216,6 +223,95 @@ fn read_changes(answer: &str, part: &Part) -> Option<Vec<NewChange>> {
         }
     }
     readable.then_some(changes)
+}
+
+/// Ask about one part, unless its answer is on file, and save what it changes.
+async fn ask_one<F, Fut>(
+    db: &Db,
+    book_id: &str,
+    part: &Part,
+    model: &str,
+    calls: &CallFailures,
+    ask: &F,
+) -> AppResult<Outcome>
+where
+    F: Fn(Vec<ChatMessage>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    let messages = part.messages();
+    let key = paid::Key {
+        kind: paid::Kind::RelationChanges,
+        input_sha256: paid::input_sha256(&messages, Some(MAX_OUTPUT_TOKENS)),
+        model: model.to_string(),
+    };
+    let turn = turn(db, book_id, &key.input_sha256);
+    let _turn = turn.lock().await;
+    let last = &part.chunks[part.chunks.len() - 1].id;
+    let on_file = {
+        let conn = db.reader();
+        if !store::is_current(&conn, book_id, last)? {
+            return Err(not_ready());
+        }
+        paid::asked(&conn, book_id, key.kind, &key.input_sha256)?
+    };
+    let is_new = on_file.is_none();
+    let answer = match on_file {
+        Some(asked) => asked.output,
+        None => {
+            calls.check()?;
+            match calls.keep(ask(messages).await) {
+                Ok(answer) => answer,
+                // Refused, or broken off at the limit: it would be again.
+                Err(error) if router::is_about_this_answer(&error) => String::new(),
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    let asked: Vec<String> = part.notes.iter().flat_map(|(_, ids)| ids.clone()).collect();
+    let mut conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    if is_new {
+        paid::store_for_book(&conn, book_id, &key, &answer)?;
+    }
+    // No answer takes nothing back.
+    let Some(changes) = read_changes(&answer, part) else {
+        // But the relationships may have gone with their index meanwhile.
+        return if store::is_current(&conn, book_id, last)? {
+            Ok(Outcome::default())
+        } else {
+            Err(not_ready())
+        };
+    };
+    let wrote = store::save_changes(&mut conn, book_id, last, &asked, &changes)?;
+    Ok(Outcome {
+        // A new answer is progress, also one that changes nothing.
+        wrote: wrote.ok_or_else(not_ready)? || is_new,
+        ..Outcome::default()
+    })
+}
+
+/// Ask what each chapter does to the relationships before it.
+pub(super) async fn follow_changes<F, Fut>(
+    db: &Db,
+    book_id: &str,
+    parallel: usize,
+    saved: impl Fn(),
+    ask: F,
+) -> AppResult<Outcome>
+where
+    F: Fn(Vec<ChatMessage>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    let parts = parts(db, book_id)?;
+    let model = paid::background_model(db).unwrap_or_default();
+    let calls = CallFailures::default();
+    let (model, calls, ask) = (&model, &calls, &ask);
+    let answers = futures::stream::iter(parts)
+        .map(|part| async move { ask_one(db, book_id, &part, model, calls, ask).await })
+        .buffer_unordered(parallel.max(1));
+    Ok(sum_up(answers, calls, saved).await)
 }
 
 #[cfg(test)]
