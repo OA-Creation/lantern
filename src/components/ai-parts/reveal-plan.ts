@@ -33,18 +33,22 @@ export interface PartView {
 export interface RevealMemory {
   settledAt: Record<string, number>;
   shown: Record<string, PartView["arrival"]>;
-  /** Failed on screen and not written since: its line stays while it is asked again. */
-  failed: Record<string, true>;
+  /** Shown before and asked for again: one line stands in until the new answer. */
+  again: Record<string, true>;
 }
 
 const settled = (part: PlannedPart) => part.status !== "waiting" && part.status !== "streaming";
 
+/** Unsettled, though it was on screen: a retry, or a stream that started over. */
+const askedAgain = (memory: RevealMemory, { id, status }: PlannedPart) =>
+  id in memory.again || (id in memory.shown && (id in memory.settledAt || status === "waiting"));
+
 export function startReveal(parts: readonly PlannedPart[]): RevealMemory {
-  const memory: RevealMemory = { settledAt: {}, shown: {}, failed: {} };
+  const memory: RevealMemory = { settledAt: {}, shown: {}, again: {} };
   for (const part of parts) {
     if (!settled(part)) continue;
     memory.shown[part.id] = "still";
-    if (part.status === "failed") memory.failed[part.id] = true;
+    memory.settledAt[part.id] = 0;
   }
   return memory;
 }
@@ -52,12 +56,14 @@ export function startReveal(parts: readonly PlannedPart[]): RevealMemory {
 /** Take in the parts as they are at `now`. Returns `memory` itself when nothing changed. */
 export function advanceReveal(memory: RevealMemory, parts: readonly PlannedPart[], now: number): RevealMemory {
   const next: RevealMemory = {
-    settledAt: { ...memory.settledAt }, shown: { ...memory.shown }, failed: { ...memory.failed },
+    settledAt: { ...memory.settledAt }, shown: { ...memory.shown }, again: { ...memory.again },
   };
   let changed = false;
   let blocked = false;
-  for (const { id, origin, status, ...rest } of parts) {
-    if (!settled({ id, origin, status, ...rest })) {
+  for (const part of parts) {
+    const { id, origin, status } = part;
+    if (!settled(part)) {
+      if (!next.again[id] && askedAgain(next, part)) { next.again[id] = true; changed = true; }
       if (id in next.settledAt) { delete next.settledAt[id]; changed = true; }
       if (status === "streaming" && !blocked && !next.shown[id]) { next.shown[id] = "stream"; changed = true; }
       blocked = true;
@@ -68,9 +74,9 @@ export function advanceReveal(memory: RevealMemory, parts: readonly PlannedPart[
       next.shown[id] = "new";
       changed = true;
     }
-    if (next.shown[id] && (status === "failed") !== Boolean(next.failed[id])) {
-      if (status === "failed") next.failed[id] = true;
-      else { delete next.failed[id]; next.shown[id] = "new"; }
+    if (next.again[id]) {
+      delete next.again[id];
+      next.shown[id] = "new";
       changed = true;
     }
   }
@@ -90,7 +96,7 @@ export function viewParts(memory: RevealMemory, parts: readonly PlannedPart[], t
     const arrival = memory.shown[part.id] ?? "new";
     const shown = part.id in memory.shown;
     const show = !settled(part)
-      ? memory.failed[part.id] ? "retrying" : part.status === "streaming" && shown ? "stream" : "place"
+      ? askedAgain(memory, part) ? "retrying" : part.status === "streaming" && shown ? "stream" : "place"
       : !shown ? "place" : part.status === "ok" ? "content" : part.status === "empty" ? "empty" : "failed";
     return { id: part.id, show, arrival, joined: false };
   });

@@ -2,13 +2,20 @@
 // real height in one frame, and what is below glides from where it was.
 import { animateCompositor, cancelCompositorAnimation, motionDuration, motionEasing, prefersReducedMotion } from "../motion";
 
-export type PlacesBefore = Map<HTMLElement, DOMRect>;
+interface Place { rect: DOMRect; streaming: boolean }
+export interface PlacesBefore { places: Map<HTMLElement, Place>; bottom: number }
 
 const sections = (root: HTMLElement) =>
   [...root.children].filter((el): el is HTMLElement => el instanceof HTMLElement && el.dataset.part !== undefined);
+const bodyOf = (el: HTMLElement) => el.querySelector<HTMLElement>("[data-part-body]");
 
 export function measurePlaces(root: HTMLElement): PlacesBefore {
-  return new Map(sections(root).map((el) => [el, el.getBoundingClientRect()]));
+  return {
+    places: new Map(sections(root).map((el) => [
+      el, { rect: el.getBoundingClientRect(), streaming: el.dataset.partShow === "stream" },
+    ])),
+    bottom: root.getBoundingClientRect().bottom,
+  };
 }
 
 function scrollerOf(root: HTMLElement): HTMLElement | null {
@@ -19,51 +26,50 @@ function scrollerOf(root: HTMLElement): HTMLElement | null {
 }
 
 /** Call in the commit that changed the parts, with the places measured before it. */
-export function settlePlaces(root: HTMLElement, before: PlacesBefore): void {
-  const kept = sections(root).filter((el) => before.has(el));
+export function settlePlaces(root: HTMLElement, { places, bottom }: PlacesBefore): void {
+  const kept = sections(root).filter((el) => places.has(el));
   for (const el of kept) {
     cancelCompositorAnimation(el);
-    cancelCompositorAnimation(el.querySelector<HTMLElement>("[data-part-body]"));
+    cancelCompositorAnimation(bodyOf(el));
   }
   const scroller = scrollerOf(root);
+  const scrolled = Boolean(scroller && scroller.scrollTop > 0);
   const viewTop = scroller?.getBoundingClientRect().top ?? 0;
   const selection = window.getSelection();
-  const reading = Boolean(scroller && scroller.scrollTop > 0)
-    || Boolean(selection && !selection.isCollapsed && root.contains(selection.anchorNode));
+  const reading = scrolled || Boolean(selection && !selection.isCollapsed && root.contains(selection.anchorNode));
 
-  let anchor: HTMLElement | undefined;
+  const inView = kept.filter((el) => !scrolled || places.get(el)!.rect.bottom > viewTop);
   const grown = new Set<HTMLElement>();
-  kept.forEach((el, index) => {
-    const old = before.get(el)!;
-    const delta = el.getBoundingClientRect().height - old.height;
-    if (Math.abs(delta) < 0.5) return;
-    if (scroller && old.bottom <= viewTop) {
-      anchor = kept[index + 1];
-    } else if (delta > 0) {
+  for (const el of inView) {
+    const { rect, streaming } = places.get(el)!;
+    const delta = el.getBoundingClientRect().height - rect.height;
+    const body = bodyOf(el);
+    if (delta > 0.5 && !streaming) {
       grown.add(el);
-    } else if (reading) {
+    } else if (delta < -0.5 && reading && body) {
       // Someone is reading here: leave the gap rather than move the text.
-      const body = el.querySelector<HTMLElement>("[data-part-body]");
-      if (body) body.style.minHeight = `${body.getBoundingClientRect().height - delta}px`;
+      body.style.minHeight = `${body.getBoundingClientRect().height - delta}px`;
     }
-  });
-  // Measured, not summed: right too where the engine has already kept the text still.
-  if (scroller && anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - before.get(anchor)!.top;
+  }
+  if (scroller && scrolled) {
+    // Whatever changed, came or went above the view: keep the first part in view
+    // (or what follows the card) still. Measured, so it is right too where the
+    // engine has already corrected the scroll itself.
+    scroller.scrollTop += inView[0]
+      ? inView[0].getBoundingClientRect().top - places.get(inView[0])!.rect.top
+      : root.getBoundingClientRect().bottom - bottom;
+  }
   if (prefersReducedMotion()) return;
 
   const timing = { durationMs: motionDuration("base"), easing: motionEasing("in-out-soft") };
-  const moves = kept.map((el) => [el, before.get(el)!.top - el.getBoundingClientRect().top] as const);
+  const moves = inView.map((el) => [el, places.get(el)!.rect.top - el.getBoundingClientRect().top] as const);
   moves.forEach(([el, dy], index) => {
     if (Math.abs(dy) >= 0.5) {
       animateCompositor(el, [{ transform: `translateY(${dy}px)` }, { transform: "none" }], timing);
     }
     // What is below still covers the new room: open it first, then fill it.
     if (grown.has(el) && index < moves.length - 1) {
-      animateCompositor(
-        el.querySelector<HTMLElement>("[data-part-body]"),
-        [{ opacity: 0 }, { opacity: 0, offset: 0.7 }, { opacity: 1 }],
-        { ...timing, easing: "linear" },
-      );
+      animateCompositor(bodyOf(el), [{ opacity: 0 }, { opacity: 0, offset: 0.7 }, { opacity: 1 }], { ...timing, easing: "linear" });
     }
   });
 }

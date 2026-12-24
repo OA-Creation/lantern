@@ -65,7 +65,10 @@ class Places extends Component<{ signature: string; busy: boolean; className: st
   }
 }
 
-function GreyLines({ reserve = 48 }: { reserve?: number }) {
+/** Two lines, when a part names no height of its own. */
+const DEFAULT_RESERVE = 48;
+
+function GreyLines({ reserve }: { reserve: number }) {
   if (!useWaitDelay()) return null;
   const lines = Math.max(1, Math.min(8, Math.round(reserve / 24)));
   return (
@@ -89,6 +92,12 @@ function SlowNote() {
     : null;
 }
 
+/** Mounted while the card is unfinished, so every wait is timed from its own start. */
+function WorkingStatus({ name }: { name: string }) {
+  const { t } = useTranslation();
+  return useWaitDelay(ANNOUNCE_MS) ? t("aiParts.working", { name }) : null;
+}
+
 function PartLine({ part, retrying }: { part: AiPart; retrying: boolean }) {
   const { t } = useTranslation();
   return (
@@ -109,17 +118,14 @@ function PartLine({ part, retrying }: { part: AiPart; retrying: boolean }) {
 function PartsCard({ cardKey, name, parts, tail, failureNotice, className = "", sectionClassName = "" }: AiPartsProps) {
   const { t } = useTranslation();
   const { views, finished } = useRevealPlan(cardKey, parts, tail);
-  const waitedLong = useWaitDelay(ANNOUNCE_MS);
 
   const aiViews = views.filter((_, index) => parts[index].origin === "ai");
   const allFailed = Boolean(failureNotice) && finished
     && aiViews.length > 0 && aiViews.every((view) => view.show === "failed");
   const slowId = views.find((view) => view.show === "place")?.id;
-  const status = !finished
-    ? waitedLong ? t("aiParts.working", { name }) : ""
-    : views.every((view) => view.arrival === "still")
-      ? ""
-      : t(views.some((view) => view.show === "failed") ? "aiParts.someFailed" : "aiParts.done", { name });
+  const outcome = views.every((view) => view.arrival === "still")
+    ? ""
+    : t(views.some((view) => view.show === "failed") ? "aiParts.someFailed" : "aiParts.done", { name });
 
   return (
     <>
@@ -138,9 +144,11 @@ function PartsCard({ cardKey, name, parts, tail, failureNotice, className = "", 
           if (show === "absent" || joined || (show === "empty" && !part.emptyText)) return null;
           const phase = show === "place" || show === "stream" || show === "content" ? show : null;
           const body = phase ? part.render(phase) : null;
+          const lines = show === "place" && body == null;
+          const height = show === "place" || show === "stream" ? part.reserve ?? (lines ? DEFAULT_RESERVE : undefined) : undefined;
           const arrives = part.heading !== undefined && arrival === "new" && phase !== "place";
           return (
-            <section key={id} data-part={id} className={sectionClassName}>
+            <section key={id} data-part={id} data-part-show={show} className={sectionClassName}>
               {part.heading !== undefined ? (
                 <div className="mb-2 flex items-center gap-2">
                   <h3 className="text-caption font-semibold text-text-muted">{part.heading}</h3>
@@ -152,10 +160,10 @@ function PartsCard({ cardKey, name, parts, tail, failureNotice, className = "", 
                 data-part-body
                 aria-hidden={show === "stream" || undefined}
                 className={`${show === "stream" ? "select-none overflow-hidden" : ""} ${arrives ? "ai-block-in" : ""}`}
-                style={show === "place" || show === "stream" ? { height: part.reserve } : undefined}
+                style={{ height }}
               >
                 {body}
-                {show === "place" && body == null ? <GreyLines reserve={part.reserve} /> : null}
+                {lines ? <GreyLines reserve={height ?? DEFAULT_RESERVE} /> : null}
                 {show === "empty" ? <p className="flex min-h-9 items-center text-caption text-text-muted">{part.emptyText}</p> : null}
                 {show === "failed" || show === "retrying" ? <PartLine part={part} retrying={show === "retrying"} /> : null}
               </div>
@@ -163,7 +171,7 @@ function PartsCard({ cardKey, name, parts, tail, failureNotice, className = "", 
           );
         })}
       </Places>
-      <div role="status" className="sr-only">{status}</div>
+      <div role="status" className="sr-only">{finished ? outcome : <WorkingStatus name={name} />}</div>
     </>
   );
 }

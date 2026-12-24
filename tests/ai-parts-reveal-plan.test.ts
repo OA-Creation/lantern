@@ -62,6 +62,14 @@ test("a retried part keeps its line until the new answer, is not held, and arriv
   assert.deepEqual(viewParts(memory, parts, "reserve")[1], { id: "b", show: "content", arrival: "new", joined: false });
 });
 
+test("a written part asked for again, or a stream that starts over, keeps one line until the new answer", () => {
+  const again = [part("a", "streaming"), w("b")];
+  assert.deepEqual(play("reserve", [0, [ok("a"), w("b")]], [1, [w("a"), w("b")]], [2, again], [3, [ok("a"), w("b")]]),
+    ["content place", "retrying place", "retrying place", "content place"]);
+  assert.deepEqual(play("reserve", [0, again], [1, [w("a"), w("b")]], [2, again], [3, [ok("a"), w("b")]]),
+    ["stream place", "retrying place", "retrying place", "content place"]);
+});
+
 test("neighbours one request carries share a failure line; others do not", () => {
   const f = (id: string, group?: string) => part(id, "failed", { group });
   assert.deepEqual(play("next", [0, [f("a", "r1"), f("b", "r1"), f("c", "r2"), f("d"), f("e")]]),
