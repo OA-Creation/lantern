@@ -571,6 +571,73 @@ where
     Ok(asked)
 }
 
+/// Chinese family names of one character, in both scripts, and the commoner
+/// ones of two. A name whose family name is not here stays apart.
+const FAMILY_NAMES: &str = "\
+趙赵錢钱孫孙李周吳吴鄭郑王馮冯陳陈褚衛卫蔣蒋沈韓韩楊杨朱秦尤許许何呂吕施張张孔曹嚴严華华金\
+魏陶姜戚謝谢鄒邹喻柏竇窦章雲云蘇苏潘葛奚范彭郎魯鲁韋韦昌馬马苗鳳凤花方俞任袁柳酆鮑鲍史唐費\
+费廉岑薛雷賀贺倪湯汤滕殷羅罗畢毕郝鄔邬安常樂乐于時时傅皮卞齊齐康伍余元卜顧顾孟黃黄穆蕭萧尹\
+姚邵湛汪祁毛禹狄米貝贝明臧計计伏成戴談谈宋茅龐庞熊紀纪舒屈項项祝董梁杜阮藍蓝閔闵席季麻強强\
+賈贾路婁娄危江童顏颜郭梅盛林刁鍾钟徐邱駱骆高夏蔡田樊胡凌霍虞萬万支柯管盧卢莫房裘繆缪解應应\
+宗丁宣鄧邓郁單单杭洪包諸诸左石崔吉龔龚程邢裴陸陆榮荣翁荀羊惠甄封芮儲储靳段焦巴牧山谷車车侯\
+全班仰秋仲伊宮寧宁仇欒栾甘武符劉刘景詹束龍龙葉叶司黎溥印懷怀蒲從从鄂索賴赖卓屠蒙池喬乔譚谭\
+溫温莊庄晏柴瞿閻阎連连習习艾向古易廖耿匡文廣广東东歐欧沃越師师鞏巩聶聂晁敖冷辛饒饶曾沙養养\
+豐丰關关查游竺權权蓋盖焉白簡简涂佟苟\
+";
+const LONG_FAMILY_NAMES: [&str; 14] = [
+    "歐陽", "欧阳", "司馬", "司马", "諸葛", "诸葛", "上官", "東方", "东方", "慕容", "令狐", "皇甫",
+    "獨孤", "独孤",
+];
+/// What people are called by who they are and not by name: 夫人, 二姐, 師父.
+const CALLED: &str = "\
+一二三四五六七八九十大小老幼長长先生夫人太爺爷奶娘姑姐妹哥弟兄嫂嬸婶叔伯舅姨媽妈嬤嬷婆公主子女父母\
+師师傅徒相丞將将軍军王帝皇后妃嬪嫔宮宫官員员外道士和尚尼僧行者聖圣魔頭头丫鬟婢僕仆君臣少侯爵郎中\
+掌櫃柜店家媳婦妇親亲戚孫孙侄甥婿姥祖管事兒儿";
+
+/// Names that are one person's by their form alone, which only Chinese shows
+/// for sure: 黛玉 is 林黛玉, whose family name stands before the whole given
+/// name, and 金釧 is 金釧兒. Not when two of the people met so far could be
+/// meant, and not for what anybody may be called. Pass the rows read up to
+/// one position: whoever comes later is not taken into account, because the
+/// reader hasn't met them, and the answer is never saved.
+pub(super) fn by_form(rows: &[Relation]) -> Vec<NameLink> {
+    let names: BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|row| [row.a_printed.as_str(), row.b_printed.as_str()])
+        .collect();
+    let given = |long: &str, short: &str| {
+        long.strip_suffix(short).is_some_and(|family| {
+            LONG_FAMILY_NAMES.contains(&family)
+                || (family.chars().count() == 1 && FAMILY_NAMES.contains(family))
+        })
+    };
+    let fond = |long: &str, short: &str| matches!(long.strip_prefix(short), Some("兒" | "儿"));
+    let mut links = Vec::new();
+    for short in &names {
+        if short.chars().count() != 2
+            || !short.chars().all(is_cjk)
+            || short.chars().all(|c| CALLED.contains(c))
+        {
+            continue;
+        }
+        for form in [&given as &dyn Fn(&str, &str) -> bool, &fond] {
+            let mut longer = names.iter().filter(|long| form(long, short));
+            let (Some(long), None) = (longer.next(), longer.next()) else {
+                continue;
+            };
+            links.push(NameLink {
+                name_a: long.to_string(),
+                name_b: short.to_string(),
+                verdict: "same".to_string(),
+                quote: String::new(),
+                // The rows are read already: nothing further has to be.
+                chunk_index: 0,
+            });
+        }
+    }
+    links
+}
+
 /// The names of each person who goes by more than one, from what the reader
 /// may see: pass the links and rows read up to one position. A join that
 /// would make one person of two who are tied to each other, or were found to

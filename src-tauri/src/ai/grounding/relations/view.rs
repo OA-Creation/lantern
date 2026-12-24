@@ -11,7 +11,7 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 
 use super::checks::SAME_PERSON;
-use super::names::{alike, people as joined_names, split_title};
+use super::names::{alike, by_form, people as joined_names, split_title};
 use super::store::{self, NameLink, ReadUpTo, Relation, RelationChange};
 use crate::ai::grounding::aliases::{foldable_name_text, name_occurs};
 use crate::error::AppResult;
@@ -88,7 +88,8 @@ pub(crate) fn people_relations(
     // for rows that were not read.
     let conn = conn.unchecked_transaction()?;
     let mut rows = store::relations(&conn, book_id, upto)?;
-    let links = store::name_links(&conn, book_id, upto)?;
+    let mut links = by_form(&rows);
+    links.extend(store::name_links(&conn, book_id, upto)?);
     let changes = store::changes(&conn, book_id, upto)?;
     let people = list_people(&rows, &joined_names(&links, &rows));
     let place_in_chunk = |chunk_index: i64, quote: &str| -> AppResult<Option<i64>> {

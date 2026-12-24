@@ -313,3 +313,86 @@ fn the_picked_text_is_one_person_or_nobody() {
     assert_eq!(of("Janet"), None);
     assert_eq!(of("  "), None);
 }
+
+fn names_of(found: &PeopleRelations, name: &str) -> Vec<String> {
+    let mut people = found.people.iter();
+    let person = people.find(|person| person.names.iter().any(|one| one == name));
+    let mut names = person.unwrap().names.clone();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_chinese_given_name_is_the_one_person_met_who_has_it() {
+    let (_dir, db) = library();
+    relate(
+        &db,
+        "r1",
+        1,
+        "stated",
+        ("賈母", "grandparent", "黛玉", "外孫女"),
+    );
+    relate(&db, "r2", 2, "stated", ("林黛玉", "friend", "金釧", "友"));
+    relate(
+        &db,
+        "r3",
+        3,
+        "stated",
+        ("王夫人", "master", "金釧兒", "丫鬟"),
+    );
+    assert_eq!(names_of(&after(&db, 1), "黛玉"), ["黛玉"]);
+
+    let found = after(&db, 3);
+    assert_eq!(names_of(&found, "黛玉"), ["林黛玉", "黛玉"]);
+    assert_eq!(names_of(&found, "金釧"), ["金釧", "金釧兒"]);
+    // By the fuller name, and what the book said plainly stays plain.
+    assert_eq!(
+        shown(&found)[0],
+        ("賈母", "grandparent", "林黛玉", "stated")
+    );
+}
+
+#[test]
+fn a_given_name_two_people_have_is_joined_to_neither_once_both_are_met() {
+    let (_dir, db) = library();
+    relate(&db, "r1", 1, "stated", ("賈寶玉", "friend", "秦鐘", "友"));
+    relate(&db, "r2", 2, "stated", ("寶玉", "friend", "襲人", "友"));
+    relate(&db, "r3", 7, "stated", ("甄寶玉", "friend", "賈政", "友"));
+    // Nothing of the second one shows before the reader is there.
+    assert_eq!(names_of(&after(&db, 6), "寶玉"), ["寶玉", "賈寶玉"]);
+    assert_eq!(names_of(&after(&db, 7), "寶玉"), ["寶玉"]);
+}
+
+#[test]
+fn people_who_only_look_alike_stay_apart() {
+    let (_dir, db) = library();
+    for (id, a, b) in [
+        // What anybody may be called, and a title before it.
+        ("r1", "夫人", "王夫人"),
+        ("r2", "二姐", "尤二姐"),
+        ("r3", "二奶奶", "璉二奶奶"),
+        ("r4", "行者", "孫行者"),
+        // No family name before it.
+        ("r5", "魔王", "混世魔王"),
+        ("r6", "葛朗", "老葛朗"),
+        // Not in other languages: Mary is not Mary King.
+        ("r7", "Jane", "Jane Bennet"),
+        ("r8", "Elizabeth Bennet", "Lizzy"),
+        ("r9", "Mary", "Mary King"),
+    ] {
+        // Each beside a third person, so that only the names speak.
+        relate(&db, id, 1, "stated", (a, "friend", "某某", "友"));
+        relate(
+            &db,
+            &format!("{id}b"),
+            1,
+            "stated",
+            (b, "friend", "某某", "友"),
+        );
+    }
+    // One who is tied to the other is somebody else.
+    relate(&db, "s", 1, "stated", ("李逵", "enemy", "張李逵", "仇"));
+    let found = after(&db, 1);
+    assert!(found.people.iter().all(|person| person.names.len() == 1));
+    assert_eq!(found.people.len(), 21);
+}
