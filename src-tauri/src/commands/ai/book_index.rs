@@ -1,6 +1,9 @@
 //! The book index and its summaries: building it, reporting its state, and the
 //! commands that let the reader inspect and edit what was written.
 
+mod ask_book;
+pub use ask_book::*;
+
 use rusqlite::OptionalExtension;
 use tauri::{AppHandle, Emitter, State};
 
