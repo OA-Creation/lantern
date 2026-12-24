@@ -177,8 +177,16 @@ async fn an_unusable_answer_is_left_alone_until_the_whole_book_is_asked_for() {
 
     run(&db, follow, &asked, answer).await;
     assert_eq!(asked.take(), [0; 0]);
-    a_moment_later(&db);
-    let outcome = run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
+    // The clock may have been set back since: by its time, those answers are
+    // made while this run goes on.
+    let later = crate::time::now_ms() + 50;
+    let set_back = "UPDATE ai_result_cache SET created_at = ?1";
+    db.conn.lock().unwrap().execute(set_back, [later]).unwrap();
+    let slowly = |_| {
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(SISTERS.to_string())
+    };
+    let outcome = run(&db, Run::WholeBook, &asked, slowly).await;
     assert!(!outcome.missing);
     assert_eq!(asked.take(), [1, 2, 3]);
     assert_eq!(collected(&db).len(), 6);
@@ -320,7 +328,7 @@ async fn a_passage_another_run_failed_on_meanwhile_is_not_asked_about_again() {
 async fn an_unusable_answer_during_a_run_is_that_runs_answer_too() {
     const UNUSABLE: &str = "I cannot help with that.";
     for failed_before in [false, true] {
-        for lands in ["before the list", "after the list", "while waiting"] {
+        for lands in ["after the list", "while waiting"] {
             let (_dir, db) = library();
             let other = Asked::default();
             if failed_before {
@@ -330,10 +338,6 @@ async fn an_unusable_answer_during_a_run_is_that_runs_answer_too() {
             }
             let fail = || run(&db, Run::WholeBook, &other, |_| Ok(UNUSABLE.into()));
 
-            let started = crate::time::now_ms();
-            if lands == "before the list" {
-                fail().await;
-            }
             let cuts = still_to_ask(&db.reader(), "b", Run::WholeBook).unwrap();
             assert_eq!(cuts.len(), 6);
             if lands == "after the list" {
@@ -344,7 +348,7 @@ async fn an_unusable_answer_during_a_run_is_that_runs_answer_too() {
                 asked.note(&messages);
                 async { Ok("NONE".to_string()) }
             };
-            let one = |cut| ask_one(&db, "b", Run::WholeBook, started, cut, "m", &calls, &ask);
+            let one = |cut| ask_one(&db, "b", Run::WholeBook, cut, "m", &calls, &ask);
             if lands == "while waiting" {
                 let held = turn(&db, "b", &cuts[0].key);
                 let guard = held.lock().await;
@@ -557,7 +561,7 @@ async fn no_service_or_a_wrong_address_leaves_the_passage_unasked() {
     for kind in ["network", "credential_invalid", "protocol"] {
         let calls = CallFailures::default();
         let ask = |_| async { refuse(kind) };
-        let one = ask_one(&db, "b", Run::WholeBook, 0, &cuts[0], "m", &calls, &ask).await;
+        let one = ask_one(&db, "b", Run::WholeBook, &cuts[0], "m", &calls, &ask).await;
         assert!(one.is_err());
         let conn = db.reader();
         assert_eq!(

@@ -1005,7 +1005,8 @@ mod flow {
         fake.mode.store(NO_TIES, Ordering::SeqCst);
         time_passes(&db);
         run_until_finished(app.handle(), "flow-book").await;
-        assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Done);
+        let item = state_of(&db, RELATIONS_JOB);
+        assert_eq!(item.state, AutoState::Done, "{:?}", item.error);
         assert_eq!(calls(), passages);
 
         // Asked for again once the index was made anew: taken up, and paid for already.

@@ -42,6 +42,9 @@ struct Cut {
     first_char_end: Option<i64>,
     tokens: usize,
     chunks: Vec<PassageChunk>,
+    /// When the answer was made that was on file as the run began. Only told
+    /// apart from another, never compared with a clock: that can be set back.
+    answered: Option<i64>,
 }
 
 impl Cut {
@@ -103,6 +106,7 @@ fn cut_book(conn: &Connection, book_id: &str) -> AppResult<Vec<Cut>> {
                 first_char_end: row.get(3)?,
                 tokens,
                 chunks: vec![chunk],
+                answered: None,
             }),
         }
     }
@@ -142,13 +146,15 @@ pub(crate) enum Run<'a> {
 /// The passages `run` still has to ask about, in the order it asks.
 fn still_to_ask(conn: &Connection, book_id: &str, run: Run<'_>) -> AppResult<Vec<Cut>> {
     let mut cuts = Vec::new();
-    for cut in cut_book(conn, book_id)? {
+    for mut cut in cut_book(conn, book_id)? {
         let open = match store::passage_state(conn, book_id, &cut.key)? {
             Some(true) => false,
             Some(false) => matches!(run, Run::WholeBook),
             None => true,
         };
         if open {
+            let asked = paid::asked(conn, book_id, paid::Kind::Relations, &cut.key)?;
+            cut.answered = asked.map(|asked| asked.at);
             cuts.push(cut);
         }
     }
@@ -207,7 +213,6 @@ async fn ask_one<F, Fut>(
     db: &Db,
     book_id: &str,
     run: Run<'_>,
-    started: i64,
     cut: &Cut,
     model: &str,
     calls: &CallFailures,
@@ -240,7 +245,7 @@ where
     // 「整理整本书」 that began after it.
     let on_file = on_file.filter(|asked| {
         matches!(run, Run::Follow { .. })
-            || (started..=crate::time::now_ms()).contains(&asked.at)
+            || cut.answered != Some(asked.at)
             || read(&asked.output).is_some()
     });
     let (answer, model, is_new) = match on_file {
@@ -310,15 +315,13 @@ where
     F: Fn(Vec<ChatMessage>) -> Fut,
     Fut: Future<Output = AppResult<String>>,
 {
-    // Before anything is looked at.
-    let started = crate::time::now_ms();
     let cuts = still_to_ask(&db.reader(), book_id, run)?;
     let model = paid::background_model(db).unwrap_or_default();
     let calls = CallFailures::default();
     let mut outcome = Outcome::default();
     let (model, calls, ask) = (&model, &calls, &ask);
     let mut answers = futures::stream::iter(cuts)
-        .map(|cut| async move { ask_one(db, book_id, run, started, &cut, model, calls, ask).await })
+        .map(|cut| async move { ask_one(db, book_id, run, &cut, model, calls, ask).await })
         .buffer_unordered(parallel.max(1));
     while let Some(done) = answers.next().await {
         match done {
