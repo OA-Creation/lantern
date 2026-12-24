@@ -189,3 +189,11 @@ test("an order that cannot be told counts as having jumped back", () => {
   assert.equal(isAtOrPastXrayOrigin("a", "b", () => null), false);
   assert.equal(isAtOrPastXrayOrigin("a", "a", () => null), true);
 });
+
+test("turning back one page counts, though that page ends where the card's page begins", () => {
+  const starts: Record<string, number> = { "page 10": 100, "page 11": 200, "page 12": 300 };
+  const startToEnd = (origin: string, page: string) => starts[origin] - (starts[page] + 100);
+  assert.equal(isAtOrPastXrayOrigin("page 11", "page 10", startToEnd), false);
+  assert.equal(isAtOrPastXrayOrigin("page 11", "page 11", startToEnd), true);
+  assert.equal(isAtOrPastXrayOrigin("page 11", "page 12", startToEnd), true);
+});

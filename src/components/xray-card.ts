@@ -62,6 +62,8 @@ export interface XrayStep {
   wholeBook: boolean;
   /** Kept for the life of the trail, with where the reader was when it was made. */
   card: { location: string; result: XrayCardResult } | null;
+  /** The read-so-far step a whole-book request replaced, to return to if it fails. */
+  readSoFar?: XrayStep;
 }
 
 export function xrayStepName(step: XrayStep): string {
@@ -90,8 +92,9 @@ export function openXrayStep(trail: readonly XrayStep[], name: string): readonly
 
 /**
  * Whether the reader is still at, or has read on from, `origin`. `compare`
- * orders `origin` against the page on screen; null, an order that cannot be
- * told, counts as no.
+ * orders the start of `origin` against the end of the page on screen. Equal is
+ * a no: one page ends exactly where the next begins. So is null, an order that
+ * cannot be told.
  */
 export function isAtOrPastXrayOrigin(
   origin: string,
@@ -100,7 +103,7 @@ export function isAtOrPastXrayOrigin(
 ): boolean {
   if (origin === current) return true;
   const order = compare(origin, current);
-  return order !== null && order <= 0;
+  return order !== null && order < 0;
 }
 
 /** A read-so-far card made farther ahead must not come back after a jump backward. */

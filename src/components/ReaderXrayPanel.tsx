@@ -138,6 +138,10 @@ export default function ReaderXrayPanel({
    */
   const checkAiConfigured = useCallback(() => fetchAiConfigured(), []);
 
+  useEffect(() => {
+    void loadFoliateModules().then((modules) => { cfiModuleRef.current = modules.epubcfi; }).catch(() => {});
+  }, []);
+
   // Start of `origin` against the end of the page on screen: opening this panel
   // narrows the page and moves where it starts, which is not turning back.
   const comparePosition = useCallback((origin: string, page: string) => {
@@ -535,6 +539,11 @@ export default function ReaderXrayPanel({
                 </button>
               </>
             )}
+            {step?.readSoFar ? (
+              <button type="button" className="tap-44 mt-1 cursor-pointer text-caption text-accent-text hover:underline" onClick={() => step.readSoFar && go([...trail.slice(0, -1), step.readSoFar])}>
+                {t("readerXray.keepSafe")}
+              </button>
+            ) : null}
           </div>
         ) : view === "confirm" ? (
           <div className="px-4 py-5">
@@ -549,7 +558,7 @@ export default function ReaderXrayPanel({
               <button type="button" className="rounded-lg border border-border px-3 py-2 text-caption font-medium text-text-secondary hover:bg-bg-input" onClick={() => setView("summary")}>
                 {t("readerXray.keepSafe")}
               </button>
-              <button type="button" className="rounded-lg bg-danger px-3 py-2 text-caption font-medium text-on-danger" onClick={() => void show([...trail.slice(0, -1), { ...trail[trail.length - 1], wholeBook: true, card: null }])}>
+              <button type="button" className="rounded-lg bg-danger px-3 py-2 text-caption font-medium text-on-danger" onClick={() => step && void show([...trail.slice(0, -1), { entity: step.entity, wholeBook: true, card: null, readSoFar: step }])}>
                 {t("readerXray.confirmWholeBook")}
               </button>
             </div>
