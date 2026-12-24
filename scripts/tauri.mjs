@@ -29,28 +29,43 @@ export function isRelease(env) {
 
 /** Where the overlay goes and for which platform, or null when nothing is packaged. */
 export function packagedBuild(args) {
-  if (args[0] === "build" || args[0] === "bundle") return { platform: "desktop", at: 1 };
+  // Not `bundle`: it wraps whatever binary is lying there, which may be one that
+  // opens the released app's library. Unnamed, it stops at `check-name`.
+  if (args[0] === "build") return { platform: "desktop", at: 1 };
   if ((args[0] === "ios" || args[0] === "android") && (args[1] === "build" || args[1] === "run")) return { platform: args[0], at: 2 };
   return null;
 }
 
-export function overlay(platform, version, build, iosPlist) {
+/** `mac`: a desktop build on a Mac, which is packaged as an app of its own. */
+export function overlay(platform, version, build, { mac = false, plist } = {}) {
   const config = { plugins: { lantern: { testBuild: `测试版 ${version} (${build})` } } };
   if (platform === "desktop") {
     config.productName = `${TEST_NAME} ${version} (${build})`;
     // The updater archive needs the release signing key.
     config.bundle = { createUpdaterArtifacts: false };
   }
+  if (platform === "desktop" && mac) {
+    // Its own data folder beside the released app's, never the real library.
+    config.identifier = "com.klaragraff.lantern.test";
+    // Finder must keep opening books in the released app.
+    config.bundle.fileAssociations = [];
+    config.bundle.macOS = { infoPlist: plist };
+  }
   // The iPhone cuts long names, so 「测试版」 comes first there. productName
   // stays: Xcode names the .app and its binary after it.
-  if (platform === "ios") config.bundle = { iOS: { infoPlist: iosPlist } };
+  if (platform === "ios") config.bundle = { iOS: { infoPlist: plist } };
   return config;
 }
 
-export function displayNamePlist(version) {
+/** Keys that only a plist can set; Tauri lays it over src-tauri/Info.plist. */
+export function testPlist(platform, version) {
+  const keys = platform === "ios"
+    ? `<key>CFBundleDisplayName</key><string>测试版 ${version}</string>`
+    // Takes back the released app's iCloud container.
+    : "<key>NSUbiquitousContainers</key><dict/>";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>CFBundleDisplayName</key><string>测试版 ${version}</string></dict></plist>
+<plist version="1.0"><dict>${keys}</dict></plist>
 `;
 }
 
@@ -99,23 +114,24 @@ function main() {
   let cleanUp = () => {};
   if (target) {
     const version = JSON.parse(readFileSync(path.join(ROOT, "src-tauri/tauri.conf.json"), "utf8")).version;
-    let iosPlist;
-    if (target.platform === "ios") {
+    const mac = target.platform === "desktop" && process.platform === "darwin";
+    let plist;
+    if (mac || target.platform === "ios") {
       const dir = mkdtempSync(path.join(tmpdir(), "lantern-test-name-"));
-      iosPlist = path.join(dir, "Info.plist");
-      writeFileSync(iosPlist, displayNamePlist(version));
-      // Tauri writes the merged plist back into the checked-in file; left
-      // there, the test name would go into the next build too.
-      const before = readFileSync(IOS_PLIST);
+      plist = path.join(dir, "Info.plist");
+      writeFileSync(plist, testPlist(target.platform, version));
+      // Tauri writes the iPhone's merged plist back into the checked-in file;
+      // left there, the test name would go into the next build too.
+      const before = target.platform === "ios" ? readFileSync(IOS_PLIST) : null;
       cleanUp = () => {
-        writeFileSync(IOS_PLIST, before);
+        if (before) writeFileSync(IOS_PLIST, before);
         rmSync(dir, { recursive: true, force: true });
       };
     }
     if (target.platform === "desktop") {
       removeOldTestBundles(path.resolve(process.env.CARGO_TARGET_DIR ?? path.join(ROOT, "src-tauri/target")));
     }
-    const config = overlay(target.platform, version, buildNumber(), iosPlist);
+    const config = overlay(target.platform, version, buildNumber(), { mac, plist });
     console.log(`test build: ${config.productName ?? config.plugins.lantern.testBuild}`);
     // Right after the subcommand: a later `--config` still wins, and anything
     // behind `--` belongs to cargo.

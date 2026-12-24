@@ -63,20 +63,28 @@ fn emit_build_metadata() {
     println!("cargo:rustc-env=LANTERN_UPSTREAM_BASELINE={upstream}");
 }
 
-/// The name `scripts/tauri.mjs` gave this build, or `release`. It arrives in
-/// the config the Tauri CLI passes on, the one channel that also reaches the
-/// cargo run Xcode starts for the iPhone.
+/// The name `scripts/tauri.mjs` gave this build, or `release`, and the
+/// identifier it is packaged under. Both arrive in the config the Tauri CLI
+/// passes on, the one channel that also reaches the cargo run Xcode starts for
+/// the iPhone.
 fn emit_test_build_name() {
     println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
-    let name = env::var("TAURI_CONFIG")
+    let config = env::var("TAURI_CONFIG")
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|config| {
-            let name = config.pointer("/plugins/lantern/testBuild")?.as_str()?;
-            Some(name.to_string())
-        })
-        .unwrap_or_else(|| "release".to_string());
-    println!("cargo:rustc-env=LANTERN_BUILD_NAME={name}");
+        .unwrap_or_default();
+    let text = |pointer: &str, default: &str| {
+        let value = config.pointer(pointer).and_then(|value| value.as_str());
+        value.unwrap_or(default).to_string()
+    };
+    println!(
+        "cargo:rustc-env=LANTERN_BUILD_NAME={}",
+        text("/plugins/lantern/testBuild", "release")
+    );
+    println!(
+        "cargo:rustc-env=LANTERN_IDENTIFIER={}",
+        text("/identifier", "com.klaragraff.lantern")
+    );
 }
 
 fn git_value<const N: usize>(args: [&str; N]) -> Option<String> {

@@ -47,12 +47,16 @@ build (in a shallow clone it is the short commit hash).
 
 - **Build with `npm run tauri build -- …`**, `npm run tauri ios build -- …` or `npm run package`.
   `scripts/tauri.mjs` adds the name by itself. `npx tauri build` outside GitHub Actions stops with a
-  message, so an unnamed build cannot happen by accident.
+  message, so an unnamed build cannot happen by accident. So does `tauri bundle`, which would wrap a
+  binary built earlier under another identifier: run the whole build again instead.
 - **A test build never updates itself.** Checking for updates always answers "up to date".
-- **Keep it away from the real library.** A build without `--debug` uses the same identifier and the
-  same data folder as the released app: opening it on maple's Mac account opens the real library.
-  Open it only in a VM or with a `HOME` of its own. A `--debug` build keeps its data in
-  `com.klaragraff.lantern-dev`.
+- **On the Mac it is an app of its own:** identifier `com.klaragraff.lantern.test`, an empty library in
+  its own data folder of that name (`com.klaragraff.lantern-dev` with `--debug`), no iCloud container,
+  no iCloud Keychain, no file associations, and its own entry (`lantern-test`) when it is added to
+  Claude Code or Codex. It never moves, copies or opens the released app's library. To try opening a
+  book from Finder, use the e2e build (`e2e-open-with.yml`).
+- **A build made before this rule, and any Windows or Linux build without `--debug`,** still uses the
+  released app's data folder. Open those only in a VM or with a `HOME` of their own.
 - **iPhone:** a local build has the released app's identifier, so it installs *over* the released app
   and works on its data (a `--debug` one shows an empty library instead, in the same container).
   Never put one on maple's iPhone without maple's own yes; use the Simulator. A separate App ID,
@@ -60,7 +64,8 @@ build (in a shallow clone it is the short commit hash).
 - **TestFlight** hands out the build that is released, so it keeps the plain name. Tell builds apart
   by the version and build number the TestFlight app shows for Lantern.
 - **Clean up when the test ends.** Whoever made the build deletes the `.app`, the `.dmg`, installed
-  copies and the build directory, for good rather than into the Trash. Delete only what is named
+  copies, the build directory and its data folder (`~/Library/Application Support/com.klaragraff.lantern.test`,
+  never the one without `.test`), for good rather than into the Trash. Delete only what is named
   测试版 or what you know you built; ask about anything else. A new build removes the earlier test
   bundles in its own target directory.
 - **Releases:** `scripts/check-release-app.sh`, called by `release.yml`, `android-build.yml` and

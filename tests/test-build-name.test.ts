@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { displayNamePlist, isRelease, nameProblem, overlay, packagedBuild, removeOldTestBundles } from "../scripts/tauri.mjs";
+import { isRelease, nameProblem, overlay, packagedBuild, removeOldTestBundles, testPlist } from "../scripts/tauri.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (file: string) => readFileSync(path.join(root, file), "utf8");
@@ -17,7 +17,7 @@ test("only commands that package an app get a test name", () => {
   // `run` builds a packaged app and installs it on a device.
   assert.deepEqual(packagedBuild(["ios", "run"]), { platform: "ios", at: 2 });
   assert.deepEqual(packagedBuild(["android", "run"]), { platform: "android", at: 2 });
-  for (const args of [[], ["dev"], ["ios", "dev"], ["ios", "xcode-script"], ["signer", "generate"]]) {
+  for (const args of [[], ["bundle"], ["dev"], ["ios", "dev"], ["ios", "xcode-script"], ["signer", "generate"]]) {
     assert.equal(packagedBuild(args), null, args.join(" "));
   }
 });
@@ -29,11 +29,29 @@ test("a Mac test build carries 测试版, the version and the build in its name"
   assert.equal(config.identifier, undefined);
 });
 
+test("a Mac test build is an app of its own, away from the released app's data", () => {
+  const config = overlay("desktop", "4.3.0", "2154", { mac: true, plist: "/tmp/Info.plist" });
+  assert.equal(config.identifier, "com.klaragraff.lantern.test");
+  assert.deepEqual(config.bundle.fileAssociations, []);
+  assert.equal(config.bundle.macOS.infoPlist, "/tmp/Info.plist");
+  assert.match(testPlist("desktop", "4.3.0"), /<key>NSUbiquitousContainers<\/key><dict\/>/);
+  // The iPhone keeps the released app's identifier: another needs a new App ID.
+  assert.equal(overlay("ios", "4.3.0", "2154", { plist: "x" }).identifier, undefined);
+});
+
+test("the text copied for an AI client names the entry its JSON does", () => {
+  for (const locale of ["en", "zh"]) {
+    const prompt = JSON.parse(read(`src/i18n/${locale}.json`))["settings.mcp.setupPrompt"];
+    assert.match(prompt, /\{\{name\}\}/);
+    assert.doesNotMatch(prompt, /\blantern\b/);
+  }
+});
+
 test("an iPhone test build puts 测试版 first on the Home Screen and keeps Xcode's names", () => {
-  const config = overlay("ios", "4.3.0", "2154", "/tmp/Info.plist");
+  const config = overlay("ios", "4.3.0", "2154", { plist: "/tmp/Info.plist" });
   assert.equal(config.productName, undefined);
   assert.equal(config.bundle.iOS.infoPlist, "/tmp/Info.plist");
-  assert.match(displayNamePlist("4.3.0"), /<key>CFBundleDisplayName<\/key><string>测试版 4\.3\.0<\/string>/);
+  assert.match(testPlist("ios", "4.3.0"), /<key>CFBundleDisplayName<\/key><string>测试版 4\.3\.0<\/string>/);
 });
 
 test("a build without a test name stops, unless it is a release", () => {
