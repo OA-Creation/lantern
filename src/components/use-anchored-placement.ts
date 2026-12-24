@@ -12,7 +12,7 @@ export interface AnchoredPlacementOptions {
   /** Point the entry animation's transform origin at the anchor. */
   growFromAnchor?: boolean;
   /**
-   * Cut the card's height rather than cover the anchor. It has to scroll inside,
+   * Shrink the card rather than cover the anchor. It has to scroll inside,
    * and carries `data-cut` while it is shorter than what it holds.
    */
   keepClear?: boolean;
@@ -51,22 +51,30 @@ export function useAnchoredPlacement(
       ? null
       : { left: wLeft, top: wTop, right: wRight, bottom: wBottom };
     const place = () => {
-      // Measured at its full height, or a card once cut could never grow back.
+      // Measured at its full size, or a card once cut could never grow back.
       if (keepClear) {
         element.style.maxHeight = "";
+        element.style.maxWidth = "";
         element.removeAttribute("data-cut");
       }
       const bounds = readFloatingBounds(withinBox);
-      const height = element.offsetHeight;
-      const { left, top, maxHeight } = placeAnchored({
+      const measureAndPlace = () => placeAnchored({
         anchor: anchorBox,
-        size: { width: element.offsetWidth, height },
+        size: { width: element.offsetWidth, height: element.offsetHeight },
         bounds,
         side,
         align,
         gap,
         keepClear,
       });
+      let placed = measureAndPlace();
+      if (placed.maxWidth !== undefined) {
+        // Narrower, its text wraps into more lines: place the box it becomes.
+        element.style.maxWidth = `${placed.maxWidth}px`;
+        placed = measureAndPlace();
+      }
+      const height = element.offsetHeight;
+      const { left, top, maxHeight } = placed;
       if (maxHeight !== undefined) element.style.maxHeight = `${maxHeight}px`;
       if (keepClear && (maxHeight !== undefined || height + 1 > bounds.bottom - bounds.top)) {
         element.setAttribute("data-cut", "");

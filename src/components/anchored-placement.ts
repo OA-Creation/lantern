@@ -55,8 +55,12 @@ export const EDGE_MARGIN = 8;
 /** Gap between the anchor and the card. */
 export const ANCHOR_GAP = 8;
 
-/** A card cut lower than this shows too little; it covers its anchor instead. */
+/** A `keepClear` card cut lower than this is a flat strip: look for room elsewhere first. */
 export const MIN_CLEAR_HEIGHT = 200;
+/** The narrowest a `keepClear` card gets to stand beside its anchor. */
+export const MIN_CLEAR_WIDTH = 240;
+/** With no room beside either, a low card still beats a covered anchor, down to this. */
+export const MIN_SQUEEZED_HEIGHT = 140;
 
 export type Side = "below" | "above" | "right" | "left";
 export type Align = "start" | "end";
@@ -73,6 +77,8 @@ export interface AnchoredPlacement {
   side: Side;
   /** With `keepClear`: the height the card must shrink to, to leave its anchor in view. */
   maxHeight?: number;
+  /** With `keepClear`: the width it must shrink to. It reflows, so measure and place it again. */
+  maxWidth?: number;
 }
 
 /** Anything with edges: a `DOMRect`, a `SerializableRect`, a `Box`. */
@@ -193,10 +199,59 @@ export interface PlaceOptions {
    */
   fallbackToVertical?: boolean;
   /**
-   * When the card fits whole neither above nor below, cut it to the room there
-   * rather than slide it over the anchor. The card has to scroll inside.
+   * Shrink the card rather than cover the anchor; it has to scroll inside.
+   * See `placeClear`.
    */
   keepClear?: boolean;
+}
+
+/**
+ * Above or below the anchor without covering it, for a card that can shrink.
+ *
+ * The side is the one with more room, whatever the card's own height: a card
+ * that grows while it is read (the entry arrives, a section opens) must not
+ * jump to the other side. When that side would leave only a flat strip, what
+ * gives way is, in order:
+ *
+ *   1. the width: a narrower card beside the anchor;
+ *   2. the height: a low card, as long as it still shows a few rows;
+ *   3. the anchor: a selection of many lines is covered as little as possible.
+ */
+function placeClear(
+  anchor: Box,
+  size: Size,
+  bounds: Box,
+  preferred: Side,
+  align: Align,
+  gap: number,
+): AnchoredPlacement {
+  const roomier = (first: Side): Side =>
+    room(OPPOSITE[first], anchor, bounds, gap) > room(first, anchor, bounds, gap) ? OPPOSITE[first] : first;
+  const side = roomier(preferred);
+  const space = room(side, anchor, bounds, gap);
+
+  if (space < MIN_CLEAR_HEIGHT) {
+    const beside = roomier("right");
+    const width = room(beside, anchor, bounds, gap);
+    if (width >= MIN_CLEAR_WIDTH) {
+      return {
+        side: beside,
+        ...(width < size.width ? { maxWidth: width } : null),
+        left: beside === "right" ? anchor.right + gap : anchor.left - gap - Math.min(width, size.width),
+        top: crossAxis(anchor.top, anchor.bottom, size.height, bounds.top, bounds.bottom, align),
+      };
+    }
+  }
+
+  const limit = space >= MIN_SQUEEZED_HEIGHT ? space : MIN_CLEAR_HEIGHT;
+  const height = Math.min(size.height, limit);
+  const top = side === "below" ? anchor.bottom + gap : anchor.top - gap - height;
+  return {
+    side,
+    ...(height < size.height ? { maxHeight: limit } : null),
+    top: clampSpan(top, height, bounds.top, bounds.bottom),
+    left: crossAxis(anchor.left, anchor.right, size.width, bounds.left, bounds.right, align),
+  };
 }
 
 /**
@@ -220,7 +275,9 @@ export function placeAnchored({
   const along = isVertical(side) ? size.height : size.width;
   const opposite = OPPOSITE[side];
   let chosen: Side;
-  if (room(side, anchor, bounds, gap) >= along) {
+  if (keepClear && isVertical(side)) {
+    return placeClear(anchor, size, bounds, side, align, gap);
+  } else if (room(side, anchor, bounds, gap) >= along) {
     chosen = side;
   } else if (room(opposite, anchor, bounds, gap) >= along) {
     chosen = opposite;
@@ -231,14 +288,10 @@ export function placeAnchored({
   }
 
   if (isVertical(chosen)) {
-    const space = room(chosen, anchor, bounds, gap);
-    const cut = keepClear && space < size.height && space >= MIN_CLEAR_HEIGHT;
-    const height = cut ? space : size.height;
-    const top = chosen === "below" ? anchor.bottom + gap : anchor.top - gap - height;
+    const top = chosen === "below" ? anchor.bottom + gap : anchor.top - gap - size.height;
     return {
       side: chosen,
-      ...(cut ? { maxHeight: space } : null),
-      top: clampSpan(top, height, bounds.top, bounds.bottom),
+      top: clampSpan(top, size.height, bounds.top, bounds.bottom),
       left: crossAxis(anchor.left, anchor.right, size.width, bounds.left, bounds.right, align),
     };
   }

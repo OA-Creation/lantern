@@ -249,7 +249,7 @@ export default function DictionaryCard({
       : t("dictionary.askAiHint");
 
   return (
-    <div className="mx-1 mb-1 border-b border-border-light px-2 pb-2 pt-1.5">
+    <div className="mx-1 mb-1 border-b border-border-light px-2 pb-2 pt-1.5 group-data-[cut]/menu:border-b-0">
       <div className="flex items-center gap-2">
         <span className="text-body font-semibold text-text-primary">
           {word}

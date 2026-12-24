@@ -5,11 +5,15 @@ import {
   ANCHOR_GAP,
   EDGE_MARGIN,
   MIN_CLEAR_HEIGHT,
+  MIN_CLEAR_WIDTH,
+  MIN_SQUEEZED_HEIGHT,
   clampInto,
   placeAnchored,
   pointBox,
   safeBounds,
+  type AnchoredPlacement,
   type Box,
+  type Size,
 } from "../src/components/anchored-placement.ts";
 
 /**
@@ -145,6 +149,15 @@ describe("placeAnchored", () => {
 describe("keepClear", () => {
   const small = safeBounds({ width: 375, height: 667 }, { top: 20, right: 0, bottom: 0, left: 0 });
   const tall = { width: 300, height: 480 };
+  const landscape = safeBounds({ width: 667, height: 375 });
+  const assertClear = (placed: AnchoredPlacement, anchor: Box, size: Size) => {
+    const bottom = placed.top + Math.min(size.height, placed.maxHeight ?? Infinity);
+    const right = placed.left + Math.min(size.width, placed.maxWidth ?? Infinity);
+    assert.ok(
+      bottom <= anchor.top || placed.top >= anchor.bottom || right <= anchor.left || placed.left >= anchor.right,
+      "the card covers its anchor",
+    );
+  };
   const place = (top: number, bounds = small, size = tall) =>
     placeAnchored({ anchor: word(100, top), size, bounds, side: "right", keepClear: true });
 
@@ -164,12 +177,50 @@ describe("keepClear", () => {
     assert.equal(place(100, small, CARD).maxHeight, undefined);
   });
 
-  it("covers the word when neither side leaves a readable card", () => {
-    const landscape = safeBounds({ width: 400, height: 375 });
-    const placed = place(170, landscape);
-    assert.ok(170 - ANCHOR_GAP - landscape.top < MIN_CLEAR_HEIGHT);
-    assert.equal(placed.maxHeight, undefined);
-    assert.equal(placed.top, landscape.top);
+  it("opens towards the room, so a word low on the page never gets a flat card", () => {
+    for (const top of [40, 120, 250, 330, 420, 560, 630]) {
+      const placed = place(top);
+      assert.equal(placed.side, top < 340 ? "below" : "above", `word at ${top}`);
+      assert.ok((placed.maxHeight ?? tall.height) >= 290, `word at ${top}`);
+      assertClear(placed, word(100, top), tall);
+    }
+  });
+
+  it("stays on its side while the card grows", () => {
+    for (const bounds of [small, landscape]) {
+      for (let top = bounds.top; top < bounds.bottom - 20; top += 10) {
+        const sides = [80, 150, 220, 300, 480, 900].map((height) => place(top, bounds, { width: 300, height }).side);
+        assert.equal(new Set(sides).size, 1, `word at ${top}: ${sides.join(" ")}`);
+      }
+    }
+  });
+
+  it("narrows to stand beside a word in the middle of a phone on its side", () => {
+    const anchor = { left: 310, top: 170, right: 360, bottom: 190 };
+    const options = { anchor, bounds: landscape, side: "right", keepClear: true } as const;
+    const first = placeAnchored({ ...options, size: tall });
+    assert.equal(first.side, "left");
+    assert.ok(first.maxWidth! >= MIN_CLEAR_WIDTH && first.maxWidth! < tall.width);
+    // Placed again at the width it was given, it stays there.
+    const size = { width: first.maxWidth!, height: landscape.bottom - landscape.top };
+    const again = placeAnchored({ ...options, size });
+    assert.equal(again.side, "left");
+    assert.equal(again.maxWidth, undefined);
+    assertClear(again, anchor, size);
+  });
+
+  it("gets lower before it covers a long line on a phone on its side", () => {
+    const anchor = { left: 40, top: 180, right: 620, bottom: 204 };
+    const placed = placeAnchored({ anchor, size: tall, bounds: landscape, side: "right", keepClear: true });
+    assert.ok(placed.maxHeight! >= MIN_SQUEEZED_HEIGHT && placed.maxHeight! < MIN_CLEAR_HEIGHT);
+    assertClear(placed, anchor, tall);
+  });
+
+  it("covers as little as it can of a selection that fills the page", () => {
+    const anchor = { left: 20, top: 100, right: 355, bottom: 560 };
+    const placed = placeAnchored({ anchor, size: tall, bounds: small, side: "right", keepClear: true });
+    assert.equal(placed.maxHeight, MIN_CLEAR_HEIGHT);
+    assert.equal(placed.top + placed.maxHeight!, small.bottom);
   });
 
   it("is only for the cards that ask for it", () => {
