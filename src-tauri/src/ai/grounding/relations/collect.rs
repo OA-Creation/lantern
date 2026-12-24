@@ -37,13 +37,13 @@ const SHORT_PASSAGE_TOKENS: usize = 50;
 const STILL_WANTED_EVERY: Duration = Duration::from_millis(250);
 
 /// One passage as it is asked about.
-struct Cut {
+pub(super) struct Cut {
     key: String,
     section_index: i64,
-    first_chunk_index: i64,
+    pub(super) first_chunk_index: i64,
     first_char_end: Option<i64>,
     tokens: usize,
-    chunks: Vec<PassageChunk>,
+    pub(super) chunks: Vec<PassageChunk>,
     /// When the answer was made that was on file as the run began. Only told
     /// apart from another, never compared with a clock: that can be set back.
     answered: Option<i64>,
@@ -80,6 +80,20 @@ fn not_ready() -> AppError {
 }
 
 fn cut_book(conn: &Connection, book_id: &str) -> AppResult<Vec<Cut>> {
+    let mut cuts = cut_sections(conn, book_id, PASSAGE_TOKENS)?;
+    for cut in &mut cuts {
+        cut.key = passage_key(cut);
+    }
+    Ok(cuts)
+}
+
+/// What a passage is known by.
+pub(super) fn passage_key(cut: &Cut) -> String {
+    paid::input_sha256(&cut.messages(), Some(MAX_OUTPUT_TOKENS))
+}
+
+/// The book in runs of whole chunks of one section, up to `limit` tokens each.
+pub(super) fn cut_sections(conn: &Connection, book_id: &str, limit: usize) -> AppResult<Vec<Cut>> {
     let mut statement = conn.prepare(
         "SELECT c.id, c.section_index, c.chunk_index, c.char_end, c.token_estimate, c.text
          FROM book_chunks c JOIN book_index_state s ON s.book_id = c.book_id
@@ -95,9 +109,7 @@ fn cut_book(conn: &Connection, book_id: &str) -> AppResult<Vec<Cut>> {
             text: row.get(5)?,
         };
         match cuts.last_mut() {
-            Some(cut)
-                if cut.section_index == section_index && cut.tokens + tokens <= PASSAGE_TOKENS =>
-            {
+            Some(cut) if cut.section_index == section_index && cut.tokens + tokens <= limit => {
                 cut.tokens += tokens;
                 cut.chunks.push(chunk);
             }
@@ -115,10 +127,17 @@ fn cut_book(conn: &Connection, book_id: &str) -> AppResult<Vec<Cut>> {
     if cuts.is_empty() {
         return Err(not_ready());
     }
-    for cut in &mut cuts {
-        cut.key = paid::input_sha256(&cut.messages(), Some(MAX_OUTPUT_TOKENS));
-    }
     Ok(cuts)
+}
+
+/// Where the first passage starts that nobody has asked about yet.
+pub(super) fn first_unasked(conn: &Connection, book_id: &str) -> AppResult<Option<i64>> {
+    for cut in cut_book(conn, book_id)? {
+        if store::passage_state(conn, book_id, &cut.key)?.is_none() {
+            return Ok(Some(cut.first_chunk_index));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether passages the reader has got into are still to be asked about: the

@@ -505,6 +505,92 @@ pub(crate) fn save_passage(
     Ok(true)
 }
 
+/// What a later part of the book does to one relationship.
+#[derive(Debug, Clone)]
+pub(super) struct NewChange {
+    pub(super) relation_id: String,
+    pub(super) status: &'static str,
+    pub(super) quote: Evidence,
+}
+
+/// Save what one part of the book does to the relationships it was `asked`
+/// about, replacing what it was said to do before. It counts from the end of
+/// the part, the chunk `last_chunk_id`: the model read all of it. Whether
+/// anything is different now; `None`, with nothing written, when the text is
+/// no longer the book's index.
+pub(super) fn save_changes(
+    conn: &mut Connection,
+    book_id: &str,
+    last_chunk_id: &str,
+    asked: &[String],
+    found: &[NewChange],
+) -> AppResult<Option<bool>> {
+    let tx = conn.transaction()?;
+    let Some(last) = current_chunk(&tx, book_id, last_chunk_id)? else {
+        return Ok(None);
+    };
+    let mut wanted = Vec::new();
+    for change in found {
+        // Read again meanwhile, a passage has other rows.
+        let earlier: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM book_relations
+             WHERE id = ?1 AND book_id = ?2 AND chunk_index < ?3)",
+            params![change.relation_id, book_id, last.chunk_index],
+            |row| row.get(0),
+        )?;
+        let chunk = current_chunk(&tx, book_id, &change.quote.chunk_id)?
+            .filter(|chunk| chunk.chunk_index <= last.chunk_index);
+        let Some(chunk) = chunk else {
+            return Err(outside());
+        };
+        let quote = chunk.quote(&change.quote.bytes)?.to_string();
+        if earlier && asked.contains(&change.relation_id) {
+            wanted.push((change.relation_id.clone(), change.status.to_string(), quote));
+        }
+    }
+    let mut on_file: Vec<(String, String, String)> = tx
+        .prepare_cached(
+            "SELECT relation_id, status, quote FROM book_relation_changes
+             WHERE book_id = ?1 AND chunk_index = ?2",
+        )?
+        .query_map(params![book_id, last.chunk_index], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    on_file.retain(|(id, ..)| asked.contains(id));
+    on_file.sort();
+    wanted.sort();
+    if on_file == wanted {
+        return Ok(Some(false));
+    }
+    for (id, ..) in &on_file {
+        tx.execute(
+            "DELETE FROM book_relation_changes
+             WHERE book_id = ?1 AND chunk_index = ?2 AND relation_id = ?3",
+            params![book_id, last.chunk_index, id],
+        )?;
+    }
+    for (relation_id, status, quote) in &wanted {
+        tx.execute(
+            "INSERT INTO book_relation_changes
+                 (id, relation_id, book_id, status, quote, section_index, chunk_index, char_end)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                relation_id,
+                book_id,
+                status,
+                quote,
+                last.section_index,
+                last.chunk_index,
+                last.char_end
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(Some(true))
+}
+
 /// Save what was found out about two names. `false`, with nothing written,
 /// when the text it was read from is no longer the book's index, the book has
 /// not printed both names by then, or what is on file stands. It counts from
