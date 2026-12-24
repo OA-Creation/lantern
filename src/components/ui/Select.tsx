@@ -30,11 +30,13 @@ interface SelectProps {
    * one-line description fits; the closed field still shows the label alone.
    */
   menuMinWidth?: number;
+  /** Keeps a long list, e.g. a book's whole cast, from running down the window. */
+  menuMaxHeight?: number;
 }
 
 export default function Select({
   label, hideLabel = false, triggerLabel = hideLabel ? label : undefined,
-  value, onChange, options, className = "", placeholder = "", variant = "field", menuMinWidth,
+  value, onChange, options, className = "", placeholder = "", variant = "field", menuMinWidth, menuMaxHeight,
 }: SelectProps) {
   const [open, setOpen] = useState(false);
   const [nativeOpen, setNativeOpen] = useState(false);
@@ -144,6 +146,7 @@ export default function Select({
               onSelect={onChange}
               onClose={close}
               minWidth={menuMinWidth}
+              maxHeight={menuMaxHeight}
             />
           )}
         </Presence>

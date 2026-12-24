@@ -168,11 +168,12 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner, o
       {/* A drag moves the sheet of people, and must not pull the panel down with it. */}
       <div className="min-h-0 flex-1" data-sheet-no-drag={view === "all" ? "" : undefined}>
         {view === "path" ? (
-          <div className="mx-auto h-full max-w-sm overflow-y-auto">
-            <div className="flex flex-wrap items-center gap-2 px-4 pt-2 text-body text-text-primary">
+          <div className="h-full overflow-y-auto">
+            <div className="flex flex-wrap items-center justify-center gap-2 px-4 pt-2 text-body text-text-primary">
               <span className="font-semibold">{t("peopleGraph.pathBefore", { name: centre.name })}</span>
               <Select
-                className="min-w-40 flex-1"
+                className="min-w-40 max-w-60 flex-1"
+                menuMaxHeight={316}
                 label={t("peopleGraph.pathOther")}
                 hideLabel
                 placeholder={t("peopleGraph.pathOther")}
@@ -185,16 +186,18 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner, o
               />
               <span className="font-semibold">{t("peopleGraph.pathAfter")}</span>
             </div>
-            {other && other.id !== centre.id ? (
-              <PeoplePath
-                fromId={centre.id}
-                toId={other.id}
-                people={people}
-                relations={graph.relations}
-                onOpenPerson={openPerson}
-                onOpenRelation={setRelationId}
-              />
-            ) : <p className="p-4 text-body text-text-muted">{t("peopleGraph.pathHint")}</p>}
+            <div className="mx-auto max-w-sm">
+              {other && other.id !== centre.id ? (
+                <PeoplePath
+                  fromId={centre.id}
+                  toId={other.id}
+                  people={people}
+                  relations={graph.relations}
+                  onOpenPerson={openPerson}
+                  onOpenRelation={setRelationId}
+                />
+              ) : <p className="p-4 text-center text-body text-text-muted">{t("peopleGraph.pathHint")}</p>}
+            </div>
           </div>
         ) : view === "near" ? (
           <PeopleGraph
