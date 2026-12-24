@@ -1697,16 +1697,14 @@ export const FIXTURES: Record<string, Fixture> = {
   /**
    * Shape mirrors `AutoAnalysisConsoleData` in
    * `src/components/settings/auto-analysis.ts` (camelCase, per the Rust
-   * `#[serde(rename_all = "camelCase")]`). All four real job ids, a mix of on
-   * and off, and one `recommendAuto` row so the recommendation banner renders.
+   * `#[serde(rename_all = "camelCase")]`). The jobs the settings list shows.
    */
   auto_analysis_console: {
-    // Every registered job, in `JOBS` order (commands/auto_analysis.rs).
+    // Every listed job, in `JOBS` order (commands/auto_analysis.rs).
     jobs: [
       ["grounding_context", "book_imported", true, 412, 1_160_000],
       ["person_aliases", "book_imported", true, 2, 1_800],
       ["reading_review", "book_finished", harnessParam("review") !== "consent", 3, 18_400],
-      ["review_pile_curation", "daily", false, 0, 0],
       ["followup_difficulty", "batch", true, 11, 5_900],
       ["user_profile", "batch", true, 2, 7_300],
       ["pregloss", "chapter_opened", true, 64, 260_000],
@@ -1715,9 +1713,9 @@ export const FIXTURES: Record<string, Fixture> = {
       ["book_summary", "discussion_started", true, 45, 130_000],
       ["book_relations", "person_card_opened", true, 20, 104_000],
     ].map(([id, trigger, enabled, autoCalls, autoTokens]) => ({
-      id, trigger, enabled, everEnabled: enabled || id === "review_pile_curation", autoCalls, autoTokens,
-      manualRuns: id === "review_pile_curation" ? 6 : 0,
-      recommendAuto: id === "review_pile_curation",
+      id, trigger, enabled, everEnabled: enabled, autoCalls, autoTokens,
+      manualRuns: 0,
+      recommendAuto: false,
     })),
     autoTokens: 1_772_400,
     userTokens: 2_950_000,
