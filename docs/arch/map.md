@@ -373,7 +373,7 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 | `npm run smoke:ci` | `node scripts/smoke-ci.mjs` |
 | `npm run patrol` | `node scripts/patrol.mjs` |
 | `npm run preview` | `vite preview` |
-| `npm run tauri` | `tauri` |
-| `npm run package` | `tauri build` |
+| `npm run tauri` | `node scripts/tauri.mjs` |
+| `npm run package` | `node scripts/tauri.mjs build` |
 | `npm run lint` | `eslint src/ harness/ && node scripts/check-ci-paths.mjs && node scripts/check-type-scale.mjs && node scripts/check-settings-selection.mjs && node scripts/check-color-scheme.mjs && node scripts/check-platform-cfg.mjs && node scripts/check-workflow-concurrency.mjs && node scripts/check-headless-browser.mjs && node scripts/check-design.mjs` |
 <!-- /generated -->

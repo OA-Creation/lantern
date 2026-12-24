@@ -31,6 +31,44 @@ Merge when these are green:
 The end-to-end workflows no longer run on the pull request: they run once in the merge queue
 (next section). To see one early, dispatch it on the branch (`workflow_dispatch`).
 
+## Test builds
+
+A build made to try something is called a test build, so that nobody takes it for the released app.
+
+| Where | Name |
+| --- | --- |
+| Mac: Finder, Spotlight, Dock, file name | `Lantern 测试版 <version> (<build>)` |
+| iPhone Home Screen, which cuts long names | `测试版 <version>` |
+| Settings → About, everywhere | `Lantern 测试版 <version> (<build>)` |
+| Released app, TestFlight included | `Lantern` |
+
+`<build>` is the number of commits up to the one it was built from, so the higher number is the newer
+build (in a shallow clone it is the short commit hash).
+
+- **Build with `npm run tauri build -- …`**, `npm run tauri ios build -- …` or `npm run package`.
+  `scripts/tauri.mjs` adds the name by itself. `npx tauri build` outside GitHub Actions stops with a
+  message, so an unnamed build cannot happen by accident.
+- **A test build never updates itself.** Checking for updates always answers "up to date".
+- **Keep it away from the real library.** A build without `--debug` uses the same identifier and the
+  same data folder as the released app: opening it on maple's Mac account opens the real library.
+  Open it only in a VM or with a `HOME` of its own. A `--debug` build keeps its data in
+  `com.klaragraff.lantern-dev`.
+- **iPhone:** a local build has the released app's identifier, so it installs *over* the released app
+  and works on its data (a `--debug` one shows an empty library instead, in the same container).
+  Never put one on maple's iPhone without maple's own yes; use the Simulator. A separate App ID,
+  which would let the two sit side by side, is a later option.
+- **TestFlight** hands out the build that is released, so it keeps the plain name. Tell builds apart
+  by the version and build number the TestFlight app shows for Lantern.
+- **Clean up when the test ends.** Whoever made the build deletes the `.app`, the `.dmg`, installed
+  copies and the build directory, for good rather than into the Trash. Delete only what is named
+  测试版 or what you know you built; ask about anything else. A new build removes the earlier test
+  bundles in its own target directory.
+- **Releases:** `scripts/check-release-name.sh` and the bundle-name checks in `release.yml`,
+  `android-build.yml` and `ios-testflight.yml` fail a release that is a test build. A draft from a
+  `release.yml` rehearsal is a release build under another tag and keeps the plain name.
+- A local Android test build has the name in About and the updater off, but the launcher still says
+  Lantern.
+
 ## Merge queue
 
 Adopted 2026-12-06, when the repository moved to the `OA-Creation` organisation (GitHub offers

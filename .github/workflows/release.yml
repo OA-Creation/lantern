@@ -342,6 +342,11 @@ jobs:
 
           "$APP_EXECUTABLE" pdfium-smoke
 
+          # Not a test build (scripts/tauri.mjs): plain name, updater on.
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$INFO_PLIST")" = "Lantern"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$INFO_PLIST")" = "Lantern"
+          scripts/check-release-name.sh "$APP_EXECUTABLE"
+
       # Read-only evidence for the auto-publish in release-notes (the release
       # skill's step 7, done by the machine): the stapled ticket validates and
       # Gatekeeper says "Notarized Developer ID". It signs nothing; if it fails
@@ -407,6 +412,14 @@ jobs:
           releaseDraft: true
           prerelease: ${{ env.PRERELEASE }}
           args: --features ocr-pipeline
+
+      # Not a test build (scripts/tauri.mjs): plain name, updater on.
+      - name: Verify the app is not a test build
+        shell: bash
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          test -f "src-tauri/target/release/bundle/nsis/Lantern_${version}_x64-setup.exe"
+          scripts/check-release-name.sh src-tauri/target/release/lantern.exe
 
   # The Android APKs: android-build.yml as-is (build, Kotlin tests, manifest
   # check, then install and launch on an emulator), so a release APK has

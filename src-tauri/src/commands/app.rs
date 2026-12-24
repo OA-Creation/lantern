@@ -20,6 +20,8 @@ pub struct BuildInfo {
     pub commit: String,
     pub built_at: String,
     pub channel: String,
+    /// 「测试版 4.3.0 (2154)」 in a test build, nothing in a release.
+    pub test_build: Option<String>,
     pub bundle_identifier: String,
     pub repository: String,
     pub upstream_repository: String,
@@ -33,6 +35,7 @@ pub fn app_build_info() -> BuildInfo {
         commit: env!("LANTERN_BUILD_COMMIT").to_string(),
         built_at: env!("LANTERN_BUILD_DATE").to_string(),
         channel: env!("LANTERN_BUILD_CHANNEL").to_string(),
+        test_build: crate::platform::update::test_build().map(str::to_string),
         bundle_identifier: "com.klaragraff.lantern".to_string(),
         repository: "https://github.com/OA-Creation/lantern".to_string(),
         upstream_repository: "https://github.com/yicheng47/quill".to_string(),

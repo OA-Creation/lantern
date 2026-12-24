@@ -160,6 +160,12 @@ jobs:
           # The layered icon (src-tauri/icons/AppIcon.icon) compiles to an icon
           # stack; without it the archive carries only the flat PNG set.
           xcrun assetutil --info "$app/Assets.car" | grep -q '"AssetType" : "IconImageStack"' || { echo "ios: the layered app icon is not in Assets.car"; exit 1; }
+          # Not a test build (scripts/tauri.mjs).
+          if name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$app/Info.plist" 2>/dev/null) && [ "$name" != Lantern ]; then
+            echo "::error::the app is called $name on the Home Screen"; exit 1
+          fi
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$app/Info.plist")" = Lantern
+          scripts/check-release-name.sh "$app/Lantern"
           du -sh "$app"
 
   upload:
@@ -271,6 +277,13 @@ jobs:
           PATH="$RUNNER_TEMP/manual:$PATH" npx tauri ios build --target aarch64 --ci --archive-only \
             --config "{\"bundle\":{\"iOS\":{\"bundleVersion\":\"$BUILD_NUMBER\"}}}"
           archive=$(find src-tauri/gen/apple/build -name '*.xcarchive' -type d -print -quit)
+          app=$(find "$archive/Products/Applications" -maxdepth 1 -name '*.app' -type d -print -quit)
+          # Not a test build (scripts/tauri.mjs).
+          if name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$app/Info.plist" 2>/dev/null) && [ "$name" != Lantern ]; then
+            echo "::error::the app is called $name on the Home Screen"; exit 1
+          fi
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$app/Info.plist")" = Lantern
+          scripts/check-release-name.sh "$app/Lantern"
           xcodebuild -exportArchive -archivePath "$archive" -exportPath "$RUNNER_TEMP/export" \
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
           echo "ios: build took $((SECONDS - start))s"
