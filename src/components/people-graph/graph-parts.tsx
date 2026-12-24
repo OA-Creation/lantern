@@ -1,7 +1,8 @@
 import { useCallback, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import type { GraphPerson } from "./ego-layout";
-import { DASH } from "./graph-constants";
+import { DASH, GROUP_CLASS } from "./graph-constants";
+import { GROUPS, type PersonGroup } from "./groups";
 
 /** The one step beside a selected person, inside a panel marked `data-graph-stage`. Small, because it covers lines and names. */
 export function DetailsButton({ person, style, onOpenPerson }: { person: GraphPerson; style: CSSProperties; onOpenPerson: (id: string) => void }) {
@@ -29,6 +30,17 @@ export function DetailsButton({ person, style, onOpenPerson }: { person: GraphPe
 /** A person's name on their place. A long one is set smaller, so that a phone shows it whole. */
 export function PillName({ children }: { children: string }) {
   return <span className={`max-w-full truncate font-semibold ${children.length > 13 ? "text-caption" : "text-body"}`}>{children}</span>;
+}
+
+/** What the colours in the picture mean; only those that are in it. */
+export function GroupKey({ shown }: { shown: ReadonlySet<PersonGroup | undefined> }) {
+  const { t } = useTranslation();
+  return GROUPS.filter((group) => shown.has(group)).map((group) => (
+    <span key={group} className="flex items-center gap-1.5">
+      <span aria-hidden="true" className={`h-3 w-4 rounded-sm border ${GROUP_CLASS[group].name}`} />
+      {t(`peopleGraph.group.${group}`)}
+    </span>
+  ));
 }
 
 /** What a solid, a dashed and a dotted line mean. */

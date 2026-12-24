@@ -147,6 +147,26 @@ test("in the whole book too, opening somebody's card moves them to the middle", 
   assert.deepEqual(seen, { chosen: "Ann", then: ["Carl", "Carl"], at: [350, 300] });
 });
 
+test("two people: how they are connected, turned around by opening the other one", async (t) => {
+  const seen = await run(t, `
+    await press("readerXray.viewGraph");
+    const tab = (key) => [...graph().querySelectorAll("[role=radio], button")].find((each) => each.textContent.includes(i18n.t(key))).click();
+    const chain = () => [...(graph().querySelector("ol")?.querySelectorAll(":scope > li > button:last-child") ?? [])].map((each) => each.textContent);
+    tab("peopleGraph.viewPath");
+    await sleep(300);
+    const before = graph().textContent.includes(i18n.t("peopleGraph.pathHint"));
+    [...graph().querySelectorAll("button")].find((each) => each.textContent.includes(i18n.t("peopleGraph.pathOther"))).click();
+    await sleep(300);
+    [...document.querySelectorAll("button")].filter((each) => each.textContent.trim() === "Carl").pop().click();
+    await sleep(500);
+    const there = chain();
+    [...graph().querySelectorAll("ol button")].pop().click();
+    await sleep(500);
+    return { before, there, back: chain(), card: card() };
+  `);
+  assert.deepEqual(seen, { before: true, there: ["Ann", "Bob", "Carl"], back: ["Carl", "Bob", "Ann"], card: "Carl" });
+});
+
 test("the graph leaves with the card, and when unread chapters are kept back again", async (t) => {
   const seen = await run(t, `
     await press("readerXray.viewGraph");

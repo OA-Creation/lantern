@@ -28,8 +28,9 @@ import {
   type GraphSize,
   type Spot,
 } from "./ego-layout";
-import { DetailsButton, LineKinds, PillName } from "./graph-parts";
-import { DASH, PAGE_KEYS } from "./graph-constants";
+import { DetailsButton, GroupKey, LineKinds, PillName } from "./graph-parts";
+import { DASH, GROUP_CLASS, nameClass, PAGE_KEYS } from "./graph-constants";
+import { groupsAround } from "./groups";
 import { useRelationWords } from "./relation-words";
 import { useLetGo } from "./use-let-go";
 
@@ -68,6 +69,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
   const book = useMemo(() => layoutBook(...JSON.parse(content) as [GraphPerson[], GraphRelation[]]), [content]);
 
   const current = currentId === undefined ? undefined : book.people.get(currentId);
+  const groups = useMemo(() => (currentId === undefined ? new Map() as ReturnType<typeof groupsAround> : groupsAround(currentId, relations)), [currentId, relations]);
   const all = size && cameraOnAll(book, size);
   const home = size && openingCamera(book, size, current);
   const camera = moved ?? home;
@@ -299,7 +301,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
               {[...view.dots].map(([id, { x, y }]) => (
                 <g key={id} data-dot={id} className="pointer-events-auto cursor-pointer">
                   <circle cx={x} cy={y} r={14} fill="transparent" />
-                  <circle cx={x} cy={y} r={4} className={related.has(id) ? "fill-accent-text" : "fill-text-muted"} />
+                  <circle cx={x} cy={y} r={4} className={related.has(id) ? "fill-accent-text" : groups.has(id) ? GROUP_CLASS[groups.get(id)!].dot : "fill-text-muted"} />
                 </g>
               ))}
             </svg>
@@ -318,7 +320,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
                 aria-pressed={selected}
                 aria-current={id === currentId || undefined}
                 title={person.name}
-                className={`absolute left-0 top-0 flex flex-col items-center justify-center rounded-menu border px-1 ${selected ? "border-accent-text" : id === currentId ? "border-transparent" : "border-border"} ${id === currentId ? "bg-accent-bg" : "bg-bg-surface"} ${faded ? "text-text-muted" : selected || id === currentId ? "text-accent-text" : "text-text-primary"}`}
+                className={`absolute left-0 top-0 flex flex-col items-center justify-center px-1 ${nameClass({ group: groups.get(id), centre: id === currentId, selected, faded })}`}
                 style={{ width: pillWidth(size.width), height: PILL_HEIGHT, transform: at(spot) }}
               >
                 <PillName>{person.name}</PillName>
@@ -373,6 +375,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
         ) : null}
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 text-caption text-text-muted">
+        <GroupKey shown={new Set(groups.values())} />
         <LineKinds />
         {book.alone > 0 ? <span>{t("peopleGraph.unconnected", { count: book.alone })}</span> : null}
         {view && view.dots.size > 0 ? <span>{t("peopleGraph.dots")}</span> : null}
