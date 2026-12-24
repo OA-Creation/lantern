@@ -6,6 +6,8 @@ export interface BookOrigin {
   /** EPUB CFI or a serialized text location. Library discussions have neither. */
   cfi?: string;
   page?: number;
+  /** Where in the book it was, for the reading trail. Never used to go back. */
+  chapter?: string;
 }
 
 export interface CrossBookJump {
@@ -23,10 +25,11 @@ function isPage(value: unknown): value is number {
 
 function parseOrigin(value: unknown): BookOrigin | null {
   if (!value || typeof value !== "object") return null;
-  const { bookId, title, page, cfi } = value as Record<string, unknown>;
+  const { bookId, title, page, cfi, chapter } = value as Record<string, unknown>;
   if (typeof bookId !== "string" || !bookId || typeof title !== "string") return null;
-  if (isPage(page)) return { bookId, title, page };
-  return { bookId, title, cfi: typeof cfi === "string" && cfi ? cfi : undefined };
+  const where = typeof chapter === "string" && chapter ? { chapter } : {};
+  if (isPage(page)) return { bookId, title, page, ...where };
+  return { bookId, title, ...where, cfi: typeof cfi === "string" && cfi ? cfi : undefined };
 }
 
 function olderOrigins(value: unknown): BookOrigin[] {

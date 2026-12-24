@@ -32,6 +32,9 @@ import IndexManagerModal from "./IndexManagerModal";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { useIsNarrow } from "../hooks/useIsNarrow";
 import { replyLabelKey } from "./quote-label";
+import { useReadingTrail } from "../hooks/useReadingTrail";
+import { clearReadingTrail, restoreReadingTrail, takeReadingTrail } from "../services/reading-trail";
+import ReadingTrailChip from "./ReadingTrailChip";
 import { usePanelTextSelection, type PanelSelectionSource } from "../hooks/usePanelTextSelection";
 import { chatSendHintKey, isSendKey } from "./chat-input-keys";
 import { isPaletteRowActivation } from "./command-palette/palette-model";
@@ -353,6 +356,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
   const quoteChips = autoQuote && !pendingQuotes.some((quote) => quoteIdentity(quote) === quoteIdentity(autoQuote))
     ? [...pendingQuotes, autoQuote]
     : pendingQuotes;
+  const trail = useReadingTrail(bookId);
   const composerScene: ComposerScene = quoteChips.length > 0 ? "selection" : atChapterEnd ? "chapterEnd" : "open";
 
   // The live selection still counts at send time even when the composer
@@ -373,6 +377,8 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     pinLatestQuestion();
     const question = input;
     const quotes = takeQuotes();
+    // It is in the conversation from here on; the next question need not repeat it.
+    const visited = takeReadingTrail(bookId);
     void send(input.trim(), quotes[0]?.text, quotes[0]?.cfi, quotes[0]?.analysis, {
       scope,
       contextKind: quotes[0]?.kind,
@@ -380,12 +386,14 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       contextPreviousSentence: quotes[0]?.previousSentence,
       contextNextSentence: quotes[0]?.nextSentence,
       contexts: quotes,
+      trail: visited && [...visited.places],
       focusWord: takeFocusWord(quotes),
     }).then((taken) => {
       // Not taken (this discussion is still writing an answer another view
       // started): the question waits in the composer, with its quotes.
       if (taken) return;
       setInput((current) => current || question);
+      restoreReadingTrail(visited);
       setPendingQuotes((current) => (current.length > 0 ? current : quotes));
     });
     clearQuotes();
@@ -718,7 +726,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
    * at the top of the sheet, right under the header: the sheet opens from a
    * sentence, and that sentence is the first thing it should show.
    */
-  const quoteChipList = quoteChips.length > 0 ? (
+  const quoteChipList = quoteChips.length > 0 || trail ? (
     <>
         {quoteChips.map((quote) => (
           <div
@@ -745,6 +753,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
             </button>
           </div>
         ))}
+        {trail && <ReadingTrailChip places={trail} onDismiss={clearReadingTrail} />}
     </>
   ) : null;
 
