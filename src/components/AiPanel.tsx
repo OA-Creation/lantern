@@ -984,7 +984,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       {/* Input */}
       <ChatComposer
         active={active}
-        className="px-4 pb-4 [--edge-color:var(--color-bg-surface)] md:[--edge-color:var(--color-bg-muted)]"
+        className={`px-4 pb-4 ${nativeHeader ? "[--edge-color:var(--color-bg-muted)]" : "[--edge-color:var(--color-bg-surface)] md:[--edge-color:var(--color-bg-muted)]"}`}
         value={input}
         onChange={setInput}
         onKeyDown={handleKeyDown}
