@@ -37,8 +37,15 @@ use crate::LocalDir;
 
 /// The key our entry lives under in every client's config file. Both
 /// supported clients happen to key servers by a bare name, so one
-/// constant covers both.
-const SERVER_KEY: &str = "lantern";
+/// name covers both. A test build that is an app of its own has its own
+/// entry, so turning it on or off leaves the released app's alone.
+fn server_key() -> &'static str {
+    if crate::platform::paths::is_separate_app() {
+        "lantern-test"
+    } else {
+        "lantern"
+    }
+}
 
 /// Snapshot returned to the settings UI. `binary_path` is the absolute
 /// path of *this* Lantern binary — `current_exe()` at runtime — so the
@@ -102,7 +109,7 @@ pub(crate) fn claude_code_is_enabled_at(path: &Path) -> AppResult<bool> {
         .map_err(|e| AppError::Other(format!("parse {}: {e}", path.display())))?;
     Ok(val
         .get("mcpServers")
-        .and_then(|m| m.get(SERVER_KEY))
+        .and_then(|m| m.get(server_key()))
         .is_some())
 }
 
@@ -142,11 +149,11 @@ pub(crate) fn claude_code_write_at(path: &Path, enabled: bool, binary_path: &str
 
     if enabled {
         servers.insert(
-            SERVER_KEY.to_string(),
+            server_key().to_string(),
             json!({ "command": binary_path, "args": ["mcp"] }),
         );
     } else {
-        servers.remove(SERVER_KEY);
+        servers.remove(server_key());
     }
 
     let mut out = serde_json::to_string_pretty(&val)
@@ -175,7 +182,7 @@ pub(crate) fn codex_is_enabled_at(path: &Path) -> AppResult<bool> {
     Ok(doc
         .get("mcp_servers")
         .and_then(|v| v.as_table_like())
-        .and_then(|t| t.get(SERVER_KEY))
+        .and_then(|t| t.get(server_key()))
         .is_some())
 }
 
@@ -208,12 +215,12 @@ pub(crate) fn codex_write_at(path: &Path, enabled: bool, binary_path: &str) -> A
         let mut args = toml_edit::Array::new();
         args.push("mcp");
         entry["args"] = toml_edit::value(args);
-        servers.insert(SERVER_KEY, toml_edit::Item::Table(entry));
+        servers.insert(server_key(), toml_edit::Item::Table(entry));
     } else if let Some(servers) = doc
         .get_mut("mcp_servers")
         .and_then(|v| v.as_table_like_mut())
     {
-        servers.remove(SERVER_KEY);
+        servers.remove(server_key());
         // Leave an empty `[mcp_servers]` table behind rather than
         // deleting it — preserves the user's section ordering if they
         // re-enable later.

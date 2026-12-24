@@ -33,6 +33,9 @@ jobs:
     timeout-minutes: 75
     env:
       APP: ${{ matrix.app }}
+      # A debug build keeps its data in `-dev`; turn that off on the Mac, to see
+      # the folder a build without --debug uses.
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: ${{ matrix.app != 'macOS' }}
     defaults:
       run:
         shell: bash
@@ -78,9 +81,22 @@ jobs:
             esac
           }
 
+          # macOS: the folder the app looks for its library in. `mcp` names it when
+          # there is none, which in a fresh HOME there never is.
+          data_folder() {
+            [ "$APP" = macOS ] || return 0
+            local home exe out
+            home=$(mktemp -d)
+            exe="${files[0]}/Contents/MacOS/$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${files[0]}/Contents/Info.plist")"
+            out=$(HOME="$home" "$exe" mcp </dev/null 2>&1 || true)
+            echo "$out"
+            grep -qF "$home/Library/Application Support/$1/lantern.db" <<<"$out" || { echo "::error::expected the data folder $1"; exit 1; }
+          }
+
           echo "::group::release build"; build; echo "::endgroup::"
           find_app Lantern
           scripts/check-release-app.sh "${files[@]}"
+          data_folder com.klaragraff.lantern
 
           # GitHub Actions counts as a release; say this one is not.
           echo "::group::test build"; GITHUB_ACTIONS=false build; echo "::endgroup::"
@@ -90,7 +106,12 @@ jobs:
             if scripts/check-release-app.sh "$file"; then echo "::error::a test build passed: $file"; exit 1; fi
           done
           case "$APP" in
-            macOS) plist="${files[0]}/Contents/Info.plist"; want="Lantern 测试版 $version ($(git rev-list --count HEAD))" ;;
+            macOS)
+              data_folder com.klaragraff.lantern.test
+              plist="${files[0]}/Contents/Info.plist"; want="Lantern 测试版 $version ($(git rev-list --count HEAD))"
+              [ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist")" = com.klaragraff.lantern.test ]
+              if /usr/libexec/PlistBuddy -c "Print :CFBundleDocumentTypes:0" "$plist" 2>/dev/null; then echo "::error::the test build opens books from Finder"; exit 1; fi
+              if grep -q iCloud.com.klaragraff.lantern "$plist"; then echo "::error::the test build declares the iCloud container"; exit 1; fi ;;
             Windows) exit 0 ;;
             *) plist="${files[0]}/Info.plist"; want="测试版 $version" ;;
           esac

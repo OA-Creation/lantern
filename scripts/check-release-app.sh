@@ -25,6 +25,8 @@ check_app() {
       { [ "$key" = CFBundleDisplayName ] && [ ! -d "$1/Contents" ] && continue; fail "$1 has no $key"; }
     [ "$name" = Lantern ] || fail "$1 is called $name ($key)"
   done
+  name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist")
+  [ "$name" = com.klaragraff.lantern ] || fail "$1 is packaged as $name, so it would not find the library"
   check_binary "$binaries/$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$plist")"
 }
 
