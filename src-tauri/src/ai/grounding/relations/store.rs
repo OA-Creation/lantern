@@ -212,6 +212,22 @@ pub(crate) fn passages(
     })
 }
 
+/// Whether a passage was asked about: `true` once it is done, `false` when
+/// what came back could not be used.
+pub(super) fn passage_state(
+    conn: &Connection,
+    book_id: &str,
+    key: &str,
+) -> AppResult<Option<bool>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT state = 'done' FROM book_relation_passages
+             WHERE book_id = ?1 AND passage_key = ?2",
+        )?
+        .query_row(params![book_id, key], |row| row.get(0))
+        .optional()?)
+}
+
 /// Where in the indexed text a quote stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Evidence {
@@ -275,6 +291,10 @@ fn current_chunk(tx: &Connection, book_id: &str, id: &str) -> AppResult<Option<C
             })
         })
         .optional()?)
+}
+
+pub(super) fn is_current(conn: &Connection, book_id: &str, chunk_id: &str) -> AppResult<bool> {
+    Ok(current_chunk(conn, book_id, chunk_id)?.is_some())
 }
 
 fn outside() -> AppError {

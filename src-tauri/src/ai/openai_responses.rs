@@ -254,8 +254,16 @@ fn response_output(payload: &serde_json::Value) -> AppResult<(String, bool)> {
     if payload["incomplete_details"]["reason"].as_str() == Some("content_filter") {
         return Err(crate::ai::content_refused());
     }
-    if payload["status"].as_str() != Some("completed") {
-        return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string()));
+    match payload["status"].as_str() {
+        Some("completed") => {}
+        Some("incomplete") => return Err(AppError::Ai("AI_RESPONSE_INCOMPLETE".to_string())),
+        // Not an answer that broke off: a failure, or no response at all but
+        // some other JSON from a wrong address.
+        _ => {
+            return Err(AppError::Ai(
+                "AI_STREAM_PROTOCOL_ERROR: not a completed response".to_string(),
+            ))
+        }
     }
     let mut text = String::new();
     let mut has_tool_call = false;
@@ -808,6 +816,10 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("AI_RESPONSE_INCOMPLETE"));
+        for other in [r#"{"code":401,"msg":"log in"}"#, r#"{"status":"failed"}"#] {
+            let error = response_output(&serde_json::from_str(other).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("AI_STREAM_PROTOCOL_ERROR"));
+        }
     }
 
     #[test]

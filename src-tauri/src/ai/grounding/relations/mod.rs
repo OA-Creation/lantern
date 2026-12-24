@@ -2,4 +2,5 @@
 //! only up to a position.
 
 pub(crate) mod checks;
+pub(crate) mod collect;
 pub(crate) mod store;

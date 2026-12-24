@@ -127,7 +127,7 @@ fn a_name_counts_only_once_the_book_has_printed_it() {
     assert!(one("sibling", "Mrs. Phillips", "Jane", "", "", SISTER).is_some());
     // A married name from later in the book, although the quote prints a part.
     assert!(one("sibling", "Elizabeth Darcy", "Jane", "sister", "", SISTER).is_none());
-    // An unknown speaker is not named.
+    // Not printed so far, and an unknown speaker is not named.
     assert!(one(
         "spouse",
         "Mr. Collins",

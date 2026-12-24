@@ -26,7 +26,7 @@ pub const BOOK_SUMMARY_JOB_ID: &str = "book_summary";
 pub const SUMMARY_BATCH_TOKENS: usize = 6_000;
 const SUMMARY_SHORT_SECTION_TOKENS: usize = 200;
 /// How many chapters past the reader's a run nobody asked for by hand covers.
-const SECTIONS_AHEAD: i64 = 3;
+pub(crate) const SECTIONS_AHEAD: i64 = 3;
 /// What one overview call reads. The summaries of a very long book are first
 /// condensed in groups of `SUMMARY_BATCH_TOKENS`.
 const OVERVIEW_INPUT_TOKENS: usize = 24_000;

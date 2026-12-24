@@ -12,8 +12,8 @@
 //!
 //! Two stores, one rule:
 //! - `ai_result_cache` keeps text answers (context lines, section and book
-//!   summaries, the person-alias reply). Written through: every answer that is
-//!   used is also kept here.
+//!   summaries, the person-alias reply, relationships). Written through: every
+//!   answer that is used is also kept here; for relationships, every answer.
 //! - `book_chunk_vector_pool` keeps vectors whose chunk was just rebuilt (see
 //!   `index::ensure_index` and `vector::ensure_embeddings`). Moved, not
 //!   copied, so a vector lives in exactly one place at a time.
@@ -36,6 +36,7 @@ pub(crate) enum Kind {
     ContextLine,
     Summary,
     PersonAliases,
+    Relations,
 }
 
 impl Kind {
@@ -44,6 +45,7 @@ impl Kind {
             Self::ContextLine => "context_line",
             Self::Summary => "summary",
             Self::PersonAliases => "person_aliases",
+            Self::Relations => "relations",
         }
     }
 }
@@ -147,6 +149,37 @@ pub(crate) fn lookup_since(
             params![book_id, key.kind.as_db(), key.input_sha256, key.model, since],
             |row| row.get(0),
         )
+        .optional()?)
+}
+
+/// What was last answered to this very input, whichever model it was.
+pub(crate) struct Asked {
+    pub(crate) output: String,
+    pub(crate) model: String,
+    pub(crate) at: i64,
+}
+
+/// Whether this has been asked: for passes where another model is no reason
+/// to ask again. The one record of it, since it outlives the book's index.
+pub(crate) fn asked(
+    conn: &Connection,
+    book_id: &str,
+    kind: Kind,
+    input_sha256: &str,
+) -> AppResult<Option<Asked>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT output, model, created_at FROM ai_result_cache
+             WHERE book_id = ?1 AND kind = ?2 AND input_sha256 = ?3
+             ORDER BY created_at DESC LIMIT 1",
+        )?
+        .query_row(params![book_id, kind.as_db(), input_sha256], |row| {
+            Ok(Asked {
+                output: row.get(0)?,
+                model: row.get(1)?,
+                at: row.get(2)?,
+            })
+        })
         .optional()?)
 }
 

@@ -697,6 +697,11 @@ pub struct ServiceFailure {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct RouteFailure {
     kind: String,
+    /// The last service did read the request, and its answer broke off at the
+    /// output limit. The other `protocol` failures may be no model at all,
+    /// but the page of a wrong address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cut_off: bool,
     services: Vec<ServiceFailure>,
 }
 
@@ -758,6 +763,8 @@ impl RouteFailures {
         }
         let failure = RouteFailure {
             kind: kind.to_string(),
+            cut_off: kind == AiErrorKind::Protocol.as_str()
+                && error.to_string().contains("AI_RESPONSE_INCOMPLETE"),
             services: self.0,
         };
         match serde_json::to_string(&failure) {
@@ -845,6 +852,7 @@ pub(crate) fn next_service(db: &Db, purpose: AiRequestPurpose) -> Option<Service
 pub(crate) fn unreachable_error(service: Option<ServiceFailure>) -> AppError {
     let failure = RouteFailure {
         kind: AiErrorKind::Network.as_str().to_string(),
+        cut_off: false,
         services: service.into_iter().collect(),
     };
     match serde_json::to_string(&failure) {
@@ -1087,6 +1095,13 @@ pub(crate) fn is_about_this_request(error: &AppError) -> bool {
         classify_error(error),
         AiErrorKind::Policy | AiErrorKind::ContextTooLong
     )
+}
+
+/// Whether a model has had this one request and asking again would most
+/// likely come to the same: it was refused, or the answer broke off at the
+/// output limit.
+pub(crate) fn is_about_this_answer(error: &AppError) -> bool {
+    is_about_this_request(error) || route_failure(error).is_some_and(|failure| failure.cut_off)
 }
 
 /// Whether a failed background request means the rest of its batch would
@@ -9168,6 +9183,8 @@ mod tests {
     /// reader as its own kind, with the status the service sent.
     #[tokio::test]
     async fn each_failure_a_service_sends_reaches_the_reader_as_its_own_kind() {
+        const CUT_OFF: &str =
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
         let json = "application/json";
         let cases: Vec<(&str, &str, String, &str, Option<u16>)> = vec![
             // OpenAI: a key that is not a key.
@@ -9192,6 +9209,8 @@ mod tests {
             ("200 OK", "text/html", "<!doctype html><html><body><h1>Welcome</h1></body></html>".into(), "protocol", None),
             // A few words, then the stream ends without saying it is done.
             ("200 OK", "text/event-stream", format!("{}{}", sse_delta("这是"), sse_delta("一个")), "interrupted", None),
+            // The same, stopped by the output limit.
+            ("200 OK", "text/event-stream", format!("{}{CUT_OFF}", sse_delta("这是")), "protocol", None),
         ];
         for (status, content_type, body, kind, wire_status) in cases {
             let directory = tempfile::TempDir::new().unwrap();
@@ -9211,6 +9230,7 @@ mod tests {
             assert_eq!(failure.services[0].kind, kind, "{status} {body}");
             assert_eq!(failure.services[0].status, wire_status, "{status} {body}");
             assert_eq!(failure.services[0].label, "Auto");
+            assert_eq!(failure.cut_off, body.contains(CUT_OFF), "{status} {body}");
         }
     }
 

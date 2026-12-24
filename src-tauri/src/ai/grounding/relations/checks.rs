@@ -13,6 +13,12 @@ use serde::Deserialize;
 
 use super::store::{find_word, name_at, Evidence, NewRelation};
 
+/// The model thinks first, at its own default, and that counts too.
+pub(super) const MAX_OUTPUT_TOKENS: u32 = 8_000;
+/// Raise with the prompt. It is part of what a passage is known by, through
+/// the hash of the request.
+pub(super) const PROMPT_VERSION: i64 = 1;
+
 pub(super) const PROMPT: &str = r#"You read one passage of a novel and list the lasting relationships between named people that THIS passage shows.
 
 Write one JSON object per line, nothing else:
