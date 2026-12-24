@@ -182,3 +182,19 @@ export function movedBy(camera: Camera, dx: number, dy: number, { sheet }: BookL
   const within = (value: number, full: number) => Math.max(-full / 2, Math.min(full / 2, value));
   return { x: within(camera.x - dx / camera.zoom, sheet.width), y: within(camera.y - dy / camera.zoom, sheet.height), zoom: camera.zoom };
 }
+
+/**
+ * The camera on a sheet laid out anew, for another panel size or after a
+ * later read: whoever was looked at, the person selected or else the one
+ * nearest to the middle, stays where they were as far as the sheet allows.
+ */
+export function carriedOver(camera: Camera, before: BookLayout, after: BookLayout, size: GraphSize, selectedId: string | null): Camera {
+  const off = (id: string) => Math.hypot(before.spots.get(id)!.x - camera.x, before.spots.get(id)!.y - camera.y);
+  const stayed = [...before.spots.keys()].filter((id) => after.spots.has(id));
+  if (stayed.length === 0) return cameraOnAll(after, size);
+  const selected = selectedId !== null && stayed.includes(selectedId);
+  const anchor = selected ? selectedId : stayed.reduce((best, id) => (off(id) < off(best) ? id : best));
+  const [was, is] = [before.spots.get(anchor)!, after.spots.get(anchor)!];
+  const moved = movedBy({ x: camera.x + is.x - was.x, y: camera.y + is.y - was.y, zoom: camera.zoom }, 0, 0, after);
+  return selected ? bringIn(moved, is, size) : moved;
+}

@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useId, useMemo, useRef, useState, type Ke
 import { useGesture } from "@use-gesture/react";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
-import { bringIn, cameraOnAll, layoutBook, movedBy, onScreen, openingCamera, zoomedAt, type Block, type Camera } from "./book-layout";
+import { bringIn, cameraOnAll, carriedOver, layoutBook, movedBy, onScreen, openingCamera, zoomedAt, type Block, type Camera } from "./book-layout";
 import { DETAILS, otherEnd, personToward, pillWidth, PILL_HEIGHT, type GraphPerson, type GraphRelation, type GraphSize, type Spot } from "./ego-layout";
 import { DetailsButton, GroupKey, LineKinds, PillName } from "./graph-parts";
 import { DASH, GROUP_CLASS, nameClass, PAGE_KEYS } from "./graph-constants";
@@ -65,6 +65,12 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
   const names = useMemo(() => new Map(people.map((person) => [person.id, person])), [people]);
   const groups = useMemo(() => groupsAround(currentId, relations), [currentId, relations]);
   const book = useMemo(() => size && layoutBook(currentId, people, relations, groups, size), [currentId, people, relations, groups, size]);
+  const [shownBook, setShownBook] = useState(book);
+  // The same person in the middle, but other places: a new size, or a later read.
+  if (book !== shownBook) {
+    setShownBook(book);
+    if (book && shownBook && moved) setCamera(carriedOver(moved, shownBook, book, size!, picked));
+  }
   const all = book && cameraOnAll(book, size!);
   const home = book && openingCamera(book, size!, currentId);
   const camera = moved ?? home;
@@ -255,6 +261,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
                 const selected = id === selectedId;
                 const group = groups.get(id);
                 const word = underName.get(id);
+                const faded = selectedId !== null && !selected && !underName.has(id);
                 const label = [person.name, id !== currentId && t(`peopleGraph.group.${group ?? "other"}`), word].filter(Boolean).join(" · ");
                 return (
                   <button
@@ -267,9 +274,11 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
                     aria-current={id === currentId || undefined}
                     aria-label={label}
                     title={label}
-                    className={`pointer-events-auto absolute left-0 top-0 flex flex-col items-center justify-center px-1 ${GLIDE} ${nameClass({ group, centre: id === currentId, selected, faded: selectedId !== null && !selected && !underName.has(id) })}`}
+                    className={`pointer-events-auto isolate absolute left-0 top-0 flex flex-col items-center justify-center px-1 ${GLIDE} ${nameClass({ group, centre: id === currentId, selected, faded })}`}
                     style={{ width: pillWidth(size!.width), height: PILL_HEIGHT, transform: at(spot) }}
                   >
+                    {/* Dimmed, but not see-through: lines pass behind. */}
+                    {faded ? <span className="absolute inset-0 -z-10 rounded-menu bg-bg-surface opacity-60" /> : null}
                     <PillName>{person.name}</PillName>
                     {word ? <span className={`max-w-full truncate text-caption ${selectedId === null ? "text-text-secondary" : "font-medium text-text-primary"}`}>{word}</span> : null}
                   </button>
@@ -295,7 +304,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
         <Button size="sm" variant="secondary" onClick={() => all && flyTo(all)}>{t("peopleGraph.all")}</Button>
         {selectedId !== null && selectedId !== currentId ? (
           <span ref={extraRef}>
-            <Button size="sm" variant="secondary" onClick={() => onPath(selectedId)}>{t("peopleGraph.pathTo", { name: names.get(currentId)?.name ?? "" })}</Button>
+            <Button size="sm" variant="secondary" onClick={() => onPath(selectedId)}>{t("peopleGraph.pathTo")}</Button>
           </span>
         ) : home && moved ? (
           <span ref={extraRef}>

@@ -105,7 +105,7 @@
   "peopleGraph.pathHint": "选一个人，看他们是怎么扯上关系的",
   "peopleGraph.pathLabel": "{{from}}怎么连到{{to}}",
   "peopleGraph.pathOther": "选另一个人",
-  "peopleGraph.pathTo": "和{{name}}怎么连起来",
+  "peopleGraph.pathTo": "看两人的关系",
   "peopleGraph.said": "据说 · {{word}}",
   "peopleGraph.saidBy": "{{name}}说",
   "peopleGraph.showSentence": "看这一句",

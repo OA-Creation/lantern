@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bringIn, cameraOnAll, layoutBook, movedBy, onScreen, openingCamera, zoomedAt } from "../src/components/people-graph/book-layout.ts";
+import { bringIn, cameraOnAll, carriedOver, layoutBook, movedBy, onScreen, openingCamera, zoomedAt } from "../src/components/people-graph/book-layout.ts";
 import { PILL_HEIGHT, pillWidth, type GraphRelation, type GraphSize } from "../src/components/people-graph/ego-layout.ts";
 import { GROUPS, type PersonGroup } from "../src/components/people-graph/groups.ts";
 
@@ -96,4 +96,22 @@ test("a name half off the panel comes in whole, and one that is on it moves noth
   const spot = { x: 230, y: -270 };
   const { x, y } = onScreen(spot, bringIn(camera, spot, PHONE), PHONE);
   assert.ok(x + 45 < PHONE.width && x > PHONE.width / 2 && y - 19 > 0);
+});
+
+test("a panel turned around, or a later read, keeps the one looked at in view", () => {
+  const LANDSCAPE = { width: 844, height: 300 };
+  const [before, after] = [crowd(150, PHONE), crowd(150, LANDSCAPE)];
+  const visible = (id: string, book: typeof after, camera: ReturnType<typeof carriedOver>) => {
+    const { x, y } = onScreen(book.spots.get(id)!, camera, LANDSCAPE);
+    return x > 0 && x < LANDSCAPE.width && y > 0 && y < LANDSCAPE.height;
+  };
+  const bottom = movedBy({ x: 0, y: 0, zoom: 1 }, 0, -1e6, before);
+  const last = [...before.spots].reduce((best, next) => (Math.hypot(next[1].x - bottom.x, next[1].y - bottom.y) < Math.hypot(best[1].x - bottom.x, best[1].y - bottom.y) ? next : best))[0];
+  assert.ok(visible(last, after, carriedOver(bottom, before, after, LANDSCAPE, null)));
+  // Dragged far off the person selected: they come back in, whole.
+  assert.ok(visible("p1", after, carriedOver(bottom, before, after, LANDSCAPE, "p1")));
+  const fewer = crowd(20, LANDSCAPE);
+  const camera = carriedOver({ ...after.spots.get("p140")!, zoom: 1 }, after, fewer, LANDSCAPE, "p140");
+  assert.ok([...fewer.spots.keys()].some((id) => visible(id, fewer, camera)));
+  assert.deepEqual(carriedOver(bottom, before, layoutBook("x", people("x"), [], new Map(), LANDSCAPE), LANDSCAPE, null), { x: 0, y: 0, zoom: 1 });
 });

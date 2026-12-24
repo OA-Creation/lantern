@@ -105,7 +105,7 @@
   "peopleGraph.pathHint": "Pick somebody to see how the two are connected",
   "peopleGraph.pathLabel": "How {{from}} is connected to {{to}}",
   "peopleGraph.pathOther": "Pick somebody else",
-  "peopleGraph.pathTo": "How they connect to {{name}}",
+  "peopleGraph.pathTo": "How the two are connected",
   "peopleGraph.said": "Said to be · {{word}}",
   "peopleGraph.saidBy": "{{name}} says",
   "peopleGraph.showSentence": "Go to the sentence",
