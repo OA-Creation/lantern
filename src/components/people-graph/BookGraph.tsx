@@ -100,7 +100,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
   const all = book && cameraOnAll(book, size!);
   const home = book && openingCamera(book, size!, openedOn);
   const camera = moved ?? home;
-  const selectedId = picked !== null && names.has(picked) ? picked : null;
+  const selectedId = picked !== null && book?.spots.has(picked) ? picked : null;
 
   useLayoutEffect(() => {
     const element = stage.current!;

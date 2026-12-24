@@ -106,3 +106,13 @@ export function toGraph(t: TFunction, saved: Pick<SavedPeopleRelations, "people"
   const people = saved.people.filter((person) => tied.has(person.id)).map(({ id, name }) => ({ id, name }));
   return { people, relations };
 }
+
+/** The types whose two ends go by different words. */
+const PAIRED = new Set(["parent", "grandparent", "teacher", "master", "love"]);
+
+/** Seen from neither of the two: a parent and a child have one word between them. */
+export function wordOnLine(t: TFunction, relation: GraphRelation): string {
+  if (relation.type === undefined || !PAIRED.has(relation.type)) return relation.wordFromA;
+  const word = t(`peopleGraph.pair.${relation.type}`);
+  return relation.past ? t("peopleGraph.past", { word }) : word;
+}

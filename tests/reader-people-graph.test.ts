@@ -173,18 +173,51 @@ test("the whole book switches to one picture of every tie, which takes the room 
     const spots = () => [...graph().querySelectorAll("[data-person]")].map((each) => each.style.transform).join();
     const stood = spots();
     line();
-    await sleep(300);
+    graph().querySelector('[aria-label="' + i18n.t("peopleGraph.closer") + '"]').click();
+    await sleep(500);
     // The sentence takes height from the picture, and somebody else comes to the middle.
     const still = [stood === spots()];
     graph().querySelector('[data-person="Carl"]').click();
     await sleep(300);
     graph().querySelector('[aria-label="' + i18n.t("peopleGraph.closeSentence") + '"]').click();
+    await sleep(500);
+    const camera = () => graph().querySelector("[data-person]").parentElement.style.transform;
+    const seen = camera();
     await press("peopleGraph.details", graph());
-    still.push(centre() === "Carl", stood === spots());
+    still.push(seen === camera(), centre() === "Carl", stood === spots());
     await press("peopleGraph.bookBlocks", graph());
     return { before, ties, still, after: look() };
   `);
-  assert.deepEqual(seen, { before: [3, 0, true], ties: [3, 2, false], still: [true, true, true], after: [3, 0, true] });
+  assert.deepEqual(seen, { before: [3, 0, true], ties: [3, 2, false], still: [true, true, true, true], after: [3, 0, true] });
+});
+
+test("a person in the middle without a tie leaves the picture of every tie, selected or not", async (t) => {
+  const seen = await run(t, `
+    const lone = () => known([tie("2", "Bob", "Carl")]);
+    const pickAnn = async () => { graph().querySelector('[data-person="Ann"]').click(); await sleep(300); };
+    held = [];
+    await press("readerXray.viewGraph");
+    held[0].resolve(lone());
+    await sleep(300);
+    [...graph().querySelectorAll("button")].find((each) => each.textContent.includes(i18n.t("peopleGraph.viewBook"))).click();
+    await sleep(300);
+    const blocks = people();
+    await pickAnn();
+    await press("peopleGraph.bookTies", graph());
+    const switched = people();
+    await emit("ai-relations-b", {});
+    await sleep(500);
+    held[1].resolve(known(both));
+    await sleep(300);
+    const tied = people();
+    await pickAnn();
+    await emit("ai-relations-b", {});
+    await sleep(500);
+    held[2].resolve(lone());
+    await sleep(300);
+    return { blocks, switched, tied, later: people() };
+  `);
+  assert.deepEqual(seen, { blocks: ["Ann", "Bob", "Carl"], switched: ["Bob", "Carl"], tied: ["Ann", "Bob", "Carl"], later: ["Bob", "Carl"] });
 });
 
 test("two people: how they are connected, turned around by opening the other one", async (t) => {
