@@ -625,7 +625,7 @@ export default function BottomSheet({
   const heightClass = detents
     ? detent === "full"
       ? "h-[calc(100%-var(--spacing-safe-top)-12px)]"
-      : `h-[55%]${typing ? " min-h-[min(232px,calc(100%-12px))]" : ""}`
+      : typing ? "h-[55%] min-h-[min(232px,calc(100%-12px))]" : "h-[55%]"
     : "max-h-[85vh]";
   const scrimStyle = visible ? { backfaceVisibility: "hidden" as const } : undefined;
   // Entrance, exit, drag, and detent settles all write `transform` directly on
