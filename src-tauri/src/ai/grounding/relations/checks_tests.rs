@@ -205,3 +205,15 @@ fn a_tie_word_inside_another_word_is_not_there() {
     assert_eq!(ask("Mr. Wilson took Tom home."), row("inferred", ""));
     assert_eq!(ask("Mr. Wilson said, “Tom is my son.”"), row("said", "son"));
 }
+
+#[test]
+fn the_prompt_names_the_kinds_that_are_kept_and_no_others() {
+    let kinds = PROMPT.split("\n\n").nth(2).unwrap().lines().skip(1);
+    let mut asked: Vec<&str> = kinds
+        .map(|line| line[2..].split_once(':').unwrap().0)
+        .collect();
+    let mut kept = [&DIRECTED[..], &UNDIRECTED, &[SAME_PERSON]].concat();
+    asked.sort();
+    kept.sort();
+    assert_eq!(asked, kept);
+}

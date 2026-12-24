@@ -12,7 +12,7 @@
 //!
 //! Two stores, one rule:
 //! - `ai_result_cache` keeps text answers (context lines, section and book
-//!   summaries, the person-alias reply, relationships). Written through: every answer that is
+//!   summaries, the person-alias reply). Written through: every answer that is
 //!   used is also kept here.
 //! - `book_chunk_vector_pool` keeps vectors whose chunk was just rebuilt (see
 //!   `index::ensure_index` and `vector::ensure_embeddings`). Moved, not
@@ -36,7 +36,6 @@ pub(crate) enum Kind {
     ContextLine,
     Summary,
     PersonAliases,
-    Relations,
 }
 
 impl Kind {
@@ -45,7 +44,6 @@ impl Kind {
             Self::ContextLine => "context_line",
             Self::Summary => "summary",
             Self::PersonAliases => "person_aliases",
-            Self::Relations => "relations",
         }
     }
 }
@@ -146,13 +144,7 @@ pub(crate) fn lookup_since(
             "SELECT output FROM ai_result_cache
              WHERE book_id = ?1 AND kind = ?2 AND input_sha256 = ?3 AND model = ?4
                AND created_at >= ?5",
-            params![
-                book_id,
-                key.kind.as_db(),
-                key.input_sha256,
-                key.model,
-                since
-            ],
+            params![book_id, key.kind.as_db(), key.input_sha256, key.model, since],
             |row| row.get(0),
         )
         .optional()?)
