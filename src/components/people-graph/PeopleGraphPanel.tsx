@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import { X } from "../icons.ts";
@@ -20,7 +20,7 @@ interface PeopleGraphPanelProps {
   open: boolean;
   onClose: () => void;
   /** Whom it opens on, and moves to with every new object. Null only while it is closed. */
-  focus: { personId: string } | null;
+  focus: { personId: string; wholeBook: boolean } | null;
   /** Null until the first read is done. A later read may replace it while the panel is open. */
   saved: SavedPeopleRelations | null;
   /** The first read failed. */
@@ -34,14 +34,13 @@ type View = "near" | "path" | "all";
 
 /**
  * The relationship graph beside the person card: around one person, how that
- * person and another are connected, or everyone met so far. It floats over the page in the nearest positioned box,
- * so opening it moves no text; on a phone it is a sheet.
+ * person and another are connected, or everyone met so far. It floats over the page and fills the nearest
+ * positioned box to an even margin, so opening it moves no text; on a phone it is a sheet.
  */
 export function PeopleGraphPanel(props: PeopleGraphPanelProps) {
   const { t } = useTranslation();
   const narrow = useIsNarrow();
   const { open, onClose } = props;
-  const [wide, setWide] = useState(false);
   useKeyLayer(open && !narrow, { onEscape: onClose });
   const close = (
     <button
@@ -64,29 +63,24 @@ export function PeopleGraphPanel(props: PeopleGraphPanelProps) {
     <Presence open={open}>
       <section
         aria-label={t("peopleGraph.title")}
-        className={`motion-float surface-panel bg-bg-surface pointer-events-auto absolute inset-y-4 right-4 z-30 flex flex-col overflow-hidden ${wide ? "w-[calc(100%_-_32px)]" : "w-[min(760px,calc(100%_-_32px))]"}`}
+        className="motion-float surface-panel bg-bg-surface pointer-events-auto absolute inset-4 z-30 flex flex-col overflow-hidden"
       >
         <div className="flex h-[45px] shrink-0 items-center justify-between pl-4 pr-3">
           <h2 className="text-callout font-semibold text-text-primary">{t("peopleGraph.title")}</h2>
           {close}
         </div>
-        <Graphs {...props} onWide={setWide} />
+        <Graphs {...props} />
       </section>
     </Presence>
   );
 }
 
-function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner, onWide }: PeopleGraphPanelProps & { corner?: ReactNode; onWide?: (wide: boolean) => void }) {
+function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }: PeopleGraphPanelProps & { corner?: ReactNode }) {
   const { t } = useTranslation();
   const { source, words } = useRelationWords();
   const [view, setView] = useState<View>("near");
-  /** 「全部关系」, which takes all the room there is. */
+  /** 「全部关系」, one picture of every tie. */
   const [allTies, setAllTies] = useState(false);
-  const wide = view === "all" && allTies;
-  useEffect(() => {
-    onWide?.(wide);
-    return () => onWide?.(false);
-  }, [onWide, wide]);
   const [trail, setTrail] = useState<string[]>(focus ? [focus.personId] : []);
   /** Whose connection to the person in the middle is shown under 「关系路径」. */
   const [otherId, setOtherId] = useState<string | null>(null);
@@ -113,7 +107,9 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner, o
   // Asked for again, on somebody else or on the same person after the graph had moved on.
   if (lastFocus !== focus) {
     setLastFocus(focus);
-    const next = focus && (personNow(known, focus.personId)?.id ?? focus.personId);
+    // The same graph over another part of the book stays on whoever it had moved to.
+    const sameGraph = lastFocus && focus && lastFocus.personId === focus.personId && lastFocus.wholeBook !== focus.wholeBook;
+    const next = !sameGraph && focus && (personNow(known, focus.personId)?.id ?? focus.personId);
     if (next && next !== path[path.length - 1]) goTo(next);
   }
 

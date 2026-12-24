@@ -46,7 +46,7 @@ async function run(t: { after: (fn: () => void) => void }, script: string, flags
         const asked = [];
         mockIPC((command, args) => {
           if (command === "get_all_settings") return { ...settings };
-          if (command === "person_card") return { title: args.entity, scope: "wholeBook", intro: { kind: "person", text: "x" }, nothingRead: false, sources: [] };
+          if (command === "person_card") return { title: args.entity, scope: args.wholeBook || settings.ai_spoiler_guard === "false" ? "wholeBook" : "safe", intro: { kind: "person", text: "x" }, nothingRead: false, sources: [] };
           if (command === "book_people_relations") {
             if (args.picked) return known(both, args.picked);
             asked.push(args.wholeBook);
@@ -65,12 +65,13 @@ async function run(t: { after: (fn: () => void) => void }, script: string, flags
           const [subject, setSubject] = useState(null);
           const [turnTo, setTurnTo] = useState(null);
           const close = useCallback(() => setSubject(null), []);
+          const follow = useCallback((wholeBook) => setSubject((now) => (now && now.wholeBook !== wholeBook ? { ...now, wholeBook } : now)), []);
           setPicked = pick;
           return (
             <div style={{ position: "relative", width: 1200, height: 800 }}>
               <ReaderXrayPanel
                 bookId="b" interaction={picked} getCurrentLocation={place} progress={5} onClear={() => pick(null)} onNavigate={no} onNavigateCurrent={no}
-                onOpenGraph={(personId, wholeBook) => setSubject({ personId, wholeBook })} onCloseGraph={close} turnTo={turnTo}
+                onOpenGraph={(personId, wholeBook) => setSubject({ personId, wholeBook })} onCloseGraph={close} onGraphScope={follow} turnTo={turnTo}
               />
               <ReaderPeopleGraph
                 bookId="b" subject={subject} cardWidth={380} readPosition={readPosition} onPointerDownCapture={no} onClose={close}
@@ -160,12 +161,12 @@ test("the whole book names everybody, and opening somebody's card moves them to 
   assert.deepEqual(seen, { all: ["Ann", "Bob", "Carl"], moved: [true, false], chosen: ["Ann", true, 1], then: ["Carl", "Carl"], top: [true, true] });
 });
 
-test("the whole book switches to one picture of every tie, which takes the room there is, and back", async (t) => {
+test("the whole book switches to one picture of every tie, and back", async (t) => {
   const seen = await run(t, `
     await press("readerXray.viewGraph");
     [...graph().querySelectorAll("button")].find((each) => each.textContent.includes(i18n.t("peopleGraph.viewBook"))).click();
     await sleep(300);
-    const look = () => [people().length, graph().querySelectorAll("svg line[stroke=transparent]").length, graph().className.includes("760px")];
+    const look = () => [people().length, graph().querySelectorAll("svg line[stroke=transparent]").length];
     const before = look();
     await press("peopleGraph.bookTies", graph());
     const ties = look();
@@ -188,7 +189,7 @@ test("the whole book switches to one picture of every tie, which takes the room 
     await press("peopleGraph.bookBlocks", graph());
     return { before, ties, still, after: look() };
   `);
-  assert.deepEqual(seen, { before: [3, 0, true], ties: [3, 2, false], still: [true, true, true, true], after: [3, 0, true] });
+  assert.deepEqual(seen, { before: [3, 0], ties: [3, 2], still: [true, true, true, true], after: [3, 0] });
 });
 
 test("a person in the middle without a tie leaves the picture of every tie, selected or not", async (t) => {
@@ -307,6 +308,17 @@ test("the graph leaves with the card, and when unread chapters are kept back aga
   `);
   // The whole book is asked for only by somebody who chose it on the card.
   assert.deepEqual(seen, { open: [true, false, true, false], asked: [false, false] });
+});
+
+test("the graph stays open on the same person when the card turns to the whole book", async (t) => {
+  assert.deepEqual(await run(t, `
+    await save({ ai_spoiler_guard: "true" });
+    await press("readerXray.viewGraph");
+    const before = [asked.at(-1), centre()];
+    await press("readerXray.viewWholeBook");
+    await press("readerXray.confirmWholeBook");
+    return { before, after: [asked.at(-1), centre()], open: graph() !== null };
+  `), { before: [false, "Ann"], after: [true, "Ann"], open: true });
 });
 
 test("of two overlapping reads the later one counts, and a later failure keeps what is shown", async (t) => {

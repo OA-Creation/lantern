@@ -560,6 +560,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   const [xrayInteraction, setXrayInteraction] = useState<ReaderInteraction | null>(null);
   const [graphSubject, setGraphSubject] = useState<GraphSubject | null>(null);
   const closeGraph = useCallback(() => setGraphSubject(null), []);
+  const setGraphScope = useCallback((wholeBook: boolean) => {
+    setGraphSubject((now) => (now && now.wholeBook !== wholeBook ? { ...now, wholeBook } : now));
+  }, []);
   const [graphPick, setGraphPick] = useState<{ name: string } | null>(null);
   useEffect(() => {
     setTracesTab("chapter");
@@ -4803,6 +4806,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               onClearXray={() => setXrayInteraction(null)}
               onOpenGraph={(personId, wholeBook) => setGraphSubject({ personId, wholeBook })}
               onCloseGraph={closeGraph}
+              onGraphScope={setGraphScope}
               graphPick={graphPick}
               onNavigateSource={async (source) => {
                 const arrived = await followSentence(source);
@@ -5921,6 +5925,7 @@ const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
   onClearXray,
   onOpenGraph,
   onCloseGraph,
+  onGraphScope,
   graphPick,
   onNavigateSource,
   onNavigateCurrent,
@@ -5943,6 +5948,7 @@ const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
   onClearXray: () => void;
   onOpenGraph: (personId: string, wholeBook: boolean) => void;
   onCloseGraph: () => void;
+  onGraphScope: (wholeBook: boolean) => void;
   graphPick: { name: string } | null;
   onNavigateSource: (source: AnchorTarget) => Promise<boolean>;
   onNavigateCurrent: (location: string) => Promise<boolean>;
@@ -5974,6 +5980,7 @@ const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
         onClear: onClearXray,
         onOpenGraph,
         onCloseGraph,
+        onGraphScope,
         turnTo: graphPick,
         // Only a jump that actually landed hands the screen back — a
         // failed one would close the panel and leave the reader looking

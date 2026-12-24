@@ -47,8 +47,10 @@ interface ReaderXrayPanelProps {
   onNavigateCurrent(location: string): boolean | Promise<boolean>;
   /** Opens the relationship graph around this person. Without it there is no button. */
   onOpenGraph?(personId: string, wholeBook: boolean): void;
-  /** The card the graph was opened from is gone, or shows another part of the book. */
+  /** The card the graph was opened from is gone. */
   onCloseGraph?(): void;
+  /** The card now shows this part of the book, and an open graph goes with it. */
+  onGraphScope?(wholeBook: boolean): void;
   /** Somebody to open next, picked in the graph; every new object is a new pick. */
   turnTo?: { name: string } | null;
 }
@@ -77,6 +79,7 @@ export default function ReaderXrayPanel({
   onNavigateCurrent,
   onOpenGraph: openGraph,
   onCloseGraph,
+  onGraphScope,
   turnTo = null,
 }: ReaderXrayPanelProps) {
   const { t, i18n } = useTranslation();
@@ -204,9 +207,13 @@ export default function ReaderXrayPanel({
     if (turnTo) openPerson(turnTo.name);
   }, [openPerson, turnTo]);
 
-  // The graph shows the same part of the book as the card beside it, so it goes when that changes.
-  const cardScope = step ? `${step.wholeBook} ${spoilerGuardEnabled}` : null;
-  useEffect(() => () => onCloseGraph?.(), [bookId, cardScope, onCloseGraph]);
+  const hasCard = step !== undefined;
+  useEffect(() => () => onCloseGraph?.(), [bookId, hasCard, spoilerGuardEnabled, onCloseGraph]);
+  // The graph shows the same part of the book as the card beside it.
+  const cardScope = step?.wholeBook;
+  useEffect(() => {
+    if (cardScope !== undefined) onGraphScope?.(cardScope);
+  }, [cardScope, onGraphScope]);
 
   const depth = trail.length;
   const filled = card !== null;
