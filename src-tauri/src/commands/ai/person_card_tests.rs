@@ -182,6 +182,10 @@ fn a_snippet_is_the_sentence_with_the_name_and_can_be_found_in_the_text() {
     assert!(long.contains(&cut) && cut.chars().count() < 400 && cut.contains("Mr. Wickham"));
     let chinese = snippet(&["行者".to_string()], "師父睡了。那行者跳起來。八戒笑了。");
     assert_eq!(chinese, "那行者跳起來。");
+    let words = |count: usize| "seven letters ".repeat(count);
+    let long = format!("{}Mr. Wickham {}", words(30), words(30));
+    let cut = snippet(&names, &long);
+    assert!(long.contains(&format!(" {cut} ")), "cut inside a word: {cut}");
 }
 
 #[test]

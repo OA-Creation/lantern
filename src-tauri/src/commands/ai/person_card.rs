@@ -112,19 +112,35 @@ fn snippet(names: &[String], text: &str) -> String {
         }
         _ => false,
     };
-    let start = text[..at]
+    let mut start = text[..at]
         .char_indices()
         .rev()
         .take(SNIPPET_CHARS)
         .take_while(|&(index, c)| !stop(index, c))
         .last()
         .map_or(at, |(index, _)| index);
+    // Cut short, it starts and ends on a whole word where the text has spaces.
+    let inside_word = |index: usize| {
+        let before = text[..index].chars().next_back();
+        let after = text[index..].chars().next();
+        before.is_some_and(char::is_alphanumeric) && after.is_some_and(char::is_alphanumeric)
+    };
+    if inside_word(start) {
+        if let Some(space) = text[start..at].find(char::is_whitespace) {
+            start += space;
+        }
+    }
     let mut end = at + len;
     for (index, c) in text[end..].char_indices().take(SNIPPET_CHARS) {
         let index = at + len + index;
         end = index + c.len_utf8();
         if stop(index, c) {
             break;
+        }
+    }
+    if inside_word(end) {
+        if let Some(space) = text[at + len..end].rfind(char::is_whitespace) {
+            end = at + len + space;
         }
     }
     text[start..end].trim().to_string()
