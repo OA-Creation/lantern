@@ -11,17 +11,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{params, Connection};
 
 use super::names::alike;
-use super::store::{NameLink, ReadUpTo, Relation};
+use super::store::{NameLink, Relation};
 use crate::ai::grounding::aliases::foldable_name_text;
 use crate::error::AppResult;
 
 type Folded = Vec<char>;
 
-/// Pass the rows read up to `upto`: only names they print are joined.
+/// Pass the rows as read: only names they print are joined. `knows_all` is
+/// for a reader who may see the whole book.
 pub(super) fn by_alias(
     conn: &Connection,
     book_id: &str,
-    upto: ReadUpTo,
+    knows_all: bool,
     rows: &[Relation],
 ) -> AppResult<Vec<NameLink>> {
     // Whom each alias stands for, and whether the reader said so.
@@ -33,8 +34,19 @@ pub(super) fn by_alias(
     let mut saved = statement.query(params![book_id])?;
     while let Some(row) = saved.next()? {
         let (alias, canonical): (String, String) = (row.get(0)?, row.get(1)?);
-        let whom = meant.entry(foldable_name_text(&alias)).or_default();
-        *whom.entry(foldable_name_text(&canonical)).or_default() |= row.get::<_, bool>(2)?;
+        let [alias, canonical] = [&alias, &canonical].map(|name| foldable_name_text(name));
+        if alias != canonical {
+            let whom = meant.entry(alias).or_default();
+            *whom.entry(canonical).or_default() |= row.get::<_, bool>(2)?;
+        }
+    }
+    // A name that heads a group of its own is somebody already: "Catherine"
+    // the mother is not "Catherine Linton", whom others call Catherine.
+    let heads: BTreeSet<Folded> = meant.values().flat_map(BTreeMap::keys).cloned().collect();
+    for (alias, whom) in &mut meant {
+        if heads.contains(alias) {
+            whom.insert(alias.clone(), false);
+        }
     }
     let mut people: BTreeMap<Folded, BTreeMap<Folded, bool>> = BTreeMap::new();
     for (alias, mut whom) in meant {
@@ -64,7 +76,7 @@ pub(super) fn by_alias(
             .collect();
         for (index, (a, a_taught)) in theirs.iter().enumerate() {
             for (b, b_taught) in &theirs[index + 1..] {
-                if upto == ReadUpTo::WholeBook || (*a_taught && *b_taught) || alike(a, b) {
+                if knows_all || (*a_taught && *b_taught) || alike(a, b) {
                     links.push(NameLink {
                         name_a: a.to_string(),
                         name_b: b.to_string(),

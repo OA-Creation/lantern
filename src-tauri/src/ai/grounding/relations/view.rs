@@ -80,17 +80,20 @@ pub(crate) struct PeopleRelations {
     pub(crate) relations: Vec<Tie>,
 }
 
+/// `knows_all`: the reader may see the whole book, even if the rows wanted
+/// here stop at `upto`.
 pub(crate) fn people_relations(
     conn: &Connection,
     book_id: &str,
     upto: ReadUpTo,
+    knows_all: bool,
 ) -> AppResult<PeopleRelations> {
     // One snapshot: a passage saved in between would bring names or changes
     // for rows that were not read.
     let conn = conn.unchecked_transaction()?;
     let mut rows = store::relations(&conn, book_id, upto)?;
     let mut links = by_form(&rows);
-    links.extend(by_alias(&conn, book_id, upto, &rows)?);
+    links.extend(by_alias(&conn, book_id, knows_all, &rows)?);
     links.extend(store::name_links(&conn, book_id, upto)?);
     let changes = store::changes(&conn, book_id, upto)?;
     let people = list_people(&rows, &joined_names(&links, &rows));

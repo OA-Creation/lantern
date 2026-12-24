@@ -59,7 +59,7 @@ fn chunk_4_reads(db: &Db, text: &str) {
 /// What somebody sees who has read sections 0 to `section`.
 fn after(db: &Db, section: i64) -> PeopleRelations {
     let upto = ReadUpTo::Position(SpoilerCutoff::Section(section));
-    people_relations(&db.reader(), "b", upto).unwrap()
+    people_relations(&db.reader(), "b", upto, false).unwrap()
 }
 
 fn shown(found: &PeopleRelations) -> Vec<(&str, &str, &str, &str)> {
@@ -424,7 +424,7 @@ fn alias(db: &Db, source: &str, canonical: &str, alias: &str) {
 }
 
 fn whole(db: &Db) -> PeopleRelations {
-    people_relations(&db.reader(), "b", ReadUpTo::WholeBook).unwrap()
+    people_relations(&db.reader(), "b", ReadUpTo::WholeBook, true).unwrap()
 }
 
 #[test]
@@ -482,4 +482,46 @@ fn the_alias_table_never_makes_one_of_two_who_are_tied_to_each_other() {
     relate(&db, "r1", 1, "stated", ("Tom", "sibling", "Thomas", "twin"));
     alias(&db, "auto", "Thomas", "Tom");
     assert_eq!(whole(&db).people.len(), 2);
+}
+
+#[test]
+fn a_name_that_heads_a_group_of_its_own_is_not_the_longer_one_too() {
+    let (_dir, db) = library();
+    for (id, name) in [
+        ("r1", "Catherine"),
+        ("r2", "Mrs. Linton"),
+        ("r3", "Catherine Linton"),
+    ] {
+        relate(&db, id, 1, "stated", (name, "friend", "Nelly", "friend"));
+    }
+    alias(&db, "auto", "Catherine", "Mrs. Linton");
+    alias(&db, "auto", "Catherine Linton", "Catherine");
+    for found in [whole(&db), after(&db, 1)] {
+        assert_eq!(names_of(&found, "Catherine Linton"), ["Catherine Linton"]);
+    }
+    let whole = whole(&db);
+    assert_eq!(names_of(&whole, "Catherine"), ["Catherine", "Mrs. Linton"]);
+}
+
+#[test]
+fn what_the_reader_taught_counts_beside_another_spelling_of_the_same_name() {
+    let (_dir, db) = library();
+    for (id, name) in [("r1", "Fitz"), ("r2", "Mr. Darcy")] {
+        relate(&db, id, 1, "stated", (name, "friend", "Jane", "friend"));
+    }
+    alias(&db, "auto", "Mr. Darcy", "MR. DARCY");
+    alias(&db, "user", "Mr. Darcy", "Fitz");
+    assert_eq!(names_of(&after(&db, 1), "Fitz"), ["Fitz", "Mr. Darcy"]);
+}
+
+#[test]
+fn who_may_see_the_whole_book_gets_all_joins_in_rows_that_stop_earlier() {
+    let (_dir, db) = library();
+    for (id, name) in [("r1", "Riddle"), ("r2", "Voldemort")] {
+        relate(&db, id, 1, "stated", (name, "enemy", "Harry", "enemy"));
+    }
+    alias(&db, "auto", "Voldemort", "Riddle");
+    let upto = ReadUpTo::Position(SpoilerCutoff::Section(1));
+    let found = people_relations(&db.reader(), "b", upto, true).unwrap();
+    assert_eq!(names_of(&found, "Riddle"), ["Riddle", "Voldemort"]);
 }

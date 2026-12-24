@@ -63,7 +63,7 @@ fn read(
         };
         (ReadUpTo::reader_at(position), section)
     };
-    let mut found = view::people_relations(&conn, book_id, upto)?;
+    let mut found = view::people_relations(&conn, book_id, upto, whole_book)?;
     // An EPUB file without an entry in the contents is called by its first
     // heading, which can stand past the reader.
     for tie in &mut found.relations {
