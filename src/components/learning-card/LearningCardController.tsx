@@ -41,6 +41,7 @@ import type {
   WordMemoryHint,
 } from "./types";
 import LearningCardView from "./LearningCardView";
+import type { CardWriting } from "./LearningCardModules";
 import { useRouteSwitch } from "../../hooks/useRouteSwitch";
 import { answersByModel, askCard, enabledModuleIds, type CardAnswer } from "./requests";
 import { cardTransport } from "./transport";
@@ -176,6 +177,8 @@ export default function LearningCardController({
     modules: {},
   });
   const [loading, setLoading] = useState(true);
+  /** What is still being written, and a key that is new when the whole card is asked for again. */
+  const [writing, setWriting] = useState<CardWriting>({ key: 0, ids: [] });
   const [thinking, setThinking] = useState(false);
   const [reasoning, setReasoning] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -238,7 +241,6 @@ export default function LearningCardController({
     setResult({ version: 1, kind: interaction.kind, sourceText: interaction.text, modules: {} });
     setLoading(true);
     setThinking(false);
-    setReasoning("");
     setError(null);
     setAiFailure(null);
     setPartial(false);
@@ -258,7 +260,10 @@ export default function LearningCardController({
     const ids = kept?.ids ?? enabledModuleIds(design, interaction.kind);
     if (kept) {
       setResult((current) => ({ ...current, modules: kept.modules }));
+    } else {
+      setReasoning("");
     }
+    setWriting(({ key }) => ({ key: kept ? key : key + 1, ids }));
     const controller = new AbortController();
     const { signal } = controller;
     // Reasoning arrives token by token. Coalescing a frame's worth of it into
@@ -315,8 +320,9 @@ export default function LearningCardController({
 
       // A cache miss is the point where an AI request actually begins. Show
       // the reasoning region immediately, even when this provider has not
-      // emitted its first reasoning token yet.
-      setThinking(true);
+      // emitted its first reasoning token yet. Not when only the lost parts are
+      // asked for: it would push down the text the reader is in.
+      setThinking(!kept);
       const { card: answered, missing, failure, answers } = await askCard(cardTransport, {
         question: {
           text: interaction.text,
@@ -335,7 +341,7 @@ export default function LearningCardController({
         retry: retry > 0,
         profileId: pinnedProfileId,
         onStream: setStreamEvent,
-        onReasoning: (delta) => {
+        onReasoning: kept ? undefined : (delta) => {
           // A model that reasons before it answers sends nothing but
           // reasoning for as long as it thinks — up to a minute on some.
           // Showing that beats a spinner indistinguishable from a hang.
@@ -346,6 +352,7 @@ export default function LearningCardController({
           flushReasoning();
           setThinking(false);
         },
+        onWaiting: (waiting) => setWriting(({ key }) => ({ key, ids: waiting })),
         onModules: (arrived) => {
           setResult((current) => ({ ...current, modules: { ...current.modules, ...arrived } }));
         },
@@ -718,6 +725,7 @@ export default function LearningCardController({
       availableWidth={availableWidth}
       maxHeight={coarsePointer ? undefined : initialPosition.maxHeight}
       loading={loading}
+      writing={writing}
       thinking={thinking}
       reasoning={reasoning}
       error={error}

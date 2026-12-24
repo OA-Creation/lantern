@@ -6,7 +6,7 @@ const readRepo = (path: string) => readFile(new URL(`../${path}`, import.meta.ur
 
 test("a cache miss opens the learning card reasoning region before the first token", async () => {
   const controller = await readRepo("src/components/learning-card/LearningCardController.tsx");
-  const cacheMiss = controller.indexOf("setThinking(true);", controller.indexOf("if (retry === 0 && bookId)"));
+  const cacheMiss = controller.indexOf("setThinking(!kept);", controller.indexOf("if (retry === 0 && bookId)"));
   // `askCard` (requests.ts) opens the stream.
   const streamListener = controller.indexOf("await askCard(");
 

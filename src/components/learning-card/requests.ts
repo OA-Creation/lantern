@@ -87,6 +87,11 @@ export interface AskCardOptions {
   profileId?: string | null;
   /** Modules as they finish, from whichever request they came. */
   onModules?: (modules: LearningCardResult["modules"]) => void;
+  /**
+   * The modules still being written, whenever that changes. One the model wrote
+   * past is not among them: it left it out, or lost it and is asked again.
+   */
+  onWaiting?: (ids: LearningModuleId[]) => void;
   /** The first request's reasoning; several at once would read as noise. */
   onReasoning?: (delta: string) => void;
   /** Answer text has begun, on any request. */
@@ -130,10 +135,17 @@ export async function askCard(transport: CardTransport, options: AskCardOptions)
   let modules: LearningCardResult["modules"] = {};
   let provenance: CardAnswer["provenance"];
 
-  const show = (arrived: LearningCardResult["modules"]) => {
+  const waiting = new Set<LearningModuleId>();
+  const stopWaiting = (over: readonly LearningModuleId[]) => {
+    if (signal.aborted || !over.some((id) => waiting.has(id))) return;
+    for (const id of over) waiting.delete(id);
+    options.onWaiting?.([...waiting]);
+  };
+  const show = (arrived: LearningCardResult["modules"], group: readonly LearningModuleId[]) => {
     if (signal.aborted || Object.keys(arrived).length === 0) return;
     modules = { ...modules, ...arrived };
     options.onModules?.(arrived);
+    stopWaiting(group.slice(0, 1 + group.reduce((last, id, index) => (arrived[id] ? index : last), -1)));
   };
 
   const ask = async (group: LearningModuleId[], lead: boolean, retry: boolean) => {
@@ -145,6 +157,8 @@ export async function askCard(transport: CardTransport, options: AskCardOptions)
       transport.invoke("ai_cancel", { requestId }).catch(() => {});
     };
     let unlisten: (() => void) | undefined;
+    for (const id of group) waiting.add(id);
+    options.onWaiting?.([...waiting]);
     try {
       if (lead) options.onStream?.(eventName);
       unlisten = await transport.listen(eventName, (chunk) => {
@@ -156,7 +170,7 @@ export async function askCard(transport: CardTransport, options: AskCardOptions)
         options.onAnswering?.();
         const arrived = parser.push(chunk.delta);
         Object.assign(streamed, arrived);
-        show(arrived);
+        show(arrived, group);
       });
       // Not `throwIfAborted`: Safari 15.1 (macOS 12.0) does not have it.
       if (signal.aborted) throw new Error("AI_CANCELLED");
@@ -175,7 +189,7 @@ export async function askCard(transport: CardTransport, options: AskCardOptions)
         profileId: options.profileId ?? null,
         partOfCard: group.length < enabledModuleIds(question.config, question.kind).length,
       });
-      show(settleCard(response, streamed).modules);
+      show(settleCard(response, streamed).modules, group);
       if (lead || !provenance) provenance = response.provenance ?? provenance;
       if (response.provenance?.profileId) {
         answers.push({
@@ -190,6 +204,7 @@ export async function askCard(transport: CardTransport, options: AskCardOptions)
       if (missedBy) answers.push({ by: missedBy, lost: true });
       return { group, lead, missing: group.filter((id) => !streamed[id]), failure };
     } finally {
+      stopWaiting(group);
       signal.removeEventListener("abort", cancel);
       unlisten?.();
     }
