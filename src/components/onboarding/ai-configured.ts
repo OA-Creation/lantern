@@ -5,6 +5,11 @@ import { isAiConfigured, type AiCredentialLike, type AiProfileLike } from "./onb
 /** Sent on `window` once an AI service, model or key has been saved here. */
 export const AI_CONFIG_CHANGED_EVENT = "lantern:ai-config-changed";
 
+/** Said right after a write, so it is heard even if the page that wrote has closed. */
+export function announceAiConfigChange(): void {
+  window.dispatchEvent(new CustomEvent(AI_CONFIG_CHANGED_EVENT));
+}
+
 /**
  * Whether this device has an AI service a person can actually use — the one
  * definition onboarding, the library hint, the X-ray panel and the 阅读辅助
@@ -36,9 +41,12 @@ export function useAiConfigured(): boolean | null {
   const [configured, setConfigured] = useState<boolean | null>(null);
   useEffect(() => {
     let live = true;
+    let latest = 0;
     const check = () => {
+      const run = ++latest;
       void fetchAiConfigured().then((value) => {
-        if (live) setConfigured(value);
+        // An older check may finish last, with what was true before the change.
+        if (live && run === latest) setConfigured(value);
       });
     };
     check();

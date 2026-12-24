@@ -18,7 +18,7 @@ import { saveSettingsBulk } from "../../hooks/useSettings";
 import { openSettings } from "../settings-open";
 import { platform } from "../../services/platform";
 import { cleanApiKey, cleanText } from "../../utils/cleanInput";
-import { AI_CONFIG_CHANGED_EVENT } from "./ai-configured";
+import { announceAiConfigChange } from "./ai-configured";
 import { reconcileRoles, roleSettings, type StepAiRoles } from "./step-ai-roles";
 
 interface StepAiProps {
@@ -108,7 +108,7 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
       const byModel = new Map(picked.map((model, index) => [model, ids[index]]));
       await saveSettingsBulk(roleSettings((model) => byModel.get(model) ?? "", picked, roles));
       // The library banner (Home.tsx) clears itself on this.
-      window.dispatchEvent(new CustomEvent(AI_CONFIG_CHANGED_EVENT));
+      announceAiConfigChange();
       onComplete();
     } catch {
       setSaveFailed(true);
