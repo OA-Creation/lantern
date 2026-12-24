@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use serde::Deserialize;
 
-use super::store::{find_word, Evidence, NewRelation};
+use super::store::{find_word, name_at, Evidence, NewRelation};
 
 /// The model thinks first, at its own default, and that counts too.
 pub(super) const MAX_OUTPUT_TOKENS: u32 = 8_000;
@@ -157,15 +157,20 @@ fn check(
     if a == b {
         return None;
     }
+    // As a word of its own: there is no son in Wilson.
     let word = line.word.trim();
-    let word_at = (!word.is_empty()).then(|| quote.find(word)).flatten();
+    let word_at: Vec<usize> = name_at(quote, word).collect();
     let speaker = line.by.trim();
     let speaker =
         (!speaker.is_empty() && !speaker.eq_ignore_ascii_case("narrator")).then_some(speaker);
-    let spoken = in_speech(text, bytes.start + word_at.unwrap_or(0));
+    let spoken = if word_at.is_empty() {
+        in_speech(text, bytes.start)
+    } else {
+        word_at.iter().any(|at| in_speech(text, bytes.start + at))
+    };
     let basis = if speaker.is_some() || spoken {
         "said"
-    } else if word_at.is_some() {
+    } else if !word_at.is_empty() {
         "stated"
     } else {
         "inferred"
@@ -174,7 +179,11 @@ fn check(
         kind: kind.to_string(),
         a_printed: a,
         b_printed: b,
-        tie_word: word_at.map_or(String::new(), |_| word.to_string()),
+        tie_word: if word_at.is_empty() {
+            String::new()
+        } else {
+            word.to_string()
+        },
         // A note would be the model's own words about the whole passage, with
         // nothing to say how far into it they reach.
         note: None,
@@ -235,7 +244,7 @@ fn part_in_quote(name: &str, quote: &str) -> Option<String> {
                 .iter()
                 .any(|word| !TITLES.contains(&word.trim_end_matches('.')));
             let part = part.join(" ");
-            (named && find_word(quote, &part, quote.len())).then_some(part)
+            (named && is_one_name(&part) && find_word(quote, &part, quote.len())).then_some(part)
         })
     })
 }

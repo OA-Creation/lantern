@@ -323,18 +323,26 @@ impl Chunk {
     }
 }
 
-/// Whether `text` prints `name` by byte `end`: as a word of its own, except
-/// where the script runs its words together.
-pub(crate) fn find_word(text: &str, name: &str, end: usize) -> bool {
+/// Where `text` prints `name`: as a word of its own, except where the script
+/// runs its words together.
+pub(super) fn name_at<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
     let letter = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && !is_cjk(c));
-    let split = |left: Option<char>, right: Option<char>| !(letter(left) && letter(right));
-    !name.is_empty()
-        && text.match_indices(name).any(|(at, _)| {
+    let split = move |left: Option<char>, right: Option<char>| !(letter(left) && letter(right));
+    text.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(move |at| {
             let after = at + name.len();
-            after <= end
-                && split(text[..at].chars().next_back(), name.chars().next())
+            !name.is_empty()
+                && split(text[..*at].chars().next_back(), name.chars().next())
                 && split(name.chars().next_back(), text[after..].chars().next())
         })
+}
+
+/// Whether `text` prints `name` by byte `end`.
+pub(crate) fn find_word(text: &str, name: &str, end: usize) -> bool {
+    name_at(text, name)
+        .next()
+        .is_some_and(|at| at + name.len() <= end)
 }
 
 /// Whether the book prints `name` before byte `end` of `chunk`.

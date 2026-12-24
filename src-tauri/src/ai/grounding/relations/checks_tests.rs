@@ -192,3 +192,31 @@ fn a_tie_told_both_ways_round_is_dropped_and_a_repeat_kept_once() {
     assert_eq!(rows[0].kind, "sibling");
     assert_eq!(read(&down).unwrap().len(), 1);
 }
+
+#[test]
+fn a_tie_word_inside_another_word_is_not_there() {
+    let text = ["Mr. Wilson took Tom home.\nMr. Wilson said, “Tom is my son.”"];
+    let ask = |quote| {
+        let answer = line("parent", "Mr. Wilson", "Tom", "son", "narrator", quote);
+        let mut rows = read_answer(&answer, &passage(&text), |_| false).unwrap();
+        let row = rows.pop().unwrap();
+        (row.basis, row.tie_word)
+    };
+    let row = |basis: &str, word: &str| (basis.to_string(), word.to_string());
+    assert_eq!(ask("Mr. Wilson took Tom home."), row("inferred", ""));
+    assert_eq!(ask("Mr. Wilson said, “Tom is my son.”"), row("said", "son"));
+}
+
+#[test]
+fn the_part_of_a_name_that_stands_in_for_it_is_a_name() {
+    let text = ["The friend of Jane came. Her father embraced Jane. Wellington saw Jane."];
+    let ask = |name, quote| {
+        let answer = line("friend", name, "Jane", "", "", quote);
+        let rows = read_answer(&answer, &passage(&text), |_| false).unwrap();
+        rows.into_iter().next().map(|row| row.a_printed)
+    };
+    assert_eq!(ask("Duke of Wellington", "The friend of Jane came."), None);
+    assert_eq!(ask("Anne's father", "Her father embraced Jane."), None);
+    let found = ask("Duke of Wellington", "Wellington saw Jane.");
+    assert_eq!(found.as_deref(), Some("Wellington"));
+}
