@@ -19,7 +19,7 @@ else holding the sync folder can read it.
 | What does not sync | OAuth tokens (each refresh rotates them; two devices refreshing would log each other out). Health state (cooldowns, last error, last used). |
 | iCloud Keychain off | A synchronizable item is still stored on the device and uploads once iCloud Keychain is turned on. No separate fallback path. |
 | Build without the entitlement (ad-hoc Mac, dev builds) | The keychain refuses (`errSecMissingEntitlement`); the status says sync is unavailable on this build and everything stays local, as today. |
-| Mac test build with its own identifier (`docs/guide/verification.md` § Test builds) | Never opens the keychain, so it cannot see or change the released app's items. |
+| Mac test build with its own identifier (`docs/guide/verification.md` § Test builds) | Credential sync never opens the keychain, so it cannot see or change the released app's items. |
 
 ## Design
 

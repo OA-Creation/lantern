@@ -47,7 +47,8 @@ build (in a shallow clone it is the short commit hash).
 
 - **Build with `npm run tauri build -- …`**, `npm run tauri ios build -- …` or `npm run package`.
   `scripts/tauri.mjs` adds the name by itself. `npx tauri build` outside GitHub Actions stops with a
-  message, so an unnamed build cannot happen by accident.
+  message, so an unnamed build cannot happen by accident. So does `tauri bundle`, which would wrap a
+  binary built earlier under another identifier: run the whole build again instead.
 - **A test build never updates itself.** Checking for updates always answers "up to date".
 - **On the Mac it is an app of its own:** identifier `com.klaragraff.lantern.test`, an empty library in
   its own data folder of that name (`com.klaragraff.lantern-dev` with `--debug`), no iCloud container,

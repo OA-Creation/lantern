@@ -17,7 +17,7 @@ test("only commands that package an app get a test name", () => {
   // `run` builds a packaged app and installs it on a device.
   assert.deepEqual(packagedBuild(["ios", "run"]), { platform: "ios", at: 2 });
   assert.deepEqual(packagedBuild(["android", "run"]), { platform: "android", at: 2 });
-  for (const args of [[], ["dev"], ["ios", "dev"], ["ios", "xcode-script"], ["signer", "generate"]]) {
+  for (const args of [[], ["bundle"], ["dev"], ["ios", "dev"], ["ios", "xcode-script"], ["signer", "generate"]]) {
     assert.equal(packagedBuild(args), null, args.join(" "));
   }
 });

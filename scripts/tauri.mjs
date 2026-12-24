@@ -29,7 +29,9 @@ export function isRelease(env) {
 
 /** Where the overlay goes and for which platform, or null when nothing is packaged. */
 export function packagedBuild(args) {
-  if (args[0] === "build" || args[0] === "bundle") return { platform: "desktop", at: 1 };
+  // Not `bundle`: it wraps whatever binary is lying there, which may be one that
+  // opens the released app's library. Unnamed, it stops at `check-name`.
+  if (args[0] === "build") return { platform: "desktop", at: 1 };
   if ((args[0] === "ios" || args[0] === "android") && (args[1] === "build" || args[1] === "run")) return { platform: args[0], at: 2 };
   return null;
 }
