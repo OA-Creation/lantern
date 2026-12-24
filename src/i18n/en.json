@@ -2523,6 +2523,7 @@
   "settings.libraryBackup.never": "Not backed up yet",
   "settings.libraryBackup.lastAt_one": "Last backup: {{time}} · {{count}} book and your reading data backed up",
   "settings.libraryBackup.lastAt_other": "Last backup: {{time}} · {{count}} books and your reading data backed up",
+  "settings.libraryBackup.lastTime": "Last backup: {{time}}",
   "settings.libraryBackup.unavailable_one": "{{count}} book isn't on this device yet, so it was skipped",
   "settings.libraryBackup.unavailable_other": "{{count}} books aren't on this device yet, so they were skipped",
   "settings.libraryBackup.preparing": "Checking which files are new…",

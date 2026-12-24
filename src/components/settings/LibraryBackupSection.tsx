@@ -101,6 +101,8 @@ export default function LibraryBackupSection() {
     const time = new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeStyle: "short" }).format(
       new Date(status.last_at),
     );
+    // Beside "your reading data wasn't saved", "all backed up" would contradict it.
+    if (errorKey?.endsWith("RECOVERY_POINT_KEPT")) return t("settings.libraryBackup.lastTime", { time });
     return t("settings.libraryBackup.lastAt", { time, count: status.books_backed_up });
   };
 

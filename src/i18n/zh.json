@@ -2523,6 +2523,7 @@
   "settings.libraryBackup.never": "还没有备份过",
   "settings.libraryBackup.lastAt_one": "上次备份：{{time}} · {{count}} 本书和阅读数据都已备份",
   "settings.libraryBackup.lastAt_other": "上次备份：{{time}} · {{count}} 本书和阅读数据都已备份",
+  "settings.libraryBackup.lastTime": "上次备份：{{time}}",
   "settings.libraryBackup.unavailable_one": "有 {{count}} 本书还没下载到这台设备，这次先跳过",
   "settings.libraryBackup.unavailable_other": "有 {{count}} 本书还没下载到这台设备，这次先跳过",
   "settings.libraryBackup.preparing": "正在检查哪些文件是新的…",
