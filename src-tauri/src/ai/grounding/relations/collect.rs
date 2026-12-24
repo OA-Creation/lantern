@@ -8,12 +8,14 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use futures::StreamExt;
 use rusqlite::{params, Connection};
 
 use super::checks::{read_answer, PassageChunk, MAX_OUTPUT_TOKENS, PROMPT, PROMPT_VERSION};
-use super::store::{self, find_word, Passage, PassageResult};
+use super::store::{self, find_word, Passage, PassageResult, ReadUpTo};
 use crate::ai::grounding::{paid, spoiler, summarize::SECTIONS_AHEAD};
 use crate::ai::router;
 use crate::commands::ai::ChatMessage;
@@ -30,6 +32,7 @@ struct Cut {
     key: String,
     section_index: i64,
     first_chunk_index: i64,
+    first_char_end: Option<i64>,
     tokens: usize,
     chunks: Vec<PassageChunk>,
 }
@@ -66,7 +69,7 @@ fn not_ready() -> AppError {
 
 fn cut_book(conn: &Connection, book_id: &str) -> AppResult<Vec<Cut>> {
     let mut statement = conn.prepare(
-        "SELECT c.id, c.section_index, c.chunk_index, c.token_estimate, c.text
+        "SELECT c.id, c.section_index, c.chunk_index, c.char_end, c.token_estimate, c.text
          FROM book_chunks c JOIN book_index_state s ON s.book_id = c.book_id
          WHERE c.book_id = ?1 AND s.status = 'ready' ORDER BY c.chunk_index",
     )?;
@@ -74,10 +77,10 @@ fn cut_book(conn: &Connection, book_id: &str) -> AppResult<Vec<Cut>> {
     let mut cuts: Vec<Cut> = Vec::new();
     while let Some(row) = rows.next()? {
         let section_index = row.get(1)?;
-        let tokens = row.get::<_, i64>(3)? as usize;
+        let tokens = row.get::<_, i64>(4)? as usize;
         let chunk = PassageChunk {
             id: row.get(0)?,
-            text: row.get(4)?,
+            text: row.get(5)?,
         };
         match cuts.last_mut() {
             Some(cut)
@@ -90,6 +93,7 @@ fn cut_book(conn: &Connection, book_id: &str) -> AppResult<Vec<Cut>> {
                 key: String::new(),
                 section_index,
                 first_chunk_index: row.get(2)?,
+                first_char_end: row.get(3)?,
                 tokens,
                 chunks: vec![chunk],
             }),
@@ -102,6 +106,19 @@ fn cut_book(conn: &Connection, book_id: &str) -> AppResult<Vec<Cut>> {
         cut.key = paid::input_sha256(&cut.messages(), Some(MAX_OUTPUT_TOKENS));
     }
     Ok(cuts)
+}
+
+/// Whether passages the reader has got into are still to be asked about: the
+/// card says so rather than that there are no relationships.
+pub(crate) fn unread_before(conn: &Connection, book_id: &str, upto: ReadUpTo) -> AppResult<bool> {
+    for cut in cut_book(conn, book_id)? {
+        if upto.admits(cut.section_index, cut.first_chunk_index, cut.first_char_end)
+            && store::passage_state(conn, book_id, &cut.key)?.is_none()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What a run is for.
@@ -143,6 +160,16 @@ fn still_to_ask(conn: &Connection, book_id: &str, run: Run<'_>) -> AppResult<Vec
         });
     }
     Ok(cuts)
+}
+
+/// What a run came to.
+#[derive(Debug, Default)]
+pub(crate) struct Outcome {
+    /// Some passages of the run are not done.
+    pub(crate) missing: bool,
+    /// At least one was, by this run.
+    pub(crate) wrote: bool,
+    pub(crate) error: Option<AppError>,
 }
 
 /// The same thing asked for twice at once is one request: the second waits,
@@ -260,6 +287,58 @@ where
         return Err(not_ready());
     }
     Ok(relations.is_some())
+}
+
+/// Everything of a run but the request itself. Dropping it stops it; what was
+/// saved stays, and the next run asks only for the rest.
+async fn collect_with<F, Fut>(
+    db: &Db,
+    book_id: &str,
+    run: Run<'_>,
+    parallel: usize,
+    saved: impl Fn(),
+    ask: F,
+) -> AppResult<Outcome>
+where
+    F: Fn(Vec<ChatMessage>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    // Before anything is looked at.
+    let started = crate::time::now_ms();
+    let cuts = still_to_ask(&db.reader(), book_id, run)?;
+    let model = paid::background_model(db).unwrap_or_default();
+    let calls = CallFailures::default();
+    let (missing, wrote) = (AtomicBool::new(false), AtomicBool::new(false));
+    let other = Mutex::new(None);
+    futures::stream::iter(&cuts)
+        .for_each_concurrent(parallel.max(1), |cut| async {
+            match ask_one(db, book_id, run, started, cut, &model, &calls, &ask).await {
+                Ok(true) => {
+                    wrote.store(true, Ordering::Relaxed);
+                    saved();
+                }
+                Ok(false) => missing.store(true, Ordering::Relaxed),
+                Err(error) => {
+                    missing.store(true, Ordering::Relaxed);
+                    other
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get_or_insert(error);
+                }
+            }
+        })
+        .await;
+    // The reason a call failed says more than that the rest were not made.
+    let error = calls.section_done().error;
+    Ok(Outcome {
+        missing: missing.into_inner(),
+        wrote: wrote.into_inner(),
+        error: error.or_else(|| {
+            other
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }),
+    })
 }
 
 #[cfg(test)]
