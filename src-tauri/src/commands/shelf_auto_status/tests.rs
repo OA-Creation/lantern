@@ -1449,6 +1449,69 @@ mod flow {
         assert_eq!(chapters(), 2);
     }
 
+    /// Synced rows are stamped by a clock that can be ahead of the device's.
+    #[tokio::test]
+    async fn a_rewrite_asks_for_all_of_it_when_the_sync_clock_is_ahead() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let secrets = app.state::<Secrets>().inner().clone();
+        index::ensure_index(&db, "flow-book").unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO _sync_clock (id, last_ts) VALUES (1, ?1)",
+                params![crate::time::now_ms() + 3_600_000],
+            )
+            .unwrap();
+        let run = async |mode: u8| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "UPDATE ai_credentials SET state = 'active', cooldown_until = NULL;
+                     UPDATE ai_profiles SET state = 'active', cooldown_until = NULL;",
+                )
+                .unwrap();
+            fake.mode.store(mode, Ordering::SeqCst);
+            fake.calls.store(0, Ordering::SeqCst);
+            let result = summarize::generate_book_summaries(
+                app.handle(), &db, &secrets, "flow-book", "run", summarize::Run::Rewrite { overwrite_edited: false },
+            )
+            .await;
+            (result.is_ok(), fake.calls.load(Ordering::SeqCst))
+        };
+
+        assert_eq!(run(ANSWER).await, (true, 3));
+        assert_eq!(run(ANSWER).await, (true, 3), "a rewrite asks for all of it");
+        assert!(!run(KEY_GONE_AT_CHAPTER_TWO).await.0);
+        assert_eq!(run(ANSWER).await, (true, 2), "the second chapter and the overview");
+
+        // The rows alone do not say the first chapter is written: its answer does.
+        assert!(!run(KEY_GONE_AT_CHAPTER_TWO).await.0);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE book_summaries SET updated_at = 1", [])
+            .unwrap();
+        assert_eq!(run(ANSWER).await, (true, 2), "nothing is paid for twice");
+
+        // 4.3.0 broke off with the first chapter answered, and noted a time the
+        // older chapters are later than: only the answer counts.
+        assert!(!run(KEY_GONE_AT_CHAPTER_TWO).await.0);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE book_summaries SET updated_at = 9000000000000;
+                 UPDATE settings SET value = SUBSTR(value, 2) WHERE key LIKE 'summary_rewrite_%';",
+            )
+            .unwrap();
+        assert_eq!(run(ANSWER).await, (true, 2), "the second chapter and the overview");
+        assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
+    }
+
     #[tokio::test]
     async fn summaries_nobody_asked_for_follow_the_reader_and_a_run_by_hand_does_the_rest() {
         let _turn = context::lock_context_run_for_test().await;
@@ -1540,6 +1603,29 @@ mod flow {
         );
         assert!(one.unwrap().is_none() && two.unwrap().is_none() && turn);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 4, "the last three, the overview");
+        assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
+
+        // A rewrite 4.3.0 left with every chapter answered: following the
+        // reader keeps the answers for the chapters further on.
+        fake.mode.store(REFUSE_OVERVIEW, Ordering::SeqCst);
+        let rewrite = summarize::Run::Rewrite { overwrite_edited: false };
+        assert!(summarize::generate_book_summaries(
+            app.handle(), &db, &secrets, "flow-book", "run", rewrite,
+        )
+        .await
+        .is_err());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value = SUBSTR(value, 2) WHERE key = ?1",
+                params![summarize::rewrite_key("flow-book")],
+            )
+            .unwrap();
+        fake.mode.store(ANSWER, Ordering::SeqCst);
+        assert_eq!(run(follow()).await, 1, "only the overview");
+        assert!(summarize::unfinished(&db.reader(), "flow-book").unwrap());
+        assert_eq!(run(summarize::Run::Fill).await, 0, "nothing is paid for twice");
         assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
     }
 
