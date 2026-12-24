@@ -14,7 +14,8 @@ type Ties = ReadonlyMap<string, readonly GraphRelation[]>;
 /**
  * One person's relatives and how many generations below them each one stands.
  * It climbs first and only then goes down: a child's other parent is no
- * relative. Guesses are left out, because each one would bring others along.
+ * relative. Guesses are left out, because each one would bring others along,
+ * and a plain "relative" leads no further.
  */
 function relativesOf(id: string, ties: Ties): Map<string, number> {
   const found = new Map([[id, 0]]);
@@ -26,6 +27,11 @@ function relativesOf(id: string, ties: Ties): Map<string, number> {
       const down = relation.a === step.id ? DOWN[relation.type!] : -DOWN[relation.type!];
       if (down < 0 && !step.climbing) continue;
       const other = otherEnd(relation, step.id);
+      if (relation.type === "relative") {
+        // Their own family can be anybody's generation. A plainer tie may still lead to them.
+        if (!found.has(other)) found.set(other, step.generation);
+        continue;
+      }
       const climbing = step.climbing && down < 0;
       const key = climbing ? `${other} up` : other;
       if (seen.has(key)) continue;

@@ -197,8 +197,8 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
           />
         ) : (
           <BookGraph
-            currentId={tied ? centre.id : undefined}
-            people={graph.people}
+            currentId={centre.id}
+            people={people}
             relations={graph.relations}
             onOpenPerson={openPerson}
             onPath={(id) => {

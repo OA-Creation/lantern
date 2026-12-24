@@ -293,13 +293,13 @@ export interface SelectionLayout {
  * names, and of each other. No word is drawn wider than a person's name.
  */
 export function layoutSelection(
-  { size, spots, dots }: Pick<EgoLayout, "size" | "spots"> & { dots?: ReadonlySet<string> },
+  { size, spots }: Pick<EgoLayout, "size" | "spots">,
   selectedId: string,
   lines: readonly { relation: GraphRelation; word: string }[],
 ): SelectionLayout {
   const chosen = spots.get(selectedId)!;
   const width = pillWidth(size.width);
-  const pills = [...spots].filter(([id]) => !dots?.has(id)).map(([id, spot]) => ({ id, ...spot, halfWidth: width / 2, halfHeight: PILL_HEIGHT / 2 }));
+  const pills = [...spots].map(([id, spot]) => ({ id, ...spot, halfWidth: width / 2, halfHeight: PILL_HEIGHT / 2 }));
   const ends = new Set(lines.map(({ relation }) => otherEnd(relation, selectedId)));
   const halfWidth = DETAILS.width / 2;
   const halfHeight = DETAILS.height / 2;
@@ -326,18 +326,16 @@ export function layoutSelection(
   };
   const button = sides.reduce((best, next) => (covered(next) < covered(best) ? next : best));
 
-  const dotBoxes = [...spots].filter(([id]) => dots?.has(id)).map(([, spot]) => ({ ...spot, halfWidth: 5, halfHeight: 5 }));
-  const taken: Box[] = [...pills, ...dotBoxes, button];
+  const taken: Box[] = [...pills, button];
   const words = lines.map(({ relation, word }) => {
     const half = Math.min(width, word.length * 12 + 12) / 2;
     // The word says what the other person is, so it keeps to their half of the line that can be seen:
-    // from the edge of the selected name to theirs, to their dot, or to the edge of the panel.
-    const otherId = otherEnd(relation, selectedId);
-    const other = spots.get(otherId)!;
+    // from the edge of the selected name to theirs, or to the edge of the panel.
+    const other = spots.get(otherEnd(relation, selectedId))!;
     const start = Math.min(width / 2 / Math.abs(other.x - chosen.x), PILL_HEIGHT / 2 / Math.abs(other.y - chosen.y));
     const reach = (from: number, to: number, full: number) => (to < 0 ? from / (from - to) : to > full ? (full - from) / (to - from) : 1);
     const visible = Math.min(reach(chosen.x, other.x, size.width), reach(chosen.y, other.y, size.height));
-    const end = dots?.has(otherId) ? visible : Math.min(visible, 1 - start);
+    const end = Math.min(visible, 1 - start);
     for (const share of visible < 1 ? [0.95, 0.9, 0.85, 0.8, 0.7, 0.6, 0.5] : [0.5, 0.6, 0.7, 0.8, 0.9]) {
       if (end <= start) return null;
       const box = { ...along(chosen, other, start + (end - start) * share), halfWidth: half, halfHeight: LINE_WORD_HEIGHT / 2 };

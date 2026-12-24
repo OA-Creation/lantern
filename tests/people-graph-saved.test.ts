@@ -55,6 +55,14 @@ test("the line between two people is the tie that holds now, not the one that is
   assert.deepEqual(layout.near.map(({ relation }) => relation.id), ["2"]);
 });
 
+test("around somebody, those the book tells of most often come first", () => {
+  const { people, relations } = toGraph(t, {
+    people: ["A", "B", "C"].map((id) => person(id)),
+    relations: [tie("1", "A", "relative", "B"), tie("2", "A", "friend", "C", { kind: "inferred" }), tie("3", "C", "friend", "A", { kind: "said" })],
+  });
+  assert.deepEqual(layoutAround("A", people, relations, { width: 800, height: 600 }).near.map(({ relation }) => relation.id), ["3", "1"]);
+});
+
 test("an id from before two people became one still finds the person", () => {
   const people = [person("Jane"), person("Elizabeth Bennet", "Lizzy")];
   assert.equal(personNow(people, "Lizzy")?.id, "Elizabeth Bennet");
