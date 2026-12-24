@@ -114,7 +114,7 @@ async function loadMessageBubbleComponent() {
             };
           }
           if (path === "./quote-label") {
-            return { contents: 'export const replyLabelKey = () => "label"; export const replyDetail = () => "";' };
+            return { contents: 'export const quoteLabel = (t, quote) => quote.kind === "reply" ? "label" : undefined;' };
           }
           if (path === "./AliasDisclosure") {
             return {

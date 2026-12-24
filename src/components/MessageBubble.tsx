@@ -9,7 +9,7 @@ import { AliasDisclosureLine, AliasResolutionFooter } from "./AliasDisclosure";
 import AiMarkdown from "./ai-markdown/AiMarkdown";
 import CitationChip from "./ai-markdown/CitationChip";
 import QuoteChip from "./ai-markdown/QuoteChip";
-import { replyDetail, replyLabelKey } from "./quote-label";
+import { quoteLabel } from "./quote-label";
 import ReadingTrailChip from "./ReadingTrailChip";
 import { citedSourcesInContent, quotedSourcesInContent } from "./citation-markers";
 
@@ -495,9 +495,9 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
           >
             {/* Without the label a quoted answer reads as book text, which is
                 exactly the confusion the separate context kind exists to avoid. */}
-            {quote.kind === "reply" && (
+            {quoteLabel(t, quote) && (
               <p className="text-caption font-medium text-text-muted">
-                {t(replyLabelKey(quote.surface))}{replyDetail(quote)}
+                {quoteLabel(t, quote)}
               </p>
             )}
             <p className="text-caption italic text-text-muted line-clamp-2">

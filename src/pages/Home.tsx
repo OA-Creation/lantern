@@ -1,4 +1,4 @@
-import { Activity, lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, type ReactNode } from "react";
+import { Activity, lazy, Suspense, useState, useEffect, useLayoutEffect, useRef, useCallback, type MouseEvent, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { routeTransitionRunning, runRouteTransition } from "../components/route-motion";
 import { Presence } from "../components/presence";
@@ -175,6 +175,15 @@ let savedShelfScrollTop = 0;
 let cachedUserName = "";
 let cachedBookCounts = { all: 0, reading: 0, finished: 0 };
 let cachedDueForReviewCount = 0;
+
+/**
+ * The web view's own menu (Forward, Reload) means nothing on the shelf. It stays
+ * where it can do something: in a text field, and over selected text.
+ */
+function keepWebMenuAway(event: MouseEvent<HTMLElement>) {
+  const inField = event.target instanceof Element && event.target.closest("input, textarea, [contenteditable]");
+  if (!inField && !window.getSelection()?.toString()) event.preventDefault();
+}
 
 export default function Home() {
   const { t } = useTranslation();
@@ -1224,7 +1233,7 @@ export default function Home() {
   return (
     // `h-dvh`, not `h-screen`: `100vh` on iOS measures the *largest* viewport,
     // which runs the bottom of the layout underneath the home indicator.
-    <div ref={drawerRootRef} className="phone-drawer-root relative flex h-dvh bg-bg-page [--edge-color:var(--color-bg-page)]">
+    <div ref={drawerRootRef} onContextMenu={keepWebMenuAway} className="phone-drawer-root relative flex h-dvh bg-bg-page [--edge-color:var(--color-bg-page)]">
       {isNarrow ? (
         <>
           <PhoneDrawer rootRef={drawerRootRef} stageRef={drawerStageRef} userName={userName} />

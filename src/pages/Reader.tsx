@@ -33,6 +33,7 @@ import Toast from "../components/ui/Toast";
 import AiPanel from "../components/AiPanel";
 import ReaderTracesPanel from "../components/ReaderTracesPanel";
 import { ReaderPeopleGraph, type GraphSubject } from "../components/people-graph/ReaderPeopleGraph";
+import { mayNamePerson } from "../components/xray-card";
 import ReaderSettings from "../components/ReaderSettings";
 import { openSettings } from "../components/settings-open";
 import { listenForSettingsChanged, notifySettingsChanged } from "../components/settings-events";
@@ -654,6 +655,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     weaveReplacements?: ReaderInteraction["weaveReplacements"];
     aiSurface?: ReaderInteraction["aiSurface"];
     aiAbout?: string;
+    footnote?: string;
   } | null>(null);
   const [customAction, setCustomAction] = useState<{
     interaction: ReaderInteraction;
@@ -1646,7 +1648,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       const scope = source.readRange && range ? range.commonAncestorContainer : root;
       const found = detachedInteraction(range, scope, "selection-menu");
       if (!found) return;
-      const interaction = withInheritedContext(found, origin);
+      const interaction = withInheritedContext({ ...found, footnote: root.dataset.footnote }, origin);
       // Nothing to show beats an empty bordered box. Selecting text is a
       // constant gesture, so this stays silent — no toast (see 5.3 of the spec).
       if (selectionMenuRowCount(interaction) === 0) return;
@@ -5052,7 +5054,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             setContextMenu(null);
             closeGlosses();
           }}
-          onXray={contextMenu.location ? () => openXray(contextMenu) : undefined}
+          onXray={contextMenu.location && mayNamePerson(contextMenu.text) ? () => openXray(contextMenu) : undefined}
           // Only a single click on a word can end as a glance. A word reached
           // by dragging a selection gets the same card, but the gesture no
           // longer says "I stopped on this word" — and under-counting is the
@@ -5089,6 +5091,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               weaveReplacements: contextMenu.weaveReplacements,
               aiSurface: contextMenu.aiSurface,
               aiAbout: contextMenu.aiAbout,
+              footnote: contextMenu.footnote,
             });
             setContextMenu(null);
           }}
@@ -5328,6 +5331,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             weaveReplacements={customAction.interaction.weaveReplacements}
             aiSurface={customAction.interaction.aiSurface}
             aiAbout={customAction.interaction.aiAbout}
+            footnote={customAction.interaction.footnote}
             onAskFollowUp={(payload) => {
               handOffToAi(payload);
               openAiChat();
@@ -5356,6 +5360,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           weaveReplacements={translation.weaveReplacements}
           aiSurface={translation.aiSurface}
           aiAbout={translation.aiAbout}
+          footnote={translation.footnote}
           onAskFollowUp={(payload) => {
             handOffToAi(payload);
             openAiChat();

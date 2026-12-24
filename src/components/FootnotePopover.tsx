@@ -576,6 +576,7 @@ export default function FootnotePopover({
         <div
           ref={bodyHostRef}
           {...selectionProps}
+          data-footnote={marker ?? ""}
           className="px-3.5 pt-1.5 pb-3 overflow-auto"
           style={{
             minHeight: FOOTNOTE_POPOVER_MIN_HEIGHT,

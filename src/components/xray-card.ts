@@ -3,6 +3,23 @@ import { parseAiFailure, type AiFailure } from "../utils/aiFailure.ts";
 /** `person_card` refuses a longer subject. */
 const XRAY_ENTITY_MAX_CHARS = 256;
 
+/**
+ * Whether a selection can be somebody's name or a term. A clause or a sentence
+ * is neither: its card could only say that it found nothing.
+ */
+export function mayNamePerson(text: string): boolean {
+  // The book's file may break a line inside a name.
+  const name = text.replace(/\s+/g, " ").replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "")
+    .replace(/, (?:Jr|Sr|Esq|Ph\.? ?D|[A-Z](?:\.? ?[A-Z])*)$/, "");
+  // The stop of "Mr.", "Prof." and an initial belongs to a name; one after an ordinary word ends a sentence.
+  if (!name || /[,;:!?，。；：！？]|(?<!\p{L})\p{Ll}{4,}\.\s|\p{L}{7,}\.\s/u.test(name)) return false;
+  if (/\p{Script=Han}/u.test(name)) {
+    const parts = name.split(/[·・•‧]/);
+    return parts.length <= 5 && parts.every((part) => Array.from(part).length <= (parts.length > 1 ? 8 : 12));
+  }
+  return name.split(" ").length <= 5;
+}
+
 /** One person or term opened in the card. The last step of a trail is on screen. */
 export interface XrayStep {
   entity: string;

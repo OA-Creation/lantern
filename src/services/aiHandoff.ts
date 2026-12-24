@@ -105,6 +105,8 @@ export interface AiHandoffPayload extends WeaveContext {
   aiSurface?: AiSurface;
   /** With `aiSurface`: the book text or the word that writing is about. */
   aiAbout?: string;
+  /** The marker of the footnote the words come from, "" when it has none. */
+  footnote?: string;
 }
 
 /** What the surface already showed the reader before they asked a follow-up. */
@@ -140,6 +142,7 @@ export interface StashedSelection extends WeaveContext {
   nextSentence?: string;
   aiSurface?: AiSurface;
   aiAbout?: string;
+  footnote?: string;
 }
 
 /** A chip in the composer. `kind: "reply"` quotes the assistant's own words. */
@@ -156,6 +159,7 @@ export interface ComposerQuote extends WeaveContext {
   surface?: AiSurface;
   /** With `surface`: what that text is about. */
   about?: string;
+  footnote?: string;
 }
 
 function clean(value: string | undefined): string | undefined {
@@ -208,7 +212,7 @@ function build(
   source: AiHandoffSource,
   selectedText: string,
   sentenceContext: SelectionSentenceContext | undefined,
-  base: WeaveContext & { cfi?: string; aiSurface?: AiSurface; aiAbout?: string },
+  base: WeaveContext & { cfi?: string; aiSurface?: AiSurface; aiAbout?: string; footnote?: string },
   extra: AiHandoffExtra,
 ): AiHandoffPayload {
   const text = selectedText.trim();
@@ -221,6 +225,7 @@ function build(
     payload.aiSurface = base.aiSurface;
     if (base.aiAbout) payload.aiAbout = base.aiAbout;
   }
+  if (base.footnote !== undefined) payload.footnote = base.footnote;
   const cfi = extra.cfi ?? base.cfi;
   if (cfi) payload.cfi = cfi;
   const chapter = clean(extra.chapter);
@@ -238,7 +243,7 @@ function build(
 }
 
 export function handoffFromInteraction(
-  interaction: Pick<ReaderInteraction, "text" | "context" | "locale" | "sentenceContext" | "location" | "weaveQuote" | "weaveReplacements" | "aiSurface" | "aiAbout">,
+  interaction: Pick<ReaderInteraction, "text" | "context" | "locale" | "sentenceContext" | "location" | "weaveQuote" | "weaveReplacements" | "aiSurface" | "aiAbout" | "footnote">,
   source: AiHandoffSource,
   extra: AiHandoffExtra = {},
 ): AiHandoffPayload {
@@ -250,6 +255,7 @@ export function handoffFromInteraction(
     weaveReplacements: interaction.weaveReplacements,
     aiSurface: interaction.aiSurface,
     aiAbout: interaction.aiAbout,
+    footnote: interaction.footnote,
   }, extra);
 }
 
@@ -272,6 +278,7 @@ export function composerQuoteFromHandoff(payload: AiHandoffPayload): ComposerQuo
     quote.surface = payload.aiSurface;
     if (payload.aiAbout) quote.about = payload.aiAbout;
   }
+  if (payload.footnote !== undefined) quote.footnote = payload.footnote;
   if (payload.cfi) quote.cfi = payload.cfi;
   if (payload.priorAnalysis) quote.analysis = payload.priorAnalysis;
   if (payload.sentence) quote.sentence = payload.sentence;
@@ -294,6 +301,7 @@ export interface QuotedContext extends WeaveContext {
   nextSentence?: string;
   surface?: AiSurface;
   about?: string;
+  footnote?: string;
 }
 
 const SURFACE_LINES: Record<AiSurface, string> = {
