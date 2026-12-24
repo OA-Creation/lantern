@@ -80,7 +80,7 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
   const { source, words } = useRelationWords();
   const [view, setView] = useState<View>("near");
   const [trail, setTrail] = useState<string[]>(focus ? [focus.personId] : []);
-  /** Whose connection to the person in the middle is shown under 「两人关系」. */
+  /** Whose connection to the person in the middle is shown under 「关系路径」. */
   const [otherId, setOtherId] = useState<string | null>(null);
   const [relationId, setRelationId] = useState<string | null>(null);
   /** The tie whose sentence could not be gone to. */
