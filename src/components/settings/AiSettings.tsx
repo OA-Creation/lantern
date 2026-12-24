@@ -272,7 +272,10 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   // 「重新检测」 on a service a request found a problem with (E2b), by its key.
   const [retestingKey, setRetestingKey] = useState<string | null>(null);
   const [graceNow, setGraceNow] = useState(() => Date.now());
-  const introduceAuto = isAutoAnalysisIntroPending(settings);
+  // Up here at once; stored too, so it is still up after another tab.
+  const [introduceHere, setIntroduceHere] = useState(false);
+  const introAnsweredRef = useRef(false);
+  const introduceAuto = introduceHere || isAutoAnalysisIntroPending(settings);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const profilesRef = useRef<AiProfile[]>([]);
   const savedProfilesRef = useRef<AiProfile[]>([]);
@@ -958,7 +961,19 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   }, [replaceProfiles, replaceSavedProfiles]);
 
   const dismissAutoIntro = useCallback(() => {
-    void saveSetting(AUTO_ANALYSIS_INTRO_KEY, "true");
+    introAnsweredRef.current = true;
+    setIntroduceHere(false);
+    void saveSetting(AUTO_ANALYSIS_INTRO_KEY, "true").catch(() => {});
+  }, [saveSetting]);
+
+  // Asks the store, not this pane's copy: a copy that failed to load, or is a
+  // moment old, must not bring back a disclosure already answered.
+  const introduceAutoAnalysis = useCallback(async () => {
+    const stored = await getAllSettings().catch(() => null);
+    if (!stored || introAnsweredRef.current || !shouldIntroduceAutoAnalysis(stored)) return;
+    setIntroduceHere(true);
+    if (isAutoAnalysisIntroPending(stored)) return;
+    await saveSetting(AUTO_ANALYSIS_INTRO_KEY, AUTO_ANALYSIS_INTRO_PENDING).catch(() => {});
   }, [saveSetting]);
 
   const testProfile = async (profile: AiProfile) => {
@@ -1019,9 +1034,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
       // one read answers for every model the service serves.
       if (result.success) void recheckModel(tested.id);
       // A working service is the first moment there is anything to disclose.
-      if (result.success && shouldIntroduceAutoAnalysis(settingsRef.current)) {
-        void saveSetting(AUTO_ANALYSIS_INTRO_KEY, AUTO_ANALYSIS_INTRO_PENDING).catch(() => {});
-      }
+      if (result.success) void introduceAutoAnalysis();
     } catch (nextError) {
       setError(errorText(nextError));
     } finally {

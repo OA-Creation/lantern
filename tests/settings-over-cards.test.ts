@@ -9,7 +9,7 @@ const IMPORTS = `
   import BookOpenGateProvider, { useBookOpenGate } from "./src/components/BookOpenGateProvider";
   import OnboardingCard from "./src/components/onboarding/OnboardingCard";
   import SettingsHost from "./src/components/SettingsHost";
-  import { openSettings } from "./src/components/settings-open";
+  import { noteSettingsOpen, openSettings, openSettingsToConnect, takeConnectRequest } from "./src/components/settings-open";
   // The fixture has no stylesheet; this is the one rule the cards rely on here.
   document.head.append(Object.assign(document.createElement("style"), { textContent: ".hidden { display: none }" }));
   function Opener() {
@@ -46,6 +46,51 @@ test("a service picked in onboarding opens in Settings, in front, and onboarding
     return { inSettings, after: visible(last), settings: visible(en["settings.title"]) };
   `);
   assert.deepEqual(result, { inSettings: { service: true, onboarding: false }, after: true, settings: false });
+});
+
+test("a picked service opens from the page Settings was first linked to, and is dropped when Settings closes", async (t) => {
+  const result = await run(t, IMPORTS, `
+    failing = false;
+    stored = { onboarding_state: "done", passive_vocab_enabled: "true" };
+    render(<App />);
+    await sleep(300);
+    openSettings({ section: "services", view: "models" });
+    await sleep(600);
+    button(en["settings.general.title"]).click();
+    await sleep(300);
+    const onGeneral = visible(en["settings.onboarding.replayButton"]);
+    openSettingsToConnect("lmstudio");
+    await sleep(600);
+    const service = visible("LM Studio");
+    openSettingsToConnect("openai");
+    noteSettingsOpen(false);
+    return { onGeneral, service, left: takeConnectRequest() };
+  `);
+  assert.deepEqual(result, { onGeneral: true, service: true, left: null });
+});
+
+test("a working service explains itself once, whatever this pane believes was stored", async (t) => {
+  const pass = async (shown: string | undefined) => run(t, IMPORTS, `
+    failing = false;
+    stored = { onboarding_state: "done", passive_vocab_enabled: "true", ...${JSON.stringify(shown ? { auto_analysis_intro_shown: shown } : {})} };
+    const profile = { id: "p1", label: "Demo", provider: "custom", model: "m1", base_url: "https://example.invalid", enabled: true, priority: 0, auth_mode: "api_key", state: "active", temperature: null };
+    answers.ai_list_profiles = [profile];
+    answers.ai_list_credentials = [{ id: "c1", profile_id: "p1", enabled: true, state: "active", label: "", priority: 0 }];
+    answers.ai_test_profile = { success: true, attempts: [], latency_ms: 1, attempt_count: 1 };
+    answers.auto_analysis_console = { jobs: [{ id: "pregloss", enabled: true }] };
+    render(<App />);
+    await sleep(300);
+    openSettings({ section: "services", view: "models" });
+    await sleep(600);
+    [...document.querySelectorAll("button")].find((b) => b.textContent.includes("Demo")).click();
+    await sleep(200);
+    button(en["settings.models.checkAll"]).click();
+    await sleep(400);
+    await escape();
+    return { shown: visible(en["onboarding.autoAnalysis.title"]), written: writes.filter(([key]) => key === "auto_analysis_intro_shown") };
+  `);
+  assert.deepEqual(await pass(undefined), { shown: true, written: [["auto_analysis_intro_shown", "pending"]] });
+  assert.deepEqual(await pass("true"), { shown: false, written: [] });
 });
 
 test("onboarding replayed from Settings stays in front of it; a book's card waits for Settings", async (t) => {

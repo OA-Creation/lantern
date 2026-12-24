@@ -15,7 +15,7 @@ import {
 } from "./reader-settings";
 import { openSurface } from "./book-open-card-view";
 import BookOpenCard from "./BookOpenCard";
-import { useSettingsPresence } from "./settings-open";
+import { useSettingsPresence } from "../hooks/useSettingsPresence";
 import Toast from "./ui/Toast";
 
 /** Same `settings` table key the Settings → Reading row reads and writes —

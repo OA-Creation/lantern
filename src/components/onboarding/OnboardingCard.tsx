@@ -23,7 +23,8 @@ import StepLevel from "./StepLevel";
 import StepImport from "./StepImport";
 import StepAi from "./StepAi";
 import ReadingAidsStep, { type ReadingAidChoices } from "./ReadingAidsStep";
-import { openSettings, useSettingsPresence } from "../settings-open";
+import { openSettings } from "../settings-open";
+import { useSettingsPresence } from "../../hooks/useSettingsPresence";
 
 function readOffered(): boolean {
   try {
@@ -71,7 +72,7 @@ export default function OnboardingCard() {
   // (重看引导), so the card stays in front of that.
   const settingsPresence = useSettingsPresence();
   const [openingsBefore, setOpeningsBefore] = useState(0);
-  const aside = visible && settingsPresence.open && settingsPresence.openings !== openingsBefore;
+  const aside = settingsPresence.open && settingsPresence.openings !== openingsBefore;
 
   const [step, setStep] = useState<OnboardingStep>(1);
 

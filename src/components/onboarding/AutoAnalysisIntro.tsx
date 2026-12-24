@@ -31,9 +31,8 @@ export default function AutoAnalysisIntro({ onDone }: { onDone: () => void }) {
       .then((data) => {
         if (!disposed) setJobs(data.jobs.filter((job) => job.enabled).map((job) => job.id));
       })
-      .catch(() => {
-        if (!disposed) setJobs([]);
-      });
+      // Not known is not "nothing": say nothing now, and ask again next time.
+      .catch(() => {});
     return () => { disposed = true; };
   }, []);
 

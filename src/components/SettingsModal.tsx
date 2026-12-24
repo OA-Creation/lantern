@@ -164,6 +164,8 @@ interface SettingsModalProps {
   initialListHome?: SettingsHomeId;
   /** True when handed off from the phone's push-page settings drawer. */
   fromDrawer?: boolean;
+  /** Counts the times settings was asked for, so a link to where it first opened still goes there. */
+  openNonce?: number;
   /** Incremented when opening 通用 from the drawer's reader chip to focus 显示名称. */
   focusDisplayNameNonce?: number;
 }
@@ -348,6 +350,7 @@ export default function SettingsModal({
   initialView,
   initialListHome,
   fromDrawer = false,
+  openNonce = 0,
   focusDisplayNameNonce = 0,
 }: SettingsModalProps) {
   const { t, i18n } = useTranslation();
@@ -369,7 +372,7 @@ export default function SettingsModal({
   const [drawerCloseInstant, setDrawerCloseInstant] = useState(false);
   const [closingFromDrawer, setClosingFromDrawer] = useState(fromDrawer);
   const openSignature = open
-    ? `${initialSection ?? ""}|${initialView ?? ""}|${initialListHome ?? ""}|${fromDrawer ? "1" : "0"}`
+    ? `${initialSection ?? ""}|${initialView ?? ""}|${initialListHome ?? ""}|${fromDrawer ? "1" : "0"}|${openNonce}`
     : null;
   const [syncedOpenSignature, setSyncedOpenSignature] = useState<string | null>(openSignature);
   if (openSignature !== syncedOpenSignature) {
