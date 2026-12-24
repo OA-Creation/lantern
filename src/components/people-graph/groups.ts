@@ -27,14 +27,18 @@ function relativesOf(id: string, ties: Ties): Map<string, number> {
       const down = relation.a === step.id ? DOWN[relation.type!] : -DOWN[relation.type!];
       if (down < 0 && !step.climbing) continue;
       const other = otherEnd(relation, step.id);
+      if (relation.type === "relative") {
+        // Their own family can be anybody's generation. A plainer tie may still lead to them.
+        if (!found.has(other)) found.set(other, step.generation);
+        continue;
+      }
       const climbing = step.climbing && down < 0;
       const key = climbing ? `${other} up` : other;
       if (seen.has(key)) continue;
       seen.add(key);
       const generation = step.generation + down;
       if (!found.has(other)) found.set(other, generation);
-      // A cousin's or an aunt's own family can be anybody's generation.
-      if (relation.type !== "relative") queue.push({ id: other, generation, climbing });
+      queue.push({ id: other, generation, climbing });
     }
   }
   found.delete(id);

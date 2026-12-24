@@ -55,6 +55,8 @@ test("of several ties with the person in the middle the first one counts, as in 
 test("somebody called only a relative brings nobody along", () => {
   assert.deepEqual(around("Ann", ties("Mum parent Ann", "Uncle relative Ann", "UnclesDad parent Uncle", "GreatAunt relative Mum", "GreatAunt parent Rob")),
     { Mum: "elder", Uncle: "peer", GreatAunt: "elder" });
+  // Unless a plainer tie leads to them as well.
+  assert.equal(around("Ann", ties("Uncle relative Ann", "Mum parent Ann", "Uncle sibling Mum", "Uncle parent Cousin")).Cousin, "peer");
 });
 
 test("a circle of ties, a tie to oneself and an unknown type do no harm", () => {
