@@ -84,6 +84,8 @@
   "peopleGraph.more_one": "{{count}} more under “More”",
   "peopleGraph.more_other": "{{count}} more under “More”",
   "peopleGraph.noLine": "No line only means you haven't read of one yet",
+  "peopleGraph.noPath": "So far in the book, there's no telling how they are connected.",
+  "peopleGraph.pathLabel": "How {{from}} is connected to {{to}}",
   "peopleGraph.said": "Said to be · {{word}}",
   "peopleGraph.saidBy": "{{name}} says",
   "peopleGraph.tapForLines": "Some lines are left out. Tap a person to see theirs.",
