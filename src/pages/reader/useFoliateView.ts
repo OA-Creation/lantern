@@ -18,6 +18,7 @@ import {
 } from "../../components/reader-settings";
 import {
   annotationClickShouldNavigate,
+  cfiRangeOf,
   classifySelection,
   contextForRange,
   sentenceContextForRange,
@@ -52,6 +53,8 @@ import {
   getReaderCSS,
 } from "./reader-theme";
 import { applyDarkMediaGuard, isDarkReaderTheme } from "./dark-media-guard";
+import { isAnchorOffPage } from "./answer-fold";
+import { placeOnPage } from "./foliate-continuous-source";
 import { movedDuringReflow, reflowAnchor, type ReflowHold } from "./reader-reflow-anchor";
 import {
   buildFootnoteContentHost,
@@ -295,8 +298,47 @@ export function syncRendererScrollSnap(
 
 export interface ReflowAnchorState {
   hold: ReflowHold | null;
+  /** Inside the synchronous relayout itself. */
+  reflowing?: boolean;
   restoring: boolean;
   restoreToken: number;
+}
+
+/**
+ * The ends of a selection, held as plain values: this follows every step of a
+ * drag, and a held `Range` slows each later change to the chapter.
+ */
+interface KeptSelection {
+  index: number;
+  startContainer: Node;
+  startOffset: number;
+  endContainer: Node;
+  endOffset: number;
+  /** Worked out the first time a relayout needs it. */
+  cfi?: string;
+}
+
+function keptSelectionCfi(view: FoliateView, kept: KeptSelection): string | undefined {
+  try {
+    const range = kept.startContainer.ownerDocument!.createRange();
+    range.setStart(kept.startContainer, kept.startOffset);
+    range.setEnd(kept.endContainer, kept.endOffset);
+    return range.collapsed ? undefined : view.getCFI(kept.index, cfiRangeOf(range));
+  } catch {
+    // The marks under it were rebuilt since: there is nothing to go back to.
+    return undefined;
+  }
+}
+
+/**
+ * Whether a `relocate` came from laying the page out again, not from the reader
+ * moving: the paginator re-anchoring itself, or our own return to the anchor.
+ */
+export function relocatedByLayout(
+  reason: string | undefined,
+  state: Pick<ReflowAnchorState, "reflowing" | "restoring">,
+): boolean {
+  return reason === "anchor" || (reason === "navigation" && Boolean(state.reflowing || state.restoring));
 }
 
 /**
@@ -308,6 +350,11 @@ export interface ReflowAnchorState {
  * in flight ensures rapid consecutive `A+`/`A-` clicks never mistake an
  * intermediate settled CFI for a user page turn and walk backwards toward the
  * chapter start.
+ *
+ * `keepVisible` runs once the page is back on the anchor. It brings what the
+ * reader selected onto the page when the new, shorter page left it out, and
+ * returns nothing when it was there already. The anchor stays the page they
+ * were on, so the wider page comes back as it was.
  */
 export function runReflowWithAnchorRestore(options: {
   state: ReflowAnchorState;
@@ -315,36 +362,41 @@ export function runReflowWithAnchorRestore(options: {
   getCurrentCfi: () => string | null | undefined;
   performReflow: () => void;
   goToAnchor: ((anchor: string) => unknown) | undefined;
+  keepVisible?: () => Promise<unknown> | undefined;
 }): Promise<void> {
-  const { state, enabled, getCurrentCfi, performReflow, goToAnchor } = options;
+  const { state, enabled, getCurrentCfi, performReflow, goToAnchor, keepVisible } = options;
   const anchor = enabled
     ? (state.restoring && state.hold
       ? state.hold.anchor
       : reflowAnchor(state.hold, getCurrentCfi()))
     : null;
-  performReflow();
+  state.reflowing = true;
+  try {
+    performReflow();
+  } finally {
+    state.reflowing = false;
+  }
   if (!enabled || !anchor) return Promise.resolve();
   const after = getCurrentCfi();
   const hold: ReflowHold = { anchor, settled: after ?? anchor };
   state.hold = hold;
+  const token = ++state.restoreToken;
+  state.restoring = true;
+  const settle = () => {
+    if (state.restoreToken === token) state.restoring = false;
+    const settled = getCurrentCfi();
+    if (state.hold === hold && settled) hold.settled = settled;
+  };
+  const release = () => {
+    if (state.restoreToken === token) state.restoring = false;
+  };
+  const keep = () => (state.restoreToken === token ? keepVisible?.() : undefined);
   if (movedDuringReflow(anchor, after)) {
-    const token = ++state.restoreToken;
-    state.restoring = true;
-    return Promise.resolve(goToAnchor?.(anchor)).then(() => {
-      if (state.restoreToken === token) {
-        state.restoring = false;
-      }
-      const settled = getCurrentCfi();
-      if (state.hold === hold && settled) {
-        hold.settled = settled;
-      }
-    }).catch(() => {
-      if (state.restoreToken === token) {
-        state.restoring = false;
-      }
-    });
+    return Promise.resolve(goToAnchor?.(anchor)).then(keep).then(settle).catch(release);
   }
-  state.restoring = false;
+  const kept = keep();
+  if (kept) return Promise.resolve(kept).then(settle).catch(release);
+  settle();
   return Promise.resolve();
 }
 
@@ -706,6 +758,17 @@ export function useFoliateView({
     restoring: false,
     restoreToken: 0,
   });
+  // What the reader last selected on this page. Asking about it drops the
+  // selection just before the side panel narrows the page.
+  const keptSelectionRef = useRef<KeptSelection | null>(null);
+  const keepSelectionVisible = useCallback(() => {
+    const view = viewRef.current;
+    const kept = keptSelectionRef.current;
+    if (!view || !kept) return undefined;
+    kept.cfi ??= keptSelectionCfi(view, kept);
+    if (!kept.cfi || !isAnchorOffPage(placeOnPage(view, kept.cfi))) return undefined;
+    return view.goTo(kept.cfi, { history: false });
+  }, [viewRef]);
   // Which passive-vocab presentation the loaded documents were installed with.
   const appliedNarrowViewportRef = useRef(
     isNarrowPassiveVocabViewport(typeof window === "undefined" ? 0 : window.innerWidth),
@@ -1027,11 +1090,17 @@ export function useFoliateView({
       view.addEventListener("relocate", ((event: CustomEvent) => {
         const { fraction, section, cfi } = event.detail;
         const tocItem = event.detail.tocItem as FoliateTocItem | undefined;
+        // A relayout re-pages the same text: the reader has not read on or
+        // back, so neither the progress shown nor the one saved moves.
+        const layoutOnly = relocatedByLayout(event.detail.reason, reflowAnchorStateRef.current);
         const nextProgress = fractionToProgressPercent(fraction, lastValidProgress);
-        if (typeof fraction === "number" && Number.isFinite(fraction)) {
-          lastValidProgress = nextProgress;
+        if (!layoutOnly) {
+          keptSelectionRef.current = null;
+          if (typeof fraction === "number" && Number.isFinite(fraction)) {
+            lastValidProgress = nextProgress;
+          }
+          setProgress(nextProgress);
         }
-        setProgress(nextProgress);
         const sectionIndex = typeof section?.current === "number" ? section.current : -1;
         if (sectionIndex >= 0) {
           setCurrentSectionIndex(sectionIndex);
@@ -1046,7 +1115,7 @@ export function useFoliateView({
           && Number.isFinite(fraction)
           ? (fraction - sectionStart) / (sectionEnd - sectionStart)
           : 0;
-        setChapterProgress(fractionToProgressPercent(sectionProgress, 0));
+        if (!layoutOnly) setChapterProgress(fractionToProgressPercent(sectionProgress, 0));
         currentCfiRef.current = cfi;
 
         const activeSettings = readerSettingsRef.current;
@@ -1101,7 +1170,7 @@ export function useFoliateView({
         // itself, which re-parses the section document.
         const chapterIndex = findCurrentChapterIndex(chaptersRef.current, tocItem);
         setCurrentChapterIndex(chapterIndex);
-        if (bookId && cfi) queueReadingProgressRef.current(bookId, nextProgress, cfi);
+        if (bookId && cfi && !layoutOnly) queueReadingProgressRef.current(bookId, nextProgress, cfi);
         // Fires for both jumps and ordinary page turns — the return pill's
         // fade counter (P1.3) only needs to know a location changed, not why.
         notifyLocationChanged();
@@ -1175,6 +1244,14 @@ export function useFoliateView({
           applyFoliateMarkerStylesRef.current();
           applyPassiveVocabAnnotationsRef.current({ doc, index });
         });
+        doc.addEventListener("selectionchange", () => {
+          const selection = doc.getSelection();
+          if (!selection?.rangeCount || selection.isCollapsed) return;
+          const { startContainer, startOffset, endContainer, endOffset } = selection.getRangeAt(0);
+          keptSelectionRef.current = { index, startContainer, startOffset, endContainer, endOffset };
+        });
+        // A new press in the book lets the old selection go.
+        doc.addEventListener("pointerdown", () => { keptSelectionRef.current = null; }, true);
         installDocumentInteractionsRef.current({
           doc,
           index,
@@ -1452,6 +1529,7 @@ export function useFoliateView({
           }
         },
         goToAnchor: (anchor) => view.goTo?.(anchor, { history: false }),
+        keepVisible: keepSelectionVisible,
       });
     } else if (capabilities.supportsSpread) {
       if (book?.format === "pdf") {
@@ -1467,7 +1545,7 @@ export function useFoliateView({
         view.renderer.setAttribute("max-column-count", String(effectiveColumns));
       }
     }
-  }, [book?.format, bookReady, capabilities, currentCfiRef, readerSettings, viewRef, viewerRef]);
+  }, [book?.format, bookReady, capabilities, currentCfiRef, keepSelectionVisible, readerSettings, viewRef, viewerRef]);
 
   useEffect(() => {
     if (!bookReady || !capabilities.supportsReflowSettings || !viewerRef.current) return;
@@ -1516,6 +1594,7 @@ export function useFoliateView({
           recordReflowTiming(performance.now() - started);
         },
         goToAnchor: (anchor) => view.goTo?.(anchor, { history: false }),
+        keepVisible: keepSelectionVisible,
       });
       // Re-sync passive-vocab glosses after any viewer reflow (crossing the
       // narrow-viewport line or resizing columns when toggling a side panel).
@@ -1596,7 +1675,7 @@ export function useFoliateView({
       dragObserver?.disconnect();
       reducedMotion.removeEventListener("change", onReducedMotionChange);
     };
-  }, [bookReady, capabilities.supportsReflowSettings, currentCfiRef, flushReflowRef, readerSettingsRef, viewRef, viewerRef]);
+  }, [bookReady, capabilities.supportsReflowSettings, currentCfiRef, flushReflowRef, keepSelectionVisible, readerSettingsRef, viewRef, viewerRef]);
 
   useEffect(() => {
     if (!bookReady || !capabilities.supportsReflowSettings) return;
