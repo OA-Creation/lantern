@@ -84,6 +84,8 @@
   "peopleGraph.more_one": "另外 {{count}} 位在「更多」里",
   "peopleGraph.more_other": "另外 {{count}} 位在「更多」里",
   "peopleGraph.noLine": "没有连线，只表示还没读到",
+  "peopleGraph.noPath": "读到这里，还看不出他们怎么连起来。",
+  "peopleGraph.pathLabel": "{{from}}怎么连到{{to}}",
   "peopleGraph.said": "据说 · {{word}}",
   "peopleGraph.saidBy": "{{name}}说",
   "peopleGraph.tapForLines": "有些连线没画出来，点一下人就能看到",

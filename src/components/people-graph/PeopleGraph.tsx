@@ -10,7 +10,6 @@ import {
   personToward,
   pillWidth,
   PILL_HEIGHT,
-  wordSeenFrom,
   type EgoLayout,
   type GraphPerson,
   type GraphRelation,
@@ -18,6 +17,7 @@ import {
   type RelationKind,
   type Spot,
 } from "./ego-layout";
+import { useRelationWords } from "./relation-words";
 
 const DASH: Record<RelationKind, string | undefined> = { stated: undefined, said: "7 5", inferred: "0.1 5" };
 
@@ -33,16 +33,6 @@ interface PeopleGraphProps {
   /** 「放到中间」: the graph follows once the caller passes the new `centreId`. */
   onCentre: (id: string) => void;
   onOpenRelation: (id: string) => void;
-}
-
-function useRelationWords() {
-  const { t } = useTranslation();
-  return (relation: GraphRelation, seenFrom: string) => {
-    const word = wordSeenFrom(relation, seenFrom);
-    if (relation.kind === "said") return t("peopleGraph.said", { word });
-    if (relation.kind === "inferred") return t("peopleGraph.inferred", { word });
-    return word;
-  };
 }
 
 const transformAt = (spot: Spot, width: number) =>
@@ -109,7 +99,7 @@ function Pill({ person, word, wordFromSelected, label, spot, width, centre, sele
  */
 export function PeopleGraph({ centreId, previousCentreId, people, relations, onOpenPerson, onCentre, onOpenRelation }: PeopleGraphProps) {
   const { t } = useTranslation();
-  const words = useRelationWords();
+  const { words, source } = useRelationWords();
   const hintId = useId();
   const stage = useRef<HTMLDivElement>(null);
   const pills = useRef(new Map<string, HTMLButtonElement>());
@@ -250,8 +240,6 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
   // A word with no room on its line goes under the other person's name instead.
   const underName = new Map(ownLines.filter((_, index) => !placed?.words[index])
     .map(({ relation, word }) => [otherEnd(relation, selectedId!), word]));
-  const source = (relation: GraphRelation) =>
-    [relation.speaker && t("peopleGraph.saidBy", { name: relation.speaker }), relation.sectionTitle].filter(Boolean).join(" · ");
   const pick = (id: string) => {
     // WebKit does not focus a button on click.
     pills.current.get(id)?.focus({ preventScroll: true });
