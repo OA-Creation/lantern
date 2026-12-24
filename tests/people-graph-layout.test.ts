@@ -93,6 +93,17 @@ test("on a small phone the lines from the middle are long enough to tell dashes 
   }
 });
 
+test("on a small phone six people leave room for a line between any two of them", () => {
+  for (const size of [{ width: 375, height: 453 }, PHONE]) {
+    const spots = [...star(6, size).spots.values()];
+    spots.forEach((from, index) => spots.slice(index + 1).forEach((to) => {
+      const [x, y] = [Math.abs(from.x - to.x), Math.abs(from.y - to.y)];
+      const hidden = Math.min(pillWidth(size.width) / 2 / x, PILL_HEIGHT / 2 / y);
+      assert.ok((1 - 2 * hidden) * Math.hypot(x, y) >= 24, `${size.width} wide`);
+    }));
+  }
+});
+
 test("on a phone no line from the middle runs behind another name", () => {
   for (const size of [PHONE, { width: 375, height: 453 }, { width: 320, height: 208 }, { width: 430, height: 560 }]) for (let count = 1; count <= 8; count += 1) {
     const layout = star(count, size);

@@ -74,7 +74,10 @@ function places(count: number, { width, height }: GraphSize): Spot[] {
     // With 7 or 8 people two stay beside it: one a little up, one a little down, and clear of the lines to the corners.
     const corner = (reachY * (reachX - pillWidth(width) / 2)) / reachX;
     const lift = spread ? Math.max(0, corner - PILL_HEIGHT / 2 - EDGE) : 0;
-    return (spread ? SPREAD_PICKS : GRID_PICKS)[count].map((pick) => {
+    // Six fit the same way, which leaves room for a line between any two of them.
+    const beside = (1 - PILL_HEIGHT / Math.max(PILL_HEIGHT, lift)) * Math.hypot(reachX, lift);
+    const picks = spread && !(count === 6 && beside >= SHORT_LINE) ? SPREAD_PICKS : GRID_PICKS;
+    return picks[count].map((pick) => {
       const [column, row] = GRID_PLACES[pick];
       return {
         x: centre.x + (column - 1) * reachX,
