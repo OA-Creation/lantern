@@ -109,19 +109,20 @@ const GLASS_TINT: Record<ColorScheme, string> = {
   dark: "rgba(29, 26, 23, 0.3)",
 };
 
-/** How much of the paper a frosted panel shows: the alphas of `--menu-tint` in index.css. */
-const SHEET_ALPHA: Record<ColorScheme, number> = { light: 0.86, dark: 0.84 };
-
 /**
  * A panel pulled up over the book (`.sheet-frosted`) is part of its page: the
  * glass is tinted with the paper the panel's content sits on, so the strips
- * above and below that content are not another colour.
+ * above and below that content are not another colour. Denser than the app's
+ * `--menu-tint`: the page behind is dimmed, and at 0.86 it darkened a sepia
+ * sheet until the reader's own chat bubbles no longer stood out on it.
  */
-function sheetTint(surface: string, scheme: ColorScheme): string | undefined {
+const SHEET_ALPHA = 0.96;
+
+function sheetTint(surface: string): string | undefined {
   const match = /^#([0-9a-f]{6})$/i.exec(surface);
   if (!match) return undefined;
   const n = parseInt(match[1], 16);
-  return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${SHEET_ALPHA[scheme]})`;
+  return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${SHEET_ALPHA})`;
 }
 
 function isDarkHex(hex: string): boolean {
@@ -137,7 +138,7 @@ export function getReaderThemeVars(theme: string, customTheme?: ReaderCustomThem
   if (!raw) return undefined;
   const vars = readableTones(raw);
   const scheme = isDarkHex(vars["--color-bg-page"]) ? "dark" : "light";
-  const tint = sheetTint(vars["--color-bg-surface"], scheme);
+  const tint = sheetTint(vars["--color-bg-surface"]);
   return {
     ...vars,
     ...progressVars(vars["--color-text-primary"]),

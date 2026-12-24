@@ -20,13 +20,13 @@ async function loadThemeVars(): Promise<(theme: string) => ThemeVars> {
 
 test("a panel over the book is tinted with that book's paper", async () => {
   const themeVars = await loadThemeVars();
-  for (const [theme, alpha] of [["paper", 0.86], ["eye-care-green", 0.86], ["quiet", 0.84], ["dark", 0.84]] as const) {
+  for (const theme of ["paper", "eye-care-green", "quiet", "dark"]) {
     const vars = themeVars(theme);
     assert.ok(vars, theme);
     const surface = vars["--color-bg-surface"];
     assert.match(surface, /^#[0-9a-f]{6}$/i, theme);
     const [r, g, b] = [1, 3, 5].map((at) => parseInt(surface.slice(at, at + 2), 16));
-    assert.equal(vars["--sheet-tint"], `rgba(${r}, ${g}, ${b}, ${alpha})`, theme);
+    assert.equal(vars["--sheet-tint"], `rgba(${r}, ${g}, ${b}, 0.96)`, theme);
   }
 });
 
