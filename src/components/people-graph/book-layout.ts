@@ -143,7 +143,7 @@ function wholeZoom(sheet: GraphSize, size: GraphSize): number {
   return Math.min(1, Math.max(1, size.width - 2 * EDGE) / Math.max(1, sheet.width), Math.max(1, size.height - 2 * EDGE) / Math.max(1, sheet.height));
 }
 
-/** 「全部」: the whole sheet in view. */
+/** 「全部」, and where the picture of every tie opens on a phone: the whole sheet in view. */
 export function cameraOnAll({ sheet }: BookLayout, size: GraphSize): Camera {
   return { x: 0, y: 0, zoom: wholeZoom(sheet, size) };
 }
