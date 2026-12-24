@@ -1636,7 +1636,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     cancelPendingSelectionMenu();
     pendingSelectionMenuRef.current = window.setTimeout(() => {
       pendingSelectionMenuRef.current = null;
-      const found = detachedInteraction(selectedRange(document), root, "selection-menu");
+      const range = source.readRange ? source.readRange() : selectedRange(document);
+      const scope = source.readRange && range ? range.commonAncestorContainer : root;
+      const found = detachedInteraction(range, scope, "selection-menu");
       if (!found) return;
       const interaction = withInheritedContext(found, origin);
       // Nothing to show beats an empty bordered box. Selecting text is a
@@ -1647,12 +1649,18 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     }, 220);
   }, [cancelPendingSelectionMenu, resetMarkState, selectionMenuRowCount]);
 
-  // The menu can now open over a translation or an explanation. Whatever it
+  // A footnote closed right after a selection takes the menu still due with it.
+  useEffect(() => {
+    if (!footnote) cancelPendingSelectionMenu();
+  }, [footnote, cancelPendingSelectionMenu]);
+
+  // The menu can now open over a translation, an explanation or a footnote. Whatever it
   // opens next takes that popover's place rather than landing underneath it.
   const closeGlosses = () => {
     setGlossSequence((value) => value + 1);
     setTranslation(null);
     setCustomAction(null);
+    setFootnote(null);
   };
 
   const openLearningInteraction = useCallback((interaction: ReaderInteraction) => {

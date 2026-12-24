@@ -785,6 +785,8 @@
   "aiPanel.quoteChip.dismiss": "Remove quote",
   "aiPanel.quoteChip.explanationLabel": "Quoting the explanation",
   "aiPanel.quoteChip.lookupCardLabel": "Quoting the lookup card",
+  "aiPanel.quoteChip.noteLabel": "Quoting your note",
+  "aiPanel.quoteChip.questionLabel": "Quoting your question",
   "aiPanel.quoteChip.replyLabel": "Quoting this reply",
   "aiPanel.quoteChip.translationLabel": "Quoting the translation",
   "aiPanel.trail.dismiss": "Don't send these places",

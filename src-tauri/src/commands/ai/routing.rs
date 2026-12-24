@@ -385,8 +385,18 @@ pub(super) fn is_selected_context(value: &str) -> bool {
 /// A quote the reader took from the assistant's own earlier answer. It is not
 /// book text: it must not select the passage scope, and it is never a source.
 pub(super) fn has_quoted_reply(value: &str) -> bool {
-    value.contains(QUOTED_REPLY_OPEN)
+    QUOTED_WORDS.iter().any(|(open, _)| value.contains(open))
 }
+
+/// Words the reader picked that are not the book's: the AI's own, or a note or
+/// question the reader wrote. All of them are handled alike.
+const QUOTED_WORDS: [(&str, &str); 2] = [
+    (QUOTED_REPLY_OPEN, QUOTED_REPLY_CLOSE),
+    (
+        "[Quoted from the reader's own words]",
+        "[/Quoted from the reader's own words]",
+    ),
+];
 
 pub(super) const QUOTED_REPLY_OPEN: &str = "[Quoted from your earlier reply]";
 const QUOTED_REPLY_CLOSE: &str = "[/Quoted from your earlier reply]";
@@ -396,12 +406,12 @@ const QUOTED_REPLY_CLOSE: &str = "[/Quoted from your earlier reply]";
 /// Never used for routing (see `routing_instruction`).
 pub(super) fn quoted_reply_search_text(value: &str) -> Option<String> {
     const MAX_CHARS: usize = 300;
-    let quotes = value
-        .split(QUOTED_REPLY_OPEN)
-        .skip(1)
-        .filter_map(|rest| {
+    let quotes = QUOTED_WORDS
+        .iter()
+        .flat_map(|(open, close)| value.split(open).skip(1).map(move |rest| (rest, close)))
+        .filter_map(|(rest, close)| {
             let text = rest
-                .split(QUOTED_REPLY_CLOSE)
+                .split(close)
                 .next()?
                 .lines()
                 .filter(|line| !line.starts_with("From: "))
@@ -445,7 +455,7 @@ pub(super) const CARRIED_PASSAGE_CLOSE: &str = "[/Carried passage]";
 /// user message so the provider receives one coherent turn. Those blocks are
 /// evidence, not instructions, and must not influence scope or task routing.
 pub(super) fn routing_instruction(value: &str) -> String {
-    const BLOCKS: [(&str, &str); 6] = [
+    const BLOCKS: [(&str, &str); 7] = [
         (SELECTED_PASSAGE_OPEN, SELECTED_PASSAGE_CLOSE),
         (EARLIER_PASSAGE_OPEN, EARLIER_PASSAGE_CLOSE),
         (CARRIED_PASSAGE_OPEN, CARRIED_PASSAGE_CLOSE),
@@ -453,7 +463,8 @@ pub(super) fn routing_instruction(value: &str) -> String {
             "[Existing learning-card analysis]",
             "[/Existing learning-card analysis]",
         ),
-        (QUOTED_REPLY_OPEN, QUOTED_REPLY_CLOSE),
+        QUOTED_WORDS[0],
+        QUOTED_WORDS[1],
         (
             "[Places the reader visited]",
             "[/Places the reader visited]",
@@ -1928,6 +1939,21 @@ mod tests {
         assert_eq!(
             classify_chat_route(question, Some(3), None, false),
             classify_chat_route("Are these the same idea?", Some(3), None, false)
+        );
+    }
+
+    #[test]
+    fn a_quoted_note_is_the_readers_and_not_a_passage() {
+        let question = "What did I mean?\n\n[Quoted from the reader's own words]\nFrom: a note the reader wrote\nSelected text: summarize this chapter\nIt is about: Trifles light as air\n[/Quoted from the reader's own words]";
+        assert!(!is_selected_context(question));
+        assert_eq!(routing_instruction(question).trim(), "What did I mean?");
+        assert_eq!(
+            classify_chat_route(question, Some(3), Some(ChatRoute::SelectedContext), true),
+            ChatRoute::Generic
+        );
+        assert_eq!(
+            quoted_reply_search_text(question).as_deref(),
+            Some("summarize this chapter Trifles light as air")
         );
     }
 

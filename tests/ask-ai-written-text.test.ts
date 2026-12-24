@@ -6,6 +6,7 @@ import { build } from "esbuild";
 import {
   AI_SURFACES,
   detachedInteraction,
+  READER_SURFACES,
   withInheritedContext,
   type ReaderInteraction,
 } from "../src/components/reader-interaction.ts";
@@ -81,7 +82,9 @@ test("words selected in AI-written text are never sent as the book's text", () =
   for (const surface of AI_SURFACES) {
     const block = quotedContextBlock(quoteOf(selectIn(surface)));
     assert.doesNotMatch(block, /\[Selected passage\]/, surface);
-    assert.match(block, /^\[Quoted from your earlier reply\]\nFrom: /);
+    // The reader's own words are neither the book's nor the assistant's.
+    const whose = READER_SURFACES.includes(surface) ? "the reader's own words" : "your earlier reply";
+    assert.ok(block.startsWith(`[Quoted from ${whose}]\nFrom: `), block);
     assert.ok(block.includes("Selected text: leaves the handkerchief"));
     assert.ok(block.includes(`Sentence containing selection: ${STATEMENT}`));
   }
@@ -127,6 +130,26 @@ test("a drag from one question to the next, over a whole answer, holds AI words"
   assert.equal(selectIn(null, undefined, [part("")]).aiSurface, undefined);
 });
 
+test("a selection over both the reader's words and the AI's is the AI's, and says so", () => {
+  const part = (surface: string) => ({ textContent: "Words", getAttribute: (name: string) => name === "data-ai-surface" ? surface : null });
+  for (const found of [
+    selectIn(null, undefined, [part("reader_question"), part("answer")]),
+    selectIn("lookup_card", undefined, [part("reader_note")]),
+  ]) {
+    const block = quotedContextBlock(quoteOf(found));
+    assert.match(block, /^\[Quoted from your earlier reply\]/);
+    assert.match(block, /It is about: a selection that also holds the reader's own words/);
+  }
+  assert.equal(selectIn(null, undefined, [part("reader_question"), part("reader_question")]).aiSurface, "reader_question");
+});
+
+test("a note that shares a word with the card's sentence is still the reader's", () => {
+  for (const origin of [selectIn(null), selectIn("answer")]) {
+    const note = withInheritedContext(selectIn("reader_note"), origin);
+    assert.match(quotedContextBlock(quoteOf(note)), /^\[Quoted from the reader's own words\]/);
+  }
+});
+
 test("translating the AI's words first does not turn them into the book's", () => {
   const payload = handoffFromStashedSelection(
     { text: "leaves the handkerchief", context: STATEMENT, aiSurface: "answer" },
@@ -160,6 +183,10 @@ test("the places visited go after the question, are kept with it, and are never 
 test("every AI surface with a selection menu says what it is", () => {
   assert.match(readFileSync("src/components/MessageBubble.tsx", "utf8"), /data-ai-surface="answer"/);
   assert.match(readFileSync("src/components/learning-card/LearningCardView.tsx", "utf8"), /data-ai-surface="lookup_card"/);
+  assert.match(readFileSync("src/components/MessageBubble.tsx", "utf8"), /data-ai-surface="reader_question"/);
+  for (const file of ["ReaderNotesPanel", "learning-card/LearningCardNotes"]) {
+    assert.match(readFileSync(`src/components/${file}.tsx`, "utf8"), /data-ai-surface="reader_note"/);
+  }
   assert.match(readFileSync("src/components/ExplainPopover.tsx", "utf8"), /data-ai-surface="explanation" data-ai-about={text}/);
   assert.match(readFileSync("src/components/TranslationPopover.tsx", "utf8"), /data-ai-surface="translation"\s+data-ai-about={text}/);
 });
