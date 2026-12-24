@@ -69,7 +69,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
   // The same person in the middle, but other places: a new size, or a later read.
   if (book !== shownBook) {
     setShownBook(book);
-    if (book && shownBook && moved) setCamera(carriedOver(moved, shownBook, book, size!, picked));
+    if (book && shownBook && moved && shownFor === currentId) setCamera(carriedOver(moved, shownBook, book, size!, picked));
   }
   const all = book && cameraOnAll(book, size!);
   const home = book && openingCamera(book, size!, currentId);

@@ -136,17 +136,28 @@ test("the whole book names everybody, and opening somebody's card moves them to 
     await press("readerXray.viewGraph");
     [...graph().querySelectorAll("[role=radio], button")].find((each) => each.textContent.includes(i18n.t("peopleGraph.viewBook"))).click();
     await sleep(500);
+    const back = () => [...graph().querySelectorAll("button")].some((each) => each.textContent === i18n.t("peopleGraph.backToCurrent", { name: centre() }));
     const places = () => Object.fromEntries([...graph().querySelectorAll("[data-person]")].map((each) =>
       [each.dataset.person, each.style.transform.match(/-?[\\d.]+/g).slice(0, 2).map(Number)]));
     const before = places();
     graph().querySelector('[data-person="Carl"]').click();
     await sleep(500);
     const chosen = [centre(), JSON.stringify(places()) === JSON.stringify(before), graph().querySelectorAll("svg line[stroke=transparent]").length];
+    // The sheet has been moved: it still opens afresh on the next person.
+    graph().querySelector('[aria-label="' + i18n.t("peopleGraph.closer") + '"]').click();
+    await sleep(500);
+    graph().querySelector('[data-person="Ann"]').click();
+    graph().querySelector("[data-graph-stage]").click();
+    await sleep(300);
+    const moved = [back()];
+    graph().querySelector('[data-person="Carl"]').click();
+    await sleep(300);
     await press("peopleGraph.details", graph());
+    moved.push(back());
     const after = places();
-    return { all: people(), chosen, then: [centre(), card()], top: [before.Ann[1] < before.Carl[1], after.Carl[1] < after.Ann[1]] };
+    return { all: people(), moved, chosen, then: [centre(), card()], top: [before.Ann[1] < before.Carl[1], after.Carl[1] < after.Ann[1]] };
   `);
-  assert.deepEqual(seen, { all: ["Ann", "Bob", "Carl"], chosen: ["Ann", true, 1], then: ["Carl", "Carl"], top: [true, true] });
+  assert.deepEqual(seen, { all: ["Ann", "Bob", "Carl"], moved: [true, false], chosen: ["Ann", true, 1], then: ["Carl", "Carl"], top: [true, true] });
 });
 
 test("two people: how they are connected, turned around by opening the other one", async (t) => {
