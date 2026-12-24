@@ -143,15 +143,9 @@ fn check(
     };
     let name = |name: &str| -> Option<String> {
         let name = name.trim();
-        if !is_one_name(name) {
-            return None;
-        }
-        if printed(name) {
-            return Some(name.to_string());
-        }
-        // A fuller form than the book has printed so far: what the quote
-        // itself calls them.
-        part_in_quote(name, quote)
+        // Never a part of one the book has not printed: "Darcy" for
+        // "Elizabeth Darcy" would be somebody else.
+        (is_one_name(name) && printed(name)).then(|| name.to_string())
     };
     let (a, b) = (name(&line.a)?, name(&line.b)?);
     if a == b {
@@ -227,25 +221,6 @@ fn locate(quote: &str, passage: &[PassageChunk]) -> Option<(usize, Range<usize>)
         })?;
         let (last, c, _) = signs[start + wanted.len() - 1];
         Some((index, signs[start].0..last + c.len_utf8()))
-    })
-}
-
-/// The longest run of a name's words that the quote prints, if it is more
-/// than a form of address.
-fn part_in_quote(name: &str, quote: &str) -> Option<String> {
-    const TITLES: [&str; 12] = [
-        "Mr", "Mrs", "Ms", "Miss", "Dr", "Sir", "Lady", "Lord", "Madame", "Captain", "Colonel",
-        "Aunt",
-    ];
-    let words: Vec<&str> = name.split_whitespace().collect();
-    (1..words.len()).rev().find_map(|length| {
-        words.windows(length).find_map(|part| {
-            let named = part
-                .iter()
-                .any(|word| !TITLES.contains(&word.trim_end_matches('.')));
-            let part = part.join(" ");
-            (named && is_one_name(&part) && find_word(quote, &part, quote.len())).then_some(part)
-        })
     })
 }
 

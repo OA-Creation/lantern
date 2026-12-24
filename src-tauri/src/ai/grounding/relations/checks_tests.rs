@@ -125,10 +125,9 @@ fn a_name_counts_only_once_the_book_has_printed_it() {
     assert!(one("parent", "Mr. Bennet", "Jane", "daughter", "", eldest).is_some());
     // Printed in an earlier passage.
     assert!(one("sibling", "Mrs. Phillips", "Jane", "", "", SISTER).is_some());
-    // A married name from later in the book falls back to what is there.
-    let row = one("sibling", "Elizabeth Darcy", "Jane", "sister", "", SISTER).unwrap();
-    assert_eq!(row.a_printed, "Elizabeth");
-    // A title alone names nobody, and an unknown speaker is not named.
+    // A married name from later in the book, although the quote prints a part.
+    assert!(one("sibling", "Elizabeth Darcy", "Jane", "sister", "", SISTER).is_none());
+    // An unknown speaker is not named.
     assert!(one(
         "spouse",
         "Mr. Collins",
@@ -205,18 +204,4 @@ fn a_tie_word_inside_another_word_is_not_there() {
     let row = |basis: &str, word: &str| (basis.to_string(), word.to_string());
     assert_eq!(ask("Mr. Wilson took Tom home."), row("inferred", ""));
     assert_eq!(ask("Mr. Wilson said, “Tom is my son.”"), row("said", "son"));
-}
-
-#[test]
-fn the_part_of_a_name_that_stands_in_for_it_is_a_name() {
-    let text = ["The friend of Jane came. Her father embraced Jane. Wellington saw Jane."];
-    let ask = |name, quote| {
-        let answer = line("friend", name, "Jane", "", "", quote);
-        let rows = read_answer(&answer, &passage(&text), |_| false).unwrap();
-        rows.into_iter().next().map(|row| row.a_printed)
-    };
-    assert_eq!(ask("Duke of Wellington", "The friend of Jane came."), None);
-    assert_eq!(ask("Anne's father", "Her father embraced Jane."), None);
-    let found = ask("Duke of Wellington", "Wellington saw Jane.");
-    assert_eq!(found.as_deref(), Some("Wellington"));
 }
