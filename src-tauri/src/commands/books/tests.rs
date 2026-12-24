@@ -2718,7 +2718,7 @@ fn delete_book_command_persists_book_and_chat_tombstones() {
 fn queued_events(db: &Db) -> Vec<(String, serde_json::Value)> {
     let conn = db.reader();
     let mut statement = conn
-        .prepare("SELECT body_json FROM _pending_publish ORDER BY created_at, id")
+        .prepare("SELECT body_json FROM _pending_publish ORDER BY created_at, rowid")
         .unwrap();
     let rows: Vec<String> = statement
         .query_map([], |row| row.get(0))
