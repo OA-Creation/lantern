@@ -11,10 +11,11 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use rusqlite::{params, Connection};
 use tauri::{AppHandle, Emitter, Runtime};
 
+use super::changes::follow_changes;
 use super::checks::{read_answer, PassageChunk, MAX_OUTPUT_TOKENS, PROMPT, PROMPT_VERSION};
 use super::names::{self, settle_names};
 use super::store::{self, find_word, Passage, PassageResult, ReadUpTo};
@@ -75,7 +76,7 @@ impl Cut {
     }
 }
 
-fn not_ready() -> AppError {
+pub(super) fn not_ready() -> AppError {
     AppError::Other("AI_INDEX_NOT_READY".to_string())
 }
 
@@ -370,11 +371,21 @@ where
     let cuts = still_to_ask(&db.reader(), book_id, run)?;
     let model = paid::background_model(db).unwrap_or_default();
     let calls = CallFailures::default();
-    let mut outcome = Outcome::default();
     let (model, calls, ask) = (&model, &calls, &ask);
-    let mut answers = futures::stream::iter(cuts)
+    let answers = futures::stream::iter(cuts)
         .map(|cut| async move { ask_one(db, book_id, run, &cut, model, calls, ask).await })
         .buffer_unordered(parallel.max(1));
+    Ok(sum_up(answers, calls, saved).await)
+}
+
+/// What the requests of a run came to together.
+pub(super) async fn sum_up(
+    answers: impl Stream<Item = AppResult<Outcome>>,
+    calls: &CallFailures,
+    saved: impl Fn(),
+) -> Outcome {
+    let mut answers = Box::pin(answers);
+    let mut outcome = Outcome::default();
     while let Some(done) = answers.next().await {
         let done = done.unwrap_or_else(Outcome::broken);
         if done.wrote {
@@ -383,11 +394,40 @@ where
         outcome.add(done);
         // The requests that wait for a slot are dropped before they get one.
         if outcome.stopped {
-            break;
+            return outcome;
         }
     }
-    drop(answers);
-    outcome.stopped |= calls.check().is_err();
+    outcome.stopped = calls.check().is_err();
+    outcome
+}
+
+/// The passages, then the names, then what later chapters change.
+async fn all_steps<F, Fut>(
+    db: &Db,
+    book_id: &str,
+    run: Run<'_>,
+    parallel: usize,
+    saved: impl Fn(),
+    ask: F,
+) -> AppResult<Outcome>
+where
+    F: Fn(Vec<ChatMessage>) -> Fut,
+    Fut: Future<Output = AppResult<String>>,
+{
+    let mut outcome = collect_with(db, book_id, run, parallel, &saved, &ask).await?;
+    if names::ASK && !outcome.stopped {
+        let names = settle_names(db, book_id, &ask)
+            .await
+            .unwrap_or_else(Outcome::broken);
+        if names.wrote {
+            saved();
+        }
+        outcome.add(names);
+    }
+    if !outcome.stopped {
+        let changes = follow_changes(db, book_id, parallel, &saved, &ask).await;
+        outcome.add(changes.unwrap_or_else(Outcome::broken));
+    }
     Ok(outcome)
 }
 
@@ -457,20 +497,7 @@ pub(crate) async fn collect<R: Runtime>(
         .await
         .map(|completion| completion.text)
     };
-    let run = async {
-        let mut outcome = collect_with(db, book_id, run, parallel, &saved, ask).await?;
-        if names::ASK && !outcome.stopped {
-            let names = settle_names(db, book_id, ask)
-                .await
-                .unwrap_or_else(Outcome::broken);
-            if names.wrote {
-                saved();
-            }
-            outcome.add(names);
-        }
-        Ok(outcome)
-    };
-    while_wanted(run, wanted).await
+    while_wanted(all_steps(db, book_id, run, parallel, saved, ask), wanted).await
 }
 
 #[cfg(test)]

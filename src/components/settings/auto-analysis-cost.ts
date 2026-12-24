@@ -29,7 +29,8 @@ export const BOOK_JOB_USE: Readonly<Record<string, BookTokenUse>> = {
   book_summary: { input: 191_799, cachedInput: 0, output: 13_913 },
   person_aliases: { input: 306, cachedInput: 0, output: 501 },
   // 72 passages at the tokens per request Haiku 5.5 used on ten of them, its thinking included.
-  book_relations: { input: 252_000, cachedInput: 0, output: 122_000 },
+  // Plus an estimate for what each chapter changes: 200k in, 75k out.
+  book_relations: { input: 452_000, cachedInput: 0, output: 197_000 },
   pregloss: { input: 200_875, cachedInput: 0, output: 222_796 },
   sentence_gloss: { input: 203_361, cachedInput: 0, output: 112_340 },
   reading_review: { input: 141, cachedInput: 0, output: 390 },
