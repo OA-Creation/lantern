@@ -377,7 +377,7 @@ fn a_suggestion_is_offered_until_the_title_is_written() {
     let offered = |id: &str| suggested_title(&db.reader(), id).unwrap();
     let save = |id: &str, title: &str, short: &str| {
         let (title, short) = (title.to_string(), short.to_string());
-        save_suggestion(&db, id, Suggestion { title, short }).unwrap();
+        save_suggestion(&db, id, &Suggestion { title, short }).unwrap();
     };
     let write = |id: &str, title: &str| {
         super::super::books::do_update_book(id, Some(title), None, None, None, &db, &sync).unwrap()
@@ -407,25 +407,26 @@ fn a_suggestion_is_offered_until_the_title_is_written() {
 }
 
 #[test]
-fn suggestions_stay_on_this_device_and_go_with_their_book() {
+fn a_suggestion_stays_on_this_device_and_goes_with_its_book() {
     assert!(!crate::sync::events::is_syncable_setting(
         false,
-        SUGGESTIONS_KEY
+        &suggestion_key("b1")
     ));
-    let (_dir, db, _sync) = shelf(&[("b1", "活着【必读】"), ("b2", "围城【必读】")]);
-    let made = |title: &str| Suggestion {
-        title: title.into(),
-        short: "短".into(),
+    let (_dir, db, sync) = shelf(&[("b1", "活着【必读】")]);
+    let made = Suggestion {
+        title: "活着【必读】".into(),
+        short: "活着".into(),
     };
-    save_suggestion(&db, "b1", made("活着【必读】")).unwrap();
-    db.conn
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM books WHERE id = 'b1'", [])
-        .unwrap();
-    save_suggestion(&db, "b2", made("围城【必读】")).unwrap();
-    let kept = read_suggestions(&db.reader()).unwrap();
-    assert_eq!(kept.keys().collect::<Vec<_>>(), ["b2"]);
+    save_suggestion(&db, "b1", &made).unwrap();
+    assert_eq!(
+        read_suggestion(&db.reader(), "b1").unwrap(),
+        Some(made.clone())
+    );
+    super::super::books::do_delete_book_with_note_policy("b1", false, &db, &sync).unwrap();
+    assert_eq!(read_suggestion(&db.reader(), "b1").unwrap(), None);
+    // The model answered after the book was gone.
+    save_suggestion(&db, "b1", &made).unwrap();
+    assert_eq!(read_suggestion(&db.reader(), "b1").unwrap(), None);
 }
 
 #[test]

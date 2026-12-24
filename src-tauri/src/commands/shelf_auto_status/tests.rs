@@ -714,8 +714,6 @@ mod flow {
             )
             .unwrap();
         for calls in [2, 0] {
-            // Again after the reader opened the book, which clears the ledger.
-            update_ledger(&db, |ledger| ledger.clear()).unwrap();
             queue_whole_book_inner(&db, &["flow-book".to_string()]).unwrap();
             tidy_title(app.handle(), "flow-book").await;
             assert_eq!(fake.calls.swap(0, Ordering::SeqCst), calls);

@@ -21,7 +21,6 @@
 //! Where nobody can tell whether a title was edited (`TitleClock`), the shorter
 //! one is only kept as a suggestion that Edit Info offers (`Suggestion`).
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -406,7 +405,7 @@ fn original_title(conn: &Connection, book_id: &str) -> AppResult<Option<String>>
 /// long title as the original, as cleaning does (`replace_title`), so it can
 /// be put back and the same file still finds its book on import.
 pub(crate) fn keep_original(conn: &Connection, book_id: &str, new: &str) -> AppResult<()> {
-    if let Some(made) = read_suggestions(conn)?.remove(book_id) {
+    if let Some(made) = read_suggestion(conn, book_id)? {
         if made.short == new {
             conn.execute(
                 "UPDATE books SET original_title = title
@@ -468,9 +467,11 @@ fn untouched_clock(conn: &Connection, book_id: &str) -> AppResult<Option<i64>> {
         .map(|clock| clock.at))
 }
 
-/// Device-local setting: a shorter title for each book whose own title may
-/// have been edited. Not on the sync whitelist.
-const SUGGESTIONS_KEY: &str = "book_title_suggestions";
+/// Device-local setting with a book's `Suggestion`. Not on the sync whitelist;
+/// goes with the book (`merge::cascade_delete_book`).
+pub(crate) fn suggestion_key(book_id: &str) -> String {
+    format!("book_title_suggestion_{book_id}")
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Suggestion {
@@ -479,39 +480,30 @@ struct Suggestion {
     short: String,
 }
 
-fn read_suggestions(conn: &Connection) -> AppResult<BTreeMap<String, Suggestion>> {
+fn read_suggestion(conn: &Connection, book_id: &str) -> AppResult<Option<Suggestion>> {
     let value: Option<String> = conn
         .query_row(
             "SELECT value FROM settings WHERE key = ?1",
-            params![SUGGESTIONS_KEY],
+            params![suggestion_key(book_id)],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(value
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or_default())
+    Ok(value.and_then(|value| serde_json::from_str(&value).ok()))
 }
 
-fn save_suggestion(db: &Db, book_id: &str, suggestion: Suggestion) -> AppResult<()> {
+fn save_suggestion(db: &Db, book_id: &str, suggestion: &Suggestion) -> AppResult<()> {
+    let value =
+        serde_json::to_string(suggestion).map_err(|error| AppError::Other(error.to_string()))?;
     let conn = db
         .conn
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?;
-    let mut all = read_suggestions(&conn)?;
-    all.insert(book_id.to_string(), suggestion);
-    // Books removed since then, and this one if it went while the model ran.
-    let mut exists = conn.prepare("SELECT 1 FROM books WHERE id = ?1")?;
-    let mut kept = BTreeMap::new();
-    for (id, suggestion) in all {
-        if exists.exists(params![id])? {
-            kept.insert(id, suggestion);
-        }
-    }
-    let value = serde_json::to_string(&kept).map_err(|error| AppError::Other(error.to_string()))?;
+    // The book may have been removed while the model ran.
     conn.execute(
-        "INSERT INTO settings (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = ?2",
-        params![SUGGESTIONS_KEY, value],
+        "INSERT INTO settings (key, value)
+         SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM books WHERE id = ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![suggestion_key(book_id), value, book_id],
     )?;
     Ok(())
 }
@@ -526,7 +518,7 @@ pub fn suggested_book_title(book_id: String, db: State<'_, Db>) -> AppResult<Opt
 /// Not offered once the title has been written, which includes a reader who
 /// took the suggestion and then went back.
 fn suggested_title(conn: &Connection, book_id: &str) -> AppResult<Option<String>> {
-    let Some(Suggestion { title, short }) = read_suggestions(conn)?.remove(book_id) else {
+    let Some(Suggestion { title, short }) = read_suggestion(conn, book_id)? else {
         return Ok(None);
     };
     let current: Option<String> = conn
@@ -618,14 +610,6 @@ pub async fn clean_title<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppRe
             |row| Ok((clock, row.get(0)?, row.get(1)?, row.get(2)?)),
         )?
     };
-    let suggested = || -> AppResult<bool> {
-        let all = read_suggestions(&db.reader())?;
-        Ok(all.get(book_id).is_some_and(|made| made.title == title))
-    };
-    // Asked and answered on an earlier run.
-    if !clock.from_import && suggested()? {
-        return Ok(());
-    }
     if title.chars().count() > MAX_TITLE_CHARS {
         return Ok(());
     }
@@ -651,7 +635,7 @@ pub async fn clean_title<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppRe
     };
     let Some(new) = new else { return Ok(()) };
     if !clock.from_import {
-        return save_suggestion(&db, book_id, Suggestion { title, short: new });
+        return save_suggestion(&db, book_id, &Suggestion { title, short: new });
     }
     if replace_title(&db, &app.state::<SyncWriter>(), book_id, &title, &new)? {
         let _ = app.emit(
