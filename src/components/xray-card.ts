@@ -71,6 +71,21 @@ export function xrayStepName(step: XrayStep): string {
   return step.card?.result.title || step.entity;
 }
 
+/**
+ * What a sentence picked from the card is about, for the reader and the AI to
+ * read alike: how the reader came to this person, what the sentence describes
+ * and how far into the book the card was written from. Names are cut short, so
+ * that a quote has room for all three (`aiAboutText`).
+ */
+export function xrayAbout(trail: readonly XrayStep[], scope: string, subject?: string): string {
+  const short = (text: string, max: number) => {
+    const letters = Array.from(text);
+    return letters.length > max ? `${letters.slice(0, max).join("")}…` : text;
+  };
+  const path = trail.slice(-4).map((step) => short(xrayStepName(step), 48)).join(" › ");
+  return [path, subject && short(subject, 160), scope].filter(Boolean).join(" · ");
+}
+
 function isXrayStepFor(step: XrayStep, entity: string): boolean {
   const wanted = entity.toLocaleLowerCase();
   return [step.entity, step.card?.result.title].some((name) => name?.trim().toLocaleLowerCase() === wanted);

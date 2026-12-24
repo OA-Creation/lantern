@@ -55,6 +55,8 @@ interface ExplainPopoverProps {
   weaveReplacements?: WeaveReplacement[];
   /** Set when `text` is the AI's writing, so a follow-up says so. */
   aiSurface?: AiSurface;
+  /** With `aiSurface`: what that text is about. */
+  aiAbout?: string;
   /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
   onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
@@ -280,6 +282,7 @@ export default function ExplainPopover({
   weaveQuote,
   weaveReplacements,
   aiSurface,
+  aiAbout,
   onAskFollowUp,
 }: ExplainPopoverProps) {
   const { t } = useTranslation();
@@ -414,7 +417,7 @@ export default function ExplainPopover({
   // so this is built once and dropped into whichever wrapper `isTouch` picks.
   const explainBody = (
     <>
-      <div className="border-l-2 border-accent pl-3 pt-3 pb-1" data-ai-surface={aiSurface}>
+      <div className="border-l-2 border-accent pl-3 pt-3 pb-1" data-ai-surface={aiSurface} data-ai-about={aiSurface && aiAbout}>
         <p className="text-caption italic text-text-muted line-clamp-3">{text}</p>
       </div>
 
@@ -525,7 +528,7 @@ export default function ExplainPopover({
           <button
             onClick={() => {
               onAskFollowUp(handoffFromStashedSelection(
-                { text, cfi, context: sentence, weaveQuote, weaveReplacements, aiSurface },
+                { text, cfi, context: sentence, weaveQuote, weaveReplacements, aiSurface, aiAbout },
                 customAction ? "custom_action" : "explain",
                 { sentenceContext, priorAnalysis: { kind: "explanation", text: contentRef.current } },
               ));

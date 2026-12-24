@@ -648,6 +648,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     weaveQuote?: string;
     weaveReplacements?: ReaderInteraction["weaveReplacements"];
     aiSurface?: ReaderInteraction["aiSurface"];
+    aiAbout?: string;
   } | null>(null);
   const [customAction, setCustomAction] = useState<{
     interaction: ReaderInteraction;
@@ -5057,6 +5058,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               weaveQuote: contextMenu.weaveQuote,
               weaveReplacements: contextMenu.weaveReplacements,
               aiSurface: contextMenu.aiSurface,
+              aiAbout: contextMenu.aiAbout,
             });
             setContextMenu(null);
           }}
@@ -5295,6 +5297,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             weaveQuote={customAction.interaction.weaveQuote}
             weaveReplacements={customAction.interaction.weaveReplacements}
             aiSurface={customAction.interaction.aiSurface}
+            aiAbout={customAction.interaction.aiAbout}
             onAskFollowUp={(payload) => {
               handOffToAi(payload);
               openAiChat();
@@ -5322,6 +5325,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           weaveQuote={translation.weaveQuote}
           weaveReplacements={translation.weaveReplacements}
           aiSurface={translation.aiSurface}
+          aiAbout={translation.aiAbout}
           onAskFollowUp={(payload) => {
             handOffToAi(payload);
             openAiChat();

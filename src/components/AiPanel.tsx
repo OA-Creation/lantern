@@ -31,7 +31,7 @@ import type { AiChatScope, CitedSource, ContextKind, QuotedSource } from "../hoo
 import IndexManagerModal from "./IndexManagerModal";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { useIsNarrow } from "../hooks/useIsNarrow";
-import { replyLabelKey } from "./quote-label";
+import { replyDetail, replyLabelKey } from "./quote-label";
 import { useReadingTrail } from "../hooks/useReadingTrail";
 import { clearReadingTrail, restoreReadingTrail, takeReadingTrail } from "../services/reading-trail";
 import ReadingTrailChip from "./ReadingTrailChip";
@@ -736,7 +736,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
             <div className="flex-1 min-w-0">
               {quote.kind === "reply" && (
                 <p className="text-caption font-medium text-text-muted tracking-[-0.08px]">
-                  {t(replyLabelKey(quote.surface))}
+                  {t(replyLabelKey(quote.surface))}{replyDetail(quote)}
                 </p>
               )}
               <p className="text-caption italic text-text-muted line-clamp-2 tracking-[-0.08px]">

@@ -59,6 +59,8 @@ interface TranslationPopoverProps {
   weaveReplacements?: WeaveReplacement[];
   /** Set when `text` is the AI's writing, so a follow-up says so. */
   aiSurface?: AiSurface;
+  /** With `aiSurface`: what that text is about. */
+  aiAbout?: string;
   /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
   onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
@@ -222,6 +224,7 @@ export default function TranslationPopover({
   weaveQuote,
   weaveReplacements,
   aiSurface,
+  aiAbout,
   onAskFollowUp,
 }: TranslationPopoverProps) {
   const { t } = useTranslation();
@@ -296,7 +299,7 @@ export default function TranslationPopover({
   // presentation — see the matching comment in `ExplainPopover`.
   const translationBody = (
     <>
-      <div className="relative pt-3 pb-2" data-ai-surface={aiSurface}>
+      <div className="relative pt-3 pb-2" data-ai-surface={aiSurface} data-ai-about={aiSurface && aiAbout}>
         <button
           onClick={() => setExpanded(!expanded)}
           className="absolute top-3 right-0 size-6 flex items-center justify-center rounded hover:bg-bg-muted cursor-pointer touch:size-11"
@@ -395,7 +398,7 @@ export default function TranslationPopover({
           <button
             onClick={() => {
               onAskFollowUp(handoffFromStashedSelection(
-                { text, cfi, context, weaveQuote, weaveReplacements, aiSurface },
+                { text, cfi, context, weaveQuote, weaveReplacements, aiSurface, aiAbout },
                 "translation",
                 { sentenceContext, priorAnalysis: { kind: "translation", text: contentRef.current } },
               ));
