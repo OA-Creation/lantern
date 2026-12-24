@@ -155,7 +155,7 @@ Crypto comes from `aws-lc-rs`, already linked through rustls.
 
 ## Figma prompt
 
-AI settings, "Sync between devices" block: one row "Sync AI services across my devices" with a
+Settings › Library & Sync, in the sync block: one row "Sync AI services too" with a
 switch, and a one-line hint that says where it syncs (iCloud Keychain, the drive, or both; or why it
 is not available). When the drive is on and this device is paired, a "Pairing code" row with a
 "Show" button; shown, the grouped code in monospace with Copy and Hide, and a hint that it unlocks

@@ -75,7 +75,7 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 - 苹果设备之间经过 iCloud 钥匙串，由 Apple 加密和传送，要打开 iCloud 钥匙串。
 - Windows、安卓，以及同时打开了网盘同步的苹果设备之间经过你的网盘：上传前，先用只存在你设备上的同步密钥加密（AES-256-GCM）。这把同步密钥从不上传，靠你自己抄写配对码带到另一台设备；网盘里只有加密后的数据。
 - OpenAI 账户的登录令牌从不同步。
-- 关掉：「设置 › AI › 对话模型」里的「在我的设备间同步 AI 服务」。
+- 关掉：「设置 › 书库与同步」里的「AI 服务也一起同步」。
 
 ### 检查更新和下载
 
@@ -172,7 +172,7 @@ On by default: your AI service settings, with their API keys, sync end to end en
 - Between Apple devices through iCloud Keychain, which Apple encrypts and carries; iCloud Keychain must be on.
 - Between Windows, Android, and Apple devices that also use cloud drive sync, through your cloud drive: everything is encrypted before upload (AES-256-GCM) with a sync key that exists only on your devices. That key is never uploaded; you carry it to another device yourself as a pairing code. The drive holds only encrypted data.
 - OpenAI sign-in tokens never sync.
-- To turn it off: Sync AI services across my devices, in Settings › AI › Chat models.
+- To turn it off: Sync AI services too, in Settings › Library & Sync.
 
 ### Update checks and downloads
 

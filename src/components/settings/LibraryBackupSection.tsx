@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
 import Toggle from "../ui/Toggle";
 import { platform } from "../../services/platform";
+import TransferSection from "./TransferSection";
 import RestoreBackupDialog, { type RestorePreview } from "./RestoreBackupDialog";
 import { restoreErrorKey } from "./restore-backup";
 import { SETTINGS_ROW } from "./types";
@@ -231,6 +232,7 @@ export default function LibraryBackupSection() {
           {t("settings.libraryBackup.restoreButton")}
         </Button>
       </div>
+      <TransferSection />
       <p className="text-caption text-text-muted leading-[1.5] mt-3">{t(platform.syncMethod !== "none" ? "settings.libraryBackup.scopeNote" : "settings.libraryBackup.scopeNoteNoSync")}</p>
       {errorKey && (
         <div className="bg-danger-bg border border-danger-border rounded-lg px-3.5 py-2 mt-3">
