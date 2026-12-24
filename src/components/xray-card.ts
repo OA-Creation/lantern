@@ -82,7 +82,7 @@ function isXrayStepFor(step: XrayStep, entity: string): boolean {
  */
 export function openXrayStep(trail: readonly XrayStep[], name: string): readonly XrayStep[] {
   const entity = Array.from(name.trim()).slice(0, XRAY_ENTITY_MAX_CHARS).join("");
-  const from = trail.at(-1);
+  const from: XrayStep | undefined = trail[trail.length - 1];
   if (!from || !entity || isXrayStepFor(from, entity)) return trail;
   const met = [...trail].reverse().find((step) => (
     step.card && step.wholeBook === from.wholeBook && isXrayStepFor(step, entity)

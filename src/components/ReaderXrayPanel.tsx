@@ -162,7 +162,7 @@ export default function ReaderXrayPanel({
     const generation = loadGenerationRef.current + 1;
     invalidateActiveRequest();
     loadGenerationRef.current = generation;
-    const step = next.at(-1);
+    const step: XrayStep | undefined = next[next.length - 1];
     setTrail(next);
     setView("summary");
     setAllRelations(false);
@@ -335,7 +335,7 @@ export default function ReaderXrayPanel({
     };
   }, [invalidateActiveRequest]);
 
-  const step = trail.at(-1);
+  const step: XrayStep | undefined = trail[trail.length - 1];
   const result = step?.card?.result ?? null;
   const wholeBook = result ? result.scope === "wholeBook" : step?.wholeBook ?? false;
   // Only the word picked in the book has a sentence of its own to go back to.
