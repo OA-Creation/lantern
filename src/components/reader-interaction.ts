@@ -51,8 +51,9 @@ export interface WeaveContext {
  *  not in the book. A place that names nothing here is taken for the book's own
  *  words, so every surface with a selection menu over other text has to say so. What the
  *  text is about goes in `data-ai-about` on the same element, when the words
- *  alone would leave the assistant guessing. */
-export const AI_SURFACES = ["answer", "lookup_card", "explanation", "translation", "reader_note", "reader_question"] as const;
+ *  alone would leave the assistant guessing. Book text inside a marked
+ *  element is marked `"book"`, and a label beside it is `select-none`. */
+export const AI_SURFACES = ["answer", "lookup_card", "explanation", "translation", "person_card", "reader_note", "reader_question"] as const;
 export type AiSurface = typeof AI_SURFACES[number];
 
 /** The surfaces that hold the reader's own words rather than the AI's. */
@@ -64,11 +65,21 @@ export function parseAiSurface(value: unknown): AiSurface | undefined {
 
 const MAX_ABOUT_CHARS = 600;
 
+const BOOK_TEXT_OR_LABEL = '[data-ai-surface="book"], .select-none';
 const MIXED_WORDS = "a selection that also holds the reader's own words";
 
 /** What AI text is about, on one line and short enough to travel with a quote. */
 export function aiAboutText(value: string | null | undefined): string | undefined {
   return value?.replace(/\s+/g, " ").trim().slice(0, MAX_ABOUT_CHARS) || undefined;
+}
+
+/** The words picked from passages of the book that a card lists, when nothing
+ *  but their labels was picked along with them. */
+function listedPassages(range: Range): string | undefined {
+  const contents = range.cloneContents();
+  const passages = [...contents.querySelectorAll('[data-ai-surface="book"]')];
+  if (!passages.length || textWithout(contents, BOOK_TEXT_OR_LABEL).trim()) return undefined;
+  return passages.map((part) => part.textContent?.trim()).filter(Boolean).join("\n") || undefined;
 }
 
 function aiOriginOfRange(range: Range): Pick<ReaderInteraction, "aiSurface" | "aiAbout"> {
@@ -83,6 +94,7 @@ function aiOriginOfRange(range: Range): Pick<ReaderInteraction, "aiSurface" | "a
   const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
   const around = originOf(element?.closest?.("[data-ai-surface]"));
   if (around && isReaders(around)) return around;
+  if (listedPassages(range)) return {};
   // A drag across several bubbles holds AI words when any of them is marked,
   // even one in the middle. An end that only touches the next bubble holds none.
   const inside = [...range.cloneContents().querySelectorAll("[data-ai-surface]")]
@@ -842,17 +854,18 @@ export function detachedInteraction(
   locale?: string,
 ): ReaderInteraction | null {
   if (!range || !root || !root.contains(range.commonAncestorContainer)) return null;
-  const text = visibleTextOfRange(range).trim();
+  const passages = listedPassages(range);
+  const text = passages ?? visibleTextOfRange(range).trim();
   const normalizedText = normalizeInteractionText(text);
   if (!text || !normalizedText) return null;
-  const context = contextForRange(range, text);
+  const context = passages ?? contextForRange(range, text);
   return {
     trigger,
     kind: classifySelection(text, locale),
     text,
     normalizedText,
     context,
-    sentenceContext: sentenceContextForRange(range, context, locale),
+    sentenceContext: passages ? undefined : sentenceContextForRange(range, context, locale),
     location: "",
     anchorRect: viewportRectForRange(range),
     source: "text",

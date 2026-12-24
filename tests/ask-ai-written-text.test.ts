@@ -65,14 +65,17 @@ function selectIn(surface: string | null, text = "leaves the handkerchief", part
     cloneContents: () => ({
       textContent: text,
       querySelector: () => null,
-      querySelectorAll: (selector: string) => selector === "[data-ai-surface]" ? parts : [],
+      nodeType: 11,
+      firstChild: (parts as { firstChild?: unknown }).firstChild,
+      querySelectorAll: (selector: string) => selector === "[data-ai-surface]" ? parts
+        : selector.includes("book") ? (parts as Element[]).filter((part) => part.getAttribute("data-ai-surface") === "book") : [],
     }),
     getClientRects: () => [],
     getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
   } as unknown as Range;
   const found = detachedInteraction(range, { contains: () => true } as unknown as Node, "selection-menu");
   assert.ok(found);
-  return { ...found, context: STATEMENT, sentenceContext: { sentence: STATEMENT } } as ReaderInteraction;
+  return found.text !== text ? found : { ...found, context: STATEMENT, sentenceContext: { sentence: STATEMENT } } as ReaderInteraction;
 }
 
 const quoteOf = (interaction: ReaderInteraction) =>
@@ -143,6 +146,25 @@ test("a selection over both the reader's words and the AI's is the AI's, and say
   assert.equal(selectIn(null, undefined, [part("reader_question"), part("reader_question")]).aiSurface, "reader_question");
 });
 
+test("whole passages listed in a card are the book's, also with their labels between", () => {
+  const text = (data: string) => ({ nodeType: 3, data, nextSibling: null as unknown });
+  const element = (mark: string, data: string) => ({
+    nodeType: 1, textContent: data, firstChild: text(data), nextSibling: null as unknown,
+    getAttribute: () => mark, matches: (selector: string) => selector.includes(mark),
+  });
+  const pick = (...nodes: ReturnType<typeof element>[]) => {
+    nodes.forEach((node, index) => { node.nextSibling = nodes[index + 1] ?? null; });
+    const parts = Object.assign(nodes.filter((node) => node.getAttribute() !== "select-none"), { firstChild: nodes[0] });
+    return selectIn("person_card", undefined, parts);
+  };
+  const passages = () => [element("select-none", "Act I"), element("book", "I follow him"), element("select-none", "Act II"), element("book", "to serve my turn")];
+  const listed = pick(...passages());
+  assert.equal(listed.aiSurface, undefined);
+  assert.equal(listed.context, "I follow him\nto serve my turn");
+  assert.equal(quotedContextBlock(quoteOf(listed)), "[Selected passage]\nI follow him\nto serve my turn\n[/Selected passage]");
+  assert.equal(pick(element("person_card", "Iago's rank"), ...passages()).aiSurface, "person_card");
+});
+
 test("a note that shares a word with the card's sentence is still the reader's", () => {
   for (const origin of [selectIn(null), selectIn("answer")]) {
     const note = withInheritedContext(selectIn("reader_note"), origin);
@@ -182,6 +204,7 @@ test("the places visited go after the question, are kept with it, and are never 
 
 test("every AI surface with a selection menu says what it is", () => {
   assert.match(readFileSync("src/components/MessageBubble.tsx", "utf8"), /data-ai-surface="answer"/);
+  assert.match(readFileSync("src/components/ReaderXrayPanel.tsx", "utf8"), /"data-ai-surface": "person_card"/);
   assert.match(readFileSync("src/components/learning-card/LearningCardView.tsx", "utf8"), /data-ai-surface="lookup_card"/);
   assert.match(readFileSync("src/components/MessageBubble.tsx", "utf8"), /data-ai-surface="reader_question"/);
   for (const file of ["ReaderNotesPanel", "learning-card/LearningCardNotes"]) {

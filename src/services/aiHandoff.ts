@@ -301,6 +301,7 @@ const SURFACE_LINES: Record<AiSurface, string> = {
   lookup_card: "From: the lookup card's explanation",
   explanation: "From: an explanation you wrote for the reader",
   translation: "From: a translation you wrote for the reader",
+  person_card: "From: the card you wrote about a person or term in this book",
   reader_note: "From: a note the reader wrote",
   reader_question: "From: an earlier question of the reader",
 };

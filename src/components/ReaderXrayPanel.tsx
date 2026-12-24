@@ -14,6 +14,7 @@ import { useTranslation } from "react-i18next";
 import type { CitedSource } from "../hooks/useAiChat";
 import { effectiveSpoilerGuardEnabled } from "../hooks/aiChatRouting";
 import { useSettings } from "../hooks/useSettings";
+import { usePanelTextSelection } from "../hooks/usePanelTextSelection";
 import AiFailureNotice from "./AiFailureNotice";
 import { createUuid } from "../utils/randomUuid";
 import { loadFoliateModules, type CfiModule } from "../pages/reader/foliate-modules";
@@ -34,11 +35,13 @@ import {
   shouldOfferXrayUpdate,
   XRAY_INDEX_BUILDING_POLL_INTERVAL_MS,
   XRAY_RELATIONS_SHOWN,
+  xrayAbout,
   xrayCacheKey,
   xrayStepName,
   type XrayCardResult,
   type XrayStep,
 } from "./xray-card";
+import SelectablePress from "./SelectablePress";
 import Spinner from "./ui/Spinner";
 
 /** Sentinel fed through the same `classifyXrayLoadError` path a real backend
@@ -113,6 +116,7 @@ export default function ReaderXrayPanel({
   /** The pick this trail started from, and where the reader was then. */
   const originRef = useRef<{ bookId: string; interaction: XraySubject | null; guard: boolean; location: string } | null>(null);
   const panelRef = useRef<HTMLElement>(null);
+  const { selectionProps } = usePanelTextSelection(undefined, panelRef);
   const cfiModuleRef = useRef<CfiModule | null>(null);
   const pollAttemptRef = useRef(0);
 
@@ -377,13 +381,25 @@ export default function ReaderXrayPanel({
   const showSubject = Boolean(result) && !empty && result?.kind !== "unknown" && !loading && !error && view === "summary";
   const mentionCount = result ? result.sources.length + (pickedLocation ? 1 : 0) : 0;
 
+  const scopeLabel = wholeBook
+    ? t("readerXray.scopeWholeBook")
+    : t("readerXray.scopeSafe", { progress: result?.progress ?? progress });
+  // The card is the AI's writing, except the passages it lists. A sentence that
+  // does not name whom it describes says so in `subject`.
+  const cardText = (subject?: string) => ({
+    "data-ai-surface": "person_card",
+    "data-ai-about": xrayAbout(trail, scopeLabel, subject),
+  });
+
   return (
     <aside
       ref={panelRef}
+      {...selectionProps}
+      {...cardText()}
       tabIndex={-1}
       aria-label={t("readerXray.title")}
       aria-busy={loading}
-      className="flex h-full min-h-0 w-full flex-col bg-bg-muted outline-none"
+      className={`flex h-full min-h-0 w-full flex-col bg-bg-muted outline-none ${result && !loading && !error && view !== "confirm" ? "" : "select-none"}`}
     >
       {/* The same 45px row every traces tab opens with. It carries the one piece
           of state this tab has — how far into the book the answer is allowed to
@@ -396,7 +412,7 @@ export default function ReaderXrayPanel({
             }`}
           >
             <span className={`size-1.5 rounded-full ${wholeBook ? "bg-danger" : "bg-emerald-600"}`} />
-            {wholeBook ? t("readerXray.scopeWholeBook") : t("readerXray.scopeSafe", { progress: result?.progress ?? progress })}
+            {scopeLabel}
             {fromCache && !wholeBook ? <span className="text-text-muted">· {t("readerXray.cached")}</span> : null}
           </span>
           {!loading && !error ? (
@@ -476,7 +492,7 @@ export default function ReaderXrayPanel({
 
       <div key={trail.length} className="min-h-0 flex-1 overflow-y-auto">
         {navigationError ? (
-          <div role="alert" aria-live="assertive" className="mx-4 mt-3 rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-caption text-danger-text">
+          <div role="alert" aria-live="assertive" className="select-none mx-4 mt-3 rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-caption text-danger-text">
             <strong className="block">{t("readerXray.navigationFailed")}</strong>
             <span>{t("readerXray.navigationFailedHint")}</span>
           </div>
@@ -582,7 +598,7 @@ export default function ReaderXrayPanel({
             <h3 className="mb-2 text-micro font-semibold uppercase tracking-[0.09em] text-text-muted">{t("readerXray.relationPaths")}</h3>
             <div className="grid gap-2">
               {result.relationPaths.map((path) => (
-                <div key={`${path.target}:${path.label}`} className="rounded-lg border border-border p-3">
+                <div key={`${path.target}:${path.label}`} {...cardText(`${path.label}: ${path.target}`)} className="rounded-lg border border-border p-3">
                   <div className="flex items-center gap-2 text-body font-semibold text-text-primary"><Route size={14} className="shrink-0" /><span className="min-w-0 break-words">{result.title} → <PersonLink name={path.nameInBook} onOpen={openPerson}>{path.target}</PersonLink></span></div>
                   <div className="mt-1 text-caption font-medium text-accent-text">{path.label}</div>
                   <p className="mt-1 text-caption leading-5 text-text-secondary">{path.explanation}</p>
@@ -609,7 +625,7 @@ export default function ReaderXrayPanel({
                 </div>
                 <ul className="divide-y divide-border-light">
                   {result.relations.slice(0, allRelations ? undefined : XRAY_RELATIONS_SHOWN).map((relation, index) => (
-                    <li key={`${index}:${relation.name}`} className="break-words pb-2 text-caption leading-5 text-text-secondary">
+                    <li key={`${index}:${relation.name}`} {...cardText(`${t("readerXray.relations")}: ${relation.name}`)} className="break-words pb-2 text-caption leading-5 text-text-secondary">
                       <PersonLink name={relation.nameInBook} onOpen={openPerson} className="inline-block max-w-full pb-0.5 pt-2 text-body font-semibold">
                         {relation.name}
                       </PersonLink>
@@ -639,33 +655,31 @@ export default function ReaderXrayPanel({
               </h3>
               <div className="grid gap-1.5">
                 {pickedLocation ? (
-                  <button
-                    type="button"
+                  <SelectablePress
                     disabled={navigatingKey !== null}
-                    aria-busy={navigatingKey === "current"}
-                    className="rounded-md border border-accent/30 bg-accent-bg px-2.5 py-2 text-left text-caption text-text-secondary disabled:cursor-wait disabled:opacity-60"
-                    onClick={() => void navigate("current", () => onNavigateCurrent(pickedLocation))}
+                    busy={navigatingKey === "current"}
+                    className="rounded-md border border-accent/30 bg-accent-bg px-2.5 py-2 text-left text-caption text-text-secondary"
+                    onPress={() => void navigate("current", () => onNavigateCurrent(pickedLocation))}
                   >
-                    <strong className="mr-2 text-accent-text">{t("readerXray.current")}</strong>{interaction.context}
-                  </button>
+                    <strong className="select-none mr-2 text-accent-text">{t("readerXray.current")}</strong><p data-ai-surface="book" className="inline">{interaction.context}</p>
+                  </SelectablePress>
                 ) : null}
                 {result.sources.map((source) => (
-                  <button
-                    type="button"
+                  <SelectablePress
                     key={source.chunkId}
                     disabled={navigatingKey !== null}
-                    aria-busy={navigatingKey === source.chunkId}
-                    className="rounded-md bg-bg-input px-2.5 py-2 text-left text-caption text-text-secondary hover:bg-accent-bg disabled:cursor-wait disabled:opacity-60"
-                    onClick={() => void navigate(source.chunkId, () => onNavigate(source))}
+                    busy={navigatingKey === source.chunkId}
+                    className="rounded-md bg-bg-input px-2.5 py-2 text-left text-caption text-text-secondary hover:bg-accent-bg"
+                    onPress={() => void navigate(source.chunkId, () => onNavigate(source))}
                   >
-                    <strong className="mr-2 text-text-muted">
+                    <strong className="select-none mr-2 text-text-muted">
                       {source.sectionTitle || (wholeBook
                         ? t("readerXray.scopeWholeBook")
                         : result.kind === "person"
                           ? t("readerXray.earlierPerson")
                           : t("readerXray.earlierTerm"))}
-                    </strong>{source.snippet}
-                  </button>
+                    </strong><p data-ai-surface="book" className="inline">{source.snippet}</p>
+                  </SelectablePress>
                 ))}
                 {result.sources.length === 0 && !pickedLocation ? <p className="text-caption text-text-muted">{t("readerXray.noOccurrences")}</p> : null}
               </div>

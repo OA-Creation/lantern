@@ -6,8 +6,10 @@ import type { ReactNode } from "react";
  * selection off in controls under a finger. A press that selected words does
  * not also open the row.
  */
-export default function SelectablePress({ onPress, className = "", children }: {
+export default function SelectablePress({ onPress, busy, disabled, className = "", children }: {
   onPress: () => void;
+  busy?: boolean;
+  disabled?: boolean;
   className?: string;
   children: ReactNode;
 }) {
@@ -15,7 +17,10 @@ export default function SelectablePress({ onPress, className = "", children }: {
     <div
       role="button"
       tabIndex={0}
+      aria-busy={busy}
+      aria-disabled={disabled}
       onClick={(event) => {
+        if (disabled) return;
         const selection = window.getSelection();
         if (selection && !selection.isCollapsed && selection.containsNode(event.currentTarget, true)) return;
         onPress();
@@ -23,9 +28,9 @@ export default function SelectablePress({ onPress, className = "", children }: {
       onKeyDown={(event) => {
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
-        onPress();
+        if (!disabled) onPress();
       }}
-      className={`selectable-press cursor-pointer ${className}`}
+      className={`selectable-press ${disabled ? "cursor-wait opacity-60" : "cursor-pointer"} ${className}`}
     >
       {children}
     </div>

@@ -165,7 +165,7 @@ async function loadAiPanelHarness() {
             return { contents: 'export const platform = { id: "macos" };' };
           }
           if (path === "./quote-label") {
-            return { contents: 'export const replyLabelKey = () => "label";' };
+            return { contents: 'export const replyLabelKey = () => "label"; export const replyDetail = () => "";' };
           }
           if (path === "../hooks/useReadingTrail") {
             return { contents: "export const useReadingTrail = () => undefined;" };

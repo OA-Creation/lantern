@@ -14,6 +14,7 @@ import {
   shouldContinueXrayIndexBuildingPoll,
   shouldOfferXrayUpdate,
   XRAY_INDEX_BUILDING_POLL_MAX_ATTEMPTS,
+  xrayAbout,
   xrayCacheKey,
   xrayStepName,
   type XrayCardResult,
@@ -175,6 +176,17 @@ test("a very long name stays within what the request accepts, without splitting 
 test("a step is named by its card, and by what was asked for until there is one", () => {
   assert.equal(xrayStepName({ entity: "Darcy", wholeBook: false, card: null }), "Darcy");
   assert.equal(xrayStepName({ entity: "Darcy", wholeBook: false, card: card("Mr. Darcy") }), "Mr. Darcy");
+});
+
+test("a sentence picked from the card says who it is about, by which people, and up to where", () => {
+  const trail: XrayStep[] = ["A", "B", "C", "D", "Emilia"].map((entity) => ({ entity, wholeBook: false, card: null }));
+  trail[4] = { ...trail[4], card: card("Emilia, Iago's wife") };
+  assert.equal(xrayAbout(trail, "Read so far: 34%", "Relationships: Iago"), "B › C › D › Emilia, Iago's wife · Relationships: Iago · Read so far: 34%");
+  assert.equal(xrayAbout([], "Whole book"), "Whole book");
+  // However long the names, the whole line fits what a quote may carry.
+  const long = trail.map((step) => ({ ...step, card: card("x".repeat(160)) }));
+  const line = xrayAbout(long, "Whole book", "y".repeat(320));
+  assert.ok(line.length <= 600 && line.endsWith(" · Whole book"), line);
 });
 
 test("a kept card comes back after reading on, never after jumping back before it", () => {
