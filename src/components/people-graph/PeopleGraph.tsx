@@ -15,7 +15,7 @@ import {
   type GraphSize,
   type Spot,
 } from "./ego-layout";
-import { LineKinds, PersonCard, PillName } from "./graph-parts";
+import { DetailsButton, LineKinds, PillName } from "./graph-parts";
 import { DASH, PAGE_KEYS } from "./graph-constants";
 import { useRelationWords } from "./relation-words";
 import { useLetGo } from "./use-let-go";
@@ -29,7 +29,7 @@ interface PeopleGraphProps {
   relations: readonly GraphRelation[];
   /** 「查看详情」: open this person's card. */
   onOpenPerson: (id: string) => void;
-  /** 「放到中间」: the graph follows once the caller passes the new `centreId`. */
+  /** Backspace, back to the last person: the graph follows once the caller passes the new `centreId`. */
   onCentre: (id: string) => void;
   onOpenRelation: (id: string) => void;
 }
@@ -94,7 +94,7 @@ function Pill({ person, word, wordFromSelected, label, spot, width, centre, sele
 
 /**
  * The people around one person. A tap only selects: that person's lines stand
- * out with their words, and a small card beside them offers the next step.
+ * out with their words, and a small button beside them opens their card.
  */
 export function PeopleGraph({ centreId, previousCentreId, people, relations, onOpenPerson, onCentre, onOpenRelation }: PeopleGraphProps) {
   const { t } = useTranslation();
@@ -203,7 +203,7 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
     setSelectedId(null);
   });
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    // From blank space or the card, the keys start at the person in question.
+    // From blank space or the button, the keys start at the person in question.
     const id = (event.target as HTMLElement).dataset.person ?? selectedId ?? centreId;
     if (!layout || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key === "Backspace") {
@@ -224,7 +224,6 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
   const between = layout?.between.filter((item) => !item.behind || touches(item.relation)) ?? [];
   const related = new Set([...(layout?.near ?? []), ...between].map((item) => item.relation).filter(touches).flatMap(({ a, b }) => [a, b]));
   const selected = selectedId !== null ? kept.get(selectedId) : undefined;
-  const selectedRelation = selectedId !== null ? nearById.get(selectedId) : undefined;
   const ownLines = selectedId === null ? [] : between.filter((item) => touches(item.relation))
     .map(({ relation }) => ({ relation, word: words(relation, selectedId) }));
   const placed = layout && selected ? layoutSelection(layout, selected.id, ownLines) : null;
@@ -236,11 +235,6 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
     pills.current.get(id)?.focus({ preventScroll: true });
     if (id === selectedId) onOpenPerson(id);
     else setSelectedId(id);
-  };
-  const centreOn = (id: string) => {
-    // The button goes away with the card; hand the keyboard to the person first.
-    pills.current.get(id)?.focus({ preventScroll: true });
-    onCentre(id);
   };
   const line = (relation: GraphRelation, spoke: boolean) => {
     const a = layout!.spots.get(relation.a)!;
@@ -323,16 +317,11 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
           </span>
         ) : null)}
         {placed && selected ? (
-          <PersonCard
+          <DetailsButton
             key={selected.id}
             person={selected}
-            style={placed.card}
-            centreName={centreName}
-            relation={selectedRelation}
-            relationWord={selectedRelation && words(selectedRelation, centreId)}
-            onOpenRelation={onOpenRelation}
+            style={placed.details}
             onOpenPerson={onOpenPerson}
-            onCentre={selected.id === centreId ? undefined : centreOn}
           />
         ) : null}
       </div>

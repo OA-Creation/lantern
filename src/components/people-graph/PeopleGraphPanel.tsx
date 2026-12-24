@@ -191,10 +191,6 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
             people={graph.people}
             relations={graph.relations}
             onOpenPerson={openPerson}
-            onCentre={(id) => {
-              goTo(id);
-              setView("near");
-            }}
             onPath={(id) => {
               setRelationId(null);
               setWay({ from: centre.id, to: id });

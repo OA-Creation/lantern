@@ -504,6 +504,7 @@ export default function ReaderXrayPanel({
         <nav aria-label={t("readerXray.trail")} className="flex shrink-0 items-center gap-1.5 px-3 pb-2 text-caption">
           <button
             type="button"
+            title={t("readerXray.backTo", { name: xrayStepName(trail[trail.length - 2]) })}
             aria-label={t("readerXray.backTo", { name: xrayStepName(trail[trail.length - 2]) })}
             className="tap-44 grid size-7 shrink-0 cursor-pointer place-items-center rounded-full text-accent-text hover:bg-bg-input"
             onClick={() => go(trail.slice(0, -1))}
@@ -683,13 +684,15 @@ function PersonLink({ name, onOpen, className = "", children }: {
   className?: string;
   children: ReactNode;
 }) {
+  const { t } = useTranslation();
   const selectedBeforeRef = useRef("");
   if (!name) return <span className={`text-text-primary ${className}`}>{children}</span>;
   return (
     <span
       role="link"
       tabIndex={0}
-      className={`cursor-pointer select-text rounded-sm text-accent-text outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/40 ${className}`}
+      title={t("readerXray.openPerson", { name })}
+      className={`-mx-1 cursor-pointer select-text rounded-sm px-1 text-accent-text outline-none hover:bg-bg-input hover:underline focus-visible:ring-2 focus-visible:ring-accent/40 ${className}`}
       onPointerDown={() => { selectedBeforeRef.current = selectedText(); }}
       onClick={(event) => {
         const selected = selectedText();

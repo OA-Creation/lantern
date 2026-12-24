@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   capacity,
-  CARD,
   layoutAround,
   layoutSelection,
   personToward,
@@ -133,16 +132,16 @@ test("arrow keys go to the nearest person that way and can reach everyone", () =
   assert.equal(personToward(star(0).spots, "Darcy", "ArrowUp"), undefined);
 });
 
-test("the card beside a selected person stays inside and leaves that person uncovered", () => {
-  for (const size of [MAC, PHONE]) {
+test("「查看详情」 beside a selected person is small, stays inside, and leaves that person uncovered", () => {
+  for (const size of [MAC, PHONE, { width: 390, height: 300 }, { width: 390, height: 130 }]) {
     for (const count of [1, 5, 8, 12]) {
       const layout = star(count, size);
       for (const [id, spot] of layout.spots) {
-        const { card } = layoutSelection(layout, id, []);
-        const top = card.top ?? size.height - card.bottom! - CARD.height;
-        assert.ok(card.left >= 0 && card.left + CARD.width <= size.width && top >= 0 && top + CARD.height <= size.height);
-        assert.ok(Math.abs(card.left + CARD.width / 2 - spot.x) >= (CARD.width + pillWidth(size.width)) / 2
-          || Math.abs(top + CARD.height / 2 - spot.y) >= (CARD.height + PILL_HEIGHT) / 2, id);
+        const { left, top, width, height } = layoutSelection(layout, id, []).details;
+        assert.deepEqual([width, height], [76, 28]);
+        assert.ok(left >= 0 && left + width <= size.width && top >= 0 && top + height <= size.height, `${id} ${left} ${top}`);
+        assert.ok(Math.abs(left + width / 2 - spot.x) >= (width + pillWidth(size.width)) / 2
+          || Math.abs(top + height / 2 - spot.y) >= (height + PILL_HEIGHT) / 2, id);
       }
     }
   }
@@ -176,20 +175,5 @@ test("the same people in new arrays, or in a new size, keep their seats however 
     const now = wider.spots.get(id)!;
     assert.equal(Math.sign(Math.round(now.x - 650)), Math.sign(Math.round(spot.x - MAC.width / 2)), id);
     assert.equal(Math.sign(Math.round(now.y - 330)), Math.sign(Math.round(spot.y - MAC.height / 2)), id);
-  }
-});
-
-test("a panel too short for the card beside the person still shows all of the card", () => {
-  for (const size of [{ width: 390, height: 300 }, { width: 390, height: 130 }]) {
-    const layout = star(2, size);
-    for (const [id, spot] of layout.spots) {
-      const { card } = layoutSelection(layout, id, []);
-      const top = card.top ?? size.height - card.bottom! - card.maxHeight;
-      assert.ok(top >= 0 && top + card.maxHeight <= size.height, `${id} ${top}`);
-      if (size.height < 300) continue;
-      assert.ok(card.maxHeight >= CARD.leastHeight);
-      assert.ok(top >= spot.y + PILL_HEIGHT / 2 || top + card.maxHeight <= spot.y - PILL_HEIGHT / 2
-        || Math.abs(card.left + card.width / 2 - spot.x) >= (card.width + pillWidth(size.width)) / 2, id);
-    }
   }
 });

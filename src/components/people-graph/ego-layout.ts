@@ -42,6 +42,7 @@ export interface GraphSize {
 const NARROW_BELOW = 640;
 export const PILL_HEIGHT = 48;
 const EDGE = 8;
+const BUTTON_GAP = 4;
 
 export function isNarrow(width: number): boolean {
   return width < NARROW_BELOW;
@@ -267,7 +268,8 @@ interface Box extends Spot {
   halfHeight: number;
 }
 
-export const CARD = { width: 224, height: 140, leastHeight: 100 };
+/** The small 「查看详情」 beside a selected person. */
+export const DETAILS = { width: 76, height: 28 };
 const LINE_WORD_HEIGHT = 20;
 
 const overlaps = (a: Box, b: Box) =>
@@ -276,15 +278,15 @@ const overlaps = (a: Box, b: Box) =>
 const along = (a: Spot, b: Spot, share: number): Spot => ({ x: a.x + (b.x - a.x) * share, y: a.y + (b.y - a.y) * share });
 
 export interface SelectionLayout {
-  /** The floating card in the panel. It is never taller than `maxHeight`; above a person it hangs from `bottom`. */
-  card: { left: number; width: number; maxHeight: number; top?: number; bottom?: number };
+  /** 「查看详情」, in the panel. */
+  details: { left: number; top: number; width: number; height: number };
   /** The middle of each word on its line, in the other person's half; null when the line has no clear stretch for it. */
   words: (Spot | null)[];
 }
 
 /**
- * Where the card beside a selected person goes, and the words on that person's
- * lines. The card takes the side where it covers the least, counting the
+ * Where 「查看详情」 beside a selected person goes, and the words on that person's
+ * lines. The button takes the side where it covers the least, counting the
  * people it is about several times; the words then keep clear of it, of the
  * names, and of each other. No word is drawn wider than a person's name.
  */
@@ -297,25 +299,18 @@ export function layoutSelection(
   const width = pillWidth(size.width);
   const pills = [...spots].filter(([id]) => !dots?.has(id)).map(([id, spot]) => ({ id, ...spot, halfWidth: width / 2, halfHeight: PILL_HEIGHT / 2 }));
   const ends = new Set(lines.map(({ relation }) => otherEnd(relation, selectedId)));
-  const halfWidth = Math.min(CARD.width, size.width - 2 * EDGE) / 2;
-  const halfHeight = Math.min(CARD.height, size.height - 2 * EDGE) / 2;
+  const halfWidth = DETAILS.width / 2;
+  const halfHeight = DETAILS.height / 2;
   const clamp = (value: number, half: number, full: number) => Math.max(half + EDGE, Math.min(full - half - EDGE, value));
-  // Above or below, the card shrinks to the room there, down to a name and its buttons.
-  const beside = (above: boolean) => {
-    const room = (above ? chosen.y : size.height - chosen.y) - PILL_HEIGHT / 2 - 2 * EDGE;
-    const half = room >= CARD.leastHeight ? Math.min(CARD.height, room) / 2 : halfHeight;
-    return { y: chosen.y + (above ? -1 : 1) * (PILL_HEIGHT / 2 + EDGE + half), half };
-  };
-  const below = beside(false);
-  const over = beside(true);
-  const aside = width / 2 + EDGE + halfWidth;
-  const side = (x: number, y: number, half = halfHeight, above = false) => ({
-    x: clamp(x, halfWidth, size.width), y: clamp(y, half, size.height), halfWidth, halfHeight: half, above,
+  const side = (x: number, y: number) => ({
+    x: clamp(x, halfWidth, size.width), y: clamp(y, halfHeight, size.height), halfWidth, halfHeight,
   });
-  const sides = [0, -60, 60].flatMap((shift) => [
-    side(chosen.x + shift, below.y, below.half), side(chosen.x + shift, over.y, over.half, true),
-    side(chosen.x + aside, chosen.y + shift), side(chosen.x - aside, chosen.y + shift),
-  ]);
+  const beside = width / 2 + BUTTON_GAP + halfWidth;
+  const under = PILL_HEIGHT / 2 + BUTTON_GAP + halfHeight;
+  const sides = [
+    ...[0, -40, 40].flatMap((shift) => [side(chosen.x + shift, chosen.y + under), side(chosen.x + shift, chosen.y - under)]),
+    side(chosen.x + beside, chosen.y), side(chosen.x - beside, chosen.y),
+  ];
   const covered = (box: Box) => {
     let total = 0;
     for (const pill of pills) if (overlaps(box, pill)) total += pill.id === selectedId ? 50 : ends.has(pill.id) ? 6 : 2;
@@ -327,10 +322,10 @@ export function layoutSelection(
     }
     return total;
   };
-  const card = sides.reduce((best, next) => (covered(next) < covered(best) ? next : best));
+  const button = sides.reduce((best, next) => (covered(next) < covered(best) ? next : best));
 
   const dotBoxes = [...spots].filter(([id]) => dots?.has(id)).map(([, spot]) => ({ ...spot, halfWidth: 5, halfHeight: 5 }));
-  const taken: Box[] = [...pills, ...dotBoxes, card];
+  const taken: Box[] = [...pills, ...dotBoxes, button];
   const words = lines.map(({ relation, word }) => {
     const half = Math.min(width, word.length * 12 + 12) / 2;
     // The word says what the other person is, so it keeps to their half of the line that can be seen:
@@ -352,14 +347,7 @@ export function layoutSelection(
     return null;
   });
   return {
-    card: {
-      left: card.x - halfWidth,
-      width: halfWidth * 2,
-      maxHeight: card.halfHeight * 2,
-      ...(card.above
-        ? { bottom: size.height - card.y - card.halfHeight }
-        : { top: card.y - card.halfHeight }),
-    },
+    details: { left: button.x - halfWidth, top: button.y - halfHeight, ...DETAILS },
     words,
   };
 }
