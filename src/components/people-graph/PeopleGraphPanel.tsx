@@ -98,7 +98,7 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
   if (lastFocus !== focus) {
     setLastFocus(focus);
     const next = focus && (personNow(known, focus.personId)?.id ?? focus.personId);
-    if (next && next !== path.at(-1)) goTo(next);
+    if (next && next !== path[path.length - 1]) goTo(next);
   }
 
   if (!saved && onRetry) {
@@ -113,7 +113,7 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
     return <div className="grid min-h-0 flex-1 place-items-center"><Spinner /></div>;
   }
 
-  const centre = personNow(known, path.at(-1) ?? "");
+  const centre = personNow(known, path[path.length - 1] ?? "");
   const shownWay = way && centre ? wayNow(known, way, centre.id) : null;
   // One of the two is gone, or they are one person now: the way does not come back by itself.
   if (way && !shownWay) {
@@ -178,7 +178,7 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
         ) : view === "near" ? (
           <PeopleGraph
             centreId={centre.id}
-            previousCentreId={path.at(-2)}
+            previousCentreId={path[path.length - 2]}
             people={people}
             relations={graph.relations}
             onOpenPerson={openPerson}

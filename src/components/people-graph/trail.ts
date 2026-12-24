@@ -11,8 +11,8 @@ export function trailNow(people: readonly SavedPerson[], trail: readonly string[
 
 /** Moves to somebody, or back when that is where the reader came from. */
 export function stepTo(trail: readonly string[], id: string): string[] {
-  if (trail.at(-1) === id) return [...trail];
-  return trail.at(-2) === id ? trail.slice(0, -1) : [...trail, id];
+  if (trail[trail.length - 1] === id) return [...trail];
+  return trail[trail.length - 2] === id ? trail.slice(0, -1) : [...trail, id];
 }
 
 /** Two people whose connection the reader asked for. */
