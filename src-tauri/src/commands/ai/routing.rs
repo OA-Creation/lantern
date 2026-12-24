@@ -408,6 +408,7 @@ pub(super) fn quoted_reply_search_text(value: &str) -> Option<String> {
                 .map(|line| {
                     line.strip_prefix("Selected text: ")
                         .or_else(|| line.strip_prefix("Sentence containing selection: "))
+                        .or_else(|| line.strip_prefix("It is about: "))
                         .unwrap_or(line)
                 })
                 .collect::<Vec<_>>()
@@ -1874,7 +1875,7 @@ mod tests {
 
     #[test]
     fn this_sentence_about_a_quoted_reply_is_not_the_page_on_screen() {
-        let quoted = "这句什么意思？\n\n[Quoted from your earlier reply]\nFrom: the lookup card's explanation\nSelected text: 半推半就\nSentence containing selection: 她半推半就地答应了。\n[/Quoted from your earlier reply]";
+        let quoted = "这句什么意思？\n\n[Quoted from your earlier reply]\nFrom: the lookup card's explanation\nSelected text: 半推半就\nSentence containing selection: 她半推半就地答应了。\nIt is about: 半推半就\n[/Quoted from your earlier reply]";
         assert_eq!(
             classify_chat_route(quoted, Some(3), None, true),
             ChatRoute::Generic
@@ -1885,7 +1886,7 @@ mod tests {
         );
         assert_eq!(
             quoted_reply_search_text(quoted).as_deref(),
-            Some("半推半就 她半推半就地答应了。")
+            Some("半推半就 她半推半就地答应了。 半推半就")
         );
         // A quoted answer always follows a turn, whose scope must not win.
         for before in [

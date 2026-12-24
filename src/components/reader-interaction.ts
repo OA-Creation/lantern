@@ -49,27 +49,41 @@ export interface WeaveContext {
 /** A place that shows text the AI wrote. The element holding that text carries
  *  `data-ai-surface="<name>"`, which is how a selection knows it is not in the
  *  book. A place that names nothing here is taken for the book's own words, so
- *  every surface with a selection menu over AI text has to say so. */
-export const AI_SURFACES = ["answer", "lookup_card"] as const;
+ *  every surface with a selection menu over AI text has to say so. What the
+ *  text is about goes in `data-ai-about` on the same element, when the words
+ *  alone would leave the assistant guessing. */
+export const AI_SURFACES = ["answer", "lookup_card", "explanation", "translation"] as const;
 export type AiSurface = typeof AI_SURFACES[number];
 
 export function parseAiSurface(value: unknown): AiSurface | undefined {
   return AI_SURFACES.find((surface) => surface === value);
 }
 
-function aiSurfaceOfRange(range: Range): AiSurface | undefined {
-  const surfaceOf = (element: Element | null | undefined) =>
-    parseAiSurface(element?.getAttribute("data-ai-surface"));
+const MAX_ABOUT_CHARS = 600;
+
+/** What AI text is about, on one line and short enough to travel with a quote. */
+export function aiAboutText(value: string | null | undefined): string | undefined {
+  return value?.replace(/\s+/g, " ").trim().slice(0, MAX_ABOUT_CHARS) || undefined;
+}
+
+function aiOriginOfRange(range: Range): Pick<ReaderInteraction, "aiSurface" | "aiAbout"> {
+  const originOf = (element: Element | null | undefined) => {
+    const aiSurface = parseAiSurface(element?.getAttribute("data-ai-surface"));
+    if (!aiSurface) return undefined;
+    const aiAbout = aiAboutText(element?.getAttribute("data-ai-about"));
+    return aiAbout ? { aiSurface, aiAbout } : { aiSurface };
+  };
   const node = range.commonAncestorContainer;
   const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
-  const around = surfaceOf(element?.closest?.("[data-ai-surface]"));
+  const around = originOf(element?.closest?.("[data-ai-surface]"));
   if (around) return around;
   // A drag across several bubbles holds AI words when any of them is marked,
   // even one in the middle. An end that only touches the next bubble holds none.
   for (const part of range.cloneContents().querySelectorAll("[data-ai-surface]")) {
-    if (part.textContent?.trim() && surfaceOf(part)) return surfaceOf(part);
+    const inside = part.textContent?.trim() ? originOf(part) : undefined;
+    if (inside) return inside;
   }
-  return undefined;
+  return {};
 }
 
 export interface ReaderInteraction extends WeaveContext {
@@ -83,6 +97,8 @@ export interface ReaderInteraction extends WeaveContext {
   sentenceContext?: SelectionSentenceContext;
   /** Set when the words were selected in text the AI wrote, not in the book. */
   aiSurface?: AiSurface;
+  /** With `aiSurface`: the book text or the word that writing is about. */
+  aiAbout?: string;
   location: string;
   anchorRect: SerializableRect;
   source: "foliate" | "text";
@@ -821,7 +837,6 @@ export function detachedInteraction(
   const normalizedText = normalizeInteractionText(text);
   if (!text || !normalizedText) return null;
   const context = contextForRange(range, text);
-  const aiSurface = aiSurfaceOfRange(range);
   return {
     trigger,
     kind: classifySelection(text, locale),
@@ -834,7 +849,7 @@ export function detachedInteraction(
     source: "text",
     format: "text",
     locale,
-    ...(aiSurface ? { aiSurface } : {}),
+    ...aiOriginOfRange(range),
   };
 }
 
@@ -854,7 +869,10 @@ export function withInheritedContext(
   const passage = origin?.context?.trim();
   if (!passage) return interaction;
   if (!passage.toLocaleLowerCase().includes(interaction.text.toLocaleLowerCase())) {
-    return interaction;
+    if (!interaction.aiSurface) return interaction;
+    // The card's own wording: say which word, in which sentence, it explains.
+    const about = origin?.text === passage ? passage : `${origin?.text} (in: ${passage})`;
+    return { ...interaction, aiAbout: aiAboutText(about) };
   }
   const locale = origin?.locale ?? interaction.locale;
   // It is about the parent's sentence now, so it is whatever that one was: the
@@ -862,6 +880,7 @@ export function withInheritedContext(
   return {
     ...interaction,
     aiSurface: origin?.aiSurface,
+    aiAbout: origin?.aiAbout,
     context: passage,
     sentenceContext: extractSentenceContext(interaction.text, passage, locale),
   };

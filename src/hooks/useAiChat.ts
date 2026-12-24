@@ -564,6 +564,7 @@ function parseQuotedContexts(value: unknown): QuotedContext[] | undefined {
       text: quote.text,
       kind: quote.kind === "reply" ? "reply" as const : undefined,
       surface: parseAiSurface(quote.surface),
+      about: typeof quote.about === "string" ? quote.about : undefined,
       cfi: typeof quote.cfi === "string" ? quote.cfi : undefined,
       sentence: typeof quote.sentence === "string" && quote.sentence.trim() ? quote.sentence : undefined,
       previousSentence: typeof quote.previousSentence === "string" && quote.previousSentence.trim() ? quote.previousSentence : undefined,

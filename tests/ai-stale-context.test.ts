@@ -164,6 +164,9 @@ async function loadAiPanelHarness() {
           if (path === "../services/platform") {
             return { contents: 'export const platform = { id: "macos" };' };
           }
+          if (path === "./quote-label") {
+            return { contents: 'export const replyLabelKey = () => "label";' };
+          }
           if (path === "../hooks/aiChatRouting") {
             return { contents: 'export const passageRoute = () => "attach";' };
           }

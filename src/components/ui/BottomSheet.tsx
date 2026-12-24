@@ -8,7 +8,7 @@
  */
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal, flushSync } from "react-dom";
-import { pushKeyLayer } from "../layer-stack";
+import { useKeyLayer } from "../use-key-layer";
 import { focusFirstElement, trapTabKey } from "../focus-trap";
 import { COMPOSITOR_TIMING, prefersReducedMotion } from "../motion";
 import { presencePortal } from "../presence";
@@ -489,15 +489,12 @@ export default function BottomSheet({
     return () => openerRef.current?.focus();
   }, [open, manageFocus]);
 
-  useEffect(() => {
-    if (!open || !manageFocus) return;
-    // A layer of its own (layer-stack.ts), like OptionMenu: Escape dismisses
-    // the sheet and goes no further; Tab stays inside it.
-    return pushKeyLayer({
-      onEscape: onClose,
-      onTab: (event) => trapTabKey(event, sheetRef.current),
-    });
-  }, [open, onClose, manageFocus]);
+  // A layer of its own (layer-stack.ts), like OptionMenu: Escape dismisses
+  // the sheet and goes no further; Tab stays inside it.
+  useKeyLayer(open && manageFocus, {
+    onEscape: onClose,
+    onTab: (event) => trapTabKey(event, sheetRef.current),
+  });
 
   // Content scroll-to-dismiss handoff: attached only to the sheet's own body
   // container while open, with an O(1) fast path whenever `scrollTop > 0` so
