@@ -4,14 +4,20 @@ import test from "node:test";
 import {
   canApplyXrayLoad,
   canReuseXrayCache,
+  canShowKeptXrayCard,
   classifyXrayLoadError,
   didXrayNavigationSucceed,
+  isAtOrPastXrayOrigin,
   isEmptyXrayResult,
+  openXrayStep,
   setBoundedCacheEntry,
   shouldContinueXrayIndexBuildingPoll,
   shouldOfferXrayUpdate,
   XRAY_INDEX_BUILDING_POLL_MAX_ATTEMPTS,
   xrayCacheKey,
+  xrayStepName,
+  type XrayCardResult,
+  type XrayStep,
 } from "../src/components/xray-card.ts";
 
 test("only the latest load generation may update the card", () => {
@@ -126,4 +132,60 @@ test("canReuseXrayCache rejects a safe cached card once spoiler guard is turned 
   assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "safe", false), false);
   assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "wholeBook", false), true);
   assert.equal(canReuseXrayCache("epubcfi(/6/2)", "epubcfi(/6/2)", "wholeBook", true), false);
+});
+
+const card = (title: string, scope: XrayCardResult["scope"] = "safe", location = "10"): NonNullable<XrayStep["card"]> => ({
+  location,
+  result: {
+    kind: "person", title, subtitle: "", summary: "", facts: [], relations: [], relationPaths: [], sources: [], scope, progress: 10,
+  },
+});
+const byNumber = (left: string, right: string) => Number(left) - Number(right);
+
+test("opening a name adds a step in the scope of the card it was opened from", () => {
+  const safe: XrayStep[] = [{ entity: "Wickham", wholeBook: false, card: card("Mr. Wickham") }];
+  assert.deepEqual(openXrayStep(safe, " Mr. Darcy ").at(-1), { entity: "Mr. Darcy", wholeBook: false, card: null });
+  const whole: XrayStep[] = [{ entity: "Wickham", wholeBook: true, card: card("Mr. Wickham", "wholeBook") }];
+  assert.equal(openXrayStep(whole, "Mr. Darcy").at(-1)?.wholeBook, true);
+});
+
+test("someone already met on the trail brings their card along, but only within one scope", () => {
+  const wickham = card("Mr. Wickham");
+  const trail: XrayStep[] = [
+    { entity: "Wickham", wholeBook: false, card: wickham },
+    { entity: "Mr. Darcy", wholeBook: false, card: card("Mr. Darcy") },
+  ];
+  // By the card's title, not only by the word first picked.
+  assert.equal(openXrayStep(trail, "mr. wickham").at(-1)?.card, wickham);
+  assert.equal(openXrayStep([trail[0], { ...trail[1], wholeBook: true }], "Mr. Wickham").at(-1)?.card, null);
+});
+
+test("the person on screen, or an empty name, opens nothing", () => {
+  const trail: XrayStep[] = [{ entity: "Darcy", wholeBook: false, card: card("Mr. Darcy") }];
+  assert.equal(openXrayStep(trail, "Mr. Darcy"), trail);
+  assert.equal(openXrayStep(trail, "  "), trail);
+  assert.equal(openXrayStep([], "Mr. Darcy").length, 0);
+});
+
+test("a very long name stays within what the request accepts, without splitting a character", () => {
+  const trail: XrayStep[] = [{ entity: "Darcy", wholeBook: false, card: null }];
+  assert.equal(openXrayStep(trail, "\u{20000}".repeat(300)).at(-1)?.entity, "\u{20000}".repeat(256));
+});
+
+test("a step is named by its card, and by what was asked for until there is one", () => {
+  assert.equal(xrayStepName({ entity: "Darcy", wholeBook: false, card: null }), "Darcy");
+  assert.equal(xrayStepName({ entity: "Darcy", wholeBook: false, card: card("Mr. Darcy") }), "Mr. Darcy");
+});
+
+test("a kept card comes back after reading on, never after jumping back before it", () => {
+  assert.equal(canShowKeptXrayCard(card("A"), "10", byNumber), true);
+  assert.equal(canShowKeptXrayCard(card("A"), "12", byNumber), true);
+  assert.equal(canShowKeptXrayCard(card("A"), "8", byNumber), false);
+  // The reader agreed to the whole book, so position no longer matters.
+  assert.equal(canShowKeptXrayCard(card("A", "wholeBook"), "8", byNumber), true);
+});
+
+test("an order that cannot be told counts as having jumped back", () => {
+  assert.equal(isAtOrPastXrayOrigin("a", "b", () => null), false);
+  assert.equal(isAtOrPastXrayOrigin("a", "a", () => null), true);
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
@@ -16,20 +16,28 @@ import { effectiveSpoilerGuardEnabled } from "../hooks/aiChatRouting";
 import { useSettings } from "../hooks/useSettings";
 import AiFailureNotice from "./AiFailureNotice";
 import { createUuid } from "../utils/randomUuid";
+import { loadFoliateModules, type CfiModule } from "../pages/reader/foliate-modules";
 import { fetchAiConfigured } from "./onboarding/ai-configured";
 import type { ReaderInteraction } from "./reader-interaction";
+import { parseTextLocation } from "./text-book-location";
 import {
   canApplyXrayLoad,
   canReuseXrayCache,
+  canShowKeptXrayCard,
   classifyXrayLoadError,
   didXrayNavigationSucceed,
+  isAtOrPastXrayOrigin,
   isEmptyXrayResult,
+  openXrayStep,
   setBoundedCacheEntry,
   shouldContinueXrayIndexBuildingPoll,
   shouldOfferXrayUpdate,
   XRAY_INDEX_BUILDING_POLL_INTERVAL_MS,
+  XRAY_RELATIONS_SHOWN,
   xrayCacheKey,
+  xrayStepName,
   type XrayCardResult,
+  type XrayStep,
 } from "./xray-card";
 import Spinner from "./ui/Spinner";
 
@@ -83,7 +91,9 @@ export default function ReaderXrayPanel({
   const { t } = useTranslation();
   const { settings } = useSettings();
   const spoilerGuardEnabled = effectiveSpoilerGuardEnabled(settings);
-  const [result, setResult] = useState<XrayCardResult | null>(null);
+  // The people opened one from another; the last one is on screen.
+  const [trail, setTrail] = useState<readonly XrayStep[]>([]);
+  const [allRelations, setAllRelations] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorDetail, setErrorDetail] = useState<string | null>(null);
   // Bumped on every error-state write, even one that repeats the same string
@@ -97,7 +107,10 @@ export default function ReaderXrayPanel({
   const [view, setView] = useState<CardView>("summary");
   const requestRef = useRef<string | null>(null);
   const loadGenerationRef = useRef(0);
-  const loadedIdentityRef = useRef<string | null>(null);
+  /** The pick this trail started from, and where the reader was then. */
+  const originRef = useRef<{ bookId: string; interaction: ReaderInteraction | null; guard: boolean; location: string } | null>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const cfiModuleRef = useRef<CfiModule | null>(null);
   const pollAttemptRef = useRef(0);
 
   const invalidateActiveRequest = useCallback(() => {
@@ -125,27 +138,54 @@ export default function ReaderXrayPanel({
    */
   const checkAiConfigured = useCallback(() => fetchAiConfigured(), []);
 
-  const load = useCallback(async (wholeBook: boolean, ignoreCache = false) => {
+  // Start of `origin` against the end of the page on screen: opening this panel
+  // narrows the page and moves where it starts, which is not turning back.
+  const comparePosition = useCallback((origin: string, page: string) => {
+    const originText = parseTextLocation(origin);
+    const pageText = parseTextLocation(page);
+    if (originText && pageText) return originText.start - pageText.end;
+    const cfi = cfiModuleRef.current;
+    if (!cfi || !origin.startsWith("epubcfi(") || !page.startsWith("epubcfi(")) return null;
+    try {
+      return cfi.compare(cfi.collapse(origin), cfi.collapse(page, true));
+    } catch {
+      return null;
+    }
+  }, []);
+
+  /** Put the last step of `next` on screen, from memory when it can be. */
+  const show = useCallback(async (next: readonly XrayStep[], ignoreCache = false) => {
     const generation = loadGenerationRef.current + 1;
     invalidateActiveRequest();
     loadGenerationRef.current = generation;
-    if (!interaction) {
+    const step = next.at(-1);
+    setTrail(next);
+    setView("summary");
+    setAllRelations(false);
+    setNavigationError(false);
+    if (!interaction || !step) {
       setLoading(false);
       return;
     }
-    const key = xrayCacheKey(bookId, interaction.text, spoilerGuardEnabled);
+    const { entity, wholeBook } = step;
+    const key = xrayCacheKey(bookId, entity, spoilerGuardEnabled);
     const safeLocation = getCurrentLocation() || interaction.location;
+    const withCard = (card: XrayStep["card"]) => [...next.slice(0, -1), { ...step, card }];
     const cached = !wholeBook && !ignoreCache ? safeCache.get(key) : undefined;
     // A result generated farther ahead must never be reused after the reader
     // jumps backward, and a spoiler-guarded ("safe") card must never be reused
     // once spoiler protection is turned off (or vice versa).
-    if (cached && canReuseXrayCache(cached.location, safeLocation, cached.result.scope, spoilerGuardEnabled)) {
-      setBoundedCacheEntry(safeCache, key, cached, SAFE_CACHE_LIMIT);
-      setResult(cached.result);
+    const kept = !ignoreCache && step.card && canShowKeptXrayCard(step.card, safeLocation, comparePosition)
+      ? step.card
+      : cached && canReuseXrayCache(cached.location, safeLocation, cached.result.scope, spoilerGuardEnabled)
+        ? cached
+        : null;
+    if (kept) {
+      if (kept === cached) setBoundedCacheEntry(safeCache, key, cached, SAFE_CACHE_LIMIT);
+      setTrail(withCard(kept));
       setFromCache(true);
       applyErrorDetail(null);
       setLoading(false);
-      setView("summary");
       return;
     }
     setLoading(true);
@@ -155,7 +195,10 @@ export default function ReaderXrayPanel({
     // that is guaranteed to fail otherwise. Routed through the same
     // `classifyXrayLoadError`/`kind === "ai"` rendering path a real backend
     // `AI_NOT_CONFIGURED` takes, so there is exactly one not-configured UI.
-    const configured = await checkAiConfigured();
+    const [configured] = await Promise.all([
+      checkAiConfigured(),
+      loadFoliateModules().then((modules) => { cfiModuleRef.current = modules.epubcfi; }).catch(() => {}),
+    ]);
     if (!canApplyXrayLoad(loadGenerationRef.current, generation)) return;
     if (configured === false) {
       applyErrorDetail(AI_NOT_CONFIGURED_SENTINEL);
@@ -167,8 +210,13 @@ export default function ReaderXrayPanel({
     try {
       const response = await invoke<XrayCardResult>("ai_xray", {
         bookId,
-        entity: interaction.text,
-        visibleContext: interaction.context,
+        entity,
+        // For an EPUB this sentence also marks how much of the chapter has
+        // been read, so people opened from the card need it too. It is left
+        // out once the reader has jumped back before it.
+        visibleContext: isAtOrPastXrayOrigin(originRef.current?.location ?? "", safeLocation, comparePosition)
+          ? interaction.context
+          : null,
         currentLocation: safeLocation || null,
         currentChapter: currentChapter ?? null,
         progress,
@@ -176,9 +224,9 @@ export default function ReaderXrayPanel({
         requestId,
       });
       if (!canApplyXrayLoad(loadGenerationRef.current, generation)) return;
-      setResult(response);
-      if (!wholeBook) setBoundedCacheEntry(safeCache, key, { location: safeLocation, result: response }, SAFE_CACHE_LIMIT);
-      setView("summary");
+      const card = { location: safeLocation, result: response };
+      setTrail(withCard(card));
+      if (!wholeBook) setBoundedCacheEntry(safeCache, key, card, SAFE_CACHE_LIMIT);
     } catch (loadError) {
       // The backend distinguishes "no AI provider configured" from "index
       // still building" from a genuine request failure — keep that detail
@@ -191,32 +239,40 @@ export default function ReaderXrayPanel({
         setLoading(false);
       }
     }
-  }, [applyErrorDetail, bookId, checkAiConfigured, currentChapter, getCurrentLocation, interaction, invalidateActiveRequest, progress, spoilerGuardEnabled]);
+  }, [applyErrorDetail, bookId, checkAiConfigured, comparePosition, currentChapter, getCurrentLocation, interaction, invalidateActiveRequest, progress, spoilerGuardEnabled]);
 
-  // Stable reference to the latest `load` for effects (the index-building
+  const reload = useCallback(() => show(trail, true), [show, trail]);
+
+  // Stable reference to the latest `reload` for effects (the index-building
   // poll and the settings-focus re-check below) that must not restart their
-  // timer/listener merely because `load` was recreated — e.g. `progress`
+  // timer/listener merely because `reload` was recreated — e.g. `progress`
   // ticking during normal reading would otherwise reset an in-flight poll.
-  const loadRef = useRef(load);
+  const reloadRef = useRef(reload);
   useEffect(() => {
-    loadRef.current = load;
-  }, [load]);
+    reloadRef.current = reload;
+  }, [reload]);
 
+  // A new pick in the book starts a new trail, back in the read-so-far scope.
   useEffect(() => {
-    const identity = interaction
-      ? `${xrayCacheKey(bookId, interaction.text, spoilerGuardEnabled)}\u0000${interaction.location}`
-      : `${bookId}\u0000entry`;
-    if (loadedIdentityRef.current === identity) return;
-    loadedIdentityRef.current = identity;
-    setResult(null);
-    setView("summary");
-    if (interaction) {
-      void load(false);
-    } else {
-      invalidateActiveRequest();
-      setLoading(false);
-    }
-  }, [bookId, interaction, invalidateActiveRequest, load, spoilerGuardEnabled]);
+    const origin = originRef.current;
+    if (origin?.bookId === bookId && origin.interaction === interaction && origin.guard === spoilerGuardEnabled) return;
+    originRef.current = {
+      bookId,
+      interaction,
+      guard: spoilerGuardEnabled,
+      location: getCurrentLocation() || interaction?.location || "",
+    };
+    void show(interaction ? [{ entity: interaction.text, wholeBook: false, card: null }] : []);
+  }, [bookId, getCurrentLocation, interaction, show, spoilerGuardEnabled]);
+
+  // The name just pressed is gone from the next card, so focus moves to the
+  // panel: the next Tab lands on its first control.
+  const go = (next: readonly XrayStep[]) => {
+    if (next === trail) return;
+    panelRef.current?.focus({ preventScroll: true });
+    void show(next);
+  };
+  const openPerson = (name: string) => go(openXrayStep(trail, name));
 
   // Auto-retry while the entity index is still building: poll quietly and
   // replace the "index building" hint the moment results come back, with no
@@ -238,7 +294,7 @@ export default function ReaderXrayPanel({
     if (!shouldContinueXrayIndexBuildingPoll(kind, pollAttemptRef.current)) return;
     const timer = window.setTimeout(() => {
       pollAttemptRef.current += 1;
-      void loadRef.current(false, true);
+      void reloadRef.current();
     }, XRAY_INDEX_BUILDING_POLL_INTERVAL_MS);
     return () => window.clearTimeout(timer);
     // `errorVersion` (not just `errorDetail`) is a dependency on purpose: the
@@ -257,7 +313,7 @@ export default function ReaderXrayPanel({
     if (presentation?.aiFailure?.code !== "AI_NOT_CONFIGURED") return;
     const onFocus = () => {
       void (async () => {
-        if (await checkAiConfigured()) void loadRef.current(false, true);
+        if (await checkAiConfigured()) void reloadRef.current();
       })();
     };
     window.addEventListener("focus", onFocus);
@@ -269,10 +325,17 @@ export default function ReaderXrayPanel({
   // A docked tab is none of those things — stealing focus would fight the tab
   // button that opened it, and Escape has no card left to dismiss.
   useEffect(() => {
-    return invalidateActiveRequest;
+    return () => {
+      originRef.current = null;
+      invalidateActiveRequest();
+    };
   }, [invalidateActiveRequest]);
 
-  const wholeBook = result?.scope === "wholeBook";
+  const step = trail.at(-1);
+  const result = step?.card?.result ?? null;
+  const wholeBook = result ? result.scope === "wholeBook" : step?.wholeBook ?? false;
+  // Only the word picked in the book has a sentence of its own to go back to.
+  const pickedLocation = trail.length === 1 ? interaction?.location : undefined;
   const empty = result ? isEmptyXrayResult(result) : false;
   const showUpdate = result ? shouldOfferXrayUpdate(result, progress) : false;
   const KindIcon = result?.kind === "person" ? UserRound : CircleHelp;
@@ -305,13 +368,15 @@ export default function ReaderXrayPanel({
   // real result — the states that render their own centered screen (entry,
   // loading, error, empty, and the whole-book confirmation) do not get one.
   const showSubject = Boolean(result) && !empty && result?.kind !== "unknown" && !loading && !error && view === "summary";
-  const mentionCount = result ? result.sources.length + (interaction?.location ? 1 : 0) : 0;
+  const mentionCount = result ? result.sources.length + (pickedLocation ? 1 : 0) : 0;
 
   return (
     <aside
+      ref={panelRef}
+      tabIndex={-1}
       aria-label={t("readerXray.title")}
       aria-busy={loading}
-      className="flex h-full min-h-0 w-full flex-col bg-bg-muted"
+      className="flex h-full min-h-0 w-full flex-col bg-bg-muted outline-none"
     >
       {/* The same 45px row every traces tab opens with. It carries the one piece
           of state this tab has — how far into the book the answer is allowed to
@@ -342,13 +407,40 @@ export default function ReaderXrayPanel({
               type="button"
               title={t("readerXray.update")}
               aria-label={t("readerXray.update")}
-              onClick={() => void load(false, true)}
+              onClick={() => void reload()}
               className="tap-44 grid size-7 shrink-0 place-items-center rounded-full text-text-muted hover:bg-bg-input hover:text-text-primary"
             >
               <RefreshCw size={16} />
             </button>
           ) : null}
         </div>
+      ) : null}
+
+      {trail.length > 1 && view !== "confirm" ? (
+        <nav aria-label={t("readerXray.trail")} className="flex shrink-0 items-center gap-1.5 px-3 pb-2 text-caption">
+          <button
+            type="button"
+            aria-label={t("readerXray.backTo", { name: xrayStepName(trail[trail.length - 2]) })}
+            className="tap-44 grid size-7 shrink-0 cursor-pointer place-items-center rounded-full text-accent-text hover:bg-bg-input"
+            onClick={() => go(trail.slice(0, -1))}
+          >
+            <ArrowLeft size={14} />
+          </button>
+          {trail.slice(-3).map((item, index, shown) => {
+            const position = trail.length - shown.length + index;
+            const name = xrayStepName(item);
+            return index === shown.length - 1 ? (
+              <span key={position} aria-current="page" title={name} className="min-w-0 max-w-40 truncate text-text-muted">{name}</span>
+            ) : (
+              <span key={position} className="flex min-w-0 max-w-40 items-center gap-1.5">
+                <button type="button" title={name} className="tap-44 min-w-0 cursor-pointer truncate text-accent-text hover:underline" onClick={() => go(trail.slice(0, position + 1))}>
+                  {name}
+                </button>
+                <span aria-hidden className="text-text-muted">/</span>
+              </span>
+            );
+          })}
+        </nav>
       ) : null}
 
       {showSubject && result ? (
@@ -359,7 +451,7 @@ export default function ReaderXrayPanel({
               {result.kind === "person" ? t("readerXray.person") : result.kind === "term" ? t("readerXray.term") : t("readerXray.title")}
             </div>
             <h2 className="mt-0.5 truncate text-title font-semibold leading-tight text-text-primary">
-              {result.title || interaction?.text}
+              {result.title || step?.entity}
             </h2>
             {result.subtitle ? <p className="mt-0.5 text-caption text-text-muted">{result.subtitle}</p> : null}
           </div>
@@ -375,7 +467,7 @@ export default function ReaderXrayPanel({
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div key={trail.length} className="min-h-0 flex-1 overflow-y-auto">
         {navigationError ? (
           <div role="alert" aria-live="assertive" className="mx-4 mt-3 rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-caption text-danger-text">
             <strong className="block">{t("readerXray.navigationFailed")}</strong>
@@ -396,7 +488,7 @@ export default function ReaderXrayPanel({
               <Spinner size="lg" className="text-accent-text" />
             </div>
             <p className="text-body font-semibold text-text-secondary">{t("readerXray.loading")}</p>
-            <p className="max-w-[270px] text-caption leading-relaxed text-text-muted">{t("readerXray.loadingHint")}</p>
+            {wholeBook ? null : <p className="max-w-[270px] text-caption leading-relaxed text-text-muted">{t("readerXray.loadingHint")}</p>}
           </div>
         ) : error && errorPresentation ? (
           <div role="alert" aria-live="assertive" className="empty-state gap-2.5 px-10">
@@ -410,7 +502,7 @@ export default function ReaderXrayPanel({
                 <div className="max-w-[270px]">
                   <AiFailureNotice
                     failure={errorPresentation.aiFailure}
-                    onRetry={() => void load(false, true)}
+                    onRetry={() => void reload()}
                     align="center"
                     textClassName="text-caption leading-relaxed text-text-muted"
                   />
@@ -420,7 +512,7 @@ export default function ReaderXrayPanel({
               <>
                 <p className="text-body font-semibold text-text-secondary">{t("readerXray.indexBuildingTitle")}</p>
                 <p className="max-w-[270px] text-caption leading-relaxed text-text-muted">{t("readerXray.indexBuildingHint")}</p>
-                <button type="button" className="mt-1 rounded-lg border border-border px-3 py-[7px] text-caption font-medium text-accent-text hover:bg-accent-bg" onClick={() => void load(false, true)}>
+                <button type="button" className="mt-1 rounded-lg border border-border px-3 py-[7px] text-caption font-medium text-accent-text hover:bg-accent-bg" onClick={() => void reload()}>
                   {t("common.retry")}
                 </button>
               </>
@@ -438,7 +530,7 @@ export default function ReaderXrayPanel({
               <>
                 <p className="text-body font-semibold text-text-secondary">{t("readerXray.failed")}</p>
                 <p className="max-w-[270px] text-caption leading-relaxed text-text-muted">{t("readerXray.failedHint")}</p>
-                <button type="button" className="mt-1 rounded-lg border border-border px-3 py-[7px] text-caption font-medium text-accent-text hover:bg-accent-bg" onClick={() => void load(false, true)}>
+                <button type="button" className="mt-1 rounded-lg border border-border px-3 py-[7px] text-caption font-medium text-accent-text hover:bg-accent-bg" onClick={() => void reload()}>
                   {t("common.retry")}
                 </button>
               </>
@@ -457,7 +549,7 @@ export default function ReaderXrayPanel({
               <button type="button" className="rounded-lg border border-border px-3 py-2 text-caption font-medium text-text-secondary hover:bg-bg-input" onClick={() => setView("summary")}>
                 {t("readerXray.keepSafe")}
               </button>
-              <button type="button" className="rounded-lg bg-danger px-3 py-2 text-caption font-medium text-on-danger" onClick={() => void load(true, true)}>
+              <button type="button" className="rounded-lg bg-danger px-3 py-2 text-caption font-medium text-on-danger" onClick={() => void show([...trail.slice(0, -1), { ...trail[trail.length - 1], wholeBook: true, card: null }])}>
                 {t("readerXray.confirmWholeBook")}
               </button>
             </div>
@@ -479,7 +571,7 @@ export default function ReaderXrayPanel({
             <div className="grid gap-2">
               {result.relationPaths.map((path) => (
                 <div key={`${path.target}:${path.label}`} className="rounded-lg border border-border p-3">
-                  <div className="flex items-center gap-2 text-body font-semibold text-text-primary"><Route size={14} />{result.title} → {path.target}</div>
+                  <div className="flex items-center gap-2 text-body font-semibold text-text-primary"><Route size={14} className="shrink-0" /><span className="min-w-0 break-words">{result.title} → <PersonLink name={path.target} onOpen={openPerson}>{path.target}</PersonLink></span></div>
                   <div className="mt-1 text-caption font-medium text-accent-text">{path.label}</div>
                   <p className="mt-1 text-caption leading-5 text-text-secondary">{path.explanation}</p>
                 </div>
@@ -503,13 +595,23 @@ export default function ReaderXrayPanel({
                   <h3 className="text-micro font-semibold uppercase tracking-[0.09em] text-text-muted">{t("readerXray.relations")}</h3>
                   {result.relationPaths.length > 0 ? <button type="button" className="text-caption text-accent-text" onClick={() => setView("relations")}>{t("readerXray.viewPaths")}</button> : null}
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  {result.relations.map((relation) => (
-                    <div key={relation.name} className="max-w-full rounded-lg border border-border bg-bg-input px-3 py-2 text-caption leading-4 text-text-secondary">
-                      <strong className="block text-caption text-text-primary">{relation.name}</strong>{relation.description}
-                    </div>
+                <ul className="divide-y divide-border-light">
+                  {result.relations.slice(0, allRelations ? undefined : XRAY_RELATIONS_SHOWN).map((relation, index) => (
+                    <li key={`${index}:${relation.name}`} className="break-words pb-2 text-caption leading-5 text-text-secondary">
+                      <PersonLink name={relation.name} onOpen={openPerson} className="inline-block max-w-full pb-0.5 pt-2 text-body font-semibold">
+                        {relation.name}
+                      </PersonLink>
+                      <p>{relation.description}</p>
+                    </li>
                   ))}
-                </div>
+                </ul>
+                {result.relations.length > XRAY_RELATIONS_SHOWN ? (
+                  <button type="button" aria-expanded={allRelations} className="tap-44 mt-1 cursor-pointer text-caption text-accent-text hover:underline" onClick={() => setAllRelations(!allRelations)}>
+                    {allRelations
+                      ? t("readerXray.lessRelations")
+                      : t("readerXray.moreRelations", { count: result.relations.length - XRAY_RELATIONS_SHOWN })}
+                  </button>
+                ) : null}
               </section>
             ) : null}
             <section className="py-3.5">
@@ -521,13 +623,13 @@ export default function ReaderXrayPanel({
                     : t("readerXray.occurrencesTerm")}
               </h3>
               <div className="grid gap-1.5">
-                {interaction.location ? (
+                {pickedLocation ? (
                   <button
                     type="button"
                     disabled={navigatingKey !== null}
                     aria-busy={navigatingKey === "current"}
                     className="rounded-md border border-accent/30 bg-accent-bg px-2.5 py-2 text-left text-caption text-text-secondary disabled:cursor-wait disabled:opacity-60"
-                    onClick={() => void navigate("current", () => onNavigateCurrent(interaction.location))}
+                    onClick={() => void navigate("current", () => onNavigateCurrent(pickedLocation))}
                   >
                     <strong className="mr-2 text-accent-text">{t("readerXray.current")}</strong>{interaction.context}
                   </button>
@@ -550,7 +652,7 @@ export default function ReaderXrayPanel({
                     </strong>{source.snippet}
                   </button>
                 ))}
-                {result.sources.length === 0 && !interaction.location ? <p className="text-caption text-text-muted">{t("readerXray.noOccurrences")}</p> : null}
+                {result.sources.length === 0 && !pickedLocation ? <p className="text-caption text-text-muted">{t("readerXray.noOccurrences")}</p> : null}
               </div>
             </section>
           </div>
@@ -568,5 +670,43 @@ export default function ReaderXrayPanel({
         </div>
       ) : null}
     </aside>
+  );
+}
+
+const selectedText = () => window.getSelection()?.toString() ?? "";
+
+/**
+ * A name inside the card's prose. Not a `<button>`: its text could not be
+ * selected there. A press that selects text leaves the card alone, and so does the second half of
+ * a double click, which would otherwise land on whatever the next card put
+ * under the pointer.
+ */
+function PersonLink({ name, onOpen, className = "", children }: {
+  name: string;
+  onOpen(name: string): void;
+  className?: string;
+  children: ReactNode;
+}) {
+  const selectedBeforeRef = useRef("");
+  return (
+    <span
+      role="link"
+      tabIndex={0}
+      className={`cursor-pointer select-text rounded-sm text-accent-text outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/40 ${className}`}
+      onPointerDown={() => { selectedBeforeRef.current = selectedText(); }}
+      onClick={(event) => {
+        const selected = selectedText();
+        if (event.detail > 1 || (selected && selected !== selectedBeforeRef.current)) return;
+        onOpen(name);
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        event.stopPropagation();
+        onOpen(name);
+      }}
+    >
+      {children}
+    </span>
   );
 }
