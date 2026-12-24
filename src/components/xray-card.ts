@@ -51,6 +51,70 @@ export function canReuseXrayCache(
   return cachedLocation === currentLocation;
 }
 
+/** Relationships listed before 「更多」. */
+export const XRAY_RELATIONS_SHOWN = 5;
+/** `ai_xray` refuses a longer subject. */
+const XRAY_ENTITY_MAX_CHARS = 256;
+
+/** One person or term opened in the card. The last step of a trail is on screen. */
+export interface XrayStep {
+  entity: string;
+  wholeBook: boolean;
+  /** Kept for the life of the trail, with where the reader was when it was made. */
+  card: { location: string; result: XrayCardResult } | null;
+  /** The read-so-far step a whole-book request replaced, to return to if it fails. */
+  readSoFar?: XrayStep;
+}
+
+export function xrayStepName(step: XrayStep): string {
+  return step.card?.result.title || step.entity;
+}
+
+function isXrayStepFor(step: XrayStep, entity: string): boolean {
+  const wanted = entity.toLocaleLowerCase();
+  return [step.entity, step.card?.result.title].some((name) => name?.trim().toLocaleLowerCase() === wanted);
+}
+
+/**
+ * Open `name` from the card on screen, in that card's scope. Someone already
+ * met on this trail brings their card along, so they are not paid for twice.
+ * Returns the same trail when there is nowhere to go.
+ */
+export function openXrayStep(trail: readonly XrayStep[], name: string): readonly XrayStep[] {
+  const entity = Array.from(name.trim()).slice(0, XRAY_ENTITY_MAX_CHARS).join("");
+  const from: XrayStep | undefined = trail[trail.length - 1];
+  if (!from || !entity || isXrayStepFor(from, entity)) return trail;
+  const met = [...trail].reverse().find((step) => (
+    step.card && step.wholeBook === from.wholeBook && isXrayStepFor(step, entity)
+  ));
+  return [...trail, { entity, wholeBook: from.wholeBook, card: met?.card ?? null }];
+}
+
+/**
+ * Whether the reader is still at, or has read on from, `origin`. `compare`
+ * orders the start of `origin` against the end of the page on screen. Equal is
+ * a no: one page ends exactly where the next begins. So is null, an order that
+ * cannot be told.
+ */
+export function isAtOrPastXrayOrigin(
+  origin: string,
+  current: string,
+  compare: (left: string, right: string) => number | null,
+): boolean {
+  if (origin === current) return true;
+  const order = compare(origin, current);
+  return order !== null && order < 0;
+}
+
+/** A read-so-far card made farther ahead must not come back after a jump backward. */
+export function canShowKeptXrayCard(
+  card: NonNullable<XrayStep["card"]>,
+  current: string,
+  compare: (left: string, right: string) => number | null,
+): boolean {
+  return card.result.scope === "wholeBook" || isAtOrPastXrayOrigin(card.location, current, compare);
+}
+
 export function canApplyXrayLoad(
   activeGeneration: number,
   completedGeneration: number,
