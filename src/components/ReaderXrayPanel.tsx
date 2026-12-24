@@ -11,6 +11,7 @@ import AiFailureNotice from "./AiFailureNotice";
 import AiParts, { type AiPart } from "./ai-parts/AiParts";
 import { loadFoliateModules, type CfiModule } from "../pages/reader/foliate-modules";
 import { fetchAiConfigured } from "./onboarding/ai-configured";
+import { PEOPLE_GRAPH_KEY } from "./people-graph/saved-relations";
 import PersonRelations from "./person-card/PersonRelations";
 import { keepRowOrder, relationRows, rowsHeight, tieSource } from "./person-card/relation-rows";
 import { usePersonCard } from "./person-card/usePersonCard";
@@ -45,7 +46,11 @@ interface ReaderXrayPanelProps {
   /** Resolve true only after the reader has completed the jump. */
   onNavigateCurrent(location: string): boolean | Promise<boolean>;
   /** Opens the relationship graph around this person. Without it there is no button. */
-  onOpenGraph?(personId: string): void;
+  onOpenGraph?(personId: string, wholeBook: boolean): void;
+  /** The card the graph was opened from is gone, or shows another part of the book. */
+  onCloseGraph?(): void;
+  /** Somebody to open next, picked in the graph; every new object is a new pick. */
+  turnTo?: { name: string } | null;
 }
 
 /** Four lines of 24 px. */
@@ -70,10 +75,13 @@ export default function ReaderXrayPanel({
   onClear,
   onNavigate,
   onNavigateCurrent,
-  onOpenGraph,
+  onOpenGraph: openGraph,
+  onCloseGraph,
+  turnTo = null,
 }: ReaderXrayPanelProps) {
   const { t, i18n } = useTranslation();
   const { settings } = useSettings();
+  const onOpenGraph = settings[PEOPLE_GRAPH_KEY] === "true" ? openGraph : undefined;
   const spoilerGuardEnabled = effectiveSpoilerGuardEnabled(settings);
   // The people opened one from another; the last one is on screen.
   const [{ trail, visit }, setOpened] = useState<{ trail: readonly XrayStep[]; visit: number }>({ trail: [], visit: 0 });
@@ -188,6 +196,17 @@ export default function ReaderXrayPanel({
     show(next);
   }, [show, trail]);
   const openPerson = useCallback((name: string) => go(openXrayStep(trail, name)), [go, trail]);
+
+  const turnedRef = useRef(turnTo);
+  useEffect(() => {
+    if (turnTo === turnedRef.current) return;
+    turnedRef.current = turnTo;
+    if (turnTo) openPerson(turnTo.name);
+  }, [openPerson, turnTo]);
+
+  // The graph shows the same part of the book as the card beside it, so it goes when that changes.
+  const cardScope = step ? `${step.wholeBook} ${spoilerGuardEnabled}` : null;
+  useEffect(() => () => onCloseGraph?.(), [bookId, cardScope, onCloseGraph]);
 
   const depth = trail.length;
   const filled = card !== null;
@@ -317,7 +336,7 @@ export default function ReaderXrayPanel({
       origin: "ai",
       heading: t("readerXray.relations"),
       headingAction: onOpenGraph && personId && rows.length > 0 ? (
-        <button type="button" className="tap-44 cursor-pointer text-caption text-accent-text hover:underline" onClick={() => onOpenGraph(personId)}>
+        <button type="button" className="tap-44 cursor-pointer text-caption text-accent-text hover:underline" onClick={() => onOpenGraph(personId, step?.wholeBook ?? false)}>
           {t("readerXray.viewGraph")}
         </button>
       ) : undefined,
@@ -430,7 +449,7 @@ export default function ReaderXrayPanel({
         ),
       },
     ];
-  }, [aiFailure, bookId, card, cardText, collectError, collecting, failureNotice, intro, introError, kind, known, navigate, navigatingKey, onNavigate, onNavigateCurrent, onOpenGraph, openPerson, personId, pickedContext, pickedLocation, preparing, retryCollect, retryIntro, rows, stillReading, t, i18n.language, wholeBook]);
+  }, [aiFailure, bookId, card, cardText, collectError, collecting, failureNotice, intro, introError, kind, known, navigate, navigatingKey, onNavigate, onNavigateCurrent, onOpenGraph, openPerson, personId, step?.wholeBook, pickedContext, pickedLocation, preparing, retryCollect, retryIntro, rows, stillReading, t, i18n.language, wholeBook]);
 
   const KindIcon = kind === "person" ? UserRound : CircleHelp;
 
