@@ -169,6 +169,9 @@ fn write_atomically(dir: &Path, version: &str, bytes: &[u8]) -> AppResult<()> {
 }
 
 async fn fetch_update(app: &AppHandle) -> AppResult<Option<Update>> {
+    if super::test_build().is_some() {
+        return Ok(None);
+    }
     let updater = app
         .updater()
         .map_err(|e| AppError::Other(format!("updater unavailable: {e}")))?;
@@ -181,6 +184,9 @@ async fn fetch_update(app: &AppHandle) -> AppResult<Option<Update>> {
 /// Ask the server what is on offer, and reconcile the staging directory with
 /// the answer.
 pub async fn check(app: &AppHandle) -> AppResult<UpdateStatus> {
+    if super::test_build().is_some() {
+        return Ok(UpdateStatus::up_to_date());
+    }
     let dir = stage_dir(app)?;
     let Some(update) = fetch_update(app).await? else {
         // Up to date: whatever is staged can only be obsolete.

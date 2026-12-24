@@ -71,7 +71,7 @@ Frontend: React 19, TypeScript, Tailwind CSS 4, Vite, React Router. Backend: Tau
 | Install · frontend dev · app dev | `npm ci` · `npm run dev` · `npm run tauri dev` |
 | Frontend checks | `npx tsc --noEmit` · `npm run lint` · `npm run test:unit` |
 | Rust checks | `cd src-tauri && cargo check` / `cargo test` / `cargo clippy -- -D warnings` |
-| Build · package | `npm run build` · `npm run package` |
+| Build · package a test build | `npm run build` · `npm run package` (named 「Lantern 测试版 …」; never `npx tauri build` — [`verification.md`](docs/guide/verification.md) § Test builds) |
 
 While developing, run the smallest check that covers the change: typecheck + lint for frontend, the relevant `cargo test` target for Rust, sync-focused tests first for sync changes. Before handing a pull request over, run the full unit suites of the side you changed on the final commit and put the totals in the PR.
 

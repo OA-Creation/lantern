@@ -6,7 +6,8 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1430",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "node scripts/tauri.mjs check-name && npm run build",
+    "beforeBundleCommand": "node scripts/tauri.mjs check-name",
     "frontendDist": "../dist"
   },
   "app": {

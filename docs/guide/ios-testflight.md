@@ -46,6 +46,10 @@ A pull request that touches the iPhone project runs the same release build unsig
 (`check` job) and checks the privacy manifest, the export-compliance key and the build
 number in the archived app.
 
+Every build here is called `Lantern`, like the App Store one: it is the build that gets released.
+The version and build number are on Lantern's page in the TestFlight app. Local test builds are
+named differently (`verification.md` § Test builds).
+
 ## What App Store Connect checks on upload
 
 - `lantern_iOS/PrivacyInfo.xcprivacy` — required-reason APIs and no tracking. If an upload
