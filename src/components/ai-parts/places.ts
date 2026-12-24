@@ -3,7 +3,7 @@
 import { animateCompositor, cancelCompositorAnimation, motionDuration, motionEasing, prefersReducedMotion } from "../motion";
 
 interface Place { rect: DOMRect; streaming: boolean }
-export interface PlacesBefore { places: Map<HTMLElement, Place>; bottom: number }
+export interface PlacesBefore { places: Map<HTMLElement, Place>; root: DOMRect }
 
 const sections = (root: HTMLElement) =>
   [...root.children].filter((el): el is HTMLElement => el instanceof HTMLElement && el.dataset.part !== undefined);
@@ -14,7 +14,7 @@ export function measurePlaces(root: HTMLElement): PlacesBefore {
     places: new Map(sections(root).map((el) => [
       el, { rect: el.getBoundingClientRect(), streaming: el.dataset.partShow === "stream" },
     ])),
-    bottom: root.getBoundingClientRect().bottom,
+    root: root.getBoundingClientRect(),
   };
 }
 
@@ -26,7 +26,7 @@ function scrollerOf(root: HTMLElement): HTMLElement | null {
 }
 
 /** Call in the commit that changed the parts, with the places measured before it. */
-export function settlePlaces(root: HTMLElement, { places, bottom }: PlacesBefore): void {
+export function settlePlaces(root: HTMLElement, { places, root: old }: PlacesBefore): void {
   const kept = sections(root).filter((el) => places.has(el));
   for (const el of kept) {
     cancelCompositorAnimation(el);
@@ -51,13 +51,13 @@ export function settlePlaces(root: HTMLElement, { places, bottom }: PlacesBefore
       body.style.minHeight = `${body.getBoundingClientRect().height - delta}px`;
     }
   }
-  if (scroller && scrolled) {
+  if (scroller && scrolled && old.top < viewTop) {
     // Whatever changed, came or went above the view: keep the first part in view
     // (or what follows the card) still. Measured, so it is right too where the
     // engine has already corrected the scroll itself.
     scroller.scrollTop += inView[0]
       ? inView[0].getBoundingClientRect().top - places.get(inView[0])!.rect.top
-      : root.getBoundingClientRect().bottom - bottom;
+      : root.getBoundingClientRect().bottom - old.bottom;
   }
   if (prefersReducedMotion()) return;
 
