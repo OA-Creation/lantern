@@ -122,6 +122,7 @@ export function useServiceDraft() {
     if (models.length === 0) return [];
     if (target.kind === "existing") {
       const added = await invoke<AiProfile[]>("ai_add_service_models", { sourceProfileId: target.service.profiles[0].id, models });
+      announceAiConfigChange();
       return added.map((profile) => profile.id);
     }
     const draft = await ensure(target);
