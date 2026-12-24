@@ -32,6 +32,7 @@ import Button from "../components/ui/Button";
 import Toast from "../components/ui/Toast";
 import AiPanel from "../components/AiPanel";
 import ReaderTracesPanel from "../components/ReaderTracesPanel";
+import { ReaderPeopleGraph, type GraphSubject } from "../components/people-graph/ReaderPeopleGraph";
 import ReaderSettings from "../components/ReaderSettings";
 import { openSettings } from "../components/settings-open";
 import { listenForSettingsChanged, notifySettingsChanged } from "../components/settings-events";
@@ -168,7 +169,7 @@ import {
   type SpreadTransitionSide,
 } from "./reader/spread-reflow-transition";
 import { useDockMorph } from "./reader/useDockMorph";
-import { LEFT_CARD_WIDTH, RIGHT_CARD_WIDTH, slotWidth } from "./reader/reader-sides";
+import { CARD_INSET, LEFT_CARD_WIDTH, RIGHT_CARD_WIDTH, slotWidth } from "./reader/reader-sides";
 import { placeRightCard, type RightCardPlacement } from "./reader/right-card-placement";
 import { useLingering } from "./reader/useLingering";
 import ReaderRightSide from "./reader/ReaderRightSide";
@@ -556,9 +557,13 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     if (!isNarrow && !useNativeReaderChrome) setChromeOpen(false);
   }, [isNarrow, setChromeOpen, useNativeReaderChrome]);
   const [xrayInteraction, setXrayInteraction] = useState<ReaderInteraction | null>(null);
+  const [graphSubject, setGraphSubject] = useState<GraphSubject | null>(null);
+  const closeGraph = useCallback(() => setGraphSubject(null), []);
+  const [graphPick, setGraphPick] = useState<{ name: string } | null>(null);
   useEffect(() => {
     setTracesTab("chapter");
     setXrayInteraction(null);
+    setGraphSubject(null);
   }, [bookId]);
   // Bumped on every ⌘F, even while the panel is already open, so it re-focuses/re-selects the input.
   const [searchFocusToken, setSearchFocusToken] = useState(0);
@@ -3258,6 +3263,8 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // re-measure: the text is translated or the page is narrower by then, and
   // neither is the geometry the decision is about.
   const rightCardWidthRef = useRef(RIGHT_CARD_WIDTH);
+  // The graph stands beside the person card and leaves with it.
+  useEffect(() => { if (sidePanel !== "traces") closeGraph(); }, [closeGraph, sidePanel]);
   useEffect(() => { rightCardWidthRef.current = panelWidth ?? RIGHT_CARD_WIDTH; }, [panelWidth]);
   const rightOpensFloating = !isNarrow && sides.right.mode === "float";
   useLayoutEffect(() => {
@@ -4792,6 +4799,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               xrayInteraction={xrayInteraction}
               getCurrentLocation={() => currentCfiRef.current}
               onClearXray={() => setXrayInteraction(null)}
+              onOpenGraph={(personId, wholeBook) => setGraphSubject({ personId, wholeBook })}
+              onCloseGraph={closeGraph}
+              graphPick={graphPick}
               onNavigateSource={async (source) => {
                 const arrived = await followSentence(source);
                 if (arrived) closeNarrowPanels();
@@ -4806,6 +4816,26 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             </div>
           )}
         </div>,
+        )}
+        {bookId && (
+          <ReaderPeopleGraph
+            bookId={bookId}
+            subject={graphSubject}
+            cardWidth={(panelWidth ?? RIGHT_CARD_WIDTH) + CARD_INSET}
+            readPosition={readPeoplePosition}
+            onPointerDownCapture={blockPageTurnKeyboard}
+            onClose={closeGraph}
+            onOpenPerson={(name) => {
+              setGraphPick({ name });
+              if (isNarrow) closeGraph();
+            }}
+            onShowSentence={async (source) => {
+              if (!await followSentence(source)) return false;
+              closeGraph();
+              closeNarrowPanels();
+              return true;
+            }}
+          />
         )}
       </div>
 
@@ -5884,6 +5914,9 @@ const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
   xrayInteraction,
   getCurrentLocation,
   onClearXray,
+  onOpenGraph,
+  onCloseGraph,
+  graphPick,
   onNavigateSource,
   onNavigateCurrent,
 }: {
@@ -5903,6 +5936,9 @@ const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
   xrayInteraction: ReaderInteraction | null;
   getCurrentLocation: () => string | null;
   onClearXray: () => void;
+  onOpenGraph: (personId: string, wholeBook: boolean) => void;
+  onCloseGraph: () => void;
+  graphPick: { name: string } | null;
   onNavigateSource: (source: AnchorTarget) => Promise<boolean>;
   onNavigateCurrent: (location: string) => Promise<boolean>;
 }) {
@@ -5931,6 +5967,9 @@ const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
         getCurrentLocation,
         progress,
         onClear: onClearXray,
+        onOpenGraph,
+        onCloseGraph,
+        turnTo: graphPick,
         // Only a jump that actually landed hands the screen back — a
         // failed one would close the panel and leave the reader looking
         // at the same page with nothing to say why.

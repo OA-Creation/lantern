@@ -18,13 +18,15 @@ import { stepTo, trailNow, wayNow, type Way } from "./trail";
 interface PeopleGraphPanelProps {
   open: boolean;
   onClose: () => void;
-  /** Whom it opens on, and moves to when the card beside it turns to somebody else. */
-  personId: string;
+  /** Whom it opens on, and moves to with every new object. Null only while it is closed. */
+  focus: { personId: string } | null;
   /** Null until the first read is done. A later read may replace it while the panel is open. */
   saved: SavedPeopleRelations | null;
+  /** The first read failed. */
+  onRetry?: () => void;
   onOpenPerson: (id: string) => void;
-  /** 「看这一句」: go to where the book shows this tie. */
-  onShowSentence: (relation: SavedRelation) => void;
+  /** 「看这一句」: go to where the book shows this tie. Resolves false when it could not be found. */
+  onShowSentence: (relation: SavedRelation) => Promise<boolean>;
 }
 
 type View = "near" | "all";
@@ -60,7 +62,7 @@ export function PeopleGraphPanel(props: PeopleGraphPanelProps) {
     <Presence open={open}>
       <section
         aria-label={t("peopleGraph.title")}
-        className="motion-float surface-menu absolute inset-y-4 right-4 z-30 flex w-[min(760px,calc(100%_-_32px))] flex-col overflow-hidden"
+        className="motion-float surface-menu pointer-events-auto absolute inset-y-4 right-4 z-30 flex w-[min(760px,calc(100%_-_32px))] flex-col overflow-hidden"
       >
         <div className="flex h-[45px] shrink-0 items-center justify-between pl-4 pr-3">
           <h2 className="text-callout font-semibold text-text-primary">{t("peopleGraph.title")}</h2>
@@ -72,15 +74,17 @@ export function PeopleGraphPanel(props: PeopleGraphPanelProps) {
   );
 }
 
-function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: PeopleGraphPanelProps & { corner?: ReactNode }) {
+function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }: PeopleGraphPanelProps & { corner?: ReactNode }) {
   const { t } = useTranslation();
-  const { source } = useRelationWords();
+  const { source, words } = useRelationWords();
   const [view, setView] = useState<View>("near");
-  const [trail, setTrail] = useState<string[]>([personId]);
+  const [trail, setTrail] = useState<string[]>(focus ? [focus.personId] : []);
   /** The way between two people, while that is shown instead of a graph. */
   const [way, setWay] = useState<Way | null>(null);
   const [relationId, setRelationId] = useState<string | null>(null);
-  const [lastPerson, setLastPerson] = useState(personId);
+  /** The tie whose sentence could not be gone to. */
+  const [missedId, setMissedId] = useState<string | null>(null);
+  const [lastFocus, setLastFocus] = useState(focus);
   const graph = useMemo(() => saved && toGraph(t, saved), [saved, t]);
 
   const known = saved?.people ?? [];
@@ -90,18 +94,26 @@ function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: Peopl
     setWay(null);
     setTrail(stepTo(path, id));
   };
-  // The card turned to somebody else, from here or by itself. A new id for the same person is no turn.
-  if (lastPerson !== personId) {
-    setLastPerson(personId);
-    const [before, after] = [lastPerson, personId].map((id) => personNow(known, id)?.id ?? id);
-    if (before !== after) goTo(after);
+  // Asked for again, on somebody else or on the same person after the graph had moved on.
+  if (lastFocus !== focus) {
+    setLastFocus(focus);
+    const next = focus && (personNow(known, focus.personId)?.id ?? focus.personId);
+    if (next && next !== path.at(-1)) goTo(next);
   }
 
+  if (!saved && onRetry) {
+    return (
+      <div role="alert" className="grid min-h-0 flex-1 place-content-center justify-items-center gap-3 text-callout text-text-muted">
+        {t("peopleGraph.failed")}
+        <Button size="sm" variant="secondary" onClick={onRetry}>{t("common.retry")}</Button>
+      </div>
+    );
+  }
   if (!saved || !graph) {
     return <div className="grid min-h-0 flex-1 place-items-center"><Spinner /></div>;
   }
 
-  const centre = personNow(known, path.at(-1) ?? personId);
+  const centre = personNow(known, path.at(-1) ?? "");
   const shownWay = way && centre ? wayNow(known, way, centre.id) : null;
   // One of the two is gone, or they are one person now: the way does not come back by itself.
   if (way && !shownWay) {
@@ -194,10 +206,17 @@ function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: Peopl
       {chosen && chosenSource ? (
         <div aria-live="polite" className="flex shrink-0 items-start gap-3 border-t border-border-light px-4 py-3">
           <div className="min-w-0 flex-1">
+            <p className="mb-1 text-caption font-medium text-text-secondary">
+              {[chosenSource.a, chosenSource.b].map((id) => people.find((person) => person.id === id)?.name ?? id).join(` · ${words(chosenSource, chosenSource.a)} · `)}
+            </p>
             <p className="line-clamp-4 select-text text-callout text-text-primary">{chosen.quote}</p>
             <p className="mt-1 text-caption text-text-muted">{source(chosenSource)}</p>
+            {missedId === chosen.id ? <p role="alert" className="mt-1 text-caption text-danger-text">{t("readerXray.navigationFailed")}</p> : null}
           </div>
-          <Button size="sm" variant="secondary" onClick={() => onShowSentence(chosen)}>{t("peopleGraph.showSentence")}</Button>
+          <Button size="sm" variant="secondary" onClick={() => {
+            setMissedId(null);
+            void onShowSentence(chosen).then((arrived) => { if (!arrived) setMissedId(chosen.id); });
+          }}>{t("peopleGraph.showSentence")}</Button>
           <button
             type="button"
             aria-label={t("peopleGraph.closeSentence")}

@@ -1,0 +1,169 @@
+// @browser-test
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { assertSafeTestDataDir } from "../scripts/lib/test-data-guard.mjs";
+import { buildHeadlessChromeArgs, findHeadlessChromium } from "./headless-chrome-helper.ts";
+
+/** Runs `script` against the person card with the graph beside it, put together as the reader does. */
+async function run(t: { after: (fn: () => void) => void }, script: string) {
+  const dir = mkdtempSync(join(tmpdir(), "lantern-people-graph-"));
+  assertSafeTestDataDir(dir);
+  t.after(() => rmSync(dir, { recursive: true }));
+  await build({
+    bundle: true, jsx: "automatic", outfile: join(dir, "fixture.js"), external: ["/foliate-js/*"],
+    define: { "process.env.NODE_ENV": '"production"', "import.meta.env": "{}" },
+    stdin: {
+      loader: "tsx", resolveDir: process.cwd(),
+      contents: `
+        import { useCallback, useState } from "react";
+        import { createRoot } from "react-dom/client";
+        import { mockIPC } from "@tauri-apps/api/mocks";
+        import { emit } from "@tauri-apps/api/event";
+        import i18n from "./src/i18n";
+        import { SETTINGS_CHANGED_EVENT } from "./src/components/settings-events";
+        import ReaderXrayPanel from "./src/components/ReaderXrayPanel";
+        import { ReaderPeopleGraph } from "./src/components/people-graph/ReaderPeopleGraph";
+
+        const person = (id) => ({ id, name: id, names: [id] });
+        const tie = (id, a, b) => ({
+          id, a, b, type: "friend", tieWord: "", kind: "stated", speaker: null, note: null, quote: "quote " + id, chunkId: "c", sectionIndex: 0,
+          chunkIndex: 0, charStart: null, charEnd: null, sectionTitle: null, sectionHref: null, change: null,
+        });
+        const both = [tie("1", "Ann", "Bob"), tie("2", "Bob", "Carl")];
+        const settings = { people_graph: "true", ai_spoiler_guard: "false" };
+        const known = (relations, picked = null) => ({
+          people: ["Ann", "Bob", "Carl"].map(person), relations, picked, unread: false, collecting: true,
+          scope: settings.ai_spoiler_guard === "false" ? "wholeBook" : "safe",
+        });
+        // What the graph asks for is answered by hand once \`held\` is set.
+        let held = null;
+        const asked = [];
+        mockIPC((command, args) => {
+          if (command === "get_all_settings") return { ...settings };
+          if (command === "person_card") return { title: args.entity, scope: "wholeBook", intro: { kind: "person", text: "x" }, nothingRead: false, sources: [] };
+          if (command === "book_people_relations") {
+            if (args.picked) return known(both, args.picked);
+            asked.push(args.wholeBook);
+            return held ? new Promise((resolve, reject) => held.push({ resolve, reject })) : known(both);
+          }
+          return null;
+        }, { shouldMockEvents: true });
+
+        const readPosition = () => ({ location: null, viewportText: undefined });
+        const place = () => null;
+        const no = () => false;
+        const ann = { text: "Ann", context: "", location: "" };
+        let setPicked;
+        function Reader() {
+          const [picked, pick] = useState(ann);
+          const [subject, setSubject] = useState(null);
+          const [turnTo, setTurnTo] = useState(null);
+          const close = useCallback(() => setSubject(null), []);
+          setPicked = pick;
+          return (
+            <div style={{ position: "relative", width: 1200, height: 800 }}>
+              <ReaderXrayPanel
+                bookId="b" interaction={picked} getCurrentLocation={place} progress={5} onClear={() => pick(null)} onNavigate={no} onNavigateCurrent={no}
+                onOpenGraph={(personId, wholeBook) => setSubject({ personId, wholeBook })} onCloseGraph={close} turnTo={turnTo}
+              />
+              <ReaderPeopleGraph
+                bookId="b" subject={subject} cardWidth={380} readPosition={readPosition} onPointerDownCapture={no} onClose={close}
+                onOpenPerson={(name) => setTurnTo({ name })} onShowSentence={async () => false}
+              />
+            </div>
+          );
+        }
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const graph = () => document.querySelector('section[aria-label="' + i18n.t("peopleGraph.title") + '"]');
+        const press = async (key, within = document) => {
+          [...within.querySelectorAll("button")].find((button) => button.textContent === i18n.t(key)).click();
+          await sleep(500);
+        };
+        const centre = () => graph()?.querySelector('[data-person][aria-current="true"]')?.dataset.person;
+        const people = () => [...(graph()?.querySelectorAll("[data-person]") ?? [])].map((each) => each.dataset.person).sort();
+        const card = () => document.querySelector("aside h2")?.textContent;
+        const save = async (values) => { Object.assign(settings, values); await emit(SETTINGS_CHANGED_EVENT, { values }); await sleep(500); };
+        (async () => {
+          const result = await (async () => {
+            createRoot(document.getElementById("app")).render(<Reader />);
+            await sleep(800);
+            ${script}
+          })().catch((error) => String(error));
+          document.body.textContent = JSON.stringify(result);
+        })();
+      `,
+    },
+  });
+  const page = join(dir, "index.html");
+  writeFileSync(page, '<!doctype html><meta charset="utf-8"><style>[data-graph-stage] { position: relative; width: 700px; height: 600px }</style><body><div id="app"></div><script src="fixture.js"></script></body>');
+  const args = buildHeadlessChromeArgs(join(dir, "profile"))
+    .filter((arg) => !arg.startsWith("--remote-debugging-port") && arg !== "about:blank");
+  const output = spawnSync(
+    findHeadlessChromium(),
+    [...args, "--window-size=1200,900", "--virtual-time-budget=15000", "--dump-dom", pathToFileURL(page).href],
+    { encoding: "utf8", timeout: 30000 },
+  );
+  assert.equal(output.status, 0, output.stderr);
+  const body = output.stdout.match(/<body[^>]*>([[{"].*[\]}"])<\/body>/s)?.[1];
+  assert.ok(body, output.stderr + output.stdout.slice(-1500));
+  return JSON.parse(body);
+}
+
+test("the graph follows its own picks into the card, and every press starts from the card again", async (t) => {
+  const seen = await run(t, `
+    await press("readerXray.viewGraph");
+    const first = centre();
+    graph().querySelector('[data-person="Bob"]').click();
+    await sleep(300);
+    await press("peopleGraph.details", graph());
+    const picked = [centre(), card()];
+    document.querySelector('aside nav button').click();
+    await sleep(500);
+    await press("readerXray.viewGraph");
+    return { first, picked, again: [centre(), card()] };
+  `);
+  assert.deepEqual(seen, { first: "Ann", picked: ["Bob", "Bob"], again: ["Ann", "Ann"] });
+});
+
+test("the graph leaves with the card, and when unread chapters are kept back again", async (t) => {
+  const seen = await run(t, `
+    await press("readerXray.viewGraph");
+    const open = [Boolean(graph())];
+    await save({ ai_spoiler_guard: "true" });
+    open.push(Boolean(graph()));
+    await press("readerXray.viewGraph");
+    open.push(Boolean(graph()));
+    setPicked(null);
+    await sleep(500);
+    open.push(Boolean(graph()));
+    return { open, asked };
+  `);
+  // The whole book is asked for only by somebody who chose it on the card.
+  assert.deepEqual(seen, { open: [true, false, true, false], asked: [false, false] });
+});
+
+test("of two overlapping reads the later one counts, and a later failure keeps what is shown", async (t) => {
+  const seen = await run(t, `
+    held = [];
+    await press("readerXray.viewGraph");
+    await emit("ai-relations-b", {});
+    await sleep(500);
+    held[1].resolve(known([...both, tie("3", "Ann", "Carl")]));
+    await sleep(300);
+    held[0].resolve(known(both));
+    await sleep(300);
+    const late = people();
+    await emit("ai-relations-b", {});
+    await sleep(500);
+    held[2].reject("busy");
+    await sleep(300);
+    return { late, failed: people() };
+  `);
+  assert.deepEqual(seen, { late: ["Ann", "Bob", "Carl"], failed: ["Ann", "Bob", "Carl"] });
+});
