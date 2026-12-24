@@ -117,11 +117,22 @@ export function openSettings(destination: SettingsDestination = "root") {
  * it. Any other way in, and closing, drops it (`noteSettingsOpen`).
  */
 let connectRequest: NewServiceKind | null = null;
+let connectRequests = 0;
 
 /** Open 模型 with 接入服务 already on `kind`, so the reader does not pick it twice. */
 export function openSettingsToConnect(kind: NewServiceKind) {
+  connectRequests += 1;
   openSettings({ section: "services", view: "models" });
   connectRequest = kind;
+}
+
+/**
+ * Goes up with each connect request, so Settings goes to 模型 for it even when
+ * that is where it was first opened. Other ways in leave it alone: asking for
+ * the same page again must not sweep away a half-filled form.
+ */
+export function connectRequestCount(): number {
+  return connectRequests;
 }
 
 /** Hands the asked-for service over once. */

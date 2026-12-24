@@ -7,6 +7,7 @@ import {
   type SettingsDestination,
 } from "./settings-destination";
 import {
+  connectRequestCount,
   getSettingsDrawer,
   listenForOpenSettings,
   noteSettingsOpen,
@@ -34,7 +35,7 @@ export default function SettingsHost() {
   const [destination, setDestination] = useState<SettingsDestination>("root");
   const [listHome, setListHome] = useState<SettingsHomeId | undefined>(undefined);
   const [fromDrawer, setFromDrawer] = useState(false);
-  const [openNonce, setOpenNonce] = useState(0);
+  const [connectNonce, setConnectNonce] = useState(0);
   const [focusDisplayNameNonce, setFocusDisplayNameNonce] = useState(0);
 
   useEffect(() => onPreloadSettingsModal(() => {
@@ -51,7 +52,7 @@ export default function SettingsHost() {
     if (meta.focusDisplayName) setFocusDisplayNameNonce((n) => n + 1);
     setOpen(true);
     noteSettingsOpen(true);
-    setOpenNonce((n) => n + 1);
+    setConnectNonce(connectRequestCount());
     setOpened(true);
   }), []);
 
@@ -66,7 +67,6 @@ export default function SettingsHost() {
         setFromDrawer(false);
         setOpen(true);
         noteSettingsOpen(true);
-        setOpenNonce((n) => n + 1);
         setOpened(true);
       }
     };
@@ -96,7 +96,7 @@ export default function SettingsHost() {
         initialView={settingsDestinationView(destination)}
         initialListHome={listHome}
         fromDrawer={fromDrawer}
-        openNonce={openNonce}
+        connectNonce={connectNonce}
         focusDisplayNameNonce={focusDisplayNameNonce}
       />
     </Suspense>

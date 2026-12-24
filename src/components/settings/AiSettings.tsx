@@ -1402,9 +1402,7 @@ export default function AiSettings({ showSavedToast, onSaveRef, onDirtyChange, o
   return (
     <div className="pb-6 pt-2" data-ai-page="services">
       {introduceAuto ? (
-        <div className="mb-5 rounded-field border border-accent-bg bg-accent-bg px-4 py-4">
-          <AutoAnalysisIntro onDone={dismissAutoIntro} />
-        </div>
+        <AutoAnalysisIntro onDone={dismissAutoIntro} />
       ) : null}
       <SettingsGroup
         label={t("settings.models.groupServices")}

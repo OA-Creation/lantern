@@ -45,7 +45,7 @@ export default function AutoAnalysisIntro({ onDone }: { onDone: () => void }) {
   if (jobs === null || jobs.length === 0) return null;
 
   return (
-    <div>
+    <div className="mb-5 rounded-field border border-accent-bg bg-accent-bg px-4 py-4">
       <h3 className="text-subhead font-semibold text-text-primary">{t("onboarding.autoAnalysis.title")}</h3>
       <p className="mt-2 text-body leading-[1.65] text-text-secondary">
         {t("onboarding.autoAnalysis.why")}

@@ -62,11 +62,14 @@ test("a picked service opens from the page Settings was first linked to, and is 
     openSettingsToConnect("lmstudio");
     await sleep(600);
     const service = visible("LM Studio");
+    openSettings({ section: "services", view: "models" });
+    await sleep(300);
+    const undisturbed = visible("LM Studio");
     openSettingsToConnect("openai");
     noteSettingsOpen(false);
-    return { onGeneral, service, left: takeConnectRequest() };
+    return { onGeneral, service, undisturbed, left: takeConnectRequest() };
   `);
-  assert.deepEqual(result, { onGeneral: true, service: true, left: null });
+  assert.deepEqual(result, { onGeneral: true, service: true, undisturbed: true, left: null });
 });
 
 test("a working service explains itself once, whatever this pane believes was stored", async (t) => {
