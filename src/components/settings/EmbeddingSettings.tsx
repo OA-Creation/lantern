@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { Activity, AlertCircle, Check } from "../icons.ts";
+import { Activity, AlertCircle, Check, ChevronRight } from "../icons.ts";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
 import DetailedHint from "../ui/DetailedHint";
@@ -26,6 +26,8 @@ import { logIgnoredError } from "../../utils/logIgnoredError";
 import { useKeyCommit } from "../../hooks/useKeyCommit";
 import { cleanApiKey, cleanText } from "../../utils/cleanInput";
 import { useContextLineProgress, resumeContextLines } from "../../hooks/useContextLineProgress";
+import AskBookList from "./AskBookList";
+import { askSwitchDisabled, askHintKind, askSwitchKind, type AskBook } from "./ask-book";
 import { CONTEXT_LINES_SETTING_KEY, contextLinesEnabled } from "./context-lines";
 import { visibleCounters, type IndexProgress, type SummaryCounters } from "../index-state";
 import {
@@ -215,6 +217,11 @@ export default function EmbeddingSettings() {
   const [bookSummary, setBookSummary] = useState<SummaryCounters | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
+  const [askBooks, setAskBooks] = useState<AskBook[]>([]);
+  // Turning the switch on asks the service first, which can take a moment.
+  const [switching, setSwitching] = useState(false);
+  const [refused, setRefused] = useState(false);
+  const askOn = settings.ai_vector_retrieval === "true";
   const contextLinesOn = contextLinesEnabled(settings);
   const contextLinesRunning = progress?.running === true;
   const contextLinesPartial = !contextLinesRunning && !!progress && progress.failed > 0;
@@ -223,6 +230,12 @@ export default function EmbeddingSettings() {
     const next = await invoke<VectorAvailability>("ai_vector_retrieval_status");
     setAvailability(next);
   }, []);
+
+  // The service was set up anew: an earlier refusal says nothing about it.
+  const serviceChanged = useCallback(async () => {
+    setRefused(false);
+    await refreshAvailability();
+  }, [refreshAvailability]);
 
   useEffect(() => {
     void refreshAvailability().catch(() => {
@@ -260,6 +273,21 @@ export default function EmbeddingSettings() {
       disposed = true;
     };
   }, [settings.ai_background_profile_id]);
+
+  const refreshAskBooks = useCallback(async () => {
+    setAskBooks(await invoke<AskBook[]>("ai_ask_books"));
+  }, []);
+  useEffect(() => {
+    if (askOn) void refreshAskBooks().catch((nextError) => logIgnoredError("settings.ask-books", nextError));
+  }, [askOn, availability, refreshAskBooks]);
+  const preparing = askOn && askBooks.some((book) => book.state === "preparing");
+  useEffect(() => {
+    if (!preparing) return;
+    const timer = window.setInterval(() => {
+      void refreshAskBooks().catch((nextError) => logIgnoredError("settings.ask-books", nextError));
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [preparing, refreshAskBooks]);
 
   // Calibre on this computer: the converted-books switch indexes the EPUB a
   // conversion made, so without Calibre there is nothing for it to do.
@@ -386,16 +414,35 @@ export default function EmbeddingSettings() {
     }
   };
 
-  const toggleVectorRetrieval = async (enabled: boolean) => {
+  const toggleAskBook = async (enabled: boolean) => {
     setError(null);
+    setRefused(false);
+    setSwitching(true);
     try {
+      if (enabled && askKind === "local" && reusable) {
+        // A local service says which vectors it makes only when asked; a
+        // probe that answers is also what stores it.
+        const result = await invoke<EmbeddingProbeResult>("ai_embedding_probe", {
+          endpoint: reusable.endpoint,
+          model: reusable.suggestedModel,
+          apiKey: null,
+        });
+        if (!result.ok) throw new Error(result.error ?? "AI_EMBEDDING_SOURCE_UNAVAILABLE");
+      }
       await invoke("set_ai_vector_retrieval", { enabled });
       await saveSetting("ai_vector_retrieval", enabled ? "true" : "false");
-      await refreshAvailability();
+      if (enabled) await invoke("ai_prepare_opened_book", { bookId: null });
     } catch (nextError) {
-      setError(errorText(nextError));
+      // The row says so in the reader's words; the service's own go to the log.
+      logIgnoredError("settings.ask-book-switch", nextError);
+      if (enabled) setRefused(true);
+      else setError(errorText(nextError));
+    } finally {
       await refreshAvailability().catch(() => {});
+      setSwitching(false);
     }
+    // The run registers a moment after the call that starts it returns.
+    if (enabled) window.setTimeout(() => void refreshAskBooks().catch(() => {}), 1200);
   };
 
   const toggleContextLines = async (enabled: boolean) => {
@@ -452,7 +499,7 @@ export default function EmbeddingSettings() {
       if (result.ok) {
         // Never keep the key in component state once it has been accepted.
         setApiKey("");
-        await refreshAvailability();
+        await serviceChanged();
       }
     } catch (nextError) {
       setProbe(null);
@@ -465,7 +512,7 @@ export default function EmbeddingSettings() {
   const keyCommit = useKeyCommit(setApiKey, (key) => testEmbedding({ key }));
 
   const configuredExplicitly = settings.ai_embedding_configured === "true";
-  const reusable = useMemo(() => findReusableEmbeddingSource(profiles), [profiles]);
+  const reusable = findReusableEmbeddingSource(profiles);
   const reusableName = reusable
     ? serviceNameFrom(reusable.label, reusable.provider, reusable.baseUrl, t)
     : null;
@@ -474,6 +521,30 @@ export default function EmbeddingSettings() {
     available: availability.available,
     reusable,
   });
+  const enabledProfiles = [...profiles]
+    .filter((profile) => profile.enabled)
+    .sort((left, right) => left.priority - right.priority);
+  const askKind = askSwitchKind({
+    available: availability.available,
+    reason: availability.reason,
+    explicit: configuredExplicitly,
+    enabledProfileIds: enabledProfiles.map((profile) => profile.id),
+    reusable,
+  });
+  const hintKind = askHintKind(askKind, refused);
+  const askHint = (() => {
+    if (!profilesLoaded) return undefined;
+    if (hintKind === "none") return t("settings.askBook.hint.none");
+    const first = enabledProfiles[0];
+    const name = hintKind === "unsupported" && first
+      ? serviceNameFrom(first.label, first.provider, first.base_url, t)
+      : configuredExplicitly ? null : reusableName;
+    const usable = hintKind === "ready" || hintKind === "local";
+    if (switching) return name ? t("settings.askBook.hint.asking", { name }) : t("settings.askBook.hint.askingOwn");
+    if (usable) return name ? t("settings.askBook.hint.ready", { name }) : t("settings.askBook.hint.readyOwn");
+    if (hintKind === "unsupported") return t("settings.askBook.hint.unsupported", { name });
+    return name ? t("settings.askBook.hint.failing", { name }) : t("settings.askBook.hint.failingOwn");
+  })();
   const showManualFormOpen = customFormOpen || bannerMode === "manual" || probe?.ok === false;
 
   const reuseExistingService = async (candidate: ReusableEmbeddingSource) => {
@@ -493,7 +564,7 @@ export default function EmbeddingSettings() {
         });
         setProbe(result);
         if (result.ok) {
-          await refreshAvailability();
+          await serviceChanged();
         } else {
           setCustomFormOpen(true);
         }
@@ -511,7 +582,7 @@ export default function EmbeddingSettings() {
     if (configuredExplicitly) {
       try {
         await saveSetting("ai_embedding_configured", "false");
-        await refreshAvailability();
+        await serviceChanged();
       } catch (nextError) {
         setError(errorText(nextError));
       }
@@ -525,7 +596,7 @@ export default function EmbeddingSettings() {
     setProbe(null);
     try {
       await saveSetting("ai_embedding_configured", "false");
-      await refreshAvailability();
+      await serviceChanged();
       setCustomFormOpen(false);
     } catch (nextError) {
       setError(errorText(nextError));
@@ -762,6 +833,30 @@ export default function EmbeddingSettings() {
 
   return (
     <div className="pb-6">
+      <SettingsGroup>
+        <Row
+          title={t("settings.askBook.switch")}
+          hint={askHint}
+          control={(
+            <Toggle
+              checked={askOn}
+              onChange={(enabled) => void toggleAskBook(enabled)}
+              disabled={switching || !profilesLoaded || askSwitchDisabled(askOn, askKind)}
+              label={t("settings.askBook.switch")}
+            />
+          )}
+        />
+      </SettingsGroup>
+
+      {askOn && <AskBookList books={askBooks} />}
+
+      {/* Everything a run is made of. The switch above needs none of it. */}
+      <details className="group/more mt-4" data-ask-book-more="">
+        <summary className="inline-flex cursor-pointer list-none items-center gap-1 px-1 py-1 text-caption text-text-secondary hover:text-text-primary touch:min-h-11 [&::-webkit-details-marker]:hidden">
+          {t("settings.askBook.more")}
+          <ChevronRight size={12} aria-hidden="true" className="shrink-0 transition-transform duration-[var(--motion-instant)] group-open/more:rotate-90 motion-reduce:transition-none" />
+        </summary>
+        <div className="mt-3">
       <SettingsGroup
         label={t("settings.ai.embeddingTitle")}
         footnote={<DetailedHint hint={t("settings.ai.embeddingHint")} detail={t("settings.ai.embeddingDetail")} />}
@@ -835,31 +930,8 @@ export default function EmbeddingSettings() {
       </SettingsGroup>
 
       <div className="settings-group">
-      <div className="settings-row flex min-h-[62px] items-center justify-between gap-4 py-3">
-        <div className="min-w-0">
-          <h4 className="text-body font-medium text-text-primary">{t("settings.ai.vectorRetrieval")}</h4>
-          <DetailedHint
-            className="mt-0.5"
-            hint={
-              availability.available
-                ? t("settings.ai.vectorRetrievalHint")
-                : t("settings.ai.vectorRetrievalUnavailable")
-            }
-            detail={t("settings.ai.vectorRetrievalDetail")}
-          />
-        </div>
-        <Toggle
-          checked={settings.ai_vector_retrieval === "true"}
-          onChange={(enabled) => void toggleVectorRetrieval(enabled)}
-          disabled={!availability.available}
-          label={t("settings.ai.vectorRetrieval")}
-        />
-      </div>
-
-      {/* A peer of the vector-retrieval row, not a sub-row of it. It was
-          indented under it while the identity sentence only ever prefixed
-          what went to the embedding model; it now also feeds the full-text
-          index, which works with no embedding provider configured at all. */}
+      {/* Not tied to the switch above: the sentence also feeds the full-text
+          index, which works with no search model at all. */}
       <div className="settings-row py-3">
         <div className="flex min-h-[38px] items-center justify-between gap-4">
           <div className="min-w-0 flex-1">
@@ -993,6 +1065,8 @@ export default function EmbeddingSettings() {
         {batchError && <p className="mt-2 text-caption text-danger-text">{batchError}</p>}
       </div>
       </div>
+        </div>
+      </details>
 
       {error && <p className="mt-3 text-caption text-danger-text">{error}</p>}
     </div>

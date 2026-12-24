@@ -4,7 +4,7 @@
 
 ## 中文
 
-最后更新：2026 年 12 月 21 日。适用于 Lantern 的 Mac、Windows、iPhone 和安卓版本。
+最后更新：2026 年 12 月 24 日。适用于 Lantern 的 Mac、Windows、iPhone 和安卓版本。
 
 ### 简单说
 
@@ -50,7 +50,7 @@ Lantern 自己不提供 AI。你在「设置 › AI」里接入的服务（例�
 - 打开一章时，这一章的文字，用来做难词预注、难句译文、中文书换英文词。在「设置 › 阅读 › 阅读辅助」关。
 - 为讨论做的准备：「正文代词定位」「人名别名定位」和书的概览，会发书的段落。前两项在「设置 › 高级 › 自动分析」关；书的概览在「设置 › AI › 对话模型」的「自动写书的概览」关。
 - 学习方面的整理：「用户画像更新」和「追问倾向梳理」会发你查过的词、问过的问题和相关句子；「整本书回顾」只发阅读时长、进度这类统计，不发书的内容、划线和批注。都在「设置 › 高级 › 自动分析」关。
-- 在「设置 › 高级 › 搜索模型」里接了服务的话，书分段后的文字会发给它，用来在讨论时找相关段落。
+- 打开「设置 › 高级 › 问整本书」里的开关后，最近读的那本书会马上开始准备，之后你打开哪本就准备哪本：书分段后的文字会发给你接的 AI 服务，或你另设的搜索模型，用来在讨论时找相关段落。在同一处关。开关关着时，整理书和建立索引仍会发。
 - 每天一次（测试连接通过后也会），问服务现在有哪些模型，不带任何内容，用来在你用的模型下线前提醒你。停用这个服务就不再问。
 
 用 OpenAI 账户登录（OAuth）时，登录在 OpenAI 的网页上完成，Lantern 只保存它给的登录令牌。
@@ -101,7 +101,7 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 
 ## English
 
-Last updated: December 21, 2026. Covers Lantern on Mac, Windows, iPhone and Android.
+Last updated: December 24, 2026. Covers Lantern on Mac, Windows, iPhone and Android.
 
 ### In short
 
@@ -147,7 +147,7 @@ In the background (on by default once a service is connected):
 - When you open a chapter, its text, for difficult-word glosses, sentence translations and English words woven into Chinese books. Turn these off in Settings › Reading › Reading aids.
 - Preparing a book for discussion — Passage locators, Person aliases and the book overview — sends passages of the book. Turn off the first two in Settings › Advanced › Automatic analysis, and the overview with Prepare book overview automatically in Settings › AI › Chat models.
 - Learning upkeep: User profile updates and Follow-up question patterns send the words you looked up, the questions you asked and the sentences they were about; Whole-book review sends only figures such as reading time and progress, never the book's text, your highlights or notes. Turn any of them off in Settings › Advanced › Automatic analysis.
-- If you connect a service in Settings › Advanced › Search Model, the book's text, cut into passages, is sent to it so discussions can find the relevant passages.
+- With the switch in Settings › Advanced › Ask the whole book on, the text of the book you read last, and then of each book you open, is cut into passages and sent to your AI service, or to the search model you set up, so discussions can find the relevant passages. Turn it off in the same place. Getting a book ready and building an index still send it while the switch is off.
 - Once a day (and after a connection test passes), a request for the list of models the service offers, carrying no content, so you hear before the model you use is retired. Turn the service off and it is no longer asked.
 
 When you sign in with an OpenAI account (OAuth), the sign-in happens on OpenAI's own page; Lantern keeps only the token it receives.

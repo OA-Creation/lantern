@@ -545,6 +545,120 @@ mod tests {
             .any(|(id, _)| id == "ask-mine"));
     }
 
+    /// An embeddings service that answers every request, or refuses every one.
+    async fn service(answers: bool) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/embeddings", listener.local_addr().unwrap());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut seen = Vec::new();
+                let body = loop {
+                    let mut part = [0u8; 16_384];
+                    let read = stream.read(&mut part).await.unwrap();
+                    seen.extend_from_slice(&part[..read]);
+                    let Some(at) = seen.windows(4).position(|four| four == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&seen[at + 4..]) {
+                        break body;
+                    }
+                };
+                let data: Vec<_> = (0..body["input"].as_array().unwrap().len())
+                    .map(|index| serde_json::json!({ "index": index, "embedding": [1.0, 0.0] }))
+                    .collect();
+                let reply = serde_json::json!({ "data": data }).to_string();
+                let status = if answers { "200 OK" } else { "400 Bad Request" };
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (endpoint, asked)
+    }
+
+    /// The whole path: a book with no index yet is opened, with the switch off,
+    /// then on with a service that refuses, then with one that answers.
+    #[tokio::test]
+    async fn opening_a_book_gets_it_ready_only_with_the_switch_on() {
+        let book_id = "ask-usher";
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init(&dir.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(dir.path().join("books")).unwrap();
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/fixtures/e2e/pregloss-usher.epub"),
+            dir.path().join("books/usher.epub"),
+        )
+        .unwrap();
+        set(
+            &db,
+            "INSERT INTO books (id, title, author, file_path, format, source_format, render_format,
+                                source_file_path, source_sha256, status, progress, created_at, updated_at)
+             VALUES ('ask-usher', 'Usher', 'Poe', 'books/usher.epub', 'epub', 'epub', 'epub',
+                     'books/usher.epub', 'sha', 'reading', 0, 0, 0)",
+        );
+        let use_service = |endpoint: &str| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES
+                     ('ai_embedding_configured', 'true'), ('ai_embedding_model', 'm'),
+                     ('ai_embedding_endpoint', ?1), ('ai_embedding_dimensions', '2')",
+                    params![endpoint],
+                )
+                .unwrap();
+        };
+        let open = || prepare(&db, &secrets, Some(book_id.to_string()));
+        let state = || {
+            let failed = FAILED.lock().unwrap().clone().unwrap_or_default();
+            let source = vector::source(&db, &secrets).unwrap();
+            list_books(&db, source.as_ref(), &ids(&[]), &failed).unwrap()
+        };
+
+        let (refusing, refused) = service(false).await;
+        use_service(&refusing);
+        open().await.unwrap();
+        assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        set(
+            &db,
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_vector_retrieval', 'true')",
+        );
+        set(
+            &db,
+            "INSERT INTO reading_sessions (id, book_id, started_at, ended_at, active_seconds, created_at)
+             VALUES ('s', 'ask-usher', 1, 1, 0, 1)",
+        );
+        assert!(open().await.is_err());
+        assert_eq!(state()[0].state, AskBookState::Failed);
+
+        let (answering, answered) = service(true).await;
+        use_service(&answering);
+        open().await.unwrap();
+        assert_eq!(state()[0].state, AskBookState::Ready);
+        let asked = answered.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(asked > 0);
+        open().await.unwrap();
+        assert_eq!(answered.load(std::sync::atomic::Ordering::SeqCst), asked);
+        assert!(!BOOK_RUNS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.book_id == book_id));
+    }
+
     /// What ends a run on the service the reader has just left.
     #[tokio::test]
     async fn a_run_notices_that_the_search_model_was_changed() {

@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { useSettings } from "./useSettings.ts";
+import { platform } from "../services/platform.ts";
 import { backgroundHold, type HoldableModel } from "../utils/backgroundHold.ts";
 import type { AiServiceFailure } from "../utils/aiFailure.ts";
 import { afterBookReturnMorph, isBookReturnMorphActive } from "../utils/book-return-morph.ts";
@@ -210,8 +211,15 @@ export async function ensureOfflineDictionarySilently(): Promise<boolean> {
   return false;
 }
 
-/** The reader opened the book: 「整理好了」 has been seen. */
+/**
+ * The reader opened the book: 「整理好了」 has been seen, and with 问整本书 on
+ * the book starts getting ready for questions (the backend checks the switch).
+ */
 export function markShelfAutoStatusSeen(bookId: string): Promise<void> {
+  if (platform.hasEmbeddingIndex) {
+    // The backend logs what goes wrong; reading must not notice.
+    void invoke("ai_prepare_opened_book", { bookId }).catch(() => {});
+  }
   return invoke<void>("mark_shelf_auto_status_seen", { bookId });
 }
 
