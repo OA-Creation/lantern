@@ -499,8 +499,27 @@ fn a_name_that_heads_a_group_of_its_own_is_not_the_longer_one_too() {
     for found in [whole(&db), after(&db, 1)] {
         assert_eq!(names_of(&found, "Catherine Linton"), ["Catherine Linton"]);
     }
-    let whole = whole(&db);
-    assert_eq!(names_of(&whole, "Catherine"), ["Catherine", "Mrs. Linton"]);
+    assert_eq!(
+        names_of(&whole(&db), "Catherine"),
+        ["Catherine", "Mrs. Linton"]
+    );
+
+    // Also when all the table has of the first is another spelling.
+    let conn = db.conn.lock().unwrap();
+    let sql = "UPDATE book_person_aliases SET alias = 'CATHERINE' WHERE canonical = 'Catherine'";
+    conn.execute(sql, []).unwrap();
+    drop(conn);
+    assert_eq!(names_of(&whole(&db), "Catherine"), ["Catherine"]);
+}
+
+#[test]
+fn two_spellings_of_one_name_in_the_table_are_one_person() {
+    let (_dir, db) = library();
+    for (id, name) in [("r1", "O'Brien"), ("r2", "O\u{2019}Brien")] {
+        relate(&db, id, 1, "stated", (name, "friend", "Winston", "friend"));
+    }
+    alias(&db, "auto", "O'Brien", "O\u{2019}Brien");
+    assert_eq!(whole(&db).people.len(), 2);
 }
 
 #[test]

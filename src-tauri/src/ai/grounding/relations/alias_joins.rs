@@ -27,6 +27,7 @@ pub(super) fn by_alias(
 ) -> AppResult<Vec<NameLink>> {
     // Whom each alias stands for, and whether the reader said so.
     let mut meant: BTreeMap<Folded, BTreeMap<Folded, bool>> = BTreeMap::new();
+    let mut heads: BTreeSet<Folded> = BTreeSet::new();
     let mut statement = conn.prepare(
         "SELECT alias, canonical, source = 'user' FROM book_person_aliases
          WHERE book_id = ?1 AND kind = 'name'",
@@ -35,6 +36,8 @@ pub(super) fn by_alias(
     while let Some(row) = saved.next()? {
         let (alias, canonical): (String, String) = (row.get(0)?, row.get(1)?);
         let [alias, canonical] = [&alias, &canonical].map(|name| foldable_name_text(name));
+        heads.insert(canonical.clone());
+        // Another spelling of the same name says nothing of whom it means.
         if alias != canonical {
             let whom = meant.entry(alias).or_default();
             *whom.entry(canonical).or_default() |= row.get::<_, bool>(2)?;
@@ -42,13 +45,16 @@ pub(super) fn by_alias(
     }
     // A name that heads a group of its own is somebody already: "Catherine"
     // the mother is not "Catherine Linton", whom others call Catherine.
-    let heads: BTreeSet<Folded> = meant.values().flat_map(BTreeMap::keys).cloned().collect();
     for (alias, whom) in &mut meant {
         if heads.contains(alias) {
             whom.insert(alias.clone(), false);
         }
     }
-    let mut people: BTreeMap<Folded, BTreeMap<Folded, bool>> = BTreeMap::new();
+    // Each by the name that heads their group, with the names they go by.
+    let mut people: BTreeMap<Folded, BTreeMap<Folded, bool>> = heads
+        .into_iter()
+        .map(|head| (head.clone(), BTreeMap::from([(head, true)])))
+        .collect();
     for (alias, mut whom) in meant {
         // The reader knows better than the model.
         if whom.values().any(|taught| *taught) {
@@ -59,9 +65,9 @@ pub(super) fn by_alias(
             continue;
         }
         for (canonical, taught) in whom {
-            let names = people.entry(canonical.clone()).or_default();
-            names.insert(canonical, true);
-            names.insert(alias.clone(), taught);
+            if let Some(names) = people.get_mut(&canonical).filter(|_| canonical != alias) {
+                names.insert(alias.clone(), taught);
+            }
         }
     }
     let printed: BTreeSet<&str> = rows
