@@ -34,9 +34,9 @@ interface ReaderTracesPanelProps {
  * design §12): this chapter's traces as one list, with these three tabs one
  * link away as the whole book's.
  *
- * Unmounting 语境 on a tab change is fine and deliberate: its safe-scope
- * results are memoized in a module-level cache inside the panel, so reopening
- * the tab on the same subject restores it without another AI call.
+ * Unmounting 语境 on a tab change is fine and deliberate: what it shows
+ * is on file in the backend, so reopening the tab on the same subject restores
+ * it without another AI call.
  */
 export default function ReaderTracesPanel({ tab, onTabChange, notesProps, vocabProps, xrayProps, chapterProps }: ReaderTracesPanelProps) {
   const { t } = useTranslation();

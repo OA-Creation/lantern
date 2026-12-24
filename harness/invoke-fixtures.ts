@@ -1257,6 +1257,13 @@ export const FIXTURES: Record<string, Fixture> = {
       .filter(([, first]) => (first as number) <= section)
       .map(([canonical, first]) => ({ canonical, firstSection: first }));
   },
+  person_card: (args: Args) => ({
+    title: String(args?.entity ?? ""), scope: args?.wholeBook ? "wholeBook" : "safe", intro: null, nothingRead: false, sources: [],
+  }),
+  book_people_relations: (args: Args) => ({
+    people: [], relations: [], picked: null, scope: args?.wholeBook ? "wholeBook" : "safe", unread: false, collecting: true,
+  }),
+  collect_person_relations: null,
   delete_person_alias: null,
   clear_person_aliases: null,
   build_person_aliases: () => PERSON_ALIAS_GROUPS.map((group) => ({ ...group })),
@@ -2171,7 +2178,7 @@ export const DELIBERATE_REJECTIONS: Record<string, string> = {
   // 主角，而 `LearningCardController` 拿到返回值就直接渲染，走的和线上是同
   // 一条路径 —— 不需要一个假的流式后端，也就不算走后门。
   ...(isShooting() ? {} : { ai_learning_card: "harness: no AI backend" }),
-  ai_xray: "harness: no AI backend",
+  ai_person_intro: "harness: no AI backend",
   ai_vocab_gloss: "harness: no AI backend",
   ai_custom_action: "harness: no AI backend",
   ai_generate_title: "harness: no AI backend",
