@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   BookmarkPlus,
@@ -29,7 +29,9 @@ import {
   type DictionaryFailure,
 } from "./dictionary-failure";
 import { useAnchoredPlacement } from "./use-anchored-placement";
-import { pushKeyLayer } from "./layer-stack";
+import { useKeyLayer } from "./use-key-layer";
+import { presencePortal } from "./presence";
+import { SheetHostContext } from "./ui/sheet-recede";
 import { isNodeInside, useOutsideDismiss } from "./outside-dismiss";
 import {
   clickSpendsGlance,
@@ -309,6 +311,7 @@ export default function ReaderContextMenu({
     return () => menu.removeEventListener("click", noteAction, true);
   }, [dictionaryQuery]);
 
+  const sheetHost = useContext(SheetHostContext);
   const customActionIds = customActions.map((action) => action.id);
   const customActionKey = customActionIds.join(",");
   const actions = useMemo(
@@ -327,7 +330,7 @@ export default function ReaderContextMenu({
     onDismiss: onClose,
   });
 
-  useEffect(() => pushKeyLayer({ onEscape: onClose }), [onClose]);
+  useKeyLayer(true, { onEscape: onClose });
 
   useEffect(() => {
     // Moving focus on mount hides WebKit's native reader selection.
@@ -556,7 +559,7 @@ export default function ReaderContextMenu({
   // `touch:`: 300px already fits a 390px phone, and only the smallest viewports
   // have to give any of it back. The positioner measures `offsetWidth`, so a
   // menu the cap has shrunk is still placed against its real box.
-  return (
+  const menu = (
     <div
       ref={menuRef}
       role="menu"
@@ -709,4 +712,8 @@ export default function ReaderContextMenu({
       )}
     </div>
   );
+  // Text in a popover or a sheet opens this menu too, and both are on its own
+  // layer: whichever comes later in the document is on top. The box the sheets
+  // go into is last, so the menu joins them there.
+  return sheetHost ? presencePortal(menu, sheetHost) : menu;
 }

@@ -19,8 +19,9 @@ import {
 } from "./icons.ts";
 import { useTranslation } from "react-i18next";
 import { usePopoverPosition } from "./use-popover-position";
-import { pushKeyLayer } from "./layer-stack";
+import { useKeyLayer } from "./use-key-layer";
 import { useOutsideDismiss } from "./outside-dismiss";
+import { usePanelTextSelection } from "../hooks/usePanelTextSelection";
 import { aiFailureOf, type AiFailure } from "../utils/aiFailure";
 import AiFailureNotice from "./AiFailureNotice";
 import AiSwitchNote from "./AiSwitchNote";
@@ -278,10 +279,9 @@ export default function TranslationPopover({
 
   // Desktop floating popover: layer stack owns Escape and outside-dismiss
   // swallows outside taps. On touch, `BottomSheet` owns both.
-  useEffect(() => {
-    if (isTouch) return;
-    return pushKeyLayer({ onEscape: onClose });
-  }, [isTouch, onClose]);
+  useKeyLayer(!isTouch, { onEscape: onClose });
+
+  const { rootRef: bodyRef, selectionProps } = usePanelTextSelection<HTMLDivElement>();
 
   useOutsideDismiss({
     open: !isTouch,
@@ -296,7 +296,7 @@ export default function TranslationPopover({
   // presentation — see the matching comment in `ExplainPopover`.
   const translationBody = (
     <>
-      <div className="relative pt-3 pb-2">
+      <div className="relative pt-3 pb-2" data-ai-surface={aiSurface}>
         <button
           onClick={() => setExpanded(!expanded)}
           className="absolute top-3 right-0 size-6 flex items-center justify-center rounded hover:bg-bg-muted cursor-pointer touch:size-11"
@@ -358,7 +358,11 @@ export default function TranslationPopover({
             </span>
           </div>
         ) : (
-          <p className="text-body text-text-primary leading-[1.55]">
+          <p
+            data-ai-surface="translation"
+            data-ai-about={text}
+            className="text-body text-text-primary leading-[1.55]"
+          >
             {content}
             {streaming && (
               <Spinner size="sm" className="inline-block ml-0.5 text-text-muted" />
@@ -419,7 +423,7 @@ export default function TranslationPopover({
   // header stays pinned so close is reachable while translation streams in.
   if (isTouch) {
     return (
-      <BottomSheet open onClose={onClose}>
+      <BottomSheet inline open onClose={onClose}>
         <div className="sticky top-0 z-10 flex items-center justify-between bg-accent-bg px-4 py-3 border-b border-border/40">
           <div className="flex items-center gap-2">
             <Languages size={16} className="text-accent-text" />
@@ -439,7 +443,7 @@ export default function TranslationPopover({
           </button>
         </div>
 
-        <div className="px-4 pb-2">{translationBody}</div>
+        <div ref={bodyRef} {...selectionProps} className="px-4 pb-2">{translationBody}</div>
 
         {translationFooter}
       </BottomSheet>
@@ -478,7 +482,7 @@ export default function TranslationPopover({
       </div>
 
       {/* Content */}
-      <div className="px-4 pb-2 max-h-[420px] overflow-auto">{translationBody}</div>
+      <div ref={bodyRef} {...selectionProps} className="px-4 pb-2 max-h-[420px] overflow-auto">{translationBody}</div>
 
       {/* Footer — Save, Ask Follow Up, Copy */}
       {translationFooter}

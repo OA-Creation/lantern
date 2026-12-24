@@ -9,6 +9,7 @@ import { AliasDisclosureLine, AliasResolutionFooter } from "./AliasDisclosure";
 import AiMarkdown from "./ai-markdown/AiMarkdown";
 import CitationChip from "./ai-markdown/CitationChip";
 import QuoteChip from "./ai-markdown/QuoteChip";
+import { replyLabelKey } from "./quote-label";
 import { citedSourcesInContent, quotedSourcesInContent } from "./citation-markers";
 
 // Answers fill the column they are given — a percentage cap only strands
@@ -495,7 +496,7 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
                 exactly the confusion the separate context kind exists to avoid. */}
             {quote.kind === "reply" && (
               <p className="text-caption font-medium text-text-muted">
-                {t(quote.surface === "lookup_card" ? "aiPanel.quoteChip.lookupCardLabel" : "aiPanel.quoteChip.replyLabel")}
+                {t(replyLabelKey(quote.surface))}
               </p>
             )}
             <p className="text-caption italic text-text-muted line-clamp-2">

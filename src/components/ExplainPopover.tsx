@@ -17,8 +17,9 @@ import {
 } from "./icons.ts";
 import { useTranslation } from "react-i18next";
 import { usePopoverPosition } from "./use-popover-position";
-import { pushKeyLayer } from "./layer-stack";
+import { useKeyLayer } from "./use-key-layer";
 import { useOutsideDismiss } from "./outside-dismiss";
+import { usePanelTextSelection } from "../hooks/usePanelTextSelection";
 import AiMarkdown from "./ai-markdown/AiMarkdown";
 import { aiFailureOf, type AiFailure } from "../utils/aiFailure";
 import { openAiSettings as openMainAiSettings } from "../utils/openAiSettings";
@@ -397,10 +398,9 @@ export default function ExplainPopover({
 
   // Desktop floating popover: layer stack owns Escape and outside-dismiss
   // swallows outside taps. On touch, `BottomSheet` owns both.
-  useEffect(() => {
-    if (isTouch) return;
-    return pushKeyLayer({ onEscape: onClose });
-  }, [isTouch, onClose]);
+  useKeyLayer(!isTouch, { onEscape: onClose });
+
+  const { rootRef: bodyRef, selectionProps } = usePanelTextSelection<HTMLDivElement>();
 
   useOutsideDismiss({
     open: !isTouch,
@@ -414,7 +414,7 @@ export default function ExplainPopover({
   // so this is built once and dropped into whichever wrapper `isTouch` picks.
   const explainBody = (
     <>
-      <div className="border-l-2 border-accent pl-3 pt-3 pb-1">
+      <div className="border-l-2 border-accent pl-3 pt-3 pb-1" data-ai-surface={aiSurface}>
         <p className="text-caption italic text-text-muted line-clamp-3">{text}</p>
       </div>
 
@@ -477,7 +477,7 @@ export default function ExplainPopover({
           <span className="text-body text-text-muted">{t("explain.thinking")}</span>
         </div>
       ) : (
-        <div className="pt-2.5">
+        <div className="pt-2.5" data-ai-surface="explanation" data-ai-about={text}>
           <AiMarkdown size="compact" streaming={streaming} className="text-body text-text-primary">
             {content}
           </AiMarkdown>
@@ -553,7 +553,7 @@ export default function ExplainPopover({
   // (possibly long, streaming) explanation scrolls underneath it.
   if (isTouch) {
     return (
-      <BottomSheet open onClose={onClose}>
+      <BottomSheet inline open onClose={onClose}>
         <div className="sticky top-0 z-10 flex items-center justify-between bg-accent-bg px-4 py-3 border-b border-border/40">
           <div className="flex items-center gap-2">
             <AiMark size={16} className="text-accent-text" />
@@ -581,7 +581,7 @@ export default function ExplainPopover({
           </div>
         </div>
 
-        <div className="px-4 pb-2">{explainBody}</div>
+        <div ref={bodyRef} {...selectionProps} className="px-4 pb-2">{explainBody}</div>
 
         {explainFooter}
       </BottomSheet>
@@ -628,7 +628,7 @@ export default function ExplainPopover({
       </div>
 
       {/* Content */}
-      <div className="px-4 pb-2 max-h-[360px] overflow-auto">{explainBody}</div>
+      <div ref={bodyRef} {...selectionProps} className="px-4 pb-2 max-h-[360px] overflow-auto">{explainBody}</div>
 
       {/* Footer — Save, Ask Follow Up, Copy */}
       {explainFooter}

@@ -821,7 +821,7 @@ export default function LearningCardController({
     // `useLearningCards` exists for exactly this kind of accumulation.
     if (!isFrontMobileCard) return null;
     return (
-      <BottomSheet open onClose={onClose} manageFocus={false} scroll={false}>
+      <BottomSheet inline open onClose={onClose} manageFocus={false} scroll={false}>
         <div
           ref={wrapperRef}
           tabIndex={-1}

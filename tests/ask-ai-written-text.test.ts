@@ -41,7 +41,7 @@ const chat = mod.exports as {
 const STATEMENT = "Iago leaves the handkerchief in Cassio's room.";
 
 /** A selection of `text` inside one paragraph, as the panel's menu reads it. */
-function selectIn(surface: string | null, text = "leaves the handkerchief", parts: unknown[] = []) {
+function selectIn(surface: string | null, text = "leaves the handkerchief", parts: unknown[] = [], about: string | null = null) {
   const paragraph = {
     nodeType: 1,
     textContent: STATEMENT,
@@ -49,7 +49,7 @@ function selectIn(surface: string | null, text = "leaves the handkerchief", part
     parentElement: null,
     getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
     closest: (selector: string) => selector === "[data-ai-surface]"
-      ? surface && { getAttribute: () => surface }
+      ? surface && { getAttribute: (name: string) => name === "data-ai-about" ? about : surface }
       : selector.includes("weave") ? null : paragraph,
     querySelector: () => null,
     querySelectorAll: () => [],
@@ -108,8 +108,21 @@ test("a word shared with an answer the card was opened from is still the AI's", 
   assert.doesNotMatch(quotedContextBlock(quoteOf(inherited)), /\[Selected passage\]/);
 });
 
+test("a sentence of the lookup card says which word it explains", () => {
+  const origin = { ...selectIn(null), text: "napkin", context: "Iago shows Cassio the napkin.", location: "cfi" };
+  const block = quotedContextBlock(quoteOf(withInheritedContext(selectIn("lookup_card"), origin)));
+  assert.match(block, /It is about: napkin \(in: Iago shows Cassio the napkin\.\)/);
+});
+
+test("words from a translation go with the passage it translates", () => {
+  const long = `Trifles  light\nas air ${"x".repeat(900)}`;
+  const quote = quoteOf(selectIn("translation", undefined, [], long));
+  assert.equal(quote.about?.length, 600);
+  assert.match(quotedContextBlock(quote), /From: a translation you wrote[^]*It is about: Trifles light as air x/);
+});
+
 test("a drag from one question to the next, over a whole answer, holds AI words", () => {
-  const part = (textContent: string) => ({ textContent, getAttribute: () => "answer" });
+  const part = (textContent: string) => ({ textContent, getAttribute: (name: string) => name === "data-ai-surface" ? "answer" : null });
   assert.equal(selectIn(null, undefined, [part("Because Iago lied.")]).aiSurface, "answer");
   assert.equal(selectIn(null, undefined, [part("")]).aiSurface, undefined);
 });
@@ -128,7 +141,7 @@ test("translating the AI's words first does not turn them into the book's", () =
 });
 
 test("where the words came from survives saving and reopening the discussion", () => {
-  const quote = quoteOf(selectIn("lookup_card"));
+  const quote = quoteOf(selectIn("lookup_card", undefined, [], "napkin"));
   const record = { role: "user", content: "Why?", context: quote.text };
   const first = chat.messageContentForApi({ ...record, contexts: [quote] });
   const metadata = chat.serializeMessageMetadata({ contexts: [quote], contextKind: quote.kind });
@@ -138,4 +151,6 @@ test("where the words came from survives saving and reopening the discussion", (
 test("every AI surface with a selection menu says what it is", () => {
   assert.match(readFileSync("src/components/MessageBubble.tsx", "utf8"), /data-ai-surface="answer"/);
   assert.match(readFileSync("src/components/learning-card/LearningCardView.tsx", "utf8"), /data-ai-surface="lookup_card"/);
+  assert.match(readFileSync("src/components/ExplainPopover.tsx", "utf8"), /data-ai-surface="explanation" data-ai-about={text}/);
+  assert.match(readFileSync("src/components/TranslationPopover.tsx", "utf8"), /data-ai-surface="translation"\s+data-ai-about={text}/);
 });

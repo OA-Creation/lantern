@@ -201,7 +201,7 @@ import {
 } from "./reader/tap-zones";
 import { isNarrowNow, useIsNarrow } from "../hooks/useIsNarrow";
 import { isCoarsePointer, useCoarsePointer } from "../hooks/useCoarsePointer";
-import type { PanelSelectionSource } from "../hooks/usePanelTextSelection";
+import { PanelSelectionContext, type PanelSelectionSource } from "../hooks/usePanelTextSelection";
 import {
   fileStatusExplainsFailure,
   isAwaitingRoutedBook,
@@ -652,6 +652,9 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     interaction: ReaderInteraction;
     action: { name: string; prompt: string };
   } | null>(null);
+  /** A new popover for every translation or explanation, so nothing the last
+   *  one learned (already saved, a late answer) lands on the next. */
+  const [glossSequence, setGlossSequence] = useState(0);
   const [footnote, setFootnote] = useState<FootnotePopoverData | null>(null);
   const {
     readerSettings,
@@ -1642,6 +1645,14 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       setContextMenu(interaction);
     }, 220);
   }, [cancelPendingSelectionMenu, resetMarkState, selectionMenuRowCount]);
+
+  // The menu can now open over a translation or an explanation. Whatever it
+  // opens next takes that popover's place rather than landing underneath it.
+  const closeGlosses = () => {
+    setGlossSequence((value) => value + 1);
+    setTranslation(null);
+    setCustomAction(null);
+  };
 
   const openLearningInteraction = useCallback((interaction: ReaderInteraction) => {
     // A word/phrase/passage selection is itself reading engagement, whether
@@ -3975,6 +3986,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // <main>, so opening and closing them costs no reflow inside the chapter.
   return (
     <ReaderMarkStoreContext.Provider value={markSource}>
+    <PanelSelectionContext.Provider value={openPanelSelectionMenu}>
     <div
       data-reader-shell
       className={`relative flex flex-col h-screen ${backgroundPicture ? "isolate" : "bg-bg-page"}${readerScheme ? ` scheme-${readerScheme}` : ""}`}
@@ -4913,6 +4925,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
           onCustomAction={(id) => {
             const item = learningCardConfig.selectionMenus[contextMenu.kind].find((entry) => entry.id === id);
             if (!item?.name || !item.prompt) return;
+            closeGlosses();
             setCustomAction({ interaction: contextMenu, action: { name: item.name, prompt: item.prompt } });
             setContextMenu(null);
           }}
@@ -4964,6 +4977,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             if (activeGloss?.feedback && !activeGloss.saved) void activeGloss.feedback(false, "lookup").catch(() => {});
             openLearningCard({ ...contextMenu, trigger: "word-quick-lookup" });
             setContextMenu(null);
+            closeGlosses();
           }}
           onQuote={() => {
             setAiContext({
@@ -4973,6 +4987,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             });
             openAiChat();
             setContextMenu(null);
+            closeGlosses();
           }}
           onXray={contextMenu.location ? () => openXray(contextMenu) : undefined}
           // Only a single click on a word can end as a glance. A word reached
@@ -4986,6 +5001,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             if (activeGloss?.feedback && !activeGloss.saved) void activeGloss.feedback(false, "lookup").catch(() => {});
             openLearningCard({ ...contextMenu, trigger: "word-quick-lookup" });
             setContextMenu(null);
+            closeGlosses();
           }}
           onNote={contextMenu.location ? (() => {
             setSelectedNoteAnchor({
@@ -4998,6 +5014,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
             setContextMenu(null);
           }) : undefined}
           onTranslate={() => {
+            closeGlosses();
             setTranslation({
               x: contextMenu.anchorRect.right,
               y: contextMenu.anchorRect.top,
@@ -5229,7 +5246,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       <Presence>{customAction && bookId && (
         <Suspense fallback={null}>
           <ExplainPopover
-            key={`${customAction.interaction.location}:${customAction.action.name}`}
+            key={`${glossSequence}:${customAction.interaction.location}:${customAction.action.name}`}
             x={customAction.interaction.anchorRect.right}
             y={customAction.interaction.anchorRect.top}
             text={customAction.interaction.text}
@@ -5256,6 +5273,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
 
       <Presence>{translation && (
         <TranslationPopover
+          key={glossSequence}
           x={translation.x}
           y={translation.y}
           text={translation.text}
@@ -5309,6 +5327,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
       <div data-sheet-host ref={setSheetHost} />
       </SheetHostContext.Provider>
     </div>
+    </PanelSelectionContext.Provider>
     </ReaderMarkStoreContext.Provider>
   );
 }

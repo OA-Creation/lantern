@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { createContext, useContext, useEffect, useRef, type RefObject } from "react";
 import { selectedRange } from "../components/reader-interaction";
 import { useCoarsePointer } from "./useCoarsePointer";
 
@@ -14,6 +14,14 @@ import { useCoarsePointer } from "./useCoarsePointer";
 export interface PanelSelectionSource {
   currentTarget: HTMLElement;
 }
+
+/**
+ * The reader's own selection menu, for every surface it draws. A surface inside
+ * an open book needs nothing passed down: it calls `usePanelTextSelection()`,
+ * and marks text the AI wrote with `data-ai-surface` (`reader-interaction.ts`).
+ * Outside a book there is no provider, and selecting text stays the system's.
+ */
+export const PanelSelectionContext = createContext<((source: PanelSelectionSource) => void) | null>(null);
 
 /**
  * Marks the surfaces whose long press this hook answers, for the
@@ -63,19 +71,22 @@ export function usePanelTextSelection<T extends HTMLElement = HTMLElement>(
    */
   surfaceRef?: RefObject<T | null>,
 ) {
+  const shared = useContext(PanelSelectionContext);
+  const openMenu = onSelectText ?? shared ?? undefined;
+  const enabled = openMenu !== undefined;
   const ownRef = useRef<T>(null);
   const rootRef = surfaceRef ?? ownRef;
   const coarsePointer = useCoarsePointer();
   // Re-read on every fire rather than closed over: the listeners below are
   // installed once, and the callers pass a fresh arrow on every render.
-  const callbackRef = useRef(onSelectText);
+  const callbackRef = useRef(openMenu);
   useEffect(() => {
-    callbackRef.current = onSelectText;
+    callbackRef.current = openMenu;
   });
 
   useEffect(() => {
     const root = rootRef.current;
-    if (!coarsePointer || !root) return;
+    if (!enabled || !coarsePointer || !root) return;
     root.setAttribute(SELECTION_SURFACE_ATTRIBUTE, "");
 
     let settleTimer: number | null = null;
@@ -170,7 +181,7 @@ export function usePanelTextSelection<T extends HTMLElement = HTMLElement>(
       document.removeEventListener("pointercancel", handlePointerEnd, true);
       window.removeEventListener("blur", handleBlur);
     };
-  }, [coarsePointer, rootRef]);
+  }, [enabled, coarsePointer, rootRef]);
 
   return {
     rootRef,
@@ -179,6 +190,6 @@ export function usePanelTextSelection<T extends HTMLElement = HTMLElement>(
      * dropped exactly where the listener above takes over, so the two can never
      * both answer one gesture.
      */
-    selectionProps: { onMouseUp: coarsePointer ? undefined : onSelectText },
+    selectionProps: { onMouseUp: coarsePointer ? undefined : openMenu },
   };
 }
