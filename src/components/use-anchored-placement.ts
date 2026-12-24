@@ -1,5 +1,5 @@
 import { useLayoutEffect, type RefObject } from "react";
-import { placeAnchored, type Align, type RectLike, type Side } from "./anchored-placement";
+import { MIN_CLEAR_HEIGHT, placeAnchored, type Align, type RectLike, type Side } from "./anchored-placement";
 import { anchorTransformOrigin } from "./motion";
 import { readFloatingBounds } from "./viewport-bounds";
 
@@ -13,7 +13,8 @@ export interface AnchoredPlacementOptions {
   growFromAnchor?: boolean;
   /**
    * Shrink the card rather than cover the anchor. It has to scroll inside,
-   * and carries `data-cut` while it is shorter than what it holds.
+   * and carries `data-cut` while it is shorter than what it holds: "tall", or
+   * "low" when it is lower than `MIN_CLEAR_HEIGHT`.
    */
   keepClear?: boolean;
 }
@@ -77,7 +78,7 @@ export function useAnchoredPlacement(
       const { left, top, maxHeight } = placed;
       if (maxHeight !== undefined) element.style.maxHeight = `${maxHeight}px`;
       if (keepClear && (maxHeight !== undefined || height + 1 > bounds.bottom - bounds.top)) {
-        element.setAttribute("data-cut", "");
+        element.setAttribute("data-cut", element.offsetHeight < MIN_CLEAR_HEIGHT ? "low" : "tall");
       }
       element.style.left = `${left}px`;
       element.style.top = `${top}px`;

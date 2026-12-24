@@ -53,6 +53,7 @@ import {
   type ReaderMenuAction,
 } from "./reader-bindings";
 import { useSettings } from "../hooks/useSettings";
+import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { useIsNarrow } from "../hooks/useIsNarrow";
 
 export type { ReaderMenuAction };
@@ -182,6 +183,16 @@ export default function ReaderContextMenu({
   const [dictionaryFailure, setDictionaryFailure] = useState<DictionaryFailure | null>(null);
   const [offlineQueued, setOfflineQueued] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const moreRowsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!moreOpen) return;
+    // The card is placed again, and may be cut short, in the frame the rows
+    // appear in; bring them into view in the one after.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => moreRowsRef.current?.scrollIntoView({ block: "nearest" }));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [moreOpen]);
   // A new word starts folded, whatever the last one was left at.
   const [moreFor, setMoreFor] = useState(text);
   if (moreFor !== text) {
@@ -378,7 +389,14 @@ export default function ReaderContextMenu({
   // when there is not — and never under the window's own chrome: the iPhone
   // status bar and home indicator, the macOS traffic lights. The rule is the
   // shared one every text-anchored card uses (`anchored-placement.ts`).
-  useAnchoredPlacement(menuRef, anchorRect, { side: "right", growFromAnchor: true, keepClear: true });
+  // A fingertip's selection has a handle at each end, outside the text's box.
+  const coarsePointer = useCoarsePointer();
+  useAnchoredPlacement(menuRef, anchorRect, {
+    side: "right",
+    gap: coarsePointer ? 20 : undefined,
+    growFromAnchor: true,
+    keepClear: true,
+  });
 
   const primaryIsLookup = kind !== "passage";
   const definitions: Record<string, { label: string; icon: typeof AiMark; run: () => void }> = {
@@ -564,11 +582,14 @@ export default function ReaderContextMenu({
       ref={menuRef}
       role="menu"
       aria-label={text}
-      className={`motion-pop surface-menu group/menu fixed flex flex-col z-(--layer-popover) max-h-[calc(100dvh-var(--spacing-safe-top)-var(--spacing-safe-bottom)-16px)] max-w-[calc(100vw-16px)] overflow-y-auto ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
+      className={`motion-pop surface-menu fixed flex flex-col z-(--layer-popover) max-h-[calc(100dvh-var(--spacing-safe-top)-var(--spacing-safe-bottom)-16px)] max-w-[calc(100vw-16px)] overflow-y-auto ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
       style={{ left: anchorRect.right, top: anchorRect.bottom + 8 }}
     >
-      {/* Cut short on a small phone, the card scrolls what the word means and keeps its buttons in reach. */}
-      <div className={showDictionary || gloss ? "shrink overflow-y-auto group-data-[cut]/menu:min-h-24" : "hidden"}>
+      {/* Cut short on a small phone, the card scrolls what the word means and
+          keeps its buttons in reach; with a longer list it scrolls as one
+          (`.menu-body` in index.css). */}
+      <div className="menu-body min-h-0" data-pinned={layout && !moreOpen ? "" : undefined}>
+      <div>
       {showDictionary ? (
         <DictionaryCard
           word={text}
@@ -654,7 +675,7 @@ export default function ReaderContextMenu({
         )
       ) : null}
       </div>
-      <div className={showDictionary || gloss ? "shrink-0 border-border-light group-data-[cut]/menu:border-t group-data-[cut]/menu:pt-1" : "menu-rows min-h-0"}>
+      <div>
       {layout ? (
         <>
           {layout.lead ? renderRow(layout.lead, { isDefault: true }) : null}
@@ -699,7 +720,7 @@ export default function ReaderContextMenu({
             </div>
           ) : null}
           {moreOpen ? (
-            <div className="mt-1 border-t border-border-light pt-1">
+            <div ref={moreRowsRef} className="mt-1 border-t border-border-light pt-1">
               {noteRow}
               {xrayRow}
               {layout.more.map((action) => renderRow(action))}
@@ -714,6 +735,7 @@ export default function ReaderContextMenu({
           {actions.map((action) => renderRow(action, { withBookWordMark: true }))}
         </>
       )}
+      </div>
       </div>
     </div>
   );
