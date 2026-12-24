@@ -1,7 +1,7 @@
 import { useCallback, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import type { GraphPerson } from "./ego-layout";
-import { DASH, GROUP_CLASS } from "./graph-constants";
+import { DASH, GROUP_CLASS, TIE_CLASS, TIE_GROUPS, type TieGroup } from "./graph-constants";
 import { GROUPS, type PersonGroup } from "./groups";
 
 /** The one step beside a selected person, inside a panel marked `data-graph-stage`. Small, because it covers lines and names. */
@@ -59,4 +59,21 @@ export function LineKinds() {
       {t(`peopleGraph.key.${kind}`)}
     </span>
   ));
+}
+
+/** What the colour of a line means; only those that are drawn. */
+export function TieKey({ shown }: { shown: ReadonlySet<TieGroup> }) {
+  const { t } = useTranslation();
+  return (
+    <span className="flex basis-full flex-wrap gap-x-4 gap-y-1">
+      {TIE_GROUPS.filter((group) => shown.has(group)).map((group) => (
+        <span key={group} className="flex items-center gap-1.5">
+          <svg aria-hidden="true" width="26" height="8" className={TIE_CLASS[group]}>
+            <line x1="1" y1="4" x2="25" y2="4" strokeWidth="3" strokeLinecap="round" />
+          </svg>
+          {t(`peopleGraph.line.${group}`)}
+        </span>
+      ))}
+    </span>
+  );
 }

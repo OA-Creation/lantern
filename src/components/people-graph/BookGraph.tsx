@@ -2,12 +2,14 @@ import { useCallback, useLayoutEffect, useId, useMemo, useRef, useState, type Ke
 import { useGesture } from "@use-gesture/react";
 import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
+import Segmented from "../ui/Segmented";
 import { bringIn, cameraOnAll, carriedOver, layoutBook, movedBy, onScreen, openingCamera, zoomedAt, type Block, type Camera } from "./book-layout";
 import { DETAILS, otherEnd, personToward, pillWidth, PILL_HEIGHT, type GraphPerson, type GraphRelation, type GraphSize, type Spot } from "./ego-layout";
-import { DetailsButton, GroupKey, LineKinds, PillName } from "./graph-parts";
-import { DASH, GROUP_CLASS, nameClass, PAGE_KEYS } from "./graph-constants";
+import { DetailsButton, GroupKey, LineKinds, PillName, TieKey } from "./graph-parts";
+import { DASH, GROUP_CLASS, nameClass, PAGE_KEYS, TIE_CLASS, tieGroup } from "./graph-constants";
 import { groupsAround } from "./groups";
 import { useRelationWords } from "./relation-words";
+import { layoutTies, NAME_HEIGHT } from "./ties-layout";
 import { useLetGo } from "./use-let-go";
 
 interface BookGraphProps {
@@ -20,6 +22,9 @@ interface BookGraphProps {
   /** How somebody is connected to the current person. */
   onPath: (id: string) => void;
   onOpenRelation: (id: string) => void;
+  /** Everybody with every tie drawn, instead of in blocks. */
+  allTies: boolean;
+  onAllTies: (allTies: boolean) => void;
 }
 
 const STEP = 1.4;
@@ -27,8 +32,8 @@ const at = ({ x, y }: Spot) => `translate(${x}px, ${y}px) translate(-50%, -50%)`
 const GLIDE = "transition-transform duration-[var(--motion-base)] ease-[var(--ease-out-soft)] motion-reduce:transition-none";
 
 /** 「查看详情」 under a name, or over it at the bottom of the panel. */
-function besides({ x, y }: Spot, zoom: number, size: GraphSize) {
-  const off = (PILL_HEIGHT / 2) * zoom + 4;
+function besides({ x, y }: Spot, zoom: number, size: GraphSize, height: number) {
+  const off = (height / 2) * zoom + 4;
   return {
     ...DETAILS,
     left: Math.max(8, Math.min(size.width - DETAILS.width - 8, x - DETAILS.width / 2)),
@@ -41,10 +46,13 @@ function besides({ x, y }: Spot, zoom: number, size: GraphSize) {
  * stand in blocks by what they are to the person in the middle. Lines would
  * cross everywhere, so there are none until somebody is selected, and then
  * only theirs. A tap selects, as around one person, and moves nobody.
+ *
+ * With `allTies` it is one big picture instead: everybody and every tie, with
+ * its word on the line, in places that don't change with the middle person.
  */
-export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, onOpenRelation }: BookGraphProps) {
+export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, onOpenRelation, allTies, onAllTies }: BookGraphProps) {
   const { t } = useTranslation();
-  const { words } = useRelationWords();
+  const { words, onLine } = useRelationWords();
   const hintId = useId();
   const stage = useRef<HTMLDivElement>(null);
   const pills = useRef(new Map<string, HTMLButtonElement>());
@@ -53,10 +61,11 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
   const [picked, setPicked] = useState<string | null>(null);
   /** Whether the sheet glides to where it goes. It must not lag behind a finger. */
   const [glides, setGlides] = useState(false);
-  const [shownFor, setShownFor] = useState(currentId);
+  const sheetKey = `${allTies} ${currentId}`;
+  const [shownFor, setShownFor] = useState(sheetKey);
   // Somebody else in the middle is another sheet, seen from its opening again.
-  if (shownFor !== currentId) {
-    setShownFor(currentId);
+  if (shownFor !== sheetKey) {
+    setShownFor(sheetKey);
     setCamera(null);
     setPicked(null);
     setGlides(true);
@@ -64,12 +73,14 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
 
   const names = useMemo(() => new Map(people.map((person) => [person.id, person])), [people]);
   const groups = useMemo(() => groupsAround(currentId, relations), [currentId, relations]);
-  const book = useMemo(() => size && layoutBook(currentId, people, relations, groups, size), [currentId, people, relations, groups, size]);
+  const web = useMemo(() => (allTies && size ? layoutTies(people, relations, onLine, size) : null), [allTies, people, relations, onLine, size]);
+  const blocks = useMemo(() => (!allTies && size ? layoutBook(currentId, people, relations, groups, size) : null), [allTies, currentId, people, relations, groups, size]);
+  const book = web ?? blocks;
   const [shownBook, setShownBook] = useState(book);
   // The same person in the middle, but other places: a new size, or a later read.
   if (book !== shownBook) {
     setShownBook(book);
-    if (book && shownBook && moved && shownFor === currentId) setCamera(carriedOver(moved, shownBook, book, size!, picked));
+    if (book && shownBook && moved && shownFor === sheetKey) setCamera(carriedOver(moved, shownBook, book, size!, picked));
   }
   const all = book && cameraOnAll(book, size!);
   const home = book && openingCamera(book, size!, currentId);
@@ -204,9 +215,44 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
   const seenFrom = selectedId ?? currentId;
   const own = (book?.relations ?? []).filter(({ a, b }) => a === seenFrom || b === seenFrom);
   const underName = new Map(own.map((relation) => [otherEnd(relation, seenFrom), words(relation, seenFrom)]));
+  const nameHeight = web ? NAME_HEIGHT : PILL_HEIGHT;
   const selectedSpot = selectedId !== null && book && camera ? onScreen(book.spots.get(selectedId)!, camera, size!) : undefined;
   const buttonShown = selectedSpot
     && selectedSpot.x > 0 && selectedSpot.y > 0 && selectedSpot.x < size!.width && selectedSpot.y < size!.height;
+  // Not drawn again for every step of a drag.
+  const lines = useMemo(() => {
+    if (!book || (!web && selectedId === null)) return null;
+    const isOwn = ({ a, b }: GraphRelation) => a === selectedId || b === selectedId;
+    const drawn = web ? [...book.relations].sort((p, q) => Number(isOwn(p)) - Number(isOwn(q))) : book.relations.filter(isOwn);
+    return (
+      <>
+        <svg aria-hidden="true" className="absolute left-0 top-0 size-px overflow-visible stroke-accent-text">
+          {drawn.map((relation) => {
+            const [from, to] = [book.spots.get(relation.a)!, book.spots.get(relation.b)!];
+            const ends = { x1: from.x, y1: from.y, x2: to.x, y2: to.y };
+            const [faded, strong] = [selectedId !== null && !isOwn(relation), selectedId !== null && isOwn(relation)];
+            return (
+              <g key={relation.id} className={web ? `${TIE_CLASS[tieGroup(relation)]} ${faded ? "opacity-20" : ""}` : undefined}>
+                <line {...ends} strokeWidth={(relation.kind === "inferred" ? 2.2 : 1.6) + (web && strong ? 1 : 0)} strokeDasharray={DASH[relation.kind]} strokeLinecap="round" />
+                {faded ? null : <line {...ends} stroke="transparent" strokeWidth={16} className="pointer-events-auto cursor-pointer" onClick={() => onOpenRelation(relation.id)} />}
+              </g>
+            );
+          })}
+        </svg>
+        {web ? drawn.map((relation) => {
+          const own = selectedId !== null && isOwn(relation);
+          const [from, to] = [book.spots.get(relation.a)!, book.spots.get(relation.b)!];
+          // Without room it is shown once somebody at its end is selected.
+          const spot = web.words.get(relation.id) ?? (own ? { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } : undefined);
+          return spot && (selectedId === null || own) ? (
+            <span key={relation.id} aria-hidden="true" className="absolute left-0 top-0 whitespace-nowrap rounded-sm bg-bg-surface px-1 text-caption text-text-secondary" style={{ transform: at(spot) }}>
+              {own ? words(relation, selectedId) : onLine(relation)}
+            </span>
+          ) : null;
+        }) : null}
+      </>
+    );
+  }, [book, web, selectedId, words, onLine, onOpenRelation]);
   const title = ({ kind }: Block) => t(`peopleGraph.group.${kind}`);
 
   return (
@@ -242,20 +288,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
                   </div>
                 );
               })}
-              {selectedId !== null ? (
-                <svg aria-hidden="true" className="absolute left-0 top-0 size-px overflow-visible stroke-accent-text">
-                  {own.map((relation) => {
-                    const [from, to] = [book.spots.get(relation.a)!, book.spots.get(relation.b)!];
-                    const ends = { x1: from.x, y1: from.y, x2: to.x, y2: to.y };
-                    return (
-                      <g key={relation.id}>
-                        <line {...ends} strokeWidth={relation.kind === "inferred" ? 2.2 : 1.6} strokeDasharray={DASH[relation.kind]} strokeLinecap="round" />
-                        <line {...ends} stroke="transparent" strokeWidth={16} className="pointer-events-auto cursor-pointer" onClick={() => onOpenRelation(relation.id)} />
-                      </g>
-                    );
-                  })}
-                </svg>
-              ) : null}
+              {lines}
               {[...book.spots].map(([id, spot]) => {
                 const person = names.get(id)!;
                 const selected = id === selectedId;
@@ -275,12 +308,12 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
                     aria-label={label}
                     title={label}
                     className={`pointer-events-auto isolate absolute left-0 top-0 flex flex-col items-center justify-center px-1 ${GLIDE} ${nameClass({ group, centre: id === currentId, selected, faded })}`}
-                    style={{ width: pillWidth(size!.width), height: PILL_HEIGHT, transform: at(spot) }}
+                    style={{ width: web?.widths.get(id) ?? pillWidth(size!.width), height: nameHeight, transform: at(spot) }}
                   >
                     {/* Dimmed, but not see-through: lines pass behind. */}
                     {faded ? <span className="absolute inset-0 -z-10 rounded-menu bg-bg-surface opacity-60" /> : null}
                     <PillName>{person.name}</PillName>
-                    {word ? <span className={`max-w-full truncate text-caption ${selectedId === null ? "text-text-secondary" : "font-medium text-text-primary"}`}>{word}</span> : null}
+                    {word && !web ? <span className={`max-w-full truncate text-caption ${selectedId === null ? "text-text-secondary" : "font-medium text-text-primary"}`}>{word}</span> : null}
                   </button>
                 );
               })}
@@ -290,7 +323,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
             <DetailsButton
               key={selectedId}
               person={names.get(selectedId)!}
-              style={besides(selectedSpot, camera!.zoom, size!)}
+              style={besides(selectedSpot, camera!.zoom, size!, nameHeight)}
               onOpenPerson={onOpenPerson}
             />
           ) : null}
@@ -299,6 +332,15 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
       <p id={hintId} className="sr-only">{t("peopleGraph.bookKeys")}</p>
       {/* One line that scrolls: a second one would change the size of the sheet under a selection. */}
       <div className="flex shrink-0 items-center gap-2 overflow-x-auto px-4 pt-3 [&>*]:shrink-0">
+        <Segmented
+          label={t("peopleGraph.bookView")}
+          options={[
+            { value: "blocks", label: t("peopleGraph.bookBlocks") },
+            { value: "ties", label: t("peopleGraph.bookTies") },
+          ]}
+          value={allTies ? "ties" : "blocks"}
+          onChange={(next) => onAllTies(next === "ties")}
+        />
         <Button size="sm" variant="secondary" aria-label={t("peopleGraph.closer")} onClick={() => zoomBy(STEP)}>+</Button>
         <Button size="sm" variant="secondary" aria-label={t("peopleGraph.further")} onClick={() => zoomBy(1 / STEP)}>−</Button>
         <Button size="sm" variant="secondary" onClick={() => all && flyTo(all)}>{t("peopleGraph.all")}</Button>
@@ -314,6 +356,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 text-caption text-text-muted">
         <GroupKey shown={new Set(groups.values())} />
+        {web ? <TieKey shown={new Set(web.relations.map(tieGroup))} /> : null}
         <LineKinds />
       </div>
     </div>

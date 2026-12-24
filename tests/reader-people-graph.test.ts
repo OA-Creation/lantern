@@ -160,6 +160,21 @@ test("the whole book names everybody, and opening somebody's card moves them to 
   assert.deepEqual(seen, { all: ["Ann", "Bob", "Carl"], moved: [true, false], chosen: ["Ann", true, 1], then: ["Carl", "Carl"], top: [true, true] });
 });
 
+test("the whole book switches to one picture of every tie, which takes the room there is, and back", async (t) => {
+  const seen = await run(t, `
+    await press("readerXray.viewGraph");
+    [...graph().querySelectorAll("button")].find((each) => each.textContent.includes(i18n.t("peopleGraph.viewBook"))).click();
+    await sleep(300);
+    const look = () => [people().length, graph().querySelectorAll("svg line[stroke=transparent]").length, graph().className.includes("760px")];
+    const before = look();
+    await press("peopleGraph.bookTies", graph());
+    const ties = look();
+    await press("peopleGraph.bookBlocks", graph());
+    return { before, ties, after: look() };
+  `);
+  assert.deepEqual(seen, { before: [3, 0, true], ties: [3, 2, false], after: [3, 0, true] });
+});
+
 test("two people: how they are connected, turned around by opening the other one", async (t) => {
   const seen = await run(t, `
     await press("readerXray.viewGraph");
