@@ -80,8 +80,10 @@ sibling `[data-weave-en]` so highlights, underlines, search boxes and hit tests
 cover the visible English.
 
 A sentence translation (`[data-sentence-gloss]`) is a block inside the sentence,
-so a range over it also reports that block's box. `visibleRects` leaves those
-boxes out; otherwise a mark on the sentence underlines the translation too.
+so a range over it also reports that block's box, and a paragraph wholly inside
+the range reports one box around both. Where a range covers a translation,
+`visibleRects` measures the text nodes one by one; otherwise a mark on the
+sentence underlines the translation too.
 
 ## Relocation after a relayout
 

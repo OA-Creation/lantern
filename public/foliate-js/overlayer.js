@@ -79,9 +79,7 @@ const weaveEnForHidden = hidden =>
 // `[data-weave-en]`. Redirect any portion of `range` covering
 // `[data-weave-hidden]` to its sibling `[data-weave-en]` rects, while avoiding
 // duplicates when `range` already spans over `[data-weave-en]`.
-export const visibleRects = range => withoutTranslationLines(range, coveredRects(range))
-
-const coveredRects = range => {
+export const visibleRects = range => {
     if (!range || range.collapsed) return range?.getClientRects?.() ?? []
     const common = elementOf(range.commonAncestorContainer)
     const insideHidden = common?.closest?.(WEAVE_HIDDEN_SELECTOR)
@@ -96,7 +94,8 @@ const coveredRects = range => {
     }
 
     const hiddens = common?.querySelectorAll?.(WEAVE_HIDDEN_SELECTOR)
-    if (!hiddens || hiddens.length === 0) return range.getClientRects()
+    if (!hiddens || hiddens.length === 0)
+        return textRectsAroundTranslations(range, common) ?? range.getClientRects()
 
     // `epubcfi.partsToNode` uses `sum + length >= offset`, so a CFI starting
     // right after a weave wrapper can land at the very end of
@@ -143,20 +142,27 @@ const coveredRects = range => {
 
 // LANTERN: a translation line is an empty block set inside the sentence it
 // translates. A range over that place also reports the block's own box, as wide
-// as the column, and a mark drawn there underlines the translation. Leave those
-// boxes out: the book's text is what the reader marked.
-const withoutTranslationLines = (range, rects) => {
-    if (!range || range.collapsed) return rects
-    const lines = elementOf(range.commonAncestorContainer)
-        ?.querySelectorAll?.(TRANSLATION_LINE_SELECTOR)
-    if (!lines?.length) return rects
-    const boxes = []
-    for (const line of lines)
-        if (rangeIntersects(range, line)) boxes.push(...line.getClientRects())
-    if (!boxes.length) return rects
-    const same = (a, b) => Math.abs(a.left - b.left) < 0.5 && Math.abs(a.top - b.top) < 0.5
-        && Math.abs(a.width - b.width) < 0.5 && Math.abs(a.height - b.height) < 0.5
-    return Array.from(rects).filter(rect => !boxes.some(box => same(rect, box)))
+// as the column, and a paragraph wholly inside the range reports one box with
+// the translation in it. Where the range covers such a line, measure the book's
+// text instead: that is what the reader marked. Null when it covers none.
+const textRectsAroundTranslations = (range, common) => {
+    const lines = common?.querySelectorAll?.(TRANSLATION_LINE_SELECTOR)
+    if (!lines?.length || !Array.from(lines).some(line => rangeIntersects(range, line)))
+        return null
+    const doc = common.ownerDocument
+    const walker = doc.createTreeWalker(common, 4 /* NodeFilter.SHOW_TEXT */)
+    const part = doc.createRange()
+    const rects = []
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!rangeIntersects(range, node)) continue
+        const start = node === range.startContainer ? range.startOffset : 0
+        const end = node === range.endContainer ? range.endOffset : node.data.length
+        if (start >= end) continue
+        part.setStart(node, start)
+        part.setEnd(node, end)
+        rects.push(...Array.from(part.getClientRects()).filter(isVisibleRect))
+    }
+    return rects
 }
 
 const fontBoxHeight = range => {
