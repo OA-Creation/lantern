@@ -2,23 +2,23 @@
 // real height in one frame, and what is below glides from where it was.
 import { animateCompositor, cancelCompositorAnimation, motionDuration, motionEasing, prefersReducedMotion } from "../motion";
 
-interface Place { rect: DOMRect; streaming: boolean; opacity: number }
+interface Place { rect: DOMRect; streaming: boolean; faded: Map<HTMLElement, number> }
 export interface PlacesBefore { places: Map<HTMLElement, Place>; root: DOMRect }
 
 const sections = (root: HTMLElement) =>
   [...root.children].filter((el): el is HTMLElement => el instanceof HTMLElement && el.dataset.part !== undefined);
 const bodyOf = (el: HTMLElement) => el.querySelector<HTMLElement>("[data-part-body]");
+/** A part's heading line, if it has one, and its body. */
+const rowsOf = (el: HTMLElement) => [...el.children].filter((row): row is HTMLElement => row instanceof HTMLElement);
 
 export function measurePlaces(root: HTMLElement): PlacesBefore {
   return {
-    places: new Map(sections(root).map((el) => {
-      const body = bodyOf(el);
-      return [el, {
-        rect: el.getBoundingClientRect(),
-        streaming: el.dataset.partShow === "stream",
-        opacity: body ? Number(getComputedStyle(body).opacity) : 1,
-      }];
-    })),
+    places: new Map(sections(root).map((el) => [el, {
+      rect: el.getBoundingClientRect(),
+      streaming: el.dataset.partShow === "stream",
+      faded: new Map(rowsOf(el).map((row) => [row, Number(getComputedStyle(row).opacity)] as const)
+        .filter(([, opacity]) => opacity < 1)),
+    }])),
     root: root.getBoundingClientRect(),
   };
 }
@@ -35,7 +35,7 @@ export function settlePlaces(root: HTMLElement, { places, root: old }: PlacesBef
   const kept = sections(root).filter((el) => places.has(el));
   for (const el of kept) {
     cancelCompositorAnimation(el);
-    cancelCompositorAnimation(bodyOf(el));
+    rowsOf(el).forEach(cancelCompositorAnimation);
   }
   const scroller = scrollerOf(root);
   const scrolled = Boolean(scroller && scroller.scrollTop > 0);
@@ -46,14 +46,10 @@ export function settlePlaces(root: HTMLElement, { places, root: old }: PlacesBef
   const inView = kept.filter((el) => !scrolled || places.get(el)!.rect.bottom > viewTop);
   const grown = new Set<HTMLElement>();
   for (const el of inView) {
-    const { rect, streaming, opacity } = places.get(el)!;
+    const { rect, streaming } = places.get(el)!;
     const delta = el.getBoundingClientRect().height - rect.height;
     const body = bodyOf(el);
-    // Also one still fading in when another part settles: what is below it
-    // starts its glide again, so its text must go on waiting for the room.
-    if ((delta > 0.5 && !streaming) || opacity < 1) {
-      grown.add(el);
-    }
+    if (delta > 0.5 && !streaming) grown.add(el);
     if (delta < -0.5 && reading && body) {
       // Someone is reading here: leave the gap rather than move the text.
       body.style.minHeight = `${body.getBoundingClientRect().height - delta}px`;
@@ -71,15 +67,26 @@ export function settlePlaces(root: HTMLElement, { places, root: old }: PlacesBef
 
   const timing = { durationMs: motionDuration("base"), easing: motionEasing("in-out-soft") };
   const moves = inView.map((el) => [el, places.get(el)!.rect.top - el.getBoundingClientRect().top] as const);
+  const wait = (row: HTMLElement | null, from: number) =>
+    animateCompositor(row, [{ opacity: from }, { opacity: from, offset: 0.7 }, { opacity: 1 }], { ...timing, easing: "linear" });
   moves.forEach(([el, dy], index) => {
     if (Math.abs(dy) >= 0.5) {
       animateCompositor(el, [{ transform: `translateY(${dy}px)` }, { transform: "none" }], timing);
     }
+    if (index === moves.length - 1) return;
     // What is below still covers the new room: open it first, then fill it.
-    if (grown.has(el) && index < moves.length - 1) {
-      const { opacity } = places.get(el)!;
-      const from = opacity < 1 ? opacity : 0;
-      animateCompositor(bodyOf(el), [{ opacity: from }, { opacity: from, offset: 0.7 }, { opacity: 1 }], { ...timing, easing: "linear" });
-    }
+    const { faded } = places.get(el)!;
+    const body = bodyOf(el);
+    if (grown.has(el) && body && !faded.has(body)) wait(body, 0);
+    // One still waiting when another part settles goes on waiting: what is
+    // below it starts its glide again.
+    faded.forEach((opacity, row) => wait(row, opacity));
   });
+  // A part that was not there before stands where the ones below it still are.
+  const lastDown = moves.filter(([, dy]) => dy <= -0.5).pop()?.[0];
+  if (!lastDown) return;
+  const all = sections(root);
+  for (const el of all.slice(0, all.indexOf(lastDown))) {
+    if (!places.has(el)) rowsOf(el).forEach((row) => wait(row, 0));
+  }
 }

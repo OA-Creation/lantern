@@ -43,7 +43,18 @@ test("a part's text waits for its room when another part settles meanwhile", asy
         settle("b");
         const second = read();
         at(10000);
-        document.body.textContent = JSON.stringify({ first, second, end: read() });
+        const end = read();
+        const before = measurePlaces(root);
+        part("a").insertAdjacentHTML("beforebegin", '<section data-part="n"><h3>n</h3><div data-part-body style="height:200px">n</div></section>');
+        root.insertAdjacentHTML("beforeend", '<section data-part="z"><div data-part-body>z</div></section>');
+        settlePlaces(root, before);
+        const shown = () => ["n", "z"].flatMap((name) => [...part(name).children].map((row) => Number(getComputedStyle(row).opacity)));
+        at(60);
+        const inserted = { covered: part("n").getBoundingClientRect().bottom - part("a").getBoundingClientRect().top, shown: shown() };
+        settle("c");
+        const insertedNext = shown();
+        at(10000);
+        document.body.textContent = JSON.stringify({ first, second, end, inserted, insertedNext, insertedEnd: shown() });
       `,
     },
   });
@@ -63,4 +74,9 @@ test("a part's text waits for its room when another part settles meanwhile", asy
   assert.ok(result.second.covered > 20, "the part below still covers the new room");
   assert.ok(result.second.textShown < 0.1, `text shows under the part below: ${JSON.stringify(result)}`);
   assert.equal(result.end.textShown, 1);
+  // A part put in above others: its heading and text wait too. One added last has nothing over it.
+  assert.ok(result.inserted.covered > 20, JSON.stringify(result));
+  assert.deepEqual(result.inserted.shown, [0, 0, 1]);
+  assert.deepEqual(result.insertedNext, [0, 0, 1]);
+  assert.deepEqual(result.insertedEnd, [1, 1, 1]);
 });
