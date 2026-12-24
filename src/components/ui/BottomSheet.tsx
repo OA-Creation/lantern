@@ -133,6 +133,9 @@ export default function BottomSheet({
   const [present, setPresent] = useState(open);
   const [raised, setRaised] = useState(false);
   const [detent, setDetent] = useState<SheetDetent>(initialDetent);
+  // One of the sheet's own fields has focus, which raises the half stop.
+  // State, not `:has()`: Safari 15 has no such selector.
+  const [typing, setTyping] = useState(false);
   // On coarse pointers, a press that started on the close shield outlives the
   // exit animation until its `click` lands (or a short cap), so a late finger-up
   // cannot fall through to the page underneath.
@@ -196,7 +199,10 @@ export default function BottomSheet({
     const scrimBottom = scrimRect?.bottom ?? window.innerHeight;
     const rect = el.getBoundingClientRect();
     const startHeight = Math.max(0, scrimBottom - rect.top);
-    const half = halfStopHeight(container, typingIn(el));
+    // Read afresh: a focused field taken off the page sends no blur.
+    const typingNow = typingIn(el);
+    setTyping(typingNow);
+    const half = halfStopHeight(container, typingNow);
     dragDetentZoneRef.current = detents ? sheetDetentZone(startHeight, container, half) : null;
     // The tallest the drag can make it, laid out once now; the finger then
     // moves only `translateY` (no layout per frame).
@@ -619,7 +625,7 @@ export default function BottomSheet({
   const heightClass = detents
     ? detent === "full"
       ? "h-[calc(100%-var(--spacing-safe-top)-12px)]"
-      : "h-[55%] has-[:is(input,textarea):focus]:min-h-[min(232px,calc(100%-12px))]"
+      : `h-[55%]${typing ? " min-h-[min(232px,calc(100%-12px))]" : ""}`
     : "max-h-[85vh]";
   const scrimStyle = visible ? { backfaceVisibility: "hidden" as const } : undefined;
   // Entrance, exit, drag, and detent settles all write `transform` directly on
@@ -694,6 +700,8 @@ export default function BottomSheet({
           event.stopPropagation();
           if (coarsePointer) scrimPressStartedInsideRef.current = true;
         }}
+        onFocus={(event) => setTyping(typingIn(event.currentTarget))}
+        onBlur={(event) => setTyping(typingIn(event.currentTarget))}
         style={sheetStyle}
         className={`absolute inset-x-0 bottom-0 flex ${heightClass} flex-col rounded-t-[20px] ${
           surfaceKind === "solid" ? "bg-bg-surface shadow-context" : "sheet-frosted"
