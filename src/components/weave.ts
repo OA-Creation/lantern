@@ -1078,6 +1078,7 @@ export function installWeave(doc: Document, items: VisibleWeave[], options: Weav
   const plan = items.length === 0 ? { placements: [], anchors: [] } : planWeave(index.text, items, {
     breaks: blockBreaks(index),
     percent: options.percent,
+    percentExplicit: options.percentExplicit,
     mode: options.mode,
     style: options.style,
     canPlace: (start, end) => {
