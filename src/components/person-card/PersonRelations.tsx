@@ -57,6 +57,7 @@ function Row({ row, personId, textAbout, link, busyKey, onJump }: PersonRelation
     return !saved.tieWord || word.toLowerCase().includes(saved.tieWord.toLowerCase()) ? word : `${word} · ${saved.tieWord}`;
   };
   const { person, ties } = row;
+  const quoteHint = t(open ? "readerXray.hideQuote" : "readerXray.showQuote", { name: person.name });
   return (
     <li className="border-t border-border-light first:border-t-0">
       <div className="flex h-[52px] items-center gap-1">
@@ -65,7 +66,7 @@ function Row({ row, personId, textAbout, link, busyKey, onJump }: PersonRelation
             {link(person.name, "min-w-0 truncate font-semibold")}
             <span className="min-w-0 truncate text-caption text-text-secondary">{inWords(ties[0])}</span>
           </div>
-          <SelectablePress className="block w-full truncate text-caption leading-5 text-text-muted" onPress={() => setOpen(!open)}>
+          <SelectablePress hint={quoteHint} className="block w-full truncate text-caption leading-5 text-text-muted hover:text-text-primary" onPress={() => setOpen(!open)}>
             <span data-ai-surface="book">{ties[0].saved.quote}</span>
           </SelectablePress>
         </div>
@@ -73,6 +74,7 @@ function Row({ row, personId, textAbout, link, busyKey, onJump }: PersonRelation
           type="button"
           aria-expanded={open}
           aria-controls={detailId}
+          title={quoteHint}
           aria-label={t("readerXray.showQuote", { name: person.name })}
           className="tap-44 grid size-7 shrink-0 cursor-pointer place-items-center rounded-full text-text-muted hover:bg-bg-input hover:text-text-primary"
           onClick={() => setOpen(!open)}

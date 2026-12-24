@@ -11,7 +11,7 @@ import { assertSafeTestDataDir } from "../scripts/lib/test-data-guard.mjs";
 import { buildHeadlessChromeArgs, findHeadlessChromium } from "./headless-chrome-helper.ts";
 
 /** Runs `script` against the person card with the graph beside it, put together as the reader does. */
-async function run(t: { after: (fn: () => void) => void }, script: string) {
+async function run(t: { after: (fn: () => void) => void }, script: string, flags: string[] = []) {
   const dir = mkdtempSync(join(tmpdir(), "lantern-people-graph-"));
   assertSafeTestDataDir(dir);
   t.after(() => rmSync(dir, { recursive: true }));
@@ -106,7 +106,7 @@ async function run(t: { after: (fn: () => void) => void }, script: string) {
     .filter((arg) => !arg.startsWith("--remote-debugging-port") && arg !== "about:blank");
   const output = spawnSync(
     findHeadlessChromium(),
-    [...args, "--window-size=1200,900", "--virtual-time-budget=15000", "--dump-dom", pathToFileURL(page).href],
+    [...args, ...flags, "--window-size=1200,900", "--virtual-time-budget=15000", "--dump-dom", pathToFileURL(page).href],
     { encoding: "utf8", timeout: 30000 },
   );
   assert.equal(output.status, 0, output.stderr);
@@ -129,6 +129,22 @@ test("the graph follows its own picks into the card, and every press starts from
     return { first, picked, again: [centre(), card()] };
   `);
   assert.deepEqual(seen, { first: "Ann", picked: ["Bob", "Bob"], again: ["Ann", "Ann"] });
+});
+
+test("in the whole book too, opening somebody's card moves them to the middle", async (t) => {
+  // Reduced motion: virtual time doesn't run the clock of the flight there.
+  const seen = await run(t, `
+    await press("readerXray.viewGraph");
+    [...graph().querySelectorAll("[role=radio], button")].find((each) => each.textContent.includes(i18n.t("peopleGraph.viewBook"))).click();
+    await sleep(500);
+    graph().querySelector('[data-person="Carl"]').click();
+    await sleep(500);
+    const chosen = centre();
+    await press("peopleGraph.details", graph());
+    const at = graph().querySelector('[data-person="Carl"]').style.transform.match(/[\\d.]+/g).slice(0, 2).map(Math.round);
+    return { chosen, then: [centre(), card()], at };
+  `, ["--force-prefers-reduced-motion"]);
+  assert.deepEqual(seen, { chosen: "Ann", then: ["Carl", "Carl"], at: [350, 300] });
 });
 
 test("the graph leaves with the card, and when unread chapters are kept back again", async (t) => {
