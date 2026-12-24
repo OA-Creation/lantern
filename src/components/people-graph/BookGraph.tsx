@@ -41,6 +41,8 @@ interface BookGraphProps {
   relations: readonly GraphRelation[];
   onOpenPerson: (id: string) => void;
   onCentre: (id: string) => void;
+  /** How somebody is connected to the current person. */
+  onPath: (id: string) => void;
   onOpenRelation: (id: string) => void;
 }
 
@@ -52,7 +54,7 @@ const at = ({ x, y }: Spot) => `translate(${x}px, ${y}px) translate(-50%, -50%)`
  * in moves people apart, which makes room for more names and then for the words
  * on the lines. A tap selects, as around one person, and moves nothing.
  */
-export function BookGraph({ currentId, people, relations, onOpenPerson, onCentre, onOpenRelation }: BookGraphProps) {
+export function BookGraph({ currentId, people, relations, onOpenPerson, onCentre, onPath, onOpenRelation }: BookGraphProps) {
   const { t } = useTranslation();
   const { words } = useRelationWords();
   const hintId = useId();
@@ -332,6 +334,8 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onCentre
               onOpenRelation={onOpenRelation}
               onOpenPerson={onOpenPerson}
               onCentre={onCentre}
+              centreName={current?.person.name}
+              onPath={current && selectedId !== currentId ? onPath : undefined}
             />
           ) : null}
         </div>

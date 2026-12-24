@@ -6,7 +6,7 @@ import { DASH } from "./graph-constants";
 import { useRelationWords } from "./relation-words";
 
 /** The floating card beside a selected person, inside a panel marked `data-graph-stage`. */
-export function PersonCard({ person, style, centreName, relation, relationWord, others = [], onOpenRelation, onOpenPerson, onCentre }: {
+export function PersonCard({ person, style, centreName, relation, relationWord, others = [], onOpenRelation, onOpenPerson, onCentre, onPath }: {
   person: GraphPerson;
   style: CSSProperties;
   centreName?: string;
@@ -18,6 +18,8 @@ export function PersonCard({ person, style, centreName, relation, relationWord, 
   onOpenRelation: (id: string) => void;
   onOpenPerson: (id: string) => void;
   onCentre?: (id: string) => void;
+  /** How this person is connected to `centreName`. */
+  onPath?: (id: string) => void;
 }) {
   const { t } = useTranslation();
   const { source } = useRelationWords();
@@ -43,6 +45,11 @@ export function PersonCard({ person, style, centreName, relation, relationWord, 
             <span className="ml-2 text-text-muted">{word}</span>
           </button>
         ))}
+        {onPath ? (
+          <button type="button" className="mt-1 block text-left text-caption text-accent-text hover:underline" onClick={() => onPath(person.id)}>
+            {t("peopleGraph.pathTo", { name: centreName })}
+          </button>
+        ) : null}
       </div>
       <div className="mt-3 flex shrink-0 flex-wrap gap-2">
         <Button size="sm" onClick={() => onOpenPerson(person.id)}>{t("peopleGraph.details")}</Button>

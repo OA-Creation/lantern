@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
-import { X } from "../icons.ts";
+import { ArrowLeft, X } from "../icons.ts";
 import { Presence } from "../presence";
 import BottomSheet from "../ui/BottomSheet";
 import Button from "../ui/Button";
@@ -10,9 +10,10 @@ import Spinner from "../ui/Spinner";
 import { useKeyLayer } from "../use-key-layer";
 import { BookGraph } from "./BookGraph";
 import { PeopleGraph } from "./PeopleGraph";
+import { PeoplePath } from "./PeoplePath";
 import { useRelationWords } from "./relation-words";
 import { personNow, toGraph, type SavedPeopleRelations, type SavedRelation } from "./saved-relations";
-import { stepTo, trailNow } from "./trail";
+import { stepTo, trailNow, wayNow, type Way } from "./trail";
 
 interface PeopleGraphPanelProps {
   open: boolean;
@@ -76,6 +77,8 @@ function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: Peopl
   const { source } = useRelationWords();
   const [view, setView] = useState<View>("near");
   const [trail, setTrail] = useState<string[]>([personId]);
+  /** The way between two people, while that is shown instead of a graph. */
+  const [way, setWay] = useState<Way | null>(null);
   const [relationId, setRelationId] = useState<string | null>(null);
   const [lastPerson, setLastPerson] = useState(personId);
   const graph = useMemo(() => saved && toGraph(t, saved), [saved, t]);
@@ -84,6 +87,7 @@ function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: Peopl
   const path = saved ? trailNow(known, trail) : trail;
   const goTo = (id: string) => {
     setRelationId(null);
+    setWay(null);
     setTrail(stepTo(path, id));
   };
   // The card turned to somebody else, from here or by itself. A new id for the same person is no turn.
@@ -98,6 +102,12 @@ function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: Peopl
   }
 
   const centre = personNow(known, path.at(-1) ?? personId);
+  const shownWay = way && centre ? wayNow(known, way, centre.id) : null;
+  // One of the two is gone, or they are one person now: the way does not come back by itself.
+  if (way && !shownWay) {
+    setWay(null);
+    setRelationId(null);
+  }
   if (!centre) {
     return <p className="grid min-h-0 flex-1 place-items-center px-6 text-center text-callout text-text-muted">{t("peopleGraph.alone")}</p>;
   }
@@ -105,6 +115,15 @@ function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: Peopl
   const people = tied ? graph.people : [...graph.people, { id: centre.id, name: centre.name }];
   const chosen = saved.relations.find(({ id }) => id === relationId);
   const chosenSource = graph.relations.find(({ id }) => id === relationId);
+
+  const openPerson = (id: string) => {
+    goTo(id);
+    onOpenPerson(id);
+  };
+  const leavePath = () => {
+    setRelationId(null);
+    setWay(null);
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -118,6 +137,7 @@ function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: Peopl
           value={view}
           onChange={(next) => {
             setRelationId(null);
+            setWay(null);
             setView(next);
           }}
         />
@@ -127,17 +147,29 @@ function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: Peopl
         <p role="status" className="shrink-0 px-4 pb-2 text-center text-caption text-text-muted">{t("peopleGraph.unread")}</p>
       ) : null}
       {/* A drag moves the sheet of people, and must not pull the panel down with it. */}
-      <div className="min-h-0 flex-1" data-sheet-no-drag={view === "all" ? "" : undefined}>
-        {view === "near" ? (
+      <div className="min-h-0 flex-1" data-sheet-no-drag={view === "all" && !shownWay ? "" : undefined}>
+        {shownWay ? (
+          <div className="mx-auto h-full max-w-sm overflow-y-auto">
+            <button type="button" className="flex items-center gap-1 px-4 pt-1 text-caption text-accent-text hover:underline" onClick={leavePath}>
+              <ArrowLeft size={14} />
+              {t("common.back")}
+            </button>
+            <PeoplePath
+              fromId={shownWay.from}
+              toId={shownWay.to}
+              people={people}
+              relations={graph.relations}
+              onOpenPerson={openPerson}
+              onOpenRelation={setRelationId}
+            />
+          </div>
+        ) : view === "near" ? (
           <PeopleGraph
             centreId={centre.id}
             previousCentreId={path.at(-2)}
             people={people}
             relations={graph.relations}
-            onOpenPerson={(id) => {
-              goTo(id);
-              onOpenPerson(id);
-            }}
+            onOpenPerson={openPerson}
             onCentre={goTo}
             onOpenRelation={setRelationId}
           />
@@ -146,13 +178,14 @@ function Graphs({ personId, saved, onOpenPerson, onShowSentence, corner }: Peopl
             currentId={tied ? centre.id : undefined}
             people={graph.people}
             relations={graph.relations}
-            onOpenPerson={(id) => {
-              goTo(id);
-              onOpenPerson(id);
-            }}
+            onOpenPerson={openPerson}
             onCentre={(id) => {
               goTo(id);
               setView("near");
+            }}
+            onPath={(id) => {
+              setRelationId(null);
+              setWay({ from: centre.id, to: id });
             }}
             onOpenRelation={setRelationId}
           />

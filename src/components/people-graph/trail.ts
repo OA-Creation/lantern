@@ -14,3 +14,15 @@ export function stepTo(trail: readonly string[], id: string): string[] {
   if (trail.at(-1) === id) return [...trail];
   return trail.at(-2) === id ? trail.slice(0, -1) : [...trail, id];
 }
+
+/** Two people whose connection the reader asked for. */
+export interface Way {
+  from: string;
+  to: string;
+}
+
+/** The same two by their ids now; null once they are one person, one is gone, or somebody else is in the middle. */
+export function wayNow(people: readonly SavedPerson[], way: Way, centreId: string): Way | null {
+  const [from, to] = [personNow(people, way.from)?.id, personNow(people, way.to)?.id];
+  return from !== undefined && to !== undefined && from !== to && from === centreId ? { from, to } : null;
+}
