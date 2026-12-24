@@ -7,6 +7,7 @@ const scratchRanges = new WeakMap()
 const WEAVE_SELECTOR = '[data-weave]'
 const WEAVE_HIDDEN_SELECTOR = '[data-weave-hidden]'
 const WEAVE_EN_SELECTOR = '[data-weave-en]'
+const TRANSLATION_LINE_SELECTOR = '[data-sentence-gloss]'
 
 const isVisibleRect = rect => Boolean(rect && rect.width > 0 && rect.height > 0)
 
@@ -78,7 +79,9 @@ const weaveEnForHidden = hidden =>
 // `[data-weave-en]`. Redirect any portion of `range` covering
 // `[data-weave-hidden]` to its sibling `[data-weave-en]` rects, while avoiding
 // duplicates when `range` already spans over `[data-weave-en]`.
-export const visibleRects = range => {
+export const visibleRects = range => withoutTranslationLines(range, coveredRects(range))
+
+const coveredRects = range => {
     if (!range || range.collapsed) return range?.getClientRects?.() ?? []
     const common = elementOf(range.commonAncestorContainer)
     const insideHidden = common?.closest?.(WEAVE_HIDDEN_SELECTOR)
@@ -136,6 +139,24 @@ export const visibleRects = range => {
     }
     if (before.length === 0 && after.length === 0) return base
     return [...before, ...base, ...after]
+}
+
+// LANTERN: a translation line is an empty block set inside the sentence it
+// translates. A range over that place also reports the block's own box, as wide
+// as the column, and a mark drawn there underlines the translation. Leave those
+// boxes out: the book's text is what the reader marked.
+const withoutTranslationLines = (range, rects) => {
+    if (!range || range.collapsed) return rects
+    const lines = elementOf(range.commonAncestorContainer)
+        ?.querySelectorAll?.(TRANSLATION_LINE_SELECTOR)
+    if (!lines?.length) return rects
+    const boxes = []
+    for (const line of lines)
+        if (rangeIntersects(range, line)) boxes.push(...line.getClientRects())
+    if (!boxes.length) return rects
+    const same = (a, b) => Math.abs(a.left - b.left) < 0.5 && Math.abs(a.top - b.top) < 0.5
+        && Math.abs(a.width - b.width) < 0.5 && Math.abs(a.height - b.height) < 0.5
+    return Array.from(rects).filter(rect => !boxes.some(box => same(rect, box)))
 }
 
 const fontBoxHeight = range => {

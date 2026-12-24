@@ -79,6 +79,10 @@ adds a sibling `[data-weave-en][data-cfi-ignore]` with real English text:
 sibling `[data-weave-en]` so highlights, underlines, search boxes and hit tests
 cover the visible English.
 
+A sentence translation (`[data-sentence-gloss]`) is a block inside the sentence,
+so a range over it also reports that block's box. `visibleRects` leaves those
+boxes out; otherwise a mark on the sentence underlines the translation too.
+
 ## Relocation after a relayout
 
 A relayout of the open section (a font, a gloss) makes the paginator scroll
