@@ -58,19 +58,31 @@ test("the released app keeps its plain name in every checked-in file", () => {
 });
 
 test("every release workflow refuses a test build", () => {
-  const count = (file: string) => read(file).split("scripts/check-release-name.sh ").length - 1;
+  const count = (file: string) => read(file).split("scripts/check-release-app.sh ").length - 1;
   assert.equal(count(".github/workflows/release.yml"), 2, "macOS and Windows");
   assert.equal(count(".github/workflows/android-build.yml"), 1);
   assert.equal(count(".github/workflows/ios-testflight.yml"), 2, "unsigned check and upload");
 });
 
-test("check-release-name.sh passes a release and fails a test build or an unmarked file", { skip: process.platform === "win32" }, () => {
+test("nothing installs an update without the one guarded check", () => {
+  const files = readdirSync(path.join(root, "src-tauri/src"), { recursive: true, encoding: "utf8" })
+    .filter((file) => file.endsWith(".rs"))
+    .map((file) => ({ file: file.replaceAll("\\", "/"), text: read(`src-tauri/src/${file}`) }));
+  // Only an `Update` from the plugin can install, and only `fetch_update` gets one.
+  const uses = files.filter(({ text }) => /\.updater\(\)/.test(text));
+  assert.deepEqual(uses.map(({ file }) => file), ["platform/update/desktop.rs"]);
+  assert.equal(uses[0].text.split(".updater()").length, 2);
+  assert.match(uses[0].text, /async fn fetch_update\([^{]*\{\s*if super::test_build\(\)\.is_some\(\) \{\s*return Ok\(None\);\s*\}\s*let updater = app\s*\.updater\(\)/);
+  assert.match(uses[0].text, /pub async fn install\([^{]*\{\s*let dir = stage_dir\(app\)\?;\s*let update = fetch_update\(app\)/);
+});
+
+test("check-release-app.sh passes a release and fails a test build or an unmarked file", { skip: process.platform === "win32" }, () => {
   const dir = mkdtempSync(path.join(tmpdir(), "lantern-release-name-"));
   try {
     const run = (content: string) => {
       const file = path.join(dir, "app");
       writeFileSync(file, content);
-      return spawnSync("bash", [path.join(root, "scripts/check-release-name.sh"), file]).status;
+      return spawnSync("bash", [path.join(root, "scripts/check-release-app.sh"), file]).status;
     };
     assert.equal(run("\0\0lantern-build-name:release\0"), 0);
     assert.equal(run("\0\0lantern-build-name:测试版 4.3.0 (2154)\0"), 1);

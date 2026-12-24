@@ -63,9 +63,13 @@ build (in a shallow clone it is the short commit hash).
   copies and the build directory, for good rather than into the Trash. Delete only what is named
   测试版 or what you know you built; ask about anything else. A new build removes the earlier test
   bundles in its own target directory.
-- **Releases:** `scripts/check-release-name.sh` and the bundle-name checks in `release.yml`,
-  `android-build.yml` and `ios-testflight.yml` fail a release that is a test build. A draft from a
-  `release.yml` rehearsal is a release build under another tag and keeps the plain name.
+- **Releases:** `scripts/check-release-app.sh`, called by `release.yml`, `android-build.yml` and
+  `ios-testflight.yml`, fails a release that is a test build. `release-app-check.yml` proves that on
+  real Mac, Windows and iPhone Simulator builds, publishing nothing; it runs when these scripts
+  change, or by hand.
+- **A draft from a `release.yml` rehearsal keeps the plain name**, because it is a release build under
+  another tag. Never hand one to maple as a test build and never open one on maple's own account: it
+  opens the real library, and nothing in its name tells it apart.
 - A local Android test build has the name in About and the updater off, but the launcher still says
   Lantern.
 

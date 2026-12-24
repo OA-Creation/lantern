@@ -9,7 +9,7 @@
 // is compiled into the app (src-tauri/build.rs, platform/update/mod.rs): it turns
 // the updater off and puts the name in Settings → About. Runs on GitHub Actions
 // and builds with LANTERN_BUILD_CHANNEL=stable go through untouched, and
-// scripts/check-release-name.sh fails a release that carries a test name.
+// scripts/check-release-app.sh fails a release that carries a test name.
 //
 // `npx tauri build` skips this file, so `beforeBuildCommand` and
 // `beforeBundleCommand` run `node scripts/tauri.mjs check-name`, which stops an unnamed build.

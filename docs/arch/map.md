@@ -344,6 +344,7 @@ Generated from `.github/workflows/`. Which ones gate a merge and which run in ba
 | Queue janitor | `queue-janitor.yml` | schedule, after another workflow, manual |
 | Merge queue | `queue.yml` | PR |
 | Reader marks gate | `reader-marks-gate.yml` | PR (some paths), push to main (some paths), called by others, manual |
+| Release app check | `release-app-check.yml` | PR (some paths), manual |
 | Release candidate | `release-candidate.yml` | manual |
 | Release (one click) | `release-tag.yml` | manual |
 | Release | `release.yml` | tag push, manual |

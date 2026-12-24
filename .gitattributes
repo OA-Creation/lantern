@@ -8,5 +8,5 @@ tests/fixtures/reader-compat/*.pdf binary
 src-tauri/tests/fixtures/sync-compat/** -text
 
 # Windows checks out text with CRLF, which bash cannot run; release.yml runs
-# scripts/check-release-name.sh there.
+# scripts/check-release-app.sh there.
 *.sh text eol=lf

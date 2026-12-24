@@ -56,7 +56,7 @@ impl UpdateStatus {
 /// build never updates itself: the update would put the released app inside a
 /// bundle still called a test build.
 ///
-/// `scripts/check-release-name.sh` looks for this text in a finished binary;
+/// `scripts/check-release-app.sh` looks for this text in a finished binary;
 /// `black_box` keeps the compiler from folding it away.
 pub fn test_build() -> Option<&'static str> {
     named(std::hint::black_box(concat!(
