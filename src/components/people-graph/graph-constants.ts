@@ -1,4 +1,4 @@
-import type { RelationKind } from "./ego-layout";
+import type { GraphRelation, RelationKind } from "./ego-layout";
 import type { PersonGroup } from "./groups";
 
 export const DASH: Record<RelationKind, string | undefined> = { stated: undefined, said: "7 5", inferred: "0.1 5" };
@@ -21,4 +21,20 @@ export function nameClass({ group, centre, selected, faded }: { group?: PersonGr
   const ground = centre ? "bg-accent-bg border-transparent" : group ? GROUP_CLASS[group].name : "bg-bg-surface border-border";
   const text = centre || (selected && !group) ? "text-accent-text" : faded ? group ? "text-text-secondary" : "text-text-muted" : "text-text-primary";
   return `rounded-menu border ${ground} ${text} ${selected ? "ring-2 ring-accent-text" : centre ? "" : "hover:border-accent-text"}`;
+}
+
+/** What a line stands for where every tie is drawn, in the order of the key. */
+export const TIE_GROUPS = ["kin", "partner", "friend", "foe"] as const;
+export type TieGroup = (typeof TIE_GROUPS)[number];
+export const TIE_CLASS: Record<TieGroup, string> = {
+  kin: "stroke-text-muted [stroke-opacity:0.55]",
+  partner: "stroke-group-partner-edge",
+  friend: "stroke-group-friend-edge",
+  foe: "stroke-group-foe-edge",
+};
+
+export function tieGroup({ type = "" }: GraphRelation): TieGroup {
+  if (["parent", "grandparent", "sibling", "relative"].includes(type)) return "kin";
+  if (type === "spouse" || type === "love") return "partner";
+  return type === "enemy" ? "foe" : "friend";
 }

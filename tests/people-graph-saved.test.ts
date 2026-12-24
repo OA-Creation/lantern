@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { personNow, tieWords, toGraph, type SavedRelation } from "../src/components/people-graph/saved-relations.ts";
+import { personNow, tieWords, wordOnLine, toGraph, type SavedRelation } from "../src/components/people-graph/saved-relations.ts";
 import { layoutAround } from "../src/components/people-graph/ego-layout.ts";
 import en from "../src/i18n/en.json" with { type: "json" };
 
@@ -44,6 +44,15 @@ test("what the story took back is not drawn, and nobody stands there without a l
     ["2", "Enemy", "inferred"],
     ["1", "Once · Friend", "stated"],
   ]);
+});
+
+test("a line has one word for both of its people, which says when the tie is over", () => {
+  const { relations } = toGraph(t, {
+    people: ["A", "B", "C"].map((id) => person(id)),
+    relations: [tie("1", "A", "teacher", "B"), tie("2", "A", "parent", "C", change("ended")), tie("3", "B", "friend", "C")],
+  });
+  assert.deepEqual(new Map(relations.map((relation) => [relation.id, wordOnLine(t, relation)])),
+    new Map([["1", "Teacher–pupil"], ["3", "Friend"], ["2", "Once · Parent–child"]]));
 });
 
 test("the line between two people is the tie that holds now, not the one that is over", () => {

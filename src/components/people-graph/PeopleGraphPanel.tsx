@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import { X } from "../icons.ts";
@@ -41,6 +41,7 @@ export function PeopleGraphPanel(props: PeopleGraphPanelProps) {
   const { t } = useTranslation();
   const narrow = useIsNarrow();
   const { open, onClose } = props;
+  const [wide, setWide] = useState(false);
   useKeyLayer(open && !narrow, { onEscape: onClose });
   const close = (
     <button
@@ -63,22 +64,29 @@ export function PeopleGraphPanel(props: PeopleGraphPanelProps) {
     <Presence open={open}>
       <section
         aria-label={t("peopleGraph.title")}
-        className="motion-float surface-menu pointer-events-auto absolute inset-y-4 right-4 z-30 flex w-[min(760px,calc(100%_-_32px))] flex-col overflow-hidden"
+        className={`motion-float surface-menu pointer-events-auto absolute inset-y-4 right-4 z-30 flex flex-col overflow-hidden ${wide ? "w-[calc(100%_-_32px)]" : "w-[min(760px,calc(100%_-_32px))]"}`}
       >
         <div className="flex h-[45px] shrink-0 items-center justify-between pl-4 pr-3">
           <h2 className="text-callout font-semibold text-text-primary">{t("peopleGraph.title")}</h2>
           {close}
         </div>
-        <Graphs {...props} />
+        <Graphs {...props} onWide={setWide} />
       </section>
     </Presence>
   );
 }
 
-function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }: PeopleGraphPanelProps & { corner?: ReactNode }) {
+function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner, onWide }: PeopleGraphPanelProps & { corner?: ReactNode; onWide?: (wide: boolean) => void }) {
   const { t } = useTranslation();
   const { source, words } = useRelationWords();
   const [view, setView] = useState<View>("near");
+  /** 「全部关系」, which takes all the room there is. */
+  const [allTies, setAllTies] = useState(false);
+  const wide = view === "all" && allTies;
+  useEffect(() => {
+    onWide?.(wide);
+    return () => onWide?.(false);
+  }, [onWide, wide]);
   const [trail, setTrail] = useState<string[]>(focus ? [focus.personId] : []);
   /** Whose connection to the person in the middle is shown under 「关系路径」. */
   const [otherId, setOtherId] = useState<string | null>(null);
@@ -90,6 +98,12 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
 
   const known = saved?.people ?? [];
   const path = saved ? trailNow(known, trail) : trail;
+  const centre = saved ? personNow(known, path[path.length - 1] ?? "") : undefined;
+  // The same list as long as nothing changed: the picture of every tie is laid out anew for a new one.
+  const people = useMemo(() => {
+    const tied = graph?.people ?? [];
+    return !centre || tied.some(({ id }) => id === centre.id) ? tied : [...tied, { id: centre.id, name: centre.name }];
+  }, [graph, centre]);
   const goTo = (id: string) => {
     setRelationId(null);
     // Opening the other of the two turns the question around.
@@ -115,12 +129,9 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
     return <div className="grid min-h-0 flex-1 place-items-center"><Spinner /></div>;
   }
 
-  const centre = personNow(known, path[path.length - 1] ?? "");
   if (!centre) {
     return <p className="grid min-h-0 flex-1 place-items-center px-6 text-center text-callout text-text-muted">{t("peopleGraph.alone")}</p>;
   }
-  const tied = graph.people.some(({ id }) => id === centre.id);
-  const people = tied ? graph.people : [...graph.people, { id: centre.id, name: centre.name }];
   const chosen = saved.relations.find(({ id }) => id === relationId);
   const chosenSource = graph.relations.find(({ id }) => id === relationId);
 
@@ -207,6 +218,11 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
               setView("path");
             }}
             onOpenRelation={setRelationId}
+            allTies={allTies}
+            onAllTies={(next) => {
+              setRelationId(null);
+              setAllTies(next);
+            }}
           />
         )}
       </div>

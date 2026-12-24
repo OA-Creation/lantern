@@ -47,6 +47,16 @@ interface Placed {
   columns: number;
 }
 
+/** The first relation of each two people who are both known. */
+export function onePerPair(relations: readonly GraphRelation[], known: ReadonlySet<string>): GraphRelation[] {
+  const pairs = new Map<string, GraphRelation>();
+  for (const relation of relations) {
+    const key = [relation.a, relation.b].sort().join("\u0000");
+    if (relation.a !== relation.b && known.has(relation.a) && known.has(relation.b) && !pairs.has(key)) pairs.set(key, relation);
+  }
+  return [...pairs.values()];
+}
+
 const rowsOf = ({ ids, columns }: Placed) => Math.ceil(ids.length / columns);
 
 /**
@@ -63,13 +73,10 @@ export function layoutBook(
   size: GraphSize,
 ): BookLayout {
   const known = new Set(people.map(({ id }) => id));
-  const pairs = new Map<string, GraphRelation>();
+  const pairs = onePerPair(relations, known);
   const ties = new Map<string, number>();
   const own = new Set<string>();
-  for (const relation of relations) {
-    const key = [relation.a, relation.b].sort().join("\u0000");
-    if (relation.a === relation.b || !known.has(relation.a) || !known.has(relation.b) || pairs.has(key)) continue;
-    pairs.set(key, relation);
+  for (const relation of pairs) {
     for (const id of [relation.a, relation.b]) ties.set(id, (ties.get(id) ?? 0) + 1);
     if (relation.a === currentId || relation.b === currentId) own.add(otherEnd(relation, currentId));
   }
@@ -129,7 +136,7 @@ export function layoutBook(
     }
     y += names + TITLE + BELOW;
   }
-  return { spots, blocks, relations: [...pairs.values()], sheet: best.sheet };
+  return { spots, blocks, relations: pairs, sheet: best.sheet };
 }
 
 function wholeZoom(sheet: GraphSize, size: GraphSize): number {
@@ -154,7 +161,8 @@ export function openingCamera(book: BookLayout, size: GraphSize, currentId: stri
   const fromTop = centre.y + PILL_HEIGHT <= top + half;
   // As near to the person as it gets without empty paper under the last block.
   const y = fromTop ? top : Math.min(centre.y, -top);
-  return { x: 0, y: sheet.height <= 2 * half ? 0 : y, zoom };
+  const spare = Math.max(0, (sheet.width - (size.width - 2 * EDGE) / zoom) / 2);
+  return { x: Math.max(-spare, Math.min(spare, centre.x)), y: sheet.height <= 2 * half ? 0 : y, zoom };
 }
 
 export function onScreen(spot: Spot, camera: Camera, size: GraphSize): Spot {
