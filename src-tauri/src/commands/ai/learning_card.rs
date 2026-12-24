@@ -93,6 +93,11 @@ pub struct LearningCardResponse {
     /// `parse_learning_card_response`).
     #[serde(default = "complete_by_default")]
     pub complete: bool,
+    /// The requested modules an incomplete card lost, so only those are asked
+    /// for again. A module the model left out on purpose is not among them.
+    /// Every requested module when what was lost cannot be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<LearningCardProvenance>,
 }
@@ -121,6 +126,8 @@ pub(super) struct LearningCardRequestShape {
     example_count: u64,
     key_term_count: u64,
     default_density: String,
+    /// The card has other modules, asked for in requests of their own.
+    part_of_card: bool,
 }
 
 impl LearningCardRequestShape {
@@ -230,6 +237,7 @@ fn default_learning_request(kind: &str) -> AppResult<LearningCardRequestShape> {
         example_count: 1,
         key_term_count: 3,
         default_density: "standard".to_string(),
+        part_of_card: false,
     })
 }
 
@@ -346,6 +354,7 @@ fn learning_request_from_config(kind: &str, raw: &str) -> AppResult<LearningCard
         example_count: bounded_integer(card.get("exampleCount"), 1, 0, 3),
         key_term_count: bounded_integer(card.get("keyTermCount"), 3, 1, 8),
         default_density,
+        part_of_card: false,
     })
 }
 
@@ -623,19 +632,24 @@ fn value_end(text: &str, start: usize) -> Option<usize> {
 }
 
 /// One module as the answer wrote it.
-struct ScannedModule {
+struct ScannedModule<'a> {
     id: String,
+    /// Its value, word for word.
+    written: &'a str,
     /// `None` when the value is not valid JSON, or the answer stopped in it.
     value: Option<serde_json::Value>,
 }
 
 /// The modules of a card answer, in the order they were written.
-struct ScannedCard {
-    modules: Vec<ScannedModule>,
+struct ScannedCard<'a> {
+    modules: Vec<ScannedModule<'a>>,
     /// The `modules` object closed, so nothing the model meant to write in it
     /// is missing. False when the answer stopped before that, or wrote
     /// something other than a module where a module belongs and lost the thread.
     closed: bool,
+    /// Not closed, but only because the text ended there: nothing was written
+    /// after the last module.
+    ran_out: bool,
 }
 
 /// Just inside the first `"modules": {` in the answer.
@@ -723,16 +737,20 @@ fn mended_json(written: &str) -> String {
 /// a missing or trailing comma, a forgotten closing brace — costs nothing.
 ///
 /// `None` when the answer has no `"modules": {` at all.
-fn scan_card_modules(text: &str) -> Option<ScannedCard> {
+fn scan_card_modules(text: &str) -> Option<ScannedCard<'_>> {
     let bytes = text.as_bytes();
     let mut at = modules_object_start(text)?;
     let mut modules = Vec::new();
+    let mut ran_out = false;
     let closed = loop {
         at = skip_gap(text, at, true);
         match bytes.get(at) {
             Some(b'"') => {}
             Some(b'}') => break true,
-            _ => break false,
+            other => {
+                ran_out = other.is_none();
+                break false;
+            }
         }
         let Some(key_end) = string_end(text, at) else {
             break false;
@@ -746,19 +764,28 @@ fn scan_card_modules(text: &str) -> Option<ScannedCard> {
         }
         let start = skip_gap(text, colon + 1, false);
         let Some(end) = value_end(text, start) else {
-            modules.push(ScannedModule { id, value: None });
+            modules.push(ScannedModule {
+                id,
+                written: &text[start..],
+                value: None,
+            });
             break false;
         };
         let written = &text[start..end];
         modules.push(ScannedModule {
             id,
+            written,
             value: serde_json::from_str(written)
                 .or_else(|_| serde_json::from_str(&mended_json(written)))
                 .ok(),
         });
         at = end;
     };
-    Some(ScannedCard { modules, closed })
+    Some(ScannedCard {
+        modules,
+        closed,
+        ran_out,
+    })
 }
 
 fn text_field(value: Option<&serde_json::Value>) -> Option<String> {
@@ -892,14 +919,43 @@ fn is_blank(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Another requested module written inside this one's object. The card shows
-/// neither as that module, so its words never reach the reader.
-fn nests_a_module(value: &serde_json::Value, requested: &BTreeSet<&str>) -> bool {
-    value.as_object().is_some_and(|fields| {
-        fields
-            .iter()
-            .any(|(key, nested)| requested.contains(key.as_str()) && !is_blank(nested))
-    })
+/// Other requested modules written inside this one, however deep. The card
+/// shows none of them as that module, so their words never reach the reader.
+fn nested_modules(value: &serde_json::Value, requested: &BTreeSet<&str>) -> Vec<String> {
+    let mut found = Vec::new();
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, nested) in fields {
+                if requested.contains(key.as_str()) && !is_blank(nested) {
+                    found.push(key.clone());
+                }
+                found.extend(nested_modules(nested, requested));
+            }
+        }
+        serde_json::Value::Array(entries) => {
+            for entry in entries {
+                found.extend(nested_modules(entry, requested));
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
+/// Whether an answer without a single module is a whole card that says so,
+/// rather than one with its content written somewhere else.
+fn is_empty_card(raw: &str) -> bool {
+    const ENVELOPE: [&str; 3] = ["version", "kind", "sourceText"];
+    let card = strip_single_json_fence(raw);
+    // Of a key written twice the parser keeps only the last.
+    card.matches("\"modules\"").count() == 1
+        && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(card).is_ok_and(
+            |fields| {
+                fields
+                    .iter()
+                    .all(|(key, value)| ENVELOPE.contains(&key.as_str()) || is_blank(value))
+            },
+        )
 }
 
 /// The model's answer, reduced to the modules that were asked for and are
@@ -916,6 +972,10 @@ fn nests_a_module(value: &serde_json::Value, requested: &BTreeSet<&str>) -> bool
 /// in fields the card does not read, or nested inside another module). Fields
 /// the card does not use, a module written as a string or a list, prose around
 /// the card and slips between modules lose nothing, so they cost nothing.
+///
+/// When the reader's card has modules this request did not ask for
+/// (`part_of_card`), an answer with nothing to say about its share — no fixed
+/// expression in this sentence — is an answer, not a silent model.
 fn parse_learning_card_response(
     raw: &str,
     kind: &str,
@@ -941,9 +1001,12 @@ fn parse_learning_card_response(
     let mut modules = BTreeMap::new();
     // A requested module the reader cannot be shown.
     let mut lost = false;
+    let mut lost_ids = BTreeSet::new();
+    // Requested modules the model wrote down as empty.
+    let mut left_out = BTreeSet::new();
     // Anything written that the card has no place for.
     let mut unplaced = false;
-    for ScannedModule { id, value } in card.modules {
+    for ScannedModule { id, written, value } in card.modules {
         let blank = value.as_ref().is_some_and(is_blank);
         if !requested_ids.contains(id.as_str()) {
             unplaced |= !blank;
@@ -953,18 +1016,39 @@ fn parse_learning_card_response(
             .as_ref()
             .and_then(module_from_value)
             .filter(module_has_content);
-        if (content.is_none() && !blank)
-            || value
-                .as_ref()
-                .is_some_and(|value| nests_a_module(value, &requested_ids))
-        {
+        let nested = value
+            .as_ref()
+            .map(|value| nested_modules(value, &requested_ids))
+            .unwrap_or_default();
+        if content.is_none() && !blank {
             lost = true;
+            lost_ids.insert(id.clone());
+            // A stray quote or a missing brace can swallow the modules after
+            // this one; their names are still in its text.
+            if value.is_none() {
+                let swallowed = |other: &&&str| written.contains(&format!("\"{other}\""));
+                lost_ids.extend(
+                    requested_ids
+                        .iter()
+                        .filter(swallowed)
+                        .map(|id| id.to_string()),
+                );
+            }
+        }
+        if blank {
+            left_out.insert(id.clone());
+        }
+        if !nested.is_empty() {
+            lost = true;
+            lost_ids.extend(nested);
         }
         if let Some(content) = content {
             modules.insert(id, content);
         }
     }
-    if modules.is_empty() {
+    let nothing_to_say =
+        requested.part_of_card && card.closed && !lost && !unplaced && is_empty_card(raw);
+    if modules.is_empty() && !nothing_to_say {
         // Something was written, just nothing the card can show: that is the
         // model missing the format, not a model with nothing to say.
         return Err(AppError::Ai(if lost || unplaced {
@@ -973,12 +1057,33 @@ fn parse_learning_card_response(
             "LEARNING_CARD_PROTOCOL_EMPTY".to_string()
         }));
     }
+    // A forgotten closing brace after the last module costs nothing.
+    let whole = card.ran_out
+        && requested_ids
+            .iter()
+            .all(|id| modules.contains_key(*id) || left_out.contains(*id));
+    let complete = !lost && (card.closed || whole);
+    let mut missing = Vec::new();
+    if !complete {
+        let ids = || requested.modules.iter().map(|module| module.id.clone());
+        // An answer that stopped early never reached the rest of its modules.
+        missing = ids()
+            .filter(|id| {
+                !modules.contains_key(id)
+                    && (lost_ids.contains(id) || (!card.closed && !left_out.contains(id)))
+            })
+            .collect();
+        if missing.is_empty() {
+            missing = ids().collect();
+        }
+    }
     Ok(LearningCardResponse {
         version: LEARNING_CARD_SCHEMA_VERSION,
         kind: kind.to_string(),
         source_text: source_text.to_string(),
         modules,
-        complete: card.closed && !lost,
+        complete,
+        missing,
         provenance: None,
     })
 }
@@ -1200,6 +1305,9 @@ pub async fn ai_learning_card(
     // The card's "look up again with <model>" button: this one request goes to
     // that model alone, wherever the lookup route would have sent it.
     profile_id: Option<String>,
+    // This request asks for only some of the card's modules: the card has more
+    // than one answer holds well, or only the lost ones are asked for again.
+    part_of_card: Option<bool>,
     app: AppHandle,
     db: State<'_, Db>,
     secrets: State<'_, Secrets>,
@@ -1224,7 +1332,7 @@ pub async fn ai_learning_card(
     if request_id.len() > 128 || request_id.trim().is_empty() {
         return Err(AppError::Other("AI_REQUEST_ID_INVALID".to_string()));
     }
-    let (messages, request) = assemble_learning_card(
+    let (messages, mut request) = assemble_learning_card(
         &db,
         &LearningCardInput {
             text: &text,
@@ -1238,6 +1346,7 @@ pub async fn ai_learning_card(
         },
         crate::time::now_ms(),
     )?;
+    request.part_of_card = part_of_card.unwrap_or(false);
     let max_tokens = learning_card_max_tokens(&request);
     ensure_stream_credentials_ready(&db, &secrets)?;
     let stream_event_name = format!("ai-learning-card-chunk-{request_id}");
@@ -1606,6 +1715,103 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_card_names_only_the_modules_it_lost() {
+        let request = default_learning_request("passage").unwrap();
+        let missing = |raw: &str| {
+            let card = parse_learning_card_response(raw, "passage", "x", &request).unwrap();
+            assert_eq!(card.complete, card.missing.is_empty(), "{raw}");
+            card.missing
+        };
+        // `key_terms`, `idioms` and `references` were left out on purpose.
+        assert_eq!(
+            missing(
+                r#"{"modules":{"context_meaning":{"summary":"a"},"grammar_analysis":{"summary":b},"target_translation":{"summary":"d"}}}"#
+            ),
+            ["grammar_analysis"]
+        );
+        assert_eq!(
+            missing(r#"{"modules":{"context_meaning":{"summary":"a","idioms":{"summary":"b"}}}}"#),
+            ["idioms"]
+        );
+        // Cut off: nothing says what the rest would have been.
+        assert_eq!(
+            missing(r#"{"modules":{"context_meaning":{"summary":"a"},"target_translation":{"summ"#),
+            [
+                "target_translation",
+                "grammar_analysis",
+                "key_terms",
+                "idioms",
+                "references"
+            ]
+        );
+        // Cut off after a module left empty on purpose.
+        assert_eq!(
+            missing(
+                r#"{"modules":{"context_meaning":{"summary":"a"},"idioms":{},"target_translation":{"summ"#
+            ),
+            [
+                "target_translation",
+                "grammar_analysis",
+                "key_terms",
+                "references"
+            ]
+        );
+        // Everything was written; only the closing braces are missing.
+        assert!(missing(
+            r#"{"modules":{"context_meaning":{"summary":"a"},"target_translation":{},"grammar_analysis":{},"key_terms":{},"idioms":{},"references":{}"#
+        )
+        .is_empty());
+        // A list closed too soon leaves its later rows outside every module.
+        assert!(!missing(
+            r#"{"modules":{"context_meaning":{"summary":"a"},"target_translation":{},"grammar_analysis":{},"key_terms":{},"references":{},"idioms":{"items":[{"title":"a"}]},{"title":"b"}]}}}"#
+        )
+        .is_empty());
+        // Two missing braces nest two modules.
+        assert_eq!(
+            missing(
+                r#"{"modules":{"context_meaning":{"summary":"a","grammar_analysis":{"summary":"b","idioms":{"summary":"c"}}}}}"#
+            ),
+            ["grammar_analysis", "idioms"]
+        );
+        // A stray quote in one module swallows the next.
+        assert_eq!(
+            missing(
+                r#"{"modules":{"context_meaning":{"summary":"ok"},"grammar_analysis":{"summary":"x"y"},"target_translation":{"summary":"z"w"}}}"#
+            ),
+            ["target_translation", "grammar_analysis"]
+        );
+        assert!(missing(r#"{"modules":{"context_meaning":{"summary":"a"}}}"#).is_empty());
+    }
+
+    #[test]
+    fn part_of_a_card_may_have_nothing_to_say() {
+        let mut request = default_learning_request("passage").unwrap();
+        let empty = r#"{"modules":{"idioms":{}}}"#;
+        assert!(parse_learning_card_response(empty, "passage", "x", &request).is_err());
+        request.part_of_card = true;
+        let card = parse_learning_card_response(empty, "passage", "x", &request).unwrap();
+        assert!(card.complete && card.modules.is_empty());
+        // Silence, an answer cut off and one written wrong are still failures.
+        // So is one whose content is outside `modules`.
+        for raw in [
+            "",
+            r#"{"modules":{"#,
+            r#"{"modules":{}"#,
+            r#"{"modules":{"idioms":7}}"#,
+            r#"{"modules":{},"idioms":{"summary":"a"}}"#,
+            r#"{"modules":{},"modules":{"idioms":{"summary":"a"}}}"#,
+            r#"{"modules":{},"summary":"a"}"#,
+            r#"{"modules":{},"card":{"idioms":{"summary":"a"}}}"#,
+            r#"{"modules":{}} {"modules":{"idioms":{"summary":"a"}}}"#,
+        ] {
+            assert!(
+                parse_learning_card_response(raw, "passage", "x", &request).is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn learning_protocol_allows_an_intentionally_empty_or_omitted_module() {
         let request = default_learning_request("passage").unwrap();
         for raw in [
@@ -1686,6 +1892,7 @@ mod tests {
             example_count: 1,
             key_term_count: 3,
             default_density: "standard".to_string(),
+            part_of_card: false,
         };
         for case in fixture["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
