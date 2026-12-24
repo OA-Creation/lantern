@@ -236,6 +236,8 @@ class BookIntakePlugin(private val activity: Activity) : Plugin(activity) {
     invoke.resolve()
     BookIntakeIntents.listen(onOffer)
     takeOffered()
+    // Books that came through `onNewIntent` while there was no handler yet.
+    deliverPending()
   }
 
   override fun onDestroy(activity: AppCompatActivity) {
