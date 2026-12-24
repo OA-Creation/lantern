@@ -448,6 +448,12 @@ export default function LearningCardController({
   const mounted = !coarsePointer || isFrontMobileCard;
   // `folded` is in the list for the same reason: a card the ear brings back
   // must take focus again, or its Escape listener never hears a key.
+  // `onClose` is not: the reader passes a new one on every render, and taking
+  // focus back then pulls it out of a note being typed beside the card.
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
   useEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper || folded) return;
@@ -463,7 +469,7 @@ export default function LearningCardController({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -473,7 +479,7 @@ export default function LearningCardController({
     };
     wrapper.addEventListener("keydown", onKeyDown);
     return () => wrapper.removeEventListener("keydown", onKeyDown);
-  }, [onClose, mounted, folded]);
+  }, [mounted, folded]);
 
   const bounds = readerRect ?? null;
   const [textRect, setTextRect] = useState<CardPage | null>(null);

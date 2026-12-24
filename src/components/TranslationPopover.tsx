@@ -71,19 +71,14 @@ interface AiStreamChunk {
   error?: string;
 }
 
-const LANG_NAMES: Record<string, string> = {
-  en: "English",
-  zh: "Chinese",
-  ja: "Japanese",
-  ko: "Korean",
-  es: "Spanish",
-  fr: "French",
-  de: "German",
-  pt: "Portuguese",
-  ru: "Russian",
-  ar: "Arabic",
-  it: "Italian",
-};
+/** The language's name in the language of the app. */
+function languageName(code: string, uiLanguage: string): string {
+  try {
+    return new Intl.DisplayNames([uiLanguage], { type: "language" }).of(code) ?? code;
+  } catch {
+    return code;
+  }
+}
 
 function useStreamingTranslation(
   text: string,
@@ -227,7 +222,7 @@ export default function TranslationPopover({
   aiAbout,
   onAskFollowUp,
 }: TranslationPopoverProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -292,7 +287,7 @@ export default function TranslationPopover({
     onDismiss: onClose,
   });
 
-  const langName = LANG_NAMES[targetLang] || targetLang;
+  const langName = languageName(targetLang, i18n.language);
 
   // Original-text disclosure, not-configured state, and the
   // streaming/loading/error/content switch. Identical markup under either

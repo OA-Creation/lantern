@@ -2,7 +2,7 @@
 // real height in one frame, and what is below glides from where it was.
 import { animateCompositor, cancelCompositorAnimation, motionDuration, motionEasing, prefersReducedMotion } from "../motion";
 
-interface Place { rect: DOMRect; streaming: boolean }
+interface Place { rect: DOMRect; streaming: boolean; opacity: number }
 export interface PlacesBefore { places: Map<HTMLElement, Place>; root: DOMRect }
 
 const sections = (root: HTMLElement) =>
@@ -11,9 +11,14 @@ const bodyOf = (el: HTMLElement) => el.querySelector<HTMLElement>("[data-part-bo
 
 export function measurePlaces(root: HTMLElement): PlacesBefore {
   return {
-    places: new Map(sections(root).map((el) => [
-      el, { rect: el.getBoundingClientRect(), streaming: el.dataset.partShow === "stream" },
-    ])),
+    places: new Map(sections(root).map((el) => {
+      const body = bodyOf(el);
+      return [el, {
+        rect: el.getBoundingClientRect(),
+        streaming: el.dataset.partShow === "stream",
+        opacity: body ? Number(getComputedStyle(body).opacity) : 1,
+      }];
+    })),
     root: root.getBoundingClientRect(),
   };
 }
@@ -41,12 +46,15 @@ export function settlePlaces(root: HTMLElement, { places, root: old }: PlacesBef
   const inView = kept.filter((el) => !scrolled || places.get(el)!.rect.bottom > viewTop);
   const grown = new Set<HTMLElement>();
   for (const el of inView) {
-    const { rect, streaming } = places.get(el)!;
+    const { rect, streaming, opacity } = places.get(el)!;
     const delta = el.getBoundingClientRect().height - rect.height;
     const body = bodyOf(el);
-    if (delta > 0.5 && !streaming) {
+    // Also one still fading in when another part settles: what is below it
+    // starts its glide again, so its text must go on waiting for the room.
+    if ((delta > 0.5 && !streaming) || opacity < 1) {
       grown.add(el);
-    } else if (delta < -0.5 && reading && body) {
+    }
+    if (delta < -0.5 && reading && body) {
       // Someone is reading here: leave the gap rather than move the text.
       body.style.minHeight = `${body.getBoundingClientRect().height - delta}px`;
     }
@@ -69,7 +77,9 @@ export function settlePlaces(root: HTMLElement, { places, root: old }: PlacesBef
     }
     // What is below still covers the new room: open it first, then fill it.
     if (grown.has(el) && index < moves.length - 1) {
-      animateCompositor(bodyOf(el), [{ opacity: 0 }, { opacity: 0, offset: 0.7 }, { opacity: 1 }], { ...timing, easing: "linear" });
+      const { opacity } = places.get(el)!;
+      const from = opacity < 1 ? opacity : 0;
+      animateCompositor(bodyOf(el), [{ opacity: from }, { opacity: from, offset: 0.7 }, { opacity: 1 }], { ...timing, easing: "linear" });
     }
   });
 }
