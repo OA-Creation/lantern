@@ -314,9 +314,11 @@ interface KeptSelection {
   startOffset: number;
   endContainer: Node;
   endOffset: number;
-  /** Worked out the first time a relayout needs it. */
   cfi?: string;
 }
+
+/** Shorter than reaching for the menu, longer than a step of a drag. */
+const KEPT_SELECTION_SETTLE_MS = 60;
 
 function keptSelectionCfi(view: FoliateView, kept: KeptSelection): string | undefined {
   try {
@@ -761,12 +763,16 @@ export function useFoliateView({
   // What the reader last selected on this page. Asking about it drops the
   // selection just before the side panel narrows the page.
   const keptSelectionRef = useRef<KeptSelection | null>(null);
+  const nameKeptSelection = useCallback(() => {
+    const view = viewRef.current;
+    const kept = keptSelectionRef.current;
+    if (view && kept) kept.cfi ??= keptSelectionCfi(view, kept);
+  }, [viewRef]);
   const keepSelectionVisible = useCallback(() => {
     const view = viewRef.current;
     const kept = keptSelectionRef.current;
-    if (!view || !kept) return undefined;
-    kept.cfi ??= keptSelectionCfi(view, kept);
-    if (!kept.cfi || !isAnchorOffPage(placeOnPage(view, kept.cfi))) return undefined;
+    if (!view || !kept?.cfi) return undefined;
+    if (!isAnchorOffPage(placeOnPage(view, kept.cfi))) return undefined;
     return view.goTo(kept.cfi, { history: false });
   }, [viewRef]);
   // Which passive-vocab presentation the loaded documents were installed with.
@@ -1244,14 +1250,25 @@ export function useFoliateView({
           applyFoliateMarkerStylesRef.current();
           applyPassiveVocabAnnotationsRef.current({ doc, index });
         });
+        let keptSelectionTimer = 0;
         doc.addEventListener("selectionchange", () => {
           const selection = doc.getSelection();
           if (!selection?.rangeCount || selection.isCollapsed) return;
           const { startContainer, startOffset, endContainer, endOffset } = selection.getRangeAt(0);
-          keptSelectionRef.current = { index, startContainer, startOffset, endContainer, endOffset };
+          const kept: KeptSelection = { index, startContainer, startOffset, endContainer, endOffset };
+          keptSelectionRef.current = kept;
+          // Glosses and marks repaint by rebuilding these nodes, so name the
+          // place as soon as the selection holds still.
+          window.clearTimeout(keptSelectionTimer);
+          keptSelectionTimer = window.setTimeout(() => {
+            if (keptSelectionRef.current === kept) kept.cfi ??= keptSelectionCfi(view, kept);
+          }, KEPT_SELECTION_SETTLE_MS);
         });
-        // A new press in the book lets the old selection go.
-        doc.addEventListener("pointerdown", () => { keptSelectionRef.current = null; }, true);
+        // A click that leaves nothing selected lets the old selection go. Not
+        // the press itself: a right-click opens the menu on the same selection.
+        doc.addEventListener("click", () => {
+          if (doc.getSelection()?.isCollapsed ?? true) keptSelectionRef.current = null;
+        }, true);
         installDocumentInteractionsRef.current({
           doc,
           index,
@@ -1516,6 +1533,7 @@ export function useFoliateView({
         enabled: bookReady,
         getCurrentCfi: () => currentCfiRef.current,
         performReflow: () => {
+          nameKeptSelection();
           // Styles first, layout second: the columnize pass inside
           // applyReflowLayout has to measure the document at its final font size.
           const measure = getReaderMeasure(readerSettings, viewport.clientWidth, viewport.clientHeight);
@@ -1545,7 +1563,7 @@ export function useFoliateView({
         view.renderer.setAttribute("max-column-count", String(effectiveColumns));
       }
     }
-  }, [book?.format, bookReady, capabilities, currentCfiRef, keepSelectionVisible, readerSettings, viewRef, viewerRef]);
+  }, [book?.format, bookReady, capabilities, currentCfiRef, keepSelectionVisible, nameKeptSelection, readerSettings, viewRef, viewerRef]);
 
   useEffect(() => {
     if (!bookReady || !capabilities.supportsReflowSettings || !viewerRef.current) return;
@@ -1570,6 +1588,7 @@ export function useFoliateView({
         enabled: true,
         getCurrentCfi: () => currentCfiRef.current,
         performReflow: () => {
+          nameKeptSelection();
           // A resize can cross the narrow-viewport threshold, which changes
           // the size the text renders at. Rewriting the stylesheet costs a
           // reflow, so only do it when that resolved size actually moved —
@@ -1675,7 +1694,7 @@ export function useFoliateView({
       dragObserver?.disconnect();
       reducedMotion.removeEventListener("change", onReducedMotionChange);
     };
-  }, [bookReady, capabilities.supportsReflowSettings, currentCfiRef, flushReflowRef, keepSelectionVisible, readerSettingsRef, viewRef, viewerRef]);
+  }, [bookReady, capabilities.supportsReflowSettings, currentCfiRef, flushReflowRef, keepSelectionVisible, nameKeptSelection, readerSettingsRef, viewRef, viewerRef]);
 
   useEffect(() => {
     if (!bookReady || !capabilities.supportsReflowSettings) return;

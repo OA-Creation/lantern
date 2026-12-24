@@ -2587,12 +2587,12 @@ export class Paginator extends HTMLElement {
                     const selRange = sel.getRangeAt(0).cloneRange()
                     const backward = selectionIsBackward(sel)
                     if (!backward) selRange.collapse()
-                    this.#scrollToAnchor(selRange)
+                    this.#scrollToAnchor(selRange, 'follow')
                 }
             })
             doc.addEventListener('focusin', e => this.scrolled ? null :
                 // NOTE: `requestAnimationFrame` is needed in WebKit
-                requestAnimationFrame(() => this.#scrollToAnchor(e.target)))
+                requestAnimationFrame(() => this.#scrollToAnchor(e.target, 'follow')))
         })
 
         this.#mediaQueryListener = () => {
@@ -4783,6 +4783,8 @@ export class Paginator extends HTMLElement {
     async scrollToAnchor(anchor, select) {
         return this.#scrollToAnchor(anchor, select ? 'selection' : 'navigation')
     }
+    // LANTERN: 'anchor' is a relayout going back to where it was; 'follow' is
+    // the page going after the reader's own keyboard selection or focus.
     async #scrollToAnchor(anchor, reason = 'anchor') {
         this.#anchor = anchor
         const rects = uncollapse(anchor)?.getClientRects?.()
@@ -4833,7 +4835,7 @@ export class Paginator extends HTMLElement {
         // reading position is not saved again and the screen being read is
         // not closed and reopened.
         const last = this.#lastVisibleRange
-        const unmoved = reason === 'anchor' && last && range
+        const unmoved = (reason === 'anchor' || reason === 'follow') && last && range
             && this.#index === this.#lastRelocate?.index
             && this.pages === this.#lastRelocate?.pages
             && this.page === this.#lastRelocate?.page
@@ -4843,7 +4845,8 @@ export class Paginator extends HTMLElement {
             && last.endOffset === range.endOffset
         this.#lastVisibleRange = range
         // don't set new anchor if relocation was to scroll to anchor
-        if (reason !== 'selection' && reason !== 'navigation' && reason !== 'anchor')
+        if (reason !== 'selection' && reason !== 'navigation'
+            && reason !== 'anchor' && reason !== 'follow')
             this.#anchor = range
         else this.#justAnchored = performance.now()
 
