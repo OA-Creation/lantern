@@ -65,7 +65,8 @@ export function LineKinds() {
 export function TieKey({ shown }: { shown: ReadonlySet<TieGroup> }) {
   const { t } = useTranslation();
   return (
-    <span className="flex basis-full flex-wrap gap-x-4 gap-y-1">
+    <span className="flex flex-wrap gap-x-4 gap-y-1">
+      {t("peopleGraph.lines")}
       {TIE_GROUPS.filter((group) => shown.has(group)).map((group) => (
         <span key={group} className="flex items-center gap-1.5">
           <svg aria-hidden="true" width="26" height="8" className={TIE_CLASS[group]}>

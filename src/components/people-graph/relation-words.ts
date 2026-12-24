@@ -15,8 +15,11 @@ export function useRelationWords() {
     return word;
   }, [t]);
   /** Seen from neither of the two: a parent and a child have one word between them. */
-  const onLine = useCallback((relation: GraphRelation) =>
-    (relation.type !== undefined && PAIRED.has(relation.type) ? t(`peopleGraph.pair.${relation.type}`) : relation.wordFromA), [t]);
+  const onLine = useCallback((relation: GraphRelation) => {
+    if (relation.type === undefined || !PAIRED.has(relation.type)) return relation.wordFromA;
+    const word = t(`peopleGraph.pair.${relation.type}`);
+    return relation.past ? t("peopleGraph.past", { word }) : word;
+  }, [t]);
   const source = (relation: GraphRelation) =>
     [relation.speaker && t("peopleGraph.saidBy", { name: relation.speaker }), relation.sectionTitle].filter(Boolean).join(" · ");
   return { words, onLine, source };

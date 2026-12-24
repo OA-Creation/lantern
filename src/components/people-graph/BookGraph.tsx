@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import Button from "../ui/Button";
 import Segmented from "../ui/Segmented";
 import { bringIn, cameraOnAll, carriedOver, layoutBook, movedBy, onScreen, openingCamera, zoomedAt, type Block, type Camera } from "./book-layout";
-import { DETAILS, otherEnd, personToward, pillWidth, PILL_HEIGHT, type GraphPerson, type GraphRelation, type GraphSize, type Spot } from "./ego-layout";
+import { DETAILS, isNarrow, otherEnd, personToward, pillWidth, PILL_HEIGHT, type GraphPerson, type GraphRelation, type GraphSize, type Spot } from "./ego-layout";
 import { DetailsButton, GroupKey, LineKinds, PillName, TieKey } from "./graph-parts";
 import { DASH, GROUP_CLASS, nameClass, PAGE_KEYS, TIE_CLASS, tieGroup } from "./graph-constants";
 import { groupsAround } from "./groups";
@@ -61,11 +61,19 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
   const [picked, setPicked] = useState<string | null>(null);
   /** Whether the sheet glides to where it goes. It must not lag behind a finger. */
   const [glides, setGlides] = useState(false);
-  const sheetKey = `${allTies} ${currentId}`;
-  const [shownFor, setShownFor] = useState(sheetKey);
-  // Somebody else in the middle is another sheet, seen from its opening again.
-  if (shownFor !== sheetKey) {
-    setShownFor(sheetKey);
+  /** The person it opened on. */
+  const [openedOn, setOpenedOn] = useState(currentId);
+  const [lastTies, setLastTies] = useState(allTies);
+  const [lastCentre, setLastCentre] = useState(currentId);
+  if (lastCentre !== currentId) {
+    setLastCentre(currentId);
+    setPicked(null);
+  }
+  // Somebody else in the middle is another sheet, seen from its opening again. The picture of every tie stays as it is.
+  const sameSheet = lastTies === allTies && (allTies || openedOn === currentId);
+  if (!sameSheet) {
+    setLastTies(allTies);
+    setOpenedOn(currentId);
     setCamera(null);
     setPicked(null);
     setGlides(true);
@@ -73,17 +81,24 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
 
   const names = useMemo(() => new Map(people.map((person) => [person.id, person])), [people]);
   const groups = useMemo(() => groupsAround(currentId, relations), [currentId, relations]);
-  const web = useMemo(() => (allTies && size ? layoutTies(people, relations, onLine, size) : null), [allTies, people, relations, onLine, size]);
+  const measured = size !== null;
+  const narrow = measured && isNarrow(size.width);
+  const web = useMemo(() => {
+    if (!allTies || !measured) return null;
+    // Whoever has no tie yet is not in it: they would come and go with the person in the middle.
+    const tied = new Set(relations.flatMap(({ a, b }) => [a, b]));
+    return layoutTies(people.filter(({ id }) => tied.has(id)), relations, onLine, narrow);
+  }, [allTies, people, relations, onLine, measured, narrow]);
   const blocks = useMemo(() => (!allTies && size ? layoutBook(currentId, people, relations, groups, size) : null), [allTies, currentId, people, relations, groups, size]);
-  const book = web ?? blocks;
+  const book = size && (web ?? blocks);
   const [shownBook, setShownBook] = useState(book);
   // The same person in the middle, but other places: a new size, or a later read.
   if (book !== shownBook) {
     setShownBook(book);
-    if (book && shownBook && moved && shownFor === sheetKey) setCamera(carriedOver(moved, shownBook, book, size!, picked));
+    if (book && shownBook && moved && sameSheet) setCamera(carriedOver(moved, shownBook, book, size!, picked));
   }
   const all = book && cameraOnAll(book, size!);
-  const home = book && openingCamera(book, size!, currentId);
+  const home = book && openingCamera(book, size!, openedOn);
   const camera = moved ?? home;
   const selectedId = picked !== null && names.has(picked) ? picked : null;
 
@@ -162,7 +177,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
     if (event.key === "+" || event.key === "=") zoomBy(STEP);
     else if (event.key === "-") zoomBy(1 / STEP);
     else if (event.key.startsWith("Arrow")) {
-      const from = (event.target as HTMLElement).dataset.person ?? selectedId ?? currentId;
+      const from = (event.target as HTMLElement).dataset.person ?? reachable ?? currentId;
       const next = personToward(book.spots, from, event.key);
       if (next !== undefined) {
         focusPerson(next);
@@ -213,6 +228,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
 
   // Under every name: what they are to the person selected, or else to the one in the middle.
   const seenFrom = selectedId ?? currentId;
+  const reachable = book?.spots.has(seenFrom) ? seenFrom : book?.spots.keys().next().value;
   const own = (book?.relations ?? []).filter(({ a, b }) => a === seenFrom || b === seenFrom);
   const underName = new Map(own.map((relation) => [otherEnd(relation, seenFrom), words(relation, seenFrom)]));
   const nameHeight = web ? NAME_HEIGHT : PILL_HEIGHT;
@@ -302,7 +318,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
                     ref={pillRef}
                     type="button"
                     data-person={id}
-                    tabIndex={id === seenFrom ? 0 : -1}
+                    tabIndex={id === reachable ? 0 : -1}
                     aria-pressed={selected}
                     aria-current={id === currentId || undefined}
                     aria-label={label}
@@ -348,9 +364,9 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
           <span ref={extraRef}>
             <Button size="sm" variant="secondary" onClick={() => onPath(selectedId)}>{t("peopleGraph.pathTo")}</Button>
           </span>
-        ) : home && moved ? (
+        ) : home && book.spots.has(currentId) && (moved || openedOn !== currentId) ? (
           <span ref={extraRef}>
-            <Button size="sm" variant="secondary" onClick={() => flyTo(home)}>{t("peopleGraph.backToCurrent", { name: names.get(currentId)?.name ?? "" })}</Button>
+            <Button size="sm" variant="secondary" onClick={() => flyTo(openingCamera(book, size!, currentId))}>{t("peopleGraph.backToCurrent", { name: names.get(currentId)?.name ?? "" })}</Button>
           </span>
         ) : null}
       </div>
@@ -358,6 +374,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
         <GroupKey shown={new Set(groups.values())} />
         {web ? <TieKey shown={new Set(web.relations.map(tieGroup))} /> : null}
         <LineKinds />
+        {web ? <span>{t("peopleGraph.tiesCount", { people: web.spots.size, count: web.relations.length })}</span> : null}
       </div>
     </div>
   );

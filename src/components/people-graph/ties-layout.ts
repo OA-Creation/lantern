@@ -1,6 +1,6 @@
 import { forceLink, forceManyBody, forceSimulation, forceX, forceY, type SimulationLinkDatum, type SimulationNodeDatum } from "d3-force";
 import { onePerPair, type BookLayout } from "./book-layout.ts";
-import { isNarrow, type GraphPerson, type GraphRelation, type GraphSize, type Spot } from "./ego-layout.ts";
+import type { GraphPerson, GraphRelation, Spot } from "./ego-layout.ts";
 
 /** A name here stands alone, without a word under it. */
 export const NAME_HEIGHT = 30;
@@ -9,7 +9,8 @@ const WIDEST = 170;
 const WORD_HEIGHT = 18;
 const EDGE = 14;
 const TICKS = 200;
-/** A phone shows a part of the sheet at a time, so its sheet takes the shape of no panel. */
+/** Fixed, and not the panel's own size: a line of text opening under the picture, or a dragged window edge, must move nobody. */
+const WIDE_SHEET = { width: 1100, height: 620 };
 const NARROW_SHEET = { width: 760, height: 820 };
 /** Where a word may stand on its line, the middle first. */
 const ALONG = [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.18, 0.82];
@@ -110,15 +111,15 @@ function placeWords(names: readonly Name[], lines: readonly Line[]): Map<string,
 }
 
 /**
- * Everybody and every tie on one sheet of about the panel's shape. Where they
- * stand depends on who is tied to whom and on nobody in the middle. The same
+ * Everybody and every tie on one sheet. Where they stand depends on who is
+ * tied to whom, and on nobody in the middle. The same
  * input always gives the same sheet: of a few tries the clearest is taken.
  */
 export function layoutTies(
   people: readonly GraphPerson[],
   relations: readonly GraphRelation[],
   wordOn: (relation: GraphRelation) => string,
-  size: GraphSize,
+  narrow: boolean,
 ): TiesLayout {
   const names: Name[] = [...new Map(people.map((person) => [person.id, person])).values()]
     .map(({ id, name }) => ({ id, x: 0, y: 0, width: Math.min(WIDEST, textWidth(name, 13) + 22), ties: 0 }));
@@ -133,11 +134,11 @@ export function layoutTies(
   }
   names.sort((p, q) => q.ties - p.ties);
 
-  const panel = isNarrow(size.width) ? NARROW_SHEET : size;
+  const panel = narrow ? NARROW_SHEET : WIDE_SHEET;
   const area = names.reduce((sum, { width }) => sum + (width + NAME_GAP) * (NAME_HEIGHT + NAME_GAP), 0);
   /** One try: names on the sheet of this zoom, from this turn of the opening spiral. Null when they do not fit. */
   const attempt = (zoom: number, turn: number) => {
-    const sheet = { width: Math.max(WIDEST, panel.width - 2 * EDGE) / zoom, height: Math.max(NAME_HEIGHT, panel.height - 2 * EDGE) / zoom };
+    const sheet = { width: (panel.width - 2 * EDGE) / zoom, height: (panel.height - 2 * EDGE) / zoom };
     const room = Math.sqrt((sheet.width * sheet.height) / Math.max(1, names.length));
     names.forEach((name, index) => {
       const angle = index * 2.39996 + turn;

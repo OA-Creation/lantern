@@ -92,6 +92,7 @@ export function toGraph(t: TFunction, saved: Pick<SavedPeopleRelations, "people"
       a: relation.a,
       b: relation.b,
       type: relation.type,
+      ...(status === "ended" ? { past: true } : {}),
       wordFromA: past(words.b),
       wordFromB: past(words.a),
       // What the story casts doubt on is no longer plainly so.

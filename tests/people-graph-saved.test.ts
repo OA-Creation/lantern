@@ -44,6 +44,8 @@ test("what the story took back is not drawn, and nobody stands there without a l
     ["2", "Enemy", "inferred"],
     ["1", "Once · Friend", "stated"],
   ]);
+  // On a line with one word for both ends as well.
+  assert.deepEqual(graph.relations.map(({ past }) => past), [undefined, true]);
 });
 
 test("the line between two people is the tie that holds now, not the one that is over", () => {

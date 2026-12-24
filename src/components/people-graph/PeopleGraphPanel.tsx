@@ -98,6 +98,12 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner, o
 
   const known = saved?.people ?? [];
   const path = saved ? trailNow(known, trail) : trail;
+  const centre = saved ? personNow(known, path[path.length - 1] ?? "") : undefined;
+  // The same list as long as nothing changed: the picture of every tie is laid out anew for a new one.
+  const people = useMemo(() => {
+    const tied = graph?.people ?? [];
+    return !centre || tied.some(({ id }) => id === centre.id) ? tied : [...tied, { id: centre.id, name: centre.name }];
+  }, [graph, centre]);
   const goTo = (id: string) => {
     setRelationId(null);
     // Opening the other of the two turns the question around.
@@ -123,12 +129,9 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner, o
     return <div className="grid min-h-0 flex-1 place-items-center"><Spinner /></div>;
   }
 
-  const centre = personNow(known, path[path.length - 1] ?? "");
   if (!centre) {
     return <p className="grid min-h-0 flex-1 place-items-center px-6 text-center text-callout text-text-muted">{t("peopleGraph.alone")}</p>;
   }
-  const tied = graph.people.some(({ id }) => id === centre.id);
-  const people = tied ? graph.people : [...graph.people, { id: centre.id, name: centre.name }];
   const chosen = saved.relations.find(({ id }) => id === relationId);
   const chosenSource = graph.relations.find(({ id }) => id === relationId);
 

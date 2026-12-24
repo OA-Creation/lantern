@@ -169,10 +169,22 @@ test("the whole book switches to one picture of every tie, which takes the room 
     const before = look();
     await press("peopleGraph.bookTies", graph());
     const ties = look();
+    const line = () => graph().querySelector("svg line[stroke=transparent]").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    const spots = () => [...graph().querySelectorAll("[data-person]")].map((each) => each.style.transform).join();
+    const stood = spots();
+    line();
+    await sleep(300);
+    // The sentence takes height from the picture, and somebody else comes to the middle.
+    const still = [stood === spots()];
+    graph().querySelector('[data-person="Carl"]').click();
+    await sleep(300);
+    graph().querySelector('[aria-label="' + i18n.t("peopleGraph.closeSentence") + '"]').click();
+    await press("peopleGraph.details", graph());
+    still.push(centre() === "Carl", stood === spots());
     await press("peopleGraph.bookBlocks", graph());
-    return { before, ties, after: look() };
+    return { before, ties, still, after: look() };
   `);
-  assert.deepEqual(seen, { before: [3, 0, true], ties: [3, 2, false], after: [3, 0, true] });
+  assert.deepEqual(seen, { before: [3, 0, true], ties: [3, 2, false], still: [true, true, true], after: [3, 0, true] });
 });
 
 test("two people: how they are connected, turned around by opening the other one", async (t) => {
