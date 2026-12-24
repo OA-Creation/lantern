@@ -12,7 +12,7 @@ export function mayNamePerson(text: string): boolean {
   const name = text.replace(/\s+/g, " ").replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "")
     .replace(/, (?:Jr|Sr|Esq|Ph\.? ?D|[A-Z](?:\.? ?[A-Z])*)$/, "");
   // The stop of "Mr.", "Prof." and an initial belongs to a name; one after an ordinary word ends a sentence.
-  if (!name || /[,;:!?，。；：！？]|(?<!\p{L})\p{Ll}{4,}\.\s|\p{L}{7,}\.\s/u.test(name)) return false;
+  if (!name || /[,;:!?，。；：！？]|(?:^|[^\p{L}])\p{Ll}{4,}\.\s|\p{L}{7,}\.\s/u.test(name)) return false;
   if (/\p{Script=Han}/u.test(name)) {
     const parts = name.split(/[·・•‧]/);
     return parts.length <= 5 && parts.every((part) => Array.from(part).length <= (parts.length > 1 ? 8 : 12));
