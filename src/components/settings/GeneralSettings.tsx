@@ -176,7 +176,7 @@ export default function GeneralSettings({ settings, loading, save, showSavedToas
             }}
             onKeyDown={(e) => { if (isPaletteRowActivation(e.nativeEvent)) (e.target as HTMLInputElement).blur(); }}
             placeholder={t("settings.general.displayNameDefault")}
-            className={`field-soft ${ROW_CONTROL_WIDTH} h-8 bg-white dark:bg-bg-surface rounded-full px-3 text-body font-medium text-text-secondary text-center outline-none`}
+            className={`field-soft ${ROW_CONTROL_WIDTH} h-8 bg-bg-input rounded-full px-3 text-body font-medium text-text-secondary text-center outline-none`}
           />
         )}
       />
