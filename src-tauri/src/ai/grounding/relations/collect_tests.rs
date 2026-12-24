@@ -125,7 +125,7 @@ async fn following_the_reader_starts_with_the_person_and_stops_ahead_of_them() {
     let darcy = ["Darcy".to_string()];
     let names = Run::Follow { names: &darcy };
     let outcome = run(&db, names, &asked, |_| Ok(SISTERS.into())).await;
-    assert!(outcome.wrote && !outcome.missing && outcome.error.is_none());
+    assert!(outcome.wrote && outcome.failure.is_none());
     // Darcy's passage, the rest read so far from the nearest back, then ahead.
     assert_eq!(asked.take(), [1, 2, 0, 3, 4, 5]);
     assert_eq!(collected(&db).len(), 6);
@@ -171,7 +171,7 @@ async fn an_unusable_answer_is_left_alone_until_the_whole_book_is_asked_for() {
         _ => Ok(SISTERS.to_string()),
     };
     let outcome = run(&db, follow, &asked, answer).await;
-    assert!(outcome.missing && outcome.wrote);
+    assert!(outcome.failure.is_some() && outcome.wrote);
     assert_eq!(asked.take().len(), 6);
     assert_eq!(collected(&db).len(), 3);
 
@@ -187,7 +187,7 @@ async fn an_unusable_answer_is_left_alone_until_the_whole_book_is_asked_for() {
         Ok(SISTERS.to_string())
     };
     let outcome = run(&db, Run::WholeBook, &asked, slowly).await;
-    assert!(!outcome.missing);
+    assert!(outcome.failure.is_none());
     assert_eq!(asked.take(), [1, 2, 3]);
     assert_eq!(collected(&db).len(), 6);
 }
@@ -201,8 +201,8 @@ async fn offline_the_run_stops_and_the_next_one_takes_up_the_rest() {
         _ => refuse("network"),
     })
     .await;
-    assert!(outcome.missing && outcome.wrote);
-    assert!(outcome.error.unwrap().to_string().contains("network"));
+    assert!(outcome.failure.is_some() && outcome.wrote);
+    assert!(outcome.failure.unwrap().to_string().contains("network"));
     assert_eq!(asked.take(), [0, 1, 2]);
     assert!(unread_before(&db.reader(), "b", ReadUpTo::WholeBook).unwrap());
 
@@ -264,8 +264,8 @@ async fn the_same_passage_asked_for_twice_at_once_is_one_request() {
             )
         };
         let (first, second) = tokio::join!(one(), one());
-        assert_eq!(first.unwrap().missing, rows == 0);
-        assert_eq!(second.unwrap().missing, rows == 0);
+        assert_eq!(first.unwrap().failure.is_some(), rows == 0);
+        assert_eq!(second.unwrap().failure.is_some(), rows == 0);
         assert_eq!(calls.into_inner(), 6);
         assert!(saved.into_inner() >= rows);
         assert_eq!(collected(&db).len(), rows);
@@ -312,7 +312,7 @@ async fn a_passage_another_run_failed_on_meanwhile_is_not_asked_about_again() {
         run(&db, follow, &quick, wake).await
     };
     let (first, second) = tokio::join!(first, second);
-    assert!(first.unwrap().missing && second.missing);
+    assert!(first.unwrap().failure.is_some() && second.failure.is_some());
     assert_eq!(slow.take(), [0]);
     assert_eq!(quick.take(), [5, 4, 3, 2, 1]);
 
@@ -363,10 +363,10 @@ async fn an_unusable_answer_during_a_run_is_that_runs_answer_too() {
                     paid::store(&db.conn.lock().unwrap(), "b", &key, UNUSABLE).unwrap();
                     drop(guard);
                 };
-                assert!(!tokio::join!(waits, fails).0.unwrap());
+                assert!(!tokio::join!(waits, fails).0.unwrap().wrote);
             } else {
                 for cut in &cuts {
-                    assert!(!one(cut).await.unwrap(), "{lands}");
+                    assert!(!one(cut).await.unwrap().wrote, "{lands}");
                 }
                 assert_eq!(other.take().len(), 6);
             }
@@ -408,7 +408,7 @@ async fn an_index_made_anew_or_another_model_is_no_reason_to_ask_again() {
         .unwrap()
         .execute("UPDATE ai_profiles SET model = 'model-b'", [])
         .unwrap();
-    assert!(run(&db, follow, &asked, answer).await.missing);
+    assert!(run(&db, follow, &asked, answer).await.failure.is_some());
     assert_eq!(asked.take(), [0; 0]);
     assert_eq!(collected(&db).len(), 4);
     // The two that came to nothing are tried again when somebody asks.
@@ -459,8 +459,8 @@ async fn an_unusable_answer_for_an_index_rebuilt_meanwhile_is_not_bought_again()
     })
     .await
     .unwrap();
-    assert!(first.unwrap().error.is_some());
-    assert!(second.unwrap().missing);
+    assert!(first.unwrap().failure.is_some());
+    assert!(second.unwrap().failure.is_some());
     assert_eq!(calls.into_inner(), 6);
 }
 
@@ -472,7 +472,7 @@ async fn a_refused_key_stops_the_run_and_marks_nothing_failed() {
         refuse("credential_invalid")
     })
     .await;
-    assert!(outcome.missing && !outcome.wrote && outcome.error.is_some());
+    assert!(!outcome.wrote && outcome.failure.is_some());
     assert_eq!(asked.take(), [0]);
     let follow = Run::Follow { names: &[] };
     run(&db, follow, &asked, |_| Ok(SISTERS.into())).await;
@@ -529,7 +529,7 @@ async fn an_answer_that_comes_after_a_rebuild_is_not_saved_under_the_old_text() 
     })
     .await;
     // The old cut is given up; what was paid for is there for the next run.
-    assert!(outcome.missing && !outcome.wrote);
+    assert!(outcome.failure.is_some() && !outcome.wrote);
     assert_eq!(asked.take(), [0]);
     assert!(collected(&db).is_empty());
     run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
@@ -550,7 +550,7 @@ async fn a_few_words_are_not_sent() {
         .unwrap();
     let asked = Asked::default();
     let outcome = run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
-    assert!(!outcome.missing);
+    assert!(outcome.failure.is_none());
     assert_eq!(asked.take(), [1, 2, 3, 4, 5]);
 }
 
@@ -629,6 +629,81 @@ async fn when_nothing_can_be_saved_nothing_more_is_asked() {
     )
     .await
     .unwrap();
-    assert!(outcome.missing && matches!(outcome.error, Some(AppError::Db(_))));
+    assert!(matches!(outcome.failure, Some(AppError::Db(_))));
     assert_eq!(sent.into_inner(), 2);
+}
+
+/// The index is made anew while the run is out: the rows are gone, and only
+/// another try brings them back. A refusal in the same run, whether it came
+/// before or after, must not end the job as "nothing more to be had".
+#[tokio::test]
+async fn an_index_made_anew_is_not_hidden_by_a_refusal() {
+    let mut wrong = Vec::new();
+    for refusal in ["first", "last"] {
+        let (_dir, db) = library();
+        let nth = AtomicUsize::new(0);
+        let ask = |_| {
+            let nth = nth.fetch_add(1, Ordering::SeqCst);
+            let db = &db;
+            async move {
+                match (nth, refusal) {
+                    (0, "first") => refuse("policy"),
+                    (1, "last") => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        refuse("policy")
+                    }
+                    (0 | 1, _) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        index(db, "second");
+                        Ok(SISTERS.to_string())
+                    }
+                    _ => Ok(SISTERS.to_string()),
+                }
+            }
+        };
+        let outcome = collect_with(&db, "b", Run::WholeBook, 2, || {}, ask)
+            .await
+            .unwrap();
+        assert!(collected(&db).len() < 6, "the rows are gone");
+        let error = outcome.failure.unwrap().to_string();
+        if !error.contains("AI_INDEX_NOT_READY") {
+            wrong.push(format!("refusal {refusal}: {error}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Two failures of a run come to the same whichever ends first, and one that
+/// can still be made good is never given up for one that can't.
+#[test]
+fn of_two_failures_the_one_that_asks_for_more_decides() {
+    let route = |kind: &str| refuse(kind).unwrap_err();
+    let again = [
+        "AI_INDEX_NOT_READY",
+        "AI_EMPTY_RESPONSE",
+        "AI_BATCH_STOPPED",
+        "disk full",
+    ];
+    let both = |a: AppError, b: AppError| {
+        let mut outcome = Outcome::broken(a);
+        outcome.add(Outcome::broken(b));
+        outcome.failure.unwrap().to_string()
+    };
+    for again in again {
+        let make = || AppError::Other(again.to_string());
+        for (other, decides) in [
+            ("policy", again),
+            ("network", "network"),
+            ("still_busy", "still_busy"),
+            ("credential_invalid", "credential_invalid"),
+            ("quota", "quota"),
+        ] {
+            assert!(both(make(), route(other)).contains(decides));
+            assert!(both(route(other), make()).contains(decides));
+        }
+    }
+    for (less, more) in [("network", "still_busy"), ("still_busy", "quota")] {
+        assert!(both(route(less), route(more)).contains(more));
+        assert!(both(route(more), route(less)).contains(more));
+    }
 }
