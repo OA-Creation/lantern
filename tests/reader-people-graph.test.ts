@@ -167,6 +167,35 @@ test("two people: how they are connected, turned around by opening the other one
   assert.deepEqual(seen, { before: true, there: ["Ann", "Bob", "Carl"], back: ["Carl", "Bob", "Ann"], card: "Carl" });
 });
 
+test("two people: the other one leaves the question once gone, or once found to be the person in the middle", async (t) => {
+  const seen = await run(t, `
+    await press("readerXray.viewGraph");
+    [...graph().querySelectorAll("[role=radio], button")].find((each) => each.textContent.includes(i18n.t("peopleGraph.viewPath"))).click();
+    await sleep(300);
+    const pick = async (name) => {
+      [...graph().querySelectorAll("button")].find((each) => each.textContent.includes(i18n.t("peopleGraph.pathOther"))).click();
+      await sleep(300);
+      [...document.querySelectorAll("button")].filter((each) => each.textContent.trim() === name).pop().click();
+      await sleep(500);
+    };
+    const reads = async (people, relations) => {
+      held = [];
+      await emit("ai-relations-b", {});
+      await sleep(500);
+      held[0].resolve({ ...known(relations), people });
+      await sleep(500);
+      return [Boolean(graph().querySelector("ol")), graph().textContent.includes(i18n.t("peopleGraph.pathHint"))];
+    };
+    await pick("Carl");
+    const gone = await reads([person("Ann"), person("Bob")], [both[0]]);
+    const back = await reads(["Ann", "Bob", "Carl"].map(person), both);
+    await pick("Carl");
+    const merged = await reads([{ ...person("Ann"), names: ["Ann", "Carl"] }, person("Bob")], [both[0]]);
+    return { gone, back, merged };
+  `);
+  assert.deepEqual(seen, { gone: [false, true], back: [false, true], merged: [false, true] });
+});
+
 test("the graph leaves with the card, and when unread chapters are kept back again", async (t) => {
   const seen = await run(t, `
     await press("readerXray.viewGraph");

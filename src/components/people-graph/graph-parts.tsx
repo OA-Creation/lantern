@@ -35,12 +35,17 @@ export function PillName({ children }: { children: string }) {
 /** What the colours in the picture mean; only those that are in it. */
 export function GroupKey({ shown }: { shown: ReadonlySet<PersonGroup | undefined> }) {
   const { t } = useTranslation();
-  return GROUPS.filter((group) => shown.has(group)).map((group) => (
-    <span key={group} className="flex items-center gap-1.5">
-      <span aria-hidden="true" className={`h-3 w-4 rounded-sm border ${GROUP_CLASS[group].name}`} />
-      {t(`peopleGraph.group.${group}`)}
+  const groups = GROUPS.filter((group) => shown.has(group));
+  return groups.length === 0 ? null : (
+    <span className="flex basis-full flex-wrap gap-x-4 gap-y-1">
+      {groups.map((group) => (
+        <span key={group} className="flex items-center gap-1.5">
+          <span aria-hidden="true" className={`h-3 w-4 rounded-sm border ${GROUP_CLASS[group].name}`} />
+          {t(`peopleGraph.group.${group}`)}
+        </span>
+      ))}
     </span>
-  ));
+  );
 }
 
 /** What a solid, a dashed and a dotted line mean. */

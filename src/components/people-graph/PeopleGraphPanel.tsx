@@ -129,6 +129,8 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
     onOpenPerson(id);
   };
   const other = personNow(known, otherId ?? "");
+  // They left with a later read, or turned out to be the person in the middle.
+  if (otherId !== null && (!other || other.id === centre.id)) setOtherId(null);
   const others = people.filter(({ id }) => id !== centre.id);
 
   return (
@@ -157,7 +159,7 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
         {view === "path" ? (
           <div className="mx-auto h-full max-w-sm overflow-y-auto">
             <div className="flex flex-wrap items-center gap-2 px-4 pt-2 text-body text-text-primary">
-              <span className="font-semibold">{centre.name}</span>
+              <span className="font-semibold">{t("peopleGraph.pathBefore", { name: centre.name })}</span>
               <Select
                 className="min-w-40 flex-1"
                 label={t("peopleGraph.pathOther")}
@@ -170,6 +172,7 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
                   setOtherId(id);
                 }}
               />
+              <span className="font-semibold">{t("peopleGraph.pathAfter")}</span>
             </div>
             {other && other.id !== centre.id ? (
               <PeoplePath

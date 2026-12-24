@@ -38,6 +38,20 @@ test("a guess groups the two it is about, and nobody beyond", () => {
   assert.deepEqual(around("Ann", ties("Mum parent Ann", "Gran parent Mum inferred")), { Mum: "elder" });
 });
 
+test("in-laws come only through a marriage the book tells of", () => {
+  const family = ["TomsMum parent Tom", "Tom sibling Tim"];
+  assert.deepEqual(around("Ann", ties("Ann spouse Tom", ...family)), { Tom: "partner", TomsMum: "partner", Tim: "partner" });
+  assert.deepEqual(around("Ann", ties("Ann love Tom", ...family)), { Tom: "partner" });
+  assert.deepEqual(around("Ann", ties("Ann spouse Tom inferred", ...family)), { Tom: "partner" });
+  assert.deepEqual(around("Ann", ties("Ann spouse Tom", "TomsMum parent Tom inferred")), { Tom: "partner" });
+  assert.deepEqual(around("Ann", ties("Ann sibling Bob inferred", "Bob spouse Sue")), { Bob: "peer" });
+});
+
+test("of several ties with the person in the middle the first one counts, as in the word under the name", () => {
+  assert.deepEqual(around("Ann", ties("Ann enemy Bob", "Ann sibling Bob")), { Bob: "foe" });
+  assert.deepEqual(around("Ann", ties("Ann friend Kid", "Ann parent Kid", "Kid parent Baby")), { Kid: "friend", Baby: "younger" });
+});
+
 test("a circle of ties, a tie to oneself and an unknown type do no harm", () => {
   assert.deepEqual(around("Ann", ties("Ann parent Bob", "Bob parent Ann", "Ann sibling Ann", "Ann parent Ann")), { Bob: "younger" });
   assert.deepEqual(around("Ann", []), {});

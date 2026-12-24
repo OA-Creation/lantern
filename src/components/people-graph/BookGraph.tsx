@@ -309,6 +309,8 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
           {view && size ? [...view.named].map(([id, spot]) => {
             const { person } = book.people.get(id)!;
             const selected = id === selectedId;
+            const group = groups.get(id);
+            const label = [person.name, group && t(`peopleGraph.group.${group}`), underName.get(id)].filter(Boolean).join(" · ");
             const faded = selectedId !== null && !selected && !related.has(id);
             return (
               <button
@@ -319,12 +321,13 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
                 tabIndex={id === tabStop ? 0 : -1}
                 aria-pressed={selected}
                 aria-current={id === currentId || undefined}
-                title={person.name}
-                className={`absolute left-0 top-0 flex flex-col items-center justify-center px-1 ${nameClass({ group: groups.get(id), centre: id === currentId, selected, faded })}`}
+                aria-label={label}
+                title={label}
+                className={`absolute left-0 top-0 flex flex-col items-center justify-center px-1 ${nameClass({ group, centre: id === currentId, selected, faded })}`}
                 style={{ width: pillWidth(size.width), height: PILL_HEIGHT, transform: at(spot) }}
               >
                 <PillName>{person.name}</PillName>
-                {underName.has(id) ? <span className="max-w-full truncate text-caption text-accent-text">{underName.get(id)}</span> : null}
+                {underName.has(id) ? <span className="max-w-full truncate text-caption font-medium text-text-primary">{underName.get(id)}</span> : null}
               </button>
             );
           }) : null}

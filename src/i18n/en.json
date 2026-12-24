@@ -100,6 +100,8 @@
   "peopleGraph.noLine": "No line only means you haven't read of one yet",
   "peopleGraph.noPath": "So far in the book, there's no telling how they are connected.",
   "peopleGraph.past": "Once · {{word}}",
+  "peopleGraph.pathAfter": "are connected",
+  "peopleGraph.pathBefore": "How {{name}} and",
   "peopleGraph.pathHint": "Pick somebody to see how the two are connected",
   "peopleGraph.pathLabel": "How {{from}} is connected to {{to}}",
   "peopleGraph.pathOther": "Pick somebody else",

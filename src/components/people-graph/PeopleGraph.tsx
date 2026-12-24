@@ -89,7 +89,7 @@ function Pill({ person, group, word, wordFromSelected, label, spot, width, centr
       onClick={onPick}
     >
       <PillName>{person.name}</PillName>
-      {word ? <span className={`max-w-full truncate text-caption ${wordFromSelected ? "text-accent-text" : "text-text-secondary"}`}>{word}</span> : null}
+      {word ? <span className={`max-w-full truncate text-caption ${wordFromSelected ? "font-medium text-text-primary" : "text-text-secondary"}`}>{word}</span> : null}
     </button>
   );
 }

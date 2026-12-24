@@ -100,6 +100,8 @@
   "peopleGraph.noLine": "没有连线，只表示还没读到",
   "peopleGraph.noPath": "读到这里，还看不出他们怎么连起来。",
   "peopleGraph.past": "曾经 · {{word}}",
+  "peopleGraph.pathAfter": "是什么关系？",
+  "peopleGraph.pathBefore": "{{name}} 和",
   "peopleGraph.pathHint": "选一个人，看他们是怎么扯上关系的",
   "peopleGraph.pathLabel": "{{from}}怎么连到{{to}}",
   "peopleGraph.pathOther": "选另一个人",
