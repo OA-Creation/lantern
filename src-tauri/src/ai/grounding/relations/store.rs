@@ -83,6 +83,7 @@ pub(crate) struct NameLink {
     pub(crate) name_b: String,
     pub(crate) verdict: String,
     pub(crate) quote: String,
+    pub(crate) chunk_index: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +190,7 @@ pub(crate) fn name_links(
             name_b: row.get("name_b")?,
             verdict: row.get("verdict")?,
             quote: row.get("quote")?,
+            chunk_index: row.get("chunk_index")?,
         })
     })
 }
@@ -504,16 +506,19 @@ pub(crate) fn save_passage(
 }
 
 /// Save what was found out about two names. `false`, with nothing written,
-/// when the text it was read from is no longer the book's index, or what is
-/// on file stands. The verdict and its quote are only ever replaced together,
-/// so a join never counts from before the text that shows it. "same" is not
-/// taken back, and moves only to an earlier proof.
+/// when the text it was read from is no longer the book's index, the book has
+/// not printed both names by then, or what is on file stands. It counts from
+/// the end of the chunk `known_after`, at or past the one it quotes. The
+/// verdict and its quote are only ever replaced together, so a join never
+/// counts from before the text that shows it. Only "unsure" gives way to
+/// another verdict; "same" moves only to an earlier proof.
 pub(crate) fn save_name_link(
     conn: &mut Connection,
     book_id: &str,
     names: (&str, &str),
     verdict: &str,
     evidence: &Evidence,
+    known_after: &str,
 ) -> AppResult<bool> {
     let (name_a, name_b) = if names.0 <= names.1 {
         names
@@ -521,11 +526,21 @@ pub(crate) fn save_name_link(
         (names.1, names.0)
     };
     let tx = conn.transaction()?;
-    let Some(chunk) = current_chunk(&tx, book_id, &evidence.chunk_id)? else {
+    let (Some(chunk), Some(known)) = (
+        current_chunk(&tx, book_id, &evidence.chunk_id)?,
+        current_chunk(&tx, book_id, known_after)?,
+    ) else {
         return Ok(false);
     };
     let quote = chunk.quote(&evidence.bytes)?;
-    let (_, char_end) = chunk.offsets(&evidence.bytes);
+    if known.chunk_index < chunk.chunk_index {
+        return Err(outside());
+    }
+    for name in [name_a, name_b] {
+        if !printed_by(&tx, book_id, name, &chunk, evidence.bytes.end)? {
+            return Ok(false);
+        }
+    }
     let written = tx.execute(
         "INSERT INTO book_name_links
              (book_id, name_a, name_b, verdict, quote, section_index, chunk_index, char_end)
@@ -534,8 +549,8 @@ pub(crate) fn save_name_link(
              verdict = excluded.verdict, quote = excluded.quote,
              section_index = excluded.section_index, chunk_index = excluded.chunk_index,
              char_end = excluded.char_end
-         WHERE verdict <> 'same'
-            OR (excluded.verdict = 'same'
+         WHERE verdict = 'unsure'
+            OR (verdict = 'same' AND excluded.verdict = 'same'
                 AND (excluded.chunk_index, COALESCE(excluded.char_end, 0))
                   < (chunk_index, COALESCE(char_end, 0)))",
         params![
@@ -544,9 +559,9 @@ pub(crate) fn save_name_link(
             name_b,
             verdict,
             quote,
-            chunk.section_index,
-            chunk.chunk_index,
-            char_end
+            known.section_index,
+            known.chunk_index,
+            known.char_end
         ],
     )?;
     tx.commit()?;
