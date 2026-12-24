@@ -126,6 +126,13 @@ impl EventLog {
         self
     }
 
+    /// The log shipped builds use, also in a test build with the switch on.
+    #[cfg(test)]
+    pub(super) fn without_repair(mut self) -> Self {
+        self.repair = false;
+        self
+    }
+
     fn stamp(&self, id: String, ts: i64, body: EventBody) -> AppResult<Event> {
         // Never publish a queued repair result under a legacy envelope.
         if !self.repair

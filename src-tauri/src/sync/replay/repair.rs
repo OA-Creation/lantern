@@ -270,7 +270,7 @@ mod tests {
         db.conn
             .lock()
             .unwrap()
-            .execute_batch("INSERT INTO _sync_repair (id, publish_pending) VALUES (1, 0)")
+            .execute_batch("INSERT OR REPLACE INTO _sync_repair (id, publish_pending) VALUES (1, 0)")
             .unwrap();
         (dir, db)
     }
@@ -453,6 +453,11 @@ mod tests {
     fn nothing_runs_before_activation() {
         let dir = TempDir::new().unwrap();
         let db = Db::init(dir.path()).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DELETE FROM _sync_repair")
+            .unwrap();
         book(&dir, &db, "a", Some(b"a"), b"a");
         let verified =
             run_capture(&db, Duration::ZERO, |_, _| panic!("must not classify")).unwrap();

@@ -765,10 +765,14 @@ fn write_then_read_roundtrip() {
             updated_by_device: "dev-A".into(),
         },
     );
+    let notes = crate::sync::SYNC_REPAIR_ENABLED.then_some(super::rows::SectionWire {
+        v: 15,
+        min_reader: None,
+    });
     let snap = Snapshot {
         // Stamped on write with what the sections ask (`compat`), not this
-        // build's version: nothing here asks more than the baseline.
-        v: crate::sync::compat::SNAPSHOT_BASELINE,
+        // build's version: only repair notes ask more than the baseline.
+        v: notes.map_or(crate::sync::compat::SNAPSHOT_BASELINE, |section| section.v),
         device: "dev-A".into(),
         id: "01HYZX0000000000000000FFFF".into(),
         generated_at: 1_714_770_000_000,
@@ -777,7 +781,7 @@ fn write_then_read_roundtrip() {
         min_reader: None,
         // Stamped on write with this build's version.
         writer_v: Some(SNAPSHOT_SCHEMA_VERSION),
-        sections: Default::default(),
+        sections: notes.map(|req| ("notes".into(), req)).into_iter().collect(),
     };
     let path = tmp.path().join("logs/dev-A.snapshot.json");
     snap.write_atomic(&path).unwrap();
@@ -3006,7 +3010,9 @@ fn snapshot_equivalence_events_vs_snapshot_yields_same_state() {
     );
     assert_eq!(
         explanation.as_deref(),
-        Some("Meaning in this context\nto that place, in older English."),
+        // A repair reader takes displaced text only from an event that names it.
+        (!crate::sync::SYNC_REPAIR_ENABLED)
+            .then_some("Meaning in this context\nto that place, in older English."),
         "the displaced blob travels in the snapshot's own column"
     );
 }
@@ -4831,20 +4837,20 @@ fn p7_off_mode_omits_repair_state_and_keeps_legacy_delete_semantics() {
         INSERT INTO blank_positions VALUES ('blank','b',0,1,'migration');",
     )
     .unwrap();
-    apply_to(
-        &mut c,
-        &[ev(
-            20,
-            "dev-A",
-            EventBody::BookmarkAdd(BookmarkPayload {
-                id: "bmk".into(),
-                book_id: "b".into(),
-                cfi: "loc".into(),
-                label: Some("late".into()),
-            }),
-        )],
+    let late = ev(
+        20,
+        "dev-A",
+        EventBody::BookmarkAdd(BookmarkPayload {
+            id: "bmk".into(),
+            book_id: "b".into(),
+            cfi: "loc".into(),
+            label: Some("late".into()),
+        }),
     );
-    let s = dump_state(&c).unwrap();
+    let tx = c.transaction().unwrap();
+    merge::apply_event_mode(&tx, &late, false).unwrap();
+    tx.commit().unwrap();
+    let s = super::apply::dump_state_mode(&c, false).unwrap();
     assert!(s.notes.is_empty());
     assert!(s.blank_positions.is_empty());
     assert_eq!(s.tombstones["book"][0].note_policy, None);
@@ -4887,7 +4893,10 @@ mod p11 {
 
     fn legacy(ts: i64) -> Snapshot {
         let mut s = Snapshot::from_events("dev-C", &[ev(1, "dev-A", import("b1")), add()]).unwrap();
+        // As a build before repair wrote it, whichever way the switch is set.
+        s.v = 14;
         let r = s.state.vocab_words.get_mut("v1").unwrap();
+        r.field_clocks = None;
         r.updated_at = ts;
         r.updated_by_device = "dev-C".into();
         r.review_count = 3;
@@ -5371,6 +5380,15 @@ mod p11 {
             s.write_import_atomic(&peer, "dev-D").unwrap();
             let saved: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&peer).unwrap()).unwrap();
+            if crate::sync::SYNC_REPAIR_ENABLED {
+                // Broken clocks stay refused after the relay.
+                assert_eq!(saved["writer_v"], 15);
+                assert_eq!(
+                    accepts(&Snapshot::read_from(&peer).unwrap(), true),
+                    accepts(&upgraded, true)
+                );
+                continue;
+            }
             assert_eq!(saved["writer_v"], 14);
             assert!(saved["state"]["vocab_words"]["v1"]
                 .get("field_clocks")
@@ -5596,8 +5614,12 @@ mod p11 {
             .get_mut("v1")
             .unwrap()
             .context_explanation = Some("keep".into());
-        old.write_atomic(&dir.path().join("shared/logs/dev-C.snapshot.json"))
-            .unwrap();
+        // The bytes a legacy build left, not what this build would stamp.
+        std::fs::write(
+            dir.path().join("shared/logs/dev-C.snapshot.json"),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
         engine.tick(&db).unwrap();
         assert_eq!(queued(), 0);
         let r = &snapshot(&db.reader()).state.vocab_words["v1"];

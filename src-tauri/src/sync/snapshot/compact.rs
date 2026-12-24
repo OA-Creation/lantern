@@ -77,6 +77,17 @@ impl Snapshot {
     pub fn write_import_atomic(&self, path: &Path, importer: &str) -> AppResult<()> {
         let mut stamped = self.stamped();
         stamped.imported_by = Some(importer);
+        // A repair build stamps words with the version that requires clocks,
+        // so a file from before repair gets the ones its own import infers.
+        if crate::sync::SYNC_REPAIR_ENABLED
+            && self.state.vocab_words.values().any(|row| row.field_clocks.is_none())
+        {
+            for row in stamped.state.to_mut().vocab_words.values_mut() {
+                if row.field_clocks.is_none() {
+                    row.field_clocks = Some(merge::inferred_vocab_clocks(row));
+                }
+            }
+        }
         let bytes = serde_json::to_vec(&stamped)
             .map_err(|e| AppError::Other(format!("snapshot serialize: {e}")))?;
         if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
