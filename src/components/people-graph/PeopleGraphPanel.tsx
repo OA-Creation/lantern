@@ -64,7 +64,7 @@ export function PeopleGraphPanel(props: PeopleGraphPanelProps) {
     <Presence open={open}>
       <section
         aria-label={t("peopleGraph.title")}
-        className={`motion-float surface-menu pointer-events-auto absolute inset-y-4 right-4 z-30 flex flex-col overflow-hidden ${wide ? "w-[calc(100%_-_32px)]" : "w-[min(760px,calc(100%_-_32px))]"}`}
+        className={`motion-float surface-panel bg-bg-surface pointer-events-auto absolute inset-y-4 right-4 z-30 flex flex-col overflow-hidden ${wide ? "w-[calc(100%_-_32px)]" : "w-[min(760px,calc(100%_-_32px))]"}`}
       >
         <div className="flex h-[45px] shrink-0 items-center justify-between pl-4 pr-3">
           <h2 className="text-callout font-semibold text-text-primary">{t("peopleGraph.title")}</h2>

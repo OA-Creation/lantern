@@ -5,6 +5,7 @@ import {
   classifyXrayLoadError,
   didXrayNavigationSucceed,
   isAtOrPastXrayOrigin,
+  mayNamePerson,
   openXrayStep,
   shouldContinueXrayIndexBuildingPoll,
   XRAY_INDEX_BUILDING_POLL_MAX_ATTEMPTS,
@@ -106,4 +107,14 @@ test("turning back one page counts, though that page ends where the card's page 
   assert.equal(isAtOrPastXrayOrigin("page 11", "page 10", startToEnd), false);
   assert.equal(isAtOrPastXrayOrigin("page 11", "page 11", startToEnd), true);
   assert.equal(isAtOrPastXrayOrigin("page 11", "page 12", startToEnd), true);
+});
+
+test("a name or a term can have a card, a clause or a sentence cannot", () => {
+  for (const name of ["Mara", "Captain Odell", "Mr. Wren", "J. R. Marsh", "the old keeper", "“Mara Ellery,”", "玛拉", "奥德尔船长", "让-皮埃尔·马尔尚",
+    "Captain\n  Odell", "亚历山大·谢尔盖耶维奇·普希金", "阿历克赛·费多罗维奇·卡拉马佐夫", "Prof. Marsh", "Capt. Odell", "Messrs. Wren", "Tobias Wren, Jr.", "Ines Marsh, M.D."]) {
+    assert.equal(mayNamePerson(name), true, name);
+  }
+  for (const text of ["", "…", "Captain Odell has never met me", "He laughed. Mara", "said Mara, and went", "船长把海图仔细折好放在桌上", "玛拉笑了，没有说话"]) {
+    assert.equal(mayNamePerson(text), false, text);
+  }
 });

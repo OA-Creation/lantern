@@ -792,14 +792,16 @@ function MarkRowView({
 
         <div className="mt-1 flex items-center gap-2 text-caption text-text-muted">
           {row.kind === "auto" && (
-            <span className="flex items-center gap-1">
-              <AutoIcon size={12} />
-              {row.auto.source === "lookup" && row.auto.label
-                ? t("bookmarks.highlightsFromLookup", { word: row.auto.label })
-                : t("bookmarks.highlightsFromChat")}
+            <span className="flex min-w-0 items-center gap-1">
+              <AutoIcon size={12} className="shrink-0" />
+              <span className="truncate">
+                {row.auto.source === "lookup" && row.auto.label
+                  ? t("bookmarks.highlightsFromLookup", { word: row.auto.label })
+                  : t("bookmarks.highlightsFromChat")}
+              </span>
             </span>
           )}
-          <span>{timeAgo(when)}</span>
+          <span className="shrink-0 whitespace-nowrap">{timeAgo(when)}</span>
         </div>
 
         {confirming && (

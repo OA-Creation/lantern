@@ -31,7 +31,7 @@ import type { AiChatScope, CitedSource, ContextKind, QuotedSource } from "../hoo
 import IndexManagerModal from "./IndexManagerModal";
 import { useCoarsePointer } from "../hooks/useCoarsePointer";
 import { useIsNarrow } from "../hooks/useIsNarrow";
-import { replyDetail, replyLabelKey } from "./quote-label";
+import { quoteLabel } from "./quote-label";
 import { useReadingTrail } from "../hooks/useReadingTrail";
 import { clearReadingTrail, restoreReadingTrail, takeReadingTrail } from "../services/reading-trail";
 import ReadingTrailChip from "./ReadingTrailChip";
@@ -105,6 +105,7 @@ interface ComposerQuote {
   weaveReplacements?: WeaveReplacement[];
   surface?: AiSurface;
   about?: string;
+  footnote?: string;
 }
 
 function quoteIdentity(quote: ComposerQuote): string {
@@ -734,9 +735,9 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
             className="flex items-start gap-2 px-2.5 py-2 rounded-lg bg-accent-bg border-l-2 border-accent"
           >
             <div className="flex-1 min-w-0">
-              {quote.kind === "reply" && (
+              {quoteLabel(t, quote) && (
                 <p className="text-caption font-medium text-text-muted tracking-[-0.08px]">
-                  {t(replyLabelKey(quote.surface))}{replyDetail(quote)}
+                  {quoteLabel(t, quote)}
                 </p>
               )}
               <p className="text-caption italic text-text-muted line-clamp-2 tracking-[-0.08px]">

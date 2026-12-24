@@ -171,7 +171,7 @@ export default function ReaderXrayPanel({
       location: getCurrentLocation() || interaction?.location || "",
     };
     scrollsRef.current = [];
-    show(interaction ? [{ entity: interaction.text, wholeBook: false }] : []);
+    show(interaction ? [{ entity: interaction.text.replace(/\s+/g, " "), wholeBook: false }] : []);
   }, [bookId, getCurrentLocation, interaction, show, spoilerGuardEnabled]);
 
   useEffect(() => () => { originRef.current = null; }, []);

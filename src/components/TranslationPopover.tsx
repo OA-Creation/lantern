@@ -61,6 +61,8 @@ interface TranslationPopoverProps {
   aiSurface?: AiSurface;
   /** With `aiSurface`: what that text is about. */
   aiAbout?: string;
+  /** The marker of the footnote `text` comes from, "" when it has none. */
+  footnote?: string;
   /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
   onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
@@ -220,6 +222,7 @@ export default function TranslationPopover({
   weaveReplacements,
   aiSurface,
   aiAbout,
+  footnote,
   onAskFollowUp,
 }: TranslationPopoverProps) {
   const { t, i18n } = useTranslation();
@@ -393,7 +396,7 @@ export default function TranslationPopover({
           <button
             onClick={() => {
               onAskFollowUp(handoffFromStashedSelection(
-                { text, cfi, context, weaveQuote, weaveReplacements, aiSurface, aiAbout },
+                { text, cfi, context, weaveQuote, weaveReplacements, aiSurface, aiAbout, footnote },
                 "translation",
                 { sentenceContext, priorAnalysis: { kind: "translation", text: contentRef.current } },
               ));

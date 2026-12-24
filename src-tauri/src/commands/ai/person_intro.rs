@@ -1,4 +1,4 @@
-//! 「他是谁」: the one request the character card makes.
+//! 「这是谁」: the one request the character card makes.
 //!
 //! The answer is kept under the passages it was written from (`paid`), so it
 //! is asked for again only once the reader has got to a new passage with that
@@ -260,7 +260,7 @@ pub async fn collect_person_relations(
     worth_telling(outcome.failure)
 }
 
-/// 「他是谁」. The same passages are asked about once: a second request for
+/// 「这是谁」. The same passages are asked about once: a second request for
 /// them waits for the first, and takes its answer.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]

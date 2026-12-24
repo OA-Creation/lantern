@@ -1,3 +1,5 @@
+import type { TFunction } from "i18next";
+import type { ComposerQuote } from "../services/aiHandoff";
 import type { AiSurface } from "./reader-interaction";
 
 const LABELS: Record<AiSurface, string> = {
@@ -19,4 +21,13 @@ export function replyLabelKey(surface: AiSurface | undefined): string {
  *  the reader came to it, how far into the book it was written from. */
 export function replyDetail({ surface, about }: { surface?: AiSurface; about?: string }): string {
   return surface === "person_card" && about ? ` · ${about}` : "";
+}
+
+/** The line above a quote, or nothing for words of the book's own text. */
+export function quoteLabel(t: TFunction, quote: Pick<ComposerQuote, "kind" | "surface" | "about" | "footnote">): string | undefined {
+  if (quote.kind === "reply") return `${t(replyLabelKey(quote.surface))}${replyDetail(quote)}`;
+  if (quote.footnote === undefined) return undefined;
+  return quote.footnote
+    ? t("aiPanel.quoteChip.footnoteLabel", { marker: quote.footnote })
+    : t("aiPanel.quoteChip.footnoteLabelGeneric");
 }

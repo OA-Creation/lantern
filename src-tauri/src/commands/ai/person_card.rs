@@ -43,7 +43,7 @@ pub(in crate::commands::ai) struct CardAsk {
 pub struct PersonCard {
     pub title: String,
     pub scope: &'static str,
-    /// 「他是谁」, when it is on file already.
+    /// 「这是谁」, when it is on file already.
     pub intro: Option<PersonIntro>,
     /// Nothing the reader has read is about this: there is nothing to ask.
     pub nothing_read: bool,

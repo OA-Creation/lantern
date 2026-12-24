@@ -120,6 +120,8 @@ export interface ReaderInteraction extends WeaveContext {
   aiSurface?: AiSurface;
   /** With `aiSurface`: the book text or the word that writing is about. */
   aiAbout?: string;
+  /** Set when the words were selected in a footnote: its marker, or "" when it has none. */
+  footnote?: string;
   location: string;
   anchorRect: SerializableRect;
   source: "foliate" | "text";
