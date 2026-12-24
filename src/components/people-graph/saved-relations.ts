@@ -1,7 +1,7 @@
 import type { TFunction } from "i18next";
 import type { GraphPerson, GraphRelation, RelationKind } from "./ego-layout";
 
-/** The setting that shows the graph. Off until it has been tried on a real Mac and iPhone. */
+/** The setting that shows the graph. On unless the reader switched it off. */
 export const PEOPLE_GRAPH_KEY = "people_graph";
 
 export interface SavedPerson extends GraphPerson {
