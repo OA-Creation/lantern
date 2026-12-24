@@ -46,7 +46,7 @@ export default function LibrarySettings(props: SettingsProps) {
           Desktop only (Windows included): both need the native file dialogs. */}
       {platform.hasFileReveal && (
         <>
-          <h3 className="mt-8 mb-1 text-callout font-semibold text-text-primary">{t("settings.library.backupGroupHeader")}</h3>
+          <h3 className="mt-12 mb-1 text-callout font-semibold text-text-primary">{t("settings.library.backupGroupHeader")}</h3>
           <LibraryBackupSection />
         </>
       )}
