@@ -157,6 +157,9 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
   // swallows the other, and so a dismissal can be remembered per passage.
   const [autoQuote, setAutoQuote] = useState<ComposerQuote | undefined>();
   const dismissedSelectionRef = useRef<string | undefined>(undefined);
+  // The selection the last question already carried. It may stay selected on
+  // the page long after; see `takeQuotes`.
+  const sentSelectionRef = useRef<string | undefined>(undefined);
   const panelWasActiveRef = useRef(false);
   const contextRoutingGenerationRef = useRef(0);
   const [contextRouting, setContextRouting] = useState(false);
@@ -275,6 +278,13 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     ));
   }, []);
 
+  // A passage handed over from the page is the start of a question. Without
+  // the focus, what a desktop reader types next goes to the book and turns
+  // its pages. A touch device would open its keyboard over the passage.
+  const focusComposer = useCallback(() => {
+    if (!coarsePointer) composerRef.current?.focus({ preventScroll: true });
+  }, [coarsePointer]);
+
   // Book locations route conversations; display text never does. A reply quote
   // never enters this effect, and a detached quote without a location stays in
   // the visible conversation. Those two fixed rules keep summarising an answer
@@ -295,6 +305,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       setAutoQuote(undefined);
       dismissedSelectionRef.current = undefined;
       onContextConsumed?.();
+      focusComposer();
       return;
     }
 
@@ -329,6 +340,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       if (disposed || contextRoutingGenerationRef.current !== generation) return;
       setContextRouting(false);
       onContextConsumed?.();
+      focusComposer();
     })();
 
     return () => {
@@ -339,6 +351,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     context,
     addQuote,
     findChatIdByContextCfi,
+    focusComposer,
     loadChat,
     newPassageStartsNewChat,
     newPassageStartsNewChatWhileOpen,
@@ -361,11 +374,12 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
   const composerScene: ComposerScene = quoteChips.length > 0 ? "selection" : atChapterEnd ? "chapterEnd" : "open";
 
   // The live selection still counts at send time even when the composer
-  // never picked it up as a chip.
+  // never picked it up as a chip, but not when the last question carried it:
+  // a quote nobody sees goes along once. Focusing the composer again shows it.
   const takeQuotes = (): ComposerQuote[] => {
     if (quoteChips.length > 0) return quoteChips;
     const selected = readSelection();
-    return selected ? [selected] : [];
+    return selected && quoteIdentity(selected) !== sentSelectionRef.current ? [selected] : [];
   };
 
   // Not `quotes[0]` — the lookup card is whichever chip carries a word, and a
@@ -397,6 +411,8 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
       restoreReadingTrail(visited);
       setPendingQuotes((current) => (current.length > 0 ? current : quotes));
     });
+    const live = getSelectionQuote?.();
+    sentSelectionRef.current = live && quoteIdentity(live);
     clearQuotes();
     setInput("");
   };

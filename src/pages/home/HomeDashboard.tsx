@@ -31,10 +31,10 @@ import { nameBookCover } from "../../utils/book-transition";
 import { bookCoverSrc, withCoverThumbs } from "../../utils/book-cover";
 import { useCoverThumbsReady } from "../../hooks/useCoverThumbsReady";
 import {
+  chapterLookups,
   greetingFor,
   lastReadOf,
   lastSevenDays,
-  latestChapterWords,
   minutesLeft,
   secondsPerDay,
   splitDuration,
@@ -61,7 +61,8 @@ interface WeekNumbers {
 
 let cachedContinueBook: Book | null = null;
 let cachedWeekNumbers: WeekNumbers | null = null;
-const cachedChapterWords = new Map<string, ReturnType<typeof latestChapterWords>>();
+interface ChapterWords { chapter: string; words: string[] }
+const cachedChapterWords = new Map<string, ChapterWords | null>();
 const cachedLeftMinutes = new Map<string, number | null>();
 
 /**
@@ -331,23 +332,26 @@ function ContinueCard({ book, now, deferRefresh = false }: { book: Book; now: Da
   const openInReader = useOpenBook();
   const pace = useReadingPace(deferRefresh ? null : book.id);
   const { difficulty } = useBookDifficulty(deferRefresh ? undefined : book.id);
-  const [chapterWords, setChapterWords] = useState<ReturnType<typeof latestChapterWords>>(() => cachedChapterWords.get(book.id) ?? null);
+  const [chapterWords, setChapterWords] = useState<ChapterWords | null>(() => cachedChapterWords.get(book.id) ?? null);
 
   useEffect(() => {
     if (deferRefresh) return;
     let alive = true;
-    // The newest page only: the chapter comes from the newest lookup, and its
-    // words are the ones looked up last.
-    invoke<{ records: LookupRecord[] }>("list_all_lookup_records", { search: null, bookId: book.id, cursor: null, limit: 40 })
-      .then((page) => {
+    void (async () => {
+      const chapter = await invoke<string | null>("current_chapter", { bookId: book.id });
+      if (!chapter) return null;
+      // The newest page of lookups only: the words shown are the last ones.
+      const page = await invoke<{ records: LookupRecord[] }>("list_all_lookup_records", { search: null, bookId: book.id, cursor: null, limit: 40 });
+      return { chapter, words: chapterLookups(page.records, chapter) };
+    })()
+      .then((next) => {
         if (!alive) return;
-        const next = latestChapterWords(page.records);
         cachedChapterWords.set(book.id, next);
         setChapterWords(next);
       })
       .catch(() => { if (alive) setChapterWords(null); });
     return () => { alive = false; };
-  }, [book.id, deferRefresh]);
+  }, [book.id, book.current_cfi, deferRefresh]);
 
   const progress = Math.round(book.progress);
   const liveLeft = minutesLeft(

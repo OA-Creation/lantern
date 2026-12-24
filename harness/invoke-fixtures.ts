@@ -877,8 +877,9 @@ export const FIXTURES: Record<string, Fixture> = {
    * Dictionary / lookup
    * ---------------------------------------------------------------- */
   get_cached_lookup: null,
-  // A handful of lookups in the book being read, newest first like the real
-  // query, so the home page's 「上次读到」 has a chapter and its words.
+  // The home page's 「上次读到」 shows this chapter and the words looked up in it.
+  current_chapter: ({ bookId }: Args) =>
+    LOOKUP_RECORDS.find((r) => r.book_id === bookId && r.chapter)?.chapter ?? null,
   list_all_lookup_records: ({ bookId }: Args) => {
     const records = LOOKUP_RECORDS.filter((r) => bookId == null || r.book_id === bookId);
     return {
