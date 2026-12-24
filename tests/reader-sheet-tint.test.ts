@@ -55,3 +55,10 @@ test("only frosted panels take the paper's tint; elsewhere they keep the app's",
   assert.match(css, /\.sheet-frosted\s*\{[^}]*background-color:\s*var\(--sheet-tint,\s*var\(--menu-tint\)\);/);
   assert.equal(css.match(/var\(--sheet-tint/g)?.length, 1);
 });
+
+test("the word card leaves the ground to its sheet and paints its own only when it floats", () => {
+  const view = readFileSync("src/components/learning-card/LearningCardView.tsx", "utf8");
+  const fills = view.split("\n").filter((line) => /(?<![\w:-])bg-bg-surface(?![\w/-])/.test(line));
+  assert.equal(fills.length, 1);
+  assert.match(fills[0], /sheetPresentation \? "w-full" : "[^"]*bg-bg-surface/);
+});
