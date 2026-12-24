@@ -86,6 +86,10 @@ back to its anchor, which used to emit `relocate` every time. When that leaves
 the same text on the same page of the same section, `#afterScroll` now emits
 nothing: no reading position is saved again and the reading-behaviour screen is
 not closed and reopened. A relayout that does move the reader still relocates.
+`view.js` passes the paginator's `reason` on in that event, so the reader can
+leave the progress alone when only the layout changed. A page that goes after
+the reader's keyboard selection or focus says `follow`, not `anchor`: that is
+the reader moving.
 
 `#beforeRender` also records `#container-wrap`'s rendered size and cancels any
 pending `#resizeTimeout`, so `ResizeObserver`'s initial mount callback (or a
