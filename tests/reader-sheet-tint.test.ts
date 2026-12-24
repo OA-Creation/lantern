@@ -4,8 +4,9 @@ import test from "node:test";
 import { build } from "esbuild";
 
 type ThemeVars = Record<string, string> | undefined;
+type Custom = { color: string; opacity: number };
 
-async function loadThemeVars(): Promise<(theme: string) => ThemeVars> {
+async function loadThemeVars(): Promise<(theme: string, custom?: Custom) => ThemeVars> {
   const { outputFiles } = await build({
     bundle: true, write: false, format: "esm", platform: "node", jsx: "automatic",
     define: { "import.meta.env": "{}" },
@@ -18,15 +19,34 @@ async function loadThemeVars(): Promise<(theme: string) => ThemeVars> {
   return (await import(url)).getReaderThemeVars;
 }
 
-test("a panel over the book is tinted with that book's paper", async () => {
+function rgb(hex: string): number[] {
+  assert.match(hex, /^#[0-9a-f]{6}$/i);
+  return [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16));
+}
+
+const OWN_GROUNDS = ["original", "paper", "quiet", "dark"];
+const custom = { color: "#d9e4f1", opacity: 100 };
+
+test("a panel over the book is tinted with the ground its content paints", async () => {
   const themeVars = await loadThemeVars();
-  for (const theme of ["paper", "eye-care-green", "quiet", "dark"]) {
+  for (const theme of [...OWN_GROUNDS, "eye-care-green", "custom"]) {
+    const vars = themeVars(theme, custom);
+    assert.ok(vars, theme);
+    assert.equal(vars["--sheet-tint"], `rgba(${rgb(vars["--color-bg-muted"]).join(", ")}, 0.96)`, theme);
+  }
+  assert.ok(themeVars("custom", custom)?.["--sheet-tint"].startsWith("rgba(217, 228, 241,"));
+  // A colour that cannot be read never reaches the sheet as NaN.
+  const broken = themeVars("custom", { color: "not a colour", opacity: 100 })?.["--sheet-tint"];
+  assert.match(broken ?? "", /^rgba\(\d+, \d+, \d+, 0\.96\)$/);
+  assert.equal(themeVars("no-such-theme"), undefined);
+});
+
+test("an answer keeps a tone of its own on the panel", async () => {
+  const themeVars = await loadThemeVars();
+  for (const theme of OWN_GROUNDS) {
     const vars = themeVars(theme);
     assert.ok(vars, theme);
-    const surface = vars["--color-bg-surface"];
-    assert.match(surface, /^#[0-9a-f]{6}$/i, theme);
-    const [r, g, b] = [1, 3, 5].map((at) => parseInt(surface.slice(at, at + 2), 16));
-    assert.equal(vars["--sheet-tint"], `rgba(${r}, ${g}, ${b}, 0.96)`, theme);
+    assert.notDeepEqual(rgb(vars["--color-bg-surface"]), rgb(vars["--color-bg-muted"]), theme);
   }
 });
 
