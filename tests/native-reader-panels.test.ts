@@ -271,6 +271,12 @@ describe("native-reader-panels Swift, Rust, and Reader wiring invariants", () =>
     assert.match(swift, /try plugin\.trigger\(\s*"readerAiHeaderAction"/);
   });
 
+  it("moves the AI header when the sheet resizes without a touch", () => {
+    const aiPanelTsx = read("src/components/AiPanel.tsx");
+    assert.match(aiPanelTsx, /ro\?\.observe\(slot\);/);
+    assert.match(aiPanelTsx, /if \(slot\.parentElement\) ro\?\.observe\(slot\.parentElement\);/);
+  });
+
   it("registers panel commands across Rust plugin, permissions, Reader.tsx, and AiPanel.tsx", () => {
     const buildRs = read("src-tauri/plugins/tauri-plugin-lantern-ios/build.rs");
     const perms = read("src-tauri/plugins/tauri-plugin-lantern-ios/permissions/default.toml");

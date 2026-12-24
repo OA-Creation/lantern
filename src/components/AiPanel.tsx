@@ -651,6 +651,9 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
     kick();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(kick) : null;
     ro?.observe(slot);
+    // The slot keeps its size when the sheet around it moves, and closing the
+    // keyboard from its own bar sends no touch: watch the panel's box as well.
+    if (slot.parentElement) ro?.observe(slot.parentElement);
     window.addEventListener("resize", kick);
     window.addEventListener("pointerdown", kick, { passive: true });
     window.addEventListener("pointermove", kick, { passive: true });
