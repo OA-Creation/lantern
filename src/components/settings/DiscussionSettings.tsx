@@ -47,7 +47,7 @@ export default function DiscussionSettings() {
         hint={t("settings.ai.peopleGraphHint")}
         control={(
           <Toggle
-            checked={settings[PEOPLE_GRAPH_KEY] === "true"}
+            checked={settings[PEOPLE_GRAPH_KEY] !== "false"}
             onChange={toggle(PEOPLE_GRAPH_KEY)}
             label={t("settings.ai.peopleGraph")}
           />

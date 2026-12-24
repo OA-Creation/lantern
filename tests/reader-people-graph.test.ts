@@ -36,7 +36,7 @@ async function run(t: { after: (fn: () => void) => void }, script: string, flags
           chunkIndex: 0, charStart: null, charEnd: null, sectionTitle: null, sectionHref: null, change: null,
         });
         const both = [tie("1", "Ann", "Bob"), tie("2", "Bob", "Carl")];
-        const settings = { people_graph: "true", ai_spoiler_guard: "false" };
+        const settings = { ai_spoiler_guard: "false" };
         const known = (relations, picked = null) => ({
           people: ["Ann", "Bob", "Carl"].map(person), relations, picked, unread: false, collecting: true,
           scope: settings.ai_spoiler_guard === "false" ? "wholeBook" : "safe",
@@ -130,6 +130,17 @@ test("the graph follows its own picks into the card, and every press starts from
     return { first, picked, again: [centre(), card()] };
   `);
   assert.deepEqual(seen, { first: "Ann", picked: ["Bob", "Bob"], again: ["Ann", "Ann"] });
+});
+
+test("the graph is offered until the reader switches it off", async (t) => {
+  assert.deepEqual(await run(t, `
+    const offered = () => [...document.querySelectorAll("button")].some((button) => button.textContent === i18n.t("readerXray.viewGraph"));
+    const first = offered();
+    await save({ people_graph: "false" });
+    const off = offered();
+    await save({ people_graph: "true" });
+    return [first, off, offered()];
+  `), [true, false, true]);
 });
 
 test("the whole book names everybody, and opening somebody's card moves them to the middle", async (t) => {

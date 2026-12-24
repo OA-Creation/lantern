@@ -83,8 +83,8 @@ export default function ReaderXrayPanel({
   turnTo = null,
 }: ReaderXrayPanelProps) {
   const { t, i18n } = useTranslation();
-  const { settings } = useSettings();
-  const onOpenGraph = settings[PEOPLE_GRAPH_KEY] === "true" ? openGraph : undefined;
+  const { settings, loaded } = useSettings();
+  const onOpenGraph = loaded && settings[PEOPLE_GRAPH_KEY] !== "false" ? openGraph : undefined;
   const spoilerGuardEnabled = effectiveSpoilerGuardEnabled(settings);
   // The people opened one from another; the last one is on screen.
   const [{ trail, visit }, setOpened] = useState<{ trail: readonly XrayStep[]; visit: number }>({ trail: [], visit: 0 });

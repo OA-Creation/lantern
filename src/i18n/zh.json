@@ -2098,7 +2098,7 @@
   "settings.ai.chatRoutingDetails": "详细规则",
   "settings.ai.newPassageWhileOpen": "讨论面板开着时也开新讨论",
   "settings.ai.newPassageWhileOpenHint": "避免把新原文的问题混入正在进行的讨论。",
-  "settings.ai.peopleGraph": "人物关系图（试用）",
+  "settings.ai.peopleGraph": "人物关系图",
   "settings.ai.peopleGraphHint": "人物卡上多一个「看关系图」，画出书里的人怎么连在一起",
   "settings.ai.resumeSamePassage": "同一处讨论过就接着上次",
   "settings.ai.resumeSamePassageHint": "按书和精确的起止位置，接上最近一次讨论。",
