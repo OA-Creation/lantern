@@ -1778,10 +1778,10 @@ fn flush_one_outbox_batch(db: &Db, log: &EventLog) -> AppResult<OutboxBatch> {
 }
 
 #[cfg(test)]
-fn flush_outbox_for_repair(db: &Db, log: &EventLog) -> AppResult<usize> {
+pub(super) fn flush_outbox_mode(db: &Db, log: &EventLog, repair: bool) -> AppResult<usize> {
     let mut published = 0;
     loop {
-        match flush_one_outbox_batch_mode(db, log, true)? {
+        match flush_one_outbox_batch_mode(db, log, repair)? {
             OutboxBatch::Done => return Ok(published),
             OutboxBatch::Drained(n) => published += n,
         }
@@ -2569,7 +2569,7 @@ mod tests {
         push_outbox_row(&env, 1_000, &oversized_preserved_note("n-big"));
         push_outbox_row(&env, 1_100, &import("unrelated"));
 
-        let result = flush_outbox_for_repair(&env.db, &env.engine.own_log);
+        let result = flush_outbox_mode(&env.db, &env.engine.own_log, true);
         assert_eq!(result.unwrap(), 1, "unrelated events continue draining");
         assert!(env
             .engine
@@ -4819,7 +4819,10 @@ mod tests {
             );
         }
         let path = sender.engine.own_log.path();
-        assert!(flush_outbox(&sender.db, &sender.engine.own_log).is_err());
+        let legacy = EventLog::open(path, "dev-A", false)
+            .unwrap()
+            .without_repair();
+        assert!(flush_outbox_mode(&sender.db, &legacy, false).is_err());
         assert!(fs::read(path).unwrap().is_empty());
         let log = EventLog::open(path, "dev-A", false).unwrap().with_repair();
         assert_eq!(flush_outbox(&sender.db, &log).unwrap(), 3);
@@ -5482,7 +5485,7 @@ mod tests {
             &wa,
         )
         .unwrap();
-        flush_outbox_for_repair(&a.db, &a.engine.own_log).unwrap();
+        flush_outbox_mode(&a.db, &a.engine.own_log, true).unwrap();
         b.engine.tick(&b.db).unwrap();
         assert!(set_definition(&a.db, &wa, &word.id, "revised").unwrap());
         let changed = synced_state(&a).vocab_words[&word.id].updated_at;
@@ -5584,10 +5587,13 @@ mod tests {
         assert!(snapshot.begin_apply_mode(&tx, "dev-a", true, true).is_err());
         snapshot.v = 15;
         assert!(snapshot.begin_apply_mode(&tx, "dev-a", true, true).is_err());
-        Snapshot::read_from(&peer)
-            .unwrap()
-            .apply_peer(&tx, "dev-a")
-            .unwrap();
+        let applied = Snapshot::read_from(&peer).unwrap().apply_peer(&tx, "dev-a");
+        if crate::sync::SYNC_REPAIR_ENABLED {
+            // Repair refuses a word whose clock is broken, relayed or not.
+            assert!(applied.is_err());
+            return;
+        }
+        applied.unwrap();
         assert_eq!(
             tx.query_row(
                 "SELECT definition FROM vocab_words WHERE id='v1'",
@@ -5910,7 +5916,7 @@ mod tests {
         }
 
         fn publish(a: &Env, b: &Device) {
-            flush_outbox_for_repair(&a.db, &a.engine.own_log).unwrap();
+            flush_outbox_mode(&a.db, &a.engine.own_log, true).unwrap();
             b.engine.tick(&b.db).unwrap();
         }
 
@@ -5936,6 +5942,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("library.db");
             Db::run_migrations_up_to(&rusqlite::Connection::open(&path).unwrap(), 101).unwrap();
+            if crate::sync::SYNC_REPAIR_ENABLED {
+                let refused = Db::open_readwrite(&path).err().unwrap().to_string();
+                assert!(refused.contains("SYNC_REPAIR_ACTIVATION_REQUIRED"));
+                return;
+            }
             let db = Db::open_readwrite(&path).unwrap();
             let w = queued_writer("dev-z");
             let id = repair_quiz_word(&db, &w);
@@ -5963,7 +5974,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            let w = queued_writer("dev-z");
+            let w = queued_writer("dev-z").without_repair();
             if defer {
                 w.with_tx_now(&a.db, |tx, now, events| {
                     defer_vocab_review_from_reading(
@@ -5995,7 +6006,7 @@ mod tests {
                 .any(|body| matches!(body, EventBody::VocabMasterySet {
                 mastery, mastery_source, mastery_reason: None, ..
             } if mastery == "new" && mastery_source == "manual")));
-            let state = snapshot::dump_state(&a.db.reader()).unwrap();
+            let state = Snapshot::legacy_state(&a.db.reader());
             let row = &state.vocab_words[&id];
             assert_eq!((&*row.mastery, &*row.mastery_source), ("new", "manual"));
             assert!(row.mastery_reason.is_none());

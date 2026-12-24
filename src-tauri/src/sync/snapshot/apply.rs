@@ -20,6 +20,11 @@ fn is_supported_snapshot_schema_version(version: u32) -> bool {
 
 impl Snapshot {
     #[cfg(test)]
+    pub(in crate::sync) fn legacy_state(conn: &Connection) -> SnapshotState {
+        dump_state_mode(conn, false).unwrap()
+    }
+
+    #[cfg(test)]
     pub(in crate::sync) fn repair_dump(conn: &Connection, device: &str) -> Self {
         Self {
             v: 15,

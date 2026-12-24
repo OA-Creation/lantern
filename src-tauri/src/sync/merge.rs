@@ -141,30 +141,44 @@ pub(crate) fn apply_vocab_snapshot(
     apply_vocab_row(tx, id, row, vocab_fields::Evidence::Inferred)
 }
 
+/// The clocks [`apply_vocab_snapshot`] gives a legacy row.
+pub(crate) fn inferred_vocab_clocks(
+    row: &crate::sync::snapshot::VocabRow,
+) -> std::collections::BTreeMap<String, vocab_fields::Clock> {
+    vocab_clocks_from_row(row, vocab_fields::Evidence::Inferred)
+}
+
+fn vocab_clocks_from_row(
+    row: &crate::sync::snapshot::VocabRow,
+    evidence: vocab_fields::Evidence,
+) -> std::collections::BTreeMap<String, vocab_fields::Clock> {
+    vocab_fields::GROUPS
+        .iter()
+        .map(|group| {
+            (
+                (*group).to_string(),
+                vocab_fields::Clock {
+                    evidence,
+                    ts: row.updated_at,
+                    device: row.updated_by_device.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
 fn apply_vocab_row(
     tx: &Transaction,
     id: &str,
     row: &crate::sync::snapshot::VocabRow,
     evidence: vocab_fields::Evidence,
 ) -> AppResult<()> {
-    use vocab_fields::{Clock, Field, Review};
+    use vocab_fields::{Field, Review};
     let clocks = if let Some(clocks) = &row.field_clocks {
         super::validation::vocab_clocks(clocks)?;
         clocks.clone()
     } else {
-        vocab_fields::GROUPS
-            .iter()
-            .map(|group| {
-                (
-                    (*group).to_string(),
-                    Clock {
-                        evidence,
-                        ts: row.updated_at,
-                        device: row.updated_by_device.clone(),
-                    },
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>()
+        vocab_clocks_from_row(row, evidence)
     };
     let review = Review {
         mastery: row.mastery.clone(),
@@ -2838,6 +2852,15 @@ mod tests {
         tx.commit().unwrap();
     }
 
+    /// The legacy merge rules, whichever way the build's switch is set.
+    fn apply_legacy_all(conn: &mut Connection, events: &[Event]) {
+        let tx = conn.transaction().unwrap();
+        for e in events {
+            apply_event_mode(&tx, e, false).expect("legacy apply failed");
+        }
+        tx.commit().unwrap();
+    }
+
     fn apply_repair_all(conn: &mut Connection, events: &[Event]) {
         let tx = conn.transaction().unwrap();
         for e in events {
@@ -3888,7 +3911,7 @@ mod tests {
     #[test]
     fn book_delete_cascades_learning_tools_and_late_global_note_stays_detached() {
         let mut db = open_db();
-        apply_all(
+        apply_legacy_all(
             &mut db,
             &[
                 ev(1000, "dev-A", import_book("b1")),
@@ -4982,7 +5005,7 @@ mod tests {
     fn a_rewritten_definition_reaches_the_second_device() {
         let mut db = open_db();
         let blob = "Meaning in this context\nto that place, in older English.";
-        apply_all(
+        apply_legacy_all(
             &mut db,
             &[
                 ev(1000, "dev-A", import_book("b1")),
@@ -5011,7 +5034,7 @@ mod tests {
         let mut db = open_db();
         let blob = "Meaning in this context\nto that place.";
         let again = ev(1200, "dev-B", definition_set("v1", "到那里"));
-        apply_all(
+        apply_legacy_all(
             &mut db,
             &[
                 ev(1000, "dev-A", import_book("b1")),
@@ -5252,7 +5275,7 @@ mod tests {
     #[test]
     fn repair_off_drops_all_columns_of_a_stale_card() {
         let mut db = open_db();
-        apply_all(&mut db, &stale_card_events());
+        apply_legacy_all(&mut db, &stale_card_events());
         assert_eq!(vocab_card(&db, "v1"), ("最新".into(), None, None));
     }
 
