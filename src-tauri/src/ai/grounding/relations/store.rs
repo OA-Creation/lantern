@@ -12,6 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use crate::ai::grounding::quotes::before_boundary;
 use crate::ai::grounding::retrieve::SpoilerCutoff;
+use crate::ai::grounding::segment::is_cjk;
 use crate::error::{AppError, AppResult};
 
 /// How far a read may see. A cutoff is as fine as `SpoilerCutoff` is: an EPUB
@@ -297,14 +298,17 @@ impl Chunk {
     }
 }
 
-/// Whether `text` prints `name`, as a word where the script has words.
-pub(crate) fn find_word(text: &str, name: &str) -> bool {
-    let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && c.is_ascii());
-    let edge = |c: Option<char>| !joins(c);
+/// Whether `text` prints `name` by byte `end`: as a word of its own, except
+/// where the script runs its words together.
+pub(crate) fn find_word(text: &str, name: &str, end: usize) -> bool {
+    let letter = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && !is_cjk(c));
+    let split = |left: Option<char>, right: Option<char>| !(letter(left) && letter(right));
     !name.is_empty()
         && text.match_indices(name).any(|(at, _)| {
-            (edge(text[..at].chars().next_back()) || edge(name.chars().next()))
-                && (edge(text[at + name.len()..].chars().next()) || edge(name.chars().next_back()))
+            let after = at + name.len();
+            after <= end
+                && split(text[..at].chars().next_back(), name.chars().next())
+                && split(name.chars().next_back(), text[after..].chars().next())
         })
 }
 
@@ -316,11 +320,7 @@ fn printed_by(
     chunk: &Chunk,
     end: usize,
 ) -> AppResult<bool> {
-    if chunk
-        .text
-        .get(..end)
-        .is_some_and(|text| find_word(text, name))
-    {
+    if find_word(&chunk.text, name, end) {
         return Ok(true);
     }
     let mut statement = tx.prepare_cached(
@@ -330,7 +330,7 @@ fn printed_by(
     )?;
     let mut rows = statement.query(params![book_id, chunk.chunk_index, name])?;
     while let Some(row) = rows.next()? {
-        if find_word(&row.get::<_, String>(0)?, name) {
+        if find_word(&row.get::<_, String>(0)?, name, usize::MAX) {
             return Ok(true);
         }
     }

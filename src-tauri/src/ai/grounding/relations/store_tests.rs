@@ -317,6 +317,18 @@ fn what_the_text_shows_only_after_the_quote_waits_for_the_passages_end() {
 }
 
 #[test]
+fn part_of_another_word_is_not_a_name() {
+    let printed = |text: &str, name: &str| find_word(text, name, text.len());
+    assert!(printed("Ann, his aunt", "Ann") && !printed("Annabel", "Ann"));
+    assert!(printed("Иван пришёл", "Иван") && !printed("Иванов пришёл", "Иван"));
+    assert!(printed("René, dit-il", "René") && !printed("René", "Ren"));
+    assert!(printed("他叫行者來", "行者"));
+    // Cut short by the end of the quote, it is still the longer word.
+    assert!(!find_word("so Annabel", "Ann", "so Ann".len()));
+    assert!(!find_word("then Ann", "Ann", "then".len()));
+}
+
+#[test]
 fn a_name_printed_earlier_in_the_book_is_known_and_a_lost_passage_keeps_its_note() {
     let (_dir, db) = with_text(false);
     let sql = "UPDATE book_chunks SET text = 'Zoe and Annabel.' WHERE id = 'b1-c0'";
