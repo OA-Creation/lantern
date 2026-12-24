@@ -269,6 +269,13 @@ impl SyncWriter {
         self
     }
 
+    /// The writer shipped builds use, also in a test build with the switch on.
+    #[cfg(test)]
+    pub(crate) fn without_repair(mut self) -> Self {
+        self.repair = false;
+        self
+    }
+
     pub fn new(self_device: String) -> Self {
         Self {
             repair: super::SYNC_REPAIR_ENABLED,
@@ -1594,7 +1601,7 @@ mod tests {
     #[test]
     fn oversized_event_is_skipped_without_stalling_the_outbox() {
         let (dir, db) = setup_db();
-        let writer = SyncWriter::new("dev-A".into());
+        let writer = SyncWriter::new("dev-A".into()).without_repair();
         let log = enable_sync(&writer, dir.path());
 
         writer
@@ -1628,6 +1635,27 @@ mod tests {
             })
             .unwrap();
         assert_eq!(log.read_all().unwrap().len(), 2);
+    }
+
+    /// A repair writer never drops an event: a write it cannot publish fails
+    /// as a whole and leaves neither rows nor queued events.
+    #[test]
+    fn repair_refuses_a_write_with_an_oversized_event() {
+        let (dir, db) = setup_db();
+        let writer = SyncWriter::new("dev-A".into()).with_repair();
+        let log = enable_sync(&writer, dir.path());
+        let error = writer
+            .with_tx(&db, 1_000, |tx, events| {
+                insert_book_row(tx, "b1", 1_000, "dev-A")?;
+                events.push(import_body("b1"));
+                events.push(oversized_note("n-big"));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("SYNC_EVENT_TOO_LARGE"), "{error}");
+        assert_eq!(book_count(&db.conn.lock().unwrap()), 0);
+        assert_eq!(outbox_count(&db.conn.lock().unwrap()), 0);
+        assert!(log.read_all().unwrap().is_empty());
     }
 
     /// Regression for the sixth-round review on PR #192: when migration

@@ -1217,7 +1217,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(DB_FILE_NAME);
-        drop(Db::init(dir.path()).unwrap());
+        Db::upgrade_library(&Connection::open(&path).unwrap(), false).unwrap();
         assert!(matches!(
             Db::open_mcp_writer(&path, true),
             Err(AppError::Other(reason)) if reason == "SYNC_REPAIR_ACTIVATION_REQUIRED"
@@ -1233,7 +1233,7 @@ mod tests {
                  VALUES ('v','quiz','word','definition',1,5);",
                 )
                 .unwrap();
-            let writer = SyncWriter::new("mcp".into());
+            let writer = SyncWriter::new("mcp".into()).without_repair();
             record_vocab_review_inner("v", VocabReviewRating::Good, &mcp, &writer).unwrap();
             let conn = mcp.conn.lock().unwrap();
             // Model the explicit stamp left by a writer that bypassed activation.
@@ -1272,7 +1272,7 @@ mod tests {
              VALUES ('peer', 'covered', 1);",
         )
         .unwrap();
-        Db::run_migrations_on(&conn).unwrap();
+        Db::upgrade_library(&conn, false).unwrap();
         assert!(conn.table_exists(None, "_deferred_updates").unwrap());
         assert_eq!(
             repair_scalar(&conn, "SELECT reread_pending FROM _replay_state"),
@@ -1321,7 +1321,8 @@ mod tests {
 
     #[test]
     fn repair_fresh_and_scratch_databases_get_schema_without_activation() {
-        for migrate in [Db::run_migrations_on, Db::run_migrations_on_scratch] {
+        let without_repair = |conn: &Connection| Db::upgrade_library(conn, false);
+        for migrate in [without_repair, Db::run_migrations_on_scratch] {
             let conn = Connection::open_in_memory().unwrap();
             migrate(&conn).unwrap();
             assert_eq!(
@@ -1343,6 +1344,11 @@ mod tests {
         }
         let conn = Connection::open_in_memory().unwrap();
         Db::run_migrations_on(&conn).unwrap();
+        // The app's own entry point activates only with the switch on.
+        assert_eq!(
+            repair_scalar(&conn, "SELECT count(*) FROM _sync_repair"),
+            i64::from(crate::sync::SYNC_REPAIR_ENABLED)
+        );
         Db::activate_sync_repair(&conn, true).unwrap();
         assert_eq!(
             repair_scalar(&conn, "SELECT publish_pending FROM _sync_repair"),
@@ -1352,7 +1358,17 @@ mod tests {
 
     #[test]
     fn repair_restored_097_library_seeds_only_at_activation_and_only_once() {
-        use crate::sync::{compat::ReaderVersions, snapshot::Snapshot};
+        use crate::sync::snapshot::{Snapshot, SNAPSHOT_SCHEMA_VERSION};
+        // Compare rows. Activation adds clocks, which only a repair build dumps.
+        let dump = |conn: &Connection| {
+            let mut snapshot = Snapshot::from_legacy_db(conn, "dev").unwrap();
+            if crate::sync::SYNC_REPAIR_ENABLED {
+                for word in snapshot.state.vocab_words.values_mut() {
+                    word.field_clocks = None;
+                }
+            }
+            snapshot
+        };
         let backup = TempDir::new().unwrap();
         let path = backup.path().join(DB_FILE_NAME);
         {
@@ -1371,17 +1387,15 @@ mod tests {
             .unwrap();
         }
         let restored = TempDir::new().unwrap();
-        fs::copy(path, restored.path().join(DB_FILE_NAME)).unwrap();
-        let db = Db::init(restored.path()).unwrap();
+        let restored = restored.path().join(DB_FILE_NAME);
+        fs::copy(path, &restored).unwrap();
+        let open = || {
+            let conn = Connection::open(&restored).unwrap();
+            Db::upgrade_library(&conn, false).unwrap();
+            conn
+        };
         {
-            let conn = db.conn.lock().unwrap();
-            assert_eq!(
-                ReaderVersions::CURRENT,
-                ReaderVersions {
-                    event: 18,
-                    snapshot: 14
-                }
-            );
+            let conn = open();
             assert_eq!(repair_scalar(&conn, "SELECT count(*) FROM _sync_repair"), 0);
             assert_eq!(
                 repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
@@ -1420,11 +1434,9 @@ mod tests {
             )
             .unwrap();
         }
-        drop(db);
-        let db = Db::init(restored.path()).unwrap();
-        let conn = db.conn.lock().unwrap();
-        let before = Snapshot::from_legacy_db(&conn, "dev").unwrap();
-        assert_eq!(before.v, 14);
+        let conn = open();
+        let before = dump(&conn);
+        assert_eq!(before.v, SNAPSHOT_SCHEMA_VERSION);
         assert_eq!(
             repair_scalar(&conn, "SELECT count(*) FROM vocab_field_clocks"),
             0
@@ -1474,10 +1486,7 @@ mod tests {
             ),
             2
         );
-        assert_eq!(
-            Snapshot::from_legacy_db(&conn, "dev").unwrap().state,
-            before.state
-        );
+        assert_eq!(dump(&conn).state, before.state);
     }
 
     #[test]
@@ -1487,7 +1496,7 @@ mod tests {
         let previous = repair_scalar(&conn, "SELECT version FROM schema_version");
         conn.execute_batch("CREATE TABLE blank_positions (bad TEXT);")
             .unwrap();
-        assert!(Db::run_migrations_on(&conn).is_err());
+        assert!(Db::upgrade_library(&conn, false).is_err());
         assert_eq!(
             repair_scalar(&conn, "SELECT version FROM schema_version"),
             previous
@@ -1497,7 +1506,7 @@ mod tests {
             .unwrap());
         assert!(!conn.column_exists(None, "notes", "retained_from").unwrap());
         conn.execute_batch("DROP TABLE blank_positions;").unwrap();
-        Db::run_migrations_on(&conn).unwrap();
+        Db::upgrade_library(&conn, false).unwrap();
         conn.execute_batch(
             "INSERT INTO vocab_words(id,source,word,definition,created_at,updated_at)
                 VALUES ('v','quiz','word','definition',1,5);

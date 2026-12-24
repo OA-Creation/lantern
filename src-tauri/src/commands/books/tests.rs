@@ -1446,7 +1446,7 @@ fn converted_book(id: &str, state: &str) -> Book {
         source_format: Some("mobi".into()),
         render_format: Some("epub".into()),
         source_file_path: Some(format!("books/{id}.azw3")),
-        source_sha256: Some("hash".into()),
+        source_sha256: Some("ab".repeat(32)),
         conversion_version: super::CONVERSION_VERSION,
         preparation_state: state.into(),
         preparation_error: None,
@@ -1465,16 +1465,44 @@ fn converted_book(id: &str, state: &str) -> Book {
     }
 }
 
+/// Store `book` and write its converted EPUB where this build looks for it.
+fn store_with_artifact(db: &Db, book: &Book) -> std::path::PathBuf {
+    use super::convert_prepare::{converted_document_path, edition_path};
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO books
+             (id, title, author, file_path, format, source_format, render_format,
+              source_file_path, source_sha256, conversion_version, preparation_state,
+              status, progress, created_at, updated_at)
+             VALUES (?1, 'B', 'A', ?2, 'mobi', 'mobi', 'epub', ?2, ?3, ?4, ?5,
+                     'reading', 0, 1, 1)",
+            params![
+                book.id,
+                book.file_path,
+                book.source_sha256,
+                book.conversion_version,
+                book.preparation_state
+            ],
+        )
+        .unwrap();
+    let local_dir = db.local_data_dir().unwrap();
+    let artifact = if crate::sync::SYNC_REPAIR_ENABLED {
+        edition_path(&local_dir, book).unwrap()
+    } else {
+        converted_document_path(&local_dir, &book.id)
+    };
+    std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+    std::fs::write(&artifact, b"PK\x03\x04epub").unwrap();
+    artifact
+}
+
 #[test]
 fn resolve_paths_redirects_ready_converted_book_to_local_artifact() {
     let (_dir, db) = setup();
-    // Write the local converted artifact where the machine would place it.
-    let local_dir = db.local_data_dir().unwrap();
-    let artifact = super::convert_prepare::converted_document_path(&local_dir, "cv1");
-    std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
-    std::fs::write(&artifact, b"PK\x03\x04epub").unwrap();
-
     let mut book = converted_book("cv1", "ready");
+    let artifact = store_with_artifact(&db, &book);
     super::query::resolve_book_paths(&mut book, &db, None).unwrap();
 
     assert_eq!(book.file_path, artifact.to_string_lossy());
@@ -1519,21 +1547,8 @@ fn resolve_paths_repends_ready_converted_book_with_missing_artifact() {
     let (_dir, db) = setup();
     // DB row says ready, but no artifact exists on disk (cache cleared or a
     // CONVERSION_VERSION bump moved the expected path).
-    {
-        let conn = db.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO books
-             (id, title, author, file_path, format, source_format, render_format,
-              source_file_path, source_sha256, conversion_version, preparation_state,
-              status, progress, created_at, updated_at)
-             VALUES ('cv3', 'B', 'A', 'books/cv3.azw3', 'mobi', 'mobi', 'epub',
-                     'books/cv3.azw3', 'hash', ?1, 'ready', 'reading', 0, 1, 1)",
-            params![super::CONVERSION_VERSION],
-        )
-        .unwrap();
-    }
-
     let mut book = converted_book("cv3", "ready");
+    std::fs::remove_file(store_with_artifact(&db, &book)).unwrap();
     super::query::resolve_book_paths(&mut book, &db, None).unwrap();
 
     // Reported and persisted state both self-heal to pending; the reader is
@@ -1553,14 +1568,10 @@ fn resolve_paths_repends_ready_converted_book_with_missing_artifact() {
 #[test]
 fn resolve_paths_does_not_redirect_before_ready() {
     let (_dir, db) = setup();
-    let local_dir = db.local_data_dir().unwrap();
-    let artifact = super::convert_prepare::converted_document_path(&local_dir, "cv2");
-    std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
-    std::fs::write(&artifact, b"PK\x03\x04epub").unwrap();
-
     // Still preparing: reader must not point at the artifact yet; it resolves
     // to the (source) blob path instead.
     let mut book = converted_book("cv2", "preparing");
+    let artifact = store_with_artifact(&db, &book);
     super::query::resolve_book_paths(&mut book, &db, None).unwrap();
     assert_ne!(book.file_path, artifact.to_string_lossy());
     assert!(book.file_path.ends_with("cv2.azw3"));
@@ -1573,24 +1584,27 @@ fn resolve_paths_redirects_pdf_to_latest_verified_ocr_asset() {
     let source = dir.path().join("books/pdf-ocr.pdf");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::write(&source, b"source").unwrap();
+    let source_hash = source_sha256(&source).unwrap();
+    let relative = crate::commands::ocr::assets::expected_relative_path("pdf-ocr", "asset-1");
+    std::fs::write(dir.path().join(&relative), b"data").unwrap();
+    let asset_hash = source_sha256(&dir.path().join(&relative)).unwrap();
     {
         let conn = db.conn.lock().unwrap();
         conn.execute(
             "UPDATE books SET source_format = 'pdf', source_file_path = file_path,
-                 source_sha256 = 'source-hash' WHERE id = 'pdf-ocr'",
-            [],
+                 source_sha256 = ?1 WHERE id = 'pdf-ocr'",
+            [&source_hash],
         )
         .unwrap();
-        let relative = crate::commands::ocr::assets::expected_relative_path("pdf-ocr", "asset-1");
         crate::commands::ocr::assets::insert_asset(
             &conn,
             crate::commands::ocr::assets::NewBookAsset {
                 id: "asset-1",
                 book_id: "pdf-ocr",
                 relative_path: &relative,
-                content_sha256: "asset-hash",
+                content_sha256: &asset_hash,
                 byte_size: 4,
-                source_sha256: "source-hash",
+                source_sha256: &source_hash,
                 pipeline_version: Some("test"),
                 language_profile: "chi_sim+eng",
                 quality_profile: "fast",
@@ -1611,7 +1625,6 @@ fn resolve_paths_redirects_pdf_to_latest_verified_ocr_asset() {
             3,
         )
         .unwrap();
-        std::fs::write(dir.path().join(&relative), b"data").unwrap();
     }
 
     let mut book = super::query::query_book(&db, "pdf-ocr").unwrap();
@@ -2196,7 +2209,7 @@ fn bookmark_with_text_survives_book_delete_as_a_detached_note() {
         .unwrap();
     }
 
-    let sync = SyncWriter::new("dev-A".into());
+    let sync = SyncWriter::new("dev-A".into()).without_repair();
     sync.set_should_queue(true);
     do_delete_book_with_note_policy("b1", true, &db, &sync).unwrap();
 
@@ -2241,7 +2254,7 @@ fn bookmark_with_text_survives_book_delete_as_a_detached_note() {
     assert_eq!(
         events.iter().filter(|(kind, _)| kind == "book.delete").count(),
         1,
-        "repair gate is off, so deletion keeps the legacy book.delete event"
+        "without repair, deletion keeps the legacy book.delete event"
     );
     let published: Vec<&serde_json::Value> = events
         .iter()
@@ -2268,6 +2281,71 @@ fn bookmark_with_text_survives_book_delete_as_a_detached_note() {
     };
     crate::sync::validation::validate_event(&event, "dev-A")
         .expect("a peer must accept the note this delete publishes");
+}
+
+#[test]
+fn repair_keeps_a_bookmark_with_text_and_tells_peers_why() {
+    use crate::sync::events::{Event, NotePolicy, PreservedValue};
+    let (_dir, db) = setup();
+    insert_book(&db, "b1", "epub");
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO notes
+             (id, book_id, anchor_kind, scope, location, content, content_format,
+              created_at, updated_at, updated_by_device)
+             VALUES ('note-place', 'b1', 'position', 'book', 'epubcfi(/6/4!/2)',
+                     '  a thought worth keeping  ', 'plain_text', 5, 5, 'dev-A')",
+            [],
+        )
+        .unwrap();
+    let sync = SyncWriter::new("dev-A".into()).with_repair();
+    sync.set_should_queue(true);
+    do_delete_book_with_note_policy("b1", true, &db, &sync).unwrap();
+
+    let stored: (Option<String>, String, String, Option<String>, String) = db
+        .reader()
+        .query_row(
+            "SELECT book_id, anchor_kind, scope, location, content FROM notes
+             WHERE id = 'note-place' AND retained_from = 'b1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    let text = "  a thought worth keeping  ";
+    assert_eq!(
+        stored,
+        (None, "selection".into(), "detached".into(), None, text.into())
+    );
+
+    let bodies: Vec<EventBody> = queued_events(&db)
+        .into_iter()
+        .map(|(kind, payload)| {
+            serde_json::from_value(serde_json::json!({"type": kind, "payload": payload})).unwrap()
+        })
+        .collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(matches!(
+        &bodies[0],
+        EventBody::BookDeletePolicy { id, note_policy: NotePolicy::Keep } if id == "b1"
+    ));
+    assert!(matches!(&bodies[1], EventBody::NotePreserve(kept)
+        if kept.retained_from == "b1"
+            && matches!(&kept.value, PreservedValue::Note(n)
+                if n.anchor_kind == "selection" && n.content == text)));
+    for body in bodies {
+        let event = Event {
+            id: ulid::Ulid::new().to_string(),
+            ts: crate::time::now_ms(),
+            device: "dev-A".into(),
+            v: 19,
+            body,
+            extra: serde_json::Map::new(),
+        };
+        crate::sync::validation::validate_event_mode(&event, "dev-A", true)
+            .expect("a repair peer must accept what this delete publishes");
+    }
 }
 
 /// The other half of the product decision: a kept place with nothing written on
@@ -2329,7 +2407,7 @@ fn passage_note_is_detached_exactly_as_before() {
         .unwrap();
     }
 
-    let sync = SyncWriter::new("dev-A".into());
+    let sync = SyncWriter::new("dev-A".into()).without_repair();
     sync.set_should_queue(true);
     do_delete_book_with_note_policy("b1", true, &db, &sync).unwrap();
 
@@ -2640,7 +2718,7 @@ fn delete_book_command_persists_book_and_chat_tombstones() {
 fn queued_events(db: &Db) -> Vec<(String, serde_json::Value)> {
     let conn = db.reader();
     let mut statement = conn
-        .prepare("SELECT body_json FROM _pending_publish ORDER BY created_at, id")
+        .prepare("SELECT body_json FROM _pending_publish ORDER BY created_at, rowid")
         .unwrap();
     let rows: Vec<String> = statement
         .query_map([], |row| row.get(0))
@@ -3663,7 +3741,7 @@ fn delivered_pdf_rejects_old_ocr_and_wrong_bytes_then_uses_matching_ocr() {
     let hash = source_sha256(&path).unwrap();
     assert!(!reader().available);
     assert!(
-        query::probe_book_availability(&db, id, None, query::Probe::Read)
+        query::probe_with_cache(&db, id, None, query::Probe::Read, None, false)
             .unwrap()
             .available
     );
