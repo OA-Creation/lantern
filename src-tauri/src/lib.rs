@@ -1044,7 +1044,6 @@ pub fn run() {
             commands::ai::ai_optimize_prompt,
             commands::ai::ai_custom_action,
             commands::ai::ai_complete_text,
-            commands::ai::ai_xray,
             commands::ai::person_card,
             commands::ai::ai_person_intro,
             commands::ai::collect_person_relations,
