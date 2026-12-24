@@ -1062,6 +1062,125 @@ mod flow {
     }
 
     #[tokio::test]
+    async fn an_index_made_anew_after_the_job_brings_the_relationships_back_once() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        // One chapter answered; one refused, and in the end given up.
+        fake.mode.store(NO_TIES_REFUSE_ONE, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let calls = || fake.calls.swap(0, Ordering::SeqCst);
+        let passages = || -> i64 {
+            let count = "SELECT COUNT(*) FROM book_relation_passages";
+            db.reader().query_row(count, [], |row| row.get(0)).unwrap()
+        };
+        let rebuild = || {
+            let gone = "DELETE FROM book_index_state; DELETE FROM book_chunks;";
+            db.conn.lock().unwrap().execute_batch(gone).unwrap();
+            index::ensure_index(&db, "flow-book").unwrap();
+        };
+        let reopened = || reopen_relations(&db, "flow-book").unwrap();
+        let mark = |mark: Option<&str>| {
+            let mark = mark.map(str::to_string);
+            let set = |ledger: &mut Ledger| {
+                ledger.get_mut("flow-book").unwrap().relations_index = mark.clone();
+            };
+            update_ledger(&db, set).unwrap();
+        };
+        press(&db);
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Skipped);
+        assert_eq!((calls(), passages(), reopened()), (2, 2, false));
+
+        for finished_by_an_older_version in [false, false, true] {
+            rebuild();
+            if finished_by_an_older_version {
+                mark(None);
+            }
+            assert_eq!((passages(), reopened()), (0, true));
+            run_until_finished(app.handle(), "flow-book").await;
+            assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Done);
+            assert_eq!((calls(), passages(), reopened()), (0, 2, false));
+        }
+
+        // Finished by an older version, and nothing gone: looked at once.
+        mark(None);
+        assert!(!reopened());
+        assert!(read_ledger(&db.reader())["flow-book"].relations_index.is_some());
+
+        // A passage no service answered for is given up without a word on
+        // file: missing, but nothing to open the job again for.
+        let unasked = "DELETE FROM book_relation_passages WHERE state = 'failed'";
+        db.conn.lock().unwrap().execute(unasked, []).unwrap();
+        assert!(!reopened());
+
+        // Not with the switch off, and not for an order taken back.
+        rebuild();
+        switch(&db, false);
+        assert!(!reopened());
+        switch(&db, true);
+        assert!(!reopened());
+    }
+
+    #[tokio::test]
+    async fn pressing_again_while_the_rows_come_back_is_not_lost() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        // The first chapter is refused, the second answers slowly.
+        fake.mode.store(NO_TIES_REFUSE_ONE, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        let calls = || fake.calls.swap(0, Ordering::SeqCst);
+        press(&db);
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(calls(), 2);
+
+        // The second chapter's answer is gone, so that bringing the rows back
+        // takes one request, and there is a time to press in.
+        let gone = "DELETE FROM book_index_state; DELETE FROM book_chunks;
+                    DELETE FROM ai_result_cache WHERE kind = 'relations' AND output = 'NONE';";
+        db.conn.lock().unwrap().execute_batch(gone).unwrap();
+        index::ensure_index(&db, "flow-book").unwrap();
+        assert!(reopen_relations(&db, "flow-book").unwrap());
+        let meanwhile = async {
+            while fake.calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            press(&db);
+        };
+        tokio::join!(run_until_finished(app.handle(), "flow-book"), meanwhile);
+        assert_eq!(calls(), 1);
+        let settled = || read_ledger(&db.reader())["flow-book"].has_done(RELATIONS_JOB);
+        assert!(!settled());
+
+        // The turn the press queued: only the refused chapter is asked again.
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(calls(), 1);
+        assert!(settled());
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn another_text_is_not_paid_for_without_being_asked_for() {
+        let _turn = context::lock_context_run_for_test().await;
+        let fake = Arc::new(Fake::default());
+        fake.mode.store(NO_TIES, Ordering::SeqCst);
+        let (_directory, db, app) = flow_book(Arc::clone(&fake)).await;
+        press(&db);
+        run_until_finished(app.handle(), "flow-book").await;
+        fake.calls.store(0, Ordering::SeqCst);
+
+        // No answer on file is about any of its passages.
+        let gone = "DELETE FROM book_index_state; DELETE FROM book_chunks;
+                    UPDATE ai_result_cache SET input_sha256 = 'of the old text ' || rowid;";
+        db.conn.lock().unwrap().execute_batch(gone).unwrap();
+        index::ensure_index(&db, "flow-book").unwrap();
+        on_index_ready(app.handle(), &db, "flow-book");
+        run_until_finished(app.handle(), "flow-book").await;
+        assert_eq!(state_of(&db, RELATIONS_JOB).state, AutoState::Done);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn switching_the_relationships_off_takes_the_order_back() {
         let _turn = context::lock_context_run_for_test().await;
         let fake = Arc::new(Fake::default());

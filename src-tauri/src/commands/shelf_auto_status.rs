@@ -182,6 +182,9 @@ struct Entry {
     /// book prepared by an older version is not billed for them unasked.
     #[serde(default)]
     relations: Option<String>,
+    /// The index the relationships were finished on (`index_mark`).
+    #[serde(default)]
+    relations_index: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -862,6 +865,8 @@ fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>
             let order = entry.relations.take().filter(|_| relations);
             entry.relations =
                 relations.then(|| order.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
+            // Pressed again, what came to nothing is asked about again.
+            entry.relations_index = None;
             entry.seen = false;
             // Those from the import know the title alone. Nothing is paid for
             // again where the summaries are the ones they were made from.
@@ -1061,8 +1066,75 @@ pub fn resume<R: Runtime>(app: AppHandle<R>) {
             );
         if unfinished || unchecked {
             push(&app, status.book_id);
+        } else {
+            on_index_ready(&app, &db, &status.book_id);
         }
     }
+}
+
+/// The book's text may have been indexed anew: what went with the old index
+/// comes back.
+pub fn on_index_ready<R: Runtime>(app: &AppHandle<R>, db: &Db, book_id: &str) {
+    match reopen_relations(db, book_id) {
+        Ok(true) => push(app, book_id.to_string()),
+        Ok(false) => {}
+        Err(error) => log::warn!("shelf auto status: {book_id} not looked at: {error}"),
+    }
+}
+
+/// What tells one index of the book from the next: its chunks get new ids
+/// every time. `None` while there is none to read.
+fn index_mark(conn: &Connection, book_id: &str) -> AppResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT c.id FROM book_chunks c JOIN book_index_state s ON s.book_id = c.book_id
+             WHERE c.book_id = ?1 AND s.status = 'ready' ORDER BY c.chunk_index LIMIT 1",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Take the relationships up again when they were finished on another index
+/// than the book has now, and went with it; whether they were. By the index,
+/// not by what is missing: a passage given up on is missing too, and would
+/// open the job again for ever. Where most answers are not on file it is
+/// another text, and that is only paid for when asked for.
+fn reopen_relations(db: &Db, book_id: &str) -> AppResult<bool> {
+    let (finished_on, index, lost) = {
+        let conn = db.reader();
+        let Some(entry) = read_ledger(&conn).remove(book_id) else {
+            return Ok(false);
+        };
+        if !entry.has_done(RELATIONS_JOB) || !entry.wants(&conn, RELATIONS_JOB) {
+            return Ok(false);
+        }
+        let index = index_mark(&conn, book_id)?;
+        if index.is_none() || index == entry.relations_index {
+            return Ok(false);
+        }
+        let (missing, answered) = collect::unasked(&conn, book_id)?;
+        (entry.relations_index, index, answered > 0 && missing <= answered)
+    };
+    update_ledger(db, |ledger| {
+        let entry = ledger.get_mut(book_id).filter(|entry| {
+            // Not if it was asked for again, or finished, meanwhile.
+            entry.has_done(RELATIONS_JOB) && entry.relations_index == finished_on
+        });
+        let Some(entry) = entry else {
+            return false;
+        };
+        if lost {
+            entry.done.retain(|job| job != RELATIONS_JOB);
+            entry.partial.remove(RELATIONS_JOB);
+            // Finished by a version that did not say on which.
+            entry.relations_index.get_or_insert_default();
+        } else {
+            // Looked at, once for each index.
+            entry.relations_index = index;
+        }
+        lost
+    })
 }
 
 /// When the next try of any of the book's jobs is due, if it still gets one.
@@ -1265,6 +1337,7 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
     }
 
     let entry = reopen_gaps(&db, book_id, entry)?;
+    reopen_relations(&db, book_id)?;
 
     if entry.whole_book {
         run_reading_aids(app, &db, &secrets, book_id, &entry).await?;
@@ -1412,7 +1485,14 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
             let entry = ledger.get(book_id);
             entry.is_some_and(|entry| entry.relations == order)
         };
-        let run = collect::Run::WholeBook;
+        let index = index_mark(&db.reader(), book_id)?;
+        // They were finished once, on an index that is gone.
+        let again = latest.relations_index.is_some() && latest.relations_index != index;
+        let run = if again {
+            collect::Run::Restore
+        } else {
+            collect::Run::WholeBook
+        };
         let wanted = |conn: &Connection| stands(&read_ledger(conn));
         let outcome = collect::collect(app, &db, &secrets, book_id, run, wanted).await;
         with_runner(|runner| runner.job = None);
@@ -1428,11 +1508,20 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         // made since.
         update_ledger(&db, |ledger| {
             if stands(ledger) {
-                if let Some(entry) = ledger.get_mut(book_id) {
+                // Pressed while its rows were coming back: what came to nothing
+                // is still to be asked about again, by the turn that follows.
+                let entry = ledger.get_mut(book_id);
+                let entry = entry.filter(|entry| entry.relations_index == latest.relations_index);
+                if let Some(entry) = entry {
                     settle(entry, RELATIONS_JOB, &pass, crate::time::now_ms());
+                    if entry.has_done(RELATIONS_JOB) {
+                        entry.relations_index = index;
+                    }
                 }
             }
         })?;
+        // The index may have been made anew just before that was written.
+        on_index_ready(app, &db, book_id);
         emit(app, book_id);
     }
 

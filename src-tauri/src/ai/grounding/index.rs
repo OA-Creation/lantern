@@ -1077,6 +1077,9 @@ pub fn schedule_index<R: tauri::Runtime>(app: AppHandle<R>, book_id: String, pri
                     &event_name,
                     serde_json::json!({ "status": status.as_db() }),
                 );
+                if status == IndexStatus::Ready {
+                    crate::commands::shelf_auto_status::on_index_ready(&emit_app, &db, &book_id);
+                }
             }
             Err(error) => {
                 log::warn!("grounding index failed for {book_id}: {error}");
