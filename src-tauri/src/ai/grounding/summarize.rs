@@ -664,11 +664,15 @@ pub fn unfinished(conn: &rusqlite::Connection, book_id: &str) -> AppResult<bool>
 /// with when it began; what it wrote since is not written, or paid for, again,
 /// and `Err(())` stands for one in another language or of another text, which
 /// is not gone on with. `0` is a run that only fills in missing chapters.
+///
+/// The flag: whether the time of a chapter says that the rewrite wrote it.
+/// Versions up to 4.3.0 noted no `+`, and a beginning that older chapters could
+/// be later than. Such a rewrite goes on from its answers on file alone.
 fn open_rewrite(
     conn: &rusqlite::Connection,
     book_id: &str,
     of: &str,
-) -> AppResult<Option<Result<i64, ()>>> {
+) -> AppResult<(Option<Result<i64, ()>>, bool)> {
     let value: Option<String> = conn
         .query_row(
             "SELECT value FROM settings WHERE key = ?1",
@@ -676,11 +680,13 @@ fn open_rewrite(
             |row| row.get(0),
         )
         .optional()?;
-    Ok(value.map(|value| match value.split_once(' ') {
-        Some(("0", _)) => Ok(0),
+    let dated = value.as_ref().is_none_or(|value| value.starts_with('+'));
+    let open = value.map(|value| match value.split_once(' ') {
+        Some(("0" | "+0", _)) => Ok(0),
         Some((since, was_of)) if was_of == of => since.parse().map_err(|_| ()),
         _ => Err(()),
-    }))
+    });
+    Ok((open, dated))
 }
 
 /// When a rewrite that begins now began: after every summary this device wrote
@@ -797,7 +803,7 @@ pub async fn generate_book_summaries<R: Runtime>(
     let language = crate::commands::ai::context::language::stored_locale_code(&db.reader());
     let (source_sha256, chunks) = load_summary_chunks(db, book_id)?;
     let of = format!("{language} {source_sha256}");
-    let open = open_rewrite(&db.reader(), book_id, &of)?;
+    let (open, dated) = open_rewrite(&db.reader(), book_id, &of)?;
     let began = if !state.has_summaries || state.summaries_stale {
         None
     } else {
@@ -808,9 +814,11 @@ pub async fn generate_book_summaries<R: Runtime>(
             _ => Some(rewrite_start(&db.reader(), book_id, sync.self_device())?),
         }
     };
-    if began.map(Ok) != open {
-        set_rewrite(db, book_id, began.map(|since| format!("{since} {of}")))?;
+    let goes_on = began.map(Ok) == open;
+    if !goes_on {
+        set_rewrite(db, book_id, began.map(|since| format!("{since:+} {of}")))?;
     }
+    let dated = dated || !goes_on;
     let rewrite = began.filter(|since| *since > 0);
     let mut reuse = SummaryReuse {
         keyer: paid::keyer(db, paid::Kind::Summary, summary_profile_id(db).as_deref()),
@@ -839,7 +847,8 @@ pub async fn generate_book_summaries<R: Runtime>(
         current.get(section).is_some_and(|current| {
             !(overwrite_edited && current.user_edited)
                 && rewrite.is_none_or(|since| {
-                    current.updated_at >= since
+                    dated
+                        && current.updated_at >= since
                         && current.updated_by_device.as_deref() == Some(sync.self_device())
                 })
         })

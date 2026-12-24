@@ -1483,6 +1483,20 @@ mod flow {
             .execute("UPDATE book_summaries SET updated_at = 1", [])
             .unwrap();
         assert_eq!(run(ANSWER).await, (true, 2), "nothing is paid for twice");
+
+        // 4.3.0 broke off with the first chapter answered, and noted a time the
+        // older chapters are later than: only the answer counts.
+        assert!(!run(KEY_GONE_AT_CHAPTER_TWO).await.0);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE book_summaries SET updated_at = 9000000000000;
+                 UPDATE settings SET value = SUBSTR(value, 2) WHERE key LIKE 'summary_rewrite_%';",
+            )
+            .unwrap();
+        assert_eq!(run(ANSWER).await, (true, 2), "the second chapter and the overview");
+        assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
     }
 
     #[tokio::test]
