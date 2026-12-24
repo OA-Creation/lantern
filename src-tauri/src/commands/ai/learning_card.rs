@@ -919,25 +919,17 @@ fn is_blank(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Other requested modules written inside this one, however deep. The card
+/// Other requested modules written inside this one, and inside those. The card
 /// shows none of them as that module, so their words never reach the reader.
+/// Only a module's own fields count: a row of `synonyms` may well have a
+/// `usage` of its own.
 fn nested_modules(value: &serde_json::Value, requested: &BTreeSet<&str>) -> Vec<String> {
     let mut found = Vec::new();
-    match value {
-        serde_json::Value::Object(fields) => {
-            for (key, nested) in fields {
-                if requested.contains(key.as_str()) && !is_blank(nested) {
-                    found.push(key.clone());
-                }
-                found.extend(nested_modules(nested, requested));
-            }
+    for (key, nested) in value.as_object().into_iter().flatten() {
+        if requested.contains(key.as_str()) && !is_blank(nested) {
+            found.push(key.clone());
+            found.extend(nested_modules(nested, requested));
         }
-        serde_json::Value::Array(entries) => {
-            for entry in entries {
-                found.extend(nested_modules(entry, requested));
-            }
-        }
-        _ => {}
     }
     found
 }
@@ -1002,6 +994,7 @@ fn parse_learning_card_response(
     // A requested module the reader cannot be shown.
     let mut lost = false;
     let mut lost_ids = BTreeSet::new();
+    let mut nested_ids = Vec::new();
     // Requested modules the model wrote down as empty.
     let mut left_out = BTreeSet::new();
     // Anything written that the card has no place for.
@@ -1016,10 +1009,9 @@ fn parse_learning_card_response(
             .as_ref()
             .and_then(module_from_value)
             .filter(module_has_content);
-        let nested = value
-            .as_ref()
-            .map(|value| nested_modules(value, &requested_ids))
-            .unwrap_or_default();
+        if let Some(value) = &value {
+            nested_ids.extend(nested_modules(value, &requested_ids));
+        }
         if content.is_none() && !blank {
             lost = true;
             lost_ids.insert(id.clone());
@@ -1038,14 +1030,14 @@ fn parse_learning_card_response(
         if blank {
             left_out.insert(id.clone());
         }
-        if !nested.is_empty() {
-            lost = true;
-            lost_ids.extend(nested);
-        }
         if let Some(content) = content {
             modules.insert(id, content);
         }
     }
+    // One that is also there in its own place is not lost.
+    nested_ids.retain(|id| !modules.contains_key(id));
+    lost |= !nested_ids.is_empty();
+    lost_ids.extend(nested_ids);
     let nothing_to_say =
         requested.part_of_card && card.closed && !lost && !unplaced && is_empty_card(raw);
     if modules.is_empty() && !nothing_to_say {
@@ -1773,6 +1765,25 @@ mod tests {
             ),
             ["grammar_analysis", "idioms"]
         );
+        // A field of a row that is named like a module is not that module, and
+        // a module that is there in its own place is not lost.
+        let mut word = default_learning_request("word").unwrap();
+        for (module, id) in word
+            .modules
+            .iter_mut()
+            .zip(["context_meaning", "synonyms", "usage"])
+        {
+            module.id = id.to_string();
+        }
+        word.modules.truncate(3);
+        for raw in [
+            r#"{"modules":{"context_meaning":{"summary":"a"},"synonyms":{"items":[{"title":"glad","usage":"formal"}]},"usage":{"summary":"c"}}}"#,
+            r#"{"modules":{"context_meaning":{"summary":"a"},"synonyms":{"items":[{"title":"glad","usage":"formal"}]}}}"#,
+            r#"{"modules":{"context_meaning":{"summary":"a"},"synonyms":{"summary":"b","usage":"formal"},"usage":{"summary":"c"}}}"#,
+        ] {
+            let card = parse_learning_card_response(raw, "word", "x", &word).unwrap();
+            assert!(card.complete && card.missing.is_empty(), "{raw}");
+        }
         // A stray quote in one module swallows the next.
         assert_eq!(
             missing(
