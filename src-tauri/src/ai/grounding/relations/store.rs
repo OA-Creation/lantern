@@ -114,16 +114,31 @@ pub(crate) fn relations(
     book_id: &str,
     upto: ReadUpTo,
 ) -> AppResult<Vec<Relation>> {
-    let sql = "SELECT * FROM book_relations WHERE book_id = ?1
-               ORDER BY chunk_index, char_start, rowid";
+    // With each row, where the passage it was read from ends.
+    let sql = "SELECT r.*, e.section_index AS end_section, e.chunk_index AS end_chunk,
+                      e.char_end AS end_char
+               FROM book_relations r
+               LEFT JOIN book_chunks q ON q.id = r.chunk_id
+               LEFT JOIN book_relation_passages p ON p.book_id = r.book_id AND p.state = 'done'
+                    AND q.chunk_index BETWEEN p.first_chunk_index AND p.last_chunk_index
+               LEFT JOIN book_chunks e ON e.book_id = p.book_id
+                    AND e.chunk_index = p.last_chunk_index
+               WHERE r.book_id = ?1
+               ORDER BY r.chunk_index, r.char_start, r.rowid";
     read(conn, sql, book_id, upto, |row| {
+        // The note is the model's own wording, after all of the passage.
+        let note_due = match row.get("end_section")? {
+            Some(section) => upto.admits(section, row.get("end_chunk")?, row.get("end_char")?),
+            None => upto == ReadUpTo::WholeBook,
+        };
+        let note = |text: Option<String>| text.filter(|_| note_due);
         Ok(Relation {
             id: row.get("id")?,
             kind: row.get("type")?,
             a_printed: row.get("a_printed")?,
             b_printed: row.get("b_printed")?,
             tie_word: row.get("tie_word")?,
-            note: row.get("note")?,
+            note: note(row.get("note")?),
             note_language: row.get("note_language")?,
             said_by: row.get("said_by")?,
             basis: row.get("basis")?,
@@ -282,6 +297,46 @@ impl Chunk {
     }
 }
 
+/// Whether `text` prints `name`, as a word where the script has words.
+pub(crate) fn find_word(text: &str, name: &str) -> bool {
+    let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && c.is_ascii());
+    let edge = |c: Option<char>| !joins(c);
+    !name.is_empty()
+        && text.match_indices(name).any(|(at, _)| {
+            (edge(text[..at].chars().next_back()) || edge(name.chars().next()))
+                && (edge(text[at + name.len()..].chars().next()) || edge(name.chars().next_back()))
+        })
+}
+
+/// Whether the book prints `name` before byte `end` of `chunk`.
+fn printed_by(
+    tx: &Transaction<'_>,
+    book_id: &str,
+    name: &str,
+    chunk: &Chunk,
+    end: usize,
+) -> AppResult<bool> {
+    if chunk
+        .text
+        .get(..end)
+        .is_some_and(|text| find_word(text, name))
+    {
+        return Ok(true);
+    }
+    let mut statement = tx.prepare_cached(
+        "SELECT text FROM book_chunks
+         WHERE book_id = ?1 AND chunk_index < ?2 AND instr(text, ?3) > 0
+         ORDER BY chunk_index DESC",
+    )?;
+    let mut rows = statement.query(params![book_id, chunk.chunk_index, name])?;
+    while let Some(row) = rows.next()? {
+        if find_word(&row.get::<_, String>(0)?, name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Save what one passage gave, replacing whatever earlier passages said about
 /// the same chunks. `false`, with nothing written, when the text it was read
 /// from is no longer the book's index, or the passage is already done.
@@ -342,9 +397,17 @@ pub(crate) fn save_passage(
             let quote = chunk.quote(&relation.quote.bytes)?;
             let (char_start, mut char_end) = chunk.offsets(&relation.quote.bytes);
             let mut chunk_index = chunk.chunk_index;
-            // A tie the passage only implies may rest on any of it, also on
-            // what follows the quote: it is known once all of it is read.
-            if relation.tie_word.is_empty() {
+            // The model read all of the passage. A tie it only implies may rest
+            // on what follows the quote, and so may a name the book has not
+            // printed by then: those are known once all of it is read.
+            let mut known = !relation.tie_word.is_empty();
+            for name in [&relation.a_printed, &relation.b_printed]
+                .into_iter()
+                .chain(&relation.said_by)
+            {
+                known = known && printed_by(&tx, book_id, name, &chunk, relation.quote.bytes.end)?;
+            }
+            if !known {
                 (chunk_index, char_end) = (last.chunk_index, last.char_end);
             }
             tx.prepare_cached(
