@@ -19,6 +19,7 @@ import {
   extractSentenceContext,
   originalTextOfRange,
   visibleTextOfRange,
+  READER_SURFACES,
   weaveContextOfRange,
   type WeaveReplacement,
   type ReaderInteraction,
@@ -300,6 +301,8 @@ const SURFACE_LINES: Record<AiSurface, string> = {
   lookup_card: "From: the lookup card's explanation",
   explanation: "From: an explanation you wrote for the reader",
   translation: "From: a translation you wrote for the reader",
+  reader_note: "From: a note the reader wrote",
+  reader_question: "From: an earlier question of the reader",
 };
 
 export const READING_ASSIST_SOURCE_RULE = "Lantern temporarily displays English learning replacements in this Chinese book. Do not infer the source edition, its wording or the translator's intent from these replacements.";
@@ -373,7 +376,10 @@ export function quotedContextBlock(quote: QuotedContext): string {
     const lines = quote.surface ? [SURFACE_LINES[quote.surface], `Selected text: ${quote.text}`] : [quote.text];
     if (quote.surface && quote.sentence?.trim()) lines.push(`Sentence containing selection: ${quote.sentence.trim()}`);
     if (quote.surface && quote.about?.trim()) lines.push(`It is about: ${quote.about.trim()}`);
-    return `[Quoted from your earlier reply]\n${lines.join("\n")}\n[/Quoted from your earlier reply]`;
+    const marker = quote.surface && READER_SURFACES.includes(quote.surface)
+      ? "Quoted from the reader's own words"
+      : "Quoted from your earlier reply";
+    return `[${marker}]\n${lines.join("\n")}\n[/${marker}]`;
   }
   const sentence = quote.sentence?.trim();
   const previousSentence = quote.previousSentence?.trim();

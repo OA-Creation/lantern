@@ -46,20 +46,25 @@ export interface WeaveContext {
   weaveReplacements?: WeaveReplacement[];
 }
 
-/** A place that shows text the AI wrote. The element holding that text carries
- *  `data-ai-surface="<name>"`, which is how a selection knows it is not in the
- *  book. A place that names nothing here is taken for the book's own words, so
- *  every surface with a selection menu over AI text has to say so. What the
+/** A place that shows text the AI or the reader wrote. The element holding that
+ *  text carries `data-ai-surface="<name>"`, which is how a selection knows it is
+ *  not in the book. A place that names nothing here is taken for the book's own
+ *  words, so every surface with a selection menu over other text has to say so. What the
  *  text is about goes in `data-ai-about` on the same element, when the words
  *  alone would leave the assistant guessing. */
-export const AI_SURFACES = ["answer", "lookup_card", "explanation", "translation"] as const;
+export const AI_SURFACES = ["answer", "lookup_card", "explanation", "translation", "reader_note", "reader_question"] as const;
 export type AiSurface = typeof AI_SURFACES[number];
+
+/** The surfaces that hold the reader's own words rather than the AI's. */
+export const READER_SURFACES: readonly AiSurface[] = ["reader_note", "reader_question"];
 
 export function parseAiSurface(value: unknown): AiSurface | undefined {
   return AI_SURFACES.find((surface) => surface === value);
 }
 
 const MAX_ABOUT_CHARS = 600;
+
+const MIXED_WORDS = "a selection that also holds the reader's own words";
 
 /** What AI text is about, on one line and short enough to travel with a quote. */
 export function aiAboutText(value: string | null | undefined): string | undefined {
@@ -73,17 +78,21 @@ function aiOriginOfRange(range: Range): Pick<ReaderInteraction, "aiSurface" | "a
     const aiAbout = aiAboutText(element?.getAttribute("data-ai-about"));
     return aiAbout ? { aiSurface, aiAbout } : { aiSurface };
   };
+  const isReaders = (origin: { aiSurface: AiSurface }) => READER_SURFACES.includes(origin.aiSurface);
   const node = range.commonAncestorContainer;
   const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
   const around = originOf(element?.closest?.("[data-ai-surface]"));
-  if (around) return around;
+  if (around && isReaders(around)) return around;
   // A drag across several bubbles holds AI words when any of them is marked,
   // even one in the middle. An end that only touches the next bubble holds none.
-  for (const part of range.cloneContents().querySelectorAll("[data-ai-surface]")) {
-    const inside = part.textContent?.trim() ? originOf(part) : undefined;
-    if (inside) return inside;
-  }
-  return {};
+  const inside = [...range.cloneContents().querySelectorAll("[data-ai-surface]")]
+    .flatMap((part) => part.textContent?.trim() ? originOf(part) ?? [] : []);
+  // The AI's words are never passed off as the reader's, and where the reader's
+  // are among them the quote says so.
+  const written = around ?? inside.find((origin) => !isReaders(origin));
+  if (!written) return inside[0] ?? {};
+  if (!inside.some(isReaders)) return written;
+  return { ...written, aiAbout: aiAboutText([MIXED_WORDS, written.aiAbout].filter(Boolean).join("; ")) };
 }
 
 export interface ReaderInteraction extends WeaveContext {
@@ -868,11 +877,13 @@ export function withInheritedContext(
 ): ReaderInteraction {
   const passage = origin?.context?.trim();
   if (!passage) return interaction;
-  if (!passage.toLocaleLowerCase().includes(interaction.text.toLocaleLowerCase())) {
+  // The reader's own words stay theirs, whatever they share with the book's.
+  const readers = interaction.aiSurface && READER_SURFACES.includes(interaction.aiSurface);
+  if (readers || !passage.toLocaleLowerCase().includes(interaction.text.toLocaleLowerCase())) {
     if (!interaction.aiSurface) return interaction;
     // The card's own wording: say which word, in which sentence, it explains.
     const about = origin?.text === passage ? passage : `${origin?.text} (in: ${passage})`;
-    return { ...interaction, aiAbout: aiAboutText(about) };
+    return { ...interaction, aiAbout: aiAboutText([interaction.aiAbout, about].filter(Boolean).join("; ")) };
   }
   const locale = origin?.locale ?? interaction.locale;
   // It is about the parent's sentence now, so it is whatever that one was: the

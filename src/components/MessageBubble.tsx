@@ -507,7 +507,7 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
         ))}
         {msg.trail && <ReadingTrailChip places={msg.trail} />}
         <div className="bg-bg-input rounded-xl px-[13px] py-[13px]">
-          <p className="text-callout text-text-primary leading-5 tracking-[-0.15px]">
+          <p data-ai-surface="reader_question" className="text-callout text-text-primary leading-5 tracking-[-0.15px]">
             {msg.content}
           </p>
         </div>

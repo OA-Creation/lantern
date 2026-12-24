@@ -13,6 +13,9 @@ import { useCoarsePointer } from "./useCoarsePointer";
  */
 export interface PanelSelectionSource {
   currentTarget: HTMLElement;
+  /** Reads the selection of a surface inside a shadow root, where the
+   *  document's own does not reach. */
+  readRange?: () => Range | null;
 }
 
 /**
@@ -70,6 +73,8 @@ export function usePanelTextSelection<T extends HTMLElement = HTMLElement>(
    * element instead of asking callers to fan a callback ref out to two.
    */
   surfaceRef?: RefObject<T | null>,
+  /** See `PanelSelectionSource.readRange`. Has to keep its identity. */
+  readRange?: () => Range | null,
 ) {
   const shared = useContext(PanelSelectionContext);
   const openMenu = onSelectText ?? shared ?? undefined;
@@ -115,6 +120,10 @@ export function usePanelTextSelection<T extends HTMLElement = HTMLElement>(
       settleTimer = null;
       const surface = rootRef.current;
       if (!surface) return;
+      if (readRange) {
+        if (readRange()) callbackRef.current?.({ currentTarget: surface, readRange });
+        return;
+      }
       const range = selectedRange(document);
       // Selections elsewhere in this document are somebody else's: a text book
       // renders its pages into the very same document, and its own handling
@@ -181,7 +190,11 @@ export function usePanelTextSelection<T extends HTMLElement = HTMLElement>(
       document.removeEventListener("pointercancel", handlePointerEnd, true);
       window.removeEventListener("blur", handleBlur);
     };
-  }, [enabled, coarsePointer, rootRef]);
+  }, [enabled, coarsePointer, rootRef, readRange]);
+
+  const onMouseUp = openMenu && readRange
+    ? (event: PanelSelectionSource) => openMenu({ currentTarget: event.currentTarget, readRange })
+    : openMenu;
 
   return {
     rootRef,
@@ -190,6 +203,6 @@ export function usePanelTextSelection<T extends HTMLElement = HTMLElement>(
      * dropped exactly where the listener above takes over, so the two can never
      * both answer one gesture.
      */
-    selectionProps: { onMouseUp: coarsePointer ? undefined : openMenu },
+    selectionProps: { onMouseUp: coarsePointer ? undefined : onMouseUp },
   };
 }

@@ -785,6 +785,8 @@
   "aiPanel.quoteChip.dismiss": "移除引用",
   "aiPanel.quoteChip.explanationLabel": "引用这段解释",
   "aiPanel.quoteChip.lookupCardLabel": "引用查词卡里的讲解",
+  "aiPanel.quoteChip.noteLabel": "引用你的笔记",
+  "aiPanel.quoteChip.questionLabel": "引用你的提问",
   "aiPanel.quoteChip.replyLabel": "引用这段回答",
   "aiPanel.quoteChip.translationLabel": "引用这段译文",
   "aiPanel.trail.dismiss": "不带上这些地方",
