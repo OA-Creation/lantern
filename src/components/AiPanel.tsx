@@ -21,7 +21,7 @@ import ChatComposer, { MenuButton, MenuHeading, MenuRow } from "./composer/ChatC
 import { useJumpToLatest } from "./composer/useJumpToLatest";
 import { ToggleTrack } from "./ui/Toggle";
 import { emptyTitleKey, placeholderKey, type ComposerScene } from "./composer/composer-prompts";
-import type { WeaveReplacement } from "./reader-interaction";
+import type { AiSurface, WeaveReplacement } from "./reader-interaction";
 import type { ChatViewport } from "../services/aiHandoff";
 import { useAiChat } from "../hooks/useAiChat";
 import { usePinnedQuestionScroll } from "../hooks/usePinnedQuestionScroll";
@@ -99,6 +99,7 @@ interface ComposerQuote {
   /** The original Chinese behind a swapped (中文替换) passage. */
   weaveQuote?: string;
   weaveReplacements?: WeaveReplacement[];
+  surface?: AiSurface;
 }
 
 function quoteIdentity(quote: ComposerQuote): string {
@@ -725,7 +726,7 @@ function AiPanel({ active, bookId, bookTitle, bookAuthor, currentChapter, curren
             <div className="flex-1 min-w-0">
               {quote.kind === "reply" && (
                 <p className="text-caption font-medium text-text-muted tracking-[-0.08px]">
-                  {t("aiPanel.quoteChip.replyLabel")}
+                  {t(quote.surface === "lookup_card" ? "aiPanel.quoteChip.lookupCardLabel" : "aiPanel.quoteChip.replyLabel")}
                 </p>
               )}
               <p className="text-caption italic text-text-muted line-clamp-2 tracking-[-0.08px]">

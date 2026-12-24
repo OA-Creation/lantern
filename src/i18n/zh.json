@@ -757,6 +757,7 @@
   "explain.cachedAt": "上次解释于 {{when}}",
   "explain.reexplain": "重新解释",
   "aiPanel.quoteChip.dismiss": "移除引用",
+  "aiPanel.quoteChip.lookupCardLabel": "引用查词卡里的讲解",
   "aiPanel.quoteChip.replyLabel": "引用这段回答",
   "contextMenu.explain": "解释",
   "contextMenu.translate": "翻译",

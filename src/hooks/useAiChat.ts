@@ -10,6 +10,7 @@ import { effectiveSpoilerGuardEnabled, previousAssistantBeforeLatestUser } from 
 import type { IndexProgress } from "../components/index-state";
 import { quotedContextBlock, type ChatViewport, type QuotedContext } from "../services/aiHandoff";
 import { readBookAiState } from "../services/book-ai-state";
+import { parseAiSurface } from "../components/reader-interaction";
 
 /** How long an answer keeps its claim on a switch line after it ends. */
 const SWITCH_LINE_GRACE_MS = 30_000;
@@ -562,6 +563,7 @@ function parseQuotedContexts(value: unknown): QuotedContext[] | undefined {
     return [{
       text: quote.text,
       kind: quote.kind === "reply" ? "reply" as const : undefined,
+      surface: parseAiSurface(quote.surface),
       cfi: typeof quote.cfi === "string" ? quote.cfi : undefined,
       sentence: typeof quote.sentence === "string" && quote.sentence.trim() ? quote.sentence : undefined,
       previousSentence: typeof quote.previousSentence === "string" && quote.previousSentence.trim() ? quote.previousSentence : undefined,
@@ -720,7 +722,7 @@ export { quotedContextBlock };
  *  context/sentence fields: more than one, or one with fields those lack. */
 function needsQuoteList(contexts: QuotedContext[] | undefined): boolean {
   if (!contexts?.length) return false;
-  return contexts.length > 1 || contexts.some((quote) => Boolean(quote.weaveQuote?.trim() || quote.weaveReplacements?.length));
+  return contexts.length > 1 || contexts.some((quote) => Boolean(quote.surface || quote.weaveQuote?.trim() || quote.weaveReplacements?.length));
 }
 
 function messageQuotes(message: ChatMessage): QuotedContext[] {

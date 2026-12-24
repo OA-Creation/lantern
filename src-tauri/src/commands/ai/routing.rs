@@ -391,6 +391,41 @@ pub(super) fn has_quoted_reply(value: &str) -> bool {
 pub(super) const QUOTED_REPLY_OPEN: &str = "[Quoted from your earlier reply]";
 const QUOTED_REPLY_CLOSE: &str = "[/Quoted from your earlier reply]";
 
+/// The start of what the reader quoted from the AI's own writing, to search the
+/// book with. "Why do you say so?" finds nothing; the claim it is about does.
+/// Never used for routing (see `routing_instruction`).
+pub(super) fn quoted_reply_search_text(value: &str) -> Option<String> {
+    const MAX_CHARS: usize = 300;
+    let quotes = value
+        .split(QUOTED_REPLY_OPEN)
+        .skip(1)
+        .filter_map(|rest| {
+            let text = rest
+                .split(QUOTED_REPLY_CLOSE)
+                .next()?
+                .lines()
+                .filter(|line| !line.starts_with("From: "))
+                .map(|line| {
+                    line.strip_prefix("Selected text: ")
+                        .or_else(|| line.strip_prefix("Sentence containing selection: "))
+                        .unwrap_or(line)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = text.trim().to_string();
+            (!text.is_empty()).then_some(text)
+        })
+        .collect::<Vec<_>>();
+    // An equal share each, so a long first quote cannot push out the second.
+    let share = MAX_CHARS / quotes.len().max(1);
+    let text = quotes
+        .iter()
+        .map(|quote| quote.chars().take(share).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
 /// The passage attached to the turn being answered right now. This is the only
 /// marker that means "source text for this request".
 pub(super) const SELECTED_PASSAGE_OPEN: &str = "[Selected passage]";
@@ -696,6 +731,12 @@ pub(super) fn classify_chat_route(
         };
     }
     if is_open_book_question(&instruction) {
+        return ChatRoute::Generic;
+    }
+    // "What does this sentence mean" about a quoted answer points at the quote,
+    // not at whatever page or chapter happens to be on screen, nor at what the
+    // turn before was about.
+    if has_quoted_reply(question) {
         return ChatRoute::Generic;
     }
     if let Some(route) = inherited_route {
@@ -1829,6 +1870,47 @@ mod tests {
         let instruction = routing_instruction(question);
         assert!(!instruction.contains("生活所能提供的"));
         assert!(instruction.contains("为什么这么说"));
+    }
+
+    #[test]
+    fn this_sentence_about_a_quoted_reply_is_not_the_page_on_screen() {
+        let quoted = "这句什么意思？\n\n[Quoted from your earlier reply]\nFrom: the lookup card's explanation\nSelected text: 半推半就\nSentence containing selection: 她半推半就地答应了。\n[/Quoted from your earlier reply]";
+        assert_eq!(
+            classify_chat_route(quoted, Some(3), None, true),
+            ChatRoute::Generic
+        );
+        assert_eq!(
+            classify_chat_route("这句什么意思？", Some(3), None, true),
+            ChatRoute::CurrentSection
+        );
+        assert_eq!(
+            quoted_reply_search_text(quoted).as_deref(),
+            Some("半推半就 她半推半就地答应了。")
+        );
+        // A quoted answer always follows a turn, whose scope must not win.
+        for before in [
+            ChatRoute::ViewportContext,
+            ChatRoute::CurrentSection,
+            ChatRoute::SelectedContext,
+        ] {
+            assert_eq!(
+                classify_chat_route(quoted, Some(3), Some(before), true),
+                ChatRoute::Generic
+            );
+        }
+        assert_eq!(quoted_reply_search_text("这句什么意思？"), None);
+        let long = format!(
+            "Why?\n{QUOTED_REPLY_OPEN}\n{}\n{QUOTED_REPLY_CLOSE}",
+            "长".repeat(900)
+        );
+        assert_eq!(
+            quoted_reply_search_text(&long).unwrap().chars().count(),
+            300
+        );
+        let two = format!("{long}\n\n{QUOTED_REPLY_OPEN}\n第二处\n{QUOTED_REPLY_CLOSE}");
+        assert!(quoted_reply_search_text(&two)
+            .unwrap()
+            .ends_with("长 第二处"));
     }
 
     #[test]

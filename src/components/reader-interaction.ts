@@ -46,6 +46,32 @@ export interface WeaveContext {
   weaveReplacements?: WeaveReplacement[];
 }
 
+/** A place that shows text the AI wrote. The element holding that text carries
+ *  `data-ai-surface="<name>"`, which is how a selection knows it is not in the
+ *  book. A place that names nothing here is taken for the book's own words, so
+ *  every surface with a selection menu over AI text has to say so. */
+export const AI_SURFACES = ["answer", "lookup_card"] as const;
+export type AiSurface = typeof AI_SURFACES[number];
+
+export function parseAiSurface(value: unknown): AiSurface | undefined {
+  return AI_SURFACES.find((surface) => surface === value);
+}
+
+function aiSurfaceOfRange(range: Range): AiSurface | undefined {
+  const surfaceOf = (element: Element | null | undefined) =>
+    parseAiSurface(element?.getAttribute("data-ai-surface"));
+  const node = range.commonAncestorContainer;
+  const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
+  const around = surfaceOf(element?.closest?.("[data-ai-surface]"));
+  if (around) return around;
+  // A drag across several bubbles holds AI words when any of them is marked,
+  // even one in the middle. An end that only touches the next bubble holds none.
+  for (const part of range.cloneContents().querySelectorAll("[data-ai-surface]")) {
+    if (part.textContent?.trim() && surfaceOf(part)) return surfaceOf(part);
+  }
+  return undefined;
+}
+
 export interface ReaderInteraction extends WeaveContext {
   trigger: "word-menu" | "word-quick-lookup" | "selection-menu";
   kind: InteractionKind;
@@ -55,6 +81,8 @@ export interface ReaderInteraction extends WeaveContext {
   /** Sentence-level context around the selection, derived from the live Range
    *  when available so repeated words in one paragraph pick the exact sentence. */
   sentenceContext?: SelectionSentenceContext;
+  /** Set when the words were selected in text the AI wrote, not in the book. */
+  aiSurface?: AiSurface;
   location: string;
   anchorRect: SerializableRect;
   source: "foliate" | "text";
@@ -793,6 +821,7 @@ export function detachedInteraction(
   const normalizedText = normalizeInteractionText(text);
   if (!text || !normalizedText) return null;
   const context = contextForRange(range, text);
+  const aiSurface = aiSurfaceOfRange(range);
   return {
     trigger,
     kind: classifySelection(text, locale),
@@ -805,6 +834,7 @@ export function detachedInteraction(
     source: "text",
     format: "text",
     locale,
+    ...(aiSurface ? { aiSurface } : {}),
   };
 }
 
@@ -827,8 +857,11 @@ export function withInheritedContext(
     return interaction;
   }
   const locale = origin?.locale ?? interaction.locale;
+  // It is about the parent's sentence now, so it is whatever that one was: the
+  // book's own, or an answer the parent card was itself opened from.
   return {
     ...interaction,
+    aiSurface: origin?.aiSurface,
     context: passage,
     sentenceContext: extractSentenceContext(interaction.text, passage, locale),
   };

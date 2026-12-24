@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { readingAssistReplacementsOf } from "../services/aiHandoff";
 import { attachListenerUnlessCancelled } from "../services/aiStreamListener";
-import type { WeaveReplacement } from "./reader-interaction";
+import type { AiSurface, WeaveReplacement } from "./reader-interaction";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { platform } from "../services/platform";
@@ -56,6 +56,8 @@ interface TranslationPopoverProps {
   /** The original Chinese behind a swapped (中文替换) passage, for the follow-up. */
   weaveQuote?: string;
   weaveReplacements?: WeaveReplacement[];
+  /** Set when `text` is the AI's writing, so a follow-up says so. */
+  aiSurface?: AiSurface;
   /** Hands the passage and this answer to the AI panel, packed by `services/aiHandoff.ts`. */
   onAskFollowUp?: (payload: AiHandoffPayload) => void;
 }
@@ -218,6 +220,7 @@ export default function TranslationPopover({
   onClose,
   weaveQuote,
   weaveReplacements,
+  aiSurface,
   onAskFollowUp,
 }: TranslationPopoverProps) {
   const { t } = useTranslation();
@@ -388,7 +391,7 @@ export default function TranslationPopover({
           <button
             onClick={() => {
               onAskFollowUp(handoffFromStashedSelection(
-                { text, cfi, context, weaveQuote, weaveReplacements },
+                { text, cfi, context, weaveQuote, weaveReplacements, aiSurface },
                 "translation",
                 { sentenceContext, priorAnalysis: { kind: "translation", text: contentRef.current } },
               ));

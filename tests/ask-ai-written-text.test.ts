@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { build } from "esbuild";
+import {
+  AI_SURFACES,
+  detachedInteraction,
+  withInheritedContext,
+  type ReaderInteraction,
+} from "../src/components/reader-interaction.ts";
+import {
+  composerQuoteFromHandoff,
+  handoffFromInteraction,
+  handoffFromStashedSelection,
+  quotedContextBlock,
+} from "../src/services/aiHandoff.ts";
+
+(globalThis as { Node?: unknown }).Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+
+const bundle = await build({
+  entryPoints: ["src/hooks/useAiChat.ts"],
+  bundle: true, write: false, format: "cjs", platform: "node",
+  footer: { js: "module.exports = { messageContentForApi, serializeMessageMetadata, messageFromRecord };" },
+  plugins: [{
+    name: "offline-chat",
+    setup(builder) {
+      builder.onResolve({ filter: /^(react|@tauri-apps\/api\/(core|event)|\.\/useSettings)$/ }, ({ path }) => ({ path, namespace: "mock" }));
+      builder.onLoad({ filter: /.*/, namespace: "mock" }, () => ({ contents: "module.exports = {}" }));
+    },
+  }],
+});
+const mod = { exports: {} };
+runInNewContext(bundle.outputFiles[0].text, { module: mod, exports: mod.exports });
+const chat = mod.exports as {
+  messageContentForApi(message: unknown): string;
+  serializeMessageMetadata(metadata: unknown): string | null;
+  messageFromRecord(record: unknown): unknown;
+};
+
+const STATEMENT = "Iago leaves the handkerchief in Cassio's room.";
+
+/** A selection of `text` inside one paragraph, as the panel's menu reads it. */
+function selectIn(surface: string | null, text = "leaves the handkerchief", parts: unknown[] = []) {
+  const paragraph = {
+    nodeType: 1,
+    textContent: STATEMENT,
+    tagName: "P",
+    parentElement: null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    closest: (selector: string) => selector === "[data-ai-surface]"
+      ? surface && { getAttribute: () => surface }
+      : selector.includes("weave") ? null : paragraph,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    cloneNode: () => paragraph,
+  };
+  const node = { nodeType: 3, parentElement: paragraph, textContent: STATEMENT };
+  const range = {
+    commonAncestorContainer: node, startContainer: node, endContainer: node,
+    startOffset: STATEMENT.indexOf(text), endOffset: STATEMENT.indexOf(text) + text.length,
+    toString: () => text,
+    cloneRange: () => range,
+    cloneContents: () => ({
+      textContent: text,
+      querySelector: () => null,
+      querySelectorAll: (selector: string) => selector === "[data-ai-surface]" ? parts : [],
+    }),
+    getClientRects: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+  } as unknown as Range;
+  const found = detachedInteraction(range, { contains: () => true } as unknown as Node, "selection-menu");
+  assert.ok(found);
+  return { ...found, context: STATEMENT, sentenceContext: { sentence: STATEMENT } } as ReaderInteraction;
+}
+
+const quoteOf = (interaction: ReaderInteraction) =>
+  composerQuoteFromHandoff(handoffFromInteraction(interaction, "context_menu"));
+
+test("words selected in AI-written text are never sent as the book's text", () => {
+  for (const surface of AI_SURFACES) {
+    const block = quotedContextBlock(quoteOf(selectIn(surface)));
+    assert.doesNotMatch(block, /\[Selected passage\]/, surface);
+    assert.match(block, /^\[Quoted from your earlier reply\]\nFrom: /);
+    assert.ok(block.includes("Selected text: leaves the handkerchief"));
+    assert.ok(block.includes(`Sentence containing selection: ${STATEMENT}`));
+  }
+});
+
+test("text no AI surface claims is still the book's", () => {
+  for (const surface of [null, "something-newer"]) {
+    const quote = quoteOf(selectIn(surface));
+    assert.equal(quote.kind, undefined);
+    assert.match(quotedContextBlock(quote), /^\[Selected passage\]/);
+  }
+});
+
+test("a word the card shares with the book's sentence goes with the book's sentence", () => {
+  const origin = { ...selectIn(null), context: `${STATEMENT} That is all.`, location: "cfi" };
+  const inherited = withInheritedContext(selectIn("lookup_card"), origin);
+  assert.equal(inherited.aiSurface, undefined);
+  assert.match(quotedContextBlock(quoteOf(inherited)), /^\[Selected passage\]/);
+});
+
+test("a word shared with an answer the card was opened from is still the AI's", () => {
+  const inherited = withInheritedContext(selectIn("lookup_card"), selectIn("answer"));
+  assert.equal(inherited.aiSurface, "answer");
+  assert.doesNotMatch(quotedContextBlock(quoteOf(inherited)), /\[Selected passage\]/);
+});
+
+test("a drag from one question to the next, over a whole answer, holds AI words", () => {
+  const part = (textContent: string) => ({ textContent, getAttribute: () => "answer" });
+  assert.equal(selectIn(null, undefined, [part("Because Iago lied.")]).aiSurface, "answer");
+  assert.equal(selectIn(null, undefined, [part("")]).aiSurface, undefined);
+});
+
+test("translating the AI's words first does not turn them into the book's", () => {
+  const payload = handoffFromStashedSelection(
+    { text: "leaves the handkerchief", context: STATEMENT, aiSurface: "answer" },
+    "translation",
+    { priorAnalysis: { kind: "translation", text: "留下手帕" } },
+  );
+  assert.doesNotMatch(quotedContextBlock(composerQuoteFromHandoff(payload)), /\[Selected passage\]/);
+  const reader = readFileSync("src/pages/Reader.tsx", "utf8");
+  for (const from of ["translation", "customAction.interaction"]) {
+    assert.ok(reader.includes(`aiSurface={${from}.aiSurface}`), from);
+  }
+});
+
+test("where the words came from survives saving and reopening the discussion", () => {
+  const quote = quoteOf(selectIn("lookup_card"));
+  const record = { role: "user", content: "Why?", context: quote.text };
+  const first = chat.messageContentForApi({ ...record, contexts: [quote] });
+  const metadata = chat.serializeMessageMetadata({ contexts: [quote], contextKind: quote.kind });
+  assert.equal(chat.messageContentForApi(chat.messageFromRecord({ ...record, metadata })), first);
+});
+
+test("every AI surface with a selection menu says what it is", () => {
+  assert.match(readFileSync("src/components/MessageBubble.tsx", "utf8"), /data-ai-surface="answer"/);
+  assert.match(readFileSync("src/components/learning-card/LearningCardView.tsx", "utf8"), /data-ai-surface="lookup_card"/);
+});
