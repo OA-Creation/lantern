@@ -654,7 +654,7 @@ export default function ReaderContextMenu({
         )
       ) : null}
       </div>
-      <div className={showDictionary || gloss ? "shrink-0 border-border-light group-data-[cut]/menu:border-t group-data-[cut]/menu:pt-1" : "shrink-0"}>
+      <div className={showDictionary || gloss ? "shrink-0 border-border-light group-data-[cut]/menu:border-t group-data-[cut]/menu:pt-1" : "menu-rows min-h-0"}>
       {layout ? (
         <>
           {layout.lead ? renderRow(layout.lead, { isDefault: true }) : null}

@@ -733,6 +733,16 @@
     }
   }
 
+  /* A menu cut short to leave the selection in view (`data-cut`) scrolls its
+     rows and fades the last of them out, or a cut between two rows looks like
+     the end of the menu. The padding lets the real last row clear the fade. */
+  [data-cut] > .menu-rows {
+    overflow-y: auto;
+    padding-bottom: 20px;
+    -webkit-mask-image: linear-gradient(to top, transparent 0, #000 28px);
+    mask-image: linear-gradient(to top, transparent 0, #000 28px);
+  }
+
   /* Edge fades: what sits behind something pinned to a screen edge (the
      compact title under the status bar, the tab bar, an input at the foot of a
      sheet) instead of a bar with a hard rim. Two layers: the page colour fading
