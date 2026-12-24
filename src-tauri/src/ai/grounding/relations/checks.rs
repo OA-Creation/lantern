@@ -52,6 +52,7 @@ pub(crate) const SAME_PERSON: &str = "same_person";
 const DIRECTED: [&str; 4] = ["parent", "grandparent", "teacher", "master"];
 const UNDIRECTED: [&str; 6] = ["spouse", "sibling", "relative", "love", "friend", "enemy"];
 
+#[derive(Clone)]
 pub(crate) struct PassageChunk {
     pub(crate) id: String,
     pub(crate) text: String,
@@ -202,7 +203,7 @@ fn same_sign(c: char) -> Option<char> {
 
 /// Where the quote stands: chunk and bytes. The last place when the passage
 /// has the words more than once, so that a row is never shown too early.
-fn locate(quote: &str, passage: &[PassageChunk]) -> Option<(usize, Range<usize>)> {
+pub(super) fn locate(quote: &str, passage: &[PassageChunk]) -> Option<(usize, Range<usize>)> {
     let wanted: Vec<char> = quote.chars().filter_map(same_sign).collect();
     if wanted.iter().filter(|c| c.is_alphanumeric()).count() < 2 {
         return None;
