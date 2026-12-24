@@ -249,8 +249,7 @@ import {
   hideNativeReaderChromeImmediate,
   isNativeChromeActive,
   presentNativeShareSheet,
-  resolveThemePayload,
-  setNativeTheme,
+  setNativeReaderTheme,
   subscribeNativeReaderChromeAction,
   subscribeNativeReaderScrubberCommit,
   supportsNativeTextShare,
@@ -2119,23 +2118,22 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // the app-level `:root` theme when leaving the reader.
   useEffect(() => {
     if (!useNativeReaderChrome || typeof document === "undefined") return;
-    const rootTheme = resolveThemePayload(document);
     const themeVars = getReaderThemeVars(readerSettings.theme, readerSettings.customTheme);
     const colors = getThemeStyles(readerSettings.theme, readerSettings.customTheme);
-    const scheme = readerColorScheme(readerSettings.theme, readerSettings.customTheme) ?? rootTheme.scheme;
-    void setNativeTheme({
-      scheme,
+    const scheme = readerColorScheme(readerSettings.theme, readerSettings.customTheme);
+    setNativeReaderTheme((rootTheme) => ({
+      scheme: scheme ?? rootTheme.scheme,
       accentHex: cssColorToHex(themeVars?.["--color-accent"] ?? "", rootTheme.accentHex),
       surfaceHex: cssColorToHex(themeVars?.["--color-bg-surface"] ?? colors.body, rootTheme.surfaceHex),
       textPrimaryHex: cssColorToHex(themeVars?.["--color-text-primary"] ?? colors.text, rootTheme.textPrimaryHex),
-    });
+    }));
   }, [readerSettings.customTheme, readerSettings.theme, useNativeReaderChrome]);
 
   useEffect(() => {
     if (!useNativeReaderChrome || typeof document === "undefined") return;
     return () => {
       hideNativeReaderChromeImmediate();
-      void setNativeTheme(resolveThemePayload(document));
+      setNativeReaderTheme(null);
     };
   }, [useNativeReaderChrome]);
 
