@@ -37,6 +37,7 @@ pub(crate) enum Kind {
     Summary,
     PersonAliases,
     Relations,
+    PersonNames,
 }
 
 impl Kind {
@@ -46,6 +47,7 @@ impl Kind {
             Self::Summary => "summary",
             Self::PersonAliases => "person_aliases",
             Self::Relations => "relations",
+            Self::PersonNames => "person_names",
         }
     }
 }
@@ -203,6 +205,22 @@ pub(crate) fn store(conn: &Connection, book_id: &str, key: &Key, output: &str) -
             crate::time::now_ms()
         ],
     )?;
+    Ok(())
+}
+
+/// `store`, unless the book was deleted while the answer was on its way.
+pub(crate) fn store_for_book(
+    conn: &Connection,
+    book_id: &str,
+    key: &Key,
+    output: &str,
+) -> AppResult<()> {
+    let on_shelf = conn
+        .prepare_cached("SELECT 1 FROM books WHERE id = ?1")?
+        .exists(params![book_id])?;
+    if on_shelf {
+        store(conn, book_id, key, output)?;
+    }
     Ok(())
 }
 

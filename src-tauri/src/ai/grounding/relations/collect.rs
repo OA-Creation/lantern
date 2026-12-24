@@ -16,6 +16,7 @@ use rusqlite::{params, Connection};
 use tauri::{AppHandle, Emitter, Runtime};
 
 use super::checks::{read_answer, PassageChunk, MAX_OUTPUT_TOKENS, PROMPT, PROMPT_VERSION};
+use super::names::{self, settle_names};
 use super::store::{self, find_word, Passage, PassageResult, ReadUpTo};
 use crate::ai::grounding::{paid, spoiler, summarize::SECTIONS_AHEAD};
 use crate::ai::router::{self, AiRequestPurpose, AiRetryMode, PromptCacheMode};
@@ -314,17 +315,13 @@ where
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?;
     // Kept for the book's next index if this one is gone, not for a book that is.
-    if is_new
-        && conn
-            .prepare_cached("SELECT 1 FROM books WHERE id = ?1")?
-            .exists(params![book_id])?
-    {
+    if is_new {
         let key = paid::Key {
             kind: paid::Kind::Relations,
             input_sha256: cut.key.clone(),
             model: model.clone(),
         };
-        paid::store(&conn, book_id, &key, &answer)?;
+        paid::store_for_book(&conn, book_id, &key, &answer)?;
     }
     if !store::save_passage(&mut conn, book_id, &passage, &result)? {
         return Err(not_ready());
@@ -371,6 +368,7 @@ where
         }
     }
     drop(answers);
+    outcome.stopped |= calls.check().is_err();
     Ok(outcome)
 }
 
@@ -418,7 +416,7 @@ pub(crate) async fn collect<R: Runtime>(
         crate::commands::auto_analysis::is_enabled(&conn, JOB_ID) && wanted(&conn)
     };
     let wanted = &wanted;
-    let run = collect_with(db, book_id, run, parallel, saved, |messages| async move {
+    let ask = |messages: Vec<ChatMessage>| async move {
         if !wanted() {
             return Err(AppError::Other("AI_REQUEST_CANCELLED".to_string()));
         }
@@ -439,7 +437,20 @@ pub(crate) async fn collect<R: Runtime>(
         )
         .await
         .map(|completion| completion.text)
-    });
+    };
+    let run = async {
+        let mut outcome = collect_with(db, book_id, run, parallel, &saved, ask).await?;
+        if names::ASK && !outcome.stopped {
+            let names = settle_names(db, book_id, ask)
+                .await
+                .unwrap_or_else(Outcome::broken);
+            if names.wrote {
+                saved();
+            }
+            outcome.add(names);
+        }
+        Ok(outcome)
+    };
     while_wanted(run, wanted).await
 }
 
