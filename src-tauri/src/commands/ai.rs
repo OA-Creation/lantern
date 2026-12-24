@@ -18,6 +18,7 @@ mod learning_card;
 mod lookup;
 mod people_relations;
 mod person_aliases;
+mod person_card;
 mod prompt;
 mod request_counts;
 mod routing;
@@ -43,6 +44,7 @@ pub(crate) use learning_card::{append_reading_assist_rule, validate_reading_assi
 pub use lookup::*;
 pub use people_relations::*;
 pub use person_aliases::*;
+pub use person_card::*;
 pub use request_counts::*;
 pub use stream::*;
 pub use title::*;

@@ -33,7 +33,7 @@ impl ReadUpTo {
         Self::Position(before_boundary(position))
     }
 
-    pub(super) fn admits(
+    pub(crate) fn admits(
         self,
         section_index: i64,
         chunk_index: i64,
@@ -327,7 +327,7 @@ impl Chunk {
 
 /// Where `text` prints `name`: as a word of its own, except where the script
 /// runs its words together.
-pub(super) fn name_at<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(crate) fn name_at<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
     let letter = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && !is_cjk(c));
     let split = move |left: Option<char>, right: Option<char>| !(letter(left) && letter(right));
     text.match_indices(name)
