@@ -1,8 +1,7 @@
-import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { animateCompositor, cancelCompositorAnimation, COMPOSITOR_CURVES, motionDuration, motionEasing, prefersReducedMotion } from "../motion";
 import { Presence, usePresenceState } from "../presence";
-import Button from "../ui/Button";
 import {
   layoutAround,
   layoutSelection,
@@ -14,12 +13,11 @@ import {
   type GraphPerson,
   type GraphRelation,
   type GraphSize,
-  type RelationKind,
   type Spot,
 } from "./ego-layout";
+import { LineKinds, PersonCard } from "./graph-parts";
+import { DASH, PAGE_KEYS } from "./graph-constants";
 import { useRelationWords } from "./relation-words";
-
-const DASH: Record<RelationKind, string | undefined> = { stated: undefined, said: "7 5", inferred: "0.1 5" };
 
 interface PeopleGraphProps {
   centreId: string;
@@ -199,11 +197,6 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
     return () => cancelAnimationFrame(frame);
   }, [layout]);
 
-  // The card can go while the keyboard is on one of its buttons.
-  const cardRef = useCallback((card: HTMLDivElement) => () => {
-    if (card.contains(document.activeElement)) stage.current?.focus({ preventScroll: true });
-  }, []);
-
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape" && selectedId) {
       event.preventDefault();
@@ -220,7 +213,7 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
     } else if (event.key.startsWith("Arrow")) {
       const next = personToward(layout.spots, id, event.key);
       if (next !== undefined) pills.current.get(next)?.focus({ preventScroll: true });
-    } else return;
+    } else if (event.target !== event.currentTarget || !PAGE_KEYS.has(event.key)) return;
     // The reader behind turns pages with these keys.
     event.preventDefault();
     event.stopPropagation();
@@ -276,6 +269,7 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
       <div
         ref={stage}
         role="group"
+        data-graph-stage=""
         tabIndex={-1}
         aria-label={t("peopleGraph.label", { name: centreName })}
         aria-describedby={hintId}
@@ -331,27 +325,17 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
           </span>
         ) : null)}
         {placed && selected ? (
-          <div
-            ref={cardRef}
-            className="motion-float surface-menu absolute z-10 flex flex-col p-3"
+          <PersonCard
+            key={selected.id}
+            person={selected}
             style={placed.card}
-          >
-            <div className="min-h-0 overflow-y-auto">
-              <p className="break-words text-body font-semibold text-text-primary">{selected.name}</p>
-              {selectedRelation ? (
-                <button type="button" className="mt-1 block text-left text-caption text-text-secondary hover:text-accent-text" onClick={() => onOpenRelation(selectedRelation.id)}>
-                  {t("peopleGraph.toCentre", { name: centreName, relation: words(selectedRelation, centreId) })}
-                  <span className="block text-text-muted">{source(selectedRelation)}</span>
-                </button>
-              ) : null}
-            </div>
-            <div className="mt-3 flex shrink-0 flex-wrap gap-2">
-              <Button size="sm" onClick={() => onOpenPerson(selected.id)}>{t("peopleGraph.details")}</Button>
-              {selected.id !== centreId ? (
-                <Button size="sm" variant="secondary" onClick={() => centreOn(selected.id)}>{t("peopleGraph.centre")}</Button>
-              ) : null}
-            </div>
-          </div>
+            centreName={centreName}
+            relation={selectedRelation}
+            relationWord={selectedRelation && words(selectedRelation, centreId)}
+            onOpenRelation={onOpenRelation}
+            onOpenPerson={onOpenPerson}
+            onCentre={selected.id === centreId ? undefined : centreOn}
+          />
         ) : null}
       </div>
       <p id={hintId} className="sr-only">{t("peopleGraph.keys")}</p>
@@ -359,14 +343,7 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
         {layout ? t("peopleGraph.centred", { name: centreName, count: layout.near.length }) : null}
       </p>
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 text-caption text-text-muted">
-        {(["stated", "said", "inferred"] as const).map((kind) => (
-          <span key={kind} className="flex items-center gap-1.5">
-            <svg aria-hidden="true" width="26" height="8" className="stroke-text-muted">
-              <line x1="1" y1="4" x2="25" y2="4" strokeWidth="2" strokeDasharray={DASH[kind]} strokeLinecap="round" />
-            </svg>
-            {t(`peopleGraph.key.${kind}`)}
-          </span>
-        ))}
+        <LineKinds />
         {layout && layout.hidden > 0 ? <span>{t("peopleGraph.more", { count: layout.hidden })}</span> : null}
         {layout ? (
           <span>
