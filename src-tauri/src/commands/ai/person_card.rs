@@ -120,10 +120,15 @@ fn snippet(names: &[String], text: &str) -> String {
         .last()
         .map_or(at, |(index, _)| index);
     // Cut short, it starts and ends on a whole word where the text has spaces.
+    // The apostrophe of "don't" is part of its word.
     let inside_word = |index: usize| {
-        let before = text[..index].chars().next_back();
-        let after = text[index..].chars().next();
-        before.is_some_and(char::is_alphanumeric) && after.is_some_and(char::is_alphanumeric)
+        let letter = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let apostrophe = |c: Option<char>| matches!(c, Some('\'' | '’'));
+        let mut before = text[..index].chars().rev();
+        let mut after = text[index..].chars();
+        let (last, first) = (before.next(), after.next());
+        (letter(last) || apostrophe(last) && letter(before.next()))
+            && (letter(first) || apostrophe(first) && letter(after.next()))
     };
     if inside_word(start) {
         if let Some(space) = text[start..at].find(char::is_whitespace) {
