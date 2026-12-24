@@ -4736,6 +4736,23 @@ pub(crate) fn embedding_source(
     db: &Db,
     secrets: &Secrets,
 ) -> AppResult<Option<crate::ai::grounding::vector::EmbeddingSource>> {
+    embedding_source_at(db, secrets, now_ms())
+}
+
+/// The service the reader has chosen, whether or not its key is resting after
+/// a failed request: what tells a change of service from a short cooldown.
+pub(crate) fn chosen_embedding_source(
+    db: &Db,
+    secrets: &Secrets,
+) -> AppResult<Option<crate::ai::grounding::vector::EmbeddingSource>> {
+    embedding_source_at(db, secrets, i64::MAX)
+}
+
+fn embedding_source_at(
+    db: &Db,
+    secrets: &Secrets,
+    cutoff: i64,
+) -> AppResult<Option<crate::ai::grounding::vector::EmbeddingSource>> {
     let explicit = {
         let conn = db.reader();
         let get = |key: &str| -> Option<String> {
@@ -4773,7 +4790,7 @@ pub(crate) fn embedding_source(
     {
         return Ok(None);
     }
-    let Some(credential) = credentials_for(db, &profile.view.id, now_ms())?
+    let Some(credential) = credentials_for(db, &profile.view.id, cutoff)?
         .into_iter()
         .next()
     else {

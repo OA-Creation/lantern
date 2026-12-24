@@ -879,6 +879,8 @@ pub fn run() {
             commands::ai::ai_reindex_book,
             commands::ai::ai_update_book_index,
             commands::ai::ai_stop_book_index,
+            commands::ai::ai_ask_books,
+            commands::ai::ai_prepare_opened_book,
             commands::ai::ai_books_needing_index,
             commands::ai::ai_reindex_converted_books,
             commands::ai::ai_index_all_books,
