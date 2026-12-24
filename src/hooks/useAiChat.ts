@@ -9,6 +9,7 @@ import { bookSummaryAutoEnabled } from "../components/settings/book-summary-auto
 import { effectiveSpoilerGuardEnabled, previousAssistantBeforeLatestUser } from "./aiChatRouting";
 import type { IndexProgress } from "../components/index-state";
 import { quotedContextBlock, type ChatViewport, type QuotedContext } from "../services/aiHandoff";
+import { parseVisitedPlaces, readingTrailBlock, type VisitedPlace } from "../services/reading-trail";
 import { readBookAiState } from "../services/book-ai-state";
 import { parseAiSurface } from "../components/reader-interaction";
 
@@ -34,6 +35,8 @@ export interface ChatMessage {
    *  everywhere. Each keeps its own kind: a quoted reply must never reach the
    *  provider labelled as book text. */
   contexts?: QuotedContext[];
+  /** The places the reader had jumped between, sent with this question. */
+  trail?: VisitedPlace[];
   contextAnalysis?: string;
   reasoning?: string;
   sources?: CitedSource[];
@@ -330,6 +333,7 @@ interface ChatMessageMetadata {
   previousSentence?: string;
   nextSentence?: string;
   contexts?: QuotedContext[];
+  trail?: VisitedPlace[];
   analysis?: string;
   reasoning?: string;
   sources?: CitedSource[];
@@ -589,6 +593,7 @@ function parseMessageMetadata(metadata: string | null): ChatMessageMetadata {
       previousSentence: typeof value.previousSentence === "string" && value.previousSentence.trim() ? value.previousSentence : undefined,
       nextSentence: typeof value.nextSentence === "string" && value.nextSentence.trim() ? value.nextSentence : undefined,
       contexts: parseQuotedContexts(value.contexts),
+      trail: parseVisitedPlaces(value.trail),
       analysis: typeof value.analysis === "string" ? value.analysis : undefined,
       reasoning: typeof value.reasoning === "string" ? value.reasoning : undefined,
       sources: parseCitedSources(value.sources),
@@ -621,6 +626,7 @@ export function serializeMessageMetadata(metadata: ChatMessageMetadata): string 
   // A lone quote is fully described by context/contextKind/cfi/sentence
   // already — unless it carries the Chinese behind a swapped passage.
   if (needsQuoteList(metadata.contexts)) compact.contexts = metadata.contexts;
+  if (metadata.trail?.length) compact.trail = metadata.trail;
   if (metadata.analysis) compact.analysis = metadata.analysis;
   if (metadata.reasoning) compact.reasoning = metadata.reasoning;
   if (metadata.sources?.length) compact.sources = metadata.sources;
@@ -697,6 +703,7 @@ function messageFromRecord(record: ChatMsgRecord, bookId: string | undefined): C
     contextPreviousSentence: metadata.previousSentence,
     contextNextSentence: metadata.nextSentence,
     contexts: metadata.contexts,
+    trail: metadata.trail,
     contextAnalysis: metadata.analysis,
     reasoning: metadata.reasoning,
     sources: metadata.sources,
@@ -752,6 +759,7 @@ function messageContentForApi(message: ChatMessage): string {
       `[Existing learning-card analysis]\n${message.contextAnalysis}\n[/Existing learning-card analysis]`,
     );
   }
+  if (message.trail?.length) context.push(readingTrailBlock(message.trail, message.bookId));
   return context.length > 0
     // Keep the actual question first so a bounded history window never drops
     // the instruction just because an attached quote is long.
@@ -1535,6 +1543,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
         contextNextSentence?: string;
         /** Every quote attached to this turn, first one first. */
         contexts?: QuotedContext[];
+        trail?: VisitedPlace[];
         /**
          * The user asked again after a failure. Lets the router look past a
          * cooldown it recorded itself, so the model they put first gets
@@ -1666,6 +1675,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
         contextPreviousSentence,
         contextNextSentence,
         contexts: needsQuoteList(options?.contexts) ? options?.contexts : undefined,
+        trail: options?.trail,
         contextAnalysis,
         sectionIndex: bookContext?.scopeStartIndex ?? bookContext?.sectionIndex,
         sectionEndIndex: bookContext?.scopeEndIndex,
@@ -1704,6 +1714,7 @@ export function useAiChat(bookId?: string, bookContext?: BookContext) {
             previousSentence: userMessage.contextPreviousSentence,
             nextSentence: userMessage.contextNextSentence,
             contexts: userMessage.contexts,
+            trail: userMessage.trail,
             analysis: contextAnalysis,
             sectionIndex: userMessage.sectionIndex,
             sectionEndIndex: userMessage.sectionEndIndex,

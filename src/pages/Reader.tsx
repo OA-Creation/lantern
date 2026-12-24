@@ -177,6 +177,7 @@ import ReaderLeftSide from "./reader/ReaderLeftSide";
 import { pagesLeftInSection, sanitizeProgressPercent } from "./reader/progress-readout";
 import ReaderBookmarkEar from "./reader/ReaderBookmarkEar";
 import { canFoldWithPage, foldedEar, isAnchorOffPage } from "./reader/answer-fold";
+import { recordArrival, recordJumpBetween } from "../services/reading-trail";
 import { clearStashedSelection } from "./reader/stashed-selection";
 import {
   chatViewportWithPosition,
@@ -2616,6 +2617,24 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     return false;
   }, [book?.format, flashNavigationTarget, getCurrentJumpLabel, isTextBook, pushJump, viewRef]);
 
+  /** Follow a sentence of this book, and remember it for the next question. */
+  const followSentence = useCallback(async (
+    source: Parameters<typeof navigateToSource>[0],
+    chapter?: string,
+    ...rest: [recordJump?: boolean, request?: number]
+  ) => {
+    const from = chapters[currentChapterIndex]?.title;
+    const outcome = await navigateToSource(source, ...rest).catch(() => false as const);
+    if (outcome === false) return false;
+    if (book) {
+      const here = { bookId: book.id, title: book.title };
+      // Only a line that was found and shown counts as one the reader saw.
+      const text = outcome === "anchored" ? source.snippet : undefined;
+      recordJumpBetween({ ...here, chapter: from }, { ...here, chapter, text });
+    }
+    return true;
+  }, [book, chapters, currentChapterIndex, navigateToSource]);
+
   // Load book metadata and default settings from DB
   useEffect(() => {
     if (!bookId) return;
@@ -3124,8 +3143,12 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     setQuoteAnchorMissed(false);
     if (arrival.quote) {
       const request = quoteRequest.current;
-      void navigateToSource(quoteTarget(arrival.quote), false, request).catch(() => false).then(outcome => {
-        if (request === quoteRequest.current && outcome !== "anchored") setQuoteAnchorMissed(true);
+      const { quote } = arrival;
+      const from = arrival.trail[arrival.trail.length - 1];
+      void navigateToSource(quoteTarget(quote), false, request).catch(() => false as const).then(outcome => {
+        if (request !== quoteRequest.current) return;
+        if (outcome !== "anchored") setQuoteAnchorMissed(true);
+        if (from) recordArrival(from, quote, outcome);
       });
     } else if (arrival.restore.page != null && book?.format === "pdf") {
       viewRef.current?.goTo(arrival.restore.page).catch(() => {});
@@ -3285,15 +3308,15 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   }, [closeNarrowPanels, flashNavigationTarget]);
 
   const navigateToCitedSource = useCallback((source: CitedSource) => {
-    navigateToSource(source).catch(() => {});
+    void followSentence(source, source.sectionTitle);
     closeNarrowPanels();
-  }, [closeNarrowPanels, navigateToSource]);
+  }, [closeNarrowPanels, followSentence]);
 
   const navigateToQuote = useCallback((quote: QuotedSource) => {
     if (!book || book.id !== bookId) return;
     if (quote.bookId === book.id) {
       const request = ++quoteRequest.current;
-      void navigateToSource(quoteTarget(quote), true, request).catch(() => {});
+      void followSentence(quoteTarget(quote), undefined, true, request);
       return;
     }
     // Capture before the asynchronous availability check, even on page zero.
@@ -3301,10 +3324,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
     const from = {
       bookId: book.id,
       title: book.title,
+      chapter: chapters[currentChapterIndex]?.title,
       ...(book.format === "pdf" && page >= 0 ? { page } : { cfi: currentCfiRef.current ?? undefined }),
     };
     void openQuoteBook({ bookId: quote.bookId, title: quote.bookTitle }, quoteRoute(quote, from, bookTrail));
-  }, [book, bookId, bookTrail, liveStore, navigateToSource, openQuoteBook]);
+  }, [book, bookId, bookTrail, chapters, currentChapterIndex, followSentence, liveStore, openQuoteBook]);
 
   const navigateToQuotedSource = useCallback((quote: QuotedSource) => {
     closeNarrowPanels();
@@ -4760,7 +4784,7 @@ function ReaderSession({ bookId }: { bookId?: string }) {
               getCurrentLocation={() => currentCfiRef.current}
               onClearXray={() => setXrayInteraction(null)}
               onNavigateSource={async (source) => {
-                const arrived = await navigateToSource(source) !== false;
+                const arrived = await followSentence(source);
                 if (arrived) closeNarrowPanels();
                 return arrived;
               }}

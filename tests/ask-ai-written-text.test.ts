@@ -148,6 +148,15 @@ test("where the words came from survives saving and reopening the discussion", (
   assert.equal(chat.messageContentForApi(chat.messageFromRecord({ ...record, metadata })), first);
 });
 
+test("the places visited go after the question, are kept with it, and are never a passage", () => {
+  const trail = [{ bookId: "o", title: "Othello" }, { bookId: "n", title: "Northanger Abbey", text: "Trifles light as air" }];
+  const sent = chat.messageContentForApi({ role: "user", content: "Same idea?", trail });
+  assert.match(sent, /^Same idea\?\n\n\[Places the reader visited\]/);
+  assert.doesNotMatch(sent, /\[Selected passage\]/);
+  const metadata = chat.serializeMessageMetadata({ trail });
+  assert.equal(chat.messageContentForApi(chat.messageFromRecord({ role: "user", content: "Same idea?", metadata })), sent);
+});
+
 test("every AI surface with a selection menu says what it is", () => {
   assert.match(readFileSync("src/components/MessageBubble.tsx", "utf8"), /data-ai-surface="answer"/);
   assert.match(readFileSync("src/components/learning-card/LearningCardView.tsx", "utf8"), /data-ai-surface="lookup_card"/);

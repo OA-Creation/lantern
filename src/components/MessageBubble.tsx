@@ -10,6 +10,7 @@ import AiMarkdown from "./ai-markdown/AiMarkdown";
 import CitationChip from "./ai-markdown/CitationChip";
 import QuoteChip from "./ai-markdown/QuoteChip";
 import { replyLabelKey } from "./quote-label";
+import ReadingTrailChip from "./ReadingTrailChip";
 import { citedSourcesInContent, quotedSourcesInContent } from "./citation-markers";
 
 // Answers fill the column they are given — a percentage cap only strands
@@ -504,6 +505,7 @@ function MessageBubble({ msg, messages, streaming, onNavigateToCfi, onNavigateTo
             </p>
           </button>
         ))}
+        {msg.trail && <ReadingTrailChip places={msg.trail} />}
         <div className="bg-bg-input rounded-xl px-[13px] py-[13px]">
           <p className="text-callout text-text-primary leading-5 tracking-[-0.15px]">
             {msg.content}

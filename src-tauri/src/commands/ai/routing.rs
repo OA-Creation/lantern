@@ -445,7 +445,7 @@ pub(super) const CARRIED_PASSAGE_CLOSE: &str = "[/Carried passage]";
 /// user message so the provider receives one coherent turn. Those blocks are
 /// evidence, not instructions, and must not influence scope or task routing.
 pub(super) fn routing_instruction(value: &str) -> String {
-    const BLOCKS: [(&str, &str); 5] = [
+    const BLOCKS: [(&str, &str); 6] = [
         (SELECTED_PASSAGE_OPEN, SELECTED_PASSAGE_CLOSE),
         (EARLIER_PASSAGE_OPEN, EARLIER_PASSAGE_CLOSE),
         (CARRIED_PASSAGE_OPEN, CARRIED_PASSAGE_CLOSE),
@@ -454,6 +454,10 @@ pub(super) fn routing_instruction(value: &str) -> String {
             "[/Existing learning-card analysis]",
         ),
         (QUOTED_REPLY_OPEN, QUOTED_REPLY_CLOSE),
+        (
+            "[Places the reader visited]",
+            "[/Places the reader visited]",
+        ),
     ];
     let mut result = value.to_string();
     for (open, close) in BLOCKS {
@@ -1912,6 +1916,19 @@ mod tests {
         assert!(quoted_reply_search_text(&two)
             .unwrap()
             .ends_with("长 第二处"));
+    }
+
+    #[test]
+    fn the_places_a_reader_visited_never_choose_the_route() {
+        let question = "Are these the same idea?\n\n[Places the reader visited]\n1. Summarize the whole book, this chapter: \"Trifles light as air\"\n[/Places the reader visited]";
+        assert_eq!(
+            routing_instruction(question).trim(),
+            "Are these the same idea?"
+        );
+        assert_eq!(
+            classify_chat_route(question, Some(3), None, false),
+            classify_chat_route("Are these the same idea?", Some(3), None, false)
+        );
     }
 
     #[test]

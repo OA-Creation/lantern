@@ -147,6 +147,7 @@ const renderCallbacks = ts.transpile(`(function(bookTrail) {
 function quoteReader(overrides: Record<string, unknown> = {}) {
   const routes: string[] = [];
   const flashed: string[] = [];
+  const visited: unknown[] = [];
   const ref = { current: undefined };
   const render = runInNewContext(renderCallbacks, {
     useCallback: fn => fn, useLayoutEffect: fn => fn(), useRef: () => ref,
@@ -156,10 +157,12 @@ function quoteReader(overrides: Record<string, unknown> = {}) {
     setQuoteJumpUnavailable() {}, setBookTrail() {}, setReaderToast() {}, t: key => key,
     bookId: "c", book: { id: "c", title: "C" }, currentCfiRef: { current: "here" },
     isTextBook: false, liveStore: { getState: () => ({ currentSectionIndex: 2 }) },
+    chapters: [{ title: "One" }], currentChapterIndex: 0,
+    recordJumpBetween: (from, to) => visited.push([from.bookId, from.chapter, to.bookId, to.text]),
     viewRef: { current: null }, citationSearchProbes: source => [source.snippet],
     flashNavigationTarget: async cfi => flashed.push(cfi), ...overrides,
   });
-  return { routes, flashed, render };
+  return { routes, flashed, visited, render };
 }
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -175,13 +178,15 @@ test("a chapter listener installed before arrival uses the latest return trail",
 });
 
 test("a cloud placeholder can enter the reader's availability flow in either direction", async () => {
-  const { render, routes } = quoteReader({ getBook: async id => ({ id, available: false }) });
+  const { render, routes, visited } = quoteReader({ getBook: async id => ({ id, available: false }) });
   const page = render([originA]);
   page.click(quote);
   await tick();
   page.back();
   await tick();
   assert.deepEqual(routes, ["/reader/other-book", "/reader/a"]);
+  // The book is not open yet, so nothing has been visited.
+  assert.deepEqual(visited, []);
 });
 
 test("a late same-book quote search cannot flash over a newer result", async () => {
@@ -194,7 +199,7 @@ test("a late same-book quote search cannot flash over a newer result", async () 
     },
     clearSearch() {},
   };
-  const { render, flashed } = quoteReader({ viewRef: { current: view } });
+  const { render, flashed, visited } = quoteReader({ viewRef: { current: view } });
   const page = render([]);
   page.click({ ...quote, bookId: "c", text: "slow" });
   page.click({ ...quote, bookId: "c", text: "fast" });
@@ -202,6 +207,7 @@ test("a late same-book quote search cannot flash over a newer result", async () 
   release();
   await tick();
   assert.deepEqual(flashed, ["fast"]);
+  assert.deepEqual(visited, [["c", "One", "c", "fast"]]);
 });
 
 test("back skips a deleted middle book but preserves a layer on transient failure", async () => {

@@ -167,6 +167,16 @@ async function loadAiPanelHarness() {
           if (path === "./quote-label") {
             return { contents: 'export const replyLabelKey = () => "label";' };
           }
+          if (path === "../hooks/useReadingTrail") {
+            return { contents: "export const useReadingTrail = () => undefined;" };
+          }
+          if (path === "../services/reading-trail") {
+            return { contents: `
+              export const clearReadingTrail = () => {};
+              export const takeReadingTrail = () => undefined;
+              export const restoreReadingTrail = () => {};
+            ` };
+          }
           if (path === "../hooks/aiChatRouting") {
             return { contents: 'export const passageRoute = () => "attach";' };
           }
