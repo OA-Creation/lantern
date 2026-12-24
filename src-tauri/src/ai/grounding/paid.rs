@@ -39,6 +39,7 @@ pub(crate) enum Kind {
     Relations,
     PersonNames,
     RelationChanges,
+    PersonIntro,
 }
 
 impl Kind {
@@ -50,6 +51,7 @@ impl Kind {
             Self::Relations => "relations",
             Self::PersonNames => "person_names",
             Self::RelationChanges => "relation_changes",
+            Self::PersonIntro => "person_intro",
         }
     }
 }

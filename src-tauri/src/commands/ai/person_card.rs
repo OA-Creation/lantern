@@ -1,5 +1,5 @@
 //! The character card: what is on file about a person or term the reader
-//! pressed. No request is made here.
+//! pressed. No request is made here; `person_intro` makes the card's only one.
 //!
 //! Who is what to whom comes from `grounding::relations`, already saved with
 //! the place each row was read from. Everything here is cut at the reader's
@@ -9,6 +9,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
+use super::person_intro::{self, PersonIntro};
 use crate::ai::grounding::relations::store::{name_at, ReadUpTo};
 use crate::ai::grounding::relations::view;
 use crate::ai::grounding::retrieve::SpoilerCutoff;
@@ -42,6 +43,8 @@ pub(in crate::commands::ai) struct CardAsk {
 pub struct PersonCard {
     pub title: String,
     pub scope: &'static str,
+    /// 「他是谁」, when it is on file already.
+    pub intro: Option<PersonIntro>,
     /// Nothing the reader has read is about this: there is nothing to ask.
     pub nothing_read: bool,
     pub sources: Vec<CitedSource>,
@@ -49,22 +52,32 @@ pub struct PersonCard {
 
 struct Passage {
     source: CitedSource,
+    index: i64,
     text: String,
 }
 
-/// One card, worked out: what it shows, and the text it is about.
+/// One card, worked out: what it shows, and what an introduction is written from.
 pub(in crate::commands::ai) struct Gathered {
     pub cutoff_active: bool,
+    pub language: String,
     pub title: String,
+    pub pressed: String,
+    /// Every name the reader knows this person by.
+    pub names: Vec<String>,
     pub sources: Vec<CitedSource>,
     /// The passages in full, in reading order.
     pub texts: Vec<String>,
+    /// What was known by the end of the last of `texts`, so that an
+    /// introduction never says more than the passages it is kept under.
+    pub known: view::PeopleRelations,
     pub now_reading: Option<NowReading>,
 }
 
 /// The part already read of the passage the reader is in, for somebody new.
 pub(in crate::commands::ai) struct NowReading {
-    #[allow(dead_code)] // The request for an introduction sends it.
+    /// All of the passage, read or not: to know it by, never to show or send.
+    /// `None` when the text on screen can't be found in the index.
+    pub whole: Option<String>,
     pub text: String,
 }
 
@@ -174,6 +187,7 @@ fn passages(
                 char_start: row.get(5)?,
                 char_end,
             },
+            index,
             text,
         });
     }
@@ -219,6 +233,14 @@ pub(in crate::commands::ai) fn gather(db: &Db, ask: &CardAsk) -> AppResult<Gathe
         )
         .optional()?
         .ok_or_else(|| AppError::Other("BOOK_NOT_FOUND".to_string()))?;
+    let language = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'language'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| "en".to_string());
     // The reader's live position wins over the last autosave, as in chat.
     let location =
         spoiler::select_effective_cfi(ask.current_location.as_deref(), stored.as_deref());
@@ -264,14 +286,17 @@ pub(in crate::commands::ai) fn gather(db: &Db, ask: &CardAsk) -> AppResult<Gathe
                 .optional()?;
             now_reading = whole.and_then(|whole| {
                 let text = read_part(&whole, context)?.to_string();
-                in_view(&names, &text).then_some(NowReading { text })
+                in_view(&names, &text).then_some(NowReading {
+                    whole: Some(whole),
+                    text,
+                })
             });
         }
     }
     if found.is_empty() && now_reading.is_none() {
         now_reading = context
             .filter(|context| in_view(&names, context))
-            .map(|text| NowReading { text });
+            .map(|text| NowReading { whole: None, text });
     }
     if found.len() > FIRST_PASSAGES + LAST_PASSAGES {
         found.drain(FIRST_PASSAGES..found.len() - LAST_PASSAGES);
@@ -284,15 +309,29 @@ pub(in crate::commands::ai) fn gather(db: &Db, ask: &CardAsk) -> AppResult<Gathe
             .filter(|passage| passage.source.section_index == section);
         here.for_each(|passage| passage.source.section_title = None);
     }
+    let known = match found.last() {
+        Some(Passage { source, index, .. }) => {
+            let there = SpoilerCutoff::SectionPrefix {
+                section: source.section_index,
+                chunk_index: *index,
+            };
+            view::people_relations(&conn, book_id, ReadUpTo::Position(there))?
+        }
+        None => view::PeopleRelations::default(),
+    };
     let (sources, texts) = found
         .into_iter()
         .map(|passage| (passage.source, passage.text))
         .unzip();
     Ok(Gathered {
         cutoff_active,
+        language,
         title,
+        pressed: ask.entity.clone(),
+        names,
         sources,
         texts,
+        known,
         now_reading,
     })
 }
@@ -330,6 +369,7 @@ pub fn person_card(
     need_index(&db, &ask.book_id, |book_id| schedule_index(&app, book_id))?;
     let card = gather(&db, &ask)?;
     Ok(PersonCard {
+        intro: person_intro::on_file(&db, &ask.book_id, &card)?,
         scope: if card.cutoff_active {
             "safe"
         } else {
