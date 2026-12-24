@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::ai::grounding::quotes::before_boundary;
 use crate::ai::grounding::retrieve::SpoilerCutoff;
@@ -33,7 +33,12 @@ impl ReadUpTo {
         Self::Position(before_boundary(position))
     }
 
-    fn admits(self, section_index: i64, chunk_index: i64, char_end: Option<i64>) -> bool {
+    pub(super) fn admits(
+        self,
+        section_index: i64,
+        chunk_index: i64,
+        char_end: Option<i64>,
+    ) -> bool {
         match self {
             Self::WholeBook => true,
             Self::Position(cutoff) => {
@@ -253,7 +258,7 @@ struct Chunk {
 
 /// A chunk of the index as it stands. `None` once the book was rebuilt or
 /// deleted: chunk ids are new with every rebuild.
-fn current_chunk(tx: &Transaction<'_>, book_id: &str, id: &str) -> AppResult<Option<Chunk>> {
+fn current_chunk(tx: &Connection, book_id: &str, id: &str) -> AppResult<Option<Chunk>> {
     Ok(tx
         .prepare_cached(
             "SELECT c.section_index, c.chunk_index, c.char_start, c.char_end, c.text
@@ -298,37 +303,55 @@ impl Chunk {
     }
 }
 
-/// Whether `text` prints `name` by byte `end`: as a word of its own, except
-/// where the script runs its words together.
-pub(crate) fn find_word(text: &str, name: &str, end: usize) -> bool {
+/// Where `text` prints `name`: as a word of its own, except where the script
+/// runs its words together.
+pub(super) fn name_at<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
     let letter = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && !is_cjk(c));
-    let split = |left: Option<char>, right: Option<char>| !(letter(left) && letter(right));
-    !name.is_empty()
-        && text.match_indices(name).any(|(at, _)| {
+    let split = move |left: Option<char>, right: Option<char>| !(letter(left) && letter(right));
+    text.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(move |at| {
             let after = at + name.len();
-            after <= end
-                && split(text[..at].chars().next_back(), name.chars().next())
+            !name.is_empty()
+                && split(text[..*at].chars().next_back(), name.chars().next())
                 && split(name.chars().next_back(), text[after..].chars().next())
         })
 }
 
+/// Whether `text` prints `name` by byte `end`.
+pub(crate) fn find_word(text: &str, name: &str, end: usize) -> bool {
+    name_at(text, name)
+        .next()
+        .is_some_and(|at| at + name.len() <= end)
+}
+
 /// Whether the book prints `name` before byte `end` of `chunk`.
 fn printed_by(
-    tx: &Transaction<'_>,
+    conn: &Connection,
     book_id: &str,
     name: &str,
     chunk: &Chunk,
     end: usize,
 ) -> AppResult<bool> {
-    if find_word(&chunk.text, name, end) {
-        return Ok(true);
-    }
-    let mut statement = tx.prepare_cached(
+    Ok(
+        find_word(&chunk.text, name, end)
+            || printed_before(conn, book_id, name, chunk.chunk_index)?,
+    )
+}
+
+/// Whether the book prints `name` in a chunk before this one.
+pub(super) fn printed_before(
+    conn: &Connection,
+    book_id: &str,
+    name: &str,
+    chunk_index: i64,
+) -> AppResult<bool> {
+    let mut statement = conn.prepare_cached(
         "SELECT text FROM book_chunks
          WHERE book_id = ?1 AND chunk_index < ?2 AND instr(text, ?3) > 0
          ORDER BY chunk_index DESC",
     )?;
-    let mut rows = statement.query(params![book_id, chunk.chunk_index, name])?;
+    let mut rows = statement.query(params![book_id, chunk_index, name])?;
     while let Some(row) = rows.next()? {
         if find_word(&row.get::<_, String>(0)?, name, usize::MAX) {
             return Ok(true);

@@ -1,4 +1,5 @@
 //! Relationships between a book's people, collected in the background and read
 //! only up to a position.
 
+pub(crate) mod checks;
 pub(crate) mod store;
