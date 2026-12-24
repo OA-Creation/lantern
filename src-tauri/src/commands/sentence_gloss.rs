@@ -45,7 +45,9 @@ pub const JOB_ID: &str = "sentence_gloss";
 pub const PROMPT_VERSION: i64 = 1;
 /// The `pregloss_feedback.sense` sentence verdicts are stored under.
 pub const FEEDBACK_SENSE: &str = "sentence";
-const MAX_OUTPUT_TOKENS: u32 = 4_000;
+/// Room for a passage dense with hard words: at 4,000 some answers were cut off,
+/// and a cut answer is thrown away and paid for again at the next opening.
+const MAX_OUTPUT_TOKENS: u32 = 8_000;
 const MAX_TRANSLATION_CHARS: usize = 300;
 /// How far one "这句我懂" (up) or one translated unglossed sentence (down)
 /// moves the threshold, in CEFR steps: three taps make a whole level.
