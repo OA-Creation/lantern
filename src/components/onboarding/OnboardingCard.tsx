@@ -260,7 +260,8 @@ export default function OnboardingCard() {
             </div>
             )}
 
-            <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-5 pt-5 [&>div>*:last-child]:sticky [&>div>*:last-child]:bottom-0 [&>div>*:last-child]:z-10 [&>div>*:last-child]:-mx-5 [&>div>*:last-child]:bg-bg-surface [&>div>*:last-child]:px-5 [&>div>*:last-child]:pb-5">
+            {/* The buttons stick to the bottom; a field scrolled into view above the keyboard has to clear them. */}
+            <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden scroll-pb-24 px-5 pt-5 [&>div>*:last-child]:sticky [&>div>*:last-child]:bottom-0 [&>div>*:last-child]:z-10 [&>div>*:last-child]:-mx-5 [&>div>*:last-child]:bg-bg-surface [&>div>*:last-child]:px-5 [&>div>*:last-child]:pb-5">
               {aidsOnly ? (
                 <ReadingAidsStep
                   titleId={titleId}

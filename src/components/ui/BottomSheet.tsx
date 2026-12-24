@@ -16,6 +16,7 @@ import {
   createScrollHandoff,
   FULL_TOP_GAP,
   HALF_FRACTION,
+  halfStopHeight,
   resolveSheetRelease,
   resolveSheetSurface,
   SHEET_ENTER_SPRING_OMEGA,
@@ -132,6 +133,9 @@ export default function BottomSheet({
   const [present, setPresent] = useState(open);
   const [raised, setRaised] = useState(false);
   const [detent, setDetent] = useState<SheetDetent>(initialDetent);
+  // One of the sheet's own fields has focus, which raises the half stop.
+  // State, not `:has()`: Safari 15 has no such selector.
+  const [typing, setTyping] = useState(false);
   // On coarse pointers, a press that started on the close shield outlives the
   // exit animation until its `click` lands (or a short cap), so a late finger-up
   // cannot fall through to the page underneath.
@@ -195,7 +199,11 @@ export default function BottomSheet({
     const scrimBottom = scrimRect?.bottom ?? window.innerHeight;
     const rect = el.getBoundingClientRect();
     const startHeight = Math.max(0, scrimBottom - rect.top);
-    dragDetentZoneRef.current = detents ? sheetDetentZone(startHeight, container) : null;
+    // Read afresh: a focused field taken off the page sends no blur.
+    const typingNow = typingIn(el);
+    setTyping(typingNow);
+    const half = halfStopHeight(container, typingNow);
+    dragDetentZoneRef.current = detents ? sheetDetentZone(startHeight, container, half) : null;
     // The tallest the drag can make it, laid out once now; the finger then
     // moves only `translateY` (no layout per frame).
     const height = detents ? Math.max(startHeight, container - FULL_TOP_GAP) : rect.height;
@@ -206,6 +214,7 @@ export default function BottomSheet({
       startY: clientY,
       startHeight,
       container,
+      half,
       height,
       dy: 0,
       lastY: clientY,
@@ -229,7 +238,7 @@ export default function BottomSheet({
     const visibleHeight = geometry.height - geometry.shift;
     el.style.transform = `translate3d(0, ${drag.height - visibleHeight}px, 0)`;
     if (detents) {
-      const nextZone = sheetDetentZone(visibleHeight, drag.container);
+      const nextZone = sheetDetentZone(visibleHeight, drag.container, drag.half);
       if (dragDetentZoneRef.current !== null && nextZone !== dragDetentZoneRef.current) {
         dragDetentZoneRef.current = nextZone;
         triggerHaptic("select");
@@ -254,6 +263,7 @@ export default function BottomSheet({
       dy: drag.dy,
       velocity: drag.velocity,
       containerHeight: drag.container,
+      half: drag.half,
       allowExpand: drag.source === "handle",
     });
     const lastZone = dragDetentZoneRef.current;
@@ -280,7 +290,7 @@ export default function BottomSheet({
     // Growing (or staying): take the stop's height now and spring up from
     // where the finger left the top edge. Shrinking: keep the tall box until
     // the top edge has landed, then take the stop's height in one frame.
-    const halfHeight = drag.container * HALF_FRACTION;
+    const halfHeight = drag.half;
     const shrinking = detents && outcome === "half" && visibleHeight > halfHeight;
     let fromY: number;
     let toY: number;
@@ -611,8 +621,11 @@ export default function BottomSheet({
     inReaderHost: host !== null,
     allowReaderFrost,
   });
+  // The floor while a field has focus is `halfStopHeight`; keep the two alike.
   const heightClass = detents
-    ? detent === "full" ? "h-[calc(100%-var(--spacing-safe-top)-12px)]" : "h-[55%]"
+    ? detent === "full"
+      ? "h-[calc(100%-var(--spacing-safe-top)-12px)]"
+      : typing ? "h-[55%] min-h-[min(232px,calc(100%-12px))]" : "h-[55%]"
     : "max-h-[85vh]";
   const scrimStyle = visible ? { backfaceVisibility: "hidden" as const } : undefined;
   // Entrance, exit, drag, and detent settles all write `transform` directly on
@@ -687,6 +700,8 @@ export default function BottomSheet({
           event.stopPropagation();
           if (coarsePointer) scrimPressStartedInsideRef.current = true;
         }}
+        onFocus={(event) => setTyping(typingIn(event.currentTarget))}
+        onBlur={(event) => setTyping(typingIn(event.currentTarget))}
         style={sheetStyle}
         className={`absolute inset-x-0 bottom-0 flex ${heightClass} flex-col rounded-t-[20px] ${
           surfaceKind === "solid" ? "bg-bg-surface shadow-context" : "sheet-frosted"
@@ -826,12 +841,20 @@ interface SheetExitHint {
   readonly velocity: number;
 }
 
+/** Whether one of the sheet's own text fields has focus, so a keyboard may be up. */
+function typingIn(sheet: HTMLElement): boolean {
+  const field = document.activeElement;
+  return /^(INPUT|TEXTAREA)$/.test(field?.tagName ?? "") && sheet.contains(field);
+}
+
 interface SheetDrag {
   readonly source: SheetDragSource;
   readonly startY: number;
   /** How much of the sheet showed above the bottom edge when the finger landed. */
   readonly startHeight: number;
   readonly container: number;
+  /** The half stop, px, as the sheet rested when the drag began. */
+  readonly half: number;
   /** The sheet's inline height for the drag (the tallest a detented drag can reach). */
   readonly height: number;
   dy: number;
