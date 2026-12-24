@@ -429,7 +429,14 @@ fn an_answer_to_a_rebuilt_or_deleted_book_writes_nothing() {
         assert!(!save(&db, "p0", "b1-c1", &done(&[relation("b1-c0")])).unwrap());
         assert!(!save(&db, "p0", "b1-c1", &PassageResult::Failed).unwrap());
         let mut conn = db.conn.lock().unwrap();
-        let link = save_name_link(&mut conn, "b1", ("A", "B"), "same", &evidence("b1-c0"));
+        let link = save_name_link(
+            &mut conn,
+            "b1",
+            ("A", "B"),
+            "same",
+            &evidence("b1-c0"),
+            "b1-c0",
+        );
         assert!(!link.unwrap());
         assert_eq!(counts(&conn, "b1"), [0; 4]);
     }
@@ -440,19 +447,21 @@ fn a_join_never_counts_from_before_the_text_that_shows_it() {
     let (_dir, db) = with_text(false);
     let link = |names, verdict, chunk| {
         let mut conn = db.conn.lock().unwrap();
-        save_name_link(&mut conn, "b1", names, verdict, &evidence(chunk)).unwrap()
+        save_name_link(&mut conn, "b1", names, verdict, &evidence(chunk), chunk).unwrap()
     };
     let joined = |chunk_index| {
         let links = name_links(&db.reader(), "b1", prefix(1, chunk_index)).unwrap();
         assert!(links.len() < 2, "one row, whichever name comes first");
         links.iter().any(|link| link.verdict == "same")
     };
-    assert!(link(("Lizzy", "Elizabeth"), "unsure", "b1-c0"));
-    assert!(link(("Elizabeth", "Lizzy"), "same", "b1-c3"));
+    assert!(link(("Ann", "Bob"), "unsure", "b1-c0"));
+    assert!(link(("Bob", "Ann"), "same", "b1-c3"));
     assert_eq!([joined(0), joined(2), joined(3)], [false, false, true]);
     // An earlier proof counts from where it stands; nothing takes it back.
-    assert!(link(("Lizzy", "Elizabeth"), "same", "b1-c2"));
-    assert!(!link(("Lizzy", "Elizabeth"), "same", "b1-c3"));
-    assert!(!link(("Lizzy", "Elizabeth"), "different", "b1-c1"));
+    assert!(link(("Ann", "Bob"), "same", "b1-c2"));
+    assert!(!link(("Ann", "Bob"), "same", "b1-c3"));
+    assert!(!link(("Ann", "Bob"), "different", "b1-c1"));
     assert_eq!([joined(1), joined(2)], [false, true]);
+    // A name the book has not printed by then joins nobody.
+    assert!(!link(("Ann", "Mrs. Hale"), "same", "b1-c3"));
 }

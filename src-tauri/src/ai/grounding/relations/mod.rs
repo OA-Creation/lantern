@@ -3,4 +3,5 @@
 
 pub(crate) mod checks;
 pub(crate) mod collect;
+pub(crate) mod names;
 pub(crate) mod store;
