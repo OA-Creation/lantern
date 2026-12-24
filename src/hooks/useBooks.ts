@@ -19,6 +19,8 @@ export interface Book {
   render_format: string | null;
   preparation_state: "pending" | "preparing" | "ready" | "failed";
   preparation_error: string | null;
+  /** As the file names it ("en-GB", "zh"), or found in its text; null while neither is known. */
+  language?: string | null;
   genre: string | null;
   pages: number | null;
   status: "reading" | "finished" | "unread";

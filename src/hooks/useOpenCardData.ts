@@ -78,8 +78,28 @@ export function useVocabPassRates(enabled: boolean): AsyncSlice<VocabPassRates> 
   return useAsync(enabled ? "vocab-pass-rates" : null, getVocabPassRates);
 }
 
-export function useBookDifficultySections(bookId: string | null): AsyncSlice<BookDifficultySection[]> {
-  return useAsync(bookId, () => getBookDifficultySections(bookId as string));
+/** How often an open card looks again while an older book's chapters are being counted. */
+const SECTIONS_RETRY_MS = 5000;
+
+/**
+ * Read again when the whole-book row changes (`computedAt`), and every few
+ * seconds while there are none for a counted book: the start-up backfill
+ * announces nothing, and the card promises they turn up on their own.
+ */
+export function useBookDifficultySections(
+  bookId: string,
+  computedAt: string | null,
+  expected: boolean,
+): AsyncSlice<BookDifficultySection[]> {
+  const [attempt, setAttempt] = useState(0);
+  const sections = useAsync(`${bookId}|${computedAt ?? ""}|${attempt}`, () => getBookDifficultySections(bookId));
+  const waiting = expected && !sections.loading && sections.value?.length === 0;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setTimeout(() => setAttempt((n) => n + 1), SECTIONS_RETRY_MS);
+    return () => window.clearTimeout(timer);
+  }, [waiting, attempt]);
+  return sections;
 }
 
 export function useReadingPace(bookId: string | null): AsyncSlice<ReadingPace> {

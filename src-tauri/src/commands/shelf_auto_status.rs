@@ -1315,10 +1315,12 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
 
     let index_db = db.clone();
     let index_book = book_id.to_string();
-    let status =
-        tauri::async_runtime::spawn_blocking(move || index::ensure_index(&index_db, &index_book))
-            .await
-            .map_err(|error| AppError::Other(error.to_string()))??;
+    let index_app = app.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        index::announcing_language(&index_app, &index_db, &index_book, index::ensure_index)
+    })
+    .await
+    .map_err(|error| AppError::Other(error.to_string()))??;
     match status {
         index::IndexStatus::Ready => {}
         index::IndexStatus::Building | index::IndexStatus::Missing => return Ok(Ran::NotReady),

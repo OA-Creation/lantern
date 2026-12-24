@@ -3,6 +3,7 @@ import { Presence } from "../components/presence";
 import { useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { AlertCircle, ArrowLeft, BookMarked, BookOpen, MoreHorizontal, Pencil, Trash2 } from "../components/icons.ts";
 
 import {
@@ -117,6 +118,13 @@ export default function BookDetails() {
 
   const [book, setBook] = useState<Book | null>(null);
   useCoverThumbsReady((ready) => setBook((current) => (current ? withCoverThumbs([current], ready)[0] : current)));
+  // The book's own text settled its language after this page loaded.
+  useEffect(() => {
+    const unlisten = listen<{ id: string; language: string }>("book-language-known", ({ payload }) => {
+      setBook((current) => (current?.id === payload.id ? { ...current, language: payload.language } : current));
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, []);
   const [missing, setMissing] = useState(false);
   const [facts, setFacts] = useState<BookSideFacts | null>(null);
   const [baseline, setBaseline] = useState<{ value: number | null; books: number }>({ value: null, books: 0 });
