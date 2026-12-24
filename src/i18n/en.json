@@ -2582,6 +2582,7 @@
   "settings.transfer.error.syncFolder": "The sync folder can't be reached right now. Try again in a moment.",
   "settings.transfer.error.unknown": "That didn't finish. Please try again.",
   "settings.libraryBackup.error.LIBRARY_BACKUP_INSIDE_LIBRARY": "Choose a folder outside Lantern's own library folder.",
+  "settings.libraryBackup.error.LIBRARY_BACKUP_RECOVERY_POINT_KEPT": "You restored your library, so today's backup is kept as it is and your reading data wasn't saved this time. Back up again tomorrow, or choose another folder.",
   "settings.libraryBackup.error.LIBRARY_BACKUP_WRITE_FAILED": "Couldn't write to the backup folder. Check it has free space and that Lantern may write there.",
   "settings.libraryBackup.error.unknown": "The backup didn't finish. Try again.",
   "settings.libraryBackup.restoreTitle": "Restore from backup",

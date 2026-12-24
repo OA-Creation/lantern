@@ -2582,6 +2582,7 @@
   "settings.transfer.error.syncFolder": "同步文件夹暂时打不开，请稍后再试。",
   "settings.transfer.error.unknown": "没有完成，请再试一次。",
   "settings.libraryBackup.error.LIBRARY_BACKUP_INSIDE_LIBRARY": "请选 Lantern 书库文件夹以外的位置。",
+  "settings.libraryBackup.error.LIBRARY_BACKUP_RECOVERY_POINT_KEPT": "你恢复过书库，今天的备份要留着，所以这次没有存阅读数据。明天再备份，或换一个文件夹。",
   "settings.libraryBackup.error.LIBRARY_BACKUP_WRITE_FAILED": "写不进备份文件夹。请确认那边还有空间，并且允许 Lantern 写入。",
   "settings.libraryBackup.error.unknown": "备份没有完成，请再试一次。",
   "settings.libraryBackup.restoreTitle": "从备份恢复",

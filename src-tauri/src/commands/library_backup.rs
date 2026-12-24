@@ -65,6 +65,7 @@ const NOT_CONFIGURED: &str = "LIBRARY_BACKUP_NOT_CONFIGURED";
 const FOLDER_OFFLINE: &str = "LIBRARY_BACKUP_FOLDER_OFFLINE";
 const INSIDE_LIBRARY: &str = "LIBRARY_BACKUP_INSIDE_LIBRARY";
 const WRITE_FAILED: &str = "LIBRARY_BACKUP_WRITE_FAILED";
+const RECOVERY_POINT_KEPT: &str = "LIBRARY_BACKUP_RECOVERY_POINT_KEPT";
 const RESTORE_SYNC_ON: &str = "LIBRARY_RESTORE_SYNC_ON";
 const RESTORE_NO_DATA: &str = "LIBRARY_RESTORE_NO_DATA";
 const RESTORE_TOO_NEW: &str = "LIBRARY_RESTORE_TOO_NEW";
@@ -704,13 +705,13 @@ impl PendingSnapshot {
         drop(conn);
         sync_file(&temporary).map_err(write_failed)?;
         // Only refresh snapshots from this restore. Otherwise keep the
-        // recovery point and report a failed write instead of recording success.
+        // recovery point and say so instead of recording success.
         match restored {
             Some(_) if !target.try_exists().map_err(write_failed)? => {
                 temporary.persist_noclobber(&target)
             }
             Some(id) if restore_id(&open_snapshot(&target)?)?.as_ref() != Some(&id) => {
-                return Err(write_failed(io::ErrorKind::AlreadyExists.into()));
+                return Err(AppError::Other(RECOVERY_POINT_KEPT.to_string()));
             }
             _ => temporary.persist(&target),
         }
@@ -1699,7 +1700,12 @@ mod tests {
         wait_for_backup(&state);
         assert!(state.0.last_daily_attempt.lock().unwrap().is_some());
         assert_eq!(fs::read(&original).unwrap(), bytes);
-        assert!(write_data_snapshot_for(&restored, destination.path(), day).is_err());
+        assert_eq!(
+            write_data_snapshot_for(&restored, destination.path(), day)
+                .unwrap_err()
+                .to_string(),
+            RECOVERY_POINT_KEPT
+        );
         assert_eq!(fs::read(&original).unwrap(), bytes);
 
         let tomorrow = day.tomorrow().unwrap();

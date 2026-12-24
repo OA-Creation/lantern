@@ -10,20 +10,9 @@ import { platform } from "../../services/platform";
 import TransferSection from "./TransferSection";
 import RestoreBackupDialog, { type RestorePreview } from "./RestoreBackupDialog";
 import { restoreErrorKey } from "./restore-backup";
-import { newerBackupStatus, type LibraryBackupStatus } from "./library-backup-status";
+import { backupErrorKey, newerBackupStatus, type LibraryBackupStatus } from "./library-backup-status";
 import { SETTINGS_ROW } from "./types";
 import ProgressBar from "../ui/ProgressBar";
-
-const KNOWN_ERRORS = ["LIBRARY_BACKUP_INSIDE_LIBRARY", "LIBRARY_BACKUP_WRITE_FAILED"];
-
-/// Offline is shown as a state of the folder row, not as an error banner.
-function backupErrorKey(error: string | null): string | null {
-  if (!error || error.includes("LIBRARY_BACKUP_FOLDER_OFFLINE") || error.includes("LIBRARY_BACKUP_NOT_CONFIGURED")) {
-    return null;
-  }
-  const code = KNOWN_ERRORS.find((candidate) => error.includes(candidate));
-  return `settings.libraryBackup.error.${code ?? "unknown"}`;
-}
 
 export default function LibraryBackupSection() {
   const { t, i18n } = useTranslation();
@@ -178,6 +167,9 @@ export default function LibraryBackupSection() {
             {t("settings.libraryBackup.title")}
           </p>
           {detail}
+          {errorKey && (
+            <p role="alert" className="text-caption text-danger-text mt-0.5 leading-[1.45]">{t(errorKey)}</p>
+          )}
         </div>
         {!hasDir ? (
           <Button variant="primary" size="md" className="shrink-0 touch:h-11" onClick={chooseDir} disabled={!status}>
@@ -229,11 +221,6 @@ export default function LibraryBackupSection() {
       </div>
       <TransferSection />
       <p className="text-caption text-text-muted leading-[1.5] mt-3">{t(platform.syncMethod !== "none" ? "settings.libraryBackup.scopeNote" : "settings.libraryBackup.scopeNoteNoSync")}</p>
-      {errorKey && (
-        <div className="bg-danger-bg border border-danger-border rounded-lg px-3.5 py-2 mt-3">
-          <span className="text-caption text-danger-text leading-[1.45]">{t(errorKey)}</span>
-        </div>
-      )}
       <Presence>{restorePreview && (
         <RestoreBackupDialog
           preview={restorePreview}

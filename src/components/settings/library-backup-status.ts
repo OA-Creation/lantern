@@ -21,3 +21,18 @@ export function newerBackupStatus(
 ): LibraryBackupStatus {
   return shown && shown.revision > next.revision ? shown : next;
 }
+
+const KNOWN_ERRORS = [
+  "LIBRARY_BACKUP_INSIDE_LIBRARY",
+  "LIBRARY_BACKUP_RECOVERY_POINT_KEPT",
+  "LIBRARY_BACKUP_WRITE_FAILED",
+];
+
+/** The i18n key for a failed backup. Offline is a state of the folder row, not an error. */
+export function backupErrorKey(error: string | null): string | null {
+  if (!error || error.includes("LIBRARY_BACKUP_FOLDER_OFFLINE") || error.includes("LIBRARY_BACKUP_NOT_CONFIGURED")) {
+    return null;
+  }
+  const code = KNOWN_ERRORS.find((candidate) => error.includes(candidate));
+  return `settings.libraryBackup.error.${code ?? "unknown"}`;
+}
