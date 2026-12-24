@@ -95,6 +95,7 @@
   "peopleGraph.noPath": "读到这里，还看不出他们怎么连起来。",
   "peopleGraph.past": "曾经 · {{word}}",
   "peopleGraph.pathLabel": "{{from}}怎么连到{{to}}",
+  "peopleGraph.pathTo": "和{{name}}怎么连起来",
   "peopleGraph.said": "据说 · {{word}}",
   "peopleGraph.saidBy": "{{name}}说",
   "peopleGraph.showSentence": "看这一句",

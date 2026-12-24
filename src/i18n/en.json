@@ -95,6 +95,7 @@
   "peopleGraph.noPath": "So far in the book, there's no telling how they are connected.",
   "peopleGraph.past": "Once · {{word}}",
   "peopleGraph.pathLabel": "How {{from}} is connected to {{to}}",
+  "peopleGraph.pathTo": "How they connect to {{name}}",
   "peopleGraph.said": "Said to be · {{word}}",
   "peopleGraph.saidBy": "{{name}} says",
   "peopleGraph.showSentence": "Go to the sentence",
