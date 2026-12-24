@@ -396,6 +396,7 @@ Two things of the same kind look and move the same, wherever they are.
 | Page title row | `PageHeader`. |
 | Empty page | `.empty-state`. |
 | Loading | Nothing shows for the first 0.4 s. `Spinner`: one shape in three sizes, sm 12 beside a caption, md 16 in body text or a button, lg 24 for a whole area. `ProgressBar`: 4px, a capsule, amber; `value` 0–1, or a segment that sweeps back and forth when the end is unknown. `LoadingNote` or a placeholder in the content's shape for a list or card. |
+| An AI card filled by several requests | `AiParts` (`src/components/ai-parts/`): places kept, filled in reading order, a failed part is one line with 重试 in its own place. A card that draws its own parts uses `useRevealPlan`. |
 | Settings row | `SettingsRow` inside a `SettingsGroup`. |
 | Focus | The global `:focus-visible` ring. Do not draw a second one. |
 
