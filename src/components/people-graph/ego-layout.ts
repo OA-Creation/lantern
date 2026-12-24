@@ -278,7 +278,7 @@ const along = (a: Spot, b: Spot, share: number): Spot => ({ x: a.x + (b.x - a.x)
 export interface SelectionLayout {
   /** The floating card in the panel. It is never taller than `maxHeight`; above a person it hangs from `bottom`. */
   card: { left: number; width: number; maxHeight: number; top?: number; bottom?: number };
-  /** The middle of each word on its line; null when the line has no clear stretch for it. */
+  /** The middle of each word on its line, in the other person's half; null when the line has no clear stretch for it. */
   words: (Spot | null)[];
 }
 
@@ -289,13 +289,13 @@ export interface SelectionLayout {
  * names, and of each other. No word is drawn wider than a person's name.
  */
 export function layoutSelection(
-  { size, spots }: EgoLayout,
+  { size, spots, dots }: Pick<EgoLayout, "size" | "spots"> & { dots?: ReadonlySet<string> },
   selectedId: string,
   lines: readonly { relation: GraphRelation; word: string }[],
 ): SelectionLayout {
   const chosen = spots.get(selectedId)!;
   const width = pillWidth(size.width);
-  const pills = [...spots].map(([id, spot]) => ({ id, ...spot, halfWidth: width / 2, halfHeight: PILL_HEIGHT / 2 }));
+  const pills = [...spots].filter(([id]) => !dots?.has(id)).map(([id, spot]) => ({ id, ...spot, halfWidth: width / 2, halfHeight: PILL_HEIGHT / 2 }));
   const ends = new Set(lines.map(({ relation }) => otherEnd(relation, selectedId)));
   const halfWidth = Math.min(CARD.width, size.width - 2 * EDGE) / 2;
   const halfHeight = Math.min(CARD.height, size.height - 2 * EDGE) / 2;
@@ -329,12 +329,23 @@ export function layoutSelection(
   };
   const card = sides.reduce((best, next) => (covered(next) < covered(best) ? next : best));
 
-  const taken: Box[] = [...pills, card];
+  const dotBoxes = [...spots].filter(([id]) => dots?.has(id)).map(([, spot]) => ({ ...spot, halfWidth: 5, halfHeight: 5 }));
+  const taken: Box[] = [...pills, ...dotBoxes, card];
   const words = lines.map(({ relation, word }) => {
     const half = Math.min(width, word.length * 12 + 12) / 2;
-    for (const share of [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74]) {
-      const box = { ...along(spots.get(relation.a)!, spots.get(relation.b)!, share), halfWidth: half, halfHeight: LINE_WORD_HEIGHT / 2 };
-      if (taken.some((other) => overlaps(box, other))) continue;
+    // The word says what the other person is, so it keeps to their half of the line that can be seen:
+    // from the edge of the selected name to theirs, to their dot, or to the edge of the panel.
+    const otherId = otherEnd(relation, selectedId);
+    const other = spots.get(otherId)!;
+    const start = Math.min(width / 2 / Math.abs(other.x - chosen.x), PILL_HEIGHT / 2 / Math.abs(other.y - chosen.y));
+    const reach = (from: number, to: number, full: number) => (to < 0 ? from / (from - to) : to > full ? (full - from) / (to - from) : 1);
+    const visible = Math.min(reach(chosen.x, other.x, size.width), reach(chosen.y, other.y, size.height));
+    const end = dots?.has(otherId) ? visible : Math.min(visible, 1 - start);
+    for (const share of visible < 1 ? [0.95, 0.9, 0.85, 0.8, 0.7, 0.6, 0.5] : [0.5, 0.6, 0.7, 0.8, 0.9]) {
+      if (end <= start) return null;
+      const box = { ...along(chosen, other, start + (end - start) * share), halfWidth: half, halfHeight: LINE_WORD_HEIGHT / 2 };
+      const inside = box.x > half && box.x < size.width - half && box.y > EDGE && box.y < size.height - EDGE;
+      if (!inside || taken.some((other) => overlaps(box, other))) continue;
       taken.push(box);
       return { x: box.x, y: box.y };
     }
