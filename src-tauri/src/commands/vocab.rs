@@ -4829,6 +4829,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let (_dir, db, disabled) = setup_card_db();
+        let disabled = disabled.without_repair();
         let disabled_word = add_vocab_word_inner(
             Some("book-card"),
             "offline",
@@ -5289,6 +5290,14 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE vocab_words SET id = ?1 WHERE id = ?2",
+                params![id, mirrored.id],
+            )
+            .unwrap();
+        peer.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE vocab_field_clocks SET word_id = ?1 WHERE word_id = ?2",
                 params![id, mirrored.id],
             )
             .unwrap();

@@ -121,6 +121,8 @@ fn resolve_paths(
     listed: Option<&assets::ListedAssets>,
 ) -> AppResult<()> {
     if keyed && source_identity_unavailable(db, &book.id)? {
+        // A path that can't be resolved is a missing file, not one to wait for.
+        db.resolve_path(&book.file_path)?;
         book.available = false;
         return Ok(());
     }
@@ -1359,20 +1361,19 @@ mod paging_tests {
                 ("b", "other", 1, "hash", "available_verified"),
             ] {
                 let path = assets::expected_relative_path(book, id);
+                let file = dir.path().join(&path);
+                fs::write(&file, if id == "wrong-size" { "bad" } else { "data" }).unwrap();
+                let content = source_sha256(&file).unwrap();
+                if id == "missing" {
+                    fs::remove_file(&file).unwrap();
+                }
                 conn.execute(
                     "INSERT INTO book_assets (id,book_id,relative_path,content_sha256,byte_size,
                         source_sha256,pipeline,language_profile,page_count,created_at,updated_at,updated_by_device)
-                     VALUES (?1,?2,?3,?1,4,?4,'ocrmypdf','eng',1,1,?5,'dev')",
-                    params![id, book, path, hash, ts],
+                     VALUES (?1,?2,?3,?6,4,?4,'ocrmypdf','eng',1,1,?5,'dev')",
+                    params![id, book, path, hash, ts, content],
                 ).unwrap();
                 assets::set_local_state(&conn, id, availability, Some(1), None, 1).unwrap();
-                if id != "missing" {
-                    fs::write(
-                        dir.path().join(path),
-                        if id == "wrong-size" { "bad" } else { "data" },
-                    )
-                    .unwrap();
-                }
             }
         }
         let grouped = assets::listed_assets(&db.reader(), &["a", "b", "c"]).unwrap();

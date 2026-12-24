@@ -463,7 +463,7 @@ pub(super) fn validate_vocab_status(status: &str) -> AppResult<()> {
     Ok(())
 }
 
-pub(super) fn validate_event_mode(
+pub(crate) fn validate_event_mode(
     event: &Event,
     expected_device: &str,
     repair: bool,
