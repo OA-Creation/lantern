@@ -378,7 +378,7 @@ export default function ReaderContextMenu({
   // when there is not — and never under the window's own chrome: the iPhone
   // status bar and home indicator, the macOS traffic lights. The rule is the
   // shared one every text-anchored card uses (`anchored-placement.ts`).
-  useAnchoredPlacement(menuRef, anchorRect, { side: "right", growFromAnchor: true });
+  useAnchoredPlacement(menuRef, anchorRect, { side: "right", growFromAnchor: true, keepClear: true });
 
   const primaryIsLookup = kind !== "passage";
   const definitions: Record<string, { label: string; icon: typeof AiMark; run: () => void }> = {
@@ -564,9 +564,11 @@ export default function ReaderContextMenu({
       ref={menuRef}
       role="menu"
       aria-label={text}
-      className={`motion-pop surface-menu fixed z-(--layer-popover) max-h-[calc(100dvh-var(--spacing-safe-top)-var(--spacing-safe-bottom)-16px)] max-w-[calc(100vw-16px)] overflow-y-auto ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
+      className={`motion-pop surface-menu fixed flex flex-col z-(--layer-popover) max-h-[calc(100dvh-var(--spacing-safe-top)-var(--spacing-safe-bottom)-16px)] max-w-[calc(100vw-16px)] overflow-y-auto ${showDictionary || gloss?.wholeSentence ? "w-[300px]" : "w-[220px]"}`}
       style={{ left: anchorRect.right, top: anchorRect.bottom + 8 }}
     >
+      {/* Cut short on a small phone, the card scrolls what the word means and keeps its buttons in reach. */}
+      <div className={showDictionary || gloss ? "min-h-24 shrink overflow-y-auto" : "hidden"}>
       {showDictionary ? (
         <DictionaryCard
           word={text}
@@ -651,6 +653,8 @@ export default function ReaderContextMenu({
           </div>
         )
       ) : null}
+      </div>
+      <div className="shrink-0">
       {layout ? (
         <>
           {layout.lead ? renderRow(layout.lead, { isDefault: true }) : null}
@@ -710,6 +714,7 @@ export default function ReaderContextMenu({
           {actions.map((action) => renderRow(action, { withBookWordMark: true }))}
         </>
       )}
+      </div>
     </div>
   );
   // Text in a popover or a sheet opens this menu too, and both are on its own

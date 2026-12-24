@@ -55,6 +55,9 @@ export const EDGE_MARGIN = 8;
 /** Gap between the anchor and the card. */
 export const ANCHOR_GAP = 8;
 
+/** A card cut lower than this shows too little; it covers its anchor instead. */
+export const MIN_CLEAR_HEIGHT = 200;
+
 export type Side = "below" | "above" | "right" | "left";
 export type Align = "start" | "end";
 
@@ -68,6 +71,8 @@ export interface AnchoredPlacement {
   top: number;
   /** The side the card actually opened on, after any flip. */
   side: Side;
+  /** With `keepClear`: the height the card must shrink to, to leave its anchor in view. */
+  maxHeight?: number;
 }
 
 /** Anything with edges: a `DOMRect`, a `SerializableRect`, a `Box`. */
@@ -187,6 +192,11 @@ export interface PlaceOptions {
    * that cannot fit beside it is better under the line than on top of it.
    */
   fallbackToVertical?: boolean;
+  /**
+   * When the card fits whole neither above nor below, cut it to the room there
+   * rather than slide it over the anchor. The card has to scroll inside.
+   */
+  keepClear?: boolean;
 }
 
 /**
@@ -205,6 +215,7 @@ export function placeAnchored({
   align = "start",
   gap = ANCHOR_GAP,
   fallbackToVertical = true,
+  keepClear = false,
 }: PlaceOptions): AnchoredPlacement {
   const along = isVertical(side) ? size.height : size.width;
   const opposite = OPPOSITE[side];
@@ -214,16 +225,20 @@ export function placeAnchored({
   } else if (room(opposite, anchor, bounds, gap) >= along) {
     chosen = opposite;
   } else if (!isVertical(side) && fallbackToVertical) {
-    return placeAnchored({ anchor, size, bounds, side: "below", align, gap });
+    return placeAnchored({ anchor, size, bounds, side: "below", align, gap, keepClear });
   } else {
     chosen = room(opposite, anchor, bounds, gap) > room(side, anchor, bounds, gap) ? opposite : side;
   }
 
   if (isVertical(chosen)) {
-    const top = chosen === "below" ? anchor.bottom + gap : anchor.top - gap - size.height;
+    const space = room(chosen, anchor, bounds, gap);
+    const cut = keepClear && space < size.height && space >= MIN_CLEAR_HEIGHT;
+    const height = cut ? space : size.height;
+    const top = chosen === "below" ? anchor.bottom + gap : anchor.top - gap - height;
     return {
       side: chosen,
-      top: clampSpan(top, size.height, bounds.top, bounds.bottom),
+      ...(cut ? { maxHeight: space } : null),
+      top: clampSpan(top, height, bounds.top, bounds.bottom),
       left: crossAxis(anchor.left, anchor.right, size.width, bounds.left, bounds.right, align),
     };
   }
