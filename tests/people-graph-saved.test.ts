@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { personNow, tieWords, toGraph, type SavedRelation } from "../src/components/people-graph/saved-relations.ts";
+import { layoutAround } from "../src/components/people-graph/ego-layout.ts";
 import en from "../src/i18n/en.json" with { type: "json" };
 
 const t = ((key: string, values?: { word?: string }) =>
@@ -40,9 +41,18 @@ test("what the story took back is not drawn, and nobody stands there without a l
   });
   assert.deepEqual(graph.people, [{ id: "A", name: "A" }, { id: "B", name: "B" }]);
   assert.deepEqual(graph.relations.map((relation) => [relation.id, relation.wordFromA, relation.kind]), [
-    ["1", "Once · Friend", "stated"],
     ["2", "Enemy", "inferred"],
+    ["1", "Once · Friend", "stated"],
   ]);
+});
+
+test("the line between two people is the tie that holds now, not the one that is over", () => {
+  const { people, relations } = toGraph(t, {
+    people: [person("A"), person("B")],
+    relations: [tie("1", "A", "friend", "B", change("ended")), tie("3", "A", "relative", "B", { kind: "inferred" }), tie("2", "A", "enemy", "B")],
+  });
+  const layout = layoutAround("A", people, relations, { width: 800, height: 600 });
+  assert.deepEqual(layout.near.map(({ relation }) => relation.id), ["2"]);
 });
 
 test("an id from before two people became one still finds the person", () => {

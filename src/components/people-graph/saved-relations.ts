@@ -69,7 +69,11 @@ export function personNow(people: readonly SavedPerson[], id: string): SavedPers
 
 /** The saved relationships as the graph draws them. */
 export function toGraph(t: TFunction, saved: Pick<SavedPeopleRelations, "people" | "relations">): { people: GraphPerson[]; relations: GraphRelation[] } {
-  const relations = saved.relations.flatMap((relation): GraphRelation[] => {
+  // The graph draws one line for two people, the first one here: what holds now goes before
+  // what is in doubt or over, and then the plainest.
+  const standing = ({ change, kind }: SavedRelation) =>
+    (change?.status === "ended" ? 6 : change ? 3 : 0) + ["stated", "said", "inferred"].indexOf(kind);
+  const relations = [...saved.relations].sort((one, other) => standing(one) - standing(other)).flatMap((relation): GraphRelation[] => {
     const words = tieWords(t, relation.type);
     const status = relation.change?.status;
     // Not true after all, or replaced by another tie that has a row of its own.
