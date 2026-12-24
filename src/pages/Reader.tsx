@@ -5929,7 +5929,6 @@ const ReaderTracesPanelSlot = memo(function ReaderTracesPanelSlot({
         bookId,
         interaction: xrayInteraction,
         getCurrentLocation,
-        currentChapter: currentChapterTitle ?? undefined,
         progress,
         onClear: onClearXray,
         // Only a jump that actually landed hands the screen back — a
