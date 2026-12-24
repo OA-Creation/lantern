@@ -17,13 +17,16 @@
 //! Only a title nobody has written since the book came in is changed
 //! (`untouched_clock`), so putting the old title back also sticks. The old
 //! title is kept in `books.original_title` on this device.
+//!
+//! Where nobody can tell whether a title was edited (`TitleClock`), the shorter
+//! one is only kept as a suggestion that Edit Info offers (`Suggestion`).
 
 use std::ops::Range;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
@@ -398,33 +401,137 @@ fn original_title(conn: &Connection, book_id: &str) -> AppResult<Option<String>>
     }))
 }
 
+/// Before a reader's title is written: when it is the suggested one, keep the
+/// long title as the original, as cleaning does (`replace_title`), so it can
+/// be put back and the same file still finds its book on import.
+pub(crate) fn keep_original(conn: &Connection, book_id: &str, new: &str) -> AppResult<()> {
+    if let Some(made) = read_suggestion(conn, book_id)? {
+        if made.short == new {
+            conn.execute(
+                "UPDATE books SET original_title = title
+                 WHERE id = ?1 AND title = ?2 AND original_title IS NULL",
+                params![book_id, made.title],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// How long an import may take between dating the book and storing it.
 const IMPORT_MS: i64 = 60_000;
 
-/// The title's clock, if nobody has written the title since the book came in.
+/// The clock of a title that shows no edit since the book came in.
+struct TitleClock {
+    at: i64,
+    /// It dates from the import, so there was no edit. Otherwise nobody can
+    /// tell, and the title may only get a suggestion.
+    from_import: bool,
+}
+
+/// `None` when somebody has written the title.
 ///
 /// Every field clock of a book starts at one shared stamp, and no write stamps
 /// the title together with the page count, description or cover, so a clock
 /// that still matches one of those has not moved. Migration 077 set the clocks
 /// of older books from the whole row, which hides an earlier edit, here or on
-/// a device that has not synced it yet. So the clock must also date from the
-/// import, and the title must be the one the file came with where that is
-/// known. Anything unclear counts as edited: the title stays.
-fn untouched_clock(conn: &Connection, book_id: &str) -> AppResult<Option<i64>> {
+/// a device that has not synced it yet: only a clock that also dates from the
+/// import is proof. The title must be the one the file came with where that is
+/// known. Anything else unclear counts as edited.
+fn title_clock(conn: &Connection, book_id: &str) -> AppResult<Option<TitleClock>> {
     Ok(conn
         .query_row(
-            "SELECT t.updated_at FROM book_field_clocks t JOIN books b ON b.id = t.book_id
+            "SELECT t.updated_at, abs(t.updated_at - b.created_at) <= ?2
+             FROM book_field_clocks t JOIN books b ON b.id = t.book_id
              WHERE t.book_id = ?1 AND t.field = 'title'
-               AND abs(t.updated_at - b.created_at) <= ?2
                AND COALESCE(b.original_title, b.title) = b.title
                AND EXISTS (SELECT 1 FROM book_field_clocks o
                     WHERE o.book_id = t.book_id AND o.updated_at = t.updated_at
                       AND o.updated_by_device = t.updated_by_device
                       AND o.field IN ('pages', 'description', 'cover_path'))",
             params![book_id, IMPORT_MS],
-            |row| row.get(0),
+            |row| {
+                Ok(TitleClock {
+                    at: row.get(0)?,
+                    from_import: row.get(1)?,
+                })
+            },
         )
         .optional()?)
+}
+
+/// The title's clock, if nobody has written the title since the book came in.
+fn untouched_clock(conn: &Connection, book_id: &str) -> AppResult<Option<i64>> {
+    let clock = title_clock(conn, book_id)?;
+    Ok(clock
+        .filter(|clock| clock.from_import)
+        .map(|clock| clock.at))
+}
+
+/// Device-local setting with a book's `Suggestion`. Not on the sync whitelist;
+/// goes with the book (`merge::cascade_delete_book`).
+pub(crate) fn suggestion_key(book_id: &str) -> String {
+    format!("book_title_suggestion_{book_id}")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Suggestion {
+    /// The title it was made for: it says nothing about another one.
+    title: String,
+    short: String,
+}
+
+fn read_suggestion(conn: &Connection, book_id: &str) -> AppResult<Option<Suggestion>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![suggestion_key(book_id)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.and_then(|value| serde_json::from_str(&value).ok()))
+}
+
+fn save_suggestion(db: &Db, book_id: &str, suggestion: &Suggestion) -> AppResult<()> {
+    let value =
+        serde_json::to_string(suggestion).map_err(|error| AppError::Other(error.to_string()))?;
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    // The book may have been removed while the model ran.
+    conn.execute(
+        "INSERT INTO settings (key, value)
+         SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM books WHERE id = ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![suggestion_key(book_id), value, book_id],
+    )?;
+    Ok(())
+}
+
+/// The shorter title Edit Info offers for a book whose title was left alone
+/// because it may have been edited.
+#[tauri::command(async)]
+pub fn suggested_book_title(book_id: String, db: State<'_, Db>) -> AppResult<Option<String>> {
+    suggested_title(&db.reader(), &book_id)
+}
+
+/// Not offered once the title has been written, which includes a reader who
+/// took the suggestion and then went back.
+fn suggested_title(conn: &Connection, book_id: &str) -> AppResult<Option<String>> {
+    let Some(Suggestion { title, short }) = read_suggestion(conn, book_id)? else {
+        return Ok(None);
+    };
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT title FROM books WHERE id = ?1",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let fits = current.as_ref() == Some(&title)
+        && title_clock(conn, book_id)?.is_some()
+        && !taken(conn, book_id, &title, &short)?;
+    Ok(fits.then_some(short))
 }
 
 /// Whether another book on the shelf goes by `new`, alone or as one piece of
@@ -492,15 +599,15 @@ fn replace_title(
 /// title may be tried again; every `Ok` is a final answer.
 pub async fn clean_title<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<()> {
     let db = app.state::<Db>().inner().clone();
-    let (title, author, language): (String, String, Option<String>) = {
+    let (clock, title, author, language): (TitleClock, String, String, Option<String>) = {
         let conn = db.reader();
-        if untouched_clock(&conn, book_id)?.is_none() {
+        let Some(clock) = title_clock(&conn, book_id)? else {
             return Ok(());
-        }
+        };
         conn.query_row(
             "SELECT title, author, language FROM books WHERE id = ?1",
             params![book_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((clock, row.get(0)?, row.get(1)?, row.get(2)?)),
         )?
     };
     if title.chars().count() > MAX_TITLE_CHARS {
@@ -527,6 +634,9 @@ pub async fn clean_title<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppRe
         unwrapped(&title).map(str::to_string)
     };
     let Some(new) = new else { return Ok(()) };
+    if !clock.from_import {
+        return save_suggestion(&db, book_id, &Suggestion { title, short: new });
+    }
     if replace_title(&db, &app.state::<SyncWriter>(), book_id, &title, &new)? {
         let _ = app.emit(
             "book-metadata-changed",

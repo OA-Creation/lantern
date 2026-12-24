@@ -879,6 +879,8 @@
   "editInfo.saveFailed": "Could not save. Check the image format and try again.",
   "editInfo.originalTitle": "Original title: {{title}}",
   "editInfo.restoreTitle": "Restore original title",
+  "editInfo.suggestedTitle": "Suggested title: {{title}}",
+  "editInfo.useTitle": "Use this title",
   "editInfo.cancel": "Cancel",
   "editInfo.save": "Save",
   "readerSettings.font": "Font",

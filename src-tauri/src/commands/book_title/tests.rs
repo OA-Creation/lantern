@@ -359,6 +359,76 @@ fn a_book_whose_clocks_do_not_date_from_its_import_is_left_alone() {
     assert!(!untouched(Some("活着"), soon));
 }
 
+/// Move the clocks of `shelf`'s books away from their import, as migration 077
+/// left those of a book it found.
+fn make_old(db: &Db) {
+    let conn = db.conn.lock().unwrap();
+    conn.execute(
+        "UPDATE book_field_clocks SET updated_at = ?1",
+        [10 * IMPORT_MS],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_suggestion_is_offered_until_the_title_is_written() {
+    let (_dir, db, sync) = shelf(&[("b1", "活着【必读】"), ("b2", "围城【必读】")]);
+    make_old(&db);
+    let offered = |id: &str| suggested_title(&db.reader(), id).unwrap();
+    let save = |id: &str, title: &str, short: &str| {
+        let (title, short) = (title.to_string(), short.to_string());
+        save_suggestion(&db, id, &Suggestion { title, short }).unwrap();
+    };
+    let write = |id: &str, title: &str| {
+        super::super::books::do_update_book(id, Some(title), None, None, None, &db, &sync).unwrap()
+    };
+    assert_eq!(offered("b1"), None);
+    save("b1", "活着【必读】", "活着");
+    save("b2", "围城【必读】", "围城");
+    assert_eq!(offered("b1").as_deref(), Some("活着"));
+    assert_eq!(titles(&db, "b1"), ("活着【必读】".into(), None));
+
+    // Another book has taken the short name since.
+    write("b2", "活着");
+    assert_eq!(offered("b1"), None);
+    write("b2", "围城");
+    assert_eq!(offered("b1").as_deref(), Some("活着"));
+    assert_eq!(offered("b2"), None);
+
+    assert_eq!(titles(&db, "b2").1, None, "another title keeps nothing");
+
+    // Used: the long title can be put back, and then the reader has decided.
+    write("b1", "活着");
+    assert_eq!(offered("b1"), None);
+    let original = original_title(&db.reader(), "b1").unwrap();
+    assert_eq!(original.as_deref(), Some("活着【必读】"));
+    write("b1", "活着【必读】");
+    assert_eq!(offered("b1"), None);
+}
+
+#[test]
+fn a_suggestion_stays_on_this_device_and_goes_with_its_book() {
+    assert!(!crate::sync::events::is_syncable_setting(
+        false,
+        &suggestion_key("b1")
+    ));
+    let (_dir, db, sync) = shelf(&[("b1", "活着【必读】")]);
+    let made = Suggestion {
+        title: "活着【必读】".into(),
+        short: "活着".into(),
+    };
+    save_suggestion(&db, "b1", &made).unwrap();
+    assert_eq!(
+        read_suggestion(&db.reader(), "b1").unwrap(),
+        Some(made.clone())
+    );
+    super::super::books::do_delete_book_with_note_policy("b1", false, &db, &sync).unwrap();
+    assert_eq!(read_suggestion(&db.reader(), "b1").unwrap(), None);
+    // The model answered after the book was gone.
+    save_suggestion(&db, "b1", &made).unwrap();
+    assert_eq!(read_suggestion(&db.reader(), "b1").unwrap(), None);
+}
+
 #[test]
 fn an_edit_made_elsewhere_before_the_cleaning_wins_whenever_it_arrives() {
     let old = "活着【必读】";

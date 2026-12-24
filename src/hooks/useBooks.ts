@@ -396,6 +396,11 @@ export async function originalBookTitle(bookId: string): Promise<string | null> 
   return invoke("original_book_title", { bookId });
 }
 
+/** A shorter title for a book whose own may have been edited, so it was only suggested. */
+export async function suggestedBookTitle(bookId: string): Promise<string | null> {
+  return invoke("suggested_book_title", { bookId });
+}
+
 export async function updateBookCover(id: string, imagePath: string): Promise<void> {
   return invoke("update_book_cover", { id, imagePath });
 }

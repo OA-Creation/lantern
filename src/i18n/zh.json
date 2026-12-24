@@ -879,6 +879,8 @@
   "editInfo.saveFailed": "保存失败，请检查图片格式后重试",
   "editInfo.originalTitle": "原书名：{{title}}",
   "editInfo.restoreTitle": "恢复原书名",
+  "editInfo.suggestedTitle": "建议书名：{{title}}",
+  "editInfo.useTitle": "用这个书名",
   "editInfo.cancel": "取消",
   "editInfo.save": "保存",
   "readerSettings.font": "字体",
