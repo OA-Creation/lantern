@@ -1591,6 +1591,29 @@ mod flow {
         assert!(one.unwrap().is_none() && two.unwrap().is_none() && turn);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 4, "the last three, the overview");
         assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
+
+        // A rewrite 4.3.0 left with every chapter answered: following the
+        // reader keeps the answers for the chapters further on.
+        fake.mode.store(REFUSE_OVERVIEW, Ordering::SeqCst);
+        let rewrite = summarize::Run::Rewrite { overwrite_edited: false };
+        assert!(summarize::generate_book_summaries(
+            app.handle(), &db, &secrets, "flow-book", "run", rewrite,
+        )
+        .await
+        .is_err());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value = SUBSTR(value, 2) WHERE key = ?1",
+                params![summarize::rewrite_key("flow-book")],
+            )
+            .unwrap();
+        fake.mode.store(ANSWER, Ordering::SeqCst);
+        assert_eq!(run(follow()).await, 1, "only the overview");
+        assert!(summarize::unfinished(&db.reader(), "flow-book").unwrap());
+        assert_eq!(run(summarize::Run::Fill).await, 0, "nothing is paid for twice");
+        assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
     }
 
     #[tokio::test]

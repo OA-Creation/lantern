@@ -1096,8 +1096,14 @@ pub async fn generate_book_summaries<R: Runtime>(
     if began.is_some() && !held_back && left.as_ref().is_none_or(router::is_about_this_request) {
         set_rewrite(db, book_id, None)?;
     }
-    // Only a book with every chapter written has no use for older answers.
-    if reuse.keyer.is_some() && sections.len() == in_all && left.is_none() && !any_stood {
+    // Only a book with every chapter written has no use for older answers, and
+    // a rewrite that is not at its end still needs those of its later chapters.
+    if reuse.keyer.is_some()
+        && sections.len() == in_all
+        && left.is_none()
+        && !any_stood
+        && !held_back
+    {
         let conn = db
             .conn
             .lock()
