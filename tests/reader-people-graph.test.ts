@@ -220,6 +220,29 @@ test("a person in the middle without a tie leaves the picture of every tie, sele
   assert.deepEqual(seen, { blocks: ["Ann", "Bob", "Carl"], switched: ["Bob", "Carl"], tied: ["Ann", "Bob", "Carl"], later: ["Bob", "Carl"] });
 });
 
+test("two people: a long cast scrolls in a list that opens on whoever is chosen", async (t) => {
+  const seen = await run(t, `
+    const cast = Array.from({ length: 30 }, (_, index) => "Person " + index);
+    held = [];
+    await press("readerXray.viewGraph");
+    held[0].resolve({ ...known(cast.map((name, index) => tie("p" + index, "Ann", name))), people: ["Ann", ...cast].map(person) });
+    await sleep(300);
+    [...graph().querySelectorAll("button")].find((each) => each.textContent.includes(i18n.t("peopleGraph.viewPath"))).click();
+    await sleep(300);
+    const field = () => [...graph().querySelectorAll("button")].find((each) => each.textContent.startsWith(i18n.t("peopleGraph.pathOther"))).click();
+    const list = () => document.querySelector("[data-option-menu]");
+    field();
+    await sleep(300);
+    const height = parseFloat(list().style.maxHeight);
+    [...list().querySelectorAll("button")].find((each) => each.textContent === "Person 25").click();
+    await sleep(500);
+    field();
+    await sleep(300);
+    return { height, chosen: list().querySelector("[data-active]").textContent };
+  `);
+  assert.deepEqual(seen, { height: 316, chosen: "Person 25" });
+});
+
 test("two people: how they are connected, turned around by opening the other one", async (t) => {
   const seen = await run(t, `
     await press("readerXray.viewGraph");

@@ -55,6 +55,8 @@ interface OptionMenuProps {
    * a one-line description under a 180px field) keeps the trigger's right edge.
    */
   minWidth?: number;
+  /** The tallest the menu may be; a longer list scrolls in it. */
+  maxHeight?: number;
 }
 
 const MENU_GAP = 4;
@@ -102,7 +104,7 @@ function menuBounds(anchor: HTMLElement, rect: DOMRect): { top: number; bottom: 
  * can't be clipped by an overflow container (settings modal scroll area,
  * accordion animations) and positioned by hand for the same reason.
  */
-export default function OptionMenu({ anchorRef, items, value, onSelect, onClose, minWidth = 0 }: OptionMenuProps) {
+export default function OptionMenu({ anchorRef, items, value, onSelect, onClose, minWidth = 0, maxHeight = Infinity }: OptionMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [menuStyle, setMenuStyle] = useState<CSSProperties>();
   const closing = usePresenceState() === "closing";
@@ -149,7 +151,7 @@ export default function OptionMenu({ anchorRef, items, value, onSelect, onClose,
     const anchor = anchorRef.current;
     if (!anchor) return;
     const rect = anchor.getBoundingClientRect();
-    const menuHeight = itemsHeight + groupCount * GROUP_HEIGHT + MENU_PADDING * 2;
+    const menuHeight = Math.min(maxHeight, itemsHeight + groupCount * GROUP_HEIGHT + MENU_PADDING * 2);
     const bounds = menuBounds(anchor, rect);
     const spaceBelow = bounds.bottom - rect.bottom - MENU_GAP;
     const spaceAbove = rect.top - MENU_GAP - bounds.top;
@@ -172,7 +174,15 @@ export default function OptionMenu({ anchorRef, items, value, onSelect, onClose,
         ? { bottom: window.innerHeight - rect.top + MENU_GAP }
         : { top: rect.bottom + MENU_GAP }),
     });
-  }, [anchorRef, groupCount, itemsHeight, minWidth]);
+  }, [anchorRef, groupCount, itemsHeight, maxHeight, minWidth]);
+
+  const placed = menuStyle !== undefined;
+  useLayoutEffect(() => {
+    // A list that scrolls opens on the choice it holds, not on its top.
+    const menu = menuRef.current;
+    const active = menu?.querySelector<HTMLElement>("[data-active]");
+    if (placed && menu && active) menu.scrollTop = active.offsetTop - (menu.clientHeight - active.offsetHeight) / 2;
+  }, [placed]);
 
   if (!menuStyle) return null;
 
@@ -203,6 +213,7 @@ export default function OptionMenu({ anchorRef, items, value, onSelect, onClose,
             )}
             <button
               type="button"
+              data-active={isActive || undefined}
               onClick={() => {
                 onSelect(item.value);
                 onClose();
