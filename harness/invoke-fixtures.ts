@@ -228,7 +228,7 @@ const MCP_STATE = { claude_code: false, codex: false, write_enabled: false };
 
 /**
  * 书库备份（`commands/library_backup.rs` 的 `LibraryBackupStatus`）。默认是已设置、
- * 平时的样子；`?backup=none|running|offline` 换成另外三种状态，方便截图。按钮会改
+ * 平时的样子；`?backup=none|running|offline|kept` 换成别的状态，方便截图。按钮会改
  * 这份状态，所以点下去界面有反应。
  */
 const LIBRARY_BACKUP_SCENE =
@@ -243,7 +243,7 @@ const LIBRARY_BACKUP_STATE = {
   last_at: LIBRARY_BACKUP_SCENE === "none" ? null : Date.now() - 3 * 60 * 60 * 1000,
   books_backed_up: LIBRARY_BACKUP_SCENE === "none" ? 0 : 128,
   books_unavailable: 0,
-  error: null as string | null,
+  error: (LIBRARY_BACKUP_SCENE === "kept" ? "LIBRARY_BACKUP_RECOVERY_POINT_KEPT" : null) as string | null,
 };
 
 /** Same split for chats: the shot shelf gets conversations about its own books. */
