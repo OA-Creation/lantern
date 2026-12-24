@@ -266,3 +266,50 @@ fn two_names_of_one_person_are_no_tie() {
     assert!(found.relations.is_empty());
     assert_eq!(found.people.len(), 2);
 }
+
+#[test]
+fn the_picked_text_is_one_person_or_nobody() {
+    let person = |names: &[&str]| Person {
+        id: names[0].to_string(),
+        name: names[0].to_string(),
+        names: names.iter().map(|name| name.to_string()).collect(),
+    };
+    let people = [
+        person(&["Mr. Wickham"]),
+        person(&["Elizabeth Bennet", "Lizzy"]),
+        person(&["Jane Bennet"]),
+        person(&["Mr. Bennet"]),
+        person(&["Mrs. Bennet"]),
+        person(&["贾宝玉"]),
+    ];
+    let of = |picked: &str| person_of(&people, picked);
+    assert_eq!(of("lizzy").as_deref(), Some("Elizabeth Bennet"));
+    assert_eq!(
+        of("Mr.\u{a0}Wickham\u{2019}s").as_deref(),
+        Some("Mr. Wickham")
+    );
+    assert_eq!(of("Wickham").as_deref(), Some("Mr. Wickham"));
+    assert_eq!(of("Elizabeth").as_deref(), Some("Elizabeth Bennet"));
+    assert_eq!(of("宝玉").as_deref(), Some("贾宝玉"));
+    let some = &people[1..4];
+    assert_eq!(person_of(some, "Mrs. Bennet"), None);
+    // Mr. Bennet is the only one alike, yet not the only Bennet.
+    assert_eq!(person_of(some, "Bennet"), None);
+    assert_eq!(person_of(some, "Mr. Bennet").as_deref(), Some("Mr. Bennet"));
+    let russians = [
+        person(&["罗季昂·罗曼诺维奇·拉斯科利尼科夫"]),
+        person(&["Captain"]),
+    ];
+    let of_russians = |picked: &str| person_of(&russians, picked);
+    assert_eq!(
+        of_russians("罗季昂·罗曼诺维奇"),
+        Some(russians[0].id.clone())
+    );
+    assert_eq!(of_russians("captain").as_deref(), Some("Captain"));
+    assert_eq!(of_russians("Colonel"), None);
+    // A family name is several people's.
+    assert_eq!(of("Bennet"), None);
+    assert_eq!(of("Miss Bennet"), None);
+    assert_eq!(of("Janet"), None);
+    assert_eq!(of("  "), None);
+}

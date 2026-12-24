@@ -891,6 +891,7 @@ pub fn run() {
             commands::ai::update_book_overview,
             commands::ai::update_book_section_summary,
             commands::ai::ai_regenerate_book_summaries,
+            commands::ai::book_people_relations,
             commands::ai::list_person_aliases,
             commands::ai::list_people_so_far,
             commands::ai::build_person_aliases,

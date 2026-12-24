@@ -11,7 +11,7 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 
 use super::checks::SAME_PERSON;
-use super::names::{people as joined_names, split_title};
+use super::names::{alike, people as joined_names, split_title};
 use super::store::{self, NameLink, ReadUpTo, Relation, RelationChange};
 use crate::ai::grounding::aliases::{foldable_name_text, name_occurs};
 use crate::error::AppResult;
@@ -316,6 +316,45 @@ fn says_the_same(one: &Tie, other: &Tie) -> bool {
         }
         _ => same_way,
     }
+}
+
+/// Whom the reader means by the text they pressed: a name exactly, or else a
+/// shorter or longer form of one. Nobody when it could be two people, and a
+/// family name could be anybody's who has it.
+pub(crate) fn person_of(people: &[Person], picked: &str) -> Option<String> {
+    let picked = picked.trim().replace('\u{2019}', "'");
+    let picked = picked
+        .strip_suffix("'s")
+        .or_else(|| picked.strip_suffix('\''))
+        .unwrap_or(&picked);
+    let wanted = foldable_name_text(picked);
+    if wanted.is_empty() {
+        return None;
+    }
+    let only = |fits: &dyn Fn(&str) -> bool| {
+        let mut fitting = people
+            .iter()
+            .filter(|person| person.names.iter().any(|name| fits(name)));
+        let first = fitting.next()?;
+        fitting.next().is_none().then_some(first)
+    };
+    if let Some(person) = only(&|name| foldable_name_text(name) == wanted) {
+        return Some(person.id.clone());
+    }
+    // The words of a name alone: without its title, and without the dots
+    // between the parts of a foreign name in Chinese.
+    let bare = |name: &str| foldable_name_text(&split_title(name).1.join(" "));
+    let core = bare(picked);
+    if core.is_empty() {
+        return None;
+    }
+    let a_form = |name: &str| {
+        let name_text = bare(name);
+        alike(name, picked) && (name_occurs(&name_text, &core) || name_occurs(&core, &name_text))
+    };
+    only(&|name| a_form(name) || name_occurs(&bare(name), &core))
+        .filter(|person| person.names.iter().any(|name| a_form(name)))
+        .map(|person| person.id.clone())
 }
 
 #[cfg(test)]
