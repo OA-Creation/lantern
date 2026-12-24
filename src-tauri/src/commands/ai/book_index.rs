@@ -27,7 +27,12 @@ pub async fn ai_reindex_book<R: tauri::Runtime>(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let id = book_id.clone();
     let submitted = jobs.submit(JobKind::ForcedIndex, &id, Priority::Waiting, move || {
-        let status = grounding::index::force_reindex(&db, &book_id);
+        let status = grounding::index::announcing_language(
+            &app,
+            &db,
+            &book_id,
+            grounding::index::force_reindex,
+        );
         if matches!(status, Ok(IndexStatus::Ready)) {
             on_index_ready(&app, &db, &book_id);
         }
@@ -63,7 +68,13 @@ pub async fn ai_reindex_converted_books<R: tauri::Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let book_ids = crate::commands::books::conversion_book_ids(&db)?;
         for book_id in &book_ids {
-            match grounding::index::ensure_index(&db, book_id) {
+            let status = grounding::index::announcing_language(
+                &app,
+                &db,
+                book_id,
+                grounding::index::ensure_index,
+            );
+            match status {
                 // A build already under way may have read the switch before
                 // it flipped. Queue one more behind it rather than trust it.
                 Ok(IndexStatus::Building) => {
@@ -916,11 +927,17 @@ async fn run_index_update(
     enter_phase(app, book_id, IndexPhase::Chunk);
     let db_owned = db.clone();
     let book_owned = book_id.to_string();
+    let app_owned = app.clone();
     // Chunking is CPU and SQLite, not network, and it holds the write
     // connection for the whole pass — `spawn_blocking` keeps it off the async
     // runtime's worker threads, which the three phases after it need.
     let status = tauri::async_runtime::spawn_blocking(move || {
-        grounding::index::ensure_index(&db_owned, &book_owned)
+        grounding::index::announcing_language(
+            &app_owned,
+            &db_owned,
+            &book_owned,
+            grounding::index::ensure_index,
+        )
     })
     .await
     .map_err(|error| AppError::Other(error.to_string()))

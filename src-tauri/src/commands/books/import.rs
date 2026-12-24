@@ -175,6 +175,7 @@ fn import_epub(
         conversion_version: 0,
         preparation_state: default_preparation_state(),
         preparation_error: None,
+        language: None,
         genre: None,
         pages: Some(pages),
         status: "unread".to_string(),
@@ -276,6 +277,7 @@ fn import_text(
         conversion_version: TEXT_DOCUMENT_VERSION,
         preparation_state: "pending".to_string(),
         preparation_error: None,
+        language: None,
         genre: None,
         pages: None,
         status: "unread".to_string(),
@@ -381,6 +383,7 @@ fn import_native(
             default_preparation_state()
         },
         preparation_error: None,
+        language: None,
         genre: None,
         pages: None,
         status: "unread".to_string(),
@@ -472,6 +475,7 @@ fn import_pdf(
         conversion_version: 0,
         preparation_state: default_preparation_state(),
         preparation_error: None,
+        language: None,
         genre: None,
         pages: Some(extracted.pages),
         status: "unread".to_string(),
@@ -541,6 +545,7 @@ fn do_insert_book(
         // The row's clock is the timestamp taken under the write lock, like
         // every other synced write; `created_at` stays the import time.
         book.updated_at = now;
+        book.language = local.language.map(str::to_string);
         tx.execute(
             "INSERT INTO books (id, title, author, description, cover_path, file_path, format, source_format, render_format, source_file_path, source_sha256, conversion_version, preparation_state, preparation_error, genre, pages, status, progress, current_cfi, created_at, updated_at, updated_by_device, cover_data, language, original_title, original_author)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",

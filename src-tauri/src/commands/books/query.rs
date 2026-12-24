@@ -28,7 +28,7 @@ pub(super) fn cover_blob_to_data_uri(bytes: &[u8]) -> String {
 ///
 /// The cover bytes are not in here: only `list_books`/`get_book` with
 /// `full_cover` read them, and they append the column themselves.
-pub(super) const BOOK_COLUMNS: &str = "books.id, books.title, books.author, books.description, books.cover_path, books.file_path, books.format, books.source_format, books.render_format, books.source_file_path, books.source_sha256, books.conversion_version, books.genre, books.pages, books.status, books.progress, books.current_cfi, books.created_at, books.updated_at, books.preparation_state, books.preparation_error";
+pub(super) const BOOK_COLUMNS: &str = "books.id, books.title, books.author, books.description, books.cover_path, books.file_path, books.format, books.source_format, books.render_format, books.source_file_path, books.source_sha256, books.conversion_version, books.genre, books.pages, books.status, books.progress, books.current_cfi, books.created_at, books.updated_at, books.preparation_state, books.preparation_error, books.language";
 
 /// Map a `books` row selected with [`BOOK_COLUMNS`] to a `Book`.
 ///
@@ -60,6 +60,7 @@ pub(super) fn row_to_book(
             .unwrap_or(0),
         preparation_state: row.get("preparation_state")?,
         preparation_error: row.get("preparation_error")?,
+        language: row.get("language")?,
         genre: row.get("genre")?,
         pages: row.get("pages")?,
         status: row.get("status")?,

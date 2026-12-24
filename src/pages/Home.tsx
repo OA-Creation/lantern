@@ -593,6 +593,17 @@ export default function Home() {
     return () => { unlisten.then((fn) => fn()); };
   }, []);
 
+  // A book's own text settled which language it is in, which decides whether
+  // opening it shows the card. Debounced: a bulk import settles many.
+  useEffect(() => {
+    const refreshShelf = debounce(() => refreshRef.current(), SYNC_APPLIED_DEBOUNCE_MS, SYNC_APPLIED_MAX_WAIT_MS);
+    const unlisten = listen("book-language-known", () => refreshShelf());
+    return () => {
+      refreshShelf.cancel();
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
   // Native drag/drop imports are handled by Rust so a webview command never
   // receives an arbitrary absolute path. This listener only owns the visual
   // drop state.

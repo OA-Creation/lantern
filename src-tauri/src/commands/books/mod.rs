@@ -225,6 +225,10 @@ pub struct Book {
     pub preparation_state: String,
     #[serde(default)]
     pub preparation_error: Option<String>,
+    /// The language the file names, or the one its text turned out to be in
+    /// (`ai::grounding::index`). `None` until one of them is known.
+    #[serde(default)]
+    pub language: Option<String>,
     pub genre: Option<String>,
     pub pages: Option<i32>,
     pub status: String,

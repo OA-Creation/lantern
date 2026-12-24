@@ -1222,6 +1222,7 @@ fn test_list_books_returns_format() {
                 conversion_version: row.get::<_, Option<i32>>(11)?.unwrap_or(0),
                 preparation_state: row.get(19)?,
                 preparation_error: row.get(20)?,
+                language: None,
                 genre: row.get(12)?,
                 pages: row.get(13)?,
                 status: row.get(14)?,
@@ -1396,6 +1397,29 @@ fn test_update_metadata_nonexistent_book() {
 }
 
 #[test]
+fn a_book_is_listed_with_its_language() {
+    let (_dir, db) = setup();
+    insert_book(&db, "b1", "epub");
+    let conn = db.conn.lock().unwrap();
+    let read = || {
+        conn.query_row(
+            &format!(
+                "SELECT {} FROM books WHERE id = 'b1'",
+                super::query::BOOK_COLUMNS
+            ),
+            [],
+            |row| super::query::row_to_book(row, None),
+        )
+        .unwrap()
+        .language
+    };
+    assert_eq!(read(), None);
+    conn.execute("UPDATE books SET language = 'zh-CN' WHERE id = 'b1'", [])
+        .unwrap();
+    assert_eq!(read().as_deref(), Some("zh-CN"));
+}
+
+#[test]
 fn test_get_book_returns_format() {
     let (_dir, db) = setup();
     insert_book(&db, "b1", "pdf");
@@ -1410,7 +1434,7 @@ fn test_get_book_returns_format() {
             format: row.get(6)?, source_format: row.get(7)?, render_format: row.get(8)?,
             source_file_path: row.get(9)?, source_sha256: row.get(10)?, conversion_version: row.get::<_, Option<i32>>(11)?.unwrap_or(0),
             preparation_state: row.get(19)?, preparation_error: row.get(20)?,
-            genre: row.get(12)?, pages: row.get(13)?, status: row.get(14)?, progress: row.get(15)?, current_cfi: row.get(16)?,
+            language: None, genre: row.get(12)?, pages: row.get(13)?, status: row.get(14)?, progress: row.get(15)?, current_cfi: row.get(16)?,
             created_at: row.get(17)?, updated_at: row.get(18)?, available: true, file_missing: false, has_cover: false, cover_thumb: None, cover_data: None,
         }),
     ).unwrap();
@@ -1450,6 +1474,7 @@ fn converted_book(id: &str, state: &str) -> Book {
         conversion_version: super::CONVERSION_VERSION,
         preparation_state: state.into(),
         preparation_error: None,
+        language: None,
         genre: None,
         pages: None,
         status: "reading".into(),

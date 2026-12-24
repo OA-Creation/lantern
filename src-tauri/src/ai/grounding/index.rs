@@ -622,6 +622,23 @@ fn insert_fts_row(
     Ok(conn.last_insert_rowid())
 }
 
+/// The book's language, if its file or an earlier index named one. "und" is
+/// the standard code for "not determined".
+fn known_language(conn: &rusqlite::Connection, book_id: &str) -> AppResult<Option<String>> {
+    let language: Option<String> = conn
+        .query_row(
+            "SELECT language FROM books WHERE id = ?1",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(language.filter(|value| {
+        let value = value.trim();
+        !value.is_empty() && !value.eq_ignore_ascii_case("und")
+    }))
+}
+
 /// Infer a fallback language from the prose extracted for chunking.
 ///
 /// Publication only fills a blank. A `dc:language` the publisher wrote is a fact
@@ -923,15 +940,7 @@ pub fn ensure_index(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
             params![book_id],
         )?;
         if let Some(language) = &language {
-            let known: Option<String> = transaction
-                .query_row(
-                    "SELECT language FROM books WHERE id = ?1",
-                    params![book_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .flatten();
-            if known.is_none_or(|value| value.trim().is_empty()) {
+            if known_language(transaction, book_id)?.is_none() {
                 transaction.execute(
                     "UPDATE books SET language = ?2 WHERE id = ?1",
                     params![book_id, language],
@@ -1048,6 +1057,27 @@ pub fn force_reindex(db: &Db, book_id: &str) -> AppResult<IndexStatus> {
     ensure_index(db, book_id)
 }
 
+/// Run `index` (`ensure_index` or `force_reindex`), and emit
+/// `book-language-known` with `{ id, language }` when the text settled a
+/// language the file didn't name: the shelf may already be listing the book.
+pub fn announcing_language<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    book_id: &str,
+    index: fn(&Db, &str) -> AppResult<IndexStatus>,
+) -> AppResult<IndexStatus> {
+    let language = || known_language(&db.reader(), book_id).ok().flatten();
+    let unknown = language().is_none();
+    let status = index(db, book_id)?;
+    if let Some(language) = language().filter(|_| unknown) {
+        let _ = app.emit(
+            "book-language-known",
+            serde_json::json!({ "id": book_id, "language": language }),
+        );
+    }
+    Ok(status)
+}
+
 /// Queue an opportunistic local rebuild (`background_jobs`). Import and reader
 /// preparation must never wait for extraction, and a failure only affects
 /// grounding. `Priority::Waiting` when a reader is asking about this book now.
@@ -1071,7 +1101,7 @@ pub fn schedule_index<R: tauri::Runtime>(app: AppHandle<R>, book_id: String, pri
             &event_name,
             serde_json::json!({ "status": IndexStatus::Building.as_db() }),
         );
-        match ensure_index(&db, &book_id) {
+        match announcing_language(&emit_app, &db, &book_id, ensure_index) {
             Ok(status) => {
                 let _ = emit_app.emit(
                     &event_name,
@@ -1874,9 +1904,9 @@ mod tests {
             conn.execute(
                 "INSERT INTO books (
                      id, title, author, file_path, format, source_format, render_format,
-                     source_file_path, source_sha256, status, progress, created_at, updated_at
+                     source_file_path, source_sha256, status, progress, created_at, updated_at, language
                  ) VALUES (?1, 'The House of Usher', 'Edgar Allan Poe', ?2, 'epub', 'epub', 'epub',
-                           ?2, 'sha-synced', 'reading', 0, 0, 0)",
+                           ?2, 'sha-synced', 'reading', 0, 0, 0, 'und')",
                 params![book_id, epub_rel],
             )
             .unwrap();
@@ -1904,6 +1934,13 @@ mod tests {
             }
         });
 
+        // The file says "not determined", so the text's own language is news.
+        let languages = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let heard = std::sync::Arc::clone(&languages);
+        app.listen("book-language-known", move |event| {
+            heard.lock().unwrap().push(event.payload().to_string());
+        });
+
         schedule_index(app.handle().clone(), book_id.to_string(), Priority::Batch);
         tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
             .await
@@ -1913,6 +1950,10 @@ mod tests {
         assert_eq!(index_status(&db, book_id).unwrap(), IndexStatus::Ready);
         let seen = statuses.lock().unwrap().clone();
         assert_eq!(seen, vec!["building".to_string(), "ready".to_string()]);
+        let languages = languages.lock().unwrap();
+        assert_eq!(languages.len(), 1);
+        let news: serde_json::Value = serde_json::from_str(&languages[0]).unwrap();
+        assert_eq!(news, serde_json::json!({ "id": book_id, "language": "en" }));
     }
 
     #[test]
