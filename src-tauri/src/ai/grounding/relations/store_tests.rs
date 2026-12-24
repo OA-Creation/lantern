@@ -183,3 +183,196 @@ fn rows_never_reach_a_snapshot() {
     seed(&db, "b1", false);
     assert_eq!(dump(), before);
 }
+
+/// Gives the chunks of b1 text to quote from, 100 UTF-16 units each.
+fn with_text(txt: bool) -> (tempfile::TempDir, Db) {
+    let (dir, db) = library(txt);
+    let text = format!("{:<100}", "“Ann” is Bob's aunt.");
+    assert_eq!(text.encode_utf16().count(), 100);
+    db.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE book_chunks SET text = ?1", params![text])
+        .unwrap();
+    (dir, db)
+}
+
+/// “Ann” is Bob's aunt: 19 UTF-16 units, more bytes.
+fn evidence(chunk: &str) -> Evidence {
+    Evidence {
+        chunk_id: chunk.into(),
+        bytes: 0.."“Ann” is Bob's aunt".len(),
+    }
+}
+
+fn relation(chunk: &str) -> NewRelation {
+    NewRelation {
+        kind: "relative".into(),
+        a_printed: "Ann".into(),
+        b_printed: "Bob".into(),
+        tie_word: "aunt".into(),
+        note: None,
+        note_language: None,
+        said_by: None,
+        basis: "stated".into(),
+        quote: evidence(chunk),
+    }
+}
+
+fn save(db: &Db, key: &str, last: &str, result: &PassageResult<'_>) -> AppResult<bool> {
+    let passage = Passage {
+        key,
+        first_chunk_id: "b1-c0",
+        last_chunk_id: last,
+    };
+    save_passage(&mut db.conn.lock().unwrap(), "b1", &passage, result)
+}
+
+fn done(relations: &[NewRelation]) -> PassageResult<'_> {
+    PassageResult::Done {
+        relations,
+        model: "m",
+        prompt_version: 1,
+    }
+}
+
+#[test]
+fn a_reader_inside_a_chunk_or_section_has_not_finished_it() {
+    let (_dir, db) = library(false);
+    seed(&db, "b1", false);
+    let reader = |section, chunk_index| {
+        ReadUpTo::reader_at(SpoilerCutoff::SectionPrefix {
+            section,
+            chunk_index,
+        })
+    };
+    assert_eq!(seen(&db, reader(0, 1))[0], 0);
+    assert_eq!(seen(&db, reader(1, 2)), [1, 0, 0, 1]);
+    assert_eq!(seen(&db, reader(1, 3)), [1, 1, 1, 2]);
+    let section = |section| ReadUpTo::reader_at(SpoilerCutoff::Section(section));
+    assert_eq!(seen(&db, section(0)), [0, 0, 0, 0]);
+    assert_eq!(seen(&db, section(1)), [1, 0, 0, 1]);
+}
+
+#[test]
+fn a_saved_row_takes_its_quote_and_place_from_the_text() {
+    let (_dir, db) = with_text(true);
+    let mut implied = relation("b1-c0");
+    implied.tie_word = String::new();
+    let rows = [relation("b1-c1"), implied];
+    assert!(save(&db, "p0", "b1-c1", &done(&rows)).unwrap());
+    let at = |offset| {
+        let upto = ReadUpTo::reader_at(SpoilerCutoff::Character(offset));
+        relations(&db.reader(), "b1", upto).unwrap()
+    };
+    assert_eq!(at(118).len(), 0);
+    let stated = at(119).remove(0);
+    assert_eq!(stated.quote, "“Ann” is Bob's aunt");
+    assert_eq!((stated.char_start, stated.char_end), (Some(100), Some(119)));
+    // Quoted in chunk 0, but only implied: known at the end of the passage.
+    assert_eq!(at(199).len(), 1);
+    assert_eq!(at(200).len(), 2);
+}
+
+#[test]
+fn a_chunk_whose_offsets_do_not_line_up_shows_its_rows_late_not_early() {
+    let (_dir, db) = with_text(true);
+    let sql = "UPDATE book_chunks SET char_end = 205 WHERE id = 'b1-c1'";
+    db.conn.lock().unwrap().execute(sql, []).unwrap();
+    assert!(save(&db, "p0", "b1-c1", &done(&[relation("b1-c1")])).unwrap());
+    let at = |offset| ReadUpTo::Position(SpoilerCutoff::Character(offset));
+    assert_eq!(seen(&db, at(204))[0], 0);
+    assert_eq!(seen(&db, at(205))[0], 1);
+}
+
+#[test]
+fn a_passage_is_saved_once_and_a_failed_one_can_be_asked_again() {
+    let (_dir, db) = with_text(false);
+    let state = || {
+        passages(&db.reader(), "b1", ReadUpTo::WholeBook)
+            .unwrap()
+            .into_iter()
+            .map(|passage| (passage.key, passage.done))
+            .collect::<Vec<_>>()
+    };
+    let rows = [relation("b1-c0")];
+    assert!(save(&db, "p0", "b1-c1", &PassageResult::Failed).unwrap());
+    assert_eq!(state(), [("p0".to_string(), false)]);
+    assert!(save(&db, "p0", "b1-c1", &done(&rows)).unwrap());
+    // The same passage finishing twice, or failing late, changes nothing.
+    assert!(!save(&db, "p0", "b1-c1", &done(&[])).unwrap());
+    assert!(!save(&db, "p0", "b1-c1", &PassageResult::Failed).unwrap());
+    assert_eq!(state(), [("p0".to_string(), true)]);
+    assert_eq!(seen(&db, ReadUpTo::WholeBook)[0], 1);
+
+    // Another cut of the same text replaces the rows and their changes.
+    let sql = "INSERT INTO book_relation_changes
+               SELECT 'x', id, book_id, 'false', 'q', NULL, 1, 2, NULL, NULL FROM book_relations";
+    db.conn.lock().unwrap().execute(sql, []).unwrap();
+    assert!(save(&db, "v2", "b1-c0", &done(&[])).unwrap());
+    assert_eq!(state(), [("v2".to_string(), true)]);
+    assert_eq!(seen(&db, ReadUpTo::WholeBook), [0, 0, 0, 1]);
+}
+
+#[test]
+fn one_quote_outside_the_passage_saves_none_of_it() {
+    let (_dir, db) = with_text(false);
+    let mut beyond = relation("b1-c1");
+    beyond.quote.bytes = 0..9_999;
+    let mut empty = relation("b1-c1");
+    empty.quote.bytes = 0..0;
+    for bad in [relation("b1-c2"), relation("b2-c1"), beyond, empty] {
+        let rows = [relation("b1-c0"), bad];
+        assert!(save(&db, "p0", "b1-c1", &done(&rows)).is_err());
+        assert_eq!(seen(&db, ReadUpTo::WholeBook), [0; 4]);
+    }
+}
+
+#[test]
+fn an_answer_to_a_rebuilt_or_deleted_book_writes_nothing() {
+    let rebuilt = "UPDATE book_index_state SET status = 'building';
+                   UPDATE book_chunks SET id = 'new-' || id;
+                   UPDATE book_index_state SET status = 'ready';";
+    let building = "UPDATE book_index_state SET status = 'building';";
+    for change in [Some(rebuilt), Some(building), None] {
+        let (_dir, db) = with_text(false);
+        {
+            let mut conn = db.conn.lock().unwrap();
+            if let Some(sql) = change {
+                conn.execute_batch(sql).unwrap();
+            } else {
+                let tx = conn.transaction().unwrap();
+                crate::sync::merge::cascade_delete(&tx, "book", "b1", 2).unwrap();
+                tx.commit().unwrap();
+            }
+        }
+        assert!(!save(&db, "p0", "b1-c1", &done(&[relation("b1-c0")])).unwrap());
+        assert!(!save(&db, "p0", "b1-c1", &PassageResult::Failed).unwrap());
+        let mut conn = db.conn.lock().unwrap();
+        let link = save_name_link(&mut conn, "b1", ("A", "B"), "same", &evidence("b1-c0"));
+        assert!(!link.unwrap());
+        assert_eq!(counts(&conn, "b1"), [0; 4]);
+    }
+}
+
+#[test]
+fn a_join_never_counts_from_before_the_text_that_shows_it() {
+    let (_dir, db) = with_text(false);
+    let link = |names, verdict, chunk| {
+        let mut conn = db.conn.lock().unwrap();
+        save_name_link(&mut conn, "b1", names, verdict, &evidence(chunk)).unwrap()
+    };
+    let joined = |chunk_index| {
+        let links = name_links(&db.reader(), "b1", prefix(1, chunk_index)).unwrap();
+        assert!(links.len() < 2, "one row, whichever name comes first");
+        links.iter().any(|link| link.verdict == "same")
+    };
+    assert!(link(("Lizzy", "Elizabeth"), "unsure", "b1-c0"));
+    assert!(link(("Elizabeth", "Lizzy"), "same", "b1-c3"));
+    assert_eq!([joined(0), joined(2), joined(3)], [false, false, true]);
+    // An earlier proof counts from where it stands; nothing takes it back.
+    assert!(link(("Lizzy", "Elizabeth"), "same", "b1-c2"));
+    assert!(!link(("Lizzy", "Elizabeth"), "same", "b1-c3"));
+    assert!(!link(("Lizzy", "Elizabeth"), "different", "b1-c1"));
+    assert_eq!([joined(1), joined(2)], [false, true]);
+}
