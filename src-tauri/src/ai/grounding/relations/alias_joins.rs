@@ -1,0 +1,81 @@
+//! Names that are one person's by the book's alias table.
+//!
+//! The table comes from a model that has seen summaries of the whole book, and
+//! has no positions. So it speaks in full only to who may see the whole book:
+//! before that, "Riddle" and "Voldemort" being one person would give the story
+//! away, and it only confirms two names that look alike, or what the reader
+//! has taught it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{params, Connection};
+
+use super::names::alike;
+use super::store::{NameLink, ReadUpTo, Relation};
+use crate::ai::grounding::aliases::foldable_name_text;
+use crate::error::AppResult;
+
+type Folded = Vec<char>;
+
+/// Pass the rows read up to `upto`: only names they print are joined.
+pub(super) fn by_alias(
+    conn: &Connection,
+    book_id: &str,
+    upto: ReadUpTo,
+    rows: &[Relation],
+) -> AppResult<Vec<NameLink>> {
+    // Whom each alias stands for, and whether the reader said so.
+    let mut meant: BTreeMap<Folded, BTreeMap<Folded, bool>> = BTreeMap::new();
+    let mut statement = conn.prepare(
+        "SELECT alias, canonical, source = 'user' FROM book_person_aliases
+         WHERE book_id = ?1 AND kind = 'name'",
+    )?;
+    let mut saved = statement.query(params![book_id])?;
+    while let Some(row) = saved.next()? {
+        let (alias, canonical): (String, String) = (row.get(0)?, row.get(1)?);
+        let whom = meant.entry(foldable_name_text(&alias)).or_default();
+        *whom.entry(foldable_name_text(&canonical)).or_default() |= row.get::<_, bool>(2)?;
+    }
+    let mut people: BTreeMap<Folded, BTreeMap<Folded, bool>> = BTreeMap::new();
+    for (alias, mut whom) in meant {
+        // The reader knows better than the model.
+        if whom.values().any(|taught| *taught) {
+            whom.retain(|_, taught| *taught);
+        }
+        // "Miss Bennet" is any of five sisters.
+        if whom.len() > 1 {
+            continue;
+        }
+        for (canonical, taught) in whom {
+            let names = people.entry(canonical.clone()).or_default();
+            names.insert(canonical, true);
+            names.insert(alias.clone(), taught);
+        }
+    }
+    let printed: BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|row| [row.a_printed.as_str(), row.b_printed.as_str()])
+        .collect();
+    let mut links = Vec::new();
+    for names in people.values() {
+        let theirs: Vec<(&str, bool)> = printed
+            .iter()
+            .filter_map(|name| Some((*name, *names.get(&foldable_name_text(name))?)))
+            .collect();
+        for (index, (a, a_taught)) in theirs.iter().enumerate() {
+            for (b, b_taught) in &theirs[index + 1..] {
+                if upto == ReadUpTo::WholeBook || (*a_taught && *b_taught) || alike(a, b) {
+                    links.push(NameLink {
+                        name_a: a.to_string(),
+                        name_b: b.to_string(),
+                        verdict: "same".to_string(),
+                        quote: String::new(),
+                        // The rows are read already: nothing further has to be.
+                        chunk_index: 0,
+                    });
+                }
+            }
+        }
+    }
+    Ok(links)
+}

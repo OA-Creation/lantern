@@ -412,3 +412,74 @@ fn people_who_only_look_alike_stay_apart() {
     assert!(found.people.iter().all(|person| person.names.len() == 1));
     assert_eq!(found.people.len(), 39);
 }
+
+fn alias(db: &Db, source: &str, canonical: &str, alias: &str) {
+    let conn = db.conn.lock().unwrap();
+    conn.execute(
+        "INSERT INTO book_person_aliases (id, book_id, canonical, alias, source, created_at)
+         VALUES (?1 || ?2, 'b', ?1, ?2, ?3, 1)",
+        params![canonical, alias, source],
+    )
+    .unwrap();
+}
+
+fn whole(db: &Db) -> PeopleRelations {
+    people_relations(&db.reader(), "b", ReadUpTo::WholeBook).unwrap()
+}
+
+#[test]
+fn the_alias_table_joins_all_it_knows_only_for_the_whole_book() {
+    let (_dir, db) = library();
+    for (id, name) in [
+        ("r1", "Lizzy"),
+        ("r2", "Elizabeth"),
+        ("r3", "Riddle"),
+        ("r4", "Voldemort"),
+        ("r5", "林姑娘"),
+        ("r6", "颦兒"),
+    ] {
+        relate(&db, id, 1, "stated", (name, "friend", "Harry", "friend"));
+    }
+    alias(&db, "auto", "Elizabeth", "lizzy");
+    alias(&db, "auto", "Voldemort", "Riddle");
+    // Joined through a name no relationship prints.
+    alias(&db, "auto", "林黛玉", "林姑娘");
+    alias(&db, "auto", "林黛玉", "颦兒");
+
+    let so_far = after(&db, 1);
+    assert_eq!(names_of(&so_far, "Lizzy"), ["Elizabeth", "Lizzy"]);
+    assert_eq!(names_of(&so_far, "Riddle"), ["Riddle"]);
+    assert_eq!(names_of(&so_far, "颦兒"), ["颦兒"]);
+
+    let whole = whole(&db);
+    assert_eq!(names_of(&whole, "Riddle"), ["Riddle", "Voldemort"]);
+    assert_eq!(names_of(&whole, "颦兒"), ["林姑娘", "颦兒"]);
+    // Both said the same of Harry: one line is left of the two.
+    assert_eq!(whole.relations.len(), 3);
+}
+
+#[test]
+fn an_alias_of_several_people_joins_nobody_unless_the_reader_said_who() {
+    let (_dir, db) = library();
+    for (id, name) in [("r1", "Miss Bennet"), ("r2", "Jane"), ("r3", "Elizabeth")] {
+        relate(&db, id, 1, "stated", (name, "friend", "Darcy", "friend"));
+    }
+    alias(&db, "auto", "Jane", "Miss Bennet");
+    alias(&db, "auto", "Elizabeth", "Miss Bennet");
+    assert_eq!(names_of(&whole(&db), "Miss Bennet"), ["Miss Bennet"]);
+
+    let conn = db.conn.lock().unwrap();
+    let sql = "UPDATE book_person_aliases SET source = 'user' WHERE canonical = 'Jane'";
+    conn.execute(sql, []).unwrap();
+    drop(conn);
+    // Taught, it counts while reading as well.
+    assert_eq!(names_of(&after(&db, 1), "Jane"), ["Jane", "Miss Bennet"]);
+}
+
+#[test]
+fn the_alias_table_never_makes_one_of_two_who_are_tied_to_each_other() {
+    let (_dir, db) = library();
+    relate(&db, "r1", 1, "stated", ("Tom", "sibling", "Thomas", "twin"));
+    alias(&db, "auto", "Thomas", "Tom");
+    assert_eq!(whole(&db).people.len(), 2);
+}

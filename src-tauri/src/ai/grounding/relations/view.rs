@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
+use super::alias_joins::by_alias;
 use super::checks::SAME_PERSON;
 use super::names::{alike, by_form, people as joined_names, split_title};
 use super::store::{self, NameLink, ReadUpTo, Relation, RelationChange};
@@ -89,6 +90,7 @@ pub(crate) fn people_relations(
     let conn = conn.unchecked_transaction()?;
     let mut rows = store::relations(&conn, book_id, upto)?;
     let mut links = by_form(&rows);
+    links.extend(by_alias(&conn, book_id, upto, &rows)?);
     links.extend(store::name_links(&conn, book_id, upto)?);
     let changes = store::changes(&conn, book_id, upto)?;
     let people = list_people(&rows, &joined_names(&links, &rows));
