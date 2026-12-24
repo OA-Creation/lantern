@@ -829,10 +829,10 @@ pub(crate) fn discussion_evidence(
 /// tighten a whole-chapter `Section` cutoff down to a `SectionPrefix`
 /// bounded at the chunk containing `viewport_text` — the text the reader's
 /// screen is currently showing, captured client-side at send time. This is
-/// the same technique `ai_xray` uses (see `commands/ai/xray.rs`), both
+/// the same technique the character card uses (`live_position_cutoff`), both
 /// through `locate_section_end_chunk_index`.
 ///
-/// Unlike xray, which fails closed to a stricter whole-section exclusion
+/// Unlike the card, which fails closed to a stricter whole-section exclusion
 /// when it cannot locate the text (it has no query of its own to fall back
 /// on beyond a single entity), chat keeps its existing `Section` cutoff —
 /// today's permissive chapter-level behavior — whenever the tightening

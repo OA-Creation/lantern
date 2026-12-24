@@ -15,12 +15,12 @@ pub enum SpoilerCutoff {
     Section(i64),
     /// Sections before `section` are fully visible; within `section`, only
     /// chunks with `chunk_index <= chunk_index` are visible. Built from the
-    /// reader's live viewport text by `ai_xray` (`commands/ai/xray.rs`), which
+    /// reader's live viewport text by the character card (`commands/ai/person_card.rs`), which
     /// uses it to admit the read-so-far prefix of the current EPUB section
     /// instead of excluding it wholesale, and by chat
     /// (`spoiler::resolve_chat_cutoff`), which uses it to stop admitting the
     /// unread tail of the current chapter. The two differ only in where they
-    /// land when the viewport text can't be located: xray tightens, chat keeps
+    /// land when the viewport text can't be located: the card tightens, chat keeps
     /// the wider `Section`.
     SectionPrefix {
         section: i64,

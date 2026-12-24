@@ -30,7 +30,7 @@ use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::super::xray::{assemble_xray, XrayEnvelope};
+use super::super::{person_card, person_intro};
 use super::chat::{assemble_chat, ChatEnv, ChatEnvelope};
 use crate::ai::grounding::index::{ensure_index, IndexStatus};
 use crate::ai::grounding::query_rewrite::AntiLeakageContext;
@@ -139,9 +139,8 @@ struct EvalXray {
     entity: String,
     visible_context: Option<String>,
     current_location: Option<String>,
-    current_chapter: Option<String>,
     #[serde(default)]
-    spoiler_override: bool,
+    whole_book: bool,
 }
 
 #[derive(Deserialize)]
@@ -453,24 +452,21 @@ async fn assemble(request: &EvalRequest) -> Value {
                 .xray
                 .as_ref()
                 .unwrap_or_else(|| panic!("{}: missing xray payload", request.id));
-            let assembly = assemble_xray(
+            let card = person_card::gather(
                 &db,
-                &OfflineEnv,
-                XrayEnvelope {
+                &person_card::CardAsk {
                     book_id: request.book.id.clone(),
                     entity: xray.entity.clone(),
                     visible_context: xray.visible_context.clone(),
                     current_location: xray.current_location.clone(),
-                    current_chapter: xray.current_chapter.clone(),
-                    spoiler_override: xray.spoiler_override,
+                    whole_book: xray.whole_book,
                 },
             )
-            .await
             .unwrap_or_else(|error| panic!("{}: {error}", request.id));
             json!({
-                "route": "ai_xray",
-                "spoilerGuardActive": assembly.cutoff_active,
-                "messages": serialize_messages(&assembly.messages),
+                "route": "ai_person_intro",
+                "spoilerGuardActive": card.cutoff_active,
+                "messages": serialize_messages(&person_intro::request_for(&card)),
             })
         }
         "chat" => {

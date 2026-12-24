@@ -28,7 +28,6 @@ mod title;
 mod usage;
 pub(crate) mod vocabulary;
 mod word_forms;
-mod xray;
 
 // Command modules are re-exported whole: `#[tauri::command]` generates companion
 // items next to each function, and `tauri::generate_handler!` in lib.rs resolves
@@ -53,6 +52,5 @@ pub use title::*;
 pub use usage::*;
 pub use vocabulary::*;
 pub use word_forms::*;
-pub use xray::*;
 
 pub(crate) use prompt::book_reference_block;
