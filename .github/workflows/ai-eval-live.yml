@@ -1,7 +1,8 @@
 name: AI eval (real model)
 
 # Scratch version, on a research branch only: started by hand, never by a pull
-# request. Prints which test model endpoints are set up, never a key.
+# request. Sends public-domain text
+# to the test model and prints the answers, never a key.
 on:
   workflow_dispatch:
 
@@ -9,18 +10,15 @@ permissions:
   contents: read
 
 jobs:
-  probe:
+  run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - env:
-          K_EVAL: ${{ secrets.LANTERN_EVAL_KEY }}
-          U_EVAL: ${{ secrets.LANTERN_EVAL_BASE_URL }}
-          M_EVAL: ${{ secrets.LANTERN_EVAL_MODEL }}
-          K_E2E: ${{ secrets.LANTERN_E2E_ANTHROPIC_API_KEY }}
-          K_ANTHROPIC: ${{ secrets.ANTHROPIC_API_KEY }}
-          K_OPENAI: ${{ secrets.OPENAI_API_KEY }}
-        run: node research/probe.mjs
+          RESEARCH_KEY: ${{ secrets.LANTERN_EVAL_KEY }}
+        run: node research/run.mjs anthropic out.jsonl $(cat research/files.txt)
+      - if: always()
+        run: gzip -9c out.jsonl | base64 -w 4000 | sed 's/^/DATA:/'
