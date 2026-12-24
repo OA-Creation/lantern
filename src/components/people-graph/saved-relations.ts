@@ -76,7 +76,12 @@ export function toGraph(t: TFunction, saved: Pick<SavedPeopleRelations, "people"
   // what is in doubt or over, and then the plainest.
   const standing = ({ change, kind }: SavedRelation) =>
     (change?.status === "ended" ? 6 : change ? 3 : 0) + ["stated", "said", "inferred"].indexOf(kind);
-  const relations = [...saved.relations].sort((one, other) => standing(one) - standing(other)).flatMap((relation): GraphRelation[] => {
+  // Around somebody there is room for a dozen people. The more passages tell of two people, the sooner they come.
+  const pair = ({ a, b }: SavedRelation) => [a, b].sort().join("\u0000");
+  const told = new Map<string, number>();
+  for (const relation of saved.relations) told.set(pair(relation), (told.get(pair(relation)) ?? 0) + 1);
+  const often = (relation: SavedRelation) => told.get(pair(relation))!;
+  const relations = [...saved.relations].sort((one, other) => often(other) - often(one) || standing(one) - standing(other)).flatMap((relation): GraphRelation[] => {
     const words = tieWords(t, relation.type);
     const status = relation.change?.status;
     // Not true after all, or replaced by another tie that has a row of its own.
