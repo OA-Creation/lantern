@@ -1884,6 +1884,26 @@ fn alias_groups_with_cutoff(
     Ok(filtered)
 }
 
+/// `text` ready for `name_occurs`: lowercased, with typeset spacing and
+/// apostrophes flattened, since a model writes "Mr. Darcy" with a plain space
+/// where a book may print a no-break one.
+pub(crate) fn foldable_name_text(text: &str) -> Vec<char> {
+    text.replace('\u{2060}', "")
+        .replace('\u{2019}', "'")
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .collect()
+}
+
+/// Whether `name` is printed in `text`, by the rule every alias is matched
+/// under. Both come from `foldable_name_text`.
+pub(crate) fn name_occurs(text: &[char], name: &[char]) -> bool {
+    find_unconsumed_match(text, name, &vec![false; text.len()]).is_some()
+}
+
 fn is_word_char(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
 }

@@ -10,8 +10,9 @@ export interface XrayCardResult {
   subtitle: string;
   summary: string;
   facts: Array<{ label: string; value: string }>;
-  relations: Array<{ name: string; description: string }>;
-  relationPaths: Array<{ target: string; label: string; explanation: string }>;
+  /** `nameInBook` is the name the book prints, absent when none was found: that one can't be opened. */
+  relations: Array<{ name: string; nameInBook?: string | null; description: string }>;
+  relationPaths: Array<{ target: string; nameInBook?: string | null; label: string; explanation: string }>;
   sources: CitedSource[];
   scope: XrayScope;
   progress: number;
