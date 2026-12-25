@@ -27,6 +27,21 @@ use crate::error::{AppError, AppResult};
 /// Tíkhon is, before a peasant of that name appears.
 const LONG_SILENCE_CHUNKS: i64 = 300;
 
+/// Words models answer with instead of a name. The page may print them too.
+const NONE: [&str; 5] = ["none", "无", "無", "没有", "沒有"];
+const UNCLEAR: [&str; 10] = [
+    "several",
+    "unknown",
+    "unclear",
+    "uncertain",
+    "not sure",
+    "不确定",
+    "不確定",
+    "不清楚",
+    "不知道",
+    "未知",
+];
+
 const PROMPT: &str = r#"You read one passage of a novel and say which of its names belong to one person.
 
 You get the passage and a numbered list of names from it. For each number, give every other name this passage prints for that same person, copied exactly.
@@ -102,15 +117,26 @@ fn read_answer(answer: &str, names: &[String], cut: &Cut) -> Option<Vec<Said>> {
         let several = words
             .iter()
             .any(|word| word.eq_ignore_ascii_case("several"));
-        let none = words.iter().any(|word| {
-            word.to_ascii_lowercase().starts_with("none") || ["无", "没有"].contains(word)
-        });
+        let is_one_of = |word: &str, list: &[&str]| {
+            let word = word.to_lowercase();
+            // Not 無天, who is somebody.
+            let ends = |rest: &str| !rest.starts_with(char::is_alphanumeric);
+            let long = |start: &str| start.contains(is_cjk) && start.chars().count() > 1;
+            list.iter().any(|start| {
+                word.strip_prefix(start)
+                    .is_some_and(|rest| long(start) || ends(rest))
+            })
+        };
+        let none = words.iter().any(|word| is_one_of(word, &NONE));
         if words.is_empty() && again != Some("") {
             continue;
         }
         let mut others: Vec<String> = Vec::new();
         for word in &words {
             let word = *word;
+            if is_one_of(word, &NONE) || is_one_of(word, &UNCLEAR) {
+                continue;
+            }
             let is_name = word.contains(is_cjk) || word.contains(char::is_uppercase);
             if is_name && word != name && prints(cut, word) && !others.iter().any(|o| o == word) {
                 others.push(word.to_string());

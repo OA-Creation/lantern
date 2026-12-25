@@ -104,7 +104,8 @@ async fn asked(db: &Db, run: Run<'_>, answer: fn() -> AppResult<String>) -> (Vec
 
 fn read(answer: &str) -> Option<Vec<String>> {
     let text =
-        "Mr. Darcy bowed. Darcy smiled at Lizzy, whom Miss Bingley called Eliza. 三藏 is 玄奘.";
+        "Mr. Darcy bowed. Darcy smiled at Lizzy, whom Miss Bingley called Eliza. 三藏 is 玄奘. \
+         None knew. Unknown to all, 没有人不确定, 沒有人不確定, 無天.";
     let cut = Cut::of(vec![PassageChunk {
         id: "c".into(),
         text: text.into(),
@@ -134,9 +135,14 @@ fn an_answer_is_read_however_its_lines_are_dressed() {
     assert_eq!(read(doubtful).unwrap(), ["several", "", ""]);
     // The name itself is "none"; what says nothing is not.
     assert_eq!(read("1. Mr. Darcy\n2. Lizzy\n3. 没有").unwrap(), [""; 3]);
+    assert_eq!(read("1. None\n2. None.\n3. 沒有").unwrap(), [""; 3]);
+    assert_eq!(
+        read("1. none (only Darcy)\n2. none\n3. 無天").unwrap()[2],
+        "無天"
+    );
     let vague = [
         "1. I'm not sure\n2. Lizzy: unknown\n3. 不确定",
-        "1. Unclear\n2. bowed\n3. Fitzwilliam",
+        "1. Unknown\n2. bowed\n3. 不確定",
     ];
     for answer in vague {
         assert_eq!(read(answer).unwrap(), ["several"; 3], "{answer}");
