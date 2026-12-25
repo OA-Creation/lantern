@@ -79,22 +79,45 @@ export function cardEntity(people: readonly SavedPerson[], person: SavedPerson):
   return people.some(({ id, names }) => id !== person.id && names.includes(person.name)) ? person.id : person.name;
 }
 
-/** The saved relationships as the graph draws them. */
+/** How well a tie stands, best first: what holds now, then what is in doubt, then what is over, each the plainest first. */
+export const standing = ({ change, kind }: SavedRelation) =>
+  (change?.status === "ended" ? 6 : change ? 3 : 0) + ["stated", "said", "inferred"].indexOf(kind);
+
+export const byPlace = (left: SavedRelation, right: SavedRelation) =>
+  left.chunkIndex - right.chunkIndex || (left.charStart ?? 0) - (right.charStart ?? 0);
+
+/**
+ * The ties of two people, the one to show first. The graph's line and the card's closed row both show that
+ * one. A tie found many times goes by its best-founded and earliest quote; of two that stand equally well,
+ * the one that came up later is the current one.
+ */
+function currentFirst(ties: readonly SavedRelation[]): SavedRelation[] {
+  const sameTie = ({ a, b, type, change }: SavedRelation) =>
+    [type, change?.status === "ended", PAIRED.has(type) ? a : [a, b].sort()[0]].join("\u0000");
+  const best = [...ties].sort((one, other) => standing(one) - standing(other) || byPlace(one, other));
+  const lead = new Map<string, SavedRelation>();
+  for (const tie of best) if (!lead.has(sameTie(tie))) lead.set(sameTie(tie), tie);
+  const leadOf = (tie: SavedRelation) => lead.get(sameTie(tie))!;
+  return best.sort((one, other) => standing(leadOf(one)) - standing(leadOf(other)) || byPlace(leadOf(other), leadOf(one)));
+}
+
+/** The saved relationships as the graph draws them: one line for two people, the first one here. */
 export function toGraph(t: TFunction, saved: Pick<SavedPeopleRelations, "people" | "relations">): { people: GraphPerson[]; relations: GraphRelation[] } {
-  // The graph draws one line for two people, the first one here: what holds now goes before
-  // what is in doubt or over, and then the plainest.
-  const standing = ({ change, kind }: SavedRelation) =>
-    (change?.status === "ended" ? 6 : change ? 3 : 0) + ["stated", "said", "inferred"].indexOf(kind);
   // Around somebody there is room for a dozen people. The more passages tell of two people, the sooner they come.
   const pair = ({ a, b }: SavedRelation) => [a, b].sort().join("\u0000");
   const told = new Map<string, number>();
   for (const relation of saved.relations) told.set(pair(relation), (told.get(pair(relation)) ?? 0) + 1);
   const often = (relation: SavedRelation) => told.get(pair(relation))!;
-  const relations = [...saved.relations].sort((one, other) => often(other) - often(one) || standing(one) - standing(other)).flatMap((relation): GraphRelation[] => {
+  // Not true after all, or replaced by another tie that has a row of its own.
+  const holds = ({ change }: SavedRelation) => change?.status !== "false" && change?.status !== "changed";
+  const pairs = new Map<string, SavedRelation[]>();
+  for (const relation of saved.relations.filter(holds).sort((one, other) => often(other) - often(one) || standing(one) - standing(other))) {
+    pairs.set(pair(relation), [...(pairs.get(pair(relation)) ?? []), relation]);
+  }
+  const relations = [...pairs.values()].flatMap(currentFirst).flatMap((relation): GraphRelation[] => {
     const words = tieWords(t, relation.type);
     const status = relation.change?.status;
-    // Not true after all, or replaced by another tie that has a row of its own.
-    if (!words || status === "false" || status === "changed") return [];
+    if (!words) return [];
     const past = (word: string) => (status === "ended" ? t("peopleGraph.past", { word }) : word);
     return [{
       id: relation.id,
