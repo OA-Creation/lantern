@@ -79,21 +79,25 @@ fn undressed(line: &str) -> &str {
     line.trim_start_matches(|c| is_mark(c) || ".。)、".contains(c))
 }
 
-/// The sort a line begins with, and the line after it.
-fn read_sort(line: &str) -> (&'static str, &str) {
+/// The sort a line begins with, and the names after it. `None` when it begins
+/// with none; `Err` when what stands there leaves the name in doubt.
+fn read_sort(line: &str) -> Option<Result<(&'static str, &str), ()>> {
     let end = line.find(|c: char| !c.is_ascii_alphabetic());
     let (word, rest) = line.split_at(end.unwrap_or(line.len()));
     let rest = rest.trim_start_matches(['*', '"', '”']);
     let ends = rest.starts_with(['.', ':', '：', '。']);
     let is_lower = !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase());
-    // "given/shared" is no answer.
     let hedged = rest.starts_with('/') || rest.trim_start().starts_with("or ");
     let mut sorts = SORTS.into_iter();
     match sorts.find(|sort| word.eq_ignore_ascii_case(sort)) {
+        // "given/shared"
+        Some(_) if hedged => Some(Err(())),
         // "Given | Dolly" is a list of names.
-        Some(sort) if ends || (is_lower && !hedged) => (sort, rest),
-        None if ends && OTHER_SORTS.contains(&word) => ("", rest),
-        _ => ("", line),
+        Some(sort) => (ends || is_lower).then_some(Ok((sort, rest))),
+        None if !ends || !is_lower || NONE.contains(&word) => None,
+        None if OTHER_SORTS.contains(&word) => Some(Ok(("", rest))),
+        // "multiple. Prince Andrew | Prince Nicholas"
+        None => Some(Err(())),
     }
 }
 
@@ -154,13 +158,10 @@ fn read_list(lines: &[(usize, &str)], names: &[String], cut: &Cut) -> Option<Vec
             continue;
         }
         // "Gatsby. shared. Jay" repeats the name before the sort.
-        let (sort, rest) = match rest.strip_prefix(name.as_str()) {
-            Some(after) => match read_sort(undressed(after)) {
-                ("", _) => ("", rest),
-                sorted => sorted,
-            },
-            None => read_sort(rest),
-        };
+        let after = rest.strip_prefix(name.as_str());
+        let sorted = read_sort(after.map_or(rest, undressed));
+        let in_doubt = sorted == Some(Err(()));
+        let (sort, rest) = sorted.and_then(Result::ok).unwrap_or(("", rest));
         let rest = undressed(rest);
         // Models like to repeat what they were asked about, "Darcy: Mr. Darcy".
         // "Elizabeth Bennet" for Elizabeth is an answer.
@@ -192,7 +193,7 @@ fn read_list(lines: &[(usize, &str)], names: &[String], cut: &Cut) -> Option<Vec
         };
         let none = words.iter().any(|word| is_one_of(word, &NONE));
         // Also "several: Prince Andrew, Prince Nicholas".
-        let several = words.iter().any(|word| is_one_of(word, &UNCLEAR));
+        let several = in_doubt || words.iter().any(|word| is_one_of(word, &UNCLEAR));
         let mut others: Vec<String> = Vec::new();
         for word in &words {
             let word = *word;
