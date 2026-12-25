@@ -423,7 +423,13 @@ fn who_is(people: &[Person], picked: &str) -> Result<String, Vec<String>> {
     match (&alike[..], any.len()) {
         ([person], 1) => Ok(person.id.clone()),
         _ if !exact.is_empty() => Err(ids(&exact)),
-        _ => Err(ids(&alike)),
+        // Everybody with the name in theirs, but not Mr. Bennet for "Miss Bennet".
+        _ => Err(ids(&fitting(&|name| {
+            let (title, own) = (split_title(picked).0, split_title(name).0);
+            a_form(name)
+                || name_occurs(&bare(name), &core)
+                    && (title.is_none() || own.is_none() || title == own)
+        }))),
     }
 }
 

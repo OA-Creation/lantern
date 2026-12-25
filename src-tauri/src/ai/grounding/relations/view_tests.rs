@@ -349,7 +349,14 @@ fn the_picked_text_is_one_person_or_nobody() {
     assert_eq!(of("Miss Bennet"), None);
     assert_eq!(of("Janet"), None);
     // When it isn't certain, everybody it fits, and nobody when it is or fits none.
-    assert_eq!(could_be(&people, "Bennet"), ["Mr. Bennet", "Mrs. Bennet"]);
+    let sisters = ["Elizabeth Bennet", "Jane Bennet"];
+    assert_eq!(could_be(&people[1..3], "Bennet"), sisters);
+    assert_eq!(could_be(&people[1..2], "Bennet"), sisters[..1]);
+    assert_eq!(
+        could_be(some, "Bennet"),
+        ["Elizabeth Bennet", "Jane Bennet", "Mr. Bennet"]
+    );
+    assert_eq!(could_be(&people, "Miss Bennet"), sisters);
     assert!(could_be(&people, "Lizzy").is_empty());
     assert!(could_be(&people, "Janet").is_empty());
     let mut twice = [
