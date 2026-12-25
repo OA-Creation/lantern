@@ -21,7 +21,11 @@ WHERE p.auth_mode = 'api_key' AND p.provider NOT IN ('ollama', 'lmstudio')
   AND NOT EXISTS (SELECT 1 FROM ai_credentials c WHERE c.profile_id = p.id)
   AND (p.last_latency_ms IS NOT NULL
        OR EXISTS (SELECT 1 FROM ai_model_checks m
-                  WHERE m.profile_id = p.id AND m.endpoint LIKE p.provider || ' %')
+                  WHERE m.profile_id = p.id AND m.endpoint LIKE p.provider || ' %'
+                    -- OpenAI itself always lists its models to a key: no list
+                    -- there comes from signing in, which needs none.
+                    AND NOT (m.outcome = 'unlisted' AND m.endpoint IN
+                             ('openai https://api.openai.com', 'openai https://api.openai.com/v1')))
        OR (p.provider IN ('openai', 'custom')
            AND EXISTS (SELECT 1 FROM book_chunk_embeddings
                        WHERE model = 'text-embedding-3-small' AND dimensions = 1536)));

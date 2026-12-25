@@ -2232,12 +2232,20 @@ mod tests {
             profile("keyed", "custom", Some(9));
             profile("listed", "deepseek", None);
             profile("was-local", "deepseek", None);
+            if !vectors {
+                profile("relay-no-list", "openai", None);
+                profile("signed-in", "openai", None);
+                profile("signed-in-v1", "openai", None);
+            }
             conn.execute_batch(
                 "INSERT INTO ai_credentials (id, profile_id, label, secret_ref, masked_suffix, created_at, updated_at)
                  VALUES ('k', 'keyed', 'K', 'r', 'x', 1, 1);
                  INSERT INTO ai_model_checks VALUES
                  ('listed', 'deepseek https://a.example', 'old', 'offered', '[]', 1),
-                 ('was-local', 'ollama http://127.0.0.1', 'old', 'offered', '[]', 1);",
+                 ('was-local', 'ollama http://127.0.0.1', 'old', 'offered', '[]', 1),
+                 ('relay-no-list', 'openai https://relay.example/v1', 'old', 'unlisted', '[]', 1),
+                 ('signed-in', 'openai https://api.openai.com', 'old', 'unlisted', '[]', 1),
+                 ('signed-in-v1', 'openai https://api.openai.com/v1', 'old', 'unlisted', '[]', 1);",
             )
             .unwrap();
             if vectors {
@@ -2267,19 +2275,22 @@ mod tests {
 
         let conn = library(false);
         Db::run_migrations_on(&conn).unwrap();
-        assert_eq!(marked(&conn), ["answered", "listed"]);
+        assert_eq!(marked(&conn), ["answered", "listed", "relay-no-list"]);
         // The working service makes vectors later; a second run learns nothing
         // from them about the entry that never had a key.
         add_vector(&conn);
         conn.execute_batch(include_str!("../migrations/106_search_service_keys.sql"))
             .unwrap();
-        assert_eq!(marked(&conn), ["answered", "listed"]);
+        assert_eq!(marked(&conn), ["answered", "listed", "relay-no-list"]);
 
         // The version before this one opens the library and removes a key.
         Db::run_migrations_up_to(&conn, 105).unwrap();
         conn.execute("DELETE FROM ai_credentials WHERE id = 'k'", [])
             .unwrap();
-        assert_eq!(marked(&conn), ["answered", "keyed", "listed"]);
+        assert_eq!(
+            marked(&conn),
+            ["answered", "keyed", "listed", "relay-no-list"]
+        );
     }
 
     /// Migration 086 on a library that still has the vec0 chunk-vector table,
