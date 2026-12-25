@@ -200,6 +200,13 @@ fn the_sort_of_a_name_is_read_and_never_costs_the_names() {
         ("multiple. Jay | Dolly", "", "several"),
         ("Gatsby: both: Jay, Dolly", "", "several"),
         ("given/shared. Jay | Dolly", "", "several"),
+        ("given / shared. Jay | Dolly", "", "several"),
+        ("given, shared. Jay | Dolly", "", "several"),
+        ("given (or shared). Jay | Dolly", "", "several"),
+        ("shared. multiple: Jay | Dolly", "shared", "several"),
+        ("**Both**: Jay | Dolly", "", "several"),
+        ("shared. not certain | Jay | Dolly", "shared", "several"),
+        ("Jay | Fitz", "", "Jay"),
         ("Gatsby. family. Jay | Dolly", "", "Jay+Dolly"),
         // People called so.
         ("Given | Dolly", "", "Given+Dolly"),
