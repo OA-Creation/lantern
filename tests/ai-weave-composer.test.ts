@@ -71,6 +71,14 @@ async function exerciseComposer() {
     input.blur();
     flushSync(() => input.focus());
   }
+  async function ask(question: string) {
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, question);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const send = await waitFor(() => document.querySelector<HTMLButtonElement>(".composer-send:enabled"), "send");
+    flushSync(() => send.click());
+  }
   const suppressed: boolean[] = [];
   async function retry(a: Parameters<typeof select>, b: Parameters<typeof select>) {
     select(...a);
@@ -81,17 +89,17 @@ async function exerciseComposer() {
     suppressed.push(!dismiss());
     select(...b);
     await waitFor(dismiss, `new quote ${range.toString()}`);
-    flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "What about the second?");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    const send = await waitFor(() => document.querySelector<HTMLButtonElement>(".composer-send:enabled"), "send");
-    flushSync(() => send.click());
+    await ask("What about the second?");
   }
   await retry([sentence, 5, 11], [sentence, 12, 17]);
   await retry([first, 0, 5], [second, 0, 5]);
   await retry([second, 0, 5], [third, 0, 5]);
   await retry([repeat, 0, 5], [repeat, 10, 15]);
+  // The words stay selected on the page, and no chip shows them.
+  await ask("And in general?");
+  range.setStart(first, 0);
+  range.setEnd(first, 5);
+  await ask("And these other words?");
   root.unmount();
   return { messages, suppressed, scanChecks, original: clipped.weaveQuote };
 }
@@ -154,6 +162,8 @@ test("dismissing one selection keeps a second word under the same CFI or another
     assert.match(result.messages[1], /Original Chinese: 天地/);
     assert.match(result.messages[2], /Original Chinese: 天地/);
     assert.match(result.messages[3], /Selected part: again/);
+    assert.equal(result.messages[4], "", "a sent selection does not go along again unseen");
+    assert.match(result.messages[5], /Original Chinese: 萬物/);
     assert.equal(result.original, "每會該一萬八百歲。");
     assert.ok(result.scanChecks < 20, String(result.scanChecks));
   } finally {

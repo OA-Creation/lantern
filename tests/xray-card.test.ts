@@ -7,6 +7,7 @@ import {
   isAtOrPastXrayOrigin,
   mayNamePerson,
   openXrayStep,
+  pickedName,
   shouldContinueXrayIndexBuildingPoll,
   XRAY_INDEX_BUILDING_POLL_MAX_ATTEMPTS,
   xrayAbout,
@@ -117,4 +118,17 @@ test("a name or a term can have a card, a clause or a sentence cannot", () => {
   for (const text of ["", "…", "Captain Odell has never met me", "He laughed. Mara", "said Mara, and went", "船长把海图仔细折好放在桌上", "玛拉笑了，没有说话"]) {
     assert.equal(mayNamePerson(text), false, text);
   }
+});
+
+test("a name picked in speech is looked up without its punctuation", () => {
+  for (const [picked, name] of [
+    ["“Bingley.”", "Bingley"],
+    ["Mr.\n Darcy,", "Mr. Darcy"],
+    ["Darcy’s", "Darcy’s"],
+    ["「孙悟空」", "孙悟空"],
+    ["“J. P.”", "J. P."],
+    ["Sammy Jr.,", "Sammy Jr."],
+    ["Charlotte!—", "Charlotte"],
+    ["…", "…"],
+  ]) assert.equal(pickedName(picked), name);
 });

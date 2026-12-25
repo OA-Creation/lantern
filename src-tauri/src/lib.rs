@@ -852,6 +852,7 @@ pub fn run() {
             // migration's header comment for the sync note).
             commands::reading_behavior::record_reading_behavior_batch,
             commands::reading_behavior::list_word_exposures,
+            commands::reading_behavior::current_chapter,
             // Optional local scanned-PDF OCR runtime and job pipeline.
             // Desktop-only — see the cfgs in `commands::ocr` for why. Only the
             // pipeline is gated; the asset resolver behind it ships everywhere.
