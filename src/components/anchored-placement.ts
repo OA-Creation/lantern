@@ -243,6 +243,11 @@ function placeClear(
     }
   }
 
+  // A wide gap (room for a touch selection's handles) goes before the text does.
+  if (space < MIN_SQUEEZED_HEIGHT && gap > ANCHOR_GAP) {
+    return placeClear(anchor, size, bounds, preferred, align, ANCHOR_GAP);
+  }
+
   const limit = space >= MIN_SQUEEZED_HEIGHT ? space : MIN_CLEAR_HEIGHT;
   const height = Math.min(size.height, limit);
   const top = side === "below" ? anchor.bottom + gap : anchor.top - gap - height;

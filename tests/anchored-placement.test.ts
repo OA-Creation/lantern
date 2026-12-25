@@ -216,6 +216,14 @@ describe("keepClear", () => {
     assertClear(placed, anchor, tall);
   });
 
+  it("gives up the room for a touch selection's handles before the text", () => {
+    const bounds = { left: 8, top: 0, right: 836, bottom: 353 };
+    const anchor = { left: 60, top: 148, right: 780, bottom: 204 };
+    const placed = placeAnchored({ anchor, size: tall, bounds, side: "right", gap: 20, keepClear: true });
+    assert.equal(placed.maxHeight, MIN_SQUEEZED_HEIGHT + 1);
+    assertClear(placed, anchor, tall);
+  });
+
   it("covers as little as it can of a selection that fills the page", () => {
     const anchor = { left: 20, top: 100, right: 355, bottom: 560 };
     const placed = placeAnchored({ anchor, size: tall, bounds: small, side: "right", keepClear: true });
