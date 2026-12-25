@@ -1,4 +1,4 @@
-//! The four relationship tables (migration 105).
+//! The relationship tables (migrations 105 and 107).
 //!
 //! Every read takes how far the reader has got, with the whole book as a
 //! choice somebody wrote down, so no caller can forget to say. And every
@@ -228,6 +228,113 @@ pub(super) fn passage_state(
         )?
         .query_row(params![book_id, key], |row| row.get(0))
         .optional()?)
+}
+
+/// The names in the relationships read from one passage, each once.
+pub(super) fn names_in_passage(
+    conn: &Connection,
+    book_id: &str,
+    key: &str,
+) -> AppResult<Vec<String>> {
+    let rows = "SELECT r.a_printed, r.b_printed, r.said_by FROM book_relations r
+         JOIN book_chunks c ON c.id = r.chunk_id
+         JOIN book_relation_passages p ON p.book_id = r.book_id AND p.passage_key = ?2
+              AND c.chunk_index BETWEEN p.first_chunk_index AND p.last_chunk_index
+         WHERE r.book_id = ?1";
+    let sql = format!(
+        "WITH rows AS ({rows}) SELECT a_printed FROM rows UNION SELECT b_printed FROM rows
+         UNION SELECT said_by FROM rows WHERE said_by IS NOT NULL"
+    );
+    let mut statement = conn.prepare_cached(&sql)?;
+    let names = statement.query_map(params![book_id, key], |row| row.get(0))?;
+    Ok(names.collect::<Result<_, _>>()?)
+}
+
+/// Whether a passage was asked whose its names are: `true` with an answer,
+/// `false` when what came back could not be used.
+pub(super) fn names_state(conn: &Connection, book_id: &str, key: &str) -> AppResult<Option<bool>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT MAX(name) <> '' FROM book_passage_names
+             WHERE book_id = ?1 AND passage_key = ?2",
+        )?
+        .query_row(params![book_id, key], |row| row.get(0))?)
+}
+
+/// Whether a passage that is done has names nobody has asked about.
+pub(super) fn names_missing(conn: &Connection, book_id: &str, key: &str) -> AppResult<bool> {
+    Ok(passage_state(conn, book_id, key)? == Some(true)
+        && names_state(conn, book_id, key)?.is_none()
+        && !names_in_passage(conn, book_id, key)?.is_empty())
+}
+
+/// The chunks that print `name`, in reading order.
+pub(super) fn chunks_with(conn: &Connection, book_id: &str, name: &str) -> AppResult<Vec<i64>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT chunk_index, text FROM book_chunks
+         WHERE book_id = ?1 AND instr(text, ?2) > 0 ORDER BY chunk_index",
+    )?;
+    let mut rows = statement.query(params![book_id, name])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        if find_word(&row.get::<_, String>(1)?, name, usize::MAX) {
+            found.push(row.get(0)?);
+        }
+    }
+    Ok(found)
+}
+
+/// One row of `book_passage_names`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PassageName {
+    pub(crate) name: String,
+    /// Another name of the same person, or empty for the row of `name` itself.
+    pub(crate) other_name: String,
+    pub(crate) several: bool,
+    pub(crate) since_chunk: i64,
+}
+
+/// Save what a passage says of its names; without rows, that nothing usable
+/// came back. `false`, with nothing written, when the text it was read from is
+/// no longer the book's index.
+pub(super) fn save_passage_names(
+    conn: &mut Connection,
+    book_id: &str,
+    key: &str,
+    first_chunk_id: &str,
+    rows: &[PassageName],
+) -> AppResult<bool> {
+    let tx = conn.transaction()?;
+    if !is_current(&tx, book_id, first_chunk_id)? || passage_state(&tx, book_id, key)? != Some(true)
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "DELETE FROM book_passage_names WHERE book_id = ?1 AND passage_key = ?2",
+        params![book_id, key],
+    )?;
+    let nothing = PassageName {
+        name: String::new(),
+        other_name: String::new(),
+        several: false,
+        since_chunk: 0,
+    };
+    let unusable = rows.is_empty().then_some(&nothing);
+    for row in rows.iter().chain(unusable) {
+        tx.execute(
+            "INSERT INTO book_passage_names VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                book_id,
+                key,
+                row.name,
+                row.other_name,
+                row.several,
+                row.since_chunk
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
 }
 
 /// Where in the indexed text a quote stands.
@@ -589,69 +696,6 @@ pub(super) fn save_changes(
     }
     tx.commit()?;
     Ok(Some(true))
-}
-
-/// Save what was found out about two names. `false`, with nothing written,
-/// when the text it was read from is no longer the book's index, the book has
-/// not printed both names by then, or what is on file stands. It counts from
-/// the end of the chunk `known_after`, at or past the one it quotes. The
-/// verdict and its quote are only ever replaced together, so a join never
-/// counts from before the text that shows it. Only "unsure" gives way to
-/// another verdict; "same" moves only to an earlier proof.
-pub(crate) fn save_name_link(
-    conn: &mut Connection,
-    book_id: &str,
-    names: (&str, &str),
-    verdict: &str,
-    evidence: &Evidence,
-    known_after: &str,
-) -> AppResult<bool> {
-    let (name_a, name_b) = if names.0 <= names.1 {
-        names
-    } else {
-        (names.1, names.0)
-    };
-    let tx = conn.transaction()?;
-    let (Some(chunk), Some(known)) = (
-        current_chunk(&tx, book_id, &evidence.chunk_id)?,
-        current_chunk(&tx, book_id, known_after)?,
-    ) else {
-        return Ok(false);
-    };
-    let quote = chunk.quote(&evidence.bytes)?;
-    if known.chunk_index < chunk.chunk_index {
-        return Err(outside());
-    }
-    for name in [name_a, name_b] {
-        if !printed_by(&tx, book_id, name, &chunk, evidence.bytes.end)? {
-            return Ok(false);
-        }
-    }
-    let written = tx.execute(
-        "INSERT INTO book_name_links
-             (book_id, name_a, name_b, verdict, quote, section_index, chunk_index, char_end)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT(book_id, name_a, name_b) DO UPDATE SET
-             verdict = excluded.verdict, quote = excluded.quote,
-             section_index = excluded.section_index, chunk_index = excluded.chunk_index,
-             char_end = excluded.char_end
-         WHERE verdict = 'unsure'
-            OR (verdict = 'same' AND excluded.verdict = 'same'
-                AND (excluded.chunk_index, COALESCE(excluded.char_end, 0))
-                  < (chunk_index, COALESCE(char_end, 0)))",
-        params![
-            book_id,
-            name_a,
-            name_b,
-            verdict,
-            quote,
-            known.section_index,
-            known.chunk_index,
-            known.char_end
-        ],
-    )?;
-    tx.commit()?;
-    Ok(written == 1)
 }
 
 #[cfg(test)]

@@ -259,6 +259,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         106,
         include_str!("../migrations/106_search_service_keys.sql"),
     ),
+    (107, include_str!("../migrations/107_passage_names.sql")),
 ];
 
 fn register_sqlite_vec() {
@@ -2190,7 +2191,8 @@ mod tests {
         }
         conn.execute_batch(
             "INSERT INTO book_relation_passages VALUES ('b1','p',0,0,0,'done');
-             INSERT INTO book_name_links VALUES ('b1','a','b','same','q',0,0,NULL);",
+             INSERT INTO book_name_links VALUES ('b1','a','b','same','q',0,0,NULL);
+             INSERT INTO book_passage_names VALUES ('b1','p','a','',0,0);",
         )
         .unwrap();
         drop(conn);
@@ -2205,6 +2207,7 @@ mod tests {
             .unwrap();
         assert_eq!(count(&older, "book_relation_passages"), 0);
         assert_eq!(count(&older, "book_name_links"), 0);
+        assert_eq!(count(&older, "book_passage_names"), 0);
         older
             .execute("DELETE FROM book_index_state WHERE book_id = 'b1'", [])
             .unwrap();

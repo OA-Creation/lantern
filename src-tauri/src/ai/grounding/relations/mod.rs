@@ -6,5 +6,6 @@ pub(crate) mod changes;
 pub(crate) mod checks;
 pub(crate) mod collect;
 pub(crate) mod names;
+mod passage_names;
 pub(crate) mod store;
 pub(crate) mod view;
