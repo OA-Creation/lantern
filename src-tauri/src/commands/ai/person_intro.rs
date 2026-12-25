@@ -4,6 +4,7 @@
 //! is asked for again only once the reader has got to a new passage with that
 //! person in it.
 
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
@@ -13,7 +14,7 @@ use super::prompt::language_name;
 use super::stream::ensure_stream_credentials_ready;
 use super::ChatMessage;
 use crate::ai::grounding::answer_language::{
-    clearly_not_in, in_wanted_language, language_reminder, INTRODUCTION,
+    in_script_of, in_wanted_language, language_reminder, INTRODUCTION,
 };
 use crate::ai::grounding::paid;
 use crate::ai::grounding::relations::{collect, view};
@@ -267,9 +268,17 @@ where
     let mut intro =
         read_intro(&answer).ok_or_else(|| AppError::Ai("XRAY_PROTOCOL_INVALID".to_string()))?;
     let code = normalize_locale_code(&card.language);
-    let text = in_wanted_language(&INTRODUCTION, code, intro.text, || Ok(()), ask).await?;
+    // Nothing more is sent for a book deleted meanwhile.
+    let still_there = || {
+        let sql = "SELECT 1 FROM books WHERE id = ?1";
+        let found = db.reader().query_row(sql, [book_id], |_| Ok(()));
+        found
+            .optional()?
+            .ok_or_else(|| AppError::Other("BOOK_NOT_FOUND".to_string()))
+    };
+    let text = in_wanted_language(&INTRODUCTION, code, intro.text, still_there, ask).await?;
     intro.text = shortened(&text);
-    if !clearly_not_in(code, &intro.text) {
+    if in_script_of(code, &intro.text) {
         let answer = format!("{}\n{}", intro.kind, intro.text);
         keep(db, book_id, card, model, &answer)?;
     }

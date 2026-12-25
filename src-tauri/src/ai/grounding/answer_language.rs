@@ -57,7 +57,7 @@ fn characters_and_words(text: &str) -> (usize, usize) {
 /// Whether `text` is in the script of the language of `code`: Chinese,
 /// Japanese and Korean against everything else. Two languages of one script
 /// are not told apart; names in another script are allowed for.
-fn in_script_of(code: &str, text: &str) -> bool {
+pub(crate) fn in_script_of(code: &str, text: &str) -> bool {
     let (characters, words) = characters_and_words(text);
     match code {
         "zh" | "zh-Hant" | "ja" | "ko" => characters > 0 && characters >= words,
@@ -67,7 +67,7 @@ fn in_script_of(code: &str, text: &str) -> bool {
 
 /// Whether an answer is clearly in the wrong language. A few words prove
 /// nothing.
-pub(crate) fn clearly_not_in(code: &str, text: &str) -> bool {
+fn clearly_not_in(code: &str, text: &str) -> bool {
     let (characters, words) = characters_and_words(text);
     characters + words >= 5 && !in_script_of(code, text)
 }

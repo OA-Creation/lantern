@@ -370,7 +370,23 @@ async fn an_introduction_left_in_the_wrong_language_is_shown_and_not_kept() {
         assert!(ENGLISH.ends_with(&intro.unwrap().text) && asked == 2);
         assert!(!kept(&db, &card));
     }
+    // Too short to be judged worth a second request, but no final answer.
+    let short = written(&db, &card, &[Ok("unknown\nNot mentioned yet.")]).await;
+    assert_eq!(
+        (&*short.0.unwrap().text, short.1),
+        ("Not mentioned yet.", 1)
+    );
+    assert!(!kept(&db, &card));
     let stopped = [Ok(ENGLISH), Err("AI_REQUEST_CANCELLED")];
     assert!(written(&db, &card, &stopped).await.0.is_err());
     assert!(!kept(&db, &card));
+}
+
+#[tokio::test]
+async fn nothing_more_is_sent_for_a_book_gone_meanwhile() {
+    let (_dir, db) = library();
+    let card = chinese(&db);
+    let ask = |_| async { Ok((ENGLISH.to_string(), "m".to_string())) };
+    let gone = write(&db, "gone", &card, ask).await.unwrap_err();
+    assert!(gone.to_string().contains("BOOK_NOT_FOUND"));
 }
