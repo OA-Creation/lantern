@@ -38,10 +38,11 @@ impl Book {
                 self.said.push((at, row));
             };
             add("", sort);
-            let others = others
+            let named = |other: &&str| !["none", "several"].contains(other);
+            others
                 .split(" | ")
-                .filter(|o| !["none", "several"].contains(o));
-            others.for_each(|other| add(other, ""));
+                .filter(named)
+                .for_each(|other| add(other, ""));
         }
         self
     }
@@ -103,8 +104,17 @@ fn one_name_in_two_spellings_is_one() {
     assert_eq!(name.spellings.len(), 2);
     let all = (read.names.len(), read.groups.len(), read.ties.len());
     assert_eq!(all, (2, 2, 1));
-    // Without an answer, in print since the passage itself.
-    assert!(read.groups[0].since.values().all(|since| *since == 1));
+    // In print since the earliest, in whatever order the answers are on file.
+    let mut book = Book::default().page(
+        9,
+        &ties,
+        &["Mr. O’Hara = shared. none", "mr. O'Hara = given. none"],
+    );
+    book.said[1].1.since_chunk = 5;
+    for _ in 0..2 {
+        book.said.reverse();
+        assert_eq!(book.read().groups[1].since, HashMap::from([(1, 0)]));
+    }
 }
 
 #[test]

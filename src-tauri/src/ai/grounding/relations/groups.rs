@@ -1,12 +1,8 @@
 //! Which names of one passage are one person's.
 //!
-//! Each passage was asked, for every name its rows print, what sort of name it
-//! is and which others the page uses for the same person (`passage_names`).
-//! One answer can be wrong, so the book's other answers about the same names
-//! are heard first. Who is one person across passages comes after.
-//!
-//! Everything goes through names in the order of their text, so the same rows
-//! and answers give the same groups however they were stored.
+//! Each passage was asked that (`passage_names`). One answer can be wrong, so
+//! the book's other answers about the same names are heard first. All goes in
+//! the order of the names' text, never in the order things were stored.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -76,23 +72,19 @@ impl Known {
     /// Whether the titles say that these are a man and a woman, or mother and
     /// daughter: "Mrs. Bennet" and "Miss Bennet".
     pub(super) fn is_never(&self, other: &Known) -> bool {
-        let two = |a: &Known, b: &Known| {
-            let ((a, one), (b, other)) = (a.titled(), b.titled());
+        let two = |a: &str, b: &str| {
+            let [(a, one), (b, other)] =
+                [a, b].map(|name| name.split_once(' ').unwrap_or((name, "")));
             let is = |title: &str, titles: &str| titles.split(' ').any(|one| one == title);
             (is(a, HIS) && is(b, HERS)) || (a == "mrs" && b == "miss" && one == other)
         };
-        two(self, other) || two(other, self)
+        two(&self.text, &other.text) || two(&other.text, &self.text)
     }
 
     /// Mr. and Meyer Wolfshiem: a name passed on, and one that ends like it.
     fn shares_family_with(&self, other: &Known) -> bool {
         let one = self.sort.min(other.sort) == Sort::Shared && !other.is_cjk;
         one && self.text.rsplit(' ').next() == other.text.rsplit(' ').next()
-    }
-
-    /// The first word, which may be a title, and the others.
-    fn titled(&self) -> (&str, &str) {
-        self.text.split_once(' ').unwrap_or((&self.text, ""))
     }
 }
 
@@ -105,7 +97,6 @@ pub(super) struct Group {
     pub(super) since: HashMap<Name, i64>,
 }
 
-/// What a passage says of one of its names.
 #[derive(Default)]
 struct Answer {
     several: bool,
@@ -129,8 +120,8 @@ impl Page {
     }
 }
 
-/// How many passages say that two names are one person's, counted in halves
-/// (one for each side that says so), and how many tell them apart.
+/// How many passages say that two names are one person's, in halves (one for
+/// each side that says so), and how many tell them apart.
 #[derive(Default, Clone, Copy)]
 struct Votes {
     one: usize,
@@ -148,12 +139,8 @@ pub(super) struct Groups {
     spans: Vec<(i64, i64)>,
 }
 
-pub(super) fn pair<T: Ord>(a: T, b: T) -> (T, T) {
-    if a <= b {
-        (a, b)
-    } else {
-        (b, a)
-    }
+pub(super) fn pair<T: Ord + Copy>(a: T, b: T) -> (T, T) {
+    (a.min(b), a.max(b))
 }
 
 /// A name without its stops, capitals and typeset apostrophes.
@@ -242,9 +229,12 @@ impl Groups {
                 continue;
             };
             let answer = page.said.entry(name).or_default();
+            let about = self.find(&row.other_name).unwrap_or(name);
+            // The earliest of its spellings.
+            let since = page.since.entry(about).or_insert(row.since_chunk);
+            *since = row.since_chunk.min(*since);
             let Some(other) = self.find(&row.other_name) else {
                 answer.several |= row.several;
-                page.since.insert(name, row.since_chunk);
                 let sort = match row.sort.as_str() {
                     "full" => Sort::Full,
                     "given" => Sort::Given,
@@ -254,10 +244,7 @@ impl Groups {
                 sorts.entry(name).or_default().push(sort);
                 continue;
             };
-            page.since.entry(other).or_insert(row.since_chunk);
-            if other != name {
-                answer.others.insert(other);
-            }
+            answer.others.extend((other != name).then_some(other));
         }
         for (name, said) in sorts {
             let name = &mut self.names[name];
