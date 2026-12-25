@@ -407,7 +407,7 @@ fn whatever_the_book_nobody_is_two_who_are_never_one() {
         let mut pages: Vec<Vec<Names>> = Vec::new();
         for _ in 0..2 + below(5) {
             let mut left: Vec<Names> = people.to_vec();
-            let mut page = Vec::new();
+            let mut page: Vec<Names> = Vec::new();
             for _ in 0..1 + below(2) {
                 let mut one = left.swap_remove(below(left.len()));
                 let has = |name: &(&str, &str)| page.iter().flatten().any(|other| other == name);
