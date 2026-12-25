@@ -819,6 +819,7 @@ const BOOK_OWNED_TABLES: &[(&str, &str)] = &[
     ("book_relation_changes", "book_id"),
     ("book_name_links", "book_id"),
     ("book_relation_passages", "book_id"),
+    ("book_passage_names", "book_id"),
 ];
 
 /// Book-keyed tables `cascade_delete_book` clears by hand, because a plain

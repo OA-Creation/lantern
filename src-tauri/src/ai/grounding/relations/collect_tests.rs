@@ -209,7 +209,7 @@ async fn offline_the_run_stops_and_the_next_one_takes_up_the_rest() {
 
     run(&db, Run::WholeBook, &asked, |_| Ok(SISTERS.into())).await;
     assert_eq!(asked.take(), [1, 2, 3, 4, 5]);
-    assert!(!unread_before(&db.reader(), "b", ReadUpTo::WholeBook).unwrap());
+    assert_eq!(unasked(&db.reader(), "b").unwrap(), (0, 0));
 }
 
 #[tokio::test]
@@ -739,13 +739,17 @@ async fn a_chapter_refused_does_not_change_why_a_passage_is_missing() {
 #[tokio::test]
 async fn an_index_made_anew_is_not_hidden_by_a_refusal() {
     let mut wrong = Vec::new();
-    for step in ["passages", "changes"] {
+    for step in ["passages", "names", "changes"] {
         for refusal in ["first", "last"] {
             let (_dir, db) = library();
             let nth = AtomicUsize::new(0);
             let ask = |messages: Vec<ChatMessage>| {
-                let notes = messages[1].content.starts_with("Notes:");
-                let nth = if notes == (step == "changes") {
+                let (now, answer) = match messages[1].content.split_once(':') {
+                    Some(("Notes", _)) => ("changes", "1. same"),
+                    Some(("Passage", _)) => ("names", "1. none\n2. none"),
+                    _ => ("passages", SISTERS),
+                };
+                let nth = if now == step {
                     nth.fetch_add(1, Ordering::SeqCst)
                 } else {
                     usize::MAX
@@ -761,10 +765,9 @@ async fn an_index_made_anew_is_not_hidden_by_a_refusal() {
                         (0 | 1, _) => {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                             index(db, "second");
-                            Ok("1. same".to_string())
+                            Ok(answer.to_string())
                         }
-                        _ if notes => Ok("1. same".to_string()),
-                        _ => Ok(SISTERS.to_string()),
+                        _ => Ok(answer.to_string()),
                     }
                 }
             };

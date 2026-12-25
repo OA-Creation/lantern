@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, Runtime};
 
 use super::changes::follow_changes;
 use super::checks::{read_answer, PassageChunk, MAX_OUTPUT_TOKENS, PROMPT, PROMPT_VERSION};
-use super::names::{self, settle_names};
+use super::passage_names::{self, ask_names};
 use super::store::{self, find_word, Passage, PassageResult, ReadUpTo};
 use crate::ai::grounding::{paid, spoiler, summarize::SECTIONS_AHEAD};
 use crate::ai::router::{self, AiRequestPurpose, AiRetryMode, PromptCacheMode};
@@ -39,7 +39,7 @@ const STILL_WANTED_EVERY: Duration = Duration::from_millis(250);
 
 /// One passage as it is asked about.
 pub(super) struct Cut {
-    key: String,
+    pub(super) key: String,
     section_index: i64,
     pub(super) first_chunk_index: i64,
     first_char_end: Option<i64>,
@@ -51,19 +51,36 @@ pub(super) struct Cut {
 }
 
 impl Cut {
-    fn messages(&self) -> Vec<ChatMessage> {
+    #[cfg(test)]
+    pub(super) fn of(chunks: Vec<PassageChunk>) -> Self {
+        Self {
+            key: String::new(),
+            section_index: 0,
+            first_chunk_index: 0,
+            first_char_end: None,
+            tokens: 0,
+            chunks,
+            answered: None,
+        }
+    }
+
+    pub(super) fn text(&self) -> String {
         let text: Vec<_> = self
             .chunks
             .iter()
             .map(|chunk| chunk.text.as_str())
             .collect();
+        text.join("\n\n")
+    }
+
+    fn messages(&self) -> Vec<ChatMessage> {
         let message = |role: &str, content: String| ChatMessage {
             role: role.to_string(),
             content,
         };
         vec![
             message("system", PROMPT.to_string()),
-            message("user", text.join("\n\n")),
+            message("user", self.text()),
         ]
     }
 
@@ -142,11 +159,13 @@ pub(super) fn first_unasked(conn: &Connection, book_id: &str) -> AppResult<Optio
 }
 
 /// Whether passages the reader has got into are still to be asked about: the
-/// card says so rather than that there are no relationships.
+/// card says so rather than that there are no relationships. So are those whose
+/// names nobody has asked about: people may still turn out to be one.
 pub(crate) fn unread_before(conn: &Connection, book_id: &str, upto: ReadUpTo) -> AppResult<bool> {
     for cut in cut_book(conn, book_id)? {
         if upto.admits(cut.section_index, cut.first_chunk_index, cut.first_char_end)
-            && store::passage_state(conn, book_id, &cut.key)?.is_none()
+            && (store::passage_state(conn, book_id, &cut.key)?.is_none()
+                || passage_names::missing(conn, book_id, &cut)?)
         {
             return Ok(true);
         }
@@ -202,6 +221,26 @@ fn still_to_ask(conn: &Connection, book_id: &str, run: Run<'_>) -> AppResult<Vec
             cuts.push(cut);
         }
     }
+    in_order(conn, book_id, run, cuts)
+}
+
+/// The passages `run` is about that are done, in the order it asks.
+pub(super) fn passages_for(conn: &Connection, book_id: &str, run: Run<'_>) -> AppResult<Vec<Cut>> {
+    let mut done = Vec::new();
+    for cut in cut_book(conn, book_id)? {
+        if store::passage_state(conn, book_id, &cut.key)? == Some(true) {
+            done.push(cut);
+        }
+    }
+    in_order(conn, book_id, run, done)
+}
+
+fn in_order(
+    conn: &Connection,
+    book_id: &str,
+    run: Run<'_>,
+    mut cuts: Vec<Cut>,
+) -> AppResult<Vec<Cut>> {
     if let Run::Follow { names } = run {
         let at = spoiler::reading_section(conn, book_id)?;
         cuts.retain(|cut| cut.section_index <= at + SECTIONS_AHEAD);
@@ -424,7 +463,7 @@ pub(super) async fn sum_up(
     outcome
 }
 
-/// The passages, then the names, then what later chapters change.
+/// The passages, then whose names they print, then what later chapters change.
 async fn all_steps<F, Fut>(
     db: &Db,
     book_id: &str,
@@ -438,14 +477,9 @@ where
     Fut: Future<Output = AppResult<String>>,
 {
     let mut outcome = collect_with(db, book_id, run, parallel, &saved, &ask).await?;
-    if names::ASK && !outcome.stopped {
-        let names = settle_names(db, book_id, &ask)
-            .await
-            .unwrap_or_else(Outcome::broken);
-        if names.wrote {
-            saved();
-        }
-        outcome.add(names);
+    if !outcome.stopped {
+        let names = ask_names(db, book_id, run, parallel, &saved, &ask).await;
+        outcome.add(names.unwrap_or_else(Outcome::broken));
     }
     if !outcome.stopped {
         let changes = follow_changes(db, book_id, parallel, &saved, &ask).await;
