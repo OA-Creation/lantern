@@ -1,6 +1,7 @@
 //! Local, rebuildable grounding data for book chat.
 
 pub mod aliases;
+pub(crate) mod answer_language;
 pub mod chunk;
 pub mod context;
 pub mod extract;

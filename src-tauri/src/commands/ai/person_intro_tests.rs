@@ -296,3 +296,81 @@ fn somebody_new_is_not_told_of_as_whoever_had_a_name_like_theirs() {
     assert_eq!(henry.title, "Henry Wickham");
     assert!(!sent(&henry).contains("Mr. Denny is a friend"));
 }
+
+fn chinese(db: &Db) -> Gathered {
+    let conn = db.conn.lock().unwrap();
+    let set = "INSERT OR REPLACE INTO settings (key, value) VALUES ('language', 'zh-CN')";
+    conn.execute(set, []).unwrap();
+    drop(conn);
+    card(db, "Mr. Wickham", 1, "it rained")
+}
+
+/// `write` with these answers, and how many were asked for.
+async fn written(
+    db: &Db,
+    card: &Gathered,
+    answers: &[Result<&str, &str>],
+) -> (AppResult<PersonIntro>, usize) {
+    let asked = std::cell::Cell::new(0);
+    let intro = write(db, "b", card, |_| {
+        let answer = answers[asked.replace(asked.get() + 1)];
+        let answer = answer.map(|text| (text.to_string(), "m".to_string()));
+        async move { answer.map_err(|reason| AppError::Ai(reason.to_string())) }
+    })
+    .await;
+    (intro, asked.get())
+}
+
+const ENGLISH: &str = "person\nMr. Wickham is an officer who has just come to Meryton.";
+const CHINESE: &str = "Mr. Wickham 是刚到 Meryton 的军官。";
+
+#[test]
+fn the_wanted_language_is_the_last_thing_said() {
+    let (_dir, db) = library();
+    let english = card(&db, "Mr. Wickham", 1, "it rained");
+    assert!(sent(&english).ends_with("Write the introduction in English."));
+    let request = request_for(&chinese(&db));
+    let ending = "Write the introduction in Chinese (Simplified), 简体中文.";
+    assert!(request[1].content.ends_with(ending));
+    assert!(request[0].content.contains("only in Chinese (Simplified)"));
+}
+
+#[tokio::test]
+async fn an_introduction_in_the_wrong_language_is_translated_and_kept_so() {
+    let (_dir, db) = library();
+    let card = chinese(&db);
+    let (intro, asked) = written(&db, &card, &[Ok(ENGLISH), Ok(CHINESE)]).await;
+    let intro = intro.unwrap();
+    assert_eq!((&*intro.kind, &*intro.text, asked), ("person", CHINESE, 2));
+    assert_eq!(on_file(&db, "b", &card).unwrap(), Some(intro));
+}
+
+#[tokio::test]
+async fn an_introduction_in_the_right_language_is_asked_for_once() {
+    let (_dir, db) = library();
+    let english = card(&db, "Mr. Wickham", 1, "it rained");
+    let (intro, asked) = written(&db, &english, &[Ok(ENGLISH)]).await;
+    assert!(ENGLISH.ends_with(&intro.unwrap().text) && asked == 1);
+    assert!(kept(&db, &english));
+    let card = chinese(&db);
+    assert!(!kept(&db, &card));
+    let answer = format!("person\n{CHINESE}");
+    let (intro, asked) = written(&db, &card, &[Ok(&answer)]).await;
+    assert_eq!((&*intro.unwrap().text, asked), (CHINESE, 1));
+    assert!(kept(&db, &card));
+}
+
+#[tokio::test]
+async fn an_introduction_left_in_the_wrong_language_is_shown_and_not_kept() {
+    let (_dir, db) = library();
+    let card = chinese(&db);
+    let still = "Mr. Wickham is an officer.";
+    for second in [Ok(still), Ok(""), Err("AI_RATE_LIMITED")] {
+        let (intro, asked) = written(&db, &card, &[Ok(ENGLISH), second]).await;
+        assert!(ENGLISH.ends_with(&intro.unwrap().text) && asked == 2);
+        assert!(!kept(&db, &card));
+    }
+    let stopped = [Ok(ENGLISH), Err("AI_REQUEST_CANCELLED")];
+    assert!(written(&db, &card, &stopped).await.0.is_err());
+    assert!(!kept(&db, &card));
+}
