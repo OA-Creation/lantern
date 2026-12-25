@@ -1627,6 +1627,16 @@ mod flow {
         assert!(summarize::unfinished(&db.reader(), "flow-book").unwrap());
         assert_eq!(run(summarize::Run::Fill).await, 0, "nothing is paid for twice");
         assert!(!summarize::unfinished(&db.reader(), "flow-book").unwrap());
+
+        // A new version words its requests differently, so no answer on file
+        // matches any more: a book whose summaries are written asks nothing.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM ai_result_cache", [])
+            .unwrap();
+        assert_eq!(run(follow()).await, 0, "written summaries stand");
+        assert_eq!(run(summarize::Run::Fill).await, 0, "written summaries stand");
     }
 
     #[tokio::test]
