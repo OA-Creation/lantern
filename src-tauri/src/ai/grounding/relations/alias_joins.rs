@@ -18,6 +18,13 @@ use crate::error::AppResult;
 
 type Folded = Vec<char>;
 
+/// One row of the table.
+struct Saved {
+    alias: Folded,
+    canonical: Folded,
+    taught: bool,
+}
+
 /// Pass the rows as read: only names they print are joined. `knows_all` is
 /// for a reader who may see the whole book.
 pub(super) fn by_alias(
@@ -33,15 +40,28 @@ pub(super) fn by_alias(
         "SELECT alias, canonical, source = 'user' FROM book_person_aliases
          WHERE book_id = ?1 AND kind = 'name'",
     )?;
-    let mut saved = statement.query(params![book_id])?;
-    while let Some(row) = saved.next()? {
+    let saved = statement.query_map(params![book_id], |row| {
         let (alias, canonical): (String, String) = (row.get(0)?, row.get(1)?);
-        let [alias, canonical] = [&alias, &canonical].map(|name| foldable_name_text(name));
-        heads.insert(canonical.clone());
+        Ok(Saved {
+            alias: foldable_name_text(&alias),
+            canonical: foldable_name_text(&canonical),
+            taught: row.get(2)?,
+        })
+    })?;
+    let saved: Vec<Saved> = saved.collect::<Result<_, _>>()?;
+    let printed: BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|row| [row.a_printed.as_str(), row.b_printed.as_str()])
+        .collect();
+    for row in &saved {
+        let (alias, canonical) = (row.alias.clone(), row.canonical.clone());
+        if !is_only_found(row, &saved) {
+            heads.insert(canonical.clone());
+        }
         // Another spelling of the same name says nothing of whom it means.
         if alias != canonical {
             let whom = meant.entry(alias).or_default();
-            *whom.entry(canonical).or_default() |= row.get::<_, bool>(2)?;
+            *whom.entry(canonical).or_default() |= row.taught;
         }
     }
     // A name that heads a group of its own is somebody already: "Catherine"
@@ -71,10 +91,6 @@ pub(super) fn by_alias(
             }
         }
     }
-    let printed: BTreeSet<&str> = rows
-        .iter()
-        .flat_map(|row| [row.a_printed.as_str(), row.b_printed.as_str()])
-        .collect();
     let mut links = Vec::new();
     for names in people.values() {
         let theirs: Vec<(&str, bool)> = printed
@@ -94,4 +110,32 @@ pub(super) fn by_alias(
         }
     }
     Ok(links)
+}
+
+/// Whether a row says no more than that a name of somebody else's group holds
+/// the alias. Under "Bennet" the index finds every longer name in the text
+/// (`aliases::name_runs_for_alias`), and that makes Elizabeth Bennet no other
+/// person than Elizabeth, whom the table knows by both names. But a Catherine
+/// Linton found under "Catherine" is another than the Catherine who goes by
+/// that name as well.
+fn is_only_found(row: &Saved, saved: &[Saved]) -> bool {
+    let words = |name: &Folded| -> BTreeSet<String> {
+        let name: String = name.iter().collect();
+        name.split(' ').map(str::to_string).collect()
+    };
+    let goes_by = |head: &Folded, name: &Folded| {
+        head == name
+            || saved
+                .iter()
+                .any(|other| other.canonical == *head && other.alias == *name)
+    };
+    let mut others = saved
+        .iter()
+        .filter(|other| other.alias == row.canonical && other.canonical != row.canonical)
+        .peekable();
+    !row.taught
+        && row.alias != row.canonical
+        && words(&row.canonical).is_superset(&words(&row.alias))
+        && others.peek().is_some()
+        && others.all(|other| !goes_by(&other.canonical, &row.alias))
 }

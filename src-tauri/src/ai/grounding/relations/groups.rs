@@ -209,6 +209,7 @@ impl Groups {
         };
         let pages = groups.pages(rows, said);
         let votes = count(&pages);
+        groups.guess_sorts(&pages, &votes);
         let told = votes.iter();
         let told = told.filter(|(_, votes)| votes.two > 0 && !votes.say_one());
         groups.apart = told.map(|(names, _)| *names).collect();
@@ -287,6 +288,67 @@ impl Groups {
             }
         }
         pages
+    }
+
+    /// Names that were never asked about: a passage only gives them as another
+    /// name of somebody, or has them from an earlier page. Not known to be
+    /// anybody's own, they would count as passed on, so the names that were
+    /// asked about say what they can: no more than `Given`, and only if all who
+    /// have the name can be one. "Kim" of Kim Dokja and of Namjoon is passed on.
+    fn guess_sorts(&mut self, pages: &BTreeMap<i64, Page>, votes: &BTreeMap<(Name, Name), Votes>) {
+        let names = &self.names;
+        let is_own = |name: Name| names[name].votes > 0 && names[name].sort > Sort::Shared;
+        let gives = |other: Name, name: Name| {
+            let (other, name) = (&names[other], &names[name]);
+            match other.sort {
+                // Charlotte, by Charlotte Lucas. "Captain John Hale" says
+                // nothing of "Captain".
+                Sort::Full if !name.is_cjk && !name.text.contains(' ') => other
+                    .text
+                    .split_once(' ')
+                    .is_some_and(|(first, rest)| first == name.text && !rest.contains(' ')),
+                // 陳玄奘, by 玄奘.
+                Sort::Given if name.is_cjk => {
+                    name.is_form_of(other) && name.holds(other) && !other.holds(name)
+                }
+                _ => false,
+            }
+        };
+        let mut told: BTreeMap<Name, BTreeSet<Name>> = BTreeMap::new();
+        for page in pages.values() {
+            for (name, answer) in &page.said {
+                for other in &answer.others {
+                    told.entry(*other).or_default().insert(*name);
+                }
+            }
+        }
+        let is_one = |a: Name, b: Name| {
+            names[a].is_form_of(&names[b])
+                || votes.get(&pair(a, b)).is_some_and(|votes| votes.say_one())
+        };
+        let is_given = |name: &Name| {
+            let by: Vec<Name> = (0..names.len())
+                .filter(|other| is_own(*other) && gives(*other, *name))
+                .collect();
+            if names[*name].votes > 0 || by.is_empty() {
+                return false;
+            }
+            // All who are said to have it, or whose longer name holds it.
+            let holding = (0..names.len()).filter(|other| names[*other].holds(&names[*name]));
+            let told = told.get(name).into_iter().flatten().copied();
+            let mut theirs = told.chain(holding).filter(|other| other != name);
+            theirs.all(|other| {
+                let is_kin = |by: &Name| names[other].shares_family_with(&names[*by]);
+                match is_own(other) {
+                    true => by.iter().all(|by| *by == other || is_one(*by, other)),
+                    false => by.iter().any(|by| is_one(*by, other) || is_kin(by)),
+                }
+            })
+        };
+        let given: Vec<Name> = (0..names.len()).filter(is_given).collect();
+        for name in given {
+            self.names[name].sort = Sort::Given;
+        }
     }
 
     /// Put the names of a passage together, person by person.

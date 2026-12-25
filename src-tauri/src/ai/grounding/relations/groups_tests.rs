@@ -212,3 +212,28 @@ fn a_group_knows_its_passage_and_what_is_left_open_there() {
     // Without an answer, since the passage itself.
     assert_eq!((since(4), since(9)), (4, 0));
 }
+
+/// How the names of a book are sorted; the answers of `page` count.
+fn sort_in(book: &Book, name: &str) -> Sort {
+    let read = book.read();
+    read.names[read.find(name).unwrap()].sort
+}
+
+#[test]
+fn a_name_never_asked_about_is_given_by_the_names_that_were() {
+    let sort = |asked: &str, name| {
+        let line = format!("{asked}. {name}");
+        sort_in(&Book::default().page(1, &[(name, "Ann")], &[&line]), name)
+    };
+    assert_eq!(sort("Charlotte Lucas = full", "Charlotte"), Sort::Given);
+    assert_eq!(sort("玄奘 = given", "陳玄奘"), Sort::Given);
+    // Nothing of a title before a full name, of a family name, or by a name
+    // that is itself passed on.
+    assert_eq!(sort("Consul Silas Hale = full", "Consul"), Sort::Shared);
+    assert_eq!(sort("Charlotte Lucas = full", "Lucas"), Sort::Shared);
+    assert_eq!(sort("Moor = shared", "Mr. Moor"), Sort::Shared);
+    // What was asked stands.
+    let asked = ["Charlotte Lucas = full. none", "Charlotte = shared. none"];
+    let book = Book::default().page(1, &[("Charlotte", "Ann")], &asked);
+    assert_eq!(sort_in(&book, "Charlotte"), Sort::Shared);
+}

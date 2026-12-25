@@ -544,6 +544,59 @@ fn a_name_that_heads_a_group_of_its_own_is_not_the_longer_one_too() {
 }
 
 #[test]
+fn a_longer_name_found_in_the_text_keeps_the_short_one_open() {
+    let (_dir, db) = library();
+    for (id, name) in [("r1", "Kitty"), ("r2", "Catherine")] {
+        relate(&db, id, 1, "stated", (name, "friend", "Jane", "friend"));
+    }
+    alias(&db, "auto", "Catherine", "Kitty");
+    // She may be another, even if the book has her full name only once.
+    alias(&db, "auto", "Kitty Smith", "Kitty");
+    assert_eq!(names_of(&whole(&db), "Kitty"), ["Kitty"]);
+}
+
+#[test]
+fn a_mother_and_daughter_of_one_name_stay_two_whatever_else_is_found() {
+    let mother = ["Catherine", "Catherine Earnshaw"];
+    for own in mother {
+        let (_dir, db) = library();
+        for (id, name) in [("r1", own), ("r2", "Catherine"), ("r3", "Catherine Linton")] {
+            relate(&db, id, 1, "stated", (name, "friend", "Nelly", "friend"));
+        }
+        for name in ["Catherine", "Mrs. Linton", "Catherine Linton"] {
+            alias(&db, "auto", own, name);
+        }
+        alias(&db, "auto", "Catherine Linton", "Catherine");
+        alias(&db, "auto", "June Catherine", "Catherine");
+        for found in [whole(&db), after(&db, 1)] {
+            assert_eq!(names_of(&found, "Catherine Linton"), ["Catherine Linton"]);
+        }
+    }
+}
+
+#[test]
+fn a_family_name_found_in_several_does_not_keep_a_full_name_apart() {
+    let (_dir, db) = library();
+    for (id, name) in [
+        ("r1", "Elizabeth"),
+        ("r2", "Elizabeth Bennet"),
+        ("r3", "Bennet"),
+        ("r4", "Jane Bennet"),
+    ] {
+        relate(&db, id, 1, "stated", (name, "friend", "Darcy", "friend"));
+    }
+    alias(&db, "auto", "Elizabeth", "Elizabeth Bennet");
+    alias(&db, "auto", "Elizabeth Bennet", "Bennet");
+    alias(&db, "auto", "Jane Bennet", "Bennet");
+    for found in [whole(&db), after(&db, 1)] {
+        let hers = names_of(&found, "Elizabeth");
+        assert_eq!(hers, ["Elizabeth", "Elizabeth Bennet"]);
+        assert_eq!(names_of(&found, "Bennet"), ["Bennet"]);
+        assert_eq!(names_of(&found, "Jane Bennet"), ["Jane Bennet"]);
+    }
+}
+
+#[test]
 fn two_spellings_of_one_name_in_the_table_are_one_person() {
     let (_dir, db) = library();
     for (id, name) in [("r1", "O'Brien"), ("r2", "O\u{2019}Brien")] {

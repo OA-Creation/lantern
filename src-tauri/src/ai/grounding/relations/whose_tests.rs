@@ -779,3 +779,57 @@ fn a_full_name_is_the_mr_who_has_the_same_sister_cousin_and_enemy() {
     rows.push(("Henry Darcy", "friend", "Ann"));
     assert!(!one(&rows));
 }
+
+#[test]
+fn the_first_word_of_a_full_name_is_not_given_if_another_has_it_too() {
+    // A family name that stands first, and a title.
+    let pages = [
+        ("Kim Dokja", "Kim", "Namjoon"),
+        ("King Lear", "King", "Duncan"),
+    ];
+    for (full, word, other) in pages {
+        let one = format!("{full} = full. {word}");
+        for sort in ["given", "full"] {
+            let two = format!("{other} = {sort}. {word}");
+            let book = Book::default().page(1, &[(full, "Ann")], &[&one]);
+            let whose = book.page(2, &[(other, "Bob")], &[&two]).whose();
+            assert_ne!(who(&whose, 1, full), who(&whose, 2, other), "{full}");
+        }
+    }
+}
+
+#[test]
+fn two_of_one_given_name_are_not_one_by_it() {
+    let lucas = ["Charlotte Lucas = full. Charlotte"];
+    let book = Book::default().page(1, &[("Charlotte Lucas", "Ann")], &lucas);
+    let moor = ["Mrs. Moor = shared. Charlotte"];
+    let whose = book.page(2, &[("Mrs. Moor", "Bob")], &moor).whose();
+    let mrs_moor = who(&whose, 2, "Mrs. Moor");
+    assert_ne!(who(&whose, 1, "Charlotte Lucas"), mrs_moor);
+
+    // "Kim", by Kim Namjoon, is no way from him to Kim Dokja.
+    let dokja = ["Dokja = given. Kim Dokja | Mr. Kim"];
+    let book = Book::default().page(1, &[("Dokja", "Ann")], &dokja);
+    let namjoon = ["Kim Namjoon = full. Mr. Kim | Kim"];
+    let whose = book.page(2, &[("Kim Namjoon", "Bob")], &namjoon).whose();
+    assert_ne!(who(&whose, 1, "Dokja"), who(&whose, 2, "Kim Namjoon"));
+}
+
+#[test]
+fn one_wrong_answer_about_the_father_does_not_make_him_the_son() {
+    let of_john = ["Moor = shared. John", "John = given. Moor"];
+    let of_george = [
+        "George = given. Mr. Moor | Moor",
+        "Mr. Moor = shared. George | Moor",
+        "Moor = shared. George | Mr. Moor",
+    ];
+    let wrong = ["Mr. Moor = shared. Moor | John"];
+    let ties = ["George", "Mr. Moor", "Moor"].map(|name| (name, "Kate"));
+    let book = Book::default()
+        .page(1, &[("Mr. Moor", "Ann")], &wrong)
+        .page(2, &[("Moor", "Ann"), ("John", "Ann")], &of_john);
+    for book in [book.clone(), book.page(3, &ties, &of_george)] {
+        let whose = book.whose();
+        assert_ne!(who(&whose, 1, "Mr. Moor"), who(&whose, 2, "John"));
+    }
+}
