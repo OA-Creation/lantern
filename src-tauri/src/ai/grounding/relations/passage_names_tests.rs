@@ -191,6 +191,12 @@ fn the_sort_of_a_name_is_read_and_never_costs_the_names() {
         ("several.", "", "several"),
         ("Jay", "", "Jay"),
         ("family. Jay", "", "Jay"),
+        // Nor is this one, but it is an answer.
+        ("family.", "", "several"),
+        ("both.", "", "several"),
+        ("multiple. Jay", "", "several"),
+        ("given/shared. Jay", "", "several"),
+        ("given or shared. none", "", "several"),
         // People called so.
         ("Given | Dolly", "", "Given+Dolly"),
         ("given. Given | Full", "given", "Given+Full"),
