@@ -141,7 +141,8 @@ fn read_answer(answer: &str, names: &[String], cut: &Cut) -> Option<Vec<Said>> {
                 others.push(word.to_string());
             }
         }
-        if several {
+        // "none (Lizzy, Eliza and Jane are others)" names nobody.
+        if several || words.first().is_some_and(|word| is_one_of(word, &NONE)) {
             others.clear();
         }
         let itself = again == Some("") || words.contains(&name.as_str());

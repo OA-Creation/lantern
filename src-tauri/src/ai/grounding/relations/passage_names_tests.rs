@@ -140,6 +140,9 @@ fn an_answer_is_read_however_its_lines_are_dressed() {
         read("1. none (only Darcy)\n2. none\n3. 無天").unwrap()[2],
         "無天"
     );
+    let others =
+        "1. none (Lizzy, Miss Bingley, and Eliza are others)\n2. none: Darcy, Eliza\n3. none";
+    assert_eq!(read(others).unwrap(), [""; 3]);
     let vague = [
         "1. I'm not sure\n2. Lizzy: unknown\n3. 不确定",
         "1. Unknown\n2. bowed\n3. 不確定",
