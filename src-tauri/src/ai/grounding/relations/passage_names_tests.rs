@@ -143,6 +143,9 @@ fn an_answer_is_read_however_its_lines_are_dressed() {
     let others =
         "1. none (Lizzy, Miss Bingley, and Eliza are others)\n2. none: Darcy, Eliza\n3. none";
     assert_eq!(read(others).unwrap(), [""; 3]);
+    // In doubt after all: "no other names" would tell two people apart.
+    let doubt = "1. none; not sure whether Eliza is his\n2. none\n3. none";
+    assert_eq!(read(doubt).unwrap(), ["several", "", ""]);
     let vague = [
         "1. I'm not sure\n2. Lizzy: unknown\n3. 不确定",
         "1. Unknown\n2. bowed\n3. 不確定",
