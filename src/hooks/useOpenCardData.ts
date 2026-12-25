@@ -82,17 +82,22 @@ export function useVocabPassRates(enabled: boolean): AsyncSlice<VocabPassRates> 
 const SECTIONS_RETRY_MS = 5000;
 
 /**
- * Read again when the whole-book row changes (`computedAt`), and every few
- * seconds while there are none for a counted book: the start-up backfill
+ * Read at once, beside the whole-book row, so the chapters are there when the
+ * card first draws; learning that row's `computedAt` (`undefined` until it has
+ * been read) is not a reason to read again. A later change of it is, and so is
+ * a counted book with no chapters, every few seconds: the start-up backfill
  * announces nothing, and the card promises they turn up on their own.
  */
 export function useBookDifficultySections(
   bookId: string,
-  computedAt: string | null,
+  computedAt: string | null | undefined,
   expected: boolean,
 ): AsyncSlice<BookDifficultySection[]> {
   const [attempt, setAttempt] = useState(0);
-  const sections = useAsync(`${bookId}|${computedAt ?? ""}|${attempt}`, () => getBookDifficultySections(bookId));
+  const [firstComputedAt, setFirstComputedAt] = useState(computedAt);
+  if (firstComputedAt === undefined && computedAt !== undefined) setFirstComputedAt(computedAt);
+  const recount = firstComputedAt === undefined || computedAt === firstComputedAt ? "" : computedAt ?? "";
+  const sections = useAsync(`${bookId}|${recount}|${attempt}`, () => getBookDifficultySections(bookId));
   const waiting = expected && !sections.loading && sections.value?.length === 0;
   useEffect(() => {
     if (!waiting) return;

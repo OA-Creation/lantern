@@ -107,7 +107,7 @@ export default function BookOpenCard({ book, onClose, onContinue, onHideForever 
   const passRates = useVocabPassRates(true);
   const sections = useBookDifficultySections(
     book.id,
-    difficulty?.computedAt ?? null,
+    difficultyLoading ? undefined : difficulty?.computedAt ?? null,
     difficulty?.status === "done" && book.format !== "pdf",
   );
   const pace = useReadingPace(book.id);

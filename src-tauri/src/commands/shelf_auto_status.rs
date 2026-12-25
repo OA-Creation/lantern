@@ -823,13 +823,22 @@ fn mark_seen(db: &Db, book_id: &str) -> AppResult<bool> {
     })
 }
 
+/// The reader opened a book. One command for everything the backend does about
+/// it, so that opening stays within its budget (`scripts/perf/budgets.mjs`).
+/// `prepare_questions`: this platform keeps the index 问整本书 answers from.
 #[tauri::command(async)]
 pub fn mark_shelf_auto_status_seen(
     book_id: String,
+    prepare_questions: bool,
     app: AppHandle,
     db: State<'_, Db>,
+    secrets: State<'_, Secrets>,
 ) -> AppResult<()> {
     crate::sync::validation::validate_entity_id(&book_id)?;
+    // First: a ledger that cannot be written must not hold it back.
+    if prepare_questions {
+        crate::commands::ai::start_preparing(&db, &secrets, Some(book_id.clone()));
+    }
     if mark_seen(&db, &book_id)? {
         emit(&app, &book_id);
     }
