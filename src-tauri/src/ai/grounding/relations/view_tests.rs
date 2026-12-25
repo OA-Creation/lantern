@@ -235,6 +235,12 @@ fn a_name_its_passage_leaves_open_makes_no_certain_tie() {
         ("George Moor", "friend", "Watt", "inferred"),
     ];
     assert_eq!(shown(&after(&db, 4)), wanted);
+    // Nor is it certain that somebody says it of him.
+    let conn = db.conn.lock().unwrap();
+    let sql = "UPDATE book_relations SET basis = 'said', said_by = 'Watt' WHERE id = 'r2'";
+    conn.execute(sql, []).unwrap();
+    drop(conn);
+    assert_eq!(shown(&after(&db, 4)), wanted);
     // Of two Georges it is neither.
     link(&db, 5, "George", "George Rouncewell");
     let found = after(&db, 5);

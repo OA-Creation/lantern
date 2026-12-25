@@ -4,8 +4,8 @@
 import type { TFunction } from "i18next";
 
 import type { CitedSource } from "../../hooks/useAiChat.ts";
-import { otherEnd, wordSeenFrom, type GraphRelation, type RelationKind } from "../people-graph/ego-layout.ts";
-import { toGraph, type SavedPeopleRelations, type SavedPerson, type SavedRelation } from "../people-graph/saved-relations.ts";
+import { otherEnd, wordSeenFrom, type GraphRelation } from "../people-graph/ego-layout.ts";
+import { byPlace, standing, toGraph, type SavedPeopleRelations, type SavedPerson, type SavedRelation } from "../people-graph/saved-relations.ts";
 
 export interface Tie {
   saved: SavedRelation;
@@ -19,18 +19,10 @@ export interface RelationRow {
   ties: Tie[];
 }
 
-const KINDS: readonly RelationKind[] = ["stated", "said", "inferred"];
-/** How well founded a tie is, best first. One that is over comes after the rest. */
-const weakness = ({ shown, saved }: Tie) => KINDS.indexOf(shown.kind) + (saved.change ? KINDS.length : 0);
-
-const byPlace = ({ saved: left }: Tie, { saved: right }: Tie) =>
-  left.chunkIndex - right.chunkIndex || (left.charStart ?? 0) - (right.charStart ?? 0);
-
 /**
- * One row for each person the picked one is tied to. The same tie found many
- * times is shown once, by its best-founded and earliest quote. What the story
- * states comes before what somebody says or what it only implies; of two
- * equally founded ties the one that came up later is the current one.
+ * One row for each person the picked one is tied to, with their ties in the
+ * order of the graph, so that both show the same one. The same tie found many
+ * times is shown once.
  */
 export function relationRows(t: TFunction, known: SavedPeopleRelations): RelationRow[] {
   const { picked } = known;
@@ -49,15 +41,14 @@ export function relationRows(t: TFunction, known: SavedPeopleRelations): Relatio
     const person = known.people.find((each) => each.id === id);
     if (!person) continue;
     const ties = new Map<string, Tie>();
-    for (const tie of found.sort((l, r) => weakness(l) - weakness(r) || byPlace(l, r))) {
+    for (const tie of found) {
       const word = wordSeenFrom(tie.shown, picked);
       if (!ties.has(word)) ties.set(word, tie);
     }
-    const ordered = [...ties.values()].sort((l, r) => weakness(l) - weakness(r) || byPlace(r, l));
-    rows.push({ person, ties: ordered, found: found.length });
+    rows.push({ person, ties: [...ties.values()], found: found.length });
   }
-  rows.sort((l, r) => (
-    weakness(l.ties[0]) - weakness(r.ties[0]) || r.found - l.found || byPlace(l.ties[0], r.ties[0])
+  rows.sort(({ ties: [{ saved: l }], found: left }, { ties: [{ saved: r }], found: right }) => (
+    standing(l) - standing(r) || right - left || byPlace(l, r)
   ));
   return rows.map(({ person, ties }) => ({ person, ties }));
 }

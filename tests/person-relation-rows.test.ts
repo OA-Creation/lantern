@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { keepRowOrder, relationRows, rowsHeight, tieSource } from "../src/components/person-card/relation-rows.ts";
-import type { SavedPeopleRelations, SavedRelation } from "../src/components/people-graph/saved-relations.ts";
+import { toGraph, type SavedPeopleRelations, type SavedRelation } from "../src/components/people-graph/saved-relations.ts";
 import en from "../src/i18n/en.json" with { type: "json" };
 
 const t = ((key: string, values?: { word?: string }) =>
@@ -27,6 +27,30 @@ test("one row for each person, what the story states before what is said or only
     tie("stated", "Denny", "friend", "Wickham", 4),
     tie("others", "Darcy", "sibling", "Georgiana", 5),
   ])), ["Denny: stated", "Darcy: grew up,said", "Elizabeth: seems"]);
+});
+
+test("the card's closed row and the graph's line show the same tie", () => {
+  const godson = tie("godson", "Darcy", "relative", "Wickham", 121, { kind: "inferred" });
+  const living = tie("living", "Darcy", "master", "Wickham", 123, { kind: "inferred", charStart: 1 });
+  const enemy = tie("enemy", "Darcy", "enemy", "Wickham", 123, { kind: "inferred", charStart: 2 });
+  const all: Array<[string, SavedRelation[]]> = [
+    // All equal: the one that came up last.
+    ["enemy", [godson, living, enemy]],
+    // One of them by a plainer quote.
+    ["enemy", [godson, living, { ...enemy, kind: "said", chunkIndex: 137 }]],
+    ["godson", [{ ...godson, kind: "stated" }, living, enemy]],
+    // In doubt is still before over.
+    ["godson", [{ ...godson, change: { status: "doubted", quote: "q", speaker: null } }, { ...living, kind: "stated", ...change("ended") }]],
+    // Told again later, a tie does not move up.
+    ["living", [godson, living, { ...godson, id: "again", tieWord: "godfather", chunkIndex: 130 }]],
+  ];
+  for (const [first, relations] of all) {
+    for (const order of [relations, [...relations].reverse()]) {
+      const saved = known("Darcy", order);
+      assert.equal(toGraph(t, saved).relations[0].id, first);
+      assert.equal(relationRows(t, saved)[0].ties[0].saved.id, first);
+    }
+  }
 });
 
 test("the same tie found twice is shown once, by its best-founded and earliest line", () => {

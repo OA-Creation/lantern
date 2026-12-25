@@ -128,7 +128,7 @@ pub(crate) fn people_relations(
     for row in &mut rows {
         // Its passage left open whose name that is.
         let is_open = |name| matches!(whose.at(row.chunk_index, name), Some((_, true)));
-        if row.basis == "stated" && (is_open(&row.a_printed) || is_open(&row.b_printed)) {
+        if is_open(&row.a_printed) || is_open(&row.b_printed) {
             row.basis = "inferred".to_string();
         }
     }
