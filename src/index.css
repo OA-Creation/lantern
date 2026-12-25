@@ -734,6 +734,31 @@
     }
   }
 
+  /* A menu cut short to leave the selection in view (`data-cut`). What scrolls
+     fades out at the foot, or a cut between two lines looks like the end; the
+     padding lets the real last line clear the fade. With a few buttons under
+     the entry (`data-pinned`) the entry scrolls and they stay. Otherwise, or
+     when the card is too low for both, everything scrolls together. */
+  [data-cut="tall"] > .menu-body[data-pinned] {
+    display: flex;
+    flex-direction: column;
+  }
+  [data-cut="tall"] > .menu-body[data-pinned] > * {
+    flex-shrink: 0;
+  }
+  [data-cut="tall"] > .menu-body[data-pinned] > :first-child {
+    flex-shrink: 1;
+    min-height: 0;
+  }
+  [data-cut="tall"] > .menu-body[data-pinned] > :first-child,
+  [data-cut="tall"] > .menu-body:not([data-pinned]),
+  [data-cut="low"] > .menu-body {
+    overflow-y: auto;
+    padding-bottom: 20px;
+    -webkit-mask-image: linear-gradient(to top, transparent 0, #000 28px);
+    mask-image: linear-gradient(to top, transparent 0, #000 28px);
+  }
+
   /* Edge fades: what sits behind something pinned to a screen edge (the
      compact title under the status bar, the tab bar, an input at the foot of a
      sheet) instead of a bar with a hard rim. Two layers: the page colour fading

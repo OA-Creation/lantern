@@ -633,6 +633,11 @@ function ReaderSession({ bookId }: { bookId?: string }) {
   // writes); this one gates the foliate open, which must happen either way.
   const [settingsSettledBookId, setSettingsSettledBookId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ReaderInteraction | null>(null);
+  // The word menu takes the raised chrome's place. The native bars draw above
+  // the page, so a card reaching under them would lose its buttons.
+  useEffect(() => {
+    if (contextMenu) setChromeOpen(false);
+  }, [contextMenu, setChromeOpen]);
   const [selectedNoteAnchor, setSelectedNoteAnchor] = useState<ReaderNoteAnchor | null>(null);
   const passiveVocabToggleRevisionRef = useRef(0);
   const [readerToast, setReaderToast] = useState<string | null>(null);
