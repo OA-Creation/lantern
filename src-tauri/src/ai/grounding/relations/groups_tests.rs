@@ -197,3 +197,18 @@ fn an_answer_makes_no_one_of_a_man_and_a_woman_or_of_two_who_are_tied() {
     ];
     assert_eq!(one_page(&ties, &said), "Henry+Mr. Dashwood");
 }
+
+#[test]
+fn a_group_knows_its_passage_and_what_is_left_open_there() {
+    let spans = vec![(5, 9), (0, 4)];
+    let book = Book::default().page(9, &[], &["Mr. Darcy = shared. several"]);
+    let rows: Vec<_> = [2, 7].map(|at| row("Mr. Darcy", "Jane", at)).into();
+    let read = Groups::new(&rows, spans, &book.said);
+    let darcy = read.find("Mr. Darcy").unwrap();
+    let pages = [0, 4, 5, 9, 12].map(|at| read.page_of(at));
+    assert_eq!(pages, [4, 4, 9, 9, 12]);
+    assert_eq!(read.several, BTreeSet::from([(9, darcy)]));
+    let since = |page| read.groups[read.at[&(page, darcy)]].since[&darcy];
+    // Without an answer, since the passage itself.
+    assert_eq!((since(4), since(9)), (4, 0));
+}

@@ -128,6 +128,12 @@ struct Votes {
     two: usize,
 }
 
+impl Votes {
+    fn say_one(self) -> bool {
+        self.one > self.two * 2
+    }
+}
+
 pub(super) struct Groups {
     pub(super) names: Vec<Known>,
     /// In reading order.
@@ -141,6 +147,8 @@ pub(super) struct Groups {
     /// Groups with only names that are passed on, whose passage says who it is
     /// there, and was outvoted by the book.
     pub(super) overruled: BTreeSet<usize>,
+    /// Names that the book, asked about both, tells apart.
+    pub(super) apart: BTreeSet<(Name, Name)>,
     spans: Vec<(i64, i64)>,
 }
 
@@ -186,10 +194,14 @@ impl Groups {
             ties: BTreeSet::new(),
             several: BTreeSet::new(),
             overruled: BTreeSet::new(),
+            apart: BTreeSet::new(),
             spans,
         };
         let pages = groups.pages(rows, said);
         let votes = count(&pages);
+        let told = votes.iter();
+        let told = told.filter(|(_, votes)| votes.two > 0 && !votes.say_one());
+        groups.apart = told.map(|(names, _)| *names).collect();
         let in_rows: BTreeSet<Name> = pages
             .values()
             .flat_map(|page| &page.names)
@@ -278,7 +290,7 @@ impl Groups {
         // Whether the book bears out what this passage says.
         let agreed = |a: Name, b: Name| {
             let votes = votes.get(&pair(a, b)).copied().unwrap_or_default();
-            names[a].is_form_of(&names[b]) || votes.one > votes.two * 2
+            names[a].is_form_of(&names[b]) || votes.say_one()
         };
         let mut people: Vec<BTreeSet<Name>> =
             page.names.iter().map(|name| [*name].into()).collect();
