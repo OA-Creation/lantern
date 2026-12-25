@@ -32,19 +32,3 @@ fn names_are_alike_by_their_form_and_never_by_the_family_name() {
         assert!(!alike(a, b) && !alike(b, a), "{a} / {b}");
     }
 }
-
-#[test]
-fn a_chain_of_names_never_makes_one_of_two_who_are_tied() {
-    let link = |a: &str, b: &str, verdict: &str| NameLink {
-        name_a: a.to_string(),
-        name_b: b.to_string(),
-        verdict: verdict.to_string(),
-        quote: String::new(),
-        chunk_index: 0,
-    };
-    let chain = [link("Ann", "Annie", "same"), link("Annie", "Anna", "same")];
-    assert_eq!(people(&chain, &[]), [["Ann", "Annie", "Anna"]]);
-    let mut apart = chain.to_vec();
-    apart.push(link("Ann", "Anna", "different"));
-    assert_eq!(people(&apart, &[]), [["Ann", "Annie"]]);
-}

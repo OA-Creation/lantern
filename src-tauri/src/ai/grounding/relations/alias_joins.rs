@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{params, Connection};
 
 use super::names::alike;
-use super::store::{NameLink, Relation};
+use super::store::Relation;
+use super::whose::NameLink;
 use crate::ai::grounding::aliases::foldable_name_text;
 use crate::error::AppResult;
 
@@ -84,12 +85,9 @@ pub(super) fn by_alias(
             for (b, b_taught) in &theirs[index + 1..] {
                 if knows_all || (*a_taught && *b_taught) || alike(a, b) {
                     links.push(NameLink {
-                        name_a: a.to_string(),
-                        name_b: b.to_string(),
-                        verdict: "same".to_string(),
-                        quote: String::new(),
-                        // The rows are read already: nothing further has to be.
-                        chunk_index: 0,
+                        a: a.to_string(),
+                        b: b.to_string(),
+                        taught: *a_taught && *b_taught,
                     });
                 }
             }

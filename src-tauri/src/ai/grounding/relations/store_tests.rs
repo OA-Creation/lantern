@@ -71,15 +71,20 @@ fn seed(db: &Db, book: &str, txt: bool) {
         params![book],
     )
     .unwrap();
+    conn.execute(
+        "INSERT INTO book_passage_names VALUES (?1, 'p0', 'Ann', '', 0, 1, 'given')",
+        params![book],
+    )
+    .unwrap();
 }
 
-/// How many rows of (relations, changes, name links, passages) a reader sees.
+/// How many rows of (relations, changes, passage names, passages) a reader sees.
 fn seen(db: &Db, upto: ReadUpTo) -> [usize; 4] {
     let conn = db.reader();
     [
         relations(&conn, "b1", upto).unwrap().len(),
         changes(&conn, "b1", upto).unwrap().len(),
-        name_links(&conn, "b1", upto).unwrap().len(),
+        passage_names(&conn, "b1", upto).unwrap().len(),
         passages(&conn, "b1", upto).unwrap().len(),
     ]
 }
@@ -108,15 +113,15 @@ fn an_epub_reader_sees_only_what_lies_before_the_cutoff() {
     seed(&db, "b1", false);
     assert_eq!(seen(&db, prefix(0, -1)), [0, 0, 0, 0]);
     assert_eq!(seen(&db, prefix(0, 0)), [0, 0, 0, 1]);
-    assert_eq!(seen(&db, prefix(0, 1)), [1, 0, 0, 1]);
+    assert_eq!(seen(&db, prefix(0, 1)), [1, 0, 1, 1]);
     // The later chapter's change and name link leave the older row unmarked
     // and the two names two people.
-    assert_eq!(seen(&db, prefix(1, 1)), [1, 0, 0, 1]);
+    assert_eq!(seen(&db, prefix(1, 1)), [1, 0, 1, 1]);
     assert_eq!(seen(&db, prefix(1, 2)), [1, 1, 1, 2]);
 
     let section = |section| ReadUpTo::Position(SpoilerCutoff::Section(section));
     assert_eq!(seen(&db, section(-1)), [0, 0, 0, 0]);
-    assert_eq!(seen(&db, section(0)), [1, 0, 0, 1]);
+    assert_eq!(seen(&db, section(0)), [1, 0, 1, 1]);
     assert_eq!(seen(&db, section(1)), [1, 1, 1, 2]);
     assert_eq!(seen(&db, ReadUpTo::WholeBook), [1, 1, 1, 2]);
     // An EPUB has no character offsets, so such a cutoff proves nothing.
@@ -131,7 +136,7 @@ fn a_txt_reader_sees_a_row_once_its_quote_has_ended() {
     let at = |offset| ReadUpTo::Position(SpoilerCutoff::Character(offset));
     assert_eq!(seen(&db, at(118)), [0, 0, 0, 1]);
     assert_eq!(seen(&db, at(119)), [1, 0, 0, 1]);
-    assert_eq!(seen(&db, at(219)), [1, 0, 0, 1]);
+    assert_eq!(seen(&db, at(219)), [1, 0, 1, 1]);
     assert_eq!(seen(&db, at(220)), [1, 1, 1, 1]);
     assert_eq!(seen(&db, at(300)), [1, 1, 1, 2]);
 }
@@ -247,11 +252,11 @@ fn a_reader_inside_a_chunk_or_section_has_not_finished_it() {
         })
     };
     assert_eq!(seen(&db, reader(0, 1))[0], 0);
-    assert_eq!(seen(&db, reader(1, 2)), [1, 0, 0, 1]);
+    assert_eq!(seen(&db, reader(1, 2)), [1, 0, 1, 1]);
     assert_eq!(seen(&db, reader(1, 3)), [1, 1, 1, 2]);
     let section = |section| ReadUpTo::reader_at(SpoilerCutoff::Section(section));
     assert_eq!(seen(&db, section(0)), [0, 0, 0, 0]);
-    assert_eq!(seen(&db, section(1)), [1, 0, 0, 1]);
+    assert_eq!(seen(&db, section(1)), [1, 0, 1, 1]);
 }
 
 #[test]

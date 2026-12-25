@@ -150,12 +150,14 @@ fn read_intro(answer: &str) -> Option<PersonIntro> {
 
 /// The request for one card. None is made here.
 pub(in crate::commands::ai) fn request_for(card: &Gathered) -> Vec<ChatMessage> {
-    // As the reader knew them at the last of the passages, like the rest.
-    let person = card
-        .names
-        .iter()
-        .find_map(|name| view::person_of(&card.known.people, name))
-        .and_then(|id| card.known.people.iter().find(|person| person.id == id));
+    // As the reader knew them at the last of the passages, like the rest: by a
+    // name of theirs, not one like it. Back there that can be somebody else's.
+    let known = |name: &String| {
+        let people = card.known.people.iter();
+        let mut having = people.filter(|person| person.names.contains(name));
+        having.next().filter(|_| having.next().is_none())
+    };
+    let person = card.names.iter().find_map(known);
     let (title, mut relations) = match person {
         Some(person) => (&person.name, facts_about(&card.known, &person.id)),
         None => (&card.pressed, Vec::new()),
