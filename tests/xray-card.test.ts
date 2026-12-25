@@ -83,6 +83,7 @@ test("a very long name stays within what the request accepts, without splitting 
 
 test("a step is named by its card, and by what was asked for until there is one", () => {
   assert.equal(xrayStepName({ entity: "Darcy", wholeBook: false }), "Darcy");
+  assert.equal(xrayStepName({ entity: "Mr. Dashwood (10)", wholeBook: false }), "Mr. Dashwood");
   assert.equal(xrayStepName({ entity: "Darcy", wholeBook: false, title: "Mr. Darcy" }), "Mr. Darcy");
 });
 

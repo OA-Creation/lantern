@@ -303,6 +303,7 @@ fn the_picked_text_is_one_person_or_nobody() {
         id: names[0].to_string(),
         name: names[0].to_string(),
         names: names.iter().map(|name| name.to_string()).collect(),
+        said_in: Vec::new(),
     };
     let people = [
         person(&["Mr. Wickham"]),
@@ -624,6 +625,15 @@ fn two_people_of_one_name_are_two_boxes_and_two_ids() {
         ["Ann (1)", "Ann Hale", "Ann Moor"]
     );
     assert_eq!(person_of(&found.people, "Ann"), None);
+
+    // A passage from before comes in: another id, and the one from before,
+    // which a card can still be open under, means the same one.
+    friend("r3", 0, "Dora");
+    let found = after(&db, 5);
+    let of = |id: &str| person_of(&found.people, id);
+    assert_eq!(of("Ann (1)").as_deref(), Some("Ann (0)"));
+    assert_eq!(of("Ann (3)").as_deref(), Some("Ann Hale"));
+    assert_eq!(of("Ann (4)"), None);
 }
 
 #[test]

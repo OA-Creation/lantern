@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { personNow, tieWords, wordOnLine, toGraph, type SavedRelation } from "../src/components/people-graph/saved-relations.ts";
+import { cardEntity, personNow, tieWords, wordOnLine, toGraph, type SavedRelation } from "../src/components/people-graph/saved-relations.ts";
 import { layoutAround } from "../src/components/people-graph/ego-layout.ts";
 import en from "../src/i18n/en.json" with { type: "json" };
 
@@ -79,4 +79,10 @@ test("an id from before two people became one still finds the person", () => {
   // Two of that name: never the wrong one.
   const georges = [person("George Moor", "George"), person("George Hale", "George")];
   assert.equal(personNow(georges, "George"), undefined);
+});
+
+test("a person whose name is somebody else's too is opened by the id", () => {
+  const father = { ...person("Mr. Dashwood (10)"), name: "Mr. Dashwood", names: ["Mr. Dashwood"] };
+  const people = [father, person("John Dashwood", "Mr. Dashwood")];
+  assert.deepEqual(people.map((each) => cardEntity(people, each)), ["Mr. Dashwood (10)", "John Dashwood"]);
 });

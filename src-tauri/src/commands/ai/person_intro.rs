@@ -150,14 +150,17 @@ fn read_intro(answer: &str) -> Option<PersonIntro> {
 
 /// The request for one card. None is made here.
 pub(in crate::commands::ai) fn request_for(card: &Gathered) -> Vec<ChatMessage> {
-    // As the reader knew them at the last of the passages, like the rest: by a
-    // name of theirs, not one like it. Back there that can be somebody else's.
-    let known = |name: &String| {
-        let people = card.known.people.iter();
-        let mut having = people.filter(|person| person.names.contains(name));
-        having.next().filter(|_| having.next().is_none())
+    // As the reader knew them at the last of the passages, like the rest. Back
+    // there a name can seem to be somebody else's, or two people one, so all
+    // that was said of whom is told of must be said of this person now.
+    let known = &card.known.people;
+    let is_theirs = |person: &&view::Person| {
+        let mut said_in = person.said_in.iter();
+        said_in.all(|said| card.said_in.contains(said))
     };
-    let person = card.names.iter().find_map(known);
+    let theirs: Vec<_> = known.iter().filter(is_theirs).collect();
+    let called = |name| theirs.iter().find(|person| person.names.contains(name));
+    let person = card.names.iter().find_map(called).or(theirs.first());
     let (title, mut relations) = match person {
         Some(person) => (&person.name, facts_about(&card.known, &person.id)),
         None => (&card.pressed, Vec::new()),
@@ -203,10 +206,12 @@ fn read_here(card: &Gathered) -> usize {
 }
 
 /// The introduction, when these passages were asked about before, under any of
-/// the person's names and by a reader who had got no further than this one.
+/// the person's names, or the id where a name is not theirs alone, and by a
+/// reader who had got no further than this one.
 pub(super) fn on_file(db: &Db, book_id: &str, card: &Gathered) -> AppResult<Option<PersonIntro>> {
     let conn = db.reader();
-    for name in &card.names {
+    let names = card.id.as_ref().map(std::slice::from_ref);
+    for name in names.unwrap_or(&card.names) {
         let input = known_by(card, name);
         let asked = paid::asked(&conn, book_id, paid::Kind::PersonIntro, &input)?;
         let Some(asked) = asked else { continue };
@@ -226,7 +231,7 @@ pub(super) fn on_file(db: &Db, book_id: &str, card: &Gathered) -> AppResult<Opti
 fn keep(db: &Db, book_id: &str, card: &Gathered, model: String, answer: &str) -> AppResult<()> {
     let key = paid::Key {
         kind: paid::Kind::PersonIntro,
-        input_sha256: known_by(card, &card.pressed),
+        input_sha256: known_by(card, card.id.as_ref().unwrap_or(&card.pressed)),
         model,
     };
     let conn = db.conn.lock();

@@ -18,10 +18,12 @@
 //! So nobody ever holds two groups of the list, whatever the order.
 //!
 //! Then come links between names from outside the passages. They join what the
-//! passages left open, and never two who are tied to each other.
+//! passages left open, and never two who are tied to each other. Last comes who
+//! shares three people with himself (`join_by_ties`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::checks::{DIRECTED, SAME_PERSON};
 use super::groups::{pair, Group, Groups, Name, Sort};
 use super::store::{PassageName, Relation};
 
@@ -87,6 +89,7 @@ impl Whose {
         for (is_guess, _, (a, b)) in links {
             whose.join_linked(a, b, !is_guess);
         }
+        whose.join_by_ties(rows);
         whose
     }
 
@@ -478,6 +481,93 @@ impl Whose {
             }
         }
         self.merge(both);
+    }
+
+    /// "Fitzwilliam Darcy" signs a letter that never says Mr. Darcy, yet both
+    /// have the same sister, the same cousin and the same enemy. Three such
+    /// people make one man of them if no other man is read with that family name.
+    /// One is a brother or sister, whom his wife and his father don't share, and
+    /// one is no kin of either, for his brothers' sake.
+    fn join_by_ties(&mut self, rows: &[Relation]) {
+        const KIN: [&str; 5] = ["spouse", "sibling", "relative", "parent", "grandparent"];
+        let mut ties: BTreeMap<usize, BTreeSet<(&str, bool, usize)>> = BTreeMap::new();
+        for row in rows.iter().filter(|row| row.kind != SAME_PERSON) {
+            // A name its passage leaves open proves nothing.
+            let of = |name: &str| self.at(row.chunk_index, name).filter(|(_, open)| !open);
+            let (Some((a, _)), Some((b, _))) = (of(&row.a_printed), of(&row.b_printed)) else {
+                continue;
+            };
+            let kind = row.kind.as_str();
+            // Whose parent, or whose child: only these read differently.
+            let directed = DIRECTED.contains(&kind) || kind == "love";
+            ties.entry(a).or_default().insert((kind, directed, b));
+            ties.entry(b).or_default().insert((kind, false, a));
+        }
+        // By family name: who has a full name, who one that is passed on, and
+        // who another name, or one of which nobody knows what it is.
+        let mut families: BTreeMap<&str, [BTreeSet<usize>; 3]> = BTreeMap::new();
+        for (at, person) in &self.people {
+            for name in person.names.iter().map(|name| &self.book.names[*name]) {
+                if name.is_cjk || name.is_hers() {
+                    continue;
+                }
+                let (is_bare, family) = match name.text.rsplit_once(' ') {
+                    Some((_, family)) => (false, family),
+                    None => (true, &*name.text),
+                };
+                let which = match name.sort {
+                    Sort::Full if !is_bare => 0,
+                    Sort::Shared if !is_bare && name.is_passed_on => 1,
+                    _ => 2,
+                };
+                families.entry(family).or_default()[which].insert(*at);
+            }
+        }
+        let mut found = Vec::new();
+        for [full, passed_on, others] in families.values() {
+            let both = full | passed_on;
+            let is_open = both.len() != 2 || !others.is_subset(&both);
+            if full.len() != 1 || passed_on.len() != 1 || is_open {
+                continue;
+            }
+            let [Some(one), Some(other)] = [both.first(), both.last()] else {
+                continue;
+            };
+            let (Some(his), Some(theirs)) = (ties.get(one), ties.get(other)) else {
+                continue;
+            };
+            let same: Vec<_> = his.intersection(theirs).collect();
+            let shared: BTreeSet<_> = same.iter().map(|(.., who)| who).collect();
+            let kin: BTreeSet<_> = his
+                .union(theirs)
+                .filter(|(kind, ..)| KIN.contains(kind))
+                .map(|(.., who)| who)
+                .collect();
+            let has_sibling = same.iter().any(|(kind, ..)| *kind == "sibling");
+            if shared.len() > 2 && has_sibling && !shared.is_subset(&kin) {
+                found.push((*one, *other));
+            }
+        }
+        for (one, other) in found {
+            // One of them can have been joined by another family name.
+            let (one, other) = (self.of[one], self.of[other]);
+            if !self.are_told_apart(one, other) {
+                self.merge(BTreeSet::from([one, other]));
+            }
+        }
+    }
+
+    /// Whether anything at all speaks against these people being one.
+    fn are_told_apart(&self, one: usize, other: usize) -> bool {
+        let own = |one: usize| -> Names {
+            let names = self.people[&one].names.iter().copied();
+            names
+                .filter(|name| self.sort(*name) > Sort::Shared)
+                .collect()
+        };
+        self.is_told_apart(one, other)
+            || self.are_never_one(&BTreeSet::from([one, other]))
+            || self.any_differ([one, other].map(own).into_iter())
     }
 
     /// Whether the book tells a name of one apart from a name of the other.

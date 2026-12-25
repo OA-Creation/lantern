@@ -31,7 +31,8 @@ export interface XrayStep {
 }
 
 export function xrayStepName(step: XrayStep): string {
-  return step.title || step.entity;
+  // A person whose name is somebody else's too is asked for as "Mr. Dashwood (10)".
+  return step.title || step.entity.replace(/ \(\d+\)$/, "");
 }
 
 /**

@@ -41,6 +41,9 @@ pub(super) struct Known {
     pub(super) sort: Sort,
     /// How many passages said what sort it is.
     pub(super) votes: usize,
+    /// More than half of them said that it is passed on. `Shared` alone can also
+    /// mean that nobody knows.
+    pub(super) is_passed_on: bool,
 }
 
 impl Known {
@@ -52,6 +55,7 @@ impl Known {
             spellings,
             sort: Sort::Shared,
             votes: 0,
+            is_passed_on: false,
         }
     }
 
@@ -67,6 +71,12 @@ impl Known {
     pub(super) fn is_form_of(&self, other: &Known) -> bool {
         let is_long = |name: &Known| !name.is_cjk || name.text.chars().nth(1).is_some();
         (self.holds(other) || other.holds(self)) && is_long(self) && is_long(other)
+    }
+
+    /// Whether its title is a woman's.
+    pub(super) fn is_hers(&self) -> bool {
+        let title = self.text.split(' ').next();
+        title.is_some_and(|title| HERS.split(' ').any(|one| one == title))
     }
 
     /// Whether the titles say that these are a man and a woman, or mother and
@@ -268,6 +278,8 @@ impl Groups {
         for (name, said) in sorts {
             let name = &mut self.names[name];
             name.votes = said.len();
+            let passed_on = said.iter().filter(|one| **one == Sort::Shared).count();
+            name.is_passed_on = passed_on * 2 > said.len();
             for sort in [Sort::Given, Sort::Full] {
                 if said.iter().filter(|one| **one >= sort).count() * 2 > said.len() {
                     name.sort = sort;

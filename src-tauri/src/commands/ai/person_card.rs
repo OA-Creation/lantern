@@ -62,8 +62,12 @@ pub(in crate::commands::ai) struct Gathered {
     pub language: String,
     pub title: String,
     pub pressed: String,
+    /// The id they were asked for by, where a name could be somebody else's.
+    pub id: Option<String>,
     /// Every name the reader knows this person by.
     pub names: Vec<String>,
+    /// Where the relationships read so far name them, and how.
+    pub said_in: Vec<(String, i64)>,
     pub sources: Vec<CitedSource>,
     /// The passages in full, in reading order.
     pub texts: Vec<String>,
@@ -275,22 +279,28 @@ pub(in crate::commands::ai) fn gather(db: &Db, ask: &CardAsk) -> AppResult<Gathe
     let known = view::people_relations(&conn, book_id, upto, !cutoff_active)?;
     let person = view::person_of(&known.people, &ask.entity);
     let person = person.and_then(|id| known.people.iter().find(|person| person.id == id));
+    // An id is no text of the book: never to search for, nor to show.
+    let id = view::name_and_chunk(&ask.entity);
+    let pressed = id.map_or(ask.entity.as_str(), |(name, _)| name).to_string();
     let (title, names) = match person {
         Some(person) => {
             // A "George" that is somebody else's too would bring his passages.
             let theirs = |name: &&String| {
                 let mut others = known.people.iter().filter(|other| other.id != person.id);
-                **name == ask.entity || !others.any(|other| other.names.contains(name))
+                (id.is_none() && **name == pressed)
+                    || !others.any(|other| other.names.contains(name))
             };
             let mut names: Vec<String> = person.names.iter().filter(theirs).cloned().collect();
-            if !names.contains(&ask.entity) {
-                names.push(ask.entity.clone());
+            // Every name can be somebody else's too, and then the passages with
+            // it are all there is.
+            if names.is_empty() || (id.is_none() && !names.contains(&pressed)) {
+                names.push(pressed.clone());
             }
             (person.name.clone(), names)
         }
-        None => (ask.entity.clone(), vec![ask.entity.clone()]),
+        None => (pressed.clone(), vec![pressed.clone()]),
     };
-    let is_known = person.is_some();
+    let said_in = person.map_or_else(Vec::new, |person| person.said_in.clone());
     let mut found = passages(&conn, book_id, &names, upto)?;
     let mut now_reading = None;
     if cutoff_active && found.len() < FIRST_PASSAGES {
@@ -336,8 +346,7 @@ pub(in crate::commands::ai) fn gather(db: &Db, ask: &CardAsk) -> AppResult<Gathe
             .filter(|passage| passage.source.section_index == section);
         here.for_each(|passage| passage.source.section_title = None);
     }
-    // A name of two people was one's alone further back: not whom to tell of.
-    let known = match found.last().filter(|_| is_known) {
+    let known = match found.last() {
         Some(Passage { source, index, .. }) => {
             let there = SpoilerCutoff::SectionPrefix {
                 section: source.section_index,
@@ -354,9 +363,11 @@ pub(in crate::commands::ai) fn gather(db: &Db, ask: &CardAsk) -> AppResult<Gathe
     Ok(Gathered {
         cutoff_active,
         language,
+        id: id.map(|_| ask.entity.clone()),
+        pressed,
         title,
-        pressed: ask.entity.clone(),
         names,
+        said_in,
         sources,
         texts,
         known,

@@ -11,7 +11,7 @@ import AiFailureNotice from "./AiFailureNotice";
 import AiParts, { type AiPart } from "./ai-parts/AiParts";
 import { loadFoliateModules, type CfiModule } from "../pages/reader/foliate-modules";
 import { fetchAiConfigured } from "./onboarding/ai-configured";
-import { PEOPLE_GRAPH_KEY } from "./people-graph/saved-relations";
+import { cardEntity, PEOPLE_GRAPH_KEY, type SavedPerson } from "./people-graph/saved-relations";
 import PersonRelations from "./person-card/PersonRelations";
 import { keepRowOrder, relationRows, rowsHeight, tieSource } from "./person-card/relation-rows";
 import { usePersonCard } from "./person-card/usePersonCard";
@@ -334,8 +334,8 @@ export default function ReaderXrayPanel({
 
   const parts = useMemo((): AiPart[] => {
     if (!card || !known) return [];
-    const link = (name: string, className: string) => (
-      <PersonLink name={name} onOpen={openPerson} className={className}>{name}</PersonLink>
+    const link = (person: SavedPerson, className: string) => (
+      <PersonLink name={person.name} entity={cardEntity(known.people, person)} onOpen={openPerson} className={className}>{person.name}</PersonLink>
     );
     const missed = !collecting && (collectError !== null || known.unread) && known.collecting && !wholeBook;
     const relationsStatus = rows.length > 0 ? "ok" : stillReading ? "waiting" : missed ? "failed" : "empty";
@@ -685,9 +685,11 @@ const selectedText = () => window.getSelection()?.toString() ?? "";
  * a double click, which would otherwise land on whatever the next card put
  * under the pointer.
  */
-function PersonLink({ name, onOpen, className = "", children }: {
+function PersonLink({ name, entity = name, onOpen, className = "", children }: {
   /** The name to open; without one this is plain text. */
   name?: string | null;
+  /** What to ask for, where the name alone could be somebody else. */
+  entity?: string | null;
   onOpen(name: string): void;
   className?: string;
   children: ReactNode;
@@ -705,13 +707,13 @@ function PersonLink({ name, onOpen, className = "", children }: {
       onClick={(event) => {
         const selected = selectedText();
         if (event.detail > 1 || (selected && selected !== selectedBeforeRef.current)) return;
-        onOpen(name);
+        onOpen(entity || name);
       }}
       onKeyDown={(event) => {
         if (event.key !== "Enter") return;
         event.preventDefault();
         event.stopPropagation();
-        onOpen(name);
+        onOpen(entity || name);
       }}
     >
       {children}

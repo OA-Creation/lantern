@@ -74,6 +74,11 @@ export function personNow(people: readonly SavedPerson[], id: string): SavedPers
   return named.length === 1 ? named[0] : undefined;
 }
 
+/** What opens the card of this very person: the name, or the id where somebody else goes by that name too. */
+export function cardEntity(people: readonly SavedPerson[], person: SavedPerson): string {
+  return people.some(({ id, names }) => id !== person.id && names.includes(person.name)) ? person.id : person.name;
+}
+
 /** The saved relationships as the graph draws them. */
 export function toGraph(t: TFunction, saved: Pick<SavedPeopleRelations, "people" | "relations">): { people: GraphPerson[]; relations: GraphRelation[] } {
   // The graph draws one line for two people, the first one here: what holds now goes before
