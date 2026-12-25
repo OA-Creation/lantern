@@ -1,3 +1,5 @@
+use std::collections::BTreeSet as Set;
+
 use super::*;
 use crate::ai::grounding::relations::groups::tests::Book;
 
@@ -6,6 +8,11 @@ impl Book {
         Whose::new(&self.rows, self.spans(), &self.said)
     }
 }
+
+/// As long as the app lets a name be out of print, in chunks.
+const SILENCE: i64 = 300;
+
+const SORTS: [&str; 3] = ["full", "given", "shared"];
 
 /// Somebody's names on one page, each with its sort.
 type Names<'a> = Vec<(&'a str, &'a str)>;
@@ -61,6 +68,40 @@ fn book_of(pages: &[Vec<Names>]) -> Book {
         })
 }
 
+/// The same with the last chunk of each page, and each name in print since the
+/// chunk the app would find: also as a part of a longer name.
+fn book_at(pages: &[Vec<Names>], chunks: &[i64]) -> Book {
+    let mut book = book_of(pages);
+    let chunk = |page: i64| chunks[page as usize - 1];
+    book.rows
+        .iter_mut()
+        .for_each(|row| row.chunk_index = chunk(row.chunk_index));
+    let prints = |page: &Vec<Names>, name: &str| {
+        page.iter()
+            .flatten()
+            .any(|(other, _)| match name.is_ascii() {
+                true => format!(" {other} ").contains(&format!(" {name} ")),
+                false => other.contains(name),
+            })
+    };
+    for (at, row) in &mut book.said {
+        let name = if row.other_name.is_empty() {
+            &row.name
+        } else {
+            &row.other_name
+        };
+        let end = *at as usize;
+        *at = chunk(*at);
+        row.since_chunk = *at;
+        for (page, read) in pages[..end].iter().zip(chunks).rev() {
+            if prints(page, name) && row.since_chunk - read <= SILENCE {
+                row.since_chunk = *read;
+            }
+        }
+    }
+    book
+}
+
 fn who(whose: &Whose, at: i64, name: &str) -> usize {
     whose.at(at, name).unwrap().0
 }
@@ -79,6 +120,104 @@ fn orders(of: usize) -> Vec<Vec<usize>> {
             })
         })
         .collect()
+}
+
+/// A father and a son who share a title: his own name, the son's, the son's in
+/// full, the title with the family name, and the family name.
+const FAMILIES: [&str; 6] = [
+    "Henry/John/John Dashwood/Mr. Dashwood/Dashwood",
+    "Kiríl Vladímirovich/Pierre/Pierre Bezúkhov/Count Bezúkhov/Bezúkhov",
+    "Nikoláy Andréevich/Prince Andréy/Andréy Bolkónski/Prince Bolkónski/Bolkónski",
+    "Jean/Thomas/Thomas Buddenbrook/Consul Buddenbrook/Buddenbrook",
+    "Silas/Walter/Walter Pyncheon/Judge Pyncheon/Pyncheon",
+    "大明/小明/王小明/王董事長/董事長",
+];
+const SORT_OF: [&str; 5] = ["given", "given", "full", "shared", "shared"];
+/// Father; son; the title alone; the family name alone; the son in full.
+const PAGES: [&[usize]; 5] = [&[0, 3, 4], &[1, 3, 4], &[3], &[4], &[2, 3]];
+
+/// One thing wrong with the answers.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// A page without an answer.
+    Unanswered(usize),
+    /// On a page, a name with the wrong sort.
+    Sort(usize, usize, &'static str),
+    /// On a page, a name said to be one more that is not.
+    Claim(usize, usize, usize),
+}
+
+/// Whether father and son are one in any order of the pages, near or far.
+fn are_ever_one(family: &str, fault: Fault) -> bool {
+    let family: Vec<&str> = family.split('/').collect();
+    let read = |order: &[usize], gap: i64| {
+        let mut book = Book::default();
+        for (at, page) in (0..).step_by(gap as usize).zip(order) {
+            let mut names: Vec<_> = PAGES[*page]
+                .iter()
+                .map(|n| (family[*n], SORT_OF[*n]))
+                .collect();
+            match fault {
+                Fault::Sort(on, of, sort) if on == *page => names[of].1 = sort,
+                _ => {}
+            }
+            book = page_of(book, at, &[&names]);
+            match fault {
+                Fault::Claim(on, of, more) if on == *page => {
+                    let line = format!("{} = . {}", names[of].0, family[more]);
+                    book = book.page(at, &[], &[&line]);
+                }
+                Fault::Unanswered(on) if on == *page => book.said.retain(|(page, _)| *page != at),
+                _ => {}
+            }
+        }
+        for (at, row) in &mut book.said {
+            row.since_chunk = if gap > 300 { *at } else { 0 };
+        }
+        let whose = book.whose();
+        let who = |page: usize, name: usize| {
+            let step = order.iter().position(|one| *one == page).unwrap();
+            who(&whose, step as i64 * gap, family[name])
+        };
+        who(0, 0) == who(1, 1) || who(0, 0) == who(4, 2)
+    };
+    let gap = |at: usize| [10, 400][at % 2];
+    orders(5).iter().enumerate().any(|(at, order)| {
+        read(order, gap(at)) || (fault == Fault::None && read(order, gap(at + 1)))
+    })
+}
+
+#[test]
+fn a_title_passed_on_joins_no_father_and_son_in_any_order() {
+    for family in FAMILIES {
+        assert!(!are_ever_one(family, Fault::None), "{family:?}");
+    }
+}
+
+#[test]
+fn nor_does_it_with_one_fault_in_the_answers() {
+    let mut faults: Vec<Fault> = (0..5).map(Fault::Unanswered).collect();
+    for (page, names) in PAGES.iter().enumerate() {
+        for (at, name) in names.iter().enumerate() {
+            let wrong = SORTS.into_iter().filter(|sort| *sort != SORT_OF[*name]);
+            faults.extend(wrong.map(|sort| Fault::Sort(page, at, sort)));
+            let more = (0..3).filter(|more| !names.contains(more));
+            faults.extend(more.map(|more| Fault::Claim(page, at, more)));
+        }
+    }
+    assert_eq!(faults.len(), 47);
+    // The families don't depend on each other.
+    std::thread::scope(|scope| {
+        for family in FAMILIES {
+            let faults = &faults;
+            scope.spawn(move || {
+                let mut faults = faults.iter().enumerate();
+                let wrong = faults.find(|(_, fault)| are_ever_one(family, **fault));
+                assert!(wrong.is_none(), "{family:?}, fault {}", wrong.unwrap().0);
+            });
+        }
+    });
 }
 
 /// For each page, the first page whose first name is the same person as its own.
@@ -146,6 +285,8 @@ fn the_same_people_in_every_order_of_the_pages() {
             "Emma Moor, Mrs. Emma Moor / Mrs. Emma Moor / Emma Moor",
             "1 1 1",
         ),
+        // Ann and Nancy are tied, so the name between them joins nobody.
+        ("g Ann, g Nan / g Nan, g Nancy / g Ann + g Nancy", "1 2 1"),
         // The book outvotes the first page, so who is Mr. Dashwood there?
         (
             "s Mr. Dashwood, John Dashwood / Henry Dashwood, s Mr. Dashwood + John Dashwood",
@@ -165,5 +306,182 @@ fn the_same_people_in_every_order_of_the_pages() {
             let got: Vec<String> = first.iter().map(|one| page_of(one).to_string()).collect();
             assert_eq!(got.join(" "), wanted, "{line}, {order:?}");
         }
+    }
+}
+
+#[test]
+fn a_name_of_several_is_one_man_until_somebody_else_has_it() {
+    let line =
+        "George Wilson / George Wilson / George B. Wilson / George Wilson / George C. Wilson";
+    let whose = book_of(&read(line)).whose();
+    let who = [1, 2, 4].map(|at| who(&whose, at, "George Wilson"));
+    assert!(who[0] == who[1] && who[1] != who[2]);
+}
+
+/// A bare given name, and the same in a longer name after a silence.
+#[test]
+fn a_bare_name_belongs_to_whoever_has_it_before_a_long_silence() {
+    for (bare, long, ends) in [
+        ("g 小翠", "王小翠, g 小翠", true),
+        ("g Tíkhon", "Tíkhon Shcherbáty, g Tíkhon", true),
+        // Read with the longer name alone, the silence is not known, so a maid
+        // and somebody else long after are one: a known limit.
+        ("g 小翠", "王小翠", false),
+        ("g 小翠", "王小翠, s 王姑娘", false),
+        // And a full name doesn't end by silence.
+        ("George Wilson", "George B. Wilson", false),
+    ] {
+        let people = |pages: &[&str], chunks: &[i64]| -> Vec<usize> {
+            let whose = book_at(&read(&pages.join(" / ")), chunks).whose();
+            chunks
+                .iter()
+                .zip(pages)
+                .map(|(at, page)| who(&whose, *at, names(page)[0].0))
+                .collect()
+        };
+        let is_one = |all: &[usize]| all.iter().all(|one| *one == all[0]);
+        assert!(is_one(&people(&[bare, long], &[10, 20])), "{long}");
+        assert!(
+            is_one(&people(&[bare, long, bare], &[10, 20, 30])),
+            "{long}"
+        );
+        assert!(is_one(&people(&[bare, long], &[10, 310])), "{long}");
+        assert!(
+            is_one(&people(&[bare, bare, long], &[10, 200, 500])),
+            "{long}"
+        );
+        assert_eq!(is_one(&people(&[bare, long], &[10, 311])), !ends, "{long}");
+        let late = people(&[bare, bare, long], &[10, 20, 900]);
+        assert!(late[0] == late[1] && (late[1] != late[2]) == ends, "{long}");
+        // Whoever is known already keeps the name.
+        assert!(is_one(&people(&[long, bare], &[10, 20])), "{long}");
+        assert!(is_one(&people(&[long, bare], &[10, 900])), "{long}");
+    }
+}
+
+/// Everybody, as the names of the passages each is read by.
+fn everybody(whose: &Whose) -> Set<Set<(i64, String)>> {
+    let name = |at: usize, name: &Name| {
+        let text = whose.book.names[*name].text.clone();
+        (whose.book.groups[at].page, text)
+    };
+    let of = |one: &Somebody| {
+        let groups = one.groups.iter();
+        let names = groups.flat_map(|at| {
+            whose.book.groups[*at]
+                .names
+                .iter()
+                .map(|one| name(*at, one))
+        });
+        names.collect()
+    };
+    whose.people.values().map(of).collect()
+}
+
+/// What the rule promises, in books put together at random.
+#[test]
+fn whatever_the_book_nobody_is_two_who_are_never_one() {
+    let people = [
+        "John B. Moor, John Moor, Mr. Jack Moor, Jack Moor, g John, g Jack, s Mr. Moor, s Captain",
+        "John C. Moor, John Moor, Mr. John Moor, Jack Moor, g John, s Mr. Moor, s Captain",
+        "George Moor, Dr. George Moor, Dr. Jack Moor, g George, g Jack, s Dr. Moor, s Captain",
+        "Mrs. John B. Moor, Mrs. John Moor, Becky Moor, g Becky, s Mrs. Moor",
+        "Mrs. George Moor, Becky Hale, g Becky, s Mrs. Moor, s Moor",
+        "王小明, g 小明, s 王先生, s 老師",
+        "李小明, g 小明, s 李先生, s 老師",
+        "王小翠, g 小翠",
+    ]
+    .map(names);
+    let mut seed = 7_u64;
+    let mut below = |end: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % end
+    };
+    for _ in 0..300 {
+        let mut pages: Vec<Vec<Names>> = Vec::new();
+        for _ in 0..2 + below(5) {
+            let mut left: Vec<Names> = people.to_vec();
+            let mut page = Vec::new();
+            for _ in 0..1 + below(2) {
+                let mut one = left.swap_remove(below(left.len()));
+                let has = |name: &(&str, &str)| page.iter().flatten().any(|other| other == name);
+                one.retain(|name| !has(name));
+                while one.len() > 4 || (one.len() > 1 && below(3) == 0) {
+                    one.remove(below(one.len()));
+                }
+                page.push(one);
+            }
+            pages.push(page);
+        }
+        let mut last = 0;
+        let steps = pages.iter().map(|_| [1, 1, 299, 300, 301, 400][below(6)]);
+        let chunks: Vec<i64> = steps
+            .map(|step| {
+                last += step;
+                last
+            })
+            .collect();
+        let book = book_at(&pages, &chunks);
+        let whose = book.whose();
+        for one in whose.people.values() {
+            for (at, a) in one.groups.iter().enumerate() {
+                for b in one.groups.iter().skip(at + 1) {
+                    let names = [a, b].map(|at| whose.book.groups[*at].names.iter());
+                    let [mine, his] = names.map(|all| all.map(|name| &whose.book.names[*name]));
+                    let is_never = mine.clone().any(|a| his.clone().any(|b| a.is_never(b)));
+                    let full = whose.full[*a].zip(whose.full[*b]);
+                    let never = full.is_some_and(|(a, b)| whose.never.contains(&pair(a, b)));
+                    let two = is_never || never || whose.book.ties.contains(&(*a, *b));
+                    assert!(!two, "{pages:?}");
+                }
+            }
+        }
+
+        // Read twice near each other, a name that is nobody else's is one
+        // person's.
+        for name in (0..whose.book.names.len()).filter(|name| !whose.contested.contains(name)) {
+            let with = whose.groups_with[name].iter();
+            let with: Vec<_> = with
+                .map(|at| (whose.book.groups[*at].page, whose.of[*at]))
+                .collect();
+            for (a, one) in &with {
+                let near = |(b, _): &&(i64, usize)| (a - b).abs() <= SILENCE;
+                assert!(
+                    with.iter().filter(near).all(|(_, other)| one == other),
+                    "{pages:?}"
+                );
+            }
+        }
+
+        // The order things are on file, and a passage about other people.
+        let mut other = book.clone();
+        other.rows.reverse();
+        other.said.reverse();
+        other = page_of(
+            other,
+            9_999,
+            &[&names("Zed Quill, g Zed, s Mr. Quill"), &names("Ann Quill")],
+        );
+        let mut others = everybody(&other.whose());
+        others.retain(|one| one.iter().all(|(page, _)| *page != 9_999));
+        assert_eq!(others, everybody(&whose), "{pages:?}");
+
+        // The order the pages are read in, but for the rule of what is in between.
+        let joined = |book: &Book| everybody(&Whose::joined(&book.rows, book.spans(), &book.said));
+        let book = book_of(&pages);
+        let mut turned = book.clone();
+        let end = pages.len() as i64 + 1;
+        turned
+            .rows
+            .iter_mut()
+            .for_each(|row| row.chunk_index = end - row.chunk_index);
+        turned.said.iter_mut().for_each(|(at, _)| *at = end - *at);
+        let back = joined(&turned).into_iter().map(|one| {
+            let names = one.into_iter();
+            names.map(|(page, name)| (end - page, name)).collect()
+        });
+        assert_eq!(back.collect::<Set<_>>(), joined(&book), "{pages:?}");
     }
 }
