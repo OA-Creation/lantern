@@ -4730,7 +4730,57 @@ pub fn active_profile_view(db: &Db) -> AppResult<AiProfileView> {
     Ok(active_profile(db)?.view)
 }
 
-/// Return the active API-key profile as an OpenAI-compatible embedding source.
+/// Whether this service could serve search, given a key.
+fn can_search_with_a_key(profile: &AiProfileView) -> bool {
+    profile.auth_mode == "api_key" && matches!(profile.provider.as_str(), "openai" | "custom")
+}
+
+/// The service search uses when the reader has not set up a search model: the
+/// first enabled one. An entry without a key is passed over, or the one every
+/// library starts with would hide the service that works. But a service that has
+/// had a key keeps its place when the key is removed: the books must not go on
+/// to the next service unasked.
+fn first_profile_for_search(db: &Db) -> AppResult<Option<AiProfile>> {
+    for profile in profiles(db, true)? {
+        if authenticates_without_keys(&profile.view)
+            || !all_credentials_for(db, &profile.view.id)?.is_empty()
+            || had_a_key(db, &profile.view.id)?
+        {
+            return Ok(Some(profile));
+        }
+    }
+    Ok(None)
+}
+
+/// A service leaves a row here when it is asked for vectors, and when one of
+/// its keys is removed (migration 106).
+fn had_a_key(db: &Db, profile_id: &str) -> AppResult<bool> {
+    Ok(db.reader().query_row(
+        "SELECT EXISTS(SELECT 1 FROM ai_embedding_capabilities WHERE profile_id = ?1)",
+        params![profile_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// The service the settings page names: `first_profile_for_search`.
+pub(crate) fn search_service_id(db: &Db) -> AppResult<Option<String>> {
+    Ok(first_profile_for_search(db)?.map(|profile| profile.view.id))
+}
+
+/// Whether all that service lacks is a key on this device.
+pub(crate) fn search_service_lacks_key(db: &Db, secrets: &Secrets) -> AppResult<bool> {
+    let Some(profile) = first_profile_for_search(db)? else {
+        return Ok(false);
+    };
+    let mut key_missing = can_search_with_a_key(&profile.view);
+    for credential in all_credentials_for(db, &profile.view.id)? {
+        // A key that cannot be read is an error, not a missing key.
+        key_missing &= secrets.get(&credential.secret_ref)?.is_none();
+    }
+    Ok(key_missing)
+}
+
+/// Return the first service as an OpenAI-compatible embedding source.
 /// Anthropic and OAuth/CLI routes do not provide a compatible embeddings API.
 pub(crate) fn embedding_source(
     db: &Db,
@@ -4780,14 +4830,10 @@ fn embedding_source_at(
             dimensions,
         }));
     }
-    let profile = match active_profile(db) {
-        Ok(profile) => profile,
-        Err(AppError::Other(code)) if code == "AI_NOT_CONFIGURED" => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(profile) = first_profile_for_search(db)? else {
+        return Ok(None);
     };
-    if profile.view.auth_mode != "api_key"
-        || !matches!(profile.view.provider.as_str(), "openai" | "custom")
-    {
+    if !can_search_with_a_key(&profile.view) {
         return Ok(None);
     }
     let Some(credential) = credentials_for(db, &profile.view.id, cutoff)?
@@ -7827,6 +7873,185 @@ mod tests {
             requests
         });
         (format!("http://{address}"), handle)
+    }
+
+    fn search_library() -> (tempfile::TempDir, Db, Secrets) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        (dir, db, Secrets::init_in_memory().unwrap())
+    }
+
+    fn give_key(db: &Db, secrets: &Secrets, id: &str) -> AiCredentialView {
+        add_credential(
+            db,
+            secrets,
+            id.to_string(),
+            "Key".to_string(),
+            format!("key-{id}"),
+        )
+        .unwrap()
+    }
+
+    /// Who gets the book's text, and what the settings page is told.
+    fn search_choice(db: &Db, secrets: &Secrets) -> (Option<String>, Option<String>, String) {
+        let known = crate::ai::grounding::vector::availability(db, secrets).unwrap();
+        (
+            chosen_embedding_source(db, secrets)
+                .unwrap()
+                .map(|source| source.profile_id),
+            known.service_id,
+            known.reason.unwrap_or_default(),
+        )
+    }
+
+    fn found(id: &str) -> (Option<String>, Option<String>, String) {
+        (Some(id.to_string()), Some(id.to_string()), String::new())
+    }
+
+    fn held(id: &str, reason: &str) -> (Option<String>, Option<String>, String) {
+        (None, Some(id.to_string()), reason.to_string())
+    }
+
+    /// The entry a library starts with: DeepSeek now, OpenAI up to v2.11.2.
+    /// Neither, nor a relay added without a key, hides the service that works.
+    #[test]
+    fn an_entry_that_never_had_a_key_does_not_hide_the_service_that_can_search() {
+        for provider in ["deepseek", "openai", "custom"] {
+            let (_dir, db, secrets) = search_library();
+            ensure_default_ai_profile(&db).unwrap();
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE ai_profiles SET provider = ?1,
+                         base_url = CASE ?1 WHEN 'custom' THEN 'https://unset.example/v1' END",
+                    params![provider],
+                )
+                .unwrap();
+            assert_eq!(
+                search_choice(&db, &secrets),
+                (None, None, "requires_compatible_provider".to_string()),
+                "{provider}"
+            );
+            let working = model_list_test_profile(&db, "https://a.example/v1".to_string());
+            give_key(&db, &secrets, &working.id);
+            assert_eq!(
+                search_choice(&db, &secrets),
+                found(&working.id),
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_service_whose_key_is_gone_keeps_its_place_in_search() {
+        let (_dir, db, secrets) = search_library();
+        let first = model_list_test_profile(&db, "https://first.example/v1".to_string());
+        let second = model_list_test_profile(&db, "https://second.example/v1".to_string());
+        let key = give_key(&db, &secrets, &first.id);
+        give_key(&db, &secrets, &second.id);
+        assert_eq!(search_choice(&db, &secrets), found(&first.id));
+
+        for change in [
+            "state = 'invalid'",
+            "state = 'active', enabled = 0",
+            "enabled = 1, cooldown_until = 9000000000000",
+        ] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    &format!("UPDATE ai_credentials SET {change} WHERE id = ?1"),
+                    params![key.id],
+                )
+                .unwrap();
+            assert!(embedding_source(&db, &secrets).unwrap().is_none());
+            let (_, service, reason) = search_choice(&db, &secrets);
+            assert_eq!(service.as_ref(), Some(&first.id), "{change}");
+            assert_eq!(reason, "requires_compatible_provider", "{change}");
+        }
+
+        // The row is here and the key is not: another device, or a backup.
+        let secret_ref = credential_by_id(&db, &key.id).unwrap().secret_ref;
+        secrets.delete(&secret_ref).unwrap();
+        assert_eq!(
+            search_choice(&db, &secrets),
+            held(&first.id, "service_key_missing")
+        );
+        delete_credential(&db, &secrets, &key.id).unwrap();
+        assert_eq!(
+            search_choice(&db, &secrets),
+            held(&first.id, "service_key_missing")
+        );
+
+        // A service that cannot search had its place too, and does not hand it
+        // on either.
+        let set_provider = |provider: &str| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE ai_profiles SET provider = ?1 WHERE id = ?2",
+                    params![provider, first.id],
+                )
+                .unwrap()
+        };
+        set_provider("deepseek");
+        assert_eq!(
+            search_choice(&db, &secrets),
+            held(&first.id, "requires_compatible_provider")
+        );
+        set_provider("custom");
+
+        // The reader's own steps still change the service.
+        reorder_profiles(&db, &[second.id.clone(), first.id.clone()]).unwrap();
+        assert_eq!(search_choice(&db, &secrets), found(&second.id));
+        reorder_profiles(&db, &[first.id.clone(), second.id.clone()]).unwrap();
+        set_profile_enabled(&db, &first.id, false).unwrap();
+        assert_eq!(search_choice(&db, &secrets), found(&second.id));
+        set_profile_enabled(&db, &first.id, true).unwrap();
+        give_key(&db, &secrets, &first.id);
+        assert_eq!(search_choice(&db, &secrets), found(&first.id));
+    }
+
+    #[test]
+    fn a_key_store_that_cannot_be_read_is_not_a_missing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init(&dir.path().to_path_buf()).unwrap();
+        ensure_default_ai_profile(&db).unwrap();
+        let working = model_list_test_profile(&db, "https://a.example/v1".to_string());
+        give_key(&db, &secrets, &working.id);
+        rusqlite::Connection::open(dir.path().join("secrets.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE secrets")
+            .unwrap();
+        let known = crate::ai::grounding::vector::availability(&db, &secrets).unwrap();
+        assert_eq!(known.reason.as_deref(), Some("key_store_unreadable"));
+        assert_eq!(known.service_id, Some(working.id));
+        assert!(chosen_embedding_source(&db, &secrets).is_err());
+    }
+
+    /// A local service needs no key, so having none does not pass it over: the
+    /// settings page asks it which vectors it makes when the switch goes on.
+    #[test]
+    fn a_local_service_keeps_its_place_in_search_without_a_key() {
+        for provider in ["ollama", "lmstudio"] {
+            let (_dir, db, secrets) = search_library();
+            let local = model_list_test_profile(&db, "http://127.0.0.1:9".to_string());
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE ai_profiles SET provider = ?1", params![provider])
+                .unwrap();
+            let cloud = model_list_test_profile(&db, "https://a.example/v1".to_string());
+            give_key(&db, &secrets, &cloud.id);
+            assert_eq!(
+                search_choice(&db, &secrets),
+                held(&local.id, "requires_compatible_provider"),
+                "{provider}"
+            );
+        }
     }
 
     fn model_list_test_profile(db: &Db, base_url: String) -> AiProfileView {
