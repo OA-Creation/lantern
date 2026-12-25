@@ -23,6 +23,8 @@ pub struct BookPeopleRelations {
     found: PeopleRelations,
     /// Whom the text the reader pressed names, if it names one of `people`.
     picked: Option<String>,
+    /// The ids of those it could mean, when that is not certain.
+    could_be: Vec<String>,
     /// "safe" or "wholeBook".
     scope: &'static str,
     /// Text the reader has read is still to be asked about.
@@ -78,6 +80,7 @@ fn read(
     };
     Ok(BookPeopleRelations {
         picked: picked.and_then(|text| view::person_of(&found.people, text)),
+        could_be: picked.map_or_else(Vec::new, |text| view::could_be(&found.people, text)),
         found,
         scope: if whole_book { "wholeBook" } else { "safe" },
         unread,

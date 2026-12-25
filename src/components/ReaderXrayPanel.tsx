@@ -12,6 +12,7 @@ import AiParts, { type AiPart } from "./ai-parts/AiParts";
 import { loadFoliateModules, type CfiModule } from "../pages/reader/foliate-modules";
 import { fetchAiConfigured } from "./onboarding/ai-configured";
 import { cardEntity, PEOPLE_GRAPH_KEY, type SavedPerson } from "./people-graph/saved-relations";
+import PersonChoices from "./person-card/PersonChoices";
 import PersonRelations from "./person-card/PersonRelations";
 import { keepRowOrder, relationRows, rowsHeight, tieSource } from "./person-card/relation-rows";
 import { usePersonCard } from "./person-card/usePersonCard";
@@ -282,9 +283,11 @@ export default function ReaderXrayPanel({
   const pickedLocation = trail.length === 1 ? interaction?.location : undefined;
   const pickedContext = interaction?.context;
   const personId = known?.picked ?? null;
+  // The name fits several people on file: the reader picks one, nobody guesses.
+  const unsure = Boolean(known?.couldBe.length);
   const kind = personId ? "person" : intro?.kind;
   const stillReading = Boolean(known?.unread) && collecting;
-  const empty = Boolean(card?.nothingRead) && rows.length === 0 && !stillReading;
+  const empty = Boolean(card?.nothingRead) && rows.length === 0 && !unsure && !stillReading;
   const showUpdate = card?.scope === "safe" && progress > progressThen;
   const otherNames = known?.people.find((person) => person.id === personId)?.names.filter((name) => name !== title) ?? [];
 
@@ -338,8 +341,8 @@ export default function ReaderXrayPanel({
       <PersonLink name={person.name} entity={cardEntity(known.people, person)} onOpen={openPerson} className={className}>{person.name}</PersonLink>
     );
     const missed = !collecting && (collectError !== null || known.unread) && known.collecting && !wholeBook;
-    const relationsStatus = rows.length > 0 ? "ok" : stillReading ? "waiting" : missed ? "failed" : "empty";
-    const found: AiPart[] = kind === "term" && rows.length === 0 ? [] : [{
+    const relationsStatus = rows.length > 0 || unsure ? "ok" : stillReading ? "waiting" : missed ? "failed" : "empty";
+    const found: AiPart[] = kind === "term" && rows.length === 0 && !unsure ? [] : [{
       id: "relations",
       origin: "ai",
       heading: t("readerXray.relations"),
@@ -355,16 +358,18 @@ export default function ReaderXrayPanel({
         : t(wholeBook ? "readerXray.noRelationsWhole" : "readerXray.noRelations"),
       failedText: t("readerXray.relationsFailed"),
       onRetry: aiFailure ? undefined : retryCollect,
-      render: (phase) => (phase === "place" || !personId ? null : (
+      render: (phase) => (phase === "place" || (!personId && !unsure) ? null : (
         <>
-          <PersonRelations
-            personId={personId}
-            rows={rows}
-            textAbout={cardText}
-            link={link}
-            busyKey={navigatingKey}
-            onJump={(tie) => void navigate(tie.id, () => onNavigate(tieSource(tie)))}
-          />
+          {personId ? (
+            <PersonRelations
+              personId={personId}
+              rows={rows}
+              textAbout={cardText}
+              link={link}
+              busyKey={navigatingKey}
+              onJump={(tie) => void navigate(tie.id, () => onNavigate(tieSource(tie)))}
+            />
+          ) : <PersonChoices known={known} textAbout={cardText} link={link} />}
           {stillReading ? (
             <p className="flex min-h-9 select-none items-center gap-2 text-caption text-text-muted"><Spinner size="sm" />{t("readerXray.stillReading")}</p>
           ) : missed ? (
@@ -457,7 +462,7 @@ export default function ReaderXrayPanel({
         ),
       },
     ];
-  }, [aiFailure, bookId, card, cardText, collectError, collecting, failureNotice, intro, introError, kind, known, navigate, navigatingKey, onNavigate, onNavigateCurrent, onOpenGraph, openPerson, personId, step?.wholeBook, pickedContext, pickedLocation, preparing, retryCollect, retryIntro, rows, stillReading, t, i18n.language, wholeBook]);
+  }, [aiFailure, bookId, card, cardText, collectError, collecting, failureNotice, intro, introError, kind, known, navigate, navigatingKey, onNavigate, onNavigateCurrent, onOpenGraph, openPerson, personId, step?.wholeBook, pickedContext, pickedLocation, preparing, retryCollect, retryIntro, rows, stillReading, t, i18n.language, unsure, wholeBook]);
 
   const KindIcon = kind === "person" ? UserRound : CircleHelp;
 

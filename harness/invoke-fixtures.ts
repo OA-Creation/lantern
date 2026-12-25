@@ -1280,7 +1280,7 @@ export const FIXTURES: Record<string, Fixture> = {
     title: String(args?.entity ?? ""), scope: args?.wholeBook ? "wholeBook" : "safe", intro: null, nothingRead: false, sources: [],
   }),
   book_people_relations: (args: Args) => ({
-    people: [], relations: [], picked: null, scope: args?.wholeBook ? "wholeBook" : "safe", unread: false, collecting: true,
+    people: [], relations: [], picked: null, couldBe: [], scope: args?.wholeBook ? "wholeBook" : "safe", unread: false, collecting: true,
   }),
   collect_person_relations: null,
   delete_person_alias: null,

@@ -30,7 +30,7 @@ async function run(t: { after: (fn: () => void) => void }, script: string) {
         const byHand = (list, args) => new Promise((resolve, reject) => list.push({ entity: args.entity, wholeBook: args.wholeBook, resolve, reject }));
         mockIPC((command, args) => {
           if (command === "person_card") return { title: args.entity, scope: args.wholeBook ? "wholeBook" : "safe", intro: null, nothingRead: false, sources: [] };
-          if (command === "book_people_relations") return { people: [], relations: [], picked: null, scope: args.wholeBook ? "wholeBook" : "safe", unread, collecting: true };
+          if (command === "book_people_relations") return { people: [], relations: [], picked: null, couldBe: [], scope: args.wholeBook ? "wholeBook" : "safe", unread, collecting: true };
           if (command === "ai_person_intro") return byHand(intros, args);
           if (command === "collect_person_relations") return byHand(collects, args);
           if (command === "ai_cancel") cancelled.push(args.requestId);

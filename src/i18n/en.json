@@ -3418,6 +3418,7 @@
   "readerXray.someMissing": "Some chapters are not finished",
   "readerXray.stillReading": "Still reading earlier chapters",
   "readerXray.viewGraph": "View graph",
+  "readerXray.whichPerson": "It isn't certain who this name means. Choose a name below to see the relationships.",
   "settings.onboarding.title": "Onboarding",
   "settings.onboarding.replay": "Replay onboarding",
   "settings.onboarding.replayButton": "Replay",

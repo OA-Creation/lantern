@@ -38,7 +38,7 @@ async function run(t: { after: (fn: () => void) => void }, script: string, flags
         const both = [tie("1", "Ann", "Bob"), tie("2", "Bob", "Carl")];
         const settings = { people_graph: "true", ai_spoiler_guard: "false" };
         const known = (relations, picked = null) => ({
-          people: ["Ann", "Bob", "Carl"].map(person), relations, picked, unread: false, collecting: true,
+          people: ["Ann", "Bob", "Carl"].map(person), relations, picked, couldBe: [], unread: false, collecting: true,
           scope: settings.ai_spoiler_guard === "false" ? "wholeBook" : "safe",
         });
         // What the graph asks for is answered by hand once \`held\` is set.
@@ -48,6 +48,15 @@ async function run(t: { after: (fn: () => void) => void }, script: string, flags
           if (command === "get_all_settings") return { ...settings };
           if (command === "person_card") return { title: args.entity, scope: args.wholeBook || settings.ai_spoiler_guard === "false" ? "wholeBook" : "safe", intro: { kind: "person", text: "x" }, nothingRead: false, sources: [] };
           if (command === "book_people_relations") {
+            // Two people here go by "Sam".
+            if (args.picked?.startsWith("Sam")) {
+              const sams = [{ id: "Sam (3)", name: "Sam", names: ["Sam"] }, { id: "Sam (9)", name: "Sam", names: ["Sam", "Samuel"] }];
+              const sure = args.picked !== "Sam";
+              return {
+                ...known([tie("1", "Sam (3)", "Ann"), tie("2", "Sam (9)", "Bob")], sure ? args.picked : null),
+                people: [...sams, person("Ann"), person("Bob")], couldBe: sure ? [] : sams.map(({ id }) => id),
+              };
+            }
             if (args.picked) return known(both, args.picked);
             asked.push(args.wholeBook);
             return held ? new Promise((resolve, reject) => held.push({ resolve, reject })) : known(both);
@@ -130,6 +139,26 @@ test("the graph follows its own picks into the card, and every press starts from
     return { first, picked, again: [centre(), card()] };
   `);
   assert.deepEqual(seen, { first: "Ann", picked: ["Bob", "Bob"], again: ["Ann", "Ann"] });
+});
+
+test("a name that fits two people lets the reader choose, and never says that there are no ties", async (t) => {
+  const seen = await run(t, `
+    setPicked({ text: "Sam", context: "", location: "" });
+    await sleep(800);
+    const text = () => document.querySelector("aside").textContent;
+    const says = (key) => text().includes(i18n.t(key));
+    const claims = () => says("readerXray.noRelations") || says("readerXray.noRelationsWhole");
+    const rows = () => [...document.querySelectorAll("aside li")].map((each) => each.textContent);
+    const unsure = [says("readerXray.whichPerson"), claims(), rows()];
+    [...document.querySelectorAll("aside li [role=button], aside li [role=link]")][1].click();
+    await sleep(800);
+    return { unsure, chosen: [says("readerXray.whichPerson"), claims(), rows().length, text().includes("quote 2")] };
+  `);
+  assert.deepEqual(seen.unsure.slice(0, 2), [true, false]);
+  assert.equal(seen.unsure[2].length, 2);
+  assert.match(seen.unsure[2][0], /^Sam.* · Ann$/);
+  assert.match(seen.unsure[2][1], /^Sam.* · Bob$/);
+  assert.deepEqual(seen.chosen, [false, false, 1, true]);
 });
 
 test("the whole book names everybody, and opening somebody's card moves them to the middle", async (t) => {
