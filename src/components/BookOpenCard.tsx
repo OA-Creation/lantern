@@ -113,12 +113,14 @@ export default function BookOpenCard({ book, onClose, onContinue, onHideForever 
   const pace = useReadingPace(book.id);
   const reference = useReferenceBook(book.id);
 
+  // The chapters come with the body, not a moment after it.
+  const reading = difficultyLoading || (sections.loading && sections.value === null);
   const passRatesSufficient = passRates.value?.sufficient ?? false;
   // The OCR package/job commands the "scanned" body depends on are compiled
   // out on iOS/Android (D-003) — gate the classification itself so a scanned
   // PDF there falls through to the plain no-conclusion failure instead of an
   // offer that can never complete (see book-open-card-view.ts).
-  const bodyState = difficultyLoading ? null : classifyOpenCardBody(book, difficulty, passRatesSufficient, platform.hasOcr);
+  const bodyState = reading ? null : classifyOpenCardBody(book, difficulty, passRatesSufficient, platform.hasOcr);
   const isScanned = bodyState === "scanned";
 
   const ocrPackage = useOcrPackage(isScanned);
