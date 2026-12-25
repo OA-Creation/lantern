@@ -2230,9 +2230,14 @@ mod tests {
             profile("answered", "deepseek", Some(9));
             profile("deepseek", "deepseek", None);
             profile("keyed", "custom", Some(9));
+            profile("listed", "deepseek", None);
+            profile("was-local", "deepseek", None);
             conn.execute_batch(
                 "INSERT INTO ai_credentials (id, profile_id, label, secret_ref, masked_suffix, created_at, updated_at)
-                 VALUES ('k', 'keyed', 'K', 'r', 'x', 1, 1);",
+                 VALUES ('k', 'keyed', 'K', 'r', 'x', 1, 1);
+                 INSERT INTO ai_model_checks VALUES
+                 ('listed', 'deepseek https://a.example', 'old', 'offered', '[]', 1),
+                 ('was-local', 'ollama http://127.0.0.1', 'old', 'offered', '[]', 1);",
             )
             .unwrap();
             if vectors {
@@ -2258,23 +2263,23 @@ mod tests {
 
         let conn = library(true);
         Db::run_migrations_on(&conn).unwrap();
-        assert_eq!(marked(&conn), ["answered", "untouched"]);
+        assert_eq!(marked(&conn), ["answered", "listed", "untouched"]);
 
         let conn = library(false);
         Db::run_migrations_on(&conn).unwrap();
-        assert_eq!(marked(&conn), ["answered"]);
+        assert_eq!(marked(&conn), ["answered", "listed"]);
         // The working service makes vectors later; a second run learns nothing
         // from them about the entry that never had a key.
         add_vector(&conn);
         conn.execute_batch(include_str!("../migrations/106_search_service_keys.sql"))
             .unwrap();
-        assert_eq!(marked(&conn), ["answered"]);
+        assert_eq!(marked(&conn), ["answered", "listed"]);
 
         // The version before this one opens the library and removes a key.
         Db::run_migrations_up_to(&conn, 105).unwrap();
         conn.execute("DELETE FROM ai_credentials WHERE id = 'k'", [])
             .unwrap();
-        assert_eq!(marked(&conn), ["answered", "keyed"]);
+        assert_eq!(marked(&conn), ["answered", "keyed", "listed"]);
     }
 
     /// Migration 086 on a library that still has the vec0 chunk-vector table,
