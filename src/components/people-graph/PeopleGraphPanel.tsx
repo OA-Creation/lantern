@@ -2,7 +2,7 @@ import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import { X } from "../icons.ts";
-import { Presence } from "../presence";
+import { Presence, usePresenceState } from "../presence";
 import BottomSheet from "../ui/BottomSheet";
 import Button from "../ui/Button";
 import Segmented from "../ui/Segmented";
@@ -15,7 +15,7 @@ import { PeoplePath } from "./PeoplePath";
 import { useRelationWords } from "./relation-words";
 import { personNow, toGraph, type SavedPeopleRelations, type SavedRelation } from "./saved-relations";
 import { stepTo, trailNow } from "./trail";
-import { useLetGo } from "./use-let-go";
+import { EscapeFirst, useLetGo } from "./use-let-go";
 
 interface PeopleGraphPanelProps {
   open: boolean;
@@ -90,15 +90,19 @@ function Graphs({ open, focus, saved, onRetry, onOpenPerson, onShowSentence, cor
   const [missedId, setMissedId] = useState<string | null>(null);
   const [lastFocus, setLastFocus] = useState(focus);
   const root = useRef<HTMLDivElement>(null);
+  // `open` alone misses it: a panel on its way out keeps the props it had.
+  const leaving = usePresenceState() !== "open";
   const graph = useMemo(() => saved && toGraph(t, saved), [saved, t]);
   const chosen = saved?.relations.find(({ id }) => id === relationId);
   const chosenSource = graph?.relations.find(({ id }) => id === relationId);
-  // Escape closes the sentence under the graph first, and the graph only after it.
-  useLetGo(open && Boolean(chosen && chosenSource), root, () => setRelationId(null));
 
   const known = saved?.people ?? [];
   const path = saved ? trailNow(known, trail) : trail;
   const centre = saved ? personNow(known, path[path.length - 1] ?? "") : undefined;
+  // Escape closes the sentence under the graph first, whoever is selected, and the graph only after it.
+  const sentenceOpen = open && !leaving && Boolean(centre && chosen && chosenSource);
+  const closeSentence = () => setRelationId(null);
+  useLetGo(sentenceOpen, root, closeSentence);
   // The same list as long as nothing changed: the picture of every tie is laid out anew for a new one.
   const people = useMemo(() => {
     const tied = graph?.people ?? [];
@@ -167,6 +171,7 @@ function Graphs({ open, focus, saved, onRetry, onOpenPerson, onShowSentence, cor
       ) : null}
       {/* A drag moves the sheet of people, and must not pull the panel down with it. */}
       <div className="min-h-0 flex-1" data-sheet-no-drag={view === "all" ? "" : undefined}>
+        <EscapeFirst.Provider value={sentenceOpen ? closeSentence : null}>
         {view === "path" ? (
           <div className="h-full overflow-y-auto">
             <div className="flex flex-wrap items-center justify-center gap-2 px-4 pt-2 text-body text-text-primary">
@@ -228,6 +233,7 @@ function Graphs({ open, focus, saved, onRetry, onOpenPerson, onShowSentence, cor
             }}
           />
         )}
+        </EscapeFirst.Provider>
       </div>
       {chosen && chosenSource ? (
         <div aria-live="polite" className="flex shrink-0 items-start gap-3 border-t border-border-light px-4 py-3">
@@ -246,7 +252,7 @@ function Graphs({ open, focus, saved, onRetry, onOpenPerson, onShowSentence, cor
           <button
             type="button"
             aria-label={t("peopleGraph.closeSentence")}
-            onClick={() => setRelationId(null)}
+            onClick={closeSentence}
             className="tap-44 grid size-7 shrink-0 place-items-center rounded-full text-text-muted hover:bg-bg-input hover:text-text-primary"
           >
             <X size={16} />

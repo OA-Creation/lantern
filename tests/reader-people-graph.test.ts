@@ -293,20 +293,54 @@ test("two people: the other one leaves the question once gone, or once found to 
   assert.deepEqual(seen, { gone: [false, true], back: [false, true], merged: [false, true] });
 });
 
-test("Escape closes the sentence under the graph first, then the graph", async (t) => {
+test("Escape closes the sentence under the graph first, whoever is selected, and the graph last", async (t) => {
   const seen = await run(t, `
     await press("readerXray.viewGraph");
-    const now = () => [graph() !== null, graph()?.querySelector('[aria-label="' + i18n.t("peopleGraph.closeSentence") + '"]') != null];
+    const cross = () => graph()?.querySelector('[aria-label="' + i18n.t("peopleGraph.closeSentence") + '"]') ?? null;
+    const chosen = () => [...(graph()?.querySelectorAll("button") ?? [])].some((each) => each.textContent === i18n.t("peopleGraph.details"));
     const escape = async () => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       await sleep(600);
-      return now();
+      return [graph() !== null, cross() !== null, chosen()];
     };
+    const openSentence = async () => {
+      graph().querySelector("svg line[stroke=transparent]").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await sleep(300);
+      return cross() !== null;
+    };
+    const plain = [await openSentence(), await escape(), await escape()];
+    await press("readerXray.viewGraph");
+    const sentence = await openSentence();
+    graph().querySelector('[data-person="Bob"]').click();
+    await sleep(300);
+    const both = [sentence, [graph() !== null, cross() !== null, chosen()], await escape(), await escape(), await escape()];
+    return { plain, both, card: card() };
+  `);
+  assert.deepEqual(seen, {
+    plain: [true, [true, false, false], [false, false, false]],
+    both: [true, [true, true, true], [true, false, true], [true, false, false], [false, false, false]],
+    card: "Ann",
+  });
+});
+
+test("a sentence takes no Escape once its graph is on the way out", async (t) => {
+  const seen = await run(t, `
+    // The layers' own listener swallows the key; what it leaves alone reaches the page.
+    let through = 0;
+    document.body.addEventListener("keydown", (event) => { if (event.key === "Escape") through += 1; });
+    const escape = () => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await press("readerXray.viewGraph");
     graph().querySelector("svg line[stroke=transparent]").dispatchEvent(new MouseEvent("click", { bubbles: true }));
     await sleep(300);
-    return { open: now(), once: await escape(), twice: await escape(), card: card() };
+    // The app's stylesheet fades the panel out; without one it is gone at once.
+    graph().animate([{ opacity: 1 }, { opacity: 1 }], { duration: 2000 });
+    graph().querySelector('[aria-label="' + i18n.t("common.close") + '"]').click();
+    await sleep(30);
+    const leaving = graph() !== null;
+    escape();
+    return { leaving, through };
   `);
-  assert.deepEqual(seen, { open: [true, true], once: [true, false], twice: [false, false], card: "Ann" });
+  assert.deepEqual(seen, { leaving: true, through: 1 });
 });
 
 test("the graph leaves with the card, and when unread chapters are kept back again", async (t) => {
