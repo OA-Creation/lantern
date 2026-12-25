@@ -4,7 +4,7 @@ use rusqlite::params;
 
 use super::*;
 use crate::ai::grounding::relations::checks::PassageChunk;
-use crate::ai::grounding::relations::collect::cut_sections;
+use crate::ai::grounding::relations::collect::{cut_sections, unread_before};
 use crate::ai::grounding::relations::store::{
     save_passage, Evidence, NewRelation, Passage, PassageResult,
 };
@@ -137,9 +137,46 @@ fn an_answer_is_read_however_its_lines_are_dressed() {
 #[test]
 fn an_answer_that_leaves_a_name_out_is_none() {
     // What Haiku wrote when the prompt had an example with a 3 in it.
-    for answer in ["3. none", "", "1. Darcy\n2. Eliza", "I can't tell."] {
+    for answer in [
+        "3. none",
+        "",
+        "1. Darcy\n2. Eliza",
+        "I can't tell.",
+        "1. Darcy\n2.\n3. none",
+        "1. Darcy\n2. I'm not sure\n3. none",
+        "1. Darcy\n2. Lizzy: unknown\n3. none",
+    ] {
         assert_eq!(read(answer), None, "{answer}");
     }
+}
+
+#[test]
+fn a_longer_name_that_begins_with_the_one_asked_about_stays_whole() {
+    let text = "Elizabeth Bennet rose. Elizabeth and Jean-Paul Marat left; Jean stayed.";
+    let cut = Cut::of(vec![PassageChunk {
+        id: "c".into(),
+        text: text.into(),
+    }]);
+    let names = ["Elizabeth", "Jean"].map(String::from);
+    for answer in [
+        "1. Elizabeth Bennet\n2. Jean-Paul Marat",
+        "1. Elizabeth: Elizabeth Bennet\n2. **Jean** - Jean-Paul Marat",
+    ] {
+        let said = read_answer(answer, &names, &cut).unwrap();
+        assert_eq!(said[0].others, ["Elizabeth Bennet"], "{answer}");
+        assert_eq!(said[1].others, ["Jean-Paul Marat"], "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_name_from_an_earlier_chapter_is_not_asked_about() {
+    let (_dir, db) = library(&[(0, "Bob knew Ann."), (1, "They knew it.")]);
+    let answer = || Ok("1. none\n2. none".to_string());
+    let (questions, outcome) = asked(&db, Run::WholeBook, answer).await;
+    assert_eq!(questions.len(), 1);
+    assert!(outcome.failure.is_none());
+    let all = store::ReadUpTo::WholeBook;
+    assert!(!unread_before(&db.reader(), "b", all).unwrap());
 }
 
 #[tokio::test]

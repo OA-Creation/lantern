@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, Runtime};
 
 use super::changes::follow_changes;
 use super::checks::{read_answer, PassageChunk, MAX_OUTPUT_TOKENS, PROMPT, PROMPT_VERSION};
-use super::passage_names::ask_names;
+use super::passage_names::{self, ask_names};
 use super::store::{self, find_word, Passage, PassageResult, ReadUpTo};
 use crate::ai::grounding::{paid, spoiler, summarize::SECTIONS_AHEAD};
 use crate::ai::router::{self, AiRequestPurpose, AiRetryMode, PromptCacheMode};
@@ -165,7 +165,7 @@ pub(crate) fn unread_before(conn: &Connection, book_id: &str, upto: ReadUpTo) ->
     for cut in cut_book(conn, book_id)? {
         if upto.admits(cut.section_index, cut.first_chunk_index, cut.first_char_end)
             && (store::passage_state(conn, book_id, &cut.key)?.is_none()
-                || store::names_missing(conn, book_id, &cut.key)?)
+                || passage_names::missing(conn, book_id, &cut)?)
         {
             return Ok(true);
         }

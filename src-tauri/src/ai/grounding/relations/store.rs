@@ -261,13 +261,6 @@ pub(super) fn names_state(conn: &Connection, book_id: &str, key: &str) -> AppRes
         .query_row(params![book_id, key], |row| row.get(0))?)
 }
 
-/// Whether a passage that is done has names nobody has asked about.
-pub(super) fn names_missing(conn: &Connection, book_id: &str, key: &str) -> AppResult<bool> {
-    Ok(passage_state(conn, book_id, key)? == Some(true)
-        && names_state(conn, book_id, key)?.is_none()
-        && !names_in_passage(conn, book_id, key)?.is_empty())
-}
-
 /// The chunks that print `name`, in reading order.
 pub(super) fn chunks_with(conn: &Connection, book_id: &str, name: &str) -> AppResult<Vec<i64>> {
     let mut statement = conn.prepare_cached(
@@ -533,6 +526,12 @@ pub(crate) fn save_passage(
         )?;
         tx.execute(
             &format!("DELETE FROM book_relations WHERE id IN ({covered})"),
+            span,
+        )?;
+        tx.execute(
+            "DELETE FROM book_passage_names WHERE book_id = ?1 AND passage_key IN
+                 (SELECT passage_key FROM book_relation_passages WHERE book_id = ?1
+                  AND first_chunk_index <= ?3 AND last_chunk_index >= ?2)",
             span,
         )?;
         tx.execute(

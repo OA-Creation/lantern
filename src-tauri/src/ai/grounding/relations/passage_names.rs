@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use futures::StreamExt;
+use rusqlite::Connection;
 
 use super::checks::MAX_OUTPUT_TOKENS;
 use super::collect::{not_ready, passages_for, sum_up, turn, Cut, Outcome, Run};
@@ -86,8 +87,12 @@ fn read_answer(answer: &str, names: &[String], cut: &Cut) -> Option<Vec<Said>> {
         let rest = line[digits..].trim_start_matches(['.', ')', '、']);
         let rest = rest.trim_start_matches(marks);
         // Models like to repeat what they were asked about, "Darcy: Mr. Darcy".
-        let again = rest.strip_prefix(name.as_str());
-        let again = again.filter(|rest| rest.is_empty() || rest.starts_with(marks));
+        // "Elizabeth Bennet" for Elizabeth is an answer.
+        let again = rest.strip_prefix(name.as_str()).filter(|rest| {
+            let rest = rest.trim_start_matches(['*', '"', '”', '」', ' ']);
+            let ends = [":", "：", "|", ",", "，", "、", "- ", "– ", "—"];
+            rest.is_empty() || ends.iter().any(|end| rest.starts_with(end))
+        });
         let words: Vec<_> = again
             .unwrap_or(rest)
             .split(['|', ',', ';', '，', '、', '；'])
@@ -97,6 +102,21 @@ fn read_answer(answer: &str, names: &[String], cut: &Cut) -> Option<Vec<Said>> {
         let several = words
             .iter()
             .any(|word| word.eq_ignore_ascii_case("several"));
+        // "I'm not sure" or nothing at all is no answer.
+        let looks_like_a_name = |word: &str| {
+            let capital =
+                |part: Option<&str>| part.is_some_and(|p| p.starts_with(char::is_uppercase));
+            let parts = || word.split_whitespace();
+            word.contains(is_cjk) || (capital(parts().next()) && capital(parts().next_back()))
+        };
+        let none = |word: &str| word.to_ascii_lowercase().starts_with("none");
+        if !several
+            && !words
+                .iter()
+                .any(|word| none(word) || looks_like_a_name(word) || prints(cut, word))
+        {
+            continue;
+        }
         let mut others: Vec<String> = Vec::new();
         for word in words {
             let is_name = word.contains(is_cjk) || word.contains(char::is_uppercase);
@@ -148,6 +168,26 @@ impl Printed {
     }
 }
 
+/// The names in the relationships of a passage that it prints itself, in the
+/// order of the text: a row may carry a name from an earlier chapter, and of
+/// that one this passage says nothing.
+fn names_to_ask(conn: &Connection, book_id: &str, cut: &Cut) -> AppResult<Vec<String>> {
+    let mut names = store::names_in_passage(conn, book_id, &cut.key)?;
+    names.retain(|name| prints(cut, name));
+    // Whatever order the rows were saved in, the same passage is the same
+    // question on an index made anew.
+    let text = cut.text();
+    names.sort_by_cached_key(|name| (text.find(name.as_str()), name.clone()));
+    Ok(names)
+}
+
+/// Whether a passage that is done has names nobody has asked about.
+pub(super) fn missing(conn: &Connection, book_id: &str, cut: &Cut) -> AppResult<bool> {
+    Ok(store::passage_state(conn, book_id, &cut.key)? == Some(true)
+        && store::names_state(conn, book_id, &cut.key)?.is_none()
+        && !names_to_ask(conn, book_id, cut)?.is_empty())
+}
+
 struct Question {
     cut: Cut,
     names: Vec<String>,
@@ -167,14 +207,10 @@ fn still_to_ask(db: &Db, book_id: &str, run: Run<'_>) -> AppResult<Vec<Question>
         if asked == Some(true) || (asked.is_some() && !matches!(run, Run::WholeBook)) {
             continue;
         }
-        let mut names = store::names_in_passage(&conn, book_id, &cut.key)?;
+        let names = names_to_ask(&conn, book_id, &cut)?;
         if names.is_empty() {
             continue;
         }
-        // In the order of the text, whatever order the rows were saved in: the
-        // same passage is the same question on an index made anew.
-        let text = cut.text();
-        names.sort_by_cached_key(|name| (text.find(name.as_str()), name.clone()));
         let messages = messages(&cut, &names);
         let key = paid::input_sha256(&messages, Some(MAX_OUTPUT_TOKENS));
         let on_file = paid::asked(&conn, book_id, paid::Kind::PersonNames, &key)?;
