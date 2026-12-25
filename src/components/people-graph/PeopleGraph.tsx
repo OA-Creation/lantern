@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { Fragment, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { animateCompositor, cancelCompositorAnimation, COMPOSITOR_CURVES, motionDuration, motionEasing, prefersReducedMotion } from "../motion";
 import { Presence, usePresenceState } from "../presence";
@@ -104,7 +104,7 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
   const hintId = useId();
   const stage = useRef<HTMLDivElement>(null);
   const pills = useRef(new Map<string, HTMLButtonElement>());
-  const lines = useRef(new Map<string, SVGGElement>());
+  const lines = useRef(new Map<SVGLineElement, GraphRelation>());
   const live = useRef<{ size: GraphSize; spots: ReadonlyMap<string, Spot> } | null>(null);
   const centredOn = useRef<string | null>(null);
   const [size, setSize] = useState<GraphSize | null>(null);
@@ -140,7 +140,7 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
   useLayoutEffect(() => {
     if (!layout) return;
     const start = live.current;
-    const { spots, near, between } = layout;
+    const { spots } = layout;
     live.current = layout;
     // The keyboard goes with the person in the middle, and never stays on someone who left.
     const focused = document.activeElement;
@@ -151,15 +151,13 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
     }
     centredOn.current = layout.centreId;
     const drawLines = (now: ReadonlyMap<string, Spot>) => {
-      for (const { relation } of [...near, ...between]) {
+      for (const [line, relation] of lines.current) {
         const a = now.get(relation.a)!;
         const b = now.get(relation.b)!;
-        for (const line of lines.current.get(relation.id)?.children ?? []) {
-          line.setAttribute("x1", String(a.x));
-          line.setAttribute("y1", String(a.y));
-          line.setAttribute("x2", String(b.x));
-          line.setAttribute("y2", String(b.y));
-        }
+        line.setAttribute("x1", String(a.x));
+        line.setAttribute("y1", String(a.y));
+        line.setAttribute("x2", String(b.x));
+        line.setAttribute("y2", String(b.y));
       }
     };
     if (!start || start.size !== layout.size || prefersReducedMotion()) {
@@ -244,18 +242,18 @@ export function PeopleGraph({ centreId, previousCentreId, people, relations, onO
     const b = layout!.spots.get(relation.b)!;
     const ends = { x1: a.x, y1: a.y, x2: b.x, y2: b.y };
     const colour = touches(relation) ? "stroke-accent-text" : spoke && selectedId === null ? "stroke-text-muted" : "stroke-border";
+    const ref = (node: SVGLineElement) => {
+      lines.current.set(node, relation);
+      return () => {
+        lines.current.delete(node);
+      };
+    };
+    // Not in a <g>: once the svg has changed size, WebKit leaves old pieces of the lines moved inside one.
     return (
-      <g
-        key={relation.id}
-        ref={(node) => {
-          if (node) lines.current.set(relation.id, node);
-          else lines.current.delete(relation.id);
-        }}
-        className={colour}
-      >
-        <line {...ends} strokeWidth={relation.kind === "inferred" ? 2.2 : spoke || touches(relation) ? 1.6 : 1} strokeDasharray={DASH[relation.kind]} strokeLinecap="round" />
-        <line {...ends} stroke="transparent" strokeWidth={16} className="pointer-events-auto cursor-pointer" onClick={() => onOpenRelation(relation.id)} />
-      </g>
+      <Fragment key={relation.id}>
+        <line ref={ref} {...ends} className={colour} strokeWidth={relation.kind === "inferred" ? 2.2 : spoke || touches(relation) ? 1.6 : 1} strokeDasharray={DASH[relation.kind]} strokeLinecap="round" />
+        <line ref={ref} {...ends} stroke="transparent" strokeWidth={16} className="pointer-events-auto cursor-pointer" onClick={() => onOpenRelation(relation.id)} />
+      </Fragment>
     );
   };
 
