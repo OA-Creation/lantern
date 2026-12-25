@@ -390,3 +390,12 @@ test("of two overlapping reads the later one counts, and a later failure keeps w
   `);
   assert.deepEqual(seen, { late: ["Ann", "Bob", "Carl"], failed: ["Ann", "Bob", "Carl"] });
 });
+
+// After a change of size, WebKit doesn't redraw what moves inside a <g>. Chromium does, so this can only check the shape.
+test("no line of the graph around one person is inside a group", async (t) => {
+  const seen = await run(t, `
+    await press("readerXray.viewGraph");
+    return [...graph().querySelectorAll("[data-graph-stage] line")].map((line) => line.parentElement.tagName);
+  `);
+  assert.deepEqual(seen, ["svg", "svg"]);
+});
