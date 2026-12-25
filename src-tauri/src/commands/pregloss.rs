@@ -43,7 +43,9 @@ pub const PROMPT_VERSION: i64 = 1;
 /// Small enough to stay far below the long-prompt price step and to show the
 /// first glosses quickly; large enough that the fixed prompt is a minor cost.
 pub const CHUNK_TOKEN_BUDGET: usize = 2_500;
-const MAX_OUTPUT_TOKENS: u32 = 4_000;
+/// Room for a passage dense with hard words: at 4,000 some answers were cut off,
+/// and a cut answer is thrown away and paid for again at the next opening.
+const MAX_OUTPUT_TOKENS: u32 = 8_000;
 /// Longest gloss kept, in chars. The prompt asks for at most eight 汉字; a
 /// little slack, then drop rather than truncate mid-word.
 const MAX_GLOSS_CHARS: usize = 12;
