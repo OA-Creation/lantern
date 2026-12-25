@@ -32,13 +32,33 @@ fn relate(db: &Db, id: &str, at: i64, basis: &str, (a, kind, b, word): (&str, &s
     .unwrap();
 }
 
-fn link(db: &Db, at: i64, a: &str, b: &str, verdict: &str) {
+/// The passage of chunk `at` uses both names for one person.
+fn link(db: &Db, at: i64, a: &str, b: &str) {
+    relate(
+        db,
+        &format!("{a}{b}"),
+        at,
+        "stated",
+        (a, SAME_PERSON, b, ""),
+    );
     let conn = db.conn.lock().unwrap();
     conn.execute(
-        "INSERT INTO book_name_links VALUES ('b', ?1, ?2, ?3, 'q', ?4, ?4, NULL)",
-        params![a, b, verdict, at],
+        "INSERT OR IGNORE INTO book_relation_passages VALUES ('b', 'p' || ?1, ?1, ?1, ?1, 'done')",
+        [at],
     )
     .unwrap();
+    let sort = |name: &str| match name.split_once(' ') {
+        Some(("Mr." | "Count", _)) => "shared",
+        Some(_) => "full",
+        None => "given",
+    };
+    for (name, other, sort) in [(a, "", sort(a)), (a, b, ""), (b, "", sort(b)), (b, a, "")] {
+        conn.execute(
+            "INSERT OR IGNORE INTO book_passage_names VALUES ('b', 'p' || ?1, ?2, ?3, 0, 0, ?4)",
+            params![at, name, other, sort],
+        )
+        .unwrap();
+    }
 }
 
 fn change(db: &Db, id: &str, relation: &str, at: i64, status: &str) {
@@ -89,7 +109,7 @@ fn a_join_later_in_the_book_does_not_show_in_the_rows_before_it() {
         "stated",
         ("Elizabeth Bennet", "friend", "Charlotte", "friend"),
     );
-    link(&db, 5, "Elizabeth Bennet", "Lizzy", "same");
+    link(&db, 5, "Elizabeth Bennet", "Lizzy");
 
     let early = after(&db, 4);
     assert_eq!(
@@ -196,20 +216,30 @@ fn within_one_chunk_the_text_decides_what_came_first() {
 }
 
 #[test]
-fn a_plain_name_joined_only_later_makes_no_certain_tie() {
+fn a_name_its_passage_leaves_open_makes_no_certain_tie() {
     let (_dir, db) = library();
-    let son = |name| (name, "sibling", "Ann", "brother");
-    relate(&db, "r1", 1, "stated", son("George"));
-    link(&db, 5, "George", "Mr. George", "same");
-    assert_eq!(after(&db, 4).relations[0].kind, "stated");
-    assert_eq!(after(&db, 6).relations[0].kind, "inferred");
-    // Said again once it is clear who George is.
-    relate(&db, "r2", 7, "stated", son("George"));
-    let found = after(&db, 7);
-    assert_eq!(
-        (found.relations.len(), &*found.relations[0].kind),
-        (1, "stated")
-    );
+    let stated = |id, at, tie| relate(&db, id, at, "stated", tie);
+    link(&db, 2, "George", "George Moor");
+    stated("r1", 3, ("George", "sibling", "Ann", "brother"));
+    stated("r2", 4, ("George", "friend", "Watt", "friend"));
+    let conn = db.conn.lock().unwrap();
+    conn.execute_batch(
+        "INSERT INTO book_relation_passages VALUES ('b', 'q', 4, 4, 4, 'done');
+         INSERT INTO book_passage_names VALUES ('b', 'q', 'George', '', 1, 4, 'given');",
+    )
+    .unwrap();
+    drop(conn);
+    // There is one George so far, and this may be another.
+    let wanted = [
+        ("George Moor", "sibling", "Ann", "stated"),
+        ("George Moor", "friend", "Watt", "inferred"),
+    ];
+    assert_eq!(shown(&after(&db, 4)), wanted);
+    // Of two Georges it is neither.
+    link(&db, 5, "George", "George Rouncewell");
+    let found = after(&db, 5);
+    let watts = found.relations.iter().find(|tie| tie.id == "r2").unwrap();
+    assert_eq!(watts.a, "George (3)");
 }
 
 #[test]
@@ -219,9 +249,9 @@ fn a_name_that_was_clear_stays_certain_when_a_fuller_one_joins() {
     stated("r1", 1, ("Mr. Darcy", "friend", "Ann", "friend"));
     stated("r2", 1, ("Lizzy", "sibling", "Ann", "sister"));
     stated("r3", 3, ("Darcy", "enemy", "Ann", "enemy"));
-    link(&db, 2, "Darcy", "Mr. Darcy", "same");
-    link(&db, 5, "Fitzwilliam Darcy", "Mr. Darcy", "same");
-    link(&db, 5, "Elizabeth", "Lizzy", "same");
+    link(&db, 2, "Darcy", "Mr. Darcy");
+    link(&db, 5, "Fitzwilliam Darcy", "Mr. Darcy");
+    link(&db, 5, "Elizabeth", "Lizzy");
     let found = after(&db, 9);
     assert!(found.relations.iter().all(|tie| tie.kind == "stated"));
     assert_eq!(found.relations.len(), 3);
@@ -543,4 +573,69 @@ fn who_may_see_the_whole_book_gets_all_joins_in_rows_that_stop_earlier() {
     let upto = ReadUpTo::Position(SpoilerCutoff::Section(1));
     let found = people_relations(&db.reader(), "b", upto, true).unwrap();
     assert_eq!(names_of(&found, "Riddle"), ["Riddle", "Voldemort"]);
+}
+
+#[test]
+fn a_reader_inside_a_passage_sees_no_join_from_it() {
+    let (_dir, db) = library();
+    let enemy = |id, at, name| relate(&db, id, at, "stated", (name, "enemy", "Harry", "enemy"));
+    enemy("r1", 1, "Riddle");
+    enemy("r2", 4, "Voldemort");
+    enemy("r3", 4, "Riddle");
+    let conn = db.conn.lock().unwrap();
+    // A passage of the chunks 4 to 6 says who Riddle is.
+    conn.execute_batch(
+        "INSERT INTO book_relation_passages VALUES ('b', 'p', 4, 4, 6, 'done');
+         INSERT INTO book_passage_names VALUES
+             ('b', 'p', 'Voldemort', '', 0, 4, 'full'), ('b', 'p', 'Voldemort', 'Riddle', 0, 1, ''),
+             ('b', 'p', 'Riddle', '', 0, 1, 'shared'), ('b', 'p', 'Riddle', 'Voldemort', 0, 4, '');",
+    )
+    .unwrap();
+    drop(conn);
+    for section in [1, 4, 5] {
+        let found = after(&db, section);
+        assert_eq!(names_of(&found, "Riddle"), ["Riddle"]);
+        assert!(found
+            .people
+            .iter()
+            .all(|person| person.name != "Voldemort" || section > 1));
+    }
+    assert_eq!(names_of(&after(&db, 6), "Riddle"), ["Riddle", "Voldemort"]);
+}
+
+#[test]
+fn two_people_of_one_name_are_two_boxes_and_two_ids() {
+    let (_dir, db) = library();
+    let friend = |id, at, name| relate(&db, id, at, "stated", ("Ann", "friend", name, "friend"));
+    friend("r0", 1, "Dora");
+    friend("r1", 3, "Bob");
+    link(&db, 3, "Ann", "Ann Hale");
+    friend("r2", 5, "Carl");
+    link(&db, 5, "Ann", "Ann Moor");
+    let found = after(&db, 5);
+    let mut ids: Vec<_> = found.people.iter().map(|person| &person.id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), found.people.len());
+    // "Ann" is both, so it is the id of neither, nor of one read by it alone.
+    let of = |id: &str| &found.relations.iter().find(|tie| tie.id == id).unwrap().a;
+    assert_eq!(
+        [of("r0"), of("r1"), of("r2")],
+        ["Ann (1)", "Ann Hale", "Ann Moor"]
+    );
+    assert_eq!(person_of(&found.people, "Ann"), None);
+}
+
+#[test]
+fn the_name_shown_is_a_full_one_or_what_they_are_called_most() {
+    let (_dir, db) = library();
+    let friend = |id, at, name| relate(&db, id, at, "stated", (name, "friend", "Watt", "friend"));
+    link(&db, 1, "Count Rostov", "Ilya Rostov");
+    friend("r1", 2, "Count Rostov");
+    friend("r2", 3, "Count Rostov");
+    link(&db, 4, "Fitz", "Mr. Darcy");
+    friend("r3", 5, "Mr. Darcy");
+    let people = after(&db, 9).people;
+    let names: Vec<_> = people.iter().map(|person| &*person.name).collect();
+    assert_eq!(names, ["Ilya Rostov", "Watt", "Mr. Darcy"]);
 }

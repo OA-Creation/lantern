@@ -78,15 +78,6 @@ pub(crate) struct RelationChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NameLink {
-    pub(crate) name_a: String,
-    pub(crate) name_b: String,
-    pub(crate) verdict: String,
-    pub(crate) quote: String,
-    pub(crate) chunk_index: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PassageState {
     pub(crate) key: String,
     pub(crate) done: bool,
@@ -178,21 +169,39 @@ pub(crate) fn changes(
     })
 }
 
-pub(crate) fn name_links(
+/// What the passages say of their names, each with the last chunk of its
+/// passage. An answer comes from all of the passage, so it counts from there.
+pub(super) fn passage_names(
     conn: &Connection,
     book_id: &str,
     upto: ReadUpTo,
-) -> AppResult<Vec<NameLink>> {
-    let sql = "SELECT * FROM book_name_links WHERE book_id = ?1 ORDER BY chunk_index, rowid";
+) -> AppResult<Vec<(i64, PassageName)>> {
+    let sql = "SELECT n.*, e.section_index, e.chunk_index, e.char_end
+               FROM book_passage_names n
+               JOIN book_relation_passages p ON p.book_id = n.book_id
+                    AND p.passage_key = n.passage_key AND p.state = 'done'
+               JOIN book_chunks e ON e.book_id = p.book_id AND e.chunk_index = p.last_chunk_index
+               WHERE n.book_id = ?1 ORDER BY e.chunk_index, n.name, n.other_name";
     read(conn, sql, book_id, upto, |row| {
-        Ok(NameLink {
-            name_a: row.get("name_a")?,
-            name_b: row.get("name_b")?,
-            verdict: row.get("verdict")?,
-            quote: row.get("quote")?,
-            chunk_index: row.get("chunk_index")?,
-        })
+        let name = PassageName {
+            name: row.get("name")?,
+            other_name: row.get("other_name")?,
+            sort: row.get("sort")?,
+            several: row.get("several")?,
+            since_chunk: row.get("since_chunk")?,
+        };
+        Ok((row.get("chunk_index")?, name))
     })
+}
+
+/// The first and last chunk of every passage, in reading order.
+pub(super) fn passage_spans(conn: &Connection, book_id: &str) -> AppResult<Vec<(i64, i64)>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT first_chunk_index, last_chunk_index FROM book_relation_passages
+         WHERE book_id = ?1 AND state = 'done' ORDER BY first_chunk_index",
+    )?;
+    let spans = statement.query_map([book_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(spans.collect::<Result<_, _>>()?)
 }
 
 /// Passages the reader has got into: placed by their first chunk, because a

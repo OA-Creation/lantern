@@ -168,3 +168,48 @@ fn what_the_story_took_back_is_not_a_fact_and_a_guess_is_marked_as_one() {
     assert_eq!(after("ended", 2), [format!("{plain} (this is over)")]);
     assert!(after("false", 3).is_empty());
 }
+
+#[test]
+fn a_name_two_people_have_brings_neither_of_them_the_others_facts() {
+    let (_dir, db) = library();
+    save_relation(&db, 0, "friend", ("Mr. Denny", "Mr. Wickham"), "Mr. Denny");
+    save_relation(&db, 3, "enemy", ("Mr. Wickham", "Lydia"), "danced");
+    for (passage, full) in [("c0", "George Wickham"), ("c3", "Henry Wickham")] {
+        let conn = db.conn.lock().unwrap();
+        for (name, other, sort) in [
+            ("Mr. Wickham", "", "shared"),
+            ("Mr. Wickham", full, ""),
+            (full, "", "full"),
+            (full, "Mr. Wickham", ""),
+        ] {
+            conn.execute(
+                "INSERT INTO book_passage_names VALUES ('b', ?1, ?2, ?3, 0, 0, ?4)",
+                [passage, name, other, sort],
+            )
+            .unwrap();
+        }
+    }
+    // Neither the one read of first, nor both.
+    let either = card(&db, "Mr. Wickham", 6, "Mr. Wickham");
+    assert!(!sent(&either).contains("Mr. Denny is a friend"));
+    let henry = card(&db, "Henry Wickham", 6, "Henry Wickham");
+    assert_eq!(henry.names, ["Henry Wickham"]);
+    assert!(!sent(&henry).contains("Mr. Denny is a friend"));
+}
+
+#[test]
+fn somebody_new_is_not_told_of_as_whoever_had_a_name_like_theirs() {
+    let (_dir, db) = library();
+    save_relation(&db, 0, "friend", ("Mr. Denny", "Wickham"), "Mr. Denny");
+    // His row stands at the end of its passage, after the last text with his name.
+    save_relation(&db, 6, "enemy", ("Henry Wickham", "Lydia"), "Lydia");
+    let conn = db.conn.lock().unwrap();
+    let named = "UPDATE book_chunks SET text = 'Henry Wickham wrote.' WHERE id = 'c5'";
+    conn.execute(named, []).unwrap();
+    drop(conn);
+    let mut ask = pressed("Henry Wickham", 6, None);
+    ask.whole_book = true;
+    let henry = gather(&db, &ask).unwrap();
+    assert_eq!(henry.title, "Henry Wickham");
+    assert!(!sent(&henry).contains("Mr. Denny is a friend"));
+}

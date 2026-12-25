@@ -1,10 +1,9 @@
-//! What the form of two names says about whether they are one person's, and
-//! the names of each person put together from links between names.
+//! What the form of two names says about whether they are one person's.
 
 use std::collections::BTreeSet;
 
-use super::checks::SAME_PERSON;
-use super::store::{NameLink, Relation};
+use super::store::Relation;
+use super::whose::NameLink;
 use crate::ai::grounding::segment::is_cjk;
 
 /// Forms of address in English, without their full stop.
@@ -66,14 +65,6 @@ pub(super) fn alike(a: &str, b: &str) -> bool {
     short.chars().count() > 3 && long.contains(&start)
 }
 
-fn ordered<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
-    if a <= b {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
 /// Chinese family names of one character, in both scripts, and the commoner
 /// ones of two. A name whose family name is not here stays apart.
 const FAMILY_NAMES: &str = "\
@@ -130,7 +121,7 @@ fn is_called(name: &str) -> bool {
     name.chars().all(|c| CALLED_BY.contains(c)) || OFFICES.split(' ').any(|office| office == name)
 }
 
-/// Names that are one person's by their form alone, which only Chinese shows
+/// Names that are one person's by their form alone, which Chinese shows
 /// for sure: 黛玉 is 林黛玉, whose family name stands before the whole given
 /// name, and 金釧 is 金釧兒. Not when two of the people met so far could be
 /// meant, and not for what anybody may be called. Pass the rows read up to
@@ -164,56 +155,12 @@ pub(super) fn by_form(rows: &[Relation]) -> Vec<NameLink> {
         let fond = ["兒", "儿"].map(|end| format!("{short}{end}"));
         let fond = fond.into_iter().filter(|name| names.contains(&**name));
         links.extend(full.chain(fond).map(|name| NameLink {
-            name_a: name,
-            name_b: short.to_string(),
-            verdict: "same".to_string(),
-            quote: String::new(),
-            // The rows are read already: nothing further has to be.
-            chunk_index: 0,
+            a: name,
+            b: short.to_string(),
+            taught: false,
         }));
     }
     links
-}
-
-/// The names of each person who goes by more than one, from what the reader
-/// may see: pass the links and rows read up to one position. A join that
-/// would make one person of two who are tied to each other, or were found to
-/// be different, is left out.
-pub(crate) fn people(links: &[NameLink], rows: &[Relation]) -> Vec<Vec<String>> {
-    let two: BTreeSet<_> = links
-        .iter()
-        .filter(|link| link.verdict == "different")
-        .map(|link| ordered(&link.name_a, &link.name_b))
-        .chain(
-            rows.iter()
-                .filter(|row| row.kind != SAME_PERSON)
-                .map(|row| ordered(&row.a_printed, &row.b_printed)),
-        )
-        .collect();
-    let mut people: Vec<Vec<String>> = Vec::new();
-    for link in links.iter().filter(|link| link.verdict == "same") {
-        let mut take = |name: &String| {
-            let known = people.iter().position(|person| person.contains(name));
-            known.map_or_else(|| vec![name.clone()], |index| people.swap_remove(index))
-        };
-        let mut one = take(&link.name_a);
-        if one.contains(&link.name_b) {
-            people.push(one);
-            continue;
-        }
-        let other = take(&link.name_b);
-        let apart = one
-            .iter()
-            .any(|a| other.iter().any(|b| two.contains(&ordered(a, b))));
-        if apart {
-            people.extend([one, other]);
-        } else {
-            one.extend(other);
-            people.push(one);
-        }
-    }
-    people.retain(|person| person.len() > 1);
-    people
 }
 
 #[cfg(test)]

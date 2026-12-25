@@ -2,8 +2,8 @@
 //! names the book has shown to be theirs, and the ties between them.
 //!
 //! Everything here comes from reads cut at one position, so nothing says that
-//! more is saved further on. Who is who is worked out on every read, because a
-//! join the reader has not got to yet must not show in an earlier row.
+//! more is saved further on. Who is who (`whose`) is worked out on every read,
+//! because a join the reader has not got to yet must not show in an earlier row.
 
 use std::collections::HashMap;
 
@@ -12,17 +12,21 @@ use serde::Serialize;
 
 use super::alias_joins::by_alias;
 use super::checks::SAME_PERSON;
-use super::names::{alike, by_form, people as joined_names, split_title};
-use super::store::{self, NameLink, ReadUpTo, Relation, RelationChange};
+use super::groups::Sort;
+use super::names::{alike, by_form, split_title};
+use super::store::{self, ReadUpTo, Relation, RelationChange};
+use super::whose::Whose;
 use crate::ai::grounding::aliases::{foldable_name_text, name_occurs};
 use crate::error::AppResult;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Person {
-    /// The first of their names the rows print. Two people can turn out to be
-    /// one, and earlier passages can come in later, so whoever keeps an id
-    /// finds its person again by `names`: it is always one of them.
+    /// The first of their names the rows print that is nobody else's. Two
+    /// people can turn out to be one, and earlier passages can come in later,
+    /// so whoever keeps an id finds its person again by `names`: it is one of
+    /// them, unless somebody else has each of them too. Then it is a name and
+    /// the chunk it first stands in.
     pub(crate) id: String,
     /// The fullest name the reader has met.
     pub(crate) name: String,
@@ -94,9 +98,11 @@ pub(crate) fn people_relations(
     let mut rows = store::relations(&conn, book_id, upto)?;
     let mut links = by_form(&rows);
     links.extend(by_alias(&conn, book_id, knows_all, &rows)?);
-    links.extend(store::name_links(&conn, book_id, upto)?);
+    let said = store::passage_names(&conn, book_id, upto)?;
+    let spans = store::passage_spans(&conn, book_id)?;
+    let whose = Whose::new(&rows, spans, &said, &links);
     let changes = store::changes(&conn, book_id, upto)?;
-    let people = list_people(&rows, &joined_names(&links, &rows));
+    let (people, of) = list_people(&rows, &whose);
     let place_in_chunk = |chunk_index: i64, quote: &str| -> AppResult<Option<i64>> {
         // Only a change makes the order inside one chunk matter.
         if !changes
@@ -116,11 +122,19 @@ pub(crate) fn people_relations(
         };
         Ok(at.map(|at| at as i64))
     };
-    let guessed = guessed_rows(&people, &rows, &links);
-    for index in guessed {
-        rows[index].basis = "inferred".to_string();
+    for row in &mut rows {
+        // Its passage left open whose name that is.
+        let is_open = |name| matches!(whose.at(row.chunk_index, name), Some((_, true)));
+        if row.basis == "stated" && (is_open(&row.a_printed) || is_open(&row.b_printed)) {
+            row.basis = "inferred".to_string();
+        }
     }
-    let mut relations = ties(&people, rows, &changes, place_in_chunk)?;
+    let known = Known {
+        people: &people,
+        of,
+        whose: &whose,
+    };
+    let mut relations = ties(&known, rows, &changes, place_in_chunk)?;
     let mut place = conn.prepare(
         "SELECT section_title, section_href FROM book_chunks WHERE book_id = ?1 AND id = ?2",
     )?;
@@ -134,88 +148,103 @@ pub(crate) fn people_relations(
     Ok(PeopleRelations { people, relations })
 }
 
-/// The people the rows name, in the order the book brings them.
-fn list_people(rows: &[Relation], joined: &[Vec<String>]) -> Vec<Person> {
-    let mut people: Vec<Person> = Vec::new();
-    for name in rows.iter().flat_map(|row| [&row.a_printed, &row.b_printed]) {
-        if people.iter().any(|person| person.names.contains(name)) {
-            continue;
+/// The people the rows name, in the order the book brings them, and where each
+/// person of `whose` is among them.
+fn list_people(rows: &[Relation], whose: &Whose) -> (Vec<Person>, HashMap<usize, usize>) {
+    let mut of = HashMap::new();
+    // Each with a chunk and what the rows call them, how many times.
+    type Found<'a> = (usize, i64, Vec<(&'a str, usize)>);
+    let mut found: Vec<Found> = Vec::new();
+    for row in rows {
+        for name in [&row.a_printed, &row.b_printed] {
+            let Some((person, _)) = whose.at(row.chunk_index, name) else {
+                continue;
+            };
+            let at = *of.entry(person).or_insert_with(|| {
+                found.push((person, row.chunk_index, Vec::new()));
+                found.len() - 1
+            });
+            let called = &mut found[at].2;
+            match called.iter_mut().find(|(known, _)| known == name) {
+                Some((_, times)) => *times += 1,
+                None => called.push((name, 1)),
+            }
         }
-        let group = joined.iter().find(|names| names.contains(name));
-        let names = group.cloned().unwrap_or_else(|| vec![name.clone()]);
-        people.push(Person {
-            id: name.clone(),
-            name: fullest(&names).to_string(),
+    }
+    let people = found.into_iter().map(|(person, chunk, called)| {
+        let mut names: Vec<String> = called.iter().map(|(name, _)| name.to_string()).collect();
+        // Two people can have a name in common, and then it is nobody's id.
+        let id = names.iter().find(|name| whose.only(name).is_some());
+        let id = id.map_or_else(|| format!("{} ({chunk})", names[0]), String::clone);
+        let more = whose.names_of(person);
+        let more: Vec<_> = more.filter(|name| !names.contains(name)).cloned().collect();
+        names.extend(more);
+        Person {
+            id,
+            name: fullest(&called, whose).to_string(),
             names,
-        });
-    }
-    people
-}
-
-/// The stated rows with a name that was not yet known to be the person's.
-fn guessed_rows(people: &[Person], rows: &[Relation], links: &[NameLink]) -> Vec<usize> {
-    // Who was joined by a row's own chunk, worked out once for each number of
-    // links there were by then: they come in reading order.
-    let mut joined: HashMap<usize, Vec<Vec<String>>> = HashMap::new();
-    let mut guessed = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        let names = [&row.a_printed, &row.b_printed];
-        let joins = |name: &&String| person_with(people, name).is_some_and(|p| p.names.len() > 1);
-        if row.basis != "stated" || !names.iter().any(joins) {
-            continue;
         }
-        let by_then = links.partition_point(|link| link.chunk_index <= row.chunk_index);
-        let known = joined
-            .entry(by_then)
-            .or_insert_with(|| joined_names(&links[..by_then], rows));
-        if names.iter().any(|name| is_guessed(name, people, known)) {
-            guessed.push(index);
-        }
+    });
+    (people.collect(), of)
+}
+
+/// Whom the names of the rows mean.
+struct Known<'a> {
+    people: &'a [Person],
+    of: HashMap<usize, usize>,
+    whose: &'a Whose,
+}
+
+impl Known<'_> {
+    fn person(&self, chunk: i64, name: &str) -> Option<&Person> {
+        let (person, _) = self.whose.at(chunk, name)?;
+        self.of.get(&person).map(|at| &self.people[*at])
     }
-    guessed
-}
 
-/// Whether a row's plain "George" was not yet known to be the Mr. George it
-/// is counted for now: it may have been another one, so the tie is no longer
-/// plainly stated. `known` is who was joined by the time of the row.
-fn is_guessed(name: &str, people: &[Person], known: &[Vec<String>]) -> bool {
-    let words = |name: &str| {
-        let (title, words) = split_title(name);
-        (title.is_some(), foldable_name_text(&words.join(" ")))
-    };
-    let (titled, plain) = words(name);
-    if titled || plain.contains(&' ') {
-        return false;
+    /// The name to show for who said something. A change is said in a chapter
+    /// of its own, whose names nobody was asked about.
+    fn speaker(&self, chunk: Option<i64>, name: Option<&String>) -> Option<String> {
+        let name = name?;
+        let person = match chunk {
+            Some(chunk) => self.person(chunk, name),
+            None => {
+                let person = self
+                    .whose
+                    .only(name)
+                    .and_then(|person| self.of.get(&person));
+                person.map(|at| &self.people[*at])
+            }
+        };
+        Some(person.map_or(name, |person| &person.name).clone())
     }
-    let is_longer = |other: &String| {
-        let (titled, words) = words(other);
-        (titled || words != plain) && name_occurs(&words, &plain)
-    };
-    let known = known
-        .iter()
-        .find(|names| names.iter().any(|one| one == name));
-    person_with(people, name).is_some_and(|person| person.names.iter().any(is_longer))
-        && !known.is_some_and(|names| names.iter().any(is_longer))
 }
 
-/// The name to show: one without a title if there is one, then the longest.
-fn fullest(names: &[String]) -> &str {
-    let rank = |name: &&String| {
+/// The name to show: a full one if there is one, else what the rows call them
+/// most often, "Mr. Darcy" rather than a "Fitz" that comes once. Where no
+/// passage was asked, one without a title, then the longest.
+fn fullest<'a>(called: &[(&'a str, usize)], whose: &Whose) -> &'a str {
+    let sort = |name: &str| whose.sort_of(name);
+    let is_asked = called.iter().any(|(name, _)| sort(name).is_some());
+    let rank = |(name, times): &&(&str, usize)| {
         let (title, words) = split_title(name);
-        (title.is_none(), words.len(), name.chars().count())
+        let is_full = sort(name) == Some(Sort::Full);
+        (
+            // "lady Lucas" is a slip of the book's.
+            !name.starts_with(char::is_lowercase),
+            is_full,
+            title.is_none() && (is_full || !is_asked),
+            if is_asked { *times } else { 0 },
+            words.len(),
+            name.chars().count(),
+        )
     };
-    names.iter().max_by_key(rank).map_or("", String::as_str)
-}
-
-fn person_with<'a>(people: &'a [Person], name: &str) -> Option<&'a Person> {
-    let mut all = people.iter();
-    all.find(|person| person.names.iter().any(|known| known == name))
+    called.iter().max_by_key(rank).map_or("", |(name, _)| *name)
 }
 
 /// The rows as ties between people. The book says most things more than once:
 /// one row stands for them all, the plainest and then the first.
 fn ties(
-    people: &[Person],
+    known: &Known<'_>,
     rows: Vec<Relation>,
     changes: &[RelationChange],
     place_in_chunk: impl Fn(i64, &str) -> AppResult<Option<i64>>,
@@ -225,17 +254,13 @@ fn ties(
         if row.kind == SAME_PERSON {
             continue;
         }
-        let person = |name: &str| person_with(people, name).map(|person| person.id.clone());
+        let person = |name| known.person(row.chunk_index, name).map(|p| p.id.clone());
         let (Some(a), Some(b)) = (person(&row.a_printed), person(&row.b_printed)) else {
             continue;
         };
         if a == b {
             continue;
         }
-        let shown = |name: Option<&String>| {
-            let name = name?;
-            Some(person_with(people, name).map_or(name, |person| &person.name)).cloned()
-        };
         // Changes come in reading order, and the last one holds.
         let change = changes
             .iter()
@@ -245,7 +270,7 @@ fn ties(
             Some((order, change)) => Some(TieChange {
                 status: change.status.clone(),
                 quote: change.quote.clone(),
-                speaker: shown(change.said_by.as_ref()),
+                speaker: known.speaker(None, change.said_by.as_ref()),
                 order,
                 at: (
                     change.chunk_index,
@@ -258,7 +283,7 @@ fn ties(
         let tie = Tie {
             a,
             b,
-            speaker: shown(row.said_by.as_ref()),
+            speaker: known.speaker(Some(row.chunk_index), row.said_by.as_ref()),
             change,
             at: (
                 row.chunk_index,

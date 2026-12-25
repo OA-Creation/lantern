@@ -76,4 +76,7 @@ test("an id from before two people became one still finds the person", () => {
   const people = [person("Jane"), person("Elizabeth Bennet", "Lizzy")];
   assert.equal(personNow(people, "Lizzy")?.id, "Elizabeth Bennet");
   assert.equal(personNow(people, "Mr. Collins"), undefined);
+  // Two of that name: never the wrong one.
+  const georges = [person("George Moor", "George"), person("George Hale", "George")];
+  assert.equal(personNow(georges, "George"), undefined);
 });

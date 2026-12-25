@@ -64,10 +64,14 @@ export function tieWords(t: TFunction, type: string): { a: string; b: string } |
 
 /**
  * The person an id stands for now. Two people can turn out to be one while passages come in, and then
- * one of the two ids is gone, but it is still one of that person's names.
+ * one of the two ids is gone, but it is still one of that person's names. Nobody when two have it: a
+ * name can also turn out to be two people's.
  */
 export function personNow(people: readonly SavedPerson[], id: string): SavedPerson | undefined {
-  return people.find((person) => person.id === id) ?? people.find((person) => person.names.includes(id));
+  const same = people.find((person) => person.id === id);
+  if (same) return same;
+  const named = people.filter((person) => person.names.includes(id));
+  return named.length === 1 ? named[0] : undefined;
 }
 
 /** The saved relationships as the graph draws them. */
