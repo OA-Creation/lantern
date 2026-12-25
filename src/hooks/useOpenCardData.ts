@@ -83,19 +83,20 @@ export function useVocabPassRates(enabled: boolean): AsyncSlice<VocabPassRates> 
 const SECTIONS_RETRY_MS = 5000;
 
 /**
- * Read once the whole-book row has been (`computedAt` is `undefined` until
- * then), never before it: chapters read first could belong to an older count
- * than the row, with nothing left to say so. Read again when the row changes,
- * and every few seconds while there are none for a counted book: the start-up
- * backfill announces nothing, and the card promises they turn up on their own.
+ * Read once the whole-book row has been (`reports` is `null` until then), never
+ * before it: chapters read first could belong to an older count than the row,
+ * with nothing left to say so. Read again whenever a count reports in
+ * (`UseBookDifficulty.reports`), and every few seconds while there are none
+ * for a counted book: the start-up backfill announces nothing, and the card
+ * promises they turn up on their own.
  */
 export function useBookDifficultySections(
   bookId: string,
-  computedAt: string | null | undefined,
+  reports: number | null,
   expected: boolean,
 ): AsyncSlice<BookDifficultySection[]> {
   const [attempt, setAttempt] = useState(0);
-  const key = computedAt === undefined ? null : `${bookId}|${computedAt ?? ""}|${attempt}`;
+  const key = reports === null ? null : `${bookId}|${reports}|${attempt}`;
   const sections = useAsync(key, () => getBookDifficultySections(bookId));
   const waiting = expected && !sections.loading && sections.value?.length === 0;
   useEffect(() => {

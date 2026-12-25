@@ -103,11 +103,11 @@ export default function BookOpenCard({ book, onClose, onContinue, onHideForever 
   // arrives as Escape) closes it as its ✕ does, and nothing under it.
   useModalKeys(panelRef, onClose, { stopTabPropagation: true, restoreFocus: true });
 
-  const { difficulty, loading: difficultyLoading, compute } = useBookDifficulty(book.id);
+  const { difficulty, loading: difficultyLoading, reports, compute } = useBookDifficulty(book.id);
   const passRates = useVocabPassRates(true);
   const sections = useBookDifficultySections(
     book.id,
-    difficultyLoading ? undefined : difficulty?.computedAt ?? null,
+    difficultyLoading ? null : reports,
     difficulty?.status === "done" && book.format !== "pdf",
   );
   const pace = useReadingPace(book.id);
