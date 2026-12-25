@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import { X } from "../icons.ts";
@@ -15,6 +15,7 @@ import { PeoplePath } from "./PeoplePath";
 import { useRelationWords } from "./relation-words";
 import { personNow, toGraph, type SavedPeopleRelations, type SavedRelation } from "./saved-relations";
 import { stepTo, trailNow } from "./trail";
+import { useLetGo } from "./use-let-go";
 
 interface PeopleGraphPanelProps {
   open: boolean;
@@ -75,7 +76,7 @@ export function PeopleGraphPanel(props: PeopleGraphPanelProps) {
   );
 }
 
-function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }: PeopleGraphPanelProps & { corner?: ReactNode }) {
+function Graphs({ open, focus, saved, onRetry, onOpenPerson, onShowSentence, corner }: PeopleGraphPanelProps & { corner?: ReactNode }) {
   const { t } = useTranslation();
   const { source, words } = useRelationWords();
   const [view, setView] = useState<View>("near");
@@ -88,7 +89,12 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
   /** The tie whose sentence could not be gone to. */
   const [missedId, setMissedId] = useState<string | null>(null);
   const [lastFocus, setLastFocus] = useState(focus);
+  const root = useRef<HTMLDivElement>(null);
   const graph = useMemo(() => saved && toGraph(t, saved), [saved, t]);
+  const chosen = saved?.relations.find(({ id }) => id === relationId);
+  const chosenSource = graph?.relations.find(({ id }) => id === relationId);
+  // Escape closes the sentence under the graph first, and the graph only after it.
+  useLetGo(open && Boolean(chosen && chosenSource), root, () => setRelationId(null));
 
   const known = saved?.people ?? [];
   const path = saved ? trailNow(known, trail) : trail;
@@ -128,8 +134,6 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
   if (!centre) {
     return <p className="grid min-h-0 flex-1 place-items-center px-6 text-center text-callout text-text-muted">{t("peopleGraph.alone")}</p>;
   }
-  const chosen = saved.relations.find(({ id }) => id === relationId);
-  const chosenSource = graph.relations.find(({ id }) => id === relationId);
 
   const openPerson = (id: string) => {
     goTo(id);
@@ -141,7 +145,7 @@ function Graphs({ focus, saved, onRetry, onOpenPerson, onShowSentence, corner }:
   const others = people.filter(({ id }) => id !== centre.id);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div ref={root} className="flex min-h-0 flex-1 flex-col">
       <div className="relative flex shrink-0 justify-center px-4 pb-2">
         <Segmented<View>
           label={t("peopleGraph.view")}

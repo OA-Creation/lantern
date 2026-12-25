@@ -3494,6 +3494,7 @@
   "onboarding.step3.configureInSettings": "Configure in Settings",
   "onboarding.step3.privacy": "Your key lives on your device. With sync on, it travels end-to-end encrypted through iCloud Keychain or your cloud drive, and only to your own other devices. AI requests go straight from your device to the provider; Lantern never sees them.",
   "onboarding.step3.privacyDrive": "Your key lives on your device. With sync on, it travels end-to-end encrypted through your cloud drive, and only to your own other devices. AI requests go straight from your device to the provider; Lantern never sees them.",
+  "onboarding.step3.chooseModel": "Choose a model first",
   "onboarding.step3.complete": "Done",
   "home.onboardingHint.aiNotConfigured": "No AI service yet, so explanations aren't available",
   "home.onboardingHint.levelNotSet": "Your English level isn't set yet — explanations may not be pitched right",

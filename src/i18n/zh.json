@@ -3494,6 +3494,7 @@
   "onboarding.step3.configureInSettings": "去设置里配置",
   "onboarding.step3.privacy": "Key 存在你的设备上；开了同步，会经 iCloud 钥匙串或网盘端到端加密，只同步到你自己的其他设备。AI 请求从你的设备直接发给服务商，Lantern 不经手。",
   "onboarding.step3.privacyDrive": "Key 存在你的设备上；开了同步，会经网盘端到端加密，只同步到你自己的其他设备。AI 请求从你的设备直接发给服务商，Lantern 不经手。",
+  "onboarding.step3.chooseModel": "先选一个模型",
   "onboarding.step3.complete": "完成",
   "home.onboardingHint.aiNotConfigured": "还没接入 AI 服务，解释暂时用不了",
   "home.onboardingHint.levelNotSet": "还没设置你的英语水平，解释的深浅可能不太合适",

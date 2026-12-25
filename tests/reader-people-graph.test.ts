@@ -293,6 +293,22 @@ test("two people: the other one leaves the question once gone, or once found to 
   assert.deepEqual(seen, { gone: [false, true], back: [false, true], merged: [false, true] });
 });
 
+test("Escape closes the sentence under the graph first, then the graph", async (t) => {
+  const seen = await run(t, `
+    await press("readerXray.viewGraph");
+    const now = () => [graph() !== null, graph()?.querySelector('[aria-label="' + i18n.t("peopleGraph.closeSentence") + '"]') != null];
+    const escape = async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await sleep(600);
+      return now();
+    };
+    graph().querySelector("svg line[stroke=transparent]").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await sleep(300);
+    return { open: now(), once: await escape(), twice: await escape(), card: card() };
+  `);
+  assert.deepEqual(seen, { open: [true, true], once: [true, false], twice: [false, false], card: "Ann" });
+});
+
 test("the graph leaves with the card, and when unread chapters are kept back again", async (t) => {
   const seen = await run(t, `
     await press("readerXray.viewGraph");

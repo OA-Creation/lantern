@@ -320,10 +320,16 @@ export default function StepAi({ bookTitle, onComplete, onSkip }: StepAiProps) {
         >
           {t("onboarding.skip")}
         </button>
-        <Button variant="primary" size="md" disabled={picked.length === 0 || saving} onClick={() => void finish()}>
-          {saving && <Spinner size="md" />}
-          {t("onboarding.step3.complete")}
-        </Button>
+        <div className="flex items-center gap-3">
+          {/* The list is there and nothing in it is ticked: why 完成 is still grey. */}
+          {Boolean(models?.length) && picked.length === 0 && (
+            <span role="status" className="text-body text-text-secondary">{t("onboarding.step3.chooseModel")}</span>
+          )}
+          <Button variant="primary" size="md" disabled={picked.length === 0 || saving} onClick={() => void finish()}>
+            {saving && <Spinner size="md" />}
+            {t("onboarding.step3.complete")}
+          </Button>
+        </div>
       </div>
     </div>
   );
