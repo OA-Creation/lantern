@@ -680,3 +680,102 @@ fn one_side_left_out_leaves_a_name_open_and_two_tell_it_apart() {
     assert_eq!(one("none", false), 2);
     assert_eq!(one("none", true), 1);
 }
+
+/// A row on each page, so that no page sets two names side by side.
+fn tied(rows: &[(&str, &str, &str)]) -> Book {
+    let mut book = Book::default();
+    for (at, (a, kind, b)) in (1..).zip(rows) {
+        let lines = [a, b].map(|name| {
+            let sort = match name.split_once(' ') {
+                None => "given",
+                Some(("Mr." | "Miss" | "Colonel", _)) => "shared",
+                Some(_) => "full",
+            };
+            format!("{name} = {sort}. none")
+        });
+        book = book.page(at, &[(*a, *b)], &[&*lines[0], &*lines[1]]);
+        book.rows.last_mut().unwrap().kind = kind.to_string();
+    }
+    book
+}
+
+#[test]
+fn a_full_name_is_the_mr_who_has_the_same_sister_cousin_and_enemy() {
+    let mut rows = vec![
+        ("Mr. Darcy", "sibling", "Georgiana"),
+        ("Mr. Darcy", "relative", "Colonel Fitzwilliam"),
+        ("Wickham", "enemy", "Mr. Darcy"),
+        ("Fitzwilliam Darcy", "sibling", "Georgiana"),
+        ("Fitzwilliam Darcy", "relative", "Colonel Fitzwilliam"),
+        ("Fitzwilliam Darcy", "enemy", "Wickham"),
+    ];
+    let one_of = |book: Book| {
+        let whose = book.whose();
+        let [mr, full] = ["Mr. Darcy", "Fitzwilliam Darcy"].map(|name| whose.only(name));
+        assert!(mr.is_some() && full.is_some());
+        mr == full
+    };
+    let one = |rows: &[(&str, &str, &str)]| one_of(tied(rows));
+    assert!(one(&rows));
+    // Two of the three are not enough, so nothing shows before the third.
+    assert!(!one(&rows[..5]));
+
+    // Without the sorts nobody knows which name is whose own.
+    let mut book = tied(&rows);
+    book.said.clear();
+    assert!(!one_of(book));
+    // A page that has both names and says they are two.
+    let both = [("Mr. Darcy", "Ann"), ("Fitzwilliam Darcy", "Ann")];
+    let two = ["Mr. Darcy = shared. none", "Fitzwilliam Darcy = full. none"];
+    assert!(!one_of(tied(&rows).page(9, &both, &two)));
+    // Taken for one of several Mr. Darcys, he proves nothing.
+    let mut book = tied(&rows);
+    let open = |row: &mut (i64, PassageName)| row.1.several = row.0 == 3 && row.1.name != "Wickham";
+    book.said.iter_mut().for_each(open);
+    assert!(!one_of(book));
+
+    // Brothers have the same family, and a tie of their own.
+    rows.push(("Fitzwilliam Darcy", "sibling", "Mr. Darcy"));
+    assert!(!one(&rows));
+    rows.pop();
+    rows[2].1 = "relative";
+    rows[5].1 = "relative";
+    assert!(!one(&rows));
+    rows[2].1 = "enemy";
+    rows[5].1 = "enemy";
+
+    // His father: her parent, not her brother. And a parent is not a child.
+    rows[3].1 = "parent";
+    assert!(!one(&rows));
+    rows[0] = ("Georgiana", "parent", "Mr. Darcy");
+    assert!(!one(&rows));
+    rows[0] = ("Mr. Darcy", "parent", "Georgiana");
+    assert!(!one(&rows), "his wife shares their children, not a sister");
+    rows[0].1 = "sibling";
+    rows[3].1 = "sibling";
+    assert!(one(&rows));
+
+    // A cousin who is a friend as well is still kin.
+    let mut cousin = rows.clone();
+    cousin[2] = ("Mr. Darcy", "sibling", "Anne");
+    cousin[5] = ("Fitzwilliam Darcy", "sibling", "Anne");
+    for name in ["Mr. Darcy", "Fitzwilliam Darcy"] {
+        cousin.push((name, "friend", "Colonel Fitzwilliam"));
+    }
+    assert!(!one(&cousin));
+    // A page without an answer doesn't make a full name one that is passed on,
+    // and who it is there can be another man of the family.
+    let mut book = tied(&rows);
+    let is_mr = |name: &str| name == "Mr. Darcy";
+    book.said.retain(|(_, row)| !is_mr(&row.name));
+    assert!(!one_of(book));
+    let more = [("Tom Darcy", "Ann")];
+    assert!(!one_of(tied(&rows).page(9, &more, &[])));
+    assert!(!one_of(tied(&rows).page(9, &[("Darcy", "Ann")], &[])));
+
+    // Miss Darcy is nobody's Mr. Another full name is, whatever he has in common.
+    rows.push(("Miss Darcy", "friend", "Ann"));
+    assert!(one(&rows));
+    rows.push(("Henry Darcy", "friend", "Ann"));
+    assert!(!one(&rows));
+}
