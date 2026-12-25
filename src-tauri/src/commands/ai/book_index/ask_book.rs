@@ -99,8 +99,20 @@ fn chosen_source(db: &Db, secrets: &Secrets) -> AppResult<Option<vector::Embeddi
     router::chosen_embedding_source(db, secrets)
 }
 
-/// The reader opened `book_id`, or has just turned the switch on (`None`: the
-/// book read last). Returns at once; does nothing while the switch is off.
+/// Get `book_id` (`None`: the book read last) ready for questions. Returns at
+/// once; does nothing while the switch is off, and what goes wrong is logged.
+pub(crate) fn start_preparing(db: &Db, secrets: &Secrets, book_id: Option<String>) {
+    let db = db.clone();
+    let secrets = secrets.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = prepare(&db, &secrets, book_id).await {
+            log::warn!("preparing an opened book for questions failed: {error}");
+        }
+    });
+}
+
+/// The reader has just turned the switch on. (Opening a book comes in through
+/// `mark_shelf_auto_status_seen`.)
 #[tauri::command]
 pub async fn ai_prepare_opened_book(
     book_id: Option<String>,
@@ -110,13 +122,7 @@ pub async fn ai_prepare_opened_book(
     if let Some(book_id) = &book_id {
         crate::sync::validation::validate_entity_id(book_id)?;
     }
-    let db = db.inner().clone();
-    let secrets = secrets.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = prepare(&db, &secrets, book_id).await {
-            log::warn!("preparing an opened book for questions failed: {error}");
-        }
-    });
+    start_preparing(&db, &secrets, book_id);
     Ok(())
 }
 

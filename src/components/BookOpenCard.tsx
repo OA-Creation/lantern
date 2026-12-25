@@ -103,22 +103,24 @@ export default function BookOpenCard({ book, onClose, onContinue, onHideForever 
   // arrives as Escape) closes it as its ✕ does, and nothing under it.
   useModalKeys(panelRef, onClose, { stopTabPropagation: true, restoreFocus: true });
 
-  const { difficulty, loading: difficultyLoading, compute } = useBookDifficulty(book.id);
+  const { difficulty, loading: difficultyLoading, reports, compute } = useBookDifficulty(book.id);
   const passRates = useVocabPassRates(true);
   const sections = useBookDifficultySections(
     book.id,
-    difficulty?.computedAt ?? null,
+    difficultyLoading ? null : reports,
     difficulty?.status === "done" && book.format !== "pdf",
   );
   const pace = useReadingPace(book.id);
   const reference = useReferenceBook(book.id);
 
+  // The chapters come with the body, not a moment after it.
+  const reading = difficultyLoading || (sections.loading && sections.value === null);
   const passRatesSufficient = passRates.value?.sufficient ?? false;
   // The OCR package/job commands the "scanned" body depends on are compiled
   // out on iOS/Android (D-003) — gate the classification itself so a scanned
   // PDF there falls through to the plain no-conclusion failure instead of an
   // offer that can never complete (see book-open-card-view.ts).
-  const bodyState = difficultyLoading ? null : classifyOpenCardBody(book, difficulty, passRatesSufficient, platform.hasOcr);
+  const bodyState = reading ? null : classifyOpenCardBody(book, difficulty, passRatesSufficient, platform.hasOcr);
   const isScanned = bodyState === "scanned";
 
   const ocrPackage = useOcrPackage(isScanned);

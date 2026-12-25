@@ -67,7 +67,8 @@ Desktop: a popover under the line. Touch: a bottom sheet.
 - **Event.** `shelf-auto-status` with `{ bookId }` whenever a followed book
   may have moved (progress at most every 0.8 s). The shelf refreshes that one
   card.
-- `mark_shelf_auto_status_seen` (the reader opens a book) and
+- `mark_shelf_auto_status_seen` (the reader opens a book; on desktop it also
+  starts getting the book ready for 问整本书, when that is on) and
   `retry_shelf_auto_status`.
 
 ## Frontend

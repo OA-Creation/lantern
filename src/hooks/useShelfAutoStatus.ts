@@ -216,11 +216,7 @@ export async function ensureOfflineDictionarySilently(): Promise<boolean> {
  * the book starts getting ready for questions (the backend checks the switch).
  */
 export function markShelfAutoStatusSeen(bookId: string): Promise<void> {
-  if (platform.hasEmbeddingIndex) {
-    // The backend logs what goes wrong; reading must not notice.
-    void invoke("ai_prepare_opened_book", { bookId }).catch(() => {});
-  }
-  return invoke<void>("mark_shelf_auto_status_seen", { bookId });
+  return invoke<void>("mark_shelf_auto_status_seen", { bookId, prepareQuestions: platform.hasEmbeddingIndex });
 }
 
 /**
