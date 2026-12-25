@@ -725,24 +725,24 @@ fn record_capability(db: &Db, source: &EmbeddingSource, available: bool, reason:
 }
 
 pub fn availability(db: &Db, secrets: &Secrets) -> AppResult<VectorAvailability> {
-    let service = router::search_service(db, secrets)?;
-    let key_missing = service.as_ref().is_some_and(|(_, missing)| *missing);
-    let service_id = service.map(|(id, _)| id);
-    let Some(source) = router::embedding_source(db, secrets)? else {
-        return Ok(VectorAvailability {
-            available: false,
-            reason: Some(
-                if key_missing {
-                    "service_key_missing"
-                } else {
-                    "requires_compatible_provider"
-                }
-                .to_string(),
-            ),
-            dimensions: None,
-            model: None,
-            service_id,
-        });
+    let service_id = router::search_service_id(db)?;
+    let unavailable = |reason: &str| VectorAvailability {
+        available: false,
+        reason: Some(reason.to_string()),
+        dimensions: None,
+        model: None,
+        service_id: service_id.clone(),
+    };
+    let source = match router::embedding_source(db, secrets) {
+        Ok(Some(source)) => source,
+        Ok(None) if router::search_service_lacks_key(db, secrets).unwrap_or(false) => {
+            return Ok(unavailable("service_key_missing"));
+        }
+        Ok(None) => return Ok(unavailable("requires_compatible_provider")),
+        Err(error) => {
+            log::warn!("the key for search could not be read: {error}");
+            return Ok(unavailable("key_store_unreadable"));
+        }
     };
     let cached = {
         let conn = db.reader();

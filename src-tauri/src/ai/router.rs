@@ -4730,22 +4730,21 @@ pub fn active_profile_view(db: &Db) -> AppResult<AiProfileView> {
     Ok(active_profile(db)?.view)
 }
 
-/// Whether this service could serve search, given a key. It is the only kind
-/// that can have prepared a book.
+/// Whether this service could serve search, given a key.
 fn can_search_with_a_key(profile: &AiProfileView) -> bool {
     profile.auth_mode == "api_key" && matches!(profile.provider.as_str(), "openai" | "custom")
 }
 
 /// The service search uses when the reader has not set up a search model: the
 /// first enabled one. An entry without a key is passed over, or the one every
-/// library starts with would hide the service that works. But a service that
-/// could have prepared books keeps its place once it has had a key: with the
-/// key removed, its books must not go on to the next service unasked.
+/// library starts with would hide the service that works. But a service that has
+/// had a key keeps its place when the key is removed: the books must not go on
+/// to the next service unasked.
 fn first_profile_for_search(db: &Db) -> AppResult<Option<AiProfile>> {
     for profile in profiles(db, true)? {
         if authenticates_without_keys(&profile.view)
             || !all_credentials_for(db, &profile.view.id)?.is_empty()
-            || (can_search_with_a_key(&profile.view) && had_a_key(db, &profile.view.id)?)
+            || had_a_key(db, &profile.view.id)?
         {
             return Ok(Some(profile));
         }
@@ -4763,18 +4762,22 @@ fn had_a_key(db: &Db, profile_id: &str) -> AppResult<bool> {
     )?)
 }
 
-/// What the settings page says about `first_profile_for_search`: its id, and
-/// whether all it lacks is a key on this device.
-pub(crate) fn search_service(db: &Db, secrets: &Secrets) -> AppResult<Option<(String, bool)>> {
+/// The service the settings page names: `first_profile_for_search`.
+pub(crate) fn search_service_id(db: &Db) -> AppResult<Option<String>> {
+    Ok(first_profile_for_search(db)?.map(|profile| profile.view.id))
+}
+
+/// Whether all that service lacks is a key on this device.
+pub(crate) fn search_service_lacks_key(db: &Db, secrets: &Secrets) -> AppResult<bool> {
     let Some(profile) = first_profile_for_search(db)? else {
-        return Ok(None);
+        return Ok(false);
     };
     let mut key_missing = can_search_with_a_key(&profile.view);
     for credential in all_credentials_for(db, &profile.view.id)? {
         // A key that cannot be read is an error, not a missing key.
         key_missing &= secrets.get(&credential.secret_ref)?.is_none();
     }
-    Ok(Some((profile.view.id, key_missing)))
+    Ok(key_missing)
 }
 
 /// Return the first service as an OpenAI-compatible embedding source.
@@ -7981,6 +7984,25 @@ mod tests {
             held(&first.id, "service_key_missing")
         );
 
+        // A service that cannot search had its place too, and does not hand it
+        // on either.
+        let set_provider = |provider: &str| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE ai_profiles SET provider = ?1 WHERE id = ?2",
+                    params![provider, first.id],
+                )
+                .unwrap()
+        };
+        set_provider("deepseek");
+        assert_eq!(
+            search_choice(&db, &secrets),
+            held(&first.id, "requires_compatible_provider")
+        );
+        set_provider("custom");
+
         // The reader's own steps still change the service.
         reorder_profiles(&db, &[second.id.clone(), first.id.clone()]).unwrap();
         assert_eq!(search_choice(&db, &secrets), found(&second.id));
@@ -7990,6 +8012,24 @@ mod tests {
         set_profile_enabled(&db, &first.id, true).unwrap();
         give_key(&db, &secrets, &first.id);
         assert_eq!(search_choice(&db, &secrets), found(&first.id));
+    }
+
+    #[test]
+    fn a_key_store_that_cannot_be_read_is_not_a_missing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::init(dir.path()).unwrap();
+        let secrets = Secrets::init(&dir.path().to_path_buf()).unwrap();
+        ensure_default_ai_profile(&db).unwrap();
+        let working = model_list_test_profile(&db, "https://a.example/v1".to_string());
+        give_key(&db, &secrets, &working.id);
+        rusqlite::Connection::open(dir.path().join("secrets.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE secrets")
+            .unwrap();
+        let known = crate::ai::grounding::vector::availability(&db, &secrets).unwrap();
+        assert_eq!(known.reason.as_deref(), Some("key_store_unreadable"));
+        assert_eq!(known.service_id, Some(working.id));
+        assert!(chosen_embedding_source(&db, &secrets).is_err());
     }
 
     /// A local service needs no key, so having none does not pass it over: the

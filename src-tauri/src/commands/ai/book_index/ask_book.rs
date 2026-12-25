@@ -91,7 +91,9 @@ fn chosen_source(db: &Db, secrets: &Secrets) -> AppResult<Option<vector::Embeddi
         return Ok(None);
     }
     let known = vector::availability(db, secrets)?;
-    if !known.available && known.reason.as_deref() != Some("requires_compatible_provider") {
+    // For these two the line below has the answer: none, or the read error.
+    let ask_again = ["requires_compatible_provider", "key_store_unreadable"];
+    if !known.available && !ask_again.contains(&known.reason.as_deref().unwrap_or_default()) {
         return Ok(None);
     }
     router::chosen_embedding_source(db, secrets)

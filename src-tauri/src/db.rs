@@ -2227,8 +2227,8 @@ mod tests {
                 .unwrap();
             };
             profile("untouched", "openai", None);
-            profile("answered", "custom", Some(9));
-            profile("deepseek", "deepseek", Some(9));
+            profile("answered", "deepseek", Some(9));
+            profile("deepseek", "deepseek", None);
             profile("keyed", "custom", Some(9));
             conn.execute_batch(
                 "INSERT INTO ai_credentials (id, profile_id, label, secret_ref, masked_suffix, created_at, updated_at)

@@ -17,6 +17,7 @@ test("the switch says why it can or cannot be used", () => {
   assert.equal(askSwitchKind({ ...base, reusable: { profileId: "a", keyless: true } }), "local");
   // The right kind of service, but it refused, or its key is resting.
   assert.equal(askSwitchKind({ ...base, reason: "embedding_endpoint_unavailable" }), "failing");
+  assert.equal(askSwitchKind({ ...base, reason: "key_store_unreadable" }), "failing");
   assert.equal(askSwitchKind({ ...base, reusable: { profileId: "a", keyless: false } }), "failing");
   // Only the first service in line is used by itself; another is offered under 更多选项.
   assert.equal(askSwitchKind({ ...base, reusable: { profileId: "b", keyless: false } }), "unsupported");
