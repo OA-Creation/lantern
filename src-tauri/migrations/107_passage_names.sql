@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS book_passage_names (
   passage_key TEXT NOT NULL,     -- as in book_relation_passages
   name        TEXT NOT NULL,     -- a name asked about; '' = no usable answer
   other_name  TEXT NOT NULL,     -- another name of theirs; '' = the row of `name` itself
-  several     INTEGER NOT NULL,  -- 1 = the passage uses `name` for two people
+  several     INTEGER NOT NULL,  -- 1 = two people's name here, or it is not clear whose
   -- For the last of the two names: the chunk it has been in print from
   -- without a long silence, up to this passage.
   since_chunk INTEGER NOT NULL,

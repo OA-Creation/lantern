@@ -132,6 +132,15 @@ fn an_answer_is_read_however_its_lines_are_dressed() {
     }
     let doubtful = "1. several\n2. none\n3. none\n2. Eliza";
     assert_eq!(read(doubtful).unwrap(), ["several", "", ""]);
+    // The name itself is "none"; what says nothing is not.
+    assert_eq!(read("1. Mr. Darcy\n2. Lizzy\n3. 没有").unwrap(), [""; 3]);
+    let vague = [
+        "1. I'm not sure\n2. Lizzy: unknown\n3. 不确定",
+        "1. Unclear\n2. bowed\n3. Fitzwilliam",
+    ];
+    for answer in vague {
+        assert_eq!(read(answer).unwrap(), ["several"; 3], "{answer}");
+    }
 }
 
 #[test]
@@ -143,8 +152,6 @@ fn an_answer_that_leaves_a_name_out_is_none() {
         "1. Darcy\n2. Eliza",
         "I can't tell.",
         "1. Darcy\n2.\n3. none",
-        "1. Darcy\n2. I'm not sure\n3. none",
-        "1. Darcy\n2. Lizzy: unknown\n3. none",
     ] {
         assert_eq!(read(answer), None, "{answer}");
     }
