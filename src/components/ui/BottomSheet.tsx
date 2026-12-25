@@ -33,6 +33,7 @@ import {
   type SheetDragSource,
 } from "./bottom-sheet-drag";
 import { triggerHaptic } from "../../services/haptics";
+import { platform } from "../../services/platform";
 import { useCoarsePointer } from "../../hooks/useCoarsePointer";
 import { runCompositorSpring, type CompositorSpring, type SpringTrack } from "../compositor-spring";
 import { setSheetRecede, SheetHostContext } from "./sheet-recede";
@@ -627,6 +628,16 @@ export default function BottomSheet({
       ? "h-[calc(100%-var(--spacing-safe-top)-12px)]"
       : typing ? "h-[55%] min-h-[min(232px,calc(100%-12px))]" : "h-[55%]"
     : "max-h-[85vh]";
+  // At the tall stop on a Mac the window's traffic lights lie over the sheet's
+  // top left corner, so its title starts under their row: 24px = the gap above
+  // the sheet (12), the handle's top padding (8) and the grabber (4). It glides
+  // there, because the stop changes in one step when a drag ends. (A sheet
+  // without a title brings its own header, which already stands clear.)
+  const clearsLights = detents && platform.hasTitleBarInset;
+  const titleTop = clearsLights && detent === "full" ? "pt-[max(8px,calc(var(--spacing-titlebar)-24px))]" : "pt-2";
+  const titleGlide = clearsLights
+    ? " transition-[padding] duration-[var(--motion-fast)] ease-[var(--ease-out-soft)] motion-reduce:transition-none"
+    : "";
   const scrimStyle = visible ? { backfaceVisibility: "hidden" as const } : undefined;
   // Entrance, exit, drag, and detent settles all write `transform` directly on
   // `sheetRef` (compositor-only `translate3d`), so React re-renders mid-gesture
@@ -722,7 +733,7 @@ export default function BottomSheet({
         >
           <div className="mx-auto h-1 w-[38px] rounded-full bg-border" aria-hidden="true" />
           {title ? (
-            <h2 id={titleId} className="px-[18px] pb-1 pt-2 text-subhead font-semibold tracking-[-0.2px] text-text-primary">
+            <h2 id={titleId} className={`px-[18px] pb-1 ${titleTop} text-subhead font-semibold tracking-[-0.2px] text-text-primary${titleGlide}`}>
               {title}
             </h2>
           ) : (
