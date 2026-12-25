@@ -136,6 +136,11 @@ pub(super) struct Groups {
     pub(super) at: HashMap<(i64, Name), usize>,
     /// Two groups of one passage that a row ties to each other.
     pub(super) ties: BTreeSet<(usize, usize)>,
+    /// Names a passage uses for two people, or doesn't settle.
+    pub(super) several: BTreeSet<(i64, Name)>,
+    /// Groups with only names that are passed on, whose passage says who it is
+    /// there, and was outvoted by the book.
+    pub(super) overruled: BTreeSet<usize>,
     spans: Vec<(i64, i64)>,
 }
 
@@ -179,6 +184,8 @@ impl Groups {
             groups: Vec::new(),
             at: HashMap::new(),
             ties: BTreeSet::new(),
+            several: BTreeSet::new(),
+            overruled: BTreeSet::new(),
             spans,
         };
         let pages = groups.pages(rows, said);
@@ -349,6 +356,31 @@ impl Groups {
             if a != b {
                 self.ties.insert(pair(a, b));
             }
+        }
+        let several = page.said.iter().filter(|(_, answer)| answer.several);
+        self.several.extend(several.map(|(name, _)| (last, *name)));
+        for name in &page.names {
+            for other in page.clear(*name).into_iter().flatten() {
+                let back = page.clear(*other).is_some_and(|back| back.contains(name));
+                let is_said = back || !page.said.contains_key(other);
+                if is_said && !page.ties.contains(&pair(*name, *other)) {
+                    self.overrule(last, *name, *other);
+                    self.overrule(last, *other, *name);
+                }
+            }
+        }
+    }
+
+    /// Note it if a passed-on name was not put with the telling one after all.
+    fn overrule(&mut self, last: i64, name: Name, telling: Name) {
+        let of = |name: Name| self.at.get(&(last, name)).copied();
+        let sort = |name: Name| self.names[name].sort;
+        let Some(at) = of(name).filter(|at| of(telling) != Some(*at)) else {
+            return;
+        };
+        let mut names = self.groups[at].names.iter();
+        if sort(telling) > Sort::Shared && names.all(|name| sort(*name) == Sort::Shared) {
+            self.overruled.insert(at);
         }
     }
 }
