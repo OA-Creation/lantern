@@ -1484,6 +1484,7 @@
   "settings.askBook.hint.askingOwn": "正在问你设置的搜索模型能不能用…",
   "settings.askBook.hint.failing": "「{{name}}」暂时不能准备整本书，可再试，或在更多选项里另设搜索模型",
   "settings.askBook.hint.failingOwn": "你设置的搜索模型暂时没有回应，可再试，或在更多选项里改",
+  "settings.askBook.hint.noKey": "「{{name}}」缺少密钥，请补上，或在更多选项里另设搜索模型",
   "settings.askBook.hint.none": "先连好一个 AI 服务，才能打开",
   "settings.askBook.hint.ready": "读到哪本就准备哪本，用你已连好的「{{name}}」",
   "settings.askBook.hint.readyOwn": "读到哪本就准备哪本，用你自己设置的搜索模型",

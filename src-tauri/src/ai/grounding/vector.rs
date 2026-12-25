@@ -94,6 +94,8 @@ pub struct VectorAvailability {
     pub reason: Option<String>,
     pub dimensions: Option<usize>,
     pub model: Option<String>,
+    /// The service search uses when the reader has set up no search model.
+    pub service_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -723,12 +725,23 @@ fn record_capability(db: &Db, source: &EmbeddingSource, available: bool, reason:
 }
 
 pub fn availability(db: &Db, secrets: &Secrets) -> AppResult<VectorAvailability> {
+    let service = router::search_service(db, secrets)?;
+    let key_missing = service.as_ref().is_some_and(|(_, missing)| *missing);
+    let service_id = service.map(|(id, _)| id);
     let Some(source) = router::embedding_source(db, secrets)? else {
         return Ok(VectorAvailability {
             available: false,
-            reason: Some("requires_compatible_provider".to_string()),
+            reason: Some(
+                if key_missing {
+                    "service_key_missing"
+                } else {
+                    "requires_compatible_provider"
+                }
+                .to_string(),
+            ),
             dimensions: None,
             model: None,
+            service_id,
         });
     };
     let cached = {
@@ -747,6 +760,7 @@ pub fn availability(db: &Db, secrets: &Secrets) -> AppResult<VectorAvailability>
             reason: reason.or_else(|| Some("embedding_endpoint_unavailable".to_string())),
             dimensions: Some(source.dimensions),
             model: Some(source.model),
+            service_id,
         });
     }
     Ok(VectorAvailability {
@@ -754,6 +768,7 @@ pub fn availability(db: &Db, secrets: &Secrets) -> AppResult<VectorAvailability>
         reason: None,
         dimensions: Some(source.dimensions),
         model: Some(source.model),
+        service_id,
     })
 }
 

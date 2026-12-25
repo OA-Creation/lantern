@@ -1493,6 +1493,7 @@
   "settings.askBook.hint.askingOwn": "Asking your search model…",
   "settings.askBook.hint.failing": "{{name}} can't do this right now. Try again, or see More options",
   "settings.askBook.hint.failingOwn": "Your search model didn't answer. Try again, or see More options",
+  "settings.askBook.hint.noKey": "{{name}} has no key. Add one, or see More options",
   "settings.askBook.hint.none": "Connect an AI service first",
   "settings.askBook.hint.ready": "Gets each book ready as you read it, using {{name}}",
   "settings.askBook.hint.readyOwn": "Gets each book ready as you read it, using your own search model",

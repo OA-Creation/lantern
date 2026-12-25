@@ -27,7 +27,7 @@ import { useKeyCommit } from "../../hooks/useKeyCommit";
 import { cleanApiKey, cleanText } from "../../utils/cleanInput";
 import { useContextLineProgress, resumeContextLines } from "../../hooks/useContextLineProgress";
 import AskBookList from "./AskBookList";
-import { askSwitchDisabled, askHintKind, askSwitchKind, type AskBook } from "./ask-book";
+import { askSwitchDisabled, askHintKind, askSwitchKind, servicesForSearch, type AskBook } from "./ask-book";
 import { CONTEXT_LINES_SETTING_KEY, contextLinesEnabled } from "./context-lines";
 import { visibleCounters, type IndexProgress, type SummaryCounters } from "../index-state";
 import {
@@ -50,6 +50,7 @@ interface VectorAvailability {
   reason: string | null;
   dimensions?: number | null;
   model?: string | null;
+  serviceId?: string | null;
 }
 
 interface EmbeddingProbeResult {
@@ -512,7 +513,8 @@ export default function EmbeddingSettings() {
   const keyCommit = useKeyCommit(setApiKey, (key) => testEmbedding({ key }));
 
   const configuredExplicitly = settings.ai_embedding_configured === "true";
-  const reusable = findReusableEmbeddingSource(profiles);
+  const enabledProfiles = servicesForSearch(profiles, availability.serviceId);
+  const reusable = findReusableEmbeddingSource(enabledProfiles);
   const reusableName = reusable
     ? serviceNameFrom(reusable.label, reusable.provider, reusable.baseUrl, t)
     : null;
@@ -521,9 +523,6 @@ export default function EmbeddingSettings() {
     available: availability.available,
     reusable,
   });
-  const enabledProfiles = [...profiles]
-    .filter((profile) => profile.enabled)
-    .sort((left, right) => left.priority - right.priority);
   const askKind = askSwitchKind({
     available: availability.available,
     reason: availability.reason,
@@ -543,6 +542,7 @@ export default function EmbeddingSettings() {
     if (switching) return name ? t("settings.askBook.hint.asking", { name }) : t("settings.askBook.hint.askingOwn");
     if (usable) return name ? t("settings.askBook.hint.ready", { name }) : t("settings.askBook.hint.readyOwn");
     if (hintKind === "unsupported") return t("settings.askBook.hint.unsupported", { name });
+    if (hintKind === "noKey") return t("settings.askBook.hint.noKey", { name });
     return name ? t("settings.askBook.hint.failing", { name }) : t("settings.askBook.hint.failingOwn");
   })();
   const showManualFormOpen = customFormOpen || bannerMode === "manual" || probe?.ok === false;

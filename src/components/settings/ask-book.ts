@@ -23,10 +23,28 @@ export const ASK_BOOKS_SHOWN = 6;
  * - `ready`: a service that can search is there.
  * - `local`: a local service will be asked when the switch is turned on.
  * - `failing`: the service should be able to, and did not when last asked.
+ * - `noKey`: the service in line has no key on this device.
  * - `unsupported`: a service is connected, of a kind that cannot search.
  * - `none`: no service is connected.
  */
-export type AskSwitchKind = "ready" | "local" | "failing" | "unsupported" | "none";
+export type AskSwitchKind = "ready" | "local" | "failing" | "noKey" | "unsupported" | "none";
+
+/**
+ * The services in use, in calling order, from the one Rust says search uses
+ * (`serviceId`). Those ahead of it were passed over: they never had a key.
+ * While Rust has not said, nothing is left out.
+ */
+export function servicesForSearch<T extends { id: string; enabled: boolean; priority: number }>(
+  profiles: readonly T[],
+  serviceId: string | null | undefined,
+): T[] {
+  const enabled = profiles
+    .filter((profile) => profile.enabled)
+    .sort((left, right) => left.priority - right.priority);
+  if (serviceId === undefined) return enabled;
+  const first = enabled.findIndex((profile) => profile.id === serviceId);
+  return first < 0 ? [] : enabled.slice(first);
+}
 
 export function askSwitchKind(input: {
   available: boolean;
@@ -42,10 +60,11 @@ export function askSwitchKind(input: {
   const { available, reason, explicit, enabledProfileIds, reusable } = input;
   if (available) return "ready";
   if (explicit) return "failing";
+  if (reason === "service_key_missing") return "noKey";
   if (reusable?.keyless) return "local";
   if (enabledProfileIds.length === 0) return "none";
   // Of the right kind and first in line, yet not usable: it refused, or its
-  // key is not on this device.
+  // key is resting or switched off.
   if (reason !== "requires_compatible_provider" || reusable?.profileId === enabledProfileIds[0]) return "failing";
   return "unsupported";
 }
@@ -61,7 +80,7 @@ export function askHintKind(kind: AskSwitchKind, refused: boolean): AskSwitchKin
 
 /** A switch that is on can always be turned off; off, only where turning it on could work. */
 export function askSwitchDisabled(on: boolean, kind: AskSwitchKind): boolean {
-  return !on && (kind === "none" || kind === "unsupported");
+  return !on && (kind === "none" || kind === "noKey" || kind === "unsupported");
 }
 
 /** The chapter being worked on, counted from 1, or `null` before the book is split up. */
