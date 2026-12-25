@@ -16,6 +16,9 @@
 //!    would still put two who are never one together, none of them joins.
 //!
 //! So nobody ever holds two groups of the list, whatever the order.
+//!
+//! Then come links between names from outside the passages. They join what the
+//! passages left open, and never two who are tied to each other.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +26,15 @@ use super::groups::{pair, Group, Groups, Name, Sort};
 use super::store::{PassageName, Relation};
 
 type Names = BTreeSet<Name>;
+
+/// Two names that are one person's, by more than what the passages say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NameLink {
+    pub(super) a: String,
+    pub(super) b: String,
+    /// The reader said so.
+    pub(super) taught: bool,
+}
 
 struct Somebody {
     /// Numbers of `Groups::groups`, in reading order.
@@ -58,9 +70,23 @@ impl Whose {
         rows: &[Relation],
         spans: Vec<(i64, i64)>,
         said: &[(i64, PassageName)],
+        links: &[NameLink],
     ) -> Self {
         let mut whose = Self::joined(rows, spans, said);
         whose.join_in_between();
+        // What the reader taught comes first, then what says most.
+        let mut links: Vec<_> = links
+            .iter()
+            .filter_map(|link| {
+                let (a, b) = (whose.book.find(&link.a)?, whose.book.find(&link.b)?);
+                let least = whose.sort(a).min(whose.sort(b));
+                Some((!link.taught, std::cmp::Reverse(least), pair(a, b)))
+            })
+            .collect();
+        links.sort_unstable();
+        for (is_guess, _, (a, b)) in links {
+            whose.join_linked(a, b, !is_guess);
+        }
         whose
     }
 
@@ -204,19 +230,23 @@ impl Whose {
     /// Whether two groups of these people are never one person. Nobody holds
     /// two such groups yet, so it is always two people.
     fn are_never_one(&self, people: &BTreeSet<usize>) -> bool {
-        let groups = || people.iter().flat_map(|one| &self.people[one].groups);
+        let groups = people.iter().flat_map(|one| &self.people[one].groups);
+        let full: BTreeSet<usize> = groups.filter_map(|group| self.full[*group]).collect();
+        let mut pairs = full
+            .iter()
+            .flat_map(|a| full.range(a + 1..).map(move |b| (*a, *b)));
+        pairs.any(|pair| self.never.contains(&pair)) || self.are_tied(people)
+    }
+
+    /// Whether two of these people are tied to each other, or their titles say
+    /// a man and a woman.
+    fn are_tied(&self, people: &BTreeSet<usize>) -> bool {
+        let mut groups = people.iter().flat_map(|one| &self.people[one].groups);
         let is_tied = |group: &usize| {
             let mut tied = self.tied[*group].iter();
             tied.any(|other| people.contains(&self.of[*other]))
         };
-        if groups().any(is_tied) {
-            return true;
-        }
-        let full: BTreeSet<usize> = groups().filter_map(|group| self.full[*group]).collect();
-        let mut pairs = full
-            .iter()
-            .flat_map(|a| full.range(a + 1..).map(move |b| (*a, *b)));
-        if pairs.any(|pair| self.never.contains(&pair)) {
+        if groups.any(is_tied) {
             return true;
         }
         let names: Names = people
@@ -424,6 +454,65 @@ impl Whose {
         let goes = |a: Name, b: Name| known[a].is_form_of(&known[b]) && !self.is_wife(a, b);
         let mut pairs = one.iter().flat_map(|a| other.iter().map(move |b| (*a, *b)));
         one.is_empty() || other.is_empty() || pairs.any(|(a, b)| a == b || goes(a, b))
+    }
+
+    /// Join two names from outside the passages, if each is one person's.
+    fn join_linked(&mut self, a: Name, b: Name, taught: bool) {
+        let (Some(one), Some(other)) = (self.only_one(a), self.only_one(b)) else {
+            return;
+        };
+        let both = BTreeSet::from([one, other]);
+        if both.len() < 2 || self.are_tied(&both) {
+            return;
+        }
+        // The reader knows better than what an answer left out.
+        if !taught {
+            let least = if self.sort(a) <= self.sort(b) { a } else { b };
+            // Two full names are nobody else's. Any other can be two people's,
+            // who then go by different names that say more.
+            let own = both.iter().map(|one| self.own(*one, least));
+            let differ = self.sort(least) < Sort::Full && self.any_differ(own);
+            let is_open = [a, b].iter().any(|name| self.contested.contains(name));
+            if differ || is_open || self.is_told_apart(one, other) {
+                return;
+            }
+        }
+        self.merge(both);
+    }
+
+    /// Whether the book tells a name of one apart from a name of the other.
+    fn is_told_apart(&self, one: usize, other: usize) -> bool {
+        let [one, other] = [one, other].map(|one| &self.people[&one].names);
+        let mut apart = self.book.apart.iter();
+        apart.any(|(a, b)| {
+            (one.contains(a) && other.contains(b)) || (one.contains(b) && other.contains(a))
+        })
+    }
+
+    fn only_one(&self, name: Name) -> Option<usize> {
+        let has = |group: &&usize| self.book.groups[**group].names.contains(&name);
+        let overruled = self.book.overruled.iter().filter(has);
+        let groups = self.groups_with[name].iter().chain(overruled);
+        let mut people = groups.map(|group| self.of[*group]);
+        let one = people.next()?;
+        people.all(|other| other == one).then_some(one)
+    }
+
+    /// The person a name means wherever it stands, if it is one person's.
+    pub(super) fn only(&self, printed: &str) -> Option<usize> {
+        self.only_one(self.book.find(printed)?)
+    }
+
+    /// Every name of a person, each as the book writes it.
+    pub(super) fn names_of(&self, person: usize) -> impl Iterator<Item = &String> {
+        let names = self.people[&person].names.iter();
+        names.flat_map(|name| &self.book.names[*name].spellings)
+    }
+
+    /// What sort of name it is, if a passage said so.
+    pub(super) fn sort_of(&self, printed: &str) -> Option<Sort> {
+        let name = &self.book.names[self.book.find(printed)?];
+        (name.votes > 0).then_some(name.sort)
     }
 
     /// Who a name is in the passage of a chunk, by a number that is the same

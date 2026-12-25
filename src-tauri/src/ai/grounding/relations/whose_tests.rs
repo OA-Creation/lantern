@@ -5,7 +5,11 @@ use crate::ai::grounding::relations::groups::tests::Book;
 
 impl Book {
     fn whose(&self) -> Whose {
-        Whose::new(&self.rows, self.spans(), &self.said)
+        self.linked(&[])
+    }
+
+    fn linked(&self, links: &[NameLink]) -> Whose {
+        Whose::new(&self.rows, self.spans(), &self.said, links)
     }
 }
 
@@ -484,4 +488,195 @@ fn whatever_the_book_nobody_is_two_who_are_never_one() {
         });
         assert_eq!(back.collect::<Set<_>>(), joined(&book), "{pages:?}");
     }
+}
+
+/// How many people these names of the pages 1, 2, … are.
+fn count(whose: &Whose, names: &[(i64, &str)]) -> usize {
+    let all: Set<usize> = names
+        .iter()
+        .map(|(at, name)| who(whose, *at, name))
+        .collect();
+    all.len()
+}
+
+#[test]
+fn a_name_the_passage_leaves_open_goes_to_its_only_holder() {
+    let open = |line: &str| {
+        let book = book_of(&read(line));
+        book.page(9, &[("Mr. Darcy", "Ann")], &["Mr. Darcy = shared. several"])
+            .whose()
+    };
+    let whose = open("s Mr. Darcy, Fitzwilliam Darcy");
+    let darcy = who(&whose, 1, "Mr. Darcy");
+    assert_eq!(whose.at(1, "Mr. Darcy"), Some((darcy, false)));
+    assert_eq!(whose.at(9, "Mr. Darcy"), Some((darcy, true)));
+    // Two of that name: neither.
+    let whose = open("s Mr. Darcy, Fitzwilliam Darcy / s Mr. Darcy, Old George Darcy");
+    let all = [1, 2, 9].map(|at| (at, "Mr. Darcy"));
+    assert_eq!(count(&whose, &all), 3);
+}
+
+#[test]
+fn without_answers_only_equal_names_are_one() {
+    let empty = Whose::new(&[], Vec::new(), &[], &[]);
+    assert!(empty.at(1, "Ann").is_none() && empty.only("Ann").is_none());
+
+    let ties = [("Darcy", "Ann"), ("Mr. Darcy", "Ann")];
+    let book = Book::default().page(1, &ties, &[]).page(900, &ties, &[]);
+    let whose = book.whose();
+    assert_eq!(count(&whose, &[(1, "Darcy"), (900, "DARCY")]), 1);
+    assert_eq!(count(&whose, &[(1, "Darcy"), (1, "Mr. Darcy")]), 2);
+    // A name of another passage is nobody here.
+    assert!(whose.at(3, "Ann").is_none());
+}
+
+#[test]
+fn one_answer_wrong_on_both_sides_is_outvoted_by_a_tie() {
+    let line = "Matthew Bagnet, g Woolwich / Matthew Bagnet / g Woolwich";
+    let all = [(2, "Matthew Bagnet"), (3, "Woolwich")];
+    assert_eq!(count(&book_of(&read(line)).whose(), &all), 1);
+    let tied = format!("{line} / Matthew Bagnet + g Woolwich");
+    assert_eq!(count(&book_of(&read(&tied)).whose(), &all), 2);
+}
+
+#[test]
+fn a_monk_known_by_two_names_passed_on_is_one() {
+    let line = "s 唐僧, s 三藏 / s 三藏 / s 唐僧 / g 玄奘, s 三藏";
+    let all = [(1, "唐僧"), (2, "三藏"), (3, "唐僧"), (4, "玄奘")];
+    assert_eq!(count(&book_of(&read(line)).whose(), &all), 1);
+}
+
+#[test]
+fn what_comes_later_says_nothing_to_an_earlier_reader() {
+    let mut book = book_of(&read(
+        "g Pierre, s Count Bezúkhov / s Count Bezúkhov / Kiríl Bezúkhov, s Count Bezúkhov",
+    ));
+    let both = [(1, "Pierre"), (2, "Count Bezúkhov")];
+    assert_eq!(count(&book.whose(), &both), 2);
+    // Cut where the reader is, it is as if the rest had never been read.
+    book.rows.retain(|row| row.chunk_index < 3);
+    book.said.retain(|(at, _)| *at < 3);
+    assert_eq!(count(&book.whose(), &both), 1);
+}
+
+#[test]
+fn only_says_whose_a_name_is_if_it_is_one_persons() {
+    let line = "Henry Dashwood, s Mr. Dashwood / John Dashwood, s Mr. Dashwood";
+    let whose = book_of(&read(line)).whose();
+    assert_eq!(
+        whose.only("Henry Dashwood"),
+        Some(who(&whose, 1, "Mr. Dashwood"))
+    );
+    assert!(whose.only("Mr. Dashwood").is_none() && whose.only("Ann").is_none());
+    let names: Vec<_> = whose.names_of(who(&whose, 2, "John Dashwood")).collect();
+    assert_eq!(names, ["John Dashwood", "Mr. Dashwood"]);
+    assert_eq!(whose.sort_of("John Dashwood"), Some(Sort::Full));
+
+    // One whose name was outvoted has it as well.
+    let line = "s Mr. Dashwood, John Dashwood / Henry Dashwood, s Mr. Dashwood + John Dashwood";
+    assert!(book_of(&read(line)).whose().only("Mr. Dashwood").is_none());
+}
+
+#[test]
+fn a_link_joins_what_the_passages_left_open_and_nothing_else() {
+    for (line, link, guessed, taught) in [
+        // Nobody was asked, or the passages never say it.
+        ("Voldemort / Tom Riddle", "Voldemort / Tom Riddle", 1, 1),
+        (
+            "g Lizzy / Elizabeth Bennet",
+            "Lizzy / Elizabeth Bennet",
+            1,
+            1,
+        ),
+        // Told apart where both are read. The reader knows better.
+        ("寶玉 + 甄寶玉", "寶玉 / 甄寶玉", 2, 2),
+        (
+            "g Jack, s Moor / g Jack / s Mr. Hale",
+            "Jack / Mr. Hale",
+            1,
+            1,
+        ),
+        // A title joins no father and son, whoever says so.
+        (
+            "Henry Dashwood, s Mr. Dashwood / John Dashwood, s Mr. Dashwood",
+            "Mr. Dashwood / John Dashwood",
+            2,
+            2,
+        ),
+        // Only one of them is read with it, but both have names of their own.
+        (
+            "Henry Dashwood, s Mr. Dashwood / John Dashwood",
+            "Mr. Dashwood / John Dashwood",
+            2,
+            1,
+        ),
+        // It could be either of the two.
+        (
+            "George B. Wilson / George C. Wilson / George Wilson",
+            "George Wilson / George B. Wilson",
+            2,
+            1,
+        ),
+        ("s Mr. Moor / s Mrs. Moor", "Mr. Moor / Mrs. Moor", 2, 2),
+    ] {
+        let (a, b) = link.split_once(" / ").unwrap();
+        let pages = read(line);
+        let has = |name: &str| {
+            let page = |page: &Vec<Names>| page.iter().flatten().any(|(one, _)| *one == name);
+            pages.iter().position(page).unwrap() as i64 + 1
+        };
+        let ends = [(has(a), a), (has(b), b)];
+        for (is_taught, wanted) in [(false, guessed), (true, taught)] {
+            let link = NameLink {
+                a: a.into(),
+                b: b.into(),
+                taught: is_taught,
+            };
+            let whose = book_of(&pages).linked(&[link]);
+            assert_eq!(count(&whose, &ends), wanted, "{line}, taught {is_taught}");
+        }
+    }
+}
+
+#[test]
+fn a_guess_joins_nobody_whom_the_book_tells_apart_by_another_name() {
+    let link = |taught| NameLink {
+        a: "Cathy".into(),
+        b: "Catherine Earnshaw".into(),
+        taught,
+    };
+    // Mother and daughter, never tied to each other.
+    let rows = [
+        ("Mrs. Heathcliff", "Linton"),
+        ("Catherine Earnshaw", "Hindley"),
+    ];
+    let said = [
+        "Mrs. Heathcliff = shared. none",
+        "Catherine Earnshaw = full. none",
+    ];
+    let book = book_of(&read("g Cathy, s Mrs. Heathcliff")).page(2, &rows, &said);
+    let both = [(1, "Cathy"), (2, "Catherine Earnshaw")];
+    assert_eq!(count(&book.linked(&[link(false)]), &both), 2);
+    assert_eq!(count(&book.linked(&[link(true)]), &both), 1);
+}
+
+#[test]
+fn one_side_left_out_leaves_a_name_open_and_two_tell_it_apart() {
+    let link = |taught| NameLink {
+        a: "Lizzy".into(),
+        b: "Elizabeth Bennet".into(),
+        taught,
+    };
+    let rows = [("Lizzy", "Jane"), ("Elizabeth Bennet", "Jane")];
+    let one = |said: &str, taught| {
+        let lizzy = format!("Lizzy = given. {said}");
+        let said = [&*lizzy, "Elizabeth Bennet = full. none"];
+        let whose = Book::default()
+            .page(1, &rows, &said)
+            .linked(&[link(taught)]);
+        count(&whose, &[(1, "Lizzy"), (1, "Elizabeth Bennet")])
+    };
+    assert_eq!(one("Elizabeth Bennet", false), 1);
+    assert_eq!(one("none", false), 2);
+    assert_eq!(one("none", true), 1);
 }
