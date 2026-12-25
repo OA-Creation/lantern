@@ -143,6 +143,7 @@ fn an_answer_is_read_however_its_lines_are_dressed() {
     let vague = [
         "1. I'm not sure\n2. Lizzy: unknown\n3. 不确定",
         "1. Unknown\n2. bowed\n3. 不確定",
+        "1. several: Darcy, Eliza\n2. unclear, Eliza\n3. several (玄奘, 無天, Eliza)",
     ];
     for answer in vague {
         assert_eq!(read(answer).unwrap(), ["several"; 3], "{answer}");

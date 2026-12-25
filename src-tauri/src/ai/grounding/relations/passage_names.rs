@@ -114,9 +114,6 @@ fn read_answer(answer: &str, names: &[String], cut: &Cut) -> Option<Vec<Said>> {
             .map(|word| word.trim_matches(marks))
             .filter(|word| !word.is_empty())
             .collect();
-        let several = words
-            .iter()
-            .any(|word| word.eq_ignore_ascii_case("several"));
         let is_one_of = |word: &str, list: &[&str]| {
             let word = word.to_lowercase();
             // Not 無天, who is somebody.
@@ -128,13 +125,15 @@ fn read_answer(answer: &str, names: &[String], cut: &Cut) -> Option<Vec<Said>> {
             })
         };
         let none = words.iter().any(|word| is_one_of(word, &NONE));
+        // Also "several: Prince Andrew, Prince Nicholas".
+        let several = words.iter().any(|word| is_one_of(word, &UNCLEAR));
         if words.is_empty() && again != Some("") {
             continue;
         }
         let mut others: Vec<String> = Vec::new();
         for word in &words {
             let word = *word;
-            if is_one_of(word, &NONE) || is_one_of(word, &UNCLEAR) {
+            if is_one_of(word, &NONE) {
                 continue;
             }
             let is_name = word.contains(is_cjk) || word.contains(char::is_uppercase);
