@@ -59,6 +59,13 @@ impl Whose {
         spans: Vec<(i64, i64)>,
         said: &[(i64, PassageName)],
     ) -> Self {
+        let mut whose = Self::joined(rows, spans, said);
+        whose.join_in_between();
+        whose
+    }
+
+    /// Everybody whom a name makes one, wherever in the book they are.
+    fn joined(rows: &[Relation], spans: Vec<(i64, i64)>, said: &[(i64, PassageName)]) -> Self {
         let book = Groups::new(rows, spans, said);
         let mut groups_with = vec![Vec::new(); book.names.len()];
         let mut together = BTreeSet::new();
@@ -360,6 +367,63 @@ impl Whose {
                 into.names.extend(gone.names);
             }
         }
+    }
+
+    /// Whoever has only a contested name is one person as long as nobody known
+    /// by more, and no two people of one passage, have it in between.
+    fn join_in_between(&mut self) {
+        let mut names: Vec<Name> = self.contested.iter().copied().collect();
+        names.sort_by_cached_key(|name| {
+            let text = &self.book.names[*name].text;
+            let words = text.split(' ').count();
+            std::cmp::Reverse((self.sort(*name), words, text.chars().count()))
+        });
+        for name in names {
+            let mut pages: BTreeMap<i64, BTreeSet<usize>> = BTreeMap::new();
+            for one in self.longer[name].iter().chain([&name]) {
+                for group in &self.groups_with[*one] {
+                    let page = self.book.groups[*group].page;
+                    pages.entry(page).or_default().insert(*group);
+                }
+            }
+            let is_known = |group: &usize| !self.own(self.of[*group], name).is_empty();
+            let pages: Vec<_> = pages
+                .into_values()
+                .map(|groups| (groups.iter().any(is_known), groups))
+                .collect();
+            let mut before: Option<usize> = None;
+            for (is_known, groups) in pages {
+                let here: BTreeSet<usize> = groups.iter().map(|group| self.of[*group]).collect();
+                let one = here
+                    .first()
+                    .copied()
+                    .filter(|_| !is_known && here.len() == 1);
+                if let (Some(before), Some(one)) = (before, one) {
+                    let both = BTreeSet::from([self.of[before], one]);
+                    if both.len() > 1
+                        && self.fit(self.of[before], one, name)
+                        && !self.are_never_one(&both)
+                    {
+                        self.merge(both);
+                    }
+                }
+                before = one;
+            }
+        }
+    }
+
+    /// Whether two people have a name in common beside this one, or one of
+    /// them has no other to differ by.
+    fn fit(&self, one: usize, other: usize, name: Name) -> bool {
+        let others = |person: usize| -> Names {
+            let names = self.people[&person].names.iter().copied();
+            names.filter(|other| *other != name).collect()
+        };
+        let (one, other) = (others(one), others(other));
+        let known = &self.book.names;
+        let goes = |a: Name, b: Name| known[a].is_form_of(&known[b]) && !self.is_wife(a, b);
+        let mut pairs = one.iter().flat_map(|a| other.iter().map(move |b| (*a, *b)));
+        one.is_empty() || other.is_empty() || pairs.any(|(a, b)| a == b || goes(a, b))
     }
 
     /// Who a name is in the passage of a chunk, by a number that is the same
