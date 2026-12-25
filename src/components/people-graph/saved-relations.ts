@@ -38,6 +38,8 @@ export interface SavedPeopleRelations {
   relations: SavedRelation[];
   /** The person named by the text the reader pressed. */
   picked: string | null;
+  /** The ids of those the text could mean, when it isn't certain who. */
+  couldBe: string[];
   scope: "safe" | "wholeBook";
   /** Part of what the reader has read is still to be looked through. */
   unread: boolean;

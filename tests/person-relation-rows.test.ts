@@ -13,7 +13,7 @@ const tie = (id: string, a: string, type: string, b: string, chunkIndex: number,
 });
 const known = (picked: string | null, relations: SavedRelation[]): SavedPeopleRelations => ({
   people: [...new Set(relations.flatMap(({ a, b }) => [a, b]))].map((name) => ({ id: name, name, names: [name] })),
-  relations, picked, scope: "safe", unread: false, collecting: true,
+  relations, picked, couldBe: [], scope: "safe", unread: false, collecting: true,
 });
 const shown = (saved: SavedPeopleRelations) =>
   relationRows(t, saved).map(({ person, ties }) => `${person.id}: ${ties.map(({ saved: { id } }) => id).join()}`);

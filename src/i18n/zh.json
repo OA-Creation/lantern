@@ -3418,6 +3418,7 @@
   "readerXray.someMissing": "有些章节没整理完",
   "readerXray.stillReading": "前面的章节还在整理",
   "readerXray.viewGraph": "看关系图",
+  "readerXray.whichPerson": "还不能确定这个名字指谁。点下面的名字看关系。",
   "settings.onboarding.title": "引导",
   "settings.onboarding.replay": "重新看一次引导",
   "settings.onboarding.replayButton": "重新打开",

@@ -370,13 +370,24 @@ pub(crate) fn name_and_chunk(id: &str) -> Option<(&str, i64)> {
 /// is asked for by its id where its name is somebody else's too. That id stays
 /// good when passages that come in later give the person another one.
 pub(crate) fn person_of(people: &[Person], picked: &str) -> Option<String> {
+    who_is(people, picked).ok()
+}
+
+/// Whom the text could mean when `person_of` can't tell: the ids of everybody
+/// it fits, and nobody when it means one person or fits none.
+pub(crate) fn could_be(people: &[Person], picked: &str) -> Vec<String> {
+    who_is(people, picked).err().unwrap_or_default()
+}
+
+/// The person, or else the ids of those it could be.
+fn who_is(people: &[Person], picked: &str) -> Result<String, Vec<String>> {
     if let Some(person) = people.iter().find(|person| person.id == picked) {
-        return Some(person.id.clone());
+        return Ok(person.id.clone());
     }
     if let Some((name, chunk)) = name_and_chunk(picked) {
         let is_there = |said: &(String, i64)| said.0 == name && said.1 == chunk;
         let person = people.iter().find(|one| one.said_in.iter().any(is_there));
-        return person.map(|person| person.id.clone());
+        return person.map(|person| person.id.clone()).ok_or_else(Vec::new);
     }
     let picked = picked.trim().replace('\u{2019}', "'");
     let picked = picked
@@ -385,32 +396,35 @@ pub(crate) fn person_of(people: &[Person], picked: &str) -> Option<String> {
         .unwrap_or(&picked);
     let wanted = foldable_name_text(picked);
     if wanted.is_empty() {
-        return None;
+        return Err(Vec::new());
     }
-    let only = |fits: &dyn Fn(&str) -> bool| {
-        let mut fitting = people
-            .iter()
-            .filter(|person| person.names.iter().any(|name| fits(name)));
-        let first = fitting.next()?;
-        fitting.next().is_none().then_some(first)
+    let fitting = |fits: &dyn Fn(&str) -> bool| -> Vec<&Person> {
+        let has_one = |person: &&Person| person.names.iter().any(|name| fits(name));
+        people.iter().filter(has_one).collect()
     };
-    if let Some(person) = only(&|name| foldable_name_text(name) == wanted) {
-        return Some(person.id.clone());
+    let ids = |found: &[&Person]| found.iter().map(|person| person.id.clone()).collect();
+    let exact = fitting(&|name| foldable_name_text(name) == wanted);
+    if let [person] = exact[..] {
+        return Ok(person.id.clone());
     }
     // The words of a name alone: without its title, and without the dots
     // between the parts of a foreign name in Chinese.
     let bare = |name: &str| foldable_name_text(&split_title(name).1.join(" "));
     let core = bare(picked);
     if core.is_empty() {
-        return None;
+        return Err(ids(&exact));
     }
     let a_form = |name: &str| {
         let name_text = bare(name);
         alike(name, picked) && (name_occurs(&name_text, &core) || name_occurs(&core, &name_text))
     };
-    only(&|name| a_form(name) || name_occurs(&bare(name), &core))
-        .filter(|person| person.names.iter().any(|name| a_form(name)))
-        .map(|person| person.id.clone())
+    let alike = fitting(&a_form);
+    let any = fitting(&|name| a_form(name) || name_occurs(&bare(name), &core));
+    match (&alike[..], any.len()) {
+        ([person], 1) => Ok(person.id.clone()),
+        _ if !exact.is_empty() => Err(ids(&exact)),
+        _ => Err(ids(&alike)),
+    }
 }
 
 #[cfg(test)]

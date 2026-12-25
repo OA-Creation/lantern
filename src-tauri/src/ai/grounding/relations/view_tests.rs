@@ -348,6 +348,23 @@ fn the_picked_text_is_one_person_or_nobody() {
     assert_eq!(of("Bennet"), None);
     assert_eq!(of("Miss Bennet"), None);
     assert_eq!(of("Janet"), None);
+    // When it isn't certain, everybody it fits, and nobody when it is or fits none.
+    assert_eq!(could_be(&people, "Bennet"), ["Mr. Bennet", "Mrs. Bennet"]);
+    assert!(could_be(&people, "Lizzy").is_empty());
+    assert!(could_be(&people, "Janet").is_empty());
+    let mut twice = [
+        person(&["Mr. Bingley", "Bingley"]),
+        person(&["Mr. Bingley", "Charles"]),
+    ];
+    let ids = ["Mr. Bingley (12)", "Mr. Bingley (81)"];
+    for (person, id) in twice.iter_mut().zip(ids) {
+        person.id = id.to_string();
+    }
+    for picked in ["Mr. Bingley", "Mr. Bingley\u{2019}s"] {
+        assert_eq!(could_be(&twice, picked), ids);
+        assert_eq!(person_of(&twice, picked), None);
+    }
+    assert!(could_be(&twice, "Mr. Bingley (81)").is_empty());
     assert_eq!(of("  "), None);
 }
 
