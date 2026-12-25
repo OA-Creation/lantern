@@ -5,7 +5,7 @@ import type { CitedSource } from "../../hooks/useAiChat";
 import { useIsNarrow } from "../../hooks/useIsNarrow";
 import { tieSource } from "../person-card/relation-rows";
 import { PeopleGraphPanel } from "./PeopleGraphPanel";
-import { personNow, type SavedPeopleRelations } from "./saved-relations";
+import { cardEntity, personNow, type SavedPeopleRelations } from "./saved-relations";
 
 export interface GraphSubject {
   personId: string;
@@ -89,8 +89,9 @@ export function ReaderPeopleGraph({ bookId, subject, cardWidth, readPosition, on
         setAttempt((count) => count + 1);
       } : undefined}
       onOpenPerson={(id) => {
-        const person = personNow(shown?.saved?.people ?? [], id);
-        if (person) onOpenPerson(person.name);
+        const people = shown?.saved?.people ?? [];
+        const person = personNow(people, id);
+        if (person) onOpenPerson(cardEntity(people, person));
       }}
       onShowSentence={(relation) => onShowSentence(tieSource(relation))}
     />

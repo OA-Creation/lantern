@@ -31,6 +31,9 @@ pub(crate) struct Person {
     /// The fullest name the reader has met.
     pub(crate) name: String,
     pub(crate) names: Vec<String>,
+    /// The names of the rows that mean them, each with its chunk.
+    #[serde(skip)]
+    pub(crate) said_in: Vec<(String, i64)>,
 }
 
 /// What the story later says of a tie.
@@ -152,8 +155,8 @@ pub(crate) fn people_relations(
 /// person of `whose` is among them.
 fn list_people(rows: &[Relation], whose: &Whose) -> (Vec<Person>, HashMap<usize, usize>) {
     let mut of = HashMap::new();
-    // Each with a chunk and what the rows call them, how many times.
-    type Found<'a> = (usize, i64, Vec<(&'a str, usize)>);
+    // Each with what the rows call them, how many times, and where.
+    type Found<'a> = (usize, Vec<(&'a str, usize)>, Vec<(String, i64)>);
     let mut found: Vec<Found> = Vec::new();
     for row in rows {
         for name in [&row.a_printed, &row.b_printed] {
@@ -161,21 +164,25 @@ fn list_people(rows: &[Relation], whose: &Whose) -> (Vec<Person>, HashMap<usize,
                 continue;
             };
             let at = *of.entry(person).or_insert_with(|| {
-                found.push((person, row.chunk_index, Vec::new()));
+                found.push((person, Vec::new(), Vec::new()));
                 found.len() - 1
             });
-            let called = &mut found[at].2;
+            let (_, called, said_in) = &mut found[at];
+            said_in.push((name.clone(), row.chunk_index));
             match called.iter_mut().find(|(known, _)| known == name) {
                 Some((_, times)) => *times += 1,
                 None => called.push((name, 1)),
             }
         }
     }
-    let people = found.into_iter().map(|(person, chunk, called)| {
+    let people = found.into_iter().map(|(person, called, said_in)| {
         let mut names: Vec<String> = called.iter().map(|(name, _)| name.to_string()).collect();
         // Two people can have a name in common, and then it is nobody's id.
         let id = names.iter().find(|name| whose.only(name).is_some());
-        let id = id.map_or_else(|| format!("{} ({chunk})", names[0]), String::clone);
+        let id = id.map_or_else(
+            || format!("{} ({})", said_in[0].0, said_in[0].1),
+            String::clone,
+        );
         let more = whose.names_of(person);
         let more: Vec<_> = more.filter(|name| !names.contains(name)).cloned().collect();
         names.extend(more);
@@ -183,6 +190,7 @@ fn list_people(rows: &[Relation], whose: &Whose) -> (Vec<Person>, HashMap<usize,
             id,
             name: fullest(&called, whose).to_string(),
             names,
+            said_in,
         }
     });
     (people.collect(), of)
@@ -349,10 +357,27 @@ fn says_the_same(one: &Tie, other: &Tie) -> bool {
     }
 }
 
+/// The two parts of an id that is no name: a name that is somebody else's too,
+/// and a chunk where it means this person.
+pub(crate) fn name_and_chunk(id: &str) -> Option<(&str, i64)> {
+    let (name, chunk) = id.strip_suffix(')')?.rsplit_once(" (")?;
+    Some((name, chunk.parse().ok()?))
+}
+
 /// Whom the reader means by the text they pressed: a name exactly, or else a
 /// shorter or longer form of one. Nobody when it could be two people, and a
-/// family name could be anybody's who has it.
+/// family name could be anybody's who has it. A box in the list or the graph
+/// is asked for by its id where its name is somebody else's too. That id stays
+/// good when passages that come in later give the person another one.
 pub(crate) fn person_of(people: &[Person], picked: &str) -> Option<String> {
+    if let Some(person) = people.iter().find(|person| person.id == picked) {
+        return Some(person.id.clone());
+    }
+    if let Some((name, chunk)) = name_and_chunk(picked) {
+        let is_there = |said: &(String, i64)| said.0 == name && said.1 == chunk;
+        let person = people.iter().find(|one| one.said_in.iter().any(is_there));
+        return person.map(|person| person.id.clone());
+    }
     let picked = picked.trim().replace('\u{2019}', "'");
     let picked = picked
         .strip_suffix("'s")

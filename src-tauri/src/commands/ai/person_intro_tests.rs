@@ -195,6 +195,89 @@ fn a_name_two_people_have_brings_neither_of_them_the_others_facts() {
     let henry = card(&db, "Henry Wickham", 6, "Henry Wickham");
     assert_eq!(henry.names, ["Henry Wickham"]);
     assert!(!sent(&henry).contains("Mr. Denny is a friend"));
+
+    // Read by that name alone he has a box, and the box has a card.
+    let forster = ("Mr. Wickham", "Colonel Forster");
+    save_relation(&db, 5, "friend", forster, "Colonel Forster");
+    let third = card(&db, "Mr. Wickham (5)", 6, "Mr. Wickham");
+    assert_eq!(
+        (&*third.title, &*third.pressed),
+        ("Mr. Wickham", "Mr. Wickham")
+    );
+    assert_eq!(third.names, ["Mr. Wickham"]);
+    assert!(!third.texts.is_empty() && !sent(&third).contains("(5)"));
+}
+
+#[test]
+fn a_box_opened_by_its_id_is_never_told_of_as_the_other_one() {
+    let (_dir, db) = library();
+    save_relation(&db, 0, "friend", ("Mr. Denny", "Mr. Wickham"), "Mr. Denny");
+    let conn = db.conn.lock().unwrap();
+    conn.execute_batch(
+        "INSERT INTO book_passage_names VALUES
+             ('b', 'c0', 'Mr. Wickham', 'George Wickham', 0, 0, ''),
+             ('b', 'c0', 'Mr. Wickham', '', 0, 0, 'shared'),
+             ('b', 'c0', 'George Wickham', 'Mr. Wickham', 0, 0, ''),
+             ('b', 'c0', 'George Wickham', '', 0, 0, 'full')",
+    )
+    .unwrap();
+    drop(conn);
+    // The last passage with the name is before the row that tells of him.
+    let brothers = ("Mr. Wickham", "George Wickham");
+    save_relation(&db, 6, "sibling", brothers, "Lydia");
+    let conn = db.conn.lock().unwrap();
+    let unnamed = "UPDATE book_chunks SET text = 'He married Lydia.' WHERE id = 'c6'";
+    conn.execute(unnamed, []).unwrap();
+    drop(conn);
+    let mut ask = pressed("Mr. Wickham (6)", 6, None);
+    ask.whole_book = true;
+    let brother = gather(&db, &ask).unwrap();
+    assert_eq!(brother.title, "Mr. Wickham");
+    assert!(!brother.texts.is_empty() && !brother.known.people.is_empty());
+    assert!(!sent(&brother).contains("Mr. Denny is a friend"));
+    assert!(!sent(&brother).contains("George"));
+
+    // An id that means nobody is still not shown, nor searched for.
+    ask.entity = "Mr. Wickham (3)".to_string();
+    let nobody = gather(&db, &ask).unwrap();
+    assert_eq!(nobody.title, "Mr. Wickham");
+    assert!(!nobody.texts.is_empty() && !sent(&nobody).contains("is a friend"));
+}
+
+#[test]
+fn a_passage_cut_before_its_answers_brings_nobody_elses_facts() {
+    let (_dir, db) = library();
+    save_relation(&db, 0, "friend", ("Mr. Denny", "Mr. Wickham"), "Mr. Denny");
+    save_relation(&db, 3, "sibling", ("Mr. Wickham", "Lydia"), "danced");
+    let conn = db.conn.lock().unwrap();
+    // The second passage goes on to c5, and only there are its answers known.
+    // Its row counts from c3.
+    conn.execute_batch(
+        "UPDATE book_relation_passages SET last_chunk_index = 5 WHERE passage_key = 'c3';
+         UPDATE book_chunks SET text = 'Henry Wickham, Mr. Wickham, danced with Lydia.'
+             WHERE id = 'c3';
+         INSERT INTO book_passage_names VALUES
+             ('b', 'c0', 'Mr. Wickham', 'George Wickham', 0, 0, ''),
+             ('b', 'c0', 'George Wickham', 'Mr. Wickham', 0, 0, ''),
+             ('b', 'c0', 'Mr. Wickham', '', 0, 0, 'shared'),
+             ('b', 'c0', 'George Wickham', '', 0, 0, 'full'),
+             ('b', 'c3', 'Mr. Wickham', 'Henry Wickham', 0, 0, ''),
+             ('b', 'c3', 'Henry Wickham', 'Mr. Wickham', 0, 0, ''),
+             ('b', 'c3', 'Mr. Wickham', '', 0, 0, 'shared'),
+             ('b', 'c3', 'Henry Wickham', '', 0, 0, 'full')",
+    )
+    .unwrap();
+    drop(conn);
+    for entity in ["Mr. Wickham (3)", "Henry Wickham"] {
+        let mut ask = pressed(entity, 6, None);
+        ask.whole_book = true;
+        let henry = gather(&db, &ask).unwrap();
+        assert_eq!(henry.names, ["Henry Wickham"]);
+        // Back at c3 the two still look like one.
+        let at_once = |one: &view::Person| one.said_in.len() == 2;
+        assert!(henry.known.people.iter().any(at_once));
+        assert!(!sent(&henry).contains("Mr. Denny is a friend"));
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ChevronDown } from "../icons.ts";
 import SelectablePress from "../SelectablePress";
 import { useRelationWords } from "../people-graph/relation-words";
-import type { SavedRelation } from "../people-graph/saved-relations";
+import type { SavedPerson, SavedRelation } from "../people-graph/saved-relations";
 import { ROWS_SHOWN, type RelationRow, type Tie } from "./relation-rows";
 
 interface PersonRelationsProps {
@@ -12,7 +12,7 @@ interface PersonRelationsProps {
   rows: readonly RelationRow[];
   /** What a selected statement is about, for the selection menu. */
   textAbout(subject: string): Record<string, string>;
-  link(name: string, className: string): ReactNode;
+  link(person: SavedPerson, className: string): ReactNode;
   busyKey: string | null;
   onJump(relation: SavedRelation): void;
 }
@@ -63,7 +63,7 @@ function Row({ row, personId, textAbout, link, busyKey, onJump }: PersonRelation
       <div className="flex h-[52px] items-center gap-1">
         <div className="min-w-0 flex-1">
           <div {...textAbout(`${t("readerXray.relations")}: ${person.name}`)} className="flex items-baseline gap-2 text-body leading-5">
-            {link(person.name, "min-w-0 truncate font-semibold")}
+            {link(person, "min-w-0 truncate font-semibold")}
             <span className="min-w-0 truncate text-caption text-text-secondary">{inWords(ties[0])}</span>
           </div>
           <SelectablePress hint={quoteHint} className="block w-full truncate text-caption leading-5 text-text-muted hover:text-text-primary" onPress={() => setOpen(!open)}>
