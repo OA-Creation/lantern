@@ -260,6 +260,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/106_search_service_keys.sql"),
     ),
     (107, include_str!("../migrations/107_passage_names.sql")),
+    (108, include_str!("../migrations/108_passage_name_sort.sql")),
 ];
 
 fn register_sqlite_vec() {
@@ -994,6 +995,7 @@ impl Db {
                         && tx.table_exists(None, "blank_positions")?
                 }
                 101 => tx.column_exists(None, "books", "source_quality")?,
+                108 => tx.column_exists(None, "book_passage_names", "sort")?,
                 _ => false,
             };
             if let Err(error) = tx.execute_batch(if already_applied { "" } else { sql }) {
@@ -2192,7 +2194,7 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO book_relation_passages VALUES ('b1','p',0,0,0,'done');
              INSERT INTO book_name_links VALUES ('b1','a','b','same','q',0,0,NULL);
-             INSERT INTO book_passage_names VALUES ('b1','p','a','',0,0);",
+             INSERT INTO book_passage_names VALUES ('b1','p','a','',0,0,'given');",
         )
         .unwrap();
         drop(conn);
@@ -2212,6 +2214,47 @@ mod tests {
             .execute("DELETE FROM book_index_state WHERE book_id = 'b1'", [])
             .unwrap();
         assert_eq!(count(&older, "books"), 1);
+    }
+
+    /// Migration 108 on answers of 107: they stay, without a sort. Then the
+    /// version before it opens the library and makes the index anew.
+    #[test]
+    fn test_migration_108_keeps_the_answers_on_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(DB_FILE_NAME);
+        let conn = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&conn, 107).unwrap();
+        conn.execute_batch(
+            "INSERT INTO books (id, title, author, file_path, status, progress, created_at, updated_at)
+                 VALUES ('b1','T','A','books/b1.epub','reading',42,1,1);
+             INSERT INTO book_index_state (book_id, source_sha256, index_version, chunk_count, status, indexed_at)
+                 VALUES ('b1','sha',1,1,'ready',1);
+             INSERT INTO book_passage_names VALUES ('b1','p','Ann','',1,3), ('b1','p','Ann','Annie',0,2);",
+        )
+        .unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        Db::run_migrations_on(&conn).unwrap();
+        let rows = |conn: &Connection| -> Vec<String> {
+            let mut statement = conn
+                .prepare(
+                    "SELECT name || '/' || other_name || '/' || several || '/' || since_chunk || '/' || sort
+                     FROM book_passage_names ORDER BY other_name",
+                )
+                .unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(rows(&conn), ["Ann//1/3/", "Ann/Annie/0/2/"]);
+        drop(conn);
+
+        let older = Connection::open(&path).unwrap();
+        Db::run_migrations_up_to(&older, 107).unwrap();
+        for status in ["building", "ready"] {
+            older
+                .execute("UPDATE book_index_state SET status = ?1", [status])
+                .unwrap();
+        }
+        assert!(rows(&older).is_empty());
     }
 
     /// Migration 106: which keyless services are taken to have had a key, and

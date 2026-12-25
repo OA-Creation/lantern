@@ -1,4 +1,4 @@
-//! The relationship tables (migrations 105 and 107).
+//! The relationship tables (migrations 105, 107 and 108).
 //!
 //! Every read takes how far the reader has got, with the whole book as a
 //! choice somebody wrote down, so no caller can forget to say. And every
@@ -283,6 +283,9 @@ pub(crate) struct PassageName {
     pub(crate) name: String,
     /// Another name of the same person, or empty for the row of `name` itself.
     pub(crate) other_name: String,
+    /// What sort of name `name` is (`passage_names::SORTS`), on its own row
+    /// only. Empty when the passage doesn't say.
+    pub(crate) sort: String,
     pub(crate) several: bool,
     pub(crate) since_chunk: i64,
 }
@@ -309,20 +312,24 @@ pub(super) fn save_passage_names(
     let nothing = PassageName {
         name: String::new(),
         other_name: String::new(),
+        sort: String::new(),
         several: false,
         since_chunk: 0,
     };
     let unusable = rows.is_empty().then_some(&nothing);
     for row in rows.iter().chain(unusable) {
         tx.execute(
-            "INSERT INTO book_passage_names VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO book_passage_names
+                 (book_id, passage_key, name, other_name, several, since_chunk, sort)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 book_id,
                 key,
                 row.name,
                 row.other_name,
                 row.several,
-                row.since_chunk
+                row.since_chunk,
+                row.sort
             ],
         )?;
     }

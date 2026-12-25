@@ -75,13 +75,14 @@ fn index(db: &Db, sections: &[(i64, &str)], id: &str) {
     }
 }
 
-/// `chunk:name[=other]`, with `?` for a name of two people and the chunk it
+/// `chunk:name[(sort)][=other]`, with `?` for a name of two people and the chunk it
 /// has been in print from.
 fn on_file(db: &Db) -> Vec<String> {
     let conn = db.reader();
     let mut statement = conn
         .prepare(
             "SELECT p.first_chunk_index || ':' || n.name || iif(n.several, '?', '')
+                 || iif(n.sort = '', '', '(' || n.sort || ')')
                  || iif(n.other_name = '', '', '=' || n.other_name) || '@' || n.since_chunk
              FROM book_passage_names n JOIN book_relation_passages p USING (book_id, passage_key)
              ORDER BY 1",
@@ -157,6 +158,95 @@ fn an_answer_is_read_however_its_lines_are_dressed() {
 }
 
 #[test]
+fn the_sort_of_a_name_is_read_and_never_costs_the_names() {
+    let text = "Gatsby, Jay, called Given or Full. Mr. J. Gatz, Dolly.";
+    let cut = Cut::of(vec![PassageChunk {
+        id: "c".into(),
+        text: text.into(),
+    }]);
+    let read = |name: &str, line: &str| {
+        let said = read_answer(&format!("1. {line}"), &[name.to_string()], &cut).unwrap();
+        let others = match said[0].several {
+            true => "several".to_string(),
+            false => said[0].others.join("+"),
+        };
+        (said[0].sort, others)
+    };
+    for (line, sort, others) in [
+        ("shared. Jay | Mr. J. Gatz", "shared", "Jay+Mr. J. Gatz"),
+        ("Gatsby. shared. Jay", "shared", "Jay"),
+        ("Gatsby: shared: Jay", "shared", "Jay"),
+        ("shared. Gatsby: Jay", "shared", "Jay"),
+        ("**Shared**. Jay", "shared", "Jay"),
+        ("**Gatsby** - **full**. none", "full", ""),
+        ("given | Jay", "given", "Jay"),
+        ("given. none", "given", ""),
+        ("shared. several", "shared", "several"),
+        // Only the sort: the passage was asked and didn't settle the rest.
+        ("shared", "shared", "several"),
+        ("full.", "full", "several"),
+        // No sort, or none of the three.
+        ("none", "", ""),
+        ("none.", "", ""),
+        ("several.", "", "several"),
+        ("Jay", "", "Jay"),
+        ("family. Jay", "", "Jay"),
+        // Nor is this one, but it is an answer.
+        ("family.", "", "several"),
+        ("both.", "", "several"),
+        ("multiple. Jay", "", "several"),
+        ("given/shared. Jay", "", "several"),
+        ("given or shared. none", "", "several"),
+        ("multiple. Jay | Dolly", "", "several"),
+        ("Gatsby: both: Jay, Dolly", "", "several"),
+        ("given/shared. Jay | Dolly", "", "several"),
+        ("given / shared. Jay | Dolly", "", "several"),
+        ("given, shared. Jay | Dolly", "", "several"),
+        ("given (or shared). Jay | Dolly", "", "several"),
+        ("shared. multiple: Jay | Dolly", "shared", "several"),
+        ("**Both**: Jay | Dolly", "", "several"),
+        ("shared. not certain | Jay | Dolly", "shared", "several"),
+        ("Jay | Fitz", "", "Jay"),
+        ("Gatsby. family. Jay | Dolly", "", "Jay+Dolly"),
+        // People called so.
+        ("Given | Dolly", "", "Given+Dolly"),
+        ("given. Given | Full", "given", "Given+Full"),
+        ("full. Full", "full", "Full"),
+        ("Gatsby. none", "", ""),
+    ] {
+        assert_eq!(read("Gatsby", line), (sort, others.to_string()), "{line}");
+    }
+    assert_eq!(read("J", "J. Gatz"), ("", "J. Gatz".into()));
+    assert_eq!(read("Mr. J", "Mr. J. Gatz"), ("", "Mr. J. Gatz".into()));
+    assert_eq!(read("Full", "Full. given. Jay"), ("given", "Jay".into()));
+    assert_eq!(read("Full", "Full: Jay"), ("", "Jay".into()));
+}
+
+#[test]
+fn a_list_written_again_replaces_the_draft_and_one_line_does_not() {
+    let text = "Gatsby, Jay and Daisy.";
+    let cut = Cut::of(vec![PassageChunk {
+        id: "c".into(),
+        text: text.into(),
+    }]);
+    let read = |answer: &str| -> Vec<String> {
+        let names = ["Gatsby", "Daisy"].map(String::from);
+        let said = read_answer(answer, &names, &cut).unwrap();
+        let show = |s: Said| format!("{} {} {}", s.sort, s.several, s.others.join("+"));
+        said.into_iter().map(show).collect()
+    };
+    let last = ["shared false Jay", "given false "];
+    let list = "1. shared. Jay\n2. given. none";
+    let draft = "1. Gatsby: full? He is Jay, too.\n2. Daisy: given. Others: none";
+    assert_eq!(read(&format!("{draft}\n\nFinal:\n{list}")), last);
+    // A second list that breaks off, or one line said twice: what both say.
+    let two = ["\n1. full. none", "\n1. full. several"];
+    assert_eq!(read(&format!("{list}{}", two[0]))[0], " false ");
+    assert_eq!(read(&format!("{list}{}", two[1]))[0], " true ");
+    assert_eq!(read(&format!("{list}\n2. full. none"))[1], " false ");
+}
+
+#[test]
 fn an_answer_that_leaves_a_name_out_is_none() {
     // What Haiku wrote when the prompt had an example with a 3 in it.
     for answer in [
@@ -207,14 +297,20 @@ async fn a_passage_is_asked_once_and_holds_for_itself() {
         (2, "Ann knew Bob."),
     ];
     let (_dir, db) = library(&sections);
-    let answer = || Ok("1. none\n2. Annie | none".to_string());
+    let answer = || Ok("1. given. none\n2. shared. Annie | none".to_string());
     let (questions, outcome) = asked(&db, Run::WholeBook, answer).await;
     assert!(outcome.wrote && outcome.failure.is_none());
     // The names in the order of the text; nothing of a passage without any.
     assert!(questions[0].ends_with("Names:\n1. Bob\n2. Ann"));
     assert!(questions[1].ends_with("Names:\n1. Ann\n2. Bob"));
     assert_eq!(questions.len(), 2);
-    let saved = ["0:Ann=Annie@0", "0:Ann@0", "0:Bob@0", "2:Ann@0", "2:Bob@0"];
+    let saved = [
+        "0:Ann(shared)@0",
+        "0:Ann=Annie@0",
+        "0:Bob(given)@0",
+        "2:Ann(given)@0",
+        "2:Bob(shared)@0",
+    ];
     assert_eq!(on_file(&db), saved);
 
     // Not asked again, and not on an index made anew either.
