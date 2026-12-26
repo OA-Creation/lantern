@@ -299,7 +299,7 @@ export function BookGraph({ currentId, people, relations, onOpenPerson, onPath, 
               {book.blocks.map((block) => {
                 const { kind, left, top, width, height } = block;
                 return (
-                  <div key={kind} aria-hidden="true" className="absolute" style={{ left, top, width, height }}>
+                  <div key={kind} aria-hidden="true" className="absolute will-change-transform" style={{ left, top, width, height }}>
                     <div className={`absolute inset-0 rounded-card opacity-30 ${kind === "other" ? "bg-bg-input" : GROUP_CLASS[kind].ground}`} />
                     <p className="absolute inset-x-0 bottom-full truncate pb-1 text-center text-caption font-semibold text-text-secondary">{title(block)}</p>
                   </div>
