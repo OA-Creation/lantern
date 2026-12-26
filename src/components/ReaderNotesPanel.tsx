@@ -35,6 +35,7 @@ import {
 } from "./reader-mark-rows";
 import SelectablePress from "./SelectablePress";
 import Spinner from "./ui/Spinner";
+import { quoted } from "../utils/quoted";
 
 export type { ReaderNoteAnchor } from "./reader-mark-rows";
 
@@ -768,7 +769,7 @@ function MarkRowView({
           </button>
         ) : quote ? (
           <SelectablePress onPress={() => row.location && onNavigate(row.location)} className="block w-full text-left">
-            <span className="line-clamp-2 text-body leading-5 text-text-primary">&ldquo;{quote}&rdquo;</span>
+            <span className="line-clamp-2 text-body leading-5 text-text-primary">{quoted(quote)}</span>
           </SelectablePress>
         ) : null}
 

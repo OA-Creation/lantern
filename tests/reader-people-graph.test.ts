@@ -149,16 +149,17 @@ test("a name that fits two people lets the reader choose, and never says that th
     const says = (key) => text().includes(i18n.t(key));
     const claims = () => says("readerXray.noRelations") || says("readerXray.noRelationsWhole");
     const rows = () => [...document.querySelectorAll("aside li")].map((each) => each.textContent);
-    const unsure = [says("readerXray.whichPerson"), claims(), rows()];
+    const unsure = [says("readerXray.whichPerson"), claims(), rows(), says("readerXray.summary")];
     [...document.querySelectorAll("aside li [role=button], aside li [role=link]")][1].click();
     await sleep(800);
-    return { unsure, chosen: [says("readerXray.whichPerson"), claims(), rows().length, text().includes("quote 2")] };
+    return { unsure, chosen: [says("readerXray.whichPerson"), claims(), rows().length, text().includes("quote 2"), says("readerXray.summary")] };
   `);
   assert.deepEqual(seen.unsure.slice(0, 2), [true, false]);
   assert.equal(seen.unsure[2].length, 2);
   assert.match(seen.unsure[2][0], /^Sam.* · Ann$/);
   assert.match(seen.unsure[2][1], /^Sam.* · Bob$/);
-  assert.deepEqual(seen.chosen, [false, false, 1, true]);
+  assert.equal(seen.unsure[3], false, "nobody is introduced before the choice");
+  assert.deepEqual(seen.chosen, [false, false, 1, true, true]);
 });
 
 test("the graph is offered until the reader switches it off", async (t) => {
