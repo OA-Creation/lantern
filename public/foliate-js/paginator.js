@@ -2732,13 +2732,15 @@ export class Paginator extends HTMLElement {
     // after it is undone (`#undoStrayScroll`).
     #holdNativeScroll() {
         if (!this.#isScrollSnapActive()) return () => {}
-        const hold = this.#snapHold = {}
+        const hold = this.#snapHold = { touched: false }
         this.#snapLanding = null
         this.#clearSnapSettleTimer()
         this.toggleAttribute('data-scroll-snap-holding', true)
         return () => {
             if (this.#snapHold !== hold) return
-            this.#snapLanding = {
+            // A finger that came down meanwhile has ended the glide itself, and
+            // what moves now is the reader's own swipe.
+            if (!hold.touched) this.#snapLanding = {
                 offset: this.#container[this.scrollProp],
                 until: performance.now() + SNAP_LANDING_GUARD_MS,
             }
@@ -2764,8 +2766,9 @@ export class Paginator extends HTMLElement {
         return true
     }
     #onNativeScrollSnapScroll() {
-        if (this.#programmaticScroll || this.#snapProgrammaticAnim || this.#locked || !this.#view) return
-        if (this.#undoStrayScroll()) return
+        if (this.#programmaticScroll || this.#snapProgrammaticAnim || !this.#view) return
+        // Before the lock: an edge tap keeps it for 100ms after its chapter lands.
+        if (this.#undoStrayScroll() || this.#locked) return
         const curScroll = this.#container.scrollLeft
         if (
             this.#snapExpectedOffset !== null
@@ -2787,8 +2790,8 @@ export class Paginator extends HTMLElement {
         }, delay)
     }
     #onNativeScrollSnapScrollEnd() {
-        if (this.#snapProgrammaticAnim || this.#locked) return
-        if (this.#undoStrayScroll()) return
+        if (this.#snapProgrammaticAnim) return
+        if (this.#undoStrayScroll() || this.#locked) return
         const curScroll = this.#container.scrollLeft
         if (
             this.#snapExpectedOffset !== null
@@ -4318,6 +4321,7 @@ export class Paginator extends HTMLElement {
             this.#snapTouchActive = true
             this.#snapExpectedOffset = null
             this.#snapLanding = null
+            if (this.#snapHold) this.#snapHold.touched = true
             this.#touchState = {
                 id: touch.identifier,
                 startX: touch.screenX,
@@ -4548,6 +4552,8 @@ export class Paginator extends HTMLElement {
         const { scrollProp, size } = this
         const targetOffset = !this.scrolled && Number.isFinite(offset) ? Math.round(offset) : offset
         if (element[scrollProp] === targetOffset && !this.#dragOffset) {
+            // The browser can re-snap to the target by itself after a rotation.
+            if (this.#snapLanding) this.#snapLanding.offset = targetOffset
             this.#scrollBounds = [targetOffset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             this.#afterScroll(reason)
             return
