@@ -2108,7 +2108,7 @@
   "settings.ai.chatRoutingDetails": "Detailed rules",
   "settings.ai.newPassageWhileOpen": "Start a new discussion even when the panel is open",
   "settings.ai.newPassageWhileOpenHint": "Keeps a new passage from being mixed into the discussion already in progress.",
-  "settings.ai.peopleGraph": "Relationship graph (trial)",
+  "settings.ai.peopleGraph": "Relationship graph",
   "settings.ai.peopleGraphHint": "Adds “View graph” to the person card: how the people are connected",
   "settings.ai.resumeSamePassage": "Return to an earlier discussion of the same passage",
   "settings.ai.resumeSamePassageHint": "Matches the book and exact selection to reopen the latest related discussion.",
