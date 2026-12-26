@@ -2732,7 +2732,7 @@ export class Paginator extends HTMLElement {
     // after it is undone (`#undoStrayScroll`).
     #holdNativeScroll() {
         if (!this.#isScrollSnapActive()) return () => {}
-        const hold = this.#snapHold = { touched: false }
+        const hold = this.#snapHold = { touched: this.#snapTouchActive }
         this.#snapLanding = null
         this.#clearSnapSettleTimer()
         this.toggleAttribute('data-scroll-snap-holding', true)

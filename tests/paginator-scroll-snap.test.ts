@@ -636,6 +636,20 @@ function buildScrollSnapHarnessHtml(): string {
       await waitMs(500);
       return this.inspect();
     },
+    async swipeStartedDuringEdgeTap() {
+      const container = window.__getShadow(paginator).getElementById('container');
+      await paginator.goTo({ index: 1, anchor: () => 1 });
+      await waitFrames(4);
+      const turn = paginator.next();
+      await waitMs(60);
+      this.touch('touchstart');
+      await turn;
+      container.scrollLeft = 2 * paginator.size;
+      await waitMs(60);
+      this.touch('touchend');
+      await waitMs(500);
+      return this.inspect();
+    },
     async edgeTapThenGlide() {
       const container = window.__getShadow(paginator).getElementById('container');
       await paginator.goTo({ index: 1, anchor: () => 0 });
@@ -864,6 +878,8 @@ test("headless Chromium: native CSS scroll-snap activates cleanly, enforces Rang
     // 10. A finger that comes down while the chapter is swapped turns its page.
     const second = await cdp.eval<SnapState>(`window.__SNAP_TEST__.swipeStartedDuringSwap()`);
     assert.deepEqual([second.sectionIndex, second.page], [2, 2]);
+    const afterTap = await cdp.eval<SnapState>(`window.__SNAP_TEST__.swipeStartedDuringEdgeTap()`);
+    assert.deepEqual([afterTap.sectionIndex, afterTap.page], [2, 2]);
 
     // 11. The glide reaching a chapter opened by an edge tap is undone too.
     const tapped = await cdp.eval<SnapState>(`window.__SNAP_TEST__.edgeTapThenGlide()`);
