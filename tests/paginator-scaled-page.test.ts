@@ -153,7 +153,7 @@ test("a page scaled down behind a sheet is laid out at its own size", { timeout:
 test("a box is given without the scale, and exactly", () => {
   const box = { left: 10, top: 20, width: 386, height: 666 };
   assert.deepEqual(unscaledBox(box, 1), box);
-  for (const scale of [0.94, 0.979, 0.9991]) {
+  for (const scale of [0.94, 0.979, 0.9991, 0.99985, 0.9999, 0.999999]) {
     const seen = { left: 10 * scale, top: 20 * scale, width: 386 * scale, height: 666 * scale };
     assert.deepEqual(unscaledBox(seen, scale), box);
   }

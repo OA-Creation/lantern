@@ -17,8 +17,10 @@ export const isViewportZoomed = scale =>
 // gives would be written back as unscaled CSS pixels. Hundredths of a pixel:
 // a division must not turn 386 into 385.999, which is rounded down later.
 export const unscaledBox = ({ left, top, width, height }, scale = 1) => {
-    if (!(scale > 0) || Math.abs(scale - 1) < 0.0002) return { left, top, width, height }
-    const own = value => Math.round(value / scale * 100) / 100
+    // No tolerance around 1: the page comes back slowly at the end, and a layout
+    // at 0.9999 would be a pixel narrower and stay so.
+    const by = scale > 0 && Number.isFinite(scale) ? scale : 1
+    const own = value => Math.round(value / by * 100) / 100
     return { left: own(left), top: own(top), width: own(width), height: own(height) }
 }
 
