@@ -387,6 +387,12 @@ elements (`scroll-snap-align: start; scroll-snap-stop: always`) directly inside
   budget) and load the adjacent section when landing on the leading/trailing
   buffer slot; at book start/end the buffer slot omits `scroll-snap-align` and
   clamps back to page 1 / last content page.
+- **One swipe, one chapter**: the system scroller can glide on after the next
+  chapter is placed and put the old chapter's offset into it, which read as a
+  second chapter turn (or a page deep inside a longer chapter). `#goTo` turns
+  native scrolling off while it swaps a section (`data-scroll-snap-holding`),
+  and for one second after that a scroll without a new touch is undone
+  (`#undoStrayScroll`). A touch ends the guard at once.
 - **Programmatic turns & selection safety**: `next()`/`prev()` use native
   `scrollTo({ left, behavior: 'smooth' })`; active non-collapsed `Range`
   selections temporarily set `data-scroll-snap-selecting` (`overflow-x: hidden`)
