@@ -524,3 +524,12 @@ the turn and the load. In `paginator.js`:
 
 Finger drags (`snap`), vertical and RTL books, scroll-snap and scrolled mode
 keep upstream's behaviour.
+
+## The page behind a sheet
+
+While a sheet is up on a phone, the reader is scaled down a little
+(`.motion-recede`). The keyboard or a rotation can force a new layout then, and
+`getBoundingClientRect` counts the scale, so `paginator.js` takes the sizes it
+lays out with from `#boxOf`, which takes the scale out again. Only `pageRect`
+and the point of a touch stay as they are on screen: they are compared with
+other places on the screen.

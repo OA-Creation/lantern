@@ -12,6 +12,18 @@ export const VIEWPORT_SCALE_EPSILON = 0.01
 export const isViewportZoomed = scale =>
     typeof scale === 'number' && Number.isFinite(scale) && scale > 1 + VIEWPORT_SCALE_EPSILON
 
+// LANTERN: where a box would be without the scale of the page that has stepped
+// back behind a sheet. `getBoundingClientRect` counts that scale, and what it
+// gives would be written back as unscaled CSS pixels. Hundredths of a pixel:
+// a division must not turn 386 into 385.999, which is rounded down later.
+export const unscaledBox = ({ left, top, width, height }, scale = 1) => {
+    // No tolerance around 1: the page comes back slowly at the end, and a layout
+    // at 0.9999 would be a pixel narrower and stay so.
+    const by = scale > 0 && Number.isFinite(scale) ? scale : 1
+    const own = value => Math.round(value / by * 100) / 100
+    return { left: own(left), top: own(top), width: own(width), height: own(height) }
+}
+
 export const hasContainerWrapResized = (prev, next, epsilon = VIEWPORT_SCALE_EPSILON) => {
     if (!prev) return true
     if (!next || !Number.isFinite(next.width) || !Number.isFinite(next.height)) return false
@@ -1907,7 +1919,7 @@ export class Paginator extends HTMLElement {
         if (this.hasAttribute('resize-dragging')) return
         if (!this.#view) return
         if (this.#lastRenderedWrapSize) {
-            const { width, height } = this.#containerWrap.getBoundingClientRect()
+            const { width, height } = this.#boxOf(this.#containerWrap)
             if (!hasContainerWrapResized(this.#lastRenderedWrapSize, { width, height })) {
                 clearTimeout(this.#resizeTimeout)
                 this.#resizeTimeout = 0
@@ -2969,8 +2981,8 @@ export class Paginator extends HTMLElement {
     }
     #updateSheetMetrics() {
         if (!this.#top || !this.#container) return null
-        const topRect = this.#top.getBoundingClientRect()
-        const containerRect = this.#container.getBoundingClientRect()
+        const topRect = this.#boxOf(this.#top)
+        const containerRect = this.#boxOf(this.#container)
         const sheetW = topRect.width > 0
             ? Math.round(topRect.width)
             : (this.#lastLayout?.width || this.#container.clientWidth || 1)
@@ -3583,7 +3595,7 @@ export class Paginator extends HTMLElement {
             this.#refreshCurlPalette(background)
         }
 
-        const { width: rawWidth, height: rawHeight } = this.#containerWrap.getBoundingClientRect()
+        const { width: rawWidth, height: rawHeight } = this.#boxOf(this.#containerWrap)
         clearTimeout(this.#resizeTimeout)
         this.#resizeTimeout = 0
         this.#lastRenderedWrapSize = { width: rawWidth, height: rawHeight }
@@ -3702,9 +3714,14 @@ export class Paginator extends HTMLElement {
         return this.#vertical ? (scrolled ? 'width' : 'height')
             : scrolled ? 'height' : 'width'
     }
+    // LANTERN: see `unscaledBox`.
+    #boxOf(element) {
+        const scale = this.getBoundingClientRect().width / parseFloat(getComputedStyle(this).width)
+        return unscaledBox(element.getBoundingClientRect(), scale)
+    }
     get size() {
         if (!this.scrolled && this.#lockedStride > 0) return this.#lockedStride
-        return this.#container.getBoundingClientRect()[this.sideProp]
+        return this.#boxOf(this.#container)[this.sideProp]
     }
     // LANTERN: viewport rect of the page area. The #top grid flanks the
     // container with `1fr` tracks that absorb whatever width the column cap
@@ -3752,7 +3769,7 @@ export class Paginator extends HTMLElement {
         }
     }
     get viewSize() {
-        return this.#view.element.getBoundingClientRect()[this.sideProp]
+        return this.#boxOf(this.#view.element)[this.sideProp]
     }
     get start() {
         return Math.abs(this.#container[this.scrollProp])
@@ -5014,9 +5031,9 @@ export class Paginator extends HTMLElement {
         this.#settleScrollAnim?.()
         this.#clearDragTransform()
         const box = computeHeldViewBox({
-            view: element.getBoundingClientRect(),
-            port: this.#container.getBoundingClientRect(),
-            wrap: this.#containerWrap.getBoundingClientRect(),
+            view: this.#boxOf(element),
+            port: this.#boxOf(this.#container),
+            wrap: this.#boxOf(this.#containerWrap),
         })
         if (!(box.width > 0) || !(box.height > 0)) return null
         // `#container` is not positioned, so the pinned view is placed in
