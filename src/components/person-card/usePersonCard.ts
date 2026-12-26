@@ -46,6 +46,23 @@ const EMPTY: PersonCardState = {
   card: null, known: null, intro: null, introError: null, collecting: false, collectError: null, error: null, fill: 0,
 };
 
+/** What the card on screen is waiting for, beside what it shows. */
+interface Opened {
+  visit: number;
+  /** False when the card has moved on to somebody else meanwhile. */
+  apply(change: Partial<PersonCardState>): boolean;
+  anythingRead: boolean;
+  /** The name fits several people. */
+  unsure: boolean;
+  introDue: boolean;
+  /** Opened right after another card: a moment passes before anything is asked. */
+  stepping: boolean;
+  /** Counts the introductions asked for; the answer to an older one is dropped. */
+  asked: number;
+}
+
+const CLOSED: Opened = { visit: -1, apply: () => false, anythingRead: false, unsure: false, introDue: false, stepping: false, asked: 0 };
+
 /** People stepped past this quickly are not asked about. */
 const QUICK_STEP_MS = 1000;
 const QUICK_STEP_WAIT_MS = 250;
@@ -88,8 +105,14 @@ export function usePersonCard({ bookId, visit, entity, wholeBook, readPosition }
     bookId, picked: entity, wholeBook, ...await readPositionRef.current(),
   }), [bookId, entity, wholeBook]);
 
-  const askIntro = useCallback(async (apply: ReturnType<typeof start>) => {
-    if (!apply({ introError: null, intro: null })) return;
+  const nowRef = useRef<Opened>({ ...CLOSED });
+
+  const askIntro = useCallback(async () => {
+    const now = nowRef.current;
+    if (!now.apply({ introError: null, intro: null })) return;
+    now.introDue = false;
+    const asked = ++now.asked;
+    const answer = (change: Partial<PersonCardState>) => { if (asked === now.asked) now.apply(change); };
     const requestId = createUuid();
     const about = `${entity}\u0000${wholeBook}`;
     requestsRef.current.push({ id: requestId, about });
@@ -103,13 +126,35 @@ export function usePersonCard({ bookId, visit, entity, wholeBook, readPosition }
       const intro = await invoke<PersonIntro>("ai_person_intro", {
         bookId, entity, wholeBook, ...await readPositionRef.current(), requestId,
       });
-      apply({ intro });
+      answer({ intro });
     } catch (error) {
-      apply({ introError: String(error) });
+      answer({ introError: String(error) });
     } finally {
       requestsRef.current = requestsRef.current.filter((request) => request.id !== requestId);
     }
   }, [bookId, entity, wholeBook]);
+
+  /** Asks for the introduction the card still lacks, once it is clear whom the name means. */
+  const introduce = useCallback(() => {
+    const { introDue, unsure, stepping } = nowRef.current;
+    if (introDue && !unsure && !stepping) void askIntro();
+  }, [askIntro]);
+
+  /** Every read of the relationships ends here. False when the card has moved on. */
+  const showKnown = useCallback((apply: Opened["apply"], known: SavedPeopleRelations, change: Partial<PersonCardState> = {}) => {
+    const unsure = known.couldBe.length > 0;
+    // An introduction written for a name that fits several people describes one
+    // of them as if that were certain. It goes, and so does one on its way.
+    if (!apply({ ...change, known, ...(unsure ? { intro: null, introError: null } : {}) })) return false;
+    const now = nowRef.current;
+    now.unsure = unsure;
+    if (unsure) {
+      now.asked += 1;
+      now.introDue = now.anythingRead;
+    }
+    introduce();
+    return true;
+  }, [introduce]);
 
   const collect = useCallback(async (apply: ReturnType<typeof start>, names: string[]) => {
     if (!apply({ collecting: true, collectError: null })) return;
@@ -122,14 +167,15 @@ export function usePersonCard({ bookId, visit, entity, wholeBook, readPosition }
     const known = await fetchKnown().catch(() => null);
     // Chapters ahead of the reader are read too; that they failed is not news.
     if (known && !known.unread) collectError = null;
-    apply({ collecting: false, collectError, ...(known ? { known } : {}) });
-  }, [bookId, fetchKnown]);
-
-  const applyRef = useRef<{ visit: number; apply: ReturnType<typeof start> }>({ visit: -1, apply: () => false });
+    const done = { collecting: false, collectError };
+    if (known) showKnown(apply, known, done);
+    else apply(done);
+  }, [bookId, fetchKnown, showKnown]);
 
   const load = useCallback(async (startOver: boolean) => {
     const apply = start();
-    applyRef.current = { visit, apply };
+    const now: Opened = { ...CLOSED, visit, apply };
+    nowRef.current = now;
     if (startOver) setState({ ...EMPTY, visit });
     if (!entity) return;
     const quick = performance.now() - openedAtRef.current < QUICK_STEP_MS;
@@ -149,13 +195,17 @@ export function usePersonCard({ bookId, visit, entity, wholeBook, readPosition }
     }
     const names = known.people.find((person) => person.id === known.picked)?.names ?? [];
     const collects = known.collecting && known.scope === "safe";
-    if (!apply({ ...EMPTY, card, known, intro: card.intro, collecting: collects && known.unread, fill: generationRef.current })) return;
+    now.anythingRead = !card.nothingRead;
+    now.introDue = !card.intro && now.anythingRead;
+    now.stepping = quick;
+    if (!showKnown(apply, known, { ...EMPTY, card, intro: card.intro, collecting: collects && known.unread, fill: generationRef.current })) return;
     if (quick) await new Promise((resolve) => window.setTimeout(resolve, QUICK_STEP_WAIT_MS));
     if (!apply({})) return;
-    if (!card.intro && !card.nothingRead) void askIntro(apply);
+    now.stepping = false;
+    introduce();
     // Also when nothing is missing so far: the next chapters are read ahead.
     if (collects) void collect(apply, [...new Set([entity, ...names])]);
-  }, [askIntro, bookId, collect, entity, fetchKnown, start, visit, wholeBook]);
+  }, [bookId, collect, entity, fetchKnown, introduce, showKnown, start, visit, wholeBook]);
 
   useEffect(() => {
     void load(true);
@@ -171,8 +221,8 @@ export function usePersonCard({ bookId, visit, entity, wholeBook, readPosition }
     const unlisten = listen(`ai-relations-${bookId}`, () => {
       timer ??= window.setTimeout(() => {
         timer = undefined;
-        const { apply } = applyRef.current;
-        void fetchKnown().then((known) => { if (!gone) apply({ known }); }).catch(() => {});
+        const { apply } = nowRef.current;
+        void fetchKnown().then((known) => { if (!gone) showKnown(apply, known); }).catch(() => {});
       }, REFETCH_MS);
     });
     return () => {
@@ -180,15 +230,15 @@ export function usePersonCard({ bookId, visit, entity, wholeBook, readPosition }
       window.clearTimeout(timer);
       void unlisten.then((stop) => stop()).catch(() => {});
     };
-  }, [bookId, entity, fetchKnown]);
+  }, [bookId, entity, fetchKnown, showKnown]);
 
   const reload = useCallback(() => load(false), [load]);
   // A retry pressed on one card is never run for the next one.
   const retryIntro = useCallback(() => {
-    if (applyRef.current.visit === visit) void askIntro(applyRef.current.apply);
+    if (nowRef.current.visit === visit) void askIntro();
   }, [askIntro, visit]);
   const retryCollect = useCallback(() => {
-    if (applyRef.current.visit === visit) void collect(applyRef.current.apply, entity ? [entity] : []);
+    if (nowRef.current.visit === visit) void collect(nowRef.current.apply, entity ? [entity] : []);
   }, [collect, entity, visit]);
   // The render before the effect that starts over still holds the last person.
   const shown: PersonCardState = state.visit === visit ? state : EMPTY;

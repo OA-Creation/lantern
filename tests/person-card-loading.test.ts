@@ -23,14 +23,18 @@ async function run(t: { after: (fn: () => void) => void }, script: string) {
       contents: `
         import { createRoot } from "react-dom/client";
         import { mockIPC } from "@tauri-apps/api/mocks";
+        import { emit } from "@tauri-apps/api/event";
         import { usePersonCard } from "./src/components/person-card/usePersonCard";
 
         const intros = [], collects = [], cancelled = [];
-        let unread = false;
+        let unread = false, couldBe = [], intro = null, collecting = true, slow = 0;
         const byHand = (list, args) => new Promise((resolve, reject) => list.push({ entity: args.entity, wholeBook: args.wholeBook, resolve, reject }));
         mockIPC((command, args) => {
-          if (command === "person_card") return { title: args.entity, scope: args.wholeBook ? "wholeBook" : "safe", intro: null, nothingRead: false, sources: [] };
-          if (command === "book_people_relations") return { people: [], relations: [], picked: null, couldBe: [], scope: args.wholeBook ? "wholeBook" : "safe", unread, collecting: true };
+          if (command === "person_card") {
+            const card = { title: args.entity, scope: args.wholeBook ? "wholeBook" : "safe", intro, nothingRead: false, sources: [] };
+            return slow ? new Promise((resolve) => setTimeout(() => resolve(card), slow)) : card;
+          }
+          if (command === "book_people_relations") return { people: [], relations: [], picked: null, couldBe, scope: args.wholeBook ? "wholeBook" : "safe", unread, collecting };
           if (command === "ai_person_intro") return byHand(intros, args);
           if (command === "collect_person_relations") return byHand(collects, args);
           if (command === "ai_cancel") cancelled.push(args.requestId);
@@ -113,4 +117,79 @@ test("a failure is news only while chapters already read are missing", async (t)
     return errors;
   `);
   assert.deepEqual(seen, [null, "offline"]);
+});
+
+const SEVERAL = `const several = ["Mr. Bennet", "Mrs. Bennet"];
+  const saved = async () => { await emit("ai-relations-b"); await sleep(400); };
+`;
+
+test("a name that fits several people is not introduced until it is clear whose it is", async (t) => {
+  const seen = await run(t, SEVERAL + `
+    couldBe = several;
+    await open("Bennet");
+    const unsure = intros.length;
+    couldBe = [];
+    collects.at(-1).resolve(null);
+    await sleep(50);
+    intros.at(-1)?.resolve(say("the mother"));
+    await sleep(50);
+    return { unsure, asked: intros.length, intro: now.intro?.text };
+  `);
+  assert.deepEqual(seen, { unsure: 0, asked: 1, intro: "the mother" });
+});
+
+test("an introduction from before the name was in doubt never comes back", async (t) => {
+  const seen = await run(t, SEVERAL + `
+    const out = [];
+    // Answered before the doubt, during it, and after it.
+    for (const when of [0, 1, 2]) {
+      couldBe = [];
+      await open("Bennet" + when);
+      const first = intros.at(-1);
+      if (when === 0) { first.resolve(say("the father")); await sleep(50); }
+      couldBe = several;
+      await saved();
+      if (when === 1) { first.resolve(say("the father")); await sleep(50); }
+      const inDoubt = now.intro;
+      couldBe = [];
+      await saved();
+      if (when === 2) { first.resolve(say("the father")); await sleep(50); }
+      const before = now.intro;
+      const again = intros.at(-1) !== first;
+      intros.at(-1).resolve(say("the mother"));
+      await sleep(50);
+      out.push([inDoubt, before, again, now.intro.text]);
+    }
+    // Kept on file from then.
+    couldBe = several;
+    intro = say("the father");
+    await open("Bennet");
+    const kept = now.intro;
+    couldBe = [];
+    await saved();
+    return { out, kept, sure: now.intro, asked: intros.length };
+  `);
+  assert.deepEqual(seen, { out: [0, 1, 2].map(() => [null, null, true, "the mother"]), kept: null, sure: null, asked: 7 });
+});
+
+test("a name that becomes clear in the pause after a quick step is introduced", async (t) => {
+  const seen = await run(t, `
+    collecting = false;
+    root.render(<Card visit={++visit} entity="Jane" wholeBook={false} />);
+    await sleep(10);
+    couldBe = ["Mr. Bennet", "Mrs. Bennet"];
+    slow = 250;
+    root.render(<Card visit={++visit} entity="Bennet" wholeBook={false} />);
+    await sleep(20);
+    emit("ai-relations-b");
+    // The card is filled at 250 ms, reads again at 320, and the pause ends at 500.
+    await sleep(260);
+    couldBe = [];
+    slow = 0;
+    await sleep(120);
+    const inPause = [now.known.couldBe.length, intros.some(({ entity }) => entity === "Bennet")];
+    await sleep(400);
+    return [...inPause, intros.at(-1).entity];
+  `);
+  assert.deepEqual(seen, [0, false, "Bennet"]);
 });

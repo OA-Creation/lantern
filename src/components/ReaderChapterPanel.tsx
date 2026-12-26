@@ -19,6 +19,7 @@ import {
 import { mergeMarkRows, sortMarkRows, type CompareLocation, type MarkRow, type ReaderNote } from "./reader-mark-rows";
 import { savedHighlightColor } from "./mark-palette";
 import type { TracesTab } from "../pages/reader/side-panel";
+import { quoted } from "../utils/quoted";
 
 /** How many of the book's chats are read for questions — the most recent ones. */
 const QUESTION_CHAT_LIMIT = 40;
@@ -304,7 +305,7 @@ function MarkButton({ row, bookmarkLabel, onNavigate }: { row: MarkRow; bookmark
       )}
       <span className="flex min-w-0 flex-col gap-0.5">
         {quote ? (
-          <span className="line-clamp-2 text-body leading-5 text-text-primary">&ldquo;{quote}&rdquo;</span>
+          <span className="line-clamp-2 text-body leading-5 text-text-primary">{quoted(quote)}</span>
         ) : row.kind === "position" && !body?.trim() ? (
           <span className="text-body leading-5 text-text-secondary">{bookmarkLabel}</span>
         ) : null}
