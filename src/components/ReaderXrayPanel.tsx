@@ -285,7 +285,7 @@ export default function ReaderXrayPanel({
   const personId = known?.picked ?? null;
   // The name fits several people on file: the reader picks one, nobody guesses.
   const unsure = Boolean(known?.couldBe.length);
-  const kind = personId ? "person" : intro?.kind;
+  const kind = personId || unsure ? "person" : intro?.kind;
   const stillReading = Boolean(known?.unread) && collecting;
   const empty = Boolean(card?.nothingRead) && rows.length === 0 && !unsure && !stillReading;
   const showUpdate = card?.scope === "safe" && progress > progressThen;
@@ -392,7 +392,8 @@ export default function ReaderXrayPanel({
       render: () => failureNotice,
     }] : [];
     return [
-      {
+      // Nobody is introduced while the name could be several people's: the list below says so.
+      ...(unsure ? [] : [{
         id: "who",
         origin: "ai",
         heading: t(kind === "term" ? "readerXray.definition" : "readerXray.summary"),
@@ -402,7 +403,7 @@ export default function ReaderXrayPanel({
         failedText: t("readerXray.introFailed"),
         onRetry: aiFailure ? undefined : retryIntro,
         render: (phase) => (phase !== "place" && intro ? <Clamped text={intro.text} {...cardText()} /> : null),
-      },
+      } satisfies AiPart]),
       ...(introError ? why : []),
       ...found,
       ...(introError ? [] : why),
