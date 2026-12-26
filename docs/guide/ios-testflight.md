@@ -25,7 +25,9 @@ The App Store is out of scope for now ([D-014](../roadmap/archive/mobile-ios.md#
 
 Nothing to do: pushing a stable `v*` tag runs `release.yml`, which calls this workflow with
 "What to Test" rendered from `docs/releases/v<version>.md` (the standing description plus the
-Chinese all-platform and `[iPhone]` items). A pre-release tag runs the unsigned build only.
+Chinese all-platform and `[iPhone]` items). The one-click release can leave the iPhone out with
+`testflight` off; upload that version later with the button below, run on its tag
+(`v<version>`) rather than on `main`, which may have moved on. A pre-release tag runs the unsigned build only.
 To re-upload without a release (a build about to expire, a failed upload), use Actions →
 **iOS TestFlight** → Run workflow (on `main`). Either way it:
 
