@@ -65,6 +65,10 @@ export const shouldUseNativeScrollSnap = ({
     return true
 }
 
+// LANTERN: how long after a chapter swap a scroll without a touch is taken for
+// the old chapter's glide; longer than any glide of one page.
+const SNAP_LANDING_GUARD_MS = 1000
+
 export const resolveScrollSnapSettlement = ({
     scrollLeft = 0,
     stride = 0,
@@ -1806,6 +1810,8 @@ export class Paginator extends HTMLElement {
     #snapProgrammaticAnim = false
     #snapExpectedOffset = null
     #snapIgnoreUntil = -Infinity
+    #snapHold = null
+    #snapLanding = null
     #pendingAfterScrollRaf = 0
     #pendingAfterScrollReason = null
     #sectionSrc = null
@@ -2088,6 +2094,7 @@ export class Paginator extends HTMLElement {
             width: 0;
             height: 0;
         }
+        :host([data-scroll-snap-active][data-scroll-snap-holding]) #container,
         :host([data-scroll-snap-active][data-scroll-snap-selecting]) #container {
             overflow-x: hidden;
             scroll-snap-type: none;
@@ -2632,6 +2639,9 @@ export class Paginator extends HTMLElement {
         this.#snapProgrammaticAnim = false
         this.#snapExpectedOffset = null
         this.#snapIgnoreUntil = -Infinity
+        this.#snapHold = null
+        this.#snapLanding = null
+        this.removeAttribute('data-scroll-snap-holding')
         this.#snapTrackKey = ''
         if (this.#snapTrack) {
             this.#snapTrack.remove()
@@ -2713,8 +2723,52 @@ export class Paginator extends HTMLElement {
             }
         }
     }
+    // LANTERN: the system's own scroller outlives the chapter it was moving:
+    // it can still be gliding (or have a position report on its way) when the
+    // next chapter is already placed, and then it puts the old chapter's
+    // offset into the new one. Landing on an edge page that way reads as
+    // another chapter turn. So native scrolling is off while a chapter is
+    // swapped, which ends the glide, and a move the reader did not make right
+    // after it is undone (`#undoStrayScroll`).
+    #holdNativeScroll() {
+        if (!this.#isScrollSnapActive()) return () => {}
+        const hold = this.#snapHold = { touched: this.#snapTouchActive }
+        this.#snapLanding = null
+        this.#clearSnapSettleTimer()
+        this.toggleAttribute('data-scroll-snap-holding', true)
+        return () => {
+            if (this.#snapHold !== hold) return
+            // A finger that came down meanwhile has ended the glide itself, and
+            // what moves now is the reader's own swipe.
+            if (!hold.touched) this.#snapLanding = {
+                offset: this.#container[this.scrollProp],
+                until: performance.now() + SNAP_LANDING_GUARD_MS,
+            }
+            // Two frames, so the scroller sees the stop and the new position.
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                if (this.#snapHold !== hold) return
+                this.#snapHold = null
+                this.removeAttribute('data-scroll-snap-holding')
+            }))
+        }
+    }
+    #undoStrayScroll() {
+        const landing = this.#snapLanding
+        if (!landing) return false
+        if (performance.now() >= landing.until) {
+            this.#snapLanding = null
+            return false
+        }
+        if (Math.abs(this.#container[this.scrollProp] - landing.offset) <= 1) return false
+        this.#clearSnapSettleTimer()
+        this.#snapScrollDirty = false
+        this.#writeScrollOffset(landing.offset)
+        return true
+    }
     #onNativeScrollSnapScroll() {
-        if (this.#programmaticScroll || this.#snapProgrammaticAnim || this.#locked || !this.#view) return
+        if (this.#programmaticScroll || this.#snapProgrammaticAnim || !this.#view) return
+        // Before the lock: an edge tap keeps it for 100ms after its chapter lands.
+        if (this.#undoStrayScroll() || this.#locked) return
         const curScroll = this.#container.scrollLeft
         if (
             this.#snapExpectedOffset !== null
@@ -2736,7 +2790,8 @@ export class Paginator extends HTMLElement {
         }, delay)
     }
     #onNativeScrollSnapScrollEnd() {
-        if (this.#snapProgrammaticAnim || this.#locked) return
+        if (this.#snapProgrammaticAnim) return
+        if (this.#undoStrayScroll() || this.#locked) return
         const curScroll = this.#container.scrollLeft
         if (
             this.#snapExpectedOffset !== null
@@ -3738,6 +3793,8 @@ export class Paginator extends HTMLElement {
         if (this.#isScrollSnapActive()) {
             this.#snapExpectedOffset = target
             this.#snapIgnoreUntil = performance.now() + 250
+            // A relayout that moves the page moves the landing with it.
+            if (this.#snapLanding) this.#snapLanding.offset = target
         }
         element[this.scrollProp] = target
         this.#programmaticScroll = false
@@ -4263,6 +4320,8 @@ export class Paginator extends HTMLElement {
             this.#clearSnapSettleTimer()
             this.#snapTouchActive = true
             this.#snapExpectedOffset = null
+            this.#snapLanding = null
+            if (this.#snapHold) this.#snapHold.touched = true
             this.#touchState = {
                 id: touch.identifier,
                 startX: touch.screenX,
@@ -4493,6 +4552,8 @@ export class Paginator extends HTMLElement {
         const { scrollProp, size } = this
         const targetOffset = !this.scrolled && Number.isFinite(offset) ? Math.round(offset) : offset
         if (element[scrollProp] === targetOffset && !this.#dragOffset) {
+            // The browser can re-snap to the target by itself after a rotation.
+            if (this.#snapLanding) this.#snapLanding.offset = targetOffset
             this.#scrollBounds = [targetOffset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             this.#afterScroll(reason)
             return
@@ -5045,10 +5106,15 @@ export class Paginator extends HTMLElement {
                 this.setStyles(this.#styles)
                 this.dispatchEvent(new CustomEvent('load', { detail }))
             }
-            const prefetched = this.#sectionPrefetch.take(index)
-            const src = (prefetched && await prefetched.catch(() => null))
-                || await this.sections[index].load()
-            await this.#display({ index, src, anchor, onLoad, select, hold })
+            const releaseScroll = this.#holdNativeScroll()
+            try {
+                const prefetched = this.#sectionPrefetch.take(index)
+                const src = (prefetched && await prefetched.catch(() => null))
+                    || await this.sections[index].load()
+                await this.#display({ index, src, anchor, onLoad, select, hold })
+            } finally {
+                releaseScroll()
+            }
         }
     }
     async goTo(target) {
