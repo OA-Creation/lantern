@@ -1,0 +1,41 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#fbfaf7}foliate-paginator{display:block;width:100vw;height:72vh}
+#o{font:12px/1.35 monospace;height:26vh;overflow:hidden;white-space:pre-wrap;background:#eee}.n{font-weight:bold}</style></head><body>
+<div id="o">loading</div>
+<script>const M=new WeakMap(),A=Element.prototype.attachShadow;Element.prototype.attachShadow=function(i){const r=A.call(this,i);M.set(this,r);return r};
+const V=new URLSearchParams(location.search).get('v')||'orig';
+const D0=Object.getOwnPropertyDescriptor(Element.prototype,'scrollLeft');</script>
+<script type="module">
+const o=document.getElementById('o');document.body.append(o)
+await import('./paginator-'+V+'.js')
+const mk=(t,n)=>URL.createObjectURL(new Blob(['<!doctype html><meta charset=utf-8><style>html,body{margin:0;color:#1b1a17;font:17px/1.6 Georgia,serif}</style><h1>'+t+'</h1>'+Array.from({length:n},(_,i)=>'<p>'+t+' paragraph '+(i+1)+': '+'The quick brown fox jumps over the lazy dog while readers glide across crisp columns. '.repeat(4)+'</p>').join('')],{type:'text/html'}))
+const LEN=[14,16,12,1,18,10,14,1,1,16,12]
+const urls=LEN.map((n,i)=>mk('Chapter '+(i+1),n))
+const P=document.createElement('foliate-paginator')
+for(const [k,v] of Object.entries({flow:'paginated',gap:'7%','max-column-count':'1','max-inline-size':'720px','turn-style':'slide',animated:'','scroll-snap':''}))P.setAttribute(k,v)
+document.body.prepend(P)
+P.open({dir:'ltr',sections:urls.map(u=>({load:async()=>u,unload(){}}))})
+const c=M.get(P).getElementById('container')
+const t0=performance.now();let log=[],start=null,tries=[],timer=0,seq=0
+const ST=()=>[P.getContents()[0]?.index,P.page,P.pages]
+const L=(k,x)=>{let s=[];try{s=ST()}catch{}log.push([Math.round(performance.now()-t0),k,Math.round(D0.get.call(c)*10)/10,...s,...(x?[x]:[])]);if(log.length>400)log.shift()}
+// every write the page itself makes
+Object.defineProperty(c,'scrollLeft',{configurable:true,get(){return D0.get.call(this)},set(v){L('WRITE',v);D0.set.call(this,v)}})
+c.addEventListener('scroll',()=>L('scroll'));c.addEventListener('scrollend',()=>L('scrollend'))
+P.addEventListener('load',()=>L('load'));P.addEventListener('relocate',e=>L('relocate',e.detail.index+' '+e.detail.reason))
+let sx=0,ex=0
+const ts=e=>{L('touchstart');sx=ex=e.touches[0].screenX;clearTimeout(timer);if(!start){start=ST();seq=0;log=log.slice(-1)}seq++;start.dirs??=[]}
+const tm=e=>{ex=e.changedTouches[0].screenX}
+const te=e=>{L(e.type,Math.round(ex-sx));start?.dirs.push(ex<sx?1:-1);clearTimeout(timer);timer=setTimeout(judge,1800)}
+P.addEventListener('load',({detail:{doc}})=>{doc.addEventListener('touchstart',ts,{passive:true});doc.addEventListener('touchmove',tm,{passive:true});doc.addEventListener('touchend',te);doc.addEventListener('touchcancel',te)})
+const pos=s=>{let n=s[1]-1;for(let i=0;i<s[0];i++)n+=1000;return n}
+// steps in reading order from a to b; crossing counts as one
+const steps=(a,b)=>{if(a[0]===b[0])return b[1]-a[1];const d=b[0]>a[0]?1:-1;if(Math.abs(b[0]-a[0])>1)return d*(100*Math.abs(b[0]-a[0]));return d>0?(a[2]-2-a[1])+b[1]:-((a[1]-1)+(b[2]-2-b[1])+1)}
+function judge(){const e=ST(),s=start;start=null;const n=steps(s,e),want=s.dirs.reduce((x,y)=>x+y,0);const max=s.dirs.length
+const ok=n===0||(Math.sign(n)===Math.sign(want)&&Math.abs(n)<=max)
+tries.push({v:V,from:s.slice(0,3),to:e,dirs:s.dirs,n,ok});const r=tries.at(-1);show()
+fetch('/log',{method:'POST',body:JSON.stringify({...r,ua:navigator.userAgent,w:innerWidth,h:innerHeight,log})}).catch(()=>{})}
+const f=s=>'ch'+(s[0]+1)+' p'+s[1]+'/'+(s[2]-2)
+function show(){const cross=tries.filter(t=>t.from[0]!==t.to[0]);o.textContent=V+'  tries '+tries.length+'  crossings '+cross.length+'  BAD '+tries.filter(t=>!t.ok).length+'\nnow '+f(ST())+'\n'+tries.slice(-8).reverse().map(t=>(t.ok?(t.n?'ok   ':'stay '):'BAD  ')+f(t.from)+' -> '+f(t.to)).join('\n')}
+const h=new URLSearchParams(location.search);await P.goTo({index:+(h.get('ch')||2)-1,anchor:()=>h.get('at')==='end'?1:0});await new Promise(r=>setTimeout(r,1200));show();window.__READY__=1;window.P=P;window.tries=tries;window.judgeLog=()=>log
+</script></body></html>
