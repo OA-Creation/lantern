@@ -84,6 +84,8 @@ Runs on every pull request (again when its description is edited) and on every p
 Docs-Unchanged: <rule id> — <why the doc is still right>
 ```
 
+On `main` it reads the line from the commit message or from the description of the pull request that was merged.
+
 A file whose only change is a repointed `docs/…` path (a doc moved into `archive/` and `check-docs --fix` followed it) does not count as a code change.
 
 A new rule belongs in `doc-drift.json` only when the doc must move whenever the code does; a rule that fires on routine edits trains everyone to write the override without reading.

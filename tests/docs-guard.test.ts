@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { drift, globToRegExp, overrides, refsOnly } from "../scripts/check-doc-drift.mjs";
+import { drift, globToRegExp, mergedNotes, overrides, refsOnly } from "../scripts/check-doc-drift.mjs";
 import { isArchived, mapEntries, mapRows, missingFactFiles, withArchiveBanner } from "../scripts/check-docs.mjs";
 
 // Paths built in pieces, so the docs check's scan for stale `docs/…` names in code skips these fixtures.
@@ -75,4 +75,23 @@ test("a fact whose rule or code file is gone is reported, once per file", () => 
   assert.deepEqual(missingFactFiles(facts, (file: string) => file !== "rules.md"), ["rules.md"]);
   assert.deepEqual(missingFactFiles(facts, (file: string) => file !== "b.ts"), ["b.ts"]);
   assert.deepEqual(missingFactFiles(), []);
+});
+
+test("on main, only the pull request a commit merged can excuse a rule", async () => {
+  const line = "Docs-Unchanged: release — the steps stay the same";
+  const pulls: Record<string, object[]> = {
+    merged: [{ title: "a", body: line, merged_at: "2026-12-27", merge_commit_sha: "merged" }],
+    open: [{ title: "b", body: line, merged_at: null, merge_commit_sha: "open" }],
+    other: [{ title: "c", body: line, merged_at: "2026-12-27", merge_commit_sha: "elsewhere" }],
+    empty: [{ title: "d", body: null, merged_at: "2026-12-27", merge_commit_sha: "empty" }],
+  };
+  const look = async (sha: string) => {
+    if (!pulls[sha]) throw new Error("HTTP 503");
+    return pulls[sha];
+  };
+  const excused = async (...shas: string[]) => overrides(await mergedNotes(shas, look)).has("release");
+  assert.equal(await excused("merged"), true);
+  assert.equal(await excused("open", "other", "empty"), false);
+  assert.equal(await excused("unreachable"), false);
+  assert.equal(await excused("unreachable", "merged"), true);
 });
