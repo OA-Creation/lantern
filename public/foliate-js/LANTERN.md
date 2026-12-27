@@ -533,3 +533,10 @@ While a sheet is up on a phone, the reader is scaled down a little
 lays out with from `#boxOf`, which takes the scale out again. Only `pageRect`
 and the point of a touch stay as they are on screen: they are compared with
 other places on the screen.
+
+## Marks a tap goes through
+
+`view.js` asks `markAnswersTap(value)`, when the app has set it, before a tap
+counts as a hit on a mark. Lantern answers no for a mark that opens nothing (a
+note, the sentence being read aloud, the flash after a jump), so the tap reaches
+the highlight or the word under it. Tested in `tests/mark-tap-through.test.ts`.

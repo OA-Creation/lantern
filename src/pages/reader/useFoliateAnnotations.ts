@@ -292,6 +292,21 @@ function screenOfRange(range: Range, screenSize: number, alongBlockAxis: boolean
   const offset = alongBlockAxis ? rect.top : rect.left;
   return Number.isFinite(offset) ? Math.floor(offset / screenSize) : 0;
 }
+/**
+ * Whether tapping the mark at `value` opens something, from the same lists the
+ * `show-annotation` handler looks it up in. Any other mark — a note, the
+ * sentence being read aloud, the flash after a jump — is only seen: the tap
+ * belongs to the word, whose card it would otherwise close. Asked by location,
+ * because a flash replaces the highlight it lands on.
+ */
+export function markAnswersTap(
+  value: string,
+  markers: ReadonlyMap<string, unknown>,
+  highlights: ReadonlyArray<Pick<Highlight, "cfi_range">>,
+): boolean {
+  return markers.has(value) || highlights.some((highlight) => highlight.cfi_range === value);
+}
+
 export function drawFoliateAnnotation(
   { draw, annotation, range }: DrawAnnotationDetail,
   markerStyle: MarkerStyleConfig,
@@ -684,6 +699,9 @@ export function useFoliateAnnotations({
       }
     }
     autoMarkersRef.current = next;
+    view.markAnswersTap = (value) => markAnswersTap(
+      value, autoMarkersRef.current, markerSnapshotRef.current?.highlights ?? [],
+    );
     const desired = new Map<string, AppliedAnnotation>([...next.entries()].map(([cfi, marker]) => [
       cfi,
       {
