@@ -462,8 +462,10 @@ export class View extends HTMLElement {
             doc.addEventListener('click', e => {
                 const obj = this.#getOverlayer(index)
                 if (obj) {
-                    const [value, range] = obj.overlayer.hitTest(e,
-                        key => !key.startsWith(SEARCH_PREFIX))
+                    // LANTERN: a mark that opens nothing lets the tap through
+                    const [value, range] = obj.overlayer.hitTest(e, key =>
+                        !key.startsWith(SEARCH_PREFIX)
+                        && (this.markAnswersTap?.(key) ?? true))
                     if (value) {
                         this.#emit('show-annotation', { value, index, range })
                     }

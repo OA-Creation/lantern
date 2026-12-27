@@ -91,6 +91,8 @@ export interface FoliateView extends HTMLElement {
     /** Continuous read-aloud only: how much of the sentence has been spoken, 0–1. */
     progress?: number | null;
   }): Promise<any>;
+  /** Whether a tap on the mark at this CFI opens something; asked at each tap. */
+  markAnswersTap?: (value: string) => boolean;
   deleteAnnotation(annotation: { value: string }): Promise<void>;
   deselect(): void;
   /**
