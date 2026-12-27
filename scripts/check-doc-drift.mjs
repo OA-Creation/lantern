@@ -9,7 +9,10 @@
  *
  *   Docs-Unchanged: <rule id> — <why the doc is still right>
  *
- * which is the way to say "I read the doc, it still holds".
+ * which is the way to say "I read the doc, it still holds". On main the line is
+ * also read from the description of the pull request each pushed commit merged:
+ * the squash commit does not carry the description, so a pull request that
+ * passed would otherwise turn main red.
  *
  *   node scripts/check-doc-drift.mjs                    your branch vs origin/main, working tree included
  *   node scripts/check-doc-drift.mjs --event <file>     CI: a pull_request or push event payload
@@ -91,6 +94,36 @@ export function refsOnly(diff) {
   return a.every((l, i) => l === b[i]) && removed.some((l, i) => l !== added[i]);
 }
 
+/**
+ * Descriptions of the pull requests that `shas` are the merge commits of.
+ * `pullsFor(sha)` lists the pull requests GitHub ties to a commit; one that only
+ * contains it (still open, or merged as another commit) has no say here. A
+ * failed lookup adds nothing, so the check then stays red rather than passing.
+ */
+export async function mergedNotes(shas, pullsFor) {
+  const notes = [];
+  for (const sha of shas) {
+    try {
+      for (const pr of await pullsFor(sha)) {
+        if (pr.merged_at && pr.merge_commit_sha === sha) notes.push(`${pr.title ?? ""}\n${pr.body ?? ""}`);
+      }
+    } catch (error) {
+      console.error(`doc drift: could not read the pull request of ${sha.slice(0, 7)} (${error.message})`);
+    }
+  }
+  return notes.join("\n");
+}
+
+async function pullsFromGitHub(sha) {
+  const { GITHUB_API_URL = "https://api.github.com", GITHUB_REPOSITORY, GITHUB_TOKEN } = process.env;
+  const response = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/commits/${sha}/pulls`, {
+    headers: { accept: "application/vnd.github+json", ...(GITHUB_TOKEN ? { authorization: `Bearer ${GITHUB_TOKEN}` } : {}) },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
 function fromEvent(path) {
   const event = JSON.parse(readFileSync(path, "utf8"));
   if (event.pull_request) {
@@ -111,6 +144,7 @@ function fromEvent(path) {
     changed: lines(git("diff", "--name-only", before, event.after ?? "HEAD")),
     range: [before, event.after ?? "HEAD"],
     notes: (event.commits ?? []).map((c) => c.message).join("\n"),
+    merged: (event.commits ?? []).map((c) => c.id),
   };
 }
 
@@ -144,7 +178,10 @@ if (isMain) {
   const changed = change.range
     ? change.changed.filter((file) => !(paired(file) && refsOnly(tryGit("diff", "-U0", ...change.range, "--", file))))
     : change.changed;
-  const found = drift(rules, changed, overrides(change.notes));
+  let found = drift(rules, changed, overrides(change.notes));
+  if (found.length && change.merged?.length) {
+    found = drift(rules, changed, overrides(`${change.notes}\n${await mergedNotes(change.merged, pullsFromGitHub)}`));
+  }
   if (!found.length) {
     console.log(`doc drift: ${change.label} — ${change.changed.length} file(s) changed, every paired doc moved with its code.`);
   } else {
