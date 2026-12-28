@@ -198,7 +198,7 @@ pub(super) fn choice(conn: &Connection, book_id: &str) -> AppResult<ChapterChoic
     let taken = |section: &i64| {
         noted.ready.contains(section) || (noted.unfinished() && noted.asked.contains(section))
     };
-    let reading = numbering::number_at(&numbers, spoiler::reading_section(conn, book_id)?);
+    let reading = numbering::number_at(&numbers, pages, spoiler::reading_section(conn, book_id)?);
     let count = numbers.len() as i64;
     let left = |number: &i64| !numbers[*number as usize - 1].iter().all(taken);
     let next = (reading..=count).find(left).filter(|_| !in_whole_book(conn, book_id));

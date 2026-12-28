@@ -170,8 +170,12 @@ pub(super) fn of_book(conn: &Connection, book_id: &str) -> AppResult<(Vec<Vec<i6
     Ok((number(&sections, pages), pages))
 }
 
-/// The number `section` is in, or the last one before it.
-pub(super) fn number_at(numbers: &[Vec<i64>], section: i64) -> i64 {
+/// The number `section` is in, or the last one before it. A page has its own,
+/// with text or without.
+pub(super) fn number_at(numbers: &[Vec<i64>], pages: bool, section: i64) -> i64 {
+    if pages {
+        return section + 1;
+    }
     let before = |number: &Vec<i64>| number.first().is_some_and(|first| *first <= section);
     numbers.iter().rposition(before).map_or(1, |at| at as i64 + 1)
 }
@@ -246,7 +250,7 @@ mod tests {
     #[test]
     fn a_first_chapter_is_known_by_its_title_too() {
         let first = |title: &str| Section { title: title.into(), ..Section::default() };
-        for title in ["I", "1", "1. Loomings", "I: In Chancery", "Chapter One", "CHAPTER I", "第一回 靈根", "第1章"] {
+        for title in ["I", "1", "1. Loomings", "I: In Chancery", "Chapter One", "CHAPTER I", "第一回 靈根", "第1章", "第一節"] {
             assert!(first(title).is_first_chapter(), "{title}");
         }
         for title in ["", "II", "10", "I Am Legend", "1984", "Chapter 12", "Chapter Ten", "第十一章", "第一"] {
@@ -259,8 +263,8 @@ mod tests {
         let page = |index| Section { index, chars: 9, ..Section::default() };
         let numbers = number(&[page(0), page(3)], true);
         assert_eq!(numbers, [vec![0], vec![], vec![], vec![3]]);
-        assert_eq!([0, 1, 3, 9].map(|section| number_at(&numbers, section)), [1, 1, 4, 4]);
-        assert_eq!(number_at(&[], 5), 1);
+        assert_eq!([0, 1, 3, 9].map(|section| number_at(&numbers, true, section)), [1, 2, 4, 10]);
+        assert_eq!(number_at(&[], false, 5), 1);
     }
 
     /// `LANTERN_BOOKS=<folder of epubs> cargo test … -- --ignored --nocapture`

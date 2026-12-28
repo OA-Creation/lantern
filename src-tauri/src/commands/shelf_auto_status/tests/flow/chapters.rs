@@ -504,4 +504,15 @@ async fn the_menu_goes_on_after_what_is_ready_or_being_prepared() {
     assert_eq!(next(), Some(2));
     shelf.sql("DELETE FROM book_index_state");
     assert_eq!((choice().count, next()), (0, None));
+
+    // A PDF read at a page that has no text: from there on, never back.
+    let shelf = self::shelf().await;
+    shelf.sql("UPDATE books SET format = 'pdf', render_format = 'pdf'");
+    shelf.sql("DELETE FROM book_chunks WHERE section_index = 1");
+    let at = |page: i64| {
+        shelf.sql(&format!("UPDATE books SET current_cfi = 'epubcfi(/6/{})'", page * 2));
+        let choice = chapters::choice(&shelf.db.reader(), BOOK).unwrap();
+        (choice.pages, choice.count, choice.next)
+    };
+    assert_eq!((at(2), at(9)), ((true, 4, Some(3)), (true, 4, None)));
 }
