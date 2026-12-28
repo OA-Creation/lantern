@@ -1107,6 +1107,7 @@ pub async fn ensure_embeddings(
         {
             return Ok(());
         }
+        crate::ai::pause::check()?;
         let input = batch.iter().map(|item| item.input().to_string()).collect();
         let vectors = embeddings(source, input, true).await?;
         let mut conn = db

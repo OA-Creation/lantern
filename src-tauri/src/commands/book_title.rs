@@ -627,7 +627,8 @@ pub async fn clean_title<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppRe
         if taken(&db.reader(), book_id, &title, &proposal.title)? {
             return Ok(());
         }
-        let checked = answer(app, &db, &check_messages(&title, &author, &proposal)).await?;
+        let check = check_messages(&title, &author, &proposal);
+        let checked = crate::ai::pause::go_through(answer(app, &db, &check)).await?;
         confirms(&proposal, &checked)?.then_some(proposal.title)
     } else {
         // Nothing to take out but the marks around it: no model needed.

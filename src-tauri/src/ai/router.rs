@@ -505,9 +505,8 @@ pub(crate) async fn acquire_embedding_slot(
     }
     let (_sender, mut cancel) = watch::channel(false);
     let key = crate::ai::rate_limit::service_key(endpoint, api_key.unwrap_or_default(), model);
-    crate::ai::rate_limit::acquire(None, &key, index, &mut cancel)
-        .await
-        .map(Some)
+    let turn = crate::ai::rate_limit::acquire(None, &key, index, &mut cancel);
+    crate::ai::pause::or_paused(turn).await.map(Some)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3339,7 +3338,8 @@ async fn stream_once_with_effort_fallback<R: Runtime>(
     let mut timeout_retried = false;
     let mut quick_retried = false;
     loop {
-        let permit = crate::ai::rate_limit::acquire(Some(db), &key, background, cancel).await?;
+        let turn = crate::ai::rate_limit::acquire(Some(db), &key, background, cancel);
+        let permit = crate::ai::pause::or_paused(turn).await?;
         let (result, near_ceiling) = crate::ai::rate_limit::watching_headers(within_deadlines(
             send!(cancel),
             &emitted,
@@ -4036,6 +4036,7 @@ pub async fn complete_with_failover_cached<R: Runtime>(
     // routing every caller had before this parameter existed.
     pinned_profile_id: Option<&str>,
 ) -> AppResult<AiCompletion> {
+    crate::ai::pause::check()?;
     let cache_mode = cache_mode.into();
     let event_name = format!("ai-internal-completion-{}", uuid::Uuid::new_v4());
     let output = Arc::new(Mutex::new(String::new()));
@@ -4343,6 +4344,7 @@ pub async fn complete_with_profile<R: Runtime>(
     origin: &str,
     feature: &str,
 ) -> AppResult<AiCompletion> {
+    crate::ai::pause::check()?;
     let event_name = format!("ai-internal-profile-completion-{}", uuid::Uuid::new_v4());
     let output = Arc::new(Mutex::new(String::new()));
     let listener_output = Arc::clone(&output);

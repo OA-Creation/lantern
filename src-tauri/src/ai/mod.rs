@@ -6,6 +6,7 @@ pub mod model_check;
 pub mod oauth;
 pub mod openai_compat;
 pub mod openai_responses;
+pub(crate) mod pause;
 pub mod provider_words;
 pub(crate) mod rate_limit;
 pub mod reasoning;
