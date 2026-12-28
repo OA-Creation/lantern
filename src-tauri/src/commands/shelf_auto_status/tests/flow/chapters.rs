@@ -31,7 +31,7 @@ async fn shelf() -> Shelf {
 
 impl Shelf {
     fn ask(&self, sections: &[i64]) -> bool {
-        chapters::ask(&self.db, BOOK, sections).unwrap()
+        chapters::ask(&self.db, BOOK, |_| Ok(sections.to_vec())).unwrap()
     }
 
     fn whole_book(&self) {
@@ -166,7 +166,7 @@ async fn nothing_is_noted_for_a_deleted_book_or_without_a_model() {
     assert!(chapters::read(&shelf.db.reader(), BOOK).unwrap().is_none());
     assert!(chapters::update(&shelf.db, BOOK, |_| ()).unwrap().is_none());
     assert_eq!(shelf.run().await, 0);
-    assert!(chapters::ask(&shelf.db, BOOK, &[0]).is_err());
+    assert!(chapters::ask(&shelf.db, BOOK, |_| Ok(vec![0])).is_err());
 }
 
 /// The two parts of a chapter that until now were only made for a whole book.
@@ -497,6 +497,11 @@ async fn the_menu_goes_on_after_what_is_ready_or_being_prepared() {
     assert_eq!(next(), Some(2), "a new order takes the place of a paused one");
     shelf.change(|chapters| chapters.ready.extend([1, 2, 3]));
     assert_eq!(next(), None);
+    shelf.change(|chapters| chapters.ready.clear());
+    shelf.whole_book();
+    assert_eq!(next(), None, "all of it is being prepared");
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert_eq!(next(), Some(2));
     shelf.sql("DELETE FROM book_index_state");
     assert_eq!((choice().count, next()), (0, None));
 }

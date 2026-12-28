@@ -126,19 +126,25 @@ fn indexed_text(conn: &Connection, book_id: &str) -> AppResult<Option<String>> {
         .filter(|text| !text.is_empty()))
 }
 
+/// The whole book was asked for, and every chapter is part of it. Not while it
+/// rests.
+fn in_whole_book(conn: &Connection, book_id: &str) -> bool {
+    read_ledger(conn).get(book_id).is_some_and(|entry| entry.whole_book && !entry.paused)
+}
+
 /// Ask for `sections`; whether there is anything to do. Chapters that are
 /// ready are passed over, and an order that is not at its end is added to.
-pub(super) fn ask(db: &Db, book_id: &str, sections: &[i64]) -> AppResult<bool> {
+/// `sections` reads them from the index that the order is then noted for.
+pub(super) fn ask(
+    db: &Db,
+    book_id: &str,
+    sections: impl FnOnce(&Connection) -> AppResult<Vec<i64>>,
+) -> AppResult<bool> {
     let conn = db
         .conn
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?;
-    // The whole book was asked for: these chapters are part of it. Not while
-    // it rests.
-    let whole_book = read_ledger(&conn)
-        .get(book_id)
-        .is_some_and(|entry| entry.whole_book && !entry.paused);
-    if whole_book || !background_chosen(&conn) {
+    if in_whole_book(&conn, book_id) || !background_chosen(&conn) {
         return Ok(false);
     }
     let text = indexed_text(&conn, book_id)?
@@ -153,9 +159,8 @@ pub(super) fn ask(db: &Db, book_id: &str, sections: &[i64]) -> AppResult<bool> {
         .prepare("SELECT DISTINCT section_index FROM book_chunks WHERE book_id = ?1")?
         .query_map(params![book_id], |row| row.get(0))?
         .collect::<Result<BTreeSet<i64>, _>>()?;
-    let wanted: Vec<i64> = sections
-        .iter()
-        .copied()
+    let wanted: Vec<i64> = sections(&conn)?
+        .into_iter()
         .filter(|section| in_book.contains(section) && !chapters.ready.contains(section))
         .collect();
     if wanted.is_empty() {
@@ -195,7 +200,8 @@ pub(super) fn choice(conn: &Connection, book_id: &str) -> AppResult<ChapterChoic
     };
     let reading = numbering::number_at(&numbers, spoiler::reading_section(conn, book_id)?);
     let count = numbers.len() as i64;
-    let next = (reading..=count).find(|number| !numbers[*number as usize - 1].iter().all(taken));
+    let left = |number: &i64| !numbers[*number as usize - 1].iter().all(taken);
+    let next = (reading..=count).find(left).filter(|_| !in_whole_book(conn, book_id));
     Ok(ChapterChoice { pages, count, next })
 }
 
@@ -229,8 +235,7 @@ pub fn prepare_book_chapters(
     if indexed_text(&db.reader(), &book_id)?.is_none() {
         index::ensure_index(&db, &book_id)?;
     }
-    let sections = sections_of(&db.reader(), &book_id, first, last)?;
-    let asked = ask(&db, &book_id, &sections)?;
+    let asked = ask(&db, &book_id, |conn| sections_of(conn, &book_id, first, last))?;
     if asked {
         push(&app, book_id);
     }

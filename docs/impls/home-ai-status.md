@@ -67,6 +67,10 @@ Desktop: a popover under the line. Touch: a bottom sheet.
   Kept in one device-local setting per book, `shelf_chapters_<id>`, never in
   the ledger: a job in the ledger's `done` stands for the whole book, and
   4.4.1 and older would prepare a whole book for any entry they find.
+- **Chapter numbers.** `chapters/numbering.rs` is the one rule for which number
+  a chapter goes by: a file with only 「Part Two」 goes with the chapter after
+  it, the publisher's pages at either end have none, and a PDF counts pages.
+  `get_book_chapter_choice` gives the menu the count and where 「接着往后」 begins.
 - **Pause.** `pause_shelf_auto_status` marks the ledger entry or the chapter
   order as paused, so that neither a launch nor a timer takes it up, and ends
   the run: `ai/pause.rs` lets no new request out, while those on their way are

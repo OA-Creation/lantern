@@ -24,6 +24,10 @@ pub(super) struct Section {
     pub(super) chars: i64,
 }
 
+fn plain(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
 impl Section {
     /// The file's name without folder and ending.
     fn stem(&self) -> &str {
@@ -37,21 +41,24 @@ impl Section {
     }
 
     fn is_named(&self, names: &[&str]) -> bool {
-        let plain = |name: &str| -> String {
-            name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
-        };
         names.contains(&plain(self.stem()).as_str())
             || names.contains(&plain(&self.title).as_str())
     }
 
-    fn is_publishers(&self) -> bool {
+    /// Whether it is one of the publisher's pages, before or after the text.
+    fn is_publishers(&self, after: bool) -> bool {
         const PAGES: [&str; 20] = [
             "cover", "titlepage", "halftitlepage", "halftitle", "imprint", "copyright",
             "copyrightpage", "uncopyright", "colophon", "toc", "contents", "tableofcontents",
             "nav", "封面", "扉页", "书名页", "版权", "版权页", "版权信息", "目录",
         ];
         const NOTES: [&str; 6] = ["endnotes", "footnotes", "notes", "index", "注释", "索引"];
-        (self.chars <= PUBLISHER_CHARS && self.is_named(&PAGES)) || self.is_named(&NOTES)
+        // Any file can be called `index`, so a title comes first here.
+        let notes = || match self.title.trim() {
+            "" => ["endnotes", "footnotes", "notes"].contains(&plain(self.stem()).as_str()),
+            _ => NOTES.contains(&plain(&self.title).as_str()),
+        };
+        (self.chars <= PUBLISHER_CHARS && self.is_named(&PAGES)) || (after && notes())
     }
 
     /// Whether the book calls this its first chapter.
@@ -92,13 +99,13 @@ pub(super) fn number(sections: &[Section], pages: bool) -> Vec<Vec<i64>> {
         }
         return numbers;
     }
-    let is_text = |section: &Section| !section.is_heading() && !section.is_publishers();
-    let first = sections.iter().position(is_text).unwrap_or(0);
-    let last = sections.iter().rposition(is_text).unwrap_or(sections.len());
+    let is_text = |section: &Section, after| !section.is_heading() && !section.is_publishers(after);
+    let first = sections.iter().position(|section| is_text(section, false)).unwrap_or(0);
+    let last = sections.iter().rposition(|section| is_text(section, true)).unwrap_or(sections.len());
     let kept: Vec<&Section> = sections
         .iter()
         .enumerate()
-        .filter(|(at, section)| (first..=last).contains(at) || !section.is_publishers())
+        .filter(|(at, section)| (first..=last).contains(at) || !section.is_publishers(*at > last))
         .map(|(_, section)| section)
         .collect();
     let headings = kept.iter().filter(|section| section.is_heading()).count();
@@ -227,6 +234,9 @@ mod tests {
         // A publisher's page only counts as one at the ends, and only if short.
         assert_eq!(numbers("a:9000 contents:900 b:9000 colophon:900").len(), 3);
         assert_eq!(numbers("contents:9000 b:9000").len(), 2);
+        // Nor is a chapter whose file has a common name.
+        assert_eq!(numbers("index:9000 b:9000 c:9000").len(), 3);
+        assert_eq!(numbers("notes:9000 b:9000 index:9000 endnotes:9000").len(), 3);
         assert_eq!(numbers("a:9000 the-end:7"), [vec![0, 1]]);
         assert_eq!(numbers("part-1:7"), [vec![0]]);
         assert_eq!(numbers("titlepage:7"), [vec![0]], "all there is");
