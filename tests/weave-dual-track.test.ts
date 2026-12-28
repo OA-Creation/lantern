@@ -826,3 +826,13 @@ test("EPUB weave plans with the same percent source as the TXT reader", () => {
   };
   assert.notDeepEqual(swapped(false), swapped(true));
 });
+
+test("one character of a compound the segmenter does not know is not swapped", () => {
+  // Lu Xun, 故乡: 活气, 狗气杀 and 忙月 are no dictionary words, so the segmenter cuts them into characters.
+  const text = `远近横着几个萧索的荒村，没有一些活气。便拿了那狗气杀。我们这里给人做工的称忙月。他的气还没有消。我很忙。${FILLER}`;
+  const plan = planWeave(text, [makeItem("气", "anger"), makeItem("忙", "busy")], { percent: 50 });
+  assert.deepEqual(
+    plan.placements.map(({ start }) => text.slice(start - 1, start + 2)),
+    ["的气还", "很忙。"],
+  );
+});
