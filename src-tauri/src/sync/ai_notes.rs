@@ -74,6 +74,12 @@ pub fn parse_path(rel: &str) -> Option<(&str, Uuid)> {
     (device == uuid.hyphenated().to_string()).then_some((book, uuid))
 }
 
+/// The file a device keeps for a book.
+#[cfg_attr(not(test), allow(dead_code))]
+fn path_of(book: &str, device: Uuid) -> String {
+    format!("{DIR}/{book}.{}{EXTENSION}", device.hyphenated())
+}
+
 /// Whether the reader deleted this book, here or on another device: there is
 /// a record of the deletion and no such book. A book that is merely unknown
 /// (its import has not arrived, the library is empty or was replaced) is not
@@ -87,7 +93,7 @@ pub fn book_deleted(conn: &Connection, book_id: &str) -> AppResult<bool> {
     )?)
 }
 
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pack(json: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::io::Write;
     let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());

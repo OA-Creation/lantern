@@ -1,17 +1,18 @@
-//! Reading in the `ai-notes/` files that the reader's devices write.
-//! Which rows came that way, and which files were read, is in migration 109.
+//! Writing this device's `ai-notes/` files and reading in the other devices'.
+//! Which rows are ours, and which files were read, is in migration 109.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use rusqlite::params;
-use serde::Deserialize;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use super::{parse_path, unpack, DIR, MAX_AI_NOTES_BYTES, MAX_REV};
+use super::{pack, parse_path, path_of, unpack, DIR, MAX_AI_NOTES_BYTES, MAX_REV, MAX_UNPACKED_BYTES};
+use crate::ai::grounding::source::is_readable_format;
 use crate::commands::pregloss::{self, parse_level, PreglossItem};
 use crate::commands::sentence_gloss::{self, SentenceItem};
 use crate::db::Db;
@@ -21,8 +22,14 @@ use crate::icloud::{self, FileAvailability};
 /// The layout below. A file of a later one is neither read nor written over.
 const FORMAT: i64 = 1;
 
-#[derive(Deserialize)]
+/// How long our own file is left as it is after we wrote it, when a copy that
+/// lacks some of our rows took its place. Whatever keeps putting an old copy
+/// back then costs one upload an hour at most, not one a minute.
+const REPAIR_EVERY_MS: i64 = 60 * 60 * 1000;
+
+#[derive(Serialize, Deserialize)]
 struct NotesFile {
+    v: i64,
     rev: i64,
     #[serde(default)]
     words: Rows,
@@ -31,14 +38,14 @@ struct NotesFile {
 }
 
 /// One cache's rows. Rows of another prompt version answer another question,
-/// so they are left out.
-#[derive(Default, Deserialize)]
+/// so they are left out on both sides.
+#[derive(Default, Serialize, Deserialize)]
 struct Rows {
     prompt: i64,
     rows: Vec<Row>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Row {
     section: i64,
     hash: String,
@@ -117,6 +124,11 @@ impl NotesFile {
         }
     }
 
+    /// A later version of the app wrote it: its rows are not ours to drop.
+    fn has_later_prompt(&self) -> bool {
+        self.words.prompt > Kind::Words.prompt() || self.sentences.prompt > Kind::Sentences.prompt()
+    }
+
     /// The rows this version of the app can use, each with its items as text.
     fn take_usable(&mut self, kind: Kind) -> Vec<(Row, String)> {
         let rows = std::mem::take(self.rows(kind));
@@ -187,6 +199,10 @@ fn read_capped(path: &Path) -> Option<Vec<u8>> {
     fs::read(path).ok()
 }
 
+fn locked(db: &Db) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
+    db.conn.lock().map_err(|error| AppError::Other(error.to_string()))
+}
+
 /// Takes in what other devices wrote since the last call, for the books in
 /// this library, and returns the books that gained rows. A row that is here
 /// already stays as it is. `own` is this device: rows from its own file (the
@@ -232,7 +248,7 @@ pub fn read_in(shared_dir: &Path, db: &Db, own: Uuid) -> AppResult<Vec<String>> 
                 rows.extend(notes.take_usable(kind).into_iter().map(|row| (kind, row)));
             }
         }
-        let mut conn = db.conn.lock().map_err(|error| AppError::Other(error.to_string()))?;
+        let mut conn = locked(db)?;
         let tx = conn.transaction()?;
         let mut added = 0;
         for (kind, (row, items)) in &rows {
@@ -266,5 +282,176 @@ pub fn read_in(shared_dir: &Path, db: &Db, own: Uuid) -> AppResult<Vec<String>> 
     Ok(gained)
 }
 
+/// Writes this device's file for one book if rows made here are missing from
+/// it, and says whether it did. The file keeps every usable row it had, so two
+/// histories of one device (a restored backup) end in one file instead of
+/// replacing each other's for ever.
+pub fn publish(shared_dir: &Path, db: &Db, own: Uuid, book: &str, now_ms: i64) -> AppResult<bool> {
+    let state = db
+        .reader()
+        .query_row(
+            "SELECT o.changed, o.published, o.rev, o.stamp, o.written, COALESCE(b.source_format, b.format)
+             FROM ai_notes_own o JOIN books b ON b.id = o.book_id WHERE o.book_id = ?1",
+            [book],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((changed, published, stored_rev, stored_stamp, written, format)) = state else {
+        return Ok(false);
+    };
+    // A converted book (MOBI, AZW3) is converted on each device, and not to
+    // the same text everywhere: its rows would be drawn in the wrong places.
+    if !is_readable_format(&format) {
+        return Ok(false);
+    }
+    let path = shared_dir.join(path_of(book, own));
+    let there = icloud::exists_or_placeholder(&path);
+    let current = stamp(&path).unwrap_or_default();
+    let news = changed > published;
+    // Unchanged, or put away by iCloud, which is no reason to fetch it.
+    if !news && (current == stored_stamp || (there && current.is_empty())) {
+        return Ok(false);
+    }
+    // A time still to come was written by a clock since set right.
+    let lately = (written..written.saturating_add(REPAIR_EVERY_MS)).contains(&now_ms);
+    if !news && there && lately {
+        return Ok(false);
+    }
+    let mut before = None;
+    if there {
+        if !on_this_device(&path) {
+            return Ok(false);
+        }
+        let Some(bytes) = read_capped(&path) else {
+            return Ok(false);
+        };
+        match parse(&bytes) {
+            Content::Notes(notes) if notes.has_later_prompt() => return Ok(false),
+            Content::Notes(notes) => before = Some(notes),
+            Content::Later => return Ok(false),
+            Content::Broken => {}
+        }
+    }
+
+    let whole = before.is_some();
+    let mut file = before.unwrap_or(NotesFile {
+        v: FORMAT,
+        rev: 0,
+        words: Rows::default(),
+        sentences: Rows::default(),
+    });
+    let mut added = 0;
+    let mut total = 0;
+    for kind in Kind::ALL {
+        let mut rows: Vec<Row> = file.take_usable(kind).into_iter().map(|(row, _)| row).collect();
+        let mut keys: HashSet<(i64, String)> = rows.iter().map(|row| (row.section, row.hash.clone())).collect();
+        for row in own_rows(&db.reader(), kind, book)? {
+            if keys.insert((row.section, row.hash.clone())) {
+                rows.push(row);
+                added += 1;
+            }
+        }
+        total += rows.len();
+        *file.rows(kind) = Rows {
+            prompt: kind.prompt(),
+            rows,
+        };
+    }
+    // Later than anything this device wrote or that stands in its place,
+    // whatever the clock says: the later copy wins on every device.
+    let rev = now_ms.max(stored_rev + 1).max(file.rev + 1).min(MAX_REV);
+    let mut write = added > 0 || (there && !whole && total > 0);
+    let mut stamp_now = current.clone();
+    if write {
+        file.v = FORMAT;
+        file.rev = rev;
+        let json = serde_json::to_vec(&file).map_err(|error| AppError::Other(error.to_string()))?;
+        let bytes = pack(&json)?;
+        if json.len() as u64 > MAX_UNPACKED_BYTES || bytes.len() as u64 > MAX_AI_NOTES_BYTES {
+            log::warn!("sync: the notes of one book are too large to share ({} bytes)", bytes.len());
+            write = false;
+        } else {
+            // What was read must still be what stands there, and the book too.
+            let in_library = "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?1)";
+            let same = |path: &Path| {
+                !icloud::has_icloud_placeholder(path)
+                    && stamp(path).unwrap_or_default() == current
+                    && db.reader().query_row(in_library, [book], |row| row.get(0)).unwrap_or(false)
+            };
+            match replace_if(&path, &bytes, same)? {
+                Some(stamp) => stamp_now = stamp,
+                None => return Ok(false), // Read again at the next turn.
+            }
+        }
+    }
+
+    // Not marked as read: it may hold rows of ours that this library lacks.
+    locked(db)?.execute(
+        "UPDATE ai_notes_own SET published = ?2, rev = MAX(rev, ?3), stamp = ?4, written = ?5
+         WHERE book_id = ?1",
+        params![
+            book,
+            changed,
+            if write { rev } else { file.rev },
+            stamp_now,
+            if write { now_ms } else { written }
+        ],
+    )?;
+    Ok(write)
+}
+
+/// Replaces the file while iCloud holds still, if `same` finds it as it was
+/// read: waiting for iCloud can bring in another copy. Returns the new stamp.
+fn replace_if(path: &Path, bytes: &[u8], same: impl Fn(&Path) -> bool) -> AppResult<Option<String>> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let mut done = None;
+    icloud::coordinated_write(path, true, |target| {
+        let temp = target.with_extension("tmp");
+        fs::write(&temp, bytes)?;
+        let written = stamp(&temp);
+        if !same(target) {
+            return fs::remove_file(&temp);
+        }
+        fs::rename(&temp, target)?;
+        done = Some(written.unwrap_or_default());
+        Ok(())
+    })?;
+    Ok(done)
+}
+
+/// The rows made on this device that may be shared.
+fn own_rows(conn: &Connection, kind: Kind, book: &str) -> AppResult<Vec<Row>> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT section_index, chunk_hash, chunk_char_start, created_at, items_json FROM {}
+         WHERE book_id = ?1 AND prompt_version = ?2 AND from_sync = 0 ORDER BY section_index, chunk_char_start",
+        kind.table()
+    ))?;
+    let rows = statement.query_map(params![book, kind.prompt()], |row| {
+        Ok(Row {
+            section: row.get(0)?,
+            hash: row.get(1)?,
+            start: row.get(2)?,
+            at: row.get(3)?,
+            items: RawValue::from_string(row.get(4)?).unwrap_or_default(),
+        })
+    })?;
+    let rows = rows.collect::<Result<Vec<_>, _>>()?;
+    let usable = |row: &Row| is_chunk_hash(&row.hash) && kind.items_json(&row.items).is_some();
+    Ok(rows.into_iter().filter(usable).collect())
+}
+
+#[cfg(test)]
+mod publish_tests;
 #[cfg(test)]
 mod tests;
