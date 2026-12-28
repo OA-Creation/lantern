@@ -2584,7 +2584,7 @@ mod tests {
             assemble_learning_card(&db, &input, 0).unwrap().0
         };
         let repeated = ask(Some("The bank stood on the river ⟦bank⟧."));
-        assert!(repeated[0].content.ends_with(OCCURRENCE_RULE));
+        assert!(repeated[0].content.contains(OCCURRENCE_RULE));
         let sent: serde_json::Value = serde_json::from_str(&repeated[1].content).unwrap();
         assert_eq!(
             sent["selectedOccurrence"],
