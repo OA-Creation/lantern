@@ -572,6 +572,25 @@ async fn the_shelf_says_how_far_the_chosen_chapters_are() {
 }
 
 #[tokio::test]
+async fn what_the_shelf_says_is_what_goes_on() {
+    let shelf = shelf().await;
+    let now = || {
+        let status = shelf_statuses(&shelf.db, None, &RunnerView::default()).unwrap().pop().unwrap();
+        (status.state, status.paused, status.chapters.map(|chapters| chapters.total))
+    };
+    shelf.whole_book();
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    shelf.ask(&[1, 2]);
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert_eq!(now(), (AutoState::Queued, true, Some(2)), "both rest: the chapters speak");
+    take_up(&shelf.db, &[BOOK.to_string()], true).unwrap();
+    assert_eq!(now(), (AutoState::Queued, false, Some(2)), "and it is they that go on");
+    shelf.run().await;
+    let (_, paused, chapters) = now();
+    assert_eq!((paused, chapters), (true, None), "then the whole book, still at rest");
+}
+
+#[tokio::test]
 async fn an_order_without_an_index_still_says_how_it_stands() {
     let shelf = shelf().await;
     let now = || {

@@ -43,8 +43,9 @@ fn runs(numbers: &[i64]) -> Vec<[i64; 2]> {
 }
 
 /// `None` when there is nothing to say, or when it is the whole book that
-/// speaks: it does as soon as it was asked for, unless it rests and some
-/// chapters are being prepared.
+/// speaks: it does as soon as it was asked for, unless it rests and an order
+/// is open. That one speaks although it rests too, because 「继续」 is for it
+/// first (`take_up`).
 fn status_of(
     conn: &Connection,
     book_id: &str,
@@ -55,8 +56,7 @@ fn status_of(
         return Ok(None);
     };
     let order = &noted.order;
-    let being_done = noted.open() && !order.paused;
-    if whole_book.is_some_and(|whole_book| !whole_book.paused || !being_done)
+    if whole_book.is_some_and(|whole_book| !whole_book.paused || !noted.open())
         || (noted.asked.is_empty() && noted.ready.is_empty())
     {
         return Ok(None);
