@@ -293,9 +293,12 @@ pub(super) fn unfinished(db: &Db) -> AppResult<Vec<String>> {
     Ok(unfinished)
 }
 
-/// Whether the book has an order that is not at its end.
+/// Whether the book has an order that is not at its end. One for a text that
+/// was replaced since is no order any more.
 pub(super) fn has_open(conn: &Connection, book_id: &str) -> AppResult<bool> {
-    Ok(read(conn, book_id)?.is_some_and(|chapters| chapters.open()))
+    let text = indexed_text(conn, book_id)?;
+    let ours = |chapters: &Chapters| text.as_ref().is_none_or(|text| *text == chapters.text);
+    Ok(read(conn, book_id)?.is_some_and(|chapters| chapters.open() && ours(&chapters)))
 }
 
 /// 「暂停」: whether there was anything to pause.

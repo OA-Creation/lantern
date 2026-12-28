@@ -588,6 +588,14 @@ async fn what_the_shelf_says_is_what_goes_on() {
     shelf.run().await;
     let (_, paused, chapters) = now();
     assert_eq!((paused, chapters), (true, None), "then the whole book, still at rest");
+
+    // An order for a text that was replaced since stands in nobody's way.
+    shelf.ask(&[3]);
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    shelf.change(|chapters| chapters.text = "another".to_string());
+    assert_eq!((now().1, now().2), (true, None));
+    take_up(&shelf.db, &[BOOK.to_string()], true).unwrap();
+    assert_eq!((now().1, now().2), (false, None), "the whole book goes on");
 }
 
 #[tokio::test]
