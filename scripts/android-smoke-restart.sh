@@ -44,6 +44,9 @@ handed_over() {
   grep -oE 'book-intake: open with: [0-9]+ file\(s\) handed to the importer' "$OUT/round.txt" |
     awk '{ n += $4 } END { print n + 0 }'
 }
+# How often book $1 reached the importer in round.txt: a debug build names the
+# copy it starts on, or finds on the shelf already.
+imported() { grep -cE "import_book: (start file=)?/[^ ]*/book-intake/[^ ]*/$1( |$)" "$OUT/round.txt"; }
 read_log() { adb logcat -b main,events -d >"$OUT/round.txt" 2>/dev/null </dev/null; }
 
 before=$(on_device settings get system font_scale)
@@ -109,7 +112,8 @@ for round in $(seq "$ROUNDS"); do
     say "FAIL: not two requests before Lantern was listening, so this round proves nothing"
     fail=1
   fi
-  if [ "$copies" != 2 ] || grep -q 'book-intake: could not read a file' "$OUT/round.txt"; then
+  if [ "$copies" != 2 ] || [ "$(imported "$BOOK")" != 1 ] || [ "$(imported "$SECOND")" != 1 ] ||
+    grep -q 'book-intake: could not read a file' "$OUT/round.txt"; then
     say "FAIL: two books opened together did not both arrive once"
     grep -E "book-intake|wm_(new_intent|on_(create|destroy)).*" "$OUT/round.txt" | grep -E "book-intake|$PKG" | tail -40
     fail=1
