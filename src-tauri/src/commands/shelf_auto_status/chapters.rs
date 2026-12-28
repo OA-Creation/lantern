@@ -19,6 +19,8 @@ use std::collections::BTreeSet;
 
 use super::*;
 
+mod numbering;
+
 const PREFIX: &str = "shelf_chapters_";
 
 /// The two jobs an order is made of, as its `Entry` has them.
@@ -169,24 +171,66 @@ pub(super) fn ask(db: &Db, book_id: &str, sections: &[i64]) -> AppResult<bool> {
     Ok(true)
 }
 
-/// Prepare some chapters of a book, by section index. Whether anything was
-/// left to do for them.
+/// What the menu says about a book, in the numbers of `numbering`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterChoice {
+    /// The numbers are pages, not chapters.
+    pub pages: bool,
+    /// The last number. With less than two there is no range to choose.
+    pub count: i64,
+    /// Where 「接着往后」 begins: the first chapter from the one being read on
+    /// that is neither ready nor being prepared. `None` when none is left.
+    pub next: Option<i64>,
+}
+
+pub(super) fn choice(conn: &Connection, book_id: &str) -> AppResult<ChapterChoice> {
+    let Some(text) = indexed_text(conn, book_id)? else {
+        return Ok(ChapterChoice { pages: false, count: 0, next: None });
+    };
+    let (numbers, pages) = numbering::of_book(conn, book_id)?;
+    let noted = read(conn, book_id)?.filter(|noted| noted.text == text).unwrap_or_default();
+    let taken = |section: &i64| {
+        noted.ready.contains(section) || (noted.unfinished() && noted.asked.contains(section))
+    };
+    let reading = numbering::number_at(&numbers, spoiler::reading_section(conn, book_id)?);
+    let count = numbers.len() as i64;
+    let next = (reading..=count).find(|number| !numbers[*number as usize - 1].iter().all(taken));
+    Ok(ChapterChoice { pages, count, next })
+}
+
+/// For the menu 「整理这本书」. A book that is not indexed has no chapters yet.
+#[tauri::command(async)]
+pub fn get_book_chapter_choice(book_id: String, db: State<'_, Db>) -> AppResult<ChapterChoice> {
+    crate::sync::validation::validate_entity_id(&book_id)?;
+    choice(&db.reader(), &book_id)
+}
+
+/// The sections of the numbers `first` to `last`.
+pub(super) fn sections_of(conn: &Connection, book_id: &str, first: i64, last: i64) -> AppResult<Vec<i64>> {
+    let (numbers, _) = numbering::of_book(conn, book_id)?;
+    let numbered = numbers.into_iter().zip(1..);
+    let asked = numbered.filter(|(_, number)| (first..=last).contains(number));
+    Ok(asked.flat_map(|(sections, _)| sections).collect())
+}
+
+/// Prepare the chapters `first` to `last` of a book, as `numbering` counts
+/// them. Whether anything was left to do for them.
 #[tauri::command(async)]
 pub fn prepare_book_chapters(
     book_id: String,
-    sections: Vec<i64>,
+    first: i64,
+    last: i64,
     app: AppHandle,
     db: State<'_, Db>,
 ) -> AppResult<bool> {
     crate::sync::validation::validate_entity_id(&book_id)?;
-    let asked = match ask(&db, &book_id, &sections) {
-        // Not indexed yet, or by a run that could not read the file's hash.
-        Err(error) if error.to_string().contains("AI_INDEX_NOT_READY") => {
-            index::ensure_index(&db, &book_id)?;
-            ask(&db, &book_id, &sections)?
-        }
-        asked => asked?,
-    };
+    // Not indexed yet, or by a run that could not read the file's hash.
+    if indexed_text(&db.reader(), &book_id)?.is_none() {
+        index::ensure_index(&db, &book_id)?;
+    }
+    let sections = sections_of(&db.reader(), &book_id, first, last)?;
+    let asked = ask(&db, &book_id, &sections)?;
     if asked {
         push(&app, book_id);
     }

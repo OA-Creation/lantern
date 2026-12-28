@@ -478,3 +478,25 @@ async fn a_refusal_does_not_end_the_order_for_chapters_that_deserve_another_try(
     tokio::join!(waits.run(), free);
     assert_eq!(waits.ready(), [2]);
 }
+
+#[tokio::test]
+async fn the_menu_goes_on_after_what_is_ready_or_being_prepared() {
+    let shelf = shelf().await;
+    let choice = || chapters::choice(&shelf.db.reader(), BOOK).unwrap();
+    let next = || choice().next;
+    assert_eq!((choice().pages, choice().count, next()), (false, 4, Some(1)));
+    shelf.sql("UPDATE books SET current_cfi = 'epubcfi(/6/4!/4/2)'");
+    assert_eq!(next(), Some(2), "from the chapter being read");
+    let sections = |first, last| {
+        chapters::sections_of(&shelf.db.reader(), BOOK, first, last).unwrap()
+    };
+    assert_eq!((sections(2, 3), sections(4, 9), sections(0, 0)), (vec![1, 2], vec![3], vec![]));
+    assert!(shelf.ask(&sections(2, 3)));
+    assert_eq!(next(), Some(4));
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert_eq!(next(), Some(2), "a new order takes the place of a paused one");
+    shelf.change(|chapters| chapters.ready.extend([1, 2, 3]));
+    assert_eq!(next(), None);
+    shelf.sql("DELETE FROM book_index_state");
+    assert_eq!((choice().count, next()), (0, None));
+}
