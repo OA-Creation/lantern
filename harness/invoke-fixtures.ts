@@ -1440,12 +1440,17 @@ export const FIXTURES: Record<string, Fixture> = {
   /* ---------------------------------------------------------------- *
    * Settings sections that would otherwise render empty or spin
    * ---------------------------------------------------------------- */
-  /** `?sync=1` shows the first reset step as it reads with iCloud sync on, `?sync=webdav` and `?sync=both` with a cloud drive. */
+  /** `?sync=1` shows the first reset step as it reads with iCloud sync on, `?sync=webdav` and `?sync=both` with a cloud drive. With `webdav`, `&unsent=2` leaves two books and other changes waiting (`2books`, `changes`, `unknown`). */
   reset_data_summary: () => {
-    const sync = new URLSearchParams(location.search).get("sync");
+    const params = new URLSearchParams(location.search);
+    const sync = params.get("sync");
+    const unsent = params.get("unsent") ?? "";
     return {
       bookCount: LIBRARY.length,
       sync: sync === "1" ? "icloud" : sync === "webdav" || sync === "both" ? sync : null,
+      unsent: sync === "webdav"
+        ? { known: unsent !== "unknown", books: Number.parseInt(unsent, 10) || 0, changes: /^(\d+|changes)$/.test(unsent) }
+        : null,
     };
   },
   reset_all_data: null,

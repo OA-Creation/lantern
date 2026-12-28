@@ -23,6 +23,7 @@ pub mod runner;
 pub mod state;
 pub mod store;
 pub mod transfer;
+pub mod waiting;
 pub mod webdav;
 
 #[cfg(test)]

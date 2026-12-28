@@ -16,6 +16,7 @@ use super::store::{Expect, RemoteError, RemoteStore, UploadBody};
 use super::testing::{DavServer, PASSWORD, USER};
 use super::relay;
 use super::transfer::{AlsoOwned, RelayConfig, RelayRole, Transfer, TransferConfig};
+use super::waiting::{waiting, Waiting};
 use super::webdav::{RetryPolicy, UploadMode, WebDavConfig, WebDavStore};
 use crate::db::Db;
 use crate::sync::ai_notes::lookup::look as ai_notes_look;
@@ -610,6 +611,128 @@ async fn a_reset_deletes_nothing_on_the_drive() {
     b.transfer.list_everything_next_pass();
     let report = b.transfer.run_pass().await.unwrap();
     assert!(report.removed_on_drive.is_empty() && report.peers_gone.is_empty(), "{report:?}");
+}
+
+/// After a finished pass nothing is waiting, whichever side a file came
+/// from; a book held back on a metered connection is.
+#[tokio::test]
+async fn a_finished_pass_leaves_waiting_only_what_it_held_back() {
+    let server = DavServer::start().await;
+    let mut b = Device::new(&server, B, true);
+    b.write(&b.log_rel(), b"b1\n");
+    b.write("books/x_11111111.epub", b"book");
+    b.transfer.run_pass().await.unwrap();
+    let mut a = Device::new(&server, A, true);
+    a.write(&a.log_rel(), b"1\n");
+    a.write(&format!("logs/{A}.snapshot.json"), b"{}");
+    crate::sync::peers::write_own_manifest(&a.data, A, "A", "windows", "4.1.0", 1).unwrap();
+    a.write("covers/y.1.img", b"c");
+    assert!(waiting(a.transfer.config(), a._dir.path()).unwrap().changes);
+    a.transfer.run_pass().await.unwrap();
+    assert_eq!(a.read("books/x_11111111.epub").unwrap(), b"book");
+    assert_eq!(waiting(a.transfer.config(), a._dir.path()).unwrap(), Waiting::default());
+
+    a.transfer.set_upload_books(false);
+    a.write("books/y_22222222.epub", b"new");
+    a.transfer.run_pass().await.unwrap();
+    let held = waiting(a.transfer.config(), a._dir.path()).unwrap();
+    assert_eq!(held.book_files.into_iter().collect::<Vec<_>>(), ["books/y_22222222.epub"]);
+    assert!(!held.changes);
+}
+
+/// What a pass learned about the drive is still known after a restart
+/// offline: a file gone from there, and own files changed by another install.
+#[tokio::test]
+async fn waiting_remembers_what_the_drive_lost() {
+    let server = DavServer::start().await;
+    let mut a = Device::new(&server, A, true);
+    a.write(&a.log_rel(), b"1\n");
+    a.write("books/x_11111111.epub", b"book");
+    a.transfer.run_pass().await.unwrap();
+    let ask = |a: &Device| waiting(a.transfer.config(), a._dir.path()).unwrap();
+    assert_eq!(ask(&a), Waiting::default());
+
+    server.remove(&remote("books/x_11111111.epub"));
+    a.transfer.list_everything_next_pass();
+    a.transfer.run_pass().await.unwrap();
+    assert!(ask(&a).book_files.contains("books/x_11111111.epub"));
+    server.put_file(&remote("books/x_11111111.epub"), b"book");
+    a.transfer.list_everything_next_pass();
+    a.transfer.run_pass().await.unwrap();
+    assert_eq!(ask(&a), Waiting::default());
+
+    // The own log is gone from there and cannot be put back at first.
+    let full_pass = async |a: &mut Device| {
+        a.transfer.list_everything_next_pass();
+        a.transfer.run_pass().await
+    };
+    server.remove(&remote(&a.log_rel()));
+    server.reject_puts("logs/", Some(507));
+    full_pass(&mut a).await.unwrap_err();
+    assert!(ask(&a).in_doubt);
+    server.reject_puts("logs/", None);
+    full_pass(&mut a).await.unwrap();
+    assert_eq!(ask(&a), Waiting::default());
+
+    server.put_file(&remote(&a.log_rel()), b"someone else's\n");
+    full_pass(&mut a).await.unwrap();
+    assert!(ask(&a).in_doubt);
+    // Started again, offline: the pass fails and forgets nothing.
+    a.transfer = Transfer::new(store(&server), a.transfer.config().clone());
+    server.set_offline(true);
+    a.transfer.run_pass().await.unwrap_err();
+    assert!(ask(&a).in_doubt);
+    server.set_offline(false);
+    // The listing works, reading the own log does not: still in doubt, on
+    // this pass and on the next, which leaves the file alone for a while.
+    server.cut_next_get_after(1);
+    for _ in 0..2 {
+        let report = full_pass(&mut a).await.unwrap();
+        assert!(report.own_conflict.is_none() && !report.failed.is_empty(), "{report:?}");
+        assert!(ask(&a).in_doubt);
+    }
+    a.transfer.take_over_own_files().unwrap();
+    full_pass(&mut a).await.unwrap();
+    assert_eq!(ask(&a), Waiting::default());
+
+    // Offline from the start, a pass learns nothing: what was in step is.
+    server.set_offline(true);
+    a.transfer.run_pass().await.unwrap_err();
+    assert_eq!(ask(&a), Waiting::default());
+}
+
+/// What a listing showed counts even when a later folder cannot be listed,
+/// and a finding that could not be saved is saved by the next pass.
+#[tokio::test]
+async fn waiting_is_in_doubt_after_half_a_look_at_the_drive() {
+    let server = DavServer::start().await;
+    let mut a = Device::new(&server, A, true);
+    a.write(&a.log_rel(), b"1\n");
+    a.write("books/x_11111111.epub", b"book");
+    a.transfer.run_pass().await.unwrap();
+    let ask = |a: &Device| waiting(a.transfer.config(), a._dir.path()).unwrap();
+
+    server.remove(&remote(&a.log_rel()));
+    server.reject_lists("covers", Some(507));
+    a.transfer.list_everything_next_pass();
+    a.transfer.run_pass().await.unwrap_err();
+    assert!(ask(&a).in_doubt);
+    server.reject_lists("covers", None);
+    a.transfer.run_pass().await.unwrap();
+    assert_eq!(ask(&a), Waiting::default());
+
+    // The record cannot be replaced: a directory stands in its place.
+    server.remove(&remote("books/x_11111111.epub"));
+    let record = a.transfer.config().state_path.clone();
+    let kept = fs::read(&record).unwrap();
+    fs::remove_file(&record).unwrap();
+    fs::create_dir_all(record.join("in-the-way")).unwrap();
+    a.transfer.list_everything_next_pass();
+    a.transfer.run_pass().await.unwrap_err();
+    fs::remove_dir_all(&record).unwrap();
+    fs::write(&record, kept).unwrap();
+    a.transfer.run_pass().await.unwrap();
+    assert!(ask(&a).book_files.contains("books/x_11111111.epub"));
 }
 
 /// The reset stops a pass under way, so it writes nothing into the folder

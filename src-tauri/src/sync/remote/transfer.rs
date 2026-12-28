@@ -133,7 +133,7 @@ impl AlsoOwned {
         AlsoOwned(Arc::new(owns), None)
     }
 
-    fn uncertain(&self) -> bool {
+    pub(super) fn uncertain(&self) -> bool {
         self.1.as_ref().is_some_and(|uncertain| uncertain())
     }
 }
@@ -201,7 +201,7 @@ impl TransferConfig {
         dirs.iter().copied().chain(self.ai_notes.then_some(ai_notes::DIR))
     }
 
-    fn sync_dirs(&self) -> impl Iterator<Item = &'static str> {
+    pub(super) fn sync_dirs(&self) -> impl Iterator<Item = &'static str> {
         self.with_ai_notes(&SYNC_DIRS)
     }
 
@@ -357,6 +357,8 @@ pub struct Transfer<S: RemoteStore> {
     config: TransferConfig,
     state: StateFile,
     layout_ready: bool,
+    /// This pass has listed part of the drive.
+    looked: bool,
     passes: u64,
     content_follow_up: u32,
     /// List every folder on the next pass: set at start and after a pass
@@ -408,6 +410,7 @@ impl<S: RemoteStore> Transfer<S> {
             config,
             state,
             layout_ready: false,
+            looked: false,
             passes: 0,
             content_follow_up: 0,
             full_listing_due: true,
@@ -821,6 +824,55 @@ impl<S: RemoteStore> Transfer<S> {
     /// connection or account failure ends the pass early; the caller retries
     /// later.
     pub async fn run_pass(&mut self) -> RemoteResult<PassReport> {
+        self.looked = false;
+        let result = self.pass().await;
+        let before = self.state.state.in_doubt;
+        let in_doubt = match &result {
+            // Whatever the listing showed before the error went unrecorded.
+            Err(_) => before || self.looked,
+            Ok(report) => {
+                let complete = report.listed_dirs.len() == self.config.sync_dirs().count()
+                    && !self.config.also_owned.as_ref().is_some_and(AlsoOwned::uncertain);
+                self.own_conflict.is_some()
+                    || report.failed.iter().any(|(rel, _)| {
+                        let local = LocalStamp::of(&self.config.data_dir.join(rel)).ok();
+                        self.config.classify_rel(rel).is_some_and(|class| self.reads_as_sent(rel, &class, local))
+                    })
+                    || (before && !complete)
+            }
+        };
+        let missing = self.state.state.missing_on_drive.clone();
+        let saved = self.note_drive(in_doubt, missing);
+        match (result, saved) {
+            (Ok(_), Err(e)) => Err(e.into()),
+            (result, _) => result,
+        }
+    }
+
+    /// Whether the record alone says this file, which only this device may
+    /// have, is on the drive as it stands here.
+    fn reads_as_sent(&self, rel: &str, class: &Classified, local: Option<LocalStamp>) -> bool {
+        !matches!(class.owner, Owner::Peer(_))
+            && class.kind != FileKind::Manifest
+            && local.is_some()
+            && self.state.state.synced.get(rel).map(|s| s.local) == local
+    }
+
+    /// Record what a pass learned, for `waiting.rs`. Undone when it cannot be
+    /// saved, so that the next pass tries again.
+    fn note_drive(&mut self, in_doubt: bool, missing: BTreeSet<String>) -> std::io::Result<()> {
+        let state = &mut self.state.state;
+        if state.in_doubt == in_doubt && state.missing_on_drive == missing {
+            return Ok(());
+        }
+        let before = (state.in_doubt, std::mem::replace(&mut state.missing_on_drive, missing));
+        state.in_doubt = in_doubt;
+        self.state.save().inspect_err(|_| {
+            (self.state.state.in_doubt, self.state.state.missing_on_drive) = before;
+        })
+    }
+
+    async fn pass(&mut self) -> RemoteResult<PassReport> {
         let mut report = PassReport::default();
         self.config.upload_books = self.books_up.load(std::sync::atomic::Ordering::SeqCst);
         // Standby, right after joining iCloud: only this device's own files,
@@ -853,6 +905,7 @@ impl<S: RemoteStore> Transfer<S> {
         // content folders are worth listing this pass.
         for dir in ["logs", "devices"] {
             self.list_into(dir, &mut remote, &mut missing, &mut leftovers, &mut report).await?;
+            self.looked = true;
         }
         let devices_moved = remote.iter().any(|(rel, (_, entry))| {
             self.state.state.synced.get(rel).map(|s| s.remote.as_str()) != Some(entry.fingerprint().as_str())
@@ -965,6 +1018,16 @@ impl<S: RemoteStore> Transfer<S> {
                 plan.push(Planned { rel, class, local, remote: remote_entry, action });
             }
         }
+
+        // Saved before anything runs, in case the app is closed meanwhile.
+        let in_doubt = self.state.state.in_doubt
+            || plan.iter().any(|item| self.reads_as_sent(&item.rel, &item.class, item.local));
+        let missing = if list_content {
+            report.removed_on_drive.iter().cloned().collect()
+        } else {
+            self.state.state.missing_on_drive.clone()
+        };
+        self.note_drive(in_doubt, missing)?;
 
         if relaying {
             // Reported until the caller queues them (once the library no
