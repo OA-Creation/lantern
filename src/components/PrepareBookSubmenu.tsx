@@ -2,6 +2,7 @@ import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { isPaletteRowActivation } from "./command-palette/palette-model";
+import Button from "./ui/Button";
 import { prepareWholeBookLabel, type ChapterChoice, type ShelfAutoActions, type ShelfAutoView } from "../hooks/useShelfAutoStatus";
 import type { OnPrepare } from "./ShelfChapterDetails";
 import { chapterDigits, chapterUnit, formatRuns, nextRun, typedRun } from "../utils/shelfChapters";
@@ -123,7 +124,7 @@ function TypedRange({ choice, unit, onPrepare }: { choice: ChapterChoice; unit: 
       aria-invalid={wrong[which]}
       aria-describedby={problem ? problemId : undefined}
       placeholder={t(which === "first" ? "bookMenu.firstNumber" : "bookMenu.lastNumber")}
-      className={`h-8 touch:h-11 w-[74px] min-w-0 rounded-[10px] bg-bg-input text-center text-body tabular-nums text-text-primary outline-none placeholder:text-text-muted focus:ring-[1.5px] focus:ring-inset ${wrong[which] ? "ring-[1.5px] ring-inset ring-danger focus:ring-danger" : "focus:ring-accent"}`}
+      className={`h-8 touch:h-11 w-[74px] min-w-0 rounded-field bg-bg-input text-center text-body tabular-nums text-text-primary outline-none placeholder:text-text-muted focus:ring-[1.5px] focus:ring-inset ${wrong[which] ? "ring-[1.5px] ring-inset ring-danger focus:ring-danger" : "focus:ring-accent"}`}
     />
   );
   return (
@@ -135,14 +136,16 @@ function TypedRange({ choice, unit, onPrepare }: { choice: ChapterChoice; unit: 
         {box("first")}
         <span aria-hidden="true" className="w-[22px] text-center text-body text-text-secondary">–</span>
         {box("last")}
-        <button
+        <Button
           type="button"
+          size="sm"
+          variant={run ? "primary" : "ghost"}
           disabled={!run}
           onClick={start}
-          className="ml-auto h-8 touch:h-11 rounded-[10px] px-3.5 text-body font-medium transition-colors enabled:cursor-pointer enabled:bg-accent enabled:text-on-accent enabled:hover:opacity-90 disabled:text-text-muted disabled:opacity-70"
+          className="ml-auto rounded-field!"
         >
           {t("bookMenu.startRange")}
-        </button>
+        </Button>
       </div>
       {problem && (
         <p id={problemId} role="alert" className="mt-2 text-caption text-danger-text">
