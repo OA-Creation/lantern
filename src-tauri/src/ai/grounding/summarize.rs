@@ -107,6 +107,13 @@ pub enum Run {
     Follow(Turn),
     /// The whole book, as far as it is missing.
     Fill,
+    /// One chapter, if it is missing. The overview is left as it is, and
+    /// marked as behind.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the run over chosen chapters, next"))]
+    Chapter(i64),
+    /// The overview alone, if it is behind the chapters there are.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the run over chosen chapters, next"))]
+    Overview,
     /// The whole book, again if it is all there.
     Rewrite { overwrite_edited: bool },
 }
@@ -808,6 +815,11 @@ pub async fn generate_book_summaries<R: Runtime>(
     }
     let follows = matches!(run, Run::Follow(_));
     let origin = if follows { "auto" } else { "user" };
+    let only = match run {
+        Run::Chapter(section) => Some(Some(section)),
+        Run::Overview => Some(None),
+        _ => None,
+    };
     let (rewrites, overwrite_edited) = match run {
         Run::Rewrite { overwrite_edited } => (true, overwrite_edited),
         _ => (false, false),
@@ -888,6 +900,10 @@ pub async fn generate_book_summaries<R: Runtime>(
     } else {
         i64::MAX
     };
+    let in_reach = |section: i64| match only {
+        Some(only) => only == Some(section),
+        None => section <= horizon,
+    };
     let calls_for = |chunks: &[SummaryChunk]| {
         let tokens: usize = chunks.iter().map(|chunk| chunk.token_estimate).sum();
         if tokens < SUMMARY_SHORT_SECTION_TOKENS {
@@ -899,7 +915,7 @@ pub async fn generate_book_summaries<R: Runtime>(
     let estimated_calls = grouped
         .iter()
         .filter(|(section, _)| {
-            **section <= horizon && !is_edited(**section) && !stands(section)
+            in_reach(**section) && !is_edited(**section) && !stands(section)
         })
         .map(|(_, (_, chunks))| calls_for(chunks))
         .sum::<usize>();
@@ -910,8 +926,14 @@ pub async fn generate_book_summaries<R: Runtime>(
     let mut finish = Finish::default();
     let mut any_stood = false;
     let mut wrote = false;
-    // A rewrite leaves chapters past the horizon for later.
-    let mut held_back = false;
+    // A rewrite leaves chapters past the horizon for later, and the overview
+    // alone leaves it every chapter it has not come to.
+    let mut held_back = matches!(only, Some(None))
+        && rewrite.is_some()
+        // An edit made since is dated like the rewrite's own.
+        && grouped.keys().any(|section| {
+            !stands(section) || current.get(section).is_some_and(|current| current.user_edited)
+        });
     let mut left: Option<AppError> = None;
     let mut failed_in_a_row = 0;
     let row = |section: Option<&SectionOverview>, content: &str, model: Option<String>| {
@@ -949,7 +971,7 @@ pub async fn generate_book_summaries<R: Runtime>(
             sections.push(before.clone());
             continue;
         }
-        if section_index > horizon {
+        if !in_reach(section_index) {
             match before {
                 Some(before) => {
                     held_back = true;
@@ -1043,6 +1065,15 @@ pub async fn generate_book_summaries<R: Runtime>(
             persist_summaries(db, &sync, &unsaved, overwrite_edited, None)?;
             unsaved.clear();
         }
+    }
+    if matches!(only, Some(Some(_))) {
+        if wrote {
+            persist_summaries(db, &sync, &unsaved, overwrite_edited, None)?;
+        } else if began == Some(0) && open.is_none() {
+            set_rewrite(db, book_id, None)?;
+        }
+        emit_progress(app, book_id, total, total, "done");
+        return Ok(left);
     }
     if began == Some(0) && open.is_none() && !wrote {
         // Not one chapter more: the overview on file says all there is.

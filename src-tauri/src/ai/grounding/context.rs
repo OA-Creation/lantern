@@ -762,7 +762,15 @@ async fn resolve_context_line<R: Runtime>(
 ) -> AppResult<ContextLineOutcome> {
     let mut blank_attempts = 0usize;
     loop {
-        if repair_enabled() && !current_chunk(db, chunk_id)? {
+        // Gone with its book, or with the index it was part of.
+        let there = if repair_enabled() {
+            current_chunk(db, chunk_id)?
+        } else {
+            let conn = db.reader();
+            let mut statement = conn.prepare_cached("SELECT 1 FROM book_chunks WHERE id = ?1")?;
+            statement.exists([chunk_id])?
+        };
+        if !there {
             return Ok(ContextLineOutcome::NotAsked);
         }
         let completion = router::complete_with_failover_cached(
@@ -860,7 +868,7 @@ fn apply_task_outcome(
                     .conn
                     .lock()
                     .map_err(|error| AppError::Other(error.to_string()))?;
-                paid::store(&conn, book_id, key, &cleaned)?;
+                paid::store_for_book(&conn, book_id, key, &cleaned)?;
             }
             *done += 1;
             if let Some(progress) = progress {
@@ -1038,6 +1046,29 @@ pub async fn ensure_context_lines<R: Runtime>(
     book_id: &str,
     progress: Option<super::ProgressFn<'_>>,
 ) -> AppResult<Option<AppError>> {
+    write_missing_lines(app, db, secrets, book_id, None, progress).await
+}
+
+/// `ensure_context_lines` for one section of the book.
+#[cfg_attr(not(test), expect(dead_code, reason = "for the run over chosen chapters, next"))]
+pub async fn ensure_section_context_lines<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    section: i64,
+) -> AppResult<Option<AppError>> {
+    write_missing_lines(app, db, secrets, book_id, Some(section), None).await
+}
+
+async fn write_missing_lines<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    only: Option<i64>,
+    progress: Option<super::ProgressFn<'_>>,
+) -> AppResult<Option<AppError>> {
     if !context_lines_enabled(db) {
         return Ok(None);
     }
@@ -1046,7 +1077,10 @@ pub async fn ensure_context_lines<R: Runtime>(
     let Some(_guard) = RunGuard::claim(book_id) else {
         return Ok(None);
     };
-    let (book_title, rows) = load_chunk_rows(db, book_id)?;
+    let (book_title, mut rows) = load_chunk_rows(db, book_id)?;
+    if let Some(section) = only {
+        rows.retain(|row| row.section_index == section);
+    }
     if repair_enabled() && rows.is_empty() {
         return Ok(None);
     }
