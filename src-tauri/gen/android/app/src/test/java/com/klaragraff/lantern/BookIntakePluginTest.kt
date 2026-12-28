@@ -46,35 +46,40 @@ class BookIntakePluginTest {
     }
   }
 
-  private fun verifyDeliveredOnce() {
+  private fun verifyDeliveredOnce(intent: Intent) {
     verify(channel, timeout(5000)).send(any(JSObject::class.java) ?: JSObject())
-    // Once: no second copy follows from another delivery thread.
+    // One book in it, read from its intent once.
+    verify(intent).data
+    // One delivery: no second copy follows from another delivery thread.
     verify(channel, after(500).times(1)).send(any(JSObject::class.java) ?: JSObject())
   }
 
   @Test fun bookOpenedBeforeRustListensIsDeliveredOnceItDoes() {
+    val intent = openIntent()
     val plugin = plugin()
-    plugin.onNewIntent(openIntent())
+    plugin.onNewIntent(intent)
     plugin.setOpenHandler(invoke)
-    verifyDeliveredOnce()
+    verifyDeliveredOnce(intent)
   }
 
   @Test fun activityRecreatedBeforeRustListensLosesNoBook() {
+    val intent = openIntent()
     val plugin = plugin()
-    BookIntakeIntents.offer(openIntent())
+    BookIntakeIntents.offer(intent)
     `when`(activity.isDestroyed).thenReturn(true)
     plugin.onDestroy(activity)
     plugin.setOpenHandler(invoke)
     verify(invoke).resolve()
-    verifyDeliveredOnce()
+    verifyDeliveredOnce(intent)
   }
 
   @Test fun bookOfferedByARecreatedActivityIsDelivered() {
+    val intent = openIntent()
     val plugin = plugin()
     plugin.setOpenHandler(invoke)
     `when`(activity.isDestroyed).thenReturn(true)
     plugin.onDestroy(activity)
-    BookIntakeIntents.offer(openIntent())
-    verifyDeliveredOnce()
+    BookIntakeIntents.offer(intent)
+    verifyDeliveredOnce(intent)
   }
 }

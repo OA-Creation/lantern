@@ -55,7 +55,9 @@ for round in $(seq "$ROUNDS"); do
   sleep 3
   adb logcat -b main,events -d >"$OUT/round.txt" 2>/dev/null </dev/null
   cat "$OUT/round.txt" >>"$OUT/restart-logcat.txt"
-  copies=$(grep -c 'book-intake: .*handed to the importer' "$OUT/round.txt")
+  # Books, not lines: one hand-over can carry several.
+  copies=$(grep -oE 'book-intake: open with: [0-9]+ file\(s\) handed to the importer' "$OUT/round.txt" |
+    awk '{ n += $4 } END { print n + 0 }')
   restarts=$(grep -cE "wm_relaunch(_resume)?_activity.*$PKG" "$OUT/round.txt")
   say "round $round: screen restarted $restarts time(s), book handed over $copies time(s)"
   if [ "$restarts" = 0 ]; then
