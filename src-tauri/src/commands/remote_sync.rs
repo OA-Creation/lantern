@@ -34,6 +34,7 @@ use uuid::Uuid;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::secrets::Secrets;
+use crate::sync::ai_notes;
 use crate::sync::device::DeviceIdentity;
 use crate::sync::migration;
 use crate::sync::remote::relay;
@@ -258,6 +259,7 @@ pub fn start(app: &AppHandle, take_over: bool) -> AppResult<()> {
             name: crate::sync::peers::device_name(),
             platform: crate::sync::peers::current_platform().to_string(),
         }),
+        ai_notes: ai_notes::ENABLED,
     };
     let mut transfer = Transfer::new(store, config);
     if take_over {
@@ -362,6 +364,13 @@ fn blob_in_use(db: &Db, rel: &str) -> AppResult<bool> {
         return Ok(true);
     }
     let conn = db.reader();
+    // A book's word notes go only with a record that the book was deleted.
+    if rel.starts_with(ai_notes::DIR) {
+        return match ai_notes::parse_path(rel) {
+            Some((book, _)) => Ok(!ai_notes::book_deleted(&conn, book)?),
+            None => Ok(true),
+        };
+    }
     let used: i64 = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM books WHERE file_path = ?1 OR source_file_path = ?1 OR cover_path = ?1)",
         [rel],
@@ -1422,5 +1431,24 @@ mod tests {
         assert!(!blob_in_use(&db, "books/gone.epub").unwrap());
         assert!(!blob_in_use(&db, "covers/gone.img").unwrap());
         assert!(blob_in_use(&db, "imported-fonts/a.ttf").unwrap());
+    }
+
+    #[test]
+    fn a_books_ai_notes_go_only_with_a_record_of_its_deletion() {
+        let (_dir, db) = test_db();
+        let notes = |book: &str| format!("ai-notes/{book}.aaaaaaaa-0000-4000-8000-00000000000a.json.gz");
+        // An empty library knows of no deletion.
+        assert!(blob_in_use(&db, &notes("b1")).unwrap());
+        let tombstone = |id: &str| {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("INSERT INTO _tombstones (entity, id, ts) VALUES ('book', ?1, 1)", [id]).unwrap();
+        };
+        insert_book(&db, "b1", "books/b1.epub", None);
+        tombstone("b1");
+        tombstone("gone");
+        assert!(blob_in_use(&db, &notes("b1")).unwrap(), "still in the library");
+        assert!(blob_in_use(&db, &notes("unknown")).unwrap());
+        assert!(!blob_in_use(&db, &notes("gone")).unwrap());
+        assert!(blob_in_use(&db, "ai-notes/gone.txt").unwrap());
     }
 }

@@ -17,6 +17,7 @@ pub(crate) const SYNC_REPAIR_ENABLED: bool = cfg!(lantern_sync_repair_test);
 
 pub(crate) mod book_fields;
 pub mod activity;
+pub(crate) mod ai_notes;
 pub mod compat;
 #[cfg(test)]
 mod compat_tests;

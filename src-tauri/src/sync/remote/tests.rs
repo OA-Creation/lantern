@@ -72,6 +72,13 @@ impl Device {
         Device::build(config(server), uuid, true, None, Some(relay))
     }
 
+    fn with_ai_notes(server: &DavServer, uuid: &str, ai_notes: bool) -> Device {
+        let mut device = Device::new(server, uuid, true);
+        let config = TransferConfig { ai_notes, ..device.transfer.config().clone() };
+        device.transfer = Transfer::new(store(server), config);
+        device
+    }
+
     fn build(
         config: WebDavConfig,
         uuid: &str,
@@ -96,6 +103,7 @@ impl Device {
                 upload_books: true,
                 also_owned,
                 relay,
+                ai_notes: true,
             },
         );
         Device { _dir: dir, uuid: Uuid::parse_str(uuid).unwrap(), data, transfer }
@@ -679,6 +687,175 @@ async fn many_queued_deletions_wait_for_confirmation() {
     assert_eq!(report.deleted_remote.len(), 7);
     assert!(report.held_deletions.is_empty());
     assert_eq!(server.paths().iter().filter(|p| p.contains("covers/x.")).count(), 0);
+}
+
+/// A deleted book's `ai-notes/` files (one per device) do not trip the brake
+/// on their own, wait with the book's other files when those are held, and do
+/// not count as files on the drive when the share is worked out.
+#[tokio::test]
+async fn ai_notes_deletions_skip_the_brake_but_wait_while_it_holds() {
+    let notes = |book: &str, i: usize| format!("ai-notes/{book}.aaaaaaaa-0000-4000-8000-0000000000{i:02}.json.gz");
+    let server = DavServer::start().await;
+    let mut a = Device::new(&server, A, true);
+    for i in 0..8 {
+        a.write(&notes("b1", i), b"n");
+        a.write(&notes("b2", i), b"n");
+        a.write(&format!("covers/x.{i}.img"), b"c");
+    }
+    a.transfer.run_pass().await.unwrap();
+    let on_drive = |part: &str| server.paths().iter().filter(|p| p.contains(part)).count();
+    let queue = |a: &mut Device, rel: String| {
+        fs::remove_file(a.data.join(&rel)).unwrap();
+        a.transfer.queue_remote_delete(&rel).unwrap();
+    };
+
+    // 8 of the 24 files on the drive, all notes: not held.
+    (0..8).for_each(|i| queue(&mut a, notes("b1", i)));
+    let report = a.transfer.run_pass().await.unwrap();
+    assert!(report.held_deletions.is_empty(), "{report:?}");
+    assert_eq!((on_drive("ai-notes/b1."), on_drive("ai-notes/b2.")), (0, 8));
+
+    // Covers over the limit: the notes queued with them wait too.
+    (0..7).for_each(|i| queue(&mut a, format!("covers/x.{i}.img")));
+    (0..8).for_each(|i| queue(&mut a, notes("b2", i)));
+    let report = a.transfer.run_pass().await.unwrap();
+    assert_eq!(report.held_deletions.len(), 15, "{report:?}");
+    assert_eq!((on_drive("covers/x."), on_drive("ai-notes/b2.")), (8, 8));
+
+    a.transfer.confirm_deletions();
+    let report = a.transfer.run_pass().await.unwrap();
+    assert_eq!(report.deleted_remote.len(), 15);
+    assert_eq!((on_drive("covers/x."), on_drive("ai-notes/b2.")), (1, 0));
+}
+
+/// 20 other files, of which 2 deletions are the most allowed: notes on the
+/// drive do not raise that number.
+#[tokio::test]
+async fn ai_notes_on_the_drive_do_not_loosen_the_brake() {
+    let server = DavServer::start().await;
+    let mut a = Device::new(&server, A, true);
+    for i in 0..20 {
+        a.write(&format!("covers/x.{i}.img"), b"c");
+        a.write(&format!("ai-notes/b{i}.{A}.json.gz"), b"n");
+    }
+    a.transfer.run_pass().await.unwrap();
+    for i in 0..3 {
+        fs::remove_file(a.data.join(format!("covers/x.{i}.img"))).unwrap();
+        a.transfer.queue_remote_delete(&format!("covers/x.{i}.img")).unwrap();
+    }
+    let report = a.transfer.run_pass().await.unwrap();
+    assert_eq!(report.held_deletions.len(), 3, "{report:?}");
+}
+
+/// Two drive devices exchange their files; with the switch off a device
+/// neither lists, sends, fetches nor deletes anything there.
+#[tokio::test]
+async fn ai_notes_travel_only_with_the_switch_on() {
+    let (from_a, from_b) = (format!("ai-notes/b1.{A}.json.gz"), format!("ai-notes/b1.{B}.json.gz"));
+    let server = DavServer::start().await;
+    let mut a = Device::new(&server, A, true);
+    let mut b = Device::new(&server, B, true);
+    a.write(&from_a, b"by a");
+    b.write(&from_b, b"by b");
+    a.transfer.run_pass().await.unwrap();
+    b.transfer.run_pass().await.unwrap();
+    a.transfer.list_everything_next_pass();
+    a.transfer.run_pass().await.unwrap();
+    assert_eq!(a.read(&from_b).unwrap(), b"by b");
+    assert_eq!(b.read(&from_a).unwrap(), b"by a");
+
+    let mut off = Device::with_ai_notes(&server, "dddddddd-0000-4000-8000-00000000000d", false);
+    let own = "ai-notes/b2.dddddddd-0000-4000-8000-00000000000d.json.gz";
+    off.write(own, b"by off");
+    let report = off.transfer.run_pass().await.unwrap();
+    assert!(!report.listed_dirs.contains(&"ai-notes") && !report.changed_anything(), "{report:?}");
+    assert!(off.transfer.queue_remote_delete(&from_a).is_err());
+    assert!(server.file(&remote(&from_a)).is_some() && server.file(&remote(own)).is_none());
+    assert_eq!(off.read(own).unwrap(), b"by off");
+}
+
+fn notes_file(rev: i64, text: &str) -> Vec<u8> {
+    crate::sync::ai_notes::pack(&format!(r#"{{"v":1,"rev":{rev},"text":"{text}"}}"#))
+}
+
+/// A relay carries the files both ways and only reports one iCloud removed.
+#[tokio::test]
+async fn a_relay_carries_ai_notes_both_ways() {
+    let (phone, pc) = (format!("ai-notes/b1.{A}.json.gz"), format!("ai-notes/b1.{B}.json.gz"));
+    let server = DavServer::start().await;
+    let mut mac = Device::relay(&server, "eeeeeeee-0000-4000-8000-00000000000e", "macos");
+    let mut windows = Device::new(&server, B, true);
+    for rev in 1..=2 {
+        mac.write(&phone, &notes_file(rev, "phone"));
+        windows.write(&pc, &notes_file(rev, "pc"));
+        windows.transfer.run_pass().await.unwrap();
+        mac.transfer.list_everything_next_pass();
+        mac.transfer.run_pass().await.unwrap();
+        assert_eq!(mac.read(&pc).unwrap(), notes_file(rev, "pc"));
+        assert_eq!(server.file(&remote(&phone)).unwrap(), notes_file(rev, "phone"));
+    }
+
+    fs::remove_file(mac.data.join(&phone)).unwrap();
+    let report = mac.transfer.run_pass().await.unwrap();
+    assert_eq!(report.removed_here, vec![phone.clone()]);
+    assert!(server.file(&remote(&phone)).is_some());
+}
+
+/// A device without a record of the file (a relay that takes over, or a new
+/// sign-in) and a stale copy put back again and again: the later revision
+/// stays on both sides, also when the sizes are equal, and then it is quiet.
+#[tokio::test]
+async fn the_later_revision_of_ai_notes_wins_whichever_side_it_is_on() {
+    let rel = format!("ai-notes/b1.{A}.json.gz");
+    let (old, new) = (notes_file(2, "x"), notes_file(3, "x"));
+    assert_eq!(old.len(), new.len());
+    for relay in [true, false] {
+        for (here, there) in [(&new, &old), (&old, &new), (&new, &new[..9].to_vec()), (&b"cut".to_vec(), &new)] {
+            let server = DavServer::start().await;
+            let mut device = if relay { Device::relay(&server, B, "macos") } else { Device::new(&server, B, true) };
+            device.write(&rel, here);
+            server.put_file(&remote(&rel), there);
+            device.transfer.run_pass().await.unwrap();
+            assert_eq!((device.read(&rel).as_ref(), server.file(&remote(&rel)).as_ref()), (Some(&new), Some(&new)));
+
+            for _ in 0..3 {
+                server.put_file(&remote(&rel), &old);
+                device.transfer.list_everything_next_pass();
+                device.transfer.run_pass().await.unwrap();
+                assert_eq!(server.file(&remote(&rel)).unwrap(), new);
+                device.write(&rel, &old);
+                device.transfer.run_pass().await.unwrap();
+                assert_eq!(device.read(&rel).unwrap(), new);
+            }
+            device.transfer.list_everything_next_pass();
+            let report = device.transfer.run_pass().await.unwrap();
+            assert!(!report.changed_anything(), "{report:?}");
+        }
+    }
+}
+
+/// A file that landed here after the pass found none is not downloaded over;
+/// the next pass compares the two.
+#[tokio::test]
+async fn ai_notes_that_land_during_a_download_are_kept() {
+    let rel = format!("ai-notes/b1.{A}.json.gz");
+    let server = DavServer::start().await;
+    let mut device = Device::relay(&server, B, "macos");
+    server.put_file(&remote(&rel), &notes_file(2, "x"));
+    device.write(&rel, &notes_file(3, "x"));
+    // `fetch` goes straight to the download, as a pass planned without the
+    // local file does.
+    assert!(!device.transfer.fetch(&rel).await.unwrap());
+    assert_eq!(device.read(&rel).unwrap(), notes_file(3, "x"));
+    device.transfer.run_pass().await.unwrap();
+    assert_eq!(server.file(&remote(&rel)).unwrap(), notes_file(3, "x"));
+
+    // Announced by iCloud but not here yet.
+    let other = format!("ai-notes/b2.{A}.json.gz");
+    server.put_file(&remote(&other), &notes_file(2, "x"));
+    device.write(&format!("ai-notes/.b2.{A}.json.gz.icloud"), b"placeholder");
+    assert!(!device.transfer.fetch(&other).await.unwrap());
+    assert!(device.read(&other).is_none());
 }
 
 /// "Remove device" is the one way another device's files leave the drive
@@ -1797,6 +1974,7 @@ async fn e2e_android_drive_peer() {
             upload_books: true,
             also_owned: None,
             relay: None,
+            ai_notes: true,
         },
     );
     let log_path = data.join(format!("logs/{PEER}.jsonl"));
@@ -2079,6 +2257,7 @@ async fn review271_a_record_unreadable_at_launch_does_not_overwrite_the_newest_i
                 upload_books: true,
                 also_owned: Some(crate::sync::transfer::imports_owned_by(app.path())),
                 relay: None,
+                ai_notes: true,
             },
         )
     };

@@ -2742,6 +2742,7 @@ dependencies = [
  "ego-tree",
  "encoding_rs",
  "epub",
+ "flate2",
  "fs2",
  "fsrs",
  "futures",

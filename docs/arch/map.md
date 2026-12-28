@@ -211,6 +211,7 @@ The router's pages, generated from `src/App.tsx`:
 | `watcher.rs` | Watching the shared folder and triggering replay |
 | `writer.rs` | `SyncWriter`: the chokepoint every mutating command goes through |
 | `activity.rs` | The app-wide sync status in memory (the `sync-activity` event, `sync_activity` / `sync_now_all` read it); touches neither the sync folder nor the event format. Change it to change what the sync status shows |
+| `ai_notes.rs` | The `ai-notes/` files that carry word notes and sentence translations between devices: names, limits, revision, and the switch (off) |
 <!-- /map -->
 
 <!-- map: src-tauri/src/platform (dirs, *.rs) -->
