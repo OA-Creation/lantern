@@ -38,29 +38,37 @@ export default function ShelfChapterDetails({
   const unit = chapterUnit(chapters, t);
   if (view.state === "done") return <Ready view={view} chapters={chapters} actions={actions} />;
 
+  // Without an index there is nothing to count: only how the order stands.
+  const counted = chapters.count > 0;
   const ready = readyOfOrder(chapters);
   const heading = view.paused ? "paused" : view.state === "running" ? "doing" : view.state === "failed" ? "stopped" : "waiting";
   return (
     <div className="flex flex-col">
       <p className="text-caption text-text-secondary">
-        {t(`shelfAuto.range.${heading}`, { chapters: chapterRunsLabel(chapters, chapters.askedRanges, t) })}
+        {counted
+          ? t(`shelfAuto.range.${heading}`, { chapters: chapterRunsLabel(chapters, chapters.askedRanges, t) })
+          : t(view.paused ? "shelfAuto.paused" : `shelfAuto.state.${view.state}`)}
       </p>
-      <div className="mt-3 flex items-baseline justify-between gap-3">
-        <span className="text-title font-semibold tabular-nums text-text-primary">
-          {t("shelfAuto.range.count", { done: chapters.done, total: chapters.total, unit })}
-        </span>
-        {view.state === "running" && !view.paused && chapters.current !== undefined && (
-          <span className="text-caption tabular-nums text-text-secondary">
-            {t("shelfAuto.range.current", { number: chapters.current, unit })}
-          </span>
-        )}
-      </div>
-      <div className="mt-2 h-1 overflow-hidden rounded-full bg-bg-input">
-        <div
-          className={`h-full rounded-full ${view.paused ? "bg-text-muted" : "bg-accent"}`}
-          style={{ width: share(chapters.done, chapters.total) }}
-        />
-      </div>
+      {counted && (
+        <>
+          <div className="mt-3 flex items-baseline justify-between gap-3">
+            <span className="text-title font-semibold tabular-nums text-text-primary">
+              {t("shelfAuto.range.count", { done: chapters.done, total: chapters.total, unit })}
+            </span>
+            {view.state === "running" && !view.paused && chapters.current !== undefined && (
+              <span className="text-caption tabular-nums text-text-secondary">
+                {t("shelfAuto.range.current", { number: chapters.current, unit })}
+              </span>
+            )}
+          </div>
+          <div className="mt-2 h-1 overflow-hidden rounded-full bg-bg-input">
+            <div
+              className={`h-full rounded-full ${view.paused ? "bg-text-muted" : "bg-accent"}`}
+              style={{ width: share(chapters.done, chapters.total) }}
+            />
+          </div>
+        </>
+      )}
       {ready.length > 0 && (
         <p className="mt-3 text-caption text-text-secondary">
           {t("shelfAuto.range.readable", { chapters: chapterRunsLabel(chapters, ready, t) })}

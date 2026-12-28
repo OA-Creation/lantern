@@ -26,6 +26,7 @@ export interface ShelfAutoItem {
 export interface ShelfChapters {
   /** The numbers are pages, not chapters. */
   pages: boolean;
+  /** 0, and so are the rest, while the book has no index to count by. */
   count: number;
   ready: number;
   /** First and last of each run. */

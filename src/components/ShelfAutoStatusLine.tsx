@@ -56,7 +56,7 @@ export default function ShelfAutoStatusLine({
   const buttonRef = useRef<HTMLButtonElement>(null);
   const { chapters } = view;
   // How far the chosen chapters are; of a book at rest or ready, in grey.
-  const chaptersLine = chapters && (view.paused || view.state === "running" || view.state === "done")
+  const chaptersLine = chapters && chapters.count > 0 && !(compact && view.paused) && (view.paused || view.state === "running" || view.state === "done")
     ? t(`shelfAuto.range.line.${compact ? "short" : view.paused ? "paused" : view.state}`, {
       done: view.state === "done" ? chapters.ready : chapters.done,
       total: view.state === "done" ? chapters.count : chapters.total,
@@ -70,7 +70,7 @@ export default function ShelfAutoStatusLine({
   if (view.paused || (chapters && view.state === "done")) {
     content = (
       <>
-        {chapters
+        {chapters && chapters.count > 0
           ? view.state === "done"
             ? <ReadyRing done={chapters.ready} total={chapters.count} />
             : <ReadyRing done={chapters.done} total={chapters.total} />
@@ -234,9 +234,12 @@ function ShelfAutoDetails({
         <>
           {reason && <p className="mt-2 text-caption text-text-secondary">{reason}</p>}
           <p className="mt-1 text-caption text-text-secondary">{t("shelfAuto.retryingNote")}</p>
-          <div className="mt-3 flex justify-end">
-            <Button variant="secondary" size="sm" onClick={() => actions.retry(view.bookId)}>
+          <div className="mt-3 flex justify-end gap-2">
+            <Button variant="ghost" size="sm" onClick={() => actions.retry(view.bookId)}>
               {t("shelfAuto.retryNow")}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => actions.pause(view.bookId)}>
+              {t("shelfAuto.pause")}
             </Button>
           </div>
         </>
