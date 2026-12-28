@@ -656,12 +656,34 @@ async fn a_refused_passage_does_not_keep_later_chapters_from_being_followed() {
             };
             async { answer }
         };
-        let outcome = all_steps(&db, "b", Run::WholeBook, 1, || {}, ask)
+        let outcome = all_steps(&db, "b", Run::WholeBook, 1, || {}, &ask, &ask)
             .await
             .unwrap();
         assert_eq!(notes.load(Ordering::SeqCst), followed, "{kind}");
         assert!(outcome.wrote && outcome.failure.is_some());
     }
+}
+
+#[tokio::test]
+async fn only_what_a_chapter_changes_is_asked_of_a_model_that_thinks() {
+    let (_dir, db) = library();
+    let sent = Mutex::new(Vec::new());
+    let sent = &sent;
+    let asks = |thinks: bool| {
+        move |messages: Vec<ChatMessage>| {
+            let about_changes = messages[1].content.starts_with("Notes:");
+            sent.lock().unwrap().push((about_changes, thinks));
+            async move { Ok(if about_changes { "1. same" } else { SISTERS }.to_string()) }
+        }
+    };
+    all_steps(&db, "b", Run::WholeBook, 1, || {}, asks(false), asks(true))
+        .await
+        .unwrap();
+    let sent = sent.lock().unwrap();
+    assert!(sent.contains(&(true, true)) && sent.contains(&(false, false)));
+    assert!(sent
+        .iter()
+        .all(|(about_changes, thinks)| about_changes == thinks));
 }
 
 #[tokio::test]
@@ -696,7 +718,7 @@ async fn a_refusal_does_not_hide_what_stops_the_run() {
                 }
             }
         };
-        let outcome = all_steps(&db, "b", Run::WholeBook, 2, || {}, ask)
+        let outcome = all_steps(&db, "b", Run::WholeBook, 2, || {}, &ask, &ask)
             .await
             .unwrap();
         assert!(outcome.stopped && outcome.failure.is_some());
@@ -725,7 +747,7 @@ async fn a_chapter_refused_does_not_change_why_a_passage_is_missing() {
         };
         async { answer }
     };
-    let outcome = all_steps(&db, "b", Run::WholeBook, 1, || {}, ask)
+    let outcome = all_steps(&db, "b", Run::WholeBook, 1, || {}, &ask, &ask)
         .await
         .unwrap();
     // The passage's answer could not be read, so it is tried again.
@@ -771,7 +793,7 @@ async fn an_index_made_anew_is_not_hidden_by_a_refusal() {
                     }
                 }
             };
-            let outcome = all_steps(&db, "b", Run::WholeBook, 2, || {}, ask)
+            let outcome = all_steps(&db, "b", Run::WholeBook, 2, || {}, &ask, &ask)
                 .await
                 .unwrap();
             assert!(collected(&db).len() < 6, "the rows are gone");
@@ -833,7 +855,7 @@ async fn a_later_step_that_breaks_off_does_not_forget_what_was_written() {
         }
     };
     let ask = |_| async { Ok(SISTERS.to_string()) };
-    let outcome = all_steps(&db, "b", Run::WholeBook, 1, saved, ask)
+    let outcome = all_steps(&db, "b", Run::WholeBook, 1, saved, &ask, &ask)
         .await
         .unwrap();
     assert!(outcome.wrote);
