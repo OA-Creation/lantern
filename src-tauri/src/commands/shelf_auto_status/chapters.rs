@@ -55,11 +55,15 @@ impl Chapters {
         self.id = uuid::Uuid::new_v4().to_string();
     }
 
+    /// Not at its end, whatever keeps it from that.
+    fn open(&self) -> bool {
+        !self.asked.is_empty()
+            && [CHAPTERS, OVERVIEW].iter().any(|job| !self.order.has_done(job))
+    }
+
     /// Still to be gone on with by itself.
     pub(super) fn unfinished(&self) -> bool {
-        !self.asked.is_empty()
-            && self.order.failed.is_empty()
-            && [CHAPTERS, OVERVIEW].iter().any(|job| !self.order.has_done(job))
+        self.open() && !self.order.paused && self.order.failed.is_empty()
     }
 }
 
@@ -127,10 +131,11 @@ pub(super) fn ask(db: &Db, book_id: &str, sections: &[i64]) -> AppResult<bool> {
         .conn
         .lock()
         .map_err(|error| AppError::Other(error.to_string()))?;
-    // The whole book was asked for: these chapters are part of it.
+    // The whole book was asked for: these chapters are part of it. Not while
+    // it rests.
     let whole_book = read_ledger(&conn)
         .get(book_id)
-        .is_some_and(|entry| entry.whole_book);
+        .is_some_and(|entry| entry.whole_book && !entry.paused);
     if whole_book || !background_chosen(&conn) {
         return Ok(false);
     }
@@ -154,7 +159,8 @@ pub(super) fn ask(db: &Db, book_id: &str, sections: &[i64]) -> AppResult<bool> {
     if wanted.is_empty() {
         return Ok(false);
     }
-    if chapters.order.has_done(CHAPTERS) {
+    // What the reader paused is not started by asking for something else.
+    if chapters.order.has_done(CHAPTERS) || chapters.order.paused {
         chapters.asked.clear();
     }
     chapters.asked.extend(wanted);
@@ -197,12 +203,13 @@ pub(super) fn take_over(db: &Db, book_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// 「重试」: whether the order has anything to take up again.
-pub(super) fn try_again(db: &Db, book_id: &str) -> AppResult<bool> {
+/// 「重试」, and 「继续」 (`paused_too`): whether the order has anything to take up
+/// again.
+pub(super) fn try_again(db: &Db, book_id: &str, paused_too: bool) -> AppResult<bool> {
     let again = update(db, book_id, |chapters| {
         let order = &chapters.order;
         let whole = order.partial.is_empty() && order.has_done(CHAPTERS) && order.has_done(OVERVIEW);
-        if chapters.asked.is_empty() || whole {
+        if chapters.asked.is_empty() || whole || (order.paused && !paused_too) {
             return false;
         }
         chapters.new_order();
@@ -231,8 +238,26 @@ pub(super) fn unfinished(db: &Db) -> AppResult<Vec<String>> {
     Ok(unfinished)
 }
 
+/// Whether the book has an order that is not at its end.
+pub(super) fn has_open(conn: &Connection, book_id: &str) -> AppResult<bool> {
+    Ok(read(conn, book_id)?.is_some_and(|chapters| chapters.open()))
+}
+
+/// 「暂停」: whether there was anything to pause.
+pub(super) fn rest(db: &Db, book_id: &str) -> AppResult<bool> {
+    let rests = update(db, book_id, |chapters| {
+        let open = chapters.unfinished();
+        chapters.order.paused |= open;
+        open
+    })?;
+    Ok(rests.unwrap_or(false))
+}
+
 pub(super) fn next_try(conn: &Connection, book_id: &str) -> Option<i64> {
     let chapters = read(conn, book_id).ok().flatten()?;
+    if chapters.order.paused {
+        return None;
+    }
     chapters.order.retry.values().map(|retry| retry.at).min()
 }
 
@@ -259,13 +284,13 @@ pub(super) async fn run<R: Runtime>(
     let Some(chapters) = read(&db.reader(), book_id)? else {
         return Ok(None);
     };
-    if chapters.asked.is_empty() {
+    if chapters.asked.is_empty() || chapters.order.paused {
         return Ok(Some(Ran::Finished));
     }
     // The whole book was asked for, and the app closed before it took over.
     let whole_book = read_ledger(&db.reader())
         .get(book_id)
-        .is_some_and(|entry| entry.whole_book);
+        .is_some_and(|entry| entry.whole_book && !entry.paused);
     if whole_book {
         take_over(db, book_id)?;
         return Ok(Some(Ran::Finished));
@@ -308,10 +333,11 @@ pub(super) async fn run<R: Runtime>(
     Ok(Some(Ran::Finished))
 }
 
-/// The order as it is now, unless `ours` was replaced or taken back, or the
-/// book has another text: nobody asked to pay for that one.
+/// The order as it is now, unless it rests, `ours` was replaced or taken
+/// back, or the book has another text: nobody asked to pay for that one.
 fn standing(conn: &Connection, book_id: &str, ours: &Chapters) -> AppResult<Option<Chapters>> {
-    let now = read(conn, book_id)?.filter(|now| now.id == ours.id && !now.asked.is_empty());
+    let now = read(conn, book_id)?
+        .filter(|now| now.id == ours.id && !now.asked.is_empty() && !now.order.paused);
     Ok(match now {
         Some(now) if indexed_text(conn, book_id)?.as_ref() == Some(&now.text) => Some(now),
         _ => None,
@@ -332,6 +358,9 @@ pub(super) fn end_pass(
         .map_err(|error| AppError::Other(error.to_string()))?;
     if let Some(mut now) = standing(&conn, book_id, ours)? {
         let pass = pass(&now);
+        if pass.cut_short() {
+            return Ok(());
+        }
         settle(&mut now.order, job, &pass, crate::time::now_ms());
         write(&conn, book_id, &now)?;
     }
@@ -346,7 +375,8 @@ async fn summaries<R: Runtime>(
     run: summarize::Run,
 ) -> AppResult<Option<AppError>> {
     let request_id = format!("chapter-summary-{book_id}");
-    summarize::generate_book_summaries(app, db, secrets, book_id, &request_id, run).await
+    let run = summarize::generate_book_summaries(app, db, secrets, book_id, &request_id, run);
+    Box::pin(run).await
 }
 
 /// What a chapter, or a pass over the order, came to so far.
@@ -442,10 +472,10 @@ async fn run_chapters<R: Runtime>(
             crate::sync::ai_notes::lookup::look_first(app, db, book_id).await;
         }
         let mut chapter = Tally::default();
-        let end = run_chapter(
+        let end = Box::pin(run_chapter(
             app, db, secrets, book_id, ours, section, &text_of, &jobs, &calls, !tally.missing,
             &mut chapter,
-        )
+        ))
         .await?;
         let refused = chapter.error.as_ref().is_some_and(|error| remedy(error) == Remedy::Skip);
         let whole = !chapter.missing;

@@ -493,6 +493,8 @@ mod flow {
 
     /// Cannot be read on the first chapter, and refuses the second.
     const BABBLE_THEN_REFUSE: u8 = 10;
+    /// `ANSWER`, and no relationships in the passages asked about.
+    const EMPTY_OR_NONE: u8 = 11;
 
     #[derive(Default)]
     struct Fake {
@@ -558,6 +560,7 @@ mod flow {
                     } else {
                         let reply = match mode {
                             BABBLE | BABBLE_THEN_REFUSE => "Mr. Bennet at Longbourn",
+                            EMPTY_OR_NONE if request.contains("write NONE") => "NONE",
                             NO_TIES | NO_TIES_SLOWLY | NO_TIES_REFUSE_ONE => "NONE",
                             TITLE => r#"{"pieces":[{"n":1,"kind":"name"},{"n":2,"kind":"praise"}],"sure":true,"answers":[{"n":1,"apart":false}]}"#,
                             _ => "{\"items\":[]}",
