@@ -215,37 +215,118 @@ fn within_one_chunk_the_text_decides_what_came_first() {
     assert_eq!(found[0].change.as_ref().unwrap().status, "false");
 }
 
-#[test]
-fn a_name_its_passage_leaves_open_makes_no_certain_tie() {
-    let (_dir, db) = library();
-    let stated = |id, at, tie| relate(&db, id, at, "stated", tie);
-    link(&db, 2, "George", "George Moor");
-    stated("r1", 3, ("George", "sibling", "Ann", "brother"));
-    stated("r2", 4, ("George", "friend", "Watt", "friend"));
+/// The passage of chunk `at` was asked about `name`, by itself.
+fn asked(db: &Db, at: i64, name: &str, several: bool, sort: &str) {
     let conn = db.conn.lock().unwrap();
-    conn.execute_batch(
-        "INSERT INTO book_relation_passages VALUES ('b', 'q', 4, 4, 4, 'done');
-         INSERT INTO book_passage_names VALUES ('b', 'q', 'George', '', 1, 4, 'given');",
+    conn.execute(
+        "INSERT OR IGNORE INTO book_relation_passages VALUES ('b', 'p' || ?1, ?1, ?1, ?1, 'done')",
+        [at],
     )
     .unwrap();
-    drop(conn);
-    // There is one George so far, and this may be another.
-    let wanted = [
-        ("George Moor", "sibling", "Ann", "stated"),
-        ("George Moor", "friend", "Watt", "inferred"),
-    ];
-    assert_eq!(shown(&after(&db, 4)), wanted);
-    // Nor is it certain that somebody says it of him.
-    let conn = db.conn.lock().unwrap();
-    let sql = "UPDATE book_relations SET basis = 'said', said_by = 'Watt' WHERE id = 'r2'";
-    conn.execute(sql, []).unwrap();
-    drop(conn);
-    assert_eq!(shown(&after(&db, 4)), wanted);
-    // Of two Georges it is neither.
-    link(&db, 5, "George", "George Rouncewell");
-    let found = after(&db, 5);
-    let watts = found.relations.iter().find(|tie| tie.id == "r2").unwrap();
-    assert_eq!(watts.a, "George (3)");
+    conn.execute(
+        "INSERT INTO book_passage_names VALUES ('b', 'p' || ?1, ?2, '', ?3, 0, ?4)",
+        params![at, name, several, sort],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_tie_of_a_name_two_people_have_counts_once_it_is_said_where_the_name_is_clear() {
+    let (_dir, db) = library();
+    let said = |id, at, tie| relate(&db, id, at, "said", tie);
+    // Wickham talks of Mr. Darcy and of the late Mr. Darcy.
+    said("r1", 1, ("Mr. Darcy", "friend", "Bingley", "friend"));
+    said("r2", 3, ("Mr. Darcy", "relative", "Wickham", "godfather"));
+    said("r3", 3, ("Mr. Darcy", "master", "Wickham", ""));
+    said("r4", 3, ("Mr. Darcy", "enemy", "Wickham", ""));
+    asked(&db, 1, "Mr. Darcy", false, "shared");
+    asked(&db, 3, "Mr. Darcy", true, "shared");
+    let friend = ("Mr. Darcy", "friend", "Bingley", "said");
+    let enemy = ("Mr. Darcy", "enemy", "Wickham", "said");
+    assert_eq!(shown(&after(&db, 4)), [friend]);
+    assert_eq!(shown(&whole(&db)), [friend]);
+    // Another kin of theirs is no godfather, nor is it the other way round.
+    said("r5", 6, ("Mr. Darcy", "relative", "Wickham", "cousin"));
+    said("r6", 6, ("Wickham", "master", "Mr. Darcy", ""));
+    asked(&db, 6, "Mr. Darcy", false, "shared");
+    assert_eq!(shown(&after(&db, 4)), [friend]);
+    // What bears it out may stand further on: the words were read here.
+    said("r7", 7, ("Wickham", "enemy", "Mr. Darcy", ""));
+    assert_eq!(shown(&after(&db, 4)), [friend, enemy]);
+    let found = whole(&db);
+    let ids: Vec<_> = found.relations.iter().map(|tie| &*tie.id).collect();
+    assert_eq!(ids, ["r1", "r4", "r5", "r6"]);
+}
+
+#[test]
+fn a_tie_is_not_shown_on_a_man_who_turns_out_not_to_be_its_owner() {
+    let (_dir, db) = library();
+    let stated = |id, at, tie| relate(&db, id, at, "stated", tie);
+    link(&db, 1, "Henry Dashwood", "Mr. Dashwood");
+    stated("r1", 1, ("Henry Dashwood", "friend", "Ann", "friend"));
+    stated("r2", 1, ("Mr. Dashwood", "friend", "Ann", "friend"));
+    stated("r3", 3, ("Mr. Dashwood", "enemy", "Watt", ""));
+    asked(&db, 3, "Mr. Dashwood", true, "shared");
+    stated("r4", 4, ("Mr. Dashwood", "enemy", "Watt", ""));
+    asked(&db, 4, "Mr. Dashwood", false, "shared");
+    let enemies = |found: &PeopleRelations| {
+        let ties = shown(found).into_iter().filter(|tie| tie.1 == "enemy");
+        ties.map(|tie| tie.0.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(enemies(&after(&db, 3)), ["Henry Dashwood"]);
+    // There is a John Dashwood too, so it may not be Henry's.
+    link(&db, 5, "John Dashwood", "Mr. Dashwood");
+    stated("r5", 5, ("John Dashwood", "friend", "Bob", "friend"));
+    stated("r6", 5, ("Mr. Dashwood", "friend", "Bob", "friend"));
+    assert!(enemies(&after(&db, 3)).is_empty());
+    assert_eq!(enemies(&whole(&db)), ["Mr. Dashwood"]);
+}
+
+#[test]
+fn two_who_look_like_one_are_one_as_soon_as_the_rest_of_the_book_says_so() {
+    let (_dir, db) = library();
+    let stated = |id, at, tie| relate(&db, id, at, "stated", tie);
+    let also = |at: i64, name: &str, other: &str| {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO book_passage_names VALUES ('b', 'p' || ?1, ?2, ?3, 0, 0, '')",
+            params![at, name, other],
+        )
+        .unwrap();
+    };
+    stated("r1", 1, ("Mr. Bingley", "friend", "Mr. Darcy", "friend"));
+    stated(
+        "r2",
+        2,
+        ("Miss Bingley", "sibling", "Mr. Bingley", "brother"),
+    );
+    stated("r3", 3, ("Miss Bingley", "sibling", "Charles", "brother"));
+    asked(&db, 1, "Mr. Bingley", false, "shared");
+    asked(&db, 2, "Mr. Bingley", false, "shared");
+    also(2, "Mr. Bingley", "Charles");
+    asked(&db, 3, "Charles", false, "given");
+    let bingleys = |found: &PeopleRelations| -> Vec<Vec<String>> {
+        let people = found.people.iter();
+        let his = people.filter(|p| p.names.iter().any(|n| n == "Mr. Bingley" || n == "Charles"));
+        his.map(|person| person.names.clone()).collect()
+    };
+    // One passage alone says who he is, so far.
+    let apart = bingleys(&after(&db, 3));
+    assert_eq!(
+        apart,
+        [vec!["Mr. Bingley"], vec!["Mr. Bingley"], vec!["Charles"]]
+    );
+    stated("r4", 6, ("Mr. Bingley", "love", "Jane", ""));
+    asked(&db, 6, "Mr. Bingley", false, "shared");
+    also(6, "Mr. Bingley", "Charles");
+    assert_eq!(bingleys(&whole(&db)).len(), 1);
+    // That Charles is Mr. Bingley, nobody could guess: it is not told early.
+    let found = after(&db, 3);
+    assert_eq!(bingleys(&found), [vec!["Mr. Bingley"], vec!["Charles"]]);
+    assert_eq!(
+        person_of(&found.people, "Mr. Bingley"),
+        Some("Mr. Bingley".into())
+    );
 }
 
 #[test]

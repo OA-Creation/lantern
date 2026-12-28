@@ -18,13 +18,15 @@
 //! So nobody ever holds two groups of the list, whatever the order.
 //!
 //! Then come links between names from outside the passages. They join what the
-//! passages left open, and never two who are tied to each other. Last comes who
-//! shares three people with himself (`join_by_ties`).
+//! passages left open, and never two who are tied to each other. Then comes who
+//! shares three people with himself (`join_by_ties`), and last, partway through
+//! the book, two alike whom the passages after it make one (`join_as_later`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::checks::{DIRECTED, SAME_PERSON};
 use super::groups::{pair, Group, Groups, Name, Sort};
+use super::names::alike;
 use super::store::{PassageName, Relation};
 
 type Names = BTreeSet<Name>;
@@ -553,6 +555,58 @@ impl Whose {
             let (one, other) = (self.of[one], self.of[other]);
             if !self.are_told_apart(one, other) {
                 self.merge(BTreeSet::from([one, other]));
+            }
+        }
+    }
+
+    /// The person of `later`, who has all that is on file, for each person here:
+    /// only for those who are one person there too, wherever they are named.
+    pub(super) fn found_in(&self, later: &Whose) -> BTreeMap<usize, usize> {
+        let mut found: BTreeMap<usize, BTreeSet<Option<usize>>> = BTreeMap::new();
+        for ((page, name), group) in &self.book.at {
+            let there = later.book.find(&self.book.names[*name].text);
+            let there = there.and_then(|name| later.book.at.get(&(*page, name)));
+            let there = there.map(|group| later.of[*group]);
+            found.entry(self.of[*group]).or_default().insert(there);
+        }
+        let one = |who: BTreeSet<Option<usize>>| match who.len() {
+            1 => who.into_iter().next().flatten(),
+            _ => None,
+        };
+        let found = found.into_iter();
+        found
+            .filter_map(|(person, who)| Some((person, one(who)?)))
+            .collect()
+    }
+
+    /// Partway through the book little is known yet, and one person can be read
+    /// as two. `later` has all that is on file. It makes nobody one here whom
+    /// the reader wouldn't take for one: only two whose names look alike, and
+    /// not if anything read so far speaks against it.
+    pub(super) fn join_as_later(&mut self, later: &Whose) {
+        let mut names: BTreeMap<usize, Names> = BTreeMap::new();
+        for ((_, name), group) in &self.book.at {
+            names.entry(self.of[*group]).or_default().insert(*name);
+        }
+        let mut same: BTreeMap<usize, Vec<(usize, Names)>> = BTreeMap::new();
+        for (person, who) in self.found_in(later) {
+            let names = names.remove(&person).unwrap_or_default();
+            same.entry(who).or_default().push((person, names));
+        }
+        for people in same.into_values() {
+            for (at, (one, names)) in people.iter().enumerate() {
+                for (other, theirs) in &people[at + 1..] {
+                    let (one, other) = (self.of[*one], self.of[*other]);
+                    let printed = |name: &Name| self.book.names[*name].spellings.iter();
+                    let mut theirs = theirs.iter().flat_map(printed);
+                    let is_alike = theirs.any(|b| {
+                        let mut names = names.iter().flat_map(printed);
+                        names.any(|a| a == b || alike(a, b))
+                    });
+                    if one != other && is_alike && !self.are_told_apart(one, other) {
+                        self.merge(BTreeSet::from([one, other]));
+                    }
+                }
             }
         }
     }

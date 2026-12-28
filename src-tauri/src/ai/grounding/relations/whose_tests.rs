@@ -779,3 +779,40 @@ fn a_full_name_is_the_mr_who_has_the_same_sister_cousin_and_enemy() {
     rows.push(("Henry Darcy", "friend", "Ann"));
     assert!(!one(&rows));
 }
+
+#[test]
+fn what_is_read_later_never_joins_two_whom_the_pages_before_it_tell_apart() {
+    let early = |line| book_of(&read(line)).whose();
+    let is_one = |mut whose: Whose, later: &Whose, a: &str, b: &str| {
+        whose.join_as_later(later);
+        who(&whose, 1, a) == who(&whose, 2, b)
+    };
+    // "George" and "George Moor", whom a third page calls by both names.
+    let pages = "g George / George Moor";
+    let later = early("g George / George Moor / George Moor, g George");
+    assert!(who(&later, 1, "George") == who(&later, 2, "George Moor"));
+    assert!(is_one(early(pages), &later, "George", "George Moor"));
+    // Of a later book that tells them apart too, nothing is learned.
+    let apart = early("g George / George Moor / George Moor + g George");
+    assert!(!is_one(early(pages), &apart, "George", "George Moor"));
+    // Names that don't look alike give the story away.
+    let pages = "Tom Riddle / Lord Voldemort";
+    let later = early("Tom Riddle / Lord Voldemort / Tom Riddle, Lord Voldemort");
+    assert!(who(&later, 1, "Tom Riddle") == who(&later, 2, "Lord Voldemort"));
+    assert!(!is_one(
+        early(pages),
+        &later,
+        "Tom Riddle",
+        "Lord Voldemort"
+    ));
+    // Two on one page, tied to each other, stay two for who has read only that.
+    let taught = NameLink {
+        a: "George".into(),
+        b: "George Moor".into(),
+        taught: true,
+    };
+    let two = "g George + George Moor / George Moor";
+    let one = book_of(&read("g George / George Moor")).linked(&[taught]);
+    assert!(who(&one, 1, "George") == who(&one, 2, "George Moor"));
+    assert!(!is_one(early(two), &one, "George", "George Moor"));
+}
