@@ -174,7 +174,7 @@ pub(super) fn of_book(conn: &Connection, book_id: &str) -> AppResult<(Vec<Vec<i6
 /// with text or without.
 pub(super) fn number_at(numbers: &[Vec<i64>], pages: bool, section: i64) -> i64 {
     if pages {
-        return section + 1;
+        return (section + 1).max(1);
     }
     let before = |number: &Vec<i64>| number.first().is_some_and(|first| *first <= section);
     numbers.iter().rposition(before).map_or(1, |at| at as i64 + 1)
@@ -263,7 +263,7 @@ mod tests {
         let page = |index| Section { index, chars: 9, ..Section::default() };
         let numbers = number(&[page(0), page(3)], true);
         assert_eq!(numbers, [vec![0], vec![], vec![], vec![3]]);
-        assert_eq!([0, 1, 3, 9].map(|section| number_at(&numbers, true, section)), [1, 2, 4, 10]);
+        assert_eq!([-1, 0, 1, 3, 9].map(|section| number_at(&numbers, true, section)), [1, 1, 2, 4, 10]);
         assert_eq!(number_at(&[], false, 5), 1);
     }
 
