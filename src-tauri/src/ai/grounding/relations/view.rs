@@ -3,7 +3,8 @@
 //!
 //! Everything here comes from reads cut at one position, so nothing says that
 //! more is saved further on. Who is who (`whose`) is worked out on every read,
-//! because a join the reader has not got to yet must not show in an earlier row.
+//! because a join the reader has not got to yet must not show in an earlier row,
+//! unless the two names look alike and give nothing away.
 
 use std::collections::HashMap;
 
@@ -98,12 +99,20 @@ pub(crate) fn people_relations(
     // One snapshot: a passage saved in between would bring names or changes
     // for rows that were not read.
     let conn = conn.unchecked_transaction()?;
-    let mut rows = store::relations(&conn, book_id, upto)?;
-    let mut links = by_form(&rows);
-    links.extend(by_alias(&conn, book_id, knows_all, &rows)?);
-    let said = store::passage_names(&conn, book_id, upto)?;
-    let spans = store::passage_spans(&conn, book_id)?;
-    let whose = Whose::new(&rows, spans, &said, &links);
+    let (mut rows, mut whose) = read_names(&conn, book_id, upto, knows_all)?;
+    // All that is on file, for what the rows read so far leave open: whether
+    // two who look like one are, and whose a tie is. Nothing else of it shows.
+    let later = match upto {
+        ReadUpTo::WholeBook => None,
+        ReadUpTo::Position(_) => Some(read_names(&conn, book_id, ReadUpTo::WholeBook, true)?),
+    };
+    if let Some((_, later)) = &later {
+        whose.join_as_later(later);
+    }
+    let borne_out = match &later {
+        Some((all, later)) => borne_out(&rows, &whose, all, later),
+        None => borne_out(&rows, &whose, &rows, &whose),
+    };
     let changes = store::changes(&conn, book_id, upto)?;
     let (people, of) = list_people(&rows, &whose);
     let place_in_chunk = |chunk_index: i64, quote: &str| -> AppResult<Option<i64>> {
@@ -125,13 +134,8 @@ pub(crate) fn people_relations(
         };
         Ok(at.map(|at| at as i64))
     };
-    for row in &mut rows {
-        // Its passage left open whose name that is.
-        let is_open = |name| matches!(whose.at(row.chunk_index, name), Some((_, true)));
-        if is_open(&row.a_printed) || is_open(&row.b_printed) {
-            row.basis = "inferred".to_string();
-        }
-    }
+    let mut borne_out = borne_out.into_iter();
+    rows.retain(|_| borne_out.next().unwrap_or(true));
     let known = Known {
         people: &people,
         of,
@@ -149,6 +153,56 @@ pub(crate) fn people_relations(
         }
     }
     Ok(PeopleRelations { people, relations })
+}
+
+/// The rows up to a position, and who is who in them.
+fn read_names(
+    conn: &Connection,
+    book_id: &str,
+    upto: ReadUpTo,
+    knows_all: bool,
+) -> AppResult<(Vec<Relation>, Whose)> {
+    let rows = store::relations(conn, book_id, upto)?;
+    let mut links = by_form(&rows);
+    links.extend(by_alias(conn, book_id, knows_all, &rows)?);
+    let said = store::passage_names(conn, book_id, upto)?;
+    let spans = store::passage_spans(conn, book_id)?;
+    let whose = Whose::new(&rows, spans, &said, &links);
+    Ok((rows, whose))
+}
+
+/// For each of `rows`, whether it is known whose tie it is. Where a passage
+/// uses one name for two people, or leaves open whose it is, a tie said of it
+/// may be the other's: "He was my godfather" is about the late Mr. Darcy. It
+/// counts only if one of `all` rows says the same where the names are clear,
+/// and those who would show it, by `whose`, are the same people in `later`.
+fn borne_out(rows: &[Relation], whose: &Whose, all: &[Relation], later: &Whose) -> Vec<bool> {
+    let ends = |row: &Relation| {
+        let a = later.at(row.chunk_index, &row.a_printed)?;
+        let b = later.at(row.chunk_index, &row.b_printed)?;
+        Some(((a.0, b.0), a.1 || b.1))
+    };
+    let found = whose.found_in(later);
+    let shown = |row: &Relation, name: &str| {
+        let (person, _) = whose.at(row.chunk_index, name)?;
+        found.get(&person).copied()
+    };
+    let is_borne_out = |row: &Relation| match ends(row) {
+        Some((mine, true)) => {
+            let says_so = |other: &Relation| {
+                ends(other).is_some_and(|(theirs, is_open)| {
+                    let same =
+                        same_tie(&row.kind, (mine, &row.tie_word), (theirs, &other.tie_word));
+                    !is_open && row.kind == other.kind && same
+                })
+            };
+            shown(row, &row.a_printed) == Some(mine.0)
+                && shown(row, &row.b_printed) == Some(mine.1)
+                && all.iter().any(says_so)
+        }
+        _ => true,
+    };
+    rows.iter().map(is_borne_out).collect()
 }
 
 /// The people the rows name, in the order the book brings them, and where each
@@ -344,14 +398,27 @@ fn says_the_same(one: &Tie, other: &Tie) -> bool {
     if one.tie_type != other.tie_type || one.change.as_ref().is_some_and(after) {
         return false;
     }
-    let same_way = one.a == other.a && one.b == other.b;
-    let turned = one.a == other.b && one.b == other.a;
-    match one.tie_type.as_str() {
+    same_tie(
+        &one.tie_type,
+        ((&one.a, &one.b), &one.tie_word),
+        ((&other.a, &other.b), &other.tie_word),
+    )
+}
+
+/// Whether two ties of one type, each with its ends and the book's word for it,
+/// are the same.
+fn same_tie<T: PartialEq>(
+    tie_type: &str,
+    ((a, b), word): ((T, T), &str),
+    ((other_a, other_b), other_word): ((T, T), &str),
+) -> bool {
+    let same_way = a == other_a && b == other_b;
+    let turned = a == other_b && b == other_a;
+    match tie_type {
         "spouse" | "sibling" | "friend" | "enemy" => same_way || turned,
         // An aunt and a cousin are both relatives.
         "relative" => {
-            (same_way || turned)
-                && foldable_name_text(&one.tie_word) == foldable_name_text(&other.tie_word)
+            (same_way || turned) && foldable_name_text(word) == foldable_name_text(other_word)
         }
         _ => same_way,
     }
