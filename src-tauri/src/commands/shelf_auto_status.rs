@@ -894,7 +894,10 @@ fn queue_whole_book_inner(db: &Db, book_ids: &[String]) -> AppResult<Vec<String>
         }
     })?;
     for book_id in &existing {
-        chapters::take_over(db, book_id)?;
+        // The run looks again before it carries an order out.
+        if let Err(error) = chapters::take_over(db, book_id) {
+            log::warn!("shelf auto status: chapters of {book_id} not taken over: {error}");
+        }
     }
     Ok(existing)
 }
@@ -947,8 +950,10 @@ pub fn retry_shelf_auto_status(
         followed
     })?;
     for book_id in &book_ids {
-        if chapters::try_again(&db, book_id)? && !followed.contains(book_id) {
-            push(&app, book_id.clone());
+        match chapters::try_again(&db, book_id) {
+            Ok(true) if !followed.contains(book_id) => push(&app, book_id.clone()),
+            Ok(_) => {}
+            Err(error) => log::warn!("shelf auto status: chapters of {book_id}: {error}"),
         }
     }
     for book_id in followed {
@@ -1361,10 +1366,12 @@ async fn run_book<R: Runtime>(app: &AppHandle<R>, book_id: &str) -> AppResult<Ra
         }
     }
 
-    // Chapters asked for and nothing else: such a book is not in the ledger,
-    // and gets none of what the switches give a followed one.
-    if entry.is_none() && chapters::noted(&db, book_id)? {
-        return Ok(Ran::Finished);
+    match chapters::run(app, &db, &secrets, book_id).await? {
+        Some(Ran::NotReady) => return Ok(Ran::NotReady),
+        // Chapters asked for and nothing else: such a book is not in the
+        // ledger, and gets none of what the switches give a followed one.
+        Some(Ran::Finished) if entry.is_none() => return Ok(Ran::Finished),
+        _ => {}
     }
     let entry = reopen_gaps(&db, book_id, entry.unwrap_or_default())?;
     reopen_relations(&db, book_id)?;

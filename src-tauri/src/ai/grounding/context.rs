@@ -581,6 +581,12 @@ pub(crate) fn running_book() -> Option<String> {
     RUNNING_BOOK.lock().ok().and_then(|book| book.clone())
 }
 
+/// Holds the run slot, as another book's run would, until it is dropped.
+#[cfg(test)]
+pub(crate) fn hold_run_for_test() -> impl Drop {
+    RunGuard::claim("another book").expect("the slot is free")
+}
+
 /// Serializes tests that exercise `ensure_context_lines` across modules
 /// (`context`, `paid`, `shelf_auto_status`), because `RUNNING_BOOK` is a
 /// single process-wide slot that backs off when already held.
@@ -1050,7 +1056,6 @@ pub async fn ensure_context_lines<R: Runtime>(
 }
 
 /// `ensure_context_lines` for one section of the book.
-#[cfg_attr(not(test), expect(dead_code, reason = "for the run over chosen chapters, next"))]
 pub async fn ensure_section_context_lines<R: Runtime>(
     app: &AppHandle<R>,
     db: &Db,

@@ -6,7 +6,7 @@ use crate::commands::shelf_auto_status::chapters::{self, Chapters, CHAPTERS, OVE
 const BOOK: &str = "flow-book";
 
 struct Shelf {
-    _directory: TempDir,
+    directory: TempDir,
     db: Db,
     app: TestApp,
     fake: Arc<Fake>,
@@ -24,7 +24,7 @@ async fn shelf() -> Shelf {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     crate::commands::auto_analysis::set_enabled_inner(&db, RELATIONS_JOB, false).unwrap();
-    Shelf { _directory: directory, db, app, fake }
+    Shelf { directory, db, app, fake }
 }
 
 impl Shelf {
@@ -42,6 +42,16 @@ impl Shelf {
 
     fn asked(&self) -> Vec<i64> {
         self.noted().asked.into_iter().collect()
+    }
+
+    fn ready(&self) -> Vec<i64> {
+        self.noted().ready.into_iter().collect()
+    }
+
+    fn wait_is_over(&self) {
+        self.change(|chapters| {
+            chapters.order.retry.values_mut().for_each(|retry| retry.at = 0);
+        });
     }
 
     fn change(&self, change: impl FnOnce(&mut Chapters)) {
@@ -142,7 +152,8 @@ async fn nothing_is_noted_for_a_deleted_book_or_without_a_model() {
         chapters.text = "older".to_string();
         chapters.ready.insert(1);
     });
-    assert!(shelf.ask(&[1]));
+    assert_eq!(shelf.run().await, 0);
+    assert!(shelf.asked().is_empty() && shelf.ask(&[1]));
     assert_eq!((shelf.asked(), shelf.noted().ready.len()), (vec![1], 0));
     {
         let mut conn = shelf.db.conn.lock().unwrap();
@@ -237,4 +248,231 @@ fn chapters_stay_on_this_device_and_older_forms_of_them_load() {
     assert!(!crate::sync::events::is_syncable_setting(false, &chapters::key("book")));
     let read: Chapters = serde_json::from_str(r#"{"text":"t","ready":[1]}"#).unwrap();
     assert!(read.ready.contains(&1) && !read.unfinished());
+}
+
+#[tokio::test]
+async fn some_chapters_then_the_whole_book_pays_for_each_part_once() {
+    let _turn = context::lock_context_run_for_test().await;
+    let whole = shelf().await;
+    whole.whole_book();
+    let at_once = whole.run().await;
+
+    let shelf = shelf().await;
+    assert!(shelf.ask(&[1, 2]));
+    let some = shelf.run().await;
+    assert_eq!(shelf.ready(), [1, 2]);
+    assert!(!shelf.noted().unfinished());
+    for (what, sql) in [
+        ("word notes", "SELECT COUNT(*) FROM pregloss_cache WHERE section_index NOT IN (1, 2)"),
+        ("translations", "SELECT COUNT(*) FROM sentence_gloss_cache WHERE section_index NOT IN (1, 2)"),
+        ("locators", "SELECT COUNT(*) FROM book_chunks WHERE context_line IS NOT NULL AND section_index NOT IN (1, 2)"),
+        ("summaries", "SELECT COUNT(*) FROM book_summaries WHERE scope = 'section' AND section_index NOT IN (1, 2)"),
+        ("people", "SELECT COUNT(*) FROM ai_result_cache WHERE kind = 'person_aliases'"),
+    ] {
+        assert_eq!(shelf.count(sql), 0, "{what} of chapters nobody asked for");
+    }
+    assert_eq!(
+        shelf.count("SELECT COUNT(*) FROM book_summaries WHERE scope = 'section'"),
+        2
+    );
+    assert!(summarize::load_book_overview(&shelf.db, BOOK).unwrap().is_some());
+    // Nothing of it stands for the whole book.
+    assert!(read_ledger(&shelf.db.reader()).is_empty());
+
+    // The order's own overview is the one request that comes on top.
+    shelf.whole_book();
+    let rest = shelf.run().await;
+    assert_eq!(some + rest, at_once + 1);
+    for item in &statuses(&shelf.db)[0].items {
+        let left_out = item.job == DIFFICULTY;
+        assert!(left_out || item.state == AutoState::Done, "{item:?}");
+    }
+    assert!(read_ledger(&shelf.db.reader())[BOOK].has_done(aliases::JOB_ID));
+    assert!(!shelf.ask(&[0]), "part of the whole book");
+}
+
+#[tokio::test]
+async fn overlapping_orders_pay_once_and_a_ready_chapter_is_passed_over() {
+    let _turn = context::lock_context_run_for_test().await;
+    let shelf = shelf().await;
+    assert!(shelf.ask(&[0]));
+    let one = shelf.run().await;
+    assert!(shelf.ask(&[0, 1]));
+    assert_eq!(shelf.noted().asked.into_iter().collect::<Vec<_>>(), [1]);
+    assert_eq!(shelf.run().await, one);
+    assert!(!shelf.ask(&[0, 1]));
+    assert!(!shelf.ask(&[9]), "not in the book");
+    // Asked for before the first order has run: one order, one overview.
+    assert!(shelf.ask(&[2]) && shelf.ask(&[2, 3]));
+    assert_eq!(shelf.run().await, 2 * one - 1);
+    assert_eq!(shelf.run().await, 0);
+}
+
+#[tokio::test]
+async fn a_failed_chapter_is_not_ready_and_is_given_up_on_by_the_ledgers_rules() {
+    let _turn = context::lock_context_run_for_test().await;
+    let shelf = shelf().await;
+    // Words the reading aids cannot read: tried again, then skipped.
+    shelf.fake.mode.store(BABBLE, Ordering::SeqCst);
+    shelf.ask(&[0]);
+    for _ in RETRY_WAITS_MS {
+        shelf.run().await;
+        assert!(shelf.noted().order.retry.contains_key(CHAPTERS));
+        assert_eq!(shelf.run().await, 0, "not due yet");
+        assert!(next_try(&shelf.db, BOOK, crate::time::now_ms()).is_some());
+        shelf.wait_is_over();
+    }
+    shelf.run().await;
+    assert!(shelf.noted().order.partial.contains_key(CHAPTERS));
+    assert!(shelf.ready().is_empty());
+    assert!(next_try(&shelf.db, BOOK, crate::time::now_ms()).is_none());
+
+    // 「重试」 asks for what is missing alone.
+    shelf.fake.mode.store(ANSWER, Ordering::SeqCst);
+    assert!(chapters::try_again(&shelf.db, BOOK).unwrap());
+    assert!(shelf.run().await > 0);
+    assert_eq!(shelf.ready(), [0]);
+    assert!(!chapters::try_again(&shelf.db, BOOK).unwrap());
+}
+
+#[tokio::test]
+async fn a_refused_chapter_does_not_keep_the_others_from_being_ready() {
+    let _turn = context::lock_context_run_for_test().await;
+    let shelf = shelf().await;
+    shelf.fake.mode.store(REFUSE_CHAPTER_TWO, Ordering::SeqCst);
+    shelf.ask(&[0, 1, 2]);
+    shelf.run().await;
+    assert_eq!(shelf.ready(), [0, 2]);
+    assert!(!shelf.noted().unfinished());
+    shelf.fake.mode.store(ANSWER, Ordering::SeqCst);
+    assert!(shelf.ask(&[0, 1, 2]), "the one that is missing");
+    shelf.run().await;
+    assert_eq!(shelf.ready(), [0, 1, 2]);
+}
+
+#[tokio::test]
+async fn a_key_gone_half_way_stops_the_order_and_it_goes_on_from_there() {
+    let _turn = context::lock_context_run_for_test().await;
+    let shelf = shelf().await;
+    shelf.fake.mode.store(KEY_GONE_AT_CHAPTER_TWO, Ordering::SeqCst);
+    shelf.ask(&[0, 1, 2]);
+    shelf.run().await;
+    assert_eq!(shelf.ready(), [0]);
+    assert!(shelf.noted().order.failed.contains_key(CHAPTERS));
+    assert!(chapters::unfinished(&shelf.db).unwrap().is_empty(), "waits for the reader");
+
+    shelf.sql(
+        "UPDATE ai_credentials SET state = 'active', cooldown_until = NULL;
+         UPDATE ai_profiles SET state = 'active', cooldown_until = NULL;",
+    );
+    shelf.fake.mode.store(ANSWER, Ordering::SeqCst);
+    assert!(chapters::try_again(&shelf.db, BOOK).unwrap());
+    // As at a launch: what is on file says which book and which chapters.
+    assert_eq!(chapters::unfinished(&shelf.db).unwrap(), [BOOK]);
+    shelf.run().await;
+    assert_eq!(shelf.ready(), [0, 1, 2]);
+    assert!(chapters::unfinished(&shelf.db).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_followed_book_gets_both_its_chapters_and_what_the_switches_give_it() {
+    let _turn = context::lock_context_run_for_test().await;
+    let followed = shelf().await;
+    follow(&followed.db, BOOK, Entry::default());
+    let alone = followed.run().await;
+    let both = shelf().await;
+    follow(&both.db, BOOK, Entry::default());
+    assert!(both.ask(&[1]));
+    // The summary of the chapter and the overview are all that is added.
+    assert_eq!(both.run().await, alone + 2);
+    assert_eq!(both.ready(), [1]);
+    for job in ALL_JOBS.into_iter().filter(|job| *job != weave::JOB_ID) {
+        assert!(read_ledger(&both.db.reader())[BOOK].has_done(job), "{job}");
+    }
+    assert_eq!(both.run().await, 0);
+}
+
+/// Runs the book, and does `change` once its first chapter is ready.
+async fn change_during_run(shelf: &Shelf, change: impl Fn()) {
+    let meanwhile = async {
+        while shelf.noted().ready.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        change();
+    };
+    tokio::join!(shelf.run(), meanwhile);
+}
+
+#[tokio::test]
+async fn an_order_made_during_a_run_is_not_ended_by_it_and_the_whole_book_takes_it_over() {
+    let _turn = context::lock_context_run_for_test().await;
+    let added = shelf().await;
+    added.ask(&[0, 1]);
+    change_during_run(&added, || assert!(added.ask(&[3]))).await;
+    added.run().await;
+    assert_eq!(added.ready(), [0, 1, 3]);
+    assert!(!added.noted().unfinished());
+
+    let taken = shelf().await;
+    taken.ask(&[0, 1, 2, 3]);
+    change_during_run(&taken, || taken.whole_book()).await;
+    assert!(taken.asked().is_empty() && taken.ready().len() < 4);
+
+    // 「重试」 during a pass that then fails: the failure is not the new order's.
+    let again = shelf().await;
+    again.ask(&[0]);
+    let ours = again.noted();
+    assert!(chapters::try_again(&again.db, BOOK).unwrap());
+    let refused = || pass(false, "auth");
+    chapters::end_pass(&again.db, BOOK, &ours, CHAPTERS, |_| refused()).unwrap();
+    assert_eq!(again.noted().order, Entry::default());
+}
+
+#[tokio::test]
+async fn a_book_deleted_or_given_another_text_during_a_run_is_left_alone() {
+    let _turn = context::lock_context_run_for_test().await;
+    let replaced = shelf().await;
+    replaced.ask(&[0, 1, 2]);
+    change_during_run(&replaced, || {
+        write_book(replaced.directory.path(), 5);
+        replaced.sql("UPDATE book_index_state SET source_sha256 = 'another'")
+    })
+    .await;
+    assert!(replaced.asked().is_empty() && replaced.ready().len() < 3);
+
+    let deleted = shelf().await;
+    deleted.ask(&[0, 1, 2]);
+    let delete = || {
+        let mut conn = deleted.db.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        crate::sync::merge::cascade_delete(&tx, "book", BOOK, 1).unwrap();
+        tx.commit().unwrap();
+    };
+    change_during_run(&deleted, delete).await;
+    for table in ["ai_result_cache", "book_summaries", "book_chunks"] {
+        assert_eq!(deleted.count(&format!("SELECT COUNT(*) FROM {table}")), 0, "{table}");
+    }
+    assert!(chapters::read(&deleted.db.reader(), BOOK).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_refusal_does_not_end_the_order_for_chapters_that_deserve_another_try() {
+    let _turn = context::lock_context_run_for_test().await;
+    let mended = shelf().await;
+    mended.fake.mode.store(BABBLE_THEN_REFUSE, Ordering::SeqCst);
+    mended.ask(&[0, 1]);
+    mended.run().await;
+    assert!(mended.noted().order.retry.contains_key(CHAPTERS));
+
+    // Refused, and then the locators' slot is taken: the rest is still done.
+    let waits = shelf().await;
+    waits.fake.mode.store(REFUSE_CHAPTER_TWO, Ordering::SeqCst);
+    waits.ask(&[1, 2]);
+    let slot = context::hold_run_for_test();
+    let free = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        drop(slot);
+    };
+    tokio::join!(waits.run(), free);
+    assert_eq!(waits.ready(), [2]);
 }
