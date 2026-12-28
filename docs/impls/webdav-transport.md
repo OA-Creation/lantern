@@ -119,8 +119,13 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
 
 ## Wiring conventions (for packages 2, 10 and 12)
 
-- Turning sync off, switching account or folder, resetting the library: stop the runner,
-  then delete the record file, then touch `data_dir`.
+- Turning sync off, switching account or folder: stop the runner, then delete the record
+  file, then touch `data_dir`.
+- 重置全部数据: mark sync off, then abort the runner, a pass under way included
+  (`remote_sync::stop_for_reset`). `start` checks that sync is still on under the lock that
+  holds the handle, so a transfer starting meanwhile is not kept. The next launch deletes
+  the record file and `cloud-sync` with the rest of the local data (`reset.rs`); the drive
+  keeps its copy, since a file missing here is never deleted there.
 - `own_conflict` and permanent failures must be visible, with "use this device's copy"
   (`take_over_own_files`) and "try again" (`retry_failed`); otherwise sync stops silently.
 - Deleting a book: the engine removes the local files and queues them with
