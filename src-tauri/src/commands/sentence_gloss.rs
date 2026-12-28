@@ -592,6 +592,9 @@ pub async fn sentence_gloss_section<R: Runtime>(
         from_char,
         to_char,
     );
+    if count_answers(&db, &book_id, section_index, &chunks)?.0 > 0 {
+        crate::sync::ai_notes::lookup::look_first(&app, &db, &book_id).await;
+    }
     let calls = CallFailures::default();
     fill_chunks(
         &app,

@@ -1726,6 +1726,12 @@ async fn run_reading_aids<R: Runtime>(
             return Ok(());
         }
     };
+    for job in jobs.iter().filter(|job| [pregloss::JOB_ID, sentence_gloss::JOB_ID].contains(*job)) {
+        if in_all(&aid_gaps(db, book_id, job, &aid_chunks(job, &sections))?).0 > 0 {
+            crate::sync::ai_notes::lookup::look_first(app, db, book_id).await;
+            break;
+        }
+    }
     if check_gaps {
         let mut whole = Vec::new();
         for job in jobs.iter().filter(|job| entry.has_done(job)) {

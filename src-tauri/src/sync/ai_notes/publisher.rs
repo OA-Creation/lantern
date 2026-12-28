@@ -111,7 +111,7 @@ pub fn run(stop: &AtomicBool, db: &Db, engine: &ReplayEngine) {
 }
 
 fn take_in(db: &Db, engine: &ReplayEngine, own: Uuid, stop: &dyn Fn() -> bool) {
-    if let Err(error) = files::read_in(&engine.shared_dir, db, own, stop) {
+    if let Err(error) = files::read_in(&engine.shared_dir, db, own, None, stop) {
         log::warn!("sync: could not read the notes of other devices: {error}");
     }
     remove_deleted(db, engine, stop);

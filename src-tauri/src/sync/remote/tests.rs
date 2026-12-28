@@ -18,6 +18,7 @@ use super::relay;
 use super::transfer::{AlsoOwned, RelayConfig, RelayRole, Transfer, TransferConfig};
 use super::webdav::{RetryPolicy, UploadMode, WebDavConfig, WebDavStore};
 use crate::db::Db;
+use crate::sync::ai_notes::lookup::look as ai_notes_look;
 use crate::sync::events::{BookImportPayload, EventBody};
 use crate::sync::log::{EventLog, MAX_LOG_FILE_BYTES};
 use crate::sync::replay::ReplayEngine;
@@ -2362,4 +2363,48 @@ async fn an_import_whose_importer_is_unknown_is_left_alone() {
     let report = mac.transfer.run_pass().await.unwrap();
     assert!(server.file(&remote(&here)).is_none(), "{report:?}");
     assert!(mac.read(&there).is_none(), "{report:?}");
+}
+
+/// Before the AI is asked, a pass brings what another device put on the drive
+/// since the last one; one that fails costs no time and is tried again.
+#[tokio::test]
+async fn the_lookup_before_the_ai_brings_notes_from_the_drive() {
+    let server = DavServer::start().await;
+    let device = Device::new(&server, A, true);
+    let folder = device.data.clone();
+    fs::create_dir_all(folder.join("ai-notes")).unwrap();
+    let library = TempDir::new().unwrap();
+    let db = Db::init(library.path()).unwrap();
+    let book = "INSERT INTO books (id, title, author, file_path, source_format, status, progress, created_at, updated_at)
+                VALUES ('drive', 'T', 'A', 'x', 'epub', 'reading', 0, 1, 1)";
+    db.conn.lock().unwrap().execute(book, []).unwrap();
+    let log = EventLog::open(&device.data.join(device.log_rel()), A, false).unwrap();
+    let engine = Arc::new(ReplayEngine::new(device.data.clone(), A.to_string(), Arc::new(log)));
+    let handle = runner::spawn(
+        &tokio::runtime::Handle::current(),
+        device.transfer,
+        RunnerConfig { foreground_poll: Duration::from_secs(3600), ..RunnerConfig::default() },
+        None,
+    );
+    handle.clone_sender().sync_now_wait().await.unwrap();
+    let row = format!(r#"{{"section":0,"hash":"{}","start":null,"at":1,"items":[]}}"#, "ab".repeat(32));
+    let json = format!(r#"{{"v":1,"rev":1,"words":{{"prompt":1,"rows":[{row}]}}}}"#);
+    server.put_file(&remote(&format!("ai-notes/drive.{B}.json.gz")), &crate::sync::ai_notes::pack(json.as_bytes()).unwrap());
+
+    let rows = || db.reader().query_row("SELECT COUNT(*) FROM pregloss_cache", [], |row| row.get::<_, i64>(0)).unwrap();
+    server.set_offline(true);
+    let start = std::time::Instant::now();
+    ai_notes_look(engine.clone(), Some(handle.clone_sender()), &db, "drive", || true).await;
+    assert!(start.elapsed() < Duration::from_secs(4) && rows() == 0, "{:?}", start.elapsed());
+    // Until the backoff is over the drive is left alone, but not the folder.
+    let tried = handle.status().passes_started;
+    let local = format!("ai-notes/drive.{}.json.gz", "cccccccc-0000-4000-8000-00000000000c");
+    let other = json.replace("abab", "cdcd");
+    fs::write(folder.join(&local), crate::sync::ai_notes::pack(other.as_bytes()).unwrap()).unwrap();
+    ai_notes_look(engine.clone(), Some(handle.clone_sender()), &db, "drive", || true).await;
+    assert_eq!((rows(), handle.status().passes_started), (1, tried));
+    server.set_offline(false);
+    handle.clone_sender().sync_now_wait().await.unwrap();
+    ai_notes_look(engine, Some(handle.clone_sender()), &db, "drive", || true).await;
+    assert_eq!(rows(), 2);
 }
