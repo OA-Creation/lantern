@@ -241,7 +241,7 @@ export default function BookList({ books, hasMore, loadMore, loadingMore, active
             <ShelfAutoStatusLine
               view={autoLine}
               title={book.title}
-              onRetry={() => autoStatus.retry(book.id)}
+              actions={autoStatus.actions}
               className="absolute right-4 top-4 max-w-36 justify-end"
             />
           )}

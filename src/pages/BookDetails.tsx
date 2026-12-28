@@ -229,7 +229,7 @@ export default function BookDetails() {
       showNotice(wholeBookMissingFileNotice(t, i18n.language));
       return;
     }
-    const outcome = autoStatus.prepareWholeBook(book.id);
+    const outcome = autoStatus.actions.prepareWholeBook(book.id);
     if (outcome === "no_background_model") {
       showNotice(wholeBookNoModelNotice(t, i18n.language));
     }
@@ -637,7 +637,7 @@ export default function BookDetails() {
                 <ShelfAutoStatusLine
                   view={wholeBookView}
                   title={book.title}
-                  onRetry={() => autoStatus.retry(book.id)}
+                  actions={autoStatus.actions}
                   className="mt-2"
                 />
               )}

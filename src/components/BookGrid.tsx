@@ -64,7 +64,7 @@ function CoverImage({ src, alt, title }: { src: string | null; alt: string; titl
 
 const BookCard = memo(function BookCard({
   book, index, staggerEntrance, entranceSize, sortable, located, columns,
-  titleClass, authorClass, autoLine, coverage, onOpen, onContextMenu, onLongPress, onRetry,
+  titleClass, authorClass, autoLine, coverage, onOpen, onContextMenu, onLongPress, actions,
 }: BookCardMemoProps) {
   const { t } = useTranslation();
   // A virtualized card can mount again during the same shelf visit.
@@ -157,7 +157,7 @@ const BookCard = memo(function BookCard({
           view={autoLine}
           title={book.title}
           compact={columns === 3}
-          onRetry={() => onRetry(book.id)}
+          actions={actions}
           className="mt-1"
         />
       )}
@@ -253,7 +253,7 @@ export default function BookGrid({ books, total, hasMore, loadMore, loadingMore,
       showNotice(wholeBookMissingFileNotice(t, i18n.language));
       return;
     }
-    const outcome = autoStatus.prepareWholeBook(book.id);
+    const outcome = autoStatus.actions.prepareWholeBook(book.id);
     if (outcome === "no_background_model") {
       showNotice(wholeBookNoModelNotice(t, i18n.language));
     }
@@ -360,7 +360,7 @@ export default function BookGrid({ books, total, hasMore, loadMore, loadingMore,
             onOpen={clickBook}
             onContextMenu={handleContextMenu}
             onLongPress={handleLongPress}
-            onRetry={autoStatus.retry}
+            actions={autoStatus.actions}
           />;
         }}
       </ShelfWindow>

@@ -184,11 +184,11 @@ test("UI entrypoints wire whole-book preparation without confirmation popups and
 
   const grid = readFileSync(path.join(root, "src/components/BookGrid.tsx"), "utf8");
   assert.match(grid, /book\.available === false/);
-  assert.match(grid, /autoStatus\.prepareWholeBook\(book\.id\)/);
+  assert.match(grid, /autoStatus\.actions\.prepareWholeBook\(book\.id\)/);
 
   const details = readFileSync(path.join(root, "src/pages/BookDetails.tsx"), "utf8");
   assert.match(details, /book\.available === false/);
-  assert.match(details, /autoStatus\.prepareWholeBook\(book\.id\)/);
+  assert.match(details, /autoStatus\.actions\.prepareWholeBook\(book\.id\)/);
 
   const settings = readFileSync(path.join(root, "src/components/settings/AutoAnalysisSettings.tsx"), "utf8");
   assert.match(settings, /grouped=\{!showIndividual\}/);
