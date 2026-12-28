@@ -31,7 +31,7 @@ async function loadBundledModule<T>(entryPoint: string): Promise<T> {
             const noop = () => null;
             export default noop;
             export const useTranslation = () => ({ t: (k) => k });
-            export const arch = () => "aarch64";
+            export const arch = () => "aarch64"; export const version = () => "26.1";
             export const platform = () => "macos";
             export const invoke = async () => null;
             export const emit = async () => {};

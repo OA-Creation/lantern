@@ -19,7 +19,7 @@
  * which fails closed.
  */
 
-import { arch as osArch, platform as osPlatform } from "@tauri-apps/plugin-os";
+import { arch as osArch, platform as osPlatform, version as osVersion } from "@tauri-apps/plugin-os";
 
 export type PlatformId = "macos" | "windows" | "linux" | "ios" | "android" | "unknown";
 
@@ -145,6 +145,11 @@ export interface PlatformCapabilities {
    * launch, and iOS has no way for an app to start itself again.
    */
   readonly hasAppRelaunch: boolean;
+  /**
+   * Opening a link hands it to `ShellExecuteEx`, whose URL limit is about
+   * 2,000 characters (Windows). Longer text has to travel another way.
+   */
+  readonly needsShortLinks: boolean;
   /** A file can be revealed in a file manager (Finder, Explorer). */
   readonly hasFileReveal: boolean;
   /** Font files can be imported through a native picker. */
@@ -259,6 +264,7 @@ const ABSENT: Capability = {
   hasInAppInstall: false,
   hasSystemBackGesture: false,
   hasAppRelaunch: false,
+  needsShortLinks: false,
   hasFileReveal: false,
   hasFontImport: false,
   hasReaderBackgroundImport: false,
@@ -299,7 +305,7 @@ const BY_PLATFORM: Record<PlatformId, Capability> = {
   macos: { ...DESKTOP, hasTitleBarInset: true, syncMethod: "icloud", syncChannels: ["icloud", "webdav"], hasKeychainSync: true },
   // iCloud sync is macOS ↔ iOS only (D-007). Windows syncs through a WebDAV
   // cloud drive (坚果云 or any WebDAV server; docs/impls/webdav-settings.md).
-  windows: { ...DESKTOP, handlesMinimizeShortcut: true, hasSettingsQuit: true, syncMethod: "webdav", syncChannels: ["webdav"] },
+  windows: { ...DESKTOP, handlesMinimizeShortcut: true, hasSettingsQuit: true, needsShortLinks: true, syncMethod: "webdav", syncChannels: ["webdav"] },
   // Not a shipping target — `bundle.targets` is dmg/app/nsis. Reachable only
   // from a development run, and treated as a desktop for that purpose.
   linux: { ...DESKTOP, handlesMinimizeShortcut: true, needsEditHistoryShortcuts: true },
@@ -427,5 +433,15 @@ export function platformLabel(): string {
     return `${os} · ${osArch()}`;
   } catch {
     return os;
+  }
+}
+
+/** "macOS 26.1 · aarch64": what a feedback report says about the device. */
+export function platformVersionLabel(): string {
+  const label = platformLabel();
+  try {
+    return label.replace(" · ", ` ${osVersion()} · `);
+  } catch {
+    return label;
   }
 }
