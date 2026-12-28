@@ -109,10 +109,8 @@ pub enum Run {
     Fill,
     /// One chapter, if it is missing. The overview is left as it is, and
     /// marked as behind.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the run over chosen chapters, next"))]
     Chapter(i64),
     /// The overview alone, if it is behind the chapters there are.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the run over chosen chapters, next"))]
     Overview,
     /// The whole book, again if it is all there.
     Rewrite { overwrite_edited: bool },

@@ -491,6 +491,9 @@ mod flow {
     /// Answers the chapters, refuses the overview.
     const REFUSE_OVERVIEW: u8 = 5;
 
+    /// Cannot be read on the first chapter, and refuses the second.
+    const BABBLE_THEN_REFUSE: u8 = 10;
+
     #[derive(Default)]
     struct Fake {
         mode: AtomicU8,
@@ -537,7 +540,7 @@ mod flow {
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     }
                     let overview = request.contains("coherent book overview");
-                    let response = if (mode == REFUSE_CHAPTER_TWO && chapter_two)
+                    let response = if ([REFUSE_CHAPTER_TWO, BABBLE_THEN_REFUSE].contains(&mode) && chapter_two)
                         || (mode == NO_TIES_REFUSE_ONE && chapter_one)
                         || (mode == REFUSE_OVERVIEW && overview)
                     {
@@ -554,7 +557,7 @@ mod flow {
                         )
                     } else {
                         let reply = match mode {
-                            BABBLE => "Mr. Bennet at Longbourn",
+                            BABBLE | BABBLE_THEN_REFUSE => "Mr. Bennet at Longbourn",
                             NO_TIES | NO_TIES_SLOWLY | NO_TIES_REFUSE_ONE => "NONE",
                             TITLE => r#"{"pieces":[{"n":1,"kind":"name"},{"n":2,"kind":"praise"}],"sure":true,"answers":[{"n":1,"apart":false}]}"#,
                             _ => "{\"items\":[]}",

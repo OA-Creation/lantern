@@ -10,9 +10,10 @@
 //! rest; and an older version, which knows nothing of chapters, would read a
 //! ledger entry as a book to be prepared as a whole.
 //!
-//! What was paid for is not asked for again: each part looks at its own cache.
+//! The search vectors are left to the index manager and to opening the book:
+//! bringing them up to date sends off whatever of the whole book lacks one.
 //!
-//! So far an order is only taken down; nothing carries it out yet.
+//! What was paid for is not asked for again: each part looks at its own cache.
 
 use std::collections::BTreeSet;
 
@@ -43,9 +44,17 @@ pub(super) struct Chapters {
     /// How that order stands: tries, waits and stops go by the ledger's rules.
     #[serde(default)]
     pub(super) order: Entry,
+    /// Another for every order, so that a pass knows its own when it ends.
+    #[serde(default)]
+    id: String,
 }
 
 impl Chapters {
+    fn new_order(&mut self) {
+        self.order = Entry::default();
+        self.id = uuid::Uuid::new_v4().to_string();
+    }
+
     /// Still to be gone on with by itself.
     pub(super) fn unfinished(&self) -> bool {
         !self.asked.is_empty()
@@ -149,7 +158,7 @@ pub(super) fn ask(db: &Db, book_id: &str, sections: &[i64]) -> AppResult<bool> {
         chapters.asked.clear();
     }
     chapters.asked.extend(wanted);
-    chapters.order = Entry::default();
+    chapters.new_order();
     write(&conn, book_id, &chapters)?;
     Ok(true)
 }
@@ -164,7 +173,14 @@ pub fn prepare_book_chapters(
     db: State<'_, Db>,
 ) -> AppResult<bool> {
     crate::sync::validation::validate_entity_id(&book_id)?;
-    let asked = ask(&db, &book_id, &sections)?;
+    let asked = match ask(&db, &book_id, &sections) {
+        // Not indexed yet, or by a run that could not read the file's hash.
+        Err(error) if error.to_string().contains("AI_INDEX_NOT_READY") => {
+            index::ensure_index(&db, &book_id)?;
+            ask(&db, &book_id, &sections)?
+        }
+        asked => asked?,
+    };
     if asked {
         push(&app, book_id);
     }
@@ -176,7 +192,7 @@ pub fn prepare_book_chapters(
 pub(super) fn take_over(db: &Db, book_id: &str) -> AppResult<()> {
     update(db, book_id, |chapters| {
         chapters.asked.clear();
-        chapters.order = Entry::default();
+        chapters.new_order();
     })?;
     Ok(())
 }
@@ -189,7 +205,7 @@ pub(super) fn try_again(db: &Db, book_id: &str) -> AppResult<bool> {
         if chapters.asked.is_empty() || whole {
             return false;
         }
-        chapters.order = Entry::default();
+        chapters.new_order();
         true
     })?;
     Ok(again.unwrap_or(false))
@@ -232,7 +248,349 @@ pub(super) fn cannot_be_read(db: &Db, book_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Whether the book has chapters noted, so that a run of it is for them.
-pub(super) fn noted(db: &Db, book_id: &str) -> AppResult<bool> {
-    Ok(read(&db.reader(), book_id)?.is_some())
+/// Go on with the book's order. `None` when it never had one. The index must
+/// be ready.
+pub(super) async fn run<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+) -> AppResult<Option<Ran>> {
+    let Some(chapters) = read(&db.reader(), book_id)? else {
+        return Ok(None);
+    };
+    if chapters.asked.is_empty() {
+        return Ok(Some(Ran::Finished));
+    }
+    // The whole book was asked for, and the app closed before it took over.
+    let whole_book = read_ledger(&db.reader())
+        .get(book_id)
+        .is_some_and(|entry| entry.whole_book);
+    if whole_book {
+        take_over(db, book_id)?;
+        return Ok(Some(Ran::Finished));
+    }
+    match indexed_text(&db.reader(), book_id)? {
+        Some(text) if text == chapters.text => {}
+        // Nobody asked to pay for another text.
+        Some(_) => {
+            take_over(db, book_id)?;
+            return Ok(Some(Ran::Finished));
+        }
+        None => return Ok(Some(Ran::NotReady)),
+    }
+    if chapters.order.is_due(CHAPTERS, crate::time::now_ms()) {
+        if let Ran::NotReady = run_chapters(app, db, secrets, book_id, &chapters).await? {
+            return Ok(Some(Ran::NotReady));
+        }
+    }
+    let due = standing(&db.reader(), book_id, &chapters)?.is_some_and(|now| {
+        now.order.has_done(CHAPTERS) && now.order.is_due(OVERVIEW, crate::time::now_ms())
+    });
+    if !due {
+        // The text was replaced meanwhile: the next turn takes the order back.
+        let replaced = read(&db.reader(), book_id)?
+            .is_some_and(|now| now.id == chapters.id && !now.asked.is_empty())
+            && standing(&db.reader(), book_id, &chapters)?.is_none();
+        return Ok(Some(if replaced { Ran::NotReady } else { Ran::Finished }));
+    }
+    let run = summarize::Run::Overview;
+    let error = summaries(app, db, secrets, book_id, run)
+        .await
+        .unwrap_or_else(Some);
+    let pass = Pass {
+        missing: error.is_some(),
+        wrote: false,
+        error,
+    };
+    end_pass(db, book_id, &chapters, OVERVIEW, |_| pass)?;
+    emit(app, book_id);
+    Ok(Some(Ran::Finished))
+}
+
+/// The order as it is now, unless `ours` was replaced or taken back, or the
+/// book has another text: nobody asked to pay for that one.
+fn standing(conn: &Connection, book_id: &str, ours: &Chapters) -> AppResult<Option<Chapters>> {
+    let now = read(conn, book_id)?.filter(|now| now.id == ours.id && !now.asked.is_empty());
+    Ok(match now {
+        Some(now) if indexed_text(conn, book_id)?.as_ref() == Some(&now.text) => Some(now),
+        _ => None,
+    })
+}
+
+/// Write down what a pass came to, if its order still stands.
+pub(super) fn end_pass(
+    db: &Db,
+    book_id: &str,
+    ours: &Chapters,
+    job: &str,
+    pass: impl FnOnce(&Chapters) -> Pass,
+) -> AppResult<()> {
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|error| AppError::Other(error.to_string()))?;
+    if let Some(mut now) = standing(&conn, book_id, ours)? {
+        let pass = pass(&now);
+        settle(&mut now.order, job, &pass, crate::time::now_ms());
+        write(&conn, book_id, &now)?;
+    }
+    Ok(())
+}
+
+async fn summaries<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    run: summarize::Run,
+) -> AppResult<Option<AppError>> {
+    let request_id = format!("chapter-summary-{book_id}");
+    summarize::generate_book_summaries(app, db, secrets, book_id, &request_id, run).await
+}
+
+/// What a chapter, or a pass over the order, came to so far.
+#[derive(Default)]
+struct Tally {
+    missing: bool,
+    /// Another try may mend some of what is missing.
+    again: bool,
+    wrote: bool,
+    error: Option<AppError>,
+}
+
+impl Tally {
+    /// Of several failures, one that another try may mend is the one to keep.
+    fn failed(&mut self, error: Option<AppError>) {
+        self.missing = true;
+        let refused = error.as_ref().is_some_and(|error| remedy(error) == Remedy::Skip);
+        if !refused || !self.again {
+            self.error = error;
+        }
+        self.again |= !refused;
+    }
+
+    fn add(&mut self, chapter: Tally) {
+        self.wrote |= chapter.wrote;
+        if chapter.missing {
+            self.failed(chapter.error);
+        }
+    }
+}
+
+enum End {
+    /// Through all its parts; `Tally::missing` says whether they are whole.
+    Through,
+    /// Every other chapter would end the same way.
+    Halt,
+    /// Not now: another run holds the passage locators' one slot, or the
+    /// order no longer stands.
+    Leave,
+}
+
+/// One pass over the chapters that are not ready, in the book's order.
+async fn run_chapters<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    ours: &Chapters,
+) -> AppResult<Ran> {
+    use crate::ai::grounding::source::{extract_source_text, resolve_readable_source, BookSource};
+
+    let language: Option<String> = db.reader().query_row(
+        "SELECT language FROM books WHERE id = ?1",
+        params![book_id],
+        |row| row.get(0),
+    )?;
+    let jobs: Vec<&str> = READING_JOBS
+        .into_iter()
+        .filter(|job| fits_language(job, language.as_deref()))
+        .collect();
+    let mut tally = Tally::default();
+    let source = resolve_readable_source(db, book_id).and_then(|source| match source {
+        BookSource::Ready(source) => extract_source_text(db, book_id, &source),
+        _ => Err(AppError::Other("AI_INDEX_NOT_READY".to_string())),
+    });
+    let mut broke_off = source.is_err();
+    let sections = source.unwrap_or_else(|error| {
+        tally.failed(Some(error));
+        Vec::new()
+    });
+    let calls = CallFailures::default();
+    let mut tried = BTreeSet::new();
+    let mut failed_in_a_row = 0;
+    let mut looked = false;
+    loop {
+        let next = standing(&db.reader(), book_id, ours)?.and_then(|now| {
+            let mut left = now.asked.difference(&now.ready);
+            left.find(|section| !broke_off && !tried.contains(*section)).copied()
+        });
+        let Some(section) = next else {
+            end_pass(db, book_id, ours, CHAPTERS, |now| Pass {
+                missing: !now.asked.is_subset(&now.ready),
+                wrote: tally.wrote,
+                error: tally.error.take(),
+            })?;
+            emit(app, book_id);
+            return Ok(Ran::Finished);
+        };
+        let text_of = sections.iter().filter(|one| one.section_index == section);
+        let text_of: Vec<SectionText> = text_of.cloned().collect();
+        if !looked && jobs.contains(&pregloss::JOB_ID) {
+            looked = true;
+            crate::sync::ai_notes::lookup::look_first(app, db, book_id).await;
+        }
+        let mut chapter = Tally::default();
+        let end = run_chapter(
+            app, db, secrets, book_id, ours, section, &text_of, &jobs, &calls, !tally.missing,
+            &mut chapter,
+        )
+        .await?;
+        let refused = chapter.error.as_ref().is_some_and(|error| remedy(error) == Remedy::Skip);
+        let whole = !chapter.missing;
+        tally.add(chapter);
+        match end {
+            End::Through if whole => {
+                failed_in_a_row = 0;
+                let conn = db
+                    .conn
+                    .lock()
+                    .map_err(|error| AppError::Other(error.to_string()))?;
+                // Ready is ready, whatever became of the order meanwhile.
+                let same = indexed_text(&conn, book_id)?.as_ref() == Some(&ours.text);
+                let now = read(&conn, book_id)?.filter(|now| same && now.text == ours.text);
+                if let Some(mut now) = now {
+                    now.ready.insert(section);
+                    write(&conn, book_id, &now)?;
+                }
+            }
+            // A refused passage says nothing about the next chapter.
+            End::Through if refused => {}
+            End::Through => {
+                failed_in_a_row += 1;
+                broke_off = failed_in_a_row >= SECTION_FAILURE_BUDGET;
+            }
+            End::Halt => broke_off = true,
+            End::Leave => return Ok(Ran::NotReady),
+        }
+        tried.insert(section);
+        emit(app, book_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_chapter<R: Runtime>(
+    app: &AppHandle<R>,
+    db: &Db,
+    secrets: &Secrets,
+    book_id: &str,
+    ours: &Chapters,
+    section: i64,
+    text: &[SectionText],
+    jobs: &[&str],
+    calls: &CallFailures,
+    nothing_failed: bool,
+    tally: &mut Tally,
+) -> AppResult<End> {
+    let stands = || Ok::<_, AppError>(standing(&db.reader(), book_id, ours)?.is_some());
+    for job in jobs {
+        if !stands()? {
+            return Ok(End::Leave);
+        }
+        let part = aid_chunks(job, text);
+        let gaps = || Ok::<_, AppError>(in_all(&aid_gaps(db, book_id, job, &part)?).0);
+        let before = gaps()?;
+        let Some((_, chunks)) = part.first().filter(|_| before > 0) else {
+            continue;
+        };
+        let hint = if *job == weave::JOB_ID {
+            weave::vocab_hint(&db.reader())?
+        } else {
+            Vec::new()
+        };
+        let settings = answer_settings(db, job);
+        let filled =
+            fill_aid(app, db, secrets, calls, book_id, job, section, chunks, &hint).await;
+        let after = gaps()?;
+        // Filed under settings the reader has changed since: not a gap.
+        if after == 0 || (filled.error.is_none() && answer_settings(db, job) != settings) {
+            tally.wrote = true;
+            continue;
+        }
+        tally.wrote |= after < before;
+        tally.failed(filled.error);
+        if filled.halt {
+            return Ok(End::Halt);
+        }
+    }
+
+    let locators_on =
+        || crate::commands::auto_analysis::is_enabled(&db.reader(), context::JOB_ID);
+    let gaps = || -> AppResult<i64> {
+        Ok(db.reader().query_row(
+            "SELECT COUNT(*) - COUNT(context_line) FROM book_chunks
+             WHERE book_id = ?1 AND section_index = ?2",
+            params![book_id, section],
+            |row| row.get(0),
+        )?)
+    };
+    let before = gaps()?;
+    if before > 0 && locators_on() {
+        while context::running_book().is_some() {
+            // Coming back to the chapter would ask again at once for what
+            // failed: then the wait is here.
+            if nothing_failed && !tally.missing {
+                return Ok(End::Leave);
+            }
+            tokio::time::sleep(NOT_READY_RETRY).await;
+            if !stands()? {
+                return Ok(End::Leave);
+            }
+        }
+        if !stands()? {
+            return Ok(End::Leave);
+        }
+        let outcome =
+            context::ensure_section_context_lines(app, db, secrets, book_id, section).await;
+        let after = gaps()?;
+        tally.wrote |= after < before;
+        let halt = outcome.is_err();
+        let error = outcome.unwrap_or_else(Some);
+        if after > 0 && error.is_some() {
+            tally.failed(error);
+            if halt {
+                return Ok(End::Halt);
+            }
+        } else if after > 0 && locators_on() {
+            // Another run got in first.
+            if nothing_failed && !tally.missing {
+                return Ok(End::Leave);
+            }
+            tally.failed(None);
+            return Ok(End::Halt);
+        }
+    }
+
+    let unwritten = || -> AppResult<bool> {
+        Ok(summarize::missing_sections(&db.reader(), book_id)?.contains(&section))
+    };
+    if !stands()? {
+        return Ok(End::Leave);
+    }
+    if unwritten()? {
+        let answers = || paid::count(&db.reader(), book_id, paid::Kind::Summary);
+        let before = answers()?;
+        let run = summarize::Run::Chapter(section);
+        let outcome = summaries(app, db, secrets, book_id, run).await;
+        tally.wrote |= answers()? > before;
+        let halt = outcome.is_err();
+        if unwritten()? {
+            tally.failed(outcome.unwrap_or_else(Some));
+            if halt {
+                return Ok(End::Halt);
+            }
+        }
+    }
+    Ok(End::Through)
 }
