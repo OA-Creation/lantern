@@ -809,6 +809,8 @@ const BOOK_OWNED_TABLES: &[(&str, &str)] = &[
     ("dictionary_glances", "book_id"),
     ("pregloss_cache", "book_id"),
     ("sentence_gloss_cache", "book_id"),
+    ("ai_notes_own", "book_id"),
+    ("ai_notes_read", "book_id"),
     ("weave_cache", "book_id"),
     ("weave_anchor", "book_id"),
     ("translations", "book_id"),

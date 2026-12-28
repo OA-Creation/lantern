@@ -7,6 +7,10 @@
 //! id>.json.gz`, and nobody else's, and raises `rev` in it each time: the later
 //! of two copies is the one to keep, wherever an old one turns up.
 
+// Nothing calls it until sharing is wired in.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod files;
+
 use std::io::Read;
 
 use rusqlite::{params, Connection};
@@ -28,6 +32,10 @@ pub const MAX_AI_NOTES_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Largest content once unpacked; a file past it counts as broken.
 pub const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Highest `rev` believed, far past any clock: a damaged file cannot name one
+/// that its owner would never get past.
+const MAX_REV: i64 = 1 << 53;
 
 /// What every version of the file carries, whatever else changes.
 #[derive(Deserialize)]
@@ -51,7 +59,8 @@ fn unpack(bytes: &[u8]) -> Option<Vec<u8>> {
 /// How far a copy of a file has got, so that the transfer keeps the later one
 /// of two. `None` for a broken file, which any whole one replaces.
 pub fn revision(bytes: &[u8]) -> Option<i64> {
-    serde_json::from_slice::<Head>(&unpack(bytes)?).ok().map(|head| head.rev)
+    let rev = serde_json::from_slice::<Head>(&unpack(bytes)?).ok()?.rev;
+    (0..=MAX_REV).contains(&rev).then_some(rev)
 }
 
 /// The book and the device a path in the folder names. `None` for anything
@@ -79,16 +88,20 @@ pub fn book_deleted(conn: &Connection, book_id: &str) -> AppResult<bool> {
 }
 
 #[cfg(test)]
-pub(crate) fn pack(json: &str) -> Vec<u8> {
+pub(crate) fn pack(json: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::io::Write;
     let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    out.write_all(json.as_bytes()).unwrap();
-    out.finish().unwrap()
+    out.write_all(json)?;
+    out.finish()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pack(json: &str) -> Vec<u8> {
+        super::pack(json.as_bytes()).unwrap()
+    }
 
     #[test]
     fn a_revision_is_read_from_a_whole_file_only() {

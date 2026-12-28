@@ -212,6 +212,7 @@ The router's pages, generated from `src/App.tsx`:
 | `writer.rs` | `SyncWriter`: the chokepoint every mutating command goes through |
 | `activity.rs` | The app-wide sync status in memory (the `sync-activity` event, `sync_activity` / `sync_now_all` read it); touches neither the sync folder nor the event format. Change it to change what the sync status shows |
 | `ai_notes.rs` | The `ai-notes/` files that carry word notes and sentence translations between devices: names, limits, revision, and the switch (off) |
+| `ai_notes/` | Reads in the files other devices wrote: each file once per change (`ai_notes_read`, migration 109), only for books that are here, every row checked, and never over a row that is already there |
 <!-- /map -->
 
 <!-- map: src-tauri/src/platform (dirs, *.rs) -->

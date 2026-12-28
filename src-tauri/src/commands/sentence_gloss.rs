@@ -48,7 +48,7 @@ pub const FEEDBACK_SENSE: &str = "sentence";
 /// Room for a passage dense with hard words: at 4,000 some answers were cut off,
 /// and a cut answer is thrown away and paid for again at the next opening.
 const MAX_OUTPUT_TOKENS: u32 = 8_000;
-const MAX_TRANSLATION_CHARS: usize = 300;
+pub(crate) const MAX_TRANSLATION_CHARS: usize = 300;
 /// How far one "这句我懂" (up) or one translated unglossed sentence (down)
 /// moves the threshold, in CEFR steps: three taps make a whole level.
 const THRESHOLD_STEP: f64 = 0.34;
@@ -389,7 +389,7 @@ fn store(
            (book_id, section_index, chunk_hash, prompt_version, chunk_char_start, items_json, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(book_id, section_index, chunk_hash, prompt_version)
-         DO UPDATE SET items_json = ?6, chunk_char_start = ?5, created_at = ?7",
+         DO UPDATE SET items_json = ?6, chunk_char_start = ?5, created_at = ?7, from_sync = 0",
         params![
             book_id,
             section_index,

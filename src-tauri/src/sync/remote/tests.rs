@@ -775,7 +775,7 @@ async fn ai_notes_travel_only_with_the_switch_on() {
 }
 
 fn notes_file(rev: i64, text: &str) -> Vec<u8> {
-    crate::sync::ai_notes::pack(&format!(r#"{{"v":1,"rev":{rev},"text":"{text}"}}"#))
+    crate::sync::ai_notes::pack(format!(r#"{{"v":1,"rev":{rev},"text":"{text}"}}"#).as_bytes()).unwrap()
 }
 
 /// A relay carries the files both ways and only reports one iCloud removed.
