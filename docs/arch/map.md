@@ -211,7 +211,7 @@ The router's pages, generated from `src/App.tsx`:
 | `watcher.rs` | Watching the shared folder and triggering replay |
 | `writer.rs` | `SyncWriter`: the chokepoint every mutating command goes through |
 | `activity.rs` | The app-wide sync status in memory (the `sync-activity` event, `sync_activity` / `sync_now_all` read it); touches neither the sync folder nor the event format. Change it to change what the sync status shows |
-| `ai_notes.rs` | The `ai-notes/` files that carry word notes and sentence translations between devices: names, limits, revision, and the switch (off in the app until the last step) |
+| `ai_notes.rs` | The `ai-notes/` files that carry word notes and sentence translations between devices: names, limits, revision, and the switch |
 | `ai_notes/` | A thread beside the sync watcher (`publisher.rs`; when files are due). Before the AI is asked, a wait of 8 s at most for what is on its way (`lookup.rs`). Writes this device's file per book, always with a later `rev` and never dropping a row it held, and reads in the files other devices wrote: each file once per change (`ai_notes_read`, migration 109), only for books that are here, every row checked, and never over a row that is already there |
 <!-- /map -->
 

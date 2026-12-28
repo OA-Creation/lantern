@@ -4,7 +4,7 @@
 
 ## 中文
 
-最后更新：2026 年 12 月 24 日。适用于 Lantern 的 Mac、Windows、iPhone 和安卓版本。
+最后更新：2026 年 12 月 28 日。适用于 Lantern 的 Mac、Windows、iPhone 和安卓版本。
 
 ### 简单说
 
@@ -62,7 +62,9 @@ Lantern 自己不提供 AI。你在「设置 › AI」里接入的服务（例�
 - iCloud（Mac、iPhone）：存在你 iCloud 云盘里的 Lantern 文件夹，由 Apple 按你的 Apple 账户保管。
 - 网盘（Mac、Windows、iPhone、安卓）：任何支持 WebDAV 的网盘，例如坚果云，存在你网盘账户的 Lantern 文件夹里。网盘的账号和密码只存在这台设备上。
 
-同步的内容：书和封面、阅读进度、划线和批注、书签、生词本和复习记录、正文里「查过」的标记、讨论、书的概览和译文、书架分组、你添加的字体，以及一部分设置。查词历史本身、检索用的索引和日志只留在本机。
+同步的内容：书和封面、阅读进度、划线和批注、书签、生词本和复习记录、正文里「查过」的标记、讨论、书的概览和章节摘要、难词预注和难句译文（只在 4.4.1 之后的版本）、书架分组、你添加的字体，以及一部分设置。查词历史本身、检索用的索引和日志只留在本机。
+
+从 4.4.1 之后的版本起，难词预注和难句译文也会同步。它们是 AI 给一章准备好的结果，同步后你的其他设备不用再问一次 AI。文件里有书里的原词和原句、它们的释义和译文、难度和类型标记、在书中的位置和生成时间。从文件里还看得出你选的释义语言；英语水平设在 B1 以下时，也看得出具体水平。文件名里有书的编号和一个随机的设备编号。文件里没有 AI 服务的名字、密钥或账户。MOBI、AZW3 书的这些结果和「中文书换英文词」的结果不同步。
 
 Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网盘的运营方能看到你网盘里的文件。密钥是例外，见下一节。
 
@@ -90,7 +92,7 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 
 ### 删除数据
 
-- 书、划线、批注、书签、生词和讨论都能在应用里删掉。打开同步时，删除也会同步到你的其他设备。
+- 书、划线、批注、书签、生词和讨论都能在应用里删掉。打开同步时，删除也会同步到你的其他设备。删掉一本书，它在 iCloud 或网盘里的难词预注和难句译文文件也会删掉，最晚可能要 30 天，而且要有一台装了 4.4.1 之后版本的设备开着 Lantern 和同步，并连得上那个 iCloud 或网盘；没有这样的设备，文件会留在那里，要你自己删。如果 Lantern 提示网盘上有文件等你确认才删除，这些文件也要等你确认后才删。
 - 「设置 › 通用」里的「重置全部数据」会删掉这台设备上的书、笔记、生词、讨论、设置和密钥。iCloud 和网盘里的文件不受影响，不要了请自己删掉。
 
 ### 联系
@@ -101,7 +103,7 @@ Lantern 不另外加密书库文件：iCloud 里的文件由 Apple 保管，网�
 
 ## English
 
-Last updated: December 24, 2026. Covers Lantern on Mac, Windows, iPhone and Android.
+Last updated: December 28, 2026. Covers Lantern on Mac, Windows, iPhone and Android.
 
 ### In short
 
@@ -159,7 +161,9 @@ Library sync is off by default; turn it on in Settings › Library & Sync. Lante
 - iCloud (Mac, iPhone): a Lantern folder in your iCloud Drive, kept by Apple under your Apple Account.
 - Cloud drive (Mac, Windows, iPhone, Android): any WebDAV drive, such as Nutstore (坚果云), in a Lantern folder in your account. The drive's user name and password are stored on this device only.
 
-What syncs: books and covers, reading progress, highlights and notes, bookmarks, your vocabulary and review history, the "looked up" marks in the text, discussions, book overviews and translations, shelves, fonts you added, and some settings. Lookup history itself, search indexes and logs stay on the device.
+What syncs: books and covers, reading progress, highlights and notes, bookmarks, your vocabulary and review history, the "looked up" marks in the text, discussions, book overviews and chapter summaries, difficult-word glosses and sentence translations (only in versions after 4.4.1), shelves, fonts you added, and some settings. Lookup history itself, search indexes and logs stay on the device.
+
+In versions after 4.4.1, difficult-word glosses and sentence translations sync too. They are what the AI prepared for a chapter; with them synced, your other devices need not ask the AI again. The files hold the words and sentences from the book, their meanings and translations, difficulty and type labels, where they are in the book and when they were made. They also show the language you chose for explanations and, if your English level is set below B1, that level. A file's name holds the book's id and a random device id. The AI service's name, key or account is not in them. These results are not synced for MOBI and AZW3 books, and neither are the English words woven into Chinese books.
 
 Lantern does not add its own encryption to library files: files in iCloud are kept by Apple, and whoever runs your cloud drive can see the files in it. Keys are the exception; see the next section.
 
@@ -187,7 +191,7 @@ On by default: your AI service settings, with their API keys, sync end to end en
 
 ### Deleting your data
 
-- Books, highlights, notes, bookmarks, saved words and discussions can each be deleted in the app. With sync on, deletions reach your other devices too.
+- Books, highlights, notes, bookmarks, saved words and discussions can each be deleted in the app. With sync on, deletions reach your other devices too. Deleting a book also deletes its gloss and sentence translation files from iCloud or your cloud drive. That can take up to 30 days, and needs one device on a version after 4.4.1 that runs Lantern with sync on and can reach that iCloud or drive; without one the files stay there until you delete them yourself. If Lantern says that files on the drive wait for you to confirm their deletion, these files wait for that too.
 - Reset all data, in Settings › General, deletes this device's books, notes, saved words, discussions, settings and keys. Files in iCloud or on your cloud drive are not touched; delete them there if you no longer want them.
 
 ### Contact
