@@ -156,6 +156,82 @@ async fn nothing_is_noted_for_a_deleted_book_or_without_a_model() {
     assert!(chapters::ask(&shelf.db, BOOK, &[0]).is_err());
 }
 
+/// The two parts of a chapter that until now were only made for a whole book.
+#[tokio::test]
+async fn a_chapter_gets_its_locators_and_summary_alone_and_the_book_only_the_rest() {
+    let _turn = context::lock_context_run_for_test().await;
+    let shelf = shelf().await;
+    let secrets = shelf.app.state::<Secrets>().inner().clone();
+    let (app, db) = (shelf.app.handle(), &shelf.db);
+    let calls = || shelf.fake.calls.swap(0, Ordering::SeqCst) as i64;
+    let lines = "SELECT COUNT(*) FROM book_chunks WHERE context_line IS NOT NULL";
+    let left = context::ensure_section_context_lines(app, db, &secrets, BOOK, 1).await;
+    assert!(left.unwrap().is_none());
+    let one = calls();
+    assert!(one > 0);
+    assert_eq!(shelf.count(&format!("{lines} AND section_index = 1")), one);
+    assert_eq!(shelf.count(lines), one);
+    context::ensure_context_lines(app, db, &secrets, BOOK, None).await.unwrap();
+    assert_eq!(calls() + one, shelf.count("SELECT COUNT(*) FROM book_chunks"));
+    // Indexed anew, one chapter comes first: what was paid for the others is
+    // still there for the whole book.
+    shelf.sql("DELETE FROM book_index_state");
+    while index::ensure_index(db, BOOK).unwrap() != index::IndexStatus::Ready {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    shelf.sql("UPDATE book_chunks SET context_line = NULL, context_input_sha256 = NULL");
+    context::ensure_section_context_lines(app, db, &secrets, BOOK, 1).await.unwrap();
+    assert_eq!(shelf.count(lines), one);
+    context::ensure_context_lines(app, db, &secrets, BOOK, None).await.unwrap();
+    assert_eq!(shelf.count(lines), shelf.count("SELECT COUNT(*) FROM book_chunks"));
+    assert_eq!(calls(), 0);
+
+    let summary = async |run: summarize::Run| {
+        let left = summarize::generate_book_summaries(app, db, &secrets, BOOK, "run", run).await;
+        assert!(left.unwrap().is_none());
+        calls()
+    };
+    use summarize::Run::{Chapter, Fill, Overview};
+    let overview = || summarize::load_book_overview(db, BOOK).unwrap();
+    assert_eq!(summary(Overview).await, 0, "no chapter to make it from");
+    assert_eq!(summary(Chapter(1)).await, 1);
+    assert!(overview().is_none());
+    assert_eq!(summary(Overview).await, 1);
+    assert_eq!(overview().unwrap().sections.len(), 1);
+    assert_eq!((summary(Chapter(1)).await, summary(Overview).await), (0, 0));
+    // One more chapter: the overview is behind, until it is written again.
+    assert_eq!(summary(Chapter(2)).await, 1);
+    assert!(summarize::unfinished(&db.reader(), BOOK).unwrap());
+    assert_eq!((summary(Overview).await, summary(Overview).await), (1, 0));
+    assert_eq!(summary(Fill).await, 3, "two chapters and the overview");
+    assert_eq!(summary(Fill).await, 0);
+
+    // The reader's own rewrite, broken off with only chapters left that they
+    // had edited, before it or since: it can still be gone on with.
+    let rewrite = async || {
+        let run = summarize::Run::Rewrite { overwrite_edited: true };
+        let done = summarize::generate_book_summaries(app, db, &secrets, BOOK, "run", run).await;
+        (done.is_ok(), calls())
+    };
+    let edit = "UPDATE book_summaries SET user_edited = 1, content = 'mine' WHERE section_index > 0";
+    let later = "UPDATE book_summaries SET updated_at = updated_at + 86400000 WHERE section_index > 0";
+    for edits in [[edit, ""], [edit, later]] {
+        shelf.sql(edits[0]);
+        shelf.fake.mode.store(KEY_GONE_AT_CHAPTER_TWO, Ordering::SeqCst);
+        assert!(!rewrite().await.0);
+        shelf.sql(edits[1]);
+        shelf.sql(
+            "UPDATE ai_credentials SET state = 'active', cooldown_until = NULL;
+             UPDATE ai_profiles SET state = 'active', cooldown_until = NULL;",
+        );
+        shelf.fake.mode.store(ANSWER, Ordering::SeqCst);
+        summary(Overview).await;
+        assert_eq!(shelf.count("SELECT COUNT(*) FROM book_summaries WHERE content = 'mine'"), 3);
+        assert!(summarize::unfinished(&db.reader(), BOOK).unwrap());
+        assert_eq!(rewrite().await, (true, 4), "not the first chapter again");
+    }
+}
+
 #[test]
 fn chapters_stay_on_this_device_and_older_forms_of_them_load() {
     assert!(!crate::sync::events::is_syncable_setting(false, &chapters::key("book")));
