@@ -8,6 +8,7 @@
 //! of two copies is the one to keep, wherever an old one turns up.
 
 pub mod files;
+pub mod lookup;
 pub mod publisher;
 
 use std::io::Read;

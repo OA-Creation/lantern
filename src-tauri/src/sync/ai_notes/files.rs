@@ -203,43 +203,79 @@ fn locked(db: &Db) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
     db.conn.lock().map_err(|error| AppError::Other(error.to_string()))
 }
 
-/// Takes in what other devices wrote since the last call, for the books in
-/// this library, and returns the books that gained rows. A row that is here
-/// already stays as it is. `own` is this device: rows from its own file (the
-/// library is a restored backup, say) are its own again.
-pub fn read_in(shared_dir: &Path, db: &Db, own: Uuid, stop: &dyn Fn() -> bool) -> AppResult<Vec<String>> {
-    let mut names = names_in(&shared_dir.join(DIR));
+/// A file whose content this library has not taken in yet.
+struct Unread {
+    rel: String,
+    book: String,
+    device: Uuid,
+}
+
+/// Those of the books in this library, or of `only` one; our own first: a row
+/// that a peer has too is still ours.
+fn unread(shared_dir: &Path, db: &Db, own: Uuid, only: Option<&str>) -> AppResult<Vec<Unread>> {
+    let names = names_in(&shared_dir.join(DIR));
     if names.is_empty() {
         return Ok(Vec::new());
     }
+    // Let go before the files are looked at: the folder can be slow.
     let (books, seen) = {
         let conn = db.reader();
-        let mut statement = conn.prepare("SELECT id FROM books")?;
-        let books: HashSet<String> = statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        let mut statement = conn.prepare("SELECT id FROM books WHERE ?1 IS NULL OR id = ?1")?;
+        let books: HashSet<String> = statement.query_map([only], |row| row.get(0))?.collect::<Result<_, _>>()?;
         let mut statement = conn.prepare("SELECT path, stamp FROM ai_notes_read")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         (books, rows.collect::<Result<HashMap<String, String>, _>>()?)
     };
-    // Our own first: a row that a peer has too is still ours.
-    names.sort_by_key(|name| !name.contains(&own.to_string()));
+    let file = |name: String| {
+        let rel = format!("{DIR}/{}", listed_name(&name));
+        let (book, device) = parse_path(&rel).map(|(book, device)| (book.to_string(), device))?;
+        // A book that is not here may still be on its way: nothing is noted.
+        if !books.contains(&book) {
+            return None;
+        }
+        let read = stamp(&shared_dir.join(&rel)).is_some_and(|now| seen.get(&rel) == Some(&now));
+        (!read).then_some(Unread { rel, book, device })
+    };
+    let mut files: Vec<Unread> = names.into_iter().filter_map(file).collect();
+    files.sort_by_key(|file| file.device != own);
+    Ok(files)
+}
+
+/// Whether notes for this book are in iCloud and not here yet. Asks for them.
+pub fn awaiting_icloud(shared_dir: &Path, db: &Db, own: Uuid, book: &str) -> bool {
+    let files = unread(shared_dir, db, own, Some(book)).unwrap_or_default();
+    let mut awaited = false;
+    for file in files {
+        let path = shared_dir.join(&file.rel);
+        if icloud::file_readability(&path) == FileAvailability::ICloudPlaceholder {
+            icloud::trigger_download_file(&path);
+            awaited = true;
+        }
+    }
+    awaited
+}
+
+/// Takes in what other devices wrote since the last call, for the books in
+/// this library (or `only` one), and returns the books that gained rows. A row
+/// that is here already stays as it is. `own` is this device: rows from its
+/// own file (the library is a restored backup, say) are its own again.
+pub fn read_in(
+    shared_dir: &Path,
+    db: &Db,
+    own: Uuid,
+    only: Option<&str>,
+    stop: &dyn Fn() -> bool,
+) -> AppResult<Vec<String>> {
     let mut gained = Vec::new();
-    for name in names {
+    for Unread { rel, book, device } in unread(shared_dir, db, own, only)? {
         if stop() {
             break;
-        }
-        let rel = format!("{DIR}/{}", listed_name(&name));
-        let Some((book, device)) = parse_path(&rel) else {
-            continue;
-        };
-        // Not marked as read: the book itself may still be on its way.
-        if !books.contains(book) {
-            continue;
         }
         // One permit a file, so that iOS can suspend the app in between.
         let _permit = crate::lifecycle::gate().permit();
         let path = shared_dir.join(&rel);
         let now = stamp(&path);
-        if (now.is_some() && now.as_ref() == seen.get(&rel)) || !on_this_device(&path) {
+        if !on_this_device(&path) {
             continue;
         }
         let (Some(stamp), Some(bytes)) = (now, read_capped(&path)) else {
@@ -278,8 +314,8 @@ pub fn read_in(shared_dir: &Path, db: &Db, own: Uuid, stop: &dyn Fn() -> bool) -
             params![rel, book, stamp],
         )?;
         tx.commit()?;
-        if added > 0 && !gained.iter().any(|id| id == book) {
-            gained.push(book.to_string());
+        if added > 0 && !gained.contains(&book) {
+            gained.push(book);
         }
     }
     Ok(gained)

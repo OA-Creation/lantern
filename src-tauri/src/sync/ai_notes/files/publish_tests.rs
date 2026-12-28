@@ -73,7 +73,7 @@ impl Device {
     }
 
     fn read_in(&self) -> Vec<String> {
-        read_in(&self.shared, &self.db, self.id, &|| false).unwrap()
+        read_in(&self.shared, &self.db, self.id, None, &|| false).unwrap()
     }
 
     fn path(&self) -> PathBuf {
