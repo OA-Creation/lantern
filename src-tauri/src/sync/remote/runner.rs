@@ -301,6 +301,12 @@ impl RemoteSyncHandle {
         // The task ends at its next wait; no need to block on it.
         drop(self.task);
     }
+
+    /// Stop now, inside a pass under way too. As safe as the app being
+    /// killed there, which the transfer allows for.
+    pub fn abort(self) {
+        self.task.abort();
+    }
 }
 
 /// Start the task on `runtime`. `after_pass` runs after every pass that

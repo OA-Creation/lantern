@@ -561,6 +561,82 @@ async fn a_wiped_local_folder_deletes_nothing_on_the_drive() {
     assert_eq!(b.read(&b.log_rel()).unwrap(), b"b1\n", "own history restored");
 }
 
+/// 重置全部数据 on a device that syncs through the drive alone: its folder
+/// goes, the drive and the other devices keep everything, also once the
+/// device joins again as a new one.
+#[tokio::test]
+async fn a_reset_deletes_nothing_on_the_drive() {
+    let server = DavServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let local = tmp.path().join("com.klaragraff.lantern-test");
+    fs::create_dir_all(&local).unwrap();
+    let state_path = crate::commands::remote_sync::state_path(&local);
+    let join = |uuid: &str| {
+        let data = crate::sync::migration::set_webdav_dir(&local).unwrap();
+        crate::sync::migration::set_sync_enabled(&local, true).unwrap();
+        let mut device = Device::new(&server, uuid, true);
+        let config = TransferConfig {
+            data_dir: data.clone(),
+            state_path: state_path.clone(),
+            ..device.transfer.config().clone()
+        };
+        device.transfer = Transfer::new(store(&server), config);
+        device.data = data;
+        device
+    };
+    let mut b = Device::new(&server, B, true);
+    b.write(&b.log_rel(), b"b1\n");
+    b.transfer.run_pass().await.unwrap();
+    let mut a = join(A);
+    a.write(&a.log_rel(), b"1\n");
+    a.write("covers/x.1.img", b"c");
+    a.write("books/x_11111111.epub", b"book");
+    a.transfer.run_pass().await.unwrap();
+    b.transfer.run_pass().await.unwrap();
+    let before = server.paths();
+    assert!(state_path.exists());
+
+    crate::reset::request(&local).unwrap();
+    assert!(crate::reset::apply_pending(&local).unwrap());
+    assert_eq!(fs::read_dir(&local).unwrap().count(), 0);
+    assert_eq!(server.paths(), before);
+
+    let mut again = join("cccccccc-0000-4000-8000-00000000000c");
+    let report = again.transfer.run_pass().await.unwrap();
+    assert!(report.deleted_remote.is_empty(), "{report:?}");
+    assert_eq!(server.paths(), before);
+    assert_eq!(again.read("books/x_11111111.epub").unwrap(), b"book");
+    assert_eq!(again.read(&a.log_rel()).unwrap(), b"1\n");
+    b.transfer.list_everything_next_pass();
+    let report = b.transfer.run_pass().await.unwrap();
+    assert!(report.removed_on_drive.is_empty() && report.peers_gone.is_empty(), "{report:?}");
+}
+
+/// The reset stops a pass under way, so it writes nothing into the folder
+/// being emptied.
+#[tokio::test]
+async fn aborting_ends_a_pass_under_way() {
+    let server = DavServer::start().await;
+    server.put_file(&remote("books/x_11111111.epub"), b"book");
+    let mut slow = config(&server);
+    slow.retry.max_delay = Duration::from_secs(2);
+    let a = Device::with_config(slow, A, true);
+    server.throttle_next(1, Some(1));
+    let handle = runner::spawn(&tokio::runtime::Handle::current(), a.transfer, RunnerConfig::default(), None);
+    for _ in 0..200 {
+        if server.requests().iter().any(|r| r.status == 429) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(server.requests().iter().any(|r| r.status == 429), "the pass did not start");
+    let sent = server.requests().len();
+    handle.abort();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(server.requests().len(), sent, "nothing more was asked of the drive");
+    assert!(!a.data.join("books/x_11111111.epub").exists());
+}
+
 /// After a local reset the engine may write a new, shorter own log before the
 /// transfer runs. That must not replace the history on the drive.
 #[tokio::test]

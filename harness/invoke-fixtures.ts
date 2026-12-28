@@ -1440,11 +1440,14 @@ export const FIXTURES: Record<string, Fixture> = {
   /* ---------------------------------------------------------------- *
    * Settings sections that would otherwise render empty or spin
    * ---------------------------------------------------------------- */
-  /** `?sync=1` shows the first reset step as it reads with iCloud sync on. */
-  reset_data_summary: () => ({
-    bookCount: LIBRARY.length,
-    syncEnabled: new URLSearchParams(location.search).get("sync") === "1",
-  }),
+  /** `?sync=1` shows the first reset step as it reads with iCloud sync on, `?sync=webdav` and `?sync=both` with a cloud drive. */
+  reset_data_summary: () => {
+    const sync = new URLSearchParams(location.search).get("sync");
+    return {
+      bookCount: LIBRARY.length,
+      sync: sync === "1" ? "icloud" : sync === "webdav" || sync === "both" ? sync : null,
+    };
+  },
   reset_all_data: null,
   /**
    * `?sync=ok|too_large|compaction_failed` turns sync on and shows the sync
