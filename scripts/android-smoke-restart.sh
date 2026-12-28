@@ -8,7 +8,7 @@
 # while Lantern was still starting, and every book opened from another app was
 # lost until the app was closed. Here the font size changes over and over while
 # a book's ACTION_VIEW intent cold-starts the app. Each of the five starts must
-# hand the book to the importer, and must really have been restarted.
+# hand the book to the importer once, and must really have been restarted.
 #
 # Expects a debug Lantern installed (run-as reads its log) and the book that
 # android-import-check.sh pushed to Downloads. Writes restart-logcat.txt.
@@ -46,26 +46,29 @@ for round in $(seq "$ROUNDS"); do
       settings put system font_scale 1.1; sleep 0.3
       settings put system font_scale 1.0; sleep 0.3
     done"
-  handed=""
   for _ in $(seq 20); do
     sleep 2
     adb logcat -b main,events -d >"$OUT/round.txt" 2>/dev/null </dev/null
-    grep -q 'book-intake: .*handed to the importer' "$OUT/round.txt" && { handed=yes; break; }
+    grep -q 'book-intake: .*handed to the importer' "$OUT/round.txt" && break
   done
+  # By now the screen has stopped restarting: a second copy would show up soon.
+  sleep 3
+  adb logcat -b main,events -d >"$OUT/round.txt" 2>/dev/null </dev/null
   cat "$OUT/round.txt" >>"$OUT/restart-logcat.txt"
+  copies=$(grep -c 'book-intake: .*handed to the importer' "$OUT/round.txt")
   restarts=$(grep -cE "wm_relaunch(_resume)?_activity.*$PKG" "$OUT/round.txt")
-  say "round $round: screen restarted $restarts time(s), book handed over: ${handed:-NO}"
+  say "round $round: screen restarted $restarts time(s), book handed over $copies time(s)"
   if [ "$restarts" = 0 ]; then
     say "FAIL: nothing restarted the screen, so this round proves nothing"
     fail=1
   fi
-  if [ -z "$handed" ] || grep -q 'book-intake: could not read a file' "$OUT/round.txt"; then
-    say "FAIL: the book did not arrive"
+  if [ "$copies" != 1 ] || grep -q 'book-intake: could not read a file' "$OUT/round.txt"; then
+    say "FAIL: the book did not arrive exactly once"
     grep -E "book-intake|wm_(relaunch|on_(create|destroy)).*$PKG" "$OUT/round.txt" | tail -40
     on_device run-as "$PKG" cat logs/lantern.log | grep -E 'lantern start|book intake' | tail -5
     fail=1
   fi
 done
 rm -f "$OUT/round.txt"
-[ "$fail" = 0 ] && say "PASS: a restarted screen loses no book"
+[ "$fail" = 0 ] && say "PASS: a restarted screen loses no book and doubles none"
 exit $fail

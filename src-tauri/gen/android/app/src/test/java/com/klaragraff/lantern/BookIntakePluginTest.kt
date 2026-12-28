@@ -11,6 +11,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.after
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.timeout
 import org.mockito.Mockito.verify
@@ -45,15 +46,17 @@ class BookIntakePluginTest {
     }
   }
 
-  private fun verifyDelivered() {
+  private fun verifyDeliveredOnce() {
     verify(channel, timeout(5000)).send(any(JSObject::class.java) ?: JSObject())
+    // Once: no second copy follows from another delivery thread.
+    verify(channel, after(500).times(1)).send(any(JSObject::class.java) ?: JSObject())
   }
 
   @Test fun bookOpenedBeforeRustListensIsDeliveredOnceItDoes() {
     val plugin = plugin()
     plugin.onNewIntent(openIntent())
     plugin.setOpenHandler(invoke)
-    verifyDelivered()
+    verifyDeliveredOnce()
   }
 
   @Test fun activityRecreatedBeforeRustListensLosesNoBook() {
@@ -63,7 +66,7 @@ class BookIntakePluginTest {
     plugin.onDestroy(activity)
     plugin.setOpenHandler(invoke)
     verify(invoke).resolve()
-    verifyDelivered()
+    verifyDeliveredOnce()
   }
 
   @Test fun bookOfferedByARecreatedActivityIsDelivered() {
@@ -72,6 +75,6 @@ class BookIntakePluginTest {
     `when`(activity.isDestroyed).thenReturn(true)
     plugin.onDestroy(activity)
     BookIntakeIntents.offer(openIntent())
-    verifyDelivered()
+    verifyDeliveredOnce()
   }
 }
