@@ -8,7 +8,8 @@ use super::*;
 pub struct ChapterStatus {
     /// The numbers are pages, not chapters.
     pub pages: bool,
-    /// How many the book has, and how many of them are ready.
+    /// How many the book has, and how many of them are ready. All numbers are
+    /// 0 and all runs empty while the book has no index to count by.
     pub count: i64,
     pub ready: i64,
     /// Those that are ready: first and last of each run.
@@ -57,12 +58,19 @@ fn status_of(
     let being_done = noted.open() && !order.paused;
     if whole_book.is_some_and(|whole_book| !whole_book.paused || !being_done)
         || (noted.asked.is_empty() && noted.ready.is_empty())
-        || indexed_text(conn, book_id)?.as_ref() != Some(&noted.text)
     {
         return Ok(None);
     }
+    let text = indexed_text(conn, book_id)?;
+    let countable = text.is_some();
+    // Of another text nothing here holds. Without an index an order that is
+    // still open has its state to tell, and one at its end has nothing.
+    if text.map_or(!noted.open(), |text| text != noted.text) {
+        return Ok(None);
+    }
     let ChapterChoice { pages, count, next } = choice(conn, book_id)?;
-    let (numbers, _) = numbering::of_book(conn, book_id)?;
+    // An index in the making has only part of the chapters.
+    let numbers = if countable { numbering::of_book(conn, book_id)?.0 } else { Vec::new() };
     let of = |wanted: &dyn Fn(&Vec<i64>) -> bool| -> Vec<i64> {
         let numbered = numbers.iter().zip(1..).filter(|(number, _)| wanted(number));
         numbered.map(|(_, number)| number).collect()
@@ -81,7 +89,7 @@ fn status_of(
         AutoState::Queued
     } else if failed.is_some() {
         AutoState::Failed
-    } else if noted.unfinished() && running {
+    } else if noted.unfinished() && running && countable {
         AutoState::Running
     } else if retry.is_some() {
         AutoState::Retrying

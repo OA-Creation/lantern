@@ -1243,16 +1243,32 @@ pub fn resume<R: Runtime>(app: AppHandle<R>) {
     }
 }
 
+/// Whether the book has something to go on with that nothing else will start:
+/// it does not rest, did not stop, and has no next try set.
+fn left_waiting(db: &Db, book_id: &str) -> bool {
+    let chapters = chapters::read(&db.reader(), book_id).ok().flatten();
+    if chapters.is_some_and(|it| it.unfinished() && it.order.retry.is_empty()) {
+        return true;
+    }
+    let book_ids = [book_id.to_string()];
+    let statuses = load_statuses(db, Some(&book_ids), &RunnerView::default()).unwrap_or_default();
+    let queued = |item: &AutoItem| item.job != DIFFICULTY && item.state == AutoState::Queued;
+    statuses.iter().any(|status| {
+        let waits = status.state == AutoState::Queued && status.items.iter().any(queued);
+        status.whole_book && !status.paused && waits
+    })
+}
+
 /// The book's text may have been indexed anew: what went with the old index
 /// comes back.
 pub fn on_index_ready<R: Runtime>(app: &AppHandle<R>, db: &Db, book_id: &str) {
     // The runner gives a book up that waits too long for its text.
-    let chapters = chapters::read(&db.reader(), book_id).ok().flatten();
-    let waiting = chapters.is_some_and(|it| it.unfinished() && it.order.retry.is_empty())
-        && with_runner(|runner| runner.current.as_deref() != Some(book_id));
+    let waiting = with_runner(|runner| runner.current.as_deref() != Some(book_id))
+        && left_waiting(db, book_id);
     match reopen_relations(db, book_id) {
         Ok(reopened) if reopened || waiting => push(app, book_id.to_string()),
-        Ok(_) => {}
+        // What is said in numbers of chapters can be said again.
+        Ok(_) => emit(app, book_id),
         Err(error) => log::warn!("shelf auto status: {book_id} not looked at: {error}"),
     }
 }
@@ -1446,6 +1462,9 @@ async fn work<R: Runtime>(app: AppHandle<R>) {
                             runner.queue.push_back(book_id.clone());
                         }
                     });
+                } else {
+                    // Its next turn, when the text is there, starts afresh.
+                    not_ready.remove(&book_id);
                 }
             }
             Err(error) => log::warn!("shelf auto status: {book_id} could not run: {error}"),

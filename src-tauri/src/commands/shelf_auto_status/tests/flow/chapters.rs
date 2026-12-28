@@ -56,6 +56,13 @@ impl Shelf {
         });
     }
 
+    fn wait_for_a_try(&self) {
+        self.change(|chapters| {
+            let retry = Retry { tries: 1, at: i64::MAX, error: String::new() };
+            chapters.order.retry.insert(CHAPTERS.to_string(), retry);
+        });
+    }
+
     fn change(&self, change: impl FnOnce(&mut Chapters)) {
         chapters::update(&self.db, BOOK, change).unwrap();
     }
@@ -562,4 +569,43 @@ async fn the_shelf_says_how_far_the_chosen_chapters_are() {
         chapters.text = "another".to_string();
     });
     assert_eq!(said(&RunnerView::default()), None, "of another text");
+}
+
+#[tokio::test]
+async fn an_order_without_an_index_still_says_how_it_stands() {
+    let shelf = shelf().await;
+    let now = || {
+        let status = shelf_statuses(&shelf.db, None, &RunnerView::default()).unwrap().pop();
+        status.map(|status| (status.state, status.paused, status.chapters.unwrap()))
+    };
+    shelf.ask(&[1]);
+    shelf.sql("UPDATE book_index_state SET status = 'building'");
+    let (state, _, chapters) = now().unwrap();
+    assert_eq!((state, chapters.count, chapters.total), (AutoState::Queued, 0, 0));
+    chapters::cannot_be_read(&shelf.db, BOOK).unwrap();
+    let (state, _, chapters) = now().unwrap();
+    assert_eq!((state, chapters.error.as_deref()), (AutoState::Failed, Some("AI_INDEX_NOT_READY")));
+    chapters::try_again(&shelf.db, BOOK, false).unwrap();
+    rest(&shelf.db, BOOK).unwrap();
+    assert!(now().unwrap().1);
+    shelf.change(|chapters| chapters.asked.clear());
+    assert!(now().is_none());
+}
+
+#[tokio::test]
+async fn a_book_given_up_waiting_for_is_woken_by_its_text() {
+    let shelf = shelf().await;
+    let waits = || left_waiting(&shelf.db, BOOK);
+    assert!(!waits());
+    shelf.ask(&[1]);
+    assert!(waits());
+    shelf.wait_for_a_try();
+    assert!(!waits(), "the timer starts it");
+    shelf.whole_book();
+    assert!(waits());
+    assert!(rest(&shelf.db, BOOK).unwrap());
+    assert!(!waits(), "the reader paused it");
+    shelf.whole_book();
+    shelf.run().await;
+    assert!(!waits(), "done");
 }
