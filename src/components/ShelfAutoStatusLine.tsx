@@ -18,7 +18,7 @@ import {
   type ShelfAutoView,
 } from "../hooks/useShelfAutoStatus";
 import { chapterUnit } from "../utils/shelfChapters";
-import ShelfChapterDetails, { ReadyRing } from "./ShelfChapterDetails";
+import ShelfChapterDetails, { ReadyRing, type OnPrepare } from "./ShelfChapterDetails";
 import { aiFailureOf, aiFailureSentence } from "../utils/aiFailure";
 
 /** The wait mark: the progress ring's track, dashed. Same 12px slot as the small spinner. */
@@ -43,12 +43,14 @@ export default function ShelfAutoStatusLine({
   title,
   compact = false,
   actions,
+  onPrepare,
   className = "",
 }: {
   view: ShelfAutoView;
   title: string;
   compact?: boolean;
   actions: ShelfAutoActions;
+  onPrepare: OnPrepare;
   className?: string;
 }) {
   const { t, i18n } = useTranslation();
@@ -142,6 +144,7 @@ export default function ShelfAutoStatusLine({
             buttonRef.current?.focus();
           }}
           actions={actions}
+          onPrepare={onPrepare}
         />
       )}</Presence>
     </>
@@ -176,24 +179,24 @@ function ShelfAutoDetails({
   anchor,
   onClose,
   actions: given,
+  onPrepare,
 }: {
   view: ShelfAutoView;
   title: string;
   anchor: DOMRect;
   onClose: () => void;
   actions: ShelfAutoActions;
+  onPrepare: OnPrepare;
 }) {
   const { t } = useTranslation();
   const coarse = useCoarsePointer();
   const total = view.items.length;
   const { chapters } = view;
   // Each button is an answer: the panel goes, and the line says what came of it.
-  const actions: ShelfAutoActions = {
-    retry: (id) => { onClose(); given.retry(id); },
-    pause: (id) => { onClose(); given.pause(id); },
-    goOn: (id) => { onClose(); given.goOn(id); },
-    prepareChapters: (id, first, last) => { onClose(); given.prepareChapters(id, first, last); },
-    prepareWholeBook: (id) => { onClose(); return given.prepareWholeBook(id); },
+  const actions = {
+    retry: (id: string) => { onClose(); given.retry(id); },
+    pause: (id: string) => { onClose(); given.pause(id); },
+    goOn: (id: string) => { onClose(); given.goOn(id); },
   };
   const stoppedOn = view.items.find((item) => item.state === view.state && item.error);
   const skipped = view.items.some((item) => item.state === "skipped");
@@ -213,7 +216,8 @@ function ShelfAutoDetails({
   };
 
   const body = chapters ? (
-    <ShelfChapterDetails view={view} chapters={chapters} reason={reason} actions={actions} onSettings={unreadable && !view.hold ? undefined : toSettings} />
+    <ShelfChapterDetails view={view} chapters={chapters} reason={reason} actions={actions}
+      onPrepare={(run) => { onClose(); onPrepare(run); }} onSettings={unreadable && !view.hold ? undefined : toSettings} />
   ) : (
     <div className="flex flex-col">
       <p className="text-caption text-text-secondary">

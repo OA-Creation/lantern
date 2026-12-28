@@ -14,13 +14,14 @@ const book = (id: string): Book => ({
 const onOpen = () => {};
 const onContextMenu = () => {};
 const onLongPress = () => {};
+const onPrepare = () => {};
 const actions = {} as ShelfAutoActions;
 
 function props(item: Book, overrides: Partial<Parameters<typeof bookCardPropsEqual>[0]> = {}) {
   return {
     book: item, index: 0, staggerEntrance: false, entranceSize: null, sortable: false,
     located: false, titleClass: "title", authorClass: "author", autoLine: null,
-    coverage: null, onOpen, onContextMenu, onLongPress, actions,
+    coverage: null, onOpen, onContextMenu, onLongPress, actions, onPrepare,
     ...overrides,
   };
 }

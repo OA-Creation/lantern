@@ -1918,6 +1918,15 @@ export const FIXTURES: Record<string, Fixture> = {
     const ids = a.bookIds as string[] | null | undefined;
     return ids ? rows.filter((row) => ids.includes(row.bookId)) : rows;
   },
+  // `?chapters=none`: not indexed yet; `short`: near the end of the book.
+  get_book_chapter_choice: () => {
+    const params = new URLSearchParams(window.location.search);
+    const mode = params.get("chapters");
+    if (mode === "none") return { pages: false, count: 0, next: null };
+    if (mode === "short") return { pages: true, count: 364, next: 352 };
+    return { pages: false, count: 364, next: params.get("shelfauto") ? 150 : 130 };
+  },
+  prepare_book_chapters: true,
   retry_shelf_auto_status: null,
   mark_shelf_auto_status_seen: null,
   list_shelf_coverage: isShooting() ? promoShelfCoverage() : BOOKS.map((book, index) => ({

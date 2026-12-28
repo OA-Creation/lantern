@@ -63,13 +63,11 @@ import { bookCoverSrc, withCoverThumbs } from "../utils/book-cover";
 import { useCoverThumbsReady } from "../hooks/useCoverThumbsReady";
 import ProgressBar from "../components/ui/ProgressBar";
 import Toast from "../components/ui/Toast";
+import { usePrepareBook } from "../hooks/usePrepareBook";
 import ShelfAutoStatusLine from "../components/ShelfAutoStatusLine";
 import {
   prepareWholeBookLabel,
   useShelfAutoStatus,
-  wholeBookMissingFileNotice,
-  wholeBookNoModelNotice,
-  wholeBookUnavailableNotice,
 } from "../hooks/useShelfAutoStatus";
 
 
@@ -203,37 +201,11 @@ export default function BookDetails() {
 
   const { difficulty, loading, callError, compute, setOverride } = useBookDifficulty(id);
   const autoStatus = useShelfAutoStatus();
-  const [notice, setNotice] = useState<string | null>(null);
-  const noticeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-
-  useEffect(() => {
-    return () => {
-      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-    };
-  }, []);
-
-  const showNotice = useCallback((message: string) => {
-    setNotice(message);
-    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-    noticeTimerRef.current = setTimeout(() => setNotice(null), 3200);
-  }, []);
-
+  const { prepare, notice } = usePrepareBook(autoStatus.actions);
   const prepareLabel = prepareWholeBookLabel(t, i18n.language);
   const handlePrepareWholeBook = useCallback(() => {
-    if (!book) return;
-    if (book.available === false) {
-      showNotice(wholeBookUnavailableNotice(t, i18n.language));
-      return;
-    }
-    if (book.file_missing) {
-      showNotice(wholeBookMissingFileNotice(t, i18n.language));
-      return;
-    }
-    const outcome = autoStatus.actions.prepareWholeBook(book.id);
-    if (outcome === "no_background_model") {
-      showNotice(wholeBookNoModelNotice(t, i18n.language));
-    }
-  }, [autoStatus, book, i18n.language, showNotice, t]);
+    if (book) prepare(book, null);
+  }, [book, prepare]);
 
   useEffect(() => {
     if (!nativeChrome || !titleHeadingEl || typeof IntersectionObserver === "undefined") {
@@ -638,6 +610,7 @@ export default function BookDetails() {
                   view={wholeBookView}
                   title={book.title}
                   actions={autoStatus.actions}
+                  onPrepare={(chapters) => prepare(book, chapters)}
                   className="mt-2"
                 />
               )}

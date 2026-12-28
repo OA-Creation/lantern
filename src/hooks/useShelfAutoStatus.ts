@@ -41,13 +41,23 @@ export interface ShelfChapters {
   error?: string;
 }
 
+/** Mirrors `ChapterChoice` (`shelf_auto_status/chapters.rs`). */
+export interface ChapterChoice {
+  pages: boolean;
+  /** 0: the book has no index yet. */
+  count: number;
+  /** Where 「往后」 begins; none when nothing is left. */
+  next: number | null;
+}
+
 /** What the reader can do about a book's background work. */
 export interface ShelfAutoActions {
   retry: (bookId: string) => void;
   pause: (bookId: string) => void;
   /** 「继续」: the only retry that ends a pause. */
   goOn: (bookId: string) => void;
-  prepareChapters: (bookId: string, first: number, last: number) => void;
+  /** Rejects when the book has no index; whether there was anything to do. */
+  prepareChapters: (bookId: string, first: number, last: number) => Promise<boolean> | "no_background_model";
   prepareWholeBook: (bookId: string) => PrepareWholeBookResult;
 }
 
@@ -412,10 +422,11 @@ export function useShelfAutoStatus(): {
       invoke("retry_shelf_auto_status", { bookIds: [bookId], goOn: true }).catch(() => {});
     },
     prepareChapters: (bookId, first, last) => {
+      if (!backgroundId) return "no_background_model";
       reloadHold();
-      invoke("prepare_book_chapters", { bookId, first, last }).catch(() => {});
+      return invoke<boolean>("prepare_book_chapters", { bookId, first, last });
     },
-  }), [retry, prepareWholeBook, reloadHold]);
+  }), [backgroundId, retry, prepareWholeBook, reloadHold]);
 
   return { statusOf, actions };
 }

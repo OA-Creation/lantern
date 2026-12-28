@@ -1,4 +1,5 @@
 import type { Book } from "../hooks/useBooks";
+import type { PrepareBook } from "../hooks/usePrepareBook";
 import type { ShelfAutoActions, ShelfAutoView } from "../hooks/useShelfAutoStatus";
 
 export interface BookCardMemoProps {
@@ -17,6 +18,7 @@ export interface BookCardMemoProps {
   onContextMenu: (event: React.MouseEvent<HTMLElement>, book: Book) => void;
   onLongPress: (book: Book, x: number, y: number, cover: HTMLElement | null) => void;
   actions: ShelfAutoActions;
+  onPrepare: PrepareBook;
 }
 
 export function bookCardPropsEqual(previous: BookCardMemoProps, next: BookCardMemoProps): boolean {
@@ -27,5 +29,6 @@ export function bookCardPropsEqual(previous: BookCardMemoProps, next: BookCardMe
     previous.entranceSize === next.entranceSize && previous.sortable === next.sortable && previous.located === next.located &&
     previous.columns === next.columns && previous.titleClass === next.titleClass && previous.authorClass === next.authorClass &&
     sameStatus && previous.coverage === next.coverage && previous.onOpen === next.onOpen &&
-    previous.onContextMenu === next.onContextMenu && previous.onLongPress === next.onLongPress && previous.actions === next.actions;
+    previous.onContextMenu === next.onContextMenu && previous.onLongPress === next.onLongPress && previous.actions === next.actions &&
+    previous.onPrepare === next.onPrepare;
 }

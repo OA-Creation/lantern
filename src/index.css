@@ -585,6 +585,10 @@
       0 0 0 0.5px var(--glass-rim),
       var(--menu-shadow);
   }
+  /* A menu over covers: the tint twice, so that they hardly show through. */
+  .surface-menu.menu-dense {
+    background-image: linear-gradient(var(--menu-tint), var(--menu-tint));
+  }
   .surface-palette {
     border-radius: 22px;
     box-shadow:
