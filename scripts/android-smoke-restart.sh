@@ -99,8 +99,16 @@ for round in $(seq "$ROUNDS"); do
     read_log
     [ "$(handed_over)" -ge 2 ] && break
   done
+  sleep 3
+  read_log
   copies=$(handed_over)
-  say "two books, round $round: $copies handed over"
+  early=$(grep -c 'book-intake: open with: a request arrived, listening=false' "$OUT/round.txt")
+  arrived=$(grep -c 'book-intake: open with: a request arrived' "$OUT/round.txt")
+  say "two books, round $round: $arrived arrived, $early of them before Lantern was listening, $copies handed over"
+  if [ "$early" != 2 ] || [ "$arrived" != 2 ]; then
+    say "FAIL: not two requests before Lantern was listening, so this round proves nothing"
+    fail=1
+  fi
   if [ "$copies" != 2 ] || grep -q 'book-intake: could not read a file' "$OUT/round.txt"; then
     say "FAIL: two books opened together did not both arrive once"
     grep -E "book-intake|wm_(new_intent|on_(create|destroy)).*" "$OUT/round.txt" | grep -E "book-intake|$PKG" | tail -40
