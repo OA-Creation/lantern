@@ -69,11 +69,11 @@ impl Device {
     }
 
     fn publish(&self, now: i64) -> bool {
-        publish(&self.shared, &self.db, self.id, "b1", now).unwrap()
+        publish(&self.shared, &self.db, self.id, "b1", now, true).unwrap()
     }
 
     fn read_in(&self) -> Vec<String> {
-        read_in(&self.shared, &self.db, self.id).unwrap()
+        read_in(&self.shared, &self.db, self.id, &|| false).unwrap()
     }
 
     fn path(&self) -> PathBuf {
@@ -161,9 +161,11 @@ fn an_old_copy_that_keeps_coming_back_costs_one_write_an_hour() {
     }
     assert_eq!(writes, 3);
     assert_eq!(mac.rev(), NOW + 1 + REPAIR_EVERY_MS * 3);
-    // A whole file that is gone is put back at once.
+    // One that is gone waits as well, except in a folder looked at anew.
     fs::remove_file(mac.path()).unwrap();
-    assert!(mac.publish(NOW + 1 + 181 * 60_000));
+    let soon = NOW + 1 + 181 * 60_000;
+    assert!(!publish(&mac.shared, &mac.db, mac.id, "b1", soon, false).unwrap());
+    assert!(mac.publish(soon));
 }
 
 #[test]
@@ -242,4 +244,127 @@ fn a_write_the_library_did_not_note_is_not_repeated() {
     mac.make("b1", 2);
     assert!(mac.publish(NOW - 5));
     assert_eq!(mac.rev(), NOW + 1);
+}
+
+/// The file on the drive is found only after this library wrote its own.
+#[test]
+fn a_later_copy_known_only_to_the_drive_is_taken_over() {
+    let (shared, drive) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let before = Device::new(1, &drive);
+    before.make("b1", 1);
+    assert!(before.publish(NOW + 500));
+    let restored = Device::new(1, &shared);
+    restored.make("b1", 2);
+    assert!(restored.publish(NOW));
+    // The transfer keeps the later one of the two.
+    fs::copy(before.path(), restored.path()).unwrap();
+    assert_eq!(restored.read_in(), ["b1"]);
+    assert!(restored.publish(NOW + REPAIR_EVERY_MS));
+    assert_eq!(restored.rev(), NOW + REPAIR_EVERY_MS);
+    let phone = Device::new(2, &shared);
+    assert_eq!(phone.read_in(), ["b1"]);
+    assert_eq!(phone.rows(), restored.rows());
+    assert_eq!(phone.rows().len(), 4);
+}
+
+#[test]
+fn a_book_past_the_size_limit_is_left_as_it_was_until_something_new_is_made() {
+    let shared = TempDir::new().unwrap();
+    let mac = Device::new(1, &shared);
+    mac.make("b1", 1);
+    assert!(mac.publish(NOW));
+    let small = fs::read(mac.path()).unwrap();
+    {
+        // Text that does not pack: about 11 KB a row.
+        let mut conn = mac.db.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        for section in 1..=850 {
+            let text: String = (0..600).map(|_| Uuid::new_v4().simple().to_string()).collect();
+            let items = json!([{"sentence": text, "level": "B2", "reason": "syntax", "translation": "是"}]);
+            tx.execute(
+                "INSERT INTO sentence_gloss_cache VALUES ('b1', ?1, ?2, 1, NULL, ?3, 5, 0)",
+                params![section, hash(1), items.to_string()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    assert!(!mac.publish(NOW + 1));
+    assert_eq!(fs::read(mac.path()).unwrap(), small);
+    let noted = |mac: &Device| {
+        let sql = "SELECT changed = published FROM ai_notes_own";
+        mac.db.reader().query_row(sql, [], |row| row.get::<_, bool>(0)).unwrap()
+    };
+    assert!(noted(&mac) && !mac.publish(NOW + 2 * REPAIR_EVERY_MS));
+    mac.make("b1", 2);
+    assert!(!noted(&mac));
+}
+
+#[test]
+fn files_go_only_with_a_record_of_the_deletion() {
+    let shared = TempDir::new().unwrap();
+    let mac = Device::new(1, &shared);
+    let folder = shared.path().join(DIR);
+    fs::create_dir_all(&folder).unwrap();
+    let id = mac.id;
+    let names = |book: &str| [format!("{book}.{id}.json.gz"), format!("{book}.{id}.json.tmp"), format!(".{book}.{}.json.gz.icloud", Uuid::nil())];
+    for name in ["b1", "gone", "unknown"].iter().flat_map(|book| names(book)) {
+        fs::write(folder.join(name), "x").unwrap();
+    }
+    // b1 was deleted once and is here again.
+    mac.sql("INSERT INTO _tombstones (entity, id, ts) VALUES ('book', 'gone', 1), ('book', 'b1', 1)");
+    let mut removed = remove_deleted(shared.path(), &mac.db, None, &|| false);
+    removed.sort();
+    assert_eq!(removed, [format!("{DIR}/gone.{}.json.gz", Uuid::nil()), format!("{DIR}/gone.{id}.json.gz")]);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 6);
+    assert!(names("unknown").iter().chain(&names("b1")).all(|name| folder.join(name).exists()));
+}
+
+/// The device that deleted the book may still be asking about it (the brake).
+#[test]
+fn notes_wait_for_the_files_of_their_book() {
+    let shared = TempDir::new().unwrap();
+    let mac = Device::new(1, &shared);
+    let book = "0a1b2c3d-0000-4000-8000-000000000001";
+    let remove = |deleting| remove_deleted(shared.path(), &mac.db, deleting, &|| false);
+    let rel = path_of(book, mac.id);
+    let place = |rel: &str| {
+        let path = shared.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x").unwrap();
+    };
+    let now = crate::time::now_ms();
+    mac.sql(&format!("INSERT INTO _tombstones (entity, id, ts) VALUES ('book', '{book}', {now})"));
+    for file in ["books/a-title_0a1b2c3d.epub", "sources/.a-title_0a1b2c3d.txt.icloud", &format!("covers/{book}.ff.img")] {
+        place(&rel);
+        place(file);
+        assert!(remove(None).is_empty());
+        assert_eq!(remove(Some(book)), std::slice::from_ref(&rel));
+        place(&rel);
+        fs::remove_file(shared.path().join(file)).unwrap();
+        assert_eq!(remove(None), std::slice::from_ref(&rel));
+    }
+    // A cover nobody took away does not keep them for ever.
+    place(&rel);
+    place(&format!("covers/{book}.img"));
+    mac.sql(&format!("UPDATE _tombstones SET ts = {}", now - WAIT_FOR_BOOK_MS));
+    assert_eq!(remove(None), [rel]);
+}
+
+#[test]
+fn one_file_that_stays_does_not_keep_the_others() {
+    let shared = TempDir::new().unwrap();
+    let mac = Device::new(1, &shared);
+    let folder = shared.path().join(DIR);
+    // A folder cannot be removed as a file.
+    fs::create_dir_all(folder.join(format!("gone.{}.json.gz", Uuid::nil()))).unwrap();
+    mac.sql("INSERT INTO _tombstones (entity, id, ts) VALUES ('book', 'gone', 1)");
+    let rels = [2, 3].map(|n| path_of("gone", Uuid::from_bytes([n; 16])));
+    for rel in &rels {
+        fs::write(shared.path().join(rel), "x").unwrap();
+    }
+    assert!(remove_deleted(shared.path(), &mac.db, None, &|| true).is_empty());
+    let mut removed = remove_deleted(shared.path(), &mac.db, None, &|| false);
+    removed.sort();
+    assert_eq!(removed, rels);
 }

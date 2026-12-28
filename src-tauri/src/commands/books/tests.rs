@@ -2541,6 +2541,26 @@ fn delete_book_removes_all_ocr_revisions_but_keeps_other_books_assets() {
     assert!(dir.path().join(other).exists());
 }
 
+/// The whole of a deletion: the record is written and the lock let go before
+/// the notes files are looked at, and only this book's go.
+#[test]
+fn delete_book_removes_the_notes_files_every_device_wrote() {
+    let (dir, db) = setup();
+    insert_book(&db, "b1", "epub");
+    insert_book(&db, "b2", "epub");
+    let device = |n: u8| uuid::Uuid::from_bytes([n; 16]);
+    let rels = ["b1", "b1", "b2"].map(String::from);
+    let rels: Vec<String> = rels.iter().zip(1..).map(|(book, n)| format!("ai-notes/{book}.{}.json.gz", device(n))).collect();
+    fs::create_dir_all(dir.path().join("ai-notes")).unwrap();
+    for rel in &rels {
+        fs::write(dir.path().join(rel), "x").unwrap();
+    }
+    let sync = SyncWriter::new("dev-A".into());
+    let removed = do_delete_book_with_note_policy("b1", false, &db, &sync).unwrap();
+    assert!(removed.contains(&rels[0]) && removed.contains(&rels[1]) && !removed.contains(&rels[2]));
+    assert_eq!(fs::read_dir(dir.path().join("ai-notes")).unwrap().count(), 1);
+}
+
 #[test]
 fn delete_book_returns_its_pages_to_the_file() {
     let (_dir, db) = setup();

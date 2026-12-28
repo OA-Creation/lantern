@@ -3,6 +3,7 @@ use super::text_prepare::{
     prepared_document_temporary_path,
 };
 use super::*;
+use crate::sync::ai_notes;
 use rusqlite::OptionalExtension;
 
 const MAX_CUSTOM_COVER_BYTES: u64 = 10 * 1024 * 1024;
@@ -414,6 +415,13 @@ pub(crate) fn do_delete_book_with_note_policy(
                 let _ = fs::remove_file(abs);
             }
             Err(error) => log::warn!("delete book {id}: skipping unresolvable path: {error}"),
+        }
+    }
+
+    // Its word notes and translations, whichever device wrote them.
+    if ai_notes::ENABLED {
+        if let Ok(dir) = db.data_dir() {
+            blobs.extend(ai_notes::files::remove_deleted(&dir, db, Some(id), &|| false));
         }
     }
 

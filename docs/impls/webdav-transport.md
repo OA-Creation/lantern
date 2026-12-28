@@ -49,7 +49,7 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
     version; one removed from the drive is left here for the engine.
   - *Shared content* (covers, fonts, books, sources) is three-way: a change on one side is
     copied to the other; a change on both is settled for the remote copy.
-  - `ai-notes/<book>.<device>.json.gz` (`sync::ai_notes`; behind `ai_notes::ENABLED`, off) is
+  - `ai-notes/<book>.<device>.json.gz` (`sync::ai_notes`; switch `ai_notes::ENABLED`, off in the app) is
     shared content too, but its owner rewrites it under one name. When the two copies may
     differ, both are read and the one with the higher `rev` replaces the other, a broken one
     giving way to a whole one (`Action::CompareAiNotes`). A download never replaces a file
@@ -64,7 +64,9 @@ and the planner's general rules that followed. Each has a test in `tests.rs`.
   `confirm_deletions`; only the deletions wait, the rest of the pass runs. Queued files are
   never fetched back. `ai-notes/` files count toward neither number, and wait with the rest
   while deletions are held; the caller queues them only for a book with a record of its
-  deletion.
+  deletion. Another device keeps the notes of a deleted book while files of that book are
+  still in its folder (30 days at most), as the deleting device may be holding them. One
+  gap: a phone that leaves books on the drive has only the cover to go by.
 - **"Remove device"** is the single exception to "another device's files are never deleted
   from here": `remove_peer_remote(device)`, called only by that settings command, never by a
   pass. It first brings that device's current log, snapshot and manifest down (refusing with

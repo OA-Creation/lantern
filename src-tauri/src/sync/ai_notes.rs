@@ -7,9 +7,8 @@
 //! id>.json.gz`, and nobody else's, and raises `rev` in it each time: the later
 //! of two copies is the one to keep, wherever an old one turns up.
 
-// Nothing calls it until sharing is wired in.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod files;
+pub mod publisher;
 
 use std::io::Read;
 
@@ -21,9 +20,9 @@ use super::merge::entity;
 use super::validation::validate_entity_id;
 use crate::error::AppResult;
 
-/// The one switch. Off: the folder is neither made, read, written, listed on
+/// The one switch. Still off in the app, on in the tests. Off: the folder is neither made, read, written, listed on
 /// a drive nor cleaned up; what is there stays as it is.
-pub const ENABLED: bool = false;
+pub const ENABLED: bool = cfg!(test);
 
 pub const DIR: &str = "ai-notes";
 const EXTENSION: &str = ".json.gz";
@@ -75,7 +74,6 @@ pub fn parse_path(rel: &str) -> Option<(&str, Uuid)> {
 }
 
 /// The file a device keeps for a book.
-#[cfg_attr(not(test), allow(dead_code))]
 fn path_of(book: &str, device: Uuid) -> String {
     format!("{DIR}/{book}.{}{EXTENSION}", device.hyphenated())
 }
@@ -93,7 +91,6 @@ pub fn book_deleted(conn: &Connection, book_id: &str) -> AppResult<bool> {
     )?)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pack(json: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::io::Write;
     let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
